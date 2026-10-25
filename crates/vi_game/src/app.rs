@@ -1,0 +1,392 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use glam::Vec2;
+use vi_machines::RotateAxis;
+use vi_physics::PlayerInput;
+use vi_render::{wgpu, Gpu, VoxelRenderer};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+use crate::game::{FrameInput, Game};
+use crate::hud::{self, HudState};
+use crate::tools::Tool;
+
+/// Mouse look sensitivity, radians per pixel.
+const MOUSE_SENSITIVITY: f32 = 0.0022;
+
+pub fn run(game: Game) -> Result<()> {
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = App {
+        game,
+        gfx: None,
+        keys: HashSet::new(),
+        mouse_delta: Vec2::ZERO,
+        primary: false,
+        secondary: false,
+        grabbed: false,
+        show_active: false,
+        last_frame: Instant::now(),
+        fps_timer: (Instant::now(), 0),
+        hud: HudState::new(),
+        error: None,
+    };
+    event_loop.run_app(&mut app)?;
+    match app.error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+struct Gfx {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    gpu: Gpu,
+    renderer: VoxelRenderer,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+}
+
+struct App {
+    game: Game,
+    gfx: Option<Gfx>,
+    keys: HashSet<KeyCode>,
+    mouse_delta: Vec2,
+    primary: bool,
+    secondary: bool,
+    grabbed: bool,
+    show_active: bool,
+    last_frame: Instant,
+    fps_timer: (Instant, u32),
+    hud: HudState,
+    error: Option<anyhow::Error>,
+}
+
+impl Gfx {
+    fn new(event_loop: &ActiveEventLoop, game: &Game) -> Result<Self> {
+        let attributes = Window::default_attributes()
+            .with_title("Voxel Industry")
+            .with_inner_size(LogicalSize::new(1600.0, 900.0));
+        let window = Arc::new(event_loop.create_window(attributes)?);
+        let instance = Gpu::default_instance();
+        let surface = instance.create_surface(window.clone())?;
+        let gpu = pollster::block_on(Gpu::new(instance, Some(&surface)))?;
+
+        let caps = surface.get_capabilities(&gpu.adapter);
+        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).context("no sRGB surface format")?;
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+        };
+        surface.configure(&gpu.device, &config);
+
+        let renderer = VoxelRenderer::new(&gpu.device, format, &game.world);
+        let egui_ctx = egui::Context::default();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui_ctx.viewport_id(),
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(gpu.device.limits().max_texture_dimension_2d as usize),
+        );
+        let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false);
+        Ok(Self { window, surface, config, gpu, renderer, egui_ctx, egui_state, egui_renderer })
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.gpu.device, &self.config);
+    }
+}
+
+impl App {
+    fn set_grab(&mut self, grab: bool) {
+        let Some(gfx) = &self.gfx else { return };
+        if grab {
+            let ok = gfx
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| gfx.window.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok();
+            if !ok {
+                return;
+            }
+            gfx.window.set_cursor_visible(false);
+        } else {
+            let _ = gfx.window.set_cursor_grab(CursorGrabMode::None);
+            gfx.window.set_cursor_visible(true);
+            self.primary = false;
+            self.secondary = false;
+        }
+        self.grabbed = grab;
+    }
+
+    fn key(&self, code: KeyCode) -> f32 {
+        if self.keys.contains(&code) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    fn on_key_pressed(&mut self, code: KeyCode) {
+        let digits = [
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+        ];
+        if let Some(i) = digits.iter().position(|&d| d == code) {
+            self.game.tools.tool = Tool::HOTBAR[i];
+            return;
+        }
+        let fine = self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+        let rotation = match code {
+            KeyCode::ArrowLeft => Some((RotateAxis::Yaw, 1.0)),
+            KeyCode::ArrowRight | KeyCode::KeyR => Some((RotateAxis::Yaw, -1.0)),
+            KeyCode::ArrowUp => Some((RotateAxis::Pitch, -1.0)),
+            KeyCode::ArrowDown => Some((RotateAxis::Pitch, 1.0)),
+            KeyCode::KeyQ => Some((RotateAxis::Roll, 1.0)),
+            KeyCode::KeyE => Some((RotateAxis::Roll, -1.0)),
+            _ => None,
+        };
+        if let Some((axis, direction)) = rotation {
+            self.game.tools.rotate(axis, direction, fine);
+            return;
+        }
+        match code {
+            KeyCode::Escape => self.set_grab(false),
+            KeyCode::KeyF => self.game.player.noclip = !self.game.player.noclip,
+            KeyCode::KeyG => self.game.tools.reset_rotation(),
+            KeyCode::KeyP => self.game.paused = !self.game.paused,
+            KeyCode::KeyH => self.hud.show_help = !self.hud.show_help,
+            KeyCode::F3 => self.show_active = !self.show_active,
+            KeyCode::KeyV => self.sell(),
+            _ => {}
+        }
+    }
+
+    fn sell(&mut self) {
+        let earned = self.game.sell_all();
+        if earned > 0.0 {
+            self.game.tools.message = Some(format!("Sold for {earned:.0} credits"));
+        }
+    }
+
+    fn frame(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        self.fps_timer.1 += 1;
+        let elapsed = (now - self.fps_timer.0).as_secs_f32();
+        if elapsed > 0.5 {
+            self.hud.fps = self.fps_timer.1 as f32 / elapsed;
+            self.fps_timer = (now, 0);
+        }
+
+        let fly = self.game.player.noclip;
+        let movement = PlayerInput {
+            forward: self.key(KeyCode::KeyW) - self.key(KeyCode::KeyS),
+            right: self.key(KeyCode::KeyD) - self.key(KeyCode::KeyA),
+            up: if fly { self.key(KeyCode::Space) - self.key(KeyCode::ControlLeft) } else { 0.0 },
+            jump: self.keys.contains(&KeyCode::Space),
+            sprint: self.keys.contains(&KeyCode::ShiftLeft),
+            look: self.mouse_delta * MOUSE_SENSITIVITY,
+        };
+        self.mouse_delta = Vec2::ZERO;
+        let input = FrameInput { movement, primary: self.grabbed && self.primary, secondary: self.grabbed && self.secondary };
+        self.game.update(dt, &input);
+
+        let Some(gfx) = &mut self.gfx else { return };
+        gfx.renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
+        if self.show_active {
+            gfx.renderer.set_flagged_chunks(&gfx.gpu.queue, self.game.sim.active_chunks().iter().copied());
+        }
+
+        let frame = match gfx.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                let (w, h) = (gfx.config.width, gfx.config.height);
+                gfx.resize(w, h);
+                return;
+            }
+            Err(e) => {
+                log::warn!("surface error: {e}");
+                return;
+            }
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let size = (gfx.config.width, gfx.config.height);
+        let mut encoder = gfx.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let camera = self.game.camera();
+        let scene = self.game.scene_params(self.show_active);
+        gfx.renderer.render(&gfx.gpu.queue, &mut encoder, &view, size, &camera, &scene);
+
+        // UI pass.
+        let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
+        let upload = gfx.renderer.upload_stats();
+        let mut actions = hud::HudActions::default();
+        let game = &self.game;
+        let hud_state = &mut self.hud;
+        let grabbed = self.grabbed;
+        let output = gfx.egui_ctx.run(raw_input, |ctx| {
+            actions = hud::draw(ctx, game, hud_state, upload, grabbed);
+        });
+        gfx.egui_state.handle_platform_output(&gfx.window, output.platform_output);
+        let primitives = gfx.egui_ctx.tessellate(output.shapes, output.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [size.0, size.1], pixels_per_point: output.pixels_per_point };
+        for (id, delta) in &output.textures_delta.set {
+            gfx.egui_renderer.update_texture(&gfx.gpu.device, &gfx.gpu.queue, *id, delta);
+        }
+        let extra = gfx.egui_renderer.update_buffers(&gfx.gpu.device, &gfx.gpu.queue, &mut encoder, &primitives, &screen);
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            gfx.egui_renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
+        }
+        for id in &output.textures_delta.free {
+            gfx.egui_renderer.free_texture(id);
+        }
+        gfx.gpu.queue.submit(extra.into_iter().chain([encoder.finish()]));
+        frame.present();
+
+        if let Some(tool) = actions.select_tool {
+            self.game.tools.tool = tool;
+        }
+        if actions.sell {
+            self.sell();
+        }
+        // Messages are shown once by the HUD; clear so the same text can repeat later.
+        self.game.tools.message = None;
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gfx.is_some() {
+            return;
+        }
+        match Gfx::new(event_loop, &self.game) {
+            Ok(gfx) => self.gfx = Some(gfx),
+            Err(e) => {
+                self.error = Some(e);
+                event_loop.exit();
+            }
+        }
+        self.last_frame = Instant::now();
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(gfx) = &mut self.gfx else { return };
+        let egui_response = gfx.egui_state.on_window_event(&gfx.window, &event);
+        let egui_wants_pointer = gfx.egui_ctx.wants_pointer_input();
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => gfx.resize(size.width, size.height),
+            WindowEvent::Focused(false) => {
+                self.keys.clear();
+                self.set_grab(false);
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                match event.state {
+                    ElementState::Pressed => {
+                        if !event.repeat && (self.grabbed || !egui_response.consumed) {
+                            self.on_key_pressed(code);
+                        }
+                        self.keys.insert(code);
+                    }
+                    ElementState::Released => {
+                        self.keys.remove(&code);
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                if !self.grabbed {
+                    if pressed && button == MouseButton::Left && !egui_wants_pointer {
+                        self.set_grab(true);
+                    }
+                    return;
+                }
+                match button {
+                    MouseButton::Left => {
+                        self.primary = pressed;
+                        if pressed {
+                            self.game.press_primary();
+                        }
+                    }
+                    MouseButton::Right => {
+                        self.secondary = pressed;
+                        if pressed {
+                            self.game.press_secondary();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.grabbed {
+                    let steps = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                    };
+                    if steps != 0.0 {
+                        self.game.tools.adjust_length(steps.signum() as i32);
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => self.frame(),
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if self.grabbed {
+                self.mouse_delta += Vec2::new(delta.0 as f32, delta.1 as f32);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(gfx) = &self.gfx {
+            gfx.window.request_redraw();
+        }
+    }
+}

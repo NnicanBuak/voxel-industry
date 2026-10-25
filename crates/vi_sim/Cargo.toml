@@ -1,0 +1,11 @@
+[package]
+name = "vi_sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vi_core.workspace = true
+vi_world.workspace = true
+glam.workspace = true
+rayon.workspace = true

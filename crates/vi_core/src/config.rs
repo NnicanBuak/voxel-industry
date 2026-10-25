@@ -3,7 +3,8 @@ use serde::Deserialize;
 /// Moon generation parameters loaded from `world.ron`.
 ///
 /// Sizes marked "fraction" are relative to `radius_voxels`, so presets with a different
-/// radius keep the same overall look. Sizes marked "voxels" are absolute.
+/// radius keep the same overall look. Fields ending in `_m` are metres and are converted with
+/// `voxel_size_m`, so they keep their physical size if the voxel size changes.
 #[derive(Clone, Debug, Deserialize)]
 pub struct WorldConfig {
     pub seed: u32,
@@ -11,7 +12,8 @@ pub struct WorldConfig {
     pub radius_voxels: u32,
     /// Edge length of one voxel, metres. Drives gravity and walking speed conversion.
     pub voxel_size_m: f32,
-    /// Empty space kept around the moon inside the world box, voxels.
+    /// Distance from the mean surface to each face of the cubic world box, voxels. The box is
+    /// the build limit, so this is the airspace available for structures above the surface.
     pub margin_voxels: u32,
     /// Cube-map face resolution for the height field; defaults to `radius_voxels`.
     #[serde(default)]
@@ -36,8 +38,12 @@ pub struct TerrainConfig {
     /// Plateau feature size, fraction.
     pub mesa_scale: f32,
     pub craters: Vec<CraterOctave>,
-    /// Chance (0..1) that an 8-voxel surface cell holds a boulder.
+    /// Chance (0..1) that a boulder scatter cell holds a boulder.
     pub boulder_density: f32,
+    /// Boulder scatter cell edge along the surface.
+    pub boulder_cell_m: f32,
+    /// Smallest and largest boulder radius.
+    pub boulder_radius_m: (f32, f32),
     /// Material boulders are made of.
     pub boulder_material: String,
 }
@@ -55,10 +61,10 @@ pub struct CraterOctave {
 #[derive(Clone, Debug, Deserialize)]
 pub struct RegolithConfig {
     pub material: String,
-    /// Mean loose-layer thickness, voxels.
-    pub thickness: f32,
-    /// Thickness variation amplitude, voxels.
-    pub thickness_variation: f32,
+    /// Mean loose-layer thickness.
+    pub thickness_m: f32,
+    /// Thickness variation amplitude.
+    pub thickness_variation_m: f32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -73,8 +79,8 @@ pub struct CoreConfig {
     pub material: String,
     /// Core radius, fraction.
     pub radius: f32,
-    /// Cheese hole grid cell size, voxels.
-    pub hole_cell: f32,
+    /// Cheese hole grid cell size.
+    pub hole_cell_m: f32,
     /// Chance (0..1) that a hole cell contains a bubble.
     pub hole_probability: f32,
 }
@@ -83,6 +89,11 @@ pub struct CoreConfig {
 pub const LAYER_WARP: f32 = 0.02;
 
 impl WorldConfig {
+    /// Converts metres to voxels.
+    pub fn voxels(&self, metres: f32) -> f32 {
+        metres / self.voxel_size_m
+    }
+
     /// World box edge length in chunks of `chunk_size` voxels.
     pub fn world_chunks(&self, chunk_size: u32) -> u32 {
         let extent = 2 * (self.radius_voxels + self.margin_voxels);

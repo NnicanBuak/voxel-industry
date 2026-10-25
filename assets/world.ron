@@ -1,15 +1,18 @@
-// Moon generation settings. "fraction" = relative to radius_voxels.
+// Moon generation settings. "fraction" = relative to radius_voxels; "_m" = metres.
 (
     seed: 1969,
-    radius_voxels: 1024,
-    voxel_size_m: 0.5,
-    margin_voxels: 96,
+    // 1536 voxels × 1/6 m = 256 m radius: a moon about 0.5 km across.
+    radius_voxels: 1536,
+    voxel_size_m: 0.16666667,
+    // Build limit: the world is a cube extending this far beyond the mean surface on every
+    // side (768 voxels = 128 m of airspace above the surface for structures).
+    margin_voxels: 768,
     heightmap_resolution: None,
 
     terrain: (
-        hills_amplitude: 0.010,
-        hills_scale: 0.30,
-        mesa_height: 0.007,
+        hills_amplitude: 0.004,
+        hills_scale: 0.25,
+        mesa_height: 0.006,
         mesa_scale: 0.10,
         craters: [
             (cell: 0.36, depth_ratio: 0.22, probability: 0.55),
@@ -18,13 +21,15 @@
             (cell: 0.016, depth_ratio: 0.35, probability: 0.45),
         ],
         boulder_density: 0.06,
+        boulder_cell_m: 4.0,
+        boulder_radius_m: (0.6, 1.5),
         boulder_material: "breccia",
     ),
 
     regolith: (
         material: "regolith",
-        thickness: 5.0,
-        thickness_variation: 3.0,
+        thickness_m: 2.5,
+        thickness_variation_m: 1.5,
     ),
 
     // Normalized radius where each layer starts, going inward.
@@ -40,9 +45,11 @@
     core: (
         material: "cheese",
         radius: 0.16,
-        hole_cell: 9.0,
+        hole_cell_m: 4.5,
         hole_probability: 0.55,
     ),
 
-    spawn_direction: (0.35, 0.86, 0.37),
+    // Near a cube-grid pole the surface lies flat in the voxel grid; far from poles every
+    // voxel becomes a step.
+    spawn_direction: (0.06, 1.0, 0.11),
 )

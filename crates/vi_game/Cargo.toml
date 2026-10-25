@@ -1,0 +1,28 @@
+[package]
+name = "vi_game"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "voxel-industry"
+path = "src/main.rs"
+
+[dependencies]
+vi_core.workspace = true
+vi_world.workspace = true
+vi_sim.workspace = true
+vi_render.workspace = true
+vi_physics.workspace = true
+vi_machines.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+glam.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+pollster.workspace = true
+image.workspace = true

@@ -1,0 +1,298 @@
+//! First-person controller on a spherical voxel world.
+//!
+//! The body is three spheres stacked along local up (towards space). Collision pushes each
+//! sphere out of the closest point of overlapping voxel boxes, which works for any up vector,
+//! unlike an axis-aligned box.
+
+use glam::{IVec3, Vec2, Vec3};
+use vi_core::AIR;
+use vi_world::World;
+
+/// Physical constants in metres/seconds; converted to voxels internally.
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerConfig {
+    pub voxel_size_m: f32,
+    /// Lunar surface gravity, m/s².
+    pub gravity: f32,
+    pub walk_speed: f32,
+    pub sprint_multiplier: f32,
+    pub jump_height: f32,
+    /// Body height and radius, metres.
+    pub height: f32,
+    pub radius: f32,
+    /// Eye height above feet, metres.
+    pub eye_height: f32,
+    /// Free-fly speed, m/s.
+    pub fly_speed: f32,
+    /// Tallest ledge walked up without jumping, metres.
+    pub step_height: f32,
+}
+
+impl Default for PlayerConfig {
+    fn default() -> Self {
+        Self {
+            voxel_size_m: 0.5,
+            gravity: 1.62,
+            walk_speed: 4.5,
+            sprint_multiplier: 2.2,
+            jump_height: 1.4,
+            height: 1.8,
+            radius: 0.35,
+            eye_height: 1.65,
+            fly_speed: 12.0,
+            step_height: 0.55,
+        }
+    }
+}
+
+/// Per-update input, already mapped from keys and mouse.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlayerInput {
+    /// -1..1 along view forward / right.
+    pub forward: f32,
+    pub right: f32,
+    /// -1..1 along local up; noclip only.
+    pub up: f32,
+    pub jump: bool,
+    pub sprint: bool,
+    /// Mouse delta, radians.
+    pub look: Vec2,
+}
+
+pub struct Player {
+    /// Feet position, world voxel coordinates.
+    pub feet: Vec3,
+    pub velocity: Vec3,
+    /// Heading in the local tangent plane.
+    pub heading: Vec3,
+    /// Radians, positive looks up.
+    pub pitch: f32,
+    pub grounded: bool,
+    pub noclip: bool,
+    pub config: PlayerConfig,
+}
+
+/// Largest move per collision substep, voxels.
+const MAX_SUBSTEP: f32 = 0.35;
+
+impl Player {
+    pub fn new(feet: Vec3, heading: Vec3, config: PlayerConfig) -> Self {
+        Self { feet, velocity: Vec3::ZERO, heading, pitch: -0.1, grounded: false, noclip: false, config }
+    }
+
+    fn vox(&self, metres: f32) -> f32 {
+        metres / self.config.voxel_size_m
+    }
+
+    /// Unit vector away from the moon centre at the player's position.
+    pub fn up(&self, world: &World) -> Vec3 {
+        world.up_at(self.feet)
+    }
+
+    pub fn eye(&self, world: &World) -> Vec3 {
+        self.feet + self.up(world) * self.vox(self.config.eye_height)
+    }
+
+    pub fn view_dir(&self, world: &World) -> Vec3 {
+        let up = self.up(world);
+        (self.heading * self.pitch.cos() + up * self.pitch.sin()).normalize()
+    }
+
+    /// Re-projects the heading onto the current tangent plane (parallel transport while walking
+    /// around the sphere).
+    fn tangent_basis(&mut self, up: Vec3) -> (Vec3, Vec3) {
+        let mut heading = self.heading - up * self.heading.dot(up);
+        if heading.length_squared() < 1e-8 {
+            heading = up.any_orthonormal_vector();
+        }
+        self.heading = heading.normalize();
+        let right = self.heading.cross(up);
+        (self.heading, right)
+    }
+
+    pub fn update(&mut self, world: &World, input: &PlayerInput, dt: f32) {
+        let up = self.up(world);
+        self.tangent_basis(up);
+        // Yaw around local up (positive look.x turns towards screen right = heading × up),
+        // pitch clamped short of vertical.
+        let (s, c) = input.look.x.sin_cos();
+        let right0 = self.heading.cross(up);
+        self.heading = (self.heading * c + right0 * s).normalize();
+        self.pitch = (self.pitch - input.look.y).clamp(-1.55, 1.55);
+        let (heading, right) = self.tangent_basis(up);
+
+        if self.noclip {
+            let speed = self.vox(self.config.fly_speed) * if input.sprint { 6.0 } else { 1.0 };
+            let view = self.view_dir(world);
+            let wish = view * input.forward + right * input.right + up * input.up;
+            self.velocity = wish.normalize_or_zero() * speed;
+            self.feet += self.velocity * dt;
+            self.grounded = false;
+            return;
+        }
+
+        let mut speed = self.vox(self.config.walk_speed);
+        if input.sprint {
+            speed *= self.config.sprint_multiplier;
+        }
+        let wish = (heading * input.forward + right * input.right).normalize_or_zero() * speed;
+        let v_up = self.velocity.dot(up);
+        let mut v_h = self.velocity - up * v_up;
+        let control = if self.grounded { 14.0 } else { 2.0 };
+        v_h += (wish - v_h) * (control * dt).min(1.0);
+        let mut v_up = v_up - self.vox(self.config.gravity) * dt;
+        if input.jump && self.grounded {
+            v_up = (2.0 * self.vox(self.config.gravity) * self.vox(self.config.jump_height)).sqrt();
+        }
+        self.velocity = v_h + up * v_up;
+
+        let travel = self.velocity.length() * dt;
+        let steps = (travel / MAX_SUBSTEP).ceil().max(1.0) as u32;
+        let sub_dt = dt / steps as f32;
+        let was_grounded = self.grounded;
+        let step_height = self.vox(self.config.step_height);
+        self.grounded = false;
+        for _ in 0..steps {
+            let before = self.feet;
+            self.feet += self.velocity * sub_dt;
+            let blocked_sideways = self.resolve(world, up);
+            if blocked_sideways && was_grounded && wish != Vec3::ZERO {
+                let stepped = before + self.velocity * sub_dt + up * step_height;
+                if !self.overlaps(world, stepped, up) {
+                    self.feet = stepped;
+                }
+            }
+        }
+    }
+
+    fn sphere_offsets(&self) -> [f32; 3] {
+        let r = self.vox(self.config.radius);
+        let h = self.vox(self.config.height);
+        [r, h * 0.5, h - r]
+    }
+
+    /// Pushes the body out of solid voxels. Returns `true` if a wall (not floor or ceiling)
+    /// blocked the lowest sphere, which is the cue for stepping up.
+    fn resolve(&mut self, world: &World, up: Vec3) -> bool {
+        let r = self.vox(self.config.radius);
+        let mut blocked = false;
+        for _ in 0..4 {
+            let mut any = false;
+            for (i, offset) in self.sphere_offsets().into_iter().enumerate() {
+                let centre = self.feet + up * offset;
+                let lo = (centre - Vec3::splat(r)).floor().as_ivec3();
+                let hi = (centre + Vec3::splat(r)).floor().as_ivec3();
+                for z in lo.z..=hi.z {
+                    for y in lo.y..=hi.y {
+                        for x in lo.x..=hi.x {
+                            let cell = IVec3::new(x, y, z);
+                            if world.get(cell) == AIR {
+                                continue;
+                            }
+                            let min = cell.as_vec3();
+                            let closest = centre.clamp(min, min + Vec3::ONE);
+                            let d = centre - closest;
+                            let dist = d.length();
+                            if dist >= r {
+                                continue;
+                            }
+                            let n = if dist > 1e-5 { d / dist } else { up };
+                            self.feet += n * (r - dist);
+                            let into = self.velocity.dot(n);
+                            if into < 0.0 {
+                                self.velocity -= n * into;
+                            }
+                            let vertical = n.dot(up);
+                            if vertical > 0.6 {
+                                self.grounded = true;
+                            } else if i == 0 && vertical.abs() < 0.5 {
+                                blocked = true;
+                            }
+                            any = true;
+                        }
+                    }
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        blocked
+    }
+
+    fn overlaps(&self, world: &World, feet: Vec3, up: Vec3) -> bool {
+        let r = self.vox(self.config.radius);
+        for offset in self.sphere_offsets() {
+            let centre = feet + up * offset;
+            let lo = (centre - Vec3::splat(r)).floor().as_ivec3();
+            let hi = (centre + Vec3::splat(r)).floor().as_ivec3();
+            for z in lo.z..=hi.z {
+                for y in lo.y..=hi.y {
+                    for x in lo.x..=hi.x {
+                        let cell = IVec3::new(x, y, z);
+                        if world.get(cell) == AIR {
+                            continue;
+                        }
+                        let min = cell.as_vec3();
+                        if (centre - centre.clamp(min, min + Vec3::ONE)).length_squared() < r * r {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vi_world::test_util::small_world;
+
+    #[test]
+    fn falls_onto_surface_and_stands() {
+        let world = small_world(96);
+        let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
+        let surface = world.generator().surface_radius(dir);
+        let start = world.center() + dir * (surface + 12.0);
+        let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        for _ in 0..600 {
+            player.update(&world, &PlayerInput::default(), 1.0 / 60.0);
+        }
+        assert!(player.grounded, "never landed");
+        let r = (player.feet - world.center()).length();
+        assert!((r - surface).abs() < 8.0, "feet at r={r}, surface ~{surface}");
+        assert!(!player.overlaps(&world, player.feet, player.up(&world)), "stuck inside terrain");
+    }
+
+    #[test]
+    fn positive_mouse_x_turns_towards_screen_right() {
+        let world = small_world(96);
+        let start = world.center() + Vec3::Y * 200.0;
+        let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        player.noclip = true;
+        let screen_right = Vec3::Z.cross(Vec3::Y);
+        player.update(&world, &PlayerInput { look: Vec2::new(0.3, 0.0), ..Default::default() }, 0.0);
+        assert!(player.heading.dot(screen_right) > 0.2, "heading {}", player.heading);
+    }
+
+    #[test]
+    fn walks_without_sinking() {
+        let world = small_world(96);
+        let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
+        let start = world.center() + dir * (world.generator().surface_radius(dir) + 6.0);
+        let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        let idle = PlayerInput::default();
+        for _ in 0..300 {
+            player.update(&world, &idle, 1.0 / 60.0);
+        }
+        let walk = PlayerInput { forward: 1.0, ..Default::default() };
+        let from = player.feet;
+        for _ in 0..240 {
+            player.update(&world, &walk, 1.0 / 60.0);
+        }
+        assert!((player.feet - from).length() > 8.0, "did not move");
+        assert!(!player.overlaps(&world, player.feet, player.up(&world)));
+    }
+}

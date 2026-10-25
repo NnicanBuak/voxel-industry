@@ -21,6 +21,9 @@ pub enum MaterialState {
     Granular,
     /// Player-built structure: static, not mineable by tools.
     Machine,
+    /// Loose matter riding a conveyor: drawn like its base material, ignored by the granular
+    /// automaton and tools. Generated automatically for every granular material.
+    Carried,
 }
 
 /// Material entry as written in `materials.ron`.
@@ -29,7 +32,7 @@ struct MaterialDesc {
     name: String,
     display_name: String,
     state: MaterialState,
-    /// g/cm³. Heavier granular matter sinks through lighter granular matter.
+    /// g/cmВі. Heavier granular matter sinks through lighter granular matter.
     density: f32,
     /// Work units needed to break one voxel. Grows with depth.
     #[serde(default)]
@@ -65,6 +68,8 @@ pub struct Material {
     /// Material left after mining; `AIR` means the voxel is destroyed.
     pub fracture_product: MaterialId,
     pub price: f32,
+    /// For `Carried` variants, the loose material they stand for; otherwise `id`.
+    pub base: MaterialId,
 }
 
 /// Immutable table of all materials, indexed by [`MaterialId`].
@@ -73,6 +78,8 @@ pub struct MaterialRegistry {
     materials: Vec<Material>,
     by_name: HashMap<String, MaterialId>,
     granular: [bool; 256],
+    /// Carried variant per granular material (`AIR` for others).
+    carried: [MaterialId; 256],
 }
 
 impl MaterialRegistry {
@@ -109,8 +116,10 @@ impl MaterialRegistry {
             color: [0.0; 3],
             fracture_product: AIR,
             price: 0.0,
+            base: AIR,
         }];
         let mut granular = [false; 256];
+        let mut carried = [AIR; 256];
 
         for (i, desc) in descs.into_iter().enumerate() {
             let id = (i + 1) as MaterialId;
@@ -134,10 +143,23 @@ impl MaterialRegistry {
                 color: desc.color,
                 fracture_product,
                 price: desc.price,
+                base: id,
             });
         }
 
-        Ok(Self { materials, by_name, granular })
+        let loose: Vec<Material> = materials.iter().filter(|m| m.state == MaterialState::Granular).cloned().collect();
+        if materials.len() + loose.len() > 255 {
+            bail!("too many materials including carried variants (max 255)");
+        }
+        for m in loose {
+            let id = materials.len() as MaterialId;
+            carried[m.id as usize] = id;
+            let name = format!("{}@carried", m.name);
+            by_name.insert(name.clone(), id);
+            materials.push(Material { id, name, state: MaterialState::Carried, base: m.id, fracture_product: AIR, ..m });
+        }
+
+        Ok(Self { materials, by_name, granular, carried })
     }
 
     /// Material by id; unknown ids resolve to air.
@@ -159,6 +181,12 @@ impl MaterialRegistry {
     #[inline]
     pub fn is_granular(&self, id: MaterialId) -> bool {
         self.granular[id as usize]
+    }
+
+    /// Conveyor display variant of a granular material.
+    #[inline]
+    pub fn carried(&self, id: MaterialId) -> MaterialId {
+        self.carried[id as usize]
     }
 
     #[inline]

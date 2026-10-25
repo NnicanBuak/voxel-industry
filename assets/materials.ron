@@ -5,15 +5,15 @@
     // --- Surface ---------------------------------------------------------
     (name: "regolith", display_name: "Regolith", state: Granular,
      density: 1.5, hardness: 0.5, repose: 0.45, cohesion: 0.35,
-     color: (0.50, 0.49, 0.47), price: 1.0),
+     color: (0.33, 0.325, 0.315), price: 1.0),
 
     // --- Layers, outermost first ------------------------------------------
     (name: "breccia", display_name: "Breccia", state: Solid,
-     density: 2.4, hardness: 1.0, color: (0.42, 0.41, 0.40),
+     density: 2.4, hardness: 1.0, color: (0.30, 0.295, 0.29),
      fracture_product: Some("breccia_rubble"), price: 3.0),
     (name: "breccia_rubble", display_name: "Breccia rubble", state: Granular,
      density: 2.4, hardness: 0.5, repose: 0.40, cohesion: 0.2,
-     color: (0.46, 0.45, 0.43), price: 3.0),
+     color: (0.36, 0.35, 0.34), price: 3.0),
 
     (name: "anorthosite", display_name: "Anorthosite", state: Solid,
      density: 2.8, hardness: 2.0, color: (0.66, 0.66, 0.64),

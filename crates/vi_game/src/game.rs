@@ -1,0 +1,265 @@
+use std::sync::Arc;
+
+use anyhow::Result;
+use glam::{Vec2, Vec3};
+use vi_core::config::WorldConfig;
+use vi_core::MaterialRegistry;
+use vi_machines::{MachineKind, MachineSystem};
+use vi_physics::{Player, PlayerConfig, PlayerInput};
+use vi_render::{Camera, PreviewBox, SceneParams};
+use vi_sim::GranularSim;
+use vi_world::{raycast, RayHit, World};
+
+use crate::scene::Spawn;
+use crate::tools::{Tool, ToolInput, Toolbelt};
+
+/// Granular simulation and machine rate, ticks per second.
+pub const SIM_HZ: f32 = 30.0;
+/// Player physics rate, steps per second.
+pub const PHYSICS_HZ: f32 = 60.0;
+/// Tool reach, metres.
+pub const REACH_M: f32 = 20.0;
+const MAX_SIM_TICKS_PER_FRAME: u32 = 3;
+const MAX_PHYSICS_STEPS_PER_FRAME: u32 = 6;
+
+/// Input gathered over one rendered frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameInput {
+    pub movement: PlayerInput,
+    pub primary: bool,
+    pub secondary: bool,
+}
+
+/// Window-independent game state shared by the interactive app and offscreen captures.
+pub struct Game {
+    pub config: WorldConfig,
+    pub materials: Arc<MaterialRegistry>,
+    pub world: World,
+    pub spawn: Spawn,
+    pub sim: GranularSim,
+    pub machines: MachineSystem,
+    pub player: Player,
+    pub tools: Toolbelt,
+    /// Voxel under the crosshair.
+    pub target: Option<RayHit>,
+    pub paused: bool,
+    /// Fixed camera for scripted captures; `None` follows the player.
+    pub camera_override: Option<Camera>,
+    /// Seconds since start.
+    pub time: f32,
+    physics_acc: f32,
+    sim_acc: f32,
+    /// Clicks waiting for the next simulation tick.
+    primary_latched: bool,
+    secondary_latched: bool,
+}
+
+impl Game {
+    pub fn new(config: WorldConfig, materials: Arc<MaterialRegistry>) -> Result<Self> {
+        let (world, stats) = World::generate(&config, materials.clone())?;
+        log::info!(
+            "moon R={} generated in {:.2}s: {} surface / {} procedural / {} uniform chunks, {} MiB",
+            config.radius_voxels,
+            stats.seconds,
+            stats.surface_chunks,
+            stats.procedural_chunks,
+            stats.uniform_chunks,
+            world.heap_bytes() / (1024 * 1024)
+        );
+        let spawn = Spawn::new(&world, Vec3::from_array(config.spawn_direction));
+        let player_config = PlayerConfig { voxel_size_m: config.voxel_size_m, ..Default::default() };
+        let player = Player::new(spawn.feet, spawn.frame.north, player_config);
+        let sim = GranularSim::new(&world);
+        let machines = MachineSystem::new(&materials, config.voxel_size_m)?;
+        let tools = Toolbelt::new(config.voxel_size_m);
+        Ok(Self {
+            config,
+            materials,
+            world,
+            spawn,
+            sim,
+            machines,
+            player,
+            tools,
+            target: None,
+            paused: false,
+            camera_override: None,
+            time: 0.0,
+            physics_acc: 0.0,
+            sim_acc: 0.0,
+            primary_latched: false,
+            secondary_latched: false,
+        })
+    }
+
+    /// Registers a primary click so it reaches the next simulation tick even if none runs
+    /// this frame.
+    pub fn press_primary(&mut self) {
+        self.primary_latched = true;
+    }
+
+    pub fn press_secondary(&mut self) {
+        self.secondary_latched = true;
+    }
+
+    /// Advances physics and simulation by a frame of `dt` seconds.
+    pub fn update(&mut self, dt: f32, input: &FrameInput) {
+        let dt = dt.min(0.1);
+        self.time += dt;
+
+        let physics_dt = 1.0 / PHYSICS_HZ;
+        self.physics_acc += dt;
+        let mut movement = input.movement;
+        let mut steps = 0;
+        while self.physics_acc >= physics_dt && steps < MAX_PHYSICS_STEPS_PER_FRAME {
+            self.player.update(&self.world, &movement, physics_dt);
+            movement.look = Vec2::ZERO;
+            self.physics_acc -= physics_dt;
+            steps += 1;
+        }
+        if steps == MAX_PHYSICS_STEPS_PER_FRAME {
+            self.physics_acc = 0.0;
+        }
+        if movement.look != Vec2::ZERO {
+            // No physics step this frame: still turn the camera.
+            self.player.update(&self.world, &PlayerInput { look: movement.look, ..Default::default() }, 0.0);
+        }
+
+        self.refresh_target();
+
+        let sim_dt = 1.0 / SIM_HZ;
+        self.sim_acc += dt;
+        let mut ticks = 0;
+        while self.sim_acc >= sim_dt && ticks < MAX_SIM_TICKS_PER_FRAME {
+            let tool_input = ToolInput {
+                primary: input.primary,
+                secondary: input.secondary,
+                primary_pressed: self.primary_latched,
+                secondary_pressed: self.secondary_latched,
+            };
+            self.primary_latched = false;
+            self.secondary_latched = false;
+            self.tick(tool_input);
+            self.sim_acc -= sim_dt;
+            ticks += 1;
+        }
+        if ticks == MAX_SIM_TICKS_PER_FRAME {
+            // Running behind: drop time rather than spiral.
+            self.sim_acc = 0.0;
+        }
+    }
+
+    /// One simulation tick: tools, granular automaton, machines.
+    pub fn tick(&mut self, tool_input: ToolInput) {
+        let look = self.player.view_dir(&self.world);
+        self.tools.apply(&mut self.world, &mut self.machines, self.target, look, tool_input, 1.0 / SIM_HZ);
+        if !self.paused {
+            self.sim.step(&mut self.world);
+            self.machines.tick(&mut self.world);
+        }
+    }
+
+    pub fn refresh_target(&mut self) {
+        let eye = self.player.eye(&self.world);
+        let dir = self.player.view_dir(&self.world);
+        self.target = raycast(&self.world, eye, dir, REACH_M / self.config.voxel_size_m);
+    }
+
+    pub fn camera(&self) -> Camera {
+        if let Some(camera) = self.camera_override {
+            return camera;
+        }
+        Camera {
+            position: self.player.eye(&self.world),
+            forward: self.player.view_dir(&self.world),
+            up: self.player.up(&self.world),
+            fov_y: 75f32.to_radians(),
+        }
+    }
+
+    /// Placement ghost for the current build tool.
+    pub fn preview(&self) -> Option<PreviewBox> {
+        let hit = self.target?;
+        if self.tools.tool == Tool::Build(MachineKind::Conveyor) && self.tools.belt_start.is_none() {
+            // Start marker; it shrinks onto the port when snapped.
+            let end = self.tools.belt_end(&self.world, &self.machines, &hit, true);
+            let half = if end.machine.is_some() { 1.0 } else { 1.6 };
+            return Some(PreviewBox {
+                center: end.position,
+                half_extents: Vec3::splat(half),
+                rotation: glam::Quat::IDENTITY,
+                valid: true,
+            });
+        }
+        let placement = self.tools.placement(&self.world, &self.machines, &hit, self.player.view_dir(&self.world))?;
+        let obb = self.machines.bounds(&placement);
+        Some(PreviewBox {
+            center: obb.center,
+            half_extents: obb.half_extents,
+            rotation: obb.rotation,
+            valid: self.machines.check(&self.world, &placement).is_ok(),
+        })
+    }
+
+    /// Sells backpack and hopper contents; returns credits earned.
+    pub fn sell_all(&mut self) -> f64 {
+        let backpack = self.tools.sell_backpack(&self.world);
+        self.machines.credits += backpack;
+        backpack + self.machines.sell_hoppers(&self.materials)
+    }
+
+    /// Depth below the local surface in metres (negative above ground).
+    pub fn depth_m(&self, p: Vec3) -> f32 {
+        let v = p - self.world.center();
+        let surface = self.world.generator().surface_radius(v);
+        (surface - v.length()) * self.config.voxel_size_m
+    }
+
+    /// Fraction of the sun disk visible from `eye`: a centre ray plus a ring of rays across the
+    /// disk, so glare fades smoothly as the sun slips behind a ridge.
+    pub fn sun_visibility(&self, eye: Vec3) -> f32 {
+        let sun = self.spawn.sky.sun_dir;
+        let size = self.world.size_voxels() as f32;
+        // Distance to where the ray leaves the world box; nothing can block it beyond that.
+        let inv = sun.recip();
+        let ta = (Vec3::ZERO - eye) * inv;
+        let tb = (Vec3::splat(size) - eye) * inv;
+        let exit = ta.max(tb).min_element();
+        if exit <= 0.0 {
+            return 1.0;
+        }
+        let side = sun.any_orthonormal_vector();
+        let side2 = sun.cross(side);
+        let radius = vi_render::SUN_ANGULAR_RADIUS * 0.8;
+        let mut visible = 0;
+        let samples = 9;
+        for i in 0..samples {
+            let dir = if i == 0 {
+                sun
+            } else {
+                let a = i as f32 / (samples - 1) as f32 * std::f32::consts::TAU;
+                (sun + (side * a.cos() + side2 * a.sin()) * radius).normalize()
+            };
+            if raycast(&self.world, eye, dir, exit).is_none() {
+                visible += 1;
+            }
+        }
+        visible as f32 / samples as f32
+    }
+
+    pub fn scene_params(&self, show_active: bool) -> SceneParams {
+        let sky = self.spawn.sky;
+        let build = matches!(self.tools.tool, Tool::Build(_));
+        SceneParams {
+            sun_dir: sky.sun_dir,
+            sun_intensity: 1.2,
+            sun_visibility: self.sun_visibility(self.camera().position),
+            earth_dir: sky.earth_dir,
+            earth_radius: sky.earth_radius,
+            highlight: if build { None } else { self.target.map(|h| h.cell) },
+            preview: if build { self.preview() } else { None },
+            show_flagged_chunks: show_active,
+            time: self.time,
+        }
+    }
+}
