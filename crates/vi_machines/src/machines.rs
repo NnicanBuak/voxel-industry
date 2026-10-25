@@ -232,7 +232,6 @@ struct Palette {
     dark: MaterialId,
     light: MaterialId,
     belt: MaterialId,
-    rail: MaterialId,
     glow: MaterialId,
 }
 
@@ -387,7 +386,6 @@ impl MachineSystem {
                 dark: materials.require("machine_dark")?,
                 light: materials.require("machine_light")?,
                 belt: materials.require("belt")?,
-                rail: materials.require("rail")?,
                 glow: materials.require("glow")?,
             },
             rates: Rates {
@@ -605,7 +603,7 @@ impl MachineSystem {
 
     /// Belt along a cubic Hermite curve between the two ends, so it leaves and enters ports
     /// along their directions. Each sample gets a frame from the curve tangent and local
-    /// gravity: ride cell on the centre line, bed one voxel below, rails at the edges.
+    /// gravity: ride cell on the centre line, flat bed one voxel below.
     fn belt_layout(&self, world: &World, spec: &BeltSpec) -> Layout {
         let chord = spec.end - spec.start;
         let len = chord.length().max(1.0);
@@ -645,11 +643,6 @@ impl MachineSystem {
                 let side = right * k as f32;
                 solid.entry(cell(pos + side - up)).or_insert(self.palette.belt);
                 clear.insert(cell(pos + side));
-            }
-            for k in [-(half + 1), half + 1] {
-                let side = right * k as f32;
-                solid.insert(cell(pos + side - up), self.palette.rail);
-                solid.insert(cell(pos + side), self.palette.rail);
             }
             let c = cell(pos);
             if on_path.insert(c) {
