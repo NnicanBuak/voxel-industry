@@ -23,8 +23,8 @@ reports failure rather than silently switching API.
 | Click / Esc | capture / release mouse |
 | WASD, Space, Shift | walk, jump, sprint |
 | F | fly (Space / Ctrl up and down) |
-| 1–8 | Hand drill, Explosive, Dump, Drill rig, Conveyor belt, Elevator, Hopper, Remove |
-| LMB / RMB | use tool (hand drill: break rock / vacuum loose matter) |
+| 1–9 | Hand drill, Vacuum, Explosive, Dump, Drill rig, Conveyor belt, Elevator, Hopper, Remove |
+| LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to pull loose matter along the view) |
 | ←/→, ↑/↓, Q/E | rotate the build ghost: yaw, pitch, roll by 15° (5° with Shift); R = yaw, G = reset |
 | Mouse wheel | elevator height |
 | Belt tool | LMB start (snaps to an output port), LMB end (snaps to an input port), RMB cancel |
@@ -44,6 +44,11 @@ the channel and out into a hopper or onto the ground. Port snapping controls pla
 Buildings stand along local gravity in their own 0.5 m grid and can snap to a neighbour's
 building grid. Smooth boxes render their blocks; invisible world hulls provide collisions
 and shadows, and the belt floor uses visible world voxels.
+
+Falling grains and blast debris are animated by simulation tick: every automaton move is a
+one-tick `Flight` (see `vi_world::flight`), drawn as a cube lerped from its old to its new cell
+by the fraction of the tick elapsed; blast ejecta flies a multi-tick arc and is written into the
+grid on landing. The raymarcher skips the destination cell while its cube is in the air.
 
 The world is a cube that extends `margin_voxels` beyond the surface on every side; that cube
 is the build limit.

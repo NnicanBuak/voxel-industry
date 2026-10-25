@@ -3,6 +3,9 @@
 //! Active 8³ bricks are processed in parallel batches of chunks with matching coordinate
 //! parity. Cross-chunk moves are applied after each batch. Activity and sleep timers are
 //! sparse; a budgeted step prioritizes nearby work while aging deferred work to avoid starvation.
+//!
+//! Every move is also recorded in the world as a one-tick [`vi_world::Flight`], so the renderer
+//! can animate it between ticks; ejecta in transit lands at the start of the tick it arrives.
 
 mod gravity;
 
@@ -93,6 +96,8 @@ struct Outcome {
     deferred: Vec<Move>,
     /// In-chunk cells on a chunk face that turned into air.
     exposed: Vec<IVec3>,
+    /// In-chunk moves, for animation.
+    trail: Vec<Move>,
 }
 
 struct Activity {
@@ -186,6 +191,7 @@ impl GranularSim {
 
     fn advance(&mut self, world: &mut World, budget: Option<(Vec3, SimBudget)>) {
         let started = Instant::now();
+        world.advance_flights();
         for (index, mask) in world.drain_wake_bricks() {
             self.wake(index, mask);
         }
@@ -215,6 +221,7 @@ impl GranularSim {
         let mut total_moves = 0u64;
         let mut processed_bricks = 0;
         let mut to_wake = Vec::new();
+        let mut trail: Vec<Move> = Vec::new();
         let mut incoming: HashMap<u32, Vec<IVec3>> = HashMap::new();
         let max_ms = budget.map_or(f32::INFINITY, |(_, b)| b.max_ms.max(0.0));
         let mut remaining = if max_ms > 0.0 { budget.map_or(usize::MAX, |(_, b)| b.max_bricks) } else { 0 };
@@ -275,6 +282,7 @@ impl GranularSim {
                         }
                     }
                 }
+                trail.extend(outcome.trail);
                 for p in outcome.exposed {
                     world.expose_neighbors(p);
                 }
@@ -282,6 +290,7 @@ impl GranularSim {
                     if world.get(mv.from) == mv.material && world.get(mv.to) == mv.displaced {
                         world.set(mv.to, mv.material);
                         world.set(mv.from, mv.displaced);
+                        trail.push(mv);
                         let to_index = world.chunk_index(World::chunk_of(mv.to)).expect("move in bounds") as u32;
                         incoming.entry(to_index).or_default().push(mv.to & IVec3::splat(CHUNK_SIZE - 1));
                     } else {
@@ -290,6 +299,8 @@ impl GranularSim {
                 }
             }
         }
+
+        world.record_moves(trail.iter().map(|mv| (mv.from, mv.to, mv.material)));
 
         for (index, mask) in to_wake {
             self.wake(index, mask);
@@ -540,6 +551,7 @@ impl ChunkCtx<'_> {
         if inside(lt) {
             chunk.set(lt.x, lt.y, lt.z, material);
             chunk.set(lf.x, lf.y, lf.z, displaced);
+            self.out.trail.push(Move { from, to, material, displaced });
             self.mark_moved(lt);
             self.touch(lf);
             self.touch(lt);

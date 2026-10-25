@@ -8,6 +8,7 @@ use vi_core::config::WorldConfig;
 use vi_core::{MaterialId, MaterialRegistry, AIR};
 
 use crate::chunk::{brick_index, Brick, Chunk, BRICK_BITS, BRICK_SIZE, CHUNK_BITS, CHUNK_SIZE};
+use crate::flight::Flight;
 use crate::generator::Generator;
 use crate::archive::Archive;
 
@@ -54,6 +55,7 @@ mod cache_tests {
 ///
 /// Change tracking is two-fold: per-chunk dirty brick masks for the renderer and a wake list
 /// for the granular simulation. Both are filled by [`World::set`]; consumers drain them.
+/// In-flight matter (see [`Flight`]) is tracked beside the grid.
 pub struct World {
     materials: Arc<MaterialRegistry>,
     generator: Arc<Generator>,
@@ -72,6 +74,8 @@ pub struct World {
     dirty_list: Vec<u32>,
     wake_bricks: HashMap<u32, u64>,
     wake_list: Vec<u32>,
+    pub(crate) flights: Vec<Flight>,
+    pub(crate) flights_version: u64,
 }
 
 impl World {
@@ -105,6 +109,8 @@ impl World {
             ready_tx,
             ready_rx: Mutex::new(ready_rx),
             stream_frame: 0,
+            flights: Vec::new(),
+            flights_version: 0,
         };
         Ok((world, stats))
     }
@@ -487,6 +493,8 @@ impl World {
             dirty_list: Vec::new(),
             wake_bricks: self.wake_bricks.clone(),
             wake_list: self.wake_list.clone(),
+            flights: self.flights.clone(),
+            flights_version: self.flights_version,
         }
     }
 

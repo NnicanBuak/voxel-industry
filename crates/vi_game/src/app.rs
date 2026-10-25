@@ -162,6 +162,7 @@ impl App {
             KeyCode::Digit6,
             KeyCode::Digit7,
             KeyCode::Digit8,
+            KeyCode::Digit9,
         ];
         if let Some(i) = digits.iter().position(|&d| d == code) {
             self.game.tools.tool = Tool::HOTBAR[i];

@@ -166,6 +166,7 @@ impl Game {
                         secondary_pressed: self.secondary_latched,
                     },
                     target: self.target,
+                    eye: self.player.eye(&self.world),
                     look: self.player.view_dir(&self.world),
                     focus: self.player.feet,
                     paused: self.paused,
@@ -219,6 +220,7 @@ impl Game {
     fn poll_simulation(&mut self) -> Result<()> {
         if let Some(result) = self.worker.as_mut().map(SimWorker::poll).transpose()?.flatten() {
             self.world.apply_simulation_updates(result.updates);
+            self.world.set_flights(result.flights);
             self.machines = result.machines;
             let controls = self.tools.clone();
             self.tools = result.tools;
@@ -243,8 +245,9 @@ impl Game {
     /// One simulation tick: tools, granular automaton, machines.
     pub fn tick(&mut self, tool_input: ToolInput) {
         self.tick_count += 1;
+        let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);
-        self.tools.apply(&mut self.world, &mut self.machines, self.target, look, tool_input, 1.0 / SIM_HZ);
+        self.tools.apply(&mut self.world, &mut self.machines, self.target, eye, look, tool_input, 1.0 / SIM_HZ);
         if !self.paused {
             if let Some(budget) = self.sim_budget {
                 self.sim.step_budgeted(&mut self.world, self.player.feet, budget);
@@ -263,6 +266,16 @@ impl Game {
         let eye = self.player.eye(&self.world);
         let dir = self.player.view_dir(&self.world);
         self.target = raycast(&self.world, eye, dir, REACH_M * vi_core::units::VOXELS_PER_METRE);
+    }
+
+    /// Fraction of the current simulation tick that has elapsed, for animating moves between
+    /// ticks. A paused simulation shows moves finished, matching the grid.
+    pub fn tick_alpha(&self) -> f32 {
+        if self.paused {
+            1.0
+        } else {
+            (self.sim_acc * SIM_HZ).clamp(0.0, 1.0)
+        }
     }
 
     pub fn camera(&self) -> Camera {
@@ -383,6 +396,7 @@ impl Game {
             preview: if build { self.preview() } else { None },
             show_flagged_chunks: show_active,
             time: self.time,
+            tick_alpha: self.tick_alpha(),
         }
     }
 }

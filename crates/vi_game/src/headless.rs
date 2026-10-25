@@ -165,6 +165,8 @@ pub fn capture(game: &mut Game, view: View, yaw_deg: f32, height_m: f32, tilt: f
     let mut scene = game.scene_params_for_camera(false, &camera);
     scene.highlight = None;
     scene.preview = None;
+    // Captures stop on a tick boundary; show moves half-way so the animation is visible.
+    scene.tick_alpha = 0.5;
     log::info!("sun visibility {:.2}", scene.sun_visibility);
 
     // Warm-up frames exclude pipeline compilation from the timing below.

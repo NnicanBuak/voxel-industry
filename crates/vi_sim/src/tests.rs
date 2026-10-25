@@ -264,3 +264,35 @@ fn budgeted_results_match_across_worker_counts() {
     };
     assert_eq!(simulate(1), simulate(8));
 }
+
+#[test]
+fn moves_are_recorded_as_one_tick_flights() {
+    let mut world = small_world(96);
+    drop_blob(&mut world, 12.0, 3);
+    let mut sim = GranularSim::new(&world);
+    sim.step(&mut world);
+    assert!(!world.flights().is_empty());
+    assert!(world.flights().iter().all(|f| f.duration == 1 && f.age == 0 && !f.in_transit));
+    for f in world.flights() {
+        assert_eq!(world.get(f.to), f.material, "destination already holds the voxel");
+    }
+}
+
+#[test]
+fn ejecta_lands_after_its_duration() {
+    let mut world = small_world(96);
+    let regolith = world.materials().require("regolith").unwrap();
+    let surface = world.generator().surface_radius(Vec3::Y);
+    let to = (world.center() + Vec3::Y * (surface + 3.0)).as_ivec3();
+    assert_eq!(world.get(to), AIR);
+    world.launch(to + IVec3::Y * 4, to, regolith, 5, Vec3::Y * 8.0);
+    let mut sim = GranularSim::new(&world);
+    for _ in 0..4 {
+        sim.step(&mut world);
+        assert_eq!(world.get(to), AIR, "landed early");
+    }
+    sim.step(&mut world);
+    assert!(world.flights().iter().all(|f| !f.in_transit));
+    let census: u32 = (-1..=8).map(|y| (world.get(to + IVec3::Y * y) == regolith) as u32).sum();
+    assert_eq!(census, 1, "ejecta not deposited exactly once");
+}

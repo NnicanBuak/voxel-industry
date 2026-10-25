@@ -8,7 +8,7 @@ use anyhow::{anyhow, Result};
 use glam::Vec3;
 use vi_machines::{MachineBudget, MachineSystem};
 use vi_sim::{GranularSim, SimBudget, SimStats};
-use vi_world::{Chunk, RayHit, World};
+use vi_world::{Chunk, Flight, RayHit, World};
 
 use crate::game::SIM_HZ;
 use crate::tools::{ToolInput, Toolbelt};
@@ -17,6 +17,7 @@ pub struct TickRequest {
     pub controls: Toolbelt,
     pub input: ToolInput,
     pub target: Option<RayHit>,
+    pub eye: Vec3,
     pub look: Vec3,
     pub focus: Vec3,
     pub paused: bool,
@@ -30,6 +31,8 @@ pub struct TickResult {
     pub tools: Toolbelt,
     pub stats: SimStats,
     pub active: Vec<u32>,
+    /// Voxels in flight after this tick, for the renderer to animate.
+    pub flights: Vec<Flight>,
     pub tick_ms: f32,
 }
 
@@ -58,6 +61,7 @@ impl SimWorker {
                     &mut world,
                     &mut machines,
                     request.target,
+                    request.eye,
                     request.look,
                     request.input,
                     1.0 / SIM_HZ,
@@ -93,6 +97,7 @@ impl SimWorker {
                     tools: tools.clone(),
                     stats: sim.stats,
                     active: sim.active_chunks().to_vec(),
+                    flights: world.flights().to_vec(),
                     tick_ms: started.elapsed().as_secs_f32() * 1000.0,
                 };
                 if sender.send(result).is_err() {
@@ -162,6 +167,7 @@ mod tests {
             controls: Toolbelt::new(),
             input: ToolInput::default(),
             target: None,
+            eye: focus,
             look: Vec3::Z,
             focus,
             paused,

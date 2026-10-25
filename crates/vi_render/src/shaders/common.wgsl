@@ -26,6 +26,8 @@ struct Frame {
     lod_distances: vec4f, // distances for 2/4/8-voxel LOD, shadow reach (all in voxels)
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
+    anim: vec4f,         // x = progress through the current simulation tick (0..1)
+    hidden: vec4u,       // x = hidden-cell table mask, y = cell count
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -38,6 +40,8 @@ struct Frame {
 @group(0) @binding(6) var<storage, read> brick_lod: array<vec4u>;
 @group(0) @binding(7) var<storage, read_write> visible_chunks: array<atomic<u32>>;
 @group(0) @binding(8) var height_map: texture_2d_array<f32>;
+// Open-addressing table of cells whose voxel is drawn as a moving cube (see particles.wgsl).
+@group(0) @binding(10) var<storage, read> hidden_cells: array<vec4i>;
 
 const UNIFORM_FLAG: u32 = 0x80000000u;
 const PROCEDURAL_FLAG: u32 = 0x40000000u;
@@ -249,8 +253,33 @@ fn voxel_at(p: vec3i) -> u32 {
     return brick_voxel(be, l & vec3i(7));
 }
 
+// Must match the CPU table build in renderer.rs.
+fn hidden_hash(c: vec3i) -> u32 {
+    let u = bitcast<vec3u>(c);
+    return (u.x * 73856093u) ^ (u.y * 19349663u) ^ (u.z * 83492791u);
+}
+
+// True for a voxel that already moved this tick but is still drawn on its way by the particle pass.
+fn is_hidden(c: vec3i) -> bool {
+    if (frame.hidden.y == 0u) {
+        return false;
+    }
+    var i = hidden_hash(c) & frame.hidden.x;
+    for (var k = 0; k < 64; k++) {
+        let e = hidden_cells[i];
+        if (e.w == 0) {
+            return false;
+        }
+        if (all(e.xyz == c)) {
+            return true;
+        }
+        i = (i + 1u) & frame.hidden.x;
+    }
+    return false;
+}
+
 fn solid_at(p: vec3i) -> f32 {
-    return select(0.0, 1.0, voxel_at(p) != 0u);
+    return select(0.0, 1.0, voxel_at(p) != 0u && !is_hidden(p));
 }
 
 // Fraction of non-air voxels in the 8³ brick with brick coordinate `b`.
@@ -421,6 +450,10 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         if ((e & UNIFORM_FLAG) != 0u) {
             let m = e & 0xFFu;
             if (stops(m, skip_hidden)) {
+                if (is_hidden(vox)) {
+                    t = advance(ro, rd, inv, vox, 1, &vox, &axis);
+                    continue;
+                }
                 hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = lod_cell(t + t_base);
                 return hit;
             }
@@ -437,6 +470,10 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             if ((be & UNIFORM_FLAG) != 0u) {
                 let m = be & 0xFFu;
                 if (stops(m, skip_hidden)) {
+                    if (is_hidden(vox)) {
+                        t = advance(ro, rd, inv, vox, 1, &vox, &axis);
+                        continue;
+                    }
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis;
                     hit.lod = select(lod_cell(t + t_base), 8, (e & COARSE_FLAG) != 0u);
                     return hit;
@@ -473,6 +510,9 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     let c = local >> vec3u(2u);
                     let bit = u32(c.x + c.y * 2 + c.z * 4);
                     m = select(0u, dominant, ((info.z >> bit) & 1u) != 0u);
+                }
+                if (m != 0u && s == 1 && is_hidden(vox)) {
+                    m = 0u;
                 }
                 if (stops(m, skip_hidden)) {
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = s;
