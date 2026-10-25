@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+
+[workspace.dependencies]
+vi_core = { path = "crates/vi_core" }
+vi_world = { path = "crates/vi_world" }
+vi_sim = { path = "crates/vi_sim" }
+vi_render = { path = "crates/vi_render" }
+vi_physics = { path = "crates/vi_physics" }
+vi_machines = { path = "crates/vi_machines" }
+
+wgpu = "25.0"
+winit = "0.30.12"
+egui = "0.32.3"
+egui-wgpu = { version = "0.32.3", features = ["winit"] }
+egui-winit = "0.32.3"
+glam = { version = "0.30", features = ["bytemuck", "serde"] }
+bytemuck = { version = "1.23", features = ["derive"] }
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+ron = "0.10"
+pollster = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+anyhow = "1.0"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+debug = 1

@@ -1,0 +1,9 @@
+//! Shared foundation: materials, world configuration, deterministic noise and asset lookup.
+
+pub mod assets;
+pub mod config;
+pub mod material;
+pub mod noise;
+
+pub use glam;
+pub use material::{Material, MaterialId, MaterialRegistry, MaterialState, AIR};

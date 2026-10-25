@@ -1,0 +1,74 @@
+// Material table. Id = position in this list + 1 (0 is air).
+// Mining converts a Solid voxel into its `fracture_product` (loose rubble) in place.
+// Deeper layers: denser, harder to break, more valuable.
+[
+    // --- Surface ---------------------------------------------------------
+    (name: "regolith", display_name: "Regolith", state: Granular,
+     density: 1.5, hardness: 0.5, repose: 0.45, cohesion: 0.35,
+     color: (0.50, 0.49, 0.47), price: 1.0),
+
+    // --- Layers, outermost first ------------------------------------------
+    (name: "breccia", display_name: "Breccia", state: Solid,
+     density: 2.4, hardness: 1.0, color: (0.42, 0.41, 0.40),
+     fracture_product: Some("breccia_rubble"), price: 3.0),
+    (name: "breccia_rubble", display_name: "Breccia rubble", state: Granular,
+     density: 2.4, hardness: 0.5, repose: 0.40, cohesion: 0.2,
+     color: (0.46, 0.45, 0.43), price: 3.0),
+
+    (name: "anorthosite", display_name: "Anorthosite", state: Solid,
+     density: 2.8, hardness: 2.0, color: (0.66, 0.66, 0.64),
+     fracture_product: Some("anorthosite_sand"), price: 6.0),
+    (name: "anorthosite_sand", display_name: "Anorthosite sand", state: Granular,
+     density: 2.8, hardness: 0.5, repose: 0.50, cohesion: 0.1,
+     color: (0.72, 0.72, 0.70), price: 6.0),
+
+    (name: "basalt", display_name: "Basalt", state: Solid,
+     density: 3.1, hardness: 3.5, color: (0.20, 0.20, 0.21),
+     fracture_product: Some("basalt_gravel"), price: 12.0),
+    (name: "basalt_gravel", display_name: "Basalt gravel", state: Granular,
+     density: 3.1, hardness: 0.5, repose: 0.35, cohesion: 0.1,
+     color: (0.25, 0.25, 0.26), price: 12.0),
+
+    (name: "ilmenite", display_name: "Ilmenite basalt", state: Solid,
+     density: 3.8, hardness: 5.0, color: (0.16, 0.15, 0.19),
+     fracture_product: Some("ilmenite_sand"), price: 25.0),
+    (name: "ilmenite_sand", display_name: "Ilmenite sand", state: Granular,
+     density: 3.8, hardness: 0.5, repose: 0.45, cohesion: 0.05,
+     color: (0.22, 0.20, 0.27), price: 25.0),
+
+    (name: "peridotite", display_name: "Peridotite", state: Solid,
+     density: 4.3, hardness: 7.0, color: (0.30, 0.38, 0.24),
+     fracture_product: Some("olivine_sand"), price: 50.0),
+    (name: "olivine_sand", display_name: "Olivine sand", state: Granular,
+     density: 4.3, hardness: 0.5, repose: 0.50, cohesion: 0.05,
+     color: (0.38, 0.48, 0.28), price: 50.0),
+
+    (name: "iron_nickel", display_name: "Iron-nickel", state: Solid,
+     density: 7.8, hardness: 10.0, color: (0.45, 0.40, 0.36),
+     fracture_product: Some("iron_grit"), price: 120.0),
+    (name: "iron_grit", display_name: "Iron grit", state: Granular,
+     density: 7.8, hardness: 0.5, repose: 0.30, cohesion: 0.0,
+     color: (0.50, 0.44, 0.38), price: 120.0),
+
+    // --- Core: the moon really is made of cheese ----------------------------
+    (name: "cheese", display_name: "Lunar cheese", state: Solid,
+     density: 11.0, hardness: 14.0, color: (0.95, 0.74, 0.22),
+     fracture_product: Some("cheese_crumbs"), price: 1000.0),
+    (name: "cheese_crumbs", display_name: "Cheese crumbs", state: Granular,
+     density: 11.0, hardness: 0.5, repose: 0.25, cohesion: 0.3,
+     color: (0.98, 0.80, 0.30), price: 1000.0),
+
+    // --- Machines --------------------------------------------------------
+    (name: "machine_frame", display_name: "Machine frame", state: Machine,
+     density: 5.0, color: (0.90, 0.42, 0.10)),
+    (name: "machine_dark", display_name: "Machine casing", state: Machine,
+     density: 5.0, color: (0.16, 0.17, 0.19)),
+    (name: "machine_light", display_name: "Machine panel", state: Machine,
+     density: 5.0, color: (0.80, 0.80, 0.78)),
+    (name: "belt", display_name: "Conveyor belt", state: Machine,
+     density: 5.0, color: (0.08, 0.08, 0.09)),
+    (name: "rail", display_name: "Conveyor rail", state: Machine,
+     density: 5.0, color: (0.95, 0.75, 0.15)),
+    (name: "glow", display_name: "Indicator", state: Machine,
+     density: 5.0, color: (0.10, 0.85, 0.95)),
+]

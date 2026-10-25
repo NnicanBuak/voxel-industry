@@ -1,0 +1,197 @@
+use vi_core::MaterialId;
+
+/// Chunk edge, voxels.
+pub const CHUNK_SIZE: i32 = 32;
+pub const CHUNK_BITS: i32 = 5;
+/// Brick edge, voxels. Bricks are the unit of sparse storage and GPU upload.
+pub const BRICK_SIZE: i32 = 8;
+pub const BRICK_BITS: i32 = 3;
+pub const BRICKS_PER_AXIS: i32 = CHUNK_SIZE / BRICK_SIZE;
+pub const BRICKS_PER_CHUNK: usize = (BRICKS_PER_AXIS * BRICKS_PER_AXIS * BRICKS_PER_AXIS) as usize;
+pub const BRICK_VOLUME: usize = (BRICK_SIZE * BRICK_SIZE * BRICK_SIZE) as usize;
+
+/// 8³ block of voxels: either one material or explicit per-voxel data.
+#[derive(Clone, Debug)]
+pub enum Brick {
+    Uniform(MaterialId),
+    Dense(Box<[MaterialId; BRICK_VOLUME]>),
+}
+
+impl Brick {
+    #[inline]
+    pub fn get(&self, index: usize) -> MaterialId {
+        match self {
+            Brick::Uniform(m) => *m,
+            Brick::Dense(data) => data[index],
+        }
+    }
+
+    /// Writes a voxel; returns `true` if the value changed.
+    #[inline]
+    pub fn set(&mut self, index: usize, value: MaterialId) -> bool {
+        match self {
+            Brick::Uniform(m) => {
+                if *m == value {
+                    return false;
+                }
+                let mut data = Box::new([*m; BRICK_VOLUME]);
+                data[index] = value;
+                *self = Brick::Dense(data);
+                true
+            }
+            Brick::Dense(data) => {
+                let changed = data[index] != value;
+                data[index] = value;
+                changed
+            }
+        }
+    }
+
+    /// The single material of this brick, if all voxels match.
+    pub fn uniform_value(&self) -> Option<MaterialId> {
+        match self {
+            Brick::Uniform(m) => Some(*m),
+            Brick::Dense(data) => {
+                let first = data[0];
+                data.iter().all(|&v| v == first).then_some(first)
+            }
+        }
+    }
+
+    /// Collapses a dense brick whose voxels are all equal.
+    pub fn compact(&mut self) {
+        if let Brick::Dense(_) = self {
+            if let Some(m) = self.uniform_value() {
+                *self = Brick::Uniform(m);
+            }
+        }
+    }
+}
+
+/// Storage for one 32³ chunk.
+#[derive(Clone, Debug)]
+pub enum Chunk {
+    /// Every voxel is the same material (air, or a deep homogeneous layer).
+    Uniform(MaterialId),
+    /// Not materialized: voxels are evaluated from the generator on read.
+    /// Used for buried chunks nobody has touched; saves most of the memory.
+    Procedural,
+    /// 4×4×4 bricks.
+    Bricked(Box<[Brick; BRICKS_PER_CHUNK]>),
+}
+
+/// Brick index for chunk-local coordinates.
+#[inline]
+pub fn brick_index(x: i32, y: i32, z: i32) -> usize {
+    ((x >> BRICK_BITS) + (y >> BRICK_BITS) * BRICKS_PER_AXIS + (z >> BRICK_BITS) * BRICKS_PER_AXIS * BRICKS_PER_AXIS)
+        as usize
+}
+
+/// Voxel index inside its brick for chunk-local coordinates.
+#[inline]
+pub fn voxel_index(x: i32, y: i32, z: i32) -> usize {
+    let m = BRICK_SIZE - 1;
+    ((x & m) + (y & m) * BRICK_SIZE + (z & m) * BRICK_SIZE * BRICK_SIZE) as usize
+}
+
+impl Chunk {
+    /// Reads a chunk-local voxel. `None` for procedural chunks.
+    #[inline]
+    pub fn get(&self, x: i32, y: i32, z: i32) -> Option<MaterialId> {
+        match self {
+            Chunk::Uniform(m) => Some(*m),
+            Chunk::Procedural => None,
+            Chunk::Bricked(bricks) => Some(bricks[brick_index(x, y, z)].get(voxel_index(x, y, z))),
+        }
+    }
+
+    /// Writes a chunk-local voxel, splitting uniform storage as needed.
+    /// Returns `true` if the value changed.
+    ///
+    /// # Panics
+    /// On procedural chunks; materialize them first.
+    #[inline]
+    pub fn set(&mut self, x: i32, y: i32, z: i32, value: MaterialId) -> bool {
+        match self {
+            Chunk::Uniform(m) => {
+                if *m == value {
+                    return false;
+                }
+                let fill = *m;
+                let mut bricks: Box<[Brick; BRICKS_PER_CHUNK]> =
+                    Box::new(std::array::from_fn(|_| Brick::Uniform(fill)));
+                bricks[brick_index(x, y, z)].set(voxel_index(x, y, z), value);
+                *self = Chunk::Bricked(bricks);
+                true
+            }
+            Chunk::Procedural => panic!("write to procedural chunk; materialize it first"),
+            Chunk::Bricked(bricks) => bricks[brick_index(x, y, z)].set(voxel_index(x, y, z), value),
+        }
+    }
+
+    /// Brick accessor for bricked chunks.
+    pub fn brick(&self, index: usize) -> Option<&Brick> {
+        match self {
+            Chunk::Bricked(bricks) => Some(&bricks[index]),
+            _ => None,
+        }
+    }
+
+    /// Compacts bricks and collapses the chunk to `Uniform` when possible.
+    pub fn compact(&mut self) {
+        if let Chunk::Bricked(bricks) = self {
+            for brick in bricks.iter_mut() {
+                brick.compact();
+            }
+            let first = match bricks[0] {
+                Brick::Uniform(m) => m,
+                Brick::Dense(_) => return,
+            };
+            if bricks.iter().all(|b| matches!(b, Brick::Uniform(m) if *m == first)) {
+                *self = Chunk::Uniform(first);
+            }
+        }
+    }
+
+    /// Approximate heap usage, bytes.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Chunk::Bricked(bricks) => {
+                std::mem::size_of::<[Brick; BRICKS_PER_CHUNK]>()
+                    + bricks.iter().filter(|b| matches!(b, Brick::Dense(_))).count() * BRICK_VOLUME
+            }
+            _ => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_splits_and_compacts_back() {
+        let mut chunk = Chunk::Uniform(3);
+        assert!(!chunk.set(1, 2, 3, 3));
+        assert!(chunk.set(1, 2, 3, 7));
+        assert_eq!(chunk.get(1, 2, 3), Some(7));
+        assert_eq!(chunk.get(31, 31, 31), Some(3));
+        assert!(chunk.set(1, 2, 3, 3));
+        chunk.compact();
+        assert!(matches!(chunk, Chunk::Uniform(3)));
+    }
+
+    #[test]
+    fn indices_cover_chunk_once() {
+        let mut seen = vec![false; BRICKS_PER_CHUNK * BRICK_VOLUME];
+        for z in 0..CHUNK_SIZE {
+            for y in 0..CHUNK_SIZE {
+                for x in 0..CHUNK_SIZE {
+                    let i = brick_index(x, y, z) * BRICK_VOLUME + voxel_index(x, y, z);
+                    assert!(!seen[i]);
+                    seen[i] = true;
+                }
+            }
+        }
+    }
+}

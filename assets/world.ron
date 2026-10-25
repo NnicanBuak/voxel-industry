@@ -1,0 +1,48 @@
+// Moon generation settings. "fraction" = relative to radius_voxels.
+(
+    seed: 1969,
+    radius_voxels: 1024,
+    voxel_size_m: 0.5,
+    margin_voxels: 96,
+    heightmap_resolution: None,
+
+    terrain: (
+        hills_amplitude: 0.010,
+        hills_scale: 0.30,
+        mesa_height: 0.007,
+        mesa_scale: 0.10,
+        craters: [
+            (cell: 0.36, depth_ratio: 0.22, probability: 0.55),
+            (cell: 0.12, depth_ratio: 0.26, probability: 0.55),
+            (cell: 0.045, depth_ratio: 0.30, probability: 0.50),
+            (cell: 0.016, depth_ratio: 0.35, probability: 0.45),
+        ],
+        boulder_density: 0.06,
+        boulder_material: "breccia",
+    ),
+
+    regolith: (
+        material: "regolith",
+        thickness: 5.0,
+        thickness_variation: 3.0,
+    ),
+
+    // Normalized radius where each layer starts, going inward.
+    layers: [
+        (material: "breccia", top: 2.0),
+        (material: "anorthosite", top: 0.93),
+        (material: "basalt", top: 0.82),
+        (material: "ilmenite", top: 0.68),
+        (material: "peridotite", top: 0.52),
+        (material: "iron_nickel", top: 0.34),
+    ],
+
+    core: (
+        material: "cheese",
+        radius: 0.16,
+        hole_cell: 9.0,
+        hole_probability: 0.55,
+    ),
+
+    spawn_direction: (0.35, 0.86, 0.37),
+)
