@@ -10,6 +10,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 vi_core = { path = "crates/vi_core" }
 vi_world = { path = "crates/vi_world" }
+vi_moon = { path = "crates/vi_moon" }
 vi_sim = { path = "crates/vi_sim" }
 vi_render = { path = "crates/vi_render" }
 vi_physics = { path = "crates/vi_physics" }

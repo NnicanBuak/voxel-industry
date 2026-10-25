@@ -56,7 +56,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const HOTBAR: [Tool; 9] = [
+    pub const HOTBAR: [Tool; 11] = [
         Tool::HandDrill,
         Tool::Vacuum,
         Tool::Explosive,
@@ -65,6 +65,8 @@ impl Tool {
         Tool::Build(MachineKind::Conveyor),
         Tool::Build(MachineKind::Elevator),
         Tool::Build(MachineKind::Hopper),
+        Tool::Build(MachineKind::FlyingDrill),
+        Tool::Build(MachineKind::GravityGenerator),
         Tool::Remove,
     ];
 
@@ -134,6 +136,7 @@ pub struct Toolbelt {
     voxel_m: f32,
     vacuum_carry: f32,
     cooldown: u32,
+    voxel_size_m: f32,
     /// Latest notable event for the HUD.
     pub message: Option<String>,
 }
@@ -174,6 +177,7 @@ impl Toolbelt {
             voxel_m: voxel_size_m,
             vacuum_carry: 0.0,
             cooldown: 0,
+            voxel_size_m,
             message: None,
         }
     }
@@ -249,6 +253,7 @@ impl Toolbelt {
     }
 
     /// Applies the active tool for one simulation tick (`dt` seconds).
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         world: &mut World,
@@ -459,6 +464,15 @@ impl Toolbelt {
                 }
             }
         }
+    }
+
+    /// Mass of the backpack contents, kg.
+    pub fn backpack_mass_kg(&self, world: &World) -> f64 {
+        let voxel = (self.voxel_size_m as f64).powi(3);
+        self.backpack
+            .iter()
+            .map(|(&m, &n)| vi_moon::MassProfile::kg(voxel * n as f64, world.materials().get(m).density))
+            .sum()
     }
 
     /// Sells the backpack; returns credits earned.

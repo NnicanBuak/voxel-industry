@@ -23,12 +23,13 @@ reports failure rather than silently switching API.
 | Click / Esc | capture / release mouse |
 | WASD, Space, Shift | walk, jump, sprint |
 | F | fly (Space / Ctrl up and down) |
-| 1–9 | Hand drill, Vacuum, Explosive, Dump, Drill rig, Conveyor belt, Elevator, Hopper, Remove |
+| 1–9, 0, − | Hand drill, Vacuum, Explosive, Dump, Drill rig, Conveyor belt, Elevator, Hopper, Hover drill rig, Gravity generator, Remove |
 | LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to pull loose matter along the view) |
 | ←/→, ↑/↓, Q/E | rotate the build ghost: yaw, pitch, roll by 15° (5° with Shift); R = yaw, G = reset |
 | Mouse wheel | elevator height |
 | Belt tool | LMB start (snaps to an output port), LMB end (snaps to an input port), RMB cancel |
-| V | sell backpack and hopper contents |
+| V | sell backpack and hopper contents (the cargo leaves the moon) |
+| M | test aid: ship 5 % of the moon's mass off-world without digging |
 | P, F3, H | pause simulation, show active sim regions, toggle help |
 
 ## Gameplay loop
@@ -53,16 +54,38 @@ grid on landing. The raymarcher skips the destination cell while its cube is in 
 The world is a cube that extends `margin_voxels` beyond the surface on every side; that cube
 is the build limit.
 
+## Physics of a dying moon
+
+The moon is a physical body whose mass is booked voxel by voxel (`vi_moon`, tuned in the
+`physics` block of `assets/world.ron`). Digging a shaft to the cheese core barely changes it;
+taking the whole moon apart forces the industry to be rebuilt for near-weightlessness.
+
+| What changes | How it is modelled |
+|---|---|
+| Gravity weakens | The intact moon is a symmetric sphere calibrated to `surface_gravity` (1.62 m/s²). Every write to the voxel grid goes into a mass ledger, so gravity follows the mass that is left. Rubble and cargo in hoppers, buffers and the backpack still count; only **shipped** cargo (sale, grains that leave the world) is gone. |
+| Direction changes | Mass removed unevenly pulls from where it really was (per 64-voxel block, with a dipole correction). Local "up" leans towards the heavy side; buildings, the player and falling rubble follow it. |
+| Spin changes | A free rigid body: angular momentum is conserved and only leaves with shipped cargo, which takes the momentum of the rotating ground it was sold from. Rock mined deep and lifted to the surface slows the moon, mass sinking inwards spins it up, off-axis holes make it precess. Earth and the sun in the sky follow the spin; a tidally locked moon keeps Earth still. |
+| Orbit stays | The orbit around Earth does not depend on the moon's mass, and rocket impulses are ignored, so the sky keeps its schedule. |
+| Flyers lose orbits | Blast ejecta are real grains in free flight (`vi_world::debris`) in the live gravity field. With less mass the same blast throws rock farther, orbits widen and fast grains leave the world box for good (counted as shipped mass). `vi_moon::Orbit` classifies a state as stable, suborbital or escaping. |
+| Ground machinery slips | A drill rig works at `local gravity / original gravity` of its power. The **Hover drill rig** runs at a fixed 55 %, so it overtakes the ground rig once gravity falls below about half. The player's steering grip fades too, and jumps carry higher. |
+| Artificial gravity | **Gravity generators** add a 1.62 m/s² field (24 m reach) pulling towards their base. Below 30 % of normal gravity loose matter settles slowly and below 1 % it hangs in place, so rubble only reaches belts, hoppers and elevators inside a generator's field; ground rigs regain their grip there. |
+
+The HUD shows local gravity, remaining mass, spin and the lean of gravity. Spin is exact but
+slow at real-time rates (a 27-day orbit); raise `time_scale` in the `physics` block to watch
+the sky drift. Rotation is simulated about the moon's centre: the motion of its centre of mass
+under uneven mining is not.
+
 ## Layout
 
 | Crate | Role |
 |---|---|
 | `vi_core` | materials (`assets/materials.ron`), world config (`assets/world.ron`), noise |
-| `vi_world` | region/chunk storage, moon generator, procedural (unmaterialized) regions, ray picking |
-| `vi_sim` | granular cellular automaton: radial gravity, parallel region batches, chunk activity and sleep |
+| `vi_moon` | the moon as a body: mass ledger, gravity field, artificial gravity, rotation and sky, orbit classification |
+| `vi_world` | region/chunk storage, moon generator, procedural (unmaterialized) regions, ray picking, flying debris |
+| `vi_sim` | granular cellular automaton: live gravity field, parallel region batches, chunk activity and sleep |
 | `vi_render` | sparse GPU voxel buffers and the raymarching shader |
-| `vi_physics` | first-person controller on a sphere |
-| `vi_machines` | mining, explosions, machines |
+| `vi_physics` | first-person controller under local gravity |
+| `vi_machines` | mining, explosions, machines (drill rigs, hover rigs, belts, gravity generators) |
 | `vi_game` | window, HUD, tools, offscreen captures |
 
 User-facing terminology: 8³ voxels form a chunk (0.2 m); 32³ voxels form a region (0.8 m).
@@ -98,7 +121,8 @@ cargo run --release -p vi_game -- --scenario pit --ticks 900 --screenshot shots/
 
 Views: `--view surface|high|space`. Scenarios: `explode`, `dig`, `chain` (drill rig →
 conveyor → hopper), `pit` (quarry → elevator → conveyor → hopper), `factory` (48 production
-lines per `--scale` unit, including 8 m towers, cascades and open belt ends).
+lines per `--scale` unit, including 8 m towers, cascades and open belt ends), `dismantle` (quarry a
+flank and ship the rock off-world; logs gravity, lean and spin before and after).
 `visual` builds one idle belt viewed from its lit side to check planar shadows after the
 detail cache has aged. Set `VI_CAPTURE_WARMUP=360` for that check. See [RENDERING.md](RENDERING.md).
 

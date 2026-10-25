@@ -1,36 +1,40 @@
 //! Matter in motion between simulation ticks.
 //!
-//! The grid itself is discrete: a voxel jumps a cell per tick. Flights describe those jumps (and
-//! ejecta thrown by blasts) so the renderer can draw them as cubes whose position is a function of
-//! the tick counter, never of wall-clock time.
+//! The grid itself is discrete: a voxel jumps a cell per tick. Flights describe those jumps, the
+//! motion of flying debris and grains streaming into the vacuum, so the renderer can draw them as
+//! cubes whose position is a function of the tick counter, never of wall-clock time. A flight
+//! never changes the grid: it only shows how matter that is already accounted for got there.
 
 use glam::{IVec3, Vec3};
-use vi_core::{MaterialId, AIR};
+use vi_core::MaterialId;
 
 use crate::World;
 
 /// Most per-tick voxel moves that get animated; the rest just appear at their destination.
 pub const MAX_MOVE_FLIGHTS: usize = 65_536;
-/// Cells searched above a crowded landing spot before ejecta is dropped.
-const LANDING_SEARCH: i32 = 64;
 
 /// A voxel travelling from `from` to `to` over `duration` simulation ticks.
 #[derive(Clone, Copy, Debug)]
 pub struct Flight {
-    pub from: IVec3,
-    pub to: IVec3,
+    /// Minimum corner of the cube at the start, voxels.
+    pub from: Vec3,
+    /// Minimum corner of the cube at the end, voxels.
+    pub to: Vec3,
     pub material: MaterialId,
     /// Ticks elapsed since launch.
     pub age: u16,
     /// Ticks the flight lasts (at least 1).
     pub duration: u16,
-    /// Offset added at mid-flight, scaled by a parabola (voxels); zero for plain moves.
-    pub arc: Vec3,
-    /// Ejecta is not in the grid yet and is written to `to` on landing.
-    pub in_transit: bool,
     /// The grid already holds the voxel at `to` (a plain move): that cell is hidden while the
     /// cube is drawn.
     pub hides_destination: bool,
+}
+
+impl Flight {
+    /// The grid cell the cube ends in.
+    pub fn destination(&self) -> IVec3 {
+        self.to.round().as_ivec3()
+    }
 }
 
 impl World {
@@ -54,54 +58,30 @@ impl World {
         self.flights_version += 1;
     }
 
-    /// Throws `material` from `from`; it is written to the grid at `to` after `duration` ticks.
-    pub fn launch(&mut self, from: IVec3, to: IVec3, material: MaterialId, duration: u16, arc: Vec3) {
-        self.flights.push(Flight {
-            from,
-            to,
-            material,
-            age: 0,
-            duration: duration.max(1),
-            arc,
-            in_transit: true,
-            hides_destination: false,
-        });
-        self.flights_version += 1;
-    }
-
     /// Draws a voxel flying from `from` to `to` without touching the grid; the caller has already
-    /// removed it (for example, vacuumed grains streaming into the nozzle).
+    /// moved it (for example, vacuumed grains streaming into the nozzle).
     pub fn fly(&mut self, from: IVec3, to: IVec3, material: MaterialId, duration: u16) {
         self.flights.push(Flight {
-            from,
-            to,
+            from: from.as_vec3(),
+            to: to.as_vec3(),
             material,
             age: 0,
             duration: duration.max(1),
-            arc: Vec3::ZERO,
-            in_transit: false,
             hides_destination: false,
         });
         self.flights_version += 1;
     }
 
-    /// Ages every flight by one tick and lands the ones that arrived. Call once per tick, before
-    /// the automaton runs, so landed matter takes part in that tick.
+    /// Ages every flight by one tick and drops the ones that arrived. Call once at the start of
+    /// every tick.
     pub fn advance_flights(&mut self) {
         if self.flights.is_empty() {
             return;
         }
-        let flights = std::mem::take(&mut self.flights);
-        let mut airborne = Vec::with_capacity(flights.len());
-        for mut flight in flights {
+        for flight in &mut self.flights {
             flight.age += 1;
-            if flight.age < flight.duration {
-                airborne.push(flight);
-            } else if flight.in_transit {
-                self.land(&flight);
-            }
         }
-        self.flights = airborne;
+        self.flights.retain(|f| f.age < f.duration);
         self.flights_version += 1;
     }
 
@@ -110,13 +90,11 @@ impl World {
         let before = self.flights.len();
         for (from, to, material) in moves.take(MAX_MOVE_FLIGHTS) {
             self.flights.push(Flight {
-                from,
-                to,
+                from: from.as_vec3(),
+                to: to.as_vec3(),
                 material,
                 age: 0,
                 duration: 1,
-                arc: Vec3::ZERO,
-                in_transit: false,
                 hides_destination: true,
             });
         }
@@ -125,21 +103,14 @@ impl World {
         }
     }
 
-    fn land(&mut self, flight: &Flight) {
-        let up = self.up_at(flight.to.as_vec3() + Vec3::splat(0.5));
-        let a = up.abs();
-        let axis = if a.x >= a.y && a.x >= a.z { Vec3::X } else if a.y >= a.z { Vec3::Y } else { Vec3::Z };
-        let step = (axis * up.dot(axis).signum()).as_ivec3();
-        let mut p = flight.to;
-        for _ in 0..LANDING_SEARCH {
-            if !self.in_bounds(p) {
-                return;
-            }
-            if self.get(p) == AIR {
-                self.set(p, flight.material);
-                return;
-            }
-            p += step;
+    /// Records the motion of airborne matter over this tick as one-tick flights.
+    pub(crate) fn record_flights(&mut self, flights: impl Iterator<Item = (Vec3, Vec3, MaterialId)>) {
+        let before = self.flights.len();
+        for (from, to, material) in flights {
+            self.flights.push(Flight { from, to, material, age: 0, duration: 1, hides_destination: false });
+        }
+        if self.flights.len() != before {
+            self.flights_version += 1;
         }
     }
 }

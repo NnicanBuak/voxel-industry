@@ -4,10 +4,13 @@ use std::time::Instant;
 
 use anyhow::{ensure, Result};
 use glam::{IVec3, Vec3};
+use rayon::prelude::*;
 use vi_core::config::WorldConfig;
 use vi_core::{MaterialId, MaterialRegistry, AIR};
+use vi_moon::{BodyParams, MassProfile, MoonBody};
 
 use crate::chunk::{brick_index, Brick, Chunk, BRICK_BITS, BRICK_SIZE, CHUNK_BITS, CHUNK_SIZE};
+use crate::debris::{DebrisStats, Grain};
 use crate::flight::Flight;
 use crate::generator::Generator;
 use crate::archive::Archive;
@@ -21,6 +24,15 @@ pub const FACE_NEIGHBORS: [IVec3; 6] = [
     IVec3::new(0, 0, 1),
     IVec3::new(0, 0, -1),
 ];
+
+/// Ledger blocks are about a twentieth of the moon's radius wide (512 voxels, 12.8 m, at full
+/// size): mass moved inside a block never changes the field, and the number of field sources
+/// stays small enough to evaluate for thousands of chunks.
+fn mass_block_shift(radius_voxels: u32) -> u32 {
+    (radius_voxels / 20).max(64).ilog2().clamp(6, 9)
+}
+/// Directions sampled to measure the intact moon's radial density.
+const PROFILE_DIRECTIONS: usize = 192;
 
 /// Startup statistics.
 #[derive(Clone, Debug, Default)]
@@ -57,7 +69,7 @@ mod cache_tests {
 /// for the granular simulation. Both are filled by [`World::set`]; consumers drain them.
 /// In-flight matter (see [`Flight`]) is tracked beside the grid.
 pub struct World {
-    materials: Arc<MaterialRegistry>,
+    pub(crate) materials: Arc<MaterialRegistry>,
     generator: Arc<Generator>,
     dims: i32,
     chunks: HashMap<usize, Chunk>,
@@ -76,6 +88,12 @@ pub struct World {
     wake_list: Vec<u32>,
     pub(crate) flights: Vec<Flight>,
     pub(crate) flights_version: u64,
+    /// Loose matter in free flight, see `debris.rs`.
+    pub(crate) grains: Vec<Grain>,
+    pub(crate) debris_stats: DebrisStats,
+    /// Density by material id, g/cm³, for the mass ledger.
+    densities: [f32; 256],
+    pub(crate) body: MoonBody,
 }
 
 impl World {
@@ -90,6 +108,24 @@ impl World {
         let stats = GenStats { seconds: started.elapsed().as_secs_f32(), procedural_chunks: count,
             heap_bytes: generator.heap_bytes(), ..Default::default() };
         let (ready_tx, ready_rx) = mpsc::channel();
+
+        let mut densities = [0.0; 256];
+        for m in materials.iter() {
+            densities[m.id as usize] = m.density;
+        }
+        let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
+        let profile = measure_profile(&generator, &materials, voxel_m);
+        let body = MoonBody::new(BodyParams {
+            profile,
+            config: &cfg.physics,
+            center: generator.center(),
+            voxel_m,
+            mean_radius: generator.radius(),
+            size_voxels: dims * CHUNK_SIZE,
+            block_shift: mass_block_shift(cfg.radius_voxels),
+            earth_dir: Vec3::X,
+            sun_dir: Vec3::Y,
+        });
 
         let world = Self {
             materials,
@@ -111,6 +147,10 @@ impl World {
             stream_frame: 0,
             flights: Vec::new(),
             flights_version: 0,
+            grains: Vec::new(),
+            debris_stats: DebrisStats::default(),
+            densities,
+            body,
         };
         Ok((world, stats))
     }
@@ -147,9 +187,35 @@ impl World {
         self.generator.radius()
     }
 
-    /// Unit vector pointing away from the moon centre.
+    /// The moon as a physical body: mass ledger, gravity field, spin.
+    pub fn body(&self) -> &MoonBody {
+        &self.body
+    }
+
+    pub fn body_mut(&mut self) -> &mut MoonBody {
+        &mut self.body
+    }
+
+    /// Field queries only: copy of the body without its mass ledger, to ship to the thread
+    /// that renders and moves the player while another world is simulated.
+    pub fn body_query_copy(&self) -> MoonBody {
+        self.body.query_copy()
+    }
+
+    /// Installs the body copied from the simulated world (see [`Self::body_query_copy`]).
+    pub fn set_body(&mut self, body: MoonBody) {
+        self.body = body;
+    }
+
+    /// Unit vector against local gravity. Radial while the moon is intact; it leans towards
+    /// the heavy side once mining is uneven and follows artificial gravity generators.
     pub fn up_at(&self, p: Vec3) -> Vec3 {
-        (p - self.center()).normalize_or(Vec3::Y)
+        self.body.up_at(p)
+    }
+
+    /// Local gravity at `p`: direction things fall and strength in m/s².
+    pub fn gravity_at(&self, p: Vec3) -> Vec3 {
+        self.body.gravity_at(p)
     }
 
     #[inline]
@@ -331,9 +397,11 @@ impl World {
         self.materialize(index);
         let m = CHUNK_SIZE - 1;
         let (x, y, z) = (p.x & m, p.y & m, p.z & m);
+        let old = self.chunks[&index].get(x, y, z).unwrap_or(AIR);
         if !self.chunks.get_mut(&index).unwrap().set(x, y, z, value) {
             return false;
         }
+        self.body.record_voxel(p, self.densities[old as usize], self.densities[value as usize]);
         self.mark_dirty(index, 1u64 << brick_index(x, y, z));
         self.mark_modified(index);
         self.wake_around(p);
@@ -443,6 +511,26 @@ impl World {
         }
     }
 
+    /// Wakes every chunk within `radius` voxels of `center` (e.g. after gravity changed there).
+    pub fn wake_ball(&mut self, center: Vec3, radius: f32) {
+        let reach = radius + CHUNK_SIZE as f32 * 0.87;
+        let lo = Self::chunk_of((center - Vec3::splat(radius)).floor().as_ivec3());
+        let hi = Self::chunk_of((center + Vec3::splat(radius)).floor().as_ivec3());
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    let c = IVec3::new(x, y, z);
+                    let chunk_center = (c * CHUNK_SIZE).as_vec3() + Vec3::splat(CHUNK_SIZE as f32 * 0.5);
+                    if chunk_center.distance(center) <= reach {
+                        if let Some(i) = self.chunk_index(c) {
+                            self.request_wake(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Takes all pending wake requests.
     pub fn drain_wake(&mut self) -> Vec<u32> {
         self.drain_wake_bricks().into_iter().map(|(i, _)| i).collect()
@@ -495,6 +583,10 @@ impl World {
             wake_list: self.wake_list.clone(),
             flights: self.flights.clone(),
             flights_version: self.flights_version,
+            grains: self.grains.clone(),
+            debris_stats: self.debris_stats,
+            densities: self.densities,
+            body: self.body.clone(),
         }
     }
 
@@ -529,4 +621,38 @@ impl World {
             + self.archives.values().map(Archive::heap_bytes).sum::<usize>()
             + self.generator.heap_bytes()
     }
+}
+
+/// Mean density of the intact moon by radius, measured along evenly spread directions. The
+/// result is the spherically symmetric reference the mass ledger deviates from.
+fn measure_profile(generator: &Generator, materials: &MaterialRegistry, voxel_m: f32) -> MassProfile {
+    // Shells of 4 voxels (10 cm) are far finer than any feature the ledger resolves.
+    const STEP: f32 = 4.0;
+    let extent = (generator.height_range_global().1 + 8.0).ceil();
+    let shells = (extent / STEP) as usize;
+    let center = generator.center();
+    let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
+    let dirs: Vec<Vec3> = (0..PROFILE_DIRECTIONS)
+        .map(|i| {
+            let y = 1.0 - 2.0 * (i as f32 + 0.5) / PROFILE_DIRECTIONS as f32;
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let a = golden * i as f32;
+            Vec3::new(a.cos() * r, y, a.sin() * r)
+        })
+        .collect();
+    let density: Vec<f32> = (0..shells)
+        .into_par_iter()
+        .map(|i| {
+            let r = (i as f32 + 0.5) * STEP;
+            let sum: f32 = dirs
+                .iter()
+                .map(|&d| {
+                    let p = (center + d * r).floor().as_ivec3();
+                    materials.get(generator.voxel(p)).density
+                })
+                .sum();
+            sum / dirs.len() as f32
+        })
+        .collect();
+    MassProfile::from_shells(density, STEP, voxel_m)
 }

@@ -11,7 +11,8 @@ use vi_world::World;
 /// Physical constants in metres/seconds; converted to voxels internally.
 #[derive(Clone, Copy, Debug)]
 pub struct PlayerConfig {
-    /// Lunar surface gravity, m/s².
+    /// Reference gravity for jumping, m/s²: the pull the legs are tuned for. Actual gravity
+    /// comes from the world, so jumps get higher as the moon loses mass.
     pub gravity: f32,
     pub walk_speed: f32,
     pub sprint_multiplier: f32,
@@ -70,6 +71,8 @@ pub struct Player {
     pub config: PlayerConfig,
 }
 
+/// Steering authority left on the ground when gravity has all but vanished.
+const MIN_GRIP: f32 = 0.15;
 /// Largest move per collision substep, voxels.
 const MAX_SUBSTEP: f32 = 0.35;
 /// Submillimetre separation avoids re-entering a contact through f32 rounding at world scale.
@@ -138,9 +141,12 @@ impl Player {
         let wish = (heading * input.forward + right * input.right).normalize_or_zero() * speed;
         let v_up = self.velocity.dot(up);
         let mut v_h = self.velocity - up * v_up;
-        let control = if self.grounded { 14.0 } else { 2.0 };
+        // Feet need weight to push against: grip, and with it steering, fades with gravity.
+        let local_g = world.gravity_at(self.feet).length();
+        let grip = world.body().traction(local_g).max(MIN_GRIP);
+        let control = if self.grounded { 14.0 * grip } else { 2.0 };
         v_h += (wish - v_h) * (control * dt).min(1.0);
-        let mut v_up = v_up - self.vox(self.config.gravity) * dt;
+        let mut v_up = v_up - self.vox(local_g) * dt;
         if input.jump && self.grounded {
             v_up = (2.0 * self.vox(self.config.gravity) * self.vox(self.config.jump_height)).sqrt();
         }
@@ -162,6 +168,11 @@ impl Player {
                     self.feet = stepped;
                 }
             }
+        }
+        // Resting contact: in weak gravity a frame's fall is shorter than the contact skin, so the
+        // body hovers just above the ground without ever being pushed out of it.
+        if !self.grounded && self.velocity.dot(up) <= 0.0 && self.overlaps(world, self.feet - up * (CONTACT_SKIN * 2.0), up) {
+            self.grounded = true;
         }
     }
 
@@ -247,7 +258,7 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vi_world::test_util::small_world;
+    use vi_world::test_util::{moon_world, small_world};
 
     #[test]
     fn falls_onto_surface_and_stands() {
@@ -293,5 +304,39 @@ mod tests {
         }
         assert!((player.feet - from).length() > 8.0, "did not move");
         assert!(!player.overlaps(&world, player.feet, player.up(&world)));
+    }
+
+    /// Highest point reached by a jump, voxels above the standing spot.
+    fn jump_apex(world: &mut World) -> f32 {
+        let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
+        let start = world.center() + dir * (world.generator().surface_radius(dir) + 6.0);
+        let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        for _ in 0..300 {
+            player.update(world, &PlayerInput::default(), 1.0 / 60.0);
+        }
+        assert!(player.grounded, "never landed");
+        let (stand, up) = (player.feet, player.up(world));
+        player.update(world, &PlayerInput { jump: true, ..Default::default() }, 1.0 / 60.0);
+        let mut apex = 0.0f32;
+        for _ in 0..1800 {
+            player.update(world, &PlayerInput::default(), 1.0 / 60.0);
+            apex = apex.max((player.feet - stand).dot(up));
+        }
+        apex
+    }
+
+    #[test]
+    fn the_same_jump_carries_much_higher_once_the_moon_has_lost_mass() {
+        let mut world = moon_world(640);
+        let normal = jump_apex(&mut world);
+        // 1.4 m at 2.5 cm per voxel is about 56 voxels.
+        assert!((40.0..72.0).contains(&normal), "normal jump apex {normal} voxels");
+
+        let mass = world.body().intact_mass_kg();
+        let center = world.center();
+        world.body_mut().add_mass(center, -0.9 * mass);
+        world.body_mut().tick(0.0);
+        let light = jump_apex(&mut world);
+        assert!(light > normal * 2.5, "weak-gravity jump {light} vs {normal}");
     }
 }

@@ -10,7 +10,8 @@ use vi_render::{Camera, GraphicsBackend, ObjectInstance, PreviewBox, SceneParams
 use vi_sim::{GranularSim, SimBudget};
 use vi_world::{raycast, RayHit, World};
 
-use crate::scene::Spawn;
+use crate::moon_step::{sell_cargo, ship_fraction, step_body};
+use crate::scene::{SkyLayout, Spawn};
 use crate::sim_worker::{SimWorker, TickRequest};
 use crate::tools::{Tool, ToolInput, Toolbelt};
 
@@ -22,6 +23,27 @@ pub const PHYSICS_HZ: f32 = 60.0;
 pub const REACH_M: f32 = 20.0;
 const MAX_SIM_TICKS_PER_FRAME: u32 = 3;
 const MAX_PHYSICS_STEPS_PER_FRAME: u32 = 6;
+
+/// Snapshot of the moon's physical state for the HUD and logs.
+#[derive(Clone, Copy, Debug)]
+pub struct MoonReport {
+    /// Mass left, 1 = intact.
+    pub mass_fraction: f64,
+    /// Mass shipped off the moon so far, tonnes.
+    pub shipped_tonnes: f64,
+    /// Gravity at the player, m/s², and as a fraction of the intact moon's surface gravity.
+    pub gravity: f32,
+    pub gravity_fraction: f32,
+    /// Angle between local up and the direction away from the moon's centre, degrees.
+    pub tilt_deg: f32,
+    /// Rotation period, days.
+    pub spin_period_days: f64,
+    /// Spin rate relative to the orbital rate; 1 = tidally locked (Earth stands still).
+    pub spin_ratio: f64,
+    pub generators: usize,
+    /// Grains of debris in flight.
+    pub grains: usize,
+}
 
 /// Input gathered over one rendered frame.
 #[derive(Clone, Copy, Debug, Default)]
@@ -53,11 +75,17 @@ pub struct Game {
     pub tick_count: u64,
     physics_acc: f32,
     sim_acc: f32,
+    /// Generator revision last pushed into the moon's gravity field.
+    generator_revision: u64,
     /// Clicks waiting for the next simulation tick.
     primary_latched: bool,
     secondary_latched: bool,
     worker: Option<SimWorker>,
     background_active: Vec<u32>,
+    /// Grains in flight in the simulated world, as of the last finished worker tick.
+    background_grains: usize,
+    /// Fraction of the moon's mass to ship off on the next worker tick (debug key).
+    debug_ship_pending: Option<f64>,
     pub background_tick_ms: f32,
     pub background_ticks: u64,
     sell_pending: bool,
@@ -65,7 +93,7 @@ pub struct Game {
 
 impl Game {
     pub fn new(config: WorldConfig, materials: Arc<MaterialRegistry>) -> Result<Self> {
-        let (world, stats) = World::generate(&config, materials.clone())?;
+        let (mut world, stats) = World::generate(&config, materials.clone())?;
         log::info!(
             "moon R={} generated in {:.2}s: {} surface / {} procedural / {} uniform regions, {} MiB",
             config.radius_voxels,
@@ -76,6 +104,7 @@ impl Game {
             world.heap_bytes() / (1024 * 1024)
         );
         let spawn = Spawn::new(&world, Vec3::from_array(config.spawn_direction));
+        world.body_mut().set_initial_sky(spawn.sky.earth_dir, spawn.sky.sun_dir);
         let player_config = PlayerConfig::default();
         let player = Player::new(spawn.feet, spawn.frame.north, player_config);
         let sim = GranularSim::new(&world);
@@ -98,10 +127,13 @@ impl Game {
             tick_count: 0,
             physics_acc: 0.0,
             sim_acc: 0.0,
+            generator_revision: u64::MAX,
             primary_latched: false,
             secondary_latched: false,
             worker: None,
             background_active: Vec::new(),
+            background_grains: 0,
+            debug_ship_pending: None,
             background_tick_ms: 0.0,
             background_ticks: 0,
             sell_pending: false,
@@ -171,6 +203,7 @@ impl Game {
                     focus: self.player.feet,
                     paused: self.paused,
                     sell: self.sell_pending,
+                    ship_fraction: self.debug_ship_pending.take(),
                     budget: self.sim_budget,
                 };
                 worker.submit(request)?;
@@ -211,7 +244,7 @@ impl Game {
             let world = self.world.simulation_snapshot();
             let sim = std::mem::replace(&mut self.sim, GranularSim::new(&self.world));
             self.sim.stats = stats;
-            self.worker = Some(SimWorker::new(world, sim, self.machines.clone(), self.tools.clone())?);
+            self.worker = Some(SimWorker::new(world, sim, self.machines.clone(), self.tools.clone(), self.generator_revision)?);
             self.world.drain_wake_bricks();
         }
         Ok(())
@@ -221,6 +254,8 @@ impl Game {
         if let Some(result) = self.worker.as_mut().map(SimWorker::poll).transpose()?.flatten() {
             self.world.apply_simulation_updates(result.updates);
             self.world.set_flights(result.flights);
+            self.world.set_body(result.body);
+            self.background_grains = result.grains;
             self.machines = result.machines;
             let controls = self.tools.clone();
             self.tools = result.tools;
@@ -242,13 +277,16 @@ impl Game {
         if self.worker.is_some() { &self.background_active } else { self.sim.active_chunks() }
     }
 
-    /// One simulation tick: tools, granular automaton, machines.
+    /// One simulation tick: tools, flying debris, granular automaton, machines, then the moon
+    /// itself (gravity sources, cargo mass, rotation).
     pub fn tick(&mut self, tool_input: ToolInput) {
         self.tick_count += 1;
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);
+        self.world.advance_flights();
         self.tools.apply(&mut self.world, &mut self.machines, self.target, eye, look, tool_input, 1.0 / SIM_HZ);
         if !self.paused {
+            let dt = 1.0 / SIM_HZ;
             if let Some(budget) = self.sim_budget {
                 self.sim.step_budgeted(&mut self.world, self.player.feet, budget);
                 self.machines.tick_budgeted(&mut self.world, self.player.feet, MachineBudget {
@@ -259,6 +297,48 @@ impl Game {
                 self.sim.step(&mut self.world);
                 self.machines.tick(&mut self.world);
             }
+            self.world.step_debris(dt);
+            step_body(&mut self.world, &self.machines, &self.tools, self.player.feet, &mut self.generator_revision, dt);
+        }
+    }
+
+    /// Grains of debris in flight.
+    pub fn grain_count(&self) -> usize {
+        if self.worker.is_some() { self.background_grains } else { self.world.grain_count() }
+    }
+
+    /// Test aid: ships off `fraction` of the intact moon's mass without touching the voxels.
+    pub fn debug_ship_mass(&mut self, fraction: f64) {
+        if self.worker.is_some() {
+            self.debug_ship_pending = Some(fraction);
+        } else {
+            ship_fraction(&mut self.world, fraction);
+        }
+    }
+
+    /// Earth, the sun and their directions as the spinning moon sees them now.
+    pub fn sky(&self) -> SkyLayout {
+        let (earth_dir, sun_dir) = self.world.body().sky_directions();
+        SkyLayout { sun_dir, earth_dir, earth_radius: self.spawn.sky.earth_radius }
+    }
+
+    /// Physical state of the moon around the player.
+    pub fn moon_report(&self) -> MoonReport {
+        let body = self.world.body();
+        let g = self.world.gravity_at(self.player.feet);
+        let radial = (self.player.feet - self.world.center()).normalize_or(Vec3::Y);
+        let up = self.world.up_at(self.player.feet);
+        let spin = body.spin();
+        MoonReport {
+            mass_fraction: body.mass_fraction(),
+            shipped_tonnes: body.shipped_kg() / 1000.0,
+            gravity: g.length(),
+            gravity_fraction: g.length() / body.reference_gravity(),
+            tilt_deg: up.dot(radial).clamp(-1.0, 1.0).acos().to_degrees(),
+            spin_period_days: spin.period() / 86_400.0,
+            spin_ratio: spin.omega().length() / body.sky().orbit_rate,
+            generators: body.generators().len(),
+            grains: self.grain_count(),
         }
     }
 
@@ -329,15 +409,14 @@ impl Game {
             .collect()
     }
 
-    /// Sells backpack and hopper contents; returns credits earned.
+    /// Sells backpack and hopper contents; returns credits earned. The cargo leaves the moon
+    /// with the angular momentum of the ground it was sold from.
     pub fn sell_all(&mut self) -> f64 {
         if self.worker.is_some() {
             self.sell_pending = true;
             return 0.0;
         }
-        let backpack = self.tools.sell_backpack(&self.world);
-        self.machines.credits += backpack;
-        backpack + self.machines.sell_hoppers(&self.materials)
+        sell_cargo(&mut self.world, &mut self.machines, &mut self.tools, self.player.feet)
     }
 
     /// Depth below the local surface in metres (negative above ground).
@@ -350,7 +429,7 @@ impl Game {
     /// Fraction of the sun disk visible from `eye`: a centre ray plus a ring of rays across the
     /// disk, so glare fades smoothly as the sun slips behind a ridge.
     pub fn sun_visibility(&self, eye: Vec3) -> f32 {
-        let sun = self.spawn.sky.sun_dir;
+        let sun = self.sky().sun_dir;
         let size = self.world.size_voxels() as f32;
         // Distance to where the ray leaves the world box; nothing can block it beyond that.
         let inv = sun.recip();
@@ -384,7 +463,7 @@ impl Game {
     }
 
     pub fn scene_params_for_camera(&self, show_active: bool, camera: &Camera) -> SceneParams {
-        let sky = self.spawn.sky;
+        let sky = self.sky();
         let build = matches!(self.tools.tool, Tool::Build(_));
         SceneParams {
             sun_dir: sky.sun_dir,

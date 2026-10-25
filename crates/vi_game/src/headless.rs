@@ -239,7 +239,7 @@ fn camera_with(game: &Game, view: View, yaw_deg: f32, height_m: f32, tilt: f32) 
             let pos = game.spawn.feet + frame.up * (height_m / v);
             Camera { position: pos, forward: (heading - frame.up * tilt).normalize(), up: frame.up, fov_y: 70f32.to_radians() }
         }
-        View::Sun => Camera { forward: game.spawn.sky.sun_dir, ..game.camera() },
+        View::Sun => Camera { forward: game.sky().sun_dir, ..game.camera() },
         View::Space => {
             let dir = (frame.up + frame.east * 0.35).normalize();
             let pos = center + dir * game.world.radius() * 2.9;

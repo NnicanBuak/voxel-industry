@@ -1,6 +1,6 @@
 use glam::{IVec3, Vec3};
 use vi_core::AIR;
-use vi_world::test_util::small_world;
+use vi_world::test_util::{moon_world, small_world};
 use vi_world::World;
 
 use super::*;
@@ -272,27 +272,74 @@ fn moves_are_recorded_as_one_tick_flights() {
     let mut sim = GranularSim::new(&world);
     sim.step(&mut world);
     assert!(!world.flights().is_empty());
-    assert!(world.flights().iter().all(|f| f.duration == 1 && f.age == 0 && !f.in_transit));
+    assert!(world.flights().iter().all(|f| f.duration == 1 && f.age == 0 && f.hides_destination));
     for f in world.flights() {
-        assert_eq!(world.get(f.to), f.material, "destination already holds the voxel");
+        assert_eq!(world.get(f.destination()), f.material, "destination already holds the voxel");
     }
 }
 
-#[test]
-fn ejecta_lands_after_its_duration() {
-    let mut world = small_world(96);
+/// Mean position of all regolith in a box around `around`.
+fn regolith_centroid(world: &World, around: IVec3, extent: i32) -> Vec3 {
     let regolith = world.materials().require("regolith").unwrap();
-    let surface = world.generator().surface_radius(Vec3::Y);
-    let to = (world.center() + Vec3::Y * (surface + 3.0)).as_ivec3();
-    assert_eq!(world.get(to), AIR);
-    world.launch(to + IVec3::Y * 4, to, regolith, 5, Vec3::Y * 8.0);
-    let mut sim = GranularSim::new(&world);
-    for _ in 0..4 {
-        sim.step(&mut world);
-        assert_eq!(world.get(to), AIR, "landed early");
+    let (mut sum, mut n) = (Vec3::ZERO, 0.0);
+    for z in -extent..=extent {
+        for y in -extent..=extent {
+            for x in -extent..=extent {
+                let p = around + IVec3::new(x, y, z);
+                if world.get(p) == regolith {
+                    sum += p.as_vec3();
+                    n += 1.0;
+                }
+            }
+        }
     }
-    sim.step(&mut world);
-    assert!(world.flights().iter().all(|f| !f.in_transit));
-    let census: u32 = (-1..=8).map(|y| (world.get(to + IVec3::Y * y) == regolith) as u32).sum();
-    assert_eq!(census, 1, "ejecta not deposited exactly once");
+    sum / n
+}
+
+/// Height of the blob's centroid above its starting point after `ticks`, voxels (positive = fell).
+fn fall_distance(world: &mut World, ticks: u32) -> f32 {
+    let cells = drop_blob(world, 40.0, 4);
+    let start = cells[cells.len() / 2];
+    let before = regolith_centroid(world, start, 30);
+    let mut sim = GranularSim::new(world);
+    run(world, &mut sim, ticks);
+    (before - regolith_centroid(world, start, 30)).dot(Vec3::Y)
+}
+
+#[test]
+fn rubble_settles_slower_when_the_moon_has_lost_its_pull() {
+    let mut normal = moon_world(1200);
+    let fast = fall_distance(&mut normal, 30);
+
+    let mut hollow = moon_world(1200);
+    let mass = hollow.body().intact_mass_kg();
+    let center = hollow.center();
+    hollow.body_mut().add_mass(center, -mass);
+    hollow.body_mut().tick(0.0);
+    let probe = center + Vec3::Y * (hollow.generator().radius() + 40.0);
+    assert!(hollow.gravity_at(probe).length() < 0.4 * 1.62, "test setup: gravity not weak enough");
+    let slow = fall_distance(&mut hollow, 30);
+
+    assert!(fast > 10.0, "normal blob only fell {fast}");
+    assert!(slow < fast * 0.75, "weak gravity should slow the fall: {slow} vs {fast}");
+}
+
+#[test]
+fn artificial_gravity_redirects_falling_rubble() {
+    let mut world = moon_world(1200);
+    let cells = drop_blob(&mut world, 40.0, 4);
+    let start = cells[cells.len() / 2];
+    let before = regolith_centroid(&world, start, 30);
+    // A strong generator whose pull points along +X, centred on the blob.
+    world.body_mut().set_generators(vec![vi_moon::GravityGenerator {
+        center: start.as_vec3(),
+        down: Vec3::X,
+        radius: 60.0,
+        strength: 16.0,
+    }]);
+    let mut sim = GranularSim::new(&world);
+    run(&mut world, &mut sim, 30);
+    let moved = regolith_centroid(&world, start, 30) - before;
+    assert!(moved.x > 5.0, "blob did not follow the generator: {moved:?}");
+    assert!(moved.x > moved.y.abs() * 3.0, "generator should dominate: {moved:?}");
 }

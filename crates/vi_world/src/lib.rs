@@ -3,11 +3,13 @@
 pub mod chunk;
 pub mod cubemap;
 mod flight;
+pub mod debris;
 pub mod generator;
 pub mod raycast;
 mod world;
 mod archive;
 
+pub use debris::DebrisStats;
 pub use chunk::{Brick, Chunk, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_VOLUME, CHUNK_SIZE};
 pub use flight::{Flight, MAX_MOVE_FLIGHTS};
 pub use generator::Generator;
@@ -50,7 +52,19 @@ pub mod test_util {
         cfg
     }
 
+    /// Tiny fixture moon. Its gravity falls off within a few metres of the surface, so loose matter
+    /// is set to flow at full speed whatever the altitude; tests of weak gravity use
+    /// [`moon_world`].
     pub fn small_world(radius: u32) -> World {
+        let mut cfg = load_config(radius);
+        cfg.physics.flow_gravity_fraction = 0.0;
+        cfg.physics.float_gravity_fraction = 0.0;
+        World::generate(&cfg, load_materials()).expect("generate").0
+    }
+
+    /// Fixture moon with the project's physics settings, large enough (metres, not decimetres)
+    /// for the mass ledger and weak-gravity behaviour to mean something.
+    pub fn moon_world(radius: u32) -> World {
         World::generate(&load_config(radius), load_materials()).expect("generate").0
     }
 }
@@ -170,5 +184,70 @@ mod tests {
         let hit = raycast(&world, origin, Vec3::NEG_Y, 400.0).expect("hit");
         assert_eq!(hit.normal, IVec3::Y);
         assert_eq!(world.get(hit.cell + hit.normal), AIR);
+    }
+
+    #[test]
+    fn intact_moon_pulls_radially_with_configured_surface_gravity() {
+        let world = small_world(96);
+        let surface = world.generator().radius();
+        for dir in [Vec3::Y, Vec3::new(1.0, 0.3, -0.7).normalize(), Vec3::NEG_Z] {
+            let p = world.center() + dir * surface;
+            let g = world.gravity_at(p);
+            assert!((g.length() - 1.62).abs() < 0.05, "|g| = {}", g.length());
+            assert!(world.up_at(p).dot(dir) > 0.999, "not radial");
+        }
+        assert!((world.body().mass_fraction() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn carving_one_side_weakens_gravity_and_tilts_it() {
+        // A 30 m moon, so the 12.8 m ledger blocks resolve a pit in one flank.
+        let mut world = moon_world(1200);
+        let c = world.center();
+        let probe = c + Vec3::Y * world.generator().radius();
+        let before = world.gravity_at(probe);
+
+        // Quarry the +X flank. A real pit holds hundreds of millions of voxels; a small ball is
+        // carved voxel by voxel to check the booking, the rest of the pit is lumped mass.
+        let hole = (c + Vec3::X * 800.0).as_ivec3();
+        let mut removed = 0u32;
+        for z in -10..=10 {
+            for y in -10..=10 {
+                for x in -10..=10 {
+                    let o = IVec3::new(x, y, z);
+                    if o.length_squared() <= 100 && world.get(hole + o) != AIR {
+                        world.set(hole + o, AIR);
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        assert!(removed > 1000);
+        world.body_mut().tick(0.0);
+        let carved = world.body().mass_fraction();
+        assert!(carved < 1.0, "voxel removal was not booked");
+        let kg = 0.04 * world.body().intact_mass_kg();
+        world.body_mut().add_mass(hole.as_vec3(), -kg);
+        world.body_mut().tick(0.0);
+        let after = world.gravity_at(probe);
+        assert!(world.body().mass_fraction() < carved - 0.039, "mass {}", world.body().mass_fraction());
+        assert!(after.x < before.x - 0.003, "no lean away from the hole: {before:?} -> {after:?}");
+        assert!(after.y.abs() < before.y.abs(), "pull should weaken");
+        assert!(world.up_at(probe).x > 0.002);
+    }
+
+    #[test]
+    fn moving_rubble_around_conserves_mass() {
+        let mut world = small_world(96);
+        let p = (world.center() + Vec3::new(0.0, 40.0, 0.0)).as_ivec3();
+        let m = world.get(p);
+        let q = (world.center() + Vec3::new(30.0, 0.0, 0.0)).as_ivec3();
+        let there = world.get(q);
+        world.set(p, AIR);
+        world.set(q, m);
+        world.set(q, there);
+        world.set(p, m);
+        world.body_mut().tick(0.0);
+        assert!((world.body().mass_fraction() - 1.0).abs() < 1e-12);
     }
 }

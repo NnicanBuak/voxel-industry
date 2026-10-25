@@ -7,7 +7,7 @@ struct Flight {
     material: u32,
     to: vec3f,
     age: f32,
-    arc: vec3f,
+    pad: vec3f,
     duration: f32,
 };
 
@@ -45,7 +45,7 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
     n[axis] = select(-1.0, 1.0, positive);
 
     let p = clamp((fl.age + frame.anim.x) / fl.duration, 0.0, 1.0);
-    let origin = mix(fl.start, fl.to, p) + fl.arc * (4.0 * p * (1.0 - p));
+    let origin = mix(fl.start, fl.to, p);
     let w = origin + corner;
 
     var o: ParticleOut;

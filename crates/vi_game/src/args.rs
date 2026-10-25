@@ -34,7 +34,7 @@ pub struct Args {
     pub radius: Option<u32>,
     /// Simulation ticks to run before a capture.
     pub ticks: u32,
-    /// Scripted setup before a capture: `explode`, `dig`, `chain`, `pit`, `factory`, `visual`.
+    /// Scripted setup before a capture: `explode`, `dig`, `chain`, `pit`, `factory`, `visual`, `dismantle`.
     pub scenario: Option<String>,
     /// Print simulation timings for the scenario and exit.
     pub bench_sim: bool,
@@ -49,7 +49,7 @@ pub struct Args {
     pub scale: u32,
 }
 
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited]";
 
 impl Args {
     pub fn parse() -> Result<Self> {

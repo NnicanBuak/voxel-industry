@@ -163,6 +163,8 @@ impl App {
             KeyCode::Digit7,
             KeyCode::Digit8,
             KeyCode::Digit9,
+            KeyCode::Digit0,
+            KeyCode::Minus,
         ];
         if let Some(i) = digits.iter().position(|&d| d == code) {
             self.game.tools.tool = Tool::HOTBAR[i];
@@ -190,6 +192,10 @@ impl App {
             KeyCode::KeyH => self.hud.show_help = !self.hud.show_help,
             KeyCode::F3 => self.show_active = !self.show_active,
             KeyCode::KeyV => self.sell(),
+            KeyCode::KeyM => {
+                self.game.debug_ship_mass(0.05);
+                self.game.tools.message = Some("Test: shipped 5% of the moon's mass off-world".into());
+            }
             _ => {}
         }
     }

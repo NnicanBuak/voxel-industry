@@ -325,7 +325,34 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             let back = spread.0.max(spread.1);
             game.camera_override = Some(look_at(focus + up * m(back * 0.45) - north * m(back * 0.7), focus, up));
         }
-        other => bail!("unknown scenario '{other}' (explode, dig, chain, pit, factory, visual)"),
+        "dismantle" => {
+            // Quarry a large pit out of one flank and ship the rock off-world: gravity weakens
+            // and leans, the spin changes, a blast now throws rubble much farther. A pit that
+            // size holds billions of voxels, so a ball of it is carved voxel by voxel and the
+            // rest of the removed mass is booked in one lump at the same place.
+            let before = game.moon_report();
+            let radius = game.world.radius();
+            let flank = (east * 0.7 + north * 0.3).normalize();
+            let pit = game.world.center() + flank * (radius - m(2.0));
+            let before_kg = game.world.body().mass_kg();
+            carve_ball(game, pit, m(2.0));
+            let lump = 0.1 * game.world.body().intact_mass_kg();
+            game.world.body_mut().add_mass(pit, -lump);
+            game.world.body_mut().tick(0.0);
+            let removed_kg = before_kg - game.world.body().mass_kg();
+            let launch = game.world.center() + flank * radius;
+            game.world.body_mut().ship(vi_moon::Cargo { position: launch, mass_kg: removed_kg }, Vec3::ZERO);
+            game.world.body_mut().tick(0.0);
+            log::info!(
+                "dismantle: shipped {:.0} t ({:.2}% of the moon)",
+                removed_kg / 1000.0,
+                removed_kg / game.world.body().intact_mass_kg() * 100.0
+            );
+            log_moon("before", &before);
+            let c = game.world.center();
+            game.camera_override = Some(look_at(c + (flank + up * 0.4).normalize() * game.world.radius() * 2.6, c, north));
+        }
+        other => bail!("unknown scenario '{other}' (explode, dig, chain, pit, factory, visual, dismantle)"),
     }
 
     let sand = game.materials.require("regolith")?;
@@ -354,6 +381,7 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
         timings.moves_peak = timings.moves_peak.max(game.sim.stats.moves);
     }
     timings.report(name, game);
+    log_moon("now", &game.moon_report());
     let contents = game.machines.hopper_contents();
     if !contents.is_empty() {
         let summary: Vec<String> =
@@ -361,6 +389,34 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
         log::info!("hoppers: {}", summary.join(", "));
     }
     Ok(())
+}
+
+/// Empties every voxel inside a ball, as if quarried; the mass ledger sees each one go.
+fn carve_ball(game: &mut Game, center: Vec3, radius: f32) {
+    let lo = (center - Vec3::splat(radius)).floor().as_ivec3();
+    let hi = (center + Vec3::splat(radius)).ceil().as_ivec3();
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                let p = IVec3::new(x, y, z);
+                if (p.as_vec3() + Vec3::splat(0.5)).distance(center) <= radius && game.world.get(p) != AIR {
+                    game.world.set(p, AIR);
+                }
+            }
+        }
+    }
+}
+
+fn log_moon(label: &str, moon: &crate::game::MoonReport) {
+    log::info!(
+        "moon {label}: mass {:.4}%, gravity at spawn {:.3} m/s² ({:.1}%), leaning {:.2}°, spin {:.3} d ({:.4}x orbital rate)",
+        moon.mass_fraction * 100.0,
+        moon.gravity,
+        moon.gravity_fraction * 100.0,
+        moon.tilt_deg,
+        moon.spin_period_days,
+        moon.spin_ratio
+    );
 }
 
 #[cfg(test)]

@@ -7,10 +7,12 @@ use std::time::Instant;
 use anyhow::{anyhow, Result};
 use glam::Vec3;
 use vi_machines::{MachineBudget, MachineSystem};
+use vi_moon::MoonBody;
 use vi_sim::{GranularSim, SimBudget, SimStats};
 use vi_world::{Chunk, Flight, RayHit, World};
 
 use crate::game::SIM_HZ;
+use crate::moon_step::{sell_cargo, ship_fraction, step_body};
 use crate::tools::{ToolInput, Toolbelt};
 
 pub struct TickRequest {
@@ -22,6 +24,8 @@ pub struct TickRequest {
     pub focus: Vec3,
     pub paused: bool,
     pub sell: bool,
+    /// Fraction of the moon's mass to ship off (debug key).
+    pub ship_fraction: Option<f64>,
     pub budget: Option<SimBudget>,
 }
 
@@ -33,6 +37,10 @@ pub struct TickResult {
     pub active: Vec<u32>,
     /// Voxels in flight after this tick, for the renderer to animate.
     pub flights: Vec<Flight>,
+    /// The moon's field after this tick (gravity, spin, sky), without its mass ledger.
+    pub body: MoonBody,
+    /// Grains of debris in flight.
+    pub grains: usize,
     pub tick_ms: f32,
 }
 
@@ -49,6 +57,7 @@ impl SimWorker {
         mut sim: GranularSim,
         mut machines: MachineSystem,
         mut tools: Toolbelt,
+        mut generator_revision: u64,
     ) -> Result<Self> {
         let (requests, receiver) = mpsc::sync_channel::<TickRequest>(1);
         let (sender, results) = mpsc::channel();
@@ -57,6 +66,7 @@ impl SimWorker {
                 let started = Instant::now();
                 tools.copy_controls_from(&request.controls);
                 tools.message = None;
+                world.advance_flights();
                 tools.apply(
                     &mut world,
                     &mut machines,
@@ -66,6 +76,9 @@ impl SimWorker {
                     request.input,
                     1.0 / SIM_HZ,
                 );
+                if let Some(fraction) = request.ship_fraction {
+                    ship_fraction(&mut world, fraction);
+                }
                 if !request.paused {
                     if let Some(budget) = request.budget {
                         sim.step_budgeted(&mut world, request.focus, budget);
@@ -81,11 +94,11 @@ impl SimWorker {
                         sim.step(&mut world);
                         machines.tick(&mut world);
                     }
+                    world.step_debris(1.0 / SIM_HZ);
+                    step_body(&mut world, &machines, &tools, request.focus, &mut generator_revision, 1.0 / SIM_HZ);
                 }
                 if request.sell {
-                    let backpack = tools.sell_backpack(&world);
-                    machines.credits += backpack;
-                    let earned = backpack + machines.sell_hoppers(world.materials());
+                    let earned = sell_cargo(&mut world, &mut machines, &mut tools, request.focus);
                     tools.message = Some(format!("Sold for {earned:.0} credits"));
                 }
                 world.protect_simulation(sim.active_chunks());
@@ -98,6 +111,8 @@ impl SimWorker {
                     stats: sim.stats,
                     active: sim.active_chunks().to_vec(),
                     flights: world.flights().to_vec(),
+                    body: world.body_query_copy(),
+                    grains: world.grain_count(),
                     tick_ms: started.elapsed().as_secs_f32() * 1000.0,
                 };
                 if sender.send(result).is_err() {
@@ -172,6 +187,7 @@ mod tests {
             focus,
             paused,
             sell: false,
+            ship_fraction: None,
             budget: None,
         }
     }
@@ -198,7 +214,7 @@ mod tests {
         world.set(p, sand);
         let sim = GranularSim::new(&world);
         let machines = MachineSystem::new(world.materials()).unwrap();
-        let mut worker = SimWorker::new(world.simulation_snapshot(), sim, machines, Toolbelt::new()).unwrap();
+        let mut worker = SimWorker::new(world.simulation_snapshot(), sim, machines, Toolbelt::new(), 0).unwrap();
         worker.submit(request(p.as_vec3(), false)).unwrap();
         assert!(
             worker.submit(request(p.as_vec3(), false)).is_err(),
@@ -226,7 +242,7 @@ mod tests {
         machines.credits = 10.0;
         let mut tools = Toolbelt::new();
         tools.backpack.insert(sand, 7);
-        let mut worker = SimWorker::new(world.simulation_snapshot(), sim, machines, tools).unwrap();
+        let mut worker = SimWorker::new(world.simulation_snapshot(), sim, machines, tools, 0).unwrap();
         let mut sell = request(Vec3::ZERO, true);
         sell.sell = true;
         worker.submit(sell).unwrap();
@@ -255,6 +271,7 @@ mod tests {
             GranularSim::new(&world),
             machines,
             Toolbelt::new(),
+            0,
         )
         .unwrap();
         for _ in 0..8 {

@@ -5,6 +5,7 @@ mod args;
 mod game;
 mod headless;
 mod hud;
+mod moon_step;
 mod scenarios;
 mod scene;
 mod sim_worker;

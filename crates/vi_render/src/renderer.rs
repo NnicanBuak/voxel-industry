@@ -117,7 +117,7 @@ struct GpuFlight {
     material: u32,
     to: [f32; 3],
     age: f32,
-    arc: [f32; 3],
+    _pad: [f32; 3],
     duration: f32,
 }
 
@@ -693,11 +693,11 @@ impl VoxelRenderer {
         let instances: Vec<GpuFlight> = flights
             .iter()
             .map(|f| GpuFlight {
-                from: f.from.as_vec3().to_array(),
+                from: f.from.to_array(),
                 material: f.material as u32,
-                to: f.to.as_vec3().to_array(),
+                to: f.to.to_array(),
                 age: f.age as f32,
-                arc: f.arc.to_array(),
+                _pad: [0.0; 3],
                 duration: f.duration.max(1) as f32,
             })
             .collect();
@@ -706,7 +706,7 @@ impl VoxelRenderer {
         }
         self.particle_count = instances.len() as u32;
 
-        let hidden: Vec<IVec3> = flights.iter().filter(|f| f.hides_destination).map(|f| f.to).collect();
+        let hidden: Vec<IVec3> = flights.iter().filter(|f| f.hides_destination).map(|f| f.destination()).collect();
         self.hidden_count = hidden.len() as u32;
         if hidden.is_empty() {
             self.hidden_mask = 0;
