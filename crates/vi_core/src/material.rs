@@ -21,9 +21,6 @@ pub enum MaterialState {
     Granular,
     /// Player-built structure: static, not mineable by tools.
     Machine,
-    /// Loose matter riding a conveyor: drawn like its base material, ignored by the granular
-    /// automaton and tools. Generated automatically for every granular material.
-    Carried,
 }
 
 /// Material entry as written in `materials.ron`.
@@ -32,7 +29,7 @@ struct MaterialDesc {
     name: String,
     display_name: String,
     state: MaterialState,
-    /// g/cmВі. Heavier granular matter sinks through lighter granular matter.
+    /// g/cm³.
     density: f32,
     /// Work units needed to break one voxel. Grows with depth.
     #[serde(default)]
@@ -51,6 +48,10 @@ struct MaterialDesc {
     /// Sale price per voxel, credits.
     #[serde(default)]
     price: f32,
+    /// Solid for physics and shadows but not drawn by the voxel renderer (building hulls,
+    /// whose visible shape is drawn separately).
+    #[serde(default)]
+    invisible: bool,
 }
 
 /// Resolved material definition.
@@ -68,8 +69,7 @@ pub struct Material {
     /// Material left after mining; `AIR` means the voxel is destroyed.
     pub fracture_product: MaterialId,
     pub price: f32,
-    /// For `Carried` variants, the loose material they stand for; otherwise `id`.
-    pub base: MaterialId,
+    pub invisible: bool,
 }
 
 /// Immutable table of all materials, indexed by [`MaterialId`].
@@ -78,8 +78,6 @@ pub struct MaterialRegistry {
     materials: Vec<Material>,
     by_name: HashMap<String, MaterialId>,
     granular: [bool; 256],
-    /// Carried variant per granular material (`AIR` for others).
-    carried: [MaterialId; 256],
 }
 
 impl MaterialRegistry {
@@ -116,10 +114,9 @@ impl MaterialRegistry {
             color: [0.0; 3],
             fracture_product: AIR,
             price: 0.0,
-            base: AIR,
+            invisible: true,
         }];
         let mut granular = [false; 256];
-        let mut carried = [AIR; 256];
 
         for (i, desc) in descs.into_iter().enumerate() {
             let id = (i + 1) as MaterialId;
@@ -143,23 +140,11 @@ impl MaterialRegistry {
                 color: desc.color,
                 fracture_product,
                 price: desc.price,
-                base: id,
+                invisible: desc.invisible,
             });
         }
 
-        let loose: Vec<Material> = materials.iter().filter(|m| m.state == MaterialState::Granular).cloned().collect();
-        if materials.len() + loose.len() > 255 {
-            bail!("too many materials including carried variants (max 255)");
-        }
-        for m in loose {
-            let id = materials.len() as MaterialId;
-            carried[m.id as usize] = id;
-            let name = format!("{}@carried", m.name);
-            by_name.insert(name.clone(), id);
-            materials.push(Material { id, name, state: MaterialState::Carried, base: m.id, fracture_product: AIR, ..m });
-        }
-
-        Ok(Self { materials, by_name, granular, carried })
+        Ok(Self { materials, by_name, granular })
     }
 
     /// Material by id; unknown ids resolve to air.
@@ -181,12 +166,6 @@ impl MaterialRegistry {
     #[inline]
     pub fn is_granular(&self, id: MaterialId) -> bool {
         self.granular[id as usize]
-    }
-
-    /// Conveyor display variant of a granular material.
-    #[inline]
-    pub fn carried(&self, id: MaterialId) -> MaterialId {
-        self.carried[id as usize]
     }
 
     #[inline]
@@ -215,6 +194,7 @@ mod tests {
     const SAMPLE: &str = r#"[
         (name: "sand", display_name: "Sand", state: Granular, density: 1.5, repose: 0.5, color: (1.0, 1.0, 0.0), price: 1.0),
         (name: "rock", display_name: "Rock", state: Solid, density: 2.5, hardness: 2.0, color: (0.5, 0.5, 0.5), fracture_product: Some("sand")),
+        (name: "hull", display_name: "Hull", state: Machine, density: 1.0, color: (0.0, 0.0, 0.0), invisible: true),
     ]"#;
 
     #[test]
@@ -229,5 +209,8 @@ mod tests {
         assert_eq!(reg.get(rock).fracture_product, sand);
         assert_eq!(reg.get(sand).fracture_product, sand);
         assert_eq!(reg.get(200).id, AIR);
+        let hull = reg.require("hull").unwrap();
+        assert!(reg.get(hull).invisible && reg.is_machine(hull));
+        assert!(!reg.get(rock).invisible);
     }
 }

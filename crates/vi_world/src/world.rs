@@ -1,14 +1,15 @@
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use glam::{IVec3, Vec3};
-use rayon::prelude::*;
 use vi_core::config::WorldConfig;
 use vi_core::{MaterialId, MaterialRegistry, AIR};
 
-use crate::chunk::{brick_index, Chunk, CHUNK_BITS, CHUNK_SIZE};
-use crate::generator::{ChunkClass, Generator};
+use crate::chunk::{brick_index, Brick, Chunk, BRICK_BITS, BRICK_SIZE, CHUNK_BITS, CHUNK_SIZE};
+use crate::generator::Generator;
+use crate::archive::Archive;
 
 /// Six face-neighbour offsets.
 pub const FACE_NEIGHBORS: [IVec3; 6] = [
@@ -30,6 +31,25 @@ pub struct GenStats {
     pub heap_bytes: usize,
 }
 
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_pressure_does_not_evict_visible_regions() {
+        let mut world = crate::test_util::small_world(64);
+        let visible: Vec<u32> = (0..4097).collect();
+        for &i in &visible { world.put_chunk(i as usize, Chunk::Uniform(AIR)); }
+        world.stream_visible(&visible, Vec3::ZERO);
+        assert!(visible.iter().all(|&i| !matches!(world.chunk(i as usize), Chunk::Procedural)),
+            "a visible region must remain resident when the cache exceeds its target");
+        for _ in 0..3 { world.stream_visible(&[], Vec3::ZERO); }
+        assert_eq!(world.resident_chunks().count(), 4097, "allow for asynchronous feedback gaps");
+        for _ in 0..8 { world.stream_visible(&[], Vec3::ZERO); }
+        assert!(world.resident_chunks().count() < 4097, "offscreen regions can still be evicted");
+    }
+}
+
 /// The voxel world: a cube of chunks containing the moon.
 ///
 /// Change tracking is two-fold: per-chunk dirty brick masks for the renderer and a wake list
@@ -38,53 +58,53 @@ pub struct World {
     materials: Arc<MaterialRegistry>,
     generator: Arc<Generator>,
     dims: i32,
-    chunks: Vec<Chunk>,
-    dirty_bricks: Vec<u64>,
+    chunks: HashMap<usize, Chunk>,
+    occupied_roots: HashSet<IVec3>,
+    archives: HashMap<usize, Archive>,
+    modified: HashSet<usize>,
+    last_seen: HashMap<usize, u64>,
+    active: HashSet<usize>,
+    pending: HashSet<usize>,
+    ready_tx: mpsc::Sender<(usize, Chunk)>,
+    ready_rx: Mutex<mpsc::Receiver<(usize, Chunk)>>,
+    stream_frame: u64,
+    dirty_bricks: HashMap<u32, u64>,
     dirty_list: Vec<u32>,
-    wake_flags: Vec<bool>,
+    wake_bricks: HashMap<u32, u64>,
     wake_list: Vec<u32>,
 }
 
 impl World {
-    /// Generates the moon. Surface chunks are materialized in parallel; buried heterogeneous
-    /// chunks stay procedural.
+    /// Builds the shared silhouette only. Fine chunks are generated on demand.
     pub fn generate(cfg: &WorldConfig, materials: Arc<MaterialRegistry>) -> Result<(Self, GenStats)> {
         let started = Instant::now();
         let generator = Arc::new(Generator::new(cfg, &materials)?);
         let dims = generator.dims_chunks() as i32;
-        let count = (dims * dims * dims) as usize;
+        let count = (dims as usize).checked_pow(3).unwrap_or(usize::MAX);
+        ensure!(dims > 0 && count <= i32::MAX as usize, "world extent exceeds chunk address range");
 
-        let chunks: Vec<Chunk> = (0..count)
-            .into_par_iter()
-            .map(|i| {
-                let coord = Self::coord_of(dims, i);
-                match generator.classify_chunk(coord) {
-                    ChunkClass::Uniform(m) => Chunk::Uniform(m),
-                    ChunkClass::Procedural => Chunk::Procedural,
-                    ChunkClass::Surface => generator.generate_chunk(coord),
-                }
-            })
-            .collect();
-
-        let mut stats = GenStats { seconds: started.elapsed().as_secs_f32(), ..Default::default() };
-        for chunk in &chunks {
-            match chunk {
-                Chunk::Uniform(_) => stats.uniform_chunks += 1,
-                Chunk::Procedural => stats.procedural_chunks += 1,
-                Chunk::Bricked(_) => stats.surface_chunks += 1,
-            }
-            stats.heap_bytes += chunk.heap_bytes();
-        }
+        let stats = GenStats { seconds: started.elapsed().as_secs_f32(), procedural_chunks: count,
+            heap_bytes: generator.heap_bytes(), ..Default::default() };
+        let (ready_tx, ready_rx) = mpsc::channel();
 
         let world = Self {
             materials,
             generator,
             dims,
-            dirty_bricks: vec![0; count],
+            dirty_bricks: HashMap::new(),
             dirty_list: Vec::new(),
-            wake_flags: vec![false; count],
+            wake_bricks: HashMap::new(),
             wake_list: Vec::new(),
-            chunks,
+            chunks: HashMap::new(),
+            occupied_roots: HashSet::new(),
+            archives: HashMap::new(),
+            modified: HashSet::new(),
+            last_seen: HashMap::new(),
+            active: HashSet::new(),
+            pending: HashSet::new(),
+            ready_tx,
+            ready_rx: Mutex::new(ready_rx),
+            stream_frame: 0,
         };
         Ok((world, stats))
     }
@@ -108,7 +128,7 @@ impl World {
     }
 
     pub fn chunk_count(&self) -> usize {
-        self.chunks.len()
+        (self.dims as usize).pow(3)
     }
 
     /// Moon centre, world voxel coordinates.
@@ -160,7 +180,122 @@ impl World {
     }
 
     pub fn chunk(&self, index: usize) -> &Chunk {
-        &self.chunks[index]
+        static PROCEDURAL: Chunk = Chunk::Procedural;
+        self.chunks.get(&index).unwrap_or(&PROCEDURAL)
+    }
+
+    pub fn resident_chunks(&self) -> impl Iterator<Item = (usize, &Chunk)> {
+        self.chunks.iter().map(|(&i, chunk)| (i, chunk))
+    }
+
+    /// Conservative material summary for machine intake/transport scans. A zero bit proves
+    /// the brick has no loose matter; unknown procedural or archived matter stays eligible.
+    pub fn granular_bricks(&self, index: usize) -> u64 {
+        match self.chunk(index) {
+            Chunk::Uniform(m) => if self.materials.is_granular(*m) { u64::MAX } else { 0 },
+            Chunk::Bricked(bricks) => bricks.iter().enumerate().fold(0, |mask, (b, brick)| {
+                let granular = match brick {
+                    Brick::Uniform(m) => self.materials.is_granular(*m),
+                    Brick::Dense(data) => data.iter().any(|&m| self.materials.is_granular(m)),
+                };
+                if granular { mask | (1u64 << b) } else { mask }
+            }),
+            Chunk::Coarse(_) | Chunk::Procedural => self.archives.get(&index).map_or(u64::MAX, |archive| {
+                if archive.has_granular(&self.materials) { u64::MAX } else { 0 }
+            }),
+        }
+    }
+
+    pub fn mark_modified(&mut self, index: usize) {
+        self.modified.insert(index);
+    }
+
+    fn mark_resident(&mut self, index: usize) {
+        self.occupied_roots.insert(self.chunk_coord(index) / 8);
+    }
+
+    /// Conservative CPU acceleration: cached edits/buildings disable macro skipping.
+    pub(crate) fn air_skip_size(&self, p: IVec3) -> i32 {
+        if !self.in_bounds(p) { return CHUNK_SIZE; }
+        let c = Self::chunk_of(p);
+        let i = self.chunk_index(c).unwrap();
+        if matches!(self.chunk(i), Chunk::Uniform(AIR)) { return CHUNK_SIZE; }
+        let root = c / 8;
+        if self.occupied_roots.contains(&root) { return 1; }
+        let min = (root * 256).as_vec3();
+        let nearest = self.center().clamp(min, min + Vec3::splat(256.0));
+        if nearest.distance_squared(self.center()) > self.generator.outer_bound().powi(2) { 256 } else { 1 }
+    }
+
+    pub fn protect_simulation(&mut self, chunks: &[u32]) {
+        self.active = chunks.iter().map(|&i| i as usize).collect();
+    }
+
+    /// Keep exact data around the player's swept collider before the physics hot loop.
+    pub fn prepare_region(&mut self, min: Vec3, max: Vec3) {
+        let lo = min.floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE));
+        let hi = max.floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE));
+        for z in lo.z..=hi.z { for y in lo.y..=hi.y { for x in lo.x..=hi.x {
+            if let Some(i) = self.chunk_index(IVec3::new(x, y, z)) { self.materialize(i); }
+        }}}
+    }
+
+    /// GPU feedback drives an asynchronous, bounded detail cache. Sleeping edits are archived
+    /// losslessly and retain a tiny silhouette; untouched chunks return to procedural storage.
+    pub fn stream_visible(&mut self, visible: &[u32], focus: Vec3) {
+        self.stream_frame += 1;
+        let ready: Vec<_> = self.ready_rx.lock().unwrap().try_iter().take(32).collect();
+        for (i, chunk) in ready {
+            self.pending.remove(&i);
+            if !self.modified.contains(&i) && matches!(self.chunk(i), Chunk::Procedural | Chunk::Coarse(_)) {
+                self.chunks.insert(i, chunk);
+                self.mark_resident(i);
+                self.mark_dirty(i, u64::MAX);
+            }
+        }
+        let mut requested: Vec<_> = visible.iter().map(|&i| i as usize).filter(|&i| i < self.chunk_count()).collect();
+        requested.sort_unstable();
+        requested.dedup();
+        for &i in &requested { self.last_seen.insert(i, self.stream_frame); }
+        requested.sort_by(|&a, &b| {
+            let distance = |i| (self.chunk_coord(i).as_vec3() * CHUNK_SIZE as f32 - focus).length_squared();
+            distance(a).total_cmp(&distance(b))
+        });
+        for i in requested.into_iter().filter(|i| !self.pending.contains(i)).collect::<Vec<_>>() {
+            if self.pending.len() >= 32 { break; }
+            if !matches!(self.chunk(i), Chunk::Procedural | Chunk::Coarse(_)) { continue; }
+            if self.archives.contains_key(&i) { self.materialize(i); continue; }
+            self.pending.insert(i);
+            let generator = self.generator.clone();
+            let tx = self.ready_tx.clone();
+            let coord = self.chunk_coord(i);
+            rayon::spawn(move || { let _ = tx.send((i, generator.generate_chunk(coord))); });
+        }
+        let mut cold: Vec<_> = self.chunks.iter().filter_map(|(&i, chunk)| {
+            if matches!(chunk, Chunk::Coarse(_)) || self.active.contains(&i) || self.wake_bricks.contains_key(&(i as u32)) {
+                None
+            } else { Some((i, self.last_seen.get(&i).copied().unwrap_or(0))) }
+        }).collect();
+        cold.sort_unstable_by_key(|&(_, seen)| seen);
+        let excess = cold.len().saturating_sub(4096);
+        for (rank, (i, seen)) in cold.into_iter().enumerate().take(32) {
+            // The cache target is soft: never exchange details still visible to the camera
+            // for their fallback proxy. GPU feedback arrives asynchronously, with gaps.
+            if self.last_seen.contains_key(&i) && self.stream_frame.saturating_sub(seen) <= 8 { continue; }
+            if rank >= excess && self.stream_frame.saturating_sub(seen) < 240 { continue; }
+            let chunk = self.chunks.remove(&i).unwrap();
+            if self.modified.contains(&i) {
+                let coarse = Box::new(std::array::from_fn(|b| {
+                    let b = b as i32;
+                    chunk.get(b % 4 * 8 + 4, b / 4 % 4 * 8 + 4, b / 16 * 8 + 4).unwrap()
+                }));
+                self.archives.insert(i, Archive::new(&chunk));
+                self.chunks.insert(i, Chunk::Coarse(coarse));
+            }
+            self.last_seen.remove(&i);
+            self.mark_dirty(i, u64::MAX);
+        }
+        self.last_seen.retain(|i, seen| self.chunks.contains_key(i) || self.stream_frame.saturating_sub(*seen) < 240);
     }
 
     /// Reads a voxel; outside the world is air, procedural chunks are evaluated on the fly.
@@ -172,9 +307,10 @@ impl World {
         let c = Self::chunk_of(p);
         let index = (c.x + c.y * self.dims + c.z * self.dims * self.dims) as usize;
         let m = CHUNK_SIZE - 1;
-        match self.chunks[index].get(p.x & m, p.y & m, p.z & m) {
+        let (x, y, z) = (p.x & m, p.y & m, p.z & m);
+        match self.chunk(index).get(x, y, z) {
             Some(v) => v,
-            None => self.generator.voxel(p),
+            None => self.archives.get(&index).map_or_else(|| self.generator.voxel(p), |a| a.get(x, y, z)),
         }
     }
 
@@ -189,10 +325,11 @@ impl World {
         self.materialize(index);
         let m = CHUNK_SIZE - 1;
         let (x, y, z) = (p.x & m, p.y & m, p.z & m);
-        if !self.chunks[index].set(x, y, z, value) {
+        if !self.chunks.get_mut(&index).unwrap().set(x, y, z, value) {
             return false;
         }
         self.mark_dirty(index, 1u64 << brick_index(x, y, z));
+        self.mark_modified(index);
         self.wake_around(p);
         if value == AIR {
             self.expose_neighbors(p);
@@ -202,11 +339,14 @@ impl World {
 
     /// Converts a procedural chunk to explicit storage. No-op otherwise.
     pub fn materialize(&mut self, index: usize) {
-        if matches!(self.chunks[index], Chunk::Procedural) {
+        if matches!(self.chunk(index), Chunk::Procedural | Chunk::Coarse(_)) {
             let coord = self.chunk_coord(index);
-            self.chunks[index] = self.generator.generate_chunk(coord);
+            let chunk = self.archives.remove(&index).map_or_else(|| self.generator.generate_chunk(coord), |a| a.restore());
+            self.chunks.insert(index, chunk);
+            self.mark_resident(index);
             self.mark_dirty(index, u64::MAX);
         }
+        self.last_seen.insert(index, self.stream_frame);
     }
 
     /// Materializes procedural chunks across faces of `p` so freshly exposed rock shows its
@@ -217,7 +357,17 @@ impl World {
             let c = Self::chunk_of(p + offset);
             if c != own {
                 if let Some(i) = self.chunk_index(c) {
-                    self.materialize(i);
+                    // Newly exposed rock initially receives a small coarse proxy.
+                    if matches!(self.chunk(i), Chunk::Procedural) {
+                        let origin = c * CHUNK_SIZE;
+                        let coarse = Box::new(std::array::from_fn(|b| {
+                            let b = b as i32;
+                            self.generator.voxel(origin + IVec3::new(b % 4, b / 4 % 4, b / 16) * 8 + IVec3::splat(4))
+                        }));
+                        self.chunks.insert(i, Chunk::Coarse(coarse));
+                        self.mark_resident(i);
+                        self.mark_dirty(i, u64::MAX);
+                    }
                 }
             }
         }
@@ -228,10 +378,11 @@ impl World {
         if bricks == 0 {
             return;
         }
-        if self.dirty_bricks[index] == 0 {
+        let mask = self.dirty_bricks.entry(index as u32).or_insert_with(|| {
             self.dirty_list.push(index as u32);
-        }
-        self.dirty_bricks[index] |= bricks;
+            0
+        });
+        *mask |= bricks;
     }
 
     /// Takes all pending (chunk, dirty brick mask) pairs.
@@ -239,7 +390,7 @@ impl World {
         let list = std::mem::take(&mut self.dirty_list);
         list.into_iter()
             .map(|i| {
-                let mask = std::mem::take(&mut self.dirty_bricks[i as usize]);
+                let mask = self.dirty_bricks.remove(&i).expect("dirty chunk");
                 (i, mask)
             })
             .collect()
@@ -247,24 +398,39 @@ impl World {
 
     /// Wakes a chunk for the simulation.
     pub fn request_wake(&mut self, index: usize) {
-        if !self.wake_flags[index] {
-            self.wake_flags[index] = true;
-            self.wake_list.push(index as u32);
-        }
+        self.request_wake_bricks(index, u64::MAX);
     }
 
-    /// Wakes the chunk containing `p` and every neighbour chunk that `p` touches.
+    /// Wakes only the indicated bricks. Wake state is sparse even in a large world.
+    pub fn request_wake_bricks(&mut self, index: usize, bricks: u64) {
+        if bricks == 0 {
+            return;
+        }
+        let mask = self.wake_bricks.entry(index as u32).or_insert_with(|| {
+            self.wake_list.push(index as u32);
+            0
+        });
+        *mask |= bricks;
+    }
+
+    /// Wakes the brick containing `p` and every neighbour brick that `p` touches.
     pub fn wake_around(&mut self, p: IVec3) {
-        let m = CHUNK_SIZE - 1;
+        if !self.in_bounds(p) {
+            return;
+        }
+        let m = BRICK_SIZE - 1;
         let local = IVec3::new(p.x & m, p.y & m, p.z & m);
         let lo = IVec3::select(local.cmpeq(IVec3::ZERO), IVec3::NEG_ONE, IVec3::ZERO);
         let hi = IVec3::select(local.cmpeq(IVec3::splat(m)), IVec3::ONE, IVec3::ZERO);
-        let c = Self::chunk_of(p);
+        let brick_origin = IVec3::new(p.x >> BRICK_BITS, p.y >> BRICK_BITS, p.z >> BRICK_BITS) * BRICK_SIZE;
         for dz in lo.z..=hi.z {
             for dy in lo.y..=hi.y {
                 for dx in lo.x..=hi.x {
-                    if let Some(i) = self.chunk_index(c + IVec3::new(dx, dy, dz)) {
-                        self.request_wake(i);
+                    let q = brick_origin + IVec3::new(dx, dy, dz) * BRICK_SIZE;
+                    if self.in_bounds(q) {
+                        let i = self.chunk_index(Self::chunk_of(q)).expect("in bounds");
+                        let local = q & IVec3::splat(CHUNK_SIZE - 1);
+                        self.request_wake_bricks(i, 1u64 << brick_index(local.x, local.y, local.z));
                     }
                 }
             }
@@ -273,11 +439,15 @@ impl World {
 
     /// Takes all pending wake requests.
     pub fn drain_wake(&mut self) -> Vec<u32> {
-        let list = std::mem::take(&mut self.wake_list);
-        for &i in &list {
-            self.wake_flags[i as usize] = false;
-        }
-        list
+        self.drain_wake_bricks().into_iter().map(|(i, _)| i).collect()
+    }
+
+    /// Takes pending wake requests with their brick masks.
+    pub fn drain_wake_bricks(&mut self) -> Vec<(u32, u64)> {
+        std::mem::take(&mut self.wake_list)
+            .into_iter()
+            .map(|i| (i, self.wake_bricks.remove(&i).expect("queued wake")))
+            .collect()
     }
 
     /// Moves a chunk out for exclusive processing, leaving a placeholder.
@@ -285,17 +455,70 @@ impl World {
     /// Callers must not read the placeholder: the simulation only takes chunks of one
     /// checkerboard parity, whose neighbourhoods never overlap each other.
     pub fn take_chunk(&mut self, index: usize) -> Chunk {
-        std::mem::replace(&mut self.chunks[index], Chunk::Uniform(AIR))
+        self.materialize(index);
+        self.chunks.insert(index, Chunk::Uniform(AIR)).unwrap()
     }
 
     /// Returns a chunk taken with [`Self::take_chunk`].
     pub fn put_chunk(&mut self, index: usize, chunk: Chunk) {
-        self.chunks[index] = chunk;
+        self.chunks.insert(index, chunk);
+        self.mark_resident(index);
+    }
+
+    /// Independent simulation state. Only resident chunks and edited archives are copied;
+    /// the generator and materials stay shared. Streaming jobs belong to their own world.
+    pub fn simulation_snapshot(&self) -> Self {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        Self {
+            materials: self.materials.clone(),
+            generator: self.generator.clone(),
+            dims: self.dims,
+            chunks: self.chunks.clone(),
+            occupied_roots: self.occupied_roots.clone(),
+            archives: self.archives.clone(),
+            modified: self.modified.clone(),
+            last_seen: self.last_seen.clone(),
+            active: self.active.clone(),
+            pending: HashSet::new(),
+            ready_tx,
+            ready_rx: Mutex::new(ready_rx),
+            stream_frame: self.stream_frame,
+            dirty_bricks: HashMap::new(),
+            dirty_list: Vec::new(),
+            wake_bricks: self.wake_bricks.clone(),
+            wake_list: self.wake_list.clone(),
+        }
+    }
+
+    /// Exact changed chunks for another world snapshot. Archived edits are restored here so
+    /// collision queries in the receiving world keep the same voxels as the simulation.
+    pub fn drain_simulation_updates(&mut self) -> Vec<(u32, u64, Chunk, bool)> {
+        self.drain_dirty().into_iter().map(|(i, mask)| {
+            let index = i as usize;
+            let chunk = self.archives.get(&index).map_or_else(|| self.chunk(index).clone(), Archive::restore);
+            (i, mask, chunk, self.modified.contains(&index))
+        }).collect()
+    }
+
+    pub fn apply_simulation_updates(&mut self, updates: Vec<(u32, u64, Chunk, bool)>) {
+        for (i, mask, chunk, modified) in updates {
+            let index = i as usize;
+            // A simulation update supersedes any asynchronous pristine detail for this chunk.
+            self.archives.remove(&index);
+            self.chunks.insert(index, chunk);
+            self.mark_resident(index);
+            if modified {
+                self.modified.insert(index);
+            }
+            self.mark_dirty(index, mask);
+        }
     }
 
     /// Approximate memory held by chunk storage, bytes.
     pub fn heap_bytes(&self) -> usize {
-        self.chunks.iter().map(Chunk::heap_bytes).sum::<usize>()
-            + self.chunks.len() * std::mem::size_of::<Chunk>()
+        self.chunks.values().map(Chunk::heap_bytes).sum::<usize>()
+            + self.chunks.capacity() * (std::mem::size_of::<Chunk>() + 16)
+            + self.archives.values().map(Archive::heap_bytes).sum::<usize>()
+            + self.generator.heap_bytes()
     }
 }

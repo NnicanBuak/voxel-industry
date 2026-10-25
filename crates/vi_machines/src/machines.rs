@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
 use glam::{IVec3, Quat, Vec3};
@@ -8,17 +10,23 @@ use vi_world::World;
 use crate::mining::fracture;
 use crate::placement::basis_rotation;
 
+/// Edge of one building block, metres. Buildings are assembled from these blocks in their own
+/// grid, independent of the planet's voxel grid.
+pub const BLOCK_M: f32 = vi_core::units::BUILDING_BLOCK_SIZE_M;
 /// Default elevator lift height, metres.
 pub const ELEVATOR_HEIGHT_M: f32 = 6.0;
 /// Deepest a drill rig bores below its base, metres.
 pub const DRILL_MAX_DEPTH_M: f32 = 48.0;
 /// Rig limit; cheese (14) is reachable but slow.
 pub const DRILL_MAX_HARDNESS: f32 = 20.0;
-/// Belt length limits (chord between the two ends), metres.
+/// Belt length limits, metres.
 pub const BELT_MIN_M: f32 = 0.5;
 pub const BELT_MAX_M: f32 = 40.0;
 /// Distance within which belt ends snap to machine ports, metres.
 pub const PORT_SNAP_M: f32 = 1.5;
+/// Height of a belt's channel floor above the ground under a free belt end, metres: the belt
+/// stands on its base block.
+pub const BELT_FLOOR_HEIGHT_M: f32 = BLOCK_M;
 /// Drill grinding power: cubic metres of hardness-1 rock per second.
 const DRILL_POWER_M3: f32 = 1.2;
 const DRILL_BORE_RADIUS_M: f32 = 0.6;
@@ -26,13 +34,17 @@ const DRILL_BORE_RADIUS_M: f32 = 0.6;
 const SUCTION_M3: f32 = 1.5;
 /// Drill buffer, m³.
 const DRILL_BUFFER_M3: f32 = 2.0;
-/// Volume of one belt item, m³: loose matter rides belts in 0.5 m "ore chunks".
-const ITEM_M3: f32 = 0.125;
-/// Ticks between belt steps; each step advances every item by one voxel.
-const BELT_PERIOD: u64 = 2;
-const BELT_HALF_WIDTH_M: f32 = 0.3;
+/// Belt cross-section, metres: the channel is one block wide and tall, between half-block
+/// walls, on a base block, under a half-block roof.
+const BELT_CHANNEL_HALF_M: f32 = BLOCK_M * 0.5;
+const BELT_WALL_M: f32 = BLOCK_M * 0.5;
+const BELT_ROOF_M: f32 = BLOCK_M * 0.5;
+/// Belt surface speed, m/s.
+const BELT_SPEED: f32 = 1.5;
 /// Elevator bucket speed, m/s.
 const ELEVATOR_SPEED: f32 = 3.0;
+/// Elevator load per metre of height, m³.
+const ELEVATOR_LOAD_M3_PER_M: f32 = 0.05;
 /// Hopper capacity, m³.
 const HOPPER_CAPACITY_M3: f32 = 500.0;
 /// Simulation rate the machines are ticked at, Hz.
@@ -42,12 +54,12 @@ const TICK_HZ: f32 = 30.0;
 pub enum MachineKind {
     /// Bores a round shaft along its down axis, shattering rock and sucking up the loose matter.
     Drill,
-    /// Belt between two points that carries items from a source port to a sink port; an open
-    /// end throws its items off as loose matter.
+    /// Covered belt of blocks; loose voxels inside its channel are pushed along and fall out
+    /// of the far end.
     Conveyor,
-    /// Lifts loose matter from its intake skirt (or a feeding belt) to an output port at the top.
+    /// Lifts loose matter from its intake skirt to an output port at the top.
     Elevator,
-    /// Stores loose matter landing on its pad or delivered by belts, for sale.
+    /// Stores loose matter landing on its pad, for sale.
     Hopper,
 }
 
@@ -72,31 +84,28 @@ impl MachineKind {
     }
 }
 
-/// End points of a belt, world voxel coordinates. Points are the item ride line; the belt bed
-/// runs one voxel below.
+/// A straight belt between two points on its channel floor centre line, world voxel
+/// coordinates. `source` and `sink` are the machines whose ports the ends were snapped to; the
+/// belt may touch them.
 #[derive(Clone, Copy, Debug)]
 pub struct BeltSpec {
     pub start: Vec3,
-    /// Unit travel direction at the start.
-    pub start_dir: Vec3,
     pub end: Vec3,
-    pub end_dir: Vec3,
-    /// Machine whose output port feeds the start.
     pub source: Option<u32>,
-    /// Machine whose input port receives items at the end.
     pub sink: Option<u32>,
 }
 
 /// Where and how a machine is built.
 ///
-/// The anchor snaps to the voxel grid; the orientation is free. Machine geometry is defined in
-/// local metres (x right, y up, z forward, y = 0 on the ground under the anchor) and voxelized
-/// into the world at placement. Belts are defined by [`BeltSpec`] instead.
+/// Position and orientation are free: buildings are not aligned to the planet's voxel grid.
+/// Shapes are made of [`BLOCK_M`] blocks in machine-local metres (x right, y up, z forward;
+/// block centres at multiples of the block size in x and z, y = 0 on the ground at `origin`).
+/// The planet only receives an invisible hull of the shape, for physics and shadows.
 #[derive(Clone, Copy, Debug)]
 pub struct Placement {
     pub kind: MachineKind,
-    /// Air voxel the machine stands in.
-    pub anchor: IVec3,
+    /// Ground point under the building's central block, world voxel coordinates.
+    pub origin: Vec3,
     /// Local-to-world orientation.
     pub rotation: Quat,
     /// Elevator height, metres; ignored by other kinds.
@@ -106,31 +115,26 @@ pub struct Placement {
 }
 
 impl Placement {
-    pub fn new(kind: MachineKind, anchor: IVec3, rotation: Quat) -> Self {
-        Self { kind, anchor, rotation, length_m: kind.default_length_m(), belt: None }
+    pub fn new(kind: MachineKind, origin: Vec3, rotation: Quat) -> Self {
+        Self { kind, origin, rotation, length_m: kind.default_length_m(), belt: None }
     }
 
     pub fn belt(spec: BeltSpec) -> Self {
-        Self {
-            kind: MachineKind::Conveyor,
-            anchor: spec.start.floor().as_ivec3(),
-            rotation: Quat::IDENTITY,
-            length_m: 0.0,
-            belt: Some(spec),
-        }
+        Self { kind: MachineKind::Conveyor, origin: spec.start, rotation: Quat::IDENTITY, length_m: 0.0, belt: Some(spec) }
     }
 }
 
-/// A belt connection point, world voxel coordinates.
+/// Where a belt end should go to take matter from or deliver it to a machine, world voxel
+/// coordinates: a point on the belt channel floor centre line.
 #[derive(Clone, Copy, Debug)]
 pub struct Port {
     pub machine: u32,
     pub position: Vec3,
-    /// Unit direction items travel through the port.
+    /// Unit direction matter flows through the port.
     pub direction: Vec3,
 }
 
-/// Oriented bounding box in world voxel coordinates, for the placement ghost.
+/// Oriented box in world voxel coordinates.
 #[derive(Clone, Copy, Debug)]
 pub struct Obb {
     pub center: Vec3,
@@ -138,17 +142,27 @@ pub struct Obb {
     pub rotation: Quat,
 }
 
+/// A box to draw: building blocks and belt structure.
+#[derive(Clone, Copy, Debug)]
+pub struct Visual {
+    pub obb: Obb,
+    pub material: MaterialId,
+    /// Edge of the block grid drawn on its faces, voxels; 0 for plain boxes.
+    pub block: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Paint {
     Frame,
     Dark,
     Light,
+    Rail,
     Glow,
     /// Kept empty but not owned.
     Clear,
 }
 
-/// Axis-aligned box in machine-local metres. Later parts override earlier ones.
+/// Box in machine-local metres. Later parts override earlier ones.
 #[derive(Clone, Copy, Debug)]
 struct Part {
     min: Vec3,
@@ -156,11 +170,20 @@ struct Part {
     paint: Paint,
 }
 
-fn part(min: [f32; 3], max: [f32; 3], paint: Paint) -> Part {
+/// Blocks `lo..=hi` (block indices) as one part.
+fn blocks(lo: [i32; 3], hi: [i32; 3], paint: Paint) -> Part {
+    let h = BLOCK_M * 0.5;
+    let lo = IVec3::from_array(lo).as_vec3() * BLOCK_M;
+    let hi = IVec3::from_array(hi).as_vec3() * BLOCK_M;
+    Part { min: Vec3::new(lo.x - h, lo.y, lo.z - h), max: Vec3::new(hi.x + h, hi.y + BLOCK_M, hi.z + h), paint }
+}
+
+/// Free-form box in metres.
+fn boxed(min: [f32; 3], max: [f32; 3], paint: Paint) -> Part {
     Part { min: Vec3::from_array(min), max: Vec3::from_array(max), paint }
 }
 
-/// Port as (position, travel direction) in machine-local metres.
+/// Port as (position, flow direction) in machine-local metres.
 type LocalPort = (Vec3, Vec3);
 
 /// Machine-local metres to world voxel coordinates.
@@ -174,10 +197,7 @@ struct Xform {
 
 impl Xform {
     fn new(p: &Placement, voxel_size_m: f32) -> Self {
-        let up = p.rotation * Vec3::Y;
-        // Ground plane under the anchor voxel's centre.
-        let origin = p.anchor.as_vec3() + Vec3::splat(0.5) - up * 0.5;
-        Self { origin, rotation: p.rotation, scale: 1.0 / voxel_size_m }
+        Self { origin: p.origin, rotation: p.rotation, scale: 1.0 / voxel_size_m }
     }
 
     fn to_world(self, local_m: Vec3) -> Vec3 {
@@ -188,45 +208,45 @@ impl Xform {
         self.rotation.inverse() * (world - self.origin) / self.scale
     }
 
-    fn cell(&self, local_m: Vec3) -> IVec3 {
+    fn cell(self, local_m: Vec3) -> IVec3 {
         self.to_world(local_m).floor().as_ivec3()
     }
 
     /// Voxels whose centres lie inside a local box.
-    fn region(&self, min: Vec3, max: Vec3) -> Vec<IVec3> {
-        let mut out = Vec::new();
-        let (lo, hi) = self.world_aabb(min, max);
-        for z in lo.z..=hi.z {
-            for y in lo.y..=hi.y {
-                for x in lo.x..=hi.x {
-                    let c = IVec3::new(x, y, z);
-                    let l = self.to_local(c.as_vec3() + Vec3::splat(0.5));
-                    if l.cmpge(min).all() && l.cmple(max).all() {
-                        out.push(c);
-                    }
-                }
-            }
-        }
-        out
+    fn region(self, min: Vec3, max: Vec3) -> Vec<IVec3> {
+        obb_cells(&self.obb(min, max), 0.0)
     }
 
-    fn world_aabb(&self, min: Vec3, max: Vec3) -> (IVec3, IVec3) {
-        let mut lo = Vec3::splat(f32::MAX);
-        let mut hi = Vec3::splat(f32::MIN);
-        for i in 0..8 {
-            let corner = Vec3::new(
-                if i & 1 == 0 { min.x } else { max.x },
-                if i & 2 == 0 { min.y } else { max.y },
-                if i & 4 == 0 { min.z } else { max.z },
-            );
-            let w = self.to_world(corner);
-            lo = lo.min(w);
-            hi = hi.max(w);
-        }
-        (lo.floor().as_ivec3(), hi.floor().as_ivec3())
+    fn obb(self, min: Vec3, max: Vec3) -> Obb {
+        Obb { center: self.to_world((min + max) * 0.5), half_extents: (max - min) * 0.5 * self.scale, rotation: self.rotation }
     }
 }
 
+/// Voxels whose centres lie inside an oriented box shrunk by `inset` voxels on every side.
+fn obb_cells(obb: &Obb, inset: f32) -> Vec<IVec3> {
+    let half = (obb.half_extents - Vec3::splat(inset)).max(Vec3::ZERO);
+    let reach = (obb.rotation * Vec3::new(half.x, 0.0, 0.0)).abs()
+        + (obb.rotation * Vec3::new(0.0, half.y, 0.0)).abs()
+        + (obb.rotation * Vec3::new(0.0, 0.0, half.z)).abs();
+    let lo = (obb.center - reach).floor().as_ivec3();
+    let hi = (obb.center + reach).floor().as_ivec3();
+    let inv = obb.rotation.inverse();
+    let mut out = Vec::new();
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                let c = IVec3::new(x, y, z);
+                let l = inv * (c.as_vec3() + Vec3::splat(0.5) - obb.center);
+                if l.abs().cmple(half).all() {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
 struct Palette {
     frame: MaterialId,
     dark: MaterialId,
@@ -234,6 +254,7 @@ struct Palette {
     belt: MaterialId,
     rail: MaterialId,
     glow: MaterialId,
+    hull: MaterialId,
 }
 
 impl Palette {
@@ -242,37 +263,51 @@ impl Palette {
             Paint::Frame => self.frame,
             Paint::Dark => self.dark,
             Paint::Light => self.light,
+            Paint::Rail => self.rail,
             Paint::Glow => self.glow,
             Paint::Clear => AIR,
         }
     }
 }
 
-/// A belt item: a stack of one loose material.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Item {
-    material: MaterialId,
-    count: u32,
-}
-
-/// Geometry and functional cells of a placement, resolved to world voxels.
+/// Geometry and functional cells of a placement.
 struct Layout {
-    solid: Vec<(IVec3, MaterialId)>,
+    /// Invisible hull cells written into the planet.
+    hull: Vec<IVec3>,
+    /// Visible machine voxels written into the planet (the belt surface).
+    surface: Vec<(IVec3, MaterialId)>,
+    /// Cells excavated at construction.
     clear: Vec<IVec3>,
+    visuals: Vec<Visual>,
     function: Function,
 }
 
 enum Function {
-    Drill { bore: Vec<Vec<IVec3>>, port: Vec<IVec3> },
-    /// Item ride cells from start to end.
-    Conveyor { path: Vec<IVec3> },
-    Elevator { intake: Vec<IVec3>, port: Vec<IVec3>, travel_ticks: u64, capacity: usize },
-    Hopper { intake: Vec<IVec3> },
+    Drill {
+        bore: DrillBore,
+        port: Vec<IVec3>,
+    },
+    /// Channel cells with the cell each one pushes into, ordered from the far end back, so one
+    /// pass moves a whole column of sand forward together.
+    Conveyor {
+        moves: Vec<(IVec3, IVec3)>,
+    },
+    Elevator {
+        intake: Vec<IVec3>,
+        port: Vec<IVec3>,
+        travel_ticks: u64,
+        capacity: usize,
+    },
+    Hopper {
+        intake: Vec<IVec3>,
+    },
 }
 
+#[derive(Clone)]
 enum State {
-    Drill { work: f32, buffer: VecDeque<MaterialId>, depth: usize, status: DrillStatus },
-    Conveyor { items: Vec<Option<Item>> },
+    Drill { work: f32, buffer: VecDeque<MaterialId>, depth: usize, front: usize, layer: Vec<IVec3>, status: DrillStatus },
+    /// Fractional belt steps carried over between ticks.
+    Conveyor { progress: f32 },
     /// Voxels in transit with the tick they reach the top.
     Elevator { queue: VecDeque<(MaterialId, u64)> },
     Hopper { contents: BTreeMap<MaterialId, u32>, total: u32 },
@@ -282,20 +317,104 @@ enum State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrillStatus {
     Drilling,
-    /// Output blocked and buffer full.
+    /// Output port blocked and buffer full.
     Backed,
     TooHard,
     Bottom,
 }
 
+#[derive(Clone)]
 struct Machine {
     id: u32,
     placement: Placement,
-    cells: Vec<IVec3>,
-    function: Function,
+    bricks: Arc<[IVec3]>,
+    visuals: Arc<[Visual]>,
+    function: Arc<Function>,
     state: State,
-    /// Machine receiving this one's output (belt, or a belt's sink).
-    output: Option<u32>,
+    last_served: u64,
+}
+
+/// Ownership follows the world's 8³ bricks. Solid interiors use one owner id per brick;
+/// only boundary bricks need per-voxel ids. Snapshots share those boundary arrays.
+#[derive(Clone, Default)]
+struct Occupancy {
+    bricks: HashMap<IVec3, Owners>,
+}
+
+#[derive(Clone)]
+enum Owners {
+    Uniform(u32),
+    Dense(Arc<[u32; 512]>),
+}
+
+impl Occupancy {
+    fn address(cell: IVec3) -> (IVec3, usize) {
+        let local = cell & IVec3::splat(7);
+        (cell.div_euclid(IVec3::splat(8)), (local.x + 8 * local.y + 64 * local.z) as usize)
+    }
+
+    fn get(&self, cell: &IVec3) -> Option<&u32> {
+        let (brick, voxel) = Self::address(*cell);
+        let owner = match self.bricks.get(&brick)? {
+            Owners::Uniform(owner) => owner,
+            Owners::Dense(owners) => &owners[voxel],
+        };
+        (*owner != 0).then_some(owner)
+    }
+
+    fn contains_key(&self, cell: &IVec3) -> bool {
+        self.get(cell).is_some()
+    }
+
+    fn insert(&mut self, cell: IVec3, value: u32) {
+        let (brick, voxel) = Self::address(cell);
+        let owners = self.bricks.entry(brick).or_insert(Owners::Uniform(0));
+        if let Owners::Uniform(owner) = owners {
+            if *owner == value { return; }
+            *owners = Owners::Dense(Arc::new([*owner; 512]));
+        }
+        if let Owners::Dense(owners) = owners {
+            Arc::make_mut(owners)[voxel] = value;
+        }
+    }
+
+    fn remove(&mut self, cell: &IVec3) {
+        if self.contains_key(cell) {
+            self.insert(*cell, 0);
+        }
+    }
+
+    fn compact(&mut self, brick: IVec3) {
+        if let Some(Owners::Dense(owners)) = self.bricks.get(&brick) {
+            let first = owners[0];
+            if owners.iter().all(|&owner| owner == first) {
+                if first == 0 {
+                    self.bricks.remove(&brick);
+                } else {
+                    self.bricks.insert(brick, Owners::Uniform(first));
+                }
+            }
+        }
+    }
+}
+
+/// The bore is implicit: retain only its cross-section and generate the current digging
+/// layer. Precomputing every voxel down to 48 m scales cubically with voxel resolution.
+struct DrillBore {
+    transform: Xform,
+    samples: Vec<Vec3>,
+    layers: usize,
+}
+
+impl DrillBore {
+    fn layer(&self, depth: usize, voxel_m: f32) -> Vec<IVec3> {
+        let mut seen = HashSet::new();
+        let y = -(depth as f32 + 0.5) * voxel_m;
+        self.samples.iter().filter_map(|sample| {
+            let cell = self.transform.cell(*sample + Vec3::Y * y);
+            seen.insert(cell).then_some(cell)
+        }).collect()
+    }
 }
 
 /// Why a placement was rejected.
@@ -308,78 +427,48 @@ pub enum PlaceError {
 }
 
 /// Per-voxel rates derived from the metric constants and the voxel size.
+#[derive(Clone)]
 struct Rates {
     voxel_m: f32,
     drill_work_per_tick: f32,
     suction_per_tick: usize,
     drill_buffer: usize,
     hopper_capacity: u32,
-    /// Voxels per belt item.
-    stack: u32,
+    /// Voxel steps a belt makes per tick.
+    belt_steps: f32,
 }
 
 /// All player-built machines and the money they earned.
+#[derive(Clone)]
 pub struct MachineSystem {
     palette: Palette,
     rates: Rates,
     machines: Vec<Machine>,
-    occupied: HashMap<IVec3, u32>,
+    occupied: Arc<Occupancy>,
     next_id: u32,
     tick: u64,
     /// Credits from sold material.
     pub credits: f64,
+    pub stats: MachineStats,
 }
 
-fn index_of(machines: &[Machine], id: u32) -> Option<usize> {
-    machines.iter().position(|m| m.id == id)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MachineStats {
+    pub processed: usize,
+    pub deferred: usize,
+    pub tick_ms: f32,
 }
 
-impl Machine {
-    /// Accepts a whole item into this machine's input. Returns `false` if it doesn't fit.
-    fn accept(&mut self, item: Item, rates: &Rates, tick: u64) -> bool {
-        match (&mut self.state, &self.function) {
-            (State::Conveyor { items }, _) => match &mut items[0] {
-                slot @ None => {
-                    *slot = Some(item);
-                    true
-                }
-                Some(head) if head.material == item.material && head.count + item.count <= rates.stack => {
-                    head.count += item.count;
-                    true
-                }
-                _ => false,
-            },
-            (State::Hopper { contents, total }, _) => {
-                if *total + item.count > rates.hopper_capacity {
-                    return false;
-                }
-                *contents.entry(item.material).or_insert(0) += item.count;
-                *total += item.count;
-                true
-            }
-            (State::Elevator { queue }, Function::Elevator { travel_ticks, capacity, .. }) => {
-                if queue.len() + item.count as usize > *capacity {
-                    return false;
-                }
-                for _ in 0..item.count {
-                    queue.push_back((item.material, tick + travel_ticks));
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-}
-
-/// Packs up to `stack` equal voxels from the front of a queue into an item without removing them.
-fn peek_item<T>(queue: &VecDeque<T>, stack: u32, material: impl Fn(&T) -> Option<MaterialId>) -> Option<Item> {
-    let first = material(queue.front()?)?;
-    let count = queue.iter().take(stack as usize).take_while(|e| material(e) == Some(first)).count() as u32;
-    Some(Item { material: first, count })
+/// A running machine update completes before the deadline is checked again.
+#[derive(Clone, Copy, Debug)]
+pub struct MachineBudget {
+    pub max_machines: usize,
+    pub max_ms: f32,
 }
 
 impl MachineSystem {
-    pub fn new(materials: &MaterialRegistry, voxel_size_m: f32) -> Result<Self> {
+    pub fn new(materials: &MaterialRegistry) -> Result<Self> {
+        let voxel_size_m = vi_core::units::WORLD_VOXEL_SIZE_M;
         let voxel_volume = voxel_size_m.powi(3);
         Ok(Self {
             palette: Palette {
@@ -389,6 +478,7 @@ impl MachineSystem {
                 belt: materials.require("belt")?,
                 rail: materials.require("rail")?,
                 glow: materials.require("glow")?,
+                hull: materials.require("machine_hull")?,
             },
             rates: Rates {
                 voxel_m: voxel_size_m,
@@ -396,13 +486,14 @@ impl MachineSystem {
                 suction_per_tick: ((SUCTION_M3 / TICK_HZ / voxel_volume) as usize).max(1),
                 drill_buffer: ((DRILL_BUFFER_M3 / voxel_volume) as usize).max(8),
                 hopper_capacity: (HOPPER_CAPACITY_M3 / voxel_volume) as u32,
-                stack: ((ITEM_M3 / voxel_volume).round() as u32).max(1),
+                belt_steps: BELT_SPEED / TICK_HZ / voxel_size_m,
             },
             machines: Vec::new(),
-            occupied: HashMap::new(),
+            occupied: Arc::new(Occupancy::default()),
             next_id: 1,
             tick: 0,
             credits: 0.0,
+            stats: MachineStats::default(),
         })
     }
 
@@ -410,96 +501,96 @@ impl MachineSystem {
         self.machines.len()
     }
 
-    /// Voxels carried per belt item.
-    pub fn item_voxels(&self) -> u32 {
-        self.rates.stack
-    }
-
-    /// Shape of a machine kind in local metres (not used for belts).
+    /// Shape of a block machine in local metres.
     fn parts(kind: MachineKind, length_m: f32) -> Vec<Part> {
         use Paint::*;
         match kind {
             MachineKind::Drill => vec![
-                part([-0.75, 0.0, -0.75], [0.75, 0.34, 0.75], Frame),
-                part([-0.6, 0.34, -0.6], [0.6, 1.2, 0.6], Dark),
-                part([-0.75, 1.2, -0.75], [0.75, 1.45, 0.75], Frame),
-                part([-0.2, 1.45, -0.2], [0.2, 2.3, 0.2], Light),
-                part([-0.2, 2.3, -0.2], [0.2, 2.6, 0.2], Glow),
-                part([-0.25, 0.34, 0.6], [0.25, 0.7, 0.85], Dark),
-                // Output port in front of the chute.
-                part([-0.2, 0.34, 0.85], [0.2, 0.7, 1.15], Clear),
+                blocks([-1, 0, -1], [1, 0, 1], Frame),
+                blocks([-1, 1, -1], [1, 1, 1], Dark),
+                blocks([-1, 2, -1], [1, 2, 1], Frame),
+                blocks([0, 3, 0], [0, 4, 0], Light),
+                blocks([0, 5, 0], [0, 5, 0], Glow),
+                // Output port in front of the body; a belt starts here.
+                boxed([-0.25, 0.5, 0.75], [0.25, 1.0, 1.25], Clear),
             ],
             MachineKind::Conveyor => Vec::new(),
             MachineKind::Elevator => {
-                let h = length_m.max(1.0);
+                let n = elevator_blocks(length_m);
+                let h = n as f32 * BLOCK_M;
                 let mut parts = vec![
                     // Intake skirt kept clear; the shaft overrides its centre.
-                    part([-0.9, 0.0, -0.9], [0.9, 0.6, 0.9], Clear),
-                    part([-0.26, 0.0, -0.26], [0.26, h, 0.26], Frame),
+                    boxed([-0.75, 0.0, -0.75], [0.75, 0.5, 0.75], Clear),
+                    blocks([0, 0, 0], [0, n - 1, 0], Frame),
                 ];
-                let mut y = 0.75;
-                while y + 0.2 < h {
-                    parts.push(part([-0.27, y, -0.27], [0.27, y + 0.2, 0.27], Dark));
-                    y += 1.0;
+                for j in (2..n).step_by(3) {
+                    parts.push(blocks([0, j, 0], [0, j, 0], Dark));
                 }
-                parts.push(part([-0.36, h, -0.36], [0.36, h + 0.5, 0.36], Dark));
-                parts.push(part([-0.15, h + 0.5, -0.15], [0.15, h + 0.8, 0.15], Glow));
-                parts.push(part([-0.2, h, 0.36], [0.2, h + 0.36, 0.62], Dark));
-                parts.push(part([-0.25, h - 0.1, 0.62], [0.25, h + 0.4, 0.95], Clear));
+                parts.push(blocks([0, n, 0], [0, n, 0], Dark));
+                parts.push(blocks([0, n + 1, 0], [0, n + 1, 0], Glow));
+                parts.push(boxed([-0.25, h, 0.25], [0.25, h + 0.5, 0.75], Clear));
                 parts
             }
             MachineKind::Hopper => {
                 let mut parts = vec![
-                    part([-1.25, 0.25, -1.25], [1.25, 1.5, 1.25], Clear),
-                    part([-1.25, 0.0, -1.25], [1.25, 0.26, 1.25], Light),
-                    part([-0.26, 0.0, -0.26], [0.26, 0.26, 0.26], Glow),
+                    boxed([-1.25, 0.5, -1.25], [1.25, 1.75, 1.25], Clear),
+                    blocks([-2, 0, -2], [2, 0, 2], Light),
+                    blocks([0, 0, 0], [0, 0, 0], Glow),
                 ];
-                for (sx, sz) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
-                    let x0 = if sx < 0.0 { -1.25 } else { 1.0 };
-                    let z0 = if sz < 0.0 { -1.25 } else { 1.0 };
-                    parts.push(part([x0, 0.26, z0], [x0 + 0.25, 1.0, z0 + 0.25], Frame));
+                for (x, z) in [(-2, -2), (-2, 2), (2, -2), (2, 2)] {
+                    parts.push(blocks([x, 1, z], [x, 1, z], Frame));
                 }
                 parts
             }
         }
     }
 
-    /// Belt connection points of a non-belt machine in local metres: (outputs, inputs).
+    /// Belt connection points of a block machine in local metres: (outputs, inputs). A belt
+    /// starts or ends with its channel floor centre on the point.
     fn local_ports(kind: MachineKind, length_m: f32) -> (Vec<LocalPort>, Vec<LocalPort>) {
         match kind {
-            MachineKind::Drill => (vec![(Vec3::new(0.0, 0.5, 1.0), Vec3::Z)], vec![]),
+            MachineKind::Drill => (vec![(Vec3::new(0.0, 0.5, 0.75), Vec3::Z)], vec![]),
             MachineKind::Elevator => {
-                let h = length_m.max(1.0);
-                (vec![(Vec3::new(0.0, h + 0.15, 0.8), Vec3::Z)], vec![(Vec3::new(0.0, 0.35, -1.0), Vec3::Z)])
+                let h = elevator_blocks(length_m) as f32 * BLOCK_M;
+                (vec![(Vec3::new(0.0, h, 0.25), Vec3::Z)], vec![(Vec3::new(0.0, 0.5, -0.75), Vec3::Z)])
             }
             MachineKind::Hopper => (
                 vec![],
                 vec![
-                    (Vec3::new(0.0, 0.45, -1.45), Vec3::Z),
-                    (Vec3::new(0.0, 0.45, 1.45), Vec3::NEG_Z),
-                    (Vec3::new(-1.45, 0.45, 0.0), Vec3::X),
-                    (Vec3::new(1.45, 0.45, 0.0), Vec3::NEG_X),
+                    (Vec3::new(0.0, 0.5, -1.25), Vec3::Z),
+                    (Vec3::new(0.0, 0.5, 1.25), Vec3::NEG_Z),
+                    (Vec3::new(-1.25, 0.5, 0.0), Vec3::X),
+                    (Vec3::new(1.25, 0.5, 0.0), Vec3::NEG_X),
                 ],
             ),
             MachineKind::Conveyor => (vec![], vec![]),
         }
     }
 
-    /// Free ports of all machines: outputs not yet linked (`outputs = true`) or inputs.
+    /// Free ports: outputs (`outputs = true`) not yet feeding a belt, or inputs. Belt ends count
+    /// as ports too, so belts can be chained.
     pub fn ports(&self, outputs: bool) -> Vec<Port> {
-        let fed: HashSet<u32> = self.machines.iter().filter_map(|m| m.output).collect();
+        let mut used_outputs = HashSet::new();
+        let mut fed_belts = HashSet::new();
+        for m in &self.machines {
+            if let Some(spec) = m.placement.belt {
+                used_outputs.extend(spec.source);
+                fed_belts.extend(spec.sink);
+            }
+        }
         let mut out = Vec::new();
         for m in &self.machines {
             if let Some(spec) = m.placement.belt {
-                if outputs && m.output.is_none() {
-                    out.push(Port { machine: m.id, position: spec.end, direction: spec.end_dir });
+                let dir = (spec.end - spec.start).normalize_or(Vec3::Z);
+                if outputs && !used_outputs.contains(&m.id) {
+                    out.push(Port { machine: m.id, position: spec.end, direction: dir });
                 }
-                if !outputs && !fed.contains(&m.id) {
-                    out.push(Port { machine: m.id, position: spec.start, direction: spec.start_dir });
+                if !outputs && !fed_belts.contains(&m.id) {
+                    out.push(Port { machine: m.id, position: spec.start, direction: dir });
                 }
                 continue;
             }
-            if outputs && m.output.is_some() {
+            if outputs && used_outputs.contains(&m.id) {
                 continue;
             }
             let x = Xform::new(&m.placement, self.rates.voxel_m);
@@ -520,156 +611,163 @@ impl MachineSystem {
             .min_by(|a, b| a.position.distance(near).total_cmp(&b.position.distance(near)))
     }
 
+    /// If `cell` belongs to a block building, the origin on that building's block grid nearest
+    /// to `point` (world voxels) together with its rotation, so a new building lines up with it.
+    pub fn snap_to_building(&self, cell: IVec3, point: Vec3) -> Option<(Vec3, Quat)> {
+        let id = *self.occupied.get(&cell)?;
+        let m = self.machines.iter().find(|m| m.id == id)?;
+        if m.placement.belt.is_some() {
+            return None;
+        }
+        let x = Xform::new(&m.placement, self.rates.voxel_m);
+        let local = x.to_local(point);
+        let snapped = Vec3::new(
+            (local.x / BLOCK_M).round() * BLOCK_M,
+            (local.y / BLOCK_M).round() * BLOCK_M,
+            (local.z / BLOCK_M).round() * BLOCK_M,
+        );
+        Some((x.to_world(snapped), m.placement.rotation))
+    }
+
     fn layout(&self, world: &World, p: &Placement) -> Layout {
         if let Some(spec) = &p.belt {
             return self.belt_layout(world, spec);
         }
         let x = Xform::new(p, self.rates.voxel_m);
         let parts = Self::parts(p.kind, p.length_m);
-        let mut lo = IVec3::splat(i32::MAX);
-        let mut hi = IVec3::splat(i32::MIN);
-        for part in &parts {
-            let (a, b) = x.world_aabb(part.min, part.max);
-            lo = lo.min(a);
-            hi = hi.max(b);
-        }
-        let mut solid = Vec::new();
+        let mut hull: HashSet<IVec3> = HashSet::new();
         let mut clear = Vec::new();
-        for zc in lo.z..=hi.z {
-            for yc in lo.y..=hi.y {
-                for xc in lo.x..=hi.x {
-                    let c = IVec3::new(xc, yc, zc);
-                    let l = x.to_local(c.as_vec3() + Vec3::splat(0.5));
-                    let mut paint = None;
-                    for part in &parts {
-                        if l.cmpge(part.min).all() && l.cmple(part.max).all() {
-                            paint = Some(part.paint);
-                        }
-                    }
-                    match paint {
-                        Some(Paint::Clear) => clear.push(c),
-                        Some(paint) => solid.push((c, self.palette.material(paint))),
-                        None => {}
-                    }
-                }
+        let mut visuals = Vec::new();
+        for part in &parts {
+            let obb = x.obb(part.min, part.max);
+            if part.paint == Paint::Clear {
+                clear.extend(obb_cells(&obb, 0.0));
+            } else {
+                // Inset so buildings placed flush against each other don't claim the same voxels.
+                hull.extend(obb_cells(&obb, 0.3));
+                visuals.push(Visual { obb, material: self.palette.material(part.paint), block: BLOCK_M * x.scale });
             }
         }
+        clear.retain(|c| !hull.contains(c));
 
-        let owned: HashSet<IVec3> = solid.iter().map(|(c, _)| *c).collect();
-        let free = |cells: Vec<IVec3>| -> Vec<IVec3> { cells.into_iter().filter(|c| !owned.contains(c)).collect() };
+        let free = |cells: Vec<IVec3>| -> Vec<IVec3> { cells.into_iter().filter(|c| !hull.contains(c)).collect() };
         let v = self.rates.voxel_m;
         let function = match p.kind {
             MachineKind::Drill => {
-                let mut seen = HashSet::new();
-                let mut bore = Vec::new();
+                let mut samples = Vec::new();
                 let layers = (DRILL_MAX_DEPTH_M / v) as usize;
                 let r = DRILL_BORE_RADIUS_M;
                 let step = v * 0.5;
                 let n = (r / step).ceil() as i32;
-                for k in 0..layers {
-                    let y = -(k as f32 + 0.5) * v;
-                    let mut layer = Vec::new();
-                    for iz in -n..=n {
-                        for ix in -n..=n {
-                            let (lx, lz) = (ix as f32 * step, iz as f32 * step);
-                            if lx * lx + lz * lz > r * r {
-                                continue;
-                            }
-                            let c = x.cell(Vec3::new(lx, y, lz));
-                            if seen.insert(c) && !owned.contains(&c) {
-                                layer.push(c);
-                            }
+                for iz in -n..=n {
+                    for ix in -n..=n {
+                        let (lx, lz) = (ix as f32 * step, iz as f32 * step);
+                        if lx * lx + lz * lz <= r * r {
+                            samples.push(Vec3::new(lx, 0.0, lz));
                         }
                     }
-                    if !layer.is_empty() {
-                        bore.push(layer);
-                    }
                 }
-                Function::Drill { bore, port: free(x.region(Vec3::new(-0.2, 0.34, 0.85), Vec3::new(0.2, 0.7, 1.15))) }
+                let bore = DrillBore { transform: x, samples, layers };
+                Function::Drill { bore, port: free(x.region(Vec3::new(-0.25, 0.5, 0.75), Vec3::new(0.25, 1.0, 1.25))) }
             }
             MachineKind::Elevator => {
-                let h = p.length_m.max(1.0);
-                let intake = free(x.region(Vec3::new(-0.9, 0.0, -0.9), Vec3::new(0.9, 0.6, 0.9)));
-                let port = free(x.region(Vec3::new(-0.25, h - 0.1, 0.62), Vec3::new(0.25, h + 0.4, 0.95)));
+                let h = elevator_blocks(p.length_m) as f32 * BLOCK_M;
+                let intake = free(x.region(Vec3::new(-0.75, 0.0, -0.75), Vec3::new(0.75, 0.5, 0.75)));
+                let port = free(x.region(Vec3::new(-0.25, h, 0.25), Vec3::new(0.25, h + 0.5, 0.75)));
                 let travel_ticks = ((h / ELEVATOR_SPEED) * TICK_HZ).ceil().max(1.0) as u64;
-                let capacity = ((h / v) as usize * self.rates.stack as usize).max(16);
-                Function::Elevator { intake, port, travel_ticks, capacity }
+                let capacity = ((ELEVATOR_LOAD_M3_PER_M * h) / v.powi(3)) as usize;
+                Function::Elevator { intake, port, travel_ticks, capacity: capacity.max(16) }
             }
             MachineKind::Hopper => {
-                Function::Hopper { intake: free(x.region(Vec3::new(-1.25, 0.25, -1.25), Vec3::new(1.25, 1.5, 1.25))) }
+                Function::Hopper { intake: free(x.region(Vec3::new(-1.25, 0.5, -1.25), Vec3::new(1.25, 1.75, 1.25))) }
             }
             MachineKind::Conveyor => unreachable!("belts use belt_layout"),
         };
-        Layout { solid, clear, function }
+        Layout { hull: hull.into_iter().collect(), surface: Vec::new(), clear, visuals, function }
     }
 
-    /// Belt along a cubic Hermite curve between the two ends, so it leaves and enters ports
-    /// along their directions. Each sample gets a frame from the curve tangent and local
-    /// gravity: ride cell on the centre line, bed one voxel below, rails at the edges.
+    /// Straight covered belt built of blocks: a base block under a one-block channel, half-block
+    /// walls on both sides and a half-block roof (the first block is left open for loading).
+    /// The top voxel layer of the base is real belt voxels in the planet grid, so loose matter
+    /// rests on it exactly; the channel contents move as ordinary voxels.
     fn belt_layout(&self, world: &World, spec: &BeltSpec) -> Layout {
+        let v = self.rates.voxel_m;
         let chord = spec.end - spec.start;
-        let len = chord.length().max(1.0);
-        let m0 = spec.start_dir * len;
-        let m1 = spec.end_dir * len;
-        let at = |t: f32| {
-            let (t2, t3) = (t * t, t * t * t);
-            spec.start * (2.0 * t3 - 3.0 * t2 + 1.0)
-                + m0 * (t3 - 2.0 * t2 + t)
-                + spec.end * (-2.0 * t3 + 3.0 * t2)
-                + m1 * (t3 - t2)
-        };
-        let tangent = |t: f32| {
-            let t2 = t * t;
-            spec.start * (6.0 * t2 - 6.0 * t) + m0 * (3.0 * t2 - 4.0 * t + 1.0) + spec.end * (-6.0 * t2 + 6.0 * t) + m1 * (3.0 * t2 - 2.0 * t)
-        };
-        let half = (BELT_HALF_WIDTH_M / self.rates.voxel_m).round().max(1.0) as i32;
-        let samples = ((len * 1.4) / 0.35).ceil() as usize + 2;
-
-        let mut solid: HashMap<IVec3, MaterialId> = HashMap::new();
-        let mut clear: HashSet<IVec3> = HashSet::new();
-        let mut path: Vec<IVec3> = Vec::new();
-        let mut on_path: HashSet<IVec3> = HashSet::new();
-        for s in 0..=samples {
-            let t = s as f32 / samples as f32;
-            let pos = at(t);
-            let forward = tangent(t).normalize_or(spec.start_dir);
-            let up_g = world.up_at(pos);
-            let mut up = up_g - forward * up_g.dot(forward);
-            if up.length_squared() < 1e-6 {
-                up = forward.any_orthonormal_vector();
-            }
-            let up = up.normalize();
-            let right = up.cross(forward);
-            let cell = |o: Vec3| o.floor().as_ivec3();
-            for k in -half..=half {
-                let side = right * k as f32;
-                solid.entry(cell(pos + side - up)).or_insert(self.palette.belt);
-                clear.insert(cell(pos + side));
-            }
-            for k in [-(half + 1), half + 1] {
-                let side = right * k as f32;
-                solid.insert(cell(pos + side - up), self.palette.rail);
-                solid.insert(cell(pos + side), self.palette.rail);
-            }
-            let c = cell(pos);
-            if on_path.insert(c) {
-                path.push(c);
-            }
+        let forward = chord.normalize_or(Vec3::Z);
+        let up_g = world.up_at((spec.start + spec.end) * 0.5);
+        let mut up = up_g - forward * up_g.dot(forward);
+        if up.length_squared() < 1e-6 {
+            up = forward.any_orthonormal_vector();
         }
-        path.retain(|c| !solid.contains_key(c));
-        let clear = clear.into_iter().filter(|c| !solid.contains_key(c)).collect();
-        Layout { solid: solid.into_iter().collect(), clear, function: Function::Conveyor { path } }
+        let rotation = basis_rotation(up.normalize(), forward);
+        let x = Xform { origin: spec.start, rotation, scale: 1.0 / v };
+        let len = chord.length() * v;
+        let block_len = len / (len / BLOCK_M).round().max(1.0);
+        let (c, w, r) = (BELT_CHANNEL_HALF_M, BELT_WALL_M, BELT_ROOF_M);
+        let surface_t = (v * 1.2).min(BLOCK_M * 0.5);
+        let roof_start = block_len.min(len);
+
+        let structure = [
+            (boxed([-c, -BLOCK_M, 0.0], [c, -surface_t, len], Paint::Dark), true),
+            (boxed([-c - w, -BLOCK_M, 0.0], [-c, BLOCK_M, len], Paint::Rail), true),
+            (boxed([c, -BLOCK_M, 0.0], [c + w, BLOCK_M, len], Paint::Rail), true),
+            (boxed([-c - w, BLOCK_M, roof_start], [c + w, BLOCK_M + r, len], Paint::Rail), roof_start < len),
+        ];
+        let mut hull: HashSet<IVec3> = HashSet::new();
+        let mut visuals = Vec::new();
+        for (part, present) in structure {
+            if !present {
+                continue;
+            }
+            let obb = x.obb(part.min, part.max);
+            hull.extend(obb_cells(&obb, 0.0));
+            visuals.push(Visual { obb, material: self.palette.material(part.paint), block: block_len / v });
+        }
+        let surface_cells = x.region(Vec3::new(-c, -surface_t, 0.0), Vec3::new(c, 0.0, len));
+        for cell in &surface_cells {
+            hull.remove(cell);
+        }
+        let surface: Vec<(IVec3, MaterialId)> = surface_cells.iter().map(|&cell| (cell, self.palette.belt)).collect();
+        let surface_set: HashSet<IVec3> = surface_cells.into_iter().collect();
+
+        let channel: Vec<IVec3> = x
+            .region(Vec3::new(-c, 0.0, 0.0), Vec3::new(c, BLOCK_M, len))
+            .into_iter()
+            .filter(|cell| !hull.contains(cell) && !surface_set.contains(cell))
+            .collect();
+        let step = forward;
+        let mut moves: Vec<(f32, IVec3, IVec3)> = channel
+            .iter()
+            .map(|&cell| {
+                let centre = cell.as_vec3() + Vec3::splat(0.5);
+                let along = (centre - spec.start).dot(forward);
+                (along, cell, (centre + step).floor().as_ivec3())
+            })
+            .collect();
+        moves.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let clear = channel;
+        Layout {
+            hull: hull.into_iter().collect(),
+            surface,
+            clear,
+            visuals,
+            function: Function::Conveyor { moves: moves.into_iter().map(|(_, a, b)| (a, b)).collect() },
+        }
     }
 
     /// Oriented bounds of a placement, for the preview ghost.
     pub fn bounds(&self, p: &Placement) -> Obb {
         if let Some(spec) = &p.belt {
             let chord = spec.end - spec.start;
-            let forward = chord.normalize_or(spec.start_dir);
+            let forward = chord.normalize_or(Vec3::Z);
             let up = forward.any_orthonormal_vector();
-            let rotation = basis_rotation(up, forward);
-            let w = BELT_HALF_WIDTH_M / self.rates.voxel_m + 1.5;
-            return Obb { center: (spec.start + spec.end) * 0.5, half_extents: Vec3::new(w, w, chord.length() * 0.5 + 1.0), rotation };
+            let s = 1.0 / self.rates.voxel_m;
+            let half = (BELT_CHANNEL_HALF_M + BELT_WALL_M) * s;
+            return Obb {
+                center: (spec.start + spec.end) * 0.5,
+                half_extents: Vec3::new(half, half, chord.length() * 0.5),
+                rotation: basis_rotation(up, forward),
+            };
         }
         let parts = Self::parts(p.kind, p.length_m);
         let mut lo = Vec3::splat(f32::MAX);
@@ -678,24 +776,32 @@ impl MachineSystem {
             lo = lo.min(part.min);
             hi = hi.max(part.max);
         }
-        let x = Xform::new(p, self.rates.voxel_m);
-        Obb { center: x.to_world((lo + hi) * 0.5), half_extents: (hi - lo) * 0.5 * x.scale, rotation: p.rotation }
+        Xform::new(p, self.rates.voxel_m).obb(lo, hi)
     }
 
-    /// Machines a placement may overlap: a belt merges into the machines it connects.
+    /// Machines a placement may overlap: a belt may touch the machines it connects.
     fn allowed_overlap(p: &Placement) -> [Option<u32>; 2] {
         p.belt.map(|b| [b.source, b.sink]).unwrap_or([None, None])
     }
 
     pub fn check(&self, world: &World, p: &Placement) -> Result<(), PlaceError> {
+        self.check_belt_length(p)?;
+        self.check_layout(world, p, &self.layout(world, p))
+    }
+
+    fn check_belt_length(&self, p: &Placement) -> Result<(), PlaceError> {
         if let Some(spec) = &p.belt {
             let len_m = spec.start.distance(spec.end) * self.rates.voxel_m;
             if !(BELT_MIN_M..=BELT_MAX_M).contains(&len_m) {
                 return Err(PlaceError::Length);
             }
         }
+        Ok(())
+    }
+
+    fn check_layout(&self, world: &World, p: &Placement, layout: &Layout) -> Result<(), PlaceError> {
         let allowed = Self::allowed_overlap(p);
-        for (c, _) in self.layout(world, p).solid {
+        for c in layout.hull.iter().copied().chain(layout.surface.iter().map(|(c, _)| *c)) {
             if !world.in_bounds(c) {
                 return Err(PlaceError::OutOfWorld);
             }
@@ -708,68 +814,69 @@ impl MachineSystem {
         Ok(())
     }
 
-    /// Builds a machine. Terrain inside the footprint is cleared (excavated during construction);
-    /// cells already owned by other machines are left alone. Belts link to their source and sink.
+    /// Builds a machine. Terrain inside its clearance is excavated; its hull and visible
+    /// surface replace whatever voxels they cover. Cells already owned by other machines are
+    /// left alone.
     pub fn place(&mut self, world: &mut World, placement: Placement) -> Result<u32, PlaceError> {
-        self.check(world, &placement)?;
+        self.check_belt_length(&placement)?;
         let layout = self.layout(world, &placement);
+        self.check_layout(world, &placement, &layout)?;
         let id = self.next_id;
         self.next_id += 1;
         for &c in &layout.clear {
-            if !self.occupied.contains_key(&c) {
+            if !self.occupied.contains_key(&c) && !world.materials().is_granular(world.get(c)) {
                 world.set(c, AIR);
             }
         }
-        let mut cells = Vec::with_capacity(layout.solid.len());
-        for &(c, m) in &layout.solid {
+        let mut bricks = HashSet::new();
+        let hull = layout.hull.iter().map(|&c| (c, self.palette.hull));
+        for (c, m) in hull.chain(layout.surface.iter().copied()) {
             if self.occupied.contains_key(&c) {
                 continue;
             }
             world.set(c, m);
-            self.occupied.insert(c, id);
-            cells.push(c);
+            Arc::make_mut(&mut self.occupied).insert(c, id);
+            bricks.insert(Occupancy::address(c).0);
         }
+        for &brick in &bricks { Arc::make_mut(&mut self.occupied).compact(brick); }
         let state = match &layout.function {
             Function::Drill { .. } => {
-                State::Drill { work: 0.0, buffer: VecDeque::new(), depth: 0, status: DrillStatus::Drilling }
+                State::Drill { work: 0.0, buffer: VecDeque::new(), depth: 0, front: 0, layer: Vec::new(), status: DrillStatus::Drilling }
             }
-            Function::Conveyor { path } => State::Conveyor { items: vec![None; path.len().max(1)] },
+            Function::Conveyor { .. } => State::Conveyor { progress: 0.0 },
             Function::Elevator { .. } => State::Elevator { queue: VecDeque::new() },
             Function::Hopper { .. } => State::Hopper { contents: BTreeMap::new(), total: 0 },
         };
-        let mut output = None;
-        if let Some(spec) = placement.belt {
-            if let Some(source) = spec.source.and_then(|s| index_of(&self.machines, s)) {
-                self.machines[source].output = Some(id);
-            }
-            output = spec.sink;
-        }
-        self.machines.push(Machine { id, placement, cells, function: layout.function, state, output });
+        self.machines.push(Machine {
+            id, placement, bricks: Arc::from(bricks.into_iter().collect::<Vec<_>>()), visuals: Arc::from(layout.visuals), function: Arc::new(layout.function), state,
+            last_served: self.tick,
+        });
         Ok(id)
     }
 
-    /// Removes the machine owning `cell`. Buffered material and belt items are lost.
+    /// Removes the machine owning `cell`. Buffered material is lost; sand inside a belt
+    /// channel stays and falls.
     pub fn remove_at(&mut self, world: &mut World, cell: IVec3) -> bool {
         let Some(&id) = self.occupied.get(&cell) else { return false };
-        let Some(index) = index_of(&self.machines, id) else { return false };
+        let Some(index) = self.machines.iter().position(|m| m.id == id) else { return false };
         let machine = self.machines.remove(index);
-        for p in machine.cells {
-            self.occupied.remove(&p);
-            world.set(p, AIR);
-        }
-        if let Function::Conveyor { path } = &machine.function {
-            for &c in path {
-                if world.materials().get(world.get(c)).state == MaterialState::Carried {
-                    world.set(c, AIR);
+        for &brick in machine.bricks.iter() {
+            let origin = brick * 8;
+            for z in 0..8 { for y in 0..8 { for x in 0..8 {
+                let p = origin + IVec3::new(x, y, z);
+                if self.occupied.get(&p) == Some(&id) {
+                    Arc::make_mut(&mut self.occupied).remove(&p);
+                    world.set(p, AIR);
                 }
-            }
-        }
-        for m in &mut self.machines {
-            if m.output == Some(id) {
-                m.output = None;
-            }
+            }}}
+            Arc::make_mut(&mut self.occupied).compact(brick);
         }
         true
+    }
+
+    /// Everything to draw: building blocks and belt structures.
+    pub fn visuals(&self) -> Vec<Visual> {
+        self.machines.iter().flat_map(|m| m.visuals.iter().copied()).collect()
     }
 
     /// One-line status of the machine owning `cell`.
@@ -778,21 +885,20 @@ impl MachineSystem {
         let m = self.machines.iter().find(|m| m.id == id)?;
         let name = m.placement.kind.display_name();
         let v = self.rates.voxel_m;
-        let linked = if m.output.is_some() { ", linked" } else { "" };
-        Some(match (&m.state, &m.function) {
+        Some(match (&m.state, m.function.as_ref()) {
             (State::Drill { buffer, depth, status, .. }, _) => format!(
-                "{name}: depth {:.1} m, buffer {}/{}, {status:?}{linked}",
+                "{name}: depth {:.1} m, buffer {}/{}, {status:?}",
                 *depth as f32 * v,
                 buffer.len(),
                 self.rates.drill_buffer
             ),
-            (State::Conveyor { items }, Function::Conveyor { path }) => {
-                let n = items.iter().flatten().count();
-                let end = if m.output.is_some() { "delivering" } else { "open end, spilling" };
-                format!("{name}: {:.1} m, {n} items, {end}", path.len() as f32 * v)
+            (State::Conveyor { .. }, Function::Conveyor { moves }) => {
+                let loaded = moves.iter().filter(|(c, _)| world.materials().is_granular(world.get(*c))).count();
+                let len = m.placement.belt.map(|b| b.start.distance(b.end) * v).unwrap_or(0.0);
+                format!("{name}: {len:.1} m, {:.0}% loaded", loaded as f32 * 100.0 / moves.len().max(1) as f32)
             }
             (State::Elevator { queue }, Function::Elevator { capacity, .. }) => {
-                format!("{name}: {:.1} m, carrying {}/{capacity}{linked}", m.placement.length_m, queue.len())
+                format!("{name}: {:.1} m, carrying {}/{capacity}", m.placement.length_m, queue.len())
             }
             (State::Hopper { contents, total }, _) => {
                 let value: f32 = contents.iter().map(|(&mat, &n)| world.materials().get(mat).price * n as f32).sum();
@@ -831,231 +937,145 @@ impl MachineSystem {
         earned
     }
 
-    /// Hands `item` from machine `from` to its linked output. Returns `true` if accepted.
-    fn offer(&mut self, from: usize, item: Item) -> bool {
-        let Some(target) = self.machines[from].output.and_then(|id| index_of(&self.machines, id)) else { return false };
-        target != from && self.machines[target].accept(item, &self.rates, self.tick)
-    }
-
     /// Advances all machines by one simulation tick.
     pub fn tick(&mut self, world: &mut World) {
+        self.advance(world, None);
+    }
+
+    pub fn tick_budgeted(&mut self, world: &mut World, focus: Vec3, budget: MachineBudget) {
+        self.advance(world, Some((focus, budget)));
+    }
+
+    fn advance(&mut self, world: &mut World, budget: Option<(Vec3, MachineBudget)>) {
+        let started = Instant::now();
         self.tick += 1;
         let tick = self.tick;
-        for i in 0..self.machines.len() {
-            match self.machines[i].placement.kind {
-                MachineKind::Drill => self.tick_drill(world, i),
-                MachineKind::Conveyor => {
-                    if tick % BELT_PERIOD == 0 {
-                        self.tick_belt(world, i);
-                    }
-                }
-                MachineKind::Elevator => self.tick_elevator(world, i),
-                MachineKind::Hopper => self.tick_hopper(world, i),
-            }
-        }
-    }
-
-    fn tick_drill(&mut self, world: &mut World, i: usize) {
-        {
-            let m = &mut self.machines[i];
-            if let (State::Drill { work, buffer, depth, status }, Function::Drill { bore, .. }) = (&mut m.state, &m.function) {
-                drill_dig(world, &self.occupied, &self.rates, bore, work, buffer, depth, status);
-            }
-        }
-        if self.machines[i].output.is_some() {
-            let item = match &self.machines[i].state {
-                State::Drill { buffer, .. } => peek_item(buffer, self.rates.stack, |&m| Some(m)),
-                _ => None,
+        let rates = &self.rates;
+        let mut order: Vec<usize> = (0..self.machines.len()).collect();
+        if let Some((focus, _)) = budget {
+            let priority = |index: usize| {
+                let machine = &self.machines[index];
+                let distance = machine.placement.origin.distance_squared(focus) as f64 * (rates.voxel_m * rates.voxel_m / 16.0) as f64;
+                let age = tick.saturating_sub(machine.last_served) as f64;
+                distance - age * age
             };
-            if let Some(item) = item {
-                if self.offer(i, item) {
-                    if let State::Drill { buffer, .. } = &mut self.machines[i].state {
-                        buffer.drain(..item.count as usize);
+            order.sort_by(|&a, &b| priority(a).total_cmp(&priority(b)).then_with(|| a.cmp(&b)));
+        }
+        let mut processed = 0;
+        for index in order {
+            if let Some((_, budget)) = budget {
+                if processed >= budget.max_machines || budget.max_ms <= 0.0 ||
+                    (processed > 0 && started.elapsed().as_secs_f32() * 1000.0 >= budget.max_ms) {
+                    break;
+                }
+            }
+            let machine = &mut self.machines[index];
+            machine.last_served = tick;
+            processed += 1;
+            match (&mut machine.state, machine.function.as_ref()) {
+                (State::Drill { work, buffer, depth, front, layer, status }, Function::Drill { bore, port }) => {
+                    drill_dig(world, &self.occupied, machine.id, rates, bore, work, buffer, depth, front, layer, status);
+                    emit(world, port, buffer.len(), |_| buffer.pop_front());
+                }
+                (State::Conveyor { progress }, Function::Conveyor { moves }) => {
+                    *progress += rates.belt_steps;
+                    while *progress >= 1.0 {
+                        *progress -= 1.0;
+                        for &(from, to) in moves {
+                            let m = world.get(from);
+                            if world.materials().is_granular(m) && world.get(to) == AIR {
+                                world.set(to, m);
+                                world.set(from, AIR);
+                            }
+                        }
                     }
                 }
-            }
-            return;
-        }
-        let m = &mut self.machines[i];
-        if let (State::Drill { buffer, .. }, Function::Drill { port, .. }) = (&mut m.state, &m.function) {
-            for &c in port {
-                let Some(&mat) = buffer.front() else { break };
-                if world.get(c) == AIR {
-                    world.set(c, mat);
-                    buffer.pop_front();
-                }
-            }
-        }
-    }
-
-    /// Belt step: hand the end item to the sink (or spill it off an open end), advance items by
-    /// one cell, pick up loose voxels that fell onto the ride line, then redraw items as carried
-    /// voxels.
-    fn tick_belt(&mut self, world: &mut World, i: usize) {
-        let last = match &self.machines[i].state {
-            State::Conveyor { items } => items.last().copied().flatten(),
-            _ => None,
-        };
-        if let Some(item) = last {
-            let remaining = if self.machines[i].output.is_some() {
-                if self.offer(i, item) { 0 } else { item.count }
-            } else {
-                let spec = self.machines[i].placement.belt.expect("conveyor has a belt spec");
-                spill(world, spec.end + spec.end_dir * 1.5, item)
-            };
-            if let State::Conveyor { items } = &mut self.machines[i].state {
-                let slot = items.last_mut().expect("belt has cells");
-                *slot = (remaining > 0).then_some(Item { material: item.material, count: remaining });
-            }
-        }
-        let stack = self.rates.stack;
-        let m = &mut self.machines[i];
-        let (State::Conveyor { items }, Function::Conveyor { path }) = (&mut m.state, &m.function) else { return };
-        for k in (0..items.len().saturating_sub(1)).rev() {
-            if items[k].is_some() && items[k + 1].is_none() {
-                items[k + 1] = items[k].take();
-            }
-        }
-        for (k, &c) in path.iter().enumerate() {
-            let here = world.get(c);
-            if world.materials().is_granular(here) {
-                let fits = match &mut items[k] {
-                    slot @ None => {
-                        *slot = Some(Item { material: here, count: 1 });
-                        true
-                    }
-                    Some(it) if it.material == here && it.count < stack => {
-                        it.count += 1;
-                        true
-                    }
-                    _ => false,
-                };
-                if !fits {
-                    continue;
-                }
-                world.set(c, AIR);
-            }
-            let shown = world.get(c);
-            if shown == AIR || world.materials().get(shown).state == MaterialState::Carried {
-                let want = items[k].map(|it| world.materials().carried(it.material)).unwrap_or(AIR);
-                world.set(c, want);
-            }
-        }
-    }
-
-    fn tick_elevator(&mut self, world: &mut World, i: usize) {
-        let tick = self.tick;
-        if self.machines[i].output.is_some() {
-            let item = match &self.machines[i].state {
-                State::Elevator { queue } => {
-                    peek_item(queue, self.rates.stack, |&(m, ready)| (ready <= tick).then_some(m))
-                }
-                _ => None,
-            };
-            if let Some(item) = item {
-                if self.offer(i, item) {
-                    if let State::Elevator { queue } = &mut self.machines[i].state {
-                        queue.drain(..item.count as usize);
+                (State::Elevator { queue }, Function::Elevator { intake, port, travel_ticks, capacity }) => {
+                    let ready = queue.iter().take_while(|&&(_, at)| at <= tick).count();
+                    emit(world, port, ready, |_| queue.pop_front().map(|(m, _)| m));
+                    let mut taken = 0;
+                    for &c in intake {
+                        if queue.len() >= *capacity || taken >= rates.suction_per_tick {
+                            break;
+                        }
+                        let mat = world.get(c);
+                        if world.materials().is_granular(mat) {
+                            world.set(c, AIR);
+                            queue.push_back((mat, tick + travel_ticks));
+                            taken += 1;
+                        }
                     }
                 }
-            }
-        }
-        let suction = self.rates.suction_per_tick;
-        let linked = self.machines[i].output.is_some();
-        let m = &mut self.machines[i];
-        let (State::Elevator { queue }, Function::Elevator { intake, port, travel_ticks, capacity }) = (&mut m.state, &m.function)
-        else {
-            return;
-        };
-        if !linked {
-            for &c in port {
-                match queue.front() {
-                    Some(&(mat, ready)) if ready <= tick && world.get(c) == AIR => {
-                        world.set(c, mat);
-                        queue.pop_front();
+                (State::Hopper { contents, total }, Function::Hopper { intake }) => {
+                    for &c in intake {
+                        if *total >= rates.hopper_capacity {
+                            break;
+                        }
+                        let mat = world.get(c);
+                        if world.materials().is_granular(mat) {
+                            world.set(c, AIR);
+                            *contents.entry(mat).or_insert(0) += 1;
+                            *total += 1;
+                        }
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
-        let mut taken = 0;
-        for &c in intake {
-            if queue.len() >= *capacity || taken >= suction {
-                break;
-            }
-            let mat = world.get(c);
-            if world.materials().is_granular(mat) {
-                world.set(c, AIR);
-                queue.push_back((mat, tick + travel_ticks));
-                taken += 1;
-            }
-        }
-    }
-
-    fn tick_hopper(&mut self, world: &mut World, i: usize) {
-        let capacity = self.rates.hopper_capacity;
-        let m = &mut self.machines[i];
-        let (State::Hopper { contents, total }, Function::Hopper { intake }) = (&mut m.state, &m.function) else { return };
-        for &c in intake {
-            if *total >= capacity {
-                break;
-            }
-            let mat = world.get(c);
-            if world.materials().is_granular(mat) {
-                world.set(c, AIR);
-                *contents.entry(mat).or_insert(0) += 1;
-                *total += 1;
-            }
-        }
+        self.stats = MachineStats { processed, deferred: self.machines.len() - processed, tick_ms: started.elapsed().as_secs_f32() * 1000.0 };
     }
 }
 
-/// Throws an item off an open belt end as loose voxels into empty cells around `at`, nearest
-/// first; the granular automaton lets them fall and pile up. Returns the voxels that didn't fit.
-fn spill(world: &mut World, at: Vec3, item: Item) -> u32 {
-    let centre = at.floor().as_ivec3();
-    let mut left = item.count;
-    for r in 0..=2 {
-        for z in -r..=r {
-            for y in -r..=r {
-                for x in -r..=r {
-                    let o = IVec3::new(x, y, z);
-                    if left == 0 {
-                        return 0;
-                    }
-                    if o.abs().max_element() != r {
-                        continue;
-                    }
-                    if world.get(centre + o) == AIR && world.set(centre + o, item.material) {
-                        left -= 1;
-                    }
-                }
-            }
+/// Drops up to `available` voxels from `next` into empty port cells.
+fn emit(world: &mut World, port: &[IVec3], available: usize, mut next: impl FnMut(usize) -> Option<MaterialId>) {
+    let mut left = available;
+    for &c in port {
+        if left == 0 {
+            break;
         }
+        if world.get(c) != AIR {
+            continue;
+        }
+        let Some(m) = next(left) else { break };
+        world.set(c, m);
+        left -= 1;
     }
-    left
 }
 
-/// Drill rig dig step: suck loose matter from the shallowest occupied layer of the bore,
-/// otherwise grind the rock there.
+/// Elevator shaft height in whole blocks.
+fn elevator_blocks(length_m: f32) -> i32 {
+    ((length_m / BLOCK_M).round() as i32).max(2)
+}
+
+/// Drill rig dig step: suck loose matter or grind rock at the current digging front.
+/// Matter falling into the cleared shaft reaches this front through ordinary gravity.
 #[allow(clippy::too_many_arguments)]
 fn drill_dig(
     world: &mut World,
-    occupied: &HashMap<IVec3, u32>,
+    occupied: &Occupancy,
+    owner: u32,
     rates: &Rates,
-    bore: &[Vec<IVec3>],
+    bore: &DrillBore,
     work: &mut f32,
     buffer: &mut VecDeque<MaterialId>,
     depth: &mut usize,
+    front: &mut usize,
+    layer: &mut Vec<IVec3>,
     status: &mut DrillStatus,
 ) {
     *status = DrillStatus::Bottom;
-    'layers: for (d, layer) in bore.iter().enumerate() {
+    'layers: while *front < bore.layers {
+        if layer.is_empty() {
+            *layer = bore.layer(*front, rates.voxel_m);
+        }
         let mut any = false;
         let mut sucked = 0;
         let mut rock: Vec<IVec3> = Vec::new();
-        for &c in layer {
-            if occupied.contains_key(&c) {
+        for &c in layer.iter() {
+            if let Some(&id) = occupied.get(&c) {
+                if id == owner {
+                    continue;
+                }
                 break 'layers;
             }
             let m = world.get(c);
@@ -1076,9 +1096,11 @@ fn drill_dig(
             }
         }
         if !any {
+            *front += 1;
+            layer.clear();
             continue;
         }
-        *depth = d + 1;
+        *depth = *front + 1;
         *status = if buffer.len() >= rates.drill_buffer { DrillStatus::Backed } else { DrillStatus::Drilling };
         if !rock.is_empty() {
             *work += rates.drill_work_per_tick;

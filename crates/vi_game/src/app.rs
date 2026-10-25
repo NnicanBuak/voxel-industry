@@ -21,7 +21,8 @@ use crate::tools::Tool;
 /// Mouse look sensitivity, radians per pixel.
 const MOUSE_SENSITIVITY: f32 = 0.0022;
 
-pub fn run(game: Game) -> Result<()> {
+pub fn run(mut game: Game) -> Result<()> {
+    game.start_background_simulation()?;
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
@@ -77,7 +78,7 @@ impl Gfx {
             .with_title("Voxel Industry")
             .with_inner_size(LogicalSize::new(1600.0, 900.0));
         let window = Arc::new(event_loop.create_window(attributes)?);
-        let instance = Gpu::default_instance();
+        let instance = game.graphics_backend.instance();
         let surface = instance.create_surface(window.clone())?;
         let gpu = pollster::block_on(Gpu::new(instance, Some(&surface)))?;
 
@@ -96,7 +97,7 @@ impl Gfx {
         };
         surface.configure(&gpu.device, &config);
 
-        let renderer = VoxelRenderer::new(&gpu.device, format, &game.world);
+        let renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
@@ -220,12 +221,15 @@ impl App {
         };
         self.mouse_delta = Vec2::ZERO;
         let input = FrameInput { movement, primary: self.grabbed && self.primary, secondary: self.grabbed && self.secondary };
-        self.game.update(dt, &input);
+        if let Err(error) = self.game.update(dt, &input) {
+            self.error = Some(error);
+            return;
+        }
 
         let Some(gfx) = &mut self.gfx else { return };
         gfx.renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
         if self.show_active {
-            gfx.renderer.set_flagged_chunks(&gfx.gpu.queue, self.game.sim.active_chunks().iter().copied());
+            gfx.renderer.set_flagged_chunks(&gfx.gpu.queue, self.game.active_sim_chunks().iter().copied());
         }
 
         let frame = match gfx.surface.get_current_texture() {
@@ -245,7 +249,8 @@ impl App {
         let mut encoder = gfx.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let camera = self.game.camera();
         let scene = self.game.scene_params(self.show_active);
-        gfx.renderer.render(&gfx.gpu.queue, &mut encoder, &view, size, &camera, &scene);
+        gfx.renderer.set_objects(&gfx.gpu.device, &gfx.gpu.queue, &self.game.object_instances());
+        gfx.renderer.render(&gfx.gpu.device, &gfx.gpu.queue, &mut encoder, &view, size, &camera, &scene);
 
         // UI pass.
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
@@ -384,7 +389,11 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.error.is_some() {
+            event_loop.exit();
+            return;
+        }
         if let Some(gfx) = &self.gfx {
             gfx.window.request_redraw();
         }

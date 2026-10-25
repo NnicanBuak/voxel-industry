@@ -11,7 +11,6 @@ use vi_world::World;
 /// Physical constants in metres/seconds; converted to voxels internally.
 #[derive(Clone, Copy, Debug)]
 pub struct PlayerConfig {
-    pub voxel_size_m: f32,
     /// Lunar surface gravity, m/s².
     pub gravity: f32,
     pub walk_speed: f32,
@@ -31,7 +30,6 @@ pub struct PlayerConfig {
 impl Default for PlayerConfig {
     fn default() -> Self {
         Self {
-            voxel_size_m: 0.5,
             gravity: 1.62,
             walk_speed: 4.5,
             sprint_multiplier: 2.2,
@@ -74,6 +72,8 @@ pub struct Player {
 
 /// Largest move per collision substep, voxels.
 const MAX_SUBSTEP: f32 = 0.35;
+/// Submillimetre separation avoids re-entering a contact through f32 rounding at world scale.
+const CONTACT_SKIN: f32 = 0.01;
 
 impl Player {
     pub fn new(feet: Vec3, heading: Vec3, config: PlayerConfig) -> Self {
@@ -81,7 +81,7 @@ impl Player {
     }
 
     fn vox(&self, metres: f32) -> f32 {
-        metres / self.config.voxel_size_m
+        metres * vi_core::units::VOXELS_PER_METRE
     }
 
     /// Unit vector away from the moon centre at the player's position.
@@ -179,25 +179,27 @@ impl Player {
         for _ in 0..4 {
             let mut any = false;
             for (i, offset) in self.sphere_offsets().into_iter().enumerate() {
-                let centre = self.feet + up * offset;
+                let mut centre = self.feet + up * offset;
                 let lo = (centre - Vec3::splat(r)).floor().as_ivec3();
                 let hi = (centre + Vec3::splat(r)).floor().as_ivec3();
                 for z in lo.z..=hi.z {
                     for y in lo.y..=hi.y {
                         for x in lo.x..=hi.x {
                             let cell = IVec3::new(x, y, z);
-                            if world.get(cell) == AIR {
-                                continue;
-                            }
                             let min = cell.as_vec3();
                             let closest = centre.clamp(min, min + Vec3::ONE);
                             let d = centre - closest;
-                            let dist = d.length();
-                            if dist >= r {
+                            let dist2 = d.length_squared();
+                            if dist2 >= r * r || world.get(cell) == AIR {
                                 continue;
                             }
+                            let dist = dist2.sqrt();
                             let n = if dist > 1e-5 { d / dist } else { up };
-                            self.feet += n * (r - dist);
+                            let correction = n * (r - dist + CONTACT_SKIN);
+                            self.feet += correction;
+                            // Later contacts must use the corrected sphere centre. At fine
+                            // voxel scales dozens of contacts otherwise push the body repeatedly.
+                            centre += correction;
                             let into = self.velocity.dot(n);
                             if into < 0.0 {
                                 self.velocity -= n * into;
@@ -230,11 +232,8 @@ impl Player {
                 for y in lo.y..=hi.y {
                     for x in lo.x..=hi.x {
                         let cell = IVec3::new(x, y, z);
-                        if world.get(cell) == AIR {
-                            continue;
-                        }
                         let min = cell.as_vec3();
-                        if (centre - centre.clamp(min, min + Vec3::ONE)).length_squared() < r * r {
+                        if (centre - centre.clamp(min, min + Vec3::ONE)).length_squared() < r * r && world.get(cell) != AIR {
                             return true;
                         }
                     }
@@ -252,7 +251,7 @@ mod tests {
 
     #[test]
     fn falls_onto_surface_and_stands() {
-        let world = small_world(96);
+        let world = small_world(640);
         let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
         let surface = world.generator().surface_radius(dir);
         let start = world.center() + dir * (surface + 12.0);
@@ -268,7 +267,7 @@ mod tests {
 
     #[test]
     fn positive_mouse_x_turns_towards_screen_right() {
-        let world = small_world(96);
+        let world = small_world(640);
         let start = world.center() + Vec3::Y * 200.0;
         let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
         player.noclip = true;
@@ -279,7 +278,7 @@ mod tests {
 
     #[test]
     fn walks_without_sinking() {
-        let world = small_world(96);
+        let world = small_world(640);
         let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
         let start = world.center() + dir * (world.generator().surface_radius(dir) + 6.0);
         let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());

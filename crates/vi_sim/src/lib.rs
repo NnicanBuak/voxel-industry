@@ -1,13 +1,12 @@
 //! Granular cellular automaton with radial gravity.
 //!
-//! Each tick every active chunk is processed in eight checkerboard passes (chunk coordinate
-//! parity). A voxel moves at most one cell per tick, so chunks of equal parity never touch the
-//! same voxels and run in parallel. Moves that cross into a neighbour chunk are deferred and
-//! applied serially after the pass. Chunks without movement fall asleep after a few ticks.
+//! Active 8³ bricks are processed in parallel batches of chunks with matching coordinate
+//! parity. Cross-chunk moves are applied after each batch. Activity and sleep timers are
+//! sparse; a budgeted step prioritizes nearby work while aging deferred work to avoid starvation.
 
 mod gravity;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
 
@@ -19,7 +18,7 @@ use vi_world::{Brick, Chunk, World, CHUNK_SIZE};
 
 pub use gravity::{FallCandidates, GravityTable, NEIGHBORS};
 
-/// Ticks without movement before a chunk sleeps.
+/// Processed ticks without movement before a brick sleeps.
 pub const SLEEP_TICKS: u8 = 10;
 const BRICK: i32 = 8;
 const BRICKS_PER_AXIS: i32 = CHUNK_SIZE / BRICK;
@@ -28,8 +27,25 @@ const BRICKS_PER_AXIS: i32 = CHUNK_SIZE / BRICK;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SimStats {
     pub active_chunks: usize,
+    pub active_bricks: usize,
+    pub processed_bricks: usize,
+    pub deferred_bricks: usize,
+    pub budget_exhausted: bool,
     pub moves: u64,
     pub tick_ms: f32,
+}
+
+/// Work and wall-clock limits for one step. A running parallel batch is always completed.
+#[derive(Clone, Copy, Debug)]
+pub struct SimBudget {
+    pub max_bricks: usize,
+    pub max_ms: f32,
+}
+
+impl Default for SimBudget {
+    fn default() -> Self {
+        Self { max_bricks: 4096, max_ms: 12.0 }
+    }
 }
 
 /// Material properties flattened into arrays for the hot loop.
@@ -70,20 +86,59 @@ struct Move {
 #[derive(Default)]
 struct Outcome {
     moves: u32,
-    has_granular: bool,
-    /// Bit `(dx+1) + 3(dy+1) + 9(dz+1)` set for each neighbour chunk to wake.
-    wake: u32,
+    has_granular: u64,
+    /// Brick masks for neighbour chunks, indexed by `(dx+1) + 3(dy+1) + 9(dz+1)`.
+    wake: [u64; 27],
     dirty: u64,
     deferred: Vec<Move>,
     /// In-chunk cells on a chunk face that turned into air.
     exposed: Vec<IVec3>,
 }
 
+struct Activity {
+    ttl: [u8; 64],
+    mask: u64,
+    last_step: u64,
+    cursor: u32,
+}
+
+impl Activity {
+    fn new(tick: u64) -> Self {
+        Self { ttl: [0; 64], mask: 0, last_step: tick, cursor: 0 }
+    }
+
+    fn wake(&mut self, mut bricks: u64) {
+        self.mask |= bricks;
+        while bricks != 0 {
+            let b = bricks.trailing_zeros() as usize;
+            bricks &= bricks - 1;
+            self.ttl[b] = SLEEP_TICKS;
+        }
+    }
+
+    fn select(&mut self, limit: usize) -> u64 {
+        let mut rotated = self.mask.rotate_right(self.cursor);
+        let mut selected = 0u64;
+        for _ in 0..limit.min(rotated.count_ones() as usize) {
+            let b = rotated.trailing_zeros();
+            rotated &= rotated - 1;
+            let original = (b + self.cursor) % 64;
+            selected |= 1u64 << original;
+        }
+        if selected != 0 {
+            // Resume after the final selected brick, including wraparound.
+            let last = 63 - selected.rotate_right(self.cursor).leading_zeros();
+            self.cursor = (last + self.cursor + 1) % 64;
+        }
+        selected
+    }
+}
+
 /// Simulation state: which chunks are awake and the shared lookup tables.
 pub struct GranularSim {
     gravity: GravityTable,
     props: Props,
-    ttl: Vec<u8>,
+    activity: HashMap<u32, Activity>,
     active: Vec<u32>,
     tick: u64,
     pub stats: SimStats,
@@ -94,7 +149,7 @@ impl GranularSim {
         Self {
             gravity: GravityTable::new(64),
             props: Props::new(world.materials()),
-            ttl: vec![0; world.chunk_count()],
+            activity: HashMap::new(),
             active: Vec::new(),
             tick: 0,
             stats: SimStats::default(),
@@ -110,58 +165,113 @@ impl GranularSim {
         self.tick
     }
 
-    fn wake(&mut self, index: usize) {
-        if self.ttl[index] == 0 {
-            self.active.push(index as u32);
-        }
-        self.ttl[index] = SLEEP_TICKS;
+    fn wake(&mut self, index: u32, bricks: u64) {
+        let activity = self.activity.entry(index).or_insert_with(|| {
+            self.active.push(index);
+            Activity::new(self.tick)
+        });
+        activity.wake(bricks);
     }
 
     /// Advances the automaton by one tick.
     pub fn step(&mut self, world: &mut World) {
+        self.advance(world, None);
+    }
+
+    /// Advances a bounded amount of work around `focus` (world voxel coordinates).
+    /// Deferred bricks keep their sleep timers and receive increasing scheduling priority.
+    pub fn step_budgeted(&mut self, world: &mut World, focus: Vec3, budget: SimBudget) {
+        self.advance(world, Some((focus, budget)));
+    }
+
+    fn advance(&mut self, world: &mut World, budget: Option<(Vec3, SimBudget)>) {
         let started = Instant::now();
-        for index in world.drain_wake() {
-            self.wake(index as usize);
+        for (index, mask) in world.drain_wake_bricks() {
+            self.wake(index, mask);
         }
         // Sorted so results don't depend on wake order (keeps runs reproducible).
         self.active.sort_unstable();
         self.active.dedup();
 
-        let mut groups: [Vec<u32>; 8] = Default::default();
-        for &index in &self.active {
+        let mut ordered = self.active.clone();
+        let requested_bricks: usize = ordered.iter().map(|i| self.activity[i].mask.count_ones() as usize).sum();
+        if let Some((focus, _)) = budget {
+            let priority = |index: u32| {
+                let center = (world.chunk_coord(index as usize).as_vec3() + Vec3::splat(0.5)) * CHUNK_SIZE as f32;
+                let distance = center.distance_squared(focus) as f64 / (CHUNK_SIZE * CHUNK_SIZE) as f64;
+                let age = self.tick.saturating_sub(self.activity[&index].last_step) as f64;
+                distance - age * age
+            };
+            ordered.sort_by(|a, b| priority(*a).total_cmp(&priority(*b)).then_with(|| a.cmp(b)));
+        }
+        let mut groups: [VecDeque<(usize, u32)>; 8] = Default::default();
+        for (rank, &index) in ordered.iter().enumerate() {
             let c = world.chunk_coord(index as usize);
             let parity = (c.x & 1) | ((c.y & 1) << 1) | ((c.z & 1) << 2);
-            groups[parity as usize].push(index);
+            let rank = if budget.is_some() { rank } else { parity as usize };
+            groups[parity as usize].push_back((rank, index));
         }
 
         let mut total_moves = 0u64;
-        let mut processed: Vec<(u32, u32, bool)> = Vec::with_capacity(self.active.len());
-        let mut to_wake: Vec<usize> = Vec::new();
-        for group in &groups {
-            if group.is_empty() {
-                continue;
+        let mut processed_bricks = 0;
+        let mut to_wake = Vec::new();
+        let mut incoming: HashMap<u32, Vec<IVec3>> = HashMap::new();
+        let max_ms = budget.map_or(f32::INFINITY, |(_, b)| b.max_ms.max(0.0));
+        let mut remaining = if max_ms > 0.0 { budget.map_or(usize::MAX, |(_, b)| b.max_bricks) } else { 0 };
+        // Smaller batches keep deadline overshoot bounded while still filling worker threads.
+        let batch_chunks = if budget.is_some() { 12 } else { usize::MAX };
+        loop {
+            if remaining == 0 || (processed_bricks > 0 && started.elapsed().as_secs_f32() * 1000.0 >= max_ms) {
+                break;
             }
-            let mut taken: Vec<(u32, Chunk)> = group.iter().map(|&i| (i, world.take_chunk(i as usize))).collect();
+            let Some(group) = groups.iter_mut().filter(|g| !g.is_empty()).min_by_key(|g| g[0].0) else { break };
+            let mut taken = Vec::new();
+            for _ in 0..batch_chunks.min(group.len()) {
+                if remaining == 0 {
+                    break;
+                }
+                let (_, i) = group.pop_front().expect("nonempty group");
+                let activity = self.activity.get_mut(&i).expect("awake chunk");
+                let mask = activity.select(remaining);
+                let count = mask.count_ones() as usize;
+                remaining -= count;
+                processed_bricks += count;
+                activity.last_step = self.tick;
+                taken.push((i, mask, world.take_chunk(i as usize), incoming.remove(&i).unwrap_or_default()));
+            }
             let world_ref: &World = world;
             let outcomes: Vec<Outcome> = taken
                 .par_iter_mut()
-                .map(|(index, chunk)| self.simulate_chunk(world_ref, *index as usize, chunk))
+                .map(|(index, mask, chunk, moved)| self.simulate_chunk(world_ref, *index as usize, *mask, chunk, moved))
                 .collect();
 
-            for ((index, chunk), outcome) in taken.into_iter().zip(outcomes) {
-                let index = index as usize;
-                world.put_chunk(index, chunk);
-                world.mark_dirty(index, outcome.dirty);
+            for ((index, mask, chunk, _), outcome) in taken.into_iter().zip(outcomes) {
+                world.put_chunk(index as usize, chunk);
+                world.mark_dirty(index as usize, outcome.dirty);
+                if outcome.dirty != 0 { world.mark_modified(index as usize); }
                 total_moves += outcome.moves as u64;
-                processed.push((index as u32, outcome.moves, outcome.has_granular));
-                if outcome.wake != 0 {
-                    let c = world.chunk_coord(index);
-                    for bit in 0..27 {
-                        if outcome.wake & (1 << bit) != 0 {
-                            let offset = IVec3::new(bit % 3 - 1, (bit / 3) % 3 - 1, bit / 9 - 1);
-                            if let Some(n) = world.chunk_index(c + offset) {
-                                to_wake.push(n);
-                            }
+                let activity = self.activity.get_mut(&index).expect("processed chunk");
+                for b in 0..64 {
+                    let bit = 1u64 << b;
+                    if mask & bit == 0 {
+                        continue;
+                    }
+                    activity.ttl[b] = if outcome.has_granular & bit == 0 {
+                        0
+                    } else {
+                        activity.ttl[b].saturating_sub(1)
+                    };
+                    if activity.ttl[b] == 0 {
+                        activity.mask &= !bit;
+                    }
+                }
+                let c = world.chunk_coord(index as usize);
+                for (bit, &mask) in outcome.wake.iter().enumerate() {
+                    if mask != 0 {
+                        let bit = bit as i32;
+                        let offset = IVec3::new(bit % 3 - 1, (bit / 3) % 3 - 1, bit / 9 - 1);
+                        if let Some(n) = world.chunk_index(c + offset) {
+                            to_wake.push((n as u32, mask));
                         }
                     }
                 }
@@ -172,42 +282,42 @@ impl GranularSim {
                     if world.get(mv.from) == mv.material && world.get(mv.to) == mv.displaced {
                         world.set(mv.to, mv.material);
                         world.set(mv.from, mv.displaced);
+                        let to_index = world.chunk_index(World::chunk_of(mv.to)).expect("move in bounds") as u32;
+                        incoming.entry(to_index).or_default().push(mv.to & IVec3::splat(CHUNK_SIZE - 1));
+                    } else {
+                        total_moves -= 1;
                     }
                 }
             }
         }
 
-        for (index, moves, has_granular) in processed {
-            let ttl = &mut self.ttl[index as usize];
-            if moves > 0 {
-                *ttl = SLEEP_TICKS;
-            } else if !has_granular {
-                *ttl = 0;
-            } else {
-                *ttl = ttl.saturating_sub(1);
-            }
+        for (index, mask) in to_wake {
+            self.wake(index, mask);
         }
-        for index in to_wake {
-            self.wake(index);
+        for (index, mask) in world.drain_wake_bricks() {
+            self.wake(index, mask);
         }
-        for index in world.drain_wake() {
-            self.wake(index as usize);
-        }
-        let ttl = &self.ttl;
-        self.active.retain(|&i| ttl[i as usize] > 0);
+        self.activity.retain(|_, a| a.mask != 0);
+        self.active.retain(|i| self.activity.contains_key(i));
+        let active_bricks = self.activity.values().map(|a| a.mask.count_ones() as usize).sum();
+        let deferred_bricks = requested_bricks.saturating_sub(processed_bricks);
 
         self.tick += 1;
         self.stats = SimStats {
             active_chunks: self.active.len(),
+            active_bricks,
+            processed_bricks,
+            deferred_bricks,
+            budget_exhausted: deferred_bricks > 0,
             moves: total_moves,
             tick_ms: started.elapsed().as_secs_f32() * 1000.0,
         };
     }
 
-    fn simulate_chunk(&self, world: &World, index: usize, chunk: &mut Chunk) -> Outcome {
+    fn simulate_chunk(&self, world: &World, index: usize, mask: u64, chunk: &mut Chunk, incoming: &[IVec3]) -> Outcome {
         let mut out = Outcome::default();
         match chunk {
-            Chunk::Procedural => return out,
+            Chunk::Procedural | Chunk::Coarse(_) => return out,
             Chunk::Uniform(m) if !self.props.granular[*m as usize] => return out,
             _ => {}
         }
@@ -239,17 +349,23 @@ impl GranularSim {
             pending: FastSet::default(),
             out: &mut out,
         };
+        for &cell in incoming {
+            ctx.mark_moved(cell);
+        }
 
         for &bz in &bz_order {
             for &by in &by_order {
                 for &bx in &bx_order {
+                    if mask & (1u64 << (bx + by * 4 + bz * 16)) == 0 {
+                        continue;
+                    }
                     let skip = match &*chunk {
                         Chunk::Uniform(m) => !ctx.sim.props.granular[*m as usize],
                         Chunk::Bricked(bricks) => match &bricks[(bx + by * 4 + bz * 16) as usize] {
                             Brick::Uniform(m) => !ctx.sim.props.granular[*m as usize],
                             Brick::Dense(_) => false,
                         },
-                        Chunk::Procedural => true,
+                        Chunk::Procedural | Chunk::Coarse(_) => true,
                     };
                     if skip {
                         continue;
@@ -345,16 +461,21 @@ impl ChunkCtx<'_> {
         self.moved[i >> 6] |= 1 << (i & 63);
     }
 
-    /// Records which neighbour chunks a change at local `l` can affect.
+    /// Records the brick containing a change and the touching neighbour bricks.
     #[inline]
     fn touch(&mut self, l: IVec3) {
-        let m = CHUNK_SIZE - 1;
-        let lo = IVec3::select(l.cmpeq(IVec3::ZERO), IVec3::NEG_ONE, IVec3::ZERO);
-        let hi = IVec3::select(l.cmpeq(IVec3::splat(m)), IVec3::ONE, IVec3::ZERO);
+        let local = l & IVec3::splat(BRICK - 1);
+        let lo = IVec3::select(local.cmpeq(IVec3::ZERO), IVec3::NEG_ONE, IVec3::ZERO);
+        let hi = IVec3::select(local.cmpeq(IVec3::splat(BRICK - 1)), IVec3::ONE, IVec3::ZERO);
+        let brick = IVec3::new(l.x / BRICK, l.y / BRICK, l.z / BRICK);
         for dz in lo.z..=hi.z {
             for dy in lo.y..=hi.y {
                 for dx in lo.x..=hi.x {
-                    self.out.wake |= 1 << ((dx + 1) + 3 * (dy + 1) + 9 * (dz + 1));
+                    let b = brick + IVec3::new(dx, dy, dz);
+                    let c = IVec3::new(b.x.div_euclid(4), b.y.div_euclid(4), b.z.div_euclid(4));
+                    let local = b & IVec3::splat(3);
+                    let neighbour = ((c.x + 1) + 3 * (c.y + 1) + 9 * (c.z + 1)) as usize;
+                    self.out.wake[neighbour] |= 1u64 << (local.x + 4 * local.y + 16 * local.z);
                 }
             }
         }
@@ -370,7 +491,7 @@ impl ChunkCtx<'_> {
         if !props.granular[m as usize] {
             return;
         }
-        self.out.has_granular = true;
+        self.out.has_granular |= 1u64 << vi_world::chunk::brick_index(l.x, l.y, l.z);
         if self.is_moved(l) {
             return;
         }

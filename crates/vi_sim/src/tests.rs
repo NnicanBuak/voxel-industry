@@ -44,6 +44,11 @@ fn run(world: &mut World, sim: &mut GranularSim, ticks: u32) {
     }
 }
 
+fn sky_point(world: &World) -> IVec3 {
+    let c = world.center().as_ivec3();
+    IVec3::new(c.x - 44, world.size_voxels() - 28, c.z + 4)
+}
+
 #[test]
 fn falling_blob_conserves_mass_and_settles_lower() {
     let mut world = small_world(96);
@@ -119,4 +124,143 @@ fn undisturbed_world_stays_asleep() {
     let mut sim = GranularSim::new(&world);
     run(&mut world, &mut sim, 5);
     assert_eq!(sim.active_chunks().len(), 0);
+}
+
+#[test]
+fn a_voxel_edit_wakes_only_touching_bricks() {
+    let mut world = small_world(96);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let origin = IVec3::new(96, 224, 128);
+    world.set(origin + IVec3::splat(4), sand);
+    let wakes = world.drain_wake_bricks();
+    assert_eq!(wakes, vec![(world.chunk_index(World::chunk_of(origin)).unwrap() as u32, 1)]);
+
+    world.set(origin + IVec3::splat(7), sand);
+    let wakes = world.drain_wake_bricks();
+    let expected = [0, 1, 4, 5, 16, 17, 20, 21].into_iter().fold(0u64, |mask, b| mask | (1 << b));
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].1, expected, "brick corner must wake all touching neighbours");
+
+    world.set(origin + IVec3::splat(31), sand);
+    let wakes = world.drain_wake_bricks();
+    assert_eq!(wakes.len(), 8, "chunk corner must reach eight chunks");
+    assert!(wakes.iter().all(|(_, mask)| mask.count_ones() == 1));
+}
+
+#[test]
+fn a_budget_prioritizes_nearby_work_and_eventually_serves_distant_work() {
+    let mut world = small_world(96);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let near = sky_point(&world);
+    let far = near + IVec3::X * 96;
+    world.set(near, sand);
+    world.set(far, sand);
+    let mut sim = GranularSim::new(&world);
+    let budget = SimBudget { max_bricks: 1, max_ms: f32::INFINITY };
+    sim.step_budgeted(&mut world, near.as_vec3(), budget);
+    assert_eq!(world.get(near), AIR, "nearby grain should move first");
+    assert_eq!(world.get(far), sand, "distant grain should initially wait");
+    assert_eq!(sim.stats.processed_bricks, 1);
+    assert_eq!(sim.stats.deferred_bricks, 1);
+    assert!(sim.stats.budget_exhausted);
+
+    for _ in 0..30 {
+        sim.step_budgeted(&mut world, near.as_vec3(), budget);
+        assert!(sim.stats.processed_bricks <= 1);
+        if world.get(far) == AIR {
+            return;
+        }
+    }
+    panic!("distant work starved despite increasing age");
+}
+
+#[test]
+fn deferred_bricks_keep_their_sleep_timers() {
+    let mut world = small_world(96);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let p = sky_point(&world);
+    world.set(p, sand);
+    let mut sim = GranularSim::new(&world);
+    for tick in 0..SLEEP_TICKS * 2 {
+        sim.step_budgeted(&mut world, p.as_vec3(), SimBudget { max_bricks: if tick % 2 == 0 { 0 } else { 64 }, max_ms: 0.0 });
+        assert_eq!(sim.stats.processed_bricks, 0);
+        assert_eq!(sim.stats.active_bricks, 1);
+        assert_eq!(sim.stats.deferred_bricks, 1);
+        assert_eq!(world.get(p), sand);
+    }
+    sim.step(&mut world);
+    assert_eq!(world.get(p), AIR, "deferred grain should still be awake");
+}
+
+#[test]
+fn removing_support_wakes_a_sleeping_grain_across_a_chunk_boundary() {
+    let mut world = small_world(96);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let hull = world.materials().require("machine_hull").unwrap();
+    let mut p = sky_point(&world);
+    p.y = p.y / 32 * 32;
+    for z in -2..=2 {
+        for x in -2..=2 {
+            world.set(p + IVec3::new(x, -1, z), hull);
+        }
+    }
+    // Isolate support waking from stochastic sideways rolling on the test platform.
+    for z in -1..=1 { for x in -1..=1 {
+        if x != 0 || z != 0 { world.set(p + IVec3::new(x, 0, z), hull); }
+    }}
+    world.set(p, sand);
+    let mut sim = GranularSim::new(&world);
+    run(&mut world, &mut sim, 2 * SLEEP_TICKS as u32);
+    assert!(sim.active_chunks().is_empty());
+    assert_eq!(world.get(p), sand);
+    world.set(p - IVec3::Y, AIR);
+    sim.step(&mut world);
+    assert_eq!(world.get(p), AIR);
+    assert_eq!(world.get(p - IVec3::Y), sand, "a grain must move only once even across chunk passes");
+}
+
+#[test]
+fn a_partial_budget_conserves_every_material() {
+    let mut world = small_world(96);
+    let cells = drop_blob(&mut world, 20.0, 5);
+    let center = cells[cells.len() / 2];
+    let before = census(&world, center, 40);
+    let mut sim = GranularSim::new(&world);
+    for _ in 0..180 {
+        sim.step_budgeted(&mut world, center.as_vec3(), SimBudget { max_bricks: 16, max_ms: f32::INFINITY });
+        assert!(sim.stats.processed_bricks <= 16);
+    }
+    assert_eq!(before, census(&world, center, 40));
+}
+
+#[test]
+fn selecting_partial_bricks_rotates_without_starvation() {
+    let mut activity = Activity::new(0);
+    activity.wake(u64::MAX);
+    let mut visited = 0;
+    for _ in 0..64 {
+        let selected = activity.select(1);
+        assert_eq!(selected.count_ones(), 1);
+        assert_eq!(selected & visited, 0, "a brick repeated before all others were served");
+        visited |= selected;
+    }
+    assert_eq!(visited, u64::MAX);
+}
+
+#[test]
+fn budgeted_results_match_across_worker_counts() {
+    let simulate = |threads| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let mut world = small_world(96);
+            let cells = drop_blob(&mut world, 12.0, 5);
+            let focus = cells[0];
+            let mut sim = GranularSim::new(&world);
+            for _ in 0..90 {
+                sim.step_budgeted(&mut world, focus.as_vec3(), SimBudget { max_bricks: 7, max_ms: f32::INFINITY });
+            }
+            census_cells(&world, focus, 30)
+        })
+    };
+    assert_eq!(simulate(1), simulate(8));
 }

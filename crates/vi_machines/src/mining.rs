@@ -1,4 +1,4 @@
-﻿use glam::{IVec3, Vec3};
+use glam::{IVec3, Vec3};
 use vi_core::noise::rand3;
 use vi_core::{MaterialId, MaterialState, AIR};
 use vi_world::World;

@@ -4,13 +4,14 @@ use anyhow::Result;
 use glam::{Vec2, Vec3};
 use vi_core::config::WorldConfig;
 use vi_core::MaterialRegistry;
-use vi_machines::{MachineKind, MachineSystem};
+use vi_machines::{MachineBudget, MachineKind, MachineSystem};
 use vi_physics::{Player, PlayerConfig, PlayerInput};
-use vi_render::{Camera, PreviewBox, SceneParams};
-use vi_sim::GranularSim;
+use vi_render::{Camera, GraphicsBackend, ObjectInstance, PreviewBox, SceneParams};
+use vi_sim::{GranularSim, SimBudget};
 use vi_world::{raycast, RayHit, World};
 
 use crate::scene::Spawn;
+use crate::sim_worker::{SimWorker, TickRequest};
 use crate::tools::{Tool, ToolInput, Toolbelt};
 
 /// Granular simulation and machine rate, ticks per second.
@@ -32,11 +33,12 @@ pub struct FrameInput {
 
 /// Window-independent game state shared by the interactive app and offscreen captures.
 pub struct Game {
-    pub config: WorldConfig,
+    pub graphics_backend: GraphicsBackend,
     pub materials: Arc<MaterialRegistry>,
     pub world: World,
     pub spawn: Spawn,
     pub sim: GranularSim,
+    pub sim_budget: Option<SimBudget>,
     pub machines: MachineSystem,
     pub player: Player,
     pub tools: Toolbelt,
@@ -52,13 +54,18 @@ pub struct Game {
     /// Clicks waiting for the next simulation tick.
     primary_latched: bool,
     secondary_latched: bool,
+    worker: Option<SimWorker>,
+    background_active: Vec<u32>,
+    pub background_tick_ms: f32,
+    pub background_ticks: u64,
+    sell_pending: bool,
 }
 
 impl Game {
     pub fn new(config: WorldConfig, materials: Arc<MaterialRegistry>) -> Result<Self> {
         let (world, stats) = World::generate(&config, materials.clone())?;
         log::info!(
-            "moon R={} generated in {:.2}s: {} surface / {} procedural / {} uniform chunks, {} MiB",
+            "moon R={} generated in {:.2}s: {} surface / {} procedural / {} uniform regions, {} MiB",
             config.radius_voxels,
             stats.seconds,
             stats.surface_chunks,
@@ -67,17 +74,18 @@ impl Game {
             world.heap_bytes() / (1024 * 1024)
         );
         let spawn = Spawn::new(&world, Vec3::from_array(config.spawn_direction));
-        let player_config = PlayerConfig { voxel_size_m: config.voxel_size_m, ..Default::default() };
+        let player_config = PlayerConfig::default();
         let player = Player::new(spawn.feet, spawn.frame.north, player_config);
         let sim = GranularSim::new(&world);
-        let machines = MachineSystem::new(&materials, config.voxel_size_m)?;
-        let tools = Toolbelt::new(config.voxel_size_m);
+        let machines = MachineSystem::new(&materials)?;
+        let tools = Toolbelt::new();
         Ok(Self {
-            config,
+            graphics_backend: GraphicsBackend::Auto,
             materials,
             world,
             spawn,
             sim,
+            sim_budget: Some(SimBudget::default()),
             machines,
             player,
             tools,
@@ -89,6 +97,11 @@ impl Game {
             sim_acc: 0.0,
             primary_latched: false,
             secondary_latched: false,
+            worker: None,
+            background_active: Vec::new(),
+            background_tick_ms: 0.0,
+            background_ticks: 0,
+            sell_pending: false,
         })
     }
 
@@ -103,8 +116,18 @@ impl Game {
     }
 
     /// Advances physics and simulation by a frame of `dt` seconds.
-    pub fn update(&mut self, dt: f32, input: &FrameInput) {
+    pub fn update(&mut self, dt: f32, input: &FrameInput) -> Result<()> {
+        self.poll_simulation()?;
         let dt = dt.min(0.1);
+        if !self.player.noclip {
+            let pad = Vec3::splat(vi_core::units::VOXELS_PER_METRE * 0.7);
+            let top = self.player.feet + self.player.up(&self.world) * (1.8 * vi_core::units::VOXELS_PER_METRE);
+            let sweep = self.player.velocity * dt;
+            self.world.prepare_region(self.player.feet.min(top).min(self.player.feet + sweep) - pad,
+                self.player.feet.max(top).max(top + sweep) + pad);
+        }
+        let active = self.active_sim_chunks().to_vec();
+        self.world.protect_simulation(&active);
         self.time += dt;
 
         let physics_dt = 1.0 / PHYSICS_HZ;
@@ -129,6 +152,33 @@ impl Game {
 
         let sim_dt = 1.0 / SIM_HZ;
         self.sim_acc += dt;
+        if let Some(worker) = &mut self.worker {
+            if self.sim_acc >= sim_dt && !worker.busy() {
+                let request = TickRequest {
+                    controls: self.tools.clone(),
+                    input: ToolInput {
+                        primary: input.primary,
+                        secondary: input.secondary,
+                        primary_pressed: self.primary_latched,
+                        secondary_pressed: self.secondary_latched,
+                    },
+                    target: self.target,
+                    look: self.player.view_dir(&self.world),
+                    focus: self.player.feet,
+                    paused: self.paused,
+                    sell: self.sell_pending,
+                    budget: self.sim_budget,
+                };
+                worker.submit(request)?;
+                self.primary_latched = false;
+                self.secondary_latched = false;
+                self.sell_pending = false;
+                self.sim_acc -= sim_dt;
+            }
+            // Keep a single pending tick; a slow worker cannot create a catch-up queue.
+            self.sim_acc = self.sim_acc.min(sim_dt);
+            return Ok(());
+        }
         let mut ticks = 0;
         while self.sim_acc >= sim_dt && ticks < MAX_SIM_TICKS_PER_FRAME {
             let tool_input = ToolInput {
@@ -147,6 +197,39 @@ impl Game {
             // Running behind: drop time rather than spiral.
             self.sim_acc = 0.0;
         }
+        Ok(())
+    }
+
+    pub fn start_background_simulation(&mut self) -> Result<()> {
+        if self.worker.is_none() {
+            self.background_active = self.sim.active_chunks().to_vec();
+            let stats = self.sim.stats;
+            let world = self.world.simulation_snapshot();
+            let sim = std::mem::replace(&mut self.sim, GranularSim::new(&self.world));
+            self.sim.stats = stats;
+            self.worker = Some(SimWorker::new(world, sim, self.machines.clone(), self.tools.clone())?);
+            self.world.drain_wake_bricks();
+        }
+        Ok(())
+    }
+
+    fn poll_simulation(&mut self) -> Result<()> {
+        if let Some(result) = self.worker.as_mut().map(SimWorker::poll).transpose()?.flatten() {
+            self.world.apply_simulation_updates(result.updates);
+            self.machines = result.machines;
+            let controls = self.tools.clone();
+            self.tools = result.tools;
+            self.tools.copy_controls_from(&controls);
+            self.sim.stats = result.stats;
+            self.background_active = result.active;
+            self.background_tick_ms = result.tick_ms;
+            self.background_ticks += 1;
+        }
+        Ok(())
+    }
+
+    pub fn active_sim_chunks(&self) -> &[u32] {
+        if self.worker.is_some() { &self.background_active } else { self.sim.active_chunks() }
     }
 
     /// One simulation tick: tools, granular automaton, machines.
@@ -154,15 +237,23 @@ impl Game {
         let look = self.player.view_dir(&self.world);
         self.tools.apply(&mut self.world, &mut self.machines, self.target, look, tool_input, 1.0 / SIM_HZ);
         if !self.paused {
-            self.sim.step(&mut self.world);
-            self.machines.tick(&mut self.world);
+            if let Some(budget) = self.sim_budget {
+                self.sim.step_budgeted(&mut self.world, self.player.feet, budget);
+                self.machines.tick_budgeted(&mut self.world, self.player.feet, MachineBudget {
+                    max_machines: 1024,
+                    max_ms: (1000.0 / SIM_HZ - self.sim.stats.tick_ms - 4.0).max(0.5),
+                });
+            } else {
+                self.sim.step(&mut self.world);
+                self.machines.tick(&mut self.world);
+            }
         }
     }
 
     pub fn refresh_target(&mut self) {
         let eye = self.player.eye(&self.world);
         let dir = self.player.view_dir(&self.world);
-        self.target = raycast(&self.world, eye, dir, REACH_M / self.config.voxel_size_m);
+        self.target = raycast(&self.world, eye, dir, REACH_M * vi_core::units::VOXELS_PER_METRE);
     }
 
     pub fn camera(&self) -> Camera {
@@ -201,8 +292,27 @@ impl Game {
         })
     }
 
+    /// Boxes for the object pass: building blocks, belt segments and belt items.
+    pub fn object_instances(&self) -> Vec<ObjectInstance> {
+        self.machines
+            .visuals()
+            .into_iter()
+            .map(|v| ObjectInstance {
+                center: v.obb.center.to_array(),
+                block: v.block,
+                half_extents: v.obb.half_extents.to_array(),
+                material: v.material as u32,
+                rotation: v.obb.rotation.to_array(),
+            })
+            .collect()
+    }
+
     /// Sells backpack and hopper contents; returns credits earned.
     pub fn sell_all(&mut self) -> f64 {
+        if self.worker.is_some() {
+            self.sell_pending = true;
+            return 0.0;
+        }
         let backpack = self.tools.sell_backpack(&self.world);
         self.machines.credits += backpack;
         backpack + self.machines.sell_hoppers(&self.materials)
@@ -212,7 +322,7 @@ impl Game {
     pub fn depth_m(&self, p: Vec3) -> f32 {
         let v = p - self.world.center();
         let surface = self.world.generator().surface_radius(v);
-        (surface - v.length()) * self.config.voxel_size_m
+        (surface - v.length()) * vi_core::units::WORLD_VOXEL_SIZE_M
     }
 
     /// Fraction of the sun disk visible from `eye`: a centre ray plus a ring of rays across the
@@ -248,12 +358,16 @@ impl Game {
     }
 
     pub fn scene_params(&self, show_active: bool) -> SceneParams {
+        self.scene_params_for_camera(show_active, &self.camera())
+    }
+
+    pub fn scene_params_for_camera(&self, show_active: bool, camera: &Camera) -> SceneParams {
         let sky = self.spawn.sky;
         let build = matches!(self.tools.tool, Tool::Build(_));
         SceneParams {
             sun_dir: sky.sun_dir,
             sun_intensity: 1.2,
-            sun_visibility: self.sun_visibility(self.camera().position),
+            sun_visibility: self.sun_visibility(camera.position),
             earth_dir: sky.earth_dir,
             earth_radius: sky.earth_radius,
             highlight: if build { None } else { self.target.map(|h| h.cell) },

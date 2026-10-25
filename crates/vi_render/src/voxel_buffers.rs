@@ -1,13 +1,19 @@
+use std::ops::Range;
+
 use vi_core::{MaterialId, AIR};
 use vi_world::{Brick, Chunk, World, BRICKS_PER_CHUNK, BRICK_VOLUME};
 
 /// Entry flag: the low 8 bits hold a material for the whole cell instead of a slot index.
 pub const UNIFORM_FLAG: u32 = 0x8000_0000;
-const NO_SLOT: u32 = u32::MAX;
+pub const PROCEDURAL_FLAG: u32 = 0x4000_0000;
+pub const COARSE_FLAG: u32 = 0x2000_0000;
 const TABLE_STRIDE: u64 = (BRICKS_PER_CHUNK * 4) as u64;
 const BRICK_STRIDE: u64 = BRICK_VOLUME as u64;
+
 /// Bytes of level-of-detail data per brick slot (see [`brick_lod`]).
 const LOD_STRIDE: u64 = 16;
+/// Bound temporary staging during the first upload of a large scene.
+const UPLOAD_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 /// Upload counters for the debug overlay.
 #[derive(Clone, Copy, Debug, Default)]
@@ -17,6 +23,31 @@ pub struct UploadStats {
     pub bricks_in_use: u32,
     pub brick_capacity: u32,
     pub gpu_bytes: u64,
+    pub writes: u32,
+    pub upload_bytes: u64,
+}
+
+struct BrickUpload {
+    slot: u32,
+    data: [MaterialId; BRICK_VOLUME],
+    lod: [u32; 4],
+}
+
+/// Merge ranges against the final CPU mirror, so overlapping writes and reused pages keep
+/// their last value rather than depending on the order of many small queue writes.
+fn merged_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut result: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        if let Some(last) = result.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                continue;
+            }
+        }
+        result.push(range);
+    }
+    result
 }
 
 /// Fixed-size slot allocator with a free list.
@@ -47,19 +78,26 @@ impl SlotAlloc {
     }
 }
 
-/// GPU mirror of the voxel world as a three-level sparse grid:
-/// `grid` (one entry per chunk) → `tables` (64 brick entries per dense chunk) → `bricks` (8³ u8).
-///
-/// Buried procedural chunks are uploaded as a uniform proxy material: rays can't reach them
-/// until something is dug, and digging materializes them on the CPU, which re-uploads them.
+/// Sparse GPU mirror: macro grid -> resident chunk pages -> brick tables -> voxel bricks.
+/// Missing entries use the procedural silhouette; cold edits retain coarse brick materials.
 pub struct GpuWorld {
+    /// Regions whose GPU representation changed since the last clipmap update.
+    pub changed_regions: Vec<usize>,
     dims: u32,
     grid: Vec<u32>,
-    chunk_slot: Vec<u32>,
+    chunk_slot: std::collections::HashMap<usize, u32>,
     tables: Vec<u32>,
     table_alloc: SlotAlloc,
     brick_alloc: SlotAlloc,
     max_buffer_bytes: u64,
+    /// Used prefix of the macro grid and its allocated chunk pages.
+    grid_used: usize,
+    free_pages: Vec<usize>,
+    pending: std::collections::HashMap<usize, u64>,
+    grid_writes: Vec<Range<usize>>,
+    table_writes: Vec<Range<usize>>,
+    brick_writes: Vec<BrickUpload>,
+    first_upload: bool,
     pub grid_buf: wgpu::Buffer,
     pub table_buf: wgpu::Buffer,
     pub brick_buf: wgpu::Buffer,
@@ -126,104 +164,35 @@ pub fn brick_lod(data: &[MaterialId; BRICK_VOLUME]) -> [u32; 4] {
 }
 
 impl GpuWorld {
-    /// Builds all buffers from the current world in one pass, writing brick data straight into
-    /// mapped memory to avoid a second multi-hundred-megabyte staging copy.
-    pub fn new(device: &wgpu::Device, world: &World) -> Self {
+    /// Sparse 256³-voxel macro grid -> optional 8³ chunk pages -> brick tables.
+    /// Unresident entries use the shared procedural silhouette, never an air placeholder.
+    pub fn new(device: &wgpu::Device, _queue: &wgpu::Queue, world: &World) -> Self {
         let dims = world.dims() as u32;
-        let chunk_count = world.chunk_count();
-        let generator = world.generator();
-
-        let mut dense_chunks = 0u32;
-        let mut dense_bricks = 0u32;
-        for i in 0..chunk_count {
-            if let Chunk::Bricked(bricks) = world.chunk(i) {
-                dense_chunks += 1;
-                dense_bricks += bricks.iter().filter(|b| brick_entry(b).is_err()).count() as u32;
-            }
-        }
-
+        let roots = dims.div_ceil(8);
+        let root_count = roots.pow(3) as usize;
         let limits = device.limits();
-        let max_buffer_bytes = limits.max_storage_buffer_binding_size as u64 & !0xff;
-        let max_buffer_bytes = max_buffer_bytes.min(limits.max_buffer_size);
-        let brick_capacity = ((dense_bricks as u64 * 5 / 4 + 16_384) * BRICK_STRIDE).min(max_buffer_bytes) / BRICK_STRIDE;
-        let table_capacity = ((dense_chunks as u64 * 5 / 4 + 1024) * TABLE_STRIDE).min(max_buffer_bytes) / TABLE_STRIDE;
-        if (dense_bricks as u64) > brick_capacity {
-            log::error!("brick pool exceeds GPU limits: {dense_bricks} bricks, capacity {brick_capacity}");
-        }
-
+        let max_buffer_bytes = (limits.max_storage_buffer_binding_size as u64 & !0xff).min(limits.max_buffer_size);
+        let grid = vec![PROCEDURAL_FLAG; root_count + 65_536];
+        let tables = vec![UNIFORM_FLAG; 1024 * BRICKS_PER_CHUNK];
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-        let brick_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bricks"),
-            size: brick_capacity * BRICK_STRIDE,
-            usage,
-            mapped_at_creation: true,
-        });
-
-        let mut lods = vec![[0u32; 4]; brick_capacity as usize];
-        let mut grid = vec![UNIFORM_FLAG; chunk_count];
-        let mut chunk_slot = vec![NO_SLOT; chunk_count];
-        let mut tables = Vec::with_capacity(table_capacity as usize * BRICKS_PER_CHUNK);
-        let mut table_alloc = SlotAlloc { next: 0, capacity: table_capacity as u32, free: Vec::new() };
-        let mut brick_alloc = SlotAlloc { next: 0, capacity: brick_capacity as u32, free: Vec::new() };
-        {
-            let mut mapped = brick_buf.slice(..).get_mapped_range_mut();
-            for i in 0..chunk_count {
-                grid[i] = match world.chunk(i) {
-                    Chunk::Uniform(m) => UNIFORM_FLAG | *m as u32,
-                    Chunk::Procedural => UNIFORM_FLAG | generator.approx_material(world.chunk_coord(i)) as u32,
-                    Chunk::Bricked(bricks) => {
-                        // Grid already defaults to uniform air.
-                        let Some(slot) = table_alloc.alloc() else { continue };
-                        chunk_slot[i] = slot;
-                        for brick in bricks.iter() {
-                            let entry = match brick_entry(brick) {
-                                Ok(entry) => entry,
-                                Err(data) => match brick_alloc.alloc() {
-                                    Some(b) => {
-                                        let start = (b as u64 * BRICK_STRIDE) as usize;
-                                        mapped[start..start + BRICK_VOLUME].copy_from_slice(&data[..]);
-                                        lods[b as usize] = brick_lod(data);
-                                        b
-                                    }
-                                    None => UNIFORM_FLAG | AIR as u32,
-                                },
-                            };
-                            tables.push(entry);
-                        }
-                        slot
-                    }
-                };
-            }
-        }
-        brick_buf.unmap();
-        tables.resize(table_capacity as usize * BRICKS_PER_CHUNK, UNIFORM_FLAG);
-
-        let grid_buf = create_init(device, "grid", bytemuck::cast_slice(&grid), usage);
-        let table_buf = create_init(device, "tables", bytemuck::cast_slice(&tables), usage);
-        let brick_lod_buf = create_init(device, "brick lod", bytemuck::cast_slice(&lods), usage);
-
-        let mut world_gpu = Self {
-            dims,
-            grid,
-            chunk_slot,
-            tables,
-            table_alloc,
-            brick_alloc,
+        let mut result = Self {
+            dims, grid_used: root_count, free_pages: Vec::new(), chunk_slot: std::collections::HashMap::new(),
+            pending: world.resident_chunks().map(|(i, _)| (i, u64::MAX)).collect(),
+            grid_writes: Vec::new(), table_writes: Vec::new(), brick_writes: Vec::new(), first_upload: true,
+            table_alloc: SlotAlloc { next: 0, capacity: 1024, free: Vec::new() },
+            brick_alloc: SlotAlloc { next: 0, capacity: 16_384, free: Vec::new() },
             max_buffer_bytes,
-            grid_buf,
-            table_buf,
-            brick_buf,
-            brick_lod_buf,
-            generation: 0,
-            stats: UploadStats::default(),
+            grid_buf: create_init(device, "sparse grid", bytemuck::cast_slice(&grid), usage),
+            table_buf: create_init(device, "region tables", bytemuck::cast_slice(&tables), usage),
+            brick_buf: create_init(device, "voxel chunks", &vec![0; 16_384 * BRICK_VOLUME], usage),
+            brick_lod_buf: create_init(device, "chunk lod", &vec![0; 16_384 * LOD_STRIDE as usize], usage),
+            grid, tables, generation: 0, stats: UploadStats::default(), changed_regions: Vec::new(),
         };
-        world_gpu.refresh_stats();
-        world_gpu
+        result.refresh_stats();
+        result
     }
 
-    pub fn dims(&self) -> u32 {
-        self.dims
-    }
+    pub fn dims(&self) -> u32 { self.dims }
 
     fn refresh_stats(&mut self) {
         self.stats.bricks_in_use = self.brick_alloc.in_use();
@@ -231,139 +200,198 @@ impl GpuWorld {
         self.stats.gpu_bytes = self.grid_buf.size() + self.table_buf.size() + self.brick_buf.size() + self.brick_lod_buf.size();
     }
 
-    /// Uploads every chunk the world marked dirty since the last call.
     pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World) {
         self.stats.chunks = 0;
         self.stats.bricks = 0;
-        for (index, mask) in world.drain_dirty() {
-            self.update_chunk(device, queue, world, index as usize, mask);
+        self.stats.writes = 0;
+        self.stats.upload_bytes = 0;
+        for (index, mask) in world.drain_dirty() { *self.pending.entry(index as usize).or_default() |= mask; }
+        let mut pending: Vec<_> = self.pending.drain().collect();
+        pending.sort_unstable_by_key(|&(index, _)| index);
+        for (index, mask) in pending {
+            self.update_chunk(device, queue, world, index, mask);
+            if self.brick_writes.len() * (BRICK_VOLUME + LOD_STRIDE as usize) >= UPLOAD_BATCH_BYTES {
+                self.flush_uploads(queue);
+                if self.first_upload {
+                    queue.submit([]);
+                    device.poll(wgpu::PollType::Wait).expect("initial voxel upload failed");
+                }
+            }
         }
+        self.flush_uploads(queue);
+        self.first_upload = false;
         self.refresh_stats();
     }
 
+    fn flush_uploads(&mut self, queue: &wgpu::Queue) {
+        for range in merged_ranges(std::mem::take(&mut self.grid_writes)) {
+            let data = bytemuck::cast_slice(&self.grid[range.clone()]);
+            queue.write_buffer(&self.grid_buf, range.start as u64 * 4, data);
+            self.stats.writes += 1;
+            self.stats.upload_bytes += data.len() as u64;
+        }
+        for range in merged_ranges(std::mem::take(&mut self.table_writes)) {
+            let data = bytemuck::cast_slice(&self.tables[range.clone()]);
+            queue.write_buffer(&self.table_buf, range.start as u64 * 4, data);
+            self.stats.writes += 1;
+            self.stats.upload_bytes += data.len() as u64;
+        }
+        let mut order: Vec<_> = (0..self.brick_writes.len()).collect();
+        // Keep chronological order within a slot: the latest write wins after slot reuse.
+        order.sort_unstable_by_key(|&i| (self.brick_writes[i].slot, i));
+        let mut data = Vec::new();
+        let mut lod = Vec::<[u32; 4]>::new();
+        let mut start = 0u32;
+        let mut end = 0u32;
+        for i in order {
+            let write = &self.brick_writes[i];
+            if !data.is_empty() && write.slot > end {
+                queue.write_buffer(&self.brick_buf, start as u64 * BRICK_STRIDE, &data);
+                queue.write_buffer(&self.brick_lod_buf, start as u64 * LOD_STRIDE, bytemuck::cast_slice(&lod));
+                self.stats.writes += 2;
+                self.stats.upload_bytes += data.len() as u64 + (lod.len() as u64 * LOD_STRIDE);
+                data.clear(); lod.clear();
+            }
+            if data.is_empty() { start = write.slot; end = write.slot; }
+            if write.slot == end {
+                data.extend_from_slice(&write.data); lod.push(write.lod); end += 1;
+            } else {
+                let offset = (write.slot - start) as usize;
+                data[offset * BRICK_VOLUME..(offset + 1) * BRICK_VOLUME].copy_from_slice(&write.data);
+                lod[offset] = write.lod;
+            }
+        }
+        if !data.is_empty() {
+            queue.write_buffer(&self.brick_buf, start as u64 * BRICK_STRIDE, &data);
+            queue.write_buffer(&self.brick_lod_buf, start as u64 * LOD_STRIDE, bytemuck::cast_slice(&lod));
+            self.stats.writes += 2;
+            self.stats.upload_bytes += data.len() as u64 + (lod.len() as u64 * LOD_STRIDE);
+        }
+        self.brick_writes.clear();
+    }
+
+    fn grid_address(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> usize {
+        let n = self.dims as usize;
+        let c = [index % n, index / n % n, index / (n * n)];
+        let r = self.dims.div_ceil(8) as usize;
+        let root = c[0] / 8 + c[1] / 8 * r + c[2] / 8 * r * r;
+        if self.grid[root] == PROCEDURAL_FLAG {
+            let page = self.free_pages.pop().unwrap_or(self.grid_used);
+            let needed = page + 512;
+            if needed > self.grid.len() {
+                let size = (self.grid.len() * 3 / 2).max(needed);
+                assert!(size as u64 * 4 <= self.max_buffer_bytes, "sparse page pool exceeds GPU limit");
+                self.grid.resize(size, PROCEDURAL_FLAG);
+                self.flush_uploads(queue);
+                self.grid_buf = grow_buffer(device, queue, &self.grid_buf, size as u64 * 4, "sparse grid");
+                self.generation += 1;
+            }
+            self.grid[page..needed].fill(PROCEDURAL_FLAG);
+            self.grid_writes.push(page..needed);
+            self.grid[root] = page as u32;
+            self.grid_writes.push(root..root + 1);
+            self.grid_used = self.grid_used.max(needed);
+        }
+        self.grid[root] as usize + (c[0] & 7) + (c[1] & 7) * 8 + (c[2] & 7) * 64
+    }
+
+    fn table_slot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> Option<u32> {
+        if let Some(&slot) = self.chunk_slot.get(&index) { return Some(slot); }
+        if self.table_alloc.next == self.table_alloc.capacity && self.table_alloc.free.is_empty() { self.grow_tables(device, queue); }
+        let slot = self.table_alloc.alloc()?;
+        self.chunk_slot.insert(index, slot);
+        Some(slot)
+    }
+
     fn update_chunk(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, index: usize, mask: u64) {
+        self.changed_regions.push(index);
         self.stats.chunks += 1;
         let entry = match world.chunk(index) {
-            Chunk::Uniform(m) => {
+            Chunk::Uniform(m) => { self.release_chunk(index); UNIFORM_FLAG | *m as u32 }
+            Chunk::Procedural => { self.release_chunk(index); PROCEDURAL_FLAG }
+            Chunk::Coarse(data) => {
                 self.release_chunk(index);
-                UNIFORM_FLAG | *m as u32
-            }
-            Chunk::Procedural => {
-                self.release_chunk(index);
-                UNIFORM_FLAG | world.generator().approx_material(world.chunk_coord(index)) as u32
+                let Some(slot) = self.table_slot(device, queue, index) else { return };
+                let base = slot as usize * BRICKS_PER_CHUNK;
+                for (b, &m) in data.iter().enumerate() { self.tables[base + b] = UNIFORM_FLAG | m as u32; }
+                self.table_writes.push(base..base + BRICKS_PER_CHUNK);
+                COARSE_FLAG | slot
             }
             Chunk::Bricked(bricks) => {
-                let mut mask = mask;
-                let mut slot = self.chunk_slot[index];
-                if slot == NO_SLOT {
-                    slot = match self.table_alloc.alloc() {
-                        Some(s) => s,
-                        None => {
-                            self.grow_tables(device, queue);
-                            match self.table_alloc.alloc() {
-                                Some(s) => s,
-                                None => return,
-                            }
-                        }
-                    };
-                    self.chunk_slot[index] = slot;
-                    let base = slot as usize * BRICKS_PER_CHUNK;
-                    self.tables[base..base + BRICKS_PER_CHUNK].fill(UNIFORM_FLAG);
-                    mask = u64::MAX;
-                }
+                let was_new = !self.chunk_slot.contains_key(&index);
+                let Some(slot) = self.table_slot(device, queue, index) else { return };
                 let base = slot as usize * BRICKS_PER_CHUNK;
+                if was_new { self.tables[base..base + BRICKS_PER_CHUNK].fill(UNIFORM_FLAG); }
                 for (b, brick) in bricks.iter().enumerate() {
-                    if mask & (1u64 << b) == 0 {
-                        continue;
-                    }
+                    if !was_new && mask & (1u64 << b) == 0 { continue; }
                     let old = self.tables[base + b];
-                    let new = match brick_entry(brick) {
-                        Ok(uniform) => {
-                            if old & UNIFORM_FLAG == 0 {
-                                self.brick_alloc.release(old);
-                            }
-                            uniform
-                        }
+                    self.tables[base + b] = match brick_entry(brick) {
+                        Ok(uniform) => { if old & UNIFORM_FLAG == 0 { self.brick_alloc.release(old); } uniform }
                         Err(data) => {
                             let target = if old & UNIFORM_FLAG == 0 { Some(old) } else { self.alloc_brick(device, queue) };
-                            match target {
-                                Some(t) => {
-                                    queue.write_buffer(&self.brick_buf, t as u64 * BRICK_STRIDE, &data[..]);
-                                    queue.write_buffer(&self.brick_lod_buf, t as u64 * LOD_STRIDE, bytemuck::cast_slice(&brick_lod(data)));
-                                    self.stats.bricks += 1;
-                                    t
-                                }
-                                None => UNIFORM_FLAG | AIR as u32,
-                            }
+                            let Some(t) = target else { panic!("resident detail exceeds GPU chunk budget"); };
+                            self.brick_writes.push(BrickUpload { slot: t, data: *data, lod: brick_lod(data) });
+                            self.stats.bricks += 1;
+                            t
                         }
                     };
-                    self.tables[base + b] = new;
                 }
-                queue.write_buffer(
-                    &self.table_buf,
-                    slot as u64 * TABLE_STRIDE,
-                    bytemuck::cast_slice(&self.tables[base..base + BRICKS_PER_CHUNK]),
-                );
+                self.table_writes.push(base..base + BRICKS_PER_CHUNK);
                 slot
             }
         };
-        if self.grid[index] != entry {
-            self.grid[index] = entry;
-            queue.write_buffer(&self.grid_buf, index as u64 * 4, bytemuck::bytes_of(&entry));
+        let address = self.grid_address(device, queue, index);
+        if self.grid[address] != entry {
+            self.grid[address] = entry;
+            self.grid_writes.push(address..address + 1);
+        }
+        if entry == PROCEDURAL_FLAG {
+            let roots = self.dims.div_ceil(8) as usize;
+            let root_count = roots.pow(3);
+            let page = root_count + (address - root_count) / 512 * 512;
+            if self.grid[page..page + 512].iter().all(|&v| v == PROCEDURAL_FLAG) {
+                let n = self.dims as usize;
+                let root = index % n / 8 + (index / n % n / 8) * roots + (index / (n * n) / 8) * roots * roots;
+                self.grid[root] = PROCEDURAL_FLAG;
+                self.grid_writes.push(root..root + 1);
+                self.free_pages.push(page);
+            }
         }
     }
 
     fn release_chunk(&mut self, index: usize) {
-        let slot = self.chunk_slot[index];
-        if slot == NO_SLOT {
-            return;
-        }
+        let Some(slot) = self.chunk_slot.remove(&index) else { return };
         let base = slot as usize * BRICKS_PER_CHUNK;
-        for b in 0..BRICKS_PER_CHUNK {
-            let e = self.tables[base + b];
-            if e & UNIFORM_FLAG == 0 {
-                self.brick_alloc.release(e);
-            }
+        for &e in &self.tables[base..base + BRICKS_PER_CHUNK] {
+            if e & UNIFORM_FLAG == 0 { self.brick_alloc.release(e); }
         }
         self.table_alloc.release(slot);
-        self.chunk_slot[index] = NO_SLOT;
     }
 
     fn alloc_brick(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<u32> {
-        if let Some(b) = self.brick_alloc.alloc() {
-            return Some(b);
-        }
-        self.grow_bricks(device, queue);
-        self.brick_alloc.alloc()
-    }
-
-    fn grow_bricks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if let Some(b) = self.brick_alloc.alloc() { return Some(b); }
         let old = self.brick_alloc.capacity as u64;
         let new = ((old * 3 / 2 + 4096) * BRICK_STRIDE).min(self.max_buffer_bytes) / BRICK_STRIDE;
-        if new <= old {
-            log::error!("brick pool full at GPU limit ({old} bricks)");
-            return;
-        }
-        self.brick_buf = grow_buffer(device, queue, &self.brick_buf, new * BRICK_STRIDE, "bricks");
-        self.brick_lod_buf = grow_buffer(device, queue, &self.brick_lod_buf, new * LOD_STRIDE, "brick lod");
+        if new <= old { return None; }
+        self.flush_uploads(queue);
+        self.brick_buf = grow_buffer(device, queue, &self.brick_buf, new * BRICK_STRIDE, "voxel chunks");
+        self.brick_lod_buf = grow_buffer(device, queue, &self.brick_lod_buf, new * LOD_STRIDE, "chunk lod");
         self.brick_alloc.capacity = new as u32;
         self.generation += 1;
+        self.brick_alloc.alloc()
     }
 
     fn grow_tables(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let old = self.table_alloc.capacity as u64;
         let new = ((old * 3 / 2 + 256) * TABLE_STRIDE).min(self.max_buffer_bytes) / TABLE_STRIDE;
-        if new <= old {
-            log::error!("chunk table pool full at GPU limit ({old} chunks)");
-            return;
-        }
-        self.table_buf = grow_buffer(device, queue, &self.table_buf, new * TABLE_STRIDE, "tables");
+        if new <= old { return; }
+        self.flush_uploads(queue);
+        self.table_buf = grow_buffer(device, queue, &self.table_buf, new * TABLE_STRIDE, "region tables");
         self.tables.resize(new as usize * BRICKS_PER_CHUNK, UNIFORM_FLAG);
         self.table_alloc.capacity = new as u32;
         self.generation += 1;
     }
 }
-
 fn create_init(device: &wgpu::Device, label: &str, data: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -393,6 +421,13 @@ fn grow_buffer(device: &wgpu::Device, queue: &wgpu::Queue, old: &wgpu::Buffer, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_ranges_preserve_reused_page_updates_and_skip_gaps() {
+        // A page clear overlaps its later cell writes; another table is independent.
+        let ranges = vec![200..201, 100..612, 613..620, 612..613, 900..910, 110..111];
+        assert_eq!(merged_ranges(ranges), vec![100..620, 900..910]);
+    }
 
     #[test]
     fn lod_masks_follow_half_fill_rule() {

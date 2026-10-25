@@ -4,6 +4,7 @@ use glam::{IVec3, Quat, Vec3};
 use vi_core::{MaterialId, AIR};
 use vi_machines::{
     explode, gravity_rotation, rotate_local, BeltSpec, MachineKind, MachineSystem, Miner, PlaceError, Placement, RotateAxis,
+    BELT_FLOOR_HEIGHT_M,
 };
 use vi_world::{RayHit, World};
 
@@ -80,12 +81,11 @@ pub struct ToolInput {
 pub struct BeltEnd {
     /// Ride-line point, world voxel coordinates.
     pub position: Vec3,
-    /// Port travel direction, if snapped.
-    pub direction: Option<Vec3>,
     pub machine: Option<u32>,
 }
 
 /// Tool sizes converted to voxels for the current voxel size.
+#[derive(Clone)]
 struct Sizes {
     drill_radius: i32,
     vacuum_radius: i32,
@@ -98,6 +98,7 @@ struct Sizes {
 }
 
 /// Player inventory, active tool and build settings.
+#[derive(Clone)]
 pub struct Toolbelt {
     pub tool: Tool,
     pub backpack: BTreeMap<MaterialId, u32>,
@@ -108,13 +109,23 @@ pub struct Toolbelt {
     pub elevator_height_m: f32,
     hand_drill: Miner,
     sizes: Sizes,
+    /// Voxel edge, metres.
+    voxel_m: f32,
     cooldown: u32,
     /// Latest notable event for the HUD.
     pub message: Option<String>,
 }
 
 impl Toolbelt {
-    pub fn new(voxel_size_m: f32) -> Self {
+    /// Copy current player choices without overwriting inventory or in-flight tool state.
+    pub fn copy_controls_from(&mut self, source: &Self) {
+        self.tool = source.tool;
+        self.adjust = source.adjust;
+        self.elevator_height_m = source.elevator_height_m;
+    }
+
+    pub fn new() -> Self {
+        let voxel_size_m = vi_core::units::WORLD_VOXEL_SIZE_M;
         let vox = |m: f32| (m / voxel_size_m).round().max(1.0) as i32;
         let per_voxel = |m3: f32| m3 / voxel_size_m.powi(3);
         Self {
@@ -134,6 +145,7 @@ impl Toolbelt {
                 dump_per_tick: (per_voxel(DUMP_M3) / SIM_HZ).max(1.0) as usize,
                 blob_radius: vox(BLOB_RADIUS_M),
             },
+            voxel_m: voxel_size_m,
             cooldown: 0,
             message: None,
         }
@@ -175,36 +187,34 @@ impl Toolbelt {
     /// Belt end under the crosshair: a free machine port within snap range (outputs for the
     /// start, inputs for the end), otherwise the ride point above the aimed ground voxel.
     pub fn belt_end(&self, world: &World, machines: &MachineSystem, hit: &RayHit, start: bool) -> BeltEnd {
-        let aimed = hit.cell.as_vec3() + Vec3::splat(0.5) + hit.normal.as_vec3() * 0.5;
-        if let Some(port) = machines.snap_port(aimed, start) {
-            return BeltEnd { position: port.position, direction: Some(port.direction), machine: Some(port.machine) };
+        if let Some(port) = machines.snap_port(hit.point, start) {
+            return BeltEnd { position: port.position, machine: Some(port.machine) };
         }
-        let anchor = (hit.cell + hit.normal).as_vec3() + Vec3::splat(0.5);
-        BeltEnd { position: anchor + world.up_at(anchor), direction: None, machine: None }
+        let ride = world.up_at(hit.point) * (BELT_FLOOR_HEIGHT_M / self.voxel_m);
+        BeltEnd { position: hit.point + ride, machine: None }
     }
 
-    /// Placement the current build tool would make at a ray hit. Machines anchor to the air
-    /// voxel in front of the hit face, up along local gravity, then the player's rotation.
-    /// Belts run from the first click to the crosshair.
+    /// Placement the current build tool would make at a ray hit. Buildings stand at the exact
+    /// aimed point, up along local gravity, then the player's rotation; aiming at an existing
+    /// building snaps to its block grid and orientation instead. Belts run from the first click
+    /// to the crosshair.
     pub fn placement(&self, world: &World, machines: &MachineSystem, hit: &RayHit, look: Vec3) -> Option<Placement> {
         let Tool::Build(kind) = self.tool else { return None };
         if kind == MachineKind::Conveyor {
             let start = self.belt_start?;
             let end = self.belt_end(world, machines, hit, false);
-            let chord = (end.position - start.position).normalize_or(look);
             return Some(Placement::belt(BeltSpec {
                 start: start.position,
-                start_dir: start.direction.unwrap_or(chord),
                 end: end.position,
-                end_dir: end.direction.unwrap_or(chord),
                 source: start.machine,
                 sink: end.machine,
             }));
         }
-        let anchor = hit.cell + hit.normal;
-        let up = world.up_at(anchor.as_vec3() + Vec3::splat(0.5));
-        let rotation = gravity_rotation(up, look, ROTATE_STEP_DEG.to_radians()) * self.adjust;
-        let mut placement = Placement::new(kind, anchor, rotation);
+        let (origin, base) = match machines.snap_to_building(hit.cell, hit.point) {
+            Some(snapped) => snapped,
+            None => (hit.point, gravity_rotation(world.up_at(hit.point), look, ROTATE_STEP_DEG.to_radians())),
+        };
+        let mut placement = Placement::new(kind, origin, base * self.adjust);
         if kind == MachineKind::Elevator {
             placement.length_m = self.elevator_height_m;
         }

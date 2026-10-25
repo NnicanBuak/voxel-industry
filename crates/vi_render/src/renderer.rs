@@ -1,12 +1,17 @@
 use bytemuck::{Pod, Zeroable};
-use glam::{IVec3, Quat, Vec3};
-use vi_core::MaterialRegistry;
+use glam::{IVec3, Mat4, Quat, Vec3};
+use vi_core::{MaterialRegistry, MaterialState};
 use vi_world::World;
 
 use crate::voxel_buffers::{GpuWorld, UploadStats};
 
-/// Apparent angular radius of the sun disk, radians. Mirrors `SUN_RADIUS` in raymarch.wgsl.
+/// Apparent angular radius of the sun disk, radians. Mirrors `SUN_RADIUS` in common.wgsl.
 pub const SUN_ANGULAR_RADIUS: f32 = 0.010;
+/// Near plane for rasterized objects and depth, voxels.
+const NEAR: f32 = 0.05;
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const FEEDBACK_WORDS: usize = 65_536;
 
 /// Viewpoint in world voxel coordinates.
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +31,19 @@ pub struct PreviewBox {
     pub rotation: Quat,
     /// Placement allowed (green) or blocked (red).
     pub valid: bool,
+}
+
+/// One oriented box drawn by the object pass (building block, belt segment, belt item).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ObjectInstance {
+    pub center: [f32; 3],
+    /// Edge of the block grid drawn on the faces, voxels; 0 for plain boxes.
+    pub block: f32,
+    pub half_extents: [f32; 3],
+    pub material: u32,
+    /// Quaternion (x, y, z, w).
+    pub rotation: [f32; 4],
 }
 
 /// Per-frame scene inputs besides the camera.
@@ -53,12 +71,15 @@ pub struct SceneParams {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct FrameUniforms {
+    view_proj: [[f32; 4]; 4],
     cam_pos: [f32; 4],
     cam_right: [f32; 4],
     cam_up: [f32; 4],
     cam_fwd: [f32; 4],
     sun_dir: [f32; 4],
     earth_dir: [f32; 4],
+    earth_x: [f32; 4],
+    earth_y: [f32; 4],
     world: [f32; 4],
     resolution: [f32; 4],
     highlight: [i32; 4],
@@ -68,27 +89,166 @@ struct FrameUniforms {
     preview_x: [f32; 4],
     preview_y: [f32; 4],
     preview_z: [f32; 4],
+    /// Near plane (voxels), unused, unused, unused.
+    params: [f32; 4],
+    /// Camera distances (voxels) at which the footprint reaches 2, 4, 8 voxels; shadow reach.
+    lod_distances: [f32; 4],
+    /// Minimum/maximum terrain height, height-map face resolution, surface material.
+    terrain: [f32; 4],
     dims: [u32; 4],
 }
 
-/// Draws the voxel world with a full-screen raymarching pass.
+/// Conservative sphere/frustum test, followed by front-to-back ordering. Storage and
+/// simulation chunks do not participate in this: every building box has its own bounds.
+fn visible_objects(objects: &[ObjectInstance], position: Vec3, view_proj: Mat4) -> (Vec<ObjectInstance>, u32) {
+    let rows = view_proj.transpose();
+    // Infinite reversed-Z projection has no finite far plane.
+    let planes = [rows.w_axis + rows.x_axis, rows.w_axis - rows.x_axis,
+        rows.w_axis + rows.y_axis, rows.w_axis - rows.y_axis, rows.w_axis - rows.z_axis];
+    let planes = planes.map(|p| p / p.truncate().length());
+    let mut outside = Vec::new();
+    let mut inside = Vec::new();
+    for &object in objects {
+        let center = Vec3::from_array(object.center) - position;
+        let half = Vec3::from_array(object.half_extents);
+        let radius = half.length();
+        if planes.iter().any(|p| p.dot(center.extend(1.0)) < -radius - NEAR) {
+            continue;
+        }
+        let local_camera = Quat::from_array(object.rotation).conjugate() * -center;
+        if local_camera.abs().cmple(half + Vec3::splat(NEAR)).all() {
+            // Noclip and near-plane intersections retain the full, two-sided box.
+            inside.push(object);
+        } else {
+            let mut packed = object;
+            let side = (local_camera.x >= 0.0) as u32
+                | (((local_camera.y >= 0.0) as u32) << 1)
+                | (((local_camera.z >= 0.0) as u32) << 2);
+            packed.material |= side << 8;
+            outside.push((center.length_squared(), packed));
+        }
+    }
+    outside.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let count = outside.len() as u32;
+    let mut visible: Vec<_> = outside.into_iter().map(|(_, object)| object).collect();
+    visible.extend(inside);
+    (visible, count)
+}
+
+/// GPU time spent in each pass of the last measured frame, milliseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PassTimes {
+    pub world: f32,
+    pub objects: f32,
+    pub composite: f32,
+}
+
+/// Timestamp queries around the three passes (two per pass).
+struct GpuTimer {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    /// Nanoseconds per timestamp tick.
+    period: f32,
+}
+
+const TIMESTAMPS: u32 = 6;
+
+impl GpuTimer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let size = TIMESTAMPS as u64 * 8;
+        Some(Self {
+            queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("pass timers"),
+                ty: wgpu::QueryType::Timestamp,
+                count: TIMESTAMPS,
+            }),
+            resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("timer resolve"),
+                size,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            readback: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("timer readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            period: queue.get_timestamp_period(),
+        })
+    }
+
+    fn writes(&self, pass: u32) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        Some(wgpu::RenderPassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(pass * 2),
+            end_of_pass_write_index: Some(pass * 2 + 1),
+        })
+    }
+}
+
+/// Size-dependent render targets.
+struct Targets {
+    size: (u32, u32),
+    hdr: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    composite_group: wgpu::BindGroup,
+}
+
+/// Renders a frame in three passes: the voxel world raymarched into an HDR target with depth,
+/// buildings rasterized on top with depth testing, and a composite pass that tone maps and
+/// adds display-space effects into the output view.
 pub struct VoxelRenderer {
-    pipeline: wgpu::RenderPipeline,
+    world_pipeline: wgpu::RenderPipeline,
+    object_pipeline: wgpu::RenderPipeline,
+    object_inside_pipeline: wgpu::RenderPipeline,
+    composite_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    composite_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     bound_generation: u64,
     uniforms: wgpu::Buffer,
     materials: wgpu::Buffer,
     flags: wgpu::Buffer,
     flag_words: Vec<u32>,
+    height_view: wgpu::TextureView,
+    terrain: [f32; 4],
+    feedback: wgpu::Buffer,
+    feedback_readback: wgpu::Buffer,
+    feedback_map: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+    feedback_pending: bool,
+    focus: Vec3,
+    instances: wgpu::Buffer,
+    instance_count: u32,
+    outside_count: u32,
+    objects: Vec<ObjectInstance>,
+    objects_dirty: bool,
+    object_view: Option<[f32; 19]>,
+    feedback_frame: u32,
+    targets: Option<Targets>,
+    timer: Option<GpuTimer>,
     gpu_world: GpuWorld,
     center: Vec3,
     radius: f32,
 }
 
 impl VoxelRenderer {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, world: &World) -> Self {
-        let gpu_world = GpuWorld::new(device, world);
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, world: &World) -> Self {
+        let gpu_world = GpuWorld::new(device, queue, world);
+        let (height_view, terrain) = create_height_texture(device, queue, world);
+        let feedback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("visible chunks"), size: (FEEDBACK_WORDS * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let feedback_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("visible chunk readback"), size: feedback.size(),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+        });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame uniforms"),
             size: std::mem::size_of::<FrameUniforms>() as u64,
@@ -96,17 +256,19 @@ impl VoxelRenderer {
             mapped_at_creation: false,
         });
         let materials = create_material_buffer(device, world.materials());
-        let flag_words = vec![0u32; world.chunk_count().div_ceil(32)];
+        let flag_words = vec![0u32; FEEDBACK_WORDS];
         let flags = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("chunk flags"),
             size: (flag_words.len() * 4).max(16) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let instances = create_instance_buffer(device, 256);
 
+        let stages = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let storage = |binding| wgpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
+            visibility: stages,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
@@ -119,7 +281,7 @@ impl VoxelRenderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: stages,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -133,35 +295,160 @@ impl VoxelRenderer {
                 storage(4),
                 storage(5),
                 storage(6),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false, min_binding_size: None,
+                    }, count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8, visibility: stages,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false,
+                    }, count: None,
+                },
+            ],
+        });
+        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("composite layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
             ],
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raymarch"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/raymarch.wgsl").into()),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("raymarch layout"),
+        let common = include_str!("shaders/common.wgsl");
+        let module = |label: &str, pass: &str| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(format!(
+                    "const BUILDING_GRID_INV: f32 = {:?};\n{common}\n{pass}",
+                    vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
+                ).into()),
+            })
+        };
+        let world_shader = module("world pass", include_str!("shaders/world.wgsl"));
+        let object_shader = module("object pass", include_str!("shaders/objects.wgsl"));
+        let composite_shader = module("composite pass", include_str!("shaders/composite.wgsl"));
+
+        let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scene layout"),
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("raymarch"),
-            layout: Some(&pipeline_layout),
+        let composite_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("composite pipeline layout"),
+            bind_group_layouts: &[&layout, &composite_layout],
+            push_constant_ranges: &[],
+        });
+        let depth_state = |compare| {
+            Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: compare,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            })
+        };
+        let hdr_target = [Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
+
+        let world_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world pass"),
+            layout: Some(&scene_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
+                module: &world_shader,
+                entry_point: Some("vs_fullscreen"),
                 buffers: &[],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                module: &world_shader,
+                entry_point: Some("fs_world"),
+                targets: &hdr_target,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: depth_state(wgpu::CompareFunction::Always),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let instance_attributes = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32,
+            2 => Float32x3,
+            3 => Uint32,
+            4 => Float32x4,
+        ];
+        let object_pipeline = |entry_point, cull_mode| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(entry_point),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &object_shader,
+                entry_point: Some(entry_point),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<ObjectInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &instance_attributes,
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &object_shader,
+                entry_point: Some("fs_object"),
+                targets: &hdr_target,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode, ..Default::default() },
+            // Reversed Z: nearer is larger.
+            depth_stencil: depth_state(wgpu::CompareFunction::GreaterEqual),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let object_inside_pipeline = object_pipeline("vs_object_inside", None);
+        let object_pipeline = object_pipeline("vs_object", Some(wgpu::Face::Back));
+
+        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("composite pass"),
+            layout: Some(&composite_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &composite_shader,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &composite_shader,
+                entry_point: Some("fs_composite"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
@@ -171,22 +458,43 @@ impl VoxelRenderer {
             cache: None,
         });
 
-        let bind_group = Self::make_bind_group(device, &layout, &uniforms, &gpu_world, &materials, &flags);
+        let bind_group = Self::make_bind_group(device, &layout, &uniforms, &gpu_world, &materials, &flags, &feedback, &height_view);
         Self {
-            pipeline,
+            world_pipeline,
+            object_pipeline,
+            object_inside_pipeline,
+            composite_pipeline,
             layout,
+            composite_layout,
             bind_group,
             bound_generation: gpu_world.generation,
             uniforms,
             materials,
             flags,
             flag_words,
+            height_view,
+            terrain,
+            feedback,
+            feedback_readback,
+            feedback_map: None,
+            feedback_pending: false,
+            focus: world.center(),
+            instances,
+            instance_count: 0,
+            outside_count: 0,
+            objects: Vec::new(),
+            objects_dirty: true,
+            object_view: None,
+            feedback_frame: 0,
+            targets: None,
+            timer: GpuTimer::new(device, queue),
             gpu_world,
             center: world.center(),
             radius: world.radius(),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -194,6 +502,8 @@ impl VoxelRenderer {
         gpu_world: &GpuWorld,
         materials: &wgpu::Buffer,
         flags: &wgpu::Buffer,
+        feedback: &wgpu::Buffer,
+        height_view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("voxel bind group"),
@@ -206,38 +516,129 @@ impl VoxelRenderer {
                 wgpu::BindGroupEntry { binding: 4, resource: materials.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: flags.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: gpu_world.brick_lod_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: feedback.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(height_view) },
             ],
         })
     }
 
+    fn ensure_targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        if self.targets.as_ref().is_some_and(|t| t.size == size) {
+            return;
+        }
+        let texture = |label, format, usage| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let hdr = texture("hdr", HDR_FORMAT, usage);
+        let depth = texture("depth", DEPTH_FORMAT, usage);
+        let depth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nearest depth"), ..Default::default()
+        });
+        let composite_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("composite inputs"),
+            layout: &self.composite_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&hdr) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&depth_sampler) },
+            ],
+        });
+        self.targets = Some(Targets { size, hdr, depth, composite_group });
+    }
+
     /// Uploads world changes made since the last call.
     pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World) {
+        if self.feedback_pending {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.feedback_readback.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            self.feedback_map = Some(rx);
+            self.feedback_pending = false;
+        }
+        let _ = device.poll(wgpu::PollType::Poll);
+        let mut visible = Vec::new();
+        if let Some(result) = self.feedback_map.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if result.is_ok() {
+                let data = self.feedback_readback.slice(..).get_mapped_range();
+                visible = bytemuck::cast_slice::<u8, u32>(&data).iter().filter_map(|&v| v.checked_sub(1)).collect();
+                drop(data);
+                self.feedback_readback.unmap();
+            }
+            self.feedback_map = None;
+        }
+        world.stream_visible(&visible, self.focus);
         self.gpu_world.sync(device, queue, world);
         if self.gpu_world.generation != self.bound_generation {
             self.bind_group =
-                Self::make_bind_group(device, &self.layout, &self.uniforms, &self.gpu_world, &self.materials, &self.flags);
+                Self::make_bind_group(device, &self.layout, &self.uniforms, &self.gpu_world, &self.materials, &self.flags, &self.feedback, &self.height_view);
             self.bound_generation = self.gpu_world.generation;
         }
     }
 
+    /// Replaces the boxes drawn by the object pass.
+    pub fn set_objects(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, objects: &[ObjectInstance]) {
+        if bytemuck::cast_slice::<_, u8>(&self.objects) != bytemuck::cast_slice::<_, u8>(objects) {
+            self.objects.clear();
+            self.objects.extend_from_slice(objects);
+            self.objects_dirty = true;
+        }
+    }
+
+    fn prepare_objects(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, position: Vec3, view_proj: Mat4) {
+        let mut key = [0.0; 19];
+        key[..16].copy_from_slice(&view_proj.to_cols_array());
+        key[16..].copy_from_slice(&position.to_array());
+        if !self.objects_dirty && self.object_view == Some(key) {
+            return;
+        }
+        let (visible, outside) = visible_objects(&self.objects, position, view_proj);
+        let needed = std::mem::size_of_val(visible.as_slice()) as u64;
+        if needed > self.instances.size() {
+            self.instances = create_instance_buffer(device, visible.len().next_power_of_two());
+        }
+        if !visible.is_empty() {
+            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&visible));
+        }
+        self.instance_count = visible.len() as u32;
+        self.outside_count = outside;
+        self.object_view = Some(key);
+        self.objects_dirty = false;
+    }
+
     pub fn upload_stats(&self) -> UploadStats {
-        self.gpu_world.stats
+        let mut stats = self.gpu_world.stats;
+        stats.gpu_bytes += (self.terrain[2] as u64).pow(2) * 6 * 4
+            + self.feedback.size() + self.feedback_readback.size() + self.flags.size();
+        stats
     }
 
     /// Chunks tinted when `show_flagged_chunks` is on (e.g. active simulation chunks).
     pub fn set_flagged_chunks(&mut self, queue: &wgpu::Queue, chunks: impl Iterator<Item = u32>) {
         self.flag_words.fill(0);
-        for c in chunks {
-            if let Some(w) = self.flag_words.get_mut(c as usize / 32) {
-                *w |= 1 << (c % 32);
-            }
-        }
+        let mut chunks: Vec<_> = chunks.take(FEEDBACK_WORDS - 1).collect();
+        chunks.sort_unstable();
+        chunks.dedup();
+        self.flag_words[0] = chunks.len() as u32;
+        self.flag_words[1..chunks.len() + 1].copy_from_slice(&chunks);
         queue.write_buffer(&self.flags, 0, bytemuck::cast_slice(&self.flag_words));
     }
 
-    /// Records the raymarch pass into `view`, clearing it.
+    /// Records the three passes, finishing in `view`.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
-        &self,
+        &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
@@ -245,10 +646,24 @@ impl VoxelRenderer {
         camera: &Camera,
         scene: &SceneParams,
     ) {
+        self.focus = camera.position;
+        self.feedback_frame = self.feedback_frame.wrapping_add(1);
+        self.ensure_targets(device, size);
         let forward = camera.forward.normalize();
         let right = forward.cross(camera.up).normalize();
         let up = right.cross(forward);
         let aspect = size.0 as f32 / size.1.max(1) as f32;
+        let tan_half = (camera.fov_y * 0.5).tan();
+        let pixel_angle = 2.0 * tan_half / size.1.max(1) as f32;
+        let earth_dir = scene.earth_dir.normalize();
+        let earth_axis = if earth_dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+        let earth_x = earth_dir.cross(earth_axis).normalize();
+        let earth_y = earth_x.cross(earth_dir);
+        // Camera-relative so object vertices keep precision far from the world origin.
+        let view_matrix = Mat4::look_to_rh(Vec3::ZERO, forward, up);
+        let proj = Mat4::perspective_infinite_reverse_rh(camera.fov_y, aspect, NEAR);
+        let view_proj = proj * view_matrix;
+        self.prepare_objects(device, queue, camera.position, view_proj);
         let (preview_center, preview_axes) = match scene.preview {
             Some(b) => {
                 let flag = if b.valid { 1.0 } else { 2.0 };
@@ -261,14 +676,17 @@ impl VoxelRenderer {
             None => ([0.0; 4], [[0.0; 4]; 3]),
         };
         let uniforms = FrameUniforms {
-            cam_pos: camera.position.extend((camera.fov_y * 0.5).tan()).to_array(),
-            cam_right: right.extend(aspect).to_array(),
-            cam_up: up.extend(0.0).to_array(),
+            view_proj: view_proj.to_cols_array_2d(),
+            cam_pos: camera.position.extend(pixel_angle).to_array(),
+            cam_right: (right * (tan_half * aspect)).extend(0.0).to_array(),
+            cam_up: (up * tan_half).extend(0.0).to_array(),
             cam_fwd: forward.extend(0.0).to_array(),
             sun_dir: scene.sun_dir.normalize().extend(scene.sun_intensity).to_array(),
-            earth_dir: scene.earth_dir.normalize().extend(scene.earth_radius).to_array(),
+            earth_dir: earth_dir.extend(scene.earth_radius.sin().recip()).to_array(),
+            earth_x: earth_x.extend(0.0).to_array(),
+            earth_y: earth_y.extend(0.0).to_array(),
             world: self.center.extend(self.radius).to_array(),
-            resolution: [size.0 as f32, size.1 as f32, scene.time, scene.sun_visibility.clamp(0.0, 1.0)],
+            resolution: [2.0 / size.0.max(1) as f32, 2.0 / size.1.max(1) as f32, scene.time, scene.sun_visibility.clamp(0.0, 1.0)],
             highlight: match scene.highlight {
                 Some(c) => [c.x, c.y, c.z, 1],
                 None => [0; 4],
@@ -277,33 +695,153 @@ impl VoxelRenderer {
             preview_x: preview_axes[0],
             preview_y: preview_axes[1],
             preview_z: preview_axes[2],
-            dims: [self.gpu_world.dims(), scene.show_flagged_chunks as u32, 0, 0],
+            params: [NEAR, 0.0, 0.0, 0.0],
+            lod_distances: [2.0 / pixel_angle, 4.0 / pixel_angle, 8.0 / pixel_angle, 2.0 * self.radius],
+            terrain: self.terrain,
+            dims: [self.gpu_world.dims(), scene.show_flagged_chunks as u32, self.feedback_frame, self.gpu_world.dims().div_ceil(8)],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
+        let targets = self.targets.as_ref().expect("targets created above");
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("raymarch"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
+        let timer = self.timer.as_ref();
+        {
+            let mut pass = scene_pass(encoder, targets, timer, "world", true, 0);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_pipeline(&self.world_pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let mut pass = scene_pass(encoder, targets, timer, "objects", false, 1);
+            if self.instance_count > 0 {
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_pipeline(&self.object_pipeline);
+                pass.set_vertex_buffer(0, self.instances.slice(..));
+                pass.draw(0..18, 0..self.outside_count);
+                if self.outside_count < self.instance_count {
+                    pass.set_pipeline(&self.object_inside_pipeline);
+                    pass.draw(0..36, self.outside_count..self.instance_count);
+                }
+            }
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: timer.and_then(|t| t.writes(2)),
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.composite_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, &targets.composite_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if self.feedback_map.is_none() && !self.feedback_pending {
+            encoder.copy_buffer_to_buffer(&self.feedback, 0, &self.feedback_readback, 0, self.feedback.size());
+            encoder.clear_buffer(&self.feedback, 0, None);
+            self.feedback_pending = true;
+        }
+        if let Some(t) = timer {
+            encoder.resolve_query_set(&t.queries, 0..TIMESTAMPS, &t.resolve, 0);
+            encoder.copy_buffer_to_buffer(&t.resolve, 0, &t.readback, 0, t.resolve.size());
+        }
+    }
+
+    /// GPU time per pass of the most recently submitted frame. Blocks until the GPU is idle,
+    /// so use it for benchmarks, not every frame. `None` without timestamp support.
+    pub fn read_pass_times(&self, device: &wgpu::Device) -> Option<PassTimes> {
+        let t = self.timer.as_ref()?;
+        let slice = t.readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
         });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        device.poll(wgpu::PollType::Wait).ok()?;
+        rx.recv().ok()?.ok()?;
+        let ticks: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        t.readback.unmap();
+        let ms = |i: usize| ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f32 * t.period / 1e6;
+        Some(PassTimes { world: ms(0), objects: ms(1), composite: ms(2) })
     }
 }
 
-/// 256 vec4 entries: linear RGB albedo, w = 1 for self-lit materials.
+/// Pass over the HDR scene target; the first one clears colour and depth, later ones load.
+fn scene_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    targets: &Targets,
+    timer: Option<&GpuTimer>,
+    label: &str,
+    clear: bool,
+    index: u32,
+) -> wgpu::RenderPass<'e> {
+    let color_load = if clear { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load };
+    let depth_load = if clear { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load };
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &targets.hdr,
+            resolve_target: None,
+            ops: wgpu::Operations { load: color_load, store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &targets.depth,
+            depth_ops: Some(wgpu::Operations { load: depth_load, store: wgpu::StoreOp::Store }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: timer.and_then(|t| t.writes(index)),
+        occlusion_query_set: None,
+    })
+}
+
+fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("object instances"),
+        size: (capacity.max(1) * std::mem::size_of::<ObjectInstance>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_height_texture(device: &wgpu::Device, queue: &wgpu::Queue, world: &World) -> (wgpu::TextureView, [f32; 4]) {
+    let (res, data) = world.generator().height_data();
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("procedural moon silhouette"),
+        size: wgpu::Extent3d { width: res, height: res, depth_or_array_layers: 6 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        bytemuck::cast_slice(data),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(res * 4), rows_per_image: Some(res) },
+        texture.size(),
+    );
+    let (min, max) = world.generator().height_range_global();
+    let terrain = [min, max, res as f32, world.generator().surface_material() as f32];
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default()
+    });
+    (view, terrain)
+}
+
+fn material_render_flag(material: &vi_core::Material) -> f32 {
+    if material.invisible && material.id != vi_core::AIR { 2.0 }
+    else if material.name == "glow" { 1.0 }
+    else if matches!(material.state, MaterialState::Solid | MaterialState::Granular) { -1.0 }
+    else { 0.0 }
+}
+
+/// 256 vec4 entries: linear RGB albedo; w = -1 natural surface, 1 self-lit, 2 invisible.
 fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) -> wgpu::Buffer {
     let mut data = vec![[0.0f32; 4]; 256];
     for m in registry.iter() {
-        let glow = if m.name == "glow" { 1.0 } else { 0.0 };
-        data[m.id as usize] = [m.color[0], m.color[1], m.color[2], glow];
+        let flag = material_render_flag(m);
+        data[m.id as usize] = [m.color[0], m.color[1], m.color[2], flag];
     }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("materials"),
@@ -314,4 +852,116 @@ fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) ->
     buffer.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&data));
     buffer.unmap();
     buffer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rock_and_loose_ground_share_surface_lighting_but_buildings_keep_flat_faces() {
+        let materials = vi_world::test_util::load_materials();
+        for name in ["regolith", "basalt", "anorthosite", "breccia_rubble", "iron_nickel"] {
+            assert_eq!(material_render_flag(materials.get(materials.require(name).unwrap())), -1.0, "{name}");
+        }
+        for (name, expected) in [("machine_frame", 0.0), ("machine_hull", 2.0), ("glow", 1.0)] {
+            assert_eq!(material_render_flag(materials.get(materials.require(name).unwrap())), expected, "{name}");
+        }
+    }
+
+    fn box_at(center: Vec3, half: Vec3) -> ObjectInstance {
+        ObjectInstance { center: center.to_array(), block: 0.0, half_extents: half.to_array(),
+            material: 7, rotation: Quat::IDENTITY.to_array() }
+    }
+
+    #[test]
+    fn object_culling_keeps_intersections_and_separates_camera_inside() {
+        let projection = Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1.0, NEAR);
+        let objects = [box_at(Vec3::new(0.0, 0.0, -5.0), Vec3::ONE),
+            box_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ONE),
+            box_at(Vec3::new(20.0, 0.0, -5.0), Vec3::ONE),
+            box_at(Vec3::new(6.0, 0.0, -5.0), Vec3::splat(2.0)),
+            box_at(Vec3::ZERO, Vec3::ONE)];
+        let (visible, outside) = visible_objects(&objects, Vec3::ZERO, projection);
+        assert_eq!(outside, 2, "keep the box crossing the side plane");
+        assert_eq!(visible.len(), 3);
+        assert_eq!(visible[0].center, objects[0].center, "nearer boxes first");
+        assert_eq!(visible[2].center, objects[4].center, "inside uses the full-box pipeline");
+        assert!(visible.iter().all(|o| o.material & 255 == 7));
+    }
+
+    #[test]
+    fn object_face_selection_uses_rotated_local_camera_and_relative_coordinates() {
+        let position = Vec3::splat(1_000_000.0);
+        let mut object = box_at(position + Vec3::new(0.0, 0.0, -10.0), Vec3::splat(0.5));
+        object.rotation = Quat::from_rotation_y(90f32.to_radians()).to_array();
+        let projection = Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1.0, NEAR);
+        let (visible, outside) = visible_objects(&[object], position, projection);
+        assert_eq!(outside, 1);
+        assert_eq!(visible[0].material & 255, 7);
+        assert_eq!(visible[0].material >> 8 & 1, 0, "camera is on the local negative X side");
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; run explicitly after visibility feedback changes"]
+    fn visibility_feedback_keeps_regions_with_equal_low_address_bits() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::Gpu::default_instance(), None)).unwrap();
+        let source = format!("const BUILDING_GRID_INV: f32 = 0.05;\n{}\n{}",
+            include_str!("shaders/common.wgsl"), r#"
+            @compute @workgroup_size(64)
+            fn probe(@builtin(global_invocation_id) tid: vec3u) {
+                if (tid.x >= 96u) { return; }
+                let i = 43u + tid.x * 65536u;
+                let n = frame.dims.x;
+                let c = vec3u(i % n, i / n % n, i / (n * n));
+                request_detail(vec3i(c * 32u + 16u), 1.0);
+            }"#);
+        let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("feedback regression"), source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("feedback regression"), layout: None, module: &module,
+            entry_point: Some("probe"), compilation_options: Default::default(), cache: None,
+        });
+        let mut frame = FrameUniforms::zeroed();
+        frame.dims = [960, 0, 0, 120];
+        let uniforms = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test frame"), size: std::mem::size_of_val(&frame) as u64,
+            usage: wgpu::BufferUsages::UNIFORM, mapped_at_creation: true,
+        });
+        uniforms.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::bytes_of(&frame));
+        uniforms.unmap();
+        let feedback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test feedback"), size: FEEDBACK_WORDS as u64 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+        });
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test feedback readback"), size: feedback.size(),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+        });
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None, layout: &pipeline.get_bind_group_layout(0), entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: feedback.as_entire_binding() },
+            ],
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(2, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&feedback, 0, &readback, 0, feedback.size());
+        gpu.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |r| { tx.send(r).unwrap(); });
+        gpu.device.poll(wgpu::PollType::Wait).unwrap();
+        rx.recv().unwrap().unwrap();
+        let data = readback.slice(..).get_mapped_range();
+        let found: std::collections::HashSet<u32> = bytemuck::cast_slice::<u8, u32>(&data)
+            .iter().copied().filter(|&id| id != 0).collect();
+        assert_eq!(found.len(), 96, "visible regions must not alias every 65536 addresses");
+        for i in 0..96 { assert!(found.contains(&(44 + i * 65536))); }
+    }
 }

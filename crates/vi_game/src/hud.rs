@@ -71,11 +71,11 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
         .show(ctx, |ui| {
             ui.label(RichText::new("VOXEL INDUSTRY").strong());
             ui.label(format!(
-                "{:.0} FPS   sim {:.2} ms   active chunks {}   moves {}",
-                hud.fps, game.sim.stats.tick_ms, game.sim.stats.active_chunks, game.sim.stats.moves
+                "{:.0} FPS   sim {:.2} ms   active chunks {}   deferred {}",
+                hud.fps, game.sim.stats.tick_ms, game.sim.stats.active_bricks, game.sim.stats.deferred_bricks
             ));
             ui.label(format!(
-                "GPU bricks {}/{}   uploads {} chunks / {} bricks",
+                "GPU chunks {}/{}   uploads {} regions / {} chunks",
                 upload.bricks_in_use, upload.brick_capacity, upload.chunks, upload.bricks
             ));
             let depth = game.depth_m(game.player.feet);
@@ -158,7 +158,7 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
                             .target
                             .map(|hit| {
                                 let end = game.tools.belt_end(&game.world, &game.machines, &hit, false);
-                                end.position.distance(start.position) * game.config.voxel_size_m
+                                end.position.distance(start.position) * vi_core::units::WORLD_VOXEL_SIZE_M
                             })
                             .unwrap_or(0.0);
                         format!("LMB: belt end (snaps to input ports)   RMB: cancel   length {len:.1} m")
@@ -212,7 +212,7 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
                     "1-8: tools   wheel: build size",
                     "Build rotation: arrows, Q/E (Shift: fine), G reset",
                     "V: sell all   P: pause sim",
-                    "F3: show active sim chunks   H: hide help",
+                    "F3: show active sim regions   H: hide help",
                 ] {
                     ui.label(line);
                 }

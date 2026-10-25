@@ -4,14 +4,12 @@ use serde::Deserialize;
 ///
 /// Sizes marked "fraction" are relative to `radius_voxels`, so presets with a different
 /// radius keep the same overall look. Fields ending in `_m` are metres and are converted with
-/// `voxel_size_m`, so they keep their physical size if the voxel size changes.
+/// the engine-wide voxel size, so all worlds share the same physical grid.
 #[derive(Clone, Debug, Deserialize)]
 pub struct WorldConfig {
     pub seed: u32,
     /// Mean surface radius, voxels.
     pub radius_voxels: u32,
-    /// Edge length of one voxel, metres. Drives gravity and walking speed conversion.
-    pub voxel_size_m: f32,
     /// Distance from the mean surface to each face of the cubic world box, voxels. The box is
     /// the build limit, so this is the airspace available for structures above the surface.
     pub margin_voxels: u32,
@@ -91,7 +89,7 @@ pub const LAYER_WARP: f32 = 0.02;
 impl WorldConfig {
     /// Converts metres to voxels.
     pub fn voxels(&self, metres: f32) -> f32 {
-        metres / self.voxel_size_m
+        metres * crate::units::VOXELS_PER_METRE
     }
 
     /// World box edge length in chunks of `chunk_size` voxels.

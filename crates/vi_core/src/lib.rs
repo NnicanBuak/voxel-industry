@@ -4,6 +4,7 @@ pub mod assets;
 pub mod config;
 pub mod material;
 pub mod noise;
+pub mod units;
 
 pub use glam;
 pub use material::{Material, MaterialId, MaterialRegistry, MaterialState, AIR};

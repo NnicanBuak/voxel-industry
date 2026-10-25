@@ -71,4 +71,8 @@
      density: 5.0, color: (0.95, 0.75, 0.15)),
     (name: "glow", display_name: "Indicator", state: Machine,
      density: 5.0, color: (0.10, 0.85, 0.95)),
+    // Footprint of a building in the planet's voxel grid: blocks sand, the player and sunlight,
+    // but is not drawn; the building itself is rendered as smooth blocks.
+    (name: "machine_hull", display_name: "Structure", state: Machine,
+     density: 5.0, color: (0.5, 0.5, 0.5), invisible: true),
 ]

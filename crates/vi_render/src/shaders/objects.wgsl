@@ -1,0 +1,103 @@
+// Building pass: instanced oriented boxes (building blocks, belt segments, belt items) drawn
+// with their own geometry, independent of the planet's voxel grid. Shadows come from the voxel
+// world, where each building also has an invisible hull.
+
+struct Instance {
+    @location(0) center: vec3f,
+    // Edge of the block grid drawn on the faces, voxels; 0 for plain boxes.
+    @location(1) block: f32,
+    @location(2) half: vec3f,
+    @location(3) material: u32,
+    @location(4) rotation: vec4f,
+};
+
+struct ObjectOut {
+    @builtin(position) pos: vec4f,
+    @location(0) world: vec3f,
+    @location(1) normal: vec3f,
+    // Position on the box in its own frame, voxels from the minimum corner.
+    @location(2) local: vec3f,
+    @location(3) @interpolate(flat) local_axis: u32,
+    @location(4) @interpolate(flat) material: u32,
+    @location(5) @interpolate(flat) block: f32,
+};
+
+fn object_vertex(face: u32, corner: u32, inst: Instance) -> ObjectOut {
+    let axis = face / 2u;
+    let sign = select(-1.0, 1.0, (face & 1u) == 0u);
+    var uv = vec2f(0.0);
+    switch corner {
+        case 0u: { uv = vec2f(-1.0, -1.0); }
+        case 1u: { uv = vec2f(1.0, -1.0); }
+        case 2u: { uv = vec2f(1.0, 1.0); }
+        case 3u: { uv = vec2f(-1.0, -1.0); }
+        case 4u: { uv = vec2f(1.0, 1.0); }
+        default: { uv = vec2f(-1.0, 1.0); }
+    }
+    // Outward winding on both the positive and negative faces.
+    var unit = vec3f(sign, uv.x * sign, uv.y);
+    if (axis == 1u) { unit = vec3f(uv.y, sign, uv.x * sign); }
+    if (axis == 2u) { unit = vec3f(uv.x * sign, uv.y, sign); }
+    let n_local = vec3f(axis_vec(i32(axis))) * sign;
+
+    let local = unit * inst.half;
+    let world = inst.center + quat_rotate(inst.rotation, local);
+    var out: ObjectOut;
+    out.pos = frame.view_proj * vec4f(world - frame.cam_pos.xyz, 1.0);
+    out.world = world;
+    out.normal = quat_rotate(inst.rotation, n_local);
+    out.local = local + inst.half;
+    out.local_axis = axis;
+    out.material = inst.material & 255u;
+    out.block = inst.block;
+    return out;
+}
+
+@vertex
+fn vs_object(@builtin(vertex_index) vi: u32, inst: Instance) -> ObjectOut {
+    // One camera-facing face per local axis: 3 faces instead of 6.
+    let axis = vi / 6u;
+    let positive = ((inst.material >> (8u + axis)) & 1u) != 0u;
+    let face = axis * 2u + select(1u, 0u, positive);
+    return object_vertex(face, vi % 6u, inst);
+}
+
+@vertex
+fn vs_object_inside(@builtin(vertex_index) vi: u32, inst: Instance) -> ObjectOut {
+    return object_vertex(vi / 6u, vi % 6u, inst);
+}
+
+@fragment
+fn fs_object(in: ObjectOut) -> @location(0) vec4f {
+    let mat = materials[in.material];
+    let n = normalize(in.normal);
+
+    var albedo = mat.rgb;
+    var ao = 0.9;
+    let a = in.local_axis;
+    let g = vec2f(in.local[(a + 1u) % 3u], in.local[(a + 2u) % 3u]) / max(in.block, 1.0);
+    let aa = max(fwidth(g), vec2f(0.0001));
+    if (in.block > 0.0) {
+        // Narrow, antialiased joints; broad painted bevels made flat walls look dented.
+        let d = min(fract(g), 1.0 - fract(g));
+        let line = 1.0 - smoothstep(vec2f(0.008), vec2f(0.008) + aa, d);
+        let seam = max(line.x, line.y) * (1.0 - smoothstep(0.2, 0.5, max(aa.x, aa.y)));
+        albedo *= 1.0 - 0.18 * seam;
+        ao = mix(0.9, 0.86, seam);
+    }
+
+    let dist = length(in.world - frame.cam_pos.xyz);
+    // Primary world rays skip invisible hulls, so they cannot keep a visible building's
+    // shadow data resident. Request the region just inside the rendered face here.
+    request_detail(vec3i(floor(in.world - n * 0.5)), dist);
+    var shadow = 0.0;
+    if (dot(n, frame.sun_dir.xyz) > 0.0) {
+        // Start past this building's own hull voxels.
+        shadow = select(1.0, 0.0, in_shadow(in.world + n * 1.5, dist));
+    }
+    var col = albedo * lighting(in.world, n, shadow, ao);
+    if (mat.w > 0.5 && mat.w < 1.5) {
+        col += mat.rgb * 1.2;
+    }
+    return vec4f(col, 1.0);
+}

@@ -5,18 +5,146 @@ use anyhow::{Context, Result};
 use vi_render::{wgpu, Camera, Gpu, VoxelRenderer};
 
 use crate::args::View;
-use crate::game::Game;
+use crate::game::{FrameInput, Game};
+
+/// Measure the same resident voxel snapshot every frame. Simulation and streaming remain
+/// idle, so timings and the optional image can be compared across pipeline changes.
+pub fn benchmark_render(game: &mut Game, view: View, size: (u32, u32), frames: u32, path: Option<&Path>) -> Result<()> {
+    let gpu = pollster::block_on(Gpu::new(game.graphics_backend.instance(), None))?;
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
+    renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
+    renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
+    let upload = renderer.upload_stats();
+    log::info!("initial voxel upload: {} writes, {:.2} MiB transferred, {} MiB GPU buffers",
+        upload.writes, upload.upload_bytes as f64 / (1024.0 * 1024.0), upload.gpu_bytes / (1024 * 1024));
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("frozen render benchmark"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let camera = camera_for(game, view);
+    let mut scene = game.scene_params_for_camera(false, &camera);
+    scene.highlight = None;
+    scene.preview = None;
+    let warmup = 30;
+    let mut times = Vec::with_capacity(frames as usize);
+    let mut started = Instant::now();
+    for frame in 0..warmup + frames {
+        let frame_started = Instant::now();
+        if frame == warmup { started = frame_started; }
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frozen render benchmark") });
+        renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, size, &camera, &scene);
+        gpu.queue.submit([encoder.finish()]);
+        gpu.device.poll(wgpu::PollType::Wait)?;
+        if frame >= warmup { times.push(frame_started.elapsed().as_secs_f32() * 1000.0); }
+    }
+    let elapsed = started.elapsed().as_secs_f32();
+    times.sort_by(f32::total_cmp);
+    let percentile = |p: f32| times[((times.len() - 1) as f32 * p).round() as usize];
+    log::info!("frozen render: {}x{}, {frames} frames after {warmup} warmup, {:.1} FPS | frame p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms | {} machines, {} resident regions (no simulation, no streaming, no UI/vsync)",
+        size.0, size.1, frames as f32 / elapsed, percentile(0.5), percentile(0.99), times[times.len() - 1],
+        game.machines.count(), game.world.resident_chunks().count());
+    if let Some(t) = renderer.read_pass_times(&gpu.device) {
+        log::info!("GPU passes: world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
+            t.world, t.objects, t.composite, t.world + t.objects + t.composite);
+    }
+    if let Some(path) = path {
+        let pixels = vi_render::read_texture_rgba8(&gpu, &texture)?;
+        image::save_buffer(path, &pixels, size.0, size.1, image::ColorType::Rgba8)?;
+    }
+    Ok(())
+}
+
+/// Offscreen CPU + GPU frame-loop measurement; simulation runs concurrently on its worker.
+pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u32) -> Result<()> {
+    let gpu = pollster::block_on(Gpu::new(game.graphics_backend.instance(), None))?;
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("frame benchmark"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    game.start_background_simulation()?;
+    let warmup = 60;
+    let mut times = Vec::with_capacity(frames as usize);
+    let mut stages = [0.0f64; 4];
+    let mut previous = Instant::now();
+    let mut initial_ticks = 0;
+    let mut measured = Instant::now();
+    for frame in 0..warmup + frames {
+        let started = Instant::now();
+        let dt = started.duration_since(previous).as_secs_f32();
+        previous = started;
+        if frame == warmup {
+            initial_ticks = game.background_ticks;
+            measured = started;
+        }
+        game.update(dt, &FrameInput::default())?;
+        let updated = Instant::now();
+        renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
+        renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
+        let uploaded = Instant::now();
+        let camera = camera_for(game, view);
+        let scene = game.scene_params_for_camera(false, &camera);
+        let scene_ready = Instant::now();
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame benchmark") });
+        renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, size, &camera, &scene);
+        gpu.queue.submit([encoder.finish()]);
+        // One frame in flight; driver queueing cannot inflate measured FPS.
+        gpu.device.poll(wgpu::PollType::Wait)?;
+        if frame >= warmup {
+            times.push(started.elapsed().as_secs_f32() * 1000.0);
+            stages[0] += updated.duration_since(started).as_secs_f64() * 1000.0;
+            stages[1] += uploaded.duration_since(updated).as_secs_f64() * 1000.0;
+            stages[2] += scene_ready.duration_since(uploaded).as_secs_f64() * 1000.0;
+            stages[3] += scene_ready.elapsed().as_secs_f64() * 1000.0;
+        }
+    }
+    let elapsed = measured.elapsed().as_secs_f32();
+    times.sort_by(f32::total_cmp);
+    let percentile = |p: f32| times[((times.len() - 1) as f32 * p).round() as usize];
+    log::info!(
+        "frame loop: {}x{}, {frames} frames after {warmup} warmup, {:.1} FPS | frame p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms | \
+         simulation {:.1} ticks/s, last tick {:.2} ms | {} machines ({} deferred), active chunks {}, deferred {} (offscreen, no UI/vsync)",
+        size.0, size.1, frames as f32 / elapsed,
+        percentile(0.5), percentile(0.99), times[times.len() - 1],
+        (game.background_ticks - initial_ticks) as f32 / elapsed, game.background_tick_ms,
+        game.machines.count(), game.machines.stats.deferred, game.sim.stats.active_bricks, game.sim.stats.deferred_bricks,
+    );
+    log::info!("frame stages avg: update {:.2} ms, upload {:.2} ms, scene {:.2} ms, encode/GPU wait {:.2} ms",
+        stages[0] / frames as f64, stages[1] / frames as f64, stages[2] / frames as f64, stages[3] / frames as f64);
+    if let Some(t) = renderer.read_pass_times(&gpu.device) {
+        log::info!("GPU passes: world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
+            t.world, t.objects, t.composite, t.world + t.objects + t.composite);
+    }
+    Ok(())
+}
 
 /// Renders one frame offscreen and writes it as PNG.
 pub fn capture(game: &mut Game, view: View, size: (u32, u32), path: &Path) -> Result<()> {
-    let gpu = pollster::block_on(Gpu::new(Gpu::default_instance(), None))?;
+    let gpu = pollster::block_on(Gpu::new(game.graphics_backend.instance(), None))?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let started = Instant::now();
-    let mut renderer = VoxelRenderer::new(&gpu.device, format, &game.world);
+    let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
+    renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
     let stats = renderer.upload_stats();
     log::info!(
-        "GPU upload {:.2}s: {} bricks, {} MiB",
+        "GPU upload {:.2}s: {} chunks, {} MiB",
         started.elapsed().as_secs_f32(),
         stats.bricks_in_use,
         stats.gpu_bytes / (1024 * 1024)
@@ -34,34 +162,49 @@ pub fn capture(game: &mut Game, view: View, size: (u32, u32), path: &Path) -> Re
     });
     let view_tex = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let camera = camera_for(game, view);
-    let mut scene = game.scene_params(false);
+    let mut scene = game.scene_params_for_camera(false, &camera);
     scene.highlight = None;
     scene.preview = None;
-    scene.sun_visibility = game.sun_visibility(camera.position);
     log::info!("sun visibility {:.2}", scene.sun_visibility);
 
     // Warm-up frames exclude pipeline compilation from the timing below.
-    let warmup = 20;
+    let warmup = std::env::var("VI_CAPTURE_WARMUP").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(80);
     let bench_started = Instant::now();
     for i in 0..warmup {
-        if i == 4 {
+        if i % 4 == 0 {
             gpu.device.poll(wgpu::PollType::Wait)?;
         }
+        renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warmup") });
-        renderer.render(&gpu.queue, &mut encoder, &view_tex, size, &camera, &scene);
+        renderer.render(&gpu.device, &gpu.queue, &mut encoder, &view_tex, size, &camera, &scene);
         gpu.queue.submit([encoder.finish()]);
     }
     gpu.device.poll(wgpu::PollType::Wait)?;
+    let streamed = renderer.upload_stats();
+    log::info!("streamed {} resident regions, {} chunks, world {} MiB, GPU data {} MiB",
+        game.world.resident_chunks().count(), streamed.bricks_in_use,
+        game.world.heap_bytes() / (1024 * 1024), streamed.gpu_bytes / (1024 * 1024));
+    log::info!("resident proxies: {}", game.world.resident_chunks().filter(|(_, c)| matches!(c, vi_world::Chunk::Coarse(_))).count());
     log::info!(
-        "raymarch ~{:.1} ms/frame at {}x{} (average incl. first frames)",
+        "render ~{:.1} ms/frame at {}x{} (wall clock, average incl. first frames)",
         bench_started.elapsed().as_secs_f32() * 1000.0 / warmup as f32,
         size.0,
         size.1
     );
+    if let Some(t) = renderer.read_pass_times(&gpu.device) {
+        log::info!(
+            "GPU passes: world {:.2} ms, objects {:.2} ms ({} boxes), composite {:.2} ms, total {:.2} ms",
+            t.world,
+            t.objects,
+            game.object_instances().len(),
+            t.composite,
+            t.world + t.objects + t.composite
+        );
+    }
 
     let started = Instant::now();
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("capture") });
-    renderer.render(&gpu.queue, &mut encoder, &view_tex, size, &camera, &scene);
+    renderer.render(&gpu.device, &gpu.queue, &mut encoder, &view_tex, size, &camera, &scene);
     gpu.queue.submit([encoder.finish()]);
     let pixels = vi_render::read_texture_rgba8(&gpu, &texture)?;
     log::info!("frame rendered in {:.1} ms (includes readback)", started.elapsed().as_secs_f32() * 1000.0);
@@ -78,7 +221,7 @@ fn camera_for(game: &Game, view: View) -> Camera {
     match view {
         View::Surface => game.camera(),
         View::High => {
-            let v = game.config.voxel_size_m;
+            let v = vi_core::units::WORLD_VOXEL_SIZE_M;
             let pos = game.spawn.feet + frame.up * (22.0 / v) - frame.north * (15.0 / v);
             Camera { position: pos, forward: (frame.north - frame.up * 0.42).normalize(), up: frame.up, fov_y: 70f32.to_radians() }
         }

@@ -45,6 +45,10 @@ pub fn face_uv_to_dir(face: usize, u: f32, v: f32) -> Vec3 {
 }
 
 impl CubeMap {
+    pub fn data(&self) -> (u32, &[f32]) {
+        (self.res, &self.data)
+    }
+
     /// Evaluates `f` at every texel centre in parallel.
     pub fn build(res: u32, f: impl Fn(Vec3) -> f32 + Sync) -> Self {
         let res = res.max(2);

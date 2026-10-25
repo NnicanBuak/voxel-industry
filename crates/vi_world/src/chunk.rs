@@ -76,6 +76,8 @@ pub enum Chunk {
     /// Not materialized: voxels are evaluated from the generator on read.
     /// Used for buried chunks nobody has touched; saves most of the memory.
     Procedural,
+    /// Render-only 4³ silhouette; exact CPU reads use the generator or an archived edit.
+    Coarse(Box<[MaterialId; BRICKS_PER_CHUNK]>),
     /// 4×4×4 bricks.
     Bricked(Box<[Brick; BRICKS_PER_CHUNK]>),
 }
@@ -100,7 +102,7 @@ impl Chunk {
     pub fn get(&self, x: i32, y: i32, z: i32) -> Option<MaterialId> {
         match self {
             Chunk::Uniform(m) => Some(*m),
-            Chunk::Procedural => None,
+            Chunk::Procedural | Chunk::Coarse(_) => None,
             Chunk::Bricked(bricks) => Some(bricks[brick_index(x, y, z)].get(voxel_index(x, y, z))),
         }
     }
@@ -124,7 +126,7 @@ impl Chunk {
                 *self = Chunk::Bricked(bricks);
                 true
             }
-            Chunk::Procedural => panic!("write to procedural chunk; materialize it first"),
+            Chunk::Procedural | Chunk::Coarse(_) => panic!("write to unmaterialized chunk"),
             Chunk::Bricked(bricks) => bricks[brick_index(x, y, z)].set(voxel_index(x, y, z), value),
         }
     }
@@ -156,6 +158,7 @@ impl Chunk {
     /// Approximate heap usage, bytes.
     pub fn heap_bytes(&self) -> usize {
         match self {
+            Chunk::Coarse(_) => BRICKS_PER_CHUNK,
             Chunk::Bricked(bricks) => {
                 std::mem::size_of::<[Brick; BRICKS_PER_CHUNK]>()
                     + bricks.iter().filter(|b| matches!(b, Brick::Dense(_))).count() * BRICK_VOLUME

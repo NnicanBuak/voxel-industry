@@ -10,6 +10,8 @@ pub struct RayHit {
     /// Face normal of the entered side; `cell + normal` is the air cell in front.
     pub normal: IVec3,
     pub distance: f32,
+    /// Exact point where the ray enters the voxel, world voxel coordinates.
+    pub point: Vec3,
     pub material: MaterialId,
 }
 
@@ -22,37 +24,26 @@ pub fn raycast(world: &World, origin: Vec3, dir: Vec3, max_distance: f32) -> Opt
     let mut cell = origin.floor().as_ivec3();
     let step = IVec3::new(sign(dir.x), sign(dir.y), sign(dir.z));
     let inv = Vec3::new(safe_inv(dir.x), safe_inv(dir.y), safe_inv(dir.z));
-    let next_boundary = cell.as_vec3() + step.max(IVec3::ZERO).as_vec3();
-    let mut t_max = Vec3::new(
-        if dir.x != 0.0 { (next_boundary.x - origin.x) * inv.x } else { f32::INFINITY },
-        if dir.y != 0.0 { (next_boundary.y - origin.y) * inv.y } else { f32::INFINITY },
-        if dir.z != 0.0 { (next_boundary.z - origin.z) * inv.z } else { f32::INFINITY },
-    );
-    let t_delta = inv.abs();
     let mut normal = IVec3::ZERO;
     let mut t = 0.0;
-
     while t <= max_distance {
-        let material = world.get(cell);
-        if material != AIR {
-            return Some(RayHit { cell, normal, distance: t, material });
+        let size = world.air_skip_size(cell);
+        if size == 1 {
+            let material = world.get(cell);
+            if material != AIR {
+                return Some(RayHit { cell, normal, distance: t, point: origin + dir * t, material });
+            }
         }
-        if t_max.x < t_max.y && t_max.x < t_max.z {
-            cell.x += step.x;
-            t = t_max.x;
-            t_max.x += t_delta.x;
-            normal = IVec3::new(-step.x, 0, 0);
-        } else if t_max.y < t_max.z {
-            cell.y += step.y;
-            t = t_max.y;
-            t_max.y += t_delta.y;
-            normal = IVec3::new(0, -step.y, 0);
-        } else {
-            cell.z += step.z;
-            t = t_max.z;
-            t_max.z += t_delta.z;
-            normal = IVec3::new(0, 0, -step.z);
-        }
+        let min = cell.div_euclid(IVec3::splat(size)) * size;
+        let boundary = min.as_vec3() + step.max(IVec3::ZERO).as_vec3() * size as f32;
+        let mut times = (boundary - origin) * inv;
+        for a in 0..3 { if dir[a] == 0.0 { times[a] = f32::INFINITY; } }
+        let axis = if times.x < times.y && times.x < times.z { 0 } else if times.y < times.z { 1 } else { 2 };
+        t = times[axis];
+        cell = (origin + dir * t).floor().as_ivec3().clamp(min, min + IVec3::splat(size - 1));
+        cell[axis] = if step[axis] > 0 { min[axis] + size } else { min[axis] - 1 };
+        normal = IVec3::ZERO;
+        normal[axis] = -step[axis];
     }
     None
 }

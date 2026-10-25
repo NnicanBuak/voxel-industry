@@ -7,6 +7,7 @@ mod headless;
 mod hud;
 mod scenarios;
 mod scene;
+mod sim_worker;
 mod tools;
 
 use std::sync::Arc;
@@ -31,14 +32,24 @@ fn main() -> Result<()> {
     }
 
     let mut game = Game::new(config, materials)?;
+    game.graphics_backend = args.backend;
+    if args.sim_unlimited {
+        game.sim_budget = None;
+    }
 
     if let Some(name) = &args.scenario {
-        scenarios::run(&mut game, name, args.ticks)?;
+        scenarios::run(&mut game, name, args.ticks, args.scale)?;
+    }
+    if args.bench_render > 0 {
+        return headless::benchmark_render(&mut game, args.view, args.size, args.bench_render, args.screenshot.as_deref());
+    }
+    if args.bench_frames > 0 {
+        headless::benchmark_frames(&mut game, args.view, args.size, args.bench_frames)?;
     }
     if let Some(path) = &args.screenshot {
         return headless::capture(&mut game, args.view, args.size, path);
     }
-    if args.bench_sim {
+    if args.bench_sim || args.bench_frames > 0 {
         return Ok(());
     }
     app::run(game)

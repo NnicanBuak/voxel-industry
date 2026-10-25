@@ -26,14 +26,23 @@ pub struct Args {
     pub radius: Option<u32>,
     /// Simulation ticks to run before a capture.
     pub ticks: u32,
-    /// Scripted setup before a capture: `explode`, `dig`, `chain`.
+    /// Scripted setup before a capture: `explode`, `dig`, `chain`, `pit`, `factory`, `visual`.
     pub scenario: Option<String>,
     /// Print simulation timings for the scenario and exit.
     pub bench_sim: bool,
+    /// Measure the offscreen frame loop with asynchronous simulation after 60 warm-up frames.
+    pub bench_frames: u32,
+    /// Measure a frozen render snapshot; no simulation or detail streaming during measurement.
+    pub bench_render: u32,
+    pub backend: vi_render::GraphicsBackend,
+    /// Run all active simulation bricks, ignoring the interactive tick budget.
+    pub sim_unlimited: bool,
+    /// Size multiplier for stress scenarios (`factory`: production lines x N).
+    pub scale: u32,
 }
 
 const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun] \
-[--size WxH] [--ticks N] [--scenario explode|dig|chain] [--bench-sim]";
+[--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited]";
 
 impl Args {
     pub fn parse() -> Result<Self> {
@@ -45,6 +54,11 @@ impl Args {
             ticks: 0,
             scenario: None,
             bench_sim: false,
+            bench_frames: 0,
+            bench_render: 0,
+            backend: vi_render::GraphicsBackend::Auto,
+            sim_unlimited: false,
+            scale: 1,
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -69,6 +83,11 @@ impl Args {
                 "--ticks" => args.ticks = value()?.parse()?,
                 "--scenario" => args.scenario = Some(value()?),
                 "--bench-sim" => args.bench_sim = true,
+                "--bench-frames" => args.bench_frames = value()?.parse()?,
+                "--bench-render" => args.bench_render = value()?.parse()?,
+                "--backend" => args.backend = value()?.parse()?,
+                "--sim-unlimited" => args.sim_unlimited = true,
+                "--scale" => args.scale = value()?.parse::<u32>()?.max(1),
                 "-h" | "--help" => {
                     println!("{USAGE}");
                     std::process::exit(0);

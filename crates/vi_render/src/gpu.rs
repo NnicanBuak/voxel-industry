@@ -1,5 +1,41 @@
 use anyhow::{Context, Result};
 
+/// Explicit native API choice. Automatic mode retains platform adapter selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GraphicsBackend {
+    #[default]
+    Auto,
+    Vulkan,
+    Dx12,
+    Gl,
+}
+
+impl std::str::FromStr for GraphicsBackend {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "vulkan" => Ok(Self::Vulkan),
+            "dx12" => Ok(Self::Dx12),
+            "gl" | "opengl" => Ok(Self::Gl),
+            _ => anyhow::bail!("unknown graphics backend '{value}' (auto, vulkan, dx12, gl)"),
+        }
+    }
+}
+
+impl GraphicsBackend {
+    pub fn instance(self) -> wgpu::Instance {
+        let backends = match self {
+            Self::Auto => wgpu::Backends::all(),
+            Self::Vulkan => wgpu::Backends::VULKAN,
+            Self::Dx12 => wgpu::Backends::DX12,
+            Self::Gl => wgpu::Backends::GL,
+        };
+        wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() })
+    }
+}
+
 /// Device and queue shared by the voxel renderer and the UI.
 pub struct Gpu {
     pub instance: wgpu::Instance,
@@ -23,10 +59,12 @@ impl Gpu {
         let info = adapter.get_info();
         log::info!("GPU: {} ({:?})", info.name, info.backend);
 
+        // Per-pass GPU timers when the hardware has them; rendering works without.
+        let optional = wgpu::Features::TIMESTAMP_QUERY;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("vi device"),
-                required_features: wgpu::Features::empty(),
+                required_features: adapter.features() & optional,
                 required_limits: adapter.limits(),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
@@ -39,7 +77,7 @@ impl Gpu {
 
     /// Instance with the platform's preferred backends.
     pub fn default_instance() -> wgpu::Instance {
-        wgpu::Instance::new(&wgpu::InstanceDescriptor::default())
+        GraphicsBackend::Auto.instance()
     }
 }
 

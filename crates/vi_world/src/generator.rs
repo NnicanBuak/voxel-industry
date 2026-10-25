@@ -122,6 +122,23 @@ impl Generator {
         (self.height_min, self.height_max)
     }
 
+    /// Shared coarse silhouette for unresident terrain, identical to CPU height sampling.
+    pub fn height_data(&self) -> (u32, &[f32]) {
+        self.height.data()
+    }
+
+    pub fn surface_material(&self) -> MaterialId {
+        self.regolith
+    }
+
+    pub fn outer_bound(&self) -> f32 {
+        self.height_max + self.boulder_reach()
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.height.heap_bytes() + self.warp.heap_bytes() + self.regolith_noise.heap_bytes()
+    }
+
     /// Surface radius along `dir` (any length), voxels.
     #[inline]
     pub fn surface_radius(&self, dir: Vec3) -> f32 {

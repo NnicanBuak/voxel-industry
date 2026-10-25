@@ -1,48 +1,82 @@
-// Full-screen voxel raymarcher.
+// Shared by every pass: frame uniforms, the voxel world, ray traversal, sky and sun.
 // World layout (see voxel_buffers.rs): grid (per 32³ chunk) -> tables (64 entries per dense
 // chunk, one per 8³ brick) -> bricks (512 u8 voxels packed into 128 u32).
 // An entry with UNIFORM_FLAG stores a material for the whole cell, otherwise a slot index.
+// All positions and ray distances use world voxels: one voxel is exactly one unit.
+// Frame-wide conversions and camera/sky constants are prepared on the CPU.
 
 struct Frame {
-    cam_pos: vec4f,      // xyz, w = tan(fov_y / 2)
-    cam_right: vec4f,    // xyz, w = aspect
-    cam_up: vec4f,
+    view_proj: mat4x4f,  // camera-relative: clip = view_proj * (world - cam_pos)
+    cam_pos: vec4f,      // xyz (voxels), w = angle covered by one pixel
+    cam_right: vec4f,    // xyz = camera right * tan(fov_y / 2) * aspect
+    cam_up: vec4f,       // xyz = camera up * tan(fov_y / 2)
     cam_fwd: vec4f,
     sun_dir: vec4f,      // xyz, w = intensity
-    earth_dir: vec4f,    // xyz, w = angular radius, radians
+    earth_dir: vec4f,    // xyz, w = reciprocal sine of angular radius
+    earth_x: vec4f,      // unit axes of the Earth disk, prepared on CPU
+    earth_y: vec4f,
     world: vec4f,        // moon centre xyz, w = radius (voxels)
-    resolution: vec4f,   // width, height, time (s), sun visibility 0..1
+    resolution: vec4f,   // 2/width, 2/height, time (s), sun visibility 0..1
     highlight: vec4i,    // cell xyz, w = 1 when shown
     preview_center: vec4f, // oriented ghost box centre, w = 0 hidden / 1 valid / 2 blocked
     preview_x: vec4f,      // unit box axis xyz, half extent w (voxels)
     preview_y: vec4f,
     preview_z: vec4f,
-    dims: vec4u,         // chunks per axis, debug flags, unused, unused
+    params: vec4f,       // near plane (voxels), unused, unused, unused
+    lod_distances: vec4f, // distances for 2/4/8-voxel LOD, shadow reach (all in voxels)
+    terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
+    dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> grid: array<u32>;
 @group(0) @binding(2) var<storage, read> tables: array<u32>;
 @group(0) @binding(3) var<storage, read> bricks: array<u32>;
+// rgb albedo, w: -1 natural surface, 0 manufactured, 1 self-lit, 2 invisible (building hull).
 @group(0) @binding(4) var<storage, read> materials: array<vec4f>;
 @group(0) @binding(5) var<storage, read> chunk_flags: array<u32>;
 @group(0) @binding(6) var<storage, read> brick_lod: array<vec4u>;
+@group(0) @binding(7) var<storage, read_write> visible_chunks: array<atomic<u32>>;
+@group(0) @binding(8) var height_map: texture_2d_array<f32>;
 
 const UNIFORM_FLAG: u32 = 0x80000000u;
-const MAX_STEPS: i32 = 1400;
+const PROCEDURAL_FLAG: u32 = 0x40000000u;
+const COARSE_FLAG: u32 = 0x20000000u;
+const MAX_STEPS: i32 = 2400;
 const SHADOW_STEPS: i32 = 600;
 const DEBUG_ACTIVE_CHUNKS: u32 = 1u;
 
-struct VsOut {
+struct FullscreenOut {
     @builtin(position) pos: vec4f,
 };
 
 @vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
+fn vs_fullscreen(@builtin(vertex_index) i: u32) -> FullscreenOut {
     let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
-    var o: VsOut;
+    var o: FullscreenOut;
     o.pos = vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
     return o;
+}
+
+// Primary ray through a pixel centre given in framebuffer coordinates.
+fn pixel_ray(frag: vec2f) -> vec3f {
+    let ndc = vec2f(frag.x * frame.resolution.x - 1.0, 1.0 - frag.y * frame.resolution.y);
+    return normalize(frame.cam_fwd.xyz + frame.cam_right.xyz * ndc.x + frame.cam_up.xyz * ndc.y);
+}
+
+// Reversed-Z depth of a point at ray distance `t` along unit direction `rd`, matching the
+// infinite reversed perspective used for rasterized objects.
+fn depth_of(t: f32, rd: vec3f) -> f32 {
+    let near = frame.params.x;
+    return near / max(t * dot(rd, frame.cam_fwd.xyz), near);
+}
+
+// Ray distance along `rd` for a reversed-Z depth value (0 = sky).
+fn distance_of(depth: f32, rd: vec3f) -> f32 {
+    if (depth <= 0.0) {
+        return 1e9;
+    }
+    return frame.params.x / depth / max(dot(rd, frame.cam_fwd.xyz), 1e-4);
 }
 
 // ---------------------------------------------------------------- hashing / noise
@@ -86,6 +120,12 @@ fn fbm3(p: vec3f, octaves: i32) -> f32 {
     return sum;
 }
 
+// Rotates `v` by unit quaternion `q` (xyz vector part, w scalar).
+fn quat_rotate(q: vec4f, v: vec3f) -> vec3f {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
 // ---------------------------------------------------------------- voxel access
 
 fn world_size() -> i32 {
@@ -93,8 +133,12 @@ fn world_size() -> i32 {
 }
 
 fn chunk_entry(c: vec3i) -> u32 {
-    let n = i32(frame.dims.x);
-    return grid[u32(c.x + c.y * n + c.z * n * n)];
+    let n = i32(frame.dims.w);
+    let root = c >> vec3u(3u);
+    let page = grid[u32(root.x + root.y * n + root.z * n * n)];
+    if (page == PROCEDURAL_FLAG) { return PROCEDURAL_FLAG; }
+    let local = c & vec3i(7);
+    return grid[page + u32(local.x + local.y * 8 + local.z * 64)];
 }
 
 fn brick_voxel(slot: u32, local: vec3i) -> u32 {
@@ -102,21 +146,104 @@ fn brick_voxel(slot: u32, local: vec3i) -> u32 {
     return (bricks[slot * 128u + (li >> 2u)] >> ((li & 3u) * 8u)) & 0xFFu;
 }
 
+// The same cube-map orientation and bilinear sampling as vi_world::CubeMap.
+fn surface_height(d: vec3f) -> f32 {
+    let a = abs(d);
+    var face = 0;
+    var uv = vec2f(0.0);
+    if (a.x >= a.y && a.x >= a.z) {
+        if (d.x > 0.0) { face = 0; uv = vec2f(-d.z, d.y) / a.x; }
+        else { face = 1; uv = vec2f(d.z, d.y) / a.x; }
+    } else if (a.y >= a.z) {
+        if (d.y > 0.0) { face = 2; uv = vec2f(d.x, -d.z) / a.y; }
+        else { face = 3; uv = vec2f(d.x, d.z) / a.y; }
+    } else {
+        if (d.z > 0.0) { face = 4; uv = vec2f(d.x, d.y) / a.z; }
+        else { face = 5; uv = vec2f(-d.x, d.y) / a.z; }
+    }
+    let limit = i32(frame.terrain.z) - 1;
+    let p = clamp((uv * 0.5 + 0.5) * frame.terrain.z - 0.5, vec2f(0.0), vec2f(f32(limit)));
+    let lo = vec2i(floor(p));
+    let hi = min(lo + vec2i(1), vec2i(limit));
+    let f = fract(p);
+    return mix(mix(textureLoad(height_map, lo, face, 0).x, textureLoad(height_map, vec2i(hi.x, lo.y), face, 0).x, f.x),
+        mix(textureLoad(height_map, vec2i(lo.x, hi.y), face, 0).x, textureLoad(height_map, hi, face, 0).x, f.x), f.y);
+}
+
+fn procedural_material(p: vec3f) -> u32 {
+    let d = p - frame.world.xyz;
+    let r = length(d);
+    if (r > frame.terrain.y) { return 0u; }
+    if (r < frame.terrain.x) { return u32(frame.terrain.w); }
+    return select(0u, u32(frame.terrain.w), r < surface_height(d));
+}
+
+// A pixel-sized derivative of the coarse height field avoids shading subpixel voxel faces
+// from orbit. Edited chunks continue to use their own brick-density normals.
+fn procedural_normal(p: vec3f, footprint: f32) -> vec3f {
+    let radial = p - frame.world.xyz;
+    let up = normalize(radial);
+    let axis = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(up.y) > 0.9);
+    let x = normalize(cross(up, axis));
+    let y = cross(up, x);
+    let step = max(16.0, footprint * 2.0);
+    let dx = (surface_height(radial + x * step) - surface_height(radial - x * step)) / (2.0 * step);
+    let dy = (surface_height(radial + y * step) - surface_height(radial - y * step)) / (2.0 * step);
+    return normalize(up - x * dx - y * dy);
+}
+
+fn request_detail(cell: vec3i, distance: f32) {
+    if (distance * pixel_angle() > 4.0) { return; }
+    if (any(cell < vec3i(0)) || any(cell >= vec3i(world_size()))) { return; }
+    let c = cell >> vec3u(5u);
+    let n = frame.dims.x;
+    let id = u32(c.x) + u32(c.y) * n + u32(c.z) * n * n + 1u;
+    var candidate = id;
+    // Mix all address bits before selecting a slot. Masking the low product bits made
+    // regions 65536 addresses apart collide forever. Rotate the seed each render frame
+    // so bounded-table overflow can retry even while simulation is paused.
+    var key = id ^ frame.dims.z;
+    key = (key ^ (key >> 16u)) * 0x7feb352du;
+    key = (key ^ (key >> 15u)) * 0x846ca68bu;
+    var slot = (key ^ (key >> 16u)) & 65535u;
+    for (var probe = 0; probe < 4; probe++) {
+        // Keep the larger id and carry the displaced smaller id to the next slot.
+        // Atomic max is supported by the Vulkan, HLSL and GLSL shader translators.
+        // Like the original bounded probe table, overflow drops a detail request;
+        // an unstreamed surface requests its detail again on subsequent frames.
+        let old = atomicMax(&visible_chunks[slot], candidate);
+        if (old == 0u || old == candidate) { return; }
+        candidate = min(old, candidate);
+        slot = (slot + 1u) & 65535u;
+    }
+}
+
+// A material the ray stops at. Primary rays pass through building hulls (the buildings are
+// drawn as objects); shadow rays and AO treat hulls as solid.
+fn stops(m: u32, skip_hidden: bool) -> bool {
+    return m != 0u && !(skip_hidden && materials[m].w > 1.5);
+}
+
 fn voxel_at(p: vec3i) -> u32 {
     if (any(p < vec3i(0)) || any(p >= vec3i(world_size()))) {
         return 0u;
     }
     let e = chunk_entry(p >> vec3u(5u));
+    if (e == PROCEDURAL_FLAG) { return procedural_material(vec3f(p) + 0.5); }
     if ((e & UNIFORM_FLAG) != 0u) {
         return e & 0xFFu;
     }
     let l = p & vec3i(31);
     let b = l >> vec3u(3u);
-    let be = tables[e * 64u + u32(b.x + b.y * 4 + b.z * 16)];
+    let be = tables[(e & ~COARSE_FLAG) * 64u + u32(b.x + b.y * 4 + b.z * 16)];
     if ((be & UNIFORM_FLAG) != 0u) {
         return be & 0xFFu;
     }
     return brick_voxel(be, l & vec3i(7));
+}
+
+fn solid_at(p: vec3i) -> f32 {
+    return select(0.0, 1.0, voxel_at(p) != 0u);
 }
 
 // Fraction of non-air voxels in the 8³ brick with brick coordinate `b`.
@@ -126,11 +253,12 @@ fn brick_fill(b: vec3i) -> f32 {
         return 0.0;
     }
     let e = chunk_entry(p >> vec3u(5u));
+    if (e == PROCEDURAL_FLAG) { return select(0.0, 1.0, procedural_material(vec3f(p) + 4.0) != 0u); }
     if ((e & UNIFORM_FLAG) != 0u) {
         return select(0.0, 1.0, (e & 0xFFu) != 0u);
     }
     let lb = b & vec3i(3);
-    let be = tables[e * 64u + u32(lb.x + lb.y * 4 + lb.z * 16)];
+    let be = tables[(e & ~COARSE_FLAG) * 64u + u32(lb.x + lb.y * 4 + lb.z * 16)];
     if ((be & UNIFORM_FLAG) != 0u) {
         return select(0.0, 1.0, (be & 0xFFu) != 0u);
     }
@@ -162,10 +290,6 @@ fn smooth_normal(p: vec3f) -> vec3f {
     return -normalize(grad);
 }
 
-fn solid_at(p: vec3i) -> f32 {
-    return select(0.0, 1.0, voxel_at(p) != 0u);
-}
-
 // ---------------------------------------------------------------- traversal
 
 struct Hit {
@@ -190,7 +314,8 @@ fn advance(ro: vec3f, rd: vec3f, inv: vec3f, cmin: vec3i, size: i32, vox: ptr<fu
     if (tt.y < t) { t = tt.y; a = 1; }
     if (tt.z < t) { t = tt.z; a = 2; }
     var v = clamp(vec3i(floor(ro + rd * t)), cmin, cmin + vec3i(size - 1));
-    v[a] = select(cmin[a] - 1, cmin[a] + size, rd[a] > 0.0);
+    let next = select(cmin[a] - 1, cmin[a] + size, rd[a] > 0.0);
+    v = select(v, vec3i(next), vec3i(0, 1, 2) == vec3i(a));
     *vox = v;
     *axis = a;
     return t;
@@ -203,24 +328,23 @@ fn safe_dir(rd: vec3f) -> vec3f {
 
 // Angle covered by one pixel, radians.
 fn pixel_angle() -> f32 {
-    return 2.0 * frame.cam_pos.w / frame.resolution.y;
+    return frame.cam_pos.w;
 }
 
 // Render-only level of detail: once a voxel covers less than a pixel, dense bricks are traced
 // with 2³, 4³ or whole 8³ cells (half-filled = solid, see brick_lod in voxel_buffers.rs), so
 // distant terrain is generalized instead of shimmering. `dist` is the distance from the camera.
 fn lod_cell(dist: f32) -> i32 {
-    let footprint = dist * pixel_angle();
-    if (footprint >= 8.0) { return 8; }
-    if (footprint >= 4.0) { return 4; }
-    if (footprint >= 2.0) { return 2; }
+    if (dist >= frame.lod_distances.z) { return 8; }
+    if (dist >= frame.lod_distances.y) { return 4; }
+    if (dist >= frame.lod_distances.x) { return 2; }
     return 1;
 }
 
 // Hierarchical DDA: chunk (32) -> brick (8) -> LOD cell (1, 2, 4 or 8). `vox` is the current
 // voxel; each level derives its cell from it, so leaving an inner loop resumes the outer one.
 // `t_base` is the camera distance of the ray origin, so secondary rays use the same LOD.
-fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32) -> Hit {
+fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_hidden: bool) -> Hit {
     var hit: Hit;
     hit.hit = false;
     hit.axis = -1;
@@ -244,7 +368,8 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32) -> Hit
     var vox = clamp(vec3i(floor(ro + rd * t)), vec3i(0), vec3i(size_i - 1));
     if (t_enter > 0.0) {
         axis = select(select(2, 1, tlo.y >= tlo.z), 0, tlo.x >= tlo.y && tlo.x >= tlo.z);
-        vox[axis] = select(size_i - 1, 0, rd[axis] > 0.0);
+        let entered = select(size_i - 1, 0, rd[axis] > 0.0);
+        vox = select(vox, vec3i(entered), vec3i(0, 1, 2) == vec3i(axis));
     }
     let t_end = min(t_exit, tmax);
     var steps = 0;
@@ -255,9 +380,40 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32) -> Hit
         steps++;
         let cc = vox >> vec3u(5u);
         let e = chunk_entry(cc);
+        if (e == PROCEDURAL_FLAG) {
+            // Skip a whole unallocated macro cell if it cannot intersect the moon.
+            let macro_cell = cc >> vec3u(3u);
+            let mn = i32(frame.dims.w);
+            let root = grid[u32(macro_cell.x + macro_cell.y * mn + macro_cell.z * mn * mn)];
+            let macro_min = vec3f(macro_cell * 256);
+            let nearest = clamp(frame.world.xyz, macro_min, macro_min + 256.0);
+            if (root == PROCEDURAL_FLAG && distance(nearest, frame.world.xyz) > frame.terrain.y) {
+                t = advance(ro, rd, inv, macro_cell * 256, 256, &vox, &axis);
+                continue;
+            }
+            // A coarse cell can be empty where the exact surface is slightly higher.
+            // Request the crossed surface region as well as the final hit, otherwise
+            // that hole never asks for its own data. Shadow rays do not enqueue work.
+            if (skip_hidden && (t + t_base) * pixel_angle() <= 4.0) {
+                let region_center = vec3f(cc * 32) + 16.0;
+                let radial = region_center - frame.world.xyz;
+                if (abs(length(radial) - surface_height(radial)) <= 48.0) {
+                    request_detail(vox, t + t_base);
+                }
+            }
+            // Coarse 0.4 m silhouette. Fine data is requested by primary hits below.
+            let coarse = vox & vec3i(-16);
+            let m = procedural_material(vec3f(coarse) + 8.0);
+            if (m != 0u) {
+                hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 16;
+                return hit;
+            }
+            t = advance(ro, rd, inv, coarse, 16, &vox, &axis);
+            continue;
+        }
         if ((e & UNIFORM_FLAG) != 0u) {
             let m = e & 0xFFu;
-            if (m != 0u) {
+            if (stops(m, skip_hidden)) {
                 hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = lod_cell(t + t_base);
                 return hit;
             }
@@ -270,11 +426,12 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32) -> Hit
             steps++;
             let bc = vox >> vec3u(3u);
             let lb = bc & vec3i(3);
-            let be = tables[e * 64u + u32(lb.x + lb.y * 4 + lb.z * 16)];
+            let be = tables[(e & ~COARSE_FLAG) * 64u + u32(lb.x + lb.y * 4 + lb.z * 16)];
             if ((be & UNIFORM_FLAG) != 0u) {
                 let m = be & 0xFFu;
-                if (m != 0u) {
-                    hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = lod_cell(t + t_base);
+                if (stops(m, skip_hidden)) {
+                    hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis;
+                    hit.lod = select(lod_cell(t + t_base), 8, (e & COARSE_FLAG) != 0u);
                     return hit;
                 }
                 t = advance(ro, rd, inv, bc * 8, 8, &vox, &axis);
@@ -289,7 +446,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32) -> Hit
                 steps++;
                 let s = lod_cell(t + t_base);
                 if (s >= 8) {
-                    if (((info.z >> 16u) & 1u) != 0u) {
+                    if (((info.z >> 16u) & 1u) != 0u && stops(dominant, skip_hidden)) {
                         hit.hit = true; hit.t = t; hit.mat = dominant; hit.cell = vox; hit.axis = axis; hit.lod = 8;
                         return hit;
                     }
@@ -310,7 +467,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32) -> Hit
                     let bit = u32(c.x + c.y * 2 + c.z * 4);
                     m = select(0u, dominant, ((info.z >> bit) & 1u) != 0u);
                 }
-                if (m != 0u) {
+                if (stops(m, skip_hidden)) {
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = s;
                     return hit;
                 }
@@ -322,19 +479,22 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32) -> Hit
     return hit;
 }
 
+// Whether the sun is blocked from `p` (world voxels); `t_base` is the camera distance of `p`.
+fn in_shadow(p: vec3f, t_base: f32) -> bool {
+    return trace(p, frame.sun_dir.xyz, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit;
+}
+
 // ---------------------------------------------------------------- sky
 
 fn earth_color(rd: vec3f, sun: vec3f) -> vec4f {
     let e = frame.earth_dir.xyz;
-    let ang = frame.earth_dir.w;
     let c = dot(rd, e);
-    let s_ang = sin(ang);
     let off = rd - e * c;
     // Basis on the Earth disk.
-    let ex = normalize(cross(e, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(e.y) > 0.9)));
-    let ey = cross(ex, e);
-    let x = dot(off, ex) / s_ang;
-    let y = dot(off, ey) / s_ang;
+    let ex = frame.earth_x.xyz;
+    let ey = frame.earth_y.xyz;
+    let x = dot(off, ex) * frame.earth_dir.w;
+    let y = dot(off, ey) * frame.earth_dir.w;
     let r2 = x * x + y * y;
     if (c <= 0.0 || r2 > 1.14) {
         return vec4f(0.0);
@@ -424,7 +584,7 @@ fn sun_glare(rd: vec3f, visibility: f32) -> vec3f {
     return glare * visibility;
 }
 
-// ---------------------------------------------------------------- shading
+// ---------------------------------------------------------------- shading helpers
 
 fn aces(x: vec3f) -> vec3f {
     let a = 2.51; let b = 0.03; let c = 2.43; let d = 0.59; let e = 0.14;
@@ -446,7 +606,14 @@ fn chunk_flagged(cell: vec3i) -> bool {
     let n = i32(frame.dims.x);
     let c = cell >> vec3u(5u);
     let i = u32(c.x + c.y * n + c.z * n * n);
-    return ((chunk_flags[i >> 5u] >> (i & 31u)) & 1u) != 0u;
+    var lo = 1u;
+    var hi = chunk_flags[0] + 1u;
+    loop {
+        if (lo >= hi) { break; }
+        let mid = (lo + hi) >> 1u;
+        if (chunk_flags[mid] < i) { lo = mid + 1u; } else { hi = mid; }
+    }
+    return lo <= chunk_flags[0] && chunk_flags[lo] == i;
 }
 
 // Ray/box slab test; returns (t_near, t_far).
@@ -458,168 +625,15 @@ fn box_hit(ro: vec3f, inv: vec3f, bmin: vec3f, bmax: vec3f) -> vec2f {
     return vec2f(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z));
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4f {
-    let res = frame.resolution.xy;
-    let ndc = vec2f(in.pos.x / res.x * 2.0 - 1.0, 1.0 - in.pos.y / res.y * 2.0);
-    let tan_half = frame.cam_pos.w;
-    let aspect = frame.cam_right.w;
-    let ro = frame.cam_pos.xyz;
-    let rd = normalize(frame.cam_fwd.xyz + frame.cam_right.xyz * ndc.x * tan_half * aspect + frame.cam_up.xyz * ndc.y * tan_half);
-
-    let hit = trace(ro, rd, 1e6, MAX_STEPS, 0.0);
-    var col: vec3f;
-    var hit_t = 1e9;
-
-    if (!hit.hit) {
-        col = sky(rd);
-    } else {
-        hit_t = hit.t;
-        let mat = materials[hit.mat];
-        let p = ro + rd * hit.t;
-        var axis = hit.axis;
-        if (axis < 0) { axis = 1; }
-        let av = axis_vec(axis);
-        let face_sign = select(1, -1, rd[axis] > 0.0);
-        let n_i = av * face_sign;
-        let n = vec3f(n_i);
-
-        // Detail that would alias at this distance fades out: `fine` is per-voxel detail,
-        // `cell_fine` detail at the size of the cell that was hit.
-        let footprint = hit.t * pixel_angle();
-        let lod = f32(hit.lod);
-        let fine = 1.0 - smoothstep(0.35, 1.0, footprint);
-        let cell_fine = 1.0 - smoothstep(0.35, 1.0, footprint / lod);
-
-        // Shading normal: the voxel face up close, the smooth brick-density normal once voxels
-        // shrink below a pixel (shadow rays also start above sub-pixel steps).
-        var ns = n;
-        let smooth_w = smoothstep(0.6, 1.5, footprint);
-        if (smooth_w > 0.0) {
-            let sn = smooth_normal(p);
-            if (dot(sn, sn) > 0.5) {
-                ns = normalize(mix(n, sn, smooth_w));
-            }
-        }
-
-        // Face-local coordinates for AO and edge shading.
-        let ua = (axis + 1) % 3;
-        let va = (axis + 2) % 3;
-        let u_v = axis_vec(ua);
-        let v_v = axis_vec(va);
-        let f = vec2f(fract(p[ua] / lod), fract(p[va] / lod));
-
-        var ao_term = 0.85;
-        if (fine > 0.0) {
-            let front = hit.cell + n_i;
-            let s_u0 = solid_at(front - u_v);
-            let s_u1 = solid_at(front + u_v);
-            let s_v0 = solid_at(front - v_v);
-            let s_v1 = solid_at(front + v_v);
-            let ao00 = vertex_ao(s_u0, s_v0, solid_at(front - u_v - v_v));
-            let ao10 = vertex_ao(s_u1, s_v0, solid_at(front + u_v - v_v));
-            let ao01 = vertex_ao(s_u0, s_v1, solid_at(front - u_v + v_v));
-            let ao11 = vertex_ao(s_u1, s_v1, solid_at(front + u_v + v_v));
-            let ao = mix(mix(ao00, ao10, f.x), mix(ao01, ao11, f.x), f.y);
-            ao_term = mix(0.85, 0.45 + 0.55 * ao, fine);
-        }
-
-        // Per-cell tint plus low-frequency dark patches, as on real regolith.
-        let shade_cell = hit.cell / vec3i(hit.lod);
-        let hv = hash3f(shade_cell);
-        let blotch = fbm3(vec3f(hit.cell) * 0.045, 3);
-        let blotch_fine = 1.0 - smoothstep(6.0, 20.0, footprint);
-        var albedo = mat.rgb * mix(0.96, 0.80 + 0.32 * hv.x, cell_fine)
-            * mix(0.93, 0.72 + 0.45 * smoothstep(0.25, 0.65, blotch), blotch_fine);
-        let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
-        albedo *= mix(1.0, mix(0.84, 1.0, smoothstep(0.0, 0.07, edge)), cell_fine);
-
-        let sun = frame.sun_dir.xyz;
-        let up = normalize(p - frame.world.xyz);
-        let ndl = max(dot(ns, sun), 0.0);
-        var shadow = 0.0;
-        if (ndl > 0.0) {
-            let sh = trace(p + n * 0.01 + ns * (footprint * 1.5), sun, 2.0 * frame.world.w, SHADOW_STEPS, hit.t);
-            shadow = select(1.0, 0.0, sh.hit);
-        }
-        // Day-side ambient stands in for light bounced off surrounding regolith; night side keeps
-        // a faint blue earthshine.
-        let day = smoothstep(-0.15, 0.25, dot(up, sun));
-        let hemi = 0.55 + 0.45 * dot(ns, up);
-        let ambient = vec3f(0.24, 0.25, 0.27) * hemi * day + vec3f(0.02, 0.03, 0.05);
-        let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
-        col = albedo * (sun_col * ndl * shadow + ambient * ao_term);
-
-        // Indicator voxels glow slightly.
-        if (mat.w > 0.5) {
-            col += mat.rgb * 0.8;
-        }
-
-        if ((frame.dims.y & DEBUG_ACTIVE_CHUNKS) != 0u && chunk_flagged(hit.cell)) {
-            col = mix(col, vec3f(1.0, 0.15, 0.1), 0.35);
-        }
-
-        if (frame.highlight.w == 1 && all(hit.cell == frame.highlight.xyz)) {
-            let outline = 1.0 - smoothstep(0.04, 0.09, edge);
-            col = mix(col * 1.25 + vec3f(0.03), vec3f(1.0, 1.0, 1.0), outline * 0.8);
-        }
-    }
-
-    // Build limit: faint grid on the world box faces, fading in as the camera approaches.
-    if (!hit.hit) {
-        let size = f32(world_size());
-        let b = box_hit(ro, 1.0 / safe_dir(rd), vec3f(0.0), vec3f(size));
-        if (b.x <= 0.0 && b.y > 0.0) {
-            let fade = 1.0 - smoothstep(24.0, 192.0, b.y);
-            if (fade > 0.0) {
-                let pe = ro + rd * b.y;
-                let edge = min(pe, vec3f(size) - pe);
-                var face = 0;
-                if (edge.y < edge.x && edge.y <= edge.z) { face = 1; }
-                if (edge.z < edge.x && edge.z < edge.y) { face = 2; }
-                let cell = abs(fract(pe / 8.0) - 0.5) * 8.0;
-                var lines = 0.0;
-                let width = max(0.08, b.y * 0.003);
-                for (var a = 0; a < 3; a++) {
-                    if (a != face) {
-                        lines = max(lines, smoothstep(4.0 - width, 4.0, cell[a]));
-                    }
-                }
-                col = col + vec3f(0.02, 0.05, 0.08) * fade + vec3f(0.25, 0.7, 1.0) * lines * fade * 0.6;
-            }
-        }
-    }
-
-    // Translucent oriented placement ghost: the ray is moved into the box's local frame.
-    if (frame.preview_center.w > 0.5) {
-        let ax = frame.preview_x.xyz;
-        let ay = frame.preview_y.xyz;
-        let az = frame.preview_z.xyz;
-        let h = vec3f(frame.preview_x.w, frame.preview_y.w, frame.preview_z.w);
-        let o = ro - frame.preview_center.xyz;
-        let lo = vec3f(dot(o, ax), dot(o, ay), dot(o, az));
-        let ld = vec3f(dot(rd, ax), dot(rd, ay), dot(rd, az));
-        let b = box_hit(lo, 1.0 / safe_dir(ld), -h, h);
-        if (b.x < b.y && b.y > 0.0 && b.x < hit_t) {
-            let tint = select(vec3f(1.0, 0.2, 0.15), vec3f(0.2, 1.0, 0.45), frame.preview_center.w < 1.5);
-            // Grid every 3 voxels (0.5 m) in the machine's own axes, plus the box edges.
-            let pe = lo + ld * max(b.x, 0.0) + h;
-            let g = abs(fract(pe / 3.0) - 0.5);
-            let grid_line = 1.0 - smoothstep(0.42, 0.48, max(max(min(g.x, g.y), min(g.y, g.z)), min(g.x, g.z)));
-            let e = min(pe, 2.0 * h - pe);
-            let edge = 1.0 - smoothstep(0.15, 0.4, max(max(min(e.x, e.y), min(e.y, e.z)), min(e.x, e.z)));
-            col = mix(col, tint, clamp(0.2 + 0.2 * grid_line + 0.5 * edge, 0.0, 0.85));
-        }
-    }
-
-    var ldr = aces(col * 1.1);
-    var disk = vec4f(0.0);
-    if (!hit.hit) {
-        disk = sun_disk(rd, 2.0 * tan_half / res.y);
-        ldr = mix(ldr, disk.rgb, disk.a);
-    }
-    // Screen blend keeps the glare from clipping into flat white; the disk keeps its own color.
-    let glare = clamp(sun_glare(rd, frame.resolution.w), vec3f(0.0), vec3f(1.0)) * (1.0 - disk.a * 0.6);
-    ldr = 1.0 - (1.0 - ldr) * (1.0 - glare);
-    return vec4f(ldr, 1.0);
+// Sunlight plus hemispheric ambient at a point with shading normal `n`. Day-side ambient
+// stands in for light bounced off surrounding regolith; the night side keeps faint earthshine.
+fn lighting(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
+    let sun = frame.sun_dir.xyz;
+    let up = normalize(p - frame.world.xyz);
+    let ndl = max(dot(n, sun), 0.0);
+    let day = smoothstep(-0.15, 0.25, dot(up, sun));
+    let hemi = 0.55 + 0.45 * dot(n, up);
+    let ambient = vec3f(0.24, 0.25, 0.27) * hemi * day + vec3f(0.02, 0.03, 0.05);
+    let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
+    return sun_col * ndl * shadow + ambient * ao;
 }

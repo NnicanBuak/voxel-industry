@@ -12,6 +12,10 @@ cargo run --release -p vi_game
 Smaller moon for quick iteration: `--radius 256`. Assets are read from `assets/`
 (override with `VI_ASSETS`).
 
+Select the graphics API with `--backend auto|vulkan|dx12|gl` (`opengl` also works).
+The same wgpu renderer and shaders serve all three native backends; a forced backend
+reports failure rather than silently switching API.
+
 ### Controls
 
 | Key | Action |
@@ -25,7 +29,7 @@ Smaller moon for quick iteration: `--radius 256`. Assets are read from `assets/`
 | Mouse wheel | elevator height |
 | Belt tool | LMB start (snaps to an output port), LMB end (snaps to an input port), RMB cancel |
 | V | sell backpack and hopper contents |
-| P, F3, H | pause simulation, show active sim chunks, toggle help |
+| P, F3, H | pause simulation, show active sim regions, toggle help |
 
 ## Gameplay loop
 
@@ -33,11 +37,13 @@ Rock never disappears when mined: it turns into loose rubble of its own layer, w
 slides and piles up. Deeper layers are denser, harder (slower to break) and worth more; the
 core is cheese. The hand drill stops at hardness 7, so iron-nickel and cheese need a drill rig.
 Machines: drill rig (bores and sucks up rubble), elevator (lifts rubble out of a pit),
-hopper (stores it for sale) and Satisfactory-style belts. A belt is laid between two points
-along a curve, links an output port to an input port and carries items (0.125 m³ of one
-material each); an open end throws items off as loose matter. Loose voxels that fall onto a belt are picked up.
-Buildings stand along local gravity and snap their anchor to the voxel grid; their rotation is
-free and their shape (defined in metres) is voxelized with it.
+hopper (stores it for sale) and covered belts. A straight belt has a 0.5 m block base,
+half-block side walls and a half-block roof, with an open loading block at the entrance.
+Machines emit ordinary loose world voxels into their ports; belts push those voxels through
+the channel and out into a hopper or onto the ground. Port snapping controls placement.
+Buildings stand along local gravity in their own 0.5 m grid and can snap to a neighbour's
+building grid. Smooth boxes render their blocks; invisible world hulls provide collisions
+and shadows, and the belt floor uses visible world voxels.
 
 The world is a cube that extends `margin_voxels` beyond the surface on every side; that cube
 is the build limit.
@@ -47,16 +53,31 @@ is the build limit.
 | Crate | Role |
 |---|---|
 | `vi_core` | materials (`assets/materials.ron`), world config (`assets/world.ron`), noise |
-| `vi_world` | chunk/brick storage, moon generator, procedural (unmaterialized) chunks, ray picking |
-| `vi_sim` | granular cellular automaton: radial gravity, checkerboard parallel passes, chunk sleep |
+| `vi_world` | region/chunk storage, moon generator, procedural (unmaterialized) regions, ray picking |
+| `vi_sim` | granular cellular automaton: radial gravity, parallel region batches, chunk activity and sleep |
 | `vi_render` | sparse GPU voxel buffers and the raymarching shader |
 | `vi_physics` | first-person controller on a sphere |
 | `vi_machines` | mining, explosions, machines |
 | `vi_game` | window, HUD, tools, offscreen captures |
 
-Storage: 32³ chunks of 8³ bricks, each uniform or dense (`u8` material ids). Buried chunks
-stay procedural until something digs next to them. The default moon (0.5 km across, 1/6 m
-voxels, R = 1536) takes ~13 s to generate, ~750 MB RAM and ~850 MB VRAM.
+User-facing terminology: 8³ voxels form a chunk (0.2 m); 32³ voxels form a region (0.8 m).
+Internal Rust types remain `Brick` and `Chunk`, respectively. Storage uses 32³ regions of 8³ chunks, each uniform or dense (`u8` material ids). Buried regions
+stay procedural until needed. The default moon is 0.5 km across, with
+0.025 m voxels (R = 10240) and 128 m of building airspace. World coordinates and GPU ray
+traversal use one voxel as one unit; physical settings in metres are converted at the boundary.
+Camera ray coefficients, LOD distances and Earth disk constants are prepared on the CPU.
+Voxel and building block sizes are engine constants in `vi_core::units`: all worlds use
+0.025 m world voxels and a separate 0.5 m building grid (20 voxels per block). World files
+choose the planet radius and build margin. An uploaded cube-map height field supplies the
+coarse silhouette everywhere; the shader requests visible detail through asynchronous GPU
+feedback. A sparse macro grid avoids a planet-sized table of fine regions. Detail generation
+runs in the background with 32 jobs in flight; the render cache targets 4096 detail regions.
+Regions unseen for 240 frames return to the silhouette unless simulation needs them. Recently
+visible regions stay resident under cache pressure; both terrain and rasterized buildings
+request their own detail, including building hulls used for shadows. Edited
+regions retain a coarse proxy and lossless RLE (or raw bytes when smaller), and restore exactly
+when read or interacted with. The cache target excludes regions held by active simulation
+and is soft for currently visible detail.
 
 ## Verification
 
@@ -71,4 +92,37 @@ cargo run --release -p vi_game -- --scenario pit --ticks 900 --screenshot shots/
 ```
 
 Views: `--view surface|high|space`. Scenarios: `explode`, `dig`, `chain` (drill rig →
-conveyor → hopper), `pit` (quarry → elevator → conveyor → hopper).
+conveyor → hopper), `pit` (quarry → elevator → conveyor → hopper), `factory` (48 production
+lines per `--scale` unit, including 8 m towers, cascades and open belt ends).
+`visual` builds one idle belt viewed from its lit side to check planar shadows after the
+detail cache has aged. Set `VI_CAPTURE_WARMUP=360` for that check. See [RENDERING.md](RENDERING.md).
+
+The interactive game runs simulation on a worker thread with one tick in flight. Player
+physics and rendering read complete snapshots; input clicks remain pending until accepted.
+Active 8³ chunks have independent sleep timers. A worker task processes active chunks
+inside a 32³ region; storage granularity does not imply one task per small chunk. Each tick prioritizes nearby chunks and
+machines, and deferred work gains priority with age. The granular budget is 4096 chunks or
+12 ms, followed by machines using the remaining tick time (4 ms reserved for overhead).
+A running parallel batch or machine update finishes before checking the deadline, so these
+are soft time limits. Under overload distant work updates less often. The HUD and scenario
+reports expose deferred work; a low tick time does not imply every machine ran that tick.
+Drill shafts are implicit: only the current digging layer is built, rather than all 48 m.
+Machine ownership is also stored in 8³ chunks: uniform interiors use one machine id, boundary
+chunks keep shared per-voxel ids. Removing a building walks its occupied chunks.
+
+```bash
+# Tick timings: p50/p99/max, active chunks and deferred work.
+cargo run --release -p vi_game -- --scenario factory --scale 10 --ticks 900 --bench-sim
+# Compare complete simulation work with budgets disabled.
+cargo run --release -p vi_game -- --scenario factory --scale 1 --ticks 90 --bench-sim --sim-unlimited
+# CPU + GPU frame loop with background simulation, after 60 warm-up frames.
+cargo run --release -p vi_game -- --scenario factory --scale 1 --ticks 90 --bench-frames 180 --size 1600x900
+# Frozen render snapshot: 30 warm-up frames, no simulation or streaming during measurement.
+# Repeat with dx12 and gl to compare APIs on the same adapter and scene.
+cargo run --release -p vi_game -- --backend vulkan --scenario factory --scale 1 --ticks 0 --bench-render 120 --size 1600x900
+```
+
+The frame benchmark has one GPU frame in flight and reports actual elapsed frames/second,
+frame percentiles, simulation ticks/second, and CPU stages. It is offscreen without UI or
+vsync. GPU pass time alone is not a measurement of the full game's FPS. Set `RUST_LOG=info`
+if the shell overrides the default logging filter.

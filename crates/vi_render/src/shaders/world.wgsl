@@ -1,0 +1,118 @@
+// Voxel world pass: raymarches the planet into the HDR target and writes reversed-Z depth so
+// rasterized buildings composite against it. Building hulls are skipped by primary rays.
+
+struct WorldOut {
+    @location(0) color: vec4f,
+    @builtin(frag_depth) depth: f32,
+};
+
+@fragment
+fn fs_world(in: FullscreenOut) -> WorldOut {
+    let ro = frame.cam_pos.xyz;
+    let rd = pixel_ray(in.pos.xy);
+    let hit = trace(ro, rd, 1e6, MAX_STEPS, 0.0, true);
+    var out: WorldOut;
+
+    if (!hit.hit) {
+        out.color = vec4f(sky(rd), 1.0);
+        out.depth = 0.0;
+        return out;
+    }
+
+    let mat = materials[hit.mat];
+    let natural = mat.w < -0.5;
+    request_detail(hit.cell, hit.t);
+    let p = ro + rd * hit.t;
+    var axis = hit.axis;
+    if (axis < 0) { axis = 1; }
+    let av = axis_vec(axis);
+    let face_sign = select(1, -1, rd[axis] > 0.0);
+    let n_i = av * face_sign;
+    let n = vec3f(n_i);
+
+    // Detail that would alias at this distance fades out: `fine` is per-voxel detail,
+    // `cell_fine` detail at the size of the cell that was hit.
+    let footprint = hit.t * pixel_angle();
+    let lod = f32(hit.lod);
+    let fine = 1.0 - smoothstep(0.35, 1.0, footprint);
+    let cell_fine = 1.0 - smoothstep(0.35, 1.0, footprint / lod);
+
+    // Shading normal: the voxel face up close, the smooth brick-density normal once voxels
+    // shrink below a pixel (shadow rays also start above sub-pixel steps).
+    var ns = n;
+    let smooth_w = select(smoothstep(0.15, 0.65, footprint), 1.0, natural);
+    if (smooth_w > 0.0) {
+        var sn = vec3f(0.0);
+        if (hit.lod == 16) { sn = procedural_normal(p, footprint); }
+        else { sn = smooth_normal(p); }
+        if (dot(sn, sn) > 0.5) {
+            ns = normalize(mix(n, sn, smooth_w));
+        }
+    }
+
+    // Face-local coordinates for AO and edge shading.
+    let ua = (axis + 1) % 3;
+    let va = (axis + 2) % 3;
+    let u_v = axis_vec(ua);
+    let v_v = axis_vec(va);
+    let f = vec2f(fract(p[ua] / lod), fract(p[va] / lod));
+
+    var ao_term = 0.85;
+    if (fine > 0.0) {
+        let front = hit.cell + n_i;
+        let s_u0 = solid_at(front - u_v);
+        let s_u1 = solid_at(front + u_v);
+        let s_v0 = solid_at(front - v_v);
+        let s_v1 = solid_at(front + v_v);
+        let ao00 = vertex_ao(s_u0, s_v0, solid_at(front - u_v - v_v));
+        let ao10 = vertex_ao(s_u1, s_v0, solid_at(front + u_v - v_v));
+        let ao01 = vertex_ao(s_u0, s_v1, solid_at(front - u_v + v_v));
+        let ao11 = vertex_ao(s_u1, s_v1, solid_at(front + u_v + v_v));
+        let ao = mix(mix(ao00, ao10, f.x), mix(ao01, ao11, f.x), f.y);
+        ao_term = mix(0.85, 0.45 + 0.55 * ao, fine);
+        if (natural) { ao_term = mix(0.94, 0.88 + 0.08 * ao, fine); }
+    }
+
+    // Per-cell tint plus low-frequency dark patches, as on real regolith.
+    let shade_cell = hit.cell / vec3i(hit.lod);
+    let hv = hash3f(shade_cell);
+    let blotch = fbm3(vec3f(hit.cell) * 0.045, 3);
+    let blotch_fine = 1.0 - smoothstep(6.0, 20.0, footprint);
+    var albedo = mat.rgb * mix(0.96, 0.80 + 0.32 * hv.x, cell_fine)
+        * mix(0.93, 0.72 + 0.45 * smoothstep(0.25, 0.65, blotch), blotch_fine);
+    if (natural) {
+        // Natural terrain reads as a continuous material, including solid rocks. Keep subtle grain variation without
+        // outlining every 2.5 cm voxel or alternating bright tops and black risers.
+        albedo = mat.rgb * mix(1.0, 0.97 + 0.06 * hv.x, cell_fine)
+            * mix(0.98, 0.94 + 0.10 * smoothstep(0.25, 0.65, blotch), blotch_fine);
+    }
+    let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
+    if (!natural) { albedo *= mix(1.0, mix(0.84, 1.0, smoothstep(0.0, 0.07, edge)), cell_fine); }
+
+    var shadow = 0.0;
+    if (dot(ns, frame.sun_dir.xyz) > 0.0) {
+        // Exclude voxel-scale self-shadow acne while retaining larger occluders and
+        // cast shadows. This changes shading only, never geometry or simulation.
+        let bias = select(footprint * 1.5, max(1.25, footprint * 1.5), natural);
+        shadow = select(1.0, 0.0, in_shadow(p + n * 0.05 + ns * bias, hit.t));
+    }
+    var col = albedo * lighting(p, ns, shadow, ao_term);
+
+    // Indicator voxels glow slightly.
+    if (mat.w > 0.5 && mat.w < 1.5) {
+        col += mat.rgb * 0.8;
+    }
+
+    if ((frame.dims.y & DEBUG_ACTIVE_CHUNKS) != 0u && chunk_flagged(hit.cell)) {
+        col = mix(col, vec3f(1.0, 0.15, 0.1), 0.35);
+    }
+
+    if (frame.highlight.w == 1 && all(hit.cell == frame.highlight.xyz)) {
+        let outline = 1.0 - smoothstep(0.04, 0.09, edge);
+        col = mix(col * 1.25 + vec3f(0.03), vec3f(1.0, 1.0, 1.0), outline * 0.8);
+    }
+
+    out.color = vec4f(col, 1.0);
+    out.depth = depth_of(hit.t, rd);
+    return out;
+}

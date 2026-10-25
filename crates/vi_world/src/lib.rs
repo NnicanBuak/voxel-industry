@@ -5,6 +5,7 @@ pub mod cubemap;
 pub mod generator;
 pub mod raycast;
 mod world;
+mod archive;
 
 pub use chunk::{Brick, Chunk, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_VOLUME, CHUNK_SIZE};
 pub use generator::Generator;
@@ -33,7 +34,17 @@ pub mod test_util {
     pub fn load_config(radius: u32) -> WorldConfig {
         let mut cfg: WorldConfig = vi_core::assets::load_ron(&assets_dir().join("world.ron")).expect("world.ron");
         cfg.radius_voxels = radius;
-        cfg.margin_voxels = 48;
+        cfg.margin_voxels = (12.0 * vi_core::units::VOXELS_PER_METRE) as u32;
+        cfg.heightmap_resolution = Some(radius.min(256));
+        // Preserve the original small fixtures' layer thickness in voxels. Production worlds
+        // retain their metre-based settings; a tiny test moon must still expose every layer.
+        let scale = vi_core::units::WORLD_VOXEL_SIZE_M * 6.0;
+        cfg.regolith.thickness_m *= scale;
+        cfg.regolith.thickness_variation_m *= scale;
+        cfg.terrain.boulder_cell_m *= scale;
+        cfg.terrain.boulder_radius_m.0 *= scale;
+        cfg.terrain.boulder_radius_m.1 *= scale;
+        cfg.core.hole_cell_m *= scale;
         cfg
     }
 
@@ -49,6 +60,51 @@ mod tests {
 
     use super::test_util::*;
     use super::*;
+
+    #[test]
+    fn startup_is_sparse_and_cold_edits_restore_exactly() {
+        let mut world = small_world(96);
+        assert_eq!(world.resident_chunks().count(), 0);
+        let p = world.center().as_ivec3() + IVec3::Y * 40;
+        let i = world.chunk_index(World::chunk_of(p)).unwrap();
+        let before = world.get(p);
+        assert_ne!(before, AIR);
+        world.set(p, AIR);
+        world.drain_wake_bricks();
+        for _ in 0..241 { world.stream_visible(&[], Vec3::ZERO); }
+        assert!(matches!(world.chunk(i), Chunk::Coarse(_)));
+        assert_eq!(world.get(p), AIR, "a cold edit must not revert to the generator");
+        world.materialize(i);
+        assert!(!matches!(world.chunk(i), Chunk::Coarse(_) | Chunk::Procedural));
+        assert_eq!(world.get(p), AIR);
+        assert_eq!(world.get(p + IVec3::X), world.generator().voxel(p + IVec3::X));
+    }
+
+    #[test]
+    fn active_simulation_prevents_detail_eviction() {
+        let mut world = small_world(96);
+        let i = world.chunk_index(World::chunk_of(world.center().as_ivec3())).unwrap();
+        world.materialize(i);
+        world.protect_simulation(&[i as u32]);
+        for _ in 0..250 { world.stream_visible(&[], Vec3::ZERO); }
+        assert!(!matches!(world.chunk(i), Chunk::Coarse(_) | Chunk::Procedural));
+        world.protect_simulation(&[]);
+        world.stream_visible(&[], Vec3::ZERO);
+        assert!(matches!(world.chunk(i), Chunk::Procedural));
+    }
+
+    #[test]
+    fn empty_space_skipping_keeps_remote_buildings_pickable() {
+        let mut world = small_world(96);
+        let hull = world.materials().require("machine_hull").unwrap();
+        let p = world.center().as_ivec3() + IVec3::Y * 280;
+        world.set(p, hull);
+        let origin = p.as_vec3() + Vec3::splat(0.5) + Vec3::Y * 400.0;
+        let hit = raycast(&world, origin, Vec3::NEG_Y, 500.0).expect("remote voxel");
+        assert_eq!(hit.cell, p);
+        assert_eq!(hit.normal, IVec3::Y);
+        assert!((hit.distance - 399.5).abs() < 0.001);
+    }
 
     #[test]
     fn layers_get_denser_and_pricier_towards_cheese_core() {
