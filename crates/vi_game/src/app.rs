@@ -34,7 +34,7 @@ pub fn run(game: Game) -> Result<()> {
         grabbed: false,
         show_active: false,
         last_frame: Instant::now(),
-        fps_timer: (Instant::now(), 0),
+        fps_timer: (Instant::now(), 0, 0),
         hud: HudState::new(),
         error: None,
     };
@@ -66,7 +66,8 @@ struct App {
     grabbed: bool,
     show_active: bool,
     last_frame: Instant,
-    fps_timer: (Instant, u32),
+    /// FPS/TPS window: start time, frames and the game tick count at window start.
+    fps_timer: (Instant, u32, u64),
     hud: HudState,
     error: Option<anyhow::Error>,
 }
@@ -206,7 +207,8 @@ impl App {
         let elapsed = (now - self.fps_timer.0).as_secs_f32();
         if elapsed > 0.5 {
             self.hud.fps = self.fps_timer.1 as f32 / elapsed;
-            self.fps_timer = (now, 0);
+            self.hud.tps = (self.game.tick_count - self.fps_timer.2) as f32 / elapsed;
+            self.fps_timer = (now, 0, self.game.tick_count);
         }
 
         let fly = self.game.player.noclip;

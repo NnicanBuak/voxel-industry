@@ -47,6 +47,8 @@ pub struct Game {
     pub camera_override: Option<Camera>,
     /// Seconds since start.
     pub time: f32,
+    /// Simulation ticks executed since start; the HUD derives TPS from its growth.
+    pub tick_count: u64,
     physics_acc: f32,
     sim_acc: f32,
     /// Clicks waiting for the next simulation tick.
@@ -85,6 +87,7 @@ impl Game {
             paused: false,
             camera_override: None,
             time: 0.0,
+            tick_count: 0,
             physics_acc: 0.0,
             sim_acc: 0.0,
             primary_latched: false,
@@ -151,6 +154,7 @@ impl Game {
 
     /// One simulation tick: tools, granular automaton, machines.
     pub fn tick(&mut self, tool_input: ToolInput) {
+        self.tick_count += 1;
         let look = self.player.view_dir(&self.world);
         self.tools.apply(&mut self.world, &mut self.machines, self.target, look, tool_input, 1.0 / SIM_HZ);
         if !self.paused {

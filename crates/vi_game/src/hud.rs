@@ -12,6 +12,8 @@ const MESSAGE_SECONDS: f32 = 3.5;
 /// UI-only state.
 pub struct HudState {
     pub fps: f32,
+    /// Measured simulation ticks per second.
+    pub tps: f32,
     pub show_help: bool,
     message: Option<(String, f32)>,
 }
@@ -25,7 +27,7 @@ pub struct HudActions {
 
 impl HudState {
     pub fn new() -> Self {
-        Self { fps: 0.0, show_help: true, message: None }
+        Self { fps: 0.0, tps: 0.0, show_help: true, message: None }
     }
 
     pub fn notify(&mut self, text: String, now: f32) {
@@ -71,8 +73,8 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
         .show(ctx, |ui| {
             ui.label(RichText::new("VOXEL INDUSTRY").strong());
             ui.label(format!(
-                "{:.0} FPS   sim {:.2} ms   active chunks {}   moves {}",
-                hud.fps, game.sim.stats.tick_ms, game.sim.stats.active_chunks, game.sim.stats.moves
+                "{:.0} FPS   {:.0}/{:.0} TPS   sim {:.2} ms   active chunks {}   moves {}",
+                hud.fps, hud.tps, crate::game::SIM_HZ, game.sim.stats.tick_ms, game.sim.stats.active_chunks, game.sim.stats.moves
             ));
             ui.label(format!(
                 "GPU bricks {}/{}   uploads {} chunks / {} bricks",
