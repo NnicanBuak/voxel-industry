@@ -37,6 +37,8 @@ pub fn capture(game: &mut Game, view: View, size: (u32, u32), path: &Path) -> Re
     let mut scene = game.scene_params(false);
     scene.highlight = None;
     scene.preview = None;
+    // Captures stop on a tick boundary; show moves half-way so the animation is visible.
+    scene.tick_alpha = 0.5;
     scene.sun_visibility = game.sun_visibility(camera.position);
     log::info!("sun visibility {:.2}", scene.sun_visibility);
 
@@ -48,7 +50,7 @@ pub fn capture(game: &mut Game, view: View, size: (u32, u32), path: &Path) -> Re
             gpu.device.poll(wgpu::PollType::Wait)?;
         }
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warmup") });
-        renderer.render(&gpu.queue, &mut encoder, &view_tex, size, &camera, &scene);
+        renderer.render(&gpu.device, &gpu.queue, &mut encoder, &view_tex, size, &camera, &scene);
         gpu.queue.submit([encoder.finish()]);
     }
     gpu.device.poll(wgpu::PollType::Wait)?;
@@ -61,7 +63,7 @@ pub fn capture(game: &mut Game, view: View, size: (u32, u32), path: &Path) -> Re
 
     let started = Instant::now();
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("capture") });
-    renderer.render(&gpu.queue, &mut encoder, &view_tex, size, &camera, &scene);
+    renderer.render(&gpu.device, &gpu.queue, &mut encoder, &view_tex, size, &camera, &scene);
     gpu.queue.submit([encoder.finish()]);
     let pixels = vi_render::read_texture_rgba8(&gpu, &texture)?;
     log::info!("frame rendered in {:.1} ms (includes readback)", started.elapsed().as_secs_f32() * 1000.0);

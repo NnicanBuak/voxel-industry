@@ -160,6 +160,7 @@ impl App {
             KeyCode::Digit6,
             KeyCode::Digit7,
             KeyCode::Digit8,
+            KeyCode::Digit9,
         ];
         if let Some(i) = digits.iter().position(|&d| d == code) {
             self.game.tools.tool = Tool::HOTBAR[i];
@@ -245,7 +246,7 @@ impl App {
         let mut encoder = gfx.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let camera = self.game.camera();
         let scene = self.game.scene_params(self.show_active);
-        gfx.renderer.render(&gfx.gpu.queue, &mut encoder, &view, size, &camera, &scene);
+        gfx.renderer.render(&gfx.gpu.device, &gfx.gpu.queue, &mut encoder, &view, size, &camera, &scene);
 
         // UI pass.
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);

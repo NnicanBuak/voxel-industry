@@ -2,11 +2,13 @@
 
 pub mod chunk;
 pub mod cubemap;
+mod flight;
 pub mod generator;
 pub mod raycast;
 mod world;
 
 pub use chunk::{Brick, Chunk, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_VOLUME, CHUNK_SIZE};
+pub use flight::{Flight, MAX_MOVE_FLIGHTS};
 pub use generator::Generator;
 pub use raycast::{raycast, RayHit};
 pub use world::{GenStats, World, FACE_NEIGHBORS};

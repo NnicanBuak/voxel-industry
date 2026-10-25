@@ -17,7 +17,8 @@ struct Frame {
     preview_x: vec4f,      // unit box axis xyz, half extent w (voxels)
     preview_y: vec4f,
     preview_z: vec4f,
-    dims: vec4u,         // chunks per axis, debug flags, unused, unused
+    dims: vec4u,         // chunks per axis, debug flags, hidden table mask, hidden cell count
+    anim: vec4f,         // x = progress through the current simulation tick (0..1)
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -27,6 +28,8 @@ struct Frame {
 @group(0) @binding(4) var<storage, read> materials: array<vec4f>;
 @group(0) @binding(5) var<storage, read> chunk_flags: array<u32>;
 @group(0) @binding(6) var<storage, read> brick_lod: array<vec4u>;
+// Open-addressing table of cells whose voxel is drawn as a moving cube (see particles.wgsl).
+@group(0) @binding(7) var<storage, read> hidden_cells: array<vec4i>;
 
 const UNIFORM_FLAG: u32 = 0x80000000u;
 const MAX_STEPS: i32 = 1400;
@@ -162,8 +165,33 @@ fn smooth_normal(p: vec3f) -> vec3f {
     return -normalize(grad);
 }
 
+// Must match the CPU table build in renderer.rs.
+fn hidden_hash(c: vec3i) -> u32 {
+    let u = bitcast<vec3u>(c);
+    return (u.x * 73856093u) ^ (u.y * 19349663u) ^ (u.z * 83492791u);
+}
+
+// True for a voxel that already moved this tick but is still drawn on its way by the particle pass.
+fn is_hidden(c: vec3i) -> bool {
+    if (frame.dims.w == 0u) {
+        return false;
+    }
+    var i = hidden_hash(c) & frame.dims.z;
+    for (var k = 0; k < 64; k++) {
+        let e = hidden_cells[i];
+        if (e.w == 0) {
+            return false;
+        }
+        if (all(e.xyz == c)) {
+            return true;
+        }
+        i = (i + 1u) & frame.dims.z;
+    }
+    return false;
+}
+
 fn solid_at(p: vec3i) -> f32 {
-    return select(0.0, 1.0, voxel_at(p) != 0u);
+    return select(0.0, 1.0, voxel_at(p) != 0u && !is_hidden(p));
 }
 
 // ---------------------------------------------------------------- traversal
@@ -258,6 +286,10 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32) -> Hit
         if ((e & UNIFORM_FLAG) != 0u) {
             let m = e & 0xFFu;
             if (m != 0u) {
+                if (is_hidden(vox)) {
+                    t = advance(ro, rd, inv, vox, 1, &vox, &axis);
+                    continue;
+                }
                 hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = lod_cell(t + t_base);
                 return hit;
             }
@@ -274,6 +306,10 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32) -> Hit
             if ((be & UNIFORM_FLAG) != 0u) {
                 let m = be & 0xFFu;
                 if (m != 0u) {
+                    if (is_hidden(vox)) {
+                        t = advance(ro, rd, inv, vox, 1, &vox, &axis);
+                        continue;
+                    }
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = lod_cell(t + t_base);
                     return hit;
                 }
@@ -309,6 +345,9 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32) -> Hit
                     let c = local >> vec3u(2u);
                     let bit = u32(c.x + c.y * 2 + c.z * 4);
                     m = select(0u, dominant, ((info.z >> bit) & 1u) != 0u);
+                }
+                if (m != 0u && s == 1 && is_hidden(vox)) {
+                    m = 0u;
                 }
                 if (m != 0u) {
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = s;
@@ -458,8 +497,14 @@ fn box_hit(ro: vec3f, inv: vec3f, bmin: vec3f, bmax: vec3f) -> vec2f {
     return vec2f(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z));
 }
 
+struct FsOut {
+    @location(0) color: vec4f,
+    // Distance from the camera to the surface, for depth-testing the particle pass.
+    @location(1) dist: f32,
+};
+
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4f {
+fn fs_main(in: VsOut) -> FsOut {
     let res = frame.resolution.xy;
     let ndc = vec2f(in.pos.x / res.x * 2.0 - 1.0, 1.0 - in.pos.y / res.y * 2.0);
     let tan_half = frame.cam_pos.w;
@@ -621,5 +666,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     // Screen blend keeps the glare from clipping into flat white; the disk keeps its own color.
     let glare = clamp(sun_glare(rd, frame.resolution.w), vec3f(0.0), vec3f(1.0)) * (1.0 - disk.a * 0.6);
     ldr = 1.0 - (1.0 - ldr) * (1.0 - glare);
-    return vec4f(ldr, 1.0);
+    return FsOut(vec4f(ldr, 1.0), hit_t);
 }

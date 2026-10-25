@@ -4,6 +4,9 @@
 //! parity). A voxel moves at most one cell per tick, so chunks of equal parity never touch the
 //! same voxels and run in parallel. Moves that cross into a neighbour chunk are deferred and
 //! applied serially after the pass. Chunks without movement fall asleep after a few ticks.
+//!
+//! Every move is also recorded in the world as a one-tick [`vi_world::Flight`], so the renderer
+//! can animate it between ticks; ejecta in transit lands at the start of the tick it arrives.
 
 mod gravity;
 
@@ -77,6 +80,8 @@ struct Outcome {
     deferred: Vec<Move>,
     /// In-chunk cells on a chunk face that turned into air.
     exposed: Vec<IVec3>,
+    /// In-chunk moves, for animation.
+    trail: Vec<Move>,
 }
 
 /// Simulation state: which chunks are awake and the shared lookup tables.
@@ -120,6 +125,7 @@ impl GranularSim {
     /// Advances the automaton by one tick.
     pub fn step(&mut self, world: &mut World) {
         let started = Instant::now();
+        world.advance_flights();
         for index in world.drain_wake() {
             self.wake(index as usize);
         }
@@ -137,6 +143,7 @@ impl GranularSim {
         let mut total_moves = 0u64;
         let mut processed: Vec<(u32, u32, bool)> = Vec::with_capacity(self.active.len());
         let mut to_wake: Vec<usize> = Vec::new();
+        let mut trail: Vec<Move> = Vec::new();
         for group in &groups {
             if group.is_empty() {
                 continue;
@@ -165,6 +172,7 @@ impl GranularSim {
                         }
                     }
                 }
+                trail.extend(outcome.trail);
                 for p in outcome.exposed {
                     world.expose_neighbors(p);
                 }
@@ -172,10 +180,13 @@ impl GranularSim {
                     if world.get(mv.from) == mv.material && world.get(mv.to) == mv.displaced {
                         world.set(mv.to, mv.material);
                         world.set(mv.from, mv.displaced);
+                        trail.push(mv);
                     }
                 }
             }
         }
+
+        world.record_moves(trail.iter().map(|mv| (mv.from, mv.to, mv.material)));
 
         for (index, moves, has_granular) in processed {
             let ttl = &mut self.ttl[index as usize];
@@ -419,6 +430,7 @@ impl ChunkCtx<'_> {
         if inside(lt) {
             chunk.set(lt.x, lt.y, lt.z, material);
             chunk.set(lf.x, lf.y, lf.z, displaced);
+            self.out.trail.push(Move { from, to, material, displaced });
             self.mark_moved(lt);
             self.touch(lf);
             self.touch(lt);

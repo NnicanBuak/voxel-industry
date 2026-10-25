@@ -19,8 +19,8 @@ Smaller moon for quick iteration: `--radius 256`. Assets are read from `assets/`
 | Click / Esc | capture / release mouse |
 | WASD, Space, Shift | walk, jump, sprint |
 | F | fly (Space / Ctrl up and down) |
-| 1–8 | Hand drill, Explosive, Dump, Drill rig, Conveyor belt, Elevator, Hopper, Remove |
-| LMB / RMB | use tool (hand drill: break rock / vacuum loose matter) |
+| 1–9 | Hand drill, Vacuum, Explosive, Dump, Drill rig, Conveyor belt, Elevator, Hopper, Remove |
+| LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to pull loose matter along the view) |
 | ←/→, ↑/↓, Q/E | rotate the build ghost: yaw, pitch, roll by 15° (5° with Shift); R = yaw, G = reset |
 | Mouse wheel | elevator height |
 | Belt tool | LMB start (snaps to an output port), LMB end (snaps to an input port), RMB cancel |
@@ -38,6 +38,11 @@ along a curve, links an output port to an input port and carries items (0.125 m�
 material each); an open end throws items off as loose matter. Loose voxels that fall onto a belt are picked up.
 Buildings stand along local gravity and snap their anchor to the voxel grid; their rotation is
 free and their shape (defined in metres) is voxelized with it.
+
+Falling grains and blast debris are animated by simulation tick: every automaton move is a
+one-tick `Flight` (see `vi_world::flight`), drawn as a cube lerped from its old to its new cell
+by the fraction of the tick elapsed; blast ejecta flies a multi-tick arc and is written into the
+grid on landing. The raymarcher skips the destination cell while its cube is in the air.
 
 The world is a cube that extends `margin_voxels` beyond the surface on every side; that cube
 is the build limit.

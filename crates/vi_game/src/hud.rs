@@ -148,7 +148,8 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
                 }
             });
             let hint = match game.tools.tool {
-                Tool::HandDrill => "LMB: break rock into rubble   RMB: vacuum loose matter".to_string(),
+                Tool::HandDrill => "LMB: break rock into rubble".to_string(),
+                Tool::Vacuum => "Hold LMB: suck loose matter along your view".to_string(),
                 Tool::Explosive => "LMB: blast (shatters rock up to basalt)".to_string(),
                 Tool::Dump => "LMB: pour backpack   RMB: spawn regolith".to_string(),
                 Tool::Build(vi_machines::MachineKind::Conveyor) => match game.tools.belt_start {
@@ -184,6 +185,27 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
         });
     });
 
+    // Size readout under the crosshair while building; the wheel only resizes the elevator.
+    if let Tool::Build(kind) = game.tools.tool {
+        let readout = match kind {
+            vi_machines::MachineKind::Conveyor => None,
+            vi_machines::MachineKind::Elevator => {
+                Some(format!("Elevator height {:.1} m   (mouse wheel ±0.5 m)", game.tools.elevator_height_m))
+            }
+            _ => game.preview().map(|b| {
+                let size = b.half_extents * 2.0 * game.config.voxel_size_m;
+                format!("{} {:.1} × {:.1} × {:.1} m   (fixed size)", kind.display_name(), size.x, size.y, size.z)
+            }),
+        };
+        if let Some(text) = readout {
+            egui::Area::new(egui::Id::new("build_size")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(RichText::new(text).strong().color(Color32::WHITE));
+                });
+            });
+        }
+    }
+
     // The app clears the message after each frame, so any message here is a new event.
     if let Some(text) = game.tools.message.clone() {
         hud.notify(text, game.time);
@@ -209,7 +231,7 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
                     "Click: capture mouse   Esc: release",
                     "WASD move, Space jump, Shift sprint",
                     "F: fly (Space/Ctrl up/down)",
-                    "1-8: tools   wheel: build size",
+                    "1-9: tools   wheel: elevator height",
                     "Build rotation: arrows, Q/E (Shift: fine), G reset",
                     "V: sell all   P: pause sim",
                     "F3: show active sim chunks   H: hide help",
