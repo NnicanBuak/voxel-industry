@@ -135,7 +135,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
 }
 
 /// Renders one frame offscreen and writes it as PNG.
-pub fn capture(game: &mut Game, view: View, size: (u32, u32), path: &Path) -> Result<()> {
+pub fn capture(game: &mut Game, view: View, yaw_deg: f32, height_m: f32, tilt: f32, size: (u32, u32), path: &Path) -> Result<()> {
     let gpu = pollster::block_on(Gpu::new(game.graphics_backend.instance(), None))?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let started = Instant::now();
@@ -161,10 +161,12 @@ pub fn capture(game: &mut Game, view: View, size: (u32, u32), path: &Path) -> Re
         view_formats: &[],
     });
     let view_tex = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let camera = camera_for(game, view);
+    let camera = camera_with(game, view, yaw_deg, height_m, tilt);
     let mut scene = game.scene_params_for_camera(false, &camera);
     scene.highlight = None;
     scene.preview = None;
+    // Captures stop on a tick boundary; show moves half-way so the animation is visible.
+    scene.tick_alpha = 0.5;
     log::info!("sun visibility {:.2}", scene.sun_visibility);
 
     // Warm-up frames exclude pipeline compilation from the timing below.
@@ -215,7 +217,12 @@ pub fn capture(game: &mut Game, view: View, size: (u32, u32), path: &Path) -> Re
     Ok(())
 }
 
+/// Camera for the benchmarks, which do not take `--yaw`, `--height` or `--tilt`.
 fn camera_for(game: &Game, view: View) -> Camera {
+    camera_with(game, view, 0.0, 3.0, 0.1)
+}
+
+fn camera_with(game: &Game, view: View, yaw_deg: f32, height_m: f32, tilt: f32) -> Camera {
     let frame = game.spawn.frame;
     let center = game.world.center();
     match view {
@@ -225,7 +232,14 @@ fn camera_for(game: &Game, view: View) -> Camera {
             let pos = game.spawn.feet + frame.up * (22.0 / v) - frame.north * (15.0 / v);
             Camera { position: pos, forward: (frame.north - frame.up * 0.42).normalize(), up: frame.up, fov_y: 70f32.to_radians() }
         }
-        View::Sun => Camera { forward: game.spawn.sky.sun_dir, ..game.camera() },
+        View::Ground => {
+            let v = vi_core::units::WORLD_VOXEL_SIZE_M;
+            let (sin, cos) = yaw_deg.to_radians().sin_cos();
+            let heading = frame.north * cos + frame.east * sin;
+            let pos = game.spawn.feet + frame.up * (height_m / v);
+            Camera { position: pos, forward: (heading - frame.up * tilt).normalize(), up: frame.up, fov_y: 70f32.to_radians() }
+        }
+        View::Sun => Camera { forward: game.sky().sun_dir, ..game.camera() },
         View::Space => {
             let dir = (frame.up + frame.east * 0.35).normalize();
             let pos = center + dir * game.world.radius() * 2.9;

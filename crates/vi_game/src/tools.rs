@@ -13,12 +13,22 @@ const HAND_DRILL_POWER_M3: f32 = 1.25;
 /// Hardest rock the hand drill can break; iron-nickel and cheese need a drill rig.
 pub const HAND_DRILL_MAX_HARDNESS: f32 = 7.0;
 const HAND_DRILL_RADIUS_M: f32 = 0.5;
-const VACUUM_RADIUS_M: f32 = 1.0;
+/// Vacuum beam: radius at the nozzle, growth per metre of range, and reach.
+const VACUUM_NOZZLE_M: f32 = 0.25;
+const VACUUM_SPREAD: f32 = 0.1;
+const VACUUM_REACH_M: f32 = 3.0;
+/// The nozzle sits this far in front of the eye.
+const VACUUM_NOZZLE_OFFSET_M: f32 = 0.2;
+/// Depth of a pile the beam reaches into, from the first grain it touches.
+const VACUUM_PILE_DEPTH_M: f32 = 0.5;
+/// Speed of grains streaming into the nozzle, m/s.
+const VACUUM_GRAIN_SPEED_M_S: f32 = 5.0;
 /// Vacuum intake, m³/s.
-const VACUUM_M3: f32 = 3.0;
+const VACUUM_M3: f32 = 0.3;
 /// Backpack volume, m³.
 const BACKPACK_M3: f32 = 75.0;
-const EXPLOSION_RADIUS_M: f32 = 2.75;
+/// Debris count scales with the cube of this radius.
+const EXPLOSION_RADIUS_M: f32 = 1.0;
 const EXPLOSIVE_MAX_HARDNESS: f32 = 6.0;
 const COOLDOWN_TICKS: u32 = 12;
 const DUMP_RADIUS_M: f32 = 0.4;
@@ -32,8 +42,10 @@ const SIM_HZ: f32 = 30.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
-    /// LMB breaks rock into rubble, RMB vacuums loose matter into the backpack.
+    /// LMB breaks rock into rubble.
     HandDrill,
+    /// Hold LMB: pulls loose matter along the view direction into the backpack.
+    Vacuum,
     /// LMB shatters a sphere of rock.
     Explosive,
     /// LMB pours backpack contents, RMB spawns a regolith blob (testing).
@@ -44,20 +56,24 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const HOTBAR: [Tool; 8] = [
+    pub const HOTBAR: [Tool; 11] = [
         Tool::HandDrill,
+        Tool::Vacuum,
         Tool::Explosive,
         Tool::Dump,
         Tool::Build(MachineKind::Drill),
         Tool::Build(MachineKind::Conveyor),
         Tool::Build(MachineKind::Elevator),
         Tool::Build(MachineKind::Hopper),
+        Tool::Build(MachineKind::FlyingDrill),
+        Tool::Build(MachineKind::GravityGenerator),
         Tool::Remove,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Tool::HandDrill => "Hand drill",
+            Tool::Vacuum => "Vacuum",
             Tool::Explosive => "Explosive",
             Tool::Dump => "Dump",
             Tool::Build(kind) => kind.display_name(),
@@ -88,8 +104,15 @@ pub struct BeltEnd {
 #[derive(Clone)]
 struct Sizes {
     drill_radius: i32,
-    vacuum_radius: i32,
-    vacuum_per_tick: usize,
+    /// Beam radius at the nozzle, voxels.
+    vacuum_nozzle: f32,
+    vacuum_reach: f32,
+    vacuum_nozzle_offset: f32,
+    vacuum_pile_depth: f32,
+    /// Voxels a streaming grain covers per tick.
+    vacuum_grain_speed: f32,
+    /// Voxels pulled per tick; fractions carry over.
+    vacuum_per_tick: f32,
     backpack: u32,
     explosion_radius: f32,
     dump_radius: i32,
@@ -111,7 +134,9 @@ pub struct Toolbelt {
     sizes: Sizes,
     /// Voxel edge, metres.
     voxel_m: f32,
+    vacuum_carry: f32,
     cooldown: u32,
+    voxel_size_m: f32,
     /// Latest notable event for the HUD.
     pub message: Option<String>,
 }
@@ -137,8 +162,12 @@ impl Toolbelt {
             hand_drill: Miner::new(per_voxel(HAND_DRILL_POWER_M3), HAND_DRILL_MAX_HARDNESS),
             sizes: Sizes {
                 drill_radius: vox(HAND_DRILL_RADIUS_M),
-                vacuum_radius: vox(VACUUM_RADIUS_M),
-                vacuum_per_tick: (per_voxel(VACUUM_M3) / SIM_HZ).max(1.0) as usize,
+                vacuum_nozzle: VACUUM_NOZZLE_M / voxel_size_m,
+                vacuum_reach: VACUUM_REACH_M / voxel_size_m,
+                vacuum_nozzle_offset: VACUUM_NOZZLE_OFFSET_M / voxel_size_m,
+                vacuum_pile_depth: VACUUM_PILE_DEPTH_M / voxel_size_m,
+                vacuum_grain_speed: VACUUM_GRAIN_SPEED_M_S / voxel_size_m / SIM_HZ,
+                vacuum_per_tick: per_voxel(VACUUM_M3) / SIM_HZ,
                 backpack: per_voxel(BACKPACK_M3) as u32,
                 explosion_radius: EXPLOSION_RADIUS_M / voxel_size_m,
                 dump_radius: vox(DUMP_RADIUS_M),
@@ -146,7 +175,9 @@ impl Toolbelt {
                 blob_radius: vox(BLOB_RADIUS_M),
             },
             voxel_m: voxel_size_m,
+            vacuum_carry: 0.0,
             cooldown: 0,
+            voxel_size_m,
             message: None,
         }
     }
@@ -222,16 +253,26 @@ impl Toolbelt {
     }
 
     /// Applies the active tool for one simulation tick (`dt` seconds).
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         world: &mut World,
         machines: &mut MachineSystem,
         hit: Option<RayHit>,
+        eye: Vec3,
         look: Vec3,
         input: ToolInput,
         dt: f32,
     ) {
         self.cooldown = self.cooldown.saturating_sub(1);
+        if self.tool == Tool::Vacuum {
+            if input.primary {
+                self.vacuum(world, eye, look);
+            } else {
+                self.vacuum_carry = 0.0;
+            }
+            return;
+        }
         let Some(hit) = hit else { return };
         match self.tool {
             Tool::HandDrill => {
@@ -241,10 +282,8 @@ impl Toolbelt {
                         self.message = Some("Too hard for the hand drill: build a Drill rig".into());
                     }
                 }
-                if input.secondary {
-                    self.vacuum(world, hit.cell);
-                }
             }
+            Tool::Vacuum => {}
             Tool::Explosive => {
                 if input.primary_pressed && self.cooldown == 0 {
                     let n = explode(world, hit.cell, self.sizes.explosion_radius, EXPLOSIVE_MAX_HARDNESS);
@@ -301,32 +340,104 @@ impl Toolbelt {
         }
     }
 
-    fn vacuum(&mut self, world: &mut World, target: IVec3) {
-        let mut taken = 0;
-        let r = self.sizes.vacuum_radius;
-        'scan: for z in -r..=r {
-            for y in -r..=r {
-                for x in -r..=r {
-                    if self.backpack_total() >= self.sizes.backpack {
-                        self.message = Some("Backpack full: sell [V] or dump it".into());
-                        break 'scan;
-                    }
-                    let o = IVec3::new(x, y, z);
-                    if o.length_squared() > r * r {
+    /// Pulls loose matter through a narrow cone along `look`, best-aligned and nearest grains
+    /// first, a few per tick so the pile is eaten gradually along the gaze. Rock in the beam's
+    /// path blocks it. Each grain streams into the nozzle as a flying cube.
+    fn vacuum(&mut self, world: &mut World, eye: Vec3, look: Vec3) {
+        let look = look.normalize_or_zero();
+        if look == Vec3::ZERO {
+            return;
+        }
+        self.vacuum_carry += self.sizes.vacuum_per_tick;
+        let budget = self.vacuum_carry as usize;
+        if budget == 0 {
+            return;
+        }
+
+        // The cone is swept slice by slice along the dominant look axis, so the work follows
+        // the cone's volume rather than the cube around it (the beam is ~100 voxels long).
+        let axis = if look.x.abs() >= look.y.abs() && look.x.abs() >= look.z.abs() {
+            0
+        } else if look.y.abs() >= look.z.abs() {
+            1
+        } else {
+            2
+        };
+        let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+        let forward = if look[axis] > 0.0 { 1 } else { -1 };
+        let first = eye[axis].floor() as i32;
+        let slices = (self.sizes.vacuum_reach * look[axis].abs()).ceil() as i32 + 1;
+        let pile_depth = self.sizes.vacuum_pile_depth;
+
+        // (score, cell, material): lower scores are taken first.
+        let mut candidates: Vec<(f32, IVec3, MaterialId)> = Vec::new();
+        let mut contact: Option<f32> = None;
+        for k in 0..slices {
+            let coord = first + forward * k;
+            let s = ((coord as f32 + 0.5) - eye[axis]) / look[axis];
+            if s < 0.0 || s > self.sizes.vacuum_reach {
+                continue;
+            }
+            let centre = eye + look * s;
+            let rho = self.sizes.vacuum_nozzle + VACUUM_SPREAD * s;
+            // A slice cuts the cone at up to 1/cos(angle to the axis) of its radius.
+            let w = (rho * 1.8 + 1.0).ceil() as i32;
+            let (ca, cb) = (centre[a].floor() as i32, centre[b].floor() as i32);
+            for ia in ca - w..=ca + w {
+                for ib in cb - w..=cb + w {
+                    let mut cell = IVec3::ZERO;
+                    cell[axis] = coord;
+                    cell[a] = ia;
+                    cell[b] = ib;
+                    let to_cell = cell.as_vec3() + Vec3::splat(0.5) - eye;
+                    let along = to_cell.dot(look);
+                    let perp = (to_cell - look * along).length();
+                    if perp > self.sizes.vacuum_nozzle + VACUUM_SPREAD * along.max(0.0) + 0.5 {
                         continue;
                     }
-                    let m = world.get(target + o);
+                    let m = world.get(cell);
                     if world.materials().is_granular(m) {
-                        world.set(target + o, AIR);
-                        *self.backpack.entry(m).or_insert(0) += 1;
-                        taken += 1;
-                        if taken >= self.sizes.vacuum_per_tick {
-                            break 'scan;
-                        }
+                        candidates.push((along + 1.5 * perp, cell, m));
+                        contact.get_or_insert(s);
                     }
                 }
             }
+            let ahead = world.get(centre.floor().as_ivec3());
+            if ahead != AIR && !world.materials().is_granular(ahead) {
+                break;
+            }
+            // Only the first part of a pile: the beam does not reach through it.
+            if contact.is_some_and(|c| s > c + pile_depth) {
+                break;
+            }
         }
+        let by_score = |x: &(f32, IVec3, MaterialId), y: &(f32, IVec3, MaterialId)| {
+            x.0.total_cmp(&y.0).then_with(|| (x.1.x, x.1.y, x.1.z).cmp(&(y.1.x, y.1.y, y.1.z)))
+        };
+        // A slice edge can list a cell twice only through float noise; sort by cell to drop repeats.
+        candidates.sort_by_key(|c| (c.1.x, c.1.y, c.1.z));
+        candidates.dedup_by_key(|c| c.1);
+        if candidates.len() > budget {
+            candidates.select_nth_unstable_by(budget, by_score);
+            candidates.truncate(budget);
+        }
+        candidates.sort_by(by_score);
+
+        let nozzle = (eye + look * self.sizes.vacuum_nozzle_offset).floor().as_ivec3();
+        let mut taken = 0;
+        for (_, cell, m) in candidates {
+            if self.backpack_total() >= self.sizes.backpack {
+                self.message = Some("Backpack full: sell [V] or dump it".into());
+                break;
+            }
+            world.set(cell, AIR);
+            *self.backpack.entry(m).or_insert(0) += 1;
+            let ticks = ((cell - nozzle).as_vec3().length() / self.sizes.vacuum_grain_speed).ceil().clamp(2.0, 24.0) as u16;
+            world.fly(cell, nozzle, m, ticks);
+            taken += 1;
+        }
+        // Don't bank suction while nothing is in the beam.
+        self.vacuum_carry = (self.vacuum_carry - taken as f32).min(1.0);
     }
 
     /// Pours backpack contents into empty cells around `at`; the automaton spreads them.
@@ -353,6 +464,15 @@ impl Toolbelt {
                 }
             }
         }
+    }
+
+    /// Mass of the backpack contents, kg.
+    pub fn backpack_mass_kg(&self, world: &World) -> f64 {
+        let voxel = (self.voxel_size_m as f64).powi(3);
+        self.backpack
+            .iter()
+            .map(|(&m, &n)| vi_moon::MassProfile::kg(voxel * n as f64, world.materials().get(m).density))
+            .sum()
     }
 
     /// Sells the backpack; returns credits earned.

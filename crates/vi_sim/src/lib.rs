@@ -3,6 +3,13 @@
 //! Active 8³ bricks are processed in parallel batches of chunks with matching coordinate
 //! parity. Cross-chunk moves are applied after each batch. Activity and sleep timers are
 //! sparse; a budgeted step prioritizes nearby work while aging deferred work to avoid starvation.
+//!
+//! Every move is also recorded in the world as a one-tick [`vi_world::Flight`], so the renderer
+//! can animate it between ticks.
+//!
+//! Gravity comes from the moon's physical body: radial while the moon is intact, leaning and
+//! weakening as it is taken apart, plus artificial generators. Grains settle more slowly in
+//! weak gravity and hang in place when there is practically none.
 
 mod gravity;
 
@@ -14,12 +21,18 @@ use glam::{IVec3, Vec3};
 use rayon::prelude::*;
 use vi_core::noise::hash3;
 use vi_core::{MaterialId, MaterialRegistry, AIR};
+use vi_moon::{GravityGenerator, MoonBody, SphereGravity};
 use vi_world::{Brick, Chunk, World, CHUNK_SIZE};
 
 pub use gravity::{FallCandidates, GravityTable, NEIGHBORS};
 
 /// Processed ticks without movement before a brick sleeps.
 pub const SLEEP_TICKS: u8 = 10;
+/// Ticks between re-evaluations of the slowly varying part of a chunk's gravity.
+const DEVIATION_REFRESH_TICKS: u32 = 8;
+const NEVER: u32 = u32::MAX;
+/// Half the diagonal of a chunk, voxels: how far a generator's reach extends past a chunk centre.
+const CHUNK_REACH: f32 = CHUNK_SIZE as f32 * 0.87;
 const BRICK: i32 = 8;
 const BRICKS_PER_AXIS: i32 = CHUNK_SIZE / BRICK;
 
@@ -93,6 +106,10 @@ struct Outcome {
     deferred: Vec<Move>,
     /// In-chunk cells on a chunk face that turned into air.
     exposed: Vec<IVec3>,
+    /// In-chunk moves, for animation.
+    trail: Vec<Move>,
+    /// Bricks where a grain skipped its move because gravity is weak: keep them awake.
+    pending: u64,
 }
 
 struct Activity {
@@ -100,11 +117,15 @@ struct Activity {
     mask: u64,
     last_step: u64,
     cursor: u32,
+    /// Slowly varying part of this chunk's gravity (mass changes, spin), m/s², and the tick it
+    /// was computed at.
+    deviation: Vec3,
+    deviation_tick: u32,
 }
 
 impl Activity {
     fn new(tick: u64) -> Self {
-        Self { ttl: [0; 64], mask: 0, last_step: tick, cursor: 0 }
+        Self { ttl: [0; 64], mask: 0, last_step: tick, cursor: 0, deviation: Vec3::ZERO, deviation_tick: NEVER }
     }
 
     fn wake(&mut self, mut bricks: u64) {
@@ -137,6 +158,8 @@ impl Activity {
 /// Simulation state: which chunks are awake and the shared lookup tables.
 pub struct GranularSim {
     gravity: GravityTable,
+    /// Radial pull of the intact moon, per voxel.
+    sphere: SphereGravity,
     props: Props,
     activity: HashMap<u32, Activity>,
     active: Vec<u32>,
@@ -148,6 +171,7 @@ impl GranularSim {
     pub fn new(world: &World) -> Self {
         Self {
             gravity: GravityTable::new(64),
+            sphere: world.body().sphere_gravity().clone(),
             props: Props::new(world.materials()),
             activity: HashMap::new(),
             active: Vec::new(),
@@ -192,6 +216,7 @@ impl GranularSim {
         // Sorted so results don't depend on wake order (keeps runs reproducible).
         self.active.sort_unstable();
         self.active.dedup();
+        self.refresh_deviation(world);
 
         let mut ordered = self.active.clone();
         let requested_bricks: usize = ordered.iter().map(|i| self.activity[i].mask.count_ones() as usize).sum();
@@ -215,6 +240,7 @@ impl GranularSim {
         let mut total_moves = 0u64;
         let mut processed_bricks = 0;
         let mut to_wake = Vec::new();
+        let mut trail: Vec<Move> = Vec::new();
         let mut incoming: HashMap<u32, Vec<IVec3>> = HashMap::new();
         let max_ms = budget.map_or(f32::INFINITY, |(_, b)| b.max_ms.max(0.0));
         let mut remaining = if max_ms > 0.0 { budget.map_or(usize::MAX, |(_, b)| b.max_bricks) } else { 0 };
@@ -258,6 +284,8 @@ impl GranularSim {
                     }
                     activity.ttl[b] = if outcome.has_granular & bit == 0 {
                         0
+                    } else if outcome.pending & bit != 0 {
+                        SLEEP_TICKS
                     } else {
                         activity.ttl[b].saturating_sub(1)
                     };
@@ -275,6 +303,7 @@ impl GranularSim {
                         }
                     }
                 }
+                trail.extend(outcome.trail);
                 for p in outcome.exposed {
                     world.expose_neighbors(p);
                 }
@@ -282,6 +311,7 @@ impl GranularSim {
                     if world.get(mv.from) == mv.material && world.get(mv.to) == mv.displaced {
                         world.set(mv.to, mv.material);
                         world.set(mv.from, mv.displaced);
+                        trail.push(mv);
                         let to_index = world.chunk_index(World::chunk_of(mv.to)).expect("move in bounds") as u32;
                         incoming.entry(to_index).or_default().push(mv.to & IVec3::splat(CHUNK_SIZE - 1));
                     } else {
@@ -290,6 +320,8 @@ impl GranularSim {
                 }
             }
         }
+
+        world.record_moves(trail.iter().map(|mv| (mv.from, mv.to, mv.material)));
 
         for (index, mask) in to_wake {
             self.wake(index, mask);
@@ -314,6 +346,30 @@ impl GranularSim {
         };
     }
 
+    /// Recomputes the position-dependent part of gravity for active chunks whose value is stale.
+    fn refresh_deviation(&mut self, world: &World) {
+        let tick = self.tick as u32;
+        let stale: Vec<u32> = self
+            .active
+            .iter()
+            .copied()
+            .filter(|i| {
+                let stamp = self.activity[i].deviation_tick;
+                stamp == NEVER || tick.wrapping_sub(stamp) >= DEVIATION_REFRESH_TICKS
+            })
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let body = world.body();
+        let fresh: Vec<Vec3> = stale.par_iter().map(|&i| body.deviation_at(chunk_center(world, i as usize))).collect();
+        for (i, v) in stale.into_iter().zip(fresh) {
+            let activity = self.activity.get_mut(&i).expect("active chunk");
+            activity.deviation = v;
+            activity.deviation_tick = tick;
+        }
+    }
+
     fn simulate_chunk(&self, world: &World, index: usize, mask: u64, chunk: &mut Chunk, incoming: &[IVec3]) -> Outcome {
         let mut out = Outcome::default();
         match chunk {
@@ -324,7 +380,13 @@ impl GranularSim {
         let coord = world.chunk_coord(index);
         let origin = coord * CHUNK_SIZE;
         let center = world.center();
-        let g = center - (origin.as_vec3() + Vec3::splat(CHUNK_SIZE as f32 * 0.5));
+        let body = world.body();
+        let deviation = self.activity.get(&(index as u32)).map_or(Vec3::ZERO, |a| a.deviation);
+        let here = origin.as_vec3() + Vec3::splat(CHUNK_SIZE as f32 * 0.5);
+        let generators: Vec<GravityGenerator> =
+            body.generators().iter().filter(|gen| gen.reaches(here, CHUNK_REACH)).copied().collect();
+        // Cells nearest the centre of attraction move first, so the order follows chunk gravity.
+        let g = self.sphere.at(center, here) + deviation + generators.iter().map(|gen| gen.accel(here)).sum::<Vec3>();
 
         // Process cells nearest to the moon centre first so falling columns move together.
         let order = |axis_g: f32| -> [i32; BRICKS_PER_AXIS as usize] {
@@ -343,8 +405,11 @@ impl GranularSim {
         let mut ctx = ChunkCtx {
             sim: self,
             world,
+            body,
             origin,
             center,
+            deviation,
+            generators,
             moved: [0u64; 512],
             pending: FastSet::default(),
             out: &mut out,
@@ -388,6 +453,11 @@ impl GranularSim {
     }
 }
 
+#[inline]
+fn chunk_center(world: &World, index: usize) -> Vec3 {
+    (world.chunk_coord(index) * CHUNK_SIZE).as_vec3() + Vec3::splat(CHUNK_SIZE as f32 * 0.5)
+}
+
 /// Fx-style hasher; the pending-target set is hot and needs no DoS resistance.
 #[derive(Default)]
 struct FastHasher(u64);
@@ -414,8 +484,13 @@ type FastSet = HashSet<IVec3, BuildHasherDefault<FastHasher>>;
 struct ChunkCtx<'a> {
     sim: &'a GranularSim,
     world: &'a World,
+    body: &'a MoonBody,
     origin: IVec3,
     center: Vec3,
+    /// Slowly varying gravity of this chunk (mass changes, spin), m/s².
+    deviation: Vec3,
+    /// Artificial gravity sources that reach this chunk.
+    generators: Vec<GravityGenerator>,
     /// One bit per chunk voxel: already moved this tick.
     moved: [u64; 512],
     /// Out-of-chunk cells claimed by deferred moves this pass.
@@ -496,8 +571,20 @@ impl ChunkCtx<'_> {
             return;
         }
         let p = self.origin + l;
-        let g = self.center - (p.as_vec3() + Vec3::splat(0.5));
-        if g.length_squared() < 1.0 {
+        let at = p.as_vec3() + Vec3::splat(0.5);
+        let to_center = self.center - at;
+        let r2 = to_center.length_squared();
+        if r2 < 1.0 {
+            return;
+        }
+        let r = r2.sqrt();
+        let mut g = to_center * (self.sim.sphere.accel(r) / r) + self.deviation;
+        for gen in &self.generators {
+            g += gen.accel(at);
+        }
+        let flow = self.body.flow_factor(g.length());
+        if flow <= 0.0 {
+            // Practically weightless: grains hang in place until something pulls on them.
             return;
         }
         let fall = *self.sim.gravity.lookup(g);
@@ -508,7 +595,9 @@ impl ChunkCtx<'_> {
         // NOTE: no density swapping between granular materials. Grains don't stratify like
         // fluids, and swapping made mined rubble sink through the regolith blanket.
         if below == AIR {
-            self.apply(chunk, p, down, m, AIR);
+            if self.may_move(p, flow) {
+                self.apply(chunk, p, down, m, AIR);
+            }
             return;
         }
 
@@ -526,10 +615,27 @@ impl ChunkCtx<'_> {
             let s = fall.slides[((first + k) % n) as usize];
             let target = p + NEIGHBORS[s as usize];
             if self.read(chunk, target) == AIR {
-                self.apply(chunk, p, target, m, AIR);
+                if self.may_move(p, flow) {
+                    self.apply(chunk, p, target, m, AIR);
+                }
                 return;
             }
         }
+    }
+
+    /// In weak gravity a grain that could move only does so with probability `flow`; its brick
+    /// stays awake while it waits. Grains at rest never count as waiting.
+    #[inline]
+    fn may_move(&mut self, p: IVec3, flow: f32) -> bool {
+        if flow >= 1.0 {
+            return true;
+        }
+        let allowed = ((hash3(p, self.sim.tick as u32 ^ 0x9e37_79b9) & 0xffff) as f32) < flow * 65536.0;
+        if !allowed {
+            let l = p - self.origin;
+            self.out.pending |= 1u64 << vi_world::chunk::brick_index(l.x, l.y, l.z);
+        }
+        allowed
     }
 
     fn apply(&mut self, chunk: &mut Chunk, from: IVec3, to: IVec3, material: MaterialId, displaced: MaterialId) {
@@ -540,6 +646,7 @@ impl ChunkCtx<'_> {
         if inside(lt) {
             chunk.set(lt.x, lt.y, lt.z, material);
             chunk.set(lf.x, lf.y, lf.z, displaced);
+            self.out.trail.push(Move { from, to, material, displaced });
             self.mark_moved(lt);
             self.touch(lf);
             self.touch(lt);

@@ -94,7 +94,8 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
         // Exclude voxel-scale self-shadow acne while retaining larger occluders and
         // cast shadows. This changes shading only, never geometry or simulation.
         let bias = select(footprint * 1.5, max(1.25, footprint * 1.5), natural);
-        shadow = select(1.0, 0.0, in_shadow(p + n * 0.05 + ns * bias, hit.t));
+        let taps = select(SHADOW_TAPS_NEAR, SHADOW_TAPS_FAR, footprint > 0.5);
+        shadow = soft_shadow(p + n * 0.05 + ns * bias, frame.sun_dir.xyz, hit.t, in.pos.xy, taps);
     }
     var col = albedo * lighting(p, ns, shadow, ao_term);
 

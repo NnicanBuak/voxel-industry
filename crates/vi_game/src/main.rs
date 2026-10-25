@@ -5,6 +5,7 @@ mod args;
 mod game;
 mod headless;
 mod hud;
+mod moon_step;
 mod scenarios;
 mod scene;
 mod sim_worker;
@@ -47,7 +48,7 @@ fn main() -> Result<()> {
         headless::benchmark_frames(&mut game, args.view, args.size, args.bench_frames)?;
     }
     if let Some(path) = &args.screenshot {
-        return headless::capture(&mut game, args.view, args.size, path);
+        return headless::capture(&mut game, args.view, args.yaw, args.height, args.tilt, args.size, path);
     }
     if args.bench_sim || args.bench_frames > 0 {
         return Ok(());

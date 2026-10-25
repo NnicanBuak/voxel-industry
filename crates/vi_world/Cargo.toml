@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 vi_core.workspace = true
+vi_moon.workspace = true
 glam.workspace = true
 rayon.workspace = true
 anyhow.workspace = true

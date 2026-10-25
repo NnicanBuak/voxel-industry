@@ -35,7 +35,7 @@ pub fn run(mut game: Game) -> Result<()> {
         grabbed: false,
         show_active: false,
         last_frame: Instant::now(),
-        fps_timer: (Instant::now(), 0),
+        fps_timer: (Instant::now(), 0, 0),
         hud: HudState::new(),
         error: None,
     };
@@ -67,7 +67,8 @@ struct App {
     grabbed: bool,
     show_active: bool,
     last_frame: Instant,
-    fps_timer: (Instant, u32),
+    /// FPS/TPS window: start time, frames and the game tick count at window start.
+    fps_timer: (Instant, u32, u64),
     hud: HudState,
     error: Option<anyhow::Error>,
 }
@@ -161,6 +162,9 @@ impl App {
             KeyCode::Digit6,
             KeyCode::Digit7,
             KeyCode::Digit8,
+            KeyCode::Digit9,
+            KeyCode::Digit0,
+            KeyCode::Minus,
         ];
         if let Some(i) = digits.iter().position(|&d| d == code) {
             self.game.tools.tool = Tool::HOTBAR[i];
@@ -188,6 +192,10 @@ impl App {
             KeyCode::KeyH => self.hud.show_help = !self.hud.show_help,
             KeyCode::F3 => self.show_active = !self.show_active,
             KeyCode::KeyV => self.sell(),
+            KeyCode::KeyM => {
+                self.game.debug_ship_mass(0.05);
+                self.game.tools.message = Some("Test: shipped 5% of the moon's mass off-world".into());
+            }
             _ => {}
         }
     }
@@ -207,7 +215,8 @@ impl App {
         let elapsed = (now - self.fps_timer.0).as_secs_f32();
         if elapsed > 0.5 {
             self.hud.fps = self.fps_timer.1 as f32 / elapsed;
-            self.fps_timer = (now, 0);
+            self.hud.tps = (self.game.completed_ticks() - self.fps_timer.2) as f32 / elapsed;
+            self.fps_timer = (now, 0, self.game.completed_ticks());
         }
 
         let fly = self.game.player.noclip;

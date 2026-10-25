@@ -12,6 +12,10 @@ const NEAR: f32 = 0.05;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const FEEDBACK_WORDS: usize = 65_536;
+/// Flights drawn at once; the rest of a very large event is not animated.
+const MAX_PARTICLES: usize = 131_072;
+/// Hidden-cell table entries at most (load factor 0.5 for [`MAX_PARTICLES`]).
+const MAX_HIDDEN: usize = MAX_PARTICLES * 2;
 
 /// Viewpoint in world voxel coordinates.
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +70,9 @@ pub struct SceneParams {
     pub show_flagged_chunks: bool,
     /// Seconds since start, for animated effects.
     pub time: f32,
+    /// Fraction (0..1) of the current simulation tick that has elapsed; positions in-flight
+    /// voxels between ticks.
+    pub tick_alpha: f32,
 }
 
 #[repr(C)]
@@ -96,6 +103,27 @@ struct FrameUniforms {
     /// Minimum/maximum terrain height, height-map face resolution, surface material.
     terrain: [f32; 4],
     dims: [u32; 4],
+    /// x = tick alpha.
+    anim: [f32; 4],
+    /// Hidden-cell table mask, hidden cell count.
+    hidden: [u32; 4],
+}
+
+/// One in-flight voxel as the particle shader reads it (48 bytes, matches `Flight` in WGSL).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuFlight {
+    from: [f32; 3],
+    material: u32,
+    to: [f32; 3],
+    age: f32,
+    _pad: [f32; 3],
+    duration: f32,
+}
+
+/// Same hash as `hidden_hash` in common.wgsl.
+fn hidden_hash(c: IVec3) -> u32 {
+    (c.x as u32).wrapping_mul(73_856_093) ^ (c.y as u32).wrapping_mul(19_349_663) ^ (c.z as u32).wrapping_mul(83_492_791)
 }
 
 /// Conservative sphere/frustum test, followed by front-to-back ordering. Storage and
@@ -206,6 +234,7 @@ pub struct VoxelRenderer {
     world_pipeline: wgpu::RenderPipeline,
     object_pipeline: wgpu::RenderPipeline,
     object_inside_pipeline: wgpu::RenderPipeline,
+    particle_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     composite_layout: wgpu::BindGroupLayout,
@@ -234,6 +263,12 @@ pub struct VoxelRenderer {
     gpu_world: GpuWorld,
     center: Vec3,
     radius: f32,
+    hidden: wgpu::Buffer,
+    particles: wgpu::Buffer,
+    flight_version: u64,
+    particle_count: u32,
+    hidden_mask: u32,
+    hidden_count: u32,
 }
 
 impl VoxelRenderer {
@@ -264,6 +299,18 @@ impl VoxelRenderer {
             mapped_at_creation: false,
         });
         let instances = create_instance_buffer(device, 256);
+        let hidden = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hidden cells"),
+            size: (MAX_HIDDEN * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let particles = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("flights"),
+            size: (MAX_PARTICLES * std::mem::size_of::<GpuFlight>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let stages = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let storage = |binding| wgpu::BindGroupLayoutEntry {
@@ -295,6 +342,8 @@ impl VoxelRenderer {
                 storage(4),
                 storage(5),
                 storage(6),
+                storage(10),
+                storage(11),
                 wgpu::BindGroupLayoutEntry {
                     binding: 7, visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
@@ -355,6 +404,7 @@ impl VoxelRenderer {
         };
         let world_shader = module("world pass", include_str!("shaders/world.wgsl"));
         let object_shader = module("object pass", include_str!("shaders/objects.wgsl"));
+        let particle_shader = module("particle pass", include_str!("shaders/particles.wgsl"));
         let composite_shader = module("composite pass", include_str!("shaders/composite.wgsl"));
 
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -436,6 +486,29 @@ impl VoxelRenderer {
         let object_inside_pipeline = object_pipeline("vs_object_inside", None);
         let object_pipeline = object_pipeline("vs_object", Some(wgpu::Face::Back));
 
+        // Flying voxels are cubes depth-tested against the world and the buildings.
+        let particle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("particle pass"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &particle_shader,
+                entry_point: Some("vs_particle"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &particle_shader,
+                entry_point: Some("fs_particle"),
+                targets: &hdr_target,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            depth_stencil: depth_state(wgpu::CompareFunction::GreaterEqual),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("composite pass"),
             layout: Some(&composite_pipeline_layout),
@@ -458,11 +531,12 @@ impl VoxelRenderer {
             cache: None,
         });
 
-        let bind_group = Self::make_bind_group(device, &layout, &uniforms, &gpu_world, &materials, &flags, &feedback, &height_view);
+        let bind_group = Self::make_bind_group(device, &layout, &uniforms, &gpu_world, &materials, &flags, &feedback, &height_view, &hidden, &particles);
         Self {
             world_pipeline,
             object_pipeline,
             object_inside_pipeline,
+            particle_pipeline,
             composite_pipeline,
             layout,
             composite_layout,
@@ -491,6 +565,12 @@ impl VoxelRenderer {
             gpu_world,
             center: world.center(),
             radius: world.radius(),
+            hidden,
+            particles,
+            flight_version: 0,
+            particle_count: 0,
+            hidden_mask: 0,
+            hidden_count: 0,
         }
     }
 
@@ -504,6 +584,8 @@ impl VoxelRenderer {
         flags: &wgpu::Buffer,
         feedback: &wgpu::Buffer,
         height_view: &wgpu::TextureView,
+        hidden: &wgpu::Buffer,
+        particles: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("voxel bind group"),
@@ -518,6 +600,8 @@ impl VoxelRenderer {
                 wgpu::BindGroupEntry { binding: 6, resource: gpu_world.brick_lod_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: feedback.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(height_view) },
+                wgpu::BindGroupEntry { binding: 10, resource: hidden.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: particles.as_entire_binding() },
             ],
         })
     }
@@ -580,10 +664,70 @@ impl VoxelRenderer {
         world.stream_visible(&visible, self.focus);
         self.gpu_world.sync(device, queue, world);
         if self.gpu_world.generation != self.bound_generation {
-            self.bind_group =
-                Self::make_bind_group(device, &self.layout, &self.uniforms, &self.gpu_world, &self.materials, &self.flags, &self.feedback, &self.height_view);
+            self.bind_group = Self::make_bind_group(
+                device,
+                &self.layout,
+                &self.uniforms,
+                &self.gpu_world,
+                &self.materials,
+                &self.flags,
+                &self.feedback,
+                &self.height_view,
+                &self.hidden,
+                &self.particles,
+            );
             self.bound_generation = self.gpu_world.generation;
         }
+        self.sync_flights(queue, world);
+    }
+
+    /// Uploads the in-flight voxels and the table of destination cells the raymarcher must skip.
+    /// Runs together with the voxel upload so the grid and the cubes always describe one tick.
+    fn sync_flights(&mut self, queue: &wgpu::Queue, world: &World) {
+        if world.flights_version() == self.flight_version {
+            return;
+        }
+        self.flight_version = world.flights_version();
+        let flights = &world.flights()[..world.flights().len().min(MAX_PARTICLES)];
+
+        let instances: Vec<GpuFlight> = flights
+            .iter()
+            .map(|f| GpuFlight {
+                from: f.from.to_array(),
+                material: f.material as u32,
+                to: f.to.to_array(),
+                age: f.age as f32,
+                _pad: [0.0; 3],
+                duration: f.duration.max(1) as f32,
+            })
+            .collect();
+        if !instances.is_empty() {
+            queue.write_buffer(&self.particles, 0, bytemuck::cast_slice(&instances));
+        }
+        self.particle_count = instances.len() as u32;
+
+        let hidden: Vec<IVec3> = flights.iter().filter(|f| f.hides_destination).map(|f| f.destination()).collect();
+        self.hidden_count = hidden.len() as u32;
+        if hidden.is_empty() {
+            self.hidden_mask = 0;
+            return;
+        }
+        let capacity = (hidden.len() * 2).next_power_of_two().max(64);
+        let mask = capacity as u32 - 1;
+        let mut table = vec![[0i32; 4]; capacity];
+        for c in hidden {
+            let mut i = (hidden_hash(c) & mask) as usize;
+            // The shader gives up after 64 probes; a cell that cannot be placed stays visible.
+            for _ in 0..64 {
+                if table[i][3] == 0 {
+                    table[i] = [c.x, c.y, c.z, 1];
+                    break;
+                }
+                i = (i + 1) & mask as usize;
+            }
+        }
+        queue.write_buffer(&self.hidden, 0, bytemuck::cast_slice(&table));
+        self.hidden_mask = mask;
     }
 
     /// Replaces the boxes drawn by the object pass.
@@ -699,6 +843,8 @@ impl VoxelRenderer {
             lod_distances: [2.0 / pixel_angle, 4.0 / pixel_angle, 8.0 / pixel_angle, 2.0 * self.radius],
             terrain: self.terrain,
             dims: [self.gpu_world.dims(), scene.show_flagged_chunks as u32, self.feedback_frame, self.gpu_world.dims().div_ceil(8)],
+            anim: [scene.tick_alpha.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+            hidden: [self.hidden_mask, self.hidden_count, 0, 0],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         let targets = self.targets.as_ref().expect("targets created above");
@@ -712,6 +858,11 @@ impl VoxelRenderer {
         }
         {
             let mut pass = scene_pass(encoder, targets, timer, "objects", false, 1);
+            if self.particle_count > 0 {
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_pipeline(&self.particle_pipeline);
+                pass.draw(0..36, 0..self.particle_count);
+            }
             if self.instance_count > 0 {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_pipeline(&self.object_pipeline);

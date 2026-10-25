@@ -13,6 +13,7 @@ pub mod placement;
 
 pub use machines::{
     BeltSpec, DrillStatus, MachineBudget, MachineKind, MachineStats, MachineSystem, Obb, PlaceError, Placement, Port, Visual, BELT_FLOOR_HEIGHT_M, BLOCK_M,
+    GENERATOR_RADIUS_M, GENERATOR_STRENGTH, HOVER_DRILL_EFFICIENCY,
 };
 pub use mining::{explode, fracture, MineOutcome, Miner};
 pub use placement::{basis_rotation, dominant_axis, gravity_rotation, rotate_local, RotateAxis};
@@ -21,7 +22,7 @@ pub use placement::{basis_rotation, dominant_axis, gravity_rotation, rotate_loca
 mod tests {
     use glam::{IVec3, Quat, Vec3};
     use vi_core::AIR;
-    use vi_world::test_util::small_world;
+    use vi_world::test_util::{moon_world, small_world};
     use vi_world::World;
 
     use super::*;
@@ -368,5 +369,187 @@ mod tests {
         let collected: u32 = machines.hopper_contents().values().sum();
         assert!(collected > 500, "hopper collected only {collected}");
         assert!(machines.sell_hoppers(world.materials()) > 0.0);
+    }
+
+    /// Removes nearly the moon's whole pull (as far as the ledger's block softening allows).
+    fn hollow_out(world: &mut World) {
+        let mass = world.body().intact_mass_kg();
+        let center = world.center();
+        world.body_mut().add_mass(center, -mass);
+        world.body_mut().tick(0.0);
+    }
+
+    /// Surface point on bare rock: the loose cover around the top of the column is stripped.
+    fn bare_rock_point(world: &mut World) -> Vec3 {
+        let top = ground_point(world, IVec3::ZERO).floor().as_ivec3();
+        let reach = vox(1.0) as i32;
+        let mut floor = top.y;
+        while floor > 0 && world.materials().get(world.get(IVec3::new(top.x, floor - 1, top.z))).state != vi_core::MaterialState::Solid {
+            floor -= 1;
+        }
+        for y in floor..=top.y {
+            for z in -reach..=reach {
+                for x in -reach..=reach {
+                    let c = IVec3::new(top.x + x, y, top.z + z);
+                    if world.materials().is_granular(world.get(c)) {
+                        world.set(c, AIR);
+                    }
+                }
+            }
+        }
+        Vec3::new(top.x as f32 + 0.5, floor as f32, top.z as f32 + 0.5)
+    }
+
+    /// Solid voxels in the column under `origin`.
+    fn rock_below(world: &World, origin: Vec3) -> u32 {
+        let c = origin.floor().as_ivec3();
+        let reach = vox(0.5) as i32;
+        let mut n = 0;
+        for z in -reach..=reach {
+            for y in -(vox(3.0) as i32)..=0 {
+                for x in -reach..=reach {
+                    if world.materials().get(world.get(c + IVec3::new(x, y, z))).state == vi_core::MaterialState::Solid {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn ground_rigs_lose_their_grip_as_gravity_fades_but_hover_rigs_and_generators_do_not() {
+        let mut world = moon_world(640);
+        let mut machines = system(&world);
+        let origin = ground_point(&world, IVec3::ZERO);
+        let full = machines.drill_efficiency(&world, MachineKind::Drill, origin);
+        assert!((full - 1.0).abs() < 0.05, "intact moon: grip {full}");
+
+        hollow_out(&mut world);
+        let weak = machines.drill_efficiency(&world, MachineKind::Drill, origin);
+        assert!(weak < 0.3, "weak gravity should cost grip, got {weak}");
+        assert_eq!(machines.drill_efficiency(&world, MachineKind::FlyingDrill, origin), HOVER_DRILL_EFFICIENCY);
+        assert!(HOVER_DRILL_EFFICIENCY > weak, "hover rig should win once the moon is light");
+
+        let pad = origin + Vec3::new(vox(6.0), 0.0, 0.0);
+        machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, pad, Quat::IDENTITY)).unwrap();
+        let sources = machines.gravity_sources();
+        assert_eq!(sources.len(), 1);
+        world.body_mut().set_generators(sources);
+        let restored = machines.drill_efficiency(&world, MachineKind::Drill, origin);
+        assert!(restored > 0.8, "generator should restore grip, got {restored}");
+    }
+
+    #[test]
+    fn generator_pulls_along_its_down_axis_and_reports_changes() {
+        let mut world = moon_world(640);
+        let mut machines = system(&world);
+        let rev = machines.generator_revision();
+        let origin = ground_point(&world, IVec3::ZERO);
+        // Lying on its side: down points along -X.
+        let rotation = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
+        machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, rotation)).unwrap();
+        assert_ne!(machines.generator_revision(), rev);
+        let sources = machines.gravity_sources();
+        assert!(sources[0].down.x < -0.99, "down was {:?}", sources[0].down);
+        assert!((sources[0].radius * voxel_m() - GENERATOR_RADIUS_M).abs() < 0.01);
+        let reach = vox(1.0) as i32;
+        let owned = (-reach..=reach)
+            .flat_map(|y| (-reach..=reach).map(move |x| origin.floor().as_ivec3() + IVec3::new(x, y, 0)))
+            .find(|&c| machines.describe(&world, c).is_some())
+            .expect("generator cells");
+        let rev = machines.generator_revision();
+        assert!(machines.remove_at(&mut world, owned));
+        assert_ne!(machines.generator_revision(), rev);
+        assert!(machines.gravity_sources().is_empty());
+    }
+
+    #[test]
+    fn ground_rig_is_helpless_without_weight_and_a_hover_rig_is_not() {
+        let grind = |kind: MachineKind, hollow: bool| {
+            let mut world = moon_world(640);
+            if hollow {
+                hollow_out(&mut world);
+            }
+            let mut machines = system(&world);
+            let origin = bare_rock_point(&mut world);
+            let id = machines.place(&mut world, Placement::new(kind, origin, Quat::IDENTITY)).unwrap();
+            let before = rock_below(&world, origin);
+            for _ in 0..60 {
+                machines.tick(&mut world);
+            }
+            let _ = id;
+            before - rock_below(&world, origin)
+        };
+        let ground_full = grind(MachineKind::Drill, false);
+        let ground_weak = grind(MachineKind::Drill, true);
+        let hover_weak = grind(MachineKind::FlyingDrill, true);
+        assert!(ground_full > 0, "a ground rig should grind at full gravity");
+        assert!(hover_weak > ground_weak, "weak gravity: hover rig {hover_weak} should beat ground rig {ground_weak}");
+        assert!(ground_weak * 10 < ground_full, "ground rig should slow down with gravity: {ground_weak} vs {ground_full}");
+    }
+
+    #[test]
+    fn cargo_stays_on_the_moon_until_it_is_sold() {
+        let mut world = moon_world(640);
+        let regolith = world.materials().require("regolith").unwrap();
+        let mut machines = system(&world);
+        let origin = ground_point(&world, IVec3::ZERO);
+        machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, Quat::IDENTITY)).unwrap();
+        let o = origin.floor().as_ivec3();
+        let reach = vox(0.6) as i32;
+        for z in -reach..=reach {
+            for x in -reach..=reach {
+                world.set(o + IVec3::new(x, vox(0.9) as i32, z), regolith);
+            }
+        }
+        for _ in 0..30 {
+            machines.tick(&mut world);
+        }
+        let held: u32 = machines.hopper_contents().values().sum();
+        assert!(held > 20, "hopper took only {held}");
+        let cargo = machines.cargo(world.materials());
+        let kg: f64 = cargo.iter().map(|c| c.mass_kg).sum();
+        let voxel = (voxel_m() as f64).powi(3);
+        assert!((kg / (held as f64 * voxel * 1500.0) - 1.0).abs() < 1e-6, "cargo {kg} kg for {held} voxels");
+
+        world.body_mut().tick(0.0);
+        let without = world.body().mass_kg();
+        world.body_mut().set_cargo(cargo);
+        world.body_mut().tick(0.0);
+        let counted = world.body().mass_kg() - without;
+        assert!((counted / kg - 1.0).abs() < 1e-6, "hopper contents must still count: {counted} of {kg} kg");
+
+        let (credits, shipped) = machines.take_hopper_cargo(world.materials());
+        assert!(credits > 0.0 && shipped.len() == 1);
+        assert!((shipped[0].mass_kg - kg).abs() < 1e-6);
+        assert!(machines.cargo(world.materials()).is_empty());
+    }
+
+    #[test]
+    fn blast_debris_lands_nearby_on_the_intact_moon_and_escapes_from_a_hollow_one() {
+        let blast = |hollow: bool, ticks: u32| {
+            let mut world = moon_world(640);
+            if hollow {
+                hollow_out(&mut world);
+            }
+            let center = ground_point(&world, IVec3::ZERO).floor().as_ivec3() - IVec3::Y * 2;
+            let broken = explode(&mut world, center, 20.0, 6.0);
+            assert!(broken > 500);
+            let thrown = world.grain_count();
+            assert!(thrown > 100, "only {thrown} grains thrown");
+            for _ in 0..ticks {
+                world.step_debris(1.0 / 30.0);
+            }
+            (thrown, world.debris_stats(), world.grain_count())
+        };
+        let (thrown, stats, flying) = blast(false, 900);
+        assert_eq!(flying, 0, "grains still flying after 30 s");
+        assert_eq!(stats.escaped, 0);
+        assert!(stats.landed as usize + stats.lost as usize == thrown);
+        assert!(stats.lost as usize <= thrown / 20, "too many grains lost: {stats:?}");
+
+        let (thrown, stats, _) = blast(true, 1500);
+        assert!(stats.escaped as usize > thrown / 10, "only {} of {thrown} grains escaped", stats.escaped);
     }
 }

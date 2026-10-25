@@ -4,7 +4,7 @@ use egui::{Align2, Color32, RichText};
 use vi_core::{MaterialId, MaterialRegistry};
 use vi_render::UploadStats;
 
-use crate::game::Game;
+use crate::game::{Game, MoonReport};
 use crate::tools::Tool;
 
 const MESSAGE_SECONDS: f32 = 3.5;
@@ -12,6 +12,8 @@ const MESSAGE_SECONDS: f32 = 3.5;
 /// UI-only state.
 pub struct HudState {
     pub fps: f32,
+    /// Measured simulation ticks per second.
+    pub tps: f32,
     pub show_help: bool,
     message: Option<(String, f32)>,
 }
@@ -25,7 +27,7 @@ pub struct HudActions {
 
 impl HudState {
     pub fn new() -> Self {
-        Self { fps: 0.0, show_help: true, message: None }
+        Self { fps: 0.0, tps: 0.0, show_help: true, message: None }
     }
 
     pub fn notify(&mut self, text: String, now: f32) {
@@ -59,6 +61,26 @@ fn cargo_list(ui: &mut egui::Ui, materials: &MaterialRegistry, items: &BTreeMap<
     total
 }
 
+/// Gravity, mass and spin of the moon; gets loud as the moon dies.
+fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
+    let weak = moon.gravity_fraction < 0.5;
+    let gravity = format!("Gravity {:.2} m/s² ({:.0}%)", moon.gravity, moon.gravity_fraction * 100.0);
+    ui.label(if weak { RichText::new(gravity).color(Color32::from_rgb(255, 190, 90)) } else { RichText::new(gravity) });
+    let mut line = format!("Moon mass {:.4}%", moon.mass_fraction * 100.0);
+    if moon.shipped_tonnes > 0.0 {
+        line += &format!("   shipped {:.0} t", moon.shipped_tonnes);
+    }
+    ui.label(line);
+    let lock = if (moon.spin_ratio - 1.0).abs() < 1e-3 { "locked to Earth".to_string() } else { format!("{:.3}× orbital rate", moon.spin_ratio) };
+    ui.label(format!("Spin {:.2} d per turn, {lock}", moon.spin_period_days));
+    if moon.tilt_deg > 0.1 {
+        ui.label(format!("Gravity leans {:.1}° off the centre", moon.tilt_deg));
+    }
+    if moon.generators > 0 || moon.grains > 0 {
+        ui.label(RichText::new(format!("{} gravity generators   {} grains in flight", moon.generators, moon.grains)).weak());
+    }
+}
+
 pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: UploadStats, grabbed: bool) -> HudActions {
     let mut actions = HudActions::default();
     let materials = game.materials.clone();
@@ -71,8 +93,8 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
         .show(ctx, |ui| {
             ui.label(RichText::new("VOXEL INDUSTRY").strong());
             ui.label(format!(
-                "{:.0} FPS   sim {:.2} ms   active chunks {}   deferred {}",
-                hud.fps, game.sim.stats.tick_ms, game.sim.stats.active_bricks, game.sim.stats.deferred_bricks
+                "{:.0} FPS   {:.0}/{:.0} TPS   sim {:.2} ms   active chunks {}   deferred {}",
+                hud.fps, hud.tps, crate::game::SIM_HZ, game.sim.stats.tick_ms, game.sim.stats.active_bricks, game.sim.stats.deferred_bricks
             ));
             ui.label(format!(
                 "GPU chunks {}/{}   uploads {} regions / {} chunks",
@@ -88,6 +110,7 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
             if game.paused {
                 ui.label(RichText::new("SIMULATION PAUSED [P]").color(Color32::YELLOW));
             }
+            moon_lines(ui, &game.moon_report());
             ui.separator();
             match game.target {
                 Some(hit) => {
@@ -141,14 +164,20 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (i, &tool) in Tool::HOTBAR.iter().enumerate() {
-                    let text = format!("{} {}", i + 1, tool.label());
+                    let key = match i {
+                        0..=8 => (i + 1).to_string(),
+                        9 => "0".to_string(),
+                        _ => "-".to_string(),
+                    };
+                    let text = format!("{key} {}", tool.label());
                     if ui.add(egui::Button::new(text).selected(game.tools.tool == tool)).clicked() {
                         actions.select_tool = Some(tool);
                     }
                 }
             });
             let hint = match game.tools.tool {
-                Tool::HandDrill => "LMB: break rock into rubble   RMB: vacuum loose matter".to_string(),
+                Tool::HandDrill => "LMB: break rock into rubble".to_string(),
+                Tool::Vacuum => "Hold LMB: suck loose matter along your view".to_string(),
                 Tool::Explosive => "LMB: blast (shatters rock up to basalt)".to_string(),
                 Tool::Dump => "LMB: pour backpack   RMB: spawn regolith".to_string(),
                 Tool::Build(vi_machines::MachineKind::Conveyor) => match game.tools.belt_start {
@@ -167,6 +196,15 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
                 Tool::Build(vi_machines::MachineKind::Elevator) => {
                     format!("LMB: build at pit floor   wheel: height {:.1} m", game.tools.elevator_height_m)
                 }
+                Tool::Build(vi_machines::MachineKind::FlyingDrill) => format!(
+                    "LMB: build   thruster-held: {:.0}% of a grounded rig at full gravity, but never loses grip",
+                    vi_machines::HOVER_DRILL_EFFICIENCY * 100.0
+                ),
+                Tool::Build(vi_machines::MachineKind::GravityGenerator) => format!(
+                    "LMB: build   {:.2} m/s² towards its base within {:.0} m: holds rubble, machines and cargo",
+                    vi_machines::GENERATOR_STRENGTH,
+                    vi_machines::GENERATOR_RADIUS_M
+                ),
                 Tool::Build(_) => "LMB: build".to_string(),
                 Tool::Remove => "LMB: remove machine".to_string(),
             };
@@ -183,6 +221,27 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
             }
         });
     });
+
+    // Size readout under the crosshair while building; the wheel only resizes the elevator.
+    if let Tool::Build(kind) = game.tools.tool {
+        let readout = match kind {
+            vi_machines::MachineKind::Conveyor => None,
+            vi_machines::MachineKind::Elevator => {
+                Some(format!("Elevator height {:.1} m   (mouse wheel ±0.5 m)", game.tools.elevator_height_m))
+            }
+            _ => game.preview().map(|b| {
+                let size = b.half_extents * 2.0 * vi_core::units::WORLD_VOXEL_SIZE_M;
+                format!("{} {:.1} × {:.1} × {:.1} m   (fixed size)", kind.display_name(), size.x, size.y, size.z)
+            }),
+        };
+        if let Some(text) = readout {
+            egui::Area::new(egui::Id::new("build_size")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(RichText::new(text).strong().color(Color32::WHITE));
+                });
+            });
+        }
+    }
 
     // The app clears the message after each frame, so any message here is a new event.
     if let Some(text) = game.tools.message.clone() {
@@ -209,9 +268,10 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
                     "Click: capture mouse   Esc: release",
                     "WASD move, Space jump, Shift sprint",
                     "F: fly (Space/Ctrl up/down)",
-                    "1-8: tools   wheel: build size",
+                    "1-0, -: tools   wheel: elevator height",
                     "Build rotation: arrows, Q/E (Shift: fine), G reset",
                     "V: sell all   P: pause sim",
+                    "M: test, ship 5% of the moon's mass",
                     "F3: show active sim regions   H: hide help",
                 ] {
                     ui.label(line);
