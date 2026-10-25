@@ -36,7 +36,7 @@ fn main() -> Result<()> {
         scenarios::run(&mut game, name, args.ticks)?;
     }
     if let Some(path) = &args.screenshot {
-        return headless::capture(&mut game, args.view, args.size, path);
+        return headless::capture(&mut game, args.view, args.yaw, args.height, args.tilt, args.size, path);
     }
     if args.bench_sim {
         return Ok(());

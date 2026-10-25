@@ -8,7 +8,7 @@ use crate::args::View;
 use crate::game::Game;
 
 /// Renders one frame offscreen and writes it as PNG.
-pub fn capture(game: &mut Game, view: View, size: (u32, u32), path: &Path) -> Result<()> {
+pub fn capture(game: &mut Game, view: View, yaw_deg: f32, height_m: f32, tilt: f32, size: (u32, u32), path: &Path) -> Result<()> {
     let gpu = pollster::block_on(Gpu::new(Gpu::default_instance(), None))?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let started = Instant::now();
@@ -33,7 +33,7 @@ pub fn capture(game: &mut Game, view: View, size: (u32, u32), path: &Path) -> Re
         view_formats: &[],
     });
     let view_tex = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let camera = camera_for(game, view);
+    let camera = camera_for(game, view, yaw_deg, height_m, tilt);
     let mut scene = game.scene_params(false);
     scene.highlight = None;
     scene.preview = None;
@@ -72,7 +72,7 @@ pub fn capture(game: &mut Game, view: View, size: (u32, u32), path: &Path) -> Re
     Ok(())
 }
 
-fn camera_for(game: &Game, view: View) -> Camera {
+fn camera_for(game: &Game, view: View, yaw_deg: f32, height_m: f32, tilt: f32) -> Camera {
     let frame = game.spawn.frame;
     let center = game.world.center();
     match view {
@@ -81,6 +81,13 @@ fn camera_for(game: &Game, view: View) -> Camera {
             let v = game.config.voxel_size_m;
             let pos = game.spawn.feet + frame.up * (22.0 / v) - frame.north * (15.0 / v);
             Camera { position: pos, forward: (frame.north - frame.up * 0.42).normalize(), up: frame.up, fov_y: 70f32.to_radians() }
+        }
+        View::Ground => {
+            let v = game.config.voxel_size_m;
+            let (sin, cos) = yaw_deg.to_radians().sin_cos();
+            let heading = frame.north * cos + frame.east * sin;
+            let pos = game.spawn.feet + frame.up * (height_m / v);
+            Camera { position: pos, forward: (heading - frame.up * tilt).normalize(), up: frame.up, fov_y: 70f32.to_radians() }
         }
         View::Sun => Camera { forward: game.spawn.sky.sun_dir, ..game.camera() },
         View::Space => {

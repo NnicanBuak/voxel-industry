@@ -32,6 +32,13 @@ const UNIFORM_FLAG: u32 = 0x80000000u;
 const MAX_STEPS: i32 = 1400;
 const SHADOW_STEPS: i32 = 600;
 const DEBUG_ACTIVE_CHUNKS: u32 = 1u;
+// Shadow rays are spread over a cone of this half-angle (tangent) around the sun direction.
+// Far wider than the real sun: the penumbra grows with the distance to the occluder, so
+// one-voxel steps blur into a gradient while large shadows keep their shape.
+const SHADOW_CONE: f32 = 0.10;
+// Taps per pixel; far away voxel-scale detail is already averaged out, so fewer are enough.
+const SHADOW_TAPS_NEAR: i32 = 4;
+const SHADOW_TAPS_FAR: i32 = 2;
 
 struct VsOut {
     @builtin(position) pos: vec4f,
@@ -458,6 +465,23 @@ fn box_hit(ro: vec3f, inv: vec3f, bmin: vec3f, bmax: vec3f) -> vec2f {
     return vec2f(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z));
 }
 
+// Fraction of the sun cone visible from `origin`. Taps follow a spiral rotated per pixel
+// (interleaved gradient noise), so the remaining sampling error is fine grain, not bands.
+fn soft_shadow(origin: vec3f, sun: vec3f, t_base: f32, frag: vec2f, taps: i32) -> f32 {
+    let tx = normalize(cross(sun, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(sun.y) > 0.9)));
+    let ty = cross(sun, tx);
+    let rot = 6.2831853 * fract(52.9829189 * fract(dot(frag, vec2f(0.06711056, 0.00583715))));
+    var lit = 0.0;
+    for (var i = 0; i < taps; i++) {
+        let r = sqrt((f32(i) + 0.5) / f32(taps));
+        let a = rot + f32(i) * 2.3999632;
+        let d = normalize(sun + (tx * cos(a) + ty * sin(a)) * (r * SHADOW_CONE));
+        let sh = trace(origin, d, 2.0 * frame.world.w, SHADOW_STEPS, t_base);
+        lit += select(1.0, 0.0, sh.hit);
+    }
+    return lit / f32(taps);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
     let res = frame.resolution.xy;
@@ -539,8 +563,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         let ndl = max(dot(ns, sun), 0.0);
         var shadow = 0.0;
         if (ndl > 0.0) {
-            let sh = trace(p + n * 0.01 + ns * (footprint * 1.5), sun, 2.0 * frame.world.w, SHADOW_STEPS, hit.t);
-            shadow = select(1.0, 0.0, sh.hit);
+            let taps = select(SHADOW_TAPS_NEAR, SHADOW_TAPS_FAR, footprint > 0.5);
+            shadow = soft_shadow(p + n * 0.01 + ns * (footprint * 1.5), sun, hit.t, in.pos.xy, taps);
         }
         // Day-side ambient stands in for light bounced off surrounding regolith; night side keeps
         // a faint blue earthshine.
