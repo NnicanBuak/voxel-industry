@@ -5,7 +5,7 @@ use vi_core::{MaterialId, AIR};
 use vi_machines::{
     explode, gravity_rotation, rotate_local, BeltSpec, MachineKind, MachineSystem, Miner, PlaceError, Placement, RotateAxis,
 };
-use vi_world::{RayHit, World};
+use vi_world::{DebrisCloud, RayHit, World};
 
 /// Hand drill power: cubic metres of hardness-1 rock per second.
 const HAND_DRILL_POWER_M3: f32 = 1.25;
@@ -43,7 +43,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const HOTBAR: [Tool; 8] = [
+    pub const HOTBAR: [Tool; 10] = [
         Tool::HandDrill,
         Tool::Explosive,
         Tool::Dump,
@@ -51,6 +51,8 @@ impl Tool {
         Tool::Build(MachineKind::Conveyor),
         Tool::Build(MachineKind::Elevator),
         Tool::Build(MachineKind::Hopper),
+        Tool::Build(MachineKind::FlyingDrill),
+        Tool::Build(MachineKind::GravityGenerator),
         Tool::Remove,
     ];
 
@@ -109,6 +111,7 @@ pub struct Toolbelt {
     hand_drill: Miner,
     sizes: Sizes,
     cooldown: u32,
+    voxel_size_m: f32,
     /// Latest notable event for the HUD.
     pub message: Option<String>,
 }
@@ -135,6 +138,7 @@ impl Toolbelt {
                 blob_radius: vox(BLOB_RADIUS_M),
             },
             cooldown: 0,
+            voxel_size_m,
             message: None,
         }
     }
@@ -212,10 +216,12 @@ impl Toolbelt {
     }
 
     /// Applies the active tool for one simulation tick (`dt` seconds).
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         world: &mut World,
         machines: &mut MachineSystem,
+        debris: &mut DebrisCloud,
         hit: Option<RayHit>,
         look: Vec3,
         input: ToolInput,
@@ -237,7 +243,7 @@ impl Toolbelt {
             }
             Tool::Explosive => {
                 if input.primary_pressed && self.cooldown == 0 {
-                    let n = explode(world, hit.cell, self.sizes.explosion_radius, EXPLOSIVE_MAX_HARDNESS);
+                    let n = explode(world, debris, hit.cell, self.sizes.explosion_radius, EXPLOSIVE_MAX_HARDNESS);
                     self.message = Some(format!("Blast shattered {n} voxels"));
                     self.cooldown = COOLDOWN_TICKS;
                 }
@@ -343,6 +349,15 @@ impl Toolbelt {
                 }
             }
         }
+    }
+
+    /// Mass of the backpack contents, kg.
+    pub fn backpack_mass_kg(&self, world: &World) -> f64 {
+        let voxel = (self.voxel_size_m as f64).powi(3);
+        self.backpack
+            .iter()
+            .map(|(&m, &n)| vi_moon::MassProfile::kg(voxel * n as f64, world.materials().get(m).density))
+            .sum()
     }
 
     /// Sells the backpack; returns credits earned.

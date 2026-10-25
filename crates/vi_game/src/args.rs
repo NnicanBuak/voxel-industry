@@ -26,14 +26,14 @@ pub struct Args {
     pub radius: Option<u32>,
     /// Simulation ticks to run before a capture.
     pub ticks: u32,
-    /// Scripted setup before a capture: `explode`, `dig`, `chain`.
+    /// Scripted setup before a capture: `explode`, `dig`, `chain`, `pit`, `dismantle`.
     pub scenario: Option<String>,
     /// Print simulation timings for the scenario and exit.
     pub bench_sim: bool,
 }
 
 const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun] \
-[--size WxH] [--ticks N] [--scenario explode|dig|chain] [--bench-sim]";
+[--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|dismantle] [--bench-sim]";
 
 impl Args {
     pub fn parse() -> Result<Self> {

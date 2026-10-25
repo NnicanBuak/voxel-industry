@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use anyhow::Result;
 use glam::{IVec3, Quat, Vec3};
 use vi_core::{MaterialId, MaterialRegistry, MaterialState, AIR};
+use vi_moon::{Cargo, GravityGenerator, MassProfile};
 use vi_world::World;
 
 use crate::mining::fracture;
@@ -37,6 +38,15 @@ const ELEVATOR_SPEED: f32 = 3.0;
 const HOPPER_CAPACITY_M3: f32 = 500.0;
 /// Simulation rate the machines are ticked at, Hz.
 const TICK_HZ: f32 = 30.0;
+/// Hover drill output relative to a ground rig with full grip. Thrusters hold it against the
+/// reaction of the bit, so it does not care about gravity, but it pays for the lift.
+pub const HOVER_DRILL_EFFICIENCY: f32 = 0.55;
+/// Reach of a gravity generator, metres.
+pub const GENERATOR_RADIUS_M: f32 = 24.0;
+/// Pull at the heart of a generator's field, m/s²: the moon's original surface gravity.
+pub const GENERATOR_STRENGTH: f32 = 1.62;
+/// Height of the field centre above the generator's base, metres.
+const GENERATOR_FIELD_HEIGHT_M: f32 = 1.9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MachineKind {
@@ -49,10 +59,23 @@ pub enum MachineKind {
     Elevator,
     /// Stores loose matter landing on its pad or delivered by belts, for sale.
     Hopper,
+    /// Drill rig on thrusters: bores like [`MachineKind::Drill`] but needs no grip on the ground,
+    /// so it keeps its pace as the moon's gravity fades.
+    FlyingDrill,
+    /// Local artificial gravity: pulls loose rock, machines and cargo towards its base inside
+    /// its reach, whatever the moon itself does.
+    GravityGenerator,
 }
 
 impl MachineKind {
-    pub const ALL: [MachineKind; 4] = [MachineKind::Drill, MachineKind::Conveyor, MachineKind::Elevator, MachineKind::Hopper];
+    pub const ALL: [MachineKind; 6] = [
+        MachineKind::Drill,
+        MachineKind::Conveyor,
+        MachineKind::Elevator,
+        MachineKind::Hopper,
+        MachineKind::FlyingDrill,
+        MachineKind::GravityGenerator,
+    ];
 
     pub fn display_name(self) -> &'static str {
         match self {
@@ -60,7 +83,14 @@ impl MachineKind {
             MachineKind::Conveyor => "Conveyor belt",
             MachineKind::Elevator => "Elevator",
             MachineKind::Hopper => "Hopper",
+            MachineKind::FlyingDrill => "Hover drill rig",
+            MachineKind::GravityGenerator => "Gravity generator",
         }
+    }
+
+    /// Whether this kind bores down like a drill rig.
+    pub fn is_drill(self) -> bool {
+        matches!(self, MachineKind::Drill | MachineKind::FlyingDrill)
     }
 
     /// Default `length_m` for [`Placement`].
@@ -268,6 +298,7 @@ enum Function {
     Conveyor { path: Vec<IVec3> },
     Elevator { intake: Vec<IVec3>, port: Vec<IVec3>, travel_ticks: u64, capacity: usize },
     Hopper { intake: Vec<IVec3> },
+    Generator,
 }
 
 enum State {
@@ -276,6 +307,7 @@ enum State {
     /// Voxels in transit with the tick they reach the top.
     Elevator { queue: VecDeque<(MaterialId, u64)> },
     Hopper { contents: BTreeMap<MaterialId, u32>, total: u32 },
+    Generator,
 }
 
 /// What a drill rig is doing, for the HUD.
@@ -286,6 +318,8 @@ pub enum DrillStatus {
     Backed,
     TooHard,
     Bottom,
+    /// Not enough gravity for a ground rig to push against the rock.
+    NoGrip,
 }
 
 struct Machine {
@@ -326,6 +360,8 @@ pub struct MachineSystem {
     occupied: HashMap<IVec3, u32>,
     next_id: u32,
     tick: u64,
+    /// Bumped whenever a gravity generator is built or removed.
+    generator_revision: u64,
     /// Credits from sold material.
     pub credits: f64,
 }
@@ -402,6 +438,7 @@ impl MachineSystem {
             occupied: HashMap::new(),
             next_id: 1,
             tick: 0,
+            generator_revision: 0,
             credits: 0.0,
         })
     }
@@ -430,6 +467,32 @@ impl MachineSystem {
                 part([-0.2, 0.34, 0.85], [0.2, 0.7, 1.15], Clear),
             ],
             MachineKind::Conveyor => Vec::new(),
+            MachineKind::FlyingDrill => {
+                let mut parts = vec![
+                    // Drill head housing under the fuselage, then the fuselage itself.
+                    part([-0.45, 0.3, -0.45], [0.45, 0.46, 0.45], Frame),
+                    part([-0.55, 0.45, -0.55], [0.55, 1.05, 0.55], Dark),
+                    // Rotor arms with a disc at each end.
+                    part([-1.35, 0.95, -0.12], [1.35, 1.1, 0.12], Frame),
+                    part([-0.12, 0.95, -1.35], [0.12, 1.1, 1.35], Frame),
+                    part([-0.15, 1.05, -0.15], [0.15, 1.5, 0.15], Light),
+                    part([-0.15, 1.5, -0.15], [0.15, 1.7, 0.15], Glow),
+                    part([-0.25, 0.45, 0.55], [0.25, 0.8, 0.8], Dark),
+                    part([-0.2, 0.45, 0.8], [0.2, 0.8, 1.1], Clear),
+                ];
+                for (cx, cz) in [(-1.2, 0.0), (1.2, 0.0), (0.0, -1.2), (0.0, 1.2)] {
+                    parts.push(part([cx - 0.45, 1.1, cz - 0.45], [cx + 0.45, 1.16, cz + 0.45], Light));
+                }
+                parts
+            }
+            MachineKind::GravityGenerator => vec![
+                part([-0.9, 0.0, -0.9], [0.9, 0.3, 0.9], Frame),
+                part([-0.6, 0.3, -0.6], [0.6, 1.0, 0.6], Dark),
+                part([-0.18, 1.0, -0.18], [0.18, 3.2, 0.18], Light),
+                part([-0.4, 1.55, -0.4], [0.4, 1.7, 0.4], Glow),
+                part([-0.5, 3.2, -0.5], [0.5, 3.5, 0.5], Frame),
+                part([-0.3, 3.5, -0.3], [0.3, 3.8, 0.3], Glow),
+            ],
             MachineKind::Elevator => {
                 let h = length_m.max(1.0);
                 let mut parts = vec![
@@ -468,6 +531,8 @@ impl MachineSystem {
     fn local_ports(kind: MachineKind, length_m: f32) -> (Vec<LocalPort>, Vec<LocalPort>) {
         match kind {
             MachineKind::Drill => (vec![(Vec3::new(0.0, 0.5, 1.0), Vec3::Z)], vec![]),
+            MachineKind::FlyingDrill => (vec![(Vec3::new(0.0, 0.62, 1.0), Vec3::Z)], vec![]),
+            MachineKind::GravityGenerator => (vec![], vec![]),
             MachineKind::Elevator => {
                 let h = length_m.max(1.0);
                 (vec![(Vec3::new(0.0, h + 0.15, 0.8), Vec3::Z)], vec![(Vec3::new(0.0, 0.35, -1.0), Vec3::Z)])
@@ -559,7 +624,7 @@ impl MachineSystem {
         let free = |cells: Vec<IVec3>| -> Vec<IVec3> { cells.into_iter().filter(|c| !owned.contains(c)).collect() };
         let v = self.rates.voxel_m;
         let function = match p.kind {
-            MachineKind::Drill => {
+            MachineKind::Drill | MachineKind::FlyingDrill => {
                 let mut seen = HashSet::new();
                 let mut bore = Vec::new();
                 let layers = (DRILL_MAX_DEPTH_M / v) as usize;
@@ -585,8 +650,14 @@ impl MachineSystem {
                         bore.push(layer);
                     }
                 }
-                Function::Drill { bore, port: free(x.region(Vec3::new(-0.2, 0.34, 0.85), Vec3::new(0.2, 0.7, 1.15))) }
+                let (port_lo, port_hi) = if p.kind == MachineKind::FlyingDrill {
+                    (Vec3::new(-0.2, 0.45, 0.8), Vec3::new(0.2, 0.8, 1.1))
+                } else {
+                    (Vec3::new(-0.2, 0.34, 0.85), Vec3::new(0.2, 0.7, 1.15))
+                };
+                Function::Drill { bore, port: free(x.region(port_lo, port_hi)) }
             }
+            MachineKind::GravityGenerator => Function::Generator,
             MachineKind::Elevator => {
                 let h = p.length_m.max(1.0);
                 let intake = free(x.region(Vec3::new(-0.9, 0.0, -0.9), Vec3::new(0.9, 0.6, 0.9)));
@@ -736,7 +807,11 @@ impl MachineSystem {
             Function::Conveyor { path } => State::Conveyor { items: vec![None; path.len().max(1)] },
             Function::Elevator { .. } => State::Elevator { queue: VecDeque::new() },
             Function::Hopper { .. } => State::Hopper { contents: BTreeMap::new(), total: 0 },
+            Function::Generator => State::Generator,
         };
+        if placement.kind == MachineKind::GravityGenerator {
+            self.generator_revision += 1;
+        }
         let mut output = None;
         if let Some(spec) = placement.belt {
             if let Some(source) = spec.source.and_then(|s| index_of(&self.machines, s)) {
@@ -753,6 +828,9 @@ impl MachineSystem {
         let Some(&id) = self.occupied.get(&cell) else { return false };
         let Some(index) = index_of(&self.machines, id) else { return false };
         let machine = self.machines.remove(index);
+        if machine.placement.kind == MachineKind::GravityGenerator {
+            self.generator_revision += 1;
+        }
         for p in machine.cells {
             self.occupied.remove(&p);
             world.set(p, AIR);
@@ -781,11 +859,13 @@ impl MachineSystem {
         let linked = if m.output.is_some() { ", linked" } else { "" };
         Some(match (&m.state, &m.function) {
             (State::Drill { buffer, depth, status, .. }, _) => format!(
-                "{name}: depth {:.1} m, buffer {}/{}, {status:?}{linked}",
+                "{name}: depth {:.1} m, buffer {}/{}, {status:?}, power {:.0}%{linked}",
                 *depth as f32 * v,
                 buffer.len(),
-                self.rates.drill_buffer
+                self.rates.drill_buffer,
+                self.drill_efficiency(world, m.placement.kind, m.placement.anchor) * 100.0
             ),
+            (State::Generator, _) => format!("{name}: {GENERATOR_STRENGTH:.2} m/s² within {GENERATOR_RADIUS_M:.0} m"),
             (State::Conveyor { items }, Function::Conveyor { path }) => {
                 let n = items.iter().flatten().count();
                 let end = if m.output.is_some() { "delivering" } else { "open end, spilling" };
@@ -817,18 +897,82 @@ impl MachineSystem {
 
     /// Sells everything stored in hoppers; returns the credits earned.
     pub fn sell_hoppers(&mut self, materials: &MaterialRegistry) -> f64 {
+        self.take_hopper_cargo(materials).0
+    }
+
+    /// Like [`Self::sell_hoppers`], but also reports the mass that leaves the moon and where
+    /// from, so the caller can book the angular momentum it takes along.
+    pub fn take_hopper_cargo(&mut self, materials: &MaterialRegistry) -> (f64, Vec<Cargo>) {
+        let voxel = (self.rates.voxel_m as f64).powi(3);
         let mut earned = 0.0;
+        let mut shipped = Vec::new();
         for m in &mut self.machines {
             if let State::Hopper { contents, total } = &mut m.state {
+                let mut kg = 0.0;
                 for (&mat, &n) in contents.iter() {
                     earned += materials.get(mat).price as f64 * n as f64;
+                    kg += MassProfile::kg(voxel * n as f64, materials.get(mat).density);
+                }
+                if kg > 0.0 {
+                    shipped.push(Cargo { position: m.placement.anchor.as_vec3() + Vec3::splat(0.5), mass_kg: kg });
                 }
                 contents.clear();
                 *total = 0;
             }
         }
         self.credits += earned;
-        earned
+        (earned, shipped)
+    }
+
+    /// Mass held inside machines (drill buffers, elevator buckets, belt stacks, hoppers), one
+    /// entry per machine. It still belongs to the moon until sold.
+    pub fn cargo(&self, materials: &MaterialRegistry) -> Vec<Cargo> {
+        let voxel = (self.rates.voxel_m as f64).powi(3);
+        let kg = |material: MaterialId, voxels: f64| MassProfile::kg(voxel * voxels, materials.get(material).density);
+        let mut out = Vec::new();
+        for m in &self.machines {
+            let mut mass = 0.0;
+            let mut position = m.placement.anchor.as_vec3() + Vec3::splat(0.5);
+            match &m.state {
+                State::Drill { buffer, .. } => mass = buffer.iter().map(|&mat| kg(mat, 1.0)).sum(),
+                State::Elevator { queue } => mass = queue.iter().map(|&(mat, _)| kg(mat, 1.0)).sum(),
+                State::Hopper { contents, .. } => mass = contents.iter().map(|(&mat, &n)| kg(mat, n as f64)).sum(),
+                State::Conveyor { items } => {
+                    // Every item shows one voxel in the grid; the rest of its stack is cargo.
+                    mass = items.iter().flatten().map(|it| kg(it.material, it.count.saturating_sub(1) as f64)).sum();
+                    if let Some(spec) = m.placement.belt {
+                        position = (spec.start + spec.end) * 0.5;
+                    }
+                }
+                State::Generator => {}
+            }
+            if mass > 0.0 {
+                out.push(Cargo { position, mass_kg: mass });
+            }
+        }
+        out
+    }
+
+    /// Artificial gravity fields of all built generators.
+    pub fn gravity_sources(&self) -> Vec<GravityGenerator> {
+        self.machines
+            .iter()
+            .filter(|m| m.placement.kind == MachineKind::GravityGenerator)
+            .map(|m| {
+                let x = Xform::new(&m.placement, self.rates.voxel_m);
+                GravityGenerator {
+                    center: x.to_world(Vec3::new(0.0, GENERATOR_FIELD_HEIGHT_M, 0.0)),
+                    down: (m.placement.rotation * Vec3::NEG_Y).normalize(),
+                    radius: GENERATOR_RADIUS_M / self.rates.voxel_m,
+                    strength: GENERATOR_STRENGTH,
+                }
+            })
+            .collect()
+    }
+
+    /// Changes whenever a gravity generator is built or removed.
+    pub fn generator_revision(&self) -> u64 {
+        self.generator_revision
     }
 
     /// Hands `item` from machine `from` to its linked output. Returns `true` if accepted.
@@ -843,7 +987,8 @@ impl MachineSystem {
         let tick = self.tick;
         for i in 0..self.machines.len() {
             match self.machines[i].placement.kind {
-                MachineKind::Drill => self.tick_drill(world, i),
+                MachineKind::Drill | MachineKind::FlyingDrill => self.tick_drill(world, i),
+                MachineKind::GravityGenerator => {}
                 MachineKind::Conveyor => {
                     if tick % BELT_PERIOD == 0 {
                         self.tick_belt(world, i);
@@ -855,11 +1000,27 @@ impl MachineSystem {
         }
     }
 
+    /// How much of its nominal grinding power a drill rig delivers where it stands.
+    ///
+    /// A ground rig leans on the rock with its own weight, so its output follows local gravity
+    /// (artificial included); a hover rig is held up by thrusters and pays a fixed price.
+    pub fn drill_efficiency(&self, world: &World, kind: MachineKind, anchor: IVec3) -> f32 {
+        match kind {
+            MachineKind::FlyingDrill => HOVER_DRILL_EFFICIENCY,
+            _ => {
+                let g = world.gravity_at(anchor.as_vec3() + Vec3::splat(0.5)).length();
+                world.body().traction(g)
+            }
+        }
+    }
+
     fn tick_drill(&mut self, world: &mut World, i: usize) {
+        let efficiency = self.drill_efficiency(world, self.machines[i].placement.kind, self.machines[i].placement.anchor);
         {
             let m = &mut self.machines[i];
             if let (State::Drill { work, buffer, depth, status }, Function::Drill { bore, .. }) = (&mut m.state, &m.function) {
-                drill_dig(world, &self.occupied, &self.rates, bore, work, buffer, depth, status);
+                let gain = self.rates.drill_work_per_tick * efficiency;
+                drill_dig(world, &self.occupied, &self.rates, gain, bore, work, buffer, depth, status);
             }
         }
         if self.machines[i].output.is_some() {
@@ -1043,6 +1204,7 @@ fn drill_dig(
     world: &mut World,
     occupied: &HashMap<IVec3, u32>,
     rates: &Rates,
+    work_gain: f32,
     bore: &[Vec<IVec3>],
     work: &mut f32,
     buffer: &mut VecDeque<MaterialId>,
@@ -1080,8 +1242,10 @@ fn drill_dig(
         }
         *depth = d + 1;
         *status = if buffer.len() >= rates.drill_buffer { DrillStatus::Backed } else { DrillStatus::Drilling };
-        if !rock.is_empty() {
-            *work += rates.drill_work_per_tick;
+        if !rock.is_empty() && work_gain <= 1e-4 {
+            *status = DrillStatus::NoGrip;
+        } else if !rock.is_empty() {
+            *work += work_gain;
             for c in rock {
                 let hardness = world.materials().get(world.get(c)).hardness;
                 if hardness > DRILL_MAX_HARDNESS {
@@ -1094,7 +1258,7 @@ fn drill_dig(
                 *work -= hardness;
                 fracture(world, c);
             }
-            *work = work.min(rates.drill_work_per_tick + DRILL_MAX_HARDNESS);
+            *work = work.min(work_gain + DRILL_MAX_HARDNESS);
         }
         break;
     }

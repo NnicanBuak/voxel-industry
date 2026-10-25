@@ -1,7 +1,7 @@
 ﻿use glam::{IVec3, Vec3};
 use vi_core::noise::rand3;
 use vi_core::{MaterialId, MaterialState, AIR};
-use vi_world::World;
+use vi_world::{DebrisCloud, World};
 
 /// Converts a solid voxel into its loose fracture product in place.
 /// Returns `false` for anything that is not solid rock.
@@ -84,13 +84,18 @@ impl Miner {
     }
 }
 
-/// Shatters rock in a sphere. The inner core is thrown out as ejecta that rains down around the
-/// crater; the outer shell stays in place as loose rubble and slumps into the hole.
-/// Rock harder than `max_hardness` and machines are untouched. Returns voxels affected.
-pub fn explode(world: &mut World, center: IVec3, radius: f32, max_hardness: f32) -> u32 {
+/// Shatters rock in a sphere. The inner core is thrown out as ejecta that flies under the moon's
+/// gravity and rains down around the crater; the outer shell stays in place as loose rubble and
+/// slumps into the hole.
+///
+/// Launch speeds are those that would land the debris at the classic distances on the intact
+/// moon. Once the moon has lost mass the same blast throws rock farther, and fast grains leave
+/// the moon altogether. Rock harder than `max_hardness` and machines are untouched. Returns
+/// voxels affected.
+pub fn explode(world: &mut World, debris: &mut DebrisCloud, center: IVec3, radius: f32, max_hardness: f32) -> u32 {
     let r = radius.ceil() as i32;
     let inner = radius * 0.65;
-    let mut ejecta: Vec<MaterialId> = Vec::new();
+    let mut ejecta: Vec<(IVec3, MaterialId)> = Vec::new();
     let mut broken = 0;
     for z in -r..=r {
         for y in -r..=r {
@@ -110,7 +115,7 @@ pub fn explode(world: &mut World, center: IVec3, radius: f32, max_hardness: f32)
                 };
                 if dist <= inner {
                     if product != AIR {
-                        ejecta.push(product);
+                        ejecta.push((p, product));
                     }
                     world.set(p, AIR);
                     broken += 1;
@@ -125,21 +130,19 @@ pub fn explode(world: &mut World, center: IVec3, radius: f32, max_hardness: f32)
     let up = world.up_at(center.as_vec3() + Vec3::splat(0.5));
     let side = up.any_orthonormal_vector();
     let side2 = up.cross(side);
-    let up_step = crate::placement::dominant_axis(up);
-    for (i, m) in ejecta.into_iter().enumerate() {
+    let voxel_m = world.body().voxel_m();
+    let g0 = world.body().reference_gravity();
+    for (i, (cell, m)) in ejecta.into_iter().enumerate() {
         let rnd = rand3(center, 0xe1ec_7a00 ^ i as u32);
         let angle = rnd.x * std::f32::consts::TAU;
-        let dist = radius * (0.8 + 1.6 * rnd.y);
-        let height = radius * (0.5 + 1.5 * rnd.z);
-        let offset = (side * angle.cos() + side2 * angle.sin()) * dist + up * height;
-        let mut p = (center.as_vec3() + Vec3::splat(0.5) + offset).floor().as_ivec3();
-        for _ in 0..16 {
-            if world.get(p) == AIR {
-                world.set(p, m);
-                break;
-            }
-            p += up_step;
-        }
+        let range_m = radius * (0.8 + 1.6 * rnd.y) * voxel_m;
+        let peak_m = radius * (0.5 + 1.5 * rnd.z) * voxel_m;
+        // Vertical speed for the peak height, horizontal speed for the range, both at the
+        // intact moon's gravity.
+        let v_up = (2.0 * g0 * peak_m).sqrt();
+        let v_side = range_m / (2.0 * v_up / g0);
+        let velocity = (side * angle.cos() + side2 * angle.sin()) * v_side + up * v_up;
+        debris.launch(world, cell, m, velocity);
     }
     broken
 }

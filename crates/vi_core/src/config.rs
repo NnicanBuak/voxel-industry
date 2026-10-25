@@ -25,6 +25,42 @@ pub struct WorldConfig {
     pub core: CoreConfig,
     /// Surface direction where the player spawns; also orients the sun and Earth.
     pub spawn_direction: [f32; 3],
+    /// Gravity, spin and orbit of the moon.
+    #[serde(default)]
+    pub physics: PhysicsConfig,
+}
+
+/// Physical model of the moon as it is taken apart. Defaults describe the intact Moon scaled
+/// to the game: lunar surface gravity and a tidally locked 27.3-day orbit around Earth.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct PhysicsConfig {
+    /// Gravitational acceleration at the mean surface of the intact moon, m/s². Calibrates the
+    /// gravitational constant; later gravity follows from the mass that is left.
+    pub surface_gravity: f32,
+    /// Orbital period around Earth, s. The intact moon is tidally locked: it spins once per
+    /// orbit, so Earth hangs still in the sky.
+    pub orbit_period_s: f32,
+    /// Multiplier on the celestial clock (spin and orbit). 1 = real time; larger values make
+    /// sky drift and centrifugal effects visible within a play session.
+    pub time_scale: f32,
+    /// Local gravity, as a fraction of `surface_gravity`, at or above which loose matter flows
+    /// at full speed. Below it grains settle proportionally slower; near zero they float.
+    pub flow_gravity_fraction: f32,
+    /// Lowest gravity fraction at which loose matter still moves; below it grains hang in place.
+    pub float_gravity_fraction: f32,
+}
+
+impl Default for PhysicsConfig {
+    fn default() -> Self {
+        Self {
+            surface_gravity: 1.62,
+            orbit_period_s: 2_360_591.0,
+            time_scale: 1.0,
+            flow_gravity_fraction: 0.3,
+            float_gravity_fraction: 0.01,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

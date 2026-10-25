@@ -43,8 +43,8 @@ pub fn run(game: &mut Game, name: &str, ticks: u32) -> Result<()> {
     match name {
         "explode" => {
             let c = ground_cell(game, site);
-            explode(&mut game.world, c - offset(rot, Vec3::new(0.0, 1.0, 0.0)), m(3.0), 6.0);
-            explode(&mut game.world, c - offset(rot, Vec3::new(0.0, 3.5, -1.5)), m(3.0), 6.0);
+            explode(&mut game.world, &mut game.debris, c - offset(rot, Vec3::new(0.0, 1.0, 0.0)), m(3.0), 6.0);
+            explode(&mut game.world, &mut game.debris, c - offset(rot, Vec3::new(0.0, 3.5, -1.5)), m(3.0), 6.0);
             let c = c.as_vec3();
             game.camera_override = Some(look_at(c + up * m(7.0) - north * m(8.0), c, up));
         }
@@ -99,7 +99,7 @@ pub fn run(game: &mut Game, name: &str, ticks: u32) -> Result<()> {
             for k in 0..6 {
                 let a = k as f32 * std::f32::consts::TAU / 6.0;
                 let local = Vec3::new(a.cos() * 3.5, 1.5 - depth, a.sin() * 3.5);
-                explode(&mut game.world, rim + offset(rot, local), m(1.8), 6.0);
+                explode(&mut game.world, &mut game.debris, rim + offset(rot, local), m(1.8), 6.0);
             }
             let mut lift = Placement::new(MachineKind::Elevator, floor, rot);
             lift.length_m = depth + 0.5;
@@ -114,7 +114,32 @@ pub fn run(game: &mut Game, name: &str, ticks: u32) -> Result<()> {
             let focus = rim.as_vec3() + north * m(3.0) - up * m(2.0);
             game.camera_override = Some(look_at(focus + up * m(9.0) + east * m(10.0) - north * m(6.0), focus, up));
         }
-        other => bail!("unknown scenario '{other}' (explode, dig, chain, pit)"),
+        "dismantle" => {
+            // Quarry a large pit out of one flank and ship the rock off-world: gravity weakens
+            // and leans, the spin changes, a blast now throws rubble much farther.
+            let before = game.moon_report();
+            let radius = game.world.radius();
+            let pit_radius = (radius * 0.42).min(140.0);
+            let flank = (east * 0.7 + north * 0.3).normalize();
+            let pit = game.world.center() + flank * (radius - pit_radius * 0.55);
+            let before_kg = game.world.body().mass_kg();
+            carve_ball(game, pit, pit_radius);
+            game.world.body_mut().tick(0.0);
+            let removed_kg = before_kg - game.world.body().mass_kg();
+            let launch = game.world.center() + flank * radius;
+            game.world.body_mut().ship(vi_moon::Cargo { position: launch, mass_kg: removed_kg }, Vec3::ZERO);
+            game.world.body_mut().tick(0.0);
+            log::info!(
+                "dismantle: pit radius {:.0} m, shipped {:.0} t ({:.2}% of the moon)",
+                pit_radius * v,
+                removed_kg / 1000.0,
+                removed_kg / game.world.body().intact_mass_kg() * 100.0
+            );
+            log_moon("before", &before);
+            let c = game.world.center();
+            game.camera_override = Some(look_at(c + (flank + up * 0.4).normalize() * game.world.radius() * 2.6, c, north));
+        }
+        other => bail!("unknown scenario '{other}' (explode, dig, chain, pit, dismantle)"),
     }
 
     let mut tick_ms = 0.0f32;
@@ -134,6 +159,7 @@ pub fn run(game: &mut Game, name: &str, ticks: u32) -> Result<()> {
             game.sim.stats.active_chunks
         );
     }
+    log_moon("now", &game.moon_report());
     let contents = game.machines.hopper_contents();
     if !contents.is_empty() {
         let summary: Vec<String> =
@@ -141,6 +167,34 @@ pub fn run(game: &mut Game, name: &str, ticks: u32) -> Result<()> {
         log::info!("hoppers: {}", summary.join(", "));
     }
     Ok(())
+}
+
+/// Empties every voxel inside a ball, as if quarried; the mass ledger sees each one go.
+fn carve_ball(game: &mut Game, center: Vec3, radius: f32) {
+    let lo = (center - Vec3::splat(radius)).floor().as_ivec3();
+    let hi = (center + Vec3::splat(radius)).ceil().as_ivec3();
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                let p = IVec3::new(x, y, z);
+                if (p.as_vec3() + Vec3::splat(0.5)).distance(center) <= radius && game.world.get(p) != AIR {
+                    game.world.set(p, AIR);
+                }
+            }
+        }
+    }
+}
+
+fn log_moon(label: &str, moon: &crate::game::MoonReport) {
+    log::info!(
+        "moon {label}: mass {:.4}%, gravity at spawn {:.3} m/s² ({:.1}%), leaning {:.2}°, spin {:.3} d ({:.4}x orbital rate)",
+        moon.mass_fraction * 100.0,
+        moon.gravity,
+        moon.gravity_fraction * 100.0,
+        moon.tilt_deg,
+        moon.spin_period_days,
+        moon.spin_ratio
+    );
 }
 
 /// Lays a belt from `source`'s free output port to the nearest free input port of `sink`.

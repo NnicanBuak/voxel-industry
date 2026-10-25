@@ -2,10 +2,12 @@
 
 pub mod chunk;
 pub mod cubemap;
+pub mod debris;
 pub mod generator;
 pub mod raycast;
 mod world;
 
+pub use debris::{DebrisCloud, DebrisStats};
 pub use chunk::{Brick, Chunk, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_VOLUME, CHUNK_SIZE};
 pub use generator::Generator;
 pub use raycast::{raycast, RayHit};
@@ -112,5 +114,63 @@ mod tests {
         let hit = raycast(&world, origin, Vec3::NEG_Y, 400.0).expect("hit");
         assert_eq!(hit.normal, IVec3::Y);
         assert_eq!(world.get(hit.cell + hit.normal), AIR);
+    }
+
+    #[test]
+    fn intact_moon_pulls_radially_with_configured_surface_gravity() {
+        let world = small_world(96);
+        let surface = world.generator().radius();
+        for dir in [Vec3::Y, Vec3::new(1.0, 0.3, -0.7).normalize(), Vec3::NEG_Z] {
+            let p = world.center() + dir * surface;
+            let g = world.gravity_at(p);
+            assert!((g.length() - 1.62).abs() < 0.05, "|g| = {}", g.length());
+            assert!(world.up_at(p).dot(dir) > 0.999, "not radial");
+        }
+        assert!((world.body().mass_fraction() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn carving_one_side_weakens_gravity_and_tilts_it() {
+        let mut world = small_world(96);
+        let c = world.center();
+        let probe = c + Vec3::Y * world.generator().radius();
+        let before = world.gravity_at(probe);
+
+        // Scoop a ball out of the +X flank and ship it away.
+        let hole = (c + Vec3::X * 45.0).as_ivec3();
+        let mut removed = 0u32;
+        for z in -20..=20 {
+            for y in -20..=20 {
+                for x in -20..=20 {
+                    let o = IVec3::new(x, y, z);
+                    if o.length_squared() <= 400 && world.get(hole + o) != AIR {
+                        world.set(hole + o, AIR);
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        assert!(removed > 20_000);
+        world.body_mut().tick(0.0);
+        let after = world.gravity_at(probe);
+        assert!(world.body().mass_fraction() < 0.99, "mass {}", world.body().mass_fraction());
+        assert!(after.x < before.x - 0.003, "no lean away from the hole: {before:?} -> {after:?}");
+        assert!(after.y.abs() < before.y.abs(), "pull should weaken");
+        assert!(world.up_at(probe).x > 0.002);
+    }
+
+    #[test]
+    fn moving_rubble_around_conserves_mass() {
+        let mut world = small_world(96);
+        let p = (world.center() + Vec3::new(0.0, 40.0, 0.0)).as_ivec3();
+        let m = world.get(p);
+        let q = (world.center() + Vec3::new(30.0, 0.0, 0.0)).as_ivec3();
+        let there = world.get(q);
+        world.set(p, AIR);
+        world.set(q, m);
+        world.set(q, there);
+        world.set(p, m);
+        world.body_mut().tick(0.0);
+        assert!((world.body().mass_fraction() - 1.0).abs() < 1e-12);
     }
 }

@@ -12,7 +12,8 @@ use vi_world::World;
 #[derive(Clone, Copy, Debug)]
 pub struct PlayerConfig {
     pub voxel_size_m: f32,
-    /// Lunar surface gravity, m/s².
+    /// Reference gravity for jumping, m/s²: the pull the legs are tuned for. Actual gravity
+    /// comes from the world, so jumps get higher as the moon loses mass.
     pub gravity: f32,
     pub walk_speed: f32,
     pub sprint_multiplier: f32,
@@ -72,6 +73,8 @@ pub struct Player {
     pub config: PlayerConfig,
 }
 
+/// Steering authority left on the ground when gravity has all but vanished.
+const MIN_GRIP: f32 = 0.15;
 /// Largest move per collision substep, voxels.
 const MAX_SUBSTEP: f32 = 0.35;
 
@@ -138,9 +141,12 @@ impl Player {
         let wish = (heading * input.forward + right * input.right).normalize_or_zero() * speed;
         let v_up = self.velocity.dot(up);
         let mut v_h = self.velocity - up * v_up;
-        let control = if self.grounded { 14.0 } else { 2.0 };
+        // Feet need weight to push against: grip, and with it steering, fades with gravity.
+        let local_g = world.gravity_at(self.feet).length();
+        let grip = world.body().traction(local_g).max(MIN_GRIP);
+        let control = if self.grounded { 14.0 * grip } else { 2.0 };
         v_h += (wish - v_h) * (control * dt).min(1.0);
-        let mut v_up = v_up - self.vox(self.config.gravity) * dt;
+        let mut v_up = v_up - self.vox(local_g) * dt;
         if input.jump && self.grounded {
             v_up = (2.0 * self.vox(self.config.gravity) * self.vox(self.config.jump_height)).sqrt();
         }
@@ -294,5 +300,40 @@ mod tests {
         }
         assert!((player.feet - from).length() > 8.0, "did not move");
         assert!(!player.overlaps(&world, player.feet, player.up(&world)));
+    }
+
+    /// Highest point reached by a jump, voxels above the standing spot.
+    fn jump_apex(world: &mut World) -> f32 {
+        let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
+        let start = world.center() + dir * (world.generator().surface_radius(dir) + 6.0);
+        let config = PlayerConfig { voxel_size_m: 0.16666667, ..Default::default() };
+        let mut player = Player::new(start, Vec3::Z, config);
+        for _ in 0..300 {
+            player.update(world, &PlayerInput::default(), 1.0 / 60.0);
+        }
+        assert!(player.grounded, "never landed");
+        let (stand, up) = (player.feet, player.up(world));
+        player.update(world, &PlayerInput { jump: true, ..Default::default() }, 1.0 / 60.0);
+        let mut apex = 0.0f32;
+        for _ in 0..1800 {
+            player.update(world, &PlayerInput::default(), 1.0 / 60.0);
+            apex = apex.max((player.feet - stand).dot(up));
+        }
+        apex
+    }
+
+    #[test]
+    fn the_same_jump_carries_much_higher_once_the_moon_has_lost_mass() {
+        let mut world = small_world(96);
+        let normal = jump_apex(&mut world);
+        // 1.4 m at 1/6 m per voxel is about 8 voxels.
+        assert!((5.0..12.0).contains(&normal), "normal jump apex {normal} voxels");
+
+        let mass = world.body().intact_mass_kg();
+        let center = world.center();
+        world.body_mut().add_mass(center, -mass);
+        world.body_mut().tick(0.0);
+        let light = jump_apex(&mut world);
+        assert!(light > normal * 2.5, "weak-gravity jump {light} vs {normal}");
     }
 }

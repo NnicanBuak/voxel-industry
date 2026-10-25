@@ -2703,6 +2703,7 @@ dependencies = [
  "pollster",
  "vi_core",
  "vi_machines",
+ "vi_moon",
  "vi_physics",
  "vi_render",
  "vi_sim",
@@ -2718,8 +2719,17 @@ dependencies = [
  "anyhow",
  "glam",
  "vi_core",
+ "vi_moon",
  "vi_sim",
  "vi_world",
+]
+
+[[package]]
+name = "vi_moon"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "vi_core",
 ]
 
 [[package]]
@@ -2752,6 +2762,7 @@ dependencies = [
  "glam",
  "rayon",
  "vi_core",
+ "vi_moon",
  "vi_world",
 ]
 
@@ -2764,6 +2775,7 @@ dependencies = [
  "log",
  "rayon",
  "vi_core",
+ "vi_moon",
 ]
 
 [[package]]

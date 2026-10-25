@@ -120,3 +120,69 @@ fn undisturbed_world_stays_asleep() {
     run(&mut world, &mut sim, 5);
     assert_eq!(sim.active_chunks().len(), 0);
 }
+
+/// Mean position of all regolith in a box around `around`.
+fn regolith_centroid(world: &World, around: IVec3, extent: i32) -> Vec3 {
+    let regolith = world.materials().require("regolith").unwrap();
+    let (mut sum, mut n) = (Vec3::ZERO, 0.0);
+    for z in -extent..=extent {
+        for y in -extent..=extent {
+            for x in -extent..=extent {
+                let p = around + IVec3::new(x, y, z);
+                if world.get(p) == regolith {
+                    sum += p.as_vec3();
+                    n += 1.0;
+                }
+            }
+        }
+    }
+    sum / n
+}
+
+/// Height of the blob's centroid above its starting point after `ticks`, voxels (positive = fell).
+fn fall_distance(world: &mut World, ticks: u32) -> f32 {
+    let cells = drop_blob(world, 40.0, 4);
+    let start = cells[cells.len() / 2];
+    let before = regolith_centroid(world, start, 30);
+    let mut sim = GranularSim::new(world);
+    run(world, &mut sim, ticks);
+    (before - regolith_centroid(world, start, 30)).dot(Vec3::Y)
+}
+
+#[test]
+fn rubble_settles_slower_when_the_moon_has_lost_its_pull() {
+    let mut normal = small_world(96);
+    let fast = fall_distance(&mut normal, 30);
+
+    let mut hollow = small_world(96);
+    let mass = hollow.body().intact_mass_kg();
+    let center = hollow.center();
+    hollow.body_mut().add_mass(center, -mass);
+    hollow.body_mut().tick(0.0);
+    let probe = center + Vec3::Y * 136.0;
+    assert!(hollow.gravity_at(probe).length() < 0.4 * 1.62, "test setup: gravity not weak enough");
+    let slow = fall_distance(&mut hollow, 30);
+
+    assert!(fast > 10.0, "normal blob only fell {fast}");
+    assert!(slow < fast * 0.75, "weak gravity should slow the fall: {slow} vs {fast}");
+}
+
+#[test]
+fn artificial_gravity_redirects_falling_rubble() {
+    let mut world = small_world(96);
+    let cells = drop_blob(&mut world, 40.0, 4);
+    let start = cells[cells.len() / 2];
+    let before = regolith_centroid(&world, start, 30);
+    // A strong generator whose pull points along +X, centred on the blob.
+    world.body_mut().set_generators(vec![vi_moon::GravityGenerator {
+        center: start.as_vec3(),
+        down: Vec3::X,
+        radius: 60.0,
+        strength: 16.0,
+    }]);
+    let mut sim = GranularSim::new(&world);
+    run(&mut world, &mut sim, 30);
+    let moved = regolith_centroid(&world, start, 30) - before;
+    assert!(moved.x > 5.0, "blob did not follow the generator: {moved:?}");
+    assert!(moved.x > moved.y.abs() * 3.0, "generator should dominate: {moved:?}");
+}
