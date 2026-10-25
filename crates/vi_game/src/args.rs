@@ -49,13 +49,7 @@ pub struct Args {
     pub scale: u32,
 }
 
-<<<<<<< HEAD
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun] \
-[--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited]";
-=======
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] \
-[--size WxH] [--ticks N] [--scenario explode|dig|chain] [--bench-sim]";
->>>>>>> claude/light-voxel-lighting-dae8ed
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited]";
 
 impl Args {
     pub fn parse() -> Result<Self> {
