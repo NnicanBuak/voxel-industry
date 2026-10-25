@@ -45,6 +45,13 @@ const COARSE_FLAG: u32 = 0x20000000u;
 const MAX_STEPS: i32 = 2400;
 const SHADOW_STEPS: i32 = 600;
 const DEBUG_ACTIVE_CHUNKS: u32 = 1u;
+// Shadow rays are spread over a cone of this half-angle (tangent) around the sun direction.
+// Far wider than the real sun: the penumbra grows with the distance to the occluder, so
+// one-voxel steps blur into a gradient while large shadows keep their shape.
+const SHADOW_CONE: f32 = 0.10;
+// Taps per pixel; far away voxel-scale detail is already averaged out, so fewer are enough.
+const SHADOW_TAPS_NEAR: i32 = 4;
+const SHADOW_TAPS_FAR: i32 = 2;
 
 struct FullscreenOut {
     @builtin(position) pos: vec4f,
@@ -482,6 +489,23 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
 // Whether the sun is blocked from `p` (world voxels); `t_base` is the camera distance of `p`.
 fn in_shadow(p: vec3f, t_base: f32) -> bool {
     return trace(p, frame.sun_dir.xyz, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit;
+}
+
+// Fraction of the sun cone visible from `origin`. Taps follow a spiral rotated per pixel
+// (interleaved gradient noise), so the remaining sampling error is fine grain, not bands.
+fn soft_shadow(origin: vec3f, sun: vec3f, t_base: f32, frag: vec2f, taps: i32) -> f32 {
+    let tx = normalize(cross(sun, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(sun.y) > 0.9)));
+    let ty = cross(sun, tx);
+    let rot = 6.2831853 * fract(52.9829189 * fract(dot(frag, vec2f(0.06711056, 0.00583715))));
+    var lit = 0.0;
+    for (var i = 0; i < taps; i++) {
+        let r = sqrt((f32(i) + 0.5) / f32(taps));
+        let a = rot + f32(i) * 2.3999632;
+        let d = normalize(sun + (tx * cos(a) + ty * sin(a)) * (r * SHADOW_CONE));
+        let sh = trace(origin, d, frame.lod_distances.w, SHADOW_STEPS, t_base, false);
+        lit += select(1.0, 0.0, sh.hit);
+    }
+    return lit / f32(taps);
 }
 
 // ---------------------------------------------------------------- sky
