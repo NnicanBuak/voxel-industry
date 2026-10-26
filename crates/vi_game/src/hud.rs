@@ -258,7 +258,7 @@ pub fn draw(
                     game.tools.dynamites.len()
                 ),
                 Tool::Build(vi_machines::MachineKind::Conveyor) => {
-                    "Hold LMB and drag: a row of belts running the way you drag   RMB: cancel".to_string()
+                    "Hold LMB and drag: a row of belts running the way you drag   RMB on a belt side: open/close its wall".to_string()
                 }
                 Tool::Build(vi_machines::MachineKind::Elevator) => format!(
                     "Drag up: an elevator that tall   click: {:.1} m (Ctrl+wheel)   feed its foot, it throws out over the front",

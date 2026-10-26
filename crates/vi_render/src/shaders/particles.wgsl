@@ -76,15 +76,22 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4f {
     }
     let up = normalize(in.center - frame.world.xyz);
     let ao = 0.85 * wide_ao(in.center, up);
+    // Grains take the smooth normal of the ground around them, like static natural voxels.
+    var ns = in.normal;
+    if (natural) {
+        var sn = smooth_normal(in.center);
+        if (dot(sn, sn) < 0.5) { sn = up; }
+        ns = normalize(mix(in.normal, sn, NATURAL_SMOOTH_NORMAL));
+    }
 
     var shadow = 0.0;
-    if (dot(in.normal, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
+    if (dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
         // The grain's own cell is hidden from shadow rays; start just off its face.
         let start = in.world + in.normal * 0.05 + up * 0.5;
         if (natural) { shadow = natural_shadow(start, dist, in.pos.xy); }
         else { shadow = soft_shadow(start, dist, in.pos.xy); }
     }
-    var col = albedo * lighting(in.world, in.normal, shadow * mix(1.0, ao, AO_DIRECT), ao);
+    var col = albedo * lighting(in.world, ns, shadow * mix(1.0, ao, AO_DIRECT), ao);
     if (mat.w > 0.5 && mat.w < 1.5) {
         col += mat.rgb * 0.8;
     }

@@ -63,11 +63,15 @@ const TERMINATOR_WRAP: f32 = 0.2;
 // Natural surfaces ignore occluders lower than this above the local ground (voxels): single
 // grains and the steps of a sliding slope would otherwise cast shadows that ripple every tick.
 const SHADOW_MIN_HEIGHT: f32 = 3.0;
+// Clipmap levels coarser than this many height-map texels give way to the height map.
+const CLIP_ANALYTIC_TEXELS: f32 = 4.0;
 // Upper bound of the skipped shadow-ray segment for a low sun, voxels.
 const SHADOW_MAX_SKIP: f32 = 16.0;
 // Share of ambient occlusion also applied to direct sunlight, so the gradient stays visible
 // on lit ground instead of only in shade.
 const AO_DIRECT: f32 = 0.35;
+// Minimum weight of the smooth density normal in natural-surface shading (0 = voxel faces).
+const NATURAL_SMOOTH_NORMAL: f32 = 0.8;
 
 struct FullscreenOut {
     @builtin(position) pos: vec4f,
@@ -209,7 +213,7 @@ fn procedural_normal(p: vec3f, footprint: f32) -> vec3f {
     let axis = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(up.y) > 0.9);
     let x = normalize(cross(up, axis));
     let y = cross(up, x);
-    let step = max(16.0, footprint * 2.0);
+    let step = max(2.0 * heightmap_texel(), footprint * 2.0);
     let dx = (surface_height(radial + x * step) - surface_height(radial - x * step)) / (2.0 * step);
     let dy = (surface_height(radial + y * step) - surface_height(radial - y * step)) / (2.0 * step);
     return normalize(up - x * dx - y * dy);
@@ -223,6 +227,27 @@ struct ClipField {
     gradient: vec3f,
     level: u32,
 };
+
+// Edge of one height-map texel on the mean surface, voxels. Scales with the moon radius
+// and the configured height-map resolution.
+fn heightmap_texel() -> f32 {
+    return frame.world.w * 1.5707963 / frame.terrain.z;
+}
+
+// Weight (0..1) of the exact height-map field over a clipmap level. A cache level much
+// coarser than the height map smooths the moon into a blob and swells above exact nearby
+// regions; the height map already is the generalized relief, so it takes over there. The
+// threshold follows the world size, so small and large moons switch at the same relief scale.
+fn clip_analytic_weight(level: u32) -> f32 {
+    return smoothstep(CLIP_ANALYTIC_TEXELS, 2.0 * CLIP_ANALYTIC_TEXELS,
+        f32(frame.clip_levels[level].w) / heightmap_texel());
+}
+
+// Signed height above the procedural surface field (positive inside), voxels.
+fn analytic_density(p: vec3f) -> f32 {
+    let radial = p - frame.world.xyz;
+    return surface_height(radial) - length(radial);
+}
 
 fn clip_contains(p: vec3f, level: u32) -> bool {
     let info = frame.clip_levels[level];
@@ -244,6 +269,12 @@ fn clip_level_field(p: vec3f, level: u32) -> ClipField {
     field.density = sample.x * step;
     field.gradient = -sample.yzw;
     field.level = level;
+    let exact = clip_analytic_weight(level);
+    if (exact > 0.0) {
+        // Normals fade with the weight; callers fall back to height-map or voxel normals.
+        field.density = mix(field.density, analytic_density(p), exact);
+        field.gradient *= 1.0 - exact;
+    }
     return field;
 }
 
@@ -264,15 +295,13 @@ fn clip_field(p: vec3f) -> ClipField {
             fine.density = mix(fine.density, coarse.density, blend);
             fine.gradient = mix(fine.gradient, coarse.gradient, blend);
         } else if (level == 7u && blend > 0.0) {
-            let radial = p - frame.world.xyz;
-            fine.density = mix(fine.density, surface_height(radial) - length(radial), blend);
+            fine.density = mix(fine.density, analytic_density(p), blend);
             fine.gradient *= 1.0 - blend;
         }
         return fine;
     }
     var field: ClipField;
-    let radial = p - frame.world.xyz;
-    field.density = surface_height(radial) - length(radial);
+    field.density = analytic_density(p);
     field.gradient = vec3f(0.0);
     field.level = 8u;
     return field;
@@ -388,25 +417,30 @@ fn brick_fill(b: vec3i) -> f32 {
     return f32(brick_lod[be].w) / 512.0;
 }
 
-// Surface normal of the brick-fill density field (trilinear between brick centres) at `p`.
-// Far away, voxel faces alternate between lit tops and dark sides faster than pixels can
-// resolve, which shows up as contour ripples; this normal shades the generalized surface.
+// Surface normal of the brick-fill density field at `p`. Far away, voxel faces alternate
+// between lit tops and dark sides faster than pixels can resolve, which shows up as contour
+// ripples; this normal shades the generalized surface. Gradients are taken by central
+// differences at the eight surrounding brick centres and interpolated, so the normal is
+// continuous across 8³ chunk borders (the plain trilinear gradient jumps there and shades
+// curved ground as flat panels).
 fn smooth_normal(p: vec3f) -> vec3f {
     let g = p / 8.0 - 0.5;
     let b = vec3i(floor(g));
     let f = g - floor(g);
-    let c000 = brick_fill(b);
-    let c100 = brick_fill(b + vec3i(1, 0, 0));
-    let c010 = brick_fill(b + vec3i(0, 1, 0));
-    let c110 = brick_fill(b + vec3i(1, 1, 0));
-    let c001 = brick_fill(b + vec3i(0, 0, 1));
-    let c101 = brick_fill(b + vec3i(1, 0, 1));
-    let c011 = brick_fill(b + vec3i(0, 1, 1));
-    let c111 = brick_fill(b + vec3i(1, 1, 1));
-    let dx = mix(mix(c100 - c000, c110 - c010, f.y), mix(c101 - c001, c111 - c011, f.y), f.z);
-    let dy = mix(mix(c010 - c000, c110 - c100, f.x), mix(c011 - c001, c111 - c101, f.x), f.z);
-    let dz = mix(mix(c001 - c000, c101 - c100, f.x), mix(c011 - c010, c111 - c110, f.x), f.y);
-    let grad = vec3f(dx, dy, dz);
+    var c: array<f32, 8>;
+    for (var i = 0; i < 8; i++) {
+        c[i] = brick_fill(b + vec3i(i & 1, (i >> 1) & 1, i >> 2));
+    }
+    var grad = vec3f(0.0);
+    for (var i = 0; i < 8; i++) {
+        let o = vec3i(i & 1, (i >> 1) & 1, i >> 2);
+        // Opposite corner along each axis, and the brick one step outside the 2³ block.
+        let gx = select(c[i ^ 1] - brick_fill(b + o - vec3i(1, 0, 0)), brick_fill(b + o + vec3i(1, 0, 0)) - c[i ^ 1], o.x == 1);
+        let gy = select(c[i ^ 2] - brick_fill(b + o - vec3i(0, 1, 0)), brick_fill(b + o + vec3i(0, 1, 0)) - c[i ^ 2], o.y == 1);
+        let gz = select(c[i ^ 4] - brick_fill(b + o - vec3i(0, 0, 1)), brick_fill(b + o + vec3i(0, 0, 1)) - c[i ^ 4], o.z == 1);
+        let w = select(1.0 - f, f, o == vec3i(1));
+        grad += vec3f(gx, gy, gz) * (w.x * w.y * w.z);
+    }
     if (dot(grad, grad) < 1e-6) {
         return vec3f(0.0);
     }
@@ -516,7 +550,9 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             }
             let field = clip_field(ro + rd * t);
             let level = field.level;
-            if (level >= 3u && level < 7u) {
+            // Empty-cell proofs come from cache samples, so they hold only while the cache,
+            // not the height map, defines both blended levels.
+            if (level >= 3u && level < 7u && clip_analytic_weight(level + 1u) <= 0.0) {
                 let step = frame.clip_levels[level].w;
                 let point = ro + rd * t;
                 if (field.density < -f32(step) * 0.75 && clip_cell_empty(point, level) && clip_cell_empty(point, level + 1u)) {
@@ -639,7 +675,9 @@ fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
     let taps = select(SHADOW_TAPS_NEAR, SHADOW_TAPS_FAR, t_base * pixel_angle() > 0.5);
     var lit = 0.0;
     for (var i = 0; i < taps; i++) {
-        let r = sqrt((f32(i) + 0.5) / f32(taps));
+        // A single far tap follows the sun itself: a rotated cone offset would turn every
+        // distant penumbra into per-pixel dither.
+        let r = select(sqrt((f32(i) + 0.5) / f32(taps)), 0.0, taps == 1);
         let a = rot + f32(i) * 2.3999632;
         let d = normalize(sun + (tx * cos(a) + ty * sin(a)) * (r * SHADOW_CONE));
         lit += select(1.0, 0.0, trace(p, d, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit);
@@ -666,11 +704,13 @@ fn natural_blotch(cell: vec3i, footprint: f32) -> f32 {
     return mix(0.98, 0.92 + 0.14 * smoothstep(0.25, 0.65, blotch), fine);
 }
 
-// Solid fraction (0..1) of the filtered density cache around `p`.
-fn clip_occupancy(p: vec3f) -> f32 {
+// Solid fraction (0..1) of the density field around `p`, sampled `reach` voxels off the
+// surface. Cache levels store density saturated at one sample step, the height map an exact
+// distance: normalizing by the smaller of the two keeps open flat ground at zero for both.
+fn clip_occupancy(p: vec3f, reach: f32) -> f32 {
     let field = clip_field(p);
-    let step = select(f32(frame.clip_levels[min(field.level, 7u)].w), 4.0, field.level > 7u);
-    return clamp(0.5 + 0.5 * field.density / step, 0.0, 1.0);
+    let step = select(f32(frame.clip_levels[min(field.level, 7u)].w), reach, field.level > 7u);
+    return clamp(0.5 + 0.5 * field.density / min(step, reach), 0.0, 1.0);
 }
 
 // Wide-radius ambient occlusion (1 = open) from the smooth density cache: samples along the
@@ -678,9 +718,9 @@ fn clip_occupancy(p: vec3f) -> f32 {
 // continuous gradients that do not change by whole voxels while sand moves. Building hulls
 // are not part of the cache; their contact darkening comes from the per-voxel corner AO.
 fn wide_ao(p: vec3f, n: vec3f) -> f32 {
-    let occ = 0.45 * clip_occupancy(p + n * 4.0)
-        + 0.35 * clip_occupancy(p + n * 8.0)
-        + 0.25 * clip_occupancy(p + n * 16.0);
+    let occ = 0.45 * clip_occupancy(p + n * 4.0, 4.0)
+        + 0.35 * clip_occupancy(p + n * 8.0, 8.0)
+        + 0.25 * clip_occupancy(p + n * 16.0, 16.0);
     return clamp(1.0 - occ, 0.25, 1.0);
 }
 

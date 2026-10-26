@@ -142,18 +142,29 @@ impl PlayerModel {
         slab((0.93, 1.0), 0.045, 0.01, 0.026, -0.19, self.accent, NO_SEAM);
     }
 
-    /// Both arms: shoulder, elbow and wrist follow the walk cycle, a slow breathing sway and the
-    /// tool-use pose, in which the hands push forward and tremble. The right hand holds the tool.
+    /// Both arms turn with the look pitch about their shoulders, preserving the walk cycle,
+    /// breathing sway and tool-use pose. The right hand holds the tool.
     fn arms(&self, out: &mut Vec<ObjectInstance>, f: &Frame, player: &Player, pose: ModelPose) {
         let stride = player.walk_phase.sin() * player.walk_amount;
         let bob = (player.walk_phase * 2.0).sin() * player.walk_amount;
         let breathe = (pose.time * 1.7).sin() * 0.004;
         let shake = (pose.time * 52.0).sin() * 0.006 * pose.work;
         let reach = 0.10 * pose.work;
+        let (sin, cos) = player.pitch.sin_cos();
+        let up = f.up * cos - f.forward * sin;
+        let forward = f.forward * cos + f.up * sin;
         for side in [-1.0_f32, 1.0] {
             // Opposite arms swing opposite ways; the left arm follows the right leg.
             let swing = stride * side * 0.05;
             let shoulder = Vec3::new(side * 0.33, 1.34, 0.04);
+            // Keep the shoulder fixed while rotating the entire arm and held tool.
+            let arm_frame = Frame {
+                origin: f.point(shoulder) - (f.right * shoulder.x + up * shoulder.y + forward * shoulder.z) * VPM,
+                right: f.right,
+                up,
+                forward,
+            };
+            let f = &arm_frame;
             let elbow = Vec3::new(side * 0.31, 1.05 + breathe + bob * 0.006, 0.24 - swing * 0.4 + reach * 0.3);
             let wrist = Vec3::new(
                 side * 0.25,
@@ -272,6 +283,52 @@ mod tests {
     use super::*;
     use crate::tools::Tool;
 
+    #[test]
+    fn arms_and_tool_rotate_about_fixed_shoulders_with_look_pitch() {
+        let world = small_world(640);
+        let mut player = Player::new(Vec3::ZERO, Vec3::NEG_Z, PlayerConfig::default());
+        let model = PlayerModel::new(world.materials());
+        let rotation = Quat::from_rotation_z(0.7) * Quat::from_rotation_y(0.4);
+        let frame = Frame {
+            origin: Vec3::splat(100.0),
+            right: rotation * Vec3::X,
+            up: rotation * Vec3::Y,
+            forward: rotation * Vec3::NEG_Z,
+        };
+        for work in [0.0, 1.0] {
+            player.walk_phase = 1.2;
+            player.walk_amount = work;
+            let pose = ModelPose {
+                time: 0.8,
+                work,
+                held: Some(HeldTool { tool: Tool::HandDrill, fill: 0.0, working: work > 0.5, time: 0.8 }),
+            };
+            player.pitch = 0.0;
+            let mut bare_arms = Vec::new();
+            model.arms(&mut bare_arms, &frame, &player, ModelPose { held: None, ..pose });
+            let left_parts = bare_arms.len() / 2;
+            let mut neutral = Vec::new();
+            model.arms(&mut neutral, &frame, &player, pose);
+            for pitch in [-1.55, -0.6, 0.6, 1.55] {
+                player.pitch = pitch;
+                let mut tilted = Vec::new();
+                model.arms(&mut tilted, &frame, &player, pose);
+                assert_eq!(tilted.len(), neutral.len());
+                let turn = Quat::from_axis_angle(frame.right, pitch);
+                for (i, (before, after)) in neutral.iter().zip(&tilted).enumerate() {
+                    let side = if i < left_parts { -1.0 } else { 1.0 };
+                    let shoulder = frame.point(Vec3::new(side * 0.33, 1.34, 0.04));
+                    let expected = shoulder + turn * (Vec3::from_array(before.center) - shoulder);
+                    assert!(Vec3::from_array(after.center).distance(expected) < 0.001, "part {i}, pitch {pitch}");
+                    let expected_rotation = turn * Quat::from_array(before.rotation);
+                    assert!(expected_rotation.dot(Quat::from_array(after.rotation)).abs() > 0.99999);
+                    assert!(Vec3::from_array(before.half_extents).distance(Vec3::from_array(after.half_extents)) < 0.001);
+                    assert_eq!(before.material, after.material);
+                }
+            }
+        }
+    }
+
     /// Nothing may surround the camera: a box containing the eye would flicker or fill the view.
     #[test]
     fn no_part_touches_the_eye_in_any_pose() {
@@ -282,7 +339,14 @@ mod tests {
         let model = PlayerModel::new(world.materials());
         let poses = [(0.0, 0.0, 0.0), (1.0, 1.0, 0.0), (4.0, 1.0, 1.0), (2.3, 0.5, 1.0)];
         let poses = poses.into_iter().chain((0..Tool::HOTBAR.len()).map(|i| (i as f32, 1.0, 1.0)));
-        for (phase, walk, work) in poses {
+        let poses = poses.flat_map(|pose| {
+            // Preserve the neutral pose's 15 cm reserve; raised tools must still clear the
+            // eye by 5 cm, well beyond the renderer's 0.05-voxel near plane.
+            [(-0.1, 0.15), (-1.55, 0.05), (-0.8, 0.05), (0.0, 0.15), (0.8, 0.05), (1.55, 0.05)]
+                .map(|(pitch, margin)| (pose, pitch, margin))
+        });
+        for ((phase, walk, work), pitch, margin_m) in poses {
+            player.pitch = pitch;
             player.walk_phase = phase;
             player.walk_amount = walk;
             let mut parts = Vec::new();
@@ -290,14 +354,14 @@ mod tests {
             model.append(&mut parts, &player, &world, ModelPose { time: 3.0, work, held });
             assert!(parts.len() > 20, "suit is missing parts: {}", parts.len());
             let eye = player.eye(&world);
-            for part in &parts {
+            for (i, part) in parts.iter().enumerate() {
                 let rot = Quat::from_array(part.rotation);
                 let local = rot.conjugate() * (eye - Vec3::from_array(part.center));
                 let half = Vec3::from_array(part.half_extents);
-                let margin = 0.15 * VPM;
+                let margin = margin_m * VPM;
                 assert!(
                     local.abs().cmpge(half + Vec3::splat(margin)).any(),
-                    "part at {:?} is within {margin} voxels of the eye (pose {phase}/{walk}/{work})",
+                    "part {i} at {:?} is within {margin} voxels of the eye (pose {phase}/{walk}/{work}, pitch {pitch}), local {local:?}, half {half:?}",
                     part.center
                 );
             }

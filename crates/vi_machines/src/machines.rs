@@ -41,6 +41,9 @@ const BUCKET_PITCH_M: f32 = 0.25;
 const BUCKET_M3: f32 = 0.05;
 /// Width of the loose-matter skirt around the elevator foot the buckets scoop from, metres.
 const ELEVATOR_INTAKE_M: f32 = 0.25;
+/// Side walls of a belt: half a block tall over the belt, along its outer edges, metres.
+const BELT_WALL_HEIGHT_M: f32 = BLOCK_M * 0.5;
+const BELT_WALL_THICKNESS_M: f32 = 0.05;
 /// Hopper capacity, m³.
 const HOPPER_CAPACITY_M3: f32 = 500.0;
 /// Height above a hopper's top it takes matter from, metres.
@@ -49,10 +52,9 @@ const HOPPER_INTAKE_M: f32 = 0.75;
 const TICK_HZ: f32 = 30.0;
 /// How far outside a block face a voxel centre may lie and still count as the block's, voxels.
 const SEAM_TOLERANCE: f32 = 0.02;
-/// Fraction of a new building's hull that may already belong to others: the shared seam of a
-/// flush neighbour is at most one voxel layer of a face (~5 %); anything deeper is a real
-/// intersection.
-const SEAM_OVERLAP: f32 = 0.07;
+/// Voxel layers of a face a new building may share with flush neighbours: the seam; anything
+/// deeper is a real intersection.
+const SEAM_LAYERS: f32 = 1.5;
 /// Most animated grains one machine launches per tick; the rest just appear.
 const MAX_FLIGHTS_PER_MACHINE: usize = 96;
 /// Hover drill output relative to a ground rig with full grip. Thrusters hold it against the
@@ -417,6 +419,8 @@ enum Function {
     Conveyor {
         zone: CellSet,
         moves: Vec<(IVec3, IVec3, IVec3)>,
+        /// Cells of the left (-x) and right (+x) side walls; stamped while a wall is closed.
+        walls: [Vec<IVec3>; 2],
     },
     Elevator {
         transform: Xform,
@@ -464,12 +468,21 @@ impl Bucket {
 #[derive(Clone)]
 enum State {
     Drill { work: f32, buffer: VecDeque<MaterialId>, depth: usize, front: usize, layer: Vec<IVec3>, status: DrillStatus },
-    /// Fractional belt steps carried over between ticks.
-    Conveyor { progress: f32 },
+    /// Fractional belt steps carried over between ticks; side walls (left, right).
+    Conveyor { progress: f32, walls: [BeltWall; 2] },
     /// Chain position of bucket 0, metres along [`ChainPath`].
     Elevator { phase: f32, buckets: Vec<Bucket> },
     Hopper { contents: BTreeMap<MaterialId, u32>, total: u32 },
     Generator,
+}
+
+/// One side wall of a belt. It closes by itself unless something feeds the belt from that
+/// side; the player can force it either way.
+#[derive(Clone, Copy, Debug, Default)]
+struct BeltWall {
+    closed: bool,
+    /// Player's choice overriding the automatic one.
+    manual: Option<bool>,
 }
 
 /// What a drill rig is doing, for the HUD.
@@ -862,7 +875,12 @@ impl MachineSystem {
                         (cell, if steered == cell { ahead } else { steered }, ahead)
                     })
                     .collect();
-                (Function::Conveyor { zone: CellSet::new(zone.clone()), moves }, zone)
+                let (t, top) = (BELT_WALL_THICKNESS_M, b + BELT_WALL_HEIGHT_M);
+                let walls = [
+                    x.cells(Vec3::new(-h, b, -h), Vec3::new(-h + t, top, h), &hull, |l| l.z),
+                    x.cells(Vec3::new(h - t, b, -h), Vec3::new(h, top, h), &hull, |l| l.z),
+                ];
+                (Function::Conveyor { zone: CellSet::new(zone.clone()), moves, walls }, zone)
             }
             MachineKind::Elevator => {
                 let top = blocks as f32 * b;
@@ -961,11 +979,15 @@ impl MachineSystem {
     }
 
     pub fn check(&self, world: &World, p: &Placement) -> Result<(), PlaceError> {
-        self.check_cells(world, &self.hull_cells(p))
+        self.check_cells(world, p, &self.hull_cells(p))
     }
 
-    fn check_cells(&self, world: &World, hull: &[IVec3]) -> Result<(), PlaceError> {
-        let allowed = (hull.len() as f32 * SEAM_OVERLAP) as usize;
+    /// Hull cells must lie in the world and may share at most a seam with other buildings:
+    /// up to one voxel layer of the column's largest face (doubled for float noise).
+    fn check_cells(&self, world: &World, p: &Placement, hull: &[IVec3]) -> Result<(), PlaceError> {
+        let block = (BLOCK_M / self.rates.voxel_m).round() + 1.0;
+        let column = column_blocks(p) as f32 * (block - 1.0) + 1.0;
+        let allowed = (block * column * SEAM_LAYERS) as usize;
         let mut shared = 0;
         for c in hull {
             if !world.in_bounds(*c) {
@@ -985,7 +1007,7 @@ impl MachineSystem {
     /// whatever voxels it covers, except seam cells a neighbour already owns.
     pub fn place(&mut self, world: &mut World, placement: Placement) -> Result<u32, PlaceError> {
         let layout = self.layout(&placement);
-        self.check_cells(world, &layout.hull)?;
+        self.check_cells(world, &placement, &layout.hull)?;
         let id = self.next_id;
         self.next_id += 1;
         for &c in &layout.clear {
@@ -1006,11 +1028,14 @@ impl MachineSystem {
         for &brick in &bricks {
             Arc::make_mut(&mut self.occupied).compact(brick);
         }
+        if let Function::Conveyor { walls, .. } = &layout.function {
+            bricks.extend(walls.iter().flatten().map(|&c| Occupancy::address(c).0));
+        }
         let state = match &layout.function {
             Function::Drill { .. } => {
                 State::Drill { work: 0.0, buffer: VecDeque::new(), depth: 0, front: 0, layer: Vec::new(), status: DrillStatus::Drilling }
             }
-            Function::Conveyor { .. } => State::Conveyor { progress: 0.0 },
+            Function::Conveyor { .. } => State::Conveyor { progress: 0.0, walls: [BeltWall::default(); 2] },
             Function::Elevator { buckets, .. } => State::Elevator { phase: 0.0, buckets: vec![Bucket::default(); *buckets] },
             Function::Hopper { .. } => State::Hopper { contents: BTreeMap::new(), total: 0 },
             Function::Generator => State::Generator,
@@ -1027,7 +1052,100 @@ impl MachineSystem {
             state,
             last_served: self.tick,
         });
+        self.refresh_walls(world, placement.origin);
         Ok(id)
+    }
+
+    /// Recomputes the automatic side walls of belts around `around` (world voxels).
+    fn refresh_walls(&mut self, world: &mut World, around: Vec3) {
+        let reach = 1.6 * BLOCK_M / self.rates.voxel_m;
+        let near: Vec<usize> = (0..self.machines.len())
+            .filter(|&i| {
+                let p = &self.machines[i].placement;
+                p.kind == MachineKind::Conveyor && p.origin.distance(around) <= reach
+            })
+            .collect();
+        for i in near {
+            for side in 0..2 {
+                let State::Conveyor { walls, .. } = &self.machines[i].state else { continue };
+                let closed = walls[side].manual.unwrap_or(!self.fed_from(i, side));
+                self.set_wall(world, i, side, closed);
+            }
+        }
+    }
+
+    /// Whether something delivers onto belt `index` across its side `side` (0 left, 1 right):
+    /// a belt pointing into it or a machine whose output block it is.
+    fn fed_from(&self, index: usize, side: usize) -> bool {
+        let belt = &self.machines[index].placement;
+        let block = BLOCK_M / self.rates.voxel_m;
+        let outward = belt.rotation * Vec3::X * if side == 0 { -1.0 } else { 1.0 };
+        let neighbour = belt.origin + outward * block;
+        self.machines.iter().enumerate().any(|(j, m)| {
+            if j == index {
+                return false;
+            }
+            match m.placement.kind {
+                MachineKind::Conveyor => {
+                    m.placement.origin.distance(neighbour) < block * 0.3 && (m.placement.rotation * Vec3::Z).dot(-outward) > 0.9
+                }
+                _ => self.output_block(m.id).is_some_and(|(out, _)| {
+                    out.distance(belt.origin) < block * 0.3 && (m.placement.origin - belt.origin).dot(outward) > block * 0.4
+                }),
+            }
+        })
+    }
+
+    /// Stamps or clears one side wall of belt `index`. Cells holding matter or owned by others
+    /// are left alone.
+    fn set_wall(&mut self, world: &mut World, index: usize, side: usize, closed: bool) {
+        let id = self.machines[index].id;
+        let function = self.machines[index].function.clone();
+        let Function::Conveyor { walls: cells, .. } = function.as_ref() else { return };
+        let State::Conveyor { walls, .. } = &mut self.machines[index].state else { return };
+        if walls[side].closed == closed {
+            return;
+        }
+        walls[side].closed = closed;
+        let hull = self.palette.hull;
+        let occupied = Arc::make_mut(&mut self.occupied);
+        let mut bricks = HashSet::new();
+        for &c in &cells[side] {
+            match (closed, occupied.get(&c).copied()) {
+                (true, None) if world.get(c) == AIR => {
+                    world.set(c, hull);
+                    occupied.insert(c, id);
+                }
+                (false, Some(owner)) if owner == id => {
+                    occupied.remove(&c);
+                    world.set(c, AIR);
+                }
+                _ => continue,
+            }
+            bricks.insert(Occupancy::address(c).0);
+        }
+        for brick in bricks {
+            occupied.compact(brick);
+        }
+    }
+
+    /// Opens or closes the side wall of the belt owning `cell` on the side of `point`: the
+    /// player's override of the automatic choice. Returns (left side, now open), or `None` if
+    /// `cell` is not a belt.
+    pub fn toggle_wall(&mut self, world: &mut World, cell: IVec3, point: Vec3) -> Option<(bool, bool)> {
+        let id = *self.occupied.get(&cell)?;
+        let index = self.machines.iter().position(|m| m.id == id)?;
+        let placement = self.machines[index].placement;
+        if placement.kind != MachineKind::Conveyor {
+            return None;
+        }
+        let side = usize::from(Xform::new(&placement, self.rates.voxel_m).to_local(point).x >= 0.0);
+        let automatic = !self.fed_from(index, side);
+        let State::Conveyor { walls, .. } = &mut self.machines[index].state else { return None };
+        let closed = !walls[side].closed;
+        walls[side].manual = (closed != automatic).then_some(closed);
+        self.set_wall(world, index, side, closed);
+        Some((side == 0, !closed))
     }
 
     /// Builds every building of a row that fits; returns their ids and the first refusal.
@@ -1069,6 +1187,7 @@ impl MachineSystem {
             }
             Arc::make_mut(&mut self.occupied).compact(brick);
         }
+        self.refresh_walls(world, machine.placement.origin);
         true
     }
 
@@ -1085,9 +1204,9 @@ impl MachineSystem {
         Some((x.to_world((aimed + face).as_vec3() * BLOCK_M), m.placement.rotation))
     }
 
-    /// The block of the nearest building's grid centred closest to `center` (world voxels), if a
-    /// building stands within `radius` voxels: free-standing blocks built in the air near a
-    /// structure join its grid.
+    /// The free block of the nearest building's grid centred closest to `center` (world
+    /// voxels), if a building stands within `radius` voxels: blocks placed next to a structure,
+    /// on the ground or in the air, join its grid; elsewhere they go where aimed.
     pub fn snap_near(&self, center: Vec3, radius: f32) -> Option<(Vec3, Quat)> {
         let m = self
             .machines
@@ -1098,12 +1217,20 @@ impl MachineSystem {
             .0;
         let x = Xform::new(&m.placement, self.rates.voxel_m);
         let local = x.to_local(center);
-        let block = Vec3::new(
-            (local.x / BLOCK_M).round(),
-            ((local.y - BLOCK_M * 0.5) / BLOCK_M).round(),
-            (local.z / BLOCK_M).round(),
-        );
-        Some((x.to_world(block * BLOCK_M), m.placement.rotation))
+        let slot = Vec3::new((local.x / BLOCK_M).round(), ((local.y - BLOCK_M * 0.5) / BLOCK_M).round(), (local.z / BLOCK_M).round());
+        let free = |s: Vec3| {
+            let c = x.to_world((s + Vec3::new(0.0, 0.5, 0.0)) * BLOCK_M).floor().as_ivec3();
+            !self.occupied.contains_key(&c)
+        };
+        let mut options: Vec<Vec3> = [Vec3::ZERO, Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z]
+            .iter()
+            .map(|&d| slot + d)
+            .filter(|&s| free(s))
+            .collect();
+        let centre_of = |s: Vec3| (s + Vec3::new(0.0, 0.5, 0.0)) * BLOCK_M;
+        options.sort_by(|a, b| centre_of(*a).distance(local).total_cmp(&centre_of(*b).distance(local)));
+        let slot = *options.first()?;
+        Some((x.to_world(slot * BLOCK_M), m.placement.rotation))
     }
 
     /// Origin and rotation of the block a machine delivers onto: in front of a drill rig, or in
@@ -1131,12 +1258,19 @@ impl MachineSystem {
             let x = Xform::new(&m.placement, self.rates.voxel_m);
             let plain = |min: Vec3, max: Vec3, material: MaterialId| Visual { obb: x.obb(min, max), material, block: 0.0 };
             match (&m.state, m.function.as_ref()) {
-                (State::Conveyor { .. }, _) => {
+                (State::Conveyor { walls, .. }, _) => {
+                    let (t, top) = (BELT_WALL_THICKNESS_M, b + BELT_WALL_HEIGHT_M);
+                    if walls[0].closed {
+                        out.push(plain(Vec3::new(-h, b, -h), Vec3::new(-h + t, top, h), self.palette.light));
+                    }
+                    if walls[1].closed {
+                        out.push(plain(Vec3::new(h - t, b, -h), Vec3::new(h, top, h), self.palette.light));
+                    }
                     // Cross stripes riding the belt at its surface speed.
                     let travel = (ticks * BELT_SPEED / TICK_HZ).rem_euclid(b * 0.5);
                     for k in 0..2 {
                         let z = (-h + travel + k as f32 * b * 0.5).clamp(-h + 0.02, h - 0.02);
-                        out.push(plain(Vec3::new(-h + 0.03, b - 0.002, z - 0.02), Vec3::new(h - 0.03, b + 0.004, z + 0.02), self.palette.light));
+                        out.push(plain(Vec3::new(-h + 0.06, b - 0.002, z - 0.02), Vec3::new(h - 0.06, b + 0.004, z + 0.02), self.palette.light));
                     }
                 }
                 (State::Elevator { phase, buckets }, Function::Elevator { path, .. }) => {
@@ -1172,10 +1306,16 @@ impl MachineSystem {
                 drill_efficiency(world, m.placement.kind, m.placement.origin) * 100.0
             ),
             (State::Generator, _) => format!("{name}: {GENERATOR_STRENGTH:.2} m/s² within {GENERATOR_RADIUS_M:.0} m"),
-            (State::Conveyor { .. }, Function::Conveyor { zone, .. }) => {
+            (State::Conveyor { walls, .. }, Function::Conveyor { zone, .. }) => {
                 let mut loaded = Vec::new();
                 zone.matching(world, |mat| world.materials().is_granular(mat), &mut loaded);
-                format!("{name}: {BELT_SPEED:.1} m/s, {:.0}% loaded", loaded.len() as f32 * 100.0 / zone.len().max(1) as f32)
+                let wall = |w: &BeltWall| format!("{}{}", if w.closed { "wall" } else { "open" }, if w.manual.is_some() { " (set)" } else { "" });
+                format!(
+                    "{name}: {BELT_SPEED:.1} m/s, {:.0}% loaded, left {}, right {}",
+                    loaded.len() as f32 * 100.0 / zone.len().max(1) as f32,
+                    wall(&walls[0]),
+                    wall(&walls[1])
+                )
             }
             (State::Elevator { buckets, .. }, _) => {
                 let carried: u32 = buckets.iter().map(|b| b.total).sum();
@@ -1357,7 +1497,7 @@ impl MachineSystem {
                         world.set(port.cells[i as usize], m);
                     }
                 }
-                (State::Conveyor { progress }, Function::Conveyor { zone, moves }) => {
+                (State::Conveyor { progress, .. }, Function::Conveyor { zone, moves, .. }) => {
                     *progress += rates.belt_steps;
                     while *progress >= 1.0 {
                         *progress -= 1.0;

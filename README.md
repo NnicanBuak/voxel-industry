@@ -32,7 +32,7 @@ reports failure rather than silently switching API.
 | LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to suck loose matter along the view, hold RMB to blow the backpack back out; dynamite: LMB throws a stick that blows after 2.5 s) |
 | ←/→, ↑/↓, Q/E | rotate the build ghost: yaw, pitch, roll by 15° (5° with Shift); R = yaw, G = reset |
 | Ctrl + wheel | elevator height, or yaw of other build ghosts |
-| Belt tool | LMB start (snaps to an output port), LMB end (snaps to an input port), RMB cancel |
+| Build tools | LMB click: one block; hold LMB and drag: a row; RMB: cancel the row, or open/close the aimed belt wall |
 | V | sell backpack and hopper contents (the cargo leaves the moon) |
 | M | test aid: ship 5 % of the moon's mass off-world without digging |
 | P, F3, H | pause simulation, show active sim regions, toggle help |
@@ -42,14 +42,16 @@ reports failure rather than silently switching API.
 Rock never disappears when mined: it turns into loose rubble of its own layer, which falls,
 slides and piles up. Deeper layers are denser, harder (slower to break) and worth more; the
 core is cheese. The hand drill stops at hardness 7, so iron-nickel and cheese need a drill rig.
-Machines: drill rig (bores and sucks up rubble), elevator (lifts rubble out of a pit),
-hopper (stores it for sale) and covered belts. A straight belt has a 0.5 m block base,
-half-block side walls and a half-block roof, with an open loading block at the entrance.
-Machines emit ordinary loose world voxels into their ports; belts push those voxels through
-the channel and out into a hopper or onto the ground. Port snapping controls placement.
-Buildings stand along local gravity in their own 0.5 m grid and can snap to a neighbour's
-building grid. Smooth boxes render their blocks; invisible world hulls provide collisions
-and shadows, and the belt floor uses visible world voxels.
+Every building is one 0.5 m block (an elevator is a column of them): drill rig (bores a
+shaft of its footprint and drops the rubble onto the block in front), conveyor (carries loose
+matter resting on it forward, always running), elevator (a bucket chain scoops rubble around
+its foot and throws it onto the block in front of its top), hopper (takes what lands on it).
+Belts have half-block side walls; a wall opens by itself where a belt or machine feeds in from
+that side, and RMB on a belt side opens or closes it by hand. Hold LMB and drag to build a row:
+belts turn to run the way you drag, an elevator dragged up gets that tall. Blocks stand along
+local gravity where aimed, on the ground or 3 m ahead in the air; aiming at a building or next
+to it puts the block on that building's grid. Smooth boxes render the blocks; invisible world
+hulls provide collisions and shadows.
 
 Grains fall straight along local gravity, not along the nearest of the 26 lattice directions:
 each step advances the dominant axis and steps sideways where the gravity line crosses a cell

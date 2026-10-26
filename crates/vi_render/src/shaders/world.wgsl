@@ -47,20 +47,25 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
     // Shading normal: the voxel face up close, the smooth brick-density normal once voxels
     // shrink below a pixel (shadow rays also start above sub-pixel steps).
     var ns = n;
-    // Natural voxels keep their faces up close like any other; only coarse clipmap hits have no
-    // voxels to show and are shaded entirely from the density field.
-    let smooth_w = select(smoothstep(0.15, 0.65, footprint), 1.0, natural && hit.lod == 16);
+    // Natural ground is lit mostly by the smooth normal at every distance: lighting each 2.5 cm
+    // step by its own face made bright treads, black risers and a visible border where the
+    // smooth far shading begins. Voxel shapes stay readable through the corner AO. Coarse
+    // clipmap hits have no voxels to show and are shaded entirely from the density field.
+    var smooth_w = select(smoothstep(0.15, 0.65, footprint), 1.0, natural && hit.lod == 16);
+    if (natural) { smooth_w = max(smooth_w, NATURAL_SMOOTH_NORMAL); }
     if (smooth_w > 0.0) {
         var sn = vec3f(0.0);
         if (hit.lod == 16) { sn = procedural_normal(p, footprint); }
         else { sn = smooth_normal(p); }
         if (natural) {
             let field = clip_field(p);
-            if (dot(field.gradient, field.gradient) > 1e-5) {
+            let strength = length(field.gradient);
+            if (strength > 3e-3) {
                 // Continuous overlap between clipmap levels; exact nearby geometry keeps
                 // its existing normal until the density cache's footprint is appropriate.
-                let weight = select(smoothstep(0.25, 1.0, footprint), 1.0, hit.lod == 16);
-                let cached = -normalize(field.gradient);
+                // The cache normal fades where the height map replaces coarse levels.
+                let weight = select(smoothstep(0.25, 1.0, footprint), 1.0, hit.lod == 16) * min(strength, 1.0);
+                let cached = -field.gradient / strength;
                 if (dot(sn, sn) < 0.5) { sn = cached; }
                 else { sn = normalize(mix(sn, cached, weight)); }
             }

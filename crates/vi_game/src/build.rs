@@ -10,8 +10,9 @@ use vi_world::{RayHit, World};
 
 /// Distance in front of the eye a block goes when nothing is under the crosshair, metres.
 pub const AIR_BUILD_M: f32 = 3.0;
-/// A block placed in the air joins the grid of a building within this distance, metres.
-const SNAP_NEAR_M: f32 = 1.5;
+/// A block aimed this close to a building (centre to its nearest block, metres) joins that
+/// building's grid; farther away it goes exactly where aimed.
+const SNAP_NEAR_M: f32 = 0.6;
 /// Heading step of the gravity-aligned default orientation, degrees.
 const YAW_STEP_DEG: f32 = 15.0;
 
@@ -24,7 +25,8 @@ pub struct LineStart {
 }
 
 /// Origin and rotation of the block under the crosshair. Aiming at a building puts the block
-/// against the aimed face on that building's grid. Otherwise the block stands along local
+/// against the aimed face on that building's grid, and aiming next to one puts it on the
+/// nearest free place of that grid. Otherwise the block stands along local
 /// gravity, turned towards the view and then by the player's `adjust`: on the aimed ground,
 /// out from an aimed wall or ceiling, or [`AIR_BUILD_M`] ahead in the air.
 pub fn aim_block(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, adjust: Quat) -> (Vec3, Quat) {
@@ -41,6 +43,9 @@ pub fn aim_block(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, 
         let (up, rotation) = upright(hit.point);
         let normal = hit.normal.as_vec3();
         let origin = if normal.dot(up) > 0.7 { hit.point } else { hit.point + normal * half - up * half };
+        if let Some(snapped) = machines.snap_near(origin + up * half, SNAP_NEAR_M / voxel_m) {
+            return snapped;
+        }
         return (origin, rotation);
     }
     let center = eye + look.normalize_or_zero() * (AIR_BUILD_M / voxel_m);

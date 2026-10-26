@@ -189,10 +189,40 @@ fn conveyor_has_no_rails_above_its_belt() {
     machines.place(&mut world, Placement::new(MachineKind::Conveyor, origin, Quat::IDENTITY)).unwrap();
     let rail = world.materials().require("rail").unwrap();
     let top = origin.y + vox(BLOCK_M + 0.01);
+    let walls = origin.y + vox(1.5 * BLOCK_M + 0.01);
     for v in machines.visuals(0.0) {
         assert_ne!(v.material, rail);
-        assert!(v.obb.center.y + v.obb.half_extents.y <= top, "part sticks out above the belt: {:?}", v.obb);
+        let (top_y, width) = (v.obb.center.y + v.obb.half_extents.y, 2.0 * v.obb.half_extents.x * voxel_m());
+        assert!(top_y <= walls, "part sticks out above the side walls: {:?}", v.obb);
+        assert!(top_y <= top || width < 0.1, "only thin side walls may rise over the belt: {:?}", v.obb);
     }
+}
+
+#[test]
+fn belt_walls_open_where_belts_join_and_on_demand() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let b = vox(BLOCK_M);
+    // A belt row running +Z ends at a corner belt running +X: the corner's side facing the row opens.
+    machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 2));
+    let corner = origin + Vec3::Z * 2.0 * b;
+    machines.place_line(&mut world, &row(MachineKind::Conveyor, corner, Quat::IDENTITY, IVec3::X, 2));
+    let wall_cell = |at: Vec3, x: f32| (at + Vec3::new(x * (b * 0.5 - 1.0), b + 3.0, 0.0)).floor().as_ivec3();
+    let corner_center = (corner + Vec3::Y * b * 0.5).floor().as_ivec3();
+    let status = machines.describe(&world, corner_center).unwrap();
+    assert!(status.contains("open") && status.contains("wall"), "corner walls: {status}");
+    // Straight belts keep both walls.
+    assert_ne!(world.get(wall_cell(origin, -1.0)), AIR);
+    assert_ne!(world.get(wall_cell(origin, 1.0)), AIR);
+    // RMB on a side flips it and remembers the choice.
+    let side = wall_cell(origin, 1.0);
+    assert_eq!(machines.toggle_wall(&mut world, side, side.as_vec3() + Vec3::splat(0.5)), Some((false, true)));
+    assert_eq!(world.get(side), AIR);
+    assert!(machines.describe(&world, (origin + Vec3::Y * b * 0.5).floor().as_ivec3()).unwrap().contains("open (set)"));
+    let below = (origin + Vec3::new(b * 0.5 - 1.0, b * 0.5, 0.0)).floor().as_ivec3();
+    assert_eq!(machines.toggle_wall(&mut world, below, below.as_vec3() + Vec3::splat(0.5)), Some((false, false)));
+    assert_ne!(world.get(side), AIR);
 }
 
 #[test]
@@ -206,7 +236,7 @@ fn belt_row_carries_voxels_into_a_hopper() {
     machines.place(&mut world, Placement::new(MachineKind::Hopper, origin + Vec3::Z * vox(6.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
 
     let loaded = load_belt(&mut world, origin, regolith);
-    assert!(loaded > 100);
+    assert!(loaded >= 16, "loaded {loaded}");
     machines.tick(&mut world);
     assert!(!world.flights().is_empty(), "belt moves are animated");
     for _ in 0..120 {

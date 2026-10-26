@@ -286,6 +286,13 @@ impl Toolbelt {
             self.message = Some("Row cancelled".into());
             return;
         }
+        if input.secondary_pressed && kind == MachineKind::Conveyor {
+            if let Some((left, open)) = hit.and_then(|h| machines.toggle_wall(world, h.cell, h.point)) {
+                let side = if left { "Left" } else { "Right" };
+                self.message = Some(format!("{side} wall {}", if open { "opened" } else { "closed" }));
+            }
+            return;
+        }
         if input.primary_pressed && self.line_start.is_none() {
             let (origin, rotation) = aim_block(world, machines, hit, eye, look, self.adjust);
             self.line_start = Some(LineStart { kind, origin, rotation });
