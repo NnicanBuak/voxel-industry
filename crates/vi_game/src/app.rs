@@ -10,7 +10,7 @@ use vi_machines::RotateAxis;
 use vi_physics::PlayerInput;
 use vi_render::{wgpu, Gpu, VoxelRenderer};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
 };
@@ -269,10 +269,15 @@ impl App {
     fn set_grab(&mut self, grab: bool) {
         let Some(gfx) = &self.gfx else { return };
         if grab {
-            // Locked provides relative mouse motion while keeping the pointer centered.
+            // Lock first (Wayland requires it), then place the locked pointer at the window center.
             if gfx.window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
                 return;
             }
+            let size = gfx.window.inner_size();
+            let _ = gfx.window.set_cursor_position(PhysicalPosition::new(
+                size.width / 2,
+                size.height / 2,
+            ));
             gfx.window.set_cursor_visible(false);
         } else {
             let _ = gfx.window.set_cursor_grab(CursorGrabMode::None);
