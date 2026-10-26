@@ -2,6 +2,7 @@
 
 mod app;
 mod args;
+mod build;
 mod game;
 mod headless;
 mod hud;
@@ -10,6 +11,7 @@ mod player_model;
 mod scenarios;
 mod scene;
 mod sim_worker;
+mod tool_model;
 mod tools;
 
 use std::sync::Arc;

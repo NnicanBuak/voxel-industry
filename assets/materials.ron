@@ -85,4 +85,15 @@
      density: 5.0, color: (0.82, 0.10, 0.08)),
     (name: "player_trim", display_name: "Player trim", state: Machine,
      density: 5.0, color: (0.26, 0.28, 0.30)),
+
+    // --- Hand tools ------------------------------------------------------
+    (name: "tool_metal", display_name: "Tool steel", state: Machine,
+     density: 5.0, color: (0.58, 0.60, 0.63)),
+    (name: "dynamite", display_name: "Dynamite", state: Machine,
+     density: 5.0, color: (0.74, 0.16, 0.10)),
+    (name: "dynamite_paper", display_name: "Dynamite wrap", state: Machine,
+     density: 5.0, color: (0.86, 0.78, 0.58)),
+    // Burning fuse; emissive like "glow".
+    (name: "spark", display_name: "Spark", state: Machine,
+     density: 5.0, color: (1.00, 0.62, 0.15)),
 ]

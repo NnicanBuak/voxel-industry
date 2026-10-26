@@ -2,11 +2,10 @@ use std::collections::BTreeMap;
 
 use glam::{IVec3, Quat, Vec3};
 use vi_core::{MaterialId, AIR};
-use vi_machines::{
-    explode, gravity_rotation, rotate_local, BeltSpec, MachineKind, MachineSystem, Miner, PlaceError, Placement, RotateAxis,
-    BELT_FLOOR_HEIGHT_M,
-};
+use vi_machines::{explode, rotate_local, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, RotateAxis};
 use vi_world::{RayHit, World};
+
+use crate::build::{aim_block, line_to, LineStart};
 
 /// Hand drill power: cubic metres of hardness-1 rock per second.
 const HAND_DRILL_POWER_M3: f32 = 1.25;
@@ -23,18 +22,27 @@ const VACUUM_NOZZLE_OFFSET_M: f32 = 0.2;
 const VACUUM_PILE_DEPTH_M: f32 = 0.5;
 /// Speed of grains streaming into the nozzle, m/s.
 const VACUUM_GRAIN_SPEED_M_S: f32 = 5.0;
-/// Vacuum intake, m³/s.
+/// Vacuum intake and outflow, m³/s.
 const VACUUM_M3: f32 = 0.3;
+/// Speed of grains blown out of the nozzle, m/s; a few metres of throw in lunar gravity.
+const VACUUM_EJECT_SPEED_M_S: f32 = 4.0;
+/// Half-angle of the blown stream, radians.
+const VACUUM_EJECT_SPREAD: f32 = 0.06;
+/// Blown grains leave this far in front of the eye, past the held tool, metres.
+const VACUUM_EJECT_OFFSET_M: f32 = 0.7;
 /// Backpack volume, m³.
 const BACKPACK_M3: f32 = 75.0;
 /// Debris count scales with the cube of this radius.
 const EXPLOSION_RADIUS_M: f32 = 1.0;
 const EXPLOSIVE_MAX_HARDNESS: f32 = 6.0;
+/// Dynamite throw speed relative to the player, m/s.
+const DYNAMITE_THROW_M_S: f32 = 7.0;
+const DYNAMITE_FUSE_S: f32 = 2.5;
+/// Sticks in the air or on the ground at once.
+const DYNAMITE_MAX: usize = 4;
+/// The stick leaves the hand this far in front of the eye, metres.
+const DYNAMITE_HAND_M: f32 = 0.5;
 const COOLDOWN_TICKS: u32 = 12;
-const DUMP_RADIUS_M: f32 = 0.4;
-/// Dump outflow, m³/s.
-const DUMP_M3: f32 = 1.5;
-const BLOB_RADIUS_M: f32 = 1.5;
 /// Rotation steps for building, degrees.
 pub const ROTATE_STEP_DEG: f32 = 15.0;
 pub const ROTATE_FINE_STEP_DEG: f32 = 5.0;
@@ -45,22 +53,21 @@ pub enum Tool {
     /// LMB breaks rock into rubble.
     HandDrill,
     /// Hold LMB: pulls loose matter along the view direction into the backpack.
+    /// Hold RMB: blows the backpack contents back out as a stream of grains.
     Vacuum,
-    /// LMB shatters a sphere of rock.
-    Explosive,
-    /// LMB pours backpack contents, RMB spawns a regolith blob (testing).
-    Dump,
+    /// LMB throws a stick of dynamite that blows up when its fuse burns out.
+    Dynamite,
     Build(MachineKind),
     /// LMB removes the machine under the crosshair.
     Remove,
 }
 
 impl Tool {
-    pub const HOTBAR: [Tool; 11] = [
+    /// Number keys 1-9, 0 select these in order; the mouse wheel cycles through them.
+    pub const HOTBAR: [Tool; 10] = [
         Tool::HandDrill,
         Tool::Vacuum,
-        Tool::Explosive,
-        Tool::Dump,
+        Tool::Dynamite,
         Tool::Build(MachineKind::Drill),
         Tool::Build(MachineKind::Conveyor),
         Tool::Build(MachineKind::Elevator),
@@ -74,12 +81,35 @@ impl Tool {
         match self {
             Tool::HandDrill => "Hand drill",
             Tool::Vacuum => "Vacuum",
-            Tool::Explosive => "Explosive",
-            Tool::Dump => "Dump",
+            Tool::Dynamite => "Dynamite",
             Tool::Build(kind) => kind.display_name(),
             Tool::Remove => "Remove",
         }
     }
+
+    /// Hotbar neighbour `steps` slots away, wrapping around.
+    pub fn cycled(self, steps: i32) -> Tool {
+        let n = Self::HOTBAR.len() as i32;
+        let i = Self::HOTBAR.iter().position(|&t| t == self).unwrap_or(0) as i32;
+        Self::HOTBAR[(i + steps).rem_euclid(n) as usize]
+    }
+}
+
+/// A thrown stick of dynamite: flies under the local gravity, stops where it hits the ground
+/// and blows up when its fuse burns out, wherever it is by then.
+#[derive(Clone, Copy, Debug)]
+pub struct Dynamite {
+    /// World voxel coordinates.
+    pub position: Vec3,
+    /// Voxels per second.
+    velocity: Vec3,
+    pub rotation: Quat,
+    /// Tumble while flying, axis times rad/s.
+    spin: Vec3,
+    /// Ticks left.
+    pub fuse: u32,
+    /// Resting on a surface.
+    pub stuck: bool,
 }
 
 /// Mouse state relevant to tools for one simulation tick.
@@ -90,14 +120,6 @@ pub struct ToolInput {
     /// Primary went down since the last tick.
     pub primary_pressed: bool,
     pub secondary_pressed: bool,
-}
-
-/// One end of a belt being laid: a free point or a snapped machine port.
-#[derive(Clone, Copy, Debug)]
-pub struct BeltEnd {
-    /// Ride-line point, world voxel coordinates.
-    pub position: Vec3,
-    pub machine: Option<u32>,
 }
 
 /// Tool sizes converted to voxels for the current voxel size.
@@ -111,13 +133,13 @@ struct Sizes {
     vacuum_pile_depth: f32,
     /// Voxels a streaming grain covers per tick.
     vacuum_grain_speed: f32,
-    /// Voxels pulled per tick; fractions carry over.
+    /// Voxels pulled or blown per tick; fractions carry over.
     vacuum_per_tick: f32,
+    vacuum_eject_offset: f32,
     backpack: u32,
     explosion_radius: f32,
-    dump_radius: i32,
-    dump_per_tick: usize,
-    blob_radius: i32,
+    dynamite_hand: f32,
+    dynamite_fuse_ticks: u32,
 }
 
 /// Player inventory, active tool and build settings.
@@ -127,14 +149,18 @@ pub struct Toolbelt {
     pub backpack: BTreeMap<MaterialId, u32>,
     /// Player rotation applied on top of the gravity-aligned default, machine-local.
     pub adjust: Quat,
-    /// First end of the belt being laid, set by the first click.
-    pub belt_start: Option<BeltEnd>,
+    /// First block of the row being dragged out, set when the build button goes down.
+    pub line_start: Option<LineStart>,
     pub elevator_height_m: f32,
     hand_drill: Miner,
     sizes: Sizes,
     /// Voxel edge, metres.
     voxel_m: f32,
     vacuum_carry: f32,
+    /// Grains blown so far; seeds the spread of the stream.
+    blown: u32,
+    /// Sticks thrown and not yet blown up.
+    pub dynamites: Vec<Dynamite>,
     cooldown: u32,
     voxel_size_m: f32,
     /// Latest notable event for the HUD.
@@ -157,7 +183,7 @@ impl Toolbelt {
             tool: Tool::HandDrill,
             backpack: BTreeMap::new(),
             adjust: Quat::IDENTITY,
-            belt_start: None,
+            line_start: None,
             elevator_height_m: MachineKind::Elevator.default_length_m(),
             hand_drill: Miner::new(per_voxel(HAND_DRILL_POWER_M3), HAND_DRILL_MAX_HARDNESS),
             sizes: Sizes {
@@ -168,14 +194,16 @@ impl Toolbelt {
                 vacuum_pile_depth: VACUUM_PILE_DEPTH_M / voxel_size_m,
                 vacuum_grain_speed: VACUUM_GRAIN_SPEED_M_S / voxel_size_m / SIM_HZ,
                 vacuum_per_tick: per_voxel(VACUUM_M3) / SIM_HZ,
+                vacuum_eject_offset: VACUUM_EJECT_OFFSET_M / voxel_size_m,
                 backpack: per_voxel(BACKPACK_M3) as u32,
                 explosion_radius: EXPLOSION_RADIUS_M / voxel_size_m,
-                dump_radius: vox(DUMP_RADIUS_M),
-                dump_per_tick: (per_voxel(DUMP_M3) / SIM_HZ).max(1.0) as usize,
-                blob_radius: vox(BLOB_RADIUS_M),
+                dynamite_hand: DYNAMITE_HAND_M / voxel_size_m,
+                dynamite_fuse_ticks: (DYNAMITE_FUSE_S * SIM_HZ) as u32,
             },
             voxel_m: voxel_size_m,
             vacuum_carry: 0.0,
+            blown: 0,
+            dynamites: Vec::new(),
             cooldown: 0,
             voxel_size_m,
             message: None,
@@ -190,12 +218,26 @@ impl Toolbelt {
         self.sizes.backpack
     }
 
-    /// Mouse-wheel adjustment of the current build size, in half-metre steps.
-    pub fn adjust_length(&mut self, delta: i32) {
-        let d = delta as f32 * 0.5;
-        if self.tool == Tool::Build(MachineKind::Elevator) {
-            self.elevator_height_m = (self.elevator_height_m + d).clamp(1.0, 32.0);
+    /// Selects the hotbar neighbour `steps` slots away (mouse wheel).
+    pub fn cycle(&mut self, steps: i32) {
+        self.tool = self.tool.cycled(steps);
+    }
+
+    /// Ctrl + wheel while building: elevator height in half-metre steps, otherwise yaw.
+    pub fn adjust_build(&mut self, delta: i32, fine: bool) {
+        match self.tool {
+            Tool::Build(MachineKind::Elevator) => {
+                let d = delta as f32 * 0.5;
+                self.elevator_height_m = (self.elevator_height_m + d).clamp(1.0, 32.0);
+            }
+            Tool::Build(_) => self.rotate(RotateAxis::Yaw, delta as f32, fine),
+            _ => {}
         }
+    }
+
+    /// Fraction of the backpack in use, 0..1.
+    pub fn backpack_fill(&self) -> f32 {
+        self.backpack_total() as f32 / self.sizes.backpack.max(1) as f32
     }
 
     /// Rotates the build ghost about one of its own axes by one step.
@@ -215,41 +257,56 @@ impl Toolbelt {
         Vec3::new(yaw, pitch, roll) * (180.0 / std::f32::consts::PI)
     }
 
-    /// Belt end under the crosshair: a free machine port within snap range (outputs for the
-    /// start, inputs for the end), otherwise the ride point above the aimed ground voxel.
-    pub fn belt_end(&self, world: &World, machines: &MachineSystem, hit: &RayHit, start: bool) -> BeltEnd {
-        if let Some(port) = machines.snap_port(hit.point, start) {
-            return BeltEnd { position: port.position, machine: Some(port.machine) };
+    /// Row the build tool would make now: from the dragged-out first block towards the
+    /// crosshair, or the single block under the crosshair.
+    pub fn build_line(&self, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<LineSpec> {
+        let Tool::Build(kind) = self.tool else { return None };
+        let start = match self.line_start {
+            Some(start) if start.kind == kind => start,
+            _ => {
+                let (origin, rotation) = aim_block(world, machines, hit, eye, look, self.adjust);
+                LineStart { kind, origin, rotation }
+            }
+        };
+        let mut spec = line_to(start, self.elevator_height_m, eye, look);
+        if self.line_start.is_none() {
+            spec.count = 1;
         }
-        let ride = world.up_at(hit.point) * (BELT_FLOOR_HEIGHT_M / self.voxel_m);
-        BeltEnd { position: hit.point + ride, machine: None }
+        Some(spec)
     }
 
-    /// Placement the current build tool would make at a ray hit. Buildings stand at the exact
-    /// aimed point, up along local gravity, then the player's rotation; aiming at an existing
-    /// building snaps to its block grid and orientation instead. Belts run from the first click
-    /// to the crosshair.
-    pub fn placement(&self, world: &World, machines: &MachineSystem, hit: &RayHit, look: Vec3) -> Option<Placement> {
-        let Tool::Build(kind) = self.tool else { return None };
-        if kind == MachineKind::Conveyor {
-            let start = self.belt_start?;
-            let end = self.belt_end(world, machines, hit, false);
-            return Some(Placement::belt(BeltSpec {
-                start: start.position,
-                end: end.position,
-                source: start.machine,
-                sink: end.machine,
-            }));
+    /// Build tool for one tick: the button going down picks the first block, releasing it
+    /// builds the row; RMB cancels the drag.
+    #[allow(clippy::too_many_arguments)]
+    fn build(&mut self, world: &mut World, machines: &mut MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, input: ToolInput, kind: MachineKind) {
+        if self.line_start.is_some_and(|start| start.kind != kind) {
+            self.line_start = None;
         }
-        let (origin, base) = match machines.snap_to_building(hit.cell, hit.point) {
-            Some(snapped) => snapped,
-            None => (hit.point, gravity_rotation(world.up_at(hit.point), look, ROTATE_STEP_DEG.to_radians())),
+        if input.secondary_pressed && self.line_start.take().is_some() {
+            self.message = Some("Row cancelled".into());
+            return;
+        }
+        if input.primary_pressed && self.line_start.is_none() {
+            let (origin, rotation) = aim_block(world, machines, hit, eye, look, self.adjust);
+            self.line_start = Some(LineStart { kind, origin, rotation });
+        }
+        if input.primary || self.line_start.is_none() {
+            return;
+        }
+        let Some(spec) = self.build_line(world, machines, hit, eye, look) else { return };
+        self.line_start = None;
+        let (built, refused) = machines.place_line(world, &spec);
+        let why = |e: PlaceError| match e {
+            PlaceError::OutOfWorld => "outside the build limit",
+            PlaceError::Overlap => "overlaps a building",
         };
-        let mut placement = Placement::new(kind, origin, base * self.adjust);
-        if kind == MachineKind::Elevator {
-            placement.length_m = self.elevator_height_m;
-        }
-        Some(placement)
+        let name = kind.display_name();
+        self.message = Some(match (built.len(), refused) {
+            (0, Some(e)) => format!("Cannot build here: {}", why(e)),
+            (1, None) => format!("Built {name}"),
+            (n, None) => format!("Built {n} x {name}"),
+            (n, Some(e)) => format!("Built {n} x {name}; the rest {}", why(e)),
+        });
     }
 
     /// Applies the active tool for one simulation tick (`dt` seconds).
@@ -265,13 +322,34 @@ impl Toolbelt {
         dt: f32,
     ) {
         self.cooldown = self.cooldown.saturating_sub(1);
-        if self.tool == Tool::Vacuum {
-            if input.primary {
-                self.vacuum(world, eye, look);
-            } else {
-                self.vacuum_carry = 0.0;
+        // Thrown sticks burn down whatever the player holds now.
+        self.step_dynamite(world, dt);
+        if !matches!(self.tool, Tool::Build(_)) {
+            self.line_start = None;
+        }
+        match self.tool {
+            Tool::Vacuum => {
+                if input.primary {
+                    self.vacuum(world, eye, look);
+                } else if input.secondary {
+                    self.blow(world, eye, look);
+                } else {
+                    self.vacuum_carry = 0.0;
+                }
+                return;
             }
-            return;
+            Tool::Dynamite => {
+                if input.primary_pressed && self.cooldown == 0 {
+                    self.throw_dynamite(world, eye, look);
+                }
+                return;
+            }
+            // Building needs no hit: blocks can go up in the air.
+            Tool::Build(kind) => {
+                self.build(world, machines, hit.as_ref(), eye, look, input, kind);
+                return;
+            }
+            _ => {}
         }
         let Some(hit) = hit else { return };
         match self.tool {
@@ -283,55 +361,7 @@ impl Toolbelt {
                     }
                 }
             }
-            Tool::Vacuum => {}
-            Tool::Explosive => {
-                if input.primary_pressed && self.cooldown == 0 {
-                    let n = explode(world, hit.cell, self.sizes.explosion_radius, EXPLOSIVE_MAX_HARDNESS);
-                    self.message = Some(format!("Blast shattered {n} voxels"));
-                    self.cooldown = COOLDOWN_TICKS;
-                }
-            }
-            Tool::Dump => {
-                if input.primary {
-                    self.dump(world, hit.cell + hit.normal);
-                }
-                if input.secondary && self.cooldown == 0 {
-                    if let Some(regolith) = world.materials().id("regolith") {
-                        let r = self.sizes.blob_radius;
-                        spawn_blob(world, hit.cell + hit.normal * (r + 2), r, regolith);
-                    }
-                    self.cooldown = COOLDOWN_TICKS;
-                }
-            }
-            Tool::Build(kind) => {
-                if kind == MachineKind::Conveyor && input.secondary_pressed && self.belt_start.take().is_some() {
-                    self.message = Some("Belt cancelled".into());
-                }
-                if !input.primary_pressed {
-                    return;
-                }
-                if kind == MachineKind::Conveyor && self.belt_start.is_none() {
-                    let start = self.belt_end(world, machines, &hit, true);
-                    self.message = Some(if start.machine.is_some() { "Belt start snapped to output port" } else { "Belt start set" }.into());
-                    self.belt_start = Some(start);
-                    return;
-                }
-                if let Some(placement) = self.placement(world, machines, &hit, look) {
-                    let result = machines.place(world, placement);
-                    if result.is_ok() && kind == MachineKind::Conveyor {
-                        self.belt_start = None;
-                    }
-                    self.message = Some(match result {
-                        Ok(_) if placement.belt.is_some_and(|b| b.sink.is_none()) => {
-                            "Belt built; its end is open, items will spill off it".to_string()
-                        }
-                        Ok(_) => format!("Built {}", placement.kind.display_name()),
-                        Err(PlaceError::OutOfWorld) => "Outside the build limit".to_string(),
-                        Err(PlaceError::Overlap) => "Overlaps another machine".to_string(),
-                        Err(PlaceError::Length) => "Belt must be 0.5-40 m long".to_string(),
-                    });
-                }
-            }
+            Tool::Vacuum | Tool::Dynamite | Tool::Build(_) => {}
             Tool::Remove => {
                 if input.primary_pressed && machines.remove_at(world, hit.cell) {
                     self.message = Some("Machine removed".into());
@@ -427,7 +457,7 @@ impl Toolbelt {
         let mut taken = 0;
         for (_, cell, m) in candidates {
             if self.backpack_total() >= self.sizes.backpack {
-                self.message = Some("Backpack full: sell [V] or dump it".into());
+                self.message = Some("Backpack full: sell [V] or blow it out [RMB]".into());
                 break;
             }
             world.set(cell, AIR);
@@ -440,29 +470,113 @@ impl Toolbelt {
         self.vacuum_carry = (self.vacuum_carry - taken as f32).min(1.0);
     }
 
-    /// Pours backpack contents into empty cells around `at`; the automaton spreads them.
-    fn dump(&mut self, world: &mut World, at: IVec3) {
-        let r = self.sizes.dump_radius;
-        let mut poured = 0;
-        for z in -r..=r {
-            for y in -r..=r {
-                for x in -r..=r {
-                    let o = IVec3::new(x, y, z);
-                    if o.length_squared() > r * r || world.get(at + o) != AIR {
-                        continue;
-                    }
-                    let Some((&m, count)) = self.backpack.iter_mut().next() else { return };
-                    *count -= 1;
-                    if *count == 0 {
-                        self.backpack.remove(&m);
-                    }
-                    world.set(at + o, m);
-                    poured += 1;
-                    if poured >= self.sizes.dump_per_tick {
-                        return;
-                    }
-                }
+    /// Blows backpack contents out of the nozzle along `look` as flying grains, at the intake
+    /// rate. Nothing is created: every grain leaves the backpack, and it lands as rubble where
+    /// the debris flight ends. A nozzle pressed into rock blows nothing.
+    fn blow(&mut self, world: &mut World, eye: Vec3, look: Vec3) {
+        let look = look.normalize_or_zero();
+        let nozzle = (eye + look * self.sizes.vacuum_eject_offset).floor().as_ivec3();
+        if look == Vec3::ZERO || world.get(nozzle) != AIR || self.backpack.is_empty() {
+            self.vacuum_carry = 0.0;
+            return;
+        }
+        self.vacuum_carry += self.sizes.vacuum_per_tick;
+        let side = look.any_orthonormal_vector();
+        let side2 = look.cross(side);
+        let mut blown = 0;
+        while blown < self.vacuum_carry as usize {
+            let Some((&m, count)) = self.backpack.iter_mut().next() else { break };
+            *count -= 1;
+            if *count == 0 {
+                self.backpack.remove(&m);
             }
+            // Golden-angle disc: an even, deterministic spread without a random generator. Grains
+            // leave across the nozzle mouth, not from one cell, so the stream does not land on one spot.
+            let k = self.blown as f32;
+            let angle = k * 2.399_963;
+            let r = ((k * 0.618_034).fract()).sqrt();
+            let radial = side * angle.cos() + side2 * angle.sin();
+            let dir = (look + radial * (r * VACUUM_EJECT_SPREAD)).normalize();
+            let mouth = (nozzle.as_vec3() + Vec3::splat(0.5) + radial * (r * self.sizes.vacuum_nozzle * 0.5)).floor().as_ivec3();
+            let from = if world.get(mouth) == AIR { mouth } else { nozzle };
+            world.launch_grain(from, m, dir * VACUUM_EJECT_SPEED_M_S);
+            self.blown = self.blown.wrapping_add(1);
+            blown += 1;
+        }
+        self.vacuum_carry -= blown as f32;
+    }
+
+    /// Throws a stick from the hand along `look`. Facing a wall at point-blank range drops it at
+    /// the eye instead, so it never starts inside rock.
+    fn throw_dynamite(&mut self, world: &World, eye: Vec3, look: Vec3) {
+        if self.dynamites.len() >= DYNAMITE_MAX {
+            self.message = Some(format!("{DYNAMITE_MAX} sticks are already burning"));
+            return;
+        }
+        let look = look.normalize_or(world.up_at(eye));
+        let hand = eye + look * self.sizes.dynamite_hand;
+        let position = if world.get(hand.floor().as_ivec3()) == AIR { hand } else { eye };
+        // A slight upward lob, like an underarm throw.
+        let up = world.up_at(eye);
+        let velocity = (look + up * 0.25).normalize() * (DYNAMITE_THROW_M_S / self.voxel_m);
+        self.dynamites.push(Dynamite {
+            position,
+            velocity,
+            rotation: Quat::from_rotation_arc(Vec3::Y, look),
+            spin: look.cross(up).normalize_or(Vec3::X) * 9.0,
+            fuse: self.sizes.dynamite_fuse_ticks,
+            stuck: false,
+        });
+        self.cooldown = COOLDOWN_TICKS;
+    }
+
+    /// Moves thrown sticks one tick and blows up those whose fuse ran out.
+    fn step_dynamite(&mut self, world: &mut World, dt: f32) {
+        if self.dynamites.is_empty() {
+            return;
+        }
+        let voxel_m = self.voxel_m;
+        let mut blasts = Vec::new();
+        self.dynamites.retain_mut(|d| {
+            d.fuse = d.fuse.saturating_sub(1);
+            if d.fuse == 0 {
+                blasts.push(d.position.floor().as_ivec3());
+                return false;
+            }
+            let g = world.gravity_at(d.position);
+            if d.stuck {
+                // Resting on something; falls again once the ground below is dug or blasted away.
+                let below = (d.position + g.normalize_or_zero()).floor().as_ivec3();
+                if world.get(below) != AIR {
+                    return true;
+                }
+                d.stuck = false;
+            }
+            d.velocity += g / voxel_m * dt;
+            let travel = d.velocity * dt;
+            let steps = (travel.length() / 0.5).ceil().max(1.0) as u32;
+            let sub = travel / steps as f32;
+            for _ in 0..steps {
+                let next = d.position + sub;
+                let cell = next.floor().as_ivec3();
+                if !world.in_bounds(cell) {
+                    return false;
+                }
+                if world.get(cell) != AIR {
+                    d.stuck = true;
+                    d.velocity = Vec3::ZERO;
+                    break;
+                }
+                d.position = next;
+            }
+            if !d.stuck {
+                d.rotation = (Quat::from_scaled_axis(d.spin * dt) * d.rotation).normalize();
+            }
+            true
+        });
+        for cell in blasts {
+            let n = explode(world, cell, self.sizes.explosion_radius, EXPLOSIVE_MAX_HARDNESS);
+            self.message = Some(format!("Dynamite shattered {n} voxels"));
         }
     }
 
@@ -494,5 +608,125 @@ pub fn spawn_blob(world: &mut World, center: IVec3, radius: i32, material: Mater
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vi_world::test_util::moon_world;
+
+    use super::*;
+
+    /// Eye a metre above the surface along +Y, and the down direction there.
+    fn stand(world: &World) -> (Vec3, Vec3) {
+        let r = world.generator().surface_radius(Vec3::Y) + 1.0 / vi_core::units::WORLD_VOXEL_SIZE_M;
+        let eye = world.center() + Vec3::Y * r;
+        (eye, -world.up_at(eye))
+    }
+
+    fn blow(primary: bool, secondary: bool) -> ToolInput {
+        ToolInput { primary, secondary, ..Default::default() }
+    }
+
+    #[test]
+    fn blowing_moves_backpack_into_flying_grains_without_creating_matter() {
+        let mut world = moon_world(1200);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let regolith = world.materials().require("regolith").unwrap();
+        let (eye, _) = stand(&world);
+        let level = world.up_at(eye).any_orthonormal_vector();
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Vacuum;
+        tools.backpack.insert(regolith, 1000);
+        for _ in 0..3 {
+            tools.apply(&mut world, &mut machines, None, eye, level, blow(false, true), 1.0 / SIM_HZ);
+        }
+        let left = tools.backpack_total() as usize;
+        assert!(left < 1000, "nothing was blown");
+        assert_eq!(left + world.grain_count(), 1000);
+        // Empty backpack: holding RMB does nothing.
+        tools.backpack.clear();
+        let flying = world.grain_count();
+        tools.apply(&mut world, &mut machines, None, eye, level, blow(false, true), 1.0 / SIM_HZ);
+        assert_eq!(world.grain_count(), flying);
+    }
+
+    #[test]
+    fn thrown_dynamite_lands_and_blows_up_after_its_fuse() {
+        let mut world = moon_world(1200);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let (eye, down) = stand(&world);
+        let look = (down + down.any_orthonormal_vector()).normalize();
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Dynamite;
+        let throw = ToolInput { primary: true, primary_pressed: true, ..Default::default() };
+        tools.apply(&mut world, &mut machines, None, eye, look, throw, 1.0 / SIM_HZ);
+        assert_eq!(tools.dynamites.len(), 1);
+        let fuse = tools.sizes.dynamite_fuse_ticks;
+        let mut landed = false;
+        for _ in 0..fuse {
+            tools.apply(&mut world, &mut machines, None, eye, look, ToolInput::default(), 1.0 / SIM_HZ);
+            landed |= tools.dynamites.first().is_some_and(|d| d.stuck);
+        }
+        assert!(landed, "stick never came to rest");
+        assert!(tools.dynamites.is_empty(), "stick did not blow up");
+        let message = tools.message.clone().unwrap_or_default();
+        assert!(message.starts_with("Dynamite shattered") && !message.contains(" 0 "), "{message}");
+    }
+
+    #[test]
+    fn wheel_cycles_through_the_hotbar_and_wraps() {
+        assert_eq!(Tool::HandDrill.cycled(1), Tool::Vacuum);
+        assert_eq!(Tool::HandDrill.cycled(-1), Tool::Remove);
+        assert_eq!(Tool::Remove.cycled(1), Tool::HandDrill);
+        assert_eq!(Tool::Vacuum.cycled(Tool::HOTBAR.len() as i32), Tool::Vacuum);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use vi_world::test_util::moon_world;
+
+    use super::*;
+
+    /// Load of a continuous vacuum stream: 20 s of blowing with debris and the granular automaton.
+    /// `cargo test --release -p vi_game --bin voxel-industry blow_load -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn blow_load() {
+        let mut world = moon_world(1200);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let regolith = world.materials().require("regolith").unwrap();
+        let r = world.generator().surface_radius(Vec3::Y) + 60.0;
+        let eye = world.center() + Vec3::Y * r;
+        let look = (world.up_at(eye).any_orthonormal_vector() + world.up_at(eye) * 0.3).normalize();
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Vacuum;
+        tools.backpack.insert(regolith, 1_000_000);
+        let input = ToolInput { secondary: true, ..Default::default() };
+        let mut times = Vec::new();
+        let mut peak = 0;
+        let start = tools.backpack_total();
+        let mut sim = vi_sim::GranularSim::new(&world);
+        let mut sim_ms = Vec::new();
+        for _ in 0..600 {
+            let t = std::time::Instant::now();
+            world.advance_flights();
+            tools.apply(&mut world, &mut machines, None, eye, look, input, 1.0 / SIM_HZ);
+            world.step_debris(1.0 / SIM_HZ);
+            times.push(t.elapsed().as_secs_f32() * 1000.0);
+            let t = std::time::Instant::now();
+            sim.step_budgeted_with_obstacles(&mut world, eye, vi_sim::SimBudget::default(), &[]);
+            sim_ms.push(t.elapsed().as_secs_f32() * 1000.0);
+            peak = peak.max(world.grain_count());
+        }
+        times.sort_by(f32::total_cmp);
+        sim_ms.sort_by(f32::total_cmp);
+        eprintln!("granular sim: p50 {:.2} ms p99 {:.2} ms max {:.2} ms (default budget)", sim_ms[300], sim_ms[594], sim_ms[599]);
+        let p = |q: f32| times[((times.len() - 1) as f32 * q) as usize];
+        let s = world.debris_stats();
+        eprintln!("blow 20 s: tick p50 {:.2} ms p99 {:.2} ms max {:.2} ms | blown {} grains ({:.1} m3), peak in flight {}, landed {}, lost {}, escaped {}",
+            p(0.5), p(0.99), p(1.0), start - tools.backpack_total(),
+            (start - tools.backpack_total()) as f32 * 0.025f32.powi(3), peak, s.landed, s.lost, s.escaped);
     }
 }

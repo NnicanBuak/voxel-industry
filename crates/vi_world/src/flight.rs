@@ -72,6 +72,33 @@ impl World {
         self.flights_version += 1;
     }
 
+    /// Like [`Self::fly`], but the grid already holds the voxel at `to`: that cell is hidden
+    /// until the cube arrives (machines throwing matter into their output ports).
+    pub fn fly_into(&mut self, from: Vec3, to: IVec3, material: MaterialId, duration: u16) {
+        self.flights.push(Flight {
+            from,
+            to: to.as_vec3(),
+            material,
+            age: 0,
+            duration: duration.max(1),
+            hides_destination: true,
+        });
+        self.flights_version += 1;
+    }
+
+    /// A voxel taken out of the grid at `from` flying to a free point `to` (into a machine).
+    pub fn fly_to(&mut self, from: IVec3, to: Vec3, material: MaterialId, duration: u16) {
+        self.flights.push(Flight {
+            from: from.as_vec3(),
+            to,
+            material,
+            age: 0,
+            duration: duration.max(1),
+            hides_destination: false,
+        });
+        self.flights_version += 1;
+    }
+
     /// Ages every flight by one tick and drops the ones that arrived. Call once at the start of
     /// every tick.
     pub fn advance_flights(&mut self) {

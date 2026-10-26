@@ -1336,7 +1336,7 @@ fn create_height_texture(
 fn material_render_flag(material: &vi_core::Material) -> f32 {
     if material.invisible && material.id != vi_core::AIR {
         2.0
-    } else if material.name == "glow" {
+    } else if material.name == "glow" || material.name == "spark" {
         1.0
     } else if matches!(
         material.state,

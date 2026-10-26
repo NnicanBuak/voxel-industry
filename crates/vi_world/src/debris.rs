@@ -19,6 +19,12 @@ use crate::World;
 const MAX_SUBSTEP: f32 = 0.5;
 /// How far above the impact point a grain looks for room to settle, voxels.
 const SETTLE_REACH: i32 = 6;
+/// Rings of neighbouring columns tried when the impact column is full, voxels.
+const SETTLE_SPREAD: i32 = 4;
+/// Ticks a grain with no room to settle waits in place for the automaton to spread the pile
+/// before it is given up as lost.
+const MAX_SETTLE_WAIT: u16 = 90;
+const SETTLE_RETRY_TICKS: u16 = 6;
 /// Edge of the cells that share one evaluation of the slowly varying gravity, voxels.
 const FIELD_CELL_SHIFT: i32 = 6;
 /// Edge of the cells that merge grains into one cargo entry, voxels.
@@ -32,6 +38,8 @@ pub(crate) struct Grain {
     vel: Vec3,
     /// Granular material the grain turns back into.
     material: MaterialId,
+    /// Ticks spent waiting for room to settle.
+    waited: u16,
 }
 
 /// Counters for the HUD and tests.
@@ -41,7 +49,7 @@ pub struct DebrisStats {
     pub landed: u64,
     /// Grains that left the world box and with it the moon's gravity.
     pub escaped: u64,
-    /// Grains that found no room to settle.
+    /// Grains that found no room to settle even after waiting.
     pub lost: u64,
 }
 
@@ -59,7 +67,7 @@ impl World {
     /// ground). The caller has already emptied the cell, so the grain's mass is cargo.
     pub fn launch_grain(&mut self, cell: IVec3, material: MaterialId, velocity: Vec3) {
         let voxel_m = self.body.voxel_m();
-        self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material });
+        self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0 });
         self.debris_stats.flying = self.grains.len();
     }
 
@@ -132,9 +140,17 @@ impl World {
                     trail.push((before, grain.pos, grain.material));
                     flying.push(grain);
                 }
+                // A waiting grain retries only every few ticks: the search is the costly part,
+                // and the pile needs a few automaton steps to make room anyway.
+                Fate::Land if grain.waited % SETTLE_RETRY_TICKS != 0 && grain.waited < MAX_SETTLE_WAIT => {
+                    flying.push(Grain { vel: Vec3::ZERO, waited: grain.waited + 1, ..grain });
+                }
                 Fate::Land => {
                     if self.settle(&grain) {
                         stats.landed += 1;
+                    } else if grain.waited < MAX_SETTLE_WAIT {
+                        // Rests at its last free point and tries again next tick.
+                        flying.push(Grain { vel: Vec3::ZERO, waited: grain.waited + 1, ..grain });
                     } else {
                         stats.lost += 1;
                     }
@@ -179,12 +195,26 @@ impl World {
     }
 
     /// Puts the grain back into the pile at the last free cell of its path, or just above it.
+    /// A dense stream lands hundreds of grains on one spot within a tick, before the automaton
+    /// spreads the pile, so when that column is full the neighbouring columns take the grain.
     fn settle(&mut self, grain: &Grain) -> bool {
         let up = self.up_at(grain.pos);
-        for k in 0..=SETTLE_REACH {
-            let cell = (grain.pos + up * k as f32).floor().as_ivec3();
-            if self.get(cell) == AIR {
-                return self.set(cell, grain.material);
+        let side = up.any_orthonormal_vector();
+        let side2 = up.cross(side);
+        for ring in 0..=SETTLE_SPREAD {
+            for a in -ring..=ring {
+                for b in -ring..=ring {
+                    if a.abs().max(b.abs()) != ring {
+                        continue;
+                    }
+                    let base = grain.pos + side * a as f32 + side2 * b as f32;
+                    for k in 0..=SETTLE_REACH {
+                        let cell = (base + up * k as f32).floor().as_ivec3();
+                        if self.get(cell) == AIR {
+                            return self.set(cell, grain.material);
+                        }
+                    }
+                }
             }
         }
         false

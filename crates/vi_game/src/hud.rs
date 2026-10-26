@@ -234,11 +234,7 @@ pub fn draw(
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (i, &tool) in Tool::HOTBAR.iter().enumerate() {
-                    let key = match i {
-                        0..=8 => (i + 1).to_string(),
-                        9 => "0".to_string(),
-                        _ => "-".to_string(),
-                    };
+                    let key = (i + 1) % 10;
                     let text = format!("{key} {}", tool.label());
                     if ui.add(egui::Button::new(text).selected(game.tools.tool == tool)).clicked() {
                         actions.select_tool = Some(tool);
@@ -247,25 +243,21 @@ pub fn draw(
             });
             let hint = match game.tools.tool {
                 Tool::HandDrill => "LMB: break rock into rubble".to_string(),
-                Tool::Vacuum => "Hold LMB: suck loose matter along your view".to_string(),
-                Tool::Explosive => "LMB: blast (shatters rock up to basalt)".to_string(),
-                Tool::Dump => "LMB: pour backpack   RMB: spawn regolith".to_string(),
-                Tool::Build(vi_machines::MachineKind::Conveyor) => match game.tools.belt_start {
-                    None => "LMB: belt start (snaps to output ports)".to_string(),
-                    Some(start) => {
-                        let len = game
-                            .target
-                            .map(|hit| {
-                                let end = game.tools.belt_end(&game.world, &game.machines, &hit, false);
-                                end.position.distance(start.position) * vi_core::units::WORLD_VOXEL_SIZE_M
-                            })
-                            .unwrap_or(0.0);
-                        format!("LMB: belt end (snaps to input ports)   RMB: cancel   length {len:.1} m")
-                    }
-                },
-                Tool::Build(vi_machines::MachineKind::Elevator) => {
-                    format!("LMB: build at pit floor   wheel: height {:.1} m", game.tools.elevator_height_m)
+                Tool::Vacuum => format!(
+                    "Hold LMB: suck loose matter   Hold RMB: blow the backpack out   {:.0}% full",
+                    game.tools.backpack_fill() * 100.0
+                ),
+                Tool::Dynamite => format!(
+                    "LMB: throw a stick (blasts rock up to basalt after the fuse)   burning: {}",
+                    game.tools.dynamites.len()
+                ),
+                Tool::Build(vi_machines::MachineKind::Conveyor) => {
+                    "Hold LMB and drag: a row of belts running the way you drag   RMB: cancel".to_string()
                 }
+                Tool::Build(vi_machines::MachineKind::Elevator) => format!(
+                    "Drag up: an elevator that tall   click: {:.1} m (Ctrl+wheel)   feed its foot, it throws out over the front",
+                    game.tools.elevator_height_m
+                ),
                 Tool::Build(vi_machines::MachineKind::FlyingDrill) => format!(
                     "LMB: build   thruster-held: {:.0}% of a grounded rig at full gravity, but never loses grip",
                     vi_machines::HOVER_DRILL_EFFICIENCY * 100.0
@@ -275,15 +267,15 @@ pub fn draw(
                     vi_machines::GENERATOR_STRENGTH,
                     vi_machines::GENERATOR_RADIUS_M
                 ),
-                Tool::Build(_) => "LMB: build".to_string(),
+                Tool::Build(_) => "LMB: build   hold and drag: a row".to_string(),
                 Tool::Remove => "LMB: remove machine".to_string(),
             };
             ui.label(RichText::new(hint).weak());
-            if matches!(game.tools.tool, Tool::Build(kind) if kind != vi_machines::MachineKind::Conveyor) {
+            if matches!(game.tools.tool, Tool::Build(_)) {
                 let r = game.tools.adjust_degrees();
                 ui.label(
                     RichText::new(format!(
-                        "Rotate: Left/Right yaw {:.0}°   Up/Down pitch {:.0}°   Q/E roll {:.0}°   Shift: 5° steps   G: reset to gravity",
+                        "Rotate: Ctrl+wheel or Left/Right yaw {:.0}°   Up/Down pitch {:.0}°   Q/E roll {:.0}°   Shift: 5° steps   G: reset",
                         r.x, r.y, r.z
                     ))
                     .weak(),
@@ -292,25 +284,19 @@ pub fn draw(
         });
     });
 
-    // Size readout under the crosshair while building; the wheel only resizes the elevator.
+    // Row readout under the crosshair while building.
     if let Tool::Build(kind) = game.tools.tool {
-        let readout = match kind {
-            vi_machines::MachineKind::Conveyor => None,
-            vi_machines::MachineKind::Elevator => Some(format!(
-                "Elevator height {:.1} m   (mouse wheel ±0.5 m)",
-                game.tools.elevator_height_m
-            )),
-            _ => game.preview().map(|b| {
-                let size = b.half_extents * 2.0 * vi_core::units::WORLD_VOXEL_SIZE_M;
-                format!(
-                    "{} {:.1} × {:.1} × {:.1} m   (fixed size)",
-                    kind.display_name(),
-                    size.x,
-                    size.y,
-                    size.z
-                )
-            }),
-        };
+        let readout = game.build_line().map(|line| {
+            let blocks = line.count;
+            match kind {
+                vi_machines::MachineKind::Elevator if line.step.y != 0 && blocks > 1 => {
+                    format!("Elevator {:.1} m", blocks as f32 * vi_machines::BLOCK_M)
+                }
+                _ if blocks > 1 => format!("{} x {blocks}   (release to build)", kind.display_name()),
+                vi_machines::MachineKind::Elevator => format!("Elevator {:.1} m   (Ctrl + wheel ±0.5 m)", game.tools.elevator_height_m),
+                _ => kind.display_name().to_string(),
+            }
+        });
         if let Some(text) = readout {
             egui::Area::new(egui::Id::new("build_size"))
                 .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
@@ -349,7 +335,8 @@ pub fn draw(
                     "Click: capture mouse   Esc: release",
                     "WASD move, Space jump, Shift sprint",
                     "F: fly (Space/Ctrl up/down)",
-                    "1-0, -: tools   wheel: elevator height",
+                    "Wheel or 1-0: switch tool   Ctrl+wheel: elevator height / yaw",
+                    "Vacuum: LMB suck, RMB blow out   Dynamite: LMB throw",
                     "Build rotation: arrows, Q/E (Shift: fine), G reset",
                     "V: sell all   P: pause sim",
                     "M: test, ship 5% of the moon's mass",

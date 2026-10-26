@@ -295,6 +295,16 @@ impl GpuWorld {
         self.grid[root] as usize + (c[0] & 7) + (c[1] & 7) * 8 + (c[2] & 7) * 64
     }
 
+    /// Current GPU entry of a region, without allocating a page for it.
+    fn grid_entry(&self, index: usize) -> u32 {
+        let n = self.dims as usize;
+        let c = [index % n, index / n % n, index / (n * n)];
+        let r = self.dims.div_ceil(8) as usize;
+        let page = self.grid[c[0] / 8 + c[1] / 8 * r + c[2] / 8 * r * r];
+        if page == PROCEDURAL_FLAG { return PROCEDURAL_FLAG; }
+        self.grid[page as usize + (c[0] & 7) + (c[1] & 7) * 8 + (c[2] & 7) * 64]
+    }
+
     fn table_slot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> Option<u32> {
         if let Some(&slot) = self.chunk_slot.get(&index) { return Some(slot); }
         if self.table_alloc.next == self.table_alloc.capacity && self.table_alloc.free.is_empty() { self.grow_tables(device, queue); }
@@ -318,6 +328,10 @@ impl GpuWorld {
                 COARSE_FLAG | slot
             }
             Chunk::Bricked(bricks) => {
+                // NOTE: a coarse proxy's table holds per-chunk silhouette samples, not bricks.
+                // A partial dirty mask after it would keep those samples for every clean chunk
+                // and show 8³ holes (air samples) or blocks, so the whole table is rebuilt.
+                if self.grid_entry(index) & COARSE_FLAG != 0 { self.release_chunk(index); }
                 let was_new = !self.chunk_slot.contains_key(&index);
                 let Some(slot) = self.table_slot(device, queue, index) else { return };
                 let base = slot as usize * BRICKS_PER_CHUNK;
@@ -427,6 +441,32 @@ mod tests {
         // A page clear overlaps its later cell writes; another table is independent.
         let ranges = vec![200..201, 100..612, 613..620, 612..613, 900..910, 110..111];
         assert_eq!(merged_ranges(ranges), vec![100..620, 900..910]);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU device for the mirrored buffers"]
+    fn partial_update_after_coarse_proxy_rebuilds_every_chunk_entry() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::Gpu::default_instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(96);
+        let p = world.center().as_ivec3() + glam::IVec3::Y * 40;
+        let i = world.chunk_index(World::chunk_of(p)).unwrap();
+        let mut gpu_world = GpuWorld::new(&gpu.device, &gpu.queue, &world);
+        world.apply_simulation_updates(vec![(i as u32, u64::MAX, Chunk::Coarse(Box::new([AIR; BRICKS_PER_CHUNK])), true)]);
+        gpu_world.sync(&gpu.device, &gpu.queue, &mut world);
+        world.materialize(i);
+        world.drain_dirty();
+        // Only one chunk is marked dirty, as a simulation edit relative to its own copy would be.
+        gpu_world.update_chunk(&gpu.device, &gpu.queue, &world, i, 1);
+        let entry = gpu_world.grid_entry(i);
+        assert_eq!(entry & (COARSE_FLAG | UNIFORM_FLAG | PROCEDURAL_FLAG), 0);
+        let Chunk::Bricked(bricks) = world.chunk(i) else { panic!("expected bricked storage") };
+        let base = entry as usize * BRICKS_PER_CHUNK;
+        for (b, brick) in bricks.iter().enumerate() {
+            match brick_entry(brick) {
+                Ok(uniform) => assert_eq!(gpu_world.tables[base + b], uniform, "chunk {b}"),
+                Err(_) => assert_eq!(gpu_world.tables[base + b] & UNIFORM_FLAG, 0, "chunk {b}"),
+            }
+        }
     }
 
     #[test]

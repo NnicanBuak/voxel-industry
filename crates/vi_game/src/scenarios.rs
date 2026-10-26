@@ -5,7 +5,7 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use glam::{IVec3, Quat, Vec3};
 use vi_core::AIR;
-use vi_machines::{explode, gravity_rotation, BeltSpec, MachineKind, Placement};
+use vi_machines::{explode, gravity_rotation, LineSpec, MachineKind, Placement, BLOCK_M};
 use vi_render::Camera;
 
 use crate::game::{Game, SIM_HZ};
@@ -39,26 +39,26 @@ fn place(game: &mut Game, placement: Placement) -> Result<u32> {
     }
 }
 
-/// Lays a belt from `source`'s free output port to the nearest free input port of `sink`, or
-/// to `open_end` (spilling there) when `sink` is `None`.
-fn belt_from(game: &mut Game, source: u32, sink: Option<u32>, open_end: Vec3) -> Result<u32> {
-    let out = game.machines.ports(true).into_iter().find(|p| p.machine == source).context("source has no free output")?;
-    let (end, end_dir) = match sink {
-        Some(sink) => {
-            let input = game
-                .machines
-                .ports(false)
-                .into_iter()
-                .filter(|p| p.machine == sink)
-                .min_by(|a, b| a.position.distance(out.position).total_cmp(&b.position.distance(out.position)))
-                .context("sink has no input")?;
-            (input.position, input.direction)
-        }
-        None => (open_end, Vec3::ZERO),
-    };
-    let _ = end_dir;
-    let spec = BeltSpec { start: out.position, end, source: Some(source), sink };
-    place(game, Placement::belt(spec))
+/// Builds a row of `count` blocks from `origin` along the local axis `step` of `rotation`.
+fn row(game: &mut Game, kind: MachineKind, origin: Vec3, rotation: Quat, step: IVec3, count: usize) -> Result<()> {
+    let spec = LineSpec { kind, origin, rotation, step, count, height_m: kind.default_length_m() };
+    match game.machines.place_line(&mut game.world, &spec) {
+        (_, None) => Ok(()),
+        (built, Some(e)) => bail!("{count} x {kind:?}: only {} built ({e:?})", built.len()),
+    }
+}
+
+/// Origin of the block `blocks` steps along local `axis` from `origin`.
+fn block_from(origin: Vec3, rotation: Quat, axis: Vec3, blocks: f32) -> Vec3 {
+    origin + rotation * axis * (blocks * BLOCK_M / vi_core::units::WORLD_VOXEL_SIZE_M)
+}
+
+/// Belts from the block a machine delivers onto, `count` blocks straight ahead; returns the
+/// block just past the last belt.
+fn belts_from(game: &mut Game, source: u32, count: usize) -> Result<(Vec3, Quat)> {
+    let (start, rot) = game.machines.output_block(source).context("source has no output")?;
+    row(game, MachineKind::Conveyor, start, rot, IVec3::Z, count)?;
+    Ok((block_from(start, rot, Vec3::Z, count as f32), rot))
 }
 
 /// Production lines in a factory of the given scale.
@@ -87,10 +87,10 @@ fn factory_extent(scale: u32) -> (f32, f32) {
 
 /// Stress test: a grid of production lines that never stop moving matter, on two levels.
 /// Lines cycle through four kinds:
-/// 0. ground: drill -> belt -> hopper;
-/// 1. tower: drill -> belt -> 8 m elevator -> elevated belt -> hopper on a raised platform;
-/// 2. cascade: drill -> belt -> elevator -> elevated belt with an open end, raining 8 m down;
-/// 3. spill: drill -> belt with an open end on the ground.
+/// 0. ground: drill -> 8 belts -> hopper;
+/// 1. tower: drill -> 4 belts -> 8 m elevator -> 6 elevated belts -> hopper in the air;
+/// 2. cascade: drill -> 4 belts -> elevator -> 6 elevated belts with an open end, raining 8 m down;
+/// 3. spill: drill -> 8 belts with an open end.
 fn build_factory(game: &mut Game, site: Vec3, scale: u32) -> Result<()> {
     let v = vi_core::units::WORLD_VOXEL_SIZE_M;
     let m = |metres: f32| metres / v;
@@ -130,8 +130,6 @@ fn build_factory(game: &mut Game, site: Vec3, scale: u32) -> Result<()> {
 }
 
 fn build_line(game: &mut Game, base: Vec3, kind: usize) -> Result<()> {
-    let v = vi_core::units::WORLD_VOXEL_SIZE_M;
-    let m = |metres: f32| metres / v;
     let north = game.spawn.frame.north;
     let drill_at = ground_point(game, base);
     let up = game.world.up_at(drill_at);
@@ -139,27 +137,21 @@ fn build_line(game: &mut Game, base: Vec3, kind: usize) -> Result<()> {
     let drill = place(game, Placement::new(MachineKind::Drill, drill_at, rot))?;
     match kind {
         0 => {
-            let hopper = place(game, Placement::new(MachineKind::Hopper, ground_point(game, base + north * m(5.5)), rot))?;
-            belt_from(game, drill, Some(hopper), Vec3::ZERO)?;
+            let (end, rot) = belts_from(game, drill, 8)?;
+            place(game, Placement::new(MachineKind::Hopper, end, rot))?;
         }
         1 | 2 => {
-            let mut lift = Placement::new(MachineKind::Elevator, ground_point(game, base + north * m(4.0)), rot);
+            let (foot, rot) = belts_from(game, drill, 4)?;
+            let mut lift = Placement::new(MachineKind::Elevator, foot, rot);
             lift.length_m = TOWER_M;
             let elevator = place(game, lift)?;
-            belt_from(game, drill, Some(elevator), Vec3::ZERO)?;
-            let top = game.machines.ports(true).into_iter().find(|p| p.machine == elevator).context("elevator output")?;
+            let (end, rot) = belts_from(game, elevator, 6)?;
             if kind == 1 {
-                // Raised platform: hopper floating at the elevator's output level.
-                let pad = top.position + north * m(4.0) - up * m(0.85);
-                let hopper = place(game, Placement::new(MachineKind::Hopper, pad, rot))?;
-                belt_from(game, elevator, Some(hopper), Vec3::ZERO)?;
-            } else {
-                belt_from(game, elevator, None, top.position + north * m(3.0))?;
+                place(game, Placement::new(MachineKind::Hopper, end, rot))?;
             }
         }
         _ => {
-            let end = ground_point(game, base + north * m(5.0)) + up * m(0.9);
-            belt_from(game, drill, None, end)?;
+            belts_from(game, drill, 8)?;
         }
     }
     Ok(())
@@ -236,11 +228,12 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
 
     match name {
         "visual" => {
-            // A single long, rotated belt wall under grazing sunlight. No production load:
-            // this view exposes interpolation seams and self-shadowing on planar faces.
+            // A long row of belt blocks under grazing sunlight. No production load: this view
+            // exposes interpolation seams and self-shadowing on planar faces.
             let start = ground_point(game, site) + up * m(0.7) - east * m(2.0);
-            let end = start + east * m(4.0);
-            place(game, Placement::belt(BeltSpec { start, end, source: None, sink: None }))?;
+            let east_rot = gravity_rotation(up, east, 15f32.to_radians());
+            row(game, MachineKind::Conveyor, start, east_rot, IVec3::Z, 8)?;
+            let end = block_from(start, east_rot, Vec3::Z, 8.0);
             // Simulate a settled, idle structure rather than keeping placement wake flags.
             game.world.drain_wake_bricks();
             let middle = (start + end) * 0.5;
@@ -264,15 +257,15 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             game.camera_override = Some(look_at(c + up * m(5.0) - north * m(7.0), c, up));
         }
         "chain" => {
-            // Drill rig -> belt curving to the side -> hopper.
+            // Drill rig -> belts north, a corner, belts east -> hopper.
             let drill_at = ground_point(game, site);
             let drill = place(game, Placement::new(MachineKind::Drill, drill_at, rot))?;
-            let hopper_at = ground_point(game, drill_at + north * m(6.0) + east * m(3.0));
-            let hopper_rot = gravity_rotation(game.world.up_at(hopper_at), east, 15f32.to_radians());
-            let hopper = place(game, Placement::new(MachineKind::Hopper, hopper_at, hopper_rot))?;
-            belt_from(game, drill, Some(hopper), Vec3::ZERO)?;
+            let (corner, rot) = belts_from(game, drill, 8)?;
+            row(game, MachineKind::Conveyor, corner, rot, IVec3::X, 6)?;
+            let hopper_at = block_from(corner, rot, Vec3::X, 6.0);
+            place(game, Placement::new(MachineKind::Hopper, hopper_at, rot))?;
             let mid = (drill_at + hopper_at) * 0.5;
-            game.camera_override = Some(look_at(mid + up * m(5.0) - east * m(4.0) - north * m(4.0), mid, up));
+            game.camera_override = Some(look_at(mid + up * m(3.0) - east * m(3.5) - north * m(1.5), mid, up));
         }
         "pit" => {
             // Sandustry-style quarry: rubble at the bottom is lifted out by an elevator, then a
@@ -304,9 +297,8 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             let mut lift = Placement::new(MachineKind::Elevator, floor, rot);
             lift.length_m = depth + 0.5;
             let elevator = place(game, lift)?;
-            let hopper_at = ground_point(game, rim.as_vec3() + north * m(9.0));
-            let hopper = place(game, Placement::new(MachineKind::Hopper, hopper_at, rot))?;
-            belt_from(game, elevator, Some(hopper), Vec3::ZERO)?;
+            let (end, rot) = belts_from(game, elevator, 16)?;
+            place(game, Placement::new(MachineKind::Hopper, end, rot))?;
             let focus = rim.as_vec3() + north * m(3.0) - up * m(2.0);
             game.camera_override = Some(look_at(focus + up * m(9.0) + east * m(10.0) - north * m(6.0), focus, up));
         }

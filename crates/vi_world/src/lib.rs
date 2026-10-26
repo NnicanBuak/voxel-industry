@@ -10,11 +10,11 @@ mod world;
 mod archive;
 
 pub use debris::DebrisStats;
-pub use chunk::{Brick, Chunk, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_VOLUME, CHUNK_SIZE};
+pub use chunk::{voxel_index, Brick, Chunk, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_VOLUME, CHUNK_SIZE};
 pub use flight::{Flight, MAX_MOVE_FLIGHTS};
 pub use generator::Generator;
 pub use raycast::{raycast, RayHit};
-pub use world::{GenStats, World, FACE_NEIGHBORS};
+pub use world::{BrickView, GenStats, World, FACE_NEIGHBORS};
 
 /// Helpers for tests in this and downstream crates.
 pub mod test_util {
@@ -107,6 +107,52 @@ mod tests {
         world.protect_simulation(&[]);
         world.stream_visible(&[], Vec3::ZERO);
         assert!(matches!(world.chunk(i), Chunk::Procedural));
+    }
+
+    #[test]
+    fn simulation_update_over_coarse_proxy_uploads_every_chunk() {
+        let mut sim = small_world(96);
+        let mut view = sim.simulation_snapshot();
+        let p = sim.center().as_ivec3() + IVec3::Y * 40;
+        let i = sim.chunk_index(World::chunk_of(p)).unwrap();
+        sim.materialize(i);
+        view.apply_simulation_updates(sim.drain_simulation_updates());
+        view.drain_dirty();
+        // The render copy archives the cold edit into a coarse proxy.
+        view.mark_modified(i);
+        for _ in 0..241 { view.stream_visible(&[], Vec3::ZERO); }
+        assert!(matches!(view.chunk(i), Chunk::Coarse(_)));
+        view.drain_dirty();
+        sim.set(p, AIR);
+        let updates = sim.drain_simulation_updates();
+        assert!(updates.iter().any(|(c, mask, _, _)| *c as usize == i && mask.count_ones() == 1));
+        view.apply_simulation_updates(updates);
+        let dirty = view.drain_dirty();
+        assert_eq!(dirty.iter().find(|(c, _)| *c as usize == i).map(|d| d.1), Some(u64::MAX));
+    }
+
+    #[test]
+    fn coarse_proxy_keeps_half_filled_chunks_solid() {
+        let mut world = small_world(96);
+        let p = world.center().as_ivec3() + IVec3::Y * 40;
+        let i = world.chunk_index(World::chunk_of(p)).unwrap();
+        world.materialize(i);
+        let base = World::chunk_of(p) * 32;
+        let stone = world.get(p);
+        assert_ne!(stone, AIR);
+        // First 8³ chunk: exactly the lower half solid, so its centre voxel (y = 4) is air.
+        for z in 0..8 {
+            for y in 0..8 {
+                for x in 0..8 {
+                    world.set(base + IVec3::new(x, y, z), if y < 4 { stone } else { AIR });
+                }
+            }
+        }
+        world.drain_wake_bricks();
+        for _ in 0..241 { world.stream_visible(&[], Vec3::ZERO); }
+        let Chunk::Coarse(coarse) = world.chunk(i) else { panic!("expected a coarse proxy") };
+        // The centre sample (y = 4) is air, but half of the chunk is solid.
+        assert_eq!(coarse[0], stone);
     }
 
     #[test]

@@ -12,6 +12,8 @@ use vi_physics::Player;
 use vi_render::ObjectInstance;
 use vi_world::World;
 
+use crate::tool_model::{Basis, HeldTool, ToolPalette};
+
 /// Edge of the seam grid drawn on suit faces, voxels (10 cm), which gives the voxel-art look.
 const SEAM: f32 = 4.0;
 /// Seam grid for small parts, which would otherwise be cut up by it.
@@ -25,6 +27,7 @@ pub struct PlayerModel {
     sole: u32,
     accent: u32,
     light: u32,
+    tools: ToolPalette,
 }
 
 /// Animation inputs besides the player itself.
@@ -34,6 +37,8 @@ pub struct ModelPose {
     pub time: f32,
     /// 0..1 blend towards the tool-use arm pose.
     pub work: f32,
+    /// Tool in the right hand.
+    pub held: Option<HeldTool>,
 }
 
 /// Top and bottom edge of the chest front, body-local metres (x right, y up, z forward).
@@ -76,6 +81,7 @@ impl PlayerModel {
             sole,
             accent: id("player_accent", suit),
             light: id("glow", suit),
+            tools: ToolPalette::new(materials),
         }
     }
 
@@ -137,7 +143,7 @@ impl PlayerModel {
     }
 
     /// Both arms: shoulder, elbow and wrist follow the walk cycle, a slow breathing sway and the
-    /// tool-use pose, in which the hands push forward and tremble.
+    /// tool-use pose, in which the hands push forward and tremble. The right hand holds the tool.
     fn arms(&self, out: &mut Vec<ObjectInstance>, f: &Frame, player: &Player, pose: ModelPose) {
         let stride = player.walk_phase.sin() * player.walk_amount;
         let bob = (player.walk_phase * 2.0).sin() * player.walk_amount;
@@ -162,6 +168,10 @@ impl PlayerModel {
             self.segment(out, f, elbow, wrist, 0.056, self.suit);
             self.segment_part(out, f, elbow, wrist, (0.78, 1.0), 0.062, self.trim);
             self.glove(out, f, wrist, hand);
+            if let (1.0, Some(held)) = (side, pose.held) {
+                let basis = Basis { origin: f.point(hand), right: f.right, up: f.up, forward: f.forward };
+                self.tools.append_held(out, basis, held);
+            }
         }
     }
 
@@ -260,6 +270,7 @@ mod tests {
     use vi_world::test_util::small_world;
 
     use super::*;
+    use crate::tools::Tool;
 
     /// Nothing may surround the camera: a box containing the eye would flicker or fill the view.
     #[test]
@@ -269,11 +280,14 @@ mod tests {
         let feet = world.center() + dir * (world.generator().surface_radius(dir) + 1.0);
         let mut player = Player::new(feet, Vec3::Z, PlayerConfig::default());
         let model = PlayerModel::new(world.materials());
-        for (phase, walk, work) in [(0.0, 0.0, 0.0), (1.0, 1.0, 0.0), (4.0, 1.0, 1.0), (2.3, 0.5, 1.0)] {
+        let poses = [(0.0, 0.0, 0.0), (1.0, 1.0, 0.0), (4.0, 1.0, 1.0), (2.3, 0.5, 1.0)];
+        let poses = poses.into_iter().chain((0..Tool::HOTBAR.len()).map(|i| (i as f32, 1.0, 1.0)));
+        for (phase, walk, work) in poses {
             player.walk_phase = phase;
             player.walk_amount = walk;
             let mut parts = Vec::new();
-            model.append(&mut parts, &player, &world, ModelPose { time: 3.0, work });
+            let held = Some(HeldTool { tool: Tool::HOTBAR[(phase as usize) % Tool::HOTBAR.len()], fill: 1.0, working: work > 0.5, time: 3.0 });
+            model.append(&mut parts, &player, &world, ModelPose { time: 3.0, work, held });
             assert!(parts.len() > 20, "suit is missing parts: {}", parts.len());
             let eye = player.eye(&world);
             for part in &parts {

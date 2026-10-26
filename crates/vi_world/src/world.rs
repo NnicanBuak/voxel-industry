@@ -15,6 +15,39 @@ use crate::debris::{DebrisStats, Grain};
 use crate::flight::Flight;
 use crate::generator::Generator;
 
+/// Read-only view of one 8³ brick, see [`World::brick_view`]. Dense data is indexed with
+/// [`crate::chunk::voxel_index`].
+pub enum BrickView<'a> {
+    Uniform(MaterialId),
+    Dense(&'a [MaterialId; crate::chunk::BRICK_VOLUME]),
+    Unknown,
+}
+
+/// Silhouette material of one 8³ chunk in a coarse proxy: its dominant non-air material when
+/// at least half of it is filled, otherwise air. A single centre sample flipped between air and
+/// a full block on every surface chunk, which showed as missing chunks in the distance.
+fn coarse_sample(chunk: &Chunk, brick: usize) -> MaterialId {
+    match chunk {
+        Chunk::Uniform(m) => *m,
+        Chunk::Bricked(bricks) => match &bricks[brick] {
+            Brick::Uniform(m) => *m,
+            Brick::Dense(data) => {
+                let mut counts = [0u16; 256];
+                for &m in data.iter() {
+                    counts[m as usize] += 1;
+                }
+                let solid = data.len() as u16 - counts[AIR as usize];
+                if solid * 2 < data.len() as u16 {
+                    return AIR;
+                }
+                counts[AIR as usize] = 0;
+                (0..256).max_by_key(|&m| counts[m]).unwrap_or(0) as MaterialId
+            }
+        },
+        Chunk::Procedural | Chunk::Coarse(_) => AIR,
+    }
+}
+
 /// Six face-neighbour offsets.
 pub const FACE_NEIGHBORS: [IVec3; 6] = [
     IVec3::new(1, 0, 0),
@@ -451,12 +484,7 @@ impl World {
             }
             let chunk = self.chunks.remove(&i).unwrap();
             if self.modified.contains(&i) {
-                let coarse = Box::new(std::array::from_fn(|b| {
-                    let b = b as i32;
-                    chunk
-                        .get(b % 4 * 8 + 4, b / 4 % 4 * 8 + 4, b / 16 * 8 + 4)
-                        .unwrap()
-                }));
+                let coarse = Box::new(std::array::from_fn(|b| coarse_sample(&chunk, b)));
                 self.archives.insert(i, Archive::new(&chunk));
                 self.chunks.insert(i, Chunk::Coarse(coarse));
             }
@@ -506,6 +534,29 @@ impl World {
                 )
             }
             Chunk::Procedural | Chunk::Coarse(_) => false,
+        }
+    }
+
+    /// Storage of the 8³ brick containing `p`, for scans that read many voxels of one brick.
+    /// Outside the world is uniform air; procedural and coarse chunks are [`BrickView::Unknown`]
+    /// and must be read through [`Self::get`].
+    #[inline]
+    pub fn brick_view(&self, p: IVec3) -> BrickView<'_> {
+        if !self.in_bounds(p) {
+            return BrickView::Uniform(AIR);
+        }
+        let c = Self::chunk_of(p);
+        let index = (c.x + c.y * self.dims + c.z * self.dims * self.dims) as usize;
+        match self.chunk(index) {
+            Chunk::Uniform(m) => BrickView::Uniform(*m),
+            Chunk::Bricked(bricks) => {
+                let m = CHUNK_SIZE - 1;
+                match &bricks[brick_index(p.x & m, p.y & m, p.z & m)] {
+                    Brick::Uniform(m) => BrickView::Uniform(*m),
+                    Brick::Dense(data) => BrickView::Dense(data),
+                }
+            }
+            Chunk::Procedural | Chunk::Coarse(_) => BrickView::Unknown,
         }
     }
 
@@ -748,7 +799,12 @@ impl World {
             let index = i as usize;
             // A simulation update supersedes any asynchronous pristine detail for this chunk.
             self.archives.remove(&index);
-            self.chunks.insert(index, chunk);
+            // The mask describes edits relative to the sender's copy. A local coarse proxy or
+            // procedural silhouette never matched that copy, so every chunk has to be uploaded.
+            let mask = match self.chunks.insert(index, chunk) {
+                Some(Chunk::Bricked(_)) | Some(Chunk::Uniform(_)) => mask,
+                _ => u64::MAX,
+            };
             self.mark_resident(index);
             if modified {
                 self.modified.insert(index);

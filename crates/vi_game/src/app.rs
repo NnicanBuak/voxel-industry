@@ -42,6 +42,7 @@ pub fn run(mut game: Game, fps_limit: u32) -> Result<()> {
         mouse_delta: Vec2::ZERO,
         primary: false,
         secondary: false,
+        wheel: 0.0,
         grabbed: false,
         show_active: false,
         last_frame: Instant::now(),
@@ -77,6 +78,8 @@ struct App {
     mouse_delta: Vec2,
     primary: bool,
     secondary: bool,
+    /// Wheel travel not yet turned into whole steps (touchpads scroll in fractions).
+    wheel: f32,
     grabbed: bool,
     show_active: bool,
     last_frame: Instant,
@@ -197,7 +200,6 @@ impl App {
             KeyCode::Digit8,
             KeyCode::Digit9,
             KeyCode::Digit0,
-            KeyCode::Minus,
         ];
         if let Some(i) = digits.iter().position(|&d| d == code) {
             self.game.tools.tool = Tool::HOTBAR[i];
@@ -251,6 +253,18 @@ impl App {
                     Some("Test: shipped 5% of the moon's mass off-world".into());
             }
             _ => {}
+        }
+    }
+
+    /// Wheel up selects the previous tool, as in Astroneer and Sandustry; Ctrl + wheel tunes
+    /// the build ghost instead (elevator height or yaw).
+    fn on_wheel(&mut self, steps: i32) {
+        let ctrl = self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
+        if ctrl && matches!(self.game.tools.tool, Tool::Build(_)) {
+            let fine = self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+            self.game.tools.adjust_build(steps, fine);
+        } else {
+            self.game.tools.cycle(-steps);
         }
     }
 
@@ -492,12 +506,14 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.grabbed {
-                    let steps = match delta {
+                    self.wheel += match delta {
                         MouseScrollDelta::LineDelta(_, y) => y,
                         MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                     };
-                    if steps != 0.0 {
-                        self.game.tools.adjust_length(steps.signum() as i32);
+                    let steps = self.wheel.trunc() as i32;
+                    self.wheel -= steps as f32;
+                    if steps != 0 {
+                        self.on_wheel(steps);
                     }
                 }
             }

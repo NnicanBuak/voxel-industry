@@ -23,10 +23,10 @@ reports failure rather than silently switching API.
 | Click / Esc | capture / release mouse |
 | WASD, Space, Shift | walk, jump, sprint |
 | F | fly (Space / Ctrl up and down) |
-| 1–9, 0, − | Hand drill, Vacuum, Explosive, Dump, Drill rig, Conveyor belt, Elevator, Hopper, Hover drill rig, Gravity generator, Remove |
-| LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to pull loose matter along the view) |
+| Mouse wheel, 1–9, 0 | switch tool: Hand drill, Vacuum, Dynamite, Drill rig, Conveyor belt, Elevator, Hopper, Hover drill rig, Gravity generator, Remove |
+| LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to suck loose matter along the view, hold RMB to blow the backpack back out; dynamite: LMB throws a stick that blows after 2.5 s) |
 | ←/→, ↑/↓, Q/E | rotate the build ghost: yaw, pitch, roll by 15° (5° with Shift); R = yaw, G = reset |
-| Mouse wheel | elevator height |
+| Ctrl + wheel | elevator height, or yaw of other build ghosts |
 | Belt tool | LMB start (snaps to an output port), LMB end (snaps to an input port), RMB cancel |
 | V | sell backpack and hopper contents (the cargo leaves the moon) |
 | M | test aid: ship 5 % of the moon's mass off-world without digging |

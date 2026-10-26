@@ -4,7 +4,7 @@ use anyhow::Result;
 use glam::{Vec2, Vec3};
 use vi_core::config::WorldConfig;
 use vi_core::MaterialRegistry;
-use vi_machines::{MachineBudget, MachineKind, MachineSystem};
+use vi_machines::{MachineBudget, MachineSystem};
 use vi_physics::{Player, PlayerConfig, PlayerInput};
 use vi_render::{Camera, GraphicsBackend, ObjectInstance, PreviewBox, SceneParams};
 use vi_sim::{GranularSim, SimBudget};
@@ -14,6 +14,7 @@ use crate::moon_step::{sell_cargo, ship_fraction, step_body};
 use crate::player_model::{ModelPose, PlayerModel};
 use crate::scene::{SkyLayout, Spawn};
 use crate::sim_worker::{SimWorker, TickRequest};
+use crate::tool_model::{HeldTool, ToolPalette};
 use crate::tools::{Tool, ToolInput, Toolbelt};
 
 /// Granular simulation and machine rate, ticks per second.
@@ -69,6 +70,7 @@ pub struct Game {
     /// Whether the player's visible body and first-person arms are rendered.
     pub player_model_visible: bool,
     player_model: PlayerModel,
+    tool_palette: ToolPalette,
     /// 0..1 smoothed "tool in use" state that raises the first-person hands.
     arm_work: f32,
     pub tools: Toolbelt,
@@ -121,6 +123,7 @@ impl Game {
         let machines = MachineSystem::new(&materials)?;
         let tools = Toolbelt::new();
         let player_model = PlayerModel::new(&materials);
+        let tool_palette = ToolPalette::new(&materials);
         Ok(Self {
             graphics_backend: GraphicsBackend::Auto,
             render_scale: 1.0,
@@ -133,6 +136,7 @@ impl Game {
             player,
             player_model_visible: true,
             player_model,
+            tool_palette,
             arm_work: 0.0,
             tools,
             target: None,
@@ -475,39 +479,39 @@ impl Game {
 
     /// Placement ghost for the current build tool.
     pub fn preview(&self) -> Option<PreviewBox> {
-        let hit = self.target?;
-        if self.tools.tool == Tool::Build(MachineKind::Conveyor) && self.tools.belt_start.is_none()
-        {
-            // Start marker; it shrinks onto the port when snapped.
-            let end = self.tools.belt_end(&self.world, &self.machines, &hit, true);
-            let half = if end.machine.is_some() { 1.0 } else { 1.6 };
-            return Some(PreviewBox {
-                center: end.position,
-                half_extents: Vec3::splat(half),
-                rotation: glam::Quat::IDENTITY,
-                valid: true,
-            });
-        }
-        let placement = self.tools.placement(
+        let spec = self.tools.build_line(
             &self.world,
             &self.machines,
-            &hit,
+            self.target.as_ref(),
+            self.player.eye(&self.world),
             self.player.view_dir(&self.world),
         )?;
-        let obb = self.machines.bounds(&placement);
+        let obb = self.machines.line_bounds(&spec);
         Some(PreviewBox {
             center: obb.center,
             half_extents: obb.half_extents,
             rotation: obb.rotation,
-            valid: self.machines.check(&self.world, &placement).is_ok(),
+            valid: self.machines.check_line_quick(&self.world, &spec).is_ok(),
         })
     }
 
-    /// Boxes for the object pass: building blocks, belt segments and belt items.
+    /// Row the build tool would make now, for the HUD.
+    pub fn build_line(&self) -> Option<vi_machines::LineSpec> {
+        self.tools.build_line(
+            &self.world,
+            &self.machines,
+            self.target.as_ref(),
+            self.player.eye(&self.world),
+            self.player.view_dir(&self.world),
+        )
+    }
+
+    /// Boxes for the object pass: building blocks, belt marks, elevator buckets, the player's suit
+    /// and tool, and thrown dynamite.
     pub fn object_instances(&self) -> Vec<ObjectInstance> {
         let mut objects: Vec<ObjectInstance> = self
             .machines
-            .visuals()
+            .visuals(self.tick_alpha())
             .into_iter()
             .map(|v| ObjectInstance {
                 center: v.obb.center.to_array(),
@@ -519,9 +523,16 @@ impl Game {
             .collect();
         // Scripted captures use their own camera, which is not inside the helmet.
         if self.player_model_visible && self.camera_override.is_none() {
-            let pose = ModelPose { time: self.time, work: self.arm_work };
+            let held = HeldTool {
+                tool: self.tools.tool,
+                fill: self.tools.backpack_fill(),
+                working: self.arm_work > 0.5,
+                time: self.time,
+            };
+            let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
             self.player_model.append(&mut objects, &self.player, &self.world, pose);
         }
+        self.tool_palette.append_dynamite(&mut objects, &self.tools.dynamites);
         objects
     }
 

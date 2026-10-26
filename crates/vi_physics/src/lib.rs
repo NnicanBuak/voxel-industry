@@ -34,8 +34,8 @@ impl Default for PlayerConfig {
     fn default() -> Self {
         Self {
             gravity: 1.62,
-            walk_speed: 4.5,
-            sprint_multiplier: 2.2,
+            walk_speed: 2.2,
+            sprint_multiplier: 1.8,
             jump_height: 1.4,
             height: 1.8,
             radius: 0.35,
