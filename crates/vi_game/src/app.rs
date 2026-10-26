@@ -320,8 +320,8 @@ impl App {
             KeyCode::ArrowRight | KeyCode::KeyR => Some((RotateAxis::Yaw, -1.0)),
             KeyCode::ArrowUp => Some((RotateAxis::Pitch, -1.0)),
             KeyCode::ArrowDown => Some((RotateAxis::Pitch, 1.0)),
-            KeyCode::KeyQ => Some((RotateAxis::Roll, 1.0)),
-            KeyCode::KeyE => Some((RotateAxis::Roll, -1.0)),
+            KeyCode::KeyQ => Some((RotateAxis::Yaw, 1.0)),
+            KeyCode::KeyE => Some((RotateAxis::Yaw, -1.0)),
             _ => None,
         };
         if let Some((axis, direction)) = rotation {
@@ -381,12 +381,13 @@ impl App {
     }
 
     /// Wheel up selects the previous tool, as in Astroneer and Sandustry; Ctrl + wheel tunes
-    /// the build ghost instead (elevator height or yaw).
+    /// the build ghost instead (elevator height or roll).
     fn on_wheel(&mut self, steps: i32) {
         let ctrl = self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
         if ctrl && matches!(self.game.tools.tool, Tool::Build(_)) {
             let fine = self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
-            self.game.tools.adjust_build(steps, fine);
+            let sign = self.game.tilt_sign();
+            self.game.tools.adjust_build(steps, fine, sign);
         } else {
             self.game.tools.cycle(-steps);
         }
@@ -713,6 +714,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 self.focused = false;
                 self.keys.clear();
+                self.game.cancel_remove();
                 self.mouse_delta = Vec2::ZERO;
                 self.set_grab(false);
             }
@@ -729,6 +731,9 @@ impl ApplicationHandler for App {
                     return;
                 };
                 self.keys.set(code, event.state == ElementState::Pressed, Instant::now());
+                if code == KeyCode::KeyF && event.state == ElementState::Released {
+                    self.game.release_remove();
+                }
                 if event.state == ElementState::Pressed && !event.repeat
                     && (self.grabbed || !egui_response.consumed)
                 {

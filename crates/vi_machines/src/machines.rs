@@ -1286,6 +1286,34 @@ impl MachineSystem {
     /// stays and falls.
     pub fn remove_at(&mut self, world: &mut World, cell: IVec3) -> bool {
         let Some(&id) = self.occupied.get(&cell) else { return false };
+        self.remove_machine(world, id)
+    }
+
+    /// Removes every machine with at least one voxel inside the inclusive cell box
+    /// `min..=max`; returns how many were removed. Only bricks overlapping the box are visited.
+    pub fn remove_in_box(&mut self, world: &mut World, min: IVec3, max: IVec3) -> usize {
+        let mut ids = Vec::new();
+        for machine in &self.machines {
+            let hit = machine.bricks.iter().any(|&brick| {
+                let lo = (brick * 8).max(min);
+                let hi = (brick * 8 + IVec3::splat(7)).min(max);
+                if lo.cmpgt(hi).any() {
+                    return false;
+                }
+                (lo.z..=hi.z).any(|z| {
+                    (lo.y..=hi.y).any(|y| {
+                        (lo.x..=hi.x).any(|x| self.occupied.get(&IVec3::new(x, y, z)) == Some(&machine.id))
+                    })
+                })
+            });
+            if hit {
+                ids.push(machine.id);
+            }
+        }
+        ids.into_iter().filter(|&id| self.remove_machine(world, id)).count()
+    }
+
+    fn remove_machine(&mut self, world: &mut World, id: u32) -> bool {
         let Some(index) = self.machines.iter().position(|m| m.id == id) else { return false };
         let machine = self.machines.remove(index);
         if machine.placement.kind == MachineKind::GravityGenerator {

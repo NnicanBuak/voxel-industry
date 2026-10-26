@@ -31,14 +31,14 @@ reports failure rather than silently switching API.
 |---|---|
 | Window focus / Esc / Click | capture / release / recapture mouse |
 | WASD, Space, Shift | walk, jump, sprint |
-| F | remove the building under the crosshair, keeping the selected tool |
+| F (hold) | mark a red zone from the aimed block or ground to the crosshair; releasing removes every building in it, keeping the selected tool |
 | F7 | fly (Space / Ctrl up and down). Far from the moon W/S/A/D orbit it and Space/Ctrl zoom |
 | F1 | show/hide the player's body and first-person arms |
 | F2 | world generator: sliders, live preview, generate a new moon, save settings |
 | Mouse wheel, 1–9 | switch tool: Hand drill, Vacuum, Dynamite, Drill rig, Conveyor belt, Elevator, Hopper, Hover drill rig, Gravity generator |
 | LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to suck loose matter along the view, hold RMB to blow the backpack back out; dynamite: LMB throws a stick that blows after 2.5 s) |
-| ←/→, ↑/↓, Q/E | rotate the build ghost: yaw, pitch, roll by 15° (5° with Shift); R = yaw, G = reset |
-| Ctrl + wheel | elevator height, or yaw of other build ghosts |
+| ←/→, ↑/↓, Q/E | rotate the build ghost: yaw (←/→, Q/E), pitch (↑/↓) by 15° (5° with Shift); R = yaw, G = reset |
+| Ctrl + wheel | elevator height, or roll of other build ghosts (wheel up tips them away from you) |
 | Build tools | LMB click: one block; hold LMB and drag: a row; RMB: cancel the row, or open/close the aimed belt wall |
 | V | sell backpack and hopper contents (the cargo leaves the moon) |
 | M | test aid: ship 5 % of the moon's mass off-world without digging |

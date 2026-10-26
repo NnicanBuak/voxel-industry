@@ -116,8 +116,8 @@ pub struct Dynamite {
 /// Mouse state relevant to tools for one simulation tick.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ToolInput {
-    /// Building cell captured when F was pressed, independent of the selected tool.
-    pub remove: Option<IVec3>,
+    /// Inclusive cell box (min, max) selected with F, independent of the selected tool.
+    pub remove: Option<(IVec3, IVec3)>,
     pub primary: bool,
     pub secondary: bool,
     /// Primary went down since the last tick.
@@ -226,14 +226,15 @@ impl Toolbelt {
         self.tool = self.tool.cycled(steps);
     }
 
-    /// Ctrl + wheel while building: elevator height in half-metre steps, otherwise yaw.
-    pub fn adjust_build(&mut self, delta: i32, fine: bool) {
+    /// Ctrl + wheel while building: elevator height in half-metre steps, otherwise a roll
+    /// about the Q/E axis. `tilt_sign` (+1/-1) makes wheel-up tip the block away from the player.
+    pub fn adjust_build(&mut self, delta: i32, fine: bool, tilt_sign: f32) {
         match self.tool {
             Tool::Build(MachineKind::Elevator) => {
                 let d = delta as f32 * 0.5;
                 self.elevator_height_m = (self.elevator_height_m + d).clamp(1.0, 32.0);
             }
-            Tool::Build(_) => self.rotate(RotateAxis::Yaw, delta as f32, fine),
+            Tool::Build(_) => self.rotate(RotateAxis::Roll, delta as f32 * tilt_sign, fine),
             _ => {}
         }
     }
@@ -342,10 +343,12 @@ impl Toolbelt {
         self.cooldown = self.cooldown.saturating_sub(1);
         // Thrown sticks burn down whatever the player holds now.
         self.step_dynamite(world, dt);
-        if let Some(cell) = input.remove {
+        if let Some((min, max)) = input.remove {
             self.line_start = None;
-            if machines.remove_at(world, cell) {
-                self.message = Some("Machine removed".into());
+            match machines.remove_in_box(world, min, max) {
+                0 => {}
+                1 => self.message = Some("Machine removed".into()),
+                n => self.message = Some(format!("Removed {n} machines")),
             }
             return;
         }

@@ -260,7 +260,9 @@ pub struct Game {
     primary_latched: bool,
     secondary_latched: bool,
     /// Building cell under the crosshair when F was pressed, retained until a tick accepts it.
-    remove_latched: Option<glam::IVec3>,
+    remove_latched: Option<(glam::IVec3, glam::IVec3)>,
+    /// Corner cells of the demolition zone while F is held; the second follows the crosshair.
+    remove_zone: Option<(glam::IVec3, glam::IVec3)>,
     worker: Option<SimWorker>,
     background_active: Vec<u32>,
     /// Grains in flight in the simulated world, as of the last finished worker tick.
@@ -323,6 +325,7 @@ impl Game {
             primary_latched: false,
             secondary_latched: false,
             remove_latched: None,
+            remove_zone: None,
             worker: None,
             background_active: Vec::new(),
             background_grains: 0,
@@ -343,8 +346,38 @@ impl Game {
         self.secondary_latched = true;
     }
 
+    /// F went down: the aimed cell (building or ground) becomes one corner of the demolition zone.
     pub fn press_remove(&mut self) {
-        self.remove_latched = self.target.map(|hit| hit.cell);
+        self.remove_zone = self.target.map(|hit| (hit.cell, hit.cell));
+    }
+
+    /// F went up: every building touching the zone is queued for removal.
+    pub fn release_remove(&mut self) {
+        if let Some(zone) = self.remove_zone.take() {
+            self.remove_latched = Some(Self::zone_bounds(zone));
+        }
+    }
+
+    /// Abandons a zone in progress (focus lost, cursor released).
+    pub fn cancel_remove(&mut self) {
+        self.remove_zone = None;
+    }
+
+    fn zone_bounds((a, b): (glam::IVec3, glam::IVec3)) -> (glam::IVec3, glam::IVec3) {
+        (a.min(b), a.max(b))
+    }
+
+    /// Sign for Ctrl + wheel roll so that wheel-up tips the block's top away from the player.
+    /// Falls back to +1 when the roll axis points along the view and the tilt is sideways.
+    pub fn tilt_sign(&self) -> f32 {
+        let Some(plan) = self.build_plan() else { return 1.0 };
+        let rotation = plan.line.rotation;
+        let up = self.player.up(&self.world);
+        let view = self.player.view_dir(&self.world);
+        let away = (view - up * view.dot(up)).normalize_or_zero();
+        let tilt = (rotation * Vec3::Z).cross(rotation * Vec3::Y);
+        let along = tilt.dot(away);
+        if along.abs() < 0.2 { 1.0 } else { along.signum() }
     }
 
     /// Advances physics and simulation by a frame of `dt` seconds.
@@ -647,6 +680,9 @@ impl Game {
             camera.forward,
             REACH_M * vi_core::units::VOXELS_PER_METRE,
         );
+        if let (Some(zone), Some(hit)) = (&mut self.remove_zone, self.target) {
+            zone.1 = hit.cell;
+        }
     }
 
     /// Fraction of the current simulation tick that has elapsed, for animating moves between
@@ -673,6 +709,16 @@ impl Game {
 
     /// Placement ghost for the current build tool.
     pub fn preview(&self) -> Option<PreviewBox> {
+        if let Some(zone) = self.remove_zone {
+            let (min, max) = Self::zone_bounds(zone);
+            let size = (max - min + glam::IVec3::ONE).as_vec3();
+            return Some(PreviewBox {
+                center: min.as_vec3() + size * 0.5,
+                half_extents: size * 0.5,
+                rotation: glam::Quat::IDENTITY,
+                valid: false,
+            });
+        }
         let spec = self.tools.build_line(
             &self.world,
             &self.machines,
@@ -797,12 +843,12 @@ impl Game {
             sun_visibility: self.sun_visibility(camera.position),
             earth_dir: sky.earth_dir,
             earth_radius: sky.earth_radius,
-            highlight: if build {
+            highlight: if build || self.remove_zone.is_some() {
                 None
             } else {
                 self.target.map(|h| h.cell)
             },
-            preview: if build { self.preview() } else { None },
+            preview: if build || self.remove_zone.is_some() { self.preview() } else { None },
             show_flagged_chunks: show_active,
             time: self.time,
             tick_alpha: self.tick_alpha(),

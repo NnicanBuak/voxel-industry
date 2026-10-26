@@ -129,6 +129,24 @@ fn rotated_building_is_one_block_with_an_invisible_hull() {
 }
 
 #[test]
+fn demolition_box_removes_only_buildings_it_touches() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let near = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let far = near + Vec3::X * vox(6.0);
+    machines.place(&mut world, Placement::new(MachineKind::Hopper, near, Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Hopper, far, Quat::IDENTITY)).unwrap();
+
+    let c = near.as_ivec3();
+    let reach = IVec3::splat(vox(1.0) as i32);
+    assert_eq!(machines.remove_in_box(&mut world, c - reach, c + reach), 1);
+    assert_eq!(machines.remove_in_box(&mut world, c - reach, c + reach), 0);
+    let f = far.as_ivec3();
+    assert_eq!(machines.remove_in_box(&mut world, f - reach, f + reach), 1);
+    assert!(machines.visuals(0.0).is_empty());
+}
+
+#[test]
 fn aiming_at_a_block_face_snaps_the_next_block_onto_it() {
     let mut world = small_world(640);
     let mut machines = system(&world);

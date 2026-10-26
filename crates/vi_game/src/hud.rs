@@ -376,13 +376,13 @@ pub fn draw(
                 Tool::Build(_) => "LMB: build   hold and drag: a row".to_string(),
             };
             ui.label(RichText::new(hint).weak());
-            ui.label(RichText::new("F: remove the aimed building").weak());
+            ui.label(RichText::new("Hold F, aim at the opposite corner, release: remove buildings in the red zone").weak());
             if matches!(game.tools.tool, Tool::Build(_)) {
                 ui.label(RichText::new("Start freely; drag beside a block to align the whole row to its grid").weak());
                 let r = game.tools.adjust_degrees();
                 ui.label(
                     RichText::new(format!(
-                        "Rotate: Ctrl+wheel or Left/Right yaw {:.0}°   Up/Down pitch {:.0}°   Q/E roll {:.0}°   Shift: 5° steps   G: reset",
+                        "Rotate: Q/E or Left/Right yaw {:.0}°   Up/Down pitch {:.0}°   Ctrl+wheel roll {:.0}°   Shift: 5° steps   G: reset",
                         r.x, r.y, r.z
                     ))
                     .weak(),
@@ -453,10 +453,10 @@ pub fn draw(
                 for line in [
                     "Window focus: capture mouse   Esc: release   Click: recapture",
                     "WASD move, Space jump, Shift sprint",
-                    "F: remove the aimed building   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
-                    "Wheel or 1-0: switch tool   Ctrl+wheel: elevator height / yaw",
+                    "Hold F + release: remove buildings in the red zone   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
+                    "Wheel or 1-0: switch tool   Ctrl+wheel: elevator height / roll",
                     "Vacuum: LMB suck, RMB blow out   Dynamite: LMB throw",
-                    "Build rotation: arrows, Q/E (Shift: fine), G reset",
+                    "Build rotation: arrows, Q/E yaw, Ctrl+wheel roll (Shift: fine), G reset",
                     "V: sell all   P: pause sim",
                     "M: test, ship 5% of the moon's mass",
                     "F3: toggle debug menu and active sim chunks   H: hide help",
