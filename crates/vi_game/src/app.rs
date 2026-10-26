@@ -292,6 +292,14 @@ impl App {
             }
             KeyCode::F3 => self.show_active = !self.show_active,
             KeyCode::F7 => self.game.player_model_visible = !self.game.player_model_visible,
+            KeyCode::F9 => {
+                self.game.progressive = match self.game.progressive {
+                    1 => 2,
+                    2 => 4,
+                    _ => 1,
+                };
+            }
+            KeyCode::F12 => self.game.ray_cost_view = !self.game.ray_cost_view,
             KeyCode::F11 => {
                 if let Some(gfx) = &self.gfx {
                     // Borderless on the current monitor: no display mode switch, instant alt-tab.
@@ -449,6 +457,8 @@ impl App {
             &self.game.object_instances(),
         );
         gfx.renderer.render_scale = self.game.render_scale;
+        gfx.renderer.progressive = self.game.progressive;
+        gfx.renderer.ray_cost = self.game.ray_cost_view;
         gfx.renderer.render(
             &gfx.gpu.device,
             &gfx.gpu.queue,
@@ -576,11 +586,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(true) => {
                 self.focused = true;
-                self.set_grab(true);
                 // Restart pacing, so the first frame neither waits nor sees the idle gap as dt.
                 self.next_frame = Instant::now();
                 self.last_frame = Instant::now();
                 gfx.window.request_redraw();
+                self.set_grab(true);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else {

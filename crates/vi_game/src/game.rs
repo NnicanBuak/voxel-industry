@@ -221,6 +221,10 @@ pub struct Game {
     pub graphics_backend: GraphicsBackend,
     /// World render resolution relative to the output (see `VoxelRenderer::render_scale`).
     pub render_scale: f32,
+    /// Progressive world tracing block edge, 1 = off (see `VoxelRenderer::progressive`).
+    pub progressive: u32,
+    /// Debug view of primary ray classes and cost (see `VoxelRenderer::ray_cost`).
+    pub ray_cost_view: bool,
     pub materials: Arc<MaterialRegistry>,
     pub world: World,
     pub spawn: Spawn,
@@ -288,6 +292,8 @@ impl Game {
         Ok(Self {
             graphics_backend: GraphicsBackend::Auto,
             render_scale: 1.0,
+            progressive: 1,
+            ray_cost_view: false,
             materials,
             world,
             spawn,

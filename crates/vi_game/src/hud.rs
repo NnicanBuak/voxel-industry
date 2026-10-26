@@ -164,6 +164,16 @@ pub fn draw(
             if game.paused {
                 ui.label(RichText::new("SIMULATION PAUSED [P]").color(Color32::YELLOW));
             }
+            if game.progressive > 1 {
+                let n = game.progressive;
+                ui.label(format!("Progressive render {n}x{n}: full image after {} still frames [F9]", n * n));
+            }
+            if game.ray_cost_view {
+                ui.label(
+                    RichText::new("Ray cost [F12]: green exact voxels, blue far field, red missed; brighter = more steps")
+                        .color(Color32::LIGHT_BLUE),
+                );
+            }
             if generating {
                 ui.label(RichText::new("Generating a new moon… [F2]").color(Color32::from_rgb(150, 220, 150)));
             }
@@ -349,6 +359,7 @@ pub fn draw(
                     "M: test, ship 5% of the moon's mass",
                     "F3: show active sim regions   H: hide help",
                     "F7: toggle player model   F4: render resolution   F11: fullscreen",
+                    "F9: progressive render (off / 2x2 / 4x4)   F12: ray cost view",
                 ] {
                     ui.label(line);
                 }

@@ -20,6 +20,8 @@ pub fn benchmark_render(
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
     renderer.render_scale = game.render_scale;
+    renderer.progressive = game.progressive;
+    renderer.ray_cost = game.ray_cost_view;
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
     let upload = renderer.upload_stats();
@@ -99,6 +101,8 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
     renderer.render_scale = game.render_scale;
+    renderer.progressive = game.progressive;
+    renderer.ray_cost = game.ray_cost_view;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("frame benchmark"),
         size: wgpu::Extent3d {
@@ -217,6 +221,8 @@ pub fn capture(
     let started = Instant::now();
     let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
     renderer.render_scale = game.render_scale;
+    renderer.progressive = game.progressive;
+    renderer.ray_cost = game.ray_cost_view;
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
     let stats = renderer.upload_stats();

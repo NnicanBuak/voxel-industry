@@ -36,6 +36,9 @@ reports failure rather than silently switching API.
 | V | sell backpack and hopper contents (the cargo leaves the moon) |
 | M | test aid: ship 5 % of the moon's mass off-world without digging |
 | P, F3, H | pause simulation, show active sim regions, toggle help |
+| F4 | world render resolution (100 / 75 / 50 / 35 %) |
+| F9 | progressive render: off / 2×2 / 4×4 (traces one pixel per block each frame; a still view reaches the full image after 4 or 16 frames) |
+| F12 | ray cost view: green exact voxels, blue far field, red rays that hit nothing; brighter = more traversal steps |
 
 ## Gameplay loop
 

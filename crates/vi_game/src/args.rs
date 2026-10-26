@@ -55,9 +55,13 @@ pub struct Args {
     pub render_scale: Option<f32>,
     /// Window frame rate cap, 0 = uncapped. Default: 60.
     pub fps_limit: Option<u32>,
+    /// Progressive world tracing block edge: 1 (off), 2 or 4.
+    pub progressive: u32,
+    /// Render the ray cost debug view.
+    pub ray_cost: bool,
 }
 
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--fps-limit N (0 = off)]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--fps-limit N (0 = off)] [--progressive 1|2|4] [--ray-cost]";
 
 impl Args {
     pub fn parse() -> Result<Self> {
@@ -81,6 +85,8 @@ impl Args {
             scale: 1,
             render_scale: None,
             fps_limit: None,
+            progressive: 1,
+            ray_cost: false,
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -123,6 +129,13 @@ impl Args {
                     args.render_scale = Some(v);
                 }
                 "--fps-limit" => args.fps_limit = Some(value()?.parse()?),
+                "--progressive" => {
+                    args.progressive = value()?.parse()?;
+                    if ![1, 2, 4].contains(&args.progressive) {
+                        bail!("--progressive must be 1, 2 or 4");
+                    }
+                }
+                "--ray-cost" => args.ray_cost = true,
                 "--scale" => args.scale = value()?.parse::<u32>()?.max(1),
                 "-h" | "--help" => {
                     println!("{USAGE}");

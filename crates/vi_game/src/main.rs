@@ -41,6 +41,8 @@ fn main() -> Result<()> {
     let mut game = Game::new(config.clone(), materials.clone())?;
     game.graphics_backend = args.backend;
     game.render_scale = args.render_scale.unwrap_or(1.0);
+    game.progressive = args.progressive;
+    game.ray_cost_view = args.ray_cost;
     if args.sim_unlimited {
         game.sim_budget = None;
     }
