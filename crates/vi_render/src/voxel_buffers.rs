@@ -1,7 +1,10 @@
+use std::collections::HashMap;
 use std::ops::Range;
 
+use glam::IVec3;
 use vi_core::{MaterialId, AIR};
-use vi_world::{Brick, Chunk, World, BRICKS_PER_CHUNK, BRICK_VOLUME};
+use vi_world::chunk::brick_index;
+use vi_world::{voxel_index, Brick, Chunk, World, BRICKS_PER_CHUNK, BRICK_VOLUME, CHUNK_SIZE};
 
 /// Entry flag: the low 8 bits hold a material for the whole cell instead of a slot index.
 pub const UNIFORM_FLAG: u32 = 0x8000_0000;
@@ -78,6 +81,44 @@ impl SlotAlloc {
     }
 }
 
+/// Cells hidden from the GPU copy, grouped by region: (8³ chunk index, voxel index) pairs.
+type HiddenCells = HashMap<usize, Vec<(u8, u16)>>;
+
+/// Groups world cells by region for [`GpuWorld::set_hidden`]; cells outside the world are dropped.
+fn group_hidden(dims: u32, cells: impl IntoIterator<Item = IVec3>) -> HiddenCells {
+    let n = dims as i32;
+    let mut grouped = HiddenCells::new();
+    for c in cells {
+        if c.cmplt(IVec3::ZERO).any() || c.cmpge(IVec3::splat(n * CHUNK_SIZE)).any() {
+            continue;
+        }
+        let r = c.div_euclid(IVec3::splat(CHUNK_SIZE));
+        let l = c - r * CHUNK_SIZE;
+        let index = (r.x + r.y * n + r.z * n * n) as usize;
+        grouped.entry(index).or_default().push((brick_index(l.x, l.y, l.z) as u8, voxel_index(l.x, l.y, l.z) as u16));
+    }
+    grouped
+}
+
+/// GPU entry of one 8³ chunk with `hidden` voxel indices replaced by air. Without hidden cells
+/// this is [`brick_entry`]; with them, a uniform chunk expands to dense data.
+fn masked_brick_entry(brick: &Brick, hidden: &[u16]) -> Result<u32, Box<[MaterialId; BRICK_VOLUME]>> {
+    if hidden.is_empty() {
+        return brick_entry(brick).map_err(|data| Box::new(*data));
+    }
+    let mut data = match brick {
+        Brick::Uniform(m) => Box::new([*m; BRICK_VOLUME]),
+        Brick::Dense(d) => d.clone(),
+    };
+    for &v in hidden {
+        data[v as usize] = AIR;
+    }
+    match data.iter().all(|&m| m == data[0]) {
+        true => Ok(UNIFORM_FLAG | data[0] as u32),
+        false => Err(data),
+    }
+}
+
 /// Sparse GPU mirror: macro grid -> resident chunk pages -> brick tables -> voxel bricks.
 /// Missing entries use the procedural silhouette; cold edits retain coarse brick materials.
 pub struct GpuWorld {
@@ -94,6 +135,9 @@ pub struct GpuWorld {
     grid_used: usize,
     free_pages: Vec<usize>,
     pending: std::collections::HashMap<usize, u64>,
+    /// Destination cells of voxels drawn as moving cubes. The GPU copy holds air there, so rays
+    /// never see a grain twice and the shaders need no per-step lookup.
+    hidden: HiddenCells,
     grid_writes: Vec<Range<usize>>,
     table_writes: Vec<Range<usize>>,
     brick_writes: Vec<BrickUpload>,
@@ -179,6 +223,7 @@ impl GpuWorld {
             dims, grid_used: root_count, free_pages: Vec::new(), chunk_slot: std::collections::HashMap::new(),
             pending: world.resident_chunks().map(|(i, _)| (i, u64::MAX)).collect(),
             grid_writes: Vec::new(), table_writes: Vec::new(), brick_writes: Vec::new(), first_upload: true,
+            hidden: HiddenCells::new(),
             table_alloc: SlotAlloc { next: 0, capacity: 1024, free: Vec::new() },
             brick_alloc: SlotAlloc { next: 0, capacity: 16_384, free: Vec::new() },
             max_buffer_bytes,
@@ -193,6 +238,17 @@ impl GpuWorld {
     }
 
     pub fn dims(&self) -> u32 { self.dims }
+
+    /// Replaces the hidden cells. Chunks gaining or losing one are queued for the next
+    /// [`Self::sync`], so a grain that landed reappears in the same upload as the new flights.
+    pub fn set_hidden(&mut self, cells: impl IntoIterator<Item = IVec3>) {
+        let next = group_hidden(self.dims, cells);
+        for (&index, cells) in self.hidden.iter().chain(next.iter()) {
+            let mask = cells.iter().fold(0u64, |m, &(b, _)| m | 1 << b);
+            *self.pending.entry(index).or_default() |= mask;
+        }
+        self.hidden = next;
+    }
 
     fn refresh_stats(&mut self) {
         self.stats.bricks_in_use = self.brick_alloc.in_use();
@@ -316,7 +372,17 @@ impl GpuWorld {
     fn update_chunk(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, index: usize, mask: u64) {
         self.changed_regions.push(index);
         self.stats.chunks += 1;
-        let entry = match world.chunk(index) {
+        let hidden = self.hidden.get(&index).cloned().unwrap_or_default();
+        // A solid uniform region can only hide a cell as explicit chunks.
+        let expanded;
+        let chunk = match world.chunk(index) {
+            Chunk::Uniform(m) if !hidden.is_empty() && *m != AIR => {
+                expanded = Chunk::Bricked(Box::new(std::array::from_fn(|_| Brick::Uniform(*m))));
+                &expanded
+            }
+            chunk => chunk,
+        };
+        let entry = match chunk {
             Chunk::Uniform(m) => { self.release_chunk(index); UNIFORM_FLAG | *m as u32 }
             Chunk::Procedural => { self.release_chunk(index); PROCEDURAL_FLAG }
             Chunk::Coarse(data) => {
@@ -336,15 +402,18 @@ impl GpuWorld {
                 let Some(slot) = self.table_slot(device, queue, index) else { return };
                 let base = slot as usize * BRICKS_PER_CHUNK;
                 if was_new { self.tables[base..base + BRICKS_PER_CHUNK].fill(UNIFORM_FLAG); }
+                let mut cells = Vec::new();
                 for (b, brick) in bricks.iter().enumerate() {
                     if !was_new && mask & (1u64 << b) == 0 { continue; }
+                    cells.clear();
+                    cells.extend(hidden.iter().filter(|&&(hb, _)| hb as usize == b).map(|&(_, v)| v));
                     let old = self.tables[base + b];
-                    self.tables[base + b] = match brick_entry(brick) {
+                    self.tables[base + b] = match masked_brick_entry(brick, &cells) {
                         Ok(uniform) => { if old & UNIFORM_FLAG == 0 { self.brick_alloc.release(old); } uniform }
                         Err(data) => {
                             let target = if old & UNIFORM_FLAG == 0 { Some(old) } else { self.alloc_brick(device, queue) };
                             let Some(t) = target else { panic!("resident detail exceeds GPU chunk budget"); };
-                            self.brick_writes.push(BrickUpload { slot: t, data: *data, lod: brick_lod(data) });
+                            self.brick_writes.push(BrickUpload { slot: t, data: *data, lod: brick_lod(&data) });
                             self.stats.bricks += 1;
                             t
                         }
@@ -467,6 +536,29 @@ mod tests {
                 Err(_) => assert_eq!(gpu_world.tables[base + b] & UNIFORM_FLAG, 0, "chunk {b}"),
             }
         }
+    }
+
+    #[test]
+    fn hidden_cells_group_by_region_chunk_and_voxel() {
+        let world = vi_world::test_util::small_world(64);
+        let dims = world.dims() as u32;
+        let p = world.center().as_ivec3() + IVec3::new(37, 5, -70);
+        let grouped = group_hidden(dims, [p, IVec3::splat(-1), IVec3::splat(dims as i32 * CHUNK_SIZE)]);
+        let index = world.chunk_index(World::chunk_of(p)).unwrap();
+        let l = p - World::chunk_of(p) * CHUNK_SIZE;
+        assert_eq!(grouped.len(), 1, "cells outside the world are dropped");
+        assert_eq!(grouped[&index], vec![(brick_index(l.x, l.y, l.z) as u8, voxel_index(l.x, l.y, l.z) as u16)]);
+    }
+
+    #[test]
+    fn masked_chunks_hide_only_listed_voxels() {
+        assert_eq!(masked_brick_entry(&Brick::Uniform(7), &[]), Ok(UNIFORM_FLAG | 7));
+        let Err(data) = masked_brick_entry(&Brick::Uniform(7), &[0, 511]) else { panic!("expected dense data") };
+        assert_eq!((data[0], data[1], data[510], data[511]), (AIR, 7, 7, AIR));
+        let mut dense = Box::new([AIR; BRICK_VOLUME]);
+        dense[42] = 3;
+        // Hiding the only solid voxel leaves a uniform air chunk.
+        assert_eq!(masked_brick_entry(&Brick::Dense(dense), &[42]), Ok(UNIFORM_FLAG | AIR as u32));
     }
 
     #[test]

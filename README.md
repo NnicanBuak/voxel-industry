@@ -65,7 +65,8 @@ boundary, so sand falls parallel to the camera's vertical at any spot on the moo
 Falling grains and blast debris are animated by simulation tick: every automaton move is a
 one-tick `Flight` (see `vi_world::flight`), drawn as a cube lerped from its old to its new cell
 by the fraction of the tick elapsed; blast ejecta flies a multi-tick arc and is written into the
-grid on landing. The raymarcher skips the destination cell while its cube is in the air.
+grid on landing. While a cube is in the air, the GPU copy of the grid holds air in its destination
+cell, so rays need no per-step lookup to avoid drawing the grain twice.
 
 The world is a cube that extends `margin_voxels` beyond the surface on every side; that cube
 is the build limit.

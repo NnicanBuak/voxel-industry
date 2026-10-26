@@ -19,8 +19,6 @@ const STAMP_WRAP: u32 = 1 << 20;
 const FEEDBACK_WORDS: usize = 65_536;
 /// Flights drawn at once; the rest of a very large event is not animated.
 const MAX_PARTICLES: usize = 131_072;
-/// Hidden-cell table entries at most (load factor 0.5 for [`MAX_PARTICLES`]).
-const MAX_HIDDEN: usize = MAX_PARTICLES * 2;
 
 /// Viewpoint in world voxel coordinates.
 #[derive(Clone, Copy, Debug)]
@@ -110,8 +108,6 @@ struct FrameUniforms {
     dims: [u32; 4],
     /// x = tick alpha, y = progressive block edge (1 = off), z = block phase, w = view stamp.
     anim: [f32; 4],
-    /// Hidden-cell table mask, hidden cell count.
-    hidden: [u32; 4],
     clip_levels: [ClipLevel; CLIP_LEVELS],
 }
 
@@ -125,13 +121,6 @@ struct GpuFlight {
     age: f32,
     _pad: [f32; 3],
     duration: f32,
-}
-
-/// Same hash as `hidden_hash` in common.wgsl.
-fn hidden_hash(c: IVec3) -> u32 {
-    (c.x as u32).wrapping_mul(73_856_093)
-        ^ (c.y as u32).wrapping_mul(19_349_663)
-        ^ (c.z as u32).wrapping_mul(83_492_791)
 }
 
 /// Conservative sphere/frustum test, followed by front-to-back ordering. Storage and
@@ -300,12 +289,9 @@ pub struct VoxelRenderer {
     gpu_world: GpuWorld,
     center: Vec3,
     radius: f32,
-    hidden: wgpu::Buffer,
     particles: wgpu::Buffer,
     flight_version: u64,
     particle_count: u32,
-    hidden_mask: u32,
-    hidden_count: u32,
     /// Internal resolution of the world and object passes relative to the output, 0.25..1.
     /// Raymarching cost scales with pixel count; composite upsamples to the output size.
     pub render_scale: f32,
@@ -361,12 +347,6 @@ impl VoxelRenderer {
             mapped_at_creation: false,
         });
         let instances = create_instance_buffer(device, 256);
-        let hidden = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hidden cells"),
-            size: (MAX_HIDDEN * 16) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let particles = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("flights"),
             size: (MAX_PARTICLES * std::mem::size_of::<GpuFlight>()) as u64,
@@ -446,7 +426,6 @@ impl VoxelRenderer {
                 count: None,
             },
             storage(11, wgpu::ShaderStages::VERTEX),
-            storage(12, wgpu::ShaderStages::FRAGMENT),
         ]);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("voxel layout"),
@@ -783,7 +762,6 @@ impl VoxelRenderer {
             &height_view,
             None,
             None,
-            None,
         );
         let bind_group = Self::make_bind_group(
             device,
@@ -794,7 +772,6 @@ impl VoxelRenderer {
             &flags,
             &feedback,
             &height_view,
-            Some(&hidden),
             Some(&particles),
             Some(&clipmaps),
         );
@@ -845,12 +822,9 @@ impl VoxelRenderer {
             progressive_phase: 0,
             progressive_stamp: 0,
             progressive_key: None,
-            hidden,
             particles,
             flight_version: 0,
             particle_count: 0,
-            hidden_mask: 0,
-            hidden_count: 0,
         }
     }
 
@@ -864,7 +838,6 @@ impl VoxelRenderer {
         flags: &wgpu::Buffer,
         feedback: &wgpu::Buffer,
         height_view: &wgpu::TextureView,
-        hidden: Option<&wgpu::Buffer>,
         particles: Option<&wgpu::Buffer>,
         clipmaps: Option<&Clipmaps>,
     ) -> wgpu::BindGroup {
@@ -920,12 +893,6 @@ impl VoxelRenderer {
             entries.push(wgpu::BindGroupEntry {
                 binding: 11,
                 resource: flights.as_entire_binding(),
-            });
-        }
-        if let Some(hidden) = hidden {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 12,
-                resource: hidden.as_entire_binding(),
             });
         }
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1076,6 +1043,8 @@ impl VoxelRenderer {
             self.feedback_map = None;
         }
         world.stream_visible(&visible, self.focus);
+        // Before the voxel upload: the grid and the cubes must describe one tick.
+        self.sync_flights(queue, world);
         self.gpu_world.sync(device, queue, world);
         if self.gpu_world.generation != self.bound_generation {
             self.bind_group = Self::make_bind_group(
@@ -1087,7 +1056,6 @@ impl VoxelRenderer {
                 &self.flags,
                 &self.feedback,
                 &self.height_view,
-                Some(&self.hidden),
                 Some(&self.particles),
                 Some(&self.clipmaps),
             );
@@ -1102,15 +1070,13 @@ impl VoxelRenderer {
                 &self.height_view,
                 None,
                 None,
-                None,
             );
             self.bound_generation = self.gpu_world.generation;
         }
-        self.sync_flights(queue, world);
     }
 
-    /// Uploads the in-flight voxels and the table of destination cells the raymarcher must skip.
-    /// Runs together with the voxel upload so the grid and the cubes always describe one tick.
+    /// Uploads the in-flight voxels and hides their destination cells in the GPU copy of the
+    /// grid. Runs before the voxel upload so the grid and the cubes always describe one tick.
     fn sync_flights(&mut self, queue: &wgpu::Queue, world: &World) {
         if world.flights_version() == self.flight_version {
             return;
@@ -1134,32 +1100,10 @@ impl VoxelRenderer {
         }
         self.particle_count = instances.len() as u32;
 
-        let hidden: Vec<IVec3> = flights
-            .iter()
-            .filter(|f| f.hides_destination)
-            .map(|f| f.destination())
-            .collect();
-        self.hidden_count = hidden.len() as u32;
-        if hidden.is_empty() {
-            self.hidden_mask = 0;
-            return;
-        }
-        let capacity = (hidden.len() * 2).next_power_of_two().max(64);
-        let mask = capacity as u32 - 1;
-        let mut table = vec![[0i32; 4]; capacity];
-        for c in hidden {
-            let mut i = (hidden_hash(c) & mask) as usize;
-            // The shader gives up after 64 probes; a cell that cannot be placed stays visible.
-            for _ in 0..64 {
-                if table[i][3] == 0 {
-                    table[i] = [c.x, c.y, c.z, 1];
-                    break;
-                }
-                i = (i + 1) & mask as usize;
-            }
-        }
-        queue.write_buffer(&self.hidden, 0, bytemuck::cast_slice(&table));
-        self.hidden_mask = mask;
+        // Moves beyond the drawn flights are not animated and stay visible in the grid.
+        self.gpu_world.set_hidden(
+            flights.iter().filter(|f| f.hides_destination).map(|f| f.destination()),
+        );
     }
 
     /// Replaces the boxes drawn by the object pass.
@@ -1330,7 +1274,6 @@ impl VoxelRenderer {
                 self.gpu_world.dims().div_ceil(8),
             ],
             anim: [scene.tick_alpha.clamp(0.0, 1.0), block as f32, phase as f32, stamp as f32],
-            hidden: [self.hidden_mask, self.hidden_count, 0, 0],
             clip_levels: self.clipmaps.levels,
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
@@ -1413,7 +1356,8 @@ impl VoxelRenderer {
             if self.particle_count > 0 {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_pipeline(&self.particle_pipeline);
-                pass.draw(0..36, 0..self.particle_count);
+                // Three camera-facing faces per cube (see vs_particle).
+                pass.draw(0..18, 0..self.particle_count);
             }
             if self.instance_count > 0 {
                 pass.set_bind_group(0, &self.bind_group, &[]);
@@ -1543,6 +1487,7 @@ fn create_height_texture(
     world: &World,
 ) -> (wgpu::TextureView, [f32; 4]) {
     let (res, data) = world.generator().height_data();
+    let levels = max_mips(res, data);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("procedural moon silhouette"),
         size: wgpu::Extent3d {
@@ -1550,7 +1495,7 @@ fn create_height_texture(
             height: res,
             depth_or_array_layers: 6,
         },
-        mip_level_count: 1,
+        mip_level_count: levels.len() as u32 + 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::R32Float,
@@ -1572,6 +1517,23 @@ fn create_height_texture(
         },
         texture.size(),
     );
+    for (m, (size, level)) in levels.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: m as u32 + 1,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(level),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size * 4),
+                rows_per_image: Some(*size),
+            },
+            wgpu::Extent3d { width: *size, height: *size, depth_or_array_layers: 6 },
+        );
+    }
     let (min, max) = world.generator().height_range_global();
     let terrain = [
         min,
@@ -1584,6 +1546,37 @@ fn create_height_texture(
         ..Default::default()
     });
     (view, terrain)
+}
+
+/// Maximum pyramid of the six `res`² height-map faces, mip 1 upwards: (edge, texels). Each
+/// texel covers its 2 x 2 children; the last row and column of an odd level also take the
+/// leftover child, so every base texel is covered. Lets rays skip empty space.
+fn max_mips(res: u32, base: &[f32]) -> Vec<(u32, Vec<f32>)> {
+    let mut levels: Vec<(u32, Vec<f32>)> = Vec::new();
+    let mut size = res;
+    while size > 1 {
+        let child: &[f32] = levels.last().map_or(base, |(_, l)| l.as_slice());
+        let next = size / 2;
+        let mut level = vec![0f32; (next * next * 6) as usize];
+        for face in 0..6 {
+            for y in 0..next {
+                let y1 = if y == next - 1 { size } else { y * 2 + 2 };
+                for x in 0..next {
+                    let x1 = if x == next - 1 { size } else { x * 2 + 2 };
+                    let mut highest = f32::MIN;
+                    for cy in y * 2..y1 {
+                        for cx in x * 2..x1 {
+                            highest = highest.max(child[((face * size + cy) * size + cx) as usize]);
+                        }
+                    }
+                    level[((face * next + y) * next + x) as usize] = highest;
+                }
+            }
+        }
+        levels.push((next, level));
+        size = next;
+    }
+    levels
 }
 
 fn material_render_flag(material: &vi_core::Material) -> f32 {

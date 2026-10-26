@@ -81,9 +81,9 @@ pub fn benchmark_render(
     let elapsed = started.elapsed().as_secs_f32();
     times.sort_by(f32::total_cmp);
     let percentile = |p: f32| times[((times.len() - 1) as f32 * p).round() as usize];
-    log::info!("frozen render: {}x{} at render scale {:.2}, {frames} frames after {warmup} warmup, {:.1} FPS | frame p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms | {} machines, {} resident regions (no simulation, no streaming, no UI/vsync)",
+    log::info!("frozen render: {}x{} at render scale {:.2}, {frames} frames after {warmup} warmup, {:.1} FPS | frame p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms | {} machines, {} resident regions, {} voxels in flight (no simulation, no streaming, no UI/vsync)",
         size.0, size.1, renderer.render_scale, frames as f32 / elapsed, percentile(0.5), percentile(0.99), times[times.len() - 1],
-        game.machines.count(), game.world.resident_chunks().count());
+        game.machines.count(), game.world.resident_chunks().count(), game.world.flights().len());
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
         log::info!("GPU passes: clipmaps {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
             t.clipmaps, t.world, t.objects, t.composite, t.clipmaps + t.world + t.objects + t.composite);

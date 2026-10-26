@@ -28,7 +28,6 @@ struct Frame {
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
     anim: vec4f,         // x = progress through the current simulation tick (0..1),
                          // y = progressive block edge (1 = off), z = block phase, w = view stamp
-    hidden: vec4u,       // x = hidden-cell table mask, y = cell count
     clip_levels: array<vec4i, 8>, // toroidal origins (sample coordinates), voxel spacing
 };
 
@@ -42,10 +41,8 @@ struct Frame {
 @group(0) @binding(6) var<storage, read> brick_lod: array<vec4u>;
 @group(0) @binding(7) var<storage, read_write> visible_chunks: array<atomic<u32>>;
 @group(0) @binding(8) var height_map: texture_2d_array<f32>;
-// Open-addressing table of cells whose voxel is drawn as a moving cube (see particles.wgsl).
 @group(0) @binding(9) var clip_samples: texture_2d_array<f32>;
 @group(0) @binding(10) var clip_sampler: sampler;
-@group(0) @binding(12) var<storage, read> hidden_cells: array<vec4i>;
 
 const UNIFORM_FLAG: u32 = 0x80000000u;
 const PROCEDURAL_FLAG: u32 = 0x40000000u;
@@ -176,8 +173,14 @@ fn brick_voxel(slot: u32, local: vec3i) -> u32 {
     return (bricks[slot * 128u + (li >> 2u)] >> ((li & 3u) * 8u)) & 0xFFu;
 }
 
-// The same cube-map orientation and bilinear sampling as vi_world::CubeMap.
-fn surface_height(d: vec3f) -> f32 {
+struct CubeTexel {
+    face: i32,
+    // Height-map texel coordinate before clamping (texel centres at integers).
+    p: vec2f,
+};
+
+// The same cube-map orientation as vi_world::CubeMap.
+fn cube_texel(d: vec3f) -> CubeTexel {
     let a = abs(d);
     var face = 0;
     var uv = vec2f(0.0);
@@ -191,8 +194,18 @@ fn surface_height(d: vec3f) -> f32 {
         if (d.z > 0.0) { face = 4; uv = vec2f(d.x, d.y) / a.z; }
         else { face = 5; uv = vec2f(-d.x, d.y) / a.z; }
     }
+    var texel: CubeTexel;
+    texel.face = face;
+    texel.p = (uv * 0.5 + 0.5) * frame.terrain.z - 0.5;
+    return texel;
+}
+
+// Bilinear surface radius in direction `d`, the same sampling as vi_world::CubeMap.
+fn surface_height(d: vec3f) -> f32 {
+    let texel = cube_texel(d);
+    let face = texel.face;
     let limit = i32(frame.terrain.z) - 1;
-    let p = clamp((uv * 0.5 + 0.5) * frame.terrain.z - 0.5, vec2f(0.0), vec2f(f32(limit)));
+    let p = clamp(texel.p, vec2f(0.0), vec2f(f32(limit)));
     let lo = vec2i(floor(p));
     let hi = min(lo + vec2i(1), vec2i(limit));
     let f = fract(p);
@@ -252,6 +265,66 @@ fn analytic_density(p: vec3f) -> f32 {
     return surface_height(radial) - length(radial);
 }
 
+// ---------------------------------------------------------------- empty space skipping
+// Mip m of `height_map` holds the highest surface radius over 2^m x 2^m base texels.
+
+// First clipmap level the height map replaces entirely, and every coarser one with it;
+// 8 when there is none. Beyond the finer windows the density field is purely analytic.
+fn first_analytic_level() -> u32 {
+    for (var level = 0u; level < 8u; level++) {
+        if (clip_analytic_weight(level) >= 1.0) { return level; }
+    }
+    return 8u;
+}
+
+// Highest surface radius in the cone of directions the segment p0..p1 spans (world voxels);
+// the global maximum where the cone leaves its cube face.
+fn max_surface_radius(p0: vec3f, p1: vec3f) -> f32 {
+    let u0 = normalize(p0 - frame.world.xyz);
+    let u1 = normalize(p1 - frame.world.xyz);
+    let cosine = dot(u0, u1);
+    if (cosine < 0.5) { return frame.terrain.y; }
+    let half_angle = 0.5 * acos(clamp(cosine, -1.0, 1.0));
+    let texel = cube_texel(u0 + u1);
+    let res = frame.terrain.z;
+    // A texel spans at least (2 / res) / 3 radians anywhere on the cube; one more texel
+    // covers bilinear filtering.
+    let reach = half_angle * res * 1.5 + 1.0;
+    if (any(texel.p - reach < vec2f(0.0)) || any(texel.p + reach > vec2f(res - 1.0))) {
+        return frame.terrain.y;
+    }
+    let levels = textureNumLevels(height_map);
+    let m = min(u32(ceil(log2(max(2.0 * reach, 1.0)))), levels - 1u);
+    let size = vec2i(textureDimensions(height_map, m));
+    let tile = f32(1u << m);
+    // The span is at most one tile long, so it touches at most 2 x 2 tiles.
+    let lo = clamp(vec2i(floor((texel.p - reach) / tile)), vec2i(0), size - 1);
+    let hi = clamp(vec2i(floor((texel.p + reach) / tile)), vec2i(0), size - 1);
+    var highest = 0.0;
+    for (var y = lo.y; y <= hi.y; y++) {
+        for (var x = lo.x; x <= hi.x; x++) {
+            highest = max(highest, textureLoad(height_map, vec2i(x, y), texel.face, i32(m)).x);
+        }
+    }
+    return highest;
+}
+
+// Closest distance of the segment p0..p1 to the moon centre, voxels.
+fn segment_min_radius(p0: vec3f, p1: vec3f) -> f32 {
+    let d = p1 - p0;
+    let s = clamp(dot(frame.world.xyz - p0, d) / max(dot(d, d), 1e-6), 0.0, 1.0);
+    return distance(p0 + d * s, frame.world.xyz);
+}
+
+fn segment_hits_box(p0: vec3f, p1: vec3f, lo: vec3f, hi: vec3f) -> bool {
+    let inv = 1.0 / safe_dir(p1 - p0);
+    let ta = (lo - p0) * inv;
+    let tb = (hi - p0) * inv;
+    let enter = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
+    let leave = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
+    return leave >= max(enter, 0.0) && enter <= 1.0;
+}
+
 fn clip_contains(p: vec3f, level: u32) -> bool {
     let info = frame.clip_levels[level];
     let g = p / f32(info.w) - vec3f(info.xyz);
@@ -284,6 +357,15 @@ fn clip_level_field(p: vec3f, level: u32) -> ClipField {
 fn clip_field(p: vec3f) -> ClipField {
     for (var level = 0u; level < 8u; level++) {
         if (!clip_contains(p, level)) { continue; }
+        // The height map fully replaces this level and every coarser one (the weight grows
+        // with spacing), so their cache samples would be mixed away: skip the fetches.
+        if (clip_analytic_weight(level) >= 1.0) {
+            var analytic: ClipField;
+            analytic.density = analytic_density(p);
+            analytic.gradient = vec3f(0.0);
+            analytic.level = level;
+            return analytic;
+        }
         var fine = clip_level_field(p, level);
         let info = frame.clip_levels[level];
         // Continuous camera position controls blending; the snapped cache origin only
@@ -372,33 +454,9 @@ fn voxel_at(p: vec3i) -> u32 {
     return brick_voxel(be, l & vec3i(7));
 }
 
-// Must match the CPU table build in renderer.rs.
-fn hidden_hash(c: vec3i) -> u32 {
-    let u = bitcast<vec3u>(c);
-    return (u.x * 73856093u) ^ (u.y * 19349663u) ^ (u.z * 83492791u);
-}
-
-// True for a voxel that already moved this tick but is still drawn on its way by the particle pass.
-fn is_hidden(c: vec3i) -> bool {
-    if (frame.hidden.y == 0u) {
-        return false;
-    }
-    var i = hidden_hash(c) & frame.hidden.x;
-    for (var k = 0; k < 64; k++) {
-        let e = hidden_cells[i];
-        if (e.w == 0) {
-            return false;
-        }
-        if (all(e.xyz == c)) {
-            return true;
-        }
-        i = (i + 1u) & frame.hidden.x;
-    }
-    return false;
-}
-
+// Voxels drawn as moving cubes are already air in the GPU copy (see `GpuWorld::set_hidden`).
 fn solid_at(p: vec3i) -> f32 {
-    return select(0.0, 1.0, voxel_at(p) != 0u && !is_hidden(p));
+    return select(0.0, 1.0, voxel_at(p) != 0u);
 }
 
 // Fraction of non-air voxels in the 8³ brick with brick coordinate `b`.
@@ -525,11 +583,26 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
     }
     let t_end = min(t_exit, tmax);
     var steps = 0;
+    // Field at the current `t` when the previous iteration ended a procedural interval here.
+    var carried = false;
+    var carry: ClipField;
+    // Outside the window of the last cache-blended level, the field is the height map alone.
+    let analytic_from = first_analytic_level();
+    var window_lo = vec3f(0.0);
+    var window_hi = vec3f(0.0);
+    if (analytic_from > 0u && analytic_from < 8u) {
+        let info = frame.clip_levels[analytic_from - 1u];
+        let spacing = f32(info.w);
+        window_lo = (vec3f(info.xyz) + 1.0) * spacing;
+        window_hi = (vec3f(info.xyz) + 62.0) * spacing;
+    }
 
     loop {
         if (t > t_end || steps > max_steps) { break; }
         if (any(vox < vec3i(0)) || any(vox >= vec3i(size_i))) { break; }
         steps++;
+        let use_carry = carried;
+        carried = false;
         let cc = vox >> vec3u(5u);
         let e = chunk_entry(cc);
         if (e == PROCEDURAL_FLAG) {
@@ -546,14 +619,55 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // A coarse cell can be empty where the exact surface is slightly higher.
             // Request the crossed surface region as well as the final hit, otherwise
             // that hole never asks for its own data. Shadow rays do not enqueue work.
-            if (skip_hidden && (t + t_base) * pixel_angle() <= 4.0) {
+            let requesting = skip_hidden && (t + t_base) * pixel_angle() <= 4.0;
+            if (requesting) {
                 let region_center = vec3f(cc * 32) + 16.0;
                 let radial = region_center - frame.world.xyz;
                 if (abs(length(radial) - surface_height(radial)) <= 48.0) {
                     request_detail(vox, t + t_base);
                 }
             }
-            let field = clip_field(ro + rd * t);
+            // Empty space above the height map: cross a whole procedural region or macro cell
+            // without sampling when the segment stays above the highest surface under it.
+            // Only the analytic field applies there, so no surface is skipped. While detail is
+            // requested, the margin keeps every skipped region at least 68 voxels from the
+            // surface, beyond the 48-voxel request band.
+            if (analytic_from < 8u) {
+                let margin = select(1.0, 96.0, requesting);
+                var size = select(32, 256, root == PROCEDURAL_FLAG);
+                var skipped = false;
+                loop {
+                    var skip_vox = vox;
+                    var skip_axis = axis;
+                    let exit_t = advance(ro, rd, inv, vox & vec3i(-size), size, &skip_vox, &skip_axis);
+                    let p0 = ro + rd * t;
+                    let p1 = ro + rd * exit_t;
+                    // Cheap rejections first: no longer than a normal interval, inside a cache
+                    // window, or below the lowest surface. Above the highest one no fetch is needed.
+                    var clear = exit_t > t + 16.0
+                        && !(analytic_from > 0u && segment_hits_box(p0, p1, window_lo, window_hi));
+                    var lowest = 0.0;
+                    if (clear) {
+                        lowest = segment_min_radius(p0, p1) - margin;
+                        clear = lowest > frame.terrain.x;
+                    }
+                    if (clear && lowest <= frame.terrain.y) {
+                        clear = lowest > max_surface_radius(p0, p1);
+                    }
+                    if (clear) {
+                        t = exit_t;
+                        vox = skip_vox;
+                        axis = skip_axis;
+                        skipped = true;
+                        break;
+                    }
+                    if (size <= 32) { break; }
+                    size = 32;
+                }
+                if (skipped) { continue; }
+            }
+            var field: ClipField;
+            if (use_carry) { field = carry; } else { field = clip_field(ro + rd * t); }
             let level = field.level;
             // Empty-cell proofs come from cache samples, so they hold only while the cache,
             // not the height map, defines both blended levels.
@@ -587,7 +701,8 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             let d0 = field.density;
             let mid_t = (t + next_t) * 0.5;
             let dm = clip_field(ro + rd * mid_t).density;
-            let d1 = clip_field(ro + rd * next_t).density;
+            let end_field = clip_field(ro + rd * next_t);
+            let d1 = end_field.density;
             if (d0 >= 0.0 || dm >= 0.0 || d1 >= 0.0) {
                 var lo = t;
                 var hi = select(next_t, mid_t, dm >= 0.0);
@@ -604,15 +719,13 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             }
             if (next_t >= t_end) { break; }
             t = next_t;
+            carry = end_field;
+            carried = true;
             continue;
         }
         if ((e & UNIFORM_FLAG) != 0u) {
             let m = e & 0xFFu;
             if (stops(m, skip_hidden)) {
-                if (is_hidden(vox)) {
-                    t = advance(ro, rd, inv, vox, 1, &vox, &axis);
-                    continue;
-                }
                 hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1; hit.steps = steps;
                 return hit;
             }
@@ -629,10 +742,6 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             if ((be & UNIFORM_FLAG) != 0u) {
                 let m = be & 0xFFu;
                 if (stops(m, skip_hidden)) {
-                    if (is_hidden(vox)) {
-                        t = advance(ro, rd, inv, vox, 1, &vox, &axis);
-                        continue;
-                    }
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis;
                     hit.lod = select(1, 8, (e & COARSE_FLAG) != 0u); hit.steps = steps;
                     return hit;
@@ -647,10 +756,6 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                 if (t > t_end || steps > max_steps || any((vox >> vec3u(3u)) != bc)) { break; }
                 steps++;
                 let m = brick_voxel(be, vox & vec3i(7));
-                if (m != 0u && is_hidden(vox)) {
-                    t = advance(ro, rd, inv, vox, 1, &vox, &axis);
-                    continue;
-                }
                 if (stops(m, skip_hidden)) {
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1; hit.steps = steps;
                     return hit;

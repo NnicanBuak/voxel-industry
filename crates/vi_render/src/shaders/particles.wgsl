@@ -28,10 +28,13 @@ const QUAD: array<u32, 6> = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
 @vertex
 fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> ParticleOut {
     let fl = flights[ii];
-    let face = vi / 6u;
+    let p = clamp((fl.age + frame.anim.x) / fl.duration, 0.0, 1.0);
+    let origin = mix(fl.start, fl.to, p);
+    // One face per axis, the one on the camera's side. The opposite face is back-facing and
+    // culled anyway; with the camera between both planes neither is visible.
+    let axis = vi / 6u;
+    let positive = frame.cam_pos[axis] > origin[axis] + 0.5;
     let k = QUAD[vi % 6u];
-    let axis = face >> 1u;
-    let positive = (face & 1u) == 0u;
     // Corner on the cube face, counter-clockwise seen from outside.
     var u = f32(k & 1u);
     let v = f32(k >> 1u);
@@ -45,8 +48,6 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
     var n = vec3f(0.0);
     n[axis] = select(-1.0, 1.0, positive);
 
-    let p = clamp((fl.age + frame.anim.x) / fl.duration, 0.0, 1.0);
-    let origin = mix(fl.start, fl.to, p);
     let w = origin + corner;
 
     var o: ParticleOut;
