@@ -46,6 +46,8 @@ fn main() -> Result<()> {
     let mut game = Game::new(config.clone(), materials.clone())?;
     game.graphics_backend = args.backend;
     game.render_scale = args.render_scale.unwrap_or(1.0);
+    game.progressive = args.progressive;
+    game.ray_cost_view = args.ray_cost;
     if args.sim_unlimited {
         game.sim_budget = None;
     }
@@ -96,6 +98,8 @@ fn open_window_first(
     if args.sim_unlimited {
         game.sim_budget = None;
     }
+    game.progressive = args.progressive;
+    game.ray_cost_view = args.ray_cost;
     let worldgen = worldgen::WorldGenPanel::new(files, materials, config);
     app::run(game, worldgen, args.fps_limit.unwrap_or(app::DEFAULT_FPS_LIMIT), true)
 }

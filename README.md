@@ -1,7 +1,7 @@
 # Voxel Industry
 
 Destructible voxel moon (Teardown-style) with 3D falling-sand physics (Sandustry-style) and
-mining machines. Custom engine in Rust + wgpu; the voxel surface is rendered on the GPU.
+mining machines. Custom engine in Rust + wgpu; the world is rendered by GPU raymarching.
 
 ## Run
 
@@ -16,9 +16,9 @@ World settings come from `assets/world.ron`. The in-game world generator (F2) ed
 with sliders, previews the surface, builds a new moon in the background and saves to
 `assets/world.user.ron`, which takes precedence at start-up; delete it to return to the defaults.
 
-The window opens and renders at once on a tiny stand-in moon (HUD: "Generating the moon…").
-The configured moon is generated, meshed and uploaded in the background, on a separate thread
-pool below normal priority with one core left free, and replaces the stand-in when it is ready.
+The window opens at once and shows the sky (HUD: "Generating the moon…").
+The configured moon is generated and uploaded in the background, on a separate thread
+pool below normal priority with one core left free, and appears when it is ready.
 Runs with `--scenario`, `--pitch`/`--walk` or a capture/benchmark flag still build the moon first.
 
 Select the graphics API with `--backend auto|vulkan|dx12|gl` (`opengl` also works).
@@ -42,8 +42,10 @@ reports failure rather than silently switching API.
 | Build tools | LMB click: one block; hold LMB and drag: a row; RMB: cancel the row, or open/close the aimed belt wall |
 | V | sell backpack and hopper contents (the cargo leaves the moon) |
 | M | test aid: ship 5 % of the moon's mass off-world without digging |
-| P, F3, H | pause simulation, show active sim regions, toggle help |
+| P, F3, H | pause simulation, toggle debug menu and active sim chunks, toggle help |
 | F4 | world render resolution (100 / 75 / 50 / 35 %) |
+| F9 | progressive render: off / 2×2 / 4×4 (one pixel per block each frame; a still view converges after 4 or 16 frames) |
+| F12 | ray cost view: green exact voxels, blue far field, red missed; brighter means more traversal steps |
 
 ## Gameplay loop
 

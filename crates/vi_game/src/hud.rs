@@ -203,6 +203,26 @@ pub fn draw(
                 ui.separator();
                 ui.label(RichText::new("Rendering").strong());
                 ui.label(format!("Render scale: {:.0}%", game.render_scale * 100.0));
+                let progressive = match game.progressive {
+                    2 => "2x2 (one pixel per block per frame)",
+                    4 => "4x4 (one pixel per block per frame)",
+                    _ => "off (all pixels every frame)",
+                };
+                ui.label(format!("Progressive rendering [F9]: {progressive}"));
+                if game.progressive > 1 {
+                    ui.label(format!(
+                        "Still view converges in: {} frames",
+                        game.progressive * game.progressive
+                    ));
+                }
+                ui.label(format!(
+                    "Ray cost view [F12]: {}",
+                    if game.ray_cost_view { "on" } else { "off" }
+                ));
+                if game.ray_cost_view {
+                    ui.label("Green: exact voxels; blue: far field; red: missed");
+                    ui.label("Brighter pixels: more traversal steps");
+                }
                 ui.label(format!(
                     "GPU regions in use: {} / {}",
                     upload.bricks_in_use, upload.brick_capacity
@@ -441,6 +461,7 @@ pub fn draw(
                     "M: test, ship 5% of the moon's mass",
                     "F3: toggle debug menu and active sim chunks   H: hide help",
                     "F1: toggle player model   F4: render resolution   F11: fullscreen",
+                    "F9: progressive render (off / 2x2 / 4x4)   F12: ray cost view",
                 ] {
                     ui.label(line);
                 }

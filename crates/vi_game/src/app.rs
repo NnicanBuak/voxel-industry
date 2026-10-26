@@ -344,6 +344,14 @@ impl App {
             }
             KeyCode::F3 => self.show_debug = !self.show_debug,
             KeyCode::F1 => self.game.player_model_visible = !self.game.player_model_visible,
+            KeyCode::F9 => {
+                self.game.progressive = match self.game.progressive {
+                    1 => 2,
+                    2 => 4,
+                    _ => 1,
+                };
+            }
+            KeyCode::F12 => self.game.ray_cost_view = !self.game.ray_cost_view,
             KeyCode::F11 => {
                 if let Some(gfx) = &self.gfx {
                     // Borderless on the current monitor: no display mode switch, instant alt-tab.
@@ -385,13 +393,15 @@ impl App {
     }
 
     /// Passes a freshly generated moon to a background thread that starts its simulation and
-    /// builds its renderer (pipelines, terrain upload, first mesh). All of that is slow, so the
+    /// builds its renderer (pipelines and terrain upload). All of that is slow, so the
     /// window keeps drawing the current moon until [`Self::finish_handover`] swaps the result in.
     fn begin_handover(&mut self, mut game: Game) {
         let Some(gfx) = &self.gfx else { return };
         game.graphics_backend = self.game.graphics_backend;
         game.sim_budget = self.game.sim_budget;
         game.render_scale = self.game.render_scale;
+        game.progressive = self.game.progressive;
+        game.ray_cost_view = self.game.ray_cost_view;
         let device = gfx.gpu.device.clone();
         let queue = gfx.gpu.queue.clone();
         let format = gfx.config.format;
@@ -429,7 +439,11 @@ impl App {
         let seconds = handover.started.elapsed().as_secs_f32();
         self.handover = None;
         match prepared {
-            Ok((game, renderer)) => {
+            Ok((mut game, renderer)) => {
+                // These can change while the new moon is being prepared.
+                game.render_scale = self.game.render_scale;
+                game.progressive = self.game.progressive;
+                game.ray_cost_view = self.game.ray_cost_view;
                 if let Some(gfx) = &mut self.gfx {
                     gfx.renderer = renderer;
                 }
@@ -555,6 +569,8 @@ impl App {
             &self.game.object_instances(),
         );
         gfx.renderer.render_scale = self.game.render_scale;
+        gfx.renderer.progressive = self.game.progressive;
+        gfx.renderer.ray_cost = self.game.ray_cost_view;
         gfx.renderer.render(
             &gfx.gpu.device,
             &gfx.gpu.queue,

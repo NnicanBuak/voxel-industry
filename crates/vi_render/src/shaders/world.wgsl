@@ -1,49 +1,31 @@
-// One indirect voxel surface draw. Lighting/AO/shadows are evaluated at the actual fragment
-// position, so greedy merging never interpolates incompatible per-voxel light or stretches UV.
-
-@group(1) @binding(0) var<storage, read> surface_faces: array<PackedFace>;
-@group(1) @binding(1) var<storage, read> surface_regions: array<RegionMeta>;
-@group(1) @binding(2) var<storage, read> surface_visible: array<u32>;
-
-struct SurfaceOut {
-    @builtin(position) pos: vec4f,
-    @location(0) world: vec3f,
-    @location(1) @interpolate(flat) direction: u32,
-    @location(2) @interpolate(flat) material: u32,
-    @location(3) @interpolate(flat) lod: u32,
-    @location(4) quad_uv: vec2f,
-};
-
-@vertex
-fn vs_world(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> SurfaceOut {
-    let face = surface_faces[surface_visible[instance]];
-    let region = surface_regions[face.region];
-    let direction = (face.word0 >> 25u) & 7u;
-    let axis = direction / 2u;
-    let width = f32(((face.word0 >> 15u) & 31u) + 1u);
-    let height = f32(((face.word0 >> 20u) & 31u) + 1u);
-    let corners = array<vec2f,6>(vec2f(0,0), vec2f(1,0), vec2f(0,1), vec2f(0,1), vec2f(1,0), vec2f(1,1));
-    var uv = corners[vertex];
-    // Cyclic tangent axes have cross(U,V)=+axis. Reverse U on the negative face.
-    if ((direction & 1u) != 0u) { uv.x = 1.0 - uv.x; }
-    var local = face_base(face);
-    local[(axis+1u)%3u] += uv.x * width;
-    local[(axis+2u)%3u] += uv.y * height;
-    let relative = (vec3f(region.origin.xyz) - frame.cam_pos.xyz) + local;
-    var out: SurfaceOut;
-    out.pos = frame.view_proj * vec4f(relative,1.0);
-    out.world = vec3f(region.origin.xyz) + local;
-    out.direction = direction;
-    out.material = (face.word0 >> 28u) | ((face.word1 & 15u) << 4u);
-    out.lod = 1u << ((face.word1 >> 4u) & 7u);
-    out.quad_uv = uv;
-    return out;
-}
+// Voxel world pass: raymarches the planet into the HDR target and writes reversed-Z depth so
+// rasterized buildings composite against it. Building hulls are skipped by primary rays.
+// Progressive mode (F9) traces one pixel per block each frame into a compact target, merges
+// it into a persistent history and fills the scene targets from that; a still camera
+// converges to the full image after block² frames.
 
 struct WorldOut {
     @location(0) color: vec4f,
     @builtin(frag_depth) depth: f32,
 };
+
+// One shaded primary ray; `hit` false lets the sky show through.
+struct WorldShade {
+    hit: bool,
+    color: vec4f,
+    depth: f32,
+};
+
+// Progressive history: shaded colour, and reversed-Z depth (0 = sky) with the view stamp.
+struct HistoryOut {
+    @location(0) color: vec4f,
+    @location(1) aux: vec2f,
+};
+
+// Group 1 of the progressive passes: the merge pass reads this frame's compact samples,
+// the fill pass the full-resolution history.
+@group(1) @binding(0) var progressive_color: texture_2d<f32>;
+@group(1) @binding(1) var progressive_aux: texture_2d<f32>;
 
 // Keep the background independent of the volume traversal and its register pressure.
 @fragment
@@ -54,30 +36,49 @@ fn fs_sky(in: FullscreenOut) -> WorldOut {
     return out;
 }
 
-@fragment
-fn fs_world(in: SurfaceOut) -> WorldOut {
+// Debug view (F12): green = exact voxels, blue = coarse far field, red = the ray hit nothing.
+// Brightness grows with log2 of the ray's traversal iterations: dark = 1, full = 512 or more.
+fn ray_cost_color(hit: Hit) -> vec3f {
+    let level = clamp(log2(f32(hit.steps) + 1.0) / 9.0, 0.0, 1.0);
+    var c = vec3f(1.0, 0.08, 0.08);
+    if (hit.hit) { c = select(vec3f(0.15, 0.3, 1.0), vec3f(0.08, 1.0, 0.15), hit.lod != 16); }
+    // Stays below the bright end of the tone curve, so step counts remain distinguishable.
+    return c * (0.04 + 0.9 * level * level);
+}
+
+fn shade_world(pos: vec2f) -> WorldShade {
     let ro = frame.cam_pos.xyz;
-    let p = in.world;
-    let rd = normalize(p - ro);
-    let normal = face_normal(in.direction);
-    let lod_size = i32(in.lod);
-    let cell = vec3i(floor((p - normal * 0.01) / f32(lod_size))) * lod_size;
-    let hit = Hit(true, length(p-ro), in.material, cell, i32(in.direction/2u), lod_size);
-    var out: WorldOut;
+    let rd = pixel_ray(pos);
+    let hit = trace(ro, rd, 1e6, MAX_STEPS, 0.0, true);
+    var out: WorldShade;
+
+    if ((frame.dims.y & DEBUG_RAY_COST) != 0u) {
+        if (hit.hit) { request_detail(hit.cell, hit.t); }
+        out.hit = true;
+        out.color = vec4f(ray_cost_color(hit), 1.0);
+        // Misses get a tiny depth so the composite does not paint Earth or the sun over them.
+        out.depth = select(1e-9, depth_of(hit.t, rd), hit.hit);
+        return out;
+    }
+    if (!hit.hit) {
+        out.hit = false;
+        return out;
+    }
 
     let mat = materials[hit.mat];
     let natural = mat.w < -0.5;
     request_detail(hit.cell, hit.t);
+    let p = ro + rd * hit.t;
     var axis = hit.axis;
     if (axis < 0) { axis = 1; }
     let av = axis_vec(axis);
-    let face_sign = select(-1, 1, (in.direction & 1u) == 0u);
+    let face_sign = select(1, -1, rd[axis] > 0.0);
     let n_i = av * face_sign;
     let n = vec3f(n_i);
 
     // Detail that would alias at this distance fades out: `fine` is per-voxel detail,
     // `cell_fine` detail at the size of the cell that was hit.
-    let footprint = pixel_footprint(hit.t);
+    let footprint = hit.t * pixel_angle();
     let lod = f32(hit.lod);
     let fine = 1.0 - smoothstep(0.35, 1.0, footprint);
     let cell_fine = 1.0 - smoothstep(0.35, 1.0, footprint / lod);
@@ -167,9 +168,9 @@ fn fs_world(in: SurfaceOut) -> WorldOut {
         // Exclude voxel-scale self-shadow acne while retaining larger occluders and
         // cast shadows. This changes shading only, never geometry or simulation.
         if (natural) {
-            shadow = natural_shadow(p + n * 0.05 + ns * max(1.25, footprint * 1.5), hit.t, in.pos.xy);
+            shadow = natural_shadow(p + n * 0.05 + ns * max(1.25, footprint * 1.5), hit.t, pos);
         } else {
-            shadow = soft_shadow(p + n * 0.05 + ns * footprint * 1.5, hit.t, in.pos.xy);
+            shadow = soft_shadow(p + n * 0.05 + ns * footprint * 1.5, hit.t, pos);
         }
     }
     var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
@@ -188,14 +189,97 @@ fn fs_world(in: SurfaceOut) -> WorldOut {
         col = mix(col * 1.25 + vec3f(0.03), vec3f(1.0, 1.0, 1.0), outline * 0.8);
     }
 
-    if (frame.params.w > 0.5) {
-        let edge_uv = min(in.quad_uv, 1.0-in.quad_uv);
-        let aa = max(fwidth(in.quad_uv), vec2f(1e-5));
-        let border = min(edge_uv.x/aa.x, edge_uv.y/aa.y);
-        let diagonal = abs(in.quad_uv.x+in.quad_uv.y-1.0) / max(aa.x+aa.y, 1e-5);
-        col = mix(vec3f(0.03,0.9,0.2), col, smoothstep(0.5,1.2,min(border,diagonal)));
-    }
+    out.hit = true;
     out.color = vec4f(col, 1.0);
-    out.depth = in.pos.z;
+    out.depth = depth_of(hit.t, rd);
+    return out;
+}
+
+@fragment
+fn fs_world(in: FullscreenOut) -> WorldOut {
+    let shade = shade_world(in.pos.xy);
+    if (!shade.hit) {
+        discard;
+    }
+    var out: WorldOut;
+    out.color = shade.color;
+    out.depth = shade.depth;
+    return out;
+}
+
+// Ordered 2x2 position: the first samples of a block are spread before neighbours fill in.
+fn bayer2(i: u32) -> vec2u {
+    return vec2u(u32(i == 1u || i == 2u), u32(i == 1u || i == 3u));
+}
+
+// Pixel of a progressive block traced at `phase` (block edge 2 or 4).
+fn progressive_offset(phase: u32, block: u32) -> vec2u {
+    if (block == 2u) { return bayer2(phase & 3u); }
+    return bayer2(phase & 3u) * 2u + bayer2((phase >> 2u) & 3u);
+}
+
+// One fragment per block of the internal resolution. Discarding the other pixels of a
+// full-size pass would leave most shader lanes idle while the traced lane runs.
+@fragment
+fn fs_world_progressive(in: FullscreenOut) -> HistoryOut {
+    let block = u32(frame.anim.y);
+    let px = vec2u(in.pos.xy) * block + progressive_offset(u32(frame.anim.z), block);
+    // Same pixel centre as the full-resolution pass, so a converged image is identical.
+    let shade = shade_world(vec2f(px) + 0.5);
+    var out: HistoryOut;
+    out.color = select(vec4f(0.0), shade.color, shade.hit);
+    out.aux = vec2f(select(0.0, shade.depth, shade.hit), frame.anim.w);
+    return out;
+}
+
+// Writes this frame's compact samples into the history; other pixels keep theirs.
+@fragment
+fn fs_world_merge(in: FullscreenOut) -> HistoryOut {
+    let block = u32(frame.anim.y);
+    let px = vec2u(in.pos.xy);
+    if (any(px % block != progressive_offset(u32(frame.anim.z), block))) {
+        discard;
+    }
+    let sample = vec2i(px / block);
+    var out: HistoryOut;
+    out.color = textureLoad(progressive_color, sample, 0);
+    out.aux = textureLoad(progressive_aux, sample, 0).xy;
+    return out;
+}
+
+// Copies the history into the scene targets. A pixel not traced since the view last changed
+// takes the nearest fresh sample of its block, so a moving camera sees a coarser image
+// instead of stale smears.
+@fragment
+fn fs_world_fill(in: FullscreenOut) -> WorldOut {
+    let px = vec2i(in.pos.xy);
+    let block = i32(frame.anim.y);
+    let stamp = frame.anim.w;
+    var source = px;
+    var aux = textureLoad(progressive_aux, px, 0).xy;
+    if (aux.y != stamp) {
+        let size = vec2i(textureDimensions(progressive_aux));
+        let base = px - px % vec2i(block);
+        var best = 1 << 30;
+        for (var y = 0; y < block; y++) {
+            for (var x = 0; x < block; x++) {
+                let q = base + vec2i(x, y);
+                if (any(q >= size)) { continue; }
+                let a = textureLoad(progressive_aux, q, 0).xy;
+                let d = dot(q - px, q - px);
+                if (a.y == stamp && d < best) {
+                    best = d;
+                    source = q;
+                    aux = a;
+                }
+            }
+        }
+    }
+    if (aux.x <= 0.0) {
+        discard;
+    }
+    var out: WorldOut;
+    out.color = textureLoad(progressive_color, source, 0);
+    out.depth = aux.x;
     return out;
 }

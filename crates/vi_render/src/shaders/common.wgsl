@@ -27,7 +27,7 @@ struct Frame {
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
     anim: vec4f,         // x = progress through the current simulation tick (0..1),
-                         // y = orthographic size, z = maximum ray distance
+                         // y = progressive block edge (1 = off), z = block phase, w = view stamp
     clip_levels: array<vec4i, 8>, // toroidal origins (sample coordinates), voxel spacing
 };
 
@@ -50,6 +50,8 @@ const COARSE_FLAG: u32 = 0x20000000u;
 const MAX_STEPS: i32 = 2400;
 const SHADOW_STEPS: i32 = 600;
 const DEBUG_ACTIVE_CHUNKS: u32 = 1u;
+// Shows the class and traversal cost of every primary ray instead of the shaded world.
+const DEBUG_RAY_COST: u32 = 2u;
 // Shadow rays are spread over a cone of this half-angle (tangent) around the sun direction.
 // Far wider than the real sun: the penumbra grows with the distance to the occluder, so
 // one-voxel steps blur into a gradient while large shadows keep their shape.
@@ -85,7 +87,6 @@ fn vs_fullscreen(@builtin(vertex_index) i: u32) -> FullscreenOut {
 
 // Primary ray through a pixel centre given in framebuffer coordinates.
 fn pixel_ray(frag: vec2f) -> vec3f {
-    if (frame.anim.y > 0.0) { return frame.cam_fwd.xyz; }
     let ndc = vec2f(frag.x * frame.resolution.x - 1.0, 1.0 - frag.y * frame.resolution.y);
     return normalize(frame.cam_fwd.xyz + frame.cam_right.xyz * ndc.x + frame.cam_up.xyz * ndc.y);
 }
@@ -102,7 +103,6 @@ fn distance_of(depth: f32, rd: vec3f) -> f32 {
     if (depth <= 0.0) {
         return 1e9;
     }
-    if (frame.anim.y > 0.0) { return mix(frame.anim.z, frame.params.x, depth); }
     return frame.params.x / depth / max(dot(rd, frame.cam_fwd.xyz), 1e-4);
 }
 
@@ -405,7 +405,7 @@ fn clip_cell_empty(p: vec3f, level: u32) -> bool {
 }
 
 fn request_detail(cell: vec3i, distance: f32) {
-    if (pixel_footprint(distance) > 4.0) { return; }
+    if (distance * pixel_angle() > 4.0) { return; }
     if (any(cell < vec3i(0)) || any(cell >= vec3i(world_size()))) { return; }
     let c = cell >> vec3u(5u);
     let n = frame.dims.x;
@@ -518,6 +518,8 @@ struct Hit {
     axis: i32,
     // Edge of the cell that was hit, voxels (1 at full detail).
     lod: i32,
+    // Traversal iterations spent by the ray, for the ray cost view.
+    steps: i32,
 };
 
 // Moves the ray out of the cell [cmin, cmin + size) and returns the exit parameter.
@@ -547,10 +549,6 @@ fn safe_dir(rd: vec3f) -> vec3f {
 // Angle covered by one pixel, radians.
 fn pixel_angle() -> f32 {
     return frame.cam_pos.w;
-}
-
-fn pixel_footprint(distance: f32) -> f32 {
-    return select(distance * pixel_angle(), frame.anim.y * frame.resolution.y * 0.5, frame.anim.y > 0.0);
 }
 
 // Hierarchical DDA: region (32) -> chunk (8) -> exact voxel (1). `vox` is the current
@@ -621,7 +619,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // A coarse cell can be empty where the exact surface is slightly higher.
             // Request the crossed surface region as well as the final hit, otherwise
             // that hole never asks for its own data. Shadow rays do not enqueue work.
-            let requesting = skip_hidden && pixel_footprint(t + t_base) <= 4.0;
+            let requesting = skip_hidden && (t + t_base) * pixel_angle() <= 4.0;
             if (requesting) {
                 let region_center = vec3f(cc * 32) + 16.0;
                 let radial = region_center - frame.world.xyz;
@@ -716,7 +714,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                 }
                 hit.hit = true; hit.t = hi; hit.mat = u32(frame.terrain.w);
                 hit.cell = clamp(vec3i(floor(ro + rd * hi)), cc * 32, cc * 32 + vec3i(31));
-                hit.axis = previous_axis; hit.lod = 16;
+                hit.axis = previous_axis; hit.lod = 16; hit.steps = steps;
                 return hit;
             }
             if (next_t >= t_end) { break; }
@@ -728,7 +726,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         if ((e & UNIFORM_FLAG) != 0u) {
             let m = e & 0xFFu;
             if (stops(m, skip_hidden)) {
-                hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1;
+                hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1; hit.steps = steps;
                 return hit;
             }
             t = advance(ro, rd, inv, cc * 32, 32, &vox, &axis);
@@ -745,7 +743,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                 let m = be & 0xFFu;
                 if (stops(m, skip_hidden)) {
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis;
-                    hit.lod = select(1, 8, (e & COARSE_FLAG) != 0u);
+                    hit.lod = select(1, 8, (e & COARSE_FLAG) != 0u); hit.steps = steps;
                     return hit;
                 }
                 t = advance(ro, rd, inv, bc * 8, 8, &vox, &axis);
@@ -759,13 +757,14 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                 steps++;
                 let m = brick_voxel(be, vox & vec3i(7));
                 if (stops(m, skip_hidden)) {
-                    hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1;
+                    hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1; hit.steps = steps;
                     return hit;
                 }
                 t = advance(ro, rd, inv, vox, 1, &vox, &axis);
             }
         }
     }
+    hit.steps = steps;
     return hit;
 }
 
@@ -784,7 +783,7 @@ fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
     let tx = normalize(cross(sun, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(sun.y) > 0.9)));
     let ty = cross(sun, tx);
     let rot = 6.2831853 * fract(52.9829189 * fract(dot(frag, vec2f(0.06711056, 0.00583715))));
-    let taps = select(SHADOW_TAPS_NEAR, SHADOW_TAPS_FAR, pixel_footprint(t_base) > 0.5);
+    let taps = select(SHADOW_TAPS_NEAR, SHADOW_TAPS_FAR, t_base * pixel_angle() > 0.5);
     var lit = 0.0;
     for (var i = 0; i < taps; i++) {
         // A single far tap follows the sun itself: a rotated cone offset would turn every

@@ -5,7 +5,6 @@ use vi_world::World;
 
 use crate::clipmaps::{ClipLevel, Clipmaps, CLIP_LEVELS};
 use crate::voxel_buffers::{GpuWorld, UploadStats};
-use crate::surface::{SurfaceGpu, SurfaceStats};
 
 /// Apparent angular radius of the sun disk, radians. Mirrors `SUN_RADIUS` in common.wgsl.
 pub const SUN_ANGULAR_RADIUS: f32 = 0.010;
@@ -13,6 +12,10 @@ pub const SUN_ANGULAR_RADIUS: f32 = 0.010;
 const NEAR: f32 = 0.05;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Progressive history: reversed-Z depth (0 = sky) and the view stamp it was traced for.
+const HISTORY_AUX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+/// View stamps stay exactly representable in the f32 history channel.
+const STAMP_WRAP: u32 = 1 << 20;
 const FEEDBACK_WORDS: usize = 65_536;
 /// Flights drawn at once; the rest of a very large event is not animated.
 const MAX_PARTICLES: usize = 131_072;
@@ -25,14 +28,6 @@ pub struct Camera {
     pub up: Vec3,
     /// Vertical field of view, radians.
     pub fov_y: f32,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub enum Projection {
-    #[default]
-    Perspective,
-    /// Vertical extent in world voxels. Uses the camera's position/forward/up.
-    Orthographic { vertical_size: f32 },
 }
 
 /// Oriented ghost box shown while placing a machine, world voxel coordinates.
@@ -111,7 +106,7 @@ struct FrameUniforms {
     /// Minimum/maximum terrain height, height-map face resolution, surface material.
     terrain: [f32; 4],
     dims: [u32; 4],
-    /// x = tick alpha.
+    /// x = tick alpha, y = progressive block edge (1 = off), z = block phase, w = view stamp.
     anim: [f32; 4],
     clip_levels: [ClipLevel; CLIP_LEVELS],
 }
@@ -180,18 +175,10 @@ fn visible_objects(
 /// GPU time spent in each pass of the last measured frame, milliseconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassTimes {
-    pub surface_reset: f32,
-    pub surface_cull: f32,
     pub clipmaps: f32,
     pub world: f32,
     pub objects: f32,
     pub composite: f32,
-}
-
-impl PassTimes {
-    pub fn total_ms(self) -> f32 {
-        self.surface_reset + self.surface_cull + self.clipmaps + self.world + self.objects + self.composite
-    }
 }
 
 /// Timestamp queries around the three passes (two per pass).
@@ -203,7 +190,7 @@ struct GpuTimer {
     period: f32,
 }
 
-const TIMESTAMPS: u32 = 12;
+const TIMESTAMPS: u32 = 8;
 
 impl GpuTimer {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
@@ -248,16 +235,27 @@ struct Targets {
     hdr: wgpu::TextureView,
     depth: wgpu::TextureView,
     composite_group: wgpu::BindGroup,
+    /// Progressive mode: traced pixels persist here between frames.
+    history_color: wgpu::TextureView,
+    history_aux: wgpu::TextureView,
+    fill_group: wgpu::BindGroup,
+    /// Progressive mode: this frame's samples, one per block, sized for 2x2 blocks.
+    sample_color: wgpu::TextureView,
+    sample_aux: wgpu::TextureView,
+    merge_group: wgpu::BindGroup,
 }
 
-/// Renders a frame with one opaque voxel indirect draw into an HDR target with depth,
+/// Renders a frame in three passes: the voxel world raymarched into an HDR target with depth,
 /// buildings rasterized on top with depth testing, and a composite pass that tone maps and
 /// adds display-space effects into the output view.
 pub struct VoxelRenderer {
-    surface: SurfaceGpu,
     clipmaps: Clipmaps,
     sky_pipeline: wgpu::RenderPipeline,
     world_pipeline: wgpu::RenderPipeline,
+    world_progressive_pipeline: wgpu::RenderPipeline,
+    world_merge_pipeline: wgpu::RenderPipeline,
+    world_fill_pipeline: wgpu::RenderPipeline,
+    fill_layout: wgpu::BindGroupLayout,
     object_pipeline: wgpu::RenderPipeline,
     object_inside_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
@@ -296,9 +294,17 @@ pub struct VoxelRenderer {
     flight_version: u64,
     particle_count: u32,
     /// Internal resolution of the world and object passes relative to the output, 0.25..1.
-    /// Pixel shading cost scales with resolution; the composite pass upsamples to output size.
+    /// Raymarching cost scales with pixel count; composite upsamples to the output size.
     pub render_scale: f32,
-    pub projection: Projection,
+    /// Progressive world tracing: block edge 2 or 4 traces one pixel per block each frame;
+    /// 1 traces every pixel. A still view converges to the full image after edge² frames.
+    pub progressive: u32,
+    /// Debug view of primary ray classes and traversal cost instead of the shaded world.
+    pub ray_cost: bool,
+    progressive_phase: u32,
+    progressive_stamp: u32,
+    /// Everything that invalidates the history: camera, internal size, mode and debug flags.
+    progressive_key: Option<[f32; 14]>,
 }
 
 /// Lowest accepted `render_scale`; below it the upsampled image loses voxel-scale shapes.
@@ -312,7 +318,6 @@ impl VoxelRenderer {
         world: &World,
     ) -> Self {
         let gpu_world = GpuWorld::new(device, queue, world);
-        let surface = SurfaceGpu::new(device, queue, world);
         let (height_view, terrain) = create_height_texture(device, queue, world);
         let feedback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("visible chunks"),
@@ -460,6 +465,21 @@ impl VoxelRenderer {
             ],
         });
 
+        let history_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let fill_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("progressive history layout"),
+            entries: &[history_entry(0), history_entry(1)],
+        });
+
         let common = include_str!("shaders/common.wgsl");
         let module = |label: &str, pass: &str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -473,7 +493,7 @@ impl VoxelRenderer {
                 ),
             })
         };
-        let world_shader = module("world pass", &format!("{}\n{}", include_str!("shaders/packed.wgsl"), include_str!("shaders/world.wgsl")));
+        let world_shader = module("world pass", include_str!("shaders/world.wgsl"));
         let object_shader = module("object pass", include_str!("shaders/objects.wgsl"));
         let particle_shader = module("particle pass", include_str!("shaders/particles.wgsl"));
         let composite_shader = module("composite pass", include_str!("shaders/composite.wgsl"));
@@ -481,11 +501,6 @@ impl VoxelRenderer {
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene layout"),
             bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let surface_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("one opaque voxel draw layout"),
-            bind_group_layouts: &[&layout, &surface.render_layout],
             push_constant_ranges: &[],
         });
         let composite_pipeline_layout =
@@ -532,11 +547,11 @@ impl VoxelRenderer {
         });
 
         let world_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ONE opaque voxel indirect draw"),
-            layout: Some(&surface_layout),
+            label: Some("world pass"),
+            layout: Some(&scene_layout),
             vertex: wgpu::VertexState {
                 module: &world_shader,
-                entry_point: Some("vs_world"),
+                entry_point: Some("vs_fullscreen"),
                 buffers: &[],
                 compilation_options: Default::default(),
             },
@@ -546,8 +561,99 @@ impl VoxelRenderer {
                 targets: &hdr_target,
                 compilation_options: Default::default(),
             }),
-            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-            depth_stencil: depth_state(wgpu::CompareFunction::GreaterEqual),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: depth_state(wgpu::CompareFunction::Always),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let world_progressive_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("progressive world trace"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &world_shader,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &world_shader,
+                entry_point: Some("fs_world_progressive"),
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: HISTORY_AUX_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let fill_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("progressive fill layout"),
+            bind_group_layouts: &[&layout, &fill_layout],
+            push_constant_ranges: &[],
+        });
+        let world_merge_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("progressive world merge"),
+            layout: Some(&fill_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &world_shader,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &world_shader,
+                entry_point: Some("fs_world_merge"),
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: HISTORY_AUX_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let world_fill_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("progressive world fill"),
+            layout: Some(&fill_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &world_shader,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &world_shader,
+                entry_point: Some("fs_world_fill"),
+                targets: &hdr_target,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: depth_state(wgpu::CompareFunction::Always),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
@@ -671,12 +777,15 @@ impl VoxelRenderer {
             Some(&clipmaps),
         );
         Self {
-            surface,
             clipmaps,
             sky_pipeline,
             source_layout,
             source_group,
             world_pipeline,
+            world_progressive_pipeline,
+            world_merge_pipeline,
+            world_fill_pipeline,
+            fill_layout,
             object_pipeline,
             object_inside_pipeline,
             particle_pipeline,
@@ -710,7 +819,11 @@ impl VoxelRenderer {
             radius: world.radius(),
             world_visible: true,
             render_scale: 1.0,
-            projection: Projection::Perspective,
+            progressive: 1,
+            ray_cost: false,
+            progressive_phase: 0,
+            progressive_stamp: 0,
+            progressive_key: None,
             particles,
             flight_version: 0,
             particle_count: 0,
@@ -795,7 +908,7 @@ impl VoxelRenderer {
         if self.targets.as_ref().is_some_and(|t| t.size == size) {
             return;
         }
-        let texture = |label, format, usage| {
+        let sized_texture = |label, format, usage, size: (u32, u32)| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -813,6 +926,7 @@ impl VoxelRenderer {
                 })
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
+        let texture = |label, format, usage| sized_texture(label, format, usage, size);
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let hdr = texture("hdr", HDR_FORMAT, usage);
         let depth = texture("depth", DEPTH_FORMAT, usage);
@@ -838,12 +952,70 @@ impl VoxelRenderer {
                 },
             ],
         });
+        let history_color = texture("progressive history colour", HDR_FORMAT, usage);
+        let history_aux = texture("progressive history depth", HISTORY_AUX_FORMAT, usage);
+        let compact = (size.0.div_ceil(2), size.1.div_ceil(2));
+        let sample_color = sized_texture("progressive samples colour", HDR_FORMAT, usage, compact);
+        let sample_aux = sized_texture("progressive samples depth", HISTORY_AUX_FORMAT, usage, compact);
+        let pair_group = |label, color: &wgpu::TextureView, aux: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.fill_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(color),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(aux),
+                    },
+                ],
+            })
+        };
+        let fill_group = pair_group("progressive history", &history_color, &history_aux);
+        let merge_group = pair_group("progressive samples", &sample_color, &sample_aux);
         self.targets = Some(Targets {
             size,
             hdr,
             depth,
             composite_group,
+            history_color,
+            history_aux,
+            fill_group,
+            sample_color,
+            sample_aux,
+            merge_group,
         });
+        // Fresh history textures hold no valid samples.
+        self.progressive_key = None;
+    }
+
+    /// Advances the progressive phase, or starts a new view stamp when anything the history
+    /// depends on changed. Returns the block edge (1 = off), phase and stamp.
+    fn progressive_state(&mut self, camera: &Camera, internal: (u32, u32), debug_flags: u32) -> (u32, u32, u32) {
+        let block = match self.progressive {
+            2 | 4 => self.progressive,
+            _ => 1,
+        };
+        if block == 1 {
+            self.progressive_key = None;
+            return (1, 0, 0);
+        }
+        let (p, f, u) = (camera.position, camera.forward, camera.up);
+        let key = [
+            p.x, p.y, p.z, f.x, f.y, f.z, u.x, u.y, u.z, camera.fov_y,
+            internal.0 as f32, internal.1 as f32, block as f32, debug_flags as f32,
+        ];
+        if self.progressive_key == Some(key) {
+            self.progressive_phase = (self.progressive_phase + 1) % (block * block);
+        } else {
+            self.progressive_key = Some(key);
+            self.progressive_phase = 0;
+            // Stamp 0 never matches, so cleared history reads as stale.
+            self.progressive_stamp = self.progressive_stamp % (STAMP_WRAP - 1) + 1;
+        }
+        (block, self.progressive_phase, self.progressive_stamp)
     }
 
     /// Uploads world changes made since the last call.
@@ -873,10 +1045,9 @@ impl VoxelRenderer {
             self.feedback_map = None;
         }
         world.stream_visible(&visible, self.focus);
-        // Keep the moving cubes and the GPU voxel copy in sync for the same simulation tick.
+        // Before the voxel upload: the grid and the cubes must describe one tick.
         self.sync_flights(queue, world);
         self.gpu_world.sync(device, queue, world);
-        self.surface.sync(device, queue, world, &self.gpu_world.changed_regions, self.focus);
         if self.gpu_world.generation != self.bound_generation {
             self.bind_group = Self::make_bind_group(
                 device,
@@ -906,8 +1077,8 @@ impl VoxelRenderer {
         }
     }
 
-    /// Uploads the in-flight voxels and hides their destination in the GPU voxel copy.
-    /// Runs before the voxel upload so the grid and the cubes always describe one tick.
+    /// Uploads the in-flight voxels and hides their destination cells in the GPU copy of the
+    /// grid. Runs before the voxel upload so the grid and the cubes always describe one tick.
     fn sync_flights(&mut self, queue: &wgpu::Queue, world: &World) {
         if world.flights_version() == self.flight_version {
             return;
@@ -931,10 +1102,10 @@ impl VoxelRenderer {
         }
         self.particle_count = instances.len() as u32;
 
+        // Moves beyond the drawn flights are not animated and stay visible in the grid.
         self.gpu_world.set_hidden(
             flights.iter().filter(|f| f.hides_destination).map(|f| f.destination()),
         );
-
     }
 
     /// Replaces the boxes drawn by the object pass.
@@ -953,7 +1124,10 @@ impl VoxelRenderer {
 
     /// Shows or hides the terrain and world objects while keeping the sky pass active.
     pub fn set_world_visible(&mut self, visible: bool) {
-        self.world_visible = visible;
+        if self.world_visible != visible {
+            self.world_visible = visible;
+            self.progressive_key = None;
+        }
     }
 
     fn prepare_objects(
@@ -989,16 +1163,8 @@ impl VoxelRenderer {
             + self.feedback.size()
             + self.feedback_readback.size()
             + self.flags.size()
-            + self.clipmaps.bytes()
-            + self.surface.stats.gpu_bytes;
+            + self.clipmaps.bytes();
         stats
-    }
-
-    pub fn surface_stats(&self) -> SurfaceStats { self.surface.stats }
-
-    /// Benchmark-only GPU counters. Never used to generate the draw command.
-    pub fn read_surface_counts(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<[u32; 8]> {
-        self.surface.read_counts(device, queue)
     }
 
     /// Chunks tinted when `show_flagged_chunks` is on (e.g. active simulation chunks).
@@ -1046,15 +1212,7 @@ impl VoxelRenderer {
         let earth_y = earth_x.cross(earth_dir);
         // Camera-relative so object vertices keep precision far from the world origin.
         let view_matrix = Mat4::look_to_rh(Vec3::ZERO, forward, up);
-        let (proj, ortho_size, ortho_far) = match self.projection {
-            Projection::Perspective => (Mat4::perspective_infinite_reverse_rh(camera.fov_y, aspect, NEAR), 0.0, 0.0),
-            Projection::Orthographic { vertical_size } => {
-                assert!(vertical_size.is_finite() && vertical_size > 0.0);
-                let h = vertical_size * 0.5;
-                let far = self.radius * 16.0 + camera.position.distance(self.center);
-                (Mat4::orthographic_rh(-h*aspect, h*aspect, -h, h, far, NEAR), vertical_size, far)
-            }
-        };
+        let proj = Mat4::perspective_infinite_reverse_rh(camera.fov_y, aspect, NEAR);
         let view_proj = proj * view_matrix;
         self.prepare_objects(device, queue, camera.position, view_proj);
         let (preview_center, preview_axes) = match scene.preview {
@@ -1072,6 +1230,8 @@ impl VoxelRenderer {
             }
             None => ([0.0; 4], [[0.0; 4]; 3]),
         };
+        let debug_flags = scene.show_flagged_chunks as u32 | (self.ray_cost as u32) << 1;
+        let (block, phase, stamp) = self.progressive_state(camera, internal, debug_flags);
         self.clipmaps.prepare(
             queue,
             camera.position,
@@ -1113,25 +1273,20 @@ impl VoxelRenderer {
                 NEAR,
                 internal.0 as f32 / size.0.max(1) as f32,
                 internal.1 as f32 / size.1.max(1) as f32,
-                self.surface.wireframe as u32 as f32,
+                0.0,
             ],
             lod_distances: [0.0, 0.0, 0.0, 2.0 * self.radius],
             terrain: self.terrain,
             dims: [
                 self.gpu_world.dims(),
-                scene.show_flagged_chunks as u32,
+                debug_flags,
                 self.feedback_frame,
                 self.gpu_world.dims().div_ceil(8),
             ],
-            anim: [scene.tick_alpha.clamp(0.0, 1.0), ortho_size, ortho_far, 0.0],
+            anim: [scene.tick_alpha.clamp(0.0, 1.0), block as f32, phase as f32, stamp as f32],
             clip_levels: self.clipmaps.levels,
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
-        self.surface.prepare(queue, camera.position, forward, view_proj, ortho_size > 0.0);
-        let compute_times = |i: u32| self.timer.as_ref().map(|timer| wgpu::ComputePassTimestampWrites {
-            query_set: &timer.queries, beginning_of_pass_write_index: Some(i*2), end_of_pass_write_index: Some(i*2+1),
-        });
-        self.surface.encode(encoder, compute_times(4), compute_times(5));
         self.clipmaps.encode(
             encoder,
             &self.source_group,
@@ -1146,24 +1301,77 @@ impl VoxelRenderer {
         let targets = self.targets.as_ref().expect("targets created above");
 
         let timer = self.timer.as_ref();
-        {
+        if self.world_visible && block > 1 {
+            let history = |view, load| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                })
+            };
+            let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("world (progressive trace)"),
+                    color_attachments: &[
+                        history(&targets.sample_color, clear),
+                        history(&targets.sample_aux, clear),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: timer.and_then(|t| t.writes(0)),
+                    occlusion_query_set: None,
+                });
+                // The sample targets fit 2x2 blocks; 4x4 blocks use their top-left part.
+                let (w, h) = (internal.0.div_ceil(block), internal.1.div_ceil(block));
+                pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_pipeline(&self.world_progressive_pipeline);
+                pass.draw(0..3, 0..1);
+            }
+            {
+                // Untraced pixels keep their earlier samples, so the history is loaded.
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("world (progressive merge)"),
+                    color_attachments: &[
+                        history(&targets.history_color, wgpu::LoadOp::Load),
+                        history(&targets.history_aux, wgpu::LoadOp::Load),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_bind_group(1, &targets.merge_group, &[]);
+                pass.set_pipeline(&self.world_merge_pipeline);
+                pass.draw(0..3, 0..1);
+            }
+            let mut pass = scene_pass(encoder, targets, None, "world fill", true, 0);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.draw(0..3, 0..1);
+            pass.set_bind_group(1, &targets.fill_group, &[]);
+            pass.set_pipeline(&self.world_fill_pipeline);
+            pass.draw(0..3, 0..1);
+        } else {
             let mut pass = scene_pass(encoder, targets, timer, "world", true, 0);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_pipeline(&self.sky_pipeline);
             pass.draw(0..3, 0..1);
             if self.world_visible {
                 pass.set_pipeline(&self.world_pipeline);
-                self.surface.draw(&mut pass);
+                pass.draw(0..3, 0..1);
             }
         }
-        {
+        // The ray cost view shows primary rays only; rasterized boxes would cover them.
+        if self.world_visible && !self.ray_cost {
             let mut pass = scene_pass(encoder, targets, timer, "objects", false, 1);
-            if self.world_visible && self.particle_count > 0 {
+            if self.particle_count > 0 {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_pipeline(&self.particle_pipeline);
-                pass.draw(0..36, 0..self.particle_count);
+                // Three camera-facing faces per cube (see vs_particle).
+                pass.draw(0..18, 0..self.particle_count);
             }
-            if self.world_visible && self.instance_count > 0 {
+            if self.instance_count > 0 {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_pipeline(&self.object_pipeline);
                 pass.set_vertex_buffer(0, self.instances.slice(..));
@@ -1226,8 +1434,6 @@ impl VoxelRenderer {
         t.readback.unmap();
         let ms = |i: usize| ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f32 * t.period / 1e6;
         Some(PassTimes {
-            surface_reset: ms(4),
-            surface_cull: ms(5),
             clipmaps: ms(3),
             world: ms(0),
             objects: ms(1),
@@ -1293,6 +1499,7 @@ fn create_height_texture(
     world: &World,
 ) -> (wgpu::TextureView, [f32; 4]) {
     let (res, data) = world.generator().height_data();
+    let levels = max_mips(res, data);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("procedural moon silhouette"),
         size: wgpu::Extent3d {
@@ -1300,7 +1507,7 @@ fn create_height_texture(
             height: res,
             depth_or_array_layers: 6,
         },
-        mip_level_count: 1,
+        mip_level_count: levels.len() as u32 + 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::R32Float,
@@ -1322,6 +1529,23 @@ fn create_height_texture(
         },
         texture.size(),
     );
+    for (m, (size, level)) in levels.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: m as u32 + 1,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(level),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size * 4),
+                rows_per_image: Some(*size),
+            },
+            wgpu::Extent3d { width: *size, height: *size, depth_or_array_layers: 6 },
+        );
+    }
     let (min, max) = world.generator().height_range_global();
     let terrain = [
         min,
@@ -1334,6 +1558,37 @@ fn create_height_texture(
         ..Default::default()
     });
     (view, terrain)
+}
+
+/// Maximum pyramid of the six `res`² height-map faces, mip 1 upwards: (edge, texels). Each
+/// texel covers its 2 x 2 children; the last row and column of an odd level also take the
+/// leftover child, so every base texel is covered. Lets rays skip empty space.
+fn max_mips(res: u32, base: &[f32]) -> Vec<(u32, Vec<f32>)> {
+    let mut levels: Vec<(u32, Vec<f32>)> = Vec::new();
+    let mut size = res;
+    while size > 1 {
+        let child: &[f32] = levels.last().map_or(base, |(_, l)| l.as_slice());
+        let next = size / 2;
+        let mut level = vec![0f32; (next * next * 6) as usize];
+        for face in 0..6 {
+            for y in 0..next {
+                let y1 = if y == next - 1 { size } else { y * 2 + 2 };
+                for x in 0..next {
+                    let x1 = if x == next - 1 { size } else { x * 2 + 2 };
+                    let mut highest = f32::MIN;
+                    for cy in y * 2..y1 {
+                        for cx in x * 2..x1 {
+                            highest = highest.max(child[((face * size + cy) * size + cx) as usize]);
+                        }
+                    }
+                    level[((face * next + y) * next + x) as usize] = highest;
+                }
+            }
+        }
+        levels.push((next, level));
+        size = next;
+    }
+    levels
 }
 
 fn material_render_flag(material: &vi_core::Material) -> f32 {
