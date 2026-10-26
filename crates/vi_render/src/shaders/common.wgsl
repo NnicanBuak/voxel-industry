@@ -22,7 +22,7 @@ struct Frame {
     preview_x: vec4f,      // unit box axis xyz, half extent w (voxels)
     preview_y: vec4f,
     preview_z: vec4f,
-    params: vec4f,       // near plane (voxels), internal/output resolution x and y, unused
+    params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow softness
     lod_distances: vec4f, // xyz reserved, w shadow reach (world voxels)
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
@@ -478,6 +478,59 @@ fn brick_fill(b: vec3i) -> f32 {
     return f32(brick_lod[be].w) / 512.0;
 }
 
+// Representative material of a chunk sample, without individual voxel reads.
+fn field_material(b: vec3i) -> u32 {
+    let p = b * 8;
+    if (any(p < vec3i(0)) || any(p >= vec3i(world_size()))) { return 0u; }
+    let e = chunk_entry(p >> vec3u(5u));
+    if (e == PROCEDURAL_FLAG) { return procedural_material(vec3f(p) + 4.0); }
+    if ((e & UNIFORM_FLAG) != 0u) { return e & 255u; }
+    let l = b & vec3i(3);
+    let be = tables[(e & ~COARSE_FLAG) * 64u + u32(l.x + l.y * 4 + l.z * 16)];
+    if ((be & UNIFORM_FLAG) != 0u) { return be & 255u; }
+    return (brick_lod[be].z >> 8u) & 255u;
+}
+
+// Continuous far field of resident terrain, including edits outside camera clipmaps.
+// Residency belongs to simulation/streaming; it must never force exact distant geometry.
+fn resident_field(p: vec3f) -> f32 {
+    let g = p / 8.0 - 0.5;
+    let b = vec3i(floor(g));
+    let f = fract(g);
+    var density = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let o = vec3i(i & 1, (i >> 1) & 1, i >> 2);
+        let w = select(1.0 - f, f, o == vec3i(1));
+        // Hulls are rasterized separately and must not inflate terrain.
+        if (stops(field_material(b + o), true)) {
+            density += brick_fill(b + o) * w.x * w.y * w.z;
+        }
+    }
+    return (density - 0.5) * 8.0;
+}
+
+fn terrain_field(p: vec3f, resident: bool) -> ClipField {
+    if (!resident) { return clip_field(p); }
+    var field: ClipField;
+    field.density = resident_field(p);
+    field.gradient = vec3f(0.0);
+    field.level = 0u;
+    return field;
+}
+
+fn far_material(p: vec3f) -> u32 {
+    let b = vec3i(floor(p / 8.0 - 0.5));
+    var best = 0.0;
+    var material = u32(frame.terrain.w);
+    for (var i = 0; i < 8; i++) {
+        let q = b + vec3i(i & 1, (i >> 1) & 1, i >> 2);
+        let m = field_material(q);
+        let fill = brick_fill(q);
+        if (fill > best && stops(m, true)) { best = fill; material = m; }
+    }
+    return material;
+}
+
 // Surface normal of the brick-fill density field at `p`. Far away, voxel faces alternate
 // between lit tops and dark sides faster than pixels can resolve, which shows up as contour
 // ripples; this normal shades the generalized surface. Gradients are taken by central
@@ -516,7 +569,7 @@ struct Hit {
     mat: u32,
     cell: vec3i,
     axis: i32,
-    // Edge of the cell that was hit, voxels (1 at full detail).
+    // 1/8: voxel cells; 16: procedural field; 32: resident edited field.
     lod: i32,
     // Traversal iterations spent by the ray, for the ray cost view.
     steps: i32,
@@ -581,6 +634,12 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         let entered = select(size_i - 1, 0, rd[axis] > 0.0);
         vox = select(vox, vec3i(entered), vec3i(0, 1, 2) == vec3i(axis));
     }
+    // Primary rays inside solid terrain must leave the initial solid volume first.
+    // Internal solid/solid boundaries are hidden faces; shadow rays still hit solid origins.
+    var seeking_air = false;
+    if (skip_hidden && all(ro >= vec3f(0.0)) && all(ro < vec3f(size))) {
+        seeking_air = stops(voxel_at(vox), true);
+    }
     let t_end = min(t_exit, tmax);
     var steps = 0;
     // Field at the current `t` when the previous iteration ended a procedural interval here.
@@ -605,21 +664,23 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         carried = false;
         let cc = vox >> vec3u(5u);
         let e = chunk_entry(cc);
-        if (e == PROCEDURAL_FLAG) {
+        let resident_far = e != PROCEDURAL_FLAG && (t + t_base) * pixel_angle() > 1.0;
+        if (e == PROCEDURAL_FLAG || resident_far) {
             // Skip a whole unallocated macro cell if it cannot intersect the moon.
             let macro_cell = cc >> vec3u(3u);
             let mn = i32(frame.dims.w);
             let root = grid[u32(macro_cell.x + macro_cell.y * mn + macro_cell.z * mn * mn)];
             let macro_min = vec3f(macro_cell * 256);
             let nearest = clamp(frame.world.xyz, macro_min, macro_min + 256.0);
-            if (root == PROCEDURAL_FLAG && distance(nearest, frame.world.xyz) > frame.terrain.y) {
+            if (!resident_far && root == PROCEDURAL_FLAG && distance(nearest, frame.world.xyz) > frame.terrain.y) {
+                seeking_air = false;
                 t = advance(ro, rd, inv, macro_cell * 256, 256, &vox, &axis);
                 continue;
             }
             // A coarse cell can be empty where the exact surface is slightly higher.
             // Request the crossed surface region as well as the final hit, otherwise
             // that hole never asks for its own data. Shadow rays do not enqueue work.
-            let requesting = skip_hidden && (t + t_base) * pixel_angle() <= 4.0;
+            let requesting = !resident_far && skip_hidden && (t + t_base) * pixel_angle() <= 4.0;
             if (requesting) {
                 let region_center = vec3f(cc * 32) + 16.0;
                 let radial = region_center - frame.world.xyz;
@@ -632,7 +693,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // Only the analytic field applies there, so no surface is skipped. While detail is
             // requested, the margin keeps every skipped region at least 68 voxels from the
             // surface, beyond the 48-voxel request band.
-            if (analytic_from < 8u) {
+            if (!resident_far && analytic_from < 8u) {
                 let margin = select(1.0, 96.0, requesting);
                 var size = select(32, 256, root == PROCEDURAL_FLAG);
                 var skipped = false;
@@ -655,6 +716,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                         clear = lowest > max_surface_radius(p0, p1);
                     }
                     if (clear) {
+                        seeking_air = false;
                         t = exit_t;
                         vox = skip_vox;
                         axis = skip_axis;
@@ -666,12 +728,32 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                 }
                 if (skipped) { continue; }
             }
+            // A missing region inside the near zone is not a far-field surface. Filtered
+            // density can swell into that gap from its resident neighbours and briefly
+            // occlude LOD0 while asynchronous streaming catches up. Traverse the generator's
+            // voxel silhouette here, requesting full detail above, until that data arrives.
+            if (!resident_far && (t + t_base) * pixel_angle() <= 1.0) {
+                loop {
+                    if (t > t_end || steps > max_steps || any((vox >> vec3u(5u)) != cc)) { break; }
+                    if ((t + t_base) * pixel_angle() > 1.0) { break; }
+                    steps++;
+                    let m = procedural_material(vec3f(vox) + 0.5);
+                    if (!stops(m, skip_hidden)) { seeking_air = false; }
+                    if (stops(m, skip_hidden) && !seeking_air) {
+                        hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox;
+                        hit.axis = axis; hit.lod = 1; hit.steps = steps;
+                        return hit;
+                    }
+                    t = advance(ro, rd, inv, vox, 1, &vox, &axis);
+                }
+                continue;
+            }
             var field: ClipField;
-            if (use_carry) { field = carry; } else { field = clip_field(ro + rd * t); }
+            if (use_carry && !resident_far) { field = carry; } else { field = terrain_field(ro + rd * t, resident_far); }
             let level = field.level;
             // Empty-cell proofs come from cache samples, so they hold only while the cache,
             // not the height map, defines both blended levels.
-            if (level >= 3u && level < 7u && clip_analytic_weight(level + 1u) <= 0.0) {
+            if (!resident_far && level >= 3u && level < 7u && clip_analytic_weight(level + 1u) <= 0.0) {
                 let step = frame.clip_levels[level].w;
                 let point = ro + rd * t;
                 if (field.density < -f32(step) * 0.75 && clip_cell_empty(point, level) && clip_cell_empty(point, level + 1u)) {
@@ -690,42 +772,60 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                         let candidate_t = advance(ro, rd, inv, cell, s, &candidate_vox, &candidate_axis);
                         if (candidate_t < next_t) { next_t = candidate_t; next_vox = candidate_vox; next_axis = candidate_axis; }
                     }
-                    if (next_t > t) { t = next_t; vox = next_vox; axis = next_axis; continue; }
+                    if (next_t > t) { seeking_air = false; t = next_t; vox = next_vox; axis = next_axis; continue; }
                 }
             }
             // Reconstruct a continuous isosurface. Bound each interval by its current
             // region, so a step cannot skip an edited cave or an explicit building.
-            let coarse = vox & vec3i(-16);
+            let interval = select(16, 4, resident_far);
+            let coarse = vox & vec3i(-interval);
             let previous_axis = axis;
-            let next_t = min(advance(ro, rd, inv, coarse, 16, &vox, &axis), t_end);
+            let next_t = min(advance(ro, rd, inv, coarse, interval, &vox, &axis), t_end);
             let d0 = field.density;
             let mid_t = (t + next_t) * 0.5;
-            let dm = clip_field(ro + rd * mid_t).density;
-            let end_field = clip_field(ro + rd * next_t);
+            let dm = terrain_field(ro + rd * mid_t, resident_far).density;
+            let end_field = terrain_field(ro + rd * next_t, resident_far);
             let d1 = end_field.density;
+            if (seeking_air) {
+                // Exit surfaces face away from the camera. Continue from an air sample,
+                // so a later entrance is still visible, including across field regions.
+                if (d0 < 0.0) { seeking_air = false; }
+                else {
+                    if (dm < 0.0) {
+                        t = mid_t;
+                        vox = vec3i(floor(ro + rd * t));
+                    } else {
+                        t = next_t;
+                        if (t >= t_end) { break; }
+                    }
+                    continue;
+                }
+            }
             if (d0 >= 0.0 || dm >= 0.0 || d1 >= 0.0) {
                 var lo = t;
                 var hi = select(next_t, mid_t, dm >= 0.0);
                 if (d0 >= 0.0) { hi = t; }
                 for (var refine = 0; refine < 8; refine++) {
                     let middle = (lo + hi) * 0.5;
-                    if (clip_field(ro + rd * middle).density >= 0.0) { hi = middle; }
+                    if (terrain_field(ro + rd * middle, resident_far).density >= 0.0) { hi = middle; }
                     else { lo = middle; }
                 }
                 hit.hit = true; hit.t = hi; hit.mat = u32(frame.terrain.w);
+                if (resident_far) { hit.mat = far_material(ro + rd * hi); }
                 hit.cell = clamp(vec3i(floor(ro + rd * hi)), cc * 32, cc * 32 + vec3i(31));
-                hit.axis = previous_axis; hit.lod = 16; hit.steps = steps;
+                hit.axis = previous_axis; hit.lod = select(16, 32, resident_far); hit.steps = steps;
                 return hit;
             }
             if (next_t >= t_end) { break; }
             t = next_t;
             carry = end_field;
-            carried = true;
+            carried = !resident_far;
             continue;
         }
         if ((e & UNIFORM_FLAG) != 0u) {
             let m = e & 0xFFu;
-            if (stops(m, skip_hidden)) {
+            if (!stops(m, skip_hidden)) { seeking_air = false; }
+            if (stops(m, skip_hidden) && !seeking_air) {
                 hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1; hit.steps = steps;
                 return hit;
             }
@@ -741,7 +841,8 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             let be = tables[(e & ~COARSE_FLAG) * 64u + u32(lb.x + lb.y * 4 + lb.z * 16)];
             if ((be & UNIFORM_FLAG) != 0u) {
                 let m = be & 0xFFu;
-                if (stops(m, skip_hidden)) {
+                if (!stops(m, skip_hidden)) { seeking_air = false; }
+                if (stops(m, skip_hidden) && !seeking_air) {
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis;
                     hit.lod = select(1, 8, (e & COARSE_FLAG) != 0u); hit.steps = steps;
                     return hit;
@@ -749,14 +850,13 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                 t = advance(ro, rd, inv, bc * 8, 8, &vox, &axis);
                 continue;
             }
-            // Explicit surfaces retain exact voxels/materials at every distance.
-            // The clipmaps filter distant density and lighting without replacing these
-            // surfaces with larger cubes (thin walls and cave openings stay present).
+            // Only nearby surfaces descend to exact voxels, regardless of machine activity.
             loop {
                 if (t > t_end || steps > max_steps || any((vox >> vec3u(3u)) != bc)) { break; }
                 steps++;
                 let m = brick_voxel(be, vox & vec3i(7));
-                if (stops(m, skip_hidden)) {
+                if (!stops(m, skip_hidden)) { seeking_air = false; }
+                if (stops(m, skip_hidden) && !seeking_air) {
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1; hit.steps = steps;
                     return hit;
                 }
@@ -780,6 +880,11 @@ fn in_shadow(p: vec3f, t_base: f32) -> bool {
 // detail is averaged out already, so fewer taps are used.
 fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
     let sun = frame.sun_dir.xyz;
+    // The user selects shadow softness independently of resolution and progressive mode.
+    let softness = frame.params.w;
+    if (softness == 0.0) {
+        return select(1.0, 0.0, trace(p, sun, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit);
+    }
     let tx = normalize(cross(sun, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(sun.y) > 0.9)));
     let ty = cross(sun, tx);
     let rot = 6.2831853 * fract(52.9829189 * fract(dot(frag, vec2f(0.06711056, 0.00583715))));
@@ -790,7 +895,7 @@ fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
         // distant penumbra into per-pixel dither.
         let r = select(sqrt((f32(i) + 0.5) / f32(taps)), 0.0, taps == 1);
         let a = rot + f32(i) * 2.3999632;
-        let d = normalize(sun + (tx * cos(a) + ty * sin(a)) * (r * SHADOW_CONE));
+        let d = normalize(sun + (tx * cos(a) + ty * sin(a)) * (r * SHADOW_CONE * softness));
         lit += select(1.0, 0.0, trace(p, d, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit);
     }
     return lit / f32(taps);

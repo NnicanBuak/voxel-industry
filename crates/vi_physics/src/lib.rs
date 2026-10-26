@@ -35,7 +35,7 @@ pub struct PlayerConfig {
 impl Default for PlayerConfig {
     fn default() -> Self {
         Self {
-            mass_kg: 80.0,
+            mass_kg: 100.0,
             gravity: 1.62,
             walk_speed: 2.2,
             sprint_multiplier: 1.8,
@@ -81,6 +81,7 @@ pub struct Player {
     pub walk_amount: f32,
     /// Contact load waiting for a footprint stamp at the next simulation tick.
     landing_pressure_g: f32,
+    landing_speed_m_s: f32,
     foot_contact_mask: u8,
     next_foot: u8,
     footprint_distance_m: f32,
@@ -125,6 +126,7 @@ impl Player {
             walk_phase: 0.0,
             walk_amount: 0.0,
             landing_pressure_g: 0.0,
+            landing_speed_m_s: 0.0,
             foot_contact_mask: 0,
             next_foot: 0,
             footprint_distance_m: 0.0,
@@ -234,7 +236,7 @@ impl Player {
     }
 
     pub fn pending_foot_pressure(&self) -> FootPressure {
-        FootPressure { mass_kg: self.config.mass_kg, load_factor: self.landing_pressure_g, feet: self.foot_contact_mask }
+        FootPressure { mass_kg: self.config.mass_kg, load_factor: self.landing_pressure_g, impact_speed_m_s: self.landing_speed_m_s, feet: self.foot_contact_mask }
     }
 
     pub fn take_foot_pressure(&mut self) -> FootPressure {
@@ -244,6 +246,7 @@ impl Player {
         }
         self.foot_contact_mask = 0;
         self.landing_pressure_g = 0.0;
+        self.landing_speed_m_s = 0.0;
         pressure
     }
 
@@ -281,6 +284,7 @@ impl Player {
             self.confine(world);
             self.eye_offset = 0.0;
             self.landing_pressure_g = 0.0;
+            self.landing_speed_m_s = 0.0;
             self.foot_contact_mask = 0;
             self.footprint_distance_m = 0.0;
             return;
@@ -312,6 +316,7 @@ impl Player {
         }
         self.velocity = v_h + up * v_up;
 
+        let incoming_fall_speed = (-self.velocity.dot(up)).max(0.0) / vi_core::units::VOXELS_PER_METRE;
         let travel = self.velocity.length() * dt;
         let steps = (travel / MAX_SUBSTEP).ceil().max(1.0) as u32;
         let sub_dt = dt / steps as f32;
@@ -327,12 +332,7 @@ impl Player {
             if landing_pending && !grounded_before_step && self.grounded {
                 let impact_speed_m_s =
                     (-incoming_velocity.dot(up)).max(0.0) / vi_core::units::VOXELS_PER_METRE;
-                if impact_speed_m_s > 0.15 {
-                    // A fixed contact response keeps the estimate independent of the collision substep.
-                    self.landing_pressure_g = self
-                        .landing_pressure_g
-                        .max(impact_speed_m_s / (0.075 * local_g.max(0.1)));
-                }
+                self.landing_speed_m_s = self.landing_speed_m_s.max(impact_speed_m_s);
                 landing_pending = false;
             }
             if blocked_sideways && was_grounded && !input.jump && wish != Vec3::ZERO {
@@ -374,6 +374,7 @@ impl Player {
             }
             let delta = self.feet - frame_start;
             if !was_grounded {
+                self.landing_speed_m_s = self.landing_speed_m_s.max(incoming_fall_speed);
                 self.landing_pressure_g = self.landing_pressure_g.max(1.0);
                 self.foot_contact_mask = 3;
                 self.footprint_distance_m = 0.0;
@@ -691,6 +692,32 @@ mod tests {
             !player.overlaps(&world, player.feet, player.up(&world)),
             "stuck inside terrain"
         );
+    }
+
+    #[test]
+    fn landing_keeps_the_incoming_speed_and_clears_it_after_consumption() {
+        let (world, start) = stair_world();
+        let fall = |speed: f32, dt: f32| {
+            let mut player = Player::new(start + Vec3::Y * 8.0, Vec3::Z, PlayerConfig::default());
+            player.velocity = -Vec3::Y * (speed * vi_core::units::VOXELS_PER_METRE);
+            for _ in 0..120 {
+                player.update(&world, &PlayerInput::default(), dt);
+                if player.grounded { break; }
+            }
+            assert!(player.grounded);
+            let pressure = player.take_foot_pressure();
+            assert_eq!(pressure.mass_kg, 100.0);
+            assert_eq!(pressure.feet, 3);
+            assert!(pressure.impact_speed_m_s >= speed * 0.98);
+            assert_eq!(player.pending_foot_pressure().impact_speed_m_s, 0.0);
+            pressure.impact_speed_m_s
+        };
+        let slow = fall(4.0, 1.0 / 60.0);
+        let fast = fall(10.0, 1.0 / 60.0);
+        assert!(fast > slow * 2.0);
+        for hz in [30.0, 120.0] {
+            assert!((fall(4.0, 1.0 / hz) - slow).abs() < 0.15, "impact changed with frame rate");
+        }
     }
 
     #[test]

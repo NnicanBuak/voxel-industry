@@ -10,7 +10,7 @@ use vi_core::MaterialRegistry;
 use vi_machines::MachineKind;
 use vi_render::ObjectInstance;
 
-use crate::tools::{Dynamite, Tool};
+use crate::tools::{Asteroid, Dynamite, Tool, ASTEROID_RADIUS_M};
 
 /// Material slot of a model part, resolved through [`ToolPalette`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +108,8 @@ pub struct ToolPalette {
     dark: u32,
     light: u32,
     metal: u32,
+    rock: u32,
+    crust: u32,
     trim: u32,
     accent: u32,
     glow: u32,
@@ -160,6 +162,8 @@ impl ToolPalette {
             dark,
             light: id("machine_light", dark),
             metal: id("tool_metal", dark),
+            rock: id("asteroid_rock", dark),
+            crust: id("asteroid_rock_dark", dark),
             trim: id("player_trim", dark),
             accent,
             glow: id("glow", dark),
@@ -212,6 +216,27 @@ impl ToolPalette {
         }
     }
 
+    pub fn append_asteroids(&self, out: &mut Vec<ObjectInstance>, asteroids: &[Asteroid]) {
+        let r = ASTEROID_RADIUS_M * vi_core::units::VOXELS_PER_METRE;
+        for asteroid in asteroids {
+            // Interlocking rock blocks form a jagged silhouette.
+            for (offset, half, material) in [
+                (Vec3::ZERO, Vec3::new(0.8, 0.7, 0.8), self.rock),
+                (Vec3::new(0.2, 0.0, 0.0), Vec3::new(0.8, 0.45, 0.5), self.crust),
+                (Vec3::new(-0.1, 0.2, 0.1), Vec3::new(0.5, 0.8, 0.55), self.crust),
+                (Vec3::new(0.35, 0.3, -0.3), Vec3::new(0.3, 0.3, 0.3), self.rock),
+            ] {
+                out.push(ObjectInstance {
+                    center: (asteroid.position + offset * r).to_array(),
+                    half_extents: (half * r).to_array(),
+                    material,
+                    block: 0.0,
+                    rotation: Quat::IDENTITY.to_array(),
+                });
+            }
+        }
+    }
+
     fn push(&self, out: &mut Vec<ObjectInstance>, basis: &Basis, p: &Part, spin: f32) {
         let (min, max) = (Vec3::from_array(p.min), Vec3::from_array(p.max));
         let half = (max - min) * 0.5;
@@ -257,6 +282,10 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
                 extra.push(part([-0.5, 8.5, -0.5], [0.5, 9.5, 0.5], Paint::Spark));
             }
             DYNAMITE
+        }
+        Tool::Asteroid => {
+            extra.push(part([-1.0, 4.2, -2.0], [1.0, 4.5, 0.0], Paint::Accent));
+            BUILDER
         }
         Tool::Build(_) => {
             let (stripe, lens) = match held.tool {

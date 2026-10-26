@@ -223,12 +223,7 @@ mod input_tests {
 /// Window-independent game state shared by the interactive app and offscreen captures.
 pub struct Game {
     pub graphics_backend: GraphicsBackend,
-    /// World render resolution relative to the output (see `VoxelRenderer::render_scale`).
-    pub render_scale: f32,
-    /// Progressive world tracing block edge, 1 = off (see `VoxelRenderer::progressive`).
-    pub progressive: u32,
-    /// Debug view of primary ray classes and cost (see `VoxelRenderer::ray_cost`).
-    pub ray_cost_view: bool,
+    pub graphics: crate::graphics::GraphicsSettings,
     pub materials: Arc<MaterialRegistry>,
     pub world: World,
     pub spawn: Spawn,
@@ -236,8 +231,6 @@ pub struct Game {
     pub sim_budget: Option<SimBudget>,
     pub machines: MachineSystem,
     pub player: Player,
-    /// Whether the player's visible body and first-person arms are rendered.
-    pub player_model_visible: bool,
     player_model: PlayerModel,
     tool_palette: ToolPalette,
     /// 0..1 smoothed "tool in use" state that raises the first-person hands.
@@ -299,9 +292,7 @@ impl Game {
         let tool_palette = ToolPalette::new(&materials);
         Ok(Self {
             graphics_backend: GraphicsBackend::Auto,
-            render_scale: 1.0,
-            progressive: 1,
-            ray_cost_view: false,
+            graphics: crate::graphics::GraphicsSettings::default(),
             materials,
             world,
             spawn,
@@ -309,7 +300,6 @@ impl Game {
             sim_budget: Some(SimBudget::default()),
             machines,
             player,
-            player_model_visible: true,
             player_model,
             tool_palette,
             arm_work: 0.0,
@@ -762,7 +752,7 @@ impl Game {
             })
             .collect();
         // Scripted captures use their own camera, which is not inside the helmet.
-        if self.player_model_visible && self.camera_override.is_none() {
+        if self.graphics.player_model_visible && self.camera_override.is_none() {
             let held = HeldTool {
                 tool: self.tools.tool,
                 fill: self.tools.backpack_fill(),
@@ -773,6 +763,7 @@ impl Game {
             self.player_model.append(&mut objects, &self.player, &self.world, pose);
         }
         self.tool_palette.append_dynamite(&mut objects, &self.tools.dynamites);
+        self.tool_palette.append_asteroids(&mut objects, &self.tools.asteroids);
         objects
     }
 

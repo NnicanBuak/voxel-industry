@@ -1,22 +1,21 @@
 //! Player-built machines and rock breaking.
 //!
-//! Every building is one 0.5 m block (an elevator is a column of them) in its own grid with a
-//! free position and orientation; rows of them are built in one drag. They are drawn as smooth
-//! boxes; the planet's voxel grid only receives an invisible hull of the block, so the granular
-//! simulation, the player and sunlight still collide with them. Everything they move is real
-//! voxels: drills turn rock into rubble and suck it up, belts carry loose voxels resting on
-//! them, elevator buckets scoop them up at the foot and throw them out at the top, and hoppers
-//! store them for sale.
+//! Buildings use a free 0.5 m placement grid; elevators are columns of blocks. Belts
+//! reserve a full building block, with a one-world-voxel bed at its bottom and no pedestal. The world
+//! renders their rasterized bed directly, so the visible treads and granular collisions
+//! agree even at arbitrary angles. Other buildings use smooth boxes with invisible
+//! voxel hulls for physics and shadows. Everything they move is real material: drills
+//! turn rock into rubble, belts carry it, elevator buckets lift it, and hoppers store it.
 
 pub mod machines;
 pub mod mining;
 pub mod placement;
 
 pub use machines::{
-    DrillStatus, LineSpec, MachineBudget, MachineKind, MachineStats, MachineSystem, Obb, PlaceError, Placement, Visual, BELT_SPEED, BLOCK_M,
+    DrillStatus, LineSpec, MachineBudget, MachineKind, MachineStats, MachineSystem, Obb, PlaceError, Placement, Visual, BELT_HEIGHT_M, BELT_SPEED, BLOCK_M,
     GENERATOR_RADIUS_M, GENERATOR_STRENGTH, HOVER_DRILL_EFFICIENCY, MAX_LINE_BLOCKS,
 };
-pub use mining::{explode, fracture, MineOutcome, Miner};
+pub use mining::{blast_energy_j, explode, explode_energy, fracture, MineOutcome, Miner};
 pub use placement::{basis_rotation, dominant_axis, gravity_rotation, rotate_local, RotateAxis};
 
 #[cfg(test)]

@@ -2703,6 +2703,7 @@ dependencies = [
  "pollster",
  "rayon",
  "ron",
+ "serde",
  "vi_core",
  "vi_machines",
  "vi_moon",

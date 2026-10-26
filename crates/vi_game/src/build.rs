@@ -133,7 +133,7 @@ pub fn line_to(start: LineStart, height_m: f32, eye: Vec3, look: Vec3) -> LineSp
 
 #[cfg(test)]
 mod tests {
-    use vi_machines::Placement;
+    use vi_machines::{Placement, BELT_HEIGHT_M};
     use vi_world::test_util::small_world;
 
     use crate::tools::{Tool, ToolInput, Toolbelt};
@@ -300,18 +300,24 @@ mod tests {
         tools.apply(&mut world, &mut machines, None, eye, look, ToolInput::default(), 1.0 / 30.0);
         assert_eq!(machines.count(), placements.len() + 1, "the aligned row did not build: {:?}", tools.message);
         assert!(tools.line_start.is_none());
-        let visuals = machines.visuals(1.0);
+        let belt = world.materials().require("belt").unwrap();
         for p in placements {
-            let expected = machines.bounds(&p);
-            assert!(visuals.iter().any(|v| {
-                let foot = v.obb.center - v.obb.rotation * Vec3::Y * v.obb.half_extents.y;
-                v.block > 0.0
-                    && foot.distance(p.origin) < 1e-3
-                    && (v.obb.half_extents.x - expected.half_extents.x).abs() < 1e-3
-                    && (v.obb.half_extents.z - expected.half_extents.z).abs() < 1e-3
-                    && v.obb.rotation.dot(expected.rotation).abs() > 0.9999
-            }), "a placed belt differs from the aligned preview");
+            let bed = (p.origin + p.rotation * Vec3::Y * vox(BELT_HEIGHT_M * 0.5)).floor().as_ivec3();
+            assert_eq!(world.get(bed), belt, "the built bed differs from the aligned preview");
+            assert!((machines.bounds(&p).half_extents.y * 2.0 - vox(BLOCK_M)).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn snapped_belts_use_the_bottom_of_full_building_slots() {
+        let (mut world, mut machines, origin) = scene();
+        machines.place(&mut world, Placement::new(MachineKind::Conveyor, origin, Quat::IDENTITY)).unwrap();
+        let point = origin + Vec3::new(vox(BLOCK_M * 0.5), vox(BELT_HEIGHT_M * 0.5), 0.0);
+        let hit = RayHit { cell: (point - Vec3::X * 0.1).floor().as_ivec3(), normal: IVec3::X, point, distance: 2.0, material: vi_core::AIR };
+        let belt = aim_block(&world, &machines, Some(&hit), point + Vec3::X * 2.0, Vec3::NEG_X, Quat::IDENTITY);
+        assert!(belt.grid_aligned);
+        assert!(belt.origin.distance(origin + Vec3::X * vox(BLOCK_M)) < 1e-3, "joining belts gained height");
+
     }
 
     #[test]

@@ -25,11 +25,21 @@ Select the graphics API with `--backend auto|vulkan|dx12|gl` (`opengl` also work
 The same wgpu renderer and shaders serve all three native backends; a forced backend
 reports failure rather than silently switching API.
 
+Graphics settings are available on **Esc**: VSync, frame limit, render resolution,
+fullscreen, progressive rendering, the player model and ray traversal diagnostics.
+Changes apply immediately and are saved to `assets/graphics.user.ron` when resuming or
+closing the window. Defaults are **100% render resolution and VSync on**. With VSync
+disabled, the default software limit is 60 FPS; set it to 0 for no software limit.
+Command-line flags override saved settings: `--no-vsync --fps-limit 120` sets a 120 FPS
+limit without VSync; `--vsync` enables synchronization. Captures and benchmarks use
+defaults plus explicit flags, independently of saved window preferences.
+
 ### Controls
 
 | Key | Action |
 |---|---|
-| Window focus / Esc / Click | capture / release / recapture mouse |
+| Window focus / Click | capture / recapture mouse |
+| Esc | open graphics settings / save and resume |
 | WASD, Space, Shift | walk, jump, sprint |
 | F (hold) | mark a red zone from the aimed block or ground to the crosshair; releasing removes every building in it, keeping the selected tool |
 | F7 | fly (Space / Ctrl up and down). Far from the moon W/S/A/D orbit it and Space/Ctrl zoom |
@@ -43,20 +53,22 @@ reports failure rather than silently switching API.
 | V | sell backpack and hopper contents (the cargo leaves the moon) |
 | M | test aid: ship 5 % of the moon's mass off-world without digging |
 | P, F3, H | pause simulation, toggle debug menu and active sim chunks, toggle help |
-| F4 | world render resolution (100 / 75 / 50 / 35 %) |
-| F9 | progressive render: off / 2×2 / 4×4 (one pixel per block each frame; a still view converges after 4 or 16 frames) |
-| F12 | ray cost view: green exact voxels, blue far field, red missed; brighter means more traversal steps |
+| F11 | toggle borderless fullscreen |
 
 ## Gameplay loop
 
 Rock never disappears when mined: it turns into loose rubble of its own layer, which falls,
 slides and piles up. Deeper layers are denser, harder (slower to break) and worth more; the
 core is cheese. The hand drill stops at hardness 7, so iron-nickel and cheese need a drill rig.
-Every building is one 0.5 m block (an elevator is a column of them): drill rig (bores a
+Buildings use a 0.5 m placement grid (an elevator is a column of blocks): drill rig (bores a
 shaft of its footprint and drops the rubble onto the block in front), conveyor (carries loose
 matter resting on it forward, always running), elevator (a bucket chain scoops rubble around
 its foot and throws it onto the block in front of its top), hopper (takes what lands on it).
-Belts have half-block side walls, two voxels thick so that sand cannot slip through them
+A belt bed is one world voxel (5 cm) thick, with no pedestal. Its surface and moving
+markings follow the same world cells as the sand collisions, including tilted seams.
+The belt occupies a full building slot: the thin bed rests at its bottom, and side walls
+end at the top of the slot. Hoppers also receive low belts through a short side intake.
+Belts have side walls two voxels thick so that sand cannot slip through them
 however the belt is turned against the voxel lattice, and carry matter along their own
 direction at any heading; a wall opens by itself where a belt or machine feeds in from
 that side, and RMB on a belt side opens or closes it by hand. Hold LMB and drag to build a row:
@@ -64,8 +76,8 @@ belts turn to run the way you drag, an elevator dragged up gets that tall. Block
 local gravity where aimed, freely on the ground or 3 m ahead in the air. Aiming at a building
 or into an empty cell against one of its faces joins that building's grid and rotation, even
 when the view ray misses the building itself. Terrain blocks this grid selection; away from
-adjacent cells placement stays free. Smooth boxes render the blocks; invisible world
-hulls provide collisions and shadows.
+adjacent cells placement stays free. Smooth boxes render full buildings; invisible world
+hulls provide their collisions and shadows. Belt beds render directly from the world grid.
 
 A row can start freely and join an existing grid during the drag: hold LMB, aim its end into
 an empty cell beside the existing blocks, then release. The whole row shifts and rotates to

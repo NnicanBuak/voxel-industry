@@ -102,10 +102,26 @@ impl Miner {
 /// machines stop a ray.
 ///
 /// Debris flies under the moon's gravity field ([`World::launch_grain`]) and rains down around the
-/// crater. Launch speeds are those that would throw it the classic distances on the intact moon:
-/// once the moon has lost mass the same blast throws rock farther, and fast grains leave the
-/// moon altogether. Returns voxels affected.
+/// crater. Launch speeds follow a calibrated energy budget and the actual thrown mass.
+/// Weaker gravity then carries the same grains farther. Returns voxels affected.
 pub fn explode(world: &mut World, center: IVec3, radius: f32, max_hardness: f32) -> u32 {
+    let energy_j = blast_energy_j(radius * world.body().voxel_m());
+    explode_impl(world, center, radius, max_hardness, energy_j)
+}
+
+/// Calibrated game energy: a one-metre dynamite charge delivers 100 kJ.
+/// Equal material resistance makes affected volume proportional to energy, radius to its cube root.
+pub fn blast_energy_j(radius_m: f32) -> f32 { 100_000.0 * radius_m.powi(3) }
+
+/// Same fracture rays and debris as dynamite, supplied with an explicit energy budget in joules.
+pub fn explode_energy(world: &mut World, center: IVec3, energy_j: f32, max_hardness: f32) -> u32 {
+    if !energy_j.is_finite() || energy_j <= 0.0 { return 0; }
+    let radius = (energy_j / blast_energy_j(1.0)).cbrt() / world.body().voxel_m();
+    explode_impl(world, center, radius, max_hardness, energy_j)
+}
+
+fn explode_impl(world: &mut World, center: IVec3, radius: f32, max_hardness: f32, energy_j: f32) -> u32 {
+    if !radius.is_finite() || radius <= 0.0 { return 0; }
     // Pass 1 reads the untouched world: per cell, the best remaining power and its ray direction.
     let reach = radius * 1.3;
     let ray_count = (4.0 * std::f32::consts::PI * reach * reach * 1.5).ceil() as u32;
@@ -209,13 +225,18 @@ pub fn explode(world: &mut World, center: IVec3, radius: f32, max_hardness: f32)
     }
 
     let up = world.up_at(origin);
-    let g0 = world.body().reference_gravity();
-    let radius_m = radius * world.body().voxel_m();
-    let throw_speed = (2.5 * g0 * radius_m).sqrt();
+    // Allocate 8% of the charge to kinetic energy, distributed over the actual thrown mass.
+    // Random speeds are normalized together so the grain cap cannot multiply the energy.
+    let mut weighted_mass = 0.0;
+    for (i, (_, material, _)) in debris.iter().enumerate() {
+        let weight = 0.5 + 0.9 * rand3(center, 0xe1ec_7a00 ^ i as u32).x;
+        let mass = world.materials().get(*material).density * 1000.0 * world.body().voxel_m().powi(3);
+        weighted_mass += mass * weight * weight;
+    }
+    let speed = if weighted_mass > 0.0 { (2.0 * energy_j * 0.08 / weighted_mass).sqrt() } else { 0.0 };
     for (i, (cell, m, dir)) in debris.into_iter().enumerate() {
         let rnd = rand3(center, 0xe1ec_7a00 ^ i as u32);
-        // Outward along the ray with an upward kick, like a real eruption.
-        let velocity = (dir + up * 0.5).normalize() * throw_speed * (0.5 + 0.9 * rnd.x);
+        let velocity = (dir + up * 0.5).normalize() * speed * (0.5 + 0.9 * rnd.x);
         world.launch_grain(cell, m, velocity);
     }
     broken
@@ -251,6 +272,25 @@ mod tests {
         let thrown = world.grain_count() as u32;
         assert!(thrown > 0);
         assert_eq!(solid_count(&world, center, 40) + thrown, before, "matter lost when thrown");
+    }
+
+    #[test]
+    fn tenfold_energy_increases_crater_and_obeys_the_ejecta_energy_budget() {
+        let mut previous = (0, 0.0);
+        for multiplier in [1.0, 10.0] {
+            let mut world = small_world(640);
+            let surface = world.generator().surface_radius(Vec3::Y);
+            let center = (world.center() + Vec3::Y * (surface - 3.0)).as_ivec3();
+            let before = solid_count(&world, center, 65);
+            let energy = blast_energy_j(1.0) * multiplier;
+            let broken = explode_energy(&mut world, center, energy, 6.0);
+            let (_, kinetic, _) = world.debris_kinetics();
+            assert!(broken > previous.0 && kinetic > previous.1);
+            assert!((kinetic / (energy as f64 * 0.08) - 1.0).abs() < 1e-4, "kinetic {kinetic}, charge {energy}");
+            assert!(world.grain_count() <= MAX_THROWN);
+            assert_eq!(solid_count(&world, center, 65) + world.grain_count() as u32, before);
+            previous = (broken, kinetic);
+        }
     }
 
     #[test]

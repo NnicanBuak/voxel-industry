@@ -85,12 +85,15 @@ fn hard_landing_pressure_launches_grains_from_the_loaded_foot() {
     let surface = world.generator().surface_radius(Vec3::Y);
     let from = (world.center() + Vec3::Y * (surface + 10.0)).as_ivec3();
     assert!(world.set(from, sand));
+    // Support the sole centre on rock; the adjacent black tread stripe presses the sand.
+    let rock = world.materials().require("anorthosite").unwrap();
+    world.set(from + IVec3::Z, rock);
     let before = world.grain_count();
     let sim = GranularSim::new(&world);
     let upright = [Vec3::X, Vec3::Y, Vec3::Z];
     let feet = [
         OrientedBox {
-            center: from.as_vec3() + Vec3::new(0.5, 5.2, 0.5),
+            center: from.as_vec3() + Vec3::new(0.5, 5.2, 1.5),
             axes: upright,
             half: Vec3::new(2.0, 4.0, 3.0),
         },
@@ -100,7 +103,7 @@ fn hard_landing_pressure_launches_grains_from_the_loaded_foot() {
             half: Vec3::new(2.0, 4.0, 3.0),
         },
     ];
-    let moved = sim.apply_foot_pressure(&mut world, &feet, FootPressure { mass_kg: 80.0, load_factor: 4.0, feet: 3 });
+    let moved = sim.apply_foot_pressure(&mut world, &feet, FootPressure { mass_kg: 100.0, load_factor: 1.0, impact_speed_m_s: 4.0, feet: 3 });
 
     assert_eq!(moved, 1, "only the loaded foot's grain should move");
     assert_eq!(world.get(from), AIR);

@@ -154,6 +154,35 @@ fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
     ));
 }
 
+fn camera_debug(ui: &mut egui::Ui, game: &Game, grabbed: bool) {
+    let camera = game.camera();
+    let frame = crate::scene::SurfaceFrame::at(camera.up);
+    let forward = camera.forward.normalize_or_zero();
+    let yaw = forward.dot(frame.east).atan2(forward.dot(frame.north))
+        .to_degrees().rem_euclid(360.0);
+    let pitch = forward.dot(frame.up).clamp(-1.0, 1.0).asin().to_degrees();
+    ui.label(RichText::new("Camera").strong());
+    ui.label("Position (world voxels)");
+    ui.monospace(format!(
+        "X: {:.6}\nY: {:.6}\nZ: {:.6}",
+        camera.position.x, camera.position.y, camera.position.z,
+    ));
+    ui.monospace(format!("Yaw: {yaw:.6}°\nPitch: {pitch:.6}°"))
+        .on_hover_text("Angles in the local tangent frame. Positive pitch looks up; positive yaw turns east.");
+    ui.monospace(format!("FOV: {:.6}°", camera.fov_y.to_degrees()));
+    let copy_shortcut = grabbed && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F6));
+    if ui.button("Copy camera pose [F6]").on_hover_text("Copy exact camera vectors and render settings. F6 also works while the mouse is captured.").clicked() || copy_shortcut {
+        // Debug formatting preserves the f32 values needed to reproduce roundoff bugs.
+        ui.ctx().copy_text(format!(
+            "Camera position: world voxels\nYaw (local): {yaw:.9} deg\nPitch (local): {pitch:.9} deg\n{camera:#?}\nRender scale: {}\nProgressive block: {}\nShadows: {}\nRay cost view: {}",
+            game.graphics.render_scale,
+            game.graphics.progressive,
+            crate::graphics::shadow_name(game.graphics.hard_shadows),
+            game.graphics.ray_cost,
+        ));
+    }
+}
+
 pub fn draw(
     ctx: &egui::Context,
     game: &Game,
@@ -174,6 +203,8 @@ pub fn draw(
             .anchor(Align2::LEFT_TOP, [10.0, 10.0])
             .default_width(300.0)
             .show(ctx, |ui| {
+                camera_debug(ui, game, grabbed);
+                ui.separator();
                 ui.label(RichText::new("Performance").strong());
                 ui.label(format!("Frame rate: {:.1} FPS", hud.fps));
                 ui.label(format!(
@@ -202,24 +233,33 @@ pub fn draw(
                 ));
                 ui.separator();
                 ui.label(RichText::new("Rendering").strong());
-                ui.label(format!("Render scale: {:.0}%", game.render_scale * 100.0));
-                let progressive = match game.progressive {
+                ui.label(format!("VSync: {}", if game.graphics.vsync { "on" } else { "off" }));
+                if !game.graphics.vsync {
+                    ui.label(if game.graphics.fps_limit == 0 {
+                        "Frame limit: off".to_string()
+                    } else {
+                        format!("Frame limit: {} FPS", game.graphics.fps_limit)
+                    });
+                }
+                ui.label(format!("Render scale: {:.0}%", game.graphics.render_scale * 100.0));
+                ui.label(format!("Shadows: {}", crate::graphics::shadow_name(game.graphics.hard_shadows)));
+                let progressive = match game.graphics.progressive {
                     2 => "2x2 (one pixel per block per frame)",
                     4 => "4x4 (one pixel per block per frame)",
                     _ => "off (all pixels every frame)",
                 };
-                ui.label(format!("Progressive rendering [F9]: {progressive}"));
-                if game.progressive > 1 {
+                ui.label(format!("Progressive rendering: {progressive}"));
+                if game.graphics.progressive > 1 {
                     ui.label(format!(
                         "Still view converges in: {} frames",
-                        game.progressive * game.progressive
+                        game.graphics.progressive * game.graphics.progressive
                     ));
                 }
                 ui.label(format!(
-                    "Ray cost view [F12]: {}",
-                    if game.ray_cost_view { "on" } else { "off" }
+                    "Ray cost view: {}",
+                    if game.graphics.ray_cost { "on" } else { "off" }
                 ));
-                if game.ray_cost_view {
+                if game.graphics.ray_cost {
                     ui.label("Green: exact voxels; blue: far field; red: missed");
                     ui.label("Brighter pixels: more traversal steps");
                 }
@@ -339,7 +379,7 @@ pub fn draw(
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (i, &tool) in Tool::HOTBAR.iter().enumerate() {
-                    let key = i + 1;
+                    let key = (i + 1) % 10;
                     let text = format!("{key} {}", tool.label());
                     if ui.add(egui::Button::new(text).selected(game.tools.tool == tool)).clicked() {
                         actions.select_tool = Some(tool);
@@ -353,6 +393,7 @@ pub fn draw(
                     "Hold LMB: suck loose matter   Hold RMB: blow the backpack out   {:.0}% full",
                     game.tools.backpack_fill() * 100.0
                 ),
+                Tool::Asteroid => format!("ЛКМ: запустить астероид — энергия удара ×10 динамита; в полёте: {}", game.tools.asteroids.len()),
                 Tool::Dynamite => format!(
                     "LMB: throw a stick (blasts rock up to basalt after the fuse)   burning: {}",
                     game.tools.dynamites.len()
@@ -451,17 +492,16 @@ pub fn draw(
             .show(ctx, |ui| {
                 ui.label(RichText::new("Controls").strong());
                 for line in [
-                    "Window focus: capture mouse   Esc: release   Click: recapture",
+                    "Esc: graphics settings / resume   Click: recapture mouse",
                     "WASD move, Space jump, Shift sprint",
                     "Hold F + release: remove buildings in the red zone   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
                     "Wheel or 1-0: switch tool   Ctrl+wheel: elevator height / roll",
-                    "Vacuum: LMB suck, RMB blow out   Dynamite: LMB throw",
+                    "Vacuum: LMB suck, RMB blow out   Dynamite: LMB throw   4: астероид (ЛКМ)",
                     "Build rotation: arrows, Q/E yaw, Ctrl+wheel roll (Shift: fine), G reset",
                     "V: sell all   P: pause sim",
                     "M: test, ship 5% of the moon's mass",
                     "F3: toggle debug menu and active sim chunks   H: hide help",
-                    "F1: toggle player model   F4: render resolution   F11: fullscreen",
-                    "F9: progressive render (off / 2x2 / 4x4)   F12: ray cost view",
+                    "Graphics settings: Esc   F1: show/hide body and arms   F11: fullscreen",
                 ] {
                     ui.label(line);
                 }

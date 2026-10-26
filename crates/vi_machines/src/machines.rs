@@ -20,6 +20,8 @@ pub const ELEVATOR_HEIGHT_M: f32 = 4.0;
 pub const MAX_LINE_BLOCKS: usize = 64;
 /// Belt surface speed, m/s.
 pub const BELT_SPEED: f32 = 1.5;
+/// Physical belt bed thickness, one world voxel; independent of the building footprint.
+pub const BELT_HEIGHT_M: f32 = vi_core::units::WORLD_VOXEL_SIZE_M;
 /// Deepest a drill rig bores below its base, metres.
 pub const DRILL_MAX_DEPTH_M: f32 = 48.0;
 /// Rig limit; cheese (14) is reachable but slow.
@@ -41,8 +43,8 @@ const BUCKET_PITCH_M: f32 = 0.25;
 const BUCKET_M3: f32 = 0.05;
 /// Width of the loose-matter skirt around the elevator foot the buckets scoop from, metres.
 const ELEVATOR_INTAKE_M: f32 = 0.25;
-/// Side walls of a belt: half a block tall over the belt, along its outer edges, metres.
-const BELT_WALL_HEIGHT_M: f32 = BLOCK_M * 0.5;
+/// Side walls end at the top of the reserved building block; the bed is at its bottom.
+const BELT_WALL_HEIGHT_M: f32 = BLOCK_M - BELT_HEIGHT_M;
 /// Wall thickness, voxels. Belts stand at any angle to the voxel lattice, and a slab rasterized
 /// by voxel centres blocks every lattice step (up to √3 voxels across the slab) only from two
 /// voxels up; one voxel thick, tilted walls leak sand diagonally.
@@ -188,7 +190,6 @@ enum Paint {
     Frame,
     Dark,
     Light,
-    Belt,
     Glow,
 }
 
@@ -344,7 +345,6 @@ impl Palette {
             Paint::Frame => self.frame,
             Paint::Dark => self.dark,
             Paint::Light => self.light,
-            Paint::Belt => self.belt,
             Paint::Glow => self.glow,
         }
     }
@@ -420,6 +420,8 @@ enum Function {
     /// from the front edge back so one pass moves a whole row of matter forward together.
     /// `moves[i]` belongs to `zone.cells[i]`.
     Conveyor {
+        /// Rasterized bed cells and their local centres, cached for surface markings.
+        bed: Vec<(IVec3, Vec3)>,
         zone: CellSet,
         moves: Vec<BeltMove>,
         /// Steps tried, nearest the lane first, by matter whose own steps are blocked; the walls
@@ -856,14 +858,8 @@ impl MachineSystem {
                 }
                 parts
             }
-            MachineKind::Conveyor => vec![
-                block_part([-h, 0.0, -h], [h, b - 0.03, h], Dark),
-                // The belt itself; matter rests on its top face, flush with the block.
-                part([-h, b - 0.03, -h], [h, b, h], Belt),
-                part([-h - e, 0.06, -h + 0.02], [h + e, 0.13, h - 0.02], Frame),
-                // Direction mark at the leading edge.
-                part([-0.05, b, h - 0.08], [0.05, b + 0.006, h - 0.02], Glow),
-            ],
+            // The bed is drawn by the world pass from the very same cells used by physics.
+            MachineKind::Conveyor => Vec::new(),
             MachineKind::Elevator => {
                 let top = blocks as f32 * b;
                 let path = Self::chain_path(blocks);
@@ -924,7 +920,17 @@ impl MachineSystem {
     }
 
     fn hull_cells(&self, p: &Placement) -> Vec<IVec3> {
-        let (lo, hi) = Self::column(p);
+        let (mut lo, mut hi) = Self::column(p);
+        if p.kind == MachineKind::Conveyor {
+            hi.y = BELT_HEIGHT_M;
+            // A one-cell digital plane must block diagonal lattice steps too. At a tilt,
+            // centre-only rasterization leaves tunnels through a one-voxel slab. Cover
+            // the plane by the projection of a world voxel onto its normal instead.
+            let up = p.rotation * Vec3::Y;
+            let padding = (up.abs().element_sum() - 1.0).max(0.0) * self.rates.voxel_m * 0.5;
+            lo.y -= padding;
+            hi.y += padding;
+        }
         obb_cells(&Xform::new(p, self.rates.voxel_m).obb(lo, hi))
     }
 
@@ -960,7 +966,7 @@ impl MachineSystem {
                 (Function::Drill { bore, port: CellSet::new(port.clone()) }, port)
             }
             MachineKind::Conveyor => {
-                let zone = x.cells(Vec3::new(-h, b, -h), Vec3::new(h, 2.0 * b, h), &hull, |l| -l.z);
+                let zone = x.cells(Vec3::new(-h, BELT_HEIGHT_M, -h), Vec3::new(h, b, h), &hull, |l| -l.z);
                 let forward = (p.rotation * Vec3::Z).normalize();
                 let right = p.rotation * Vec3::X;
                 let up = p.rotation * Vec3::Y;
@@ -993,13 +999,14 @@ impl MachineSystem {
                         BeltMove { to, ahead }
                     })
                     .collect();
-                let (t, top) = (BELT_WALL_VOXELS * v, b + BELT_WALL_HEIGHT_M);
+                let (t, top) = (BELT_WALL_VOXELS * v, BELT_HEIGHT_M + BELT_WALL_HEIGHT_M);
                 let walls = [
-                    x.cells(Vec3::new(-h, b, -h), Vec3::new(-h + t, top, h), &hull, |l| l.z),
-                    x.cells(Vec3::new(h - t, b, -h), Vec3::new(h, top, h), &hull, |l| l.z),
+                    x.cells(Vec3::new(-h, BELT_HEIGHT_M, -h), Vec3::new(-h + t, top, h), &hull, |l| l.z),
+                    x.cells(Vec3::new(h - t, BELT_HEIGHT_M, -h), Vec3::new(h, top, h), &hull, |l| l.z),
                 ];
                 let pace = forward[course.major].abs();
-                (Function::Conveyor { zone: CellSet::new(zone.clone()), moves, detours, pace, walls }, zone)
+                let bed = hull_cells.iter().map(|&cell| (cell, x.to_local(cell.as_vec3() + Vec3::splat(0.5)))).collect();
+                (Function::Conveyor { bed, zone: CellSet::new(zone.clone()), moves, detours, pace, walls }, zone)
             }
             MachineKind::Elevator => {
                 let top = blocks as f32 * b;
@@ -1012,7 +1019,8 @@ impl MachineSystem {
                 (function, port)
             }
             MachineKind::Hopper => {
-                let intake = x.cells(Vec3::new(-h, b, -h), Vec3::new(h, b + HOPPER_INTAKE_M, h), &hull, |l| l.y);
+                let apron = 2.0 * v;
+                let intake = x.cells(Vec3::new(-h - apron, BELT_HEIGHT_M, -h - apron), Vec3::new(h + apron, b + HOPPER_INTAKE_M, h + apron), &hull, |l| l.y);
                 (Function::Hopper { intake: CellSet::new(intake) }, Vec::new())
             }
             MachineKind::GravityGenerator => (Function::Generator, Vec::new()),
@@ -1071,6 +1079,9 @@ impl MachineSystem {
 
     /// Fast approximate check for previews: probes a few points of every block.
     pub fn check_quick(&self, world: &World, p: &Placement) -> Result<(), PlaceError> {
+        if p.kind == MachineKind::Conveyor {
+            return self.check(world, p);
+        }
         let x = Xform::new(p, self.rates.voxel_m);
         let h = BLOCK_M * 0.5 - self.rates.voxel_m;
         for j in 0..column_blocks(p) {
@@ -1106,7 +1117,11 @@ impl MachineSystem {
     fn check_cells(&self, world: &World, p: &Placement, hull: &[IVec3]) -> Result<(), PlaceError> {
         let block = (BLOCK_M / self.rates.voxel_m).round() + 1.0;
         let column = column_blocks(p) as f32 * (block - 1.0) + 1.0;
-        let allowed = (block * column * SEAM_LAYERS) as usize;
+        let allowed = if p.kind == MachineKind::Conveyor {
+            (2.0 * block * SEAM_LAYERS) as usize
+        } else {
+            (block * column * SEAM_LAYERS) as usize
+        };
         let mut shared = 0;
         for c in hull {
             if !world.in_bounds(*c) {
@@ -1140,7 +1155,7 @@ impl MachineSystem {
             if self.occupied.contains_key(&c) {
                 continue;
             }
-            world.set(c, self.palette.hull);
+            world.set(c, if placement.kind == MachineKind::Conveyor { self.palette.belt } else { self.palette.hull });
             Arc::make_mut(&mut self.occupied).insert(c, id);
             bricks.insert(Occupancy::address(c).0);
         }
@@ -1391,7 +1406,8 @@ impl MachineSystem {
             let x = Xform::new(&m.placement, self.rates.voxel_m);
             let eye = x.to_local(eye);
             let dir = m.placement.rotation.inverse() * look;
-            let (lo, hi) = Self::column(&m.placement);
+            let h = BLOCK_M * 0.5;
+            let (lo, hi) = (Vec3::new(-h, 0.0, -h), Vec3::new(h, column_blocks(&m.placement) as f32 * BLOCK_M, h));
             for axis in 0..3 {
                 for sign in [-1.0, 1.0] {
                     let (mut a, mut b) = (lo, hi);
@@ -1414,8 +1430,8 @@ impl MachineSystem {
         snapped
     }
 
-    /// Origin and rotation of the block a machine delivers onto: in front of a drill rig, or in
-    /// front of an elevator's top.
+    /// Origin and rotation of the building slot receiving the output, in front of a
+    /// drill or elevator head. The thin belt rests at the bottom of this slot.
     pub fn output_block(&self, id: u32) -> Option<(Vec3, Quat)> {
         let m = self.machines.iter().find(|m| m.id == id)?;
         let level = match m.placement.kind {
@@ -1427,31 +1443,48 @@ impl MachineSystem {
         Some((x.to_world(Vec3::new(0.0, level as f32 * BLOCK_M, BLOCK_M)), m.placement.rotation))
     }
 
-    /// Everything to draw: building blocks, belt marks and elevator buckets. `alpha` (0..1) is
+    /// Everything to draw: building blocks, lattice-aligned belt marks and elevator buckets. `alpha` (0..1) is
     /// the fraction of the current tick elapsed, so moving parts glide between ticks.
     pub fn visuals(&self, alpha: f32) -> Vec<Visual> {
         let mut out: Vec<Visual> = Vec::new();
         let h = BLOCK_M * 0.5;
-        let b = BLOCK_M;
-        let ticks = self.tick as f32 + alpha;
+        let travel = ((self.tick as f32 + alpha) * BELT_SPEED / TICK_HZ).rem_euclid(BLOCK_M * 0.5);
         for m in &self.machines {
             out.extend(m.visuals.iter().copied());
             let x = Xform::new(&m.placement, self.rates.voxel_m);
             let plain = |min: Vec3, max: Vec3, material: MaterialId| Visual { obb: x.obb(min, max), material, block: 0.0 };
             match (&m.state, m.function.as_ref()) {
-                (State::Conveyor { walls, .. }, _) => {
-                    let (t, top) = (BELT_WALL_VOXELS * self.rates.voxel_m, b + BELT_WALL_HEIGHT_M);
+                (State::Conveyor { walls, .. }, Function::Conveyor { bed, .. }) => {
+                    let (t, top) = (BELT_WALL_VOXELS * self.rates.voxel_m, BELT_HEIGHT_M + BELT_WALL_HEIGHT_M);
                     if walls[0].closed {
-                        out.push(plain(Vec3::new(-h, b, -h), Vec3::new(-h + t, top, h), self.palette.light));
+                        out.push(plain(Vec3::new(-h, BELT_HEIGHT_M, -h), Vec3::new(-h + t, top, h), self.palette.light));
                     }
                     if walls[1].closed {
-                        out.push(plain(Vec3::new(h - t, b, -h), Vec3::new(h, top, h), self.palette.light));
+                        out.push(plain(Vec3::new(h - t, BELT_HEIGHT_M, -h), Vec3::new(h, top, h), self.palette.light));
                     }
-                    // Cross stripes riding the belt at its surface speed.
-                    let travel = (ticks * BELT_SPEED / TICK_HZ).rem_euclid(b * 0.5);
-                    for k in 0..2 {
-                        let z = (-h + travel + k as f32 * b * 0.5).clamp(-h + 0.02, h - 0.02);
-                        out.push(plain(Vec3::new(-h + 0.06, b - 0.002, z - 0.02), Vec3::new(h - 0.06, b + 0.004, z + 0.02), self.palette.light));
+                    // Moving stripes use the bed's world cells as well; a flat overlay would
+                    // float above the treads or disappear inside them. Merge adjacent X cells
+                    // to keep a stripe from becoming one draw instance per voxel.
+                    let mut run: Option<(IVec3, usize)> = None;
+                    for &(cell, local) in bed {
+                        let phase = (local.z + h - travel).rem_euclid(BLOCK_M * 0.5);
+                        if local.x.abs() > h - 0.06 || phase >= 0.04 {
+                            continue;
+                        }
+                        if let Some((last, index)) = &mut run {
+                            if cell == *last + IVec3::X {
+                                out[*index].obb.center.x += 0.5;
+                                out[*index].obb.half_extents.x += 0.5;
+                                *last = cell;
+                                continue;
+                            }
+                        }
+                        run = Some((cell, out.len()));
+                        out.push(Visual {
+                            obb: Obb { center: cell.as_vec3() + Vec3::splat(0.5), half_extents: Vec3::splat(0.501), rotation: Quat::IDENTITY },
+                            material: self.palette.light,
+                            block: 0.0,
+                        });
                     }
                 }
                 (State::Elevator { phase, buckets }, Function::Elevator { path, .. }) => {
@@ -1521,7 +1554,7 @@ impl MachineSystem {
         self.machines
             .iter()
             .filter_map(|m| {
-                let cell = Xform::new(&m.placement, self.rates.voxel_m).to_world(Vec3::new(0.0, BLOCK_M * 0.5, 0.0)).floor().as_ivec3();
+                let cell = Xform::new(&m.placement, self.rates.voxel_m).to_world(Vec3::new(0.0, if m.placement.kind == MachineKind::Conveyor { BELT_HEIGHT_M * 0.5 } else { BLOCK_M * 0.5 }, 0.0)).floor().as_ivec3();
                 self.describe(world, cell)
             })
             .collect()

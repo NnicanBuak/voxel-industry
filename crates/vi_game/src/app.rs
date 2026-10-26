@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -20,18 +21,13 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::background;
 use crate::game::{FrameInput, Game, MovementTiming};
+use crate::graphics::{self, GraphicsSettings};
 use crate::hud::{self, HudState};
 use crate::tools::Tool;
 use crate::worldgen::WorldGenPanel;
 
 /// Mouse look sensitivity, radians per pixel.
 const MOUSE_SENSITIVITY: f32 = 0.0022;
-/// Window render scale when `--render-scale` is not given.
-pub const DEFAULT_RENDER_SCALE: f32 = 0.5;
-/// Window frame rate cap when `--fps-limit` is not given.
-pub const DEFAULT_FPS_LIMIT: u32 = 60;
-/// Render scales cycled by F4, highest first.
-const RENDER_SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.35];
 /// Poll GPU completion without blocking the window's input queue.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// How often an unfocused window checks on a moon still being generated.
@@ -95,11 +91,8 @@ struct Handover {
     started: Instant,
 }
 
-/// `fps_limit` caps redraws per second; 0 renders as fast as vsync allows.
-///
-/// With `stand_in` the given game is only a tiny placeholder: the window opens and renders it
-/// at once while the real moon from `worldgen` is generated and uploaded in the background.
-pub fn run(mut game: Game, mut worldgen: WorldGenPanel, fps_limit: u32, stand_in: bool) -> Result<()> {
+/// With `stand_in` the window shows the sky while the real moon is generated and uploaded.
+pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, stand_in: bool) -> Result<()> {
     if stand_in {
         // Started before the window exists, so generation overlaps window and GPU set-up.
         worldgen.generate_now();
@@ -108,7 +101,7 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, fps_limit: u32, stand_in
     }
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let frame_interval = (fps_limit > 0).then(|| Duration::from_secs_f64(1.0 / fps_limit as f64));
+    let frame_interval = game.graphics.frame_interval();
     let mut app = App {
         game,
         gfx: None,
@@ -119,6 +112,9 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, fps_limit: u32, stand_in
         wheel: 0.0,
         grabbed: false,
         show_debug: false,
+        graphics_menu_open: false,
+        graphics_close_requested: false,
+        graphics_path,
         frametimes_ms: VecDeque::with_capacity(FRAMETIME_HISTORY),
         last_frame: Instant::now(),
         frame_interval,
@@ -151,6 +147,7 @@ struct Gfx {
     egui_renderer: egui_wgpu::Renderer,
     /// Set by wgpu when the submitted frame completes; input stays live while it runs.
     frame_done: Arc<AtomicBool>,
+    present_modes: Vec<wgpu::PresentMode>,
 }
 
 struct App {
@@ -164,9 +161,12 @@ struct App {
     wheel: f32,
     grabbed: bool,
     show_debug: bool,
+    graphics_menu_open: bool,
+    graphics_close_requested: bool,
+    graphics_path: PathBuf,
     frametimes_ms: VecDeque<f32>,
     last_frame: Instant,
-    /// Minimum time between redraws; `None` = uncapped.
+    /// Software pacing without VSync; `None` relies on presentation or runs uncapped.
     frame_interval: Option<Duration>,
     /// Deadline of the next capped redraw.
     next_frame: Instant,
@@ -188,7 +188,8 @@ impl Gfx {
     fn new(event_loop: &ActiveEventLoop, game: &Game, world_visible: bool) -> Result<Self> {
         let attributes = Window::default_attributes()
             .with_title("Voxel Industry")
-            .with_inner_size(LogicalSize::new(1600.0, 900.0));
+            .with_inner_size(LogicalSize::new(1600.0, 900.0))
+            .with_fullscreen(game.graphics.fullscreen.then(|| Fullscreen::Borderless(None)));
         let started = Instant::now();
         let window = Arc::new(event_loop.create_window(attributes)?);
         let created = started.elapsed();
@@ -216,12 +217,13 @@ impl Gfx {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode: game.graphics.present_mode(&caps.present_modes),
             desired_maximum_frame_latency: 1,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
         };
         surface.configure(&gpu.device, &config);
+        log::info!("presentation mode: {:?}, render resolution: {:.0}%", config.present_mode, game.graphics.render_scale * 100.0);
 
         let built = Instant::now();
         let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
@@ -247,6 +249,7 @@ impl Gfx {
             egui_state,
             egui_renderer,
             frame_done: Arc::new(AtomicBool::new(true)),
+            present_modes: caps.present_modes,
         })
     }
 
@@ -259,6 +262,19 @@ impl Gfx {
         self.surface.configure(&self.gpu.device, &self.config);
     }
 
+    /// Called after the preceding frame completes and before acquiring the next image.
+    fn apply_graphics(&mut self, settings: &GraphicsSettings) {
+        let mode = settings.present_mode(&self.present_modes);
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            self.surface.configure(&self.gpu.device, &self.config);
+            log::info!("presentation mode: {mode:?}");
+        }
+        if self.window.fullscreen().is_some() != settings.fullscreen {
+            self.window.set_fullscreen(settings.fullscreen.then(|| Fullscreen::Borderless(None)));
+        }
+    }
+
     fn frame_ready(&self) -> Result<bool> {
         self.gpu.device.poll(wgpu::PollType::Poll).context("polling submitted frame")?;
         Ok(self.frame_done.load(Ordering::Acquire))
@@ -267,6 +283,7 @@ impl Gfx {
 
 impl App {
     fn set_grab(&mut self, grab: bool) {
+        let grab = grab && !self.graphics_menu_open && !self.worldgen.open;
         let Some(gfx) = &self.gfx else { return };
         if grab {
             // Lock first (Wayland requires it), then place the locked pointer at the window center.
@@ -288,6 +305,31 @@ impl App {
         self.grabbed = grab;
     }
 
+    fn save_graphics(&mut self) {
+        if let Err(error) = self.game.graphics.save(&self.graphics_path) {
+            log::warn!("could not save graphics settings: {error:#}");
+            self.hud.notify(format!("Could not save graphics settings: {error}"), self.game.time);
+        }
+    }
+
+    fn toggle_graphics_menu(&mut self) {
+        self.graphics_close_requested = false;
+        if self.graphics_menu_open {
+            self.save_graphics();
+            self.graphics_menu_open = false;
+        } else {
+            self.worldgen.open = false;
+            self.graphics_menu_open = true;
+        }
+        self.reset_frame_input();
+        self.wheel = 0.0;
+        self.set_grab(!self.graphics_menu_open && self.focused);
+        self.next_frame = Instant::now();
+        if let Some(gfx) = &self.gfx {
+            gfx.window.request_redraw();
+        }
+    }
+
     fn key(&self, code: KeyCode) -> f32 {
         if self.keys.contains(&code) {
             1.0
@@ -297,6 +339,22 @@ impl App {
     }
 
     fn on_key_pressed(&mut self, code: KeyCode) {
+        if code == KeyCode::Escape {
+            if self.graphics_menu_open {
+                // Let egui consume pending text edits before saving and closing.
+                self.graphics_close_requested = true;
+                self.next_frame = Instant::now();
+                if let Some(gfx) = &self.gfx {
+                    gfx.window.request_redraw();
+                }
+            } else {
+                self.toggle_graphics_menu();
+            }
+            return;
+        }
+        if self.graphics_menu_open {
+            return;
+        }
         let digits = [
             KeyCode::Digit1,
             KeyCode::Digit2,
@@ -307,6 +365,7 @@ impl App {
             KeyCode::Digit7,
             KeyCode::Digit8,
             KeyCode::Digit9,
+            KeyCode::Digit0,
         ];
         if let Some(i) = digits.iter().position(|&d| d == code) {
             let tool = Tool::HOTBAR[i];
@@ -329,7 +388,6 @@ impl App {
             return;
         }
         match code {
-            KeyCode::Escape => self.set_grab(false),
             KeyCode::KeyX => self.game.tools.tool = Tool::Empty,
             KeyCode::KeyF if self.grabbed => self.game.press_remove(),
             KeyCode::F7 => self.game.player.noclip = !self.game.player.noclip,
@@ -343,32 +401,11 @@ impl App {
                 }
             }
             KeyCode::F3 => self.show_debug = !self.show_debug,
-            KeyCode::F1 => self.game.player_model_visible = !self.game.player_model_visible,
-            KeyCode::F9 => {
-                self.game.progressive = match self.game.progressive {
-                    1 => 2,
-                    2 => 4,
-                    _ => 1,
-                };
+            KeyCode::F1 => {
+                self.game.graphics.player_model_visible = !self.game.graphics.player_model_visible;
             }
-            KeyCode::F12 => self.game.ray_cost_view = !self.game.ray_cost_view,
             KeyCode::F11 => {
-                if let Some(gfx) = &self.gfx {
-                    // Borderless on the current monitor: no display mode switch, instant alt-tab.
-                    let fullscreen = match gfx.window.fullscreen() {
-                        Some(_) => None,
-                        None => Some(Fullscreen::Borderless(None)),
-                    };
-                    gfx.window.set_fullscreen(fullscreen);
-                }
-            }
-            KeyCode::F4 => {
-                let current = self.game.render_scale;
-                self.game.render_scale = RENDER_SCALES
-                    .iter()
-                    .copied()
-                    .find(|&s| s < current - 1e-3)
-                    .unwrap_or(RENDER_SCALES[0]);
+                self.game.graphics.fullscreen = !self.game.graphics.fullscreen;
             }
             KeyCode::KeyV => self.sell(),
             KeyCode::KeyM => {
@@ -400,9 +437,7 @@ impl App {
         let Some(gfx) = &self.gfx else { return };
         game.graphics_backend = self.game.graphics_backend;
         game.sim_budget = self.game.sim_budget;
-        game.render_scale = self.game.render_scale;
-        game.progressive = self.game.progressive;
-        game.ray_cost_view = self.game.ray_cost_view;
+        game.graphics = self.game.graphics;
         let device = gfx.gpu.device.clone();
         let queue = gfx.gpu.queue.clone();
         let format = gfx.config.format;
@@ -442,9 +477,7 @@ impl App {
         match prepared {
             Ok((mut game, renderer)) => {
                 // These can change while the new moon is being prepared.
-                game.render_scale = self.game.render_scale;
-                game.progressive = self.game.progressive;
-                game.ray_cost_view = self.game.ray_cost_view;
+                game.graphics = self.game.graphics;
                 if let Some(gfx) = &mut self.gfx {
                     gfx.renderer = renderer;
                 }
@@ -488,6 +521,7 @@ impl App {
             Ok(false) => return,
             Err(error) => { self.error = Some(error); return; }
         }
+        gfx.apply_graphics(&self.game.graphics);
         // Acquire before sampling input: the swapchain may wait for presentation/vsync.
         let frame = match gfx.surface.get_current_texture() {
             Ok(frame) => frame,
@@ -569,9 +603,10 @@ impl App {
             &gfx.gpu.queue,
             &self.game.object_instances(),
         );
-        gfx.renderer.render_scale = self.game.render_scale;
-        gfx.renderer.progressive = self.game.progressive;
-        gfx.renderer.ray_cost = self.game.ray_cost_view;
+        gfx.renderer.render_scale = self.game.graphics.render_scale;
+        gfx.renderer.progressive = self.game.graphics.progressive;
+        gfx.renderer.hard_shadows = self.game.graphics.hard_shadows;
+        gfx.renderer.ray_cost = self.game.graphics.ray_cost;
         gfx.renderer.render(
             &gfx.gpu.device,
             &gfx.gpu.queue,
@@ -586,12 +621,16 @@ impl App {
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let upload = gfx.renderer.upload_stats();
         let mut actions = hud::HudActions::default();
-        let game = &self.game;
+        let game = &mut self.game;
         let hud_state = &mut self.hud;
         let worldgen = &mut self.worldgen;
         let grabbed = self.grabbed;
         let show_debug = self.show_debug;
         let frametimes_ms = &self.frametimes_ms;
+        let show_graphics = self.graphics_menu_open;
+        let can_disable_vsync = [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox]
+            .iter().any(|mode| gfx.present_modes.contains(mode));
+        let mut close_graphics = false;
         let generating = if !self.stand_in {
             (worldgen.generating() || self.handover.is_some()).then(|| "Generating a new moon… [F2]".to_string())
         } else if worldgen.generating() || self.handover.is_some() {
@@ -611,6 +650,9 @@ impl App {
                 frametimes_ms,
             );
             worldgen.draw(ctx);
+            if show_graphics {
+                close_graphics = graphics::draw(ctx, &mut game.graphics, can_disable_vsync);
+            }
         });
         gfx.egui_state
             .handle_platform_output(&gfx.window, output.platform_output);
@@ -665,14 +707,24 @@ impl App {
             log::info!("first frame presented {:.0} ms after the window loop started", self.started.elapsed().as_secs_f32() * 1000.0);
         }
 
-        if let Some(tool) = actions.select_tool {
-            self.game.tools.tool = tool;
+        if !self.graphics_menu_open {
+            if let Some(tool) = actions.select_tool {
+                self.game.tools.tool = tool;
+            }
+            if actions.sell {
+                self.sell();
+            }
+            if actions.world_generator {
+                self.worldgen.open = !self.worldgen.open;
+            }
         }
-        if actions.sell {
-            self.sell();
+        if close_graphics || self.graphics_close_requested {
+            self.toggle_graphics_menu();
         }
-        if actions.world_generator {
-            self.worldgen.open = !self.worldgen.open;
+        let interval = self.game.graphics.frame_interval();
+        if self.frame_interval != interval {
+            self.frame_interval = interval;
+            self.next_frame = Instant::now();
         }
         self.poll_background();
         // Messages are shown once by the HUD; clear so the same text can repeat later.
@@ -709,7 +761,10 @@ impl ApplicationHandler for App {
         let egui_wants_pointer = gfx.egui_ctx.wants_pointer_input();
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.save_graphics();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => gfx.resize(size.width, size.height),
             WindowEvent::Focused(false) => {
                 self.focused = false;
@@ -730,6 +785,13 @@ impl ApplicationHandler for App {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };
+                if code == KeyCode::Escape && event.state == ElementState::Pressed && !event.repeat {
+                    self.on_key_pressed(code);
+                    return;
+                }
+                if self.graphics_menu_open {
+                    return;
+                }
                 self.keys.set(code, event.state == ElementState::Pressed, Instant::now());
                 if code == KeyCode::KeyF && event.state == ElementState::Released {
                     self.game.release_remove();
@@ -743,7 +805,7 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
                 if !self.grabbed {
-                    if pressed && button == MouseButton::Left && !egui_wants_pointer {
+                    if pressed && button == MouseButton::Left && !self.graphics_menu_open && !egui_wants_pointer {
                         self.set_grab(true);
                     }
                     return;

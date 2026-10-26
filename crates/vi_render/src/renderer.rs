@@ -30,6 +30,35 @@ pub struct Camera {
     pub fov_y: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ProgressiveView {
+    camera: Camera,
+    internal: (u32, u32),
+    block: u32,
+    debug_flags: u32,
+    hard_shadows: bool,
+}
+
+impl ProgressiveView {
+    fn matches(&self, other: &Self) -> bool {
+        // The player reprojects and normalizes its basis even with zero input. Ignore
+        // roundoff in that basis and in the resulting eye offset at world-coordinate
+        // precision. The stored reference changes only when history is invalidated, so
+        // slow real motion still accumulates into a reset.
+        let position_epsilon = (self.camera.position.abs().max(other.camera.position.abs())
+            * f32::EPSILON)
+            .max(Vec3::splat(1e-4));
+        (self.camera.position - other.camera.position).abs().cmple(position_epsilon).all()
+            && self.camera.forward.abs_diff_eq(other.camera.forward, 1e-6)
+            && self.camera.up.abs_diff_eq(other.camera.up, 1e-6)
+            && self.camera.fov_y == other.camera.fov_y
+            && self.internal == other.internal
+            && self.block == other.block
+            && self.debug_flags == other.debug_flags
+            && self.hard_shadows == other.hard_shadows
+    }
+}
+
 /// Oriented ghost box shown while placing a machine, world voxel coordinates.
 #[derive(Clone, Copy, Debug)]
 pub struct PreviewBox {
@@ -99,7 +128,7 @@ struct FrameUniforms {
     preview_x: [f32; 4],
     preview_y: [f32; 4],
     preview_z: [f32; 4],
-    /// Near plane (voxels), unused, unused, unused.
+    /// Near plane (voxels), internal/output resolution x and y, shadow softness (0 = hard, 1 = soft).
     params: [f32; 4],
     /// xyz reserved; w shadow reach in world voxels.
     lod_distances: [f32; 4],
@@ -153,8 +182,11 @@ fn visible_objects(
             continue;
         }
         let local_camera = Quat::from_array(object.rotation).conjugate() * -center;
+        // No face of a box containing the camera is front-facing. Do not draw its
+        // interior, even in noclip; keep the near-plane fallback only for outside views.
+        if local_camera.abs().cmple(half).all() { continue; }
         if local_camera.abs().cmple(half + Vec3::splat(NEAR)).all() {
-            // Noclip and near-plane intersections retain the full, two-sided box.
+            // Near-plane intersections retain the full box.
             inside.push(object);
         } else {
             let mut packed = object;
@@ -299,12 +331,14 @@ pub struct VoxelRenderer {
     /// Progressive world tracing: block edge 2 or 4 traces one pixel per block each frame;
     /// 1 traces every pixel. A still view converges to the full image after edge² frames.
     pub progressive: u32,
+    /// Use a single sun ray without cone dithering, regardless of resolution or progressive mode.
+    pub hard_shadows: bool,
     /// Debug view of primary ray classes and traversal cost instead of the shaded world.
     pub ray_cost: bool,
     progressive_phase: u32,
     progressive_stamp: u32,
     /// Everything that invalidates the history: camera, internal size, mode and debug flags.
-    progressive_key: Option<[f32; 14]>,
+    progressive_key: Option<ProgressiveView>,
 }
 
 /// Lowest accepted `render_scale`; below it the upsampled image loses voxel-scale shapes.
@@ -820,6 +854,7 @@ impl VoxelRenderer {
             world_visible: true,
             render_scale: 1.0,
             progressive: 1,
+            hard_shadows: false,
             ray_cost: false,
             progressive_phase: 0,
             progressive_stamp: 0,
@@ -1002,12 +1037,8 @@ impl VoxelRenderer {
             self.progressive_key = None;
             return (1, 0, 0);
         }
-        let (p, f, u) = (camera.position, camera.forward, camera.up);
-        let key = [
-            p.x, p.y, p.z, f.x, f.y, f.z, u.x, u.y, u.z, camera.fov_y,
-            internal.0 as f32, internal.1 as f32, block as f32, debug_flags as f32,
-        ];
-        if self.progressive_key == Some(key) {
+        let key = ProgressiveView { camera: *camera, internal, block, debug_flags, hard_shadows: self.hard_shadows };
+        if self.progressive_key.is_some_and(|previous| previous.matches(&key)) {
             self.progressive_phase = (self.progressive_phase + 1) % (block * block);
         } else {
             self.progressive_key = Some(key);
@@ -1273,7 +1304,7 @@ impl VoxelRenderer {
                 NEAR,
                 internal.0 as f32 / size.0.max(1) as f32,
                 internal.1 as f32 / size.1.max(1) as f32,
-                0.0,
+                if self.hard_shadows { 0.0 } else { 1.0 },
             ],
             lod_distances: [0.0, 0.0, 0.0, 2.0 * self.radius],
             terrain: self.terrain,
@@ -1596,6 +1627,9 @@ fn material_render_flag(material: &vi_core::Material) -> f32 {
         2.0
     } else if material.name == "glow" || material.name == "spark" {
         1.0
+    } else if material.name.starts_with("asteroid_rock") {
+        // Objects shader tiles a 4x4-texel rock texture per voxel over it; the albedo stays the base colour.
+        -2.0
     } else if matches!(
         material.state,
         MaterialState::Solid | MaterialState::Granular
@@ -1606,7 +1640,7 @@ fn material_render_flag(material: &vi_core::Material) -> f32 {
     }
 }
 
-/// 256 vec4 entries: linear RGB albedo; w = -1 natural surface, 1 self-lit, 2 invisible.
+/// 256 vec4 entries: linear RGB albedo; w = -2 rough rock object, -1 natural surface, 1 self-lit, 2 invisible.
 fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) -> wgpu::Buffer {
     let mut data = vec![[0.0f32; 4]; 256];
     for m in registry.iter() {
@@ -1630,6 +1664,159 @@ fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn progressive_test_view() -> ProgressiveView {
+        ProgressiveView {
+            camera: Camera {
+                position: Vec3::new(32000.0, 40000.0, 32000.0),
+                forward: Vec3::NEG_Z,
+                up: Vec3::Y,
+                fov_y: 75f32.to_radians(),
+            },
+            internal: (1920, 1080),
+            block: 4,
+            debug_flags: 0,
+            hard_shadows: false,
+        }
+    }
+
+    fn idle_camera_forward(heading: &mut Vec3) -> Vec3 {
+        let up = Vec3::Y;
+        // Same tangent projection and zero-input yaw as Player::update. Some headings
+        // oscillate between neighbouring f32 values indefinitely, even at a fixed spot.
+        *heading = (*heading - up * heading.dot(up)).normalize();
+        *heading = (*heading * 1.0 + heading.cross(up) * 0.0).normalize();
+        *heading = (*heading - up * heading.dot(up)).normalize();
+        (*heading * (-0.1_f32).cos() + up * (-0.1_f32).sin()).normalize()
+    }
+
+    #[test]
+    fn progressive_view_accepts_idle_camera_roundoff() {
+        let up = Vec3::Y;
+        let yaw = 10.0 * std::f32::consts::TAU / 65536.0;
+        let mut heading = up.any_orthonormal_vector() * yaw.cos()
+            + up.any_orthonormal_vector().cross(up) * yaw.sin();
+        let mut reference: Option<ProgressiveView> = None;
+        let mut previous = Vec3::ZERO;
+        let mut changes = 0;
+        for frame in 0..128 {
+            let mut view = progressive_test_view();
+            view.camera.forward = idle_camera_forward(&mut heading);
+            if frame >= 96 && view.camera.forward != previous {
+                changes += 1;
+            }
+            previous = view.camera.forward;
+            let reference = reference.get_or_insert(view);
+            assert!(reference.matches(&view), "stationary camera invalidated frame {frame}");
+        }
+        assert!(changes > 16, "fixture must reproduce persistent camera jitter");
+
+        let reference = progressive_test_view();
+        let mut rounded = reference;
+        rounded.camera.position.x = f32::from_bits(rounded.camera.position.x.to_bits() + 1);
+        rounded.camera.up.x += f32::EPSILON;
+        assert!(reference.matches(&rounded), "eye position and up vector can round too");
+    }
+
+    #[test]
+    fn progressive_view_rejects_real_motion_and_setting_changes() {
+        let reference = progressive_test_view();
+        for change in 0..8 {
+            let mut view = reference;
+            match change {
+                0 => view.camera.position.x += 0.05,
+                1 => view.camera.forward.x += 0.001,
+                2 => view.camera.up.x += 0.001,
+                3 => view.camera.fov_y += 0.01,
+                4 => view.internal.0 -= 1,
+                5 => view.block = 2,
+                6 => view.debug_flags = 2,
+                _ => view.hard_shadows = true,
+            }
+            assert!(!reference.matches(&view), "change {change} must invalidate history");
+        }
+        // Compare to the last invalidated view, not the previous frame: tiny movements
+        // must eventually accumulate into a reset instead of reusing history forever.
+        let mut view = reference;
+        for _ in 0..1000 {
+            view.camera.forward.x += 1e-7;
+        }
+        assert!(!reference.matches(&view));
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; checks progressive convergence under idle camera jitter"]
+    fn progressive_render_completes_phases_despite_camera_roundoff() {
+        let gpu = pollster::block_on(crate::Gpu::new(
+            crate::GraphicsBackend::Vulkan.instance(), None,
+        )).unwrap();
+        let mut world = vi_world::test_util::small_world(64);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("progressive camera regression"),
+            size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new(
+            &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world,
+        );
+        renderer.sync(&gpu.device, &gpu.queue, &mut world);
+        let scene = SceneParams {
+            sun_dir: Vec3::Y,
+            sun_intensity: 1.0,
+            sun_visibility: 0.0,
+            earth_dir: Vec3::Z,
+            earth_radius: 0.02,
+            highlight: None,
+            preview: None,
+            show_flagged_chunks: false,
+            time: 0.0,
+            tick_alpha: 1.0,
+        };
+        let mut camera = progressive_test_view().camera;
+        camera.position = world.center() + Vec3::Y * 66.0;
+        let draw = |renderer: &mut VoxelRenderer, camera: &Camera| {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (128, 128), camera, &scene);
+            gpu.queue.submit([encoder.finish()]);
+            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+        };
+        for block in [2, 4] {
+            renderer.progressive = block;
+            let yaw = 10.0 * std::f32::consts::TAU / 65536.0;
+            let mut heading = Vec3::new(yaw.sin(), 0.0, -yaw.cos());
+            let mut stamp = 0;
+            for frame in 0..block * block * 3 {
+                camera.forward = idle_camera_forward(&mut heading);
+                draw(&mut renderer, &camera);
+                if frame == 0 { stamp = renderer.progressive_stamp; }
+                assert_eq!(renderer.progressive_stamp, stamp, "unexpected reset at frame {frame}");
+                assert_eq!(renderer.progressive_phase, frame % (block * block));
+            }
+            renderer.hard_shadows = !renderer.hard_shadows;
+            draw(&mut renderer, &camera);
+            assert_ne!(renderer.progressive_stamp, stamp, "changing shadows must reset history");
+            assert_eq!(renderer.progressive_phase, 0);
+            stamp = renderer.progressive_stamp;
+            for phase in 1..block * block {
+                draw(&mut renderer, &camera);
+                assert_eq!(renderer.progressive_stamp, stamp);
+                assert_eq!(renderer.progressive_phase, phase);
+            }
+            camera.forward = Quat::from_rotation_y(0.01) * camera.forward;
+            draw(&mut renderer, &camera);
+            assert_ne!(renderer.progressive_stamp, stamp, "real rotation must reset history");
+            assert_eq!(renderer.progressive_phase, 0);
+            println!("progressive {block}x{block}: three complete cycles without a spurious reset; shadow changes and real rotation reset history");
+        }
+        let pixels = crate::read_texture_rgba8(&gpu, &texture).unwrap();
+        assert!(pixels.chunks_exact(4).any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0));
+    }
 
     #[test]
     #[ignore = "requires a native GPU; verifies actual toroidal cache contents"]
@@ -1775,6 +1962,116 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a native GPU; checks near/far geometry independently of residency"]
+    fn terrain_lod_depends_on_camera_not_residency() {
+        let gpu = pollster::block_on(crate::Gpu::new(
+            crate::GraphicsBackend::Vulkan.instance(),
+            None,
+        ))
+        .unwrap();
+        let mut world = vi_world::test_util::small_world(64);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("LOD regression"),
+            size: wgpu::Extent3d {
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &world,
+        );
+        renderer.ray_cost = true;
+        let scene = SceneParams {
+            sun_dir: Vec3::Y,
+            sun_intensity: 1.0,
+            sun_visibility: 0.0,
+            earth_dir: Vec3::Z,
+            earth_radius: 0.02,
+            highlight: None,
+            preview: None,
+            show_flagged_chunks: false,
+            time: 0.0,
+            tick_alpha: 1.0,
+        };
+        let draw = |renderer: &mut VoxelRenderer, world: &mut World, offset: Vec3| {
+            let camera = Camera {
+                position: world.center() + offset,
+                forward: -Vec3::Y,
+                up: Vec3::Z,
+                fov_y: 70f32.to_radians(),
+            };
+            renderer.sync(&gpu.device, &gpu.queue, world);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.render(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &target,
+                (128, 128),
+                &camera,
+                &scene,
+            );
+            gpu.queue.submit([encoder.finish()]);
+            crate::read_texture_rgba8(&gpu, &texture).unwrap()
+        };
+        // Newly exposed holes between resident regions must not acquire a coarse surface.
+        // Move across toroidal slab boundaries without waiting for streaming to finish.
+        for x in [0.0, 4.0, -4.0, 8.0] {
+            let pixels = draw(&mut renderer, &mut world, Vec3::new(x, 100.0, 0.0));
+            for y in 56..72 {
+                for x in 56..72 {
+                    let p = &pixels[(y * 128 + x) * 4..][..4];
+                    assert!(p[1] > p[2], "near terrain became far field: {p:?}");
+                }
+            }
+        }
+        // Simulation can load every surface region; that must not force orbital LOD0.
+        for i in 0..world.chunk_count() {
+            world.materialize(i);
+        }
+        let pixels = draw(&mut renderer, &mut world, Vec3::new(0.0, 300.0, 0.0));
+        let p = &pixels[(64 * 128 + 64) * 4..][..4];
+        assert!(
+            p[2] > p[1],
+            "distant resident terrain used exact voxels: {p:?}"
+        );
+        // Camera inside connected voxels: neither the containing voxel nor internal
+        // solid/solid faces may obscure the sky. A wall beyond an air gap must remain.
+        let eye = Vec3::new(180.5, 16.5, 0.5);
+        let cell = (world.center() + eye).floor().as_ivec3();
+        let rock = world.materials().require("basalt").unwrap();
+        for depth in 0..3 { world.set(cell - IVec3::Y * depth, rock); }
+        let pixels = draw(&mut renderer, &mut world, eye);
+        let p = &pixels[(64 * 128 + 64) * 4..][..4];
+        assert!(p[0] > p[1] && p[0] > p[2], "initial solid volume obscured sky: {p:?}");
+        world.set(cell - IVec3::Y * 5, rock);
+        let pixels = draw(&mut renderer, &mut world, eye);
+        let p = &pixels[(64 * 128 + 64) * 4..][..4];
+        assert!(p[1] > p[0] && p[1] > p[2], "wall after air gap was skipped: {p:?}");
+        for offset in 0..2 {
+            let index = world.chunk_index((cell >> 5) - IVec3::Y * offset).unwrap();
+            world.put_chunk(index, vi_world::Chunk::Uniform(rock));
+            world.mark_dirty(index, u64::MAX);
+        }
+        let pixels = draw(&mut renderer, &mut world, eye);
+        let p = &pixels[(64 * 128 + 64) * 4..][..4];
+        assert!(p[0] > p[1] && p[0] > p[2], "uniform solid volume obscured sky: {p:?}");
+
+
+    }
+
+    #[test]
     fn rock_and_loose_ground_share_surface_lighting_but_buildings_keep_flat_faces() {
         let materials = vi_world::test_util::load_materials();
         for name in [
@@ -1810,7 +2107,7 @@ mod tests {
     }
 
     #[test]
-    fn object_culling_keeps_intersections_and_separates_camera_inside() {
+    fn object_culling_keeps_intersections_and_skips_camera_inside() {
         let projection = Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1.0, NEAR);
         let objects = [
             box_at(Vec3::new(0.0, 0.0, -5.0), Vec3::ONE),
@@ -1821,13 +2118,23 @@ mod tests {
         ];
         let (visible, outside) = visible_objects(&objects, Vec3::ZERO, projection);
         assert_eq!(outside, 2, "keep the box crossing the side plane");
-        assert_eq!(visible.len(), 3);
+        assert_eq!(visible.len(), 2);
         assert_eq!(visible[0].center, objects[0].center, "nearer boxes first");
-        assert_eq!(
-            visible[2].center, objects[4].center,
-            "inside uses the full-box pipeline"
-        );
+        assert!(visible.iter().all(|o| o.center != objects[4].center), "camera-containing box must not be rendered");
         assert!(visible.iter().all(|o| o.material & 255 == 7));
+    }
+
+    #[test]
+    fn object_culling_skips_rotated_containing_boxes_but_keeps_near_intersections() {
+        let projection = Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1.0, NEAR);
+        let mut enclosing = box_at(Vec3::ZERO, Vec3::new(2.0, 1.0, 0.5));
+        enclosing.rotation = Quat::from_rotation_y(0.7).to_array();
+        let (visible, _) = visible_objects(&[enclosing], Vec3::new(0.1, 0.0, 0.0), projection);
+        assert!(visible.is_empty());
+        let near = box_at(Vec3::new(0.0, 0.0, -1.0 - NEAR * 0.5), Vec3::ONE);
+        let (visible, outside) = visible_objects(&[near], Vec3::ZERO, projection);
+        assert_eq!(visible.len(), 1, "an outside camera must still see the box");
+        assert_eq!(outside, 0, "near-plane intersection uses the full-box fallback");
     }
 
     #[test]

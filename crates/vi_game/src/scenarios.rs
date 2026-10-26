@@ -246,6 +246,13 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             let c = c.as_vec3();
             game.camera_override = Some(look_at(c + up * m(7.0) - north * m(8.0), c, up));
         }
+        "asteroid" => {
+            // Asteroid in flight towards the ground; `--ticks` advances it until impact.
+            let c = ground_point(game, site);
+            let start = c + up * m(2.0) - north * m(0.8);
+            game.tools.spawn_asteroid(start, -up * 0.9 + north * 0.1);
+            game.camera_override = Some(look_at(start - east * m(1.6) + up * m(0.2), start, up));
+        }
         "dig" => {
             // Drop light anorthosite sand from above so the pile stands out against regolith.
             let c = ground_cell(game, site);

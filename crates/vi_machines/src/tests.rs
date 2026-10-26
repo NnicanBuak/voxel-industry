@@ -51,7 +51,7 @@ fn count_in_box(world: &World, lo: IVec3, hi: IVec3, pred: impl Fn(vi_core::Mate
 fn load_belt(world: &mut World, origin: Vec3, material: vi_core::MaterialId) -> usize {
     let mut placed = 0;
     let r = vox(BLOCK_M * 0.5) as i32 - 2;
-    let y = (origin.y + vox(BLOCK_M) + 0.5).floor() as i32;
+    let y = (origin.y + vox(BELT_HEIGHT_M) + 0.5).floor() as i32;
     for z in -r..r {
         for x in -r..r {
             let c = IVec3::new(origin.x.floor() as i32 + x, y, origin.z.floor() as i32 + z);
@@ -252,14 +252,40 @@ fn rows_turn_belts_along_the_drag_and_stack_elevators() {
 }
 
 #[test]
+fn conveyor_bed_is_one_visible_world_voxel_without_a_pedestal() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let origin = (ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0)).floor();
+    let placement = Placement::new(MachineKind::Conveyor, origin, Quat::IDENTITY);
+    machines.place(&mut world, placement).unwrap();
+    let belt = world.materials().require("belt").unwrap();
+    let c = origin.as_ivec3();
+    for z in -4..4 {
+        for x in -2..2 {
+            let bed = c + IVec3::new(x, 0, z);
+            assert_eq!(world.get(bed), belt, "render and physics must share the bed");
+            assert_eq!(world.get(bed - IVec3::Y), AIR, "unexpected pedestal");
+            assert_eq!(world.get(bed + IVec3::Y), AIR, "bed exceeds one voxel");
+        }
+    }
+    assert_eq!(machines.check(&world, &placement), Err(PlaceError::Overlap));
+    assert_eq!(machines.check_quick(&world, &placement), Err(PlaceError::Overlap));
+    let bounds = machines.line_bounds(&row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 1));
+    assert!((bounds.half_extents.y * 2.0 - vox(BLOCK_M)).abs() < 1e-4);
+    assert_eq!(machines.describe_all(&world).len(), 1);
+    assert!(machines.remove_at(&mut world, c));
+    assert_eq!(world.get(c), AIR);
+}
+
+#[test]
 fn conveyor_has_no_rails_above_its_belt() {
     let mut world = small_world(640);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     machines.place(&mut world, Placement::new(MachineKind::Conveyor, origin, Quat::IDENTITY)).unwrap();
     let rail = world.materials().require("rail").unwrap();
-    let top = origin.y + vox(BLOCK_M + 0.01);
-    let walls = origin.y + vox(1.5 * BLOCK_M + 0.01);
+    let top = origin.y + vox(BELT_HEIGHT_M + 0.01);
+    let walls = origin.y + vox(BLOCK_M + 0.01);
     for v in machines.visuals(0.0) {
         assert_ne!(v.material, rail);
         let (top_y, width) = (v.obb.center.y + v.obb.half_extents.y, 2.0 * v.obb.half_extents.x * voxel_m());
@@ -278,8 +304,8 @@ fn belt_walls_open_where_belts_join_and_on_demand() {
     machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 2));
     let corner = origin + Vec3::Z * 2.0 * b;
     machines.place_line(&mut world, &row(MachineKind::Conveyor, corner, Quat::IDENTITY, IVec3::X, 2));
-    let wall_cell = |at: Vec3, x: f32| (at + Vec3::new(x * (b * 0.5 - 1.0), b + 3.0, 0.0)).floor().as_ivec3();
-    let corner_center = (corner + Vec3::Y * b * 0.5).floor().as_ivec3();
+    let wall_cell = |at: Vec3, x: f32| (at + Vec3::new(x * (b * 0.5 - 1.0), vox(BELT_HEIGHT_M) + 3.0, 0.0)).floor().as_ivec3();
+    let corner_center = (corner + Vec3::Y * vox(BELT_HEIGHT_M) * 0.5).floor().as_ivec3();
     let status = machines.describe(&world, corner_center).unwrap();
     assert!(status.contains("open") && status.contains("wall"), "corner walls: {status}");
     // Straight belts keep both walls.
@@ -289,8 +315,8 @@ fn belt_walls_open_where_belts_join_and_on_demand() {
     let side = wall_cell(origin, 1.0);
     assert_eq!(machines.toggle_wall(&mut world, side, side.as_vec3() + Vec3::splat(0.5)), Some((false, true)));
     assert_eq!(world.get(side), AIR);
-    assert!(machines.describe(&world, (origin + Vec3::Y * b * 0.5).floor().as_ivec3()).unwrap().contains("open (set)"));
-    let below = (origin + Vec3::new(b * 0.5 - 1.0, b * 0.5, 0.0)).floor().as_ivec3();
+    assert!(machines.describe(&world, (origin + Vec3::Y * vox(BELT_HEIGHT_M) * 0.5).floor().as_ivec3()).unwrap().contains("open (set)"));
+    let below = (origin + Vec3::new(b * 0.5 - 1.0, vox(BELT_HEIGHT_M) * 0.5, 0.0)).floor().as_ivec3();
     assert_eq!(machines.toggle_wall(&mut world, below, below.as_vec3() + Vec3::splat(0.5)), Some((false, false)));
     assert_ne!(world.get(side), AIR);
 }
@@ -313,6 +339,31 @@ fn belt_row_carries_voxels_into_a_hopper() {
         machines.tick(&mut world);
     }
     assert_eq!(machines.hopper_contents().get(&regolith).copied(), Some(loaded as u32), "voxels lost or duplicated");
+}
+
+#[test]
+fn forty_eight_belt_lines_deliver_their_full_load_without_loss() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let base = ground_point(&world, IVec3::ZERO) + Vec3::new(-vox(3.0), vox(2.0), -vox(10.0));
+    let mut loaded = 0;
+    for lane in 0..48 {
+        let origin = base + Vec3::new(vox((lane % 8) as f32 * 0.8), 0.0, vox((lane / 8) as f32 * 4.0));
+        let (built, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 6));
+        assert_eq!((built.len(), refused), (6, None), "lane {lane} was not fully built");
+        let hopper = origin + Vec3::new(0.0, 0.0, vox(6.0 * BLOCK_M));
+        machines.place(&mut world, Placement::new(MachineKind::Hopper, hopper, Quat::IDENTITY)).unwrap();
+        loaded += load_belt(&mut world, origin, sand);
+    }
+    assert_eq!(machines.count(), 48 * 7);
+    assert!(loaded >= 48 * 16);
+    // Four seconds at the unchanged belt speed suffice for all six-block rows.
+    for _ in 0..120 {
+        machines.tick(&mut world);
+        assert_eq!(machines.stats.deferred, 0);
+    }
+    assert_eq!(machines.hopper_contents().get(&sand).copied(), Some(loaded as u32));
 }
 
 #[test]
@@ -724,7 +775,7 @@ fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32) -
     let b = vox(BLOCK_M);
     let (belts, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, surface, rotation, IVec3::Z, 6));
     assert_eq!((belts.len(), refused), (6, None));
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, surface + rotation * Vec3::Z * 6.0 * b, rotation)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Hopper, surface + rotation * (Vec3::Z * 6.0 * b), rotation)).unwrap();
 
     let to_world = |local_m: Vec3| surface + rotation * (local_m / voxel_m());
     let to_local = |world: Vec3| rotation.inverse() * (world - surface) * voxel_m();
@@ -736,7 +787,7 @@ fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32) -
             for iy in 0..layers as i32 {
                 let local = Vec3::new(
                     -half + wall + (ix as f32 + 0.5) * voxel_m(),
-                    BLOCK_M + (iy as f32 + 0.5) * voxel_m(),
+                    BELT_HEIGHT_M + (iy as f32 + 0.5) * voxel_m(),
                     -half + (iz as f32 + 0.5) * voxel_m(),
                 );
                 let cell = to_world(local).floor().as_ivec3();
@@ -763,7 +814,7 @@ fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32) -
                     continue;
                 }
                 let l = to_local(c.as_vec3() + Vec3::splat(0.5));
-                if l.x.abs() <= half && l.y > BLOCK_M - 0.01 && l.z > -half && l.z < 5.5 * BLOCK_M {
+                if l.x.abs() <= half && l.y > BELT_HEIGHT_M - 0.01 && l.z > -half && l.z < 5.5 * BLOCK_M {
                     on_belt += 1;
                 } else {
                     elsewhere += 1;

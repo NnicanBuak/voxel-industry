@@ -219,6 +219,17 @@ impl World {
         self.grains.len()
     }
 
+    /// Diagnostics in SI units: mass, kinetic energy, sum of scalar grain momenta.
+    /// Evaluated on demand, outside the normal simulation tick.
+    pub fn debris_kinetics(&self) -> (f64, f64, f64) {
+        let voxel_m = self.body.voxel_m() as f64;
+        self.grains.iter().fold((0.0, 0.0, 0.0), |(mass, energy, momentum), grain| {
+            let kg = self.materials().get(grain.material).density as f64 * 1000.0 * voxel_m.powi(3);
+            let speed = grain.vel.length() as f64 * voxel_m;
+            (mass + kg, energy + 0.5 * kg * speed * speed, momentum + kg * speed)
+        })
+    }
+
     pub fn debris_stats(&self) -> DebrisStats {
         self.debris_stats
     }

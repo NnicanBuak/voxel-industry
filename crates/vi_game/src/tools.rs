@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use glam::{IVec3, Quat, Vec3};
-use vi_core::{MaterialId, AIR};
-use vi_machines::{explode, rotate_local, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, RotateAxis};
+use vi_core::{Impact, MaterialId, OrientedCapsule, AIR};
+use vi_machines::{blast_energy_j, explode, explode_energy, rotate_local, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, RotateAxis};
 use vi_world::{RayHit, World};
 
 use crate::build::{aim_block, line_aligned_to, line_to, BuildPlan, LineStart};
@@ -45,6 +45,12 @@ const DYNAMITE_MAX: usize = 4;
 /// The stick leaves the hand this far in front of the eye, metres.
 const DYNAMITE_HAND_M: f32 = 0.5;
 const COOLDOWN_TICKS: u32 = 12;
+/// Reproducible test impact: ten times the dynamite charge energy.
+const ASTEROID_ENERGY_MULTIPLIER: f32 = 10.0;
+const ASTEROID_MASS_KG: f32 = 1000.0;
+pub const ASTEROID_RADIUS_M: f32 = 0.3;
+const ASTEROID_MAX: usize = 4;
+const ASTEROID_LIFETIME_S: f32 = 10.0;
 /// Rotation steps for building, degrees.
 pub const ROTATE_STEP_DEG: f32 = 15.0;
 pub const ROTATE_FINE_STEP_DEG: f32 = 5.0;
@@ -61,15 +67,18 @@ pub enum Tool {
     Vacuum,
     /// LMB throws a stick of dynamite that blows up when its fuse burns out.
     Dynamite,
+    /// LMB launches a test asteroid along the sight line; it impacts on contact.
+    Asteroid,
     Build(MachineKind),
 }
 
 impl Tool {
-    /// Number keys 1-9 select these in order; the mouse wheel cycles through them.
-    pub const HOTBAR: [Tool; 9] = [
+    /// Number keys 1-0 select these in order; the mouse wheel cycles through them.
+    pub const HOTBAR: [Tool; 10] = [
         Tool::HandDrill,
         Tool::Vacuum,
         Tool::Dynamite,
+        Tool::Asteroid,
         Tool::Build(MachineKind::Drill),
         Tool::Build(MachineKind::Conveyor),
         Tool::Build(MachineKind::Elevator),
@@ -84,6 +93,7 @@ impl Tool {
             Tool::HandDrill => "Hand drill",
             Tool::Vacuum => "Vacuum",
             Tool::Dynamite => "Dynamite",
+            Tool::Asteroid => "Астероид",
             Tool::Build(kind) => kind.display_name(),
         }
     }
@@ -111,6 +121,16 @@ pub struct Dynamite {
     pub fuse: u32,
     /// Resting on a surface.
     pub stuck: bool,
+}
+
+/// Kinematic test projectile. Fixed speed keeps delivered energy reproducible regardless
+/// of target distance or local gravity. It is not a persistent voxel mass source.
+#[derive(Clone, Copy, Debug)]
+pub struct Asteroid {
+    pub position: Vec3,
+    /// Metres per second, unlike voxel positions.
+    velocity_m_s: Vec3,
+    remaining_s: f32,
 }
 
 /// Mouse state relevant to tools for one simulation tick.
@@ -164,6 +184,7 @@ pub struct Toolbelt {
     blown: u32,
     /// Sticks thrown and not yet blown up.
     pub dynamites: Vec<Dynamite>,
+    pub asteroids: Vec<Asteroid>,
     cooldown: u32,
     voxel_size_m: f32,
     /// Latest notable event for the HUD.
@@ -207,6 +228,7 @@ impl Toolbelt {
             vacuum_carry: 0.0,
             blown: 0,
             dynamites: Vec::new(),
+            asteroids: Vec::new(),
             cooldown: 0,
             voxel_size_m,
             message: None,
@@ -343,6 +365,7 @@ impl Toolbelt {
         self.cooldown = self.cooldown.saturating_sub(1);
         // Thrown sticks burn down whatever the player holds now.
         self.step_dynamite(world, dt);
+        self.step_asteroids(world, dt);
         if let Some((min, max)) = input.remove {
             self.line_start = None;
             match machines.remove_in_box(world, min, max) {
@@ -363,6 +386,12 @@ impl Toolbelt {
                     self.blow(world, eye, look);
                 } else {
                     self.vacuum_carry = 0.0;
+                }
+                return;
+            }
+            Tool::Asteroid => {
+                if input.primary_pressed && self.cooldown == 0 {
+                    self.launch_asteroid(world, eye, look);
                 }
                 return;
             }
@@ -389,7 +418,7 @@ impl Toolbelt {
                     }
                 }
             }
-            Tool::Empty | Tool::Vacuum | Tool::Dynamite | Tool::Build(_) => {}
+            Tool::Empty | Tool::Vacuum | Tool::Dynamite | Tool::Asteroid | Tool::Build(_) => {}
         }
     }
 
@@ -606,6 +635,53 @@ impl Toolbelt {
         }
     }
 
+    fn asteroid_energy_j() -> f32 {
+        blast_energy_j(EXPLOSION_RADIUS_M) * ASTEROID_ENERGY_MULTIPLIER
+    }
+
+    /// Starts an asteroid at the fixed ×10 dynamite impact energy; also used by scenarios.
+    pub fn spawn_asteroid(&mut self, position: Vec3, direction: Vec3) {
+        let speed = (2.0 * Self::asteroid_energy_j() / ASTEROID_MASS_KG).sqrt();
+        // The swept nose catches even a wall directly in front of the player.
+        self.asteroids.push(Asteroid {
+            position,
+            velocity_m_s: direction.normalize_or_zero() * speed,
+            remaining_s: ASTEROID_LIFETIME_S,
+        });
+    }
+
+    fn launch_asteroid(&mut self, world: &World, eye: Vec3, look: Vec3) {
+        if self.asteroids.len() >= ASTEROID_MAX {
+            self.message = Some("Уже запущено 4 астероида".into());
+            return;
+        }
+        let look = look.normalize_or(world.up_at(eye));
+        self.spawn_asteroid(eye, look);
+        self.cooldown = COOLDOWN_TICKS;
+        self.message = Some("Запущен астероид: энергия удара ×10 динамита".into());
+    }
+
+    fn step_asteroids(&mut self, world: &mut World, dt: f32) {
+        if dt <= 0.0 || !dt.is_finite() { return; }
+        let voxel_m = self.voxel_m;
+        let mut impacts = Vec::new();
+        self.asteroids.retain_mut(|asteroid| {
+            let travel = asteroid.velocity_m_s * (dt / voxel_m);
+            if let Some(cell) = sweep_asteroid(world, asteroid.position, travel, ASTEROID_RADIUS_M / voxel_m) {
+                let impact = Impact { mass_kg: ASTEROID_MASS_KG, speed_m_s: asteroid.velocity_m_s.length() };
+                impacts.push((cell, impact.energy_j()));
+                return false;
+            }
+            asteroid.position += travel;
+            asteroid.remaining_s -= dt;
+            asteroid.remaining_s > 0.0 && world.in_bounds(asteroid.position.floor().as_ivec3())
+        });
+        for (cell, energy_j) in impacts {
+            let n = explode_energy(world, cell, energy_j, EXPLOSIVE_MAX_HARDNESS);
+            self.message = Some(format!("Астероид: разрушено {n} вокселей, энергия удара ×10 динамита"));
+        }
+    }
+
     /// Mass of the backpack contents, kg.
     pub fn backpack_mass_kg(&self, world: &World) -> f64 {
         let voxel = (self.voxel_size_m as f64).powi(3);
@@ -635,6 +711,43 @@ pub fn spawn_blob(world: &mut World, center: IVec3, radius: i32, material: Mater
             }
         }
     }
+}
+
+/// Sweep a sphere through the voxel grid. A capsule gives exact segment/AABB distance,
+/// then prefix bisection selects the first contact, including corner and edge grazes.
+fn sweep_asteroid(world: &World, origin: Vec3, travel: Vec3, radius: f32) -> Option<IVec3> {
+    let length = travel.length();
+    let direction = travel.normalize_or(Vec3::Y);
+    let capsule = |fraction: f32| OrientedCapsule {
+        center: origin + travel * (fraction * 0.5),
+        axis: direction,
+        radius,
+        half_segment: length * fraction * 0.5,
+    };
+    let bounds = capsule(1.0);
+    let lo = (bounds.center - bounds.aabb_half()).floor().as_ivec3();
+    let hi = (bounds.center + bounds.aabb_half()).floor().as_ivec3();
+    let mut first = None;
+    let mut first_t = 1.0;
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                let cell = IVec3::new(x, y, z);
+                if !world.in_bounds(cell) || world.get(cell) == AIR
+                    || capsule(first_t).separation_from_block(cell, 1).is_none()
+                { continue; }
+                let mut low = 0.0;
+                let mut high = first_t;
+                for _ in 0..12 {
+                    let mid = (low + high) * 0.5;
+                    if capsule(mid).separation_from_block(cell, 1).is_some() { high = mid; } else { low = mid; }
+                }
+                first = Some(cell);
+                first_t = high;
+            }
+        }
+    }
+    first
 }
 
 #[cfg(test)]
@@ -772,6 +885,44 @@ mod tests {
         assert!(tools.dynamites.is_empty(), "stick did not blow up");
         let message = tools.message.clone().unwrap_or_default();
         assert!(message.starts_with("Dynamite shattered") && !message.contains(" 0 "), "{message}");
+    }
+
+    #[test]
+    fn asteroid_has_ten_times_dynamite_energy_and_impacts_after_switching_tools() {
+        let mut world = moon_world(1200);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let (eye, down) = stand(&world);
+        let mut tools = Toolbelt::new();
+        assert_eq!(Tool::HOTBAR[3], Tool::Asteroid);
+        assert_eq!(Tool::HOTBAR[9], Tool::Build(MachineKind::GravityGenerator));
+        tools.tool = Tool::Asteroid;
+        tools.apply(&mut world, &mut machines, None, eye, down,
+            ToolInput { primary: true, primary_pressed: true, ..Default::default() }, 1.0 / SIM_HZ);
+        assert_eq!(tools.asteroids.len(), 1);
+        let energy = Impact { mass_kg: ASTEROID_MASS_KG, speed_m_s: tools.asteroids[0].velocity_m_s.length() }.energy_j();
+        assert!((energy / blast_energy_j(EXPLOSION_RADIUS_M) - 10.0).abs() < 1e-4);
+        tools.tool = Tool::Empty;
+        for _ in 0..10 {
+            tools.apply(&mut world, &mut machines, None, eye, down, ToolInput::default(), 1.0 / SIM_HZ);
+        }
+        assert!(tools.asteroids.is_empty(), "the projectile tunnelled through the ground");
+        assert!(world.grain_count() > 0);
+        let (_, kinetic, _) = world.debris_kinetics();
+        assert!((kinetic / (energy as f64 * 0.08) - 1.0).abs() < 1e-4);
+        let message = tools.message.as_deref().unwrap_or("");
+        assert!(message.starts_with("Астероид: разрушено ") && !message.contains(" 0 "), "{message}");
+        assert_eq!(world.debris_stats().lost, 0);
+    }
+
+    #[test]
+    fn asteroid_sweep_catches_a_single_voxel_at_its_corner() {
+        let mut world = vi_world::test_util::small_world(96);
+        let origin = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0);
+        let cell = origin.floor().as_ivec3() + IVec3::new(15, 3, 3);
+        let rock = world.materials().require("anorthosite").unwrap();
+        world.set(cell, rock);
+        assert_eq!(sweep_asteroid(&world, origin, Vec3::X * 40.0, 5.0), Some(cell));
+        assert_eq!(sweep_asteroid(&world, origin, Vec3::X * 40.0, 2.0), None);
     }
 
     #[test]

@@ -10,5 +10,5 @@ pub mod units;
 
 pub use glam;
 pub use material::{Material, MaterialId, MaterialRegistry, MaterialState, AIR};
-pub use pressure::FootPressure;
+pub use pressure::{FootPressure, Impact};
 pub use shape::{CollisionShape, OrientedBox, OrientedCapsule, OrientedCylinder};

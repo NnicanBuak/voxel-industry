@@ -67,12 +67,30 @@ fn vs_object_inside(@builtin(vertex_index) vi: u32, inst: Instance) -> ObjectOut
     return object_vertex(vi / 6u, vi % 6u, inst);
 }
 
+// Tileable 4x4 rock texture: one tile per voxel on every face. Each texel is a hash of
+// its coordinates inside the tile, so the pattern is identical on every block and seamless.
+const ROCK_TILE_VOXELS: f32 = 1.0;
+const ROCK_TEXELS: f32 = 4.0;
+
+fn rock_texel(face_uv: vec2f) -> f32 {
+    let t = vec2i(floor(fract(face_uv / ROCK_TILE_VOXELS) * ROCK_TEXELS));
+    // 2x2-texel patches give the grain a larger structure than single pixels.
+    let grain = hash3f(vec3i(t / 2, 3)).x;
+    let texel = hash3f(vec3i(t, 11)).x;
+    let fleck = step(0.94, hash3f(vec3i(t, 29)).x);
+    return (0.55 + 0.5 * grain + 0.3 * texel) * (1.0 + fleck * 2.2);
+}
+
 @fragment
 fn fs_object(in: ObjectOut) -> @location(0) vec4f {
     let mat = materials[in.material];
     let n = normalize(in.normal);
-
-    var albedo = mat.rgb;
+    var rock = 1.0;
+    if (mat.w < -1.5) {
+        let axis = in.local_axis;
+        rock = rock_texel(vec2f(in.local[(axis + 1u) % 3u], in.local[(axis + 2u) % 3u]));
+    }
+    var albedo = mat.rgb * rock;
     var ao = 0.9;
     let a = in.local_axis;
     let g = vec2f(in.local[(a + 1u) % 3u], in.local[(a + 2u) % 3u]) / max(in.block, 1.0);
@@ -93,7 +111,7 @@ fn fs_object(in: ObjectOut) -> @location(0) vec4f {
     var shadow = 0.0;
     if (dot(n, frame.sun_dir.xyz) > 0.0) {
         // Start past this building's own hull voxels.
-        shadow = select(1.0, 0.0, in_shadow(in.world + n * 1.5, dist));
+        shadow = soft_shadow(in.world + n * 1.5, dist, in.pos.xy);
     }
     var col = albedo * lighting(in.world, n, shadow, ao);
     if (mat.w > 0.5 && mat.w < 1.5) {

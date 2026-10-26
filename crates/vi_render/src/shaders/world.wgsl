@@ -1,6 +1,6 @@
 // Voxel world pass: raymarches the planet into the HDR target and writes reversed-Z depth so
 // rasterized buildings composite against it. Building hulls are skipped by primary rays.
-// Progressive mode (F9) traces one pixel per block each frame into a compact target, merges
+// Progressive mode traces one pixel per block each frame into a compact target, merges
 // it into a persistent history and fills the scene targets from that; a still camera
 // converges to the full image after block² frames.
 
@@ -36,12 +36,12 @@ fn fs_sky(in: FullscreenOut) -> WorldOut {
     return out;
 }
 
-// Debug view (F12): green = exact voxels, blue = coarse far field, red = the ray hit nothing.
+// Ray cost debug view: green = exact voxels, blue = coarse far field, red = the ray hit nothing.
 // Brightness grows with log2 of the ray's traversal iterations: dark = 1, full = 512 or more.
 fn ray_cost_color(hit: Hit) -> vec3f {
     let level = clamp(log2(f32(hit.steps) + 1.0) / 9.0, 0.0, 1.0);
     var c = vec3f(1.0, 0.08, 0.08);
-    if (hit.hit) { c = select(vec3f(0.15, 0.3, 1.0), vec3f(0.08, 1.0, 0.15), hit.lod != 16); }
+    if (hit.hit) { c = select(vec3f(0.15, 0.3, 1.0), vec3f(0.08, 1.0, 0.15), hit.lod < 16); }
     // Stays below the bright end of the tone curve, so step counts remain distinguishable.
     return c * (0.04 + 0.9 * level * level);
 }
@@ -90,26 +90,26 @@ fn shade_world(pos: vec2f) -> WorldShade {
     // step by its own face made bright treads, black risers and a visible border where the
     // smooth far shading begins. Voxel shapes stay readable through the corner AO. Coarse
     // clipmap hits have no voxels to show and are shaded entirely from the density field.
-    var smooth_w = select(smoothstep(0.15, 0.65, footprint), 1.0, natural && hit.lod == 16);
+    var smooth_w = select(smoothstep(0.15, 0.65, footprint), 1.0, natural && hit.lod >= 16);
     if (natural) { smooth_w = max(smooth_w, NATURAL_SMOOTH_NORMAL); }
     if (smooth_w > 0.0) {
         var sn = vec3f(0.0);
         if (hit.lod == 16) { sn = procedural_normal(p, footprint); }
         else { sn = smooth_normal(p); }
-        if (natural) {
+        if (natural && hit.lod != 32) {
             let field = clip_field(p);
             let strength = length(field.gradient);
             if (strength > 3e-3) {
                 // Continuous overlap between clipmap levels; exact nearby geometry keeps
                 // its existing normal until the density cache's footprint is appropriate.
                 // The cache normal fades where the height map replaces coarse levels.
-                let weight = select(smoothstep(0.25, 1.0, footprint), 1.0, hit.lod == 16) * min(strength, 1.0);
+                let weight = select(smoothstep(0.25, 1.0, footprint), 1.0, hit.lod >= 16) * min(strength, 1.0);
                 let cached = -field.gradient / strength;
                 if (dot(sn, sn) < 0.5) { sn = cached; }
                 else { sn = normalize(mix(sn, cached, weight)); }
             }
         }
-        if (natural && hit.lod != 16 && dot(sn, sn) > 0.5) {
+        if (natural && hit.lod < 16 && dot(sn, sn) > 0.5) {
             // Far exact terraces alias with the 8³ fill grid and shade as contour rings.
             // Where the voxels still follow the generator's surface, its height-map normal
             // (filtered to the pixel) is the same surface without the moiré; edits and

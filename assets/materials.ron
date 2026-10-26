@@ -96,4 +96,9 @@
     // Burning fuse; emissive like "glow".
     (name: "spark", display_name: "Spark", state: Machine,
      density: 5.0, color: (1.00, 0.62, 0.15)),
+    // Dark carbonaceous rock of the thrown asteroid; two shades break up its silhouette.
+    (name: "asteroid_rock", display_name: "Asteroid rock", state: Machine,
+     density: 5.0, color: (0.07, 0.065, 0.06)),
+    (name: "asteroid_rock_dark", display_name: "Asteroid crust", state: Machine,
+     density: 5.0, color: (0.035, 0.033, 0.032)),
 ]
