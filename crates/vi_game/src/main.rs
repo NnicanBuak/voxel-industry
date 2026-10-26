@@ -10,6 +10,7 @@ mod scenarios;
 mod scene;
 mod sim_worker;
 mod tools;
+mod worldgen;
 
 use std::sync::Arc;
 
@@ -27,12 +28,14 @@ fn main() -> Result<()> {
 
     let assets = vi_core::assets::find_assets_dir()?;
     let materials = Arc::new(MaterialRegistry::load(&assets.join("materials.ron"))?);
-    let mut config: WorldConfig = vi_core::assets::load_ron(&assets.join("world.ron"))?;
+    let files = worldgen::WorldFiles::new(&assets);
+    let (mut config, source): (WorldConfig, _) = files.load()?;
+    log::info!("world settings from {}", source.display());
     if let Some(radius) = args.radius {
         config.radius_voxels = radius;
     }
 
-    let mut game = Game::new(config, materials)?;
+    let mut game = Game::new(config.clone(), materials.clone())?;
     game.graphics_backend = args.backend;
     if args.sim_unlimited {
         game.sim_budget = None;
@@ -53,5 +56,5 @@ fn main() -> Result<()> {
     if args.bench_sim || args.bench_frames > 0 {
         return Ok(());
     }
-    app::run(game)
+    app::run(game, worldgen::WorldGenPanel::new(files, materials, config))
 }

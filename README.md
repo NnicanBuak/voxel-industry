@@ -12,6 +12,10 @@ cargo run --release -p vi_game
 Smaller moon for quick iteration: `--radius 256`. Assets are read from `assets/`
 (override with `VI_ASSETS`).
 
+World settings come from `assets/world.ron`. The in-game world generator (F2) edits them
+with sliders, previews the surface, builds a new moon in the background and saves to
+`assets/world.user.ron`, which takes precedence at start-up; delete it to return to the defaults.
+
 Select the graphics API with `--backend auto|vulkan|dx12|gl` (`opengl` also works).
 The same wgpu renderer and shaders serve all three native backends; a forced backend
 reports failure rather than silently switching API.
@@ -22,7 +26,8 @@ reports failure rather than silently switching API.
 |---|---|
 | Click / Esc | capture / release mouse |
 | WASD, Space, Shift | walk, jump, sprint |
-| F | fly (Space / Ctrl up and down) |
+| F | fly (Space / Ctrl up and down). Far from the moon W/S/A/D orbit it and Space/Ctrl zoom |
+| F2 | world generator: sliders, live preview, generate a new moon, save settings |
 | 1–9, 0, − | Hand drill, Vacuum, Explosive, Dump, Drill rig, Conveyor belt, Elevator, Hopper, Hover drill rig, Gravity generator, Remove |
 | LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to pull loose matter along the view) |
 | ←/→, ↑/↓, Q/E | rotate the build ghost: yaw, pitch, roll by 15° (5° with Shift); R = yaw, G = reset |
@@ -45,6 +50,10 @@ the channel and out into a hopper or onto the ground. Port snapping controls pla
 Buildings stand along local gravity in their own 0.5 m grid and can snap to a neighbour's
 building grid. Smooth boxes render their blocks; invisible world hulls provide collisions
 and shadows, and the belt floor uses visible world voxels.
+
+Grains fall straight along local gravity, not along the nearest of the 26 lattice directions:
+each step advances the dominant axis and steps sideways where the gravity line crosses a cell
+boundary, so sand falls parallel to the camera's vertical at any spot on the moon.
 
 Falling grains and blast debris are animated by simulation tick: every automaton move is a
 one-tick `Flight` (see `vi_world::flight`), drawn as a cube lerped from its old to its new cell
@@ -88,14 +97,14 @@ under uneven mining is not.
 | `vi_machines` | mining, explosions, machines (drill rigs, hover rigs, belts, gravity generators) |
 | `vi_game` | window, HUD, tools, offscreen captures |
 
-User-facing terminology: 8³ voxels form a chunk (0.2 m); 32³ voxels form a region (0.8 m).
+User-facing terminology: 8³ voxels form a chunk (0.4 m); 32³ voxels form a region (1.6 m).
 Internal Rust types remain `Brick` and `Chunk`, respectively. Storage uses 32³ regions of 8³ chunks, each uniform or dense (`u8` material ids). Buried regions
 stay procedural until needed. The default moon is 0.5 km across, with
-0.025 m voxels (R = 10240) and 128 m of building airspace. World coordinates and GPU ray
+0.05 m voxels (R = 5120) and 128 m of building airspace. World coordinates and GPU ray
 traversal use one voxel as one unit; physical settings in metres are converted at the boundary.
 Camera ray coefficients, LOD distances and Earth disk constants are prepared on the CPU.
 Voxel and building block sizes are engine constants in `vi_core::units`: all worlds use
-0.025 m world voxels and a separate 0.5 m building grid (20 voxels per block). World files
+0.05 m world voxels and a separate 0.5 m building grid (10 voxels per block). World files
 choose the planet radius and build margin. An uploaded cube-map height field supplies the
 coarse silhouette everywhere; the shader requests visible detail through asynchronous GPU
 feedback. A sparse macro grid avoids a planet-sized table of fine regions. Detail generation

@@ -23,6 +23,8 @@ pub struct HudState {
 pub struct HudActions {
     pub sell: bool,
     pub select_tool: Option<Tool>,
+    /// Toggle the world generator panel.
+    pub world_generator: bool,
 }
 
 impl HudState {
@@ -81,7 +83,7 @@ fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
     }
 }
 
-pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: UploadStats, grabbed: bool) -> HudActions {
+pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: UploadStats, grabbed: bool, generating: bool) -> HudActions {
     let mut actions = HudActions::default();
     let materials = game.materials.clone();
 
@@ -109,6 +111,9 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
             }
             if game.paused {
                 ui.label(RichText::new("SIMULATION PAUSED [P]").color(Color32::YELLOW));
+            }
+            if generating {
+                ui.label(RichText::new("Generating a new moon… [F2]").color(Color32::from_rgb(150, 220, 150)));
             }
             moon_lines(ui, &game.moon_report());
             ui.separator();
@@ -267,7 +272,7 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
                 for line in [
                     "Click: capture mouse   Esc: release",
                     "WASD move, Space jump, Shift sprint",
-                    "F: fly (Space/Ctrl up/down)",
+                    "F: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
                     "1-0, -: tools   wheel: elevator height",
                     "Build rotation: arrows, Q/E (Shift: fine), G reset",
                     "V: sell all   P: pause sim",
@@ -275,6 +280,9 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
                     "F3: show active sim regions   H: hide help",
                 ] {
                     ui.label(line);
+                }
+                if ui.button("World generator [F2]").clicked() {
+                    actions.world_generator = true;
                 }
                 ui.label(RichText::new("Deeper rock is denser, harder and pricier.\nThe core is cheese.").weak());
             });
