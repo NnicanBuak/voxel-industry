@@ -23,6 +23,8 @@ pub struct HudState {
 pub struct HudActions {
     pub sell: bool,
     pub select_tool: Option<Tool>,
+    /// Toggle the world generator panel.
+    pub world_generator: bool,
 }
 
 impl HudState {
@@ -120,6 +122,7 @@ pub fn draw(
     hud: &mut HudState,
     upload: UploadStats,
     grabbed: bool,
+    generating: bool,
 ) -> HudActions {
     let mut actions = HudActions::default();
     let materials = game.materials.clone();
@@ -160,6 +163,9 @@ pub fn draw(
             }
             if game.paused {
                 ui.label(RichText::new("SIMULATION PAUSED [P]").color(Color32::YELLOW));
+            }
+            if generating {
+                ui.label(RichText::new("Generating a new moon… [F2]").color(Color32::from_rgb(150, 220, 150)));
             }
             moon_lines(ui, &game.moon_report());
             ui.separator();
@@ -334,7 +340,7 @@ pub fn draw(
                 for line in [
                     "Click: capture mouse   Esc: release",
                     "WASD move, Space jump, Shift sprint",
-                    "F: fly (Space/Ctrl up/down)",
+                    "F: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
                     "Wheel or 1-0: switch tool   Ctrl+wheel: elevator height / yaw",
                     "Vacuum: LMB suck, RMB blow out   Dynamite: LMB throw",
                     "Build rotation: arrows, Q/E (Shift: fine), G reset",
@@ -344,6 +350,9 @@ pub fn draw(
                     "F7: toggle player model   F4: render resolution   F11: fullscreen",
                 ] {
                     ui.label(line);
+                }
+                if ui.button("World generator [F2]").clicked() {
+                    actions.world_generator = true;
                 }
                 ui.label(
                     RichText::new(

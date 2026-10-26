@@ -60,6 +60,14 @@ const SHADOW_CONE: f32 = 0.10;
 const SHADOW_TAPS_NEAR: i32 = 3;
 const SHADOW_TAPS_FAR: i32 = 1;
 const TERMINATOR_WRAP: f32 = 0.2;
+// Natural surfaces ignore occluders lower than this above the local ground (voxels): single
+// grains and the steps of a sliding slope would otherwise cast shadows that ripple every tick.
+const SHADOW_MIN_HEIGHT: f32 = 3.0;
+// Upper bound of the skipped shadow-ray segment for a low sun, voxels.
+const SHADOW_MAX_SKIP: f32 = 16.0;
+// Share of ambient occlusion also applied to direct sunlight, so the gradient stays visible
+// on lit ground instead of only in shade.
+const AO_DIRECT: f32 = 0.35;
 
 struct FullscreenOut {
     @builtin(position) pos: vec4f,
@@ -637,6 +645,43 @@ fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
         lit += select(1.0, 0.0, trace(p, d, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit);
     }
     return lit / f32(taps);
+}
+
+// Soft shadow of a natural surface or grain. The first part of the ray is skipped so that
+// only occluders taller than SHADOW_MIN_HEIGHT above the ground cast shadows. The skip uses
+// the radial up vector, not the voxel face, so it is identical for neighbouring voxels.
+// Large rocks and buildings closer than the skip still shadow: the ray then starts inside them.
+fn natural_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
+    let sun = frame.sun_dir.xyz;
+    let up = normalize(p - frame.world.xyz);
+    let skip = min(SHADOW_MIN_HEIGHT / max(dot(up, sun), 0.05), SHADOW_MAX_SKIP);
+    return soft_shadow(p + sun * skip, t_base, frag);
+}
+
+// Albedo factor of natural ground: low-frequency patches of the voxel at `cell`, faded out
+// where they would alias. Shared by the world and by grains in flight so both match.
+fn natural_blotch(cell: vec3i, footprint: f32) -> f32 {
+    let blotch = fbm3(vec3f(cell) * 0.045, 3);
+    let fine = 1.0 - smoothstep(6.0, 20.0, footprint);
+    return mix(0.98, 0.92 + 0.14 * smoothstep(0.25, 0.65, blotch), fine);
+}
+
+// Solid fraction (0..1) of the filtered density cache around `p`.
+fn clip_occupancy(p: vec3f) -> f32 {
+    let field = clip_field(p);
+    let step = select(f32(frame.clip_levels[min(field.level, 7u)].w), 4.0, field.level > 7u);
+    return clamp(0.5 + 0.5 * field.density / step, 0.0, 1.0);
+}
+
+// Wide-radius ambient occlusion (1 = open) from the smooth density cache: samples along the
+// shading normal at 4, 8 and 16 voxels. Pits, crevices and the feet of slopes darken in
+// continuous gradients that do not change by whole voxels while sand moves. Building hulls
+// are not part of the cache; their contact darkening comes from the per-voxel corner AO.
+fn wide_ao(p: vec3f, n: vec3f) -> f32 {
+    let occ = 0.45 * clip_occupancy(p + n * 4.0)
+        + 0.35 * clip_occupancy(p + n * 8.0)
+        + 0.25 * clip_occupancy(p + n * 16.0);
+    return clamp(1.0 - occ, 0.25, 1.0);
 }
 
 // ---------------------------------------------------------------- sky

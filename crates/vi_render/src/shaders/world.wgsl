@@ -77,7 +77,9 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
     let v_v = axis_vec(va);
     let f = vec2f(fract(p[ua] / lod), fract(p[va] / lod));
 
-    var ao_term = 0.85;
+    // Two-scale ambient occlusion replaces per-voxel random tints: corner AO gives every
+    // face a gradient towards its occluded edges, the density cache darkens larger hollows.
+    var near_ao = 0.85;
     if (fine > 0.0) {
         let front = hit.cell + n_i;
         let s_u0 = solid_at(front - u_v);
@@ -88,35 +90,37 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
         let ao10 = vertex_ao(s_u1, s_v0, solid_at(front + u_v - v_v));
         let ao01 = vertex_ao(s_u0, s_v1, solid_at(front - u_v + v_v));
         let ao11 = vertex_ao(s_u1, s_v1, solid_at(front + u_v + v_v));
-        let ao = mix(mix(ao00, ao10, f.x), mix(ao01, ao11, f.x), f.y);
-        ao_term = mix(0.85, 0.45 + 0.55 * ao, fine);
-        if (natural) { ao_term = mix(0.9, 0.62 + 0.38 * ao, fine); }
+        // Smoothstep keeps the gradient continuous across neighbouring faces' shared corners.
+        let fs = f * f * (3.0 - 2.0 * f);
+        let ao = mix(mix(ao00, ao10, fs.x), mix(ao01, ao11, fs.x), fs.y);
+        near_ao = mix(0.85, select(0.4 + 0.6 * ao, 0.5 + 0.5 * ao, natural), fine);
     }
+    let ao_term = near_ao * wide_ao(p, ns);
 
-    // Per-cell tint plus low-frequency dark patches, as on real regolith.
-    let shade_cell = hit.cell / vec3i(hit.lod);
-    let hv = hash3f(shade_cell);
-    let blotch = fbm3(vec3f(hit.cell) * 0.045, 3);
-    let blotch_fine = 1.0 - smoothstep(6.0, 20.0, footprint);
-    var albedo = mat.rgb * mix(0.96, 0.80 + 0.32 * hv.x, cell_fine)
-        * mix(0.93, 0.72 + 0.45 * smoothstep(0.25, 0.65, blotch), blotch_fine);
-    if (natural) {
-        // Natural terrain reads as a continuous material, including solid rocks. Keep subtle grain variation without
-        // outlining every 2.5 cm voxel or alternating bright tops and black risers.
-        albedo = mat.rgb * mix(1.0, 0.91 + 0.14 * hv.x, cell_fine)
-            * mix(0.98, 0.92 + 0.14 * smoothstep(0.25, 0.65, blotch), blotch_fine);
-    }
+    // Low-frequency patches only, as on real regolith; no per-voxel noise that would
+    // sparkle when grains move.
     let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
-    albedo *= mix(1.0, mix(select(0.84, 0.9, natural), 1.0, smoothstep(0.0, 0.07, edge)), cell_fine);
+    var albedo = mat.rgb;
+    if (natural) {
+        albedo *= natural_blotch(hit.cell, footprint);
+    } else {
+        let blotch = fbm3(vec3f(hit.cell) * 0.045, 3);
+        let blotch_fine = 1.0 - smoothstep(6.0, 20.0, footprint);
+        albedo *= mix(0.93, 0.72 + 0.45 * smoothstep(0.25, 0.65, blotch), blotch_fine);
+        albedo *= mix(1.0, mix(0.84, 1.0, smoothstep(0.0, 0.07, edge)), cell_fine);
+    }
 
     var shadow = 0.0;
     if (dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
         // Exclude voxel-scale self-shadow acne while retaining larger occluders and
         // cast shadows. This changes shading only, never geometry or simulation.
-        let bias = select(footprint * 1.5, max(1.25, footprint * 1.5), natural);
-        shadow = soft_shadow(p + n * 0.05 + ns * bias, hit.t, in.pos.xy);
+        if (natural) {
+            shadow = natural_shadow(p + n * 0.05 + ns * max(1.25, footprint * 1.5), hit.t, in.pos.xy);
+        } else {
+            shadow = soft_shadow(p + n * 0.05 + ns * footprint * 1.5, hit.t, in.pos.xy);
+        }
     }
-    var col = albedo * lighting(p, ns, shadow, ao_term);
+    var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
 
     // Indicator voxels glow slightly.
     if (mat.w > 0.5 && mat.w < 1.5) {

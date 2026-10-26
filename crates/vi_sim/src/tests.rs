@@ -59,7 +59,7 @@ fn player_shape_is_a_solid_target_for_grains() {
         axes: [Vec3::X, Vec3::Y, Vec3::Z],
         half: Vec3::splat(1.0),
     };
-    let obstacles = [shape];
+    let obstacles = [CollisionShape::Box(shape)];
     let mut outcome = Outcome::default();
     let context = ChunkCtx {
         sim: &sim,
@@ -70,6 +70,7 @@ fn player_shape_is_a_solid_target_for_grains() {
         deviation: Vec3::ZERO,
         generators: Vec::new(),
         obstacles: &obstacles,
+        fall_line: FallLine::new(Vec3::NEG_Y),
         moved: [0; 512],
         pending: FastSet::default(),
         out: &mut outcome,
@@ -104,7 +105,7 @@ fn hard_landing_pressure_pushes_grains_out_from_under_each_foot() {
         axes: upright,
         half: Vec3::new(14.0, 36.0, 14.0),
     };
-    let obstacles = [body, feet[0], feet[1]];
+    let obstacles = [body, feet[0], feet[1]].map(CollisionShape::Box);
 
     let moved = sim.apply_foot_pressure(&mut world, &feet, &obstacles, 4.0);
 
@@ -324,14 +325,14 @@ fn removing_support_wakes_a_sleeping_grain_across_a_chunk_boundary() {
     run(&mut world, &mut sim, 2 * SLEEP_TICKS as u32);
     assert!(sim.active_chunks().is_empty());
     assert_eq!(world.get(p), sand);
-    world.set(p - IVec3::Y, AIR);
+    // The support is the cell the straight fall enters, which is not -Y at this tilted spot.
+    let index = world.chunk_index(World::chunk_of(p)).unwrap();
+    let below = p + FallLine::new(world.gravity_at(chunk_center(&world, index))).step(p);
+    assert_eq!(below.y, p.y - 1, "test setup: the support must lie in the chunk below");
+    world.set(below, AIR);
     sim.step(&mut world);
     assert_eq!(world.get(p), AIR);
-    assert_eq!(
-        world.get(p - IVec3::Y),
-        sand,
-        "a grain must move only once even across chunk passes"
-    );
+    assert_eq!(world.get(below), sand, "a grain must move only once even across chunk passes");
 }
 
 #[test]
@@ -499,4 +500,24 @@ fn artificial_gravity_redirects_falling_rubble() {
         moved.x > moved.y.abs() * 3.0,
         "generator should dominate: {moved:?}"
     );
+}
+
+#[test]
+fn grains_fall_parallel_to_gravity_between_lattice_directions() {
+    // 20° off the axis: the nearest neighbour alone would fall straight along -Y.
+    for g in [Vec3::new(0.364, -1.0, 0.0), Vec3::new(-0.3, -1.0, 0.55), Vec3::new(1.0, 0.7, -0.2)] {
+        let line = FallLine::new(g);
+        let start = IVec3::new(5000, 7000, 3000);
+        let mut p = start;
+        for _ in 0..400 {
+            p += line.step(p);
+        }
+        let path = (p - start).as_vec3().normalize();
+        let angle = path.dot(g.normalize()).clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(angle < 0.5, "path {path} off gravity {g} by {angle}°");
+        // A falling layer moves as one: the step depends only on the dominant coordinate.
+        let mut sideways = IVec3::new(3, -2, 5);
+        sideways[line.major] = 0;
+        assert_eq!(line.step(start), line.step(start + sideways));
+    }
 }

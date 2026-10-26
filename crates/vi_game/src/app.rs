@@ -19,6 +19,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use crate::game::{FrameInput, Game};
 use crate::hud::{self, HudState};
 use crate::tools::Tool;
+use crate::worldgen::WorldGenPanel;
 
 /// Mouse look sensitivity, radians per pixel.
 const MOUSE_SENSITIVITY: f32 = 0.0022;
@@ -30,7 +31,7 @@ pub const DEFAULT_FPS_LIMIT: u32 = 60;
 const RENDER_SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.35];
 
 /// `fps_limit` caps redraws per second; 0 renders as fast as vsync allows.
-pub fn run(mut game: Game, fps_limit: u32) -> Result<()> {
+pub fn run(mut game: Game, worldgen: WorldGenPanel, fps_limit: u32) -> Result<()> {
     game.start_background_simulation()?;
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -51,6 +52,7 @@ pub fn run(mut game: Game, fps_limit: u32) -> Result<()> {
         focused: true,
         fps_timer: (Instant::now(), 0, 0),
         hud: HudState::new(),
+        worldgen,
         error: None,
     };
     event_loop.run_app(&mut app)?;
@@ -92,6 +94,7 @@ struct App {
     /// FPS/TPS window: start time, frames and the game tick count at window start.
     fps_timer: (Instant, u32, u64),
     hud: HudState,
+    worldgen: WorldGenPanel,
     error: Option<anyhow::Error>,
 }
 
@@ -226,6 +229,12 @@ impl App {
             KeyCode::KeyG => self.game.tools.reset_rotation(),
             KeyCode::KeyP => self.game.paused = !self.game.paused,
             KeyCode::KeyH => self.hud.show_help = !self.hud.show_help,
+            KeyCode::F2 => {
+                self.worldgen.open = !self.worldgen.open;
+                if self.worldgen.open {
+                    self.set_grab(false);
+                }
+            }
             KeyCode::F3 => self.show_active = !self.show_active,
             KeyCode::F7 => self.game.player_model_visible = !self.game.player_model_visible,
             KeyCode::F11 => {
@@ -266,6 +275,27 @@ impl App {
         } else {
             self.game.tools.cycle(-steps);
         }
+    }
+
+    /// Swaps in a freshly generated moon; the old one's simulation worker stops on drop.
+    fn replace_game(&mut self, mut game: Game) -> Result<()> {
+        game.graphics_backend = self.game.graphics_backend;
+        game.sim_budget = self.game.sim_budget;
+        game.start_background_simulation()?;
+        self.game = game;
+        if let Some(gfx) = &mut self.gfx {
+            gfx.renderer = VoxelRenderer::new(&gfx.gpu.device, &gfx.gpu.queue, gfx.config.format, &self.game.world);
+        }
+        self.reset_frame_input();
+        Ok(())
+    }
+
+    fn reset_frame_input(&mut self) {
+        self.mouse_delta = Vec2::ZERO;
+        self.primary = false;
+        self.secondary = false;
+        self.last_frame = Instant::now();
+        self.fps_timer = (Instant::now(), 0, self.game.completed_ticks());
     }
 
     fn sell(&mut self) {
@@ -368,9 +398,11 @@ impl App {
         let mut actions = hud::HudActions::default();
         let game = &self.game;
         let hud_state = &mut self.hud;
+        let worldgen = &mut self.worldgen;
         let grabbed = self.grabbed;
         let output = gfx.egui_ctx.run(raw_input, |ctx| {
-            actions = hud::draw(ctx, game, hud_state, upload, grabbed);
+            actions = hud::draw(ctx, game, hud_state, upload, grabbed, worldgen.generating());
+            worldgen.draw(ctx);
         });
         gfx.egui_state
             .handle_platform_output(&gfx.window, output.platform_output);
@@ -423,6 +455,15 @@ impl App {
         }
         if actions.sell {
             self.sell();
+        }
+        if actions.world_generator {
+            self.worldgen.open = !self.worldgen.open;
+        }
+        if let Some(game) = self.worldgen.take_generated() {
+            if let Err(error) = self.replace_game(game) {
+                self.error = Some(error);
+                return;
+            }
         }
         // Messages are shown once by the HUD; clear so the same text can repeat later.
         self.game.tools.message = None;

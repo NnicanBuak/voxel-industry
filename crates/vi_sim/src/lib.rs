@@ -613,6 +613,7 @@ impl GranularSim {
             deviation,
             generators,
             obstacles,
+            fall_line: FallLine::new(g),
             moved: [0u64; 512],
             pending: FastSet::default(),
             out: &mut out,
@@ -661,6 +662,45 @@ fn chunk_center(world: &World, index: usize) -> Vec3 {
     (world.chunk_coord(index) * CHUNK_SIZE).as_vec3() + Vec3::splat(CHUNK_SIZE as f32 * 0.5)
 }
 
+/// Lattice path of a grain falling straight along gravity.
+///
+/// NOTE: the nearest of the 26 neighbours alone tilts the fall up to ~22° off real gravity, and
+/// the player's camera follows real gravity, so sand visibly drifts sideways at diagonal spots.
+/// Each fall advances one cell along the dominant axis and steps a minor axis whenever the
+/// ideal line `b = a * slope` crosses a cell boundary (Bresenham). The decision depends only on
+/// the coordinate along the dominant axis, so a falling layer moves as one, and the mean path
+/// is parallel to gravity. Slopes come from the chunk's gravity (it turns by well under a degree
+/// across a 32³ region); per-voxel slopes would scramble the step phase between neighbours.
+#[derive(Clone, Copy, Debug)]
+struct FallLine {
+    major: usize,
+    sign: i32,
+    /// Minor-axis displacement per cell along the dominant axis, |slope| ≤ 1.
+    minors: [(usize, f32); 2],
+}
+
+impl FallLine {
+    fn new(g: Vec3) -> Self {
+        let a = g.abs();
+        let major = if a.x >= a.y && a.x >= a.z { 0 } else if a.y >= a.z { 1 } else { 2 };
+        let ga = if g[major] == 0.0 { -1.0 } else { g[major] };
+        let minors = [(major + 1) % 3, (major + 2) % 3].map(|axis| (axis, g[axis] / ga));
+        Self { major, sign: if ga < 0.0 { -1 } else { 1 }, minors }
+    }
+
+    #[inline]
+    fn step(&self, p: IVec3) -> IVec3 {
+        let mut step = IVec3::ZERO;
+        step[self.major] = self.sign;
+        let a = p[self.major] as f32;
+        let next = a + self.sign as f32;
+        for (axis, slope) in self.minors {
+            step[axis] = (next * slope).floor() as i32 - (a * slope).floor() as i32;
+        }
+        step
+    }
+}
+
 /// Fx-style hasher; the pending-target set is hot and needs no DoS resistance.
 #[derive(Default)]
 struct FastHasher(u64);
@@ -696,6 +736,8 @@ struct ChunkCtx<'a> {
     generators: Vec<GravityGenerator>,
     /// Player collision shapes sampled at the start of this simulation tick.
     obstacles: &'a [CollisionShape],
+    /// Straight-down step pattern for this chunk's gravity.
+    fall_line: FallLine,
     /// One bit per chunk voxel: already moved this tick.
     moved: [u64; 512],
     /// Out-of-chunk cells claimed by deferred moves this pass.
@@ -804,7 +846,11 @@ impl ChunkCtx<'_> {
         let fall = *self.sim.gravity.lookup(g);
         let h = hash3(p, self.sim.tick as u32);
 
-        let down = p + NEIGHBORS[fall.down as usize];
+        // Near a generator's base the field can turn within a region; never step against it.
+        let step = Some(self.fall_line.step(p))
+            .filter(|s| s.as_vec3().dot(g) > 0.0)
+            .unwrap_or(NEIGHBORS[fall.down as usize]);
+        let down = p + step;
         let below = self.read(chunk, down);
         // NOTE: no density swapping between granular materials. Grains don't stratify like
         // fluids, and swapping made mined rubble sink through the regolith blanket.
@@ -819,15 +865,20 @@ impl ChunkCtx<'_> {
         if roll >= props.slide_threshold[m as usize] || fall.slide_count == 0 {
             return;
         }
-        let up = p - NEIGHBORS[fall.down as usize];
+        let up = p - step;
         if roll >= props.buried_slide_threshold[m as usize] && self.read(chunk, up) != AIR {
             return;
         }
-        let n = fall.slide_count as u32;
+        // The nearest lattice direction joins the slides whenever the straight fall steps elsewhere.
+        let n = fall.slide_count as u32 + 1;
         let first = (h >> 1) % n;
         for k in 0..n {
-            let s = fall.slides[((first + k) % n) as usize];
-            let target = p + NEIGHBORS[s as usize];
+            let s = (first + k) % n;
+            let offset = if s == fall.slide_count as u32 { NEIGHBORS[fall.down as usize] } else { NEIGHBORS[fall.slides[s as usize] as usize] };
+            if offset == step {
+                continue;
+            }
+            let target = p + offset;
             if self.read(chunk, target) == AIR {
                 if self.may_move(p, flow) {
                     self.apply(chunk, p, target, m, AIR);

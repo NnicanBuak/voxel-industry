@@ -90,6 +90,19 @@ const GROUND_BRAKE: f32 = 60.0;
 const MAX_SUBSTEP: f32 = 0.35;
 /// Submillimetre separation avoids re-entering a contact through f32 rounding at world scale.
 const CONTACT_SKIN: f32 = 0.01;
+/// Flight altitudes, as fractions of the moon radius, over which W/S change from flying along
+/// the view to orbiting the moon.
+const ORBIT_BLEND: (f32, f32) = (0.08, 0.25);
+/// Orbiting rate far from the moon, radians per second (×3 with sprint).
+const ORBIT_RATE: f32 = 0.35;
+/// Far-flight climb and descent speed per unit altitude, 1/s: zooming covers the same fraction
+/// of the distance every second.
+const ZOOM_RATE: f32 = 0.8;
+
+fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
 impl Player {
     pub fn new(feet: Vec3, heading: Vec3, config: PlayerConfig) -> Self {
@@ -263,13 +276,7 @@ impl Player {
         let (heading, right) = self.tangent_basis(up);
 
         if self.noclip {
-            let speed = self.vox(self.config.fly_speed) * if input.sprint { 6.0 } else { 1.0 };
-            let view = self.view_dir(world);
-            let wish = view * input.forward + right * input.right + up * input.up;
-            self.velocity = wish.normalize_or_zero() * speed;
-            self.feet += self.velocity * dt;
-            self.grounded = false;
-            self.walk_amount = 0.0;
+            self.fly(world, input, dt, heading, right, up);
             return;
         }
 
@@ -345,6 +352,40 @@ impl Player {
             self.walk_phase =
                 (self.walk_phase + horizontal_speed_m_s * dt * 2.8) % std::f32::consts::TAU;
         }
+    }
+
+    /// Free flight. Near the ground W/S follow the view; far from the moon they swing the camera
+    /// around it at a fixed angular rate, and Space/Ctrl zoom at a rate proportional to altitude.
+    fn fly(&mut self, world: &World, input: &PlayerInput, dt: f32, heading: Vec3, right: Vec3, up: Vec3) {
+        let boost = if input.sprint { 6.0 } else { 1.0 };
+        let speed = self.vox(self.config.fly_speed) * boost;
+        let near = (self.view_dir(world) * input.forward + right * input.right + up * input.up).normalize_or_zero() * speed;
+
+        let offset = self.feet - world.center();
+        let r = offset.length().max(1.0);
+        let radial = offset / r;
+        let altitude = (r - world.radius()).max(0.0);
+        let orbit = smoothstep(ORBIT_BLEND.0 * world.radius(), ORBIT_BLEND.1 * world.radius(), altitude);
+        self.velocity = if orbit > 0.0 {
+            // Along great circles: the tangent part of heading and right, whatever the pitch.
+            let tangent = |v: Vec3| (v - radial * v.dot(radial)).normalize_or_zero();
+            let swing = (tangent(heading) * input.forward + tangent(right) * input.right).normalize_or_zero();
+            let orbit_rate = ORBIT_RATE * if input.sprint { 3.0 } else { 1.0 };
+            let zoom = speed.max(altitude * ZOOM_RATE * boost);
+            let far = swing * orbit_rate * r + radial * input.up * zoom;
+            near.lerp(far, orbit)
+        } else {
+            near
+        };
+        let climb = self.velocity.dot(radial) * dt;
+        self.feet += self.velocity * dt;
+        if orbit > 0.0 {
+            // A straight step along the tangent would raise the orbit a little every frame.
+            let centre = world.center();
+            self.feet = centre + (self.feet - centre).normalize_or(radial) * (r + climb).max(1.0);
+        }
+        self.grounded = false;
+        self.walk_amount = 0.0;
     }
 
     /// Pushes the body, animated legs and feet out of solid voxels.
@@ -499,6 +540,26 @@ mod tests {
     }
 
     #[test]
+    fn far_flight_forward_orbits_the_moon_at_constant_altitude() {
+        let world = small_world(640);
+        let r0 = world.radius() * 2.0;
+        let start = world.center() + Vec3::Y * r0;
+        let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        player.noclip = true;
+        // Looking straight down at the moon: W must still swing around it, not dive in.
+        player.pitch = -1.5;
+        let forward = PlayerInput { forward: 1.0, ..Default::default() };
+        for _ in 0..120 {
+            player.update(&world, &forward, 1.0 / 60.0);
+        }
+        let offset = player.feet - world.center();
+        let swept = offset.normalize().dot(Vec3::Y).acos();
+        assert!((offset.length() - r0).abs() < r0 * 0.01, "altitude drifted to {}", offset.length());
+        assert!((swept - ORBIT_RATE * 2.0).abs() < 0.05, "swept {swept} rad");
+        assert!(offset.z > 0.0, "orbited away from the heading");
+    }
+
+    #[test]
     fn walks_without_sinking() {
         let world = small_world(640);
         let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
@@ -550,11 +611,8 @@ mod tests {
     fn the_same_jump_carries_much_higher_once_the_moon_has_lost_mass() {
         let mut world = moon_world(640);
         let normal = jump_apex(&mut world);
-        // 1.4 m at 2.5 cm per voxel is about 56 voxels.
-        assert!(
-            (40.0..72.0).contains(&normal),
-            "normal jump apex {normal} voxels"
-        );
+        // 1.4 m at 5 cm per voxel is about 28 voxels.
+        assert!((20.0..36.0).contains(&normal), "normal jump apex {normal} voxels");
 
         let mass = world.body().intact_mass_kg();
         let center = world.center();

@@ -13,6 +13,7 @@ mod scene;
 mod sim_worker;
 mod tool_model;
 mod tools;
+mod worldgen;
 
 use std::sync::Arc;
 
@@ -30,12 +31,14 @@ fn main() -> Result<()> {
 
     let assets = vi_core::assets::find_assets_dir()?;
     let materials = Arc::new(MaterialRegistry::load(&assets.join("materials.ron"))?);
-    let mut config: WorldConfig = vi_core::assets::load_ron(&assets.join("world.ron"))?;
+    let files = worldgen::WorldFiles::new(&assets);
+    let (mut config, source): (WorldConfig, _) = files.load()?;
+    log::info!("world settings from {}", source.display());
     if let Some(radius) = args.radius {
         config.radius_voxels = radius;
     }
 
-    let mut game = Game::new(config, materials)?;
+    let mut game = Game::new(config.clone(), materials.clone())?;
     game.graphics_backend = args.backend;
     game.render_scale = args.render_scale.unwrap_or(1.0);
     if args.sim_unlimited {
@@ -63,5 +66,6 @@ fn main() -> Result<()> {
     // The full-resolution raymarch saturates the GPU and starves the desktop compositor;
     // the window starts at half resolution unless asked otherwise (F4 cycles it).
     game.render_scale = args.render_scale.unwrap_or(app::DEFAULT_RENDER_SCALE);
-    app::run(game, args.fps_limit.unwrap_or(app::DEFAULT_FPS_LIMIT))
+    let worldgen = worldgen::WorldGenPanel::new(files, materials, config);
+    app::run(game, worldgen, args.fps_limit.unwrap_or(app::DEFAULT_FPS_LIMIT))
 }

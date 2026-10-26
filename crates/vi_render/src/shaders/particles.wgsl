@@ -19,7 +19,8 @@ struct ParticleOut {
     @location(1) @interpolate(flat) normal: vec3f,
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) material: u32,
-    @location(4) @interpolate(flat) tint: f32,
+    // Cube centre, world voxels.
+    @location(4) @interpolate(flat) center: vec3f,
 };
 
 const QUAD: array<u32, 6> = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
@@ -54,7 +55,7 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
     o.normal = n;
     o.uv = vec2f(u, v);
     o.material = fl.material;
-    o.tint = hash3f(vec3i(floor(fl.start))).x;
+    o.center = origin + 0.5;
     return o;
 }
 
@@ -62,11 +63,28 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
 fn fs_particle(in: ParticleOut) -> @location(0) vec4f {
     let mat = materials[in.material];
     let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
-    var albedo = mat.rgb * (0.80 + 0.32 * in.tint);
-    albedo *= mix(0.84, 1.0, smoothstep(0.0, 0.07, edge));
+    let natural = mat.w < -0.5;
+    let dist = length(in.world - frame.cam_pos.xyz);
+    let footprint = dist * pixel_angle();
+    // Same albedo and shading rules as the ground the grain left, so moving sand does not
+    // change brightness: the source voxel's patches, no outline, two-scale AO.
+    var albedo = mat.rgb;
+    if (natural) {
+        albedo *= natural_blotch(vec3i(floor(in.center)), footprint);
+    } else {
+        albedo *= mix(0.84, 1.0, smoothstep(0.0, 0.07, edge));
+    }
+    let up = normalize(in.center - frame.world.xyz);
+    let ao = 0.85 * wide_ao(in.center, up);
 
-    // No shadow rays here: flying grains are lit by the sun even inside a pit.
-    var col = albedo * lighting(in.world, in.normal, 1.0, 0.85);
+    var shadow = 0.0;
+    if (dot(in.normal, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
+        // The grain's own cell is hidden from shadow rays; start just off its face.
+        let start = in.world + in.normal * 0.05 + up * 0.5;
+        if (natural) { shadow = natural_shadow(start, dist, in.pos.xy); }
+        else { shadow = soft_shadow(start, dist, in.pos.xy); }
+    }
+    var col = albedo * lighting(in.world, in.normal, shadow * mix(1.0, ao, AO_DIRECT), ao);
     if (mat.w > 0.5 && mat.w < 1.5) {
         col += mat.rgb * 0.8;
     }

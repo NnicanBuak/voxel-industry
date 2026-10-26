@@ -49,9 +49,10 @@ const HOPPER_INTAKE_M: f32 = 0.75;
 const TICK_HZ: f32 = 30.0;
 /// How far outside a block face a voxel centre may lie and still count as the block's, voxels.
 const SEAM_TOLERANCE: f32 = 0.02;
-/// Fraction of a new building's hull that may already belong to others: shared seam cells
-/// between flush blocks, never a real intersection (one voxel layer of a block face is 5 %).
-const SEAM_OVERLAP: f32 = 0.02;
+/// Fraction of a new building's hull that may already belong to others: the shared seam of a
+/// flush neighbour is at most one voxel layer of a face (~5 %); anything deeper is a real
+/// intersection.
+const SEAM_OVERLAP: f32 = 0.07;
 /// Most animated grains one machine launches per tick; the rest just appear.
 const MAX_FLIGHTS_PER_MACHINE: usize = 96;
 /// Hover drill output relative to a ground rig with full grip. Thrusters hold it against the
@@ -1192,6 +1193,17 @@ impl MachineSystem {
             }
             _ => name.to_string(),
         })
+    }
+
+    /// Status lines of every machine, in build order, for logs.
+    pub fn describe_all(&self, world: &World) -> Vec<String> {
+        self.machines
+            .iter()
+            .filter_map(|m| {
+                let cell = Xform::new(&m.placement, self.rates.voxel_m).to_world(Vec3::new(0.0, BLOCK_M * 0.5, 0.0)).floor().as_ivec3();
+                self.describe(world, cell)
+            })
+            .collect()
     }
 
     /// Combined hopper contents.

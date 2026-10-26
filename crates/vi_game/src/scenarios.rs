@@ -373,6 +373,9 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
         timings.moves_peak = timings.moves_peak.max(game.sim.stats.moves);
     }
     timings.report(name, game);
+    for line in game.machines.describe_all(&game.world).iter().take(40) {
+        log::info!("  {line}");
+    }
     log_moon("now", &game.moon_report());
     let contents = game.machines.hopper_contents();
     if !contents.is_empty() {

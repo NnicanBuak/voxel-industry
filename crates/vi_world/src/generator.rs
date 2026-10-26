@@ -357,7 +357,9 @@ impl Generator {
 }
 
 /// Surface radius for a unit direction: hills, plateaus and craters on top of the mean radius.
-fn surface_height(dir: Vec3, radius: f32, seed: u32, t: &vi_core::config::TerrainConfig) -> f32 {
+/// Surface radius along unit `dir` before cube-map sampling, voxels. Pure in its inputs, so
+/// previews can evaluate it without building a whole [`Generator`].
+pub fn surface_height(dir: Vec3, radius: f32, seed: u32, t: &vi_core::config::TerrainConfig) -> f32 {
     let p = dir * radius;
     let hills = fbm(p / (t.hills_scale * radius), 5, seed ^ 0x0011_1111) * t.hills_amplitude * radius;
     let ridge = ridged(p / (t.mesa_scale * radius), 3, seed ^ 0x0022_2222);

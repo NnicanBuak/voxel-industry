@@ -2701,6 +2701,8 @@ dependencies = [
  "image",
  "log",
  "pollster",
+ "rayon",
+ "ron",
  "vi_core",
  "vi_machines",
  "vi_moon",

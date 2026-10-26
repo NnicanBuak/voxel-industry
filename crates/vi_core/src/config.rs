@@ -1,11 +1,11 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Moon generation parameters loaded from `world.ron`.
 ///
 /// Sizes marked "fraction" are relative to `radius_voxels`, so presets with a different
 /// radius keep the same overall look. Fields ending in `_m` are metres and are converted with
 /// the engine-wide voxel size, so all worlds share the same physical grid.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorldConfig {
     pub seed: u32,
     /// Mean surface radius, voxels.
@@ -30,7 +30,7 @@ pub struct WorldConfig {
 
 /// Physical model of the moon as it is taken apart. Defaults describe the intact Moon scaled
 /// to the game: lunar surface gravity and a tidally locked 27.3-day orbit around Earth.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhysicsConfig {
     /// Gravitational acceleration at the mean surface of the intact moon, m/s². Calibrates the
@@ -61,7 +61,7 @@ impl Default for PhysicsConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TerrainConfig {
     /// Rolling hills amplitude, fraction.
     pub hills_amplitude: f32,
@@ -82,7 +82,7 @@ pub struct TerrainConfig {
     pub boulder_material: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CraterOctave {
     /// Grid cell size used to scatter craters, fraction. Crater radius is 25–50% of it.
     pub cell: f32,
@@ -92,7 +92,7 @@ pub struct CraterOctave {
     pub probability: f32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RegolithConfig {
     pub material: String,
     /// Mean loose-layer thickness.
@@ -101,14 +101,14 @@ pub struct RegolithConfig {
     pub thickness_variation_m: f32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LayerConfig {
     pub material: String,
     /// Normalized radius (r / R) where this layer begins, going inward.
     pub top: f32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CoreConfig {
     pub material: String,
     /// Core radius, fraction.
