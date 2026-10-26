@@ -99,8 +99,8 @@ under uneven mining is not.
 
 User-facing terminology: 8³ voxels form a chunk (0.4 m); 32³ voxels form a region (1.6 m).
 Internal Rust types remain `Brick` and `Chunk`, respectively. Storage uses 32³ regions of 8³ chunks, each uniform or dense (`u8` material ids). Buried regions
-stay procedural until needed. The default moon is 0.5 km across, with
-0.05 m voxels (R = 5120) and 128 m of building airspace. World coordinates and GPU ray
+stay procedural until needed. The default moon is 256 m across, with
+0.05 m voxels (R = 2560) and 128 m of building airspace. World coordinates and GPU ray
 traversal use one voxel as one unit; physical settings in metres are converted at the boundary.
 Camera ray coefficients, LOD distances and Earth disk constants are prepared on the CPU.
 Voxel and building block sizes are engine constants in `vi_core::units`: all worlds use
