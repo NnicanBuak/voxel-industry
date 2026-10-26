@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -36,6 +36,7 @@ const RENDER_SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.35];
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// How often an unfocused window checks on a moon still being generated.
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const FRAMETIME_HISTORY: usize = 120;
 
 struct KeyboardState {
     held: HashMap<KeyCode, Instant>,
@@ -117,7 +118,8 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, fps_limit: u32, stand_in
         secondary: false,
         wheel: 0.0,
         grabbed: false,
-        show_active: false,
+        show_debug: false,
+        frametimes_ms: VecDeque::with_capacity(FRAMETIME_HISTORY),
         last_frame: Instant::now(),
         frame_interval,
         next_frame: Instant::now(),
@@ -161,7 +163,8 @@ struct App {
     /// Wheel travel not yet turned into whole steps (touchpads scroll in fractions).
     wheel: f32,
     grabbed: bool,
-    show_active: bool,
+    show_debug: bool,
+    frametimes_ms: VecDeque<f32>,
     last_frame: Instant,
     /// Minimum time between redraws; `None` = uncapped.
     frame_interval: Option<Duration>,
@@ -334,7 +337,7 @@ impl App {
                     self.set_grab(false);
                 }
             }
-            KeyCode::F3 => self.show_active = !self.show_active,
+            KeyCode::F3 => self.show_debug = !self.show_debug,
             KeyCode::F1 => self.game.player_model_visible = !self.game.player_model_visible,
             KeyCode::F11 => {
                 if let Some(gfx) = &self.gfx {
@@ -481,6 +484,10 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
+        if self.frametimes_ms.len() == FRAMETIME_HISTORY {
+            self.frametimes_ms.pop_front();
+        }
+        self.frametimes_ms.push_back(dt * 1000.0);
         self.fps_timer.1 += 1;
         let elapsed = (now - self.fps_timer.0).as_secs_f32();
         if elapsed > 0.5 {
@@ -518,7 +525,7 @@ impl App {
         let Some(gfx) = &mut self.gfx else { return };
         gfx.renderer
             .sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
-        if self.show_active {
+        if self.show_debug {
             gfx.renderer.set_flagged_chunks(
                 &gfx.gpu.queue,
                 self.game.active_sim_chunks().iter().copied(),
@@ -536,7 +543,7 @@ impl App {
                 label: Some("frame"),
             });
         let camera = self.game.camera();
-        let scene = self.game.scene_params(self.show_active);
+        let scene = self.game.scene_params(self.show_debug);
         gfx.renderer.set_objects(
             &gfx.gpu.device,
             &gfx.gpu.queue,
@@ -561,6 +568,8 @@ impl App {
         let hud_state = &mut self.hud;
         let worldgen = &mut self.worldgen;
         let grabbed = self.grabbed;
+        let show_debug = self.show_debug;
+        let frametimes_ms = &self.frametimes_ms;
         let generating = if !self.stand_in {
             (worldgen.generating() || self.handover.is_some()).then(|| "Generating a new moon… [F2]".to_string())
         } else if worldgen.generating() || self.handover.is_some() {
@@ -569,7 +578,16 @@ impl App {
             Some("Moon generation failed, see the generator [F2]".to_string())
         };
         let output = gfx.egui_ctx.run(raw_input, |ctx| {
-            actions = hud::draw(ctx, game, hud_state, upload, grabbed, generating.as_deref());
+            actions = hud::draw(
+                ctx,
+                game,
+                hud_state,
+                upload,
+                grabbed,
+                generating.as_deref(),
+                show_debug,
+                frametimes_ms,
+            );
             worldgen.draw(ctx);
         });
         gfx.egui_state

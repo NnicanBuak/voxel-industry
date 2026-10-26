@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use egui::{Align2, Color32, RichText};
 use vi_core::{MaterialId, MaterialRegistry};
@@ -8,6 +8,7 @@ use crate::game::{Game, MoonReport};
 use crate::tools::Tool;
 
 const MESSAGE_SECONDS: f32 = 3.5;
+const FRAMETIME_GRAPH_MS: f32 = 50.0;
 
 /// UI-only state.
 pub struct HudState {
@@ -76,7 +77,7 @@ fn cargo_list(
 fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
     let weak = moon.gravity_fraction < 0.5;
     let gravity = format!(
-        "Gravity {:.2} m/s² ({:.0}%)",
+        "Gravity: {:.2} m/s² ({:.0}% of surface gravity)",
         moon.gravity,
         moon.gravity_fraction * 100.0
     );
@@ -85,35 +86,72 @@ fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
     } else {
         RichText::new(gravity)
     });
-    let mut line = format!("Moon mass {:.4}%", moon.mass_fraction * 100.0);
+    ui.label(format!(
+        "Moon mass remaining: {:.4}%",
+        moon.mass_fraction * 100.0
+    ));
     if moon.shipped_tonnes > 0.0 {
-        line += &format!("   shipped {:.0} t", moon.shipped_tonnes);
+        ui.label(format!(
+            "Mass shipped off-world: {:.0} t",
+            moon.shipped_tonnes
+        ));
     }
-    ui.label(line);
     let lock = if (moon.spin_ratio - 1.0).abs() < 1e-3 {
         "locked to Earth".to_string()
     } else {
         format!("{:.3}× orbital rate", moon.spin_ratio)
     };
     ui.label(format!(
-        "Spin {:.2} d per turn, {lock}",
+        "Spin period: {:.2} days per turn ({lock})",
         moon.spin_period_days
     ));
     if moon.tilt_deg > 0.1 {
-        ui.label(format!(
-            "Gravity leans {:.1}° off the centre",
-            moon.tilt_deg
-        ));
+        ui.label(format!("Gravity tilt: {:.1}°", moon.tilt_deg));
     }
-    if moon.generators > 0 || moon.grains > 0 {
-        ui.label(
-            RichText::new(format!(
-                "{} gravity generators   {} grains in flight",
-                moon.generators, moon.grains
-            ))
-            .weak(),
-        );
+    if moon.generators > 0 {
+        ui.label(format!("Gravity generators: {}", moon.generators));
     }
+    if moon.grains > 0 {
+        ui.label(format!("Grains in flight: {}", moon.grains));
+    }
+}
+
+fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
+    ui.label(RichText::new("Frame time history · 0–50 ms · 120 frames").strong());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(280.0, 76.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, Color32::from_gray(24));
+    let threshold_y = rect.bottom() - (16.67 / FRAMETIME_GRAPH_MS) * rect.height();
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), threshold_y),
+            egui::pos2(rect.right(), threshold_y),
+        ],
+        egui::Stroke::new(1.0, Color32::from_rgb(100, 110, 85)),
+    );
+    painter.text(
+        egui::pos2(rect.right() - 3.0, threshold_y - 2.0),
+        Align2::RIGHT_BOTTOM,
+        "16.7 ms",
+        egui::FontId::monospace(9.0),
+        Color32::LIGHT_GREEN,
+    );
+    if history_ms.len() < 2 {
+        return;
+    }
+    let points: Vec<_> = history_ms
+        .iter()
+        .enumerate()
+        .map(|(index, &ms)| {
+            let x = rect.left() + index as f32 / (history_ms.len() - 1) as f32 * rect.width();
+            let y = rect.bottom() - (ms / FRAMETIME_GRAPH_MS).clamp(0.0, 1.0) * rect.height();
+            egui::pos2(x, y)
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        points,
+        egui::Stroke::new(1.5, Color32::from_rgb(110, 195, 255)),
+    ));
 }
 
 pub fn draw(
@@ -123,60 +161,99 @@ pub fn draw(
     upload: UploadStats,
     grabbed: bool,
     generating: Option<&str>,
+    show_debug: bool,
+    frametimes_ms: &VecDeque<f32>,
 ) -> HudActions {
     let mut actions = HudActions::default();
     let materials = game.materials.clone();
 
-    egui::Window::new("status")
-        .title_bar(false)
-        .resizable(false)
-        .anchor(Align2::LEFT_TOP, [10.0, 10.0])
-        .default_width(300.0)
-        .show(ctx, |ui| {
-            ui.label(RichText::new("VOXEL INDUSTRY").strong());
-            ui.label(format!(
-                "{:.0} FPS ({:.0}% res)   {:.0}/{:.0} TPS   sim {:.2} ms   active chunks {}   deferred {}",
-                hud.fps,
-                game.render_scale * 100.0,
-                hud.tps,
-                crate::game::SIM_HZ,
-                game.sim.stats.tick_ms,
-                game.sim.stats.active_bricks,
-                game.sim.stats.deferred_bricks
-            ));
-            ui.label(format!(
-                "GPU chunks {}/{}   uploads {} regions / {} chunks",
-                upload.bricks_in_use, upload.brick_capacity, upload.chunks, upload.bricks
-            ));
-            let depth = game.depth_m(game.player.feet);
-            let mode = if game.player.noclip {
-                "fly"
-            } else if game.player.grounded {
-                "walk"
-            } else {
-                "air"
-            };
-            if depth > 0.5 {
-                ui.label(format!("Depth {depth:.1} m   [{mode}]"));
-            } else {
-                let limit_m = (game.world.boundary_radius() - game.world.radius()) * vi_core::units::WORLD_VOXEL_SIZE_M;
-                if -depth > limit_m * 0.5 {
-                    ui.label(format!("Altitude {:.1} m / {limit_m:.0} m max   [{mode}]", -depth));
+    if show_debug {
+        egui::Window::new("debug [F3]")
+            .title_bar(false)
+            .resizable(false)
+            .anchor(Align2::LEFT_TOP, [10.0, 10.0])
+            .default_width(300.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Performance").strong());
+                ui.label(format!("Frame rate: {:.1} FPS", hud.fps));
+                ui.label(format!(
+                    "Frame time: {:.2} ms",
+                    frametimes_ms.back().copied().unwrap_or(0.0)
+                ));
+                ui.label(format!(
+                    "Simulation rate: {:.1} / {:.0} TPS",
+                    hud.tps,
+                    crate::game::SIM_HZ
+                ));
+                frametime_graph(ui, frametimes_ms);
+                ui.separator();
+                ui.label(RichText::new("Simulation").strong());
+                ui.label(format!(
+                    "Simulation tick time: {:.2} ms",
+                    game.sim.stats.tick_ms
+                ));
+                ui.label(format!(
+                    "Active simulation chunks: {}",
+                    game.sim.stats.active_bricks
+                ));
+                ui.label(format!(
+                    "Deferred simulation chunks: {}",
+                    game.sim.stats.deferred_bricks
+                ));
+                ui.separator();
+                ui.label(RichText::new("Rendering").strong());
+                ui.label(format!("Render scale: {:.0}%", game.render_scale * 100.0));
+                ui.label(format!(
+                    "GPU regions in use: {} / {}",
+                    upload.bricks_in_use, upload.brick_capacity
+                ));
+                ui.label(format!("Chunk uploads this frame: {}", upload.chunks));
+                ui.label(format!("Region uploads this frame: {}", upload.bricks));
+                ui.separator();
+                ui.label(RichText::new("Player and moon").strong());
+                let depth = game.depth_m(game.player.feet);
+                let mode = if game.player.noclip {
+                    "fly"
+                } else if game.player.grounded {
+                    "walking"
                 } else {
-                    ui.label(format!("Altitude {:.1} m   [{mode}]", -depth));
+                    "airborne"
+                };
+                ui.label(format!("Movement mode: {mode}"));
+                if depth > 0.5 {
+                    ui.label(format!("Depth below surface: {depth:.1} m"));
+                } else {
+                    let limit_m = (game.world.boundary_radius() - game.world.radius())
+                        * vi_core::units::WORLD_VOXEL_SIZE_M;
+                    if -depth > limit_m * 0.5 {
+                        ui.label(format!("Altitude: {:.1} m / {limit_m:.0} m max", -depth));
+                    } else {
+                        ui.label(format!("Altitude: {:.1} m", -depth));
+                    }
                 }
-            }
-            if game.paused {
-                ui.label(RichText::new("SIMULATION PAUSED [P]").color(Color32::YELLOW));
-            }
-            if let Some(text) = generating {
-                ui.label(RichText::new(text).color(Color32::from_rgb(150, 220, 150)));
-            }
-            moon_lines(ui, &game.moon_report());
-            ui.separator();
-            match game.target {
-                Some(hit) => {
+                if game.paused {
+                    ui.label(RichText::new("Simulation state: Paused [P]").color(Color32::YELLOW));
+                } else {
+                    ui.label("Simulation state: Running");
+                }
+                if let Some(text) = generating {
+                    ui.label(
+                        RichText::new(format!("World generation: {text}"))
+                            .color(Color32::from_rgb(150, 220, 150)),
+                    );
+                }
+                moon_lines(ui, &game.moon_report());
+            });
+    }
+
+    // Keep the aimed-at object visible even when the debug panel is hidden.
+    if let Some(hit) = game.target {
+        egui::Area::new(egui::Id::new("target_info"))
+            .anchor(Align2::CENTER_TOP, [0.0, 10.0])
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
                     let mat = materials.get(hit.material);
+                    ui.label(RichText::new("Aimed object").weak());
                     ui.horizontal(|ui| {
                         swatch(ui, mat.color);
                         ui.label(RichText::new(&mat.display_name).strong());
@@ -200,12 +277,9 @@ pub fn draw(
                             game.depth_m(hit.cell.as_vec3() + glam::Vec3::splat(0.5))
                         ));
                     }
-                }
-                None => {
-                    ui.label(RichText::new("nothing in reach").weak());
-                }
-            }
-        });
+                });
+            });
+    }
 
     egui::Window::new("cargo")
         .title_bar(false)
@@ -306,8 +380,13 @@ pub fn draw(
                 vi_machines::MachineKind::Elevator if line.step.y != 0 && blocks > 1 => {
                     format!("Elevator {:.1} m", blocks as f32 * vi_machines::BLOCK_M)
                 }
-                _ if blocks > 1 => format!("{} x {blocks}   (release to build)", kind.display_name()),
-                vi_machines::MachineKind::Elevator => format!("Elevator {:.1} m   (Ctrl + wheel ±0.5 m)", game.tools.elevator_height_m),
+                _ if blocks > 1 => {
+                    format!("{} x {blocks}   (release to build)", kind.display_name())
+                }
+                vi_machines::MachineKind::Elevator => format!(
+                    "Elevator {:.1} m   (Ctrl + wheel ±0.5 m)",
+                    game.tools.elevator_height_m
+                ),
                 _ => kind.display_name().to_string(),
             };
             (text, plan.grid_aligned)
@@ -360,7 +439,7 @@ pub fn draw(
                     "Build rotation: arrows, Q/E (Shift: fine), G reset",
                     "V: sell all   P: pause sim",
                     "M: test, ship 5% of the moon's mass",
-                    "F3: show active sim regions   H: hide help",
+                    "F3: toggle debug menu and active sim chunks   H: hide help",
                     "F1: toggle player model   F4: render resolution   F11: fullscreen",
                 ] {
                     ui.label(line);
