@@ -646,8 +646,11 @@ impl ApplicationHandler for App {
         }
         match Gfx::new(event_loop, &self.game) {
             Ok(gfx) => {
+                // A window opened behind other windows must not lock the pointer: the grab
+                // follows focus (Focused(true)) or the first click.
+                let focused = gfx.window.has_focus();
                 self.gfx = Some(gfx);
-                if self.focused {
+                if self.focused && focused {
                     self.set_grab(true);
                 }
             }
