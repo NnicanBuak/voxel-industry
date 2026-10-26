@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use vi_core::{MaterialId, AIR};
 use vi_moon::{Cargo, MassProfile, Orbit};
 
-use crate::World;
+use crate::{BrickView, World, BRICK_SIZE};
 
 /// Largest displacement per collision check, voxels.
 const MAX_SUBSTEP: f32 = 0.5;
@@ -21,10 +21,35 @@ const MAX_SUBSTEP: f32 = 0.5;
 const SETTLE_REACH: i32 = 6;
 /// Rings of neighbouring columns tried when the impact column is full, voxels.
 const SETTLE_SPREAD: i32 = 4;
-/// Ticks a grain with no room to settle waits in place for the automaton to spread the pile
-/// before it is given up as lost.
-const MAX_SETTLE_WAIT: u16 = 90;
 const SETTLE_RETRY_TICKS: u16 = 6;
+const SETTLE_CANDIDATES: usize =
+    ((2 * SETTLE_SPREAD + 1) * (2 * SETTLE_SPREAD + 1) * (SETTLE_REACH + 1)) as usize;
+/// Search order in the local gravity frame, shared by all impact cells.
+const SETTLE_OFFSETS: [IVec3; SETTLE_CANDIDATES] = {
+    let mut offsets = [IVec3::ZERO; SETTLE_CANDIDATES];
+    let mut i = 0;
+    let mut ring = 0i32;
+    while ring <= SETTLE_SPREAD {
+        let mut a = -ring;
+        while a <= ring {
+            let mut b = -ring;
+            while b <= ring {
+                if a.abs() == ring || b.abs() == ring {
+                    let mut k = 0;
+                    while k <= SETTLE_REACH {
+                        offsets[i] = IVec3::new(a, k, b);
+                        i += 1;
+                        k += 1;
+                    }
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        ring += 1;
+    }
+    offsets
+};
 /// Edge of the cells that share one evaluation of the slowly varying gravity, voxels.
 const FIELD_CELL_SHIFT: i32 = 6;
 /// Edge of the cells that merge grains into one cargo entry, voxels.
@@ -38,8 +63,102 @@ pub(crate) struct Grain {
     vel: Vec3,
     /// Granular material the grain turns back into.
     material: MaterialId,
-    /// Ticks spent waiting for room to settle.
+    /// Retry phase while waiting for room to settle, modulo SETTLE_RETRY_TICKS.
     waited: u16,
+}
+
+/// A tick only fills cells, so candidates already found occupied cannot become free until
+/// the next automaton step. Resume each impact cell's search instead of repeating it per grain.
+/// Rebuilt every tick so new free space and changes in the dynamic gravity field are observed.
+struct SettleSearch {
+    origin: Vec3,
+    basis: Option<[Vec3; 3]>,
+    cursor: usize,
+}
+
+impl SettleSearch {
+    fn new(cell: IVec3) -> Self {
+        Self { origin: cell.as_vec3() + Vec3::splat(0.5), basis: None, cursor: 0 }
+    }
+}
+
+/// Tick-local vacancy masks. Landing only fills cells, so each mask stays exact after claims.
+/// One storage tile serves many neighbouring impact searches, including their empty interiors.
+#[derive(Default)]
+struct SettleSpace {
+    air: HashMap<IVec3, [u64; 8]>,
+    profile: bool,
+    gravity_ns: u128,
+    searches: usize,
+    expanded: usize,
+}
+
+impl SettleSpace {
+    fn tile(&mut self, world: &World, tile: IVec3) -> &[u64; 8] {
+        self.air.entry(tile).or_insert_with(|| {
+            let origin = tile * BRICK_SIZE;
+            match world.brick_view(origin) {
+                BrickView::Uniform(AIR) => [u64::MAX; 8],
+                BrickView::Uniform(_) => [0; 8],
+                view => {
+                    let mut mask = [0; 8];
+                    for z in 0..8 {
+                        for y in 0..8 {
+                            for x in 0..8 {
+                                let material = match view {
+                                    BrickView::Dense(data) => data[(x + y * 8 + z * 64) as usize],
+                                    _ => world.get(origin + IVec3::new(x, y, z)),
+                                };
+                                if material == AIR {
+                                    mask[z as usize] |= 1 << (x + y * 8);
+                                }
+                            }
+                        }
+                    }
+                    mask
+                }
+            }
+        })
+    }
+
+    fn is_air(&mut self, world: &World, cell: IVec3) -> bool {
+        let local = cell & IVec3::splat(7);
+        self.tile(world, cell.div_euclid(IVec3::splat(8)))[local.z as usize]
+            & (1 << (local.x + local.y * 8)) != 0
+    }
+
+    fn claim(&mut self, cell: IVec3) {
+        let local = cell & IVec3::splat(7);
+        if let Some(mask) = self.air.get_mut(&cell.div_euclid(IVec3::splat(8))) {
+            mask[local.z as usize] &= !(1 << (local.x + local.y * 8));
+        }
+    }
+
+    fn any_air(&mut self, world: &World, lo: IVec3, hi: IVec3) -> bool {
+        let lo = lo.max(IVec3::ZERO);
+        let hi = hi.min(IVec3::splat(world.size_voxels() - 1));
+        let first = lo.div_euclid(IVec3::splat(8));
+        let last = hi.div_euclid(IVec3::splat(8));
+        for z in first.z..=last.z {
+            for y in first.y..=last.y {
+                for x in first.x..=last.x {
+                    let tile = IVec3::new(x, y, z);
+                    let a = (lo - tile * 8).max(IVec3::ZERO);
+                    let b = (hi - tile * 8).min(IVec3::splat(7));
+                    let row = ((1u64 << (b.x - a.x + 1)) - 1) << a.x;
+                    let mask = self.tile(world, tile);
+                    for iz in a.z..=b.z {
+                        for iy in a.y..=b.y {
+                            if mask[iz as usize] & (row << (iy * 8)) != 0 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Counters for the HUD and tests.
@@ -49,7 +168,7 @@ pub struct DebrisStats {
     pub landed: u64,
     /// Grains that left the world box and with it the moon's gravity.
     pub escaped: u64,
-    /// Grains that found no room to settle even after waiting.
+    /// Legacy counter for discarded grains. Congested grains now keep waiting instead.
     pub lost: u64,
 }
 
@@ -87,6 +206,8 @@ impl World {
             return;
         }
         let voxel_m = self.body.voxel_m();
+        let profile = std::env::var_os("VI_PROFILE_DEBRIS").is_some();
+        let profile_started = std::time::Instant::now();
         let mut grains = std::mem::take(&mut self.grains);
 
         // The slowly varying part of gravity is evaluated once per cell of grains.
@@ -134,6 +255,10 @@ impl World {
         let mut stats = self.debris_stats;
         let mut flying = Vec::with_capacity(results.len());
         let mut trail = Vec::with_capacity(results.len());
+        let mut settling = HashMap::new();
+        let mut space = SettleSpace::default();
+        space.profile = profile;
+        let integrate_ms = profile_started.elapsed().as_secs_f64() * 1000.0;
         for ((grain, fate), before) in results.into_iter().zip(before) {
             match fate {
                 Fate::Flying => {
@@ -142,17 +267,17 @@ impl World {
                 }
                 // A waiting grain retries only every few ticks: the search is the costly part,
                 // and the pile needs a few automaton steps to make room anyway.
-                Fate::Land if grain.waited % SETTLE_RETRY_TICKS != 0 && grain.waited < MAX_SETTLE_WAIT => {
-                    flying.push(Grain { vel: Vec3::ZERO, waited: grain.waited + 1, ..grain });
+                Fate::Land if grain.waited != 0 => {
+                    flying.push(Grain { vel: Vec3::ZERO, waited: (grain.waited + 1) % SETTLE_RETRY_TICKS, ..grain });
                 }
                 Fate::Land => {
-                    if self.settle(&grain) {
+                    let cell = grain.pos.floor().as_ivec3();
+                    let search = settling.entry(cell).or_insert_with(|| SettleSearch::new(cell));
+                    if self.settle(grain.material, search, &mut space) {
                         stats.landed += 1;
-                    } else if grain.waited < MAX_SETTLE_WAIT {
-                        // Rests at its last free point and tries again next tick.
-                        flying.push(Grain { vel: Vec3::ZERO, waited: grain.waited + 1, ..grain });
                     } else {
-                        stats.lost += 1;
+                        // Waiting material remains cargo until it can rejoin the pile.
+                        flying.push(Grain { vel: Vec3::ZERO, waited: 1, ..grain });
                     }
                 }
                 Fate::Escape => {
@@ -162,6 +287,9 @@ impl World {
             }
         }
         stats.flying = flying.len();
+        if profile {
+            eprintln!("debris-profile grains={} integrate_ms={integrate_ms:.3} settle_ms={:.3} gravity_ms={:.3} searches={} expanded={} impact_cells={} vacancy_tiles={}", grains.len(), profile_started.elapsed().as_secs_f64()*1000.0-integrate_ms, space.gravity_ns as f64/1e6, space.searches, space.expanded, settling.len(), space.air.len());
+        }
         self.debris_stats = stats;
         self.grains = flying;
         // A grain's position is its centre; the cube is drawn from its corner.
@@ -197,24 +325,46 @@ impl World {
     /// Puts the grain back into the pile at the last free cell of its path, or just above it.
     /// A dense stream lands hundreds of grains on one spot within a tick, before the automaton
     /// spreads the pile, so when that column is full the neighbouring columns take the grain.
-    fn settle(&mut self, grain: &Grain) -> bool {
-        let up = self.up_at(grain.pos);
-        let side = up.any_orthonormal_vector();
-        let side2 = up.cross(side);
-        for ring in 0..=SETTLE_SPREAD {
-            for a in -ring..=ring {
-                for b in -ring..=ring {
-                    if a.abs().max(b.abs()) != ring {
-                        continue;
-                    }
-                    let base = grain.pos + side * a as f32 + side2 * b as f32;
-                    for k in 0..=SETTLE_REACH {
-                        let cell = (base + up * k as f32).floor().as_ivec3();
-                        if self.get(cell) == AIR {
-                            return self.set(cell, grain.material);
-                        }
-                    }
-                }
+    fn settle(&mut self, material: MaterialId, search: &mut SettleSearch, space: &mut SettleSpace) -> bool {
+        space.searches += 1;
+        if search.cursor == SETTLE_CANDIDATES {
+            return false;
+        }
+        let center = search.origin.floor().as_ivec3();
+        if search.cursor == 0 {
+            search.cursor = 1;
+            if self.in_bounds(center) && space.is_air(self, center) && self.set(center, material) {
+                space.claim(center);
+                return true;
+            }
+        }
+        let [side, up, side2] = *search.basis.get_or_insert_with(|| {
+            let started = std::time::Instant::now();
+            let up = self.up_at(search.origin);
+            if space.profile { space.gravity_ns += started.elapsed().as_nanos(); }
+            let side = up.any_orthonormal_vector();
+            [side, up, up.cross(side)]
+        });
+        // Bound the actual upward search prism. A symmetric box also includes air beneath
+        // the pile, defeating early rejection of impacts buried just above an empty region.
+        let extent = (side.abs() + side2.abs()) * SETTLE_SPREAD as f32;
+        let rise = up * SETTLE_REACH as f32;
+        let lo = (search.origin - extent + rise.min(Vec3::ZERO)).floor().as_ivec3();
+        let hi = (search.origin + extent + rise.max(Vec3::ZERO)).floor().as_ivec3();
+        if !space.any_air(self, lo, hi) {
+            search.cursor = SETTLE_CANDIDATES;
+            return false;
+        }
+        while search.cursor < SETTLE_CANDIDATES {
+            space.expanded += 1;
+            let offset = SETTLE_OFFSETS[search.cursor];
+            search.cursor += 1;
+            let position = search.origin + side * offset.x as f32 + side2 * offset.z as f32
+                + up * offset.y as f32;
+            let cell = position.floor().as_ivec3();
+            if self.in_bounds(cell) && space.is_air(self, cell) && self.set(cell, material) {
+                space.claim(cell);
+                return true;
             }
         }
         false
@@ -328,5 +478,62 @@ mod tests {
         world.step_debris(1.0 / 30.0);
         assert_eq!(world.flights().len(), 10);
         assert!(world.flights().iter().all(|f| f.duration == 1 && !f.hides_destination));
+    }
+
+    #[test]
+    fn congested_grains_keep_their_material_until_room_opens() {
+        let mut world = moon_world(1200);
+        let cell = launch_cell(&world);
+        let solid = world.materials().require("anorthosite").unwrap();
+        let sand = world.materials().require("anorthosite_sand").unwrap();
+        for z in -12..=12 {
+            for y in -12..=12 {
+                for x in -12..=12 {
+                    world.set(cell + IVec3::new(x, y, z), solid);
+                }
+            }
+        }
+        for _ in 0..32 {
+            world.launch_grain(cell, sand, Vec3::ZERO);
+        }
+        for _ in 0..120 {
+            world.advance_flights();
+            world.step_debris(1.0 / 30.0);
+        }
+        assert_eq!(world.grain_count(), 32, "congestion must not delete material");
+        assert_eq!(world.debris_stats().lost, 0);
+        let waiting_kg: f64 = world.debris_cargo().iter().map(|c| c.mass_kg).sum();
+        assert!(waiting_kg > 0.0, "waiting material must still contribute gravity");
+        // Open a single slot above the impact point. Only one waiting grain may claim it.
+        world.set(cell + IVec3::Y, AIR);
+        for _ in 0..12 {
+            world.advance_flights();
+            world.step_debris(1.0 / 30.0);
+        }
+        assert_eq!(world.get(cell + IVec3::Y), sand);
+        assert_eq!(world.debris_stats().landed, 1);
+        assert_eq!(world.grain_count(), 31);
+        assert_eq!(world.debris_stats().lost, 0);
+    }
+
+    #[test]
+    fn settlement_uses_the_current_gravity_direction_each_tick() {
+        let mut world = moon_world(1200);
+        let cell = launch_cell(&world);
+        let solid = world.materials().require("anorthosite").unwrap();
+        let sand = world.materials().require("anorthosite_sand").unwrap();
+        for p in [cell, cell - IVec3::X, cell - IVec3::Z] {
+            world.set(p, solid);
+        }
+        for axis in [Vec3::X, Vec3::Z] {
+            world.body_mut().set_generators(vec![vi_moon::GravityGenerator {
+                center: cell.as_vec3(), down: -axis, radius: 100.0, strength: 1000.0,
+            }]);
+            world.launch_grain(cell, sand, Vec3::ZERO);
+            world.step_debris(1.0 / 30.0);
+            assert_eq!(world.get(cell + axis.as_ivec3()), sand,
+                "landing must follow the updated field, not the previous tick's search");
+            assert_eq!(world.grain_count(), 0);
+        }
     }
 }

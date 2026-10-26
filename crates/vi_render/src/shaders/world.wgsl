@@ -70,6 +70,15 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
                 else { sn = normalize(mix(sn, cached, weight)); }
             }
         }
+        if (natural && hit.lod != 16 && dot(sn, sn) > 0.5) {
+            // Far exact terraces alias with the 8³ fill grid and shade as contour rings.
+            // Where the voxels still follow the generator's surface, its height-map normal
+            // (filtered to the pixel) is the same surface without the moiré; edits and
+            // boulders depart from it and keep their voxel normal.
+            let agree = (1.0 - smoothstep(1.0, 3.0, abs(analytic_density(p))))
+                * smoothstep(0.5, 1.5, footprint);
+            if (agree > 0.0) { sn = normalize(mix(sn, procedural_normal(p, footprint), agree)); }
+        }
         if (dot(sn, sn) > 0.5) {
             ns = normalize(mix(n, sn, smooth_w));
         }
@@ -100,7 +109,7 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
         let ao = mix(mix(ao00, ao10, fs.x), mix(ao01, ao11, fs.x), fs.y);
         near_ao = mix(0.85, select(0.4 + 0.6 * ao, 0.5 + 0.5 * ao, natural), fine);
     }
-    let ao_term = near_ao * wide_ao(p, ns);
+    let ao_term = near_ao * wide_ao(p, ns, footprint);
 
     // Low-frequency patches only, as on real regolith; no per-voxel noise that would
     // sparkle when grains move.

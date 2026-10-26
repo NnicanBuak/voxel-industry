@@ -713,14 +713,16 @@ fn clip_occupancy(p: vec3f, reach: f32) -> f32 {
     return clamp(0.5 + 0.5 * field.density / min(step, reach), 0.0, 1.0);
 }
 
-// Wide-radius ambient occlusion (1 = open) from the smooth density cache: samples along the
-// shading normal at 4, 8 and 16 voxels. Pits, crevices and the feet of slopes darken in
-// continuous gradients that do not change by whole voxels while sand moves. Building hulls
-// are not part of the cache; their contact darkening comes from the per-voxel corner AO.
-fn wide_ao(p: vec3f, n: vec3f) -> f32 {
-    let occ = 0.45 * clip_occupancy(p + n * 4.0, 4.0)
-        + 0.35 * clip_occupancy(p + n * 8.0, 8.0)
-        + 0.25 * clip_occupancy(p + n * 16.0, 16.0);
+// Wide-radius ambient occlusion (1 = open) from the smooth density field: samples along the
+// shading normal at 4, 8 and 16 voxels, scaled up with the pixel footprint so sub-pixel
+// voxel steps never modulate it. Pits, crevices and the feet of slopes darken in continuous
+// gradients that do not change by whole voxels while sand moves. Building hulls are not
+// part of the cache; their contact darkening comes from the per-voxel corner AO.
+fn wide_ao(p: vec3f, n: vec3f, footprint: f32) -> f32 {
+    let k = 4.0 * max(1.0, footprint);
+    let occ = 0.45 * clip_occupancy(p + n * k, k)
+        + 0.35 * clip_occupancy(p + n * (2.0 * k), 2.0 * k)
+        + 0.25 * clip_occupancy(p + n * (4.0 * k), 4.0 * k);
     return clamp(1.0 - occ, 0.25, 1.0);
 }
 

@@ -1,10 +1,10 @@
 //! First-person controller on a spherical voxel world.
 //!
-//! The torso cylinder and independently animated leg boxes use voxel collision, so the controller
-//! remains stable while walking over the moon's curved surface.
+//! A capsule slides over voxel terrain. Fixed boot contacts stamp the ground independently
+//! of movement collision, and short terrain corrections are filtered out of the eye position.
 
-use glam::{IVec3, Quat, Vec2, Vec3};
-use vi_core::{CollisionShape, OrientedBox, OrientedCylinder, AIR};
+use glam::{IVec3, Vec2, Vec3};
+use vi_core::{CollisionShape, OrientedBox, OrientedCapsule, AIR};
 use vi_world::{World, BRICK_SIZE};
 
 /// Physical constants in metres/seconds; converted to voxels internally.
@@ -76,8 +76,11 @@ pub struct Player {
     pub walk_phase: f32,
     /// Animation strength, from 0 at rest to 1 while moving.
     pub walk_amount: f32,
-    /// Peak landing load, in lunar-gravity multiples, waiting for a simulation tick.
+    /// Contact load waiting for a footprint stamp at the next simulation tick.
     landing_pressure_g: f32,
+    footprint_distance_m: f32,
+    /// Visual height compensation only; never feeds back into collision or gravity.
+    eye_offset: f32,
 }
 
 /// Steering authority left on the ground when gravity has all but vanished.
@@ -117,6 +120,8 @@ impl Player {
             walk_phase: 0.0,
             walk_amount: 0.0,
             landing_pressure_g: 0.0,
+            footprint_distance_m: 0.0,
+            eye_offset: 0.0,
         }
     }
 
@@ -131,7 +136,7 @@ impl Player {
 
     pub fn eye(&self, world: &World) -> Vec3 {
         let forward = self.heading.normalize_or_zero();
-        self.feet + self.up(world) * self.vox(self.config.eye_height) + forward * self.vox(self.config.eye_forward)
+        self.feet + self.up(world) * (self.vox(self.config.eye_height) + self.eye_offset) + forward * self.vox(self.config.eye_forward)
     }
 
     pub fn view_dir(&self, world: &World) -> Vec3 {
@@ -139,20 +144,19 @@ impl Player {
         (self.heading * self.pitch.cos() + up * self.pitch.sin()).normalize()
     }
 
-    /// Cylindrical torso collider, ending above the independently colliding legs.
-    pub fn collider(&self, world: &World) -> OrientedCylinder {
+    /// A single rounded movement collider, independent of the boot geometry.
+    pub fn collider(&self, world: &World) -> OrientedCapsule {
         self.collider_at(self.feet, self.up(world))
     }
 
-    fn collider_at(&self, feet: Vec3, up: Vec3) -> OrientedCylinder {
-        let top_m = 1.51_f32.min(self.config.height - 0.05);
-        // The torso collider stops at the top of the leg colliders (their rest pose is y=0.65m).
-        let bottom_m = 0.65_f32.min(top_m - 0.05).max(0.0);
-        OrientedCylinder {
-            center: feet + up * self.vox((top_m + bottom_m) * 0.5),
+    fn collider_at(&self, feet: Vec3, up: Vec3) -> OrientedCapsule {
+        let radius = self.vox(self.config.radius);
+        let height = self.vox(self.config.height).max(radius * 2.0);
+        OrientedCapsule {
+            center: feet + up * (height * 0.5),
             axis: up,
-            radius: self.vox(self.config.radius * 0.9),
-            half_height: self.vox((top_m - bottom_m) * 0.5),
+            radius,
+            half_segment: height * 0.5 - radius,
         }
     }
 
@@ -165,25 +169,18 @@ impl Player {
         let right = heading.cross(up).normalize();
         let base_axes = [right, up, right.cross(up)];
         std::array::from_fn(|index| {
-            let phase = self.walk_phase + index as f32 * std::f32::consts::PI;
-            let stride_m = phase.sin() * 0.13 * self.walk_amount;
-            let lift_m = phase.cos().max(0.0) * 0.045 * self.walk_amount;
-            let swing = -phase.sin() * 0.38 * self.walk_amount;
-            let rotation = Quat::from_axis_angle(right, swing);
-            let axes = base_axes.map(|axis| rotation * axis);
             let side = if index == 0 { -1.0 } else { 1.0 };
             OrientedBox {
                 center: feet
                     + right * (side * self.vox(0.16))
-                    + up * self.vox(0.37 + lift_m)
-                    + heading * self.vox(stride_m),
-                axes,
+                    + up * self.vox(0.37),
+                axes: base_axes,
                 half: Vec3::new(self.vox(0.13), self.vox(0.28), self.vox(0.14)),
             }
         })
     }
 
-    /// Two foot contacts that follow the animated legs.
+    /// Two fixed boot contacts, unaffected by walk animation or look pitch.
     pub fn foot_colliders(&self, world: &World) -> [OrientedBox; 2] {
         self.foot_colliders_at(self.feet, self.up(world))
     }
@@ -197,44 +194,26 @@ impl Player {
         let right = heading.cross(up).normalize();
         let base_axes = [right, up, right.cross(up)];
         std::array::from_fn(|index| {
-            let phase = self.walk_phase + index as f32 * std::f32::consts::PI;
-            let stride_m = phase.sin() * 0.13 * self.walk_amount;
-            let lift_m = phase.cos().max(0.0) * 0.045 * self.walk_amount;
-            let rotation = Quat::from_axis_angle(right, -phase.sin() * 0.38 * self.walk_amount);
-            let axes = base_axes.map(|axis| rotation * axis);
             let side = if index == 0 { -1.0 } else { 1.0 };
             OrientedBox {
                 center: feet
                     + right * (side * self.vox(0.16))
-                    + up * self.vox(0.105 + lift_m)
-                    + heading * self.vox(stride_m + 0.05),
-                axes,
+                    + up * self.vox(0.105)
+                    + heading * self.vox(0.05),
+                axes: base_axes,
                 half: Vec3::new(self.vox(0.17), self.vox(0.105), self.vox(0.23)),
             }
         })
     }
 
-    fn colliders_at(&self, feet: Vec3, up: Vec3) -> [CollisionShape; 5] {
-        let body = self.collider_at(feet, up);
-        let legs = self.leg_colliders_at(feet, up);
-        let feet_shapes = self.foot_colliders_at(feet, up);
-        [
-            CollisionShape::Cylinder(body),
-            CollisionShape::Box(legs[0]),
-            CollisionShape::Box(legs[1]),
-            CollisionShape::Box(feet_shapes[0]),
-            CollisionShape::Box(feet_shapes[1]),
-        ]
-    }
-
-    /// Body, animated legs, and feet as temporary solids for granular simulation.
+    /// Capsule and fixed visible legs/boots as temporary solids for granular simulation.
     pub fn collision_shapes(&self, world: &World) -> [CollisionShape; 5] {
         let up = self.up(world);
         let body = self.collider_at(self.feet, up);
         let legs = self.leg_colliders_at(self.feet, up);
         let feet = self.foot_colliders(world);
         [
-            CollisionShape::Cylinder(body),
+            CollisionShape::Capsule(body),
             CollisionShape::Box(legs[0]),
             CollisionShape::Box(legs[1]),
             CollisionShape::Box(feet[0]),
@@ -242,7 +221,7 @@ impl Player {
         ]
     }
 
-    /// Consumes the strongest landing since the last simulation tick.
+    /// Consumes the strongest landing or walking contact since the last simulation tick.
     pub fn take_landing_pressure_g(&mut self) -> f32 {
         std::mem::take(&mut self.landing_pressure_g)
     }
@@ -266,6 +245,7 @@ impl Player {
 
     pub fn update(&mut self, world: &World, input: &PlayerInput, dt: f32) {
         let up = self.up(world);
+        let frame_start = self.feet;
         self.tangent_basis(up);
         // Yaw around local up (positive look.x turns towards screen right = heading × up),
         // pitch clamped short of vertical.
@@ -277,6 +257,9 @@ impl Player {
 
         if self.noclip {
             self.fly(world, input, dt, heading, right, up);
+            self.eye_offset = 0.0;
+            self.landing_pressure_g = 0.0;
+            self.footprint_distance_m = 0.0;
             return;
         }
 
@@ -311,7 +294,6 @@ impl Player {
         let sub_dt = dt / steps as f32;
         let was_grounded = self.grounded;
         let mut landing_pending = !was_grounded;
-        let step_height = self.vox(self.config.step_height);
         self.grounded = false;
         for _ in 0..steps {
             let grounded_before_step = self.grounded;
@@ -330,10 +312,12 @@ impl Player {
                 }
                 landing_pending = false;
             }
-            if blocked_sideways && was_grounded && wish != Vec3::ZERO {
-                let stepped = before + self.velocity * sub_dt + up * step_height;
-                if !self.overlaps(world, stepped, up) {
+            if blocked_sideways && was_grounded && !input.jump && wish != Vec3::ZERO {
+                let target = before + incoming_velocity * sub_dt;
+                if let Some(stepped) = self.try_step(world, target, up) {
                     self.feet = stepped;
+                    self.velocity = incoming_velocity - up * incoming_velocity.dot(up).min(0.0);
+                    self.grounded = true;
                 }
             }
         }
@@ -345,6 +329,41 @@ impl Player {
         {
             self.grounded = true;
         }
+        // Follow tiny descending ledges while walking, but never glue a jump to the ground.
+        if was_grounded && !self.grounded && !input.jump {
+            let reach = self.vox(0.10);
+            if self.overlaps(world, self.feet - up * reach, up) {
+                let mut lo = 0.0;
+                let mut hi = reach;
+                for _ in 0..8 {
+                    let mid = (lo + hi) * 0.5;
+                    if self.overlaps(world, self.feet - up * mid, up) { hi = mid; } else { lo = mid; }
+                }
+                self.feet -= up * (lo - CONTACT_SKIN).max(0.0);
+                self.velocity -= up * self.velocity.dot(up);
+                self.grounded = true;
+            }
+        }
+        if self.grounded {
+            // Edge normals may redirect horizontal speed upward; that is a step, not a jump.
+            if !input.jump {
+                self.velocity -= up * self.velocity.dot(up);
+            }
+            let delta = self.feet - frame_start;
+            if !was_grounded {
+                self.landing_pressure_g = self.landing_pressure_g.max(1.0);
+                self.footprint_distance_m = 0.0;
+            } else if dt > 0.0 && !input.jump {
+                let rise = delta.dot(up);
+                self.eye_offset = (self.eye_offset - rise).clamp(-self.vox(0.20), self.vox(0.20));
+                self.footprint_distance_m += (delta - up * rise).length() / vi_core::units::VOXELS_PER_METRE;
+                if self.footprint_distance_m >= 0.45 {
+                    self.landing_pressure_g = self.landing_pressure_g.max(1.0);
+                    self.footprint_distance_m %= 0.45;
+                }
+            }
+        }
+        self.eye_offset *= (-dt / 0.10).exp();
         let horizontal_velocity = self.velocity - up * self.velocity.dot(up);
         let horizontal_speed_m_s = horizontal_velocity.length() / vi_core::units::VOXELS_PER_METRE;
         self.walk_amount = (horizontal_speed_m_s / self.config.walk_speed.max(0.1)).clamp(0.0, 1.0);
@@ -388,11 +407,31 @@ impl Player {
         self.walk_amount = 0.0;
     }
 
-    /// Pushes the body, animated legs and feet out of solid voxels.
+    /// Find the lowest clear step instead of teleporting by the full allowed step height.
+    fn try_step(&self, world: &World, target: Vec3, up: Vec3) -> Option<Vec3> {
+        let limit = self.vox(self.config.step_height);
+        let mut lo = 0.0;
+        let mut hi = 0.5_f32.min(limit);
+        while hi <= limit {
+            if !self.overlaps(world, target + up * hi, up) {
+                for _ in 0..6 {
+                    let mid = (lo + hi) * 0.5;
+                    if self.overlaps(world, target + up * mid, up) { lo = mid; } else { hi = mid; }
+                }
+                return Some(target + up * (hi + CONTACT_SKIN));
+            }
+            if hi == limit { break; }
+            lo = hi;
+            hi = (hi + 0.5).min(limit);
+        }
+        None
+    }
+
+    /// Pushes the capsule out of solid voxels.
     fn resolve(&mut self, world: &World, up: Vec3) -> bool {
         let mut blocked = false;
         for _ in 0..8 {
-            let colliders = self.colliders_at(self.feet, up);
+            let colliders = [CollisionShape::Capsule(self.collider_at(self.feet, up))];
             let mut correction_found = None;
             'shapes: for collider in colliders {
                 let bounds = collider.aabb_half();
@@ -450,7 +489,7 @@ impl Player {
     }
 
     fn overlaps(&self, world: &World, feet: Vec3, up: Vec3) -> bool {
-        for collider in self.colliders_at(feet, up) {
+        for collider in [CollisionShape::Capsule(self.collider_at(feet, up))] {
             let bounds = collider.aabb_half();
             let center = collider.center();
             let lo = (center - bounds).floor().as_ivec3();

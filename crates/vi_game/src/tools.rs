@@ -22,6 +22,8 @@ const VACUUM_NOZZLE_OFFSET_M: f32 = 0.2;
 const VACUUM_PILE_DEPTH_M: f32 = 0.5;
 /// Speed of grains streaming into the nozzle, m/s.
 const VACUUM_GRAIN_SPEED_M_S: f32 = 5.0;
+/// Cosmetic intake flights per tick, independent of the amount of material collected.
+const VACUUM_PARTICLES_PER_TICK: usize = 4;
 /// Vacuum intake and outflow, m³/s.
 const VACUUM_M3: f32 = 0.3;
 /// Speed of grains blown out of the nozzle, m/s; a few metres of throw in lunar gravity.
@@ -379,7 +381,7 @@ impl Toolbelt {
 
     /// Pulls loose matter through a narrow cone along `look`, best-aligned and nearest grains
     /// first, a few per tick so the pile is eaten gradually along the gaze. Rock in the beam's
-    /// path blocks it. Each grain streams into the nozzle as a flying cube.
+    /// path blocks it. A sample of the collected grains streams into the nozzle as flying cubes.
     fn vacuum(&mut self, world: &mut World, eye: Vec3, look: Vec3) {
         let look = look.normalize_or_zero();
         if look == Vec3::ZERO {
@@ -461,16 +463,19 @@ impl Toolbelt {
         candidates.sort_by(by_score);
 
         let nozzle = (eye + look * self.sizes.vacuum_nozzle_offset).floor().as_ivec3();
+        let flight_stride = candidates.len().div_ceil(VACUUM_PARTICLES_PER_TICK).max(1);
         let mut taken = 0;
-        for (_, cell, m) in candidates {
+        for (i, (_, cell, m)) in candidates.into_iter().enumerate() {
             if self.backpack_total() >= self.sizes.backpack {
                 self.message = Some("Backpack full: sell [V] or blow it out [RMB]".into());
                 break;
             }
             world.set(cell, AIR);
             *self.backpack.entry(m).or_insert(0) += 1;
-            let ticks = ((cell - nozzle).as_vec3().length() / self.sizes.vacuum_grain_speed).ceil().clamp(2.0, 24.0) as u16;
-            world.fly(cell, nozzle, m, ticks);
+            if i % flight_stride == 0 {
+                let ticks = ((cell - nozzle).as_vec3().length() / self.sizes.vacuum_grain_speed).ceil().clamp(2.0, 24.0) as u16;
+                world.fly(cell, nozzle, m, ticks);
+            }
             taken += 1;
         }
         // Don't bank suction while nothing is in the beam.
@@ -633,6 +638,80 @@ mod tests {
 
     fn blow(primary: bool, secondary: bool) -> ToolInput {
         ToolInput { primary, secondary, ..Default::default() }
+    }
+
+    #[test]
+    fn vacuum_limits_visual_particles_without_reducing_intake() {
+        check_vacuum_stream(120);
+    }
+
+    /// Sustained intake from a replenished pile; no renderer or granular simulation.
+    /// `cargo test -p vi_game --bin voxel-industry vacuum_intake_load -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn vacuum_intake_load() {
+        check_vacuum_stream(1800);
+    }
+
+    fn check_vacuum_stream(ticks: u32) {
+        let mut world = moon_world(1200);
+        let regolith = world.materials().require("regolith").unwrap();
+        let (eye, _) = stand(&world);
+        let look = Vec3::X;
+        let origin = eye.floor().as_ivec3() + IVec3::X * 15;
+        let mut cells = Vec::new();
+        for x in 0..8 {
+            for y in -3..=3 {
+                for z in -3..=3 {
+                    let cell = origin + IVec3::new(x, y, z);
+                    assert_eq!(world.get(cell), AIR);
+                    cells.push(cell);
+                }
+            }
+        }
+        let mut tools = Toolbelt::new();
+        let per_tick = tools.sizes.vacuum_per_tick as u32;
+        assert!(per_tick > 4);
+        let mut peak = 0;
+        let mut times = Vec::new();
+        for tick in 0..ticks {
+            // Keep a full pile in the beam to exercise sustained maximum intake.
+            for &cell in &cells {
+                world.set(cell, regolith);
+            }
+            let started = std::time::Instant::now();
+            world.advance_flights();
+            let before = world.flights().len();
+            tools.vacuum(&mut world, eye, look);
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+            let spawned = world.flights().len() - before;
+            assert!((1..=4).contains(&spawned), "tick {tick}: {spawned} particles");
+            assert_eq!(tools.backpack_total(), (tick + 1) * per_tick);
+            let removed = cells.iter().filter(|&&cell| world.get(cell) == AIR).count();
+            assert_eq!(removed, per_tick as usize, "material accounting changed");
+            peak = peak.max(world.flights().len());
+        }
+        assert!(peak <= 4 * 24, "particles accumulated: {peak}");
+        times.sort_by(f64::total_cmp);
+        eprintln!("vacuum {ticks} ticks (tool only, no renderer): collected {}, peak visual particles {peak}; p50 {:.3} ms, p99 {:.3} ms, max {:.3} ms",
+            tools.backpack_total(), times[times.len() / 2], times[times.len() * 99 / 100], times[times.len() - 1]);
+
+        for &cell in &cells {
+            world.set(cell, AIR);
+        }
+        world.set(origin, regolith);
+        world.set_flights(Vec::new());
+        let before = tools.backpack_total();
+        tools.vacuum(&mut world, eye, look);
+        assert_eq!(tools.backpack_total(), before + 1);
+        assert_eq!(world.flights().len(), 1, "a sparse stream must stay visible");
+
+        tools.backpack.insert(regolith, tools.backpack_capacity());
+        world.set(origin, regolith);
+        world.set_flights(Vec::new());
+        tools.vacuum(&mut world, eye, look);
+        assert_eq!(world.get(origin), regolith);
+        assert!(world.flights().is_empty(), "full backpack must not create particles");
     }
 
     #[test]

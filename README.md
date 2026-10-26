@@ -24,7 +24,7 @@ reports failure rather than silently switching API.
 
 | Key | Action |
 |---|---|
-| Click / Esc | capture / release mouse |
+| Window focus / Esc / Click | capture / release / recapture mouse |
 | WASD, Space, Shift | walk, jump, sprint |
 | F | fly (Space / Ctrl up and down). Far from the moon W/S/A/D orbit it and Space/Ctrl zoom |
 | F2 | world generator: sliders, live preview, generate a new moon, save settings |
@@ -49,8 +49,10 @@ its foot and throws it onto the block in front of its top), hopper (takes what l
 Belts have half-block side walls; a wall opens by itself where a belt or machine feeds in from
 that side, and RMB on a belt side opens or closes it by hand. Hold LMB and drag to build a row:
 belts turn to run the way you drag, an elevator dragged up gets that tall. Blocks stand along
-local gravity where aimed, on the ground or 3 m ahead in the air; aiming at a building or next
-to it puts the block on that building's grid. Smooth boxes render the blocks; invisible world
+local gravity where aimed, freely on the ground or 3 m ahead in the air. Aiming at a building
+or into an empty cell against one of its faces joins that building's grid and rotation, even
+when the view ray misses the building itself. Terrain blocks this grid selection; away from
+adjacent cells placement stays free. Smooth boxes render the blocks; invisible world
 hulls provide collisions and shadows.
 
 Grains fall straight along local gravity, not along the nearest of the 26 lattice directions:

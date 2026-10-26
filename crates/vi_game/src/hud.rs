@@ -278,6 +278,7 @@ pub fn draw(
             };
             ui.label(RichText::new(hint).weak());
             if matches!(game.tools.tool, Tool::Build(_)) {
+                ui.label(RichText::new("Place freely; aim beside a block to join its grid").weak());
                 let r = game.tools.adjust_degrees();
                 ui.label(
                     RichText::new(format!(
@@ -338,7 +339,7 @@ pub fn draw(
             .show(ctx, |ui| {
                 ui.label(RichText::new("Controls").strong());
                 for line in [
-                    "Click: capture mouse   Esc: release",
+                    "Window focus: capture mouse   Esc: release   Click: recapture",
                     "WASD move, Space jump, Shift sprint",
                     "F: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
                     "Wheel or 1-0: switch tool   Ctrl+wheel: elevator height / yaw",

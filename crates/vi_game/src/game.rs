@@ -13,7 +13,7 @@ use vi_world::{raycast, RayHit, World};
 use crate::moon_step::{sell_cargo, ship_fraction, step_body};
 use crate::player_model::{ModelPose, PlayerModel};
 use crate::scene::{SkyLayout, Spawn};
-use crate::sim_worker::{SimWorker, TickRequest};
+use crate::sim_worker::{configure_simulation_area, SimWorker, TickRequest};
 use crate::tool_model::{HeldTool, ToolPalette};
 use crate::tools::{Tool, ToolInput, Toolbelt};
 
@@ -47,12 +47,173 @@ pub struct MoonReport {
     pub grains: usize,
 }
 
+/// Ages of the currently held movement controls, in seconds; released controls are unused.
+#[derive(Clone, Copy, Debug)]
+pub struct MovementTiming {
+    pub forward: f32,
+    pub right: f32,
+    pub up: f32,
+    pub jump: f32,
+    pub sprint: f32,
+}
+
+impl Default for MovementTiming {
+    fn default() -> Self {
+        Self { forward: f32::INFINITY, right: f32::INFINITY, up: f32::INFINITY,
+            jump: f32::INFINITY, sprint: f32::INFINITY }
+    }
+}
+
+impl MovementTiming {
+    fn changes(self) -> [f32; 5] {
+        [self.forward, self.right, self.up, self.jump, self.sprint]
+    }
+
+    fn at(self, mut input: PlayerInput, seconds_ago: f32) -> PlayerInput {
+        if self.forward < seconds_ago { input.forward = 0.0; }
+        if self.right < seconds_ago { input.right = 0.0; }
+        if self.up < seconds_ago { input.up = 0.0; }
+        if self.jump < seconds_ago { input.jump = false; }
+        if self.sprint < seconds_ago { input.sprint = false; }
+        input
+    }
+}
+
 /// Input gathered over one rendered frame.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameInput {
     pub movement: PlayerInput,
+    /// `None` is scripted input held all frame. Real keys each retain their own press time.
+    pub movement_timing: Option<MovementTiming>,
     pub primary: bool,
     pub secondary: bool,
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    use vi_world::test_util::{load_config, load_materials};
+
+    fn flying_game() -> Game {
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        game.player.noclip = true;
+        game.paused = true;
+        game
+    }
+
+    #[test]
+    fn a_new_press_does_not_move_through_the_preceding_stall() {
+        for frame_dt in [0.025, 0.05, 0.1, 0.5] {
+            let mut game = flying_game();
+            let from = game.player.feet;
+            let held_seconds = 0.002;
+            game.update(frame_dt, &FrameInput {
+                movement: PlayerInput { forward: 1.0, ..Default::default() },
+                movement_timing: Some(MovementTiming { forward: held_seconds, ..Default::default() }),
+                ..Default::default()
+            }).unwrap();
+            let distance_m = (game.player.feet - from).length() * vi_core::units::WORLD_VOXEL_SIZE_M;
+            let maximum_m = game.player.config.fly_speed * held_seconds;
+            assert!(distance_m <= maximum_m + 0.001,
+                "{frame_dt}s frame stretched a {held_seconds}s press to {distance_m}m (limit {maximum_m}m)");
+            game.update(1.0 / PHYSICS_HZ, &FrameInput {
+                movement: PlayerInput { forward: 1.0, ..Default::default() },
+                movement_timing: Some(MovementTiming { forward: held_seconds + 1.0 / PHYSICS_HZ, ..Default::default() }),
+                ..Default::default()
+            }).unwrap();
+            assert!((game.player.feet - from).length() > 0.01,
+                "new movement must start by the next physics step");
+        }
+    }
+
+    #[test]
+    fn a_short_walk_after_a_stall_is_not_stretched_either() {
+        let mut game = Game::new(load_config(640), load_materials()).unwrap();
+        game.paused = true;
+        for _ in 0..300 {
+            game.player.update(&game.world, &PlayerInput::default(), 1.0 / PHYSICS_HZ);
+        }
+        assert!(game.player.grounded);
+        let from = game.player.feet;
+        let up = game.player.up(&game.world);
+        game.update(0.1, &FrameInput {
+            movement: PlayerInput { forward: 1.0, ..Default::default() },
+            movement_timing: Some(MovementTiming { forward: 0.002, ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+        let offset = game.player.feet - from;
+        let horizontal_m = (offset - up * offset.dot(up)).length() * vi_core::units::WORLD_VOXEL_SIZE_M;
+        assert!(horizontal_m <= game.player.config.walk_speed * 0.002 + 0.001,
+            "short walk moved {horizontal_m}m");
+        assert!((game.time - 0.1).abs() < 0.00001, "movement timing must not slow the world clock");
+    }
+
+    #[test]
+    fn held_input_keeps_its_speed_when_frames_are_slow() {
+        let mut timed = flying_game();
+        let mut scripted = flying_game();
+        let movement = PlayerInput { forward: 1.0, ..Default::default() };
+        timed.update(0.1, &FrameInput {
+            movement,
+            movement_timing: Some(MovementTiming { forward: 1.0, ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+        scripted.update(0.1, &FrameInput { movement, ..Default::default() }).unwrap();
+        assert_eq!(timed.player.feet, scripted.player.feet);
+        assert_eq!(timed.time, scripted.time);
+    }
+
+    #[test]
+    fn a_new_strafe_does_not_interrupt_held_forward_movement() {
+        let mut game = flying_game();
+        let from = game.player.feet;
+        let forward = game.player.view_dir(&game.world);
+        let right = game.player.heading.cross(game.player.up(&game.world));
+        game.update(0.1, &FrameInput {
+            movement: PlayerInput { forward: 1.0, right: 1.0, ..Default::default() },
+            movement_timing: Some(MovementTiming { forward: 1.0, right: 0.002, ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+        let offset_m = (game.player.feet - from) * vi_core::units::WORLD_VOXEL_SIZE_M;
+        assert!(offset_m.dot(forward) > game.player.config.fly_speed * 0.07,
+            "new strafe interrupted held forward movement: {offset_m:?}");
+        assert!(offset_m.dot(right).abs() < game.player.config.fly_speed * 0.002 + 0.002,
+            "new strafe was stretched across a whole frame: {offset_m:?}");
+    }
+
+    #[test]
+    fn a_new_sprint_does_not_interrupt_held_movement_or_repeat_mouse_look() {
+        let mut game = flying_game();
+        let from = game.player.feet;
+        let pitch = game.player.pitch;
+        game.update(0.1, &FrameInput {
+            movement: PlayerInput { forward: 1.0, sprint: true, look: Vec2::new(0.0, 0.1), ..Default::default() },
+            movement_timing: Some(MovementTiming { forward: 1.0, sprint: 0.002, ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+        let distance_m = (game.player.feet - from).length() * vi_core::units::WORLD_VOXEL_SIZE_M;
+        assert!(distance_m > game.player.config.fly_speed * 0.07, "sprint interrupted movement: {distance_m}m");
+        assert!(distance_m <= game.player.config.fly_speed * (0.1 + 5.0 * 0.002) + 0.001,
+            "sprint was stretched across a whole frame: {distance_m}m");
+        assert!((game.player.pitch - (pitch - 0.1)).abs() < 0.00001, "mouse delta was repeated");
+    }
+
+    #[test]
+    fn release_during_a_stall_does_not_replay_movement_later() {
+        let mut game = flying_game();
+        game.update(0.05, &FrameInput {
+            movement: PlayerInput { forward: 1.0, ..Default::default() },
+            ..Default::default()
+        }).unwrap();
+        let stopped = game.player.feet;
+        for frame_dt in [0.5, 0.1, 0.016, 0.05] {
+            game.update(frame_dt, &FrameInput {
+                movement_timing: Some(MovementTiming::default()),
+                ..Default::default()
+            }).unwrap();
+            assert_eq!(game.player.feet, stopped);
+        }
+    }
 }
 
 /// Window-independent game state shared by the interactive app and offscreen captures.
@@ -192,11 +353,23 @@ impl Game {
         let physics_dt = 1.0 / PHYSICS_HZ;
         self.physics_acc += dt;
         let mut movement = input.movement;
+        // A new key cannot move through the preceding stall. Split at its press time;
+        // keys held earlier keep moving, while released keys never enter a catch-up queue.
+        let timing = input.movement_timing.unwrap_or_default();
         let mut steps = 0;
         while self.physics_acc >= physics_dt && steps < MAX_PHYSICS_STEPS_PER_FRAME {
-            self.player.update(&self.world, &movement, physics_dt);
-            movement.look = Vec2::ZERO;
-            self.physics_acc -= physics_dt;
+            let end = self.physics_acc - physics_dt;
+            let mut start = self.physics_acc;
+            while start > end {
+                let next = timing.changes().into_iter()
+                    .filter(|&age| age > end && age < start)
+                    .max_by(f32::total_cmp).unwrap_or(end);
+                let current = timing.at(movement, (start + next) * 0.5);
+                self.player.update(&self.world, &current, start - next);
+                movement.look = Vec2::ZERO;
+                start = next;
+            }
+            self.physics_acc = end;
             steps += 1;
         }
         if steps == MAX_PHYSICS_STEPS_PER_FRAME {
@@ -365,6 +538,7 @@ impl Game {
                     pressure_g,
                 );
             }
+            configure_simulation_area(&mut self.sim, &self.world, &self.machines, self.player.feet);
             if let Some(budget) = self.sim_budget {
                 self.sim.step_budgeted_with_obstacles(
                     &mut self.world,

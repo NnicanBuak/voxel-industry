@@ -231,11 +231,96 @@ impl OrientedCylinder {
     }
 }
 
-/// A player or world obstacle with a box or cylindrical collision boundary.
+/// Capsule with a line segment of length `2 * half_segment` and spherical ends.
+#[derive(Clone, Copy, Debug)]
+pub struct OrientedCapsule {
+    pub center: Vec3,
+    pub axis: Vec3,
+    pub radius: f32,
+    pub half_segment: f32,
+}
+
+impl OrientedCapsule {
+    pub fn aabb_half(&self) -> Vec3 {
+        self.axis.abs() * self.half_segment + Vec3::splat(self.radius)
+    }
+
+    /// Exact segment/AABB distance, evaluated on its piecewise quadratic intervals.
+    /// The rounded ends slide over voxel edges without a box-shaped foot catching them.
+    pub fn separation_from_block(&self, min: IVec3, size: i32) -> Option<Vec3> {
+        let lo = min.as_vec3();
+        let hi = lo + Vec3::splat(size as f32);
+        if (self.center - (lo + hi) * 0.5).abs()
+            .cmpge(self.aabb_half() + Vec3::splat(size as f32 * 0.5)).any()
+        {
+            return None;
+        }
+        let start = self.center - self.axis * self.half_segment;
+        let direction = self.axis * (2.0 * self.half_segment);
+        let mut cuts = [1.0_f32; 8];
+        cuts[0] = 0.0;
+        let mut count = 2;
+        for k in 0..3 {
+            if direction[k].abs() > 1e-8 {
+                for plane in [lo[k], hi[k]] {
+                    let t = (plane - start[k]) / direction[k];
+                    if t > 0.0 && t < 1.0 {
+                        cuts[count] = t;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        cuts[..count].sort_unstable_by(f32::total_cmp);
+        let mut closest = Vec3::splat(f32::INFINITY);
+        for interval in cuts[..count].windows(2) {
+            let middle = start + direction * ((interval[0] + interval[1]) * 0.5);
+            let mut numerator = 0.0;
+            let mut denominator = 0.0;
+            for k in 0..3 {
+                let plane = if middle[k] < lo[k] { lo[k] }
+                    else if middle[k] > hi[k] { hi[k] } else { continue };
+                numerator += direction[k] * (start[k] - plane);
+                denominator += direction[k] * direction[k];
+            }
+            let t = if denominator > 1e-12 {
+                (-numerator / denominator).clamp(interval[0], interval[1])
+            } else { interval[0] };
+            let point = start + direction * t;
+            let delta = point - point.clamp(lo, hi);
+            if delta.length_squared() < closest.length_squared() {
+                closest = delta;
+            }
+        }
+        let distance = closest.length();
+        if distance >= self.radius {
+            return None;
+        }
+        if distance > 1e-6 {
+            return Some(closest * ((self.radius - distance) / distance));
+        }
+        // If the segment itself crosses the block, separate their projected intervals.
+        let delta = self.center - (lo + hi) * 0.5;
+        let mut correction = Vec3::splat(f32::INFINITY);
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z, self.axis] {
+            let radius = self.radius + self.half_segment * self.axis.dot(axis).abs()
+                + size as f32 * 0.5 * axis.abs().element_sum();
+            let signed = delta.dot(axis);
+            let candidate = axis * (radius - signed.abs()) * if signed >= 0.0 { 1.0 } else { -1.0 };
+            if candidate.length_squared() < correction.length_squared() {
+                correction = candidate;
+            }
+        }
+        Some(correction)
+    }
+}
+
+/// A player or world obstacle with a box, cylinder or capsule collision boundary.
 #[derive(Clone, Copy, Debug)]
 pub enum CollisionShape {
     Box(OrientedBox),
     Cylinder(OrientedCylinder),
+    Capsule(OrientedCapsule),
 }
 
 impl CollisionShape {
@@ -244,6 +329,7 @@ impl CollisionShape {
         match self {
             Self::Box(shape) => shape.center,
             Self::Cylinder(shape) => shape.center,
+            Self::Capsule(shape) => shape.center,
         }
     }
 
@@ -252,6 +338,7 @@ impl CollisionShape {
         match self {
             Self::Box(shape) => shape.aabb_half(),
             Self::Cylinder(shape) => shape.aabb_half(),
+            Self::Capsule(shape) => shape.aabb_half(),
         }
     }
 
@@ -268,6 +355,7 @@ impl CollisionShape {
                 shape.half_height * axial.abs()
                     + shape.radius * (1.0 - axial * axial).max(0.0).sqrt()
             }
+            Self::Capsule(shape) => shape.radius + shape.half_segment * direction.dot(shape.axis).abs(),
         }
     }
 
@@ -276,6 +364,7 @@ impl CollisionShape {
         match self {
             Self::Box(shape) => shape.separation_from_block(cell, size),
             Self::Cylinder(shape) => shape.separation_from_block(cell, size),
+            Self::Capsule(shape) => shape.separation_from_block(cell, size),
         }
     }
 

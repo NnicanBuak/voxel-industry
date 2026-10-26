@@ -9,4 +9,4 @@ pub mod units;
 
 pub use glam;
 pub use material::{Material, MaterialId, MaterialRegistry, MaterialState, AIR};
-pub use shape::{CollisionShape, OrientedBox, OrientedCylinder};
+pub use shape::{CollisionShape, OrientedBox, OrientedCapsule, OrientedCylinder};

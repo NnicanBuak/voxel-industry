@@ -16,6 +16,25 @@ use crate::game::SIM_HZ;
 use crate::moon_step::{sell_cargo, ship_fraction, step_body};
 use crate::tools::{ToolInput, Toolbelt};
 
+/// Covers the 20 m tool reach and the player's height, with a small activity-grid fringe.
+const PLAYER_SIM_RADIUS_M: f32 = 24.0;
+
+/// Shared by inline ticks and the worker, including ticks without a work/time budget.
+pub(crate) fn configure_simulation_area(
+    sim: &mut GranularSim,
+    world: &World,
+    machines: &MachineSystem,
+    focus: Vec3,
+) {
+    // Avoid rebuilding interest masks on every tiny player movement. The added half-diagonal
+    // keeps the full player sphere covered while its centre snaps to an 8³ activity cell.
+    let cell = vi_world::BRICK_SIZE as f32;
+    let center = (focus / cell).floor() * cell + Vec3::splat(cell * 0.5);
+    let radius = PLAYER_SIM_RADIUS_M * vi_core::units::VOXELS_PER_METRE
+        + cell * 0.5 * 3.0f32.sqrt();
+    sim.set_simulation_area(world, center, radius, &machines.simulation_regions(world));
+}
+
 pub struct TickRequest {
     pub controls: Toolbelt,
     pub input: ToolInput,
@@ -94,6 +113,7 @@ impl SimWorker {
                                 request.foot_pressure_g,
                             );
                         }
+                        configure_simulation_area(&mut sim, &world, &machines, request.focus);
                         if let Some(budget) = request.budget {
                             sim.step_budgeted_with_obstacles(
                                 &mut world,
@@ -200,8 +220,9 @@ impl Drop for SimWorker {
 mod tests {
     use std::time::Duration;
 
-    use glam::IVec3;
+    use glam::{IVec3, Quat};
     use vi_core::AIR;
+    use vi_machines::{MachineKind, Placement, BLOCK_M};
     use vi_world::test_util::small_world;
 
     use super::*;
@@ -284,6 +305,188 @@ mod tests {
         assert!(result.stats.moves > 0);
         world.apply_simulation_updates(result.updates);
         assert_eq!(world.get(p), AIR);
+    }
+
+    #[test]
+    fn worker_freezes_distant_sand_and_resumes_when_the_player_returns() {
+        for budget in [None, Some(SimBudget::default())] {
+            let mut world = small_world(96);
+            let sand = world.materials().require("anorthosite_sand").unwrap();
+            let p = IVec3::new(100, 260, 148);
+            world.set(p, sand);
+            let sim = GranularSim::new(&world);
+            let machines = MachineSystem::new(world.materials()).unwrap();
+            let mut worker = SimWorker::new(
+                world.simulation_snapshot(), sim, machines, Toolbelt::new(), 0,
+            ).unwrap();
+            for _ in 0..vi_sim::SLEEP_TICKS * 3 {
+                let mut far = request(p.as_vec3() + Vec3::X * 1024.0, false);
+                far.budget = budget;
+                worker.submit(far).unwrap();
+                let result = finish(&mut worker);
+                world.apply_simulation_updates(result.updates);
+                assert_eq!(world.get(p), sand, "distant sand must stay frozen");
+                assert_eq!(result.stats.processed_bricks, 0);
+                assert!(result.active.is_empty(), "frozen regions are not active");
+            }
+            let mut near = request(p.as_vec3(), false);
+            near.budget = budget;
+            worker.submit(near).unwrap();
+            let result = finish(&mut worker);
+            world.apply_simulation_updates(result.updates);
+            assert_eq!(world.get(p), AIR, "returning must resume the saved work");
+            assert!(result.stats.moves > 0);
+        }
+    }
+
+    #[test]
+    fn remote_production_keeps_deep_shafts_and_elevated_spills_active() {
+        let mut world = small_world(640);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let sand = world.materials().require("anorthosite_sand").unwrap();
+        let base = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 100.0);
+        let mut elevator = Placement::new(MachineKind::Elevator, base, Quat::IDENTITY);
+        elevator.length_m = 4.0;
+        machines.place(&mut world, elevator).unwrap();
+        let drill = base + Vec3::X * 160.0;
+        machines.place(&mut world, Placement::new(MachineKind::Drill, drill, Quat::IDENTITY)).unwrap();
+        let spill = (base - Vec3::Y * 70.0 + Vec3::Z * 12.0).floor().as_ivec3();
+        let deep = (drill - Vec3::Y * 400.0).floor().as_ivec3();
+        world.set(spill, sand);
+        world.set(deep, sand);
+        for delta in [IVec3::NEG_Y, IVec3::NEG_Y * 2] {
+            world.set(deep + delta, AIR);
+        }
+        let unrelated = (base - Vec3::X * 160.0).floor().as_ivec3();
+        world.set(unrelated, sand);
+        let mut sim = GranularSim::new(&world);
+        configure_simulation_area(&mut sim, &world, &machines, Vec3::ZERO);
+        sim.step(&mut world);
+        assert_eq!(world.get(spill), AIR, "a high output must keep its fall to ground active");
+        assert_eq!(world.get(deep), AIR, "the whole remote drill shaft must run");
+        assert_eq!(world.get(unrelated), sand, "terrain away from production stays frozen");
+
+        let body = (base + Vec3::Y * 3.0).floor().as_ivec3();
+        assert!(machines.remove_at(&mut world, body));
+        configure_simulation_area(&mut sim, &world, &machines, Vec3::ZERO);
+        let saved = world.get(spill - IVec3::Y);
+        for _ in 0..vi_sim::SLEEP_TICKS * 2 {
+            sim.step(&mut world);
+        }
+        assert_eq!(world.get(spill - IVec3::Y), saved, "removing a machine releases its area");
+    }
+
+    #[test]
+    fn a_diagonal_drill_does_not_activate_terrain_far_from_its_shaft() {
+        let mut world = small_world(640);
+        let sand = world.materials().require("anorthosite_sand").unwrap();
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let base = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 100.0);
+        let rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        machines.place(&mut world, Placement::new(MachineKind::Drill, base, rotation)).unwrap();
+        let unrelated = (base + Vec3::new(500.0, -40.0, 0.0)).floor().as_ivec3();
+        let shaft = (base + rotation * Vec3::NEG_Y * 400.0).floor().as_ivec3();
+        for z in -1..=1 {
+            for y in -1..=1 {
+                for x in -1..=1 {
+                    world.set(shaft + IVec3::new(x, y, z), AIR);
+                }
+            }
+        }
+        world.set(shaft, sand);
+        world.set(unrelated, sand);
+        let mut sim = GranularSim::new(&world);
+        configure_simulation_area(&mut sim, &world, &machines, Vec3::ZERO);
+        sim.step(&mut world);
+        assert_eq!(world.get(shaft), AIR, "the diagonal shaft must remain active");
+        assert_eq!(world.get(unrelated), sand, "the large enclosing box is not the production area");
+    }
+
+    #[test]
+    #[ignore = "large factory throughput comparison; run after simulation or production changes"]
+    fn remote_factory_preserves_every_delivery_tick() {
+        let mut world = small_world(2560);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let sand = world.materials().require("anorthosite_sand").unwrap();
+        let block = BLOCK_M * vi_core::units::VOXELS_PER_METRE;
+        let top = world.center().y + world.generator().surface_radius(Vec3::Y) + 100.0;
+        let mut feeds = Vec::new();
+        for line in 0..96 {
+            let origin = Vec3::new(
+                world.center().x + (line % 12) as f32 * 24.0 - 132.0,
+                top,
+                world.center().z + (line / 12) as f32 * 110.0 - 385.0,
+            );
+            for belt in 0..8 {
+                let p = origin + Vec3::Z * (belt as f32 * block);
+                machines.place(&mut world, Placement::new(MachineKind::Conveyor, p, Quat::IDENTITY)).unwrap();
+            }
+            machines.place(&mut world, Placement::new(
+                MachineKind::Hopper, origin + Vec3::Z * (8.0 * block), Quat::IDENTITY,
+            )).unwrap();
+            for z in -3..3 {
+                for x in -3..3 {
+                    feeds.push((origin + Vec3::new(x as f32, block + 4.5, z as f32)).floor().as_ivec3());
+                }
+            }
+        }
+        assert_eq!(machines.count(), 864, "all 96 lines must be built");
+        let mut reference_world = world.simulation_snapshot();
+        let mut reference_machines = machines.clone();
+        let mut reference_sim = GranularSim::new(&reference_world);
+        let mut sim = GranularSim::new(&world);
+        let mut totals = [Vec::new(), Vec::new()];
+        let mut granular = [Vec::new(), Vec::new()];
+        let mut machine_times = [Vec::new(), Vec::new()];
+        let mut delivered = 0;
+        let mut loaded = 0;
+        let mut moves = [0u64; 2];
+        for tick in 0..240 {
+            if tick < 90 && tick % 30 == 0 {
+                for &p in &feeds {
+                    assert_eq!(world.get(p), AIR, "input did not clear");
+                    world.set(p, sand);
+                    reference_world.set(p, sand);
+                    loaded += 1;
+                }
+            }
+            for (index, w, s, m) in [
+                (0, &mut reference_world, &mut reference_sim, &mut reference_machines),
+                (1, &mut world, &mut sim, &mut machines),
+            ] {
+                let started = Instant::now();
+                w.advance_flights();
+                if index == 1 {
+                    configure_simulation_area(s, w, m, Vec3::ZERO);
+                }
+                s.step(w);
+                m.tick(w);
+                totals[index].push(started.elapsed().as_secs_f64() * 1000.0);
+                granular[index].push(s.stats.tick_ms as f64);
+                machine_times[index].push(m.stats.tick_ms as f64);
+                moves[index] += s.stats.moves;
+                assert_eq!(m.stats.deferred, 0);
+                assert_eq!(s.stats.deferred_bricks, 0);
+            }
+            delivered = machines.hopper_contents().values().sum::<u32>();
+            assert_eq!(machines.hopper_contents(), reference_machines.hopper_contents(),
+                "production rate changed on tick {tick}");
+        }
+        assert!(delivered > 0, "the test must actually deliver material");
+        assert_eq!(delivered, loaded, "all feed material must reach the hoppers");
+        assert!(moves[1] > 0, "the test must exercise falling material as well as transport");
+        assert_eq!(moves[0], moves[1], "the factory must perform the same granular work");
+        for index in 0..2 {
+            let summary = |values: &mut Vec<f64>| {
+                values.sort_by(f64::total_cmp);
+                (values[values.len() / 2], values[(values.len() - 1) * 99 / 100], values[values.len() - 1])
+            };
+            eprintln!("factory scope={index}: 96/96 lines, 864 machines, 240 ticks, no budget or warmup; \
+                tick p50/p99/max {:?} ms, granular {:?} ms, machines {:?} ms, {} ticks/s, \
+                moves {}, loaded {loaded}, delivered {delivered} ({:.1} voxels/s), deferred 0",
+                summary(&mut totals[index]), summary(&mut granular[index]), summary(&mut machine_times[index]),
+                240_000.0 / totals[index].iter().sum::<f64>(), moves[index], delivered as f64 / 8.0);
+        }
     }
 
     #[test]

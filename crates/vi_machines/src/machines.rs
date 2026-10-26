@@ -9,7 +9,7 @@ use vi_moon::{Cargo, GravityGenerator, MassProfile};
 use vi_world::{voxel_index, BrickView, World};
 
 use crate::mining::fracture;
-use crate::placement::dominant_axis;
+use crate::placement::{dominant_axis, ray_box_entry};
 
 /// Edge of one building block, metres. Every building is one such block (an elevator is a
 /// column of them) in its own grid, independent of the planet's voxel grid.
@@ -723,6 +723,38 @@ impl MachineSystem {
         self.machines.len()
     }
 
+    /// Persistent granular simulation areas, in world voxels. Include the whole drill shaft,
+    /// elevator column, intakes/outlets and a skirt for piles. Elevated outlets also keep
+    /// their fall to the terrain active, even when the player has left the factory.
+    pub fn simulation_regions(&self, world: &World) -> Vec<(Vec3, Vec3)> {
+        self.machines.iter().map(|m| {
+            let p = &m.placement;
+            let xform = Xform::new(p, self.rates.voxel_m);
+            if p.kind == MachineKind::GravityGenerator {
+                let center = xform.to_world(Vec3::Y * (BLOCK_M * 0.5));
+                let reach = Vec3::splat(GENERATOR_RADIUS_M / self.rates.voxel_m);
+                return (center - reach, center + reach);
+            }
+            let (mut lo, mut hi) = Self::column(p);
+            lo -= Vec3::splat(2.0);
+            hi += Vec3::splat(2.0);
+            if p.kind.is_drill() {
+                lo.y -= DRILL_MAX_DEPTH_M;
+            }
+            let obb = xform.obb(lo, hi);
+            let half = (obb.rotation * Vec3::X).abs() * obb.half_extents.x
+                + (obb.rotation * Vec3::Y).abs() * obb.half_extents.y
+                + (obb.rotation * Vec3::Z).abs() * obb.half_extents.z;
+            let radial = p.origin - world.center();
+            let up = radial.normalize_or(Vec3::Y);
+            let height = (radial.length() - world.generator().surface_radius(up)).max(0.0);
+            let drop = -world.up_at(p.origin) * height;
+            let min = obb.center - half;
+            let max = obb.center + half;
+            (min.min(min + drop), max.max(max + drop))
+        }).collect()
+    }
+
     /// Fixed boxes of a building in local metres.
     fn parts(kind: MachineKind, blocks: i32) -> Vec<Part> {
         use Paint::*;
@@ -1204,33 +1236,67 @@ impl MachineSystem {
         Some((x.to_world((aimed + face).as_vec3() * BLOCK_M), m.placement.rotation))
     }
 
-    /// The free block of the nearest building's grid centred closest to `center` (world
-    /// voxels), if a building stands within `radius` voxels: blocks placed next to a structure,
-    /// on the ground or in the air, join its grid; elsewhere they go where aimed.
+    /// Closest free face-adjacent grid slot within `radius` of the aimed block's `center`
+    /// (both world voxels). Column height never increases the sideways capture distance.
     pub fn snap_near(&self, center: Vec3, radius: f32) -> Option<(Vec3, Quat)> {
-        let m = self
-            .machines
-            .iter()
-            .map(|m| (m, self.bounds(&m.placement).center.distance(center)))
-            .filter(|&(m, d)| d <= radius + column_blocks(&m.placement) as f32 * BLOCK_M * 0.5 / self.rates.voxel_m)
-            .min_by(|a, b| a.1.total_cmp(&b.1))?
-            .0;
-        let x = Xform::new(&m.placement, self.rates.voxel_m);
-        let local = x.to_local(center);
-        let slot = Vec3::new((local.x / BLOCK_M).round(), ((local.y - BLOCK_M * 0.5) / BLOCK_M).round(), (local.z / BLOCK_M).round());
-        let free = |s: Vec3| {
-            let c = x.to_world((s + Vec3::new(0.0, 0.5, 0.0)) * BLOCK_M).floor().as_ivec3();
-            !self.occupied.contains_key(&c)
-        };
-        let mut options: Vec<Vec3> = [Vec3::ZERO, Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z]
-            .iter()
-            .map(|&d| slot + d)
-            .filter(|&s| free(s))
-            .collect();
-        let centre_of = |s: Vec3| (s + Vec3::new(0.0, 0.5, 0.0)) * BLOCK_M;
-        options.sort_by(|a, b| centre_of(*a).distance(local).total_cmp(&centre_of(*b).distance(local)));
-        let slot = *options.first()?;
-        Some((x.to_world(slot * BLOCK_M), m.placement.rotation))
+        let mut closest = (radius * self.rates.voxel_m).powi(2);
+        let mut snapped = None;
+        for m in &self.machines {
+            let x = Xform::new(&m.placement, self.rates.voxel_m);
+            let local = x.to_local(center);
+            let blocks = column_blocks(&m.placement) as f32;
+            let level = (local.y / BLOCK_M - 0.5).round().clamp(0.0, blocks - 1.0);
+            // Four side slots at the aimed level and the two ends: constant work even for a tower.
+            let side = Vec3::Y * level;
+            for slot in [side + Vec3::X, side - Vec3::X, side + Vec3::Z, side - Vec3::Z, Vec3::Y * blocks, Vec3::NEG_Y] {
+                let slot = slot * BLOCK_M;
+                let center = slot + Vec3::Y * (BLOCK_M * 0.5);
+                let distance = center.distance_squared(local);
+                if distance > closest || self.occupied.contains_key(&x.to_world(center).floor().as_ivec3()) {
+                    continue;
+                }
+                closest = distance;
+                snapped = Some((x.to_world(slot), m.placement.rotation));
+            }
+        }
+        snapped
+    }
+
+    /// Empty block beside a building under the view ray, including when the ray misses the
+    /// building itself. `reach` is capped at the first world hit, so terrain occludes the grid.
+    /// Tests six neighbouring boxes per building, independent of an elevator's height.
+    pub fn snap_along_ray(&self, eye: Vec3, look: Vec3, reach: f32) -> Option<(Vec3, Quat)> {
+        let look = look.normalize_or_zero();
+        if look == Vec3::ZERO || reach <= 0.0 {
+            return None;
+        }
+        let mut closest = reach * self.rates.voxel_m;
+        let mut snapped = None;
+        for m in &self.machines {
+            let x = Xform::new(&m.placement, self.rates.voxel_m);
+            let eye = x.to_local(eye);
+            let dir = m.placement.rotation.inverse() * look;
+            let (lo, hi) = Self::column(&m.placement);
+            for axis in 0..3 {
+                for sign in [-1.0, 1.0] {
+                    let (mut a, mut b) = (lo, hi);
+                    a[axis] = if sign > 0.0 { hi[axis] } else { lo[axis] - BLOCK_M };
+                    b[axis] = a[axis] + BLOCK_M;
+                    let Some(distance) = ray_box_entry(eye, dir, a, b, closest) else { continue };
+                    let point = eye + dir * (distance + 1e-4);
+                    let level = (point.y / BLOCK_M).floor().clamp(0.0, column_blocks(&m.placement) as f32 - 1.0);
+                    let mut slot = Vec3::Y * (level * BLOCK_M);
+                    slot[axis] = if axis == 1 && sign > 0.0 { hi.y } else { sign * BLOCK_M };
+                    let center = x.to_world(slot + Vec3::Y * (BLOCK_M * 0.5)).floor().as_ivec3();
+                    if self.occupied.contains_key(&center) {
+                        continue;
+                    }
+                    closest = distance;
+                    snapped = Some((x.to_world(slot), m.placement.rotation));
+                }
+            }
+        }
+        snapped
     }
 
     /// Origin and rotation of the block a machine delivers onto: in front of a drill rig, or in

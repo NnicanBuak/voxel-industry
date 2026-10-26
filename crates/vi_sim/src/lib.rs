@@ -43,6 +43,8 @@ pub struct SimStats {
     pub active_bricks: usize,
     pub processed_bricks: usize,
     pub deferred_bricks: usize,
+    /// Saved work outside the simulation area; excluded from the tick budget and active set.
+    pub frozen_bricks: usize,
     pub budget_exhausted: bool,
     pub moves: u64,
     pub tick_ms: f32,
@@ -118,6 +120,7 @@ struct Outcome {
 struct Activity {
     ttl: [u8; 64],
     mask: u64,
+    allowed: u64,
     last_step: u64,
     cursor: u32,
     /// Slowly varying part of this chunk's gravity (mass changes, spin), m/s², and the tick it
@@ -131,6 +134,7 @@ impl Activity {
         Self {
             ttl: [0; 64],
             mask: 0,
+            allowed: u64::MAX,
             last_step: tick,
             cursor: 0,
             deviation: Vec3::ZERO,
@@ -148,7 +152,7 @@ impl Activity {
     }
 
     fn select(&mut self, limit: usize) -> u64 {
-        let mut rotated = self.mask.rotate_right(self.cursor);
+        let mut rotated = (self.mask & self.allowed).rotate_right(self.cursor);
         let mut selected = 0u64;
         for _ in 0..limit.min(rotated.count_ones() as usize) {
             let b = rotated.trailing_zeros();
@@ -165,6 +169,55 @@ impl Activity {
     }
 }
 
+/// Player proximity and persistent production areas are independent of wake requests.
+/// Bounds and masks use the 8³ storage grid, while work is still batched by 32³ regions.
+struct SimulationArea {
+    center: Vec3,
+    radius_squared: f32,
+    bounds: Vec<(IVec3, IVec3)>,
+    production: HashMap<u32, u64>,
+}
+
+impl SimulationArea {
+    fn mask(&self, world: &World, index: u32) -> u64 {
+        let mut mask = self.production.get(&index).copied().unwrap_or(0);
+        if mask == u64::MAX {
+            return mask;
+        }
+        let min = (world.chunk_coord(index as usize) * CHUNK_SIZE).as_vec3();
+        let max = min + Vec3::splat(CHUNK_SIZE as f32);
+        if self.center.clamp(min, max).distance_squared(self.center) > self.radius_squared {
+            return mask;
+        }
+        if (min - self.center).abs().max((max - self.center).abs()).length_squared()
+            <= self.radius_squared
+        {
+            return u64::MAX;
+        }
+        for b in 0..64 {
+            let origin = min + IVec3::new(b % 4, b / 4 % 4, b / 16).as_vec3() * BRICK as f32;
+            if self.center.clamp(origin, origin + Vec3::splat(BRICK as f32))
+                .distance_squared(self.center) <= self.radius_squared
+            {
+                mask |= 1u64 << b;
+            }
+        }
+        mask
+    }
+}
+
+/// Inclusive local bounds on the 4³ activity grid inside a region.
+fn box_mask(lo: IVec3, hi: IVec3) -> u64 {
+    let row = ((1u64 << (hi.x - lo.x + 1)) - 1) << lo.x;
+    let mut mask = 0;
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            mask |= row << (4 * y + 16 * z);
+        }
+    }
+    mask
+}
+
 /// Simulation state: which chunks are awake and the shared lookup tables.
 pub struct GranularSim {
     gravity: GravityTable,
@@ -173,6 +226,7 @@ pub struct GranularSim {
     props: Props,
     activity: HashMap<u32, Activity>,
     active: Vec<u32>,
+    area: Option<SimulationArea>,
     tick: u64,
     pub stats: SimStats,
 }
@@ -185,6 +239,7 @@ impl GranularSim {
             props: Props::new(world.materials()),
             activity: HashMap::new(),
             active: Vec::new(),
+            area: None,
             tick: 0,
             stats: SimStats::default(),
         }
@@ -199,12 +254,78 @@ impl GranularSim {
         self.tick
     }
 
-    fn wake(&mut self, index: u32, bricks: u64) {
+    /// Restricts work to the player's sphere and production AABBs (world voxel coordinates).
+    /// Wake masks and sleep timers outside the area are retained, including across CPU eviction.
+    /// Expanding the area resumes one ordinary step, without replaying missed ticks.
+    /// Production masks are rebuilt only when their 8³ bounds change; a moving player reuses them.
+    pub fn set_simulation_area(
+        &mut self,
+        world: &World,
+        center: Vec3,
+        radius: f32,
+        production: &[(Vec3, Vec3)],
+    ) {
+        let last = IVec3::splat(world.size_voxels() / BRICK - 1);
+        let bounds: Vec<_> = production.iter().filter_map(|&(min, max)| {
+            let lo = min.floor().as_ivec3().div_euclid(IVec3::splat(BRICK)).max(IVec3::ZERO);
+            let hi = (max.ceil().as_ivec3() - IVec3::ONE)
+                .div_euclid(IVec3::splat(BRICK)).min(last);
+            lo.cmple(hi).all().then_some((lo, hi))
+        }).collect();
+        let radius_squared = radius.max(0.0).powi(2);
+        if self.area.as_ref().is_some_and(|a| {
+            a.center == center && a.radius_squared == radius_squared && a.bounds == bounds
+        }) {
+            return;
+        }
+        let previous = self.area.take();
+        let production = if let Some(a) = previous.filter(|a| a.bounds == bounds) {
+            a.production
+        } else {
+            let mut masks = HashMap::new();
+            for &(lo, hi) in &bounds {
+                for z in lo.z / 4..=hi.z / 4 {
+                    for y in lo.y / 4..=hi.y / 4 {
+                        for x in lo.x / 4..=hi.x / 4 {
+                            let c = IVec3::new(x, y, z);
+                            let local_lo = (lo - c * 4).max(IVec3::ZERO);
+                            let local_hi = (hi - c * 4).min(IVec3::splat(3));
+                            if let Some(i) = world.chunk_index(c) {
+                                *masks.entry(i as u32).or_insert(0) |= box_mask(local_lo, local_hi);
+                            }
+                        }
+                    }
+                }
+            }
+            masks
+        };
+        let area = SimulationArea { center, radius_squared, bounds, production };
+        self.active.clear();
+        for (&i, a) in &mut self.activity {
+            a.allowed = area.mask(world, i);
+            if a.mask & a.allowed != 0 {
+                self.active.push(i);
+            }
+        }
+        self.area = Some(area);
+    }
+
+    fn wake(&mut self, world: &World, index: u32, bricks: u64) {
+        if bricks == 0 {
+            return;
+        }
+        let area = &self.area;
+        let tick = self.tick;
         let activity = self.activity.entry(index).or_insert_with(|| {
-            self.active.push(index);
-            Activity::new(self.tick)
+            let mut activity = Activity::new(tick);
+            activity.allowed = area.as_ref().map_or(u64::MAX, |a| a.mask(world, index));
+            activity
         });
+        let was_active = activity.mask & activity.allowed != 0;
         activity.wake(bricks);
+        if !was_active && activity.mask & activity.allowed != 0 {
+            self.active.push(index);
+        }
     }
 
     /// Advances the automaton by one tick.
@@ -346,7 +467,7 @@ impl GranularSim {
     ) {
         let started = Instant::now();
         for (index, mask) in world.drain_wake_bricks() {
-            self.wake(index, mask);
+            self.wake(world, index, mask);
         }
         // Sorted so results don't depend on wake order (keeps runs reproducible).
         self.active.sort_unstable();
@@ -356,7 +477,7 @@ impl GranularSim {
         let mut ordered = self.active.clone();
         let requested_bricks: usize = ordered
             .iter()
-            .map(|i| self.activity[i].mask.count_ones() as usize)
+            .map(|i| (self.activity[i].mask & self.activity[i].allowed).count_ones() as usize)
             .sum();
         if let Some((focus, _)) = budget {
             let priority = |index: u32| {
@@ -494,18 +615,22 @@ impl GranularSim {
         world.record_moves(trail.iter().map(|mv| (mv.from, mv.to, mv.material)));
 
         for (index, mask) in to_wake {
-            self.wake(index, mask);
+            self.wake(world, index, mask);
         }
         for (index, mask) in world.drain_wake_bricks() {
-            self.wake(index, mask);
+            self.wake(world, index, mask);
         }
         self.activity.retain(|_, a| a.mask != 0);
-        self.active.retain(|i| self.activity.contains_key(i));
-        let active_bricks = self
+        self.active.retain(|i| self.activity.get(i).is_some_and(|a| a.mask & a.allowed != 0));
+        self.active.sort_unstable();
+        self.active.dedup();
+        let (active_bricks, frozen_bricks) = self
             .activity
             .values()
-            .map(|a| a.mask.count_ones() as usize)
-            .sum();
+            .fold((0, 0), |(active, frozen), a| (
+                active + (a.mask & a.allowed).count_ones() as usize,
+                frozen + (a.mask & !a.allowed).count_ones() as usize,
+            ));
         let deferred_bricks = requested_bricks.saturating_sub(processed_bricks);
 
         self.tick += 1;
@@ -514,6 +639,7 @@ impl GranularSim {
             active_bricks,
             processed_bricks,
             deferred_bricks,
+            frozen_bricks,
             budget_exhausted: deferred_bricks > 0,
             moves: total_moves,
             tick_ms: started.elapsed().as_secs_f32() * 1000.0,

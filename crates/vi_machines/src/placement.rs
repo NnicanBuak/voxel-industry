@@ -1,5 +1,26 @@
 use glam::{IVec3, Mat3, Quat, Vec3};
 
+/// First point of a ray inside a local box, no farther than `reach`.
+pub(crate) fn ray_box_entry(eye: Vec3, dir: Vec3, lo: Vec3, hi: Vec3, reach: f32) -> Option<f32> {
+    let (mut near, mut far) = (0.0f32, reach);
+    for axis in 0..3 {
+        if dir[axis] == 0.0 {
+            if eye[axis] < lo[axis] || eye[axis] > hi[axis] {
+                return None;
+            }
+            continue;
+        }
+        let a = (lo[axis] - eye[axis]) / dir[axis];
+        let b = (hi[axis] - eye[axis]) / dir[axis];
+        near = near.max(a.min(b));
+        far = far.min(a.max(b));
+        if near > far {
+            return None;
+        }
+    }
+    Some(near)
+}
+
 /// Unit axis vector most aligned with `v`.
 pub fn dominant_axis(v: Vec3) -> IVec3 {
     let a = v.abs();

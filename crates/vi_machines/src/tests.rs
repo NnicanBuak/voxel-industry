@@ -161,6 +161,58 @@ fn aiming_at_a_block_face_snaps_the_next_block_onto_it() {
 }
 
 #[test]
+fn adjacent_grid_picking_follows_rotated_faces_and_elevator_levels() {
+    let mut world = small_world(96);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let rotation = Quat::from_rotation_y(0.43) * Quat::from_rotation_z(0.2);
+    let mut elevator = Placement::new(MachineKind::Elevator, origin, rotation);
+    elevator.length_m = 4.0;
+    machines.place(&mut world, elevator).unwrap();
+    for level in [0, 3, 7] {
+        for face in [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z] {
+            let slot = if face == Vec3::Y {
+                Vec3::Y * 8.0
+            } else if face == Vec3::NEG_Y {
+                Vec3::NEG_Y
+            } else {
+                face + Vec3::Y * level as f32
+            };
+            let expected = origin + rotation * slot * vox(BLOCK_M);
+            let center = expected + rotation * Vec3::Y * vox(BLOCK_M * 0.5);
+            let look = -(rotation * face);
+            let eye = center - look * vox(3.0);
+            let (placed, q) = machines.snap_along_ray(eye, look, vox(10.0)).expect("empty neighbour under the crosshair");
+            assert!(placed.distance(expected) < 1e-3, "face {face}, level {level}: {placed} vs {expected}");
+            assert!(q.dot(rotation).abs() > 0.9999);
+            let near = center + rotation * Vec3::new(vox(0.03), vox(0.02), vox(0.01));
+            let (placed, q) = machines.snap_near(near, vox(0.1)).expect("aimed next to a free slot");
+            assert!(placed.distance(expected) < 1e-3);
+            assert!(q.dot(rotation).abs() > 0.9999);
+        }
+    }
+}
+
+#[test]
+fn grid_picking_respects_reach_direction_and_occupied_slots() {
+    let mut world = small_world(96);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, Quat::IDENTITY)).unwrap();
+    let next = origin + Vec3::X * vox(BLOCK_M);
+    let center = next + Vec3::Y * vox(BLOCK_M * 0.5);
+    let eye = center - Vec3::Z * vox(6.0);
+    assert!(machines.snap_along_ray(eye, Vec3::Z, vox(10.0)).is_some());
+    // A terrain hit before the neighbouring cell caps the ray's reach.
+    assert!(machines.snap_along_ray(eye, Vec3::Z, vox(3.0)).is_none());
+    assert!(machines.snap_along_ray(eye, Vec3::NEG_Z, vox(10.0)).is_none());
+    assert!(machines.snap_along_ray(eye, Vec3::ZERO, vox(10.0)).is_none());
+    assert!(machines.snap_along_ray(eye + Vec3::X * vox(1.0), Vec3::Z, vox(10.0)).is_none());
+    machines.place(&mut world, Placement::new(MachineKind::Hopper, next, Quat::IDENTITY)).unwrap();
+    assert!(machines.snap_near(center, vox(0.2)).is_none(), "an occupied slot must not attract the ghost to a different cell");
+}
+
+#[test]
 fn rows_turn_belts_along_the_drag_and_stack_elevators() {
     let world = small_world(640);
     let machines = system(&world);

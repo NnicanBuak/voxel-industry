@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
-use crate::game::{FrameInput, Game};
+use crate::game::{FrameInput, Game, MovementTiming};
 use crate::hud::{self, HudState};
 use crate::tools::Tool;
 use crate::worldgen::WorldGenPanel;
@@ -29,6 +30,56 @@ pub const DEFAULT_RENDER_SCALE: f32 = 0.5;
 pub const DEFAULT_FPS_LIMIT: u32 = 60;
 /// Render scales cycled by F4, highest first.
 const RENDER_SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.35];
+/// Poll GPU completion without blocking the window's input queue.
+const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+struct KeyboardState {
+    held: HashMap<KeyCode, Instant>,
+}
+
+impl KeyboardState {
+    fn new() -> Self {
+        Self { held: HashMap::new() }
+    }
+
+    fn contains(&self, code: &KeyCode) -> bool {
+        self.held.contains_key(code)
+    }
+
+    fn set(&mut self, code: KeyCode, pressed: bool, now: Instant) {
+        if pressed {
+            self.held.entry(code).or_insert(now);
+        } else {
+            self.held.remove(&code);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.held.clear();
+    }
+
+    fn age(&self, code: KeyCode, now: Instant) -> f32 {
+        self.held.get(&code).map_or(f32::INFINITY, |&since| now.duration_since(since).as_secs_f32())
+    }
+
+    fn axis_age(&self, positive: KeyCode, negative: KeyCode, now: Instant) -> f32 {
+        match (self.contains(&positive), self.contains(&negative)) {
+            (true, false) => self.age(positive, now),
+            (false, true) => self.age(negative, now),
+            _ => f32::INFINITY,
+        }
+    }
+
+    fn movement_timing(&self, now: Instant) -> MovementTiming {
+        MovementTiming {
+            forward: self.axis_age(KeyCode::KeyW, KeyCode::KeyS, now),
+            right: self.axis_age(KeyCode::KeyD, KeyCode::KeyA, now),
+            up: self.axis_age(KeyCode::Space, KeyCode::ControlLeft, now),
+            jump: self.age(KeyCode::Space, now),
+            sprint: self.age(KeyCode::ShiftLeft, now),
+        }
+    }
+}
 
 /// `fps_limit` caps redraws per second; 0 renders as fast as vsync allows.
 pub fn run(mut game: Game, worldgen: WorldGenPanel, fps_limit: u32) -> Result<()> {
@@ -39,7 +90,7 @@ pub fn run(mut game: Game, worldgen: WorldGenPanel, fps_limit: u32) -> Result<()
     let mut app = App {
         game,
         gfx: None,
-        keys: HashSet::new(),
+        keys: KeyboardState::new(),
         mouse_delta: Vec2::ZERO,
         primary: false,
         secondary: false,
@@ -71,12 +122,14 @@ struct Gfx {
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
+    /// Set by wgpu when the submitted frame completes; input stays live while it runs.
+    frame_done: Arc<AtomicBool>,
 }
 
 struct App {
     game: Game,
     gfx: Option<Gfx>,
-    keys: HashSet<KeyCode>,
+    keys: KeyboardState,
     mouse_delta: Vec2,
     primary: bool,
     secondary: bool,
@@ -122,7 +175,7 @@ impl Gfx {
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
         };
@@ -148,6 +201,7 @@ impl Gfx {
             egui_ctx,
             egui_state,
             egui_renderer,
+            frame_done: Arc::new(AtomicBool::new(true)),
         })
     }
 
@@ -159,18 +213,19 @@ impl Gfx {
         self.config.height = height;
         self.surface.configure(&self.gpu.device, &self.config);
     }
+
+    fn frame_ready(&self) -> Result<bool> {
+        self.gpu.device.poll(wgpu::PollType::Poll).context("polling submitted frame")?;
+        Ok(self.frame_done.load(Ordering::Acquire))
+    }
 }
 
 impl App {
     fn set_grab(&mut self, grab: bool) {
         let Some(gfx) = &self.gfx else { return };
         if grab {
-            let ok = gfx
-                .window
-                .set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| gfx.window.set_cursor_grab(CursorGrabMode::Confined))
-                .is_ok();
-            if !ok {
+            // Locked provides relative mouse motion while keeping the pointer centered.
+            if gfx.window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
                 return;
             }
             gfx.window.set_cursor_visible(false);
@@ -291,6 +346,7 @@ impl App {
     }
 
     fn reset_frame_input(&mut self) {
+        self.keys.clear();
         self.mouse_delta = Vec2::ZERO;
         self.primary = false;
         self.secondary = false;
@@ -306,6 +362,28 @@ impl App {
     }
 
     fn frame(&mut self) {
+        let Some(gfx) = &mut self.gfx else { return };
+        if !self.focused {
+            return;
+        }
+        match gfx.frame_ready() {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => { self.error = Some(error); return; }
+        }
+        // Acquire before sampling input: the swapchain may wait for presentation/vsync.
+        let frame = match gfx.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                let (w, h) = (gfx.config.width, gfx.config.height);
+                gfx.resize(w, h);
+                return;
+            }
+            Err(e) => {
+                log::warn!("surface error: {e}");
+                return;
+            }
+        };
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
@@ -334,6 +412,7 @@ impl App {
         self.mouse_delta = Vec2::ZERO;
         let input = FrameInput {
             movement,
+            movement_timing: Some(self.keys.movement_timing(now)),
             primary: self.grabbed && self.primary,
             secondary: self.grabbed && self.secondary,
         };
@@ -352,18 +431,6 @@ impl App {
             );
         }
 
-        let frame = match gfx.surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                let (w, h) = (gfx.config.width, gfx.config.height);
-                gfx.resize(w, h);
-                return;
-            }
-            Err(e) => {
-                log::warn!("surface error: {e}");
-                return;
-            }
-        };
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -445,9 +512,12 @@ impl App {
         for id in &output.textures_delta.free {
             gfx.egui_renderer.free_texture(id);
         }
+        gfx.frame_done.store(false, Ordering::Release);
         gfx.gpu
             .queue
             .submit(extra.into_iter().chain([encoder.finish()]));
+        let frame_done = Arc::clone(&gfx.frame_done);
+        gfx.gpu.queue.on_submitted_work_done(move || frame_done.store(true, Ordering::Release));
         frame.present();
 
         if let Some(tool) = actions.select_tool {
@@ -476,7 +546,12 @@ impl ApplicationHandler for App {
             return;
         }
         match Gfx::new(event_loop, &self.game) {
-            Ok(gfx) => self.gfx = Some(gfx),
+            Ok(gfx) => {
+                self.gfx = Some(gfx);
+                if self.focused {
+                    self.set_grab(true);
+                }
+            }
             Err(e) => {
                 self.error = Some(e);
                 event_loop.exit();
@@ -496,10 +571,12 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 self.focused = false;
                 self.keys.clear();
+                self.mouse_delta = Vec2::ZERO;
                 self.set_grab(false);
             }
             WindowEvent::Focused(true) => {
                 self.focused = true;
+                self.set_grab(true);
                 // Restart pacing, so the first frame neither waits nor sees the idle gap as dt.
                 self.next_frame = Instant::now();
                 self.last_frame = Instant::now();
@@ -509,16 +586,11 @@ impl ApplicationHandler for App {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };
-                match event.state {
-                    ElementState::Pressed => {
-                        if !event.repeat && (self.grabbed || !egui_response.consumed) {
-                            self.on_key_pressed(code);
-                        }
-                        self.keys.insert(code);
-                    }
-                    ElementState::Released => {
-                        self.keys.remove(&code);
-                    }
+                self.keys.set(code, event.state == ElementState::Pressed, Instant::now());
+                if event.state == ElementState::Pressed && !event.repeat
+                    && (self.grabbed || !egui_response.consumed)
+                {
+                    self.on_key_pressed(code);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -583,6 +655,15 @@ impl ApplicationHandler for App {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
+        match gfx.frame_ready() {
+            Ok(true) => {}
+            Ok(false) => {
+                // Do not wait inside acquire/submit with stale keys or queue old camera frames.
+                event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + GPU_POLL_INTERVAL));
+                return;
+            }
+            Err(error) => { self.error = Some(error); event_loop.exit(); return; }
+        }
         let Some(interval) = self.frame_interval else {
             event_loop.set_control_flow(ControlFlow::Poll);
             gfx.window.request_redraw();
@@ -600,5 +681,59 @@ impl ApplicationHandler for App {
             gfx.window.request_redraw();
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn new_keys_are_not_held_for_the_preceding_frame() {
+        let start = Instant::now();
+        let mut keys = KeyboardState::new();
+        keys.set(KeyCode::KeyW, true, start + Duration::from_millis(98));
+        assert!(keys.contains(&KeyCode::KeyW));
+        let age = keys.movement_timing(start + Duration::from_millis(100)).forward;
+        assert!((age - 0.002).abs() < 0.00001, "press age {age}");
+    }
+
+    #[test]
+    fn repeats_and_unrelated_hotkeys_preserve_held_time() {
+        let start = Instant::now();
+        let mut keys = KeyboardState::new();
+        keys.set(KeyCode::KeyW, true, start);
+        keys.set(KeyCode::KeyW, true, start + Duration::from_millis(40));
+        keys.set(KeyCode::Digit2, true, start + Duration::from_millis(80));
+        assert!((keys.movement_timing(start + Duration::from_millis(100)).forward - 0.1).abs() < 0.00001);
+    }
+
+    #[test]
+    fn chords_keep_each_keys_own_press_time() {
+        let start = Instant::now();
+        let mut keys = KeyboardState::new();
+        keys.set(KeyCode::KeyW, true, start);
+        keys.set(KeyCode::KeyD, true, start + Duration::from_millis(98));
+        keys.set(KeyCode::ShiftLeft, true, start + Duration::from_millis(99));
+        let timing = keys.movement_timing(start + Duration::from_millis(100));
+        assert!((timing.forward - 0.1).abs() < 0.00001);
+        assert!((timing.right - 0.002).abs() < 0.00001);
+        assert!((timing.sprint - 0.001).abs() < 0.00001);
+        keys.set(KeyCode::KeyD, false, start + Duration::from_millis(100));
+        assert!(keys.contains(&KeyCode::KeyW));
+        assert!(!keys.contains(&KeyCode::KeyD));
+    }
+
+    #[test]
+    fn release_and_focus_loss_clear_movement_after_a_stall() {
+        let start = Instant::now();
+        let mut keys = KeyboardState::new();
+        keys.set(KeyCode::KeyW, true, start);
+        keys.set(KeyCode::KeyW, false, start + Duration::from_millis(200));
+        assert!(!keys.contains(&KeyCode::KeyW));
+        keys.set(KeyCode::KeyD, true, start + Duration::from_millis(201));
+        keys.clear();
+        assert!(!keys.contains(&KeyCode::KeyD));
+        assert!(keys.movement_timing(start + Duration::from_millis(204)).right.is_infinite());
     }
 }

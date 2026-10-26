@@ -75,7 +75,7 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4f {
         albedo *= mix(0.84, 1.0, smoothstep(0.0, 0.07, edge));
     }
     let up = normalize(in.center - frame.world.xyz);
-    let ao = 0.85 * wide_ao(in.center, up);
+    let ao = 0.85 * wide_ao(in.center, up, footprint);
     // Grains take the smooth normal of the ground around them, like static natural voxels.
     var ns = in.normal;
     if (natural) {

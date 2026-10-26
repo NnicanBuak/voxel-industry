@@ -276,6 +276,107 @@ fn a_budget_prioritizes_nearby_work_and_eventually_serves_distant_work() {
 }
 
 #[test]
+fn simulation_area_filters_individual_activity_cells_and_keeps_their_timers() {
+    let mut world = small_world(96);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let near = sky_point(&world);
+    let far = near + IVec3::X * 8;
+    assert_eq!(World::chunk_of(near), World::chunk_of(far));
+    world.set(near, sand);
+    world.set(far, sand);
+    let before = census(&world, near, 20);
+    let mut sim = GranularSim::new(&world);
+    sim.set_simulation_area(&world, near.as_vec3(), 1.0, &[]);
+    for _ in 0..SLEEP_TICKS * 3 {
+        sim.step(&mut world);
+        assert_eq!(world.get(far), sand, "an excluded activity cell must not run");
+        let i = world.chunk_index(World::chunk_of(far)).unwrap() as u32;
+        let local = far & IVec3::splat(CHUNK_SIZE - 1);
+        let b = vi_world::chunk::brick_index(local.x, local.y, local.z);
+        assert_eq!(sim.activity[&i].ttl[b], SLEEP_TICKS);
+        assert!(sim.stats.frozen_bricks > 0);
+        assert_eq!(sim.stats.deferred_bricks, 0, "frozen work does not consume a budget");
+    }
+    assert_eq!(world.get(near), AIR);
+    sim.set_simulation_area(&world, far.as_vec3(), 1.0, &[]);
+    sim.step(&mut world);
+    assert_eq!(world.get(far), AIR, "entering an area must resume its saved work");
+    assert_eq!(before, census(&world, near, 20), "all materials must be conserved");
+}
+
+#[test]
+fn production_areas_can_be_added_and_removed_without_losing_saved_work() {
+    let mut world = small_world(96);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let p = sky_point(&world);
+    let mut sim = GranularSim::new(&world);
+    let focus = p.as_vec3() + Vec3::X * 1024.0;
+    sim.set_simulation_area(&world, focus, 1.0, &[]);
+    // New edits outside an already configured area must also stay frozen.
+    world.set(p, sand);
+    sim.step(&mut world);
+    assert_eq!(world.get(p), sand);
+    assert!(sim.active_chunks().is_empty());
+    let production = [(p.as_vec3() - Vec3::splat(16.0), p.as_vec3() + Vec3::splat(16.0))];
+    sim.set_simulation_area(&world, focus, 1.0, &production);
+    sim.step(&mut world);
+    assert_eq!(world.get(p), AIR, "a remote production area must run");
+    let saved = census_cells(&world, p, 20);
+    sim.set_simulation_area(&world, focus, 1.0, &[]);
+    for _ in 0..SLEEP_TICKS * 3 {
+        sim.step(&mut world);
+        assert_eq!(sim.stats.processed_bricks, 0);
+        assert!(sim.active_chunks().is_empty());
+    }
+    assert_eq!(saved, census_cells(&world, p, 20));
+    sim.set_simulation_area(&world, focus, 1.0, &production);
+    sim.step(&mut world);
+    assert_eq!(sim.stats.moves, 1, "resume exactly one step, with no catch-up");
+}
+
+#[test]
+fn falling_across_an_area_boundary_does_not_spread_simulation_beyond_it() {
+    let mut world = small_world(96);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let c = world.center().as_ivec3();
+    let p = IVec3::new(c.x + 4, world.size_voxels() - 32, c.z + 4);
+    world.set(p, sand);
+    let mut sim = GranularSim::new(&world);
+    sim.set_simulation_area(&world, p.as_vec3() + Vec3::Y * 4.0, 1.0, &[]);
+    sim.step(&mut world);
+    assert_eq!(world.get(p - IVec3::Y), sand);
+    for _ in 0..SLEEP_TICKS * 3 {
+        sim.step(&mut world);
+        assert_eq!(world.get(p - IVec3::Y), sand, "a boundary wake cannot enlarge the area");
+    }
+    assert!(sim.active_chunks().is_empty());
+    assert!(sim.stats.frozen_bricks > 0);
+}
+
+#[test]
+fn frozen_work_survives_detail_eviction_and_resumes_one_step() {
+    let mut world = small_world(96);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let p = sky_point(&world);
+    let i = world.chunk_index(World::chunk_of(p)).unwrap();
+    world.set(p, sand);
+    let mut sim = GranularSim::new(&world);
+    sim.set_simulation_area(&world, p.as_vec3() + Vec3::X * 1024.0, 1.0, &[]);
+    sim.step(&mut world);
+    world.protect_simulation(sim.active_chunks());
+    for _ in 0..250 {
+        world.stream_visible(&[], Vec3::ZERO);
+    }
+    assert!(matches!(world.chunk(i), Chunk::Coarse(_)));
+    assert_eq!(world.get(p), sand);
+    sim.set_simulation_area(&world, p.as_vec3(), 2.0, &[]);
+    sim.step(&mut world);
+    assert_eq!(world.get(p), AIR);
+    assert_eq!(sim.stats.moves, 1);
+    assert!(!matches!(world.chunk(i), Chunk::Coarse(_) | Chunk::Procedural));
+}
+
+#[test]
 fn deferred_bricks_keep_their_sleep_timers() {
     let mut world = small_world(96);
     let sand = world.materials().require("anorthosite_sand").unwrap();
