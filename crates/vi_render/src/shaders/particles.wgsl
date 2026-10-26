@@ -77,11 +77,12 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4f {
     }
     let up = normalize(in.center - frame.world.xyz);
     let ao = 0.85 * wide_ao(in.center, up, footprint);
-    // Grains take the smooth normal of the ground around them, like static natural voxels.
+    // Grains take the smooth normal of the ground around them, like static natural voxels;
+    // away from solid mass that is the radial up vector.
     var ns = in.normal;
     if (natural) {
-        var sn = smooth_normal(in.center);
-        if (dot(sn, sn) < 0.5) { sn = up; }
+        let sf = smooth_field(in.center);
+        let sn = natural_mass_normal(sf.xyz, in.center, sf.w);
         ns = normalize(mix(in.normal, sn, NATURAL_SMOOTH_NORMAL));
     }
 

@@ -94,8 +94,13 @@ fn shade_world(pos: vec2f) -> WorldShade {
     if (natural) { smooth_w = max(smooth_w, NATURAL_SMOOTH_NORMAL); }
     if (smooth_w > 0.0) {
         var sn = vec3f(0.0);
+        var mass = 1.0;
         if (hit.lod == 16) { sn = procedural_normal(p, footprint); }
-        else { sn = smooth_normal(p); }
+        else {
+            let sf = smooth_field(p);
+            sn = sf.xyz;
+            mass = sf.w;
+        }
         if (natural && hit.lod != 32) {
             let field = clip_field(p);
             let strength = length(field.gradient);
@@ -117,6 +122,9 @@ fn shade_world(pos: vec2f) -> WorldShade {
             let agree = (1.0 - smoothstep(1.0, 3.0, abs(analytic_density(p))))
                 * smoothstep(0.5, 1.5, footprint);
             if (agree > 0.0) { sn = normalize(mix(sn, procedural_normal(p, footprint), agree)); }
+        }
+        if (natural && hit.lod < 16 && mass < NATURAL_MASS_FULL) {
+            sn = natural_mass_normal(sn, p, mass);
         }
         if (dot(sn, sn) > 0.5) {
             ns = normalize(mix(n, sn, smooth_w));
