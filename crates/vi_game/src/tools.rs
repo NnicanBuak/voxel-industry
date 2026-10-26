@@ -52,6 +52,8 @@ const SIM_HZ: f32 = 30.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
+    /// Nothing in the hands; selected by X or by pressing the active slot key again.
+    Empty,
     /// LMB breaks rock into rubble.
     HandDrill,
     /// Hold LMB: pulls loose matter along the view direction into the backpack.
@@ -78,6 +80,7 @@ impl Tool {
 
     pub fn label(self) -> &'static str {
         match self {
+            Tool::Empty => "Empty hands",
             Tool::HandDrill => "Hand drill",
             Tool::Vacuum => "Vacuum",
             Tool::Dynamite => "Dynamite",
@@ -383,7 +386,7 @@ impl Toolbelt {
                     }
                 }
             }
-            Tool::Vacuum | Tool::Dynamite | Tool::Build(_) => {}
+            Tool::Empty | Tool::Vacuum | Tool::Dynamite | Tool::Build(_) => {}
         }
     }
 
