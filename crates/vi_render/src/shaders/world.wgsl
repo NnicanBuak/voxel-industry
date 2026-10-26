@@ -6,6 +6,15 @@ struct WorldOut {
     @builtin(frag_depth) depth: f32,
 };
 
+// Keep the background independent of the volume traversal and its register pressure.
+@fragment
+fn fs_sky(in: FullscreenOut) -> WorldOut {
+    var out: WorldOut;
+    out.color = vec4f(sky(pixel_ray(in.pos.xy)), 1.0);
+    out.depth = 0.0;
+    return out;
+}
+
 @fragment
 fn fs_world(in: FullscreenOut) -> WorldOut {
     let ro = frame.cam_pos.xyz;
@@ -14,9 +23,7 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
     var out: WorldOut;
 
     if (!hit.hit) {
-        out.color = vec4f(sky(rd), 1.0);
-        out.depth = 0.0;
-        return out;
+        discard;
     }
 
     let mat = materials[hit.mat];
@@ -40,11 +47,24 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
     // Shading normal: the voxel face up close, the smooth brick-density normal once voxels
     // shrink below a pixel (shadow rays also start above sub-pixel steps).
     var ns = n;
-    let smooth_w = select(smoothstep(0.15, 0.65, footprint), 1.0, natural);
+    // Natural voxels keep their faces up close like any other; only coarse clipmap hits have no
+    // voxels to show and are shaded entirely from the density field.
+    let smooth_w = select(smoothstep(0.15, 0.65, footprint), 1.0, natural && hit.lod == 16);
     if (smooth_w > 0.0) {
         var sn = vec3f(0.0);
         if (hit.lod == 16) { sn = procedural_normal(p, footprint); }
         else { sn = smooth_normal(p); }
+        if (natural) {
+            let field = clip_field(p);
+            if (dot(field.gradient, field.gradient) > 1e-5) {
+                // Continuous overlap between clipmap levels; exact nearby geometry keeps
+                // its existing normal until the density cache's footprint is appropriate.
+                let weight = select(smoothstep(0.25, 1.0, footprint), 1.0, hit.lod == 16);
+                let cached = -normalize(field.gradient);
+                if (dot(sn, sn) < 0.5) { sn = cached; }
+                else { sn = normalize(mix(sn, cached, weight)); }
+            }
+        }
         if (dot(sn, sn) > 0.5) {
             ns = normalize(mix(n, sn, smooth_w));
         }
@@ -70,7 +90,7 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
         let ao11 = vertex_ao(s_u1, s_v1, solid_at(front + u_v + v_v));
         let ao = mix(mix(ao00, ao10, f.x), mix(ao01, ao11, f.x), f.y);
         ao_term = mix(0.85, 0.45 + 0.55 * ao, fine);
-        if (natural) { ao_term = mix(0.94, 0.88 + 0.08 * ao, fine); }
+        if (natural) { ao_term = mix(0.9, 0.62 + 0.38 * ao, fine); }
     }
 
     // Per-cell tint plus low-frequency dark patches, as on real regolith.
@@ -82,20 +102,19 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
         * mix(0.93, 0.72 + 0.45 * smoothstep(0.25, 0.65, blotch), blotch_fine);
     if (natural) {
         // Natural terrain reads as a continuous material, including solid rocks. Keep subtle grain variation without
-        // outlining every 2.5 cm voxel or alternating bright tops and black risers.
-        albedo = mat.rgb * mix(1.0, 0.97 + 0.06 * hv.x, cell_fine)
-            * mix(0.98, 0.94 + 0.10 * smoothstep(0.25, 0.65, blotch), blotch_fine);
+        // outlining every 5 cm voxel or alternating bright tops and black risers.
+        albedo = mat.rgb * mix(1.0, 0.91 + 0.14 * hv.x, cell_fine)
+            * mix(0.98, 0.92 + 0.14 * smoothstep(0.25, 0.65, blotch), blotch_fine);
     }
     let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
-    if (!natural) { albedo *= mix(1.0, mix(0.84, 1.0, smoothstep(0.0, 0.07, edge)), cell_fine); }
+    albedo *= mix(1.0, mix(select(0.84, 0.9, natural), 1.0, smoothstep(0.0, 0.07, edge)), cell_fine);
 
     var shadow = 0.0;
-    if (dot(ns, frame.sun_dir.xyz) > 0.0) {
+    if (dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
         // Exclude voxel-scale self-shadow acne while retaining larger occluders and
         // cast shadows. This changes shading only, never geometry or simulation.
         let bias = select(footprint * 1.5, max(1.25, footprint * 1.5), natural);
-        let taps = select(SHADOW_TAPS_NEAR, SHADOW_TAPS_FAR, footprint > 0.5);
-        shadow = soft_shadow(p + n * 0.05 + ns * bias, frame.sun_dir.xyz, hit.t, in.pos.xy, taps);
+        shadow = soft_shadow(p + n * 0.05 + ns * bias, hit.t, in.pos.xy);
     }
     var col = albedo * lighting(p, ns, shadow, ao_term);
 

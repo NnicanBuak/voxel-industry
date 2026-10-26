@@ -5,17 +5,41 @@
 @group(1) @binding(1) var depth_tex: texture_depth_2d;
 @group(1) @binding(2) var depth_sampler: sampler;
 
+// Bilinear HDR fetch in scene-target pixels. Manual, because the composite group only has a
+// non-filtering sampler (required for the depth texture).
+fn hdr_bilinear(ip: vec2f) -> vec3f {
+    let size = vec2i(textureDimensions(hdr_tex));
+    let g = ip - 0.5;
+    let c = vec2i(floor(g));
+    let f = fract(g);
+    let hi = size - 1;
+    let a = textureLoad(hdr_tex, clamp(c, vec2i(0), hi), 0).rgb;
+    let b = textureLoad(hdr_tex, clamp(c + vec2i(1, 0), vec2i(0), hi), 0).rgb;
+    let d = textureLoad(hdr_tex, clamp(c + vec2i(0, 1), vec2i(0), hi), 0).rgb;
+    let e = textureLoad(hdr_tex, clamp(c + vec2i(1, 1), vec2i(0), hi), 0).rgb;
+    return mix(mix(a, b, f.x), mix(d, e, f.x), f.y);
+}
+
 @fragment
 fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
-    let px = vec2i(in.pos.xy);
-    var col = textureLoad(hdr_tex, px, 0).rgb;
+    // Scene targets may be smaller than the output (render scale); all scene-space lookups
+    // and rays use their pixel coordinates, `frame.resolution` describes them too.
+    let ip = in.pos.xy * frame.params.yz;
+    var col = textureLoad(hdr_tex, vec2i(ip), 0).rgb;
+    if (frame.params.y < 1.0) { col = hdr_bilinear(ip); }
     // Nearest sampling at pixel centres also works on the GLSL backend, whose translator
     // does not implement textureLoad for depth images.
-    let depth = textureSampleLevel(depth_tex, depth_sampler, in.pos.xy * frame.resolution.xy * 0.5, 0);
+    let depth = textureSampleLevel(depth_tex, depth_sampler, ip * frame.resolution.xy * 0.5, 0);
     let ro = frame.cam_pos.xyz;
-    let rd = pixel_ray(in.pos.xy);
+    let rd = pixel_ray(ip);
     let is_sky = depth <= 0.0;
     let scene_t = distance_of(depth, rd);
+
+    // Composite Earth in HDR, separately from volume traversal and density filtering.
+    if (is_sky) {
+        let earth = earth_color(rd, frame.sun_dir.xyz);
+        col = mix(col, earth.rgb, earth.a) + select(earth.rgb, vec3f(0.0), earth.a > 0.5);
+    }
 
     // Build limit: faint grid on the world box faces, fading in as the camera approaches.
     if (is_sky) {

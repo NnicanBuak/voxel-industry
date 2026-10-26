@@ -29,7 +29,12 @@ pub struct HudActions {
 
 impl HudState {
     pub fn new() -> Self {
-        Self { fps: 0.0, tps: 0.0, show_help: true, message: None }
+        Self {
+            fps: 0.0,
+            tps: 0.0,
+            show_help: true,
+            message: None,
+        }
     }
 
     pub fn notify(&mut self, text: String, now: f32) {
@@ -43,7 +48,11 @@ fn swatch(ui: &mut egui::Ui, color: [f32; 3]) {
     ui.painter().rect_filled(rect, 2.0, c);
 }
 
-fn cargo_list(ui: &mut egui::Ui, materials: &MaterialRegistry, items: &BTreeMap<MaterialId, u32>) -> f64 {
+fn cargo_list(
+    ui: &mut egui::Ui,
+    materials: &MaterialRegistry,
+    items: &BTreeMap<MaterialId, u32>,
+) -> f64 {
     let mut total = 0.0;
     if items.is_empty() {
         ui.label(RichText::new("empty").weak());
@@ -66,24 +75,55 @@ fn cargo_list(ui: &mut egui::Ui, materials: &MaterialRegistry, items: &BTreeMap<
 /// Gravity, mass and spin of the moon; gets loud as the moon dies.
 fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
     let weak = moon.gravity_fraction < 0.5;
-    let gravity = format!("Gravity {:.2} m/s² ({:.0}%)", moon.gravity, moon.gravity_fraction * 100.0);
-    ui.label(if weak { RichText::new(gravity).color(Color32::from_rgb(255, 190, 90)) } else { RichText::new(gravity) });
+    let gravity = format!(
+        "Gravity {:.2} m/s² ({:.0}%)",
+        moon.gravity,
+        moon.gravity_fraction * 100.0
+    );
+    ui.label(if weak {
+        RichText::new(gravity).color(Color32::from_rgb(255, 190, 90))
+    } else {
+        RichText::new(gravity)
+    });
     let mut line = format!("Moon mass {:.4}%", moon.mass_fraction * 100.0);
     if moon.shipped_tonnes > 0.0 {
         line += &format!("   shipped {:.0} t", moon.shipped_tonnes);
     }
     ui.label(line);
-    let lock = if (moon.spin_ratio - 1.0).abs() < 1e-3 { "locked to Earth".to_string() } else { format!("{:.3}× orbital rate", moon.spin_ratio) };
-    ui.label(format!("Spin {:.2} d per turn, {lock}", moon.spin_period_days));
+    let lock = if (moon.spin_ratio - 1.0).abs() < 1e-3 {
+        "locked to Earth".to_string()
+    } else {
+        format!("{:.3}× orbital rate", moon.spin_ratio)
+    };
+    ui.label(format!(
+        "Spin {:.2} d per turn, {lock}",
+        moon.spin_period_days
+    ));
     if moon.tilt_deg > 0.1 {
-        ui.label(format!("Gravity leans {:.1}° off the centre", moon.tilt_deg));
+        ui.label(format!(
+            "Gravity leans {:.1}° off the centre",
+            moon.tilt_deg
+        ));
     }
     if moon.generators > 0 || moon.grains > 0 {
-        ui.label(RichText::new(format!("{} gravity generators   {} grains in flight", moon.generators, moon.grains)).weak());
+        ui.label(
+            RichText::new(format!(
+                "{} gravity generators   {} grains in flight",
+                moon.generators, moon.grains
+            ))
+            .weak(),
+        );
     }
 }
 
-pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: UploadStats, grabbed: bool, generating: bool) -> HudActions {
+pub fn draw(
+    ctx: &egui::Context,
+    game: &Game,
+    hud: &mut HudState,
+    upload: UploadStats,
+    grabbed: bool,
+    generating: bool,
+) -> HudActions {
     let mut actions = HudActions::default();
     let materials = game.materials.clone();
 
@@ -95,15 +135,27 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
         .show(ctx, |ui| {
             ui.label(RichText::new("VOXEL INDUSTRY").strong());
             ui.label(format!(
-                "{:.0} FPS   {:.0}/{:.0} TPS   sim {:.2} ms   active chunks {}   deferred {}",
-                hud.fps, hud.tps, crate::game::SIM_HZ, game.sim.stats.tick_ms, game.sim.stats.active_bricks, game.sim.stats.deferred_bricks
+                "{:.0} FPS ({:.0}% res)   {:.0}/{:.0} TPS   sim {:.2} ms   active chunks {}   deferred {}",
+                hud.fps,
+                game.render_scale * 100.0,
+                hud.tps,
+                crate::game::SIM_HZ,
+                game.sim.stats.tick_ms,
+                game.sim.stats.active_bricks,
+                game.sim.stats.deferred_bricks
             ));
             ui.label(format!(
                 "GPU chunks {}/{}   uploads {} regions / {} chunks",
                 upload.bricks_in_use, upload.brick_capacity, upload.chunks, upload.bricks
             ));
             let depth = game.depth_m(game.player.feet);
-            let mode = if game.player.noclip { "fly" } else if game.player.grounded { "walk" } else { "air" };
+            let mode = if game.player.noclip {
+                "fly"
+            } else if game.player.grounded {
+                "walk"
+            } else {
+                "air"
+            };
             if depth > 0.5 {
                 ui.label(format!("Depth {depth:.1} m   [{mode}]"));
             } else {
@@ -127,7 +179,9 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
                     if let Some(desc) = game.machines.describe(&game.world, hit.cell) {
                         ui.label(desc);
                     } else {
-                        let tier = if mat.hardness > crate::tools::HAND_DRILL_MAX_HARDNESS && mat.state == vi_core::MaterialState::Solid {
+                        let tier = if mat.hardness > crate::tools::HAND_DRILL_MAX_HARDNESS
+                            && mat.state == vi_core::MaterialState::Solid
+                        {
                             "  (needs Drill rig)"
                         } else {
                             ""
@@ -136,7 +190,10 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
                             "{:?}  density {:.1}  hardness {:.1}{tier}  price {:.0} cr",
                             mat.state, mat.density, mat.hardness, mat.price
                         ));
-                        ui.label(format!("{:.1} m below surface", game.depth_m(hit.cell.as_vec3() + glam::Vec3::splat(0.5))));
+                        ui.label(format!(
+                            "{:.1} m below surface",
+                            game.depth_m(hit.cell.as_vec3() + glam::Vec3::splat(0.5))
+                        ));
                     }
                 }
                 None => {
@@ -151,16 +208,30 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
         .anchor(Align2::RIGHT_TOP, [-10.0, 10.0])
         .default_width(260.0)
         .show(ctx, |ui| {
-            ui.label(RichText::new(format!("Credits: {:.0}", game.machines.credits)).strong().size(18.0));
+            ui.label(
+                RichText::new(format!("Credits: {:.0}", game.machines.credits))
+                    .strong()
+                    .size(18.0),
+            );
             ui.separator();
-            ui.label(format!("Backpack {}/{}", game.tools.backpack_total(), game.tools.backpack_capacity()));
+            ui.label(format!(
+                "Backpack {}/{}",
+                game.tools.backpack_total(),
+                game.tools.backpack_capacity()
+            ));
             let backpack = cargo_list(ui, &materials, &game.tools.backpack);
             ui.separator();
-            ui.label(format!("Hoppers ({} machines built)", game.machines.count()));
+            ui.label(format!(
+                "Hoppers ({} machines built)",
+                game.machines.count()
+            ));
             let hoppers = cargo_list(ui, &materials, &game.machines.hopper_contents());
             ui.separator();
             let label = format!("Sell all  +{:.0} cr  [V]", backpack + hoppers);
-            if ui.add_enabled(backpack + hoppers > 0.0, egui::Button::new(label)).clicked() {
+            if ui
+                .add_enabled(backpack + hoppers > 0.0, egui::Button::new(label))
+                .clicked()
+            {
                 actions.sell = true;
             }
         });
@@ -231,20 +302,29 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
     if let Tool::Build(kind) = game.tools.tool {
         let readout = match kind {
             vi_machines::MachineKind::Conveyor => None,
-            vi_machines::MachineKind::Elevator => {
-                Some(format!("Elevator height {:.1} m   (mouse wheel ±0.5 m)", game.tools.elevator_height_m))
-            }
+            vi_machines::MachineKind::Elevator => Some(format!(
+                "Elevator height {:.1} m   (mouse wheel ±0.5 m)",
+                game.tools.elevator_height_m
+            )),
             _ => game.preview().map(|b| {
                 let size = b.half_extents * 2.0 * vi_core::units::WORLD_VOXEL_SIZE_M;
-                format!("{} {:.1} × {:.1} × {:.1} m   (fixed size)", kind.display_name(), size.x, size.y, size.z)
+                format!(
+                    "{} {:.1} × {:.1} × {:.1} m   (fixed size)",
+                    kind.display_name(),
+                    size.x,
+                    size.y,
+                    size.z
+                )
             }),
         };
         if let Some(text) = readout {
-            egui::Area::new(egui::Id::new("build_size")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(RichText::new(text).strong().color(Color32::WHITE));
+            egui::Area::new(egui::Id::new("build_size"))
+                .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(RichText::new(text).strong().color(Color32::WHITE));
+                    });
                 });
-            });
         }
     }
 
@@ -254,11 +334,13 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
     }
     if let Some((text, at)) = &hud.message {
         if game.time - at < MESSAGE_SECONDS {
-            egui::Area::new(egui::Id::new("message")).anchor(Align2::CENTER_BOTTOM, [0.0, -90.0]).show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(RichText::new(text).color(Color32::from_rgb(255, 220, 120)));
+            egui::Area::new(egui::Id::new("message"))
+                .anchor(Align2::CENTER_BOTTOM, [0.0, -90.0])
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(RichText::new(text).color(Color32::from_rgb(255, 220, 120)));
+                    });
                 });
-            });
         }
     }
 
@@ -278,24 +360,39 @@ pub fn draw(ctx: &egui::Context, game: &Game, hud: &mut HudState, upload: Upload
                     "V: sell all   P: pause sim",
                     "M: test, ship 5% of the moon's mass",
                     "F3: show active sim regions   H: hide help",
+                    "F7: toggle player model   F4: render resolution   F11: fullscreen",
                 ] {
                     ui.label(line);
                 }
                 if ui.button("World generator [F2]").clicked() {
                     actions.world_generator = true;
                 }
-                ui.label(RichText::new("Deeper rock is denser, harder and pricier.\nThe core is cheese.").weak());
+                ui.label(
+                    RichText::new(
+                        "Deeper rock is denser, harder and pricier.\nThe core is cheese.",
+                    )
+                    .weak(),
+                );
             });
     }
 
     if !grabbed {
-        egui::Area::new(egui::Id::new("grab")).anchor(Align2::CENTER_CENTER, [0.0, 40.0]).show(ctx, |ui| {
-            ui.label(RichText::new("Click to play").size(20.0).color(Color32::WHITE));
-        });
+        egui::Area::new(egui::Id::new("grab"))
+            .anchor(Align2::CENTER_CENTER, [0.0, 40.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Click to play")
+                        .size(20.0)
+                        .color(Color32::WHITE),
+                );
+            });
     }
 
     // Crosshair.
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("crosshair")));
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("crosshair"),
+    ));
     let c = ctx.screen_rect().center();
     let stroke = egui::Stroke::new(1.5, Color32::from_white_alpha(220));
     painter.line_segment([c - egui::vec2(8.0, 0.0), c + egui::vec2(8.0, 0.0)], stroke);

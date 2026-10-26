@@ -1,0 +1,292 @@
+//! First-person view of the player's suit.
+//!
+//! The camera sits inside the helmet, so there is no helmet geometry: looking down shows the
+//! collar, chest, belt and boots, and two forearms with gloves hang in the lower corners of the
+//! view. Legs and boots are built on the collision boxes of [`Player`], so what the player sees is
+//! exactly what blocks sand. Everything is drawn by the object pass as oriented boxes.
+
+use glam::{Mat3, Quat, Vec3};
+use vi_core::units::VOXELS_PER_METRE as VPM;
+use vi_core::{CollisionShape, MaterialRegistry, OrientedBox};
+use vi_physics::Player;
+use vi_render::ObjectInstance;
+use vi_world::World;
+
+/// Edge of the seam grid drawn on suit faces, voxels (10 cm), which gives the voxel-art look.
+const SEAM: f32 = 4.0;
+/// Seam grid for small parts, which would otherwise be cut up by it.
+const NO_SEAM: f32 = 0.0;
+
+/// Material ids for the suit parts.
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerModel {
+    suit: u32,
+    trim: u32,
+    sole: u32,
+    accent: u32,
+    light: u32,
+}
+
+/// Animation inputs besides the player itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ModelPose {
+    /// Seconds since start; drives the idle breathing sway.
+    pub time: f32,
+    /// 0..1 blend towards the tool-use arm pose.
+    pub work: f32,
+}
+
+/// Top and bottom edge of the chest front, body-local metres (x right, y up, z forward).
+const CHEST_TOP: Vec3 = Vec3::new(0.0, 1.47, 0.12);
+const CHEST_BOTTOM: Vec3 = Vec3::new(0.0, 0.80, 0.27);
+
+/// Outward normal of the chest front, pointing forward and slightly up.
+fn chest_normal() -> Vec3 {
+    let along = (CHEST_BOTTOM - CHEST_TOP).normalize();
+    Vec3::new(0.0, along.z, -along.y).normalize()
+}
+
+/// Player-aligned axes with a metre-based local coordinate system.
+struct Frame {
+    origin: Vec3,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+}
+
+impl Frame {
+    /// Local metres (x right, y up, z forward) to world voxels.
+    fn point(&self, p: Vec3) -> Vec3 {
+        self.origin + (self.right * p.x + self.up * p.y + self.forward * p.z) * VPM
+    }
+
+    fn rotation(&self) -> Quat {
+        Quat::from_mat3(&Mat3::from_cols(self.right, self.up, -self.forward))
+    }
+}
+
+impl PlayerModel {
+    pub fn new(materials: &MaterialRegistry) -> Self {
+        let id = |name: &str, fallback: u32| materials.id(name).map_or(fallback, u32::from);
+        let suit = id("player_suit", 0);
+        let sole = id("machine_dark", suit);
+        Self {
+            suit,
+            trim: id("player_trim", sole),
+            sole,
+            accent: id("player_accent", suit),
+            light: id("glow", suit),
+        }
+    }
+
+    /// Appends the visible parts of the suit.
+    pub fn append(&self, out: &mut Vec<ObjectInstance>, player: &Player, world: &World, pose: ModelPose) {
+        let up = player.up(world);
+        let mut forward = player.heading - up * player.heading.dot(up);
+        if forward.length_squared() < 1e-8 {
+            forward = up.any_orthonormal_vector();
+        }
+        let forward = forward.normalize();
+        let frame = Frame { origin: player.feet, right: forward.cross(up).normalize(), up, forward };
+        self.torso(out, &frame);
+        self.arms(out, &frame, player, pose);
+        for shape in &player.collision_shapes(world)[1..] {
+            if let CollisionShape::Box(shape) = shape {
+                self.limb(out, shape);
+            }
+        }
+    }
+
+    /// Chest, belt and pelvis. The chest front leans forward towards the belt and the camera sits
+    /// ahead of its top edge: looking down shows the front of the torso only, never its top.
+    fn torso(&self, out: &mut Vec<ObjectInstance>, f: &Frame) {
+        let rot = f.rotation();
+        let mut put = |center: Vec3, half: Vec3, material: u32, block: f32| {
+            out.push(ObjectInstance {
+                center: f.point(center).to_array(),
+                block,
+                half_extents: (half * VPM).to_array(),
+                material,
+                rotation: rot.to_array(),
+            });
+        };
+        // Pelvis, vertical; its front lines up with the bottom of the chest slope.
+        put(Vec3::new(0.0, 0.745, 0.075), Vec3::new(0.25, 0.065, 0.19), self.suit, SEAM);
+        let mut slab = |t: (f32, f32), half_x: f32, thickness: f32, lift: f32, x: f32, material: u32, block: f32| {
+            let (top, bottom) = (CHEST_TOP, CHEST_BOTTOM);
+            let (from, to) = (top.lerp(bottom, t.0), top.lerp(bottom, t.1));
+            let normal = chest_normal();
+            let center = (from + to) * 0.5 + normal * (lift - thickness) + Vec3::X * x;
+            out.push(ObjectInstance {
+                center: f.point(center).to_array(),
+                block,
+                half_extents: Vec3::new(half_x * VPM, (to - from).length() * 0.5 * VPM, thickness * VPM).to_array(),
+                material,
+                rotation: segment_rotation(f, top, bottom).to_array(),
+            });
+        };
+        // Chest shell, then the control panel with a status light and two switches.
+        slab((0.0, 0.93), 0.25, 0.10, 0.0, 0.0, self.suit, SEAM);
+        slab((0.16, 0.50), 0.14, 0.012, 0.012, 0.0, self.sole, NO_SEAM);
+        slab((0.20, 0.26), 0.025, 0.006, 0.02, -0.07, self.light, NO_SEAM);
+        slab((0.36, 0.42), 0.03, 0.006, 0.02, 0.02, self.accent, NO_SEAM);
+        slab((0.36, 0.42), 0.03, 0.006, 0.02, 0.09, self.trim, NO_SEAM);
+        // Belt with a red patch on the left hip.
+        slab((0.93, 1.0), 0.265, 0.10, 0.012, 0.0, self.trim, NO_SEAM);
+        slab((0.93, 1.0), 0.045, 0.01, 0.026, -0.19, self.accent, NO_SEAM);
+    }
+
+    /// Both arms: shoulder, elbow and wrist follow the walk cycle, a slow breathing sway and the
+    /// tool-use pose, in which the hands push forward and tremble.
+    fn arms(&self, out: &mut Vec<ObjectInstance>, f: &Frame, player: &Player, pose: ModelPose) {
+        let stride = player.walk_phase.sin() * player.walk_amount;
+        let bob = (player.walk_phase * 2.0).sin() * player.walk_amount;
+        let breathe = (pose.time * 1.7).sin() * 0.004;
+        let shake = (pose.time * 52.0).sin() * 0.006 * pose.work;
+        let reach = 0.10 * pose.work;
+        for side in [-1.0_f32, 1.0] {
+            // Opposite arms swing opposite ways; the left arm follows the right leg.
+            let swing = stride * side * 0.05;
+            let shoulder = Vec3::new(side * 0.33, 1.34, 0.04);
+            let elbow = Vec3::new(side * 0.31, 1.05 + breathe + bob * 0.006, 0.24 - swing * 0.4 + reach * 0.3);
+            let wrist = Vec3::new(
+                side * 0.25,
+                1.24 + breathe + bob * 0.012 + 0.04 * pose.work + shake,
+                0.60 + swing + reach,
+            );
+            let hand = wrist + (wrist - elbow).normalize() * 0.075;
+            self.segment(out, f, shoulder, elbow, 0.062, self.suit);
+            // Red stripe on the lower upper arm and a trim band at the elbow.
+            self.segment_part(out, f, shoulder, elbow, (0.55, 0.72), 0.068, self.accent);
+            self.segment_part(out, f, shoulder, elbow, (0.92, 1.0), 0.066, self.trim);
+            self.segment(out, f, elbow, wrist, 0.056, self.suit);
+            self.segment_part(out, f, elbow, wrist, (0.78, 1.0), 0.062, self.trim);
+            self.glove(out, f, wrist, hand);
+        }
+    }
+
+    fn glove(&self, out: &mut Vec<ObjectInstance>, f: &Frame, wrist: Vec3, hand: Vec3) {
+        self.segment(out, f, wrist, hand, 0.05, self.trim);
+        // Fingers: a flat block ahead of the palm.
+        let tip = hand + (hand - wrist).normalize() * 0.045;
+        let hand_dir = (hand - wrist).normalize();
+        let mid = (hand + tip) * 0.5;
+        let rot = segment_rotation(f, hand, tip);
+        out.push(ObjectInstance {
+            center: f.point(mid).to_array(),
+            block: NO_SEAM,
+            half_extents: Vec3::new(0.046 * VPM, 0.025 * VPM, 0.03 * VPM).to_array(),
+            material: self.sole,
+            rotation: rot.to_array(),
+        });
+        // Thumb on the inner side of the hand.
+        let side = -wrist.x.signum();
+        let thumb = f.point(hand - hand_dir * 0.02 + Vec3::new(side * 0.05, 0.0, 0.0));
+        out.push(ObjectInstance {
+            center: thumb.to_array(),
+            block: NO_SEAM,
+            half_extents: Vec3::new(0.02 * VPM, 0.025 * VPM, 0.03 * VPM).to_array(),
+            material: self.trim,
+            rotation: f.rotation().to_array(),
+        });
+    }
+
+    /// Box between two body-local points with a square cross section of half width `half`.
+    fn segment(&self, out: &mut Vec<ObjectInstance>, f: &Frame, a: Vec3, b: Vec3, half: f32, material: u32) {
+        self.segment_part(out, f, a, b, (0.0, 1.0), half, material);
+    }
+
+    /// Slice `span` (fractions along a to b) of a segment, for stripes and bands.
+    #[allow(clippy::too_many_arguments)]
+    fn segment_part(
+        &self,
+        out: &mut Vec<ObjectInstance>,
+        f: &Frame,
+        a: Vec3,
+        b: Vec3,
+        span: (f32, f32),
+        half: f32,
+        material: u32,
+    ) {
+        let (from, to) = (a.lerp(b, span.0), a.lerp(b, span.1));
+        out.push(ObjectInstance {
+            center: f.point((from + to) * 0.5).to_array(),
+            block: if material == self.suit { SEAM } else { NO_SEAM },
+            half_extents: Vec3::new(half * VPM, (to - from).length() * 0.5 * VPM, half * VPM).to_array(),
+            material,
+            rotation: segment_rotation(f, from, to).to_array(),
+        });
+    }
+
+    /// Leg or boot built on one collision box: the box itself sets position, tilt and size.
+    fn limb(&self, out: &mut Vec<ObjectInstance>, shape: &OrientedBox) {
+        let rot = Quat::from_mat3(&Mat3::from_cols(shape.axes[0], shape.axes[1], shape.axes[2]));
+        let half = shape.half / VPM;
+        let mut put = |center: Vec3, size: Vec3, material: u32, block: f32| {
+            let c = shape.center + (shape.axes[0] * center.x + shape.axes[1] * center.y + shape.axes[2] * center.z) * VPM;
+            out.push(ObjectInstance {
+                center: c.to_array(),
+                block,
+                half_extents: (size * VPM).to_array(),
+                material,
+                rotation: rot.to_array(),
+            });
+        };
+        if half.y > 0.2 {
+            // Leg: thigh, knee band, shin. Local +z is backwards.
+            put(Vec3::new(0.0, 0.14, 0.0), Vec3::new(half.x, 0.14, half.z), self.suit, SEAM);
+            put(Vec3::new(0.0, 0.0, 0.0), Vec3::new(half.x + 0.008, 0.03, half.z + 0.008), self.trim, NO_SEAM);
+            put(Vec3::new(0.0, -0.155, 0.0), Vec3::new(half.x - 0.015, 0.125, half.z - 0.015), self.suit, SEAM);
+        } else {
+            // Boot: sole, upper, ankle band and a red toe stripe.
+            put(Vec3::new(0.0, -half.y + 0.02, 0.0), Vec3::new(half.x, 0.02, half.z), self.sole, NO_SEAM);
+            put(Vec3::new(0.0, 0.02, 0.0), Vec3::new(half.x - 0.01, half.y - 0.025, half.z - 0.01), self.suit, SEAM);
+            put(Vec3::new(0.0, half.y - 0.03, 0.06), Vec3::new(half.x, 0.03, 0.13), self.trim, NO_SEAM);
+            put(Vec3::new(0.0, half.y - 0.03, -half.z + 0.05), Vec3::new(0.09, 0.012, 0.04), self.accent, NO_SEAM);
+        }
+    }
+}
+
+/// Orientation whose y axis runs from `b` to `a` (body-local metres), x kept close to "right".
+fn segment_rotation(f: &Frame, a: Vec3, b: Vec3) -> Quat {
+    let y = (f.point(a) - f.point(b)).normalize_or(f.up);
+    let x = (f.right - y * f.right.dot(y)).normalize_or(f.right);
+    Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y)))
+}
+
+#[cfg(test)]
+mod tests {
+    use vi_physics::PlayerConfig;
+    use vi_world::test_util::small_world;
+
+    use super::*;
+
+    /// Nothing may surround the camera: a box containing the eye would flicker or fill the view.
+    #[test]
+    fn no_part_touches_the_eye_in_any_pose() {
+        let world = small_world(640);
+        let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
+        let feet = world.center() + dir * (world.generator().surface_radius(dir) + 1.0);
+        let mut player = Player::new(feet, Vec3::Z, PlayerConfig::default());
+        let model = PlayerModel::new(world.materials());
+        for (phase, walk, work) in [(0.0, 0.0, 0.0), (1.0, 1.0, 0.0), (4.0, 1.0, 1.0), (2.3, 0.5, 1.0)] {
+            player.walk_phase = phase;
+            player.walk_amount = walk;
+            let mut parts = Vec::new();
+            model.append(&mut parts, &player, &world, ModelPose { time: 3.0, work });
+            assert!(parts.len() > 20, "suit is missing parts: {}", parts.len());
+            let eye = player.eye(&world);
+            for part in &parts {
+                let rot = Quat::from_array(part.rotation);
+                let local = rot.conjugate() * (eye - Vec3::from_array(part.center));
+                let half = Vec3::from_array(part.half_extents);
+                let margin = 0.15 * VPM;
+                assert!(
+                    local.abs().cmpge(half + Vec3::splat(margin)).any(),
+                    "part at {:?} is within {margin} voxels of the eye (pose {phase}/{walk}/{work})",
+                    part.center
+                );
+            }
+        }
+    }
+}

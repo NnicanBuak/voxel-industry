@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use glam::Vec2;
@@ -9,10 +9,12 @@ use vi_physics::PlayerInput;
 use vi_render::{wgpu, Gpu, VoxelRenderer};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::game::{FrameInput, Game};
 use crate::hud::{self, HudState};
@@ -21,11 +23,19 @@ use crate::worldgen::WorldGenPanel;
 
 /// Mouse look sensitivity, radians per pixel.
 const MOUSE_SENSITIVITY: f32 = 0.0022;
+/// Window render scale when `--render-scale` is not given.
+pub const DEFAULT_RENDER_SCALE: f32 = 0.5;
+/// Window frame rate cap when `--fps-limit` is not given.
+pub const DEFAULT_FPS_LIMIT: u32 = 60;
+/// Render scales cycled by F4, highest first.
+const RENDER_SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.35];
 
-pub fn run(mut game: Game, worldgen: WorldGenPanel) -> Result<()> {
+/// `fps_limit` caps redraws per second; 0 renders as fast as vsync allows.
+pub fn run(mut game: Game, worldgen: WorldGenPanel, fps_limit: u32) -> Result<()> {
     game.start_background_simulation()?;
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
+    let frame_interval = (fps_limit > 0).then(|| Duration::from_secs_f64(1.0 / fps_limit as f64));
     let mut app = App {
         game,
         gfx: None,
@@ -36,6 +46,9 @@ pub fn run(mut game: Game, worldgen: WorldGenPanel) -> Result<()> {
         grabbed: false,
         show_active: false,
         last_frame: Instant::now(),
+        frame_interval,
+        next_frame: Instant::now(),
+        focused: true,
         fps_timer: (Instant::now(), 0, 0),
         hud: HudState::new(),
         worldgen,
@@ -69,6 +82,12 @@ struct App {
     grabbed: bool,
     show_active: bool,
     last_frame: Instant,
+    /// Minimum time between redraws; `None` = uncapped.
+    frame_interval: Option<Duration>,
+    /// Deadline of the next capped redraw.
+    next_frame: Instant,
+    /// Unfocused windows keep their last image and are not redrawn.
+    focused: bool,
     /// FPS/TPS window: start time, frames and the game tick count at window start.
     fps_timer: (Instant, u32, u64),
     hud: HudState,
@@ -87,7 +106,12 @@ impl Gfx {
         let gpu = pollster::block_on(Gpu::new(instance, Some(&surface)))?;
 
         let caps = surface.get_capabilities(&gpu.adapter);
-        let format = caps.formats.iter().copied().find(|f| f.is_srgb()).context("no sRGB surface format")?;
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .context("no sRGB surface format")?;
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -112,7 +136,16 @@ impl Gfx {
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false);
-        Ok(Self { window, surface, config, gpu, renderer, egui_ctx, egui_state, egui_renderer })
+        Ok(Self {
+            window,
+            surface,
+            config,
+            gpu,
+            renderer,
+            egui_ctx,
+            egui_state,
+            egui_renderer,
+        })
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -173,7 +206,8 @@ impl App {
             self.game.tools.tool = Tool::HOTBAR[i];
             return;
         }
-        let fine = self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+        let fine =
+            self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
         let rotation = match code {
             KeyCode::ArrowLeft => Some((RotateAxis::Yaw, 1.0)),
             KeyCode::ArrowRight | KeyCode::KeyR => Some((RotateAxis::Yaw, -1.0)),
@@ -200,10 +234,30 @@ impl App {
                 }
             }
             KeyCode::F3 => self.show_active = !self.show_active,
+            KeyCode::F7 => self.game.player_model_visible = !self.game.player_model_visible,
+            KeyCode::F11 => {
+                if let Some(gfx) = &self.gfx {
+                    // Borderless on the current monitor: no display mode switch, instant alt-tab.
+                    let fullscreen = match gfx.window.fullscreen() {
+                        Some(_) => None,
+                        None => Some(Fullscreen::Borderless(None)),
+                    };
+                    gfx.window.set_fullscreen(fullscreen);
+                }
+            }
+            KeyCode::F4 => {
+                let current = self.game.render_scale;
+                self.game.render_scale = RENDER_SCALES
+                    .iter()
+                    .copied()
+                    .find(|&s| s < current - 1e-3)
+                    .unwrap_or(RENDER_SCALES[0]);
+            }
             KeyCode::KeyV => self.sell(),
             KeyCode::KeyM => {
                 self.game.debug_ship_mass(0.05);
-                self.game.tools.message = Some("Test: shipped 5% of the moon's mass off-world".into());
+                self.game.tools.message =
+                    Some("Test: shipped 5% of the moon's mass off-world".into());
             }
             _ => {}
         }
@@ -247,28 +301,41 @@ impl App {
             self.hud.fps = self.fps_timer.1 as f32 / elapsed;
             self.hud.tps = (self.game.completed_ticks() - self.fps_timer.2) as f32 / elapsed;
             self.fps_timer = (now, 0, self.game.completed_ticks());
+            log::debug!("{:.1} FPS", self.hud.fps);
         }
 
         let fly = self.game.player.noclip;
         let movement = PlayerInput {
             forward: self.key(KeyCode::KeyW) - self.key(KeyCode::KeyS),
             right: self.key(KeyCode::KeyD) - self.key(KeyCode::KeyA),
-            up: if fly { self.key(KeyCode::Space) - self.key(KeyCode::ControlLeft) } else { 0.0 },
+            up: if fly {
+                self.key(KeyCode::Space) - self.key(KeyCode::ControlLeft)
+            } else {
+                0.0
+            },
             jump: self.keys.contains(&KeyCode::Space),
             sprint: self.keys.contains(&KeyCode::ShiftLeft),
             look: self.mouse_delta * MOUSE_SENSITIVITY,
         };
         self.mouse_delta = Vec2::ZERO;
-        let input = FrameInput { movement, primary: self.grabbed && self.primary, secondary: self.grabbed && self.secondary };
+        let input = FrameInput {
+            movement,
+            primary: self.grabbed && self.primary,
+            secondary: self.grabbed && self.secondary,
+        };
         if let Err(error) = self.game.update(dt, &input) {
             self.error = Some(error);
             return;
         }
 
         let Some(gfx) = &mut self.gfx else { return };
-        gfx.renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
+        gfx.renderer
+            .sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
         if self.show_active {
-            gfx.renderer.set_flagged_chunks(&gfx.gpu.queue, self.game.active_sim_chunks().iter().copied());
+            gfx.renderer.set_flagged_chunks(
+                &gfx.gpu.queue,
+                self.game.active_sim_chunks().iter().copied(),
+            );
         }
 
         let frame = match gfx.surface.get_current_texture() {
@@ -283,13 +350,33 @@ impl App {
                 return;
             }
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
         let size = (gfx.config.width, gfx.config.height);
-        let mut encoder = gfx.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let mut encoder = gfx
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("frame"),
+            });
         let camera = self.game.camera();
         let scene = self.game.scene_params(self.show_active);
-        gfx.renderer.set_objects(&gfx.gpu.device, &gfx.gpu.queue, &self.game.object_instances());
-        gfx.renderer.render(&gfx.gpu.device, &gfx.gpu.queue, &mut encoder, &view, size, &camera, &scene);
+        gfx.renderer.set_objects(
+            &gfx.gpu.device,
+            &gfx.gpu.queue,
+            &self.game.object_instances(),
+        );
+        gfx.renderer.render_scale = self.game.render_scale;
+        gfx.renderer.render(
+            &gfx.gpu.device,
+            &gfx.gpu.queue,
+            &mut encoder,
+            &view,
+            size,
+            &camera,
+            &scene,
+        );
 
         // UI pass.
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
@@ -303,31 +390,50 @@ impl App {
             actions = hud::draw(ctx, game, hud_state, upload, grabbed, worldgen.generating());
             worldgen.draw(ctx);
         });
-        gfx.egui_state.handle_platform_output(&gfx.window, output.platform_output);
-        let primitives = gfx.egui_ctx.tessellate(output.shapes, output.pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [size.0, size.1], pixels_per_point: output.pixels_per_point };
+        gfx.egui_state
+            .handle_platform_output(&gfx.window, output.platform_output);
+        let primitives = gfx
+            .egui_ctx
+            .tessellate(output.shapes, output.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [size.0, size.1],
+            pixels_per_point: output.pixels_per_point,
+        };
         for (id, delta) in &output.textures_delta.set {
-            gfx.egui_renderer.update_texture(&gfx.gpu.device, &gfx.gpu.queue, *id, delta);
+            gfx.egui_renderer
+                .update_texture(&gfx.gpu.device, &gfx.gpu.queue, *id, delta);
         }
-        let extra = gfx.egui_renderer.update_buffers(&gfx.gpu.device, &gfx.gpu.queue, &mut encoder, &primitives, &screen);
+        let extra = gfx.egui_renderer.update_buffers(
+            &gfx.gpu.device,
+            &gfx.gpu.queue,
+            &mut encoder,
+            &primitives,
+            &screen,
+        );
         {
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("egui"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            gfx.egui_renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
+            gfx.egui_renderer
+                .render(&mut pass.forget_lifetime(), &primitives, &screen);
         }
         for id in &output.textures_delta.free {
             gfx.egui_renderer.free_texture(id);
         }
-        gfx.gpu.queue.submit(extra.into_iter().chain([encoder.finish()]));
+        gfx.gpu
+            .queue
+            .submit(extra.into_iter().chain([encoder.finish()]));
         frame.present();
 
         if let Some(tool) = actions.select_tool {
@@ -374,11 +480,21 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => gfx.resize(size.width, size.height),
             WindowEvent::Focused(false) => {
+                self.focused = false;
                 self.keys.clear();
                 self.set_grab(false);
             }
+            WindowEvent::Focused(true) => {
+                self.focused = true;
+                // Restart pacing, so the first frame neither waits nor sees the idle gap as dt.
+                self.next_frame = Instant::now();
+                self.last_frame = Instant::now();
+                gfx.window.request_redraw();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
-                let PhysicalKey::Code(code) = event.physical_key else { return };
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
                 match event.state {
                     ElementState::Pressed => {
                         if !event.repeat && (self.grabbed || !egui_response.consumed) {
@@ -444,8 +560,29 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
-        if let Some(gfx) = &self.gfx {
+        let Some(gfx) = &self.gfx else { return };
+        // NOTE: the frame loop also submits simulation ticks, so the world is paused too
+        // while the window is in the background.
+        if !self.focused {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        let Some(interval) = self.frame_interval else {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            gfx.window.request_redraw();
+            return;
+        };
+        // Idle between frames so the GPU (shared with the desktop compositor) gets slack.
+        // Deadlines advance by whole intervals, so late wake-ups from the coarse OS timer
+        // do not lower the average rate; after a long stall the schedule restarts from now.
+        let now = Instant::now();
+        if now >= self.next_frame {
+            self.next_frame += interval;
+            if self.next_frame < now {
+                self.next_frame = now + interval;
+            }
             gfx.window.request_redraw();
         }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
     }
 }

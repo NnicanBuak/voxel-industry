@@ -34,6 +34,7 @@ pub fn find_assets_dir() -> Result<PathBuf> {
 
 /// Reads and deserializes a RON file.
 pub fn load_ron<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     ron::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }

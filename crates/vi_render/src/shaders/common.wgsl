@@ -22,12 +22,13 @@ struct Frame {
     preview_x: vec4f,      // unit box axis xyz, half extent w (voxels)
     preview_y: vec4f,
     preview_z: vec4f,
-    params: vec4f,       // near plane (voxels), unused, unused, unused
-    lod_distances: vec4f, // distances for 2/4/8-voxel LOD, shadow reach (all in voxels)
+    params: vec4f,       // near plane (voxels), internal/output resolution x and y, unused
+    lod_distances: vec4f, // xyz reserved, w shadow reach (world voxels)
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
     anim: vec4f,         // x = progress through the current simulation tick (0..1)
     hidden: vec4u,       // x = hidden-cell table mask, y = cell count
+    clip_levels: array<vec4i, 8>, // toroidal origins (sample coordinates), voxel spacing
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -41,7 +42,9 @@ struct Frame {
 @group(0) @binding(7) var<storage, read_write> visible_chunks: array<atomic<u32>>;
 @group(0) @binding(8) var height_map: texture_2d_array<f32>;
 // Open-addressing table of cells whose voxel is drawn as a moving cube (see particles.wgsl).
-@group(0) @binding(10) var<storage, read> hidden_cells: array<vec4i>;
+@group(0) @binding(9) var clip_samples: texture_2d_array<f32>;
+@group(0) @binding(10) var clip_sampler: sampler;
+@group(0) @binding(12) var<storage, read> hidden_cells: array<vec4i>;
 
 const UNIFORM_FLAG: u32 = 0x80000000u;
 const PROCEDURAL_FLAG: u32 = 0x40000000u;
@@ -54,8 +57,9 @@ const DEBUG_ACTIVE_CHUNKS: u32 = 1u;
 // one-voxel steps blur into a gradient while large shadows keep their shape.
 const SHADOW_CONE: f32 = 0.10;
 // Taps per pixel; far away voxel-scale detail is already averaged out, so fewer are enough.
-const SHADOW_TAPS_NEAR: i32 = 4;
-const SHADOW_TAPS_FAR: i32 = 2;
+const SHADOW_TAPS_NEAR: i32 = 3;
+const SHADOW_TAPS_FAR: i32 = 1;
+const TERMINATOR_WRAP: f32 = 0.2;
 
 struct FullscreenOut {
     @builtin(position) pos: vec4f,
@@ -201,6 +205,81 @@ fn procedural_normal(p: vec3f, footprint: f32) -> vec3f {
     let dx = (surface_height(radial + x * step) - surface_height(radial - x * step)) / (2.0 * step);
     let dy = (surface_height(radial + y * step) - surface_height(radial - y * step)) / (2.0 * step);
     return normalize(up - x * dx - y * dy);
+}
+
+// ---------------------------------------------------------------- 3D clipmaps
+// Eight fixed 64³ windows, spacing 4..512 voxels. World-aligned toroidal addresses keep
+// retained samples unchanged when a window moves; only entering slabs are regenerated.
+struct ClipField {
+    density: f32, // positive inside; world-voxel scale, not a safe sphere-tracing distance
+    gradient: vec3f,
+    level: u32,
+};
+
+fn clip_contains(p: vec3f, level: u32) -> bool {
+    let info = frame.clip_levels[level];
+    let g = p / f32(info.w) - vec3f(info.xyz);
+    return all(g >= vec3f(2.0)) && all(g < vec3f(61.0));
+}
+
+fn clip_level_field(p: vec3f, level: u32) -> ClipField {
+    let step = f32(frame.clip_levels[level].w);
+    let g = p / step - 0.5;
+    let z = i32(floor(g.z));
+    let uv = p.xy / (step * 64.0);
+    // Hardware bilinear XY, explicit wrapped Z. Layer filtering never crosses into
+    // another clipmap level, including when the toroidal Z origin wraps through zero.
+    let a = textureSampleLevel(clip_samples, clip_sampler, uv, i32(level) * 64 + (z & 63), 0.0);
+    let b = textureSampleLevel(clip_samples, clip_sampler, uv, i32(level) * 64 + ((z + 1) & 63), 0.0);
+    let sample = mix(a, b, fract(g.z));
+    var field: ClipField;
+    field.density = sample.x * step;
+    field.gradient = -sample.yzw;
+    field.level = level;
+    return field;
+}
+
+fn clip_field(p: vec3f) -> ClipField {
+    for (var level = 0u; level < 8u; level++) {
+        if (!clip_contains(p, level)) { continue; }
+        var fine = clip_level_field(p, level);
+        let info = frame.clip_levels[level];
+        // Continuous camera position controls blending; the snapped cache origin only
+        // controls residency. Crossing a slab boundary cannot shift the blend band.
+        let offset = abs((p - frame.cam_pos.xyz) / f32(info.w));
+        let radius = max(max(offset.x, offset.y), offset.z);
+        // Wide overlap, smooth in both position and camera motion. No binary selection
+        // of occupancy masks, screen-space dithering or transparent double surfaces.
+        let blend = smoothstep(18.0, 28.0, radius);
+        if (level < 7u && blend > 0.0 && clip_contains(p, level + 1u)) {
+            let coarse = clip_level_field(p, level + 1u);
+            fine.density = mix(fine.density, coarse.density, blend);
+            fine.gradient = mix(fine.gradient, coarse.gradient, blend);
+        } else if (level == 7u && blend > 0.0) {
+            let radial = p - frame.world.xyz;
+            fine.density = mix(fine.density, surface_height(radial) - length(radial), blend);
+            fine.gradient *= 1.0 - blend;
+        }
+        return fine;
+    }
+    var field: ClipField;
+    let radial = p - frame.world.xyz;
+    field.density = surface_height(radial) - length(radial);
+    field.gradient = vec3f(0.0);
+    field.level = 8u;
+    return field;
+}
+
+// A trilinear field is a convex combination of its corners. All-negative corners
+// prove this entire interpolation cell empty, independently of its stored normals.
+fn clip_cell_empty(p: vec3f, level: u32) -> bool {
+    let step = f32(frame.clip_levels[level].w);
+    let c = vec3i(floor(p / step - 0.5));
+    for (var i = 0u; i < 8u; i++) {
+        let q = c + vec3i(i32(i & 1u), i32((i >> 1u) & 1u), i32(i >> 2u));
+        if (textureLoad(clip_samples, q.xy & vec2i(63), i32(level) * 64 + (q.z & 63), 0).x >= 0.0) { return false; }
+    }
+    return true;
 }
 
 fn request_detail(cell: vec3i, distance: f32) {
@@ -367,17 +446,7 @@ fn pixel_angle() -> f32 {
     return frame.cam_pos.w;
 }
 
-// Render-only level of detail: once a voxel covers less than a pixel, dense bricks are traced
-// with 2³, 4³ or whole 8³ cells (half-filled = solid, see brick_lod in voxel_buffers.rs), so
-// distant terrain is generalized instead of shimmering. `dist` is the distance from the camera.
-fn lod_cell(dist: f32) -> i32 {
-    if (dist >= frame.lod_distances.z) { return 8; }
-    if (dist >= frame.lod_distances.y) { return 4; }
-    if (dist >= frame.lod_distances.x) { return 2; }
-    return 1;
-}
-
-// Hierarchical DDA: chunk (32) -> brick (8) -> LOD cell (1, 2, 4 or 8). `vox` is the current
+// Hierarchical DDA: region (32) -> chunk (8) -> exact voxel (1). `vox` is the current
 // voxel; each level derives its cell from it, so leaving an inner loop resumes the outer one.
 // `t_base` is the camera distance of the ray origin, so secondary rays use the same LOD.
 fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_hidden: bool) -> Hit {
@@ -437,14 +506,55 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     request_detail(vox, t + t_base);
                 }
             }
-            // Coarse 0.4 m silhouette. Fine data is requested by primary hits below.
+            let field = clip_field(ro + rd * t);
+            let level = field.level;
+            if (level >= 3u && level < 7u) {
+                let step = frame.clip_levels[level].w;
+                let point = ro + rd * t;
+                if (field.density < -f32(step) * 0.75 && clip_cell_empty(point, level) && clip_cell_empty(point, level + 1u)) {
+                    // Both levels are empty, so every weight in their overlap is safe.
+                    // Bound by both interpolation cells and the current unedited region
+                    // or macro cell: a cache skip must never jump over explicit edits.
+                    var next_vox = vox;
+                    var next_axis = axis;
+                    let cap_size = select(32, 256, root == PROCEDURAL_FLAG);
+                    var next_t = advance(ro, rd, inv, vox & vec3i(-cap_size), cap_size, &next_vox, &next_axis);
+                    for (var k = 0; k < 2; k++) {
+                        let s = step << u32(k);
+                        let cell = vec3i(floor(point / f32(s) - 0.5)) * s + vec3i(s / 2);
+                        var candidate_vox = vox;
+                        var candidate_axis = axis;
+                        let candidate_t = advance(ro, rd, inv, cell, s, &candidate_vox, &candidate_axis);
+                        if (candidate_t < next_t) { next_t = candidate_t; next_vox = candidate_vox; next_axis = candidate_axis; }
+                    }
+                    if (next_t > t) { t = next_t; vox = next_vox; axis = next_axis; continue; }
+                }
+            }
+            // Reconstruct a continuous isosurface. Bound each interval by its current
+            // region, so a step cannot skip an edited cave or an explicit building.
             let coarse = vox & vec3i(-16);
-            let m = procedural_material(vec3f(coarse) + 8.0);
-            if (m != 0u) {
-                hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 16;
+            let previous_axis = axis;
+            let next_t = min(advance(ro, rd, inv, coarse, 16, &vox, &axis), t_end);
+            let d0 = field.density;
+            let mid_t = (t + next_t) * 0.5;
+            let dm = clip_field(ro + rd * mid_t).density;
+            let d1 = clip_field(ro + rd * next_t).density;
+            if (d0 >= 0.0 || dm >= 0.0 || d1 >= 0.0) {
+                var lo = t;
+                var hi = select(next_t, mid_t, dm >= 0.0);
+                if (d0 >= 0.0) { hi = t; }
+                for (var refine = 0; refine < 8; refine++) {
+                    let middle = (lo + hi) * 0.5;
+                    if (clip_field(ro + rd * middle).density >= 0.0) { hi = middle; }
+                    else { lo = middle; }
+                }
+                hit.hit = true; hit.t = hi; hit.mat = u32(frame.terrain.w);
+                hit.cell = clamp(vec3i(floor(ro + rd * hi)), cc * 32, cc * 32 + vec3i(31));
+                hit.axis = previous_axis; hit.lod = 16;
                 return hit;
             }
-            t = advance(ro, rd, inv, coarse, 16, &vox, &axis);
+            if (next_t >= t_end) { break; }
+            t = next_t;
             continue;
         }
         if ((e & UNIFORM_FLAG) != 0u) {
@@ -454,7 +564,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     t = advance(ro, rd, inv, vox, 1, &vox, &axis);
                     continue;
                 }
-                hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = lod_cell(t + t_base);
+                hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1;
                 return hit;
             }
             t = advance(ro, rd, inv, cc * 32, 32, &vox, &axis);
@@ -475,51 +585,28 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                         continue;
                     }
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis;
-                    hit.lod = select(lod_cell(t + t_base), 8, (e & COARSE_FLAG) != 0u);
+                    hit.lod = select(1, 8, (e & COARSE_FLAG) != 0u);
                     return hit;
                 }
                 t = advance(ro, rd, inv, bc * 8, 8, &vox, &axis);
                 continue;
             }
-            // Dense brick: step through cells of the LOD size for the current distance.
-            let info = brick_lod[be];
-            let dominant = (info.z >> 8u) & 0xFFu;
+            // Explicit surfaces retain exact voxels/materials at every distance.
+            // The clipmaps filter distant density and lighting without replacing these
+            // surfaces with larger cubes (thin walls and cave openings stay present).
             loop {
-                if (t > t_end || steps > max_steps) { break; }
-                if (any((vox >> vec3u(3u)) != bc)) { break; }
+                if (t > t_end || steps > max_steps || any((vox >> vec3u(3u)) != bc)) { break; }
                 steps++;
-                let s = lod_cell(t + t_base);
-                if (s >= 8) {
-                    if (((info.z >> 16u) & 1u) != 0u && stops(dominant, skip_hidden)) {
-                        hit.hit = true; hit.t = t; hit.mat = dominant; hit.cell = vox; hit.axis = axis; hit.lod = 8;
-                        return hit;
-                    }
-                    t = advance(ro, rd, inv, bc * 8, 8, &vox, &axis);
+                let m = brick_voxel(be, vox & vec3i(7));
+                if (m != 0u && is_hidden(vox)) {
+                    t = advance(ro, rd, inv, vox, 1, &vox, &axis);
                     continue;
                 }
-                let local = vox & vec3i(7);
-                var m = 0u;
-                if (s == 1) {
-                    m = brick_voxel(be, local);
-                } else if (s == 2) {
-                    let c = local >> vec3u(1u);
-                    let bit = u32(c.x + c.y * 4 + c.z * 16);
-                    let word = select(info.x, info.y, bit >= 32u);
-                    m = select(0u, dominant, ((word >> (bit & 31u)) & 1u) != 0u);
-                } else {
-                    let c = local >> vec3u(2u);
-                    let bit = u32(c.x + c.y * 2 + c.z * 4);
-                    m = select(0u, dominant, ((info.z >> bit) & 1u) != 0u);
-                }
-                if (m != 0u && s == 1 && is_hidden(vox)) {
-                    m = 0u;
-                }
                 if (stops(m, skip_hidden)) {
-                    hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = s;
+                    hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1;
                     return hit;
                 }
-                // -s is the mask that rounds down to a multiple of s (a power of two).
-                t = advance(ro, rd, inv, vox & vec3i(-s), s, &vox, &axis);
+                t = advance(ro, rd, inv, vox, 1, &vox, &axis);
             }
         }
     }
@@ -531,19 +618,23 @@ fn in_shadow(p: vec3f, t_base: f32) -> bool {
     return trace(p, frame.sun_dir.xyz, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit;
 }
 
-// Fraction of the sun cone visible from `origin`. Taps follow a spiral rotated per pixel
-// (interleaved gradient noise), so the remaining sampling error is fine grain, not bands.
-fn soft_shadow(origin: vec3f, sun: vec3f, t_base: f32, frag: vec2f, taps: i32) -> f32 {
+// Fraction of the sun visible from `p`. Rays are spread over a cone far wider than the real
+// sun: the penumbra grows with the distance to the occluder, so one-voxel steps blur into a
+// gradient while large shadows keep their shape. Taps follow a spiral rotated per pixel
+// (interleaved gradient noise), leaving fine grain instead of bands. Far away voxel-scale
+// detail is averaged out already, so fewer taps are used.
+fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
+    let sun = frame.sun_dir.xyz;
     let tx = normalize(cross(sun, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(sun.y) > 0.9)));
     let ty = cross(sun, tx);
     let rot = 6.2831853 * fract(52.9829189 * fract(dot(frag, vec2f(0.06711056, 0.00583715))));
+    let taps = select(SHADOW_TAPS_NEAR, SHADOW_TAPS_FAR, t_base * pixel_angle() > 0.5);
     var lit = 0.0;
     for (var i = 0; i < taps; i++) {
         let r = sqrt((f32(i) + 0.5) / f32(taps));
         let a = rot + f32(i) * 2.3999632;
         let d = normalize(sun + (tx * cos(a) + ty * sin(a)) * (r * SHADOW_CONE));
-        let sh = trace(origin, d, frame.lod_distances.w, SHADOW_STEPS, t_base, false);
-        lit += select(1.0, 0.0, sh.hit);
+        lit += select(1.0, 0.0, trace(p, d, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit);
     }
     return lit / f32(taps);
 }
@@ -606,9 +697,7 @@ fn sky(rd: vec3f) -> vec3f {
         col += tint * smoothstep(0.32, 0.0, d) * (0.4 + 2.5 * pow(h.z, 6.0));
     }
 
-    let earth = earth_color(rd, sun);
-    col = mix(col, earth.rgb, earth.a) + select(earth.rgb, vec3f(0.0), earth.a > 0.5);
-    // The sun itself is composited after tone mapping (see sun_disk / sun_glare).
+    // Celestial disks are composited independently of the volume shader.
     return col;
 }
 
@@ -694,7 +783,8 @@ fn box_hit(ro: vec3f, inv: vec3f, bmin: vec3f, bmax: vec3f) -> vec2f {
 fn lighting(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
     let sun = frame.sun_dir.xyz;
     let up = normalize(p - frame.world.xyz);
-    let ndl = max(dot(n, sun), 0.0);
+    // Wrapped diffuse: faces edge-on to the sun fade out instead of dropping to bare ambient.
+    let ndl = clamp((dot(n, sun) + TERMINATOR_WRAP) / (1.0 + TERMINATOR_WRAP), 0.0, 1.0);
     let day = smoothstep(-0.15, 0.25, dot(up, sun));
     let hemi = 0.55 + 0.45 * dot(n, up);
     let ambient = vec3f(0.24, 0.25, 0.27) * hemi * day + vec3f(0.02, 0.03, 0.05);

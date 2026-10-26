@@ -20,7 +20,7 @@ use std::time::Instant;
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;
 use vi_core::noise::hash3;
-use vi_core::{MaterialId, MaterialRegistry, AIR};
+use vi_core::{CollisionShape, MaterialId, MaterialRegistry, OrientedBox, AIR};
 use vi_moon::{GravityGenerator, MoonBody, SphereGravity};
 use vi_world::{Brick, Chunk, World, CHUNK_SIZE};
 
@@ -57,7 +57,10 @@ pub struct SimBudget {
 
 impl Default for SimBudget {
     fn default() -> Self {
-        Self { max_bricks: 4096, max_ms: 12.0 }
+        Self {
+            max_bricks: 4096,
+            max_ms: 12.0,
+        }
     }
 }
 
@@ -125,7 +128,14 @@ struct Activity {
 
 impl Activity {
     fn new(tick: u64) -> Self {
-        Self { ttl: [0; 64], mask: 0, last_step: tick, cursor: 0, deviation: Vec3::ZERO, deviation_tick: NEVER }
+        Self {
+            ttl: [0; 64],
+            mask: 0,
+            last_step: tick,
+            cursor: 0,
+            deviation: Vec3::ZERO,
+            deviation_tick: NEVER,
+        }
     }
 
     fn wake(&mut self, mut bricks: u64) {
@@ -199,16 +209,141 @@ impl GranularSim {
 
     /// Advances the automaton by one tick.
     pub fn step(&mut self, world: &mut World) {
-        self.advance(world, None);
+        self.advance(world, None, &[]);
+    }
+
+    /// Advances the automaton while treating the supplied collision shapes as temporary solids.
+    pub fn step_with_obstacles(&mut self, world: &mut World, obstacles: &[CollisionShape]) {
+        self.advance(world, None, obstacles);
     }
 
     /// Advances a bounded amount of work around `focus` (world voxel coordinates).
     /// Deferred bricks keep their sleep timers and receive increasing scheduling priority.
     pub fn step_budgeted(&mut self, world: &mut World, focus: Vec3, budget: SimBudget) {
-        self.advance(world, Some((focus, budget)));
+        self.advance(world, Some((focus, budget)), &[]);
     }
 
-    fn advance(&mut self, world: &mut World, budget: Option<(Vec3, SimBudget)>) {
+    /// Advances a bounded step while treating the supplied collision shapes as temporary solids.
+    pub fn step_budgeted_with_obstacles(
+        &mut self,
+        world: &mut World,
+        focus: Vec3,
+        budget: SimBudget,
+        obstacles: &[CollisionShape],
+    ) {
+        self.advance(world, Some((focus, budget)), obstacles);
+    }
+
+    /// Pushes a bounded number of grains out from beneath the feet after a hard landing.
+    /// Pressure is measured in lunar-gravity multiples; every displaced grain is conserved.
+    pub fn apply_foot_pressure(
+        &self,
+        world: &mut World,
+        feet: &[OrientedBox; 2],
+        obstacles: &[CollisionShape],
+        pressure_g: f32,
+    ) -> u32 {
+        if pressure_g < 0.75 || !pressure_g.is_finite() {
+            return 0;
+        }
+        let count_per_foot = (pressure_g.sqrt() * 2.0).ceil().clamp(1.0, 12.0) as usize;
+        let depth = 1.0 + pressure_g.sqrt().min(3.5) * 2.0;
+        let mut moved = Vec::new();
+
+        for (foot_index, foot) in feet.iter().enumerate() {
+            let press = foot.extended_down(depth);
+            let bounds = press.aabb_half();
+            let lo = (press.center - bounds).floor().as_ivec3();
+            let hi = (press.center + bounds).floor().as_ivec3();
+            let mut candidates = Vec::new();
+            for z in lo.z..=hi.z {
+                for y in lo.y..=hi.y {
+                    for x in lo.x..=hi.x {
+                        let cell = IVec3::new(x, y, z);
+                        let material = world.get(cell);
+                        if !self.props.granular[material as usize] || !press.overlaps_cell(cell) {
+                            continue;
+                        }
+                        let below_foot =
+                            (cell.as_vec3() + Vec3::splat(0.5) - foot.center).dot(foot.axes[1]);
+                        if below_foot < -foot.half.y - 0.5 {
+                            let priority = hash3(
+                                cell,
+                                self.tick as u32 ^ (foot_index as u32).wrapping_mul(0x9e37_79b9),
+                            );
+                            candidates.push((priority, cell, material));
+                        }
+                    }
+                }
+            }
+            candidates.sort_unstable_by_key(|&(priority, _, _)| priority);
+
+            let mut axes = [
+                (Vec3::X, Vec3::X.abs().dot(foot.axes[1]).abs()),
+                (Vec3::Y, Vec3::Y.abs().dot(foot.axes[1]).abs()),
+                (Vec3::Z, Vec3::Z.abs().dot(foot.axes[1]).abs()),
+            ];
+            axes.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let to_cell = |axis: Vec3| {
+                if axis.x != 0.0 {
+                    IVec3::new(axis.x as i32, 0, 0)
+                } else if axis.y != 0.0 {
+                    IVec3::new(0, axis.y as i32, 0)
+                } else {
+                    IVec3::new(0, 0, axis.z as i32)
+                }
+            };
+            let directions = [
+                to_cell(axes[0].0),
+                to_cell(-axes[0].0),
+                to_cell(axes[1].0),
+                to_cell(-axes[1].0),
+                to_cell(axes[2].0),
+                to_cell(-axes[2].0),
+            ];
+
+            let mut displaced = 0;
+            for (_, from, material) in candidates {
+                if displaced >= count_per_foot {
+                    break;
+                }
+                if world.get(from) != material {
+                    continue;
+                }
+                let destination = directions.into_iter().find_map(|direction| {
+                    let axis = direction.as_vec3().abs();
+                    let clearance = obstacles
+                        .iter()
+                        .map(|shape| shape.support_radius(axis))
+                        .fold(0.0_f32, f32::max);
+                    let stride = clearance.ceil() as i32 + 1;
+                    (stride..=stride + 3).find_map(|distance| {
+                        let to = from + direction * distance;
+                        (world.in_bounds(to)
+                            && world.get(to) == AIR
+                            && !obstacles.iter().any(|shape| shape.overlaps_cell(to)))
+                        .then_some(to)
+                    })
+                });
+                let Some(to) = destination else { continue };
+                if world.set(to, material) && world.set(from, AIR) {
+                    moved.push((from, to, material));
+                    displaced += 1;
+                }
+            }
+        }
+
+        let count = moved.len() as u32;
+        world.record_moves(moved.into_iter());
+        count
+    }
+
+    fn advance(
+        &mut self,
+        world: &mut World,
+        budget: Option<(Vec3, SimBudget)>,
+        obstacles: &[CollisionShape],
+    ) {
         let started = Instant::now();
         for (index, mask) in world.drain_wake_bricks() {
             self.wake(index, mask);
@@ -219,11 +354,16 @@ impl GranularSim {
         self.refresh_deviation(world);
 
         let mut ordered = self.active.clone();
-        let requested_bricks: usize = ordered.iter().map(|i| self.activity[i].mask.count_ones() as usize).sum();
+        let requested_bricks: usize = ordered
+            .iter()
+            .map(|i| self.activity[i].mask.count_ones() as usize)
+            .sum();
         if let Some((focus, _)) = budget {
             let priority = |index: u32| {
-                let center = (world.chunk_coord(index as usize).as_vec3() + Vec3::splat(0.5)) * CHUNK_SIZE as f32;
-                let distance = center.distance_squared(focus) as f64 / (CHUNK_SIZE * CHUNK_SIZE) as f64;
+                let center = (world.chunk_coord(index as usize).as_vec3() + Vec3::splat(0.5))
+                    * CHUNK_SIZE as f32;
+                let distance =
+                    center.distance_squared(focus) as f64 / (CHUNK_SIZE * CHUNK_SIZE) as f64;
                 let age = self.tick.saturating_sub(self.activity[&index].last_step) as f64;
                 distance - age * age
             };
@@ -233,7 +373,11 @@ impl GranularSim {
         for (rank, &index) in ordered.iter().enumerate() {
             let c = world.chunk_coord(index as usize);
             let parity = (c.x & 1) | ((c.y & 1) << 1) | ((c.z & 1) << 2);
-            let rank = if budget.is_some() { rank } else { parity as usize };
+            let rank = if budget.is_some() {
+                rank
+            } else {
+                parity as usize
+            };
             groups[parity as usize].push_back((rank, index));
         }
 
@@ -243,14 +387,26 @@ impl GranularSim {
         let mut trail: Vec<Move> = Vec::new();
         let mut incoming: HashMap<u32, Vec<IVec3>> = HashMap::new();
         let max_ms = budget.map_or(f32::INFINITY, |(_, b)| b.max_ms.max(0.0));
-        let mut remaining = if max_ms > 0.0 { budget.map_or(usize::MAX, |(_, b)| b.max_bricks) } else { 0 };
+        let mut remaining = if max_ms > 0.0 {
+            budget.map_or(usize::MAX, |(_, b)| b.max_bricks)
+        } else {
+            0
+        };
         // Smaller batches keep deadline overshoot bounded while still filling worker threads.
         let batch_chunks = if budget.is_some() { 12 } else { usize::MAX };
         loop {
-            if remaining == 0 || (processed_bricks > 0 && started.elapsed().as_secs_f32() * 1000.0 >= max_ms) {
+            if remaining == 0
+                || (processed_bricks > 0 && started.elapsed().as_secs_f32() * 1000.0 >= max_ms)
+            {
                 break;
             }
-            let Some(group) = groups.iter_mut().filter(|g| !g.is_empty()).min_by_key(|g| g[0].0) else { break };
+            let Some(group) = groups
+                .iter_mut()
+                .filter(|g| !g.is_empty())
+                .min_by_key(|g| g[0].0)
+            else {
+                break;
+            };
             let mut taken = Vec::new();
             for _ in 0..batch_chunks.min(group.len()) {
                 if remaining == 0 {
@@ -263,18 +419,27 @@ impl GranularSim {
                 remaining -= count;
                 processed_bricks += count;
                 activity.last_step = self.tick;
-                taken.push((i, mask, world.take_chunk(i as usize), incoming.remove(&i).unwrap_or_default()));
+                taken.push((
+                    i,
+                    mask,
+                    world.take_chunk(i as usize),
+                    incoming.remove(&i).unwrap_or_default(),
+                ));
             }
             let world_ref: &World = world;
             let outcomes: Vec<Outcome> = taken
                 .par_iter_mut()
-                .map(|(index, mask, chunk, moved)| self.simulate_chunk(world_ref, *index as usize, *mask, chunk, moved))
+                .map(|(index, mask, chunk, moved)| {
+                    self.simulate_chunk(world_ref, *index as usize, *mask, chunk, moved, obstacles)
+                })
                 .collect();
 
             for ((index, mask, chunk, _), outcome) in taken.into_iter().zip(outcomes) {
                 world.put_chunk(index as usize, chunk);
                 world.mark_dirty(index as usize, outcome.dirty);
-                if outcome.dirty != 0 { world.mark_modified(index as usize); }
+                if outcome.dirty != 0 {
+                    world.mark_modified(index as usize);
+                }
                 total_moves += outcome.moves as u64;
                 let activity = self.activity.get_mut(&index).expect("processed chunk");
                 for b in 0..64 {
@@ -312,8 +477,13 @@ impl GranularSim {
                         world.set(mv.to, mv.material);
                         world.set(mv.from, mv.displaced);
                         trail.push(mv);
-                        let to_index = world.chunk_index(World::chunk_of(mv.to)).expect("move in bounds") as u32;
-                        incoming.entry(to_index).or_default().push(mv.to & IVec3::splat(CHUNK_SIZE - 1));
+                        let to_index = world
+                            .chunk_index(World::chunk_of(mv.to))
+                            .expect("move in bounds") as u32;
+                        incoming
+                            .entry(to_index)
+                            .or_default()
+                            .push(mv.to & IVec3::splat(CHUNK_SIZE - 1));
                     } else {
                         total_moves -= 1;
                     }
@@ -331,7 +501,11 @@ impl GranularSim {
         }
         self.activity.retain(|_, a| a.mask != 0);
         self.active.retain(|i| self.activity.contains_key(i));
-        let active_bricks = self.activity.values().map(|a| a.mask.count_ones() as usize).sum();
+        let active_bricks = self
+            .activity
+            .values()
+            .map(|a| a.mask.count_ones() as usize)
+            .sum();
         let deferred_bricks = requested_bricks.saturating_sub(processed_bricks);
 
         self.tick += 1;
@@ -362,7 +536,10 @@ impl GranularSim {
             return;
         }
         let body = world.body();
-        let fresh: Vec<Vec3> = stale.par_iter().map(|&i| body.deviation_at(chunk_center(world, i as usize))).collect();
+        let fresh: Vec<Vec3> = stale
+            .par_iter()
+            .map(|&i| body.deviation_at(chunk_center(world, i as usize)))
+            .collect();
         for (i, v) in stale.into_iter().zip(fresh) {
             let activity = self.activity.get_mut(&i).expect("active chunk");
             activity.deviation = v;
@@ -370,7 +547,15 @@ impl GranularSim {
         }
     }
 
-    fn simulate_chunk(&self, world: &World, index: usize, mask: u64, chunk: &mut Chunk, incoming: &[IVec3]) -> Outcome {
+    fn simulate_chunk(
+        &self,
+        world: &World,
+        index: usize,
+        mask: u64,
+        chunk: &mut Chunk,
+        incoming: &[IVec3],
+        obstacles: &[CollisionShape],
+    ) -> Outcome {
         let mut out = Outcome::default();
         match chunk {
             Chunk::Procedural | Chunk::Coarse(_) => return out,
@@ -381,12 +566,21 @@ impl GranularSim {
         let origin = coord * CHUNK_SIZE;
         let center = world.center();
         let body = world.body();
-        let deviation = self.activity.get(&(index as u32)).map_or(Vec3::ZERO, |a| a.deviation);
+        let deviation = self
+            .activity
+            .get(&(index as u32))
+            .map_or(Vec3::ZERO, |a| a.deviation);
         let here = origin.as_vec3() + Vec3::splat(CHUNK_SIZE as f32 * 0.5);
-        let generators: Vec<GravityGenerator> =
-            body.generators().iter().filter(|gen| gen.reaches(here, CHUNK_REACH)).copied().collect();
+        let generators: Vec<GravityGenerator> = body
+            .generators()
+            .iter()
+            .filter(|gen| gen.reaches(here, CHUNK_REACH))
+            .copied()
+            .collect();
         // Cells nearest the centre of attraction move first, so the order follows chunk gravity.
-        let g = self.sphere.at(center, here) + deviation + generators.iter().map(|gen| gen.accel(here)).sum::<Vec3>();
+        let g = self.sphere.at(center, here)
+            + deviation
+            + generators.iter().map(|gen| gen.accel(here)).sum::<Vec3>();
 
         // Process cells nearest to the moon centre first so falling columns move together.
         let order = |axis_g: f32| -> [i32; BRICKS_PER_AXIS as usize] {
@@ -399,8 +593,16 @@ impl GranularSim {
         let bx_order = order(g.x);
         let by_order = order(g.y);
         let bz_order = order(g.z);
-        let step = IVec3::new(if g.x < 0.0 { 1 } else { -1 }, if g.y < 0.0 { 1 } else { -1 }, if g.z < 0.0 { 1 } else { -1 });
-        let start = IVec3::select(step.cmpgt(IVec3::ZERO), IVec3::ZERO, IVec3::splat(BRICK - 1));
+        let step = IVec3::new(
+            if g.x < 0.0 { 1 } else { -1 },
+            if g.y < 0.0 { 1 } else { -1 },
+            if g.z < 0.0 { 1 } else { -1 },
+        );
+        let start = IVec3::select(
+            step.cmpgt(IVec3::ZERO),
+            IVec3::ZERO,
+            IVec3::splat(BRICK - 1),
+        );
 
         let mut ctx = ChunkCtx {
             sim: self,
@@ -410,6 +612,7 @@ impl GranularSim {
             center,
             deviation,
             generators,
+            obstacles,
             fall_line: FallLine::new(g),
             moved: [0u64; 512],
             pending: FastSet::default(),
@@ -531,6 +734,8 @@ struct ChunkCtx<'a> {
     deviation: Vec3,
     /// Artificial gravity sources that reach this chunk.
     generators: Vec<GravityGenerator>,
+    /// Player collision shapes sampled at the start of this simulation tick.
+    obstacles: &'a [CollisionShape],
     /// Straight-down step pattern for this chunk's gravity.
     fall_line: FallLine,
     /// One bit per chunk voxel: already moved this tick.
@@ -557,13 +762,18 @@ impl ChunkCtx<'_> {
     #[inline]
     fn read(&self, chunk: &Chunk, p: IVec3) -> MaterialId {
         let l = p - self.origin;
-        if inside(l) {
-            return chunk.get(l.x, l.y, l.z).unwrap_or(BLOCKED);
+        let material = if inside(l) {
+            chunk.get(l.x, l.y, l.z).unwrap_or(BLOCKED)
+        } else if !self.world.in_bounds(p) || self.pending.contains(&p) {
+            BLOCKED
+        } else {
+            self.world.get(p)
+        };
+        if material == AIR && self.obstacles.iter().any(|shape| shape.overlaps_cell(p)) {
+            BLOCKED
+        } else {
+            material
         }
-        if !self.world.in_bounds(p) || self.pending.contains(&p) {
-            return BLOCKED;
-        }
-        self.world.get(p)
     }
 
     #[inline]
@@ -583,7 +793,11 @@ impl ChunkCtx<'_> {
     fn touch(&mut self, l: IVec3) {
         let local = l & IVec3::splat(BRICK - 1);
         let lo = IVec3::select(local.cmpeq(IVec3::ZERO), IVec3::NEG_ONE, IVec3::ZERO);
-        let hi = IVec3::select(local.cmpeq(IVec3::splat(BRICK - 1)), IVec3::ONE, IVec3::ZERO);
+        let hi = IVec3::select(
+            local.cmpeq(IVec3::splat(BRICK - 1)),
+            IVec3::ONE,
+            IVec3::ZERO,
+        );
         let brick = IVec3::new(l.x / BRICK, l.y / BRICK, l.z / BRICK);
         for dz in lo.z..=hi.z {
             for dy in lo.y..=hi.y {
@@ -681,7 +895,8 @@ impl ChunkCtx<'_> {
         if flow >= 1.0 {
             return true;
         }
-        let allowed = ((hash3(p, self.sim.tick as u32 ^ 0x9e37_79b9) & 0xffff) as f32) < flow * 65536.0;
+        let allowed =
+            ((hash3(p, self.sim.tick as u32 ^ 0x9e37_79b9) & 0xffff) as f32) < flow * 65536.0;
         if !allowed {
             let l = p - self.origin;
             self.out.pending |= 1u64 << vi_world::chunk::brick_index(l.x, l.y, l.z);
@@ -689,7 +904,14 @@ impl ChunkCtx<'_> {
         allowed
     }
 
-    fn apply(&mut self, chunk: &mut Chunk, from: IVec3, to: IVec3, material: MaterialId, displaced: MaterialId) {
+    fn apply(
+        &mut self,
+        chunk: &mut Chunk,
+        from: IVec3,
+        to: IVec3,
+        material: MaterialId,
+        displaced: MaterialId,
+    ) {
         self.out.moves += 1;
         let lf = from - self.origin;
         let lt = to - self.origin;
@@ -697,17 +919,28 @@ impl ChunkCtx<'_> {
         if inside(lt) {
             chunk.set(lt.x, lt.y, lt.z, material);
             chunk.set(lf.x, lf.y, lf.z, displaced);
-            self.out.trail.push(Move { from, to, material, displaced });
+            self.out.trail.push(Move {
+                from,
+                to,
+                material,
+                displaced,
+            });
             self.mark_moved(lt);
             self.touch(lf);
             self.touch(lt);
             let m = CHUNK_SIZE - 1;
-            if displaced == AIR && (lf.cmpeq(IVec3::ZERO).any() || lf.cmpeq(IVec3::splat(m)).any()) {
+            if displaced == AIR && (lf.cmpeq(IVec3::ZERO).any() || lf.cmpeq(IVec3::splat(m)).any())
+            {
                 self.out.exposed.push(from);
             }
         } else {
             self.pending.insert(to);
-            self.out.deferred.push(Move { from, to, material, displaced });
+            self.out.deferred.push(Move {
+                from,
+                to,
+                material,
+                displaced,
+            });
             self.touch(lf);
         }
     }

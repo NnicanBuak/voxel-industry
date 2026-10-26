@@ -1,0 +1,450 @@
+//! Oriented boxes shared by the player collider and by solids that granular matter must avoid.
+
+use glam::{IVec3, Vec2, Vec3};
+
+/// Box with arbitrary orientation, world voxel coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct OrientedBox {
+    pub center: Vec3,
+    /// Orthonormal axes; `half[k]` is the half extent along `axes[k]`.
+    pub axes: [Vec3; 3],
+    pub half: Vec3,
+}
+
+impl OrientedBox {
+    /// Half extents of the smallest world-axis box around this one.
+    #[inline]
+    pub fn aabb_half(&self) -> Vec3 {
+        self.axes[0].abs() * self.half.x
+            + self.axes[1].abs() * self.half.y
+            + self.axes[2].abs() * self.half.z
+    }
+
+    /// Whether a block of `size`³ voxels with minimum corner `min` is touched by the box.
+    ///
+    /// Separating axes: the three world axes and the three box axes. The nine edge-edge axes are
+    /// skipped, so near an edge the test may report a touch up to ~0.3 voxel early. It never
+    /// misses a real overlap, which is what colliders and obstacles need.
+    #[inline]
+    pub fn overlaps_block(&self, min: IVec3, size: i32) -> bool {
+        let h = size as f32 * 0.5;
+        let d = min.as_vec3() + Vec3::splat(h) - self.center;
+        if d.abs().cmpge(self.aabb_half() + Vec3::splat(h)).any() {
+            return false;
+        }
+        for k in 0..3 {
+            let a = self.axes[k];
+            if d.dot(a).abs() >= self.half[k] + h * (a.x.abs() + a.y.abs() + a.z.abs()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Minimum translation that moves this box out of an axis-aligned voxel block.
+    ///
+    /// Uses all 15 separating axes, so unlike [`Self::overlaps_block`] the returned direction
+    /// does not rely on the conservative edge approximation.
+    #[inline]
+    pub fn separation_from_block(&self, min: IVec3, size: i32) -> Option<Vec3> {
+        let h = size as f32 * 0.5;
+        let block_center = min.as_vec3() + Vec3::splat(h);
+        let delta = self.center - block_center;
+        let world_axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        let mut least = f32::INFINITY;
+        let mut correction = Vec3::ZERO;
+
+        let mut test_axis = |axis: Vec3| -> bool {
+            let length_squared = axis.length_squared();
+            if length_squared < 1e-10 {
+                return true;
+            }
+            let axis = axis / length_squared.sqrt();
+            let box_radius = self.half.x * axis.dot(self.axes[0]).abs()
+                + self.half.y * axis.dot(self.axes[1]).abs()
+                + self.half.z * axis.dot(self.axes[2]).abs();
+            let block_radius = h * (axis.x.abs() + axis.y.abs() + axis.z.abs());
+            let signed_distance = delta.dot(axis);
+            let penetration = box_radius + block_radius - signed_distance.abs();
+            if penetration <= 0.0 {
+                return false;
+            }
+            if penetration < least {
+                least = penetration;
+                correction = axis
+                    * if signed_distance >= 0.0 {
+                        penetration
+                    } else {
+                        -penetration
+                    };
+            }
+            true
+        };
+
+        for axis in world_axes {
+            if !test_axis(axis) {
+                return None;
+            }
+        }
+        for axis in self.axes {
+            if !test_axis(axis) {
+                return None;
+            }
+        }
+        for box_axis in self.axes {
+            for world_axis in world_axes {
+                if !test_axis(box_axis.cross(world_axis)) {
+                    return None;
+                }
+            }
+        }
+        Some(correction)
+    }
+
+    /// Single-voxel form of [`Self::overlaps_block`].
+    #[inline]
+    pub fn overlaps_cell(&self, cell: IVec3) -> bool {
+        self.overlaps_block(cell, 1)
+    }
+
+    /// Same box grown by `by` voxels on every side.
+    pub fn inflated(&self, by: f32) -> Self {
+        Self {
+            half: self.half + Vec3::splat(by),
+            ..*self
+        }
+    }
+
+    /// Extends the box along `-axes[1]` (its local down) by `by` voxels.
+    pub fn extended_down(&self, by: f32) -> Self {
+        Self {
+            center: self.center - self.axes[1] * (by * 0.5),
+            half: Vec3::new(self.half.x, self.half.y + by * 0.5, self.half.z),
+            ..*self
+        }
+    }
+}
+
+/// Finite cylinder with an arbitrary axis, in world voxel coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct OrientedCylinder {
+    pub center: Vec3,
+    pub axis: Vec3,
+    pub radius: f32,
+    pub half_height: f32,
+}
+
+impl OrientedCylinder {
+    /// Half extents of the cylinder's world-axis-aligned bounds.
+    #[inline]
+    pub fn aabb_half(&self) -> Vec3 {
+        let axis = self.axis.normalize_or_zero();
+        let radial = (Vec3::ONE - axis * axis).max(Vec3::ZERO);
+        let radial = Vec3::new(radial.x.sqrt(), radial.y.sqrt(), radial.z.sqrt());
+        axis.abs() * self.half_height + radial * self.radius
+    }
+
+    /// Minimum translation that separates this cylinder from an axis-aligned voxel block.
+    ///
+    /// The block is clipped to the cylinder's axial slab, then projected onto the plane normal
+    /// to the cylinder axis. A disk/polygon distance test handles the circular side wall, while
+    /// the axial intervals handle the flat caps.
+    #[inline]
+    pub fn separation_from_block(&self, min: IVec3, size: i32) -> Option<Vec3> {
+        let axis = self.axis.normalize_or_zero();
+        if axis.length_squared() < 0.99 || self.radius <= 0.0 || self.half_height <= 0.0 {
+            return None;
+        }
+        let size = size as f32;
+        let block_min = min.as_vec3();
+        let block_center = block_min + Vec3::splat(size * 0.5);
+        let block_half = size * 0.5;
+        let delta = block_center - self.center;
+        let axial_distance = delta.dot(axis);
+        let block_axial_half = block_half * axis.abs().element_sum();
+        let axial_penetration = self.half_height + block_axial_half - axial_distance.abs();
+        if axial_penetration <= 0.0 {
+            return None;
+        }
+
+        let corners = std::array::from_fn::<_, 8, _>(|i| {
+            block_min
+                + Vec3::new(
+                    if i & 1 == 0 { 0.0 } else { size },
+                    if i & 2 == 0 { 0.0 } else { size },
+                    if i & 4 == 0 { 0.0 } else { size },
+                )
+        });
+        let basis_x = axis.any_orthonormal_vector().normalize();
+        let basis_y = axis.cross(basis_x).normalize();
+        let mut projected = Vec::with_capacity(32);
+        let half_height = self.half_height;
+
+        let mut add_projected = |point: Vec3| {
+            let relative = point - self.center;
+            projected.push(Vec2::new(relative.dot(basis_x), relative.dot(basis_y)));
+        };
+        for &corner in &corners {
+            let axial = (corner - self.center).dot(axis);
+            if axial >= -half_height && axial <= half_height {
+                add_projected(corner);
+            }
+        }
+        for i in 0..8 {
+            for bit in [1, 2, 4] {
+                let j = i ^ bit;
+                if j <= i {
+                    continue;
+                }
+                let a = corners[i];
+                let b = corners[j];
+                let axial_a = (a - self.center).dot(axis);
+                let axial_b = (b - self.center).dot(axis);
+                let difference = axial_b - axial_a;
+                if difference.abs() < 1e-8 {
+                    continue;
+                }
+                for plane in [-half_height, half_height] {
+                    let t = (plane - axial_a) / difference;
+                    if (0.0..=1.0).contains(&t) {
+                        add_projected(a.lerp(b, t));
+                    }
+                }
+            }
+        }
+
+        let hull = convex_hull_2d(projected);
+        let horizontal = disk_polygon_separation(&hull, self.radius)?;
+        let horizontal_correction = basis_x * horizontal.x + basis_y * horizontal.y;
+        let axial_sign = if axial_distance >= 0.0 { 1.0 } else { -1.0 };
+        let vertical_correction = axis * axial_sign * axial_penetration;
+        if vertical_correction.length_squared() < horizontal_correction.length_squared() {
+            Some(vertical_correction)
+        } else {
+            Some(horizontal_correction)
+        }
+    }
+
+    #[inline]
+    pub fn overlaps_cell(&self, cell: IVec3) -> bool {
+        self.separation_from_block(cell, 1).is_some()
+    }
+}
+
+/// A player or world obstacle with a box or cylindrical collision boundary.
+#[derive(Clone, Copy, Debug)]
+pub enum CollisionShape {
+    Box(OrientedBox),
+    Cylinder(OrientedCylinder),
+}
+
+impl CollisionShape {
+    #[inline]
+    pub fn center(self) -> Vec3 {
+        match self {
+            Self::Box(shape) => shape.center,
+            Self::Cylinder(shape) => shape.center,
+        }
+    }
+
+    #[inline]
+    pub fn aabb_half(self) -> Vec3 {
+        match self {
+            Self::Box(shape) => shape.aabb_half(),
+            Self::Cylinder(shape) => shape.aabb_half(),
+        }
+    }
+
+    /// Support radius of the shape along a normalized world-space direction.
+    #[inline]
+    pub fn support_radius(self, direction: Vec3) -> f32 {
+        match self {
+            Self::Box(shape) => (0..3)
+                .map(|axis| shape.half[axis] * direction.dot(shape.axes[axis]).abs())
+                .sum(),
+            Self::Cylinder(shape) => {
+                let axis = shape.axis.normalize_or_zero();
+                let axial = direction.dot(axis);
+                shape.half_height * axial.abs()
+                    + shape.radius * (1.0 - axial * axial).max(0.0).sqrt()
+            }
+        }
+    }
+
+    #[inline]
+    pub fn separation_from_block(self, cell: IVec3, size: i32) -> Option<Vec3> {
+        match self {
+            Self::Box(shape) => shape.separation_from_block(cell, size),
+            Self::Cylinder(shape) => shape.separation_from_block(cell, size),
+        }
+    }
+
+    #[inline]
+    pub fn overlaps_cell(self, cell: IVec3) -> bool {
+        self.separation_from_block(cell, 1).is_some()
+    }
+}
+
+fn cross_2d(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+fn convex_hull_2d(mut points: Vec<Vec2>) -> Vec<Vec2> {
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+    points.dedup_by(|a, b| (*a - *b).length_squared() < 1e-10);
+    if points.len() <= 2 {
+        return points;
+    }
+
+    let mut lower = Vec::with_capacity(points.len());
+    for point in points.iter().copied() {
+        while lower.len() >= 2 {
+            let n = lower.len();
+            if cross_2d(lower[n - 1] - lower[n - 2], point - lower[n - 1]) > 1e-7 {
+                break;
+            }
+            lower.pop();
+        }
+        lower.push(point);
+    }
+    let mut upper = Vec::with_capacity(points.len());
+    for point in points.into_iter().rev() {
+        while upper.len() >= 2 {
+            let n = upper.len();
+            if cross_2d(upper[n - 1] - upper[n - 2], point - upper[n - 1]) > 1e-7 {
+                break;
+            }
+            upper.pop();
+        }
+        upper.push(point);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+fn closest_on_segment(point: Vec2, a: Vec2, b: Vec2) -> Vec2 {
+    let edge = b - a;
+    let t = ((point - a).dot(edge) / edge.length_squared().max(1e-12)).clamp(0.0, 1.0);
+    a + edge * t
+}
+
+fn disk_polygon_separation(hull: &[Vec2], radius: f32) -> Option<Vec2> {
+    if hull.is_empty() {
+        return None;
+    }
+    let origin = Vec2::ZERO;
+    let inside = hull.len() >= 3
+        && (0..hull.len()).all(|i| {
+            let a = hull[i];
+            let b = hull[(i + 1) % hull.len()];
+            cross_2d(b - a, origin - a) >= -1e-6
+        });
+
+    if inside {
+        let mut nearest_distance = f32::INFINITY;
+        let mut outward = Vec2::X;
+        for i in 0..hull.len() {
+            let a = hull[i];
+            let b = hull[(i + 1) % hull.len()];
+            let edge = b - a;
+            let length = edge.length();
+            if length <= 1e-8 {
+                continue;
+            }
+            let distance = cross_2d(edge, origin - a).max(0.0) / length;
+            if distance < nearest_distance {
+                nearest_distance = distance;
+                outward = Vec2::new(edge.y, -edge.x) / length;
+            }
+        }
+        return Some(outward * (radius + nearest_distance));
+    }
+
+    let mut closest = hull[0];
+    let mut distance_squared = closest.length_squared();
+    let edges = if hull.len() == 1 { 0 } else { hull.len() };
+    for i in 0..edges {
+        let a = hull[i];
+        let b = hull[(i + 1) % hull.len()];
+        let candidate = closest_on_segment(origin, a, b);
+        let candidate_distance_squared = candidate.length_squared();
+        if candidate_distance_squared < distance_squared {
+            closest = candidate;
+            distance_squared = candidate_distance_squared;
+        }
+    }
+    let distance = distance_squared.sqrt();
+    if distance >= radius {
+        return None;
+    }
+    let direction = if distance > 1e-8 {
+        -closest / distance
+    } else if hull.len() >= 2 {
+        let edge = hull[1] - hull[0];
+        Vec2::new(edge.y, -edge.x).normalize_or_zero()
+    } else {
+        Vec2::X
+    };
+    Some(direction * (radius - distance))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn upright(center: Vec3, half: Vec3) -> OrientedBox {
+        OrientedBox {
+            center,
+            axes: [Vec3::X, Vec3::Y, Vec3::Z],
+            half,
+        }
+    }
+
+    #[test]
+    fn touching_faces_do_not_overlap_but_penetration_does() {
+        let b = upright(Vec3::new(10.0, 10.0, 10.0), Vec3::new(2.0, 3.0, 2.0));
+        assert!(
+            !b.overlaps_cell(IVec3::new(10, 13, 10)),
+            "cell resting on the top face"
+        );
+        assert!(b.overlaps_cell(IVec3::new(10, 12, 10)));
+        assert!(
+            !b.overlaps_cell(IVec3::new(12, 10, 10)),
+            "cell touching the +x face"
+        );
+    }
+
+    #[test]
+    fn rotated_box_uses_its_own_axes() {
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let b = OrientedBox {
+            center: Vec3::splat(20.0),
+            axes: [Vec3::new(s, 0.0, s), Vec3::Y, Vec3::new(-s, 0.0, s)],
+            half: Vec3::new(8.0, 2.0, 0.5),
+        };
+        // Far along the long axis (the x=z diagonal) is inside; the same distance across it is not.
+        assert!(b.overlaps_cell(IVec3::new(24, 20, 24)));
+        assert!(!b.overlaps_cell(IVec3::new(24, 20, 16)));
+    }
+
+    #[test]
+    fn extended_down_only_grows_below() {
+        let b = upright(Vec3::new(5.0, 5.0, 5.0), Vec3::new(1.0, 2.0, 1.0)).extended_down(4.0);
+        assert_eq!(b.center.y, 3.0);
+        assert_eq!(b.half.y, 4.0);
+        assert_eq!(b.center.y + b.half.y, 7.0, "top face stays put");
+    }
+
+    #[test]
+    fn separation_from_block_pushes_out_by_smallest_penetration() {
+        let b = upright(Vec3::new(10.0, 12.0, 10.0), Vec3::new(2.0, 2.0, 2.0));
+        let correction = b.separation_from_block(IVec3::new(9, 10, 9), 1).unwrap();
+        assert!(correction.y > 0.0);
+        assert!((correction.y - 1.0).abs() < 1e-5);
+        assert_eq!(correction.x, 0.0);
+        assert_eq!(correction.z, 0.0);
+        assert!(b.separation_from_block(IVec3::new(12, 10, 10), 1).is_none());
+    }
+}
