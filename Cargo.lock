@@ -2755,6 +2755,7 @@ dependencies = [
  "log",
  "pollster",
  "rayon",
+ "serde",
  "vi_core",
  "vi_world",
  "wgpu",

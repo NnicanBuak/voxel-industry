@@ -22,7 +22,7 @@ struct Frame {
     preview_x: vec4f,      // unit box axis xyz, half extent w (voxels)
     preview_y: vec4f,
     preview_z: vec4f,
-    params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow softness
+    params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow softness (-1 off, 0 hard, 1 soft)
     lod_distances: vec4f, // xyz reserved, w shadow reach (world voxels)
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
@@ -882,6 +882,10 @@ fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
     let sun = frame.sun_dir.xyz;
     // The user selects shadow softness independently of resolution and progressive mode.
     let softness = frame.params.w;
+    // Shadows off: no sun rays at all, the most expensive part of shading a pixel.
+    if (softness < 0.0) {
+        return 1.0;
+    }
     if (softness == 0.0) {
         return select(1.0, 0.0, trace(p, sun, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit);
     }

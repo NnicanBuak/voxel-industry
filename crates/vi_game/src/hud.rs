@@ -177,7 +177,7 @@ fn camera_debug(ui: &mut egui::Ui, game: &Game, grabbed: bool) {
             "Camera position: world voxels\nYaw (local): {yaw:.9} deg\nPitch (local): {pitch:.9} deg\n{camera:#?}\nRender scale: {}\nProgressive block: {}\nShadows: {}\nRay cost view: {}",
             game.graphics.render_scale,
             game.graphics.progressive,
-            crate::graphics::shadow_name(game.graphics.hard_shadows),
+            crate::graphics::shadow_name(game.graphics.shadows),
             game.graphics.ray_cost,
         ));
     }
@@ -242,7 +242,7 @@ pub fn draw(
                     });
                 }
                 ui.label(format!("Render scale: {:.0}%", game.graphics.render_scale * 100.0));
-                ui.label(format!("Shadows: {}", crate::graphics::shadow_name(game.graphics.hard_shadows)));
+                ui.label(format!("Shadows: {}", crate::graphics::shadow_name(game.graphics.shadows)));
                 let progressive = match game.graphics.progressive {
                     2 => "2x2 (one pixel per block per frame)",
                     4 => "4x4 (one pixel per block per frame)",
