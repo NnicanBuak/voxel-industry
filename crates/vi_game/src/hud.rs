@@ -489,15 +489,17 @@ pub fn draw(
             });
     }
 
-    // Crosshair.
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::new("crosshair"),
-    ));
-    let c = ctx.screen_rect().center();
-    let stroke = egui::Stroke::new(1.5, Color32::from_white_alpha(220));
-    painter.line_segment([c - egui::vec2(8.0, 0.0), c + egui::vec2(8.0, 0.0)], stroke);
-    painter.line_segment([c - egui::vec2(0.0, 8.0), c + egui::vec2(0.0, 8.0)], stroke);
+    if grabbed {
+        // Crosshair.
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("crosshair"),
+        ));
+        let c = ctx.screen_rect().center();
+        let stroke = egui::Stroke::new(1.5, Color32::from_white_alpha(220));
+        painter.line_segment([c - egui::vec2(8.0, 0.0), c + egui::vec2(8.0, 0.0)], stroke);
+        painter.line_segment([c - egui::vec2(0.0, 8.0), c + egui::vec2(0.0, 8.0)], stroke);
+    }
 
     actions
 }
