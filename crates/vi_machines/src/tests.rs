@@ -937,12 +937,82 @@ fn belt_carries_the_whole_pile_resting_on_it() {
     for y in 0..tall {
         world.set(base + IVec3::Y * y, sand);
     }
-    let top = base + IVec3::Y * (tall - 1);
+    // The belt steps a cell every other tick: two steps.
     for _ in 0..4 {
         machines.tick(&mut world);
     }
-    assert_eq!(world.get(top), AIR, "the top of the pile stayed behind");
-    assert!((1..8).any(|dz| world.get(top + IVec3::Z * dz) == sand), "the top of the pile was not carried forward");
+    // Every layer rode along by the same two cells: the column moved whole, nothing dropped.
+    for y in 0..tall {
+        let cell = base + IVec3::Y * y;
+        assert_eq!(world.get(cell), AIR, "layer {y} stayed behind");
+        assert_eq!(world.get(cell + IVec3::Z * 2), sand, "layer {y} did not ride with the column");
+    }
+}
+
+#[test]
+fn belt_carries_a_gravity_aligned_pile_on_a_tilted_bed() {
+    for up in [IVec3::Y, IVec3::X, IVec3::new(1, 1, 0)] {
+        let mut world = small_world(640);
+        let sand = world.materials().require("anorthosite_sand").unwrap();
+        let rubble = world.materials().require("regolith").unwrap();
+        let mut machines = system(&world);
+        let direction = up.as_vec3().normalize();
+        let origin = (world.center() + direction * (world.generator().surface_radius(direction) + vox(2.0))).floor() + Vec3::splat(0.5);
+        // Roll the bed away from gravity while keeping its travel along world +Z.
+        let rotation = basis_rotation(direction, Vec3::Z) * Quat::from_rotation_z(10f32.to_radians());
+        let (built, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, rotation, IVec3::Z, 3));
+        assert_eq!((built.len(), refused), (3, None));
+        let mut base = (origin + rotation * Vec3::Y * vox(BELT_HEIGHT_M * 0.5)).floor().as_ivec3();
+        assert_ne!(world.get(base), AIR, "fixture must start inside the bed");
+        while world.get(base) != AIR {
+            base += up;
+        }
+        let tall = 6;
+        let material = |layer| if layer % 2 == 0 { sand } else { rubble };
+        for layer in 0..tall {
+            let cell = base + up * layer;
+            assert_eq!(world.get(cell), AIR, "gravity {up}, layer {layer}: fixture intersects the cage");
+            assert_eq!(world.get(cell + IVec3::Z), AIR, "gravity {up}, layer {layer}: fixture destination intersects the cage");
+            world.set(cell, material(layer));
+        }
+        for _ in 0..2 {
+            machines.tick(&mut world);
+        }
+        for layer in 0..tall {
+            let cell = base + up * layer;
+            assert_eq!(world.get(cell), AIR, "gravity {up}, layer {layer} stayed behind");
+            assert_eq!(world.get(cell + IVec3::Z), material(layer), "gravity {up}, layer {layer} separated from the pile");
+        }
+        let reach = IVec3::splat(20);
+        assert_eq!(count_in_box(&world, base - reach, base + reach, |m| m == sand || m == rubble), tall as usize);
+    }
+}
+
+#[test]
+fn belt_does_not_tear_a_pile_apart_at_an_upper_obstacle() {
+    let mut world = small_world(640);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let stone = world.materials().require("cheese").unwrap();
+    let mut machines = system(&world);
+    let origin = (ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0)).floor() + Vec3::new(0.5, 0.0, 0.5);
+    machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 3));
+    let base = origin.floor().as_ivec3() + IVec3::Y * vox(BELT_HEIGHT_M).round() as i32;
+    let tall = 8;
+    for layer in 0..tall {
+        world.set(base + IVec3::Y * layer, sand);
+    }
+    let obstacle = base + IVec3::Y * (tall - 1) + IVec3::Z;
+    world.set(obstacle, stone);
+    for _ in 0..2 {
+        machines.tick(&mut world);
+    }
+    for layer in 0..tall {
+        assert_eq!(world.get(base + IVec3::Y * layer), sand, "layer {layer} moved out from under the blocked top");
+    }
+    assert_eq!(world.get(base + IVec3::Z), AIR);
+    assert_eq!(world.get(obstacle), stone);
+    let reach = IVec3::splat(12);
+    assert_eq!(count_in_box(&world, base - reach, base + reach, |m| m == sand), tall as usize);
 }
 
 #[test]

@@ -53,6 +53,9 @@ const ELEVATOR_SPEED: f32 = 0.3;
 const OUTPUT_LAYER_M: f32 = 0.15;
 /// Height above a belt block's top over which the belt still carries a resting pile, metres.
 const BELT_CARRY_M: f32 = BLOCK_M;
+/// Voxel layers over the bed searched for grains resting on it; covers belts tilted against
+/// gravity, whose bed is a staircase in the lattice.
+const BELT_BASE_VOXELS: f32 = 3.0;
 /// Thickness of the skirt along an elevator's sides its buckets scoop from, metres.
 const ELEVATOR_SKIRT_M: f32 = 0.1;
 /// Fewest blocks in an elevator: boot, shaft and head.
@@ -504,18 +507,15 @@ enum Function {
         /// Centre cell of the slot in front: an elevator there takes the output directly.
         front: IVec3,
     },
-    /// Cells of the layer resting on the belt with the cells each one is pushed into, ordered
-    /// from the front edge back so one pass moves a whole row of matter forward together.
+    /// Cells just over the bed with the cells each one is pushed into, ordered from the front
+    /// edge back so one pass moves a whole row of matter forward together. A grain resting on
+    /// the bed takes the whole column stacked on it (along gravity) with it.
     /// `moves[i]` belongs to `zone.cells[i]`.
     Conveyor {
         /// Rasterized bed cells and their local centres, cached for surface markings.
         bed: Vec<(IVec3, Vec3)>,
         zone: CellSet,
         moves: Vec<BeltMove>,
-        /// For cells above the block (the carried pile), the cell under them: they move only
-        /// while resting on matter, so sand lying on another belt above is left to that belt.
-        /// `None` inside the block.
-        support: Vec<Option<IVec3>>,
         /// Steps tried, nearest the lane first, by matter whose own steps are blocked; obstacles
         /// are jagged along a belt that is not aligned with the lattice.
         detours: Vec<IVec3>,
@@ -800,6 +800,8 @@ struct Rates {
     bucket_capacity: u32,
     /// Chain travel per tick, metres.
     chain_step_m: f32,
+    /// Tallest column a belt carries, voxels: the block over the bed and the pile above it.
+    belt_column: usize,
 }
 
 /// Voxel moves made by belts this tick, merged per grain so each draws one flight.
@@ -892,6 +894,7 @@ impl MachineSystem {
                 belt_steps: BELT_SPEED / TICK_HZ / voxel_size_m,
                 bucket_capacity: ((BUCKET_M3 / voxel_volume) as u32).max(4),
                 chain_step_m: ELEVATOR_SPEED / TICK_HZ,
+                belt_column: ((BLOCK_M + BELT_CARRY_M) / voxel_size_m).ceil() as usize,
             },
             machines: Vec::new(),
             occupied: Arc::new(Occupancy::default()),
@@ -1099,8 +1102,9 @@ impl MachineSystem {
                 (Function::Drill { bore, port: CellSet::new(port.clone()), front: slot_centre(0.0) }, port)
             }
             MachineKind::Conveyor => {
-                // The pile above the block rides along too, as on a real belt.
-                let zone = x.cells(Vec3::new(-h, BELT_HEIGHT_M, -h), Vec3::new(h, b + BELT_CARRY_M, h), &hull, |l| -l.z);
+                // Only cells just over the bed: the grain resting on the bed carries the column of
+                // matter stacked on it along gravity (see `advance`).
+                let zone = x.cells(Vec3::new(-h, BELT_HEIGHT_M, -h), Vec3::new(h, BELT_HEIGHT_M + BELT_BASE_VOXELS * v, h), &hull, |l| -l.z);
                 let forward = (p.rotation * Vec3::Z).normalize();
                 let right = p.rotation * Vec3::X;
                 let up = p.rotation * Vec3::Y;
@@ -1140,14 +1144,8 @@ impl MachineSystem {
                 ];
                 let pace = forward[course.major].abs();
                 let bed = hull_cells.iter().map(|&cell| (cell, x.to_local(cell.as_vec3() + Vec3::splat(0.5)))).collect();
-                let below = -dominant_axis(up);
-                let support = zone
-                    .iter()
-                    .map(|&cell| (x.to_local(cell.as_vec3() + Vec3::splat(0.5)).y > b).then_some(cell + below))
-                    .collect();
-                // Only the block itself is excavated; the carried pile above is open space.
-                let clear = zone.iter().copied().filter(|c| x.to_local(c.as_vec3() + Vec3::splat(0.5)).y <= b).collect();
-                (Function::Conveyor { bed, zone: CellSet::new(zone), moves, support, detours, pace, walls }, clear)
+                let clear = x.cells(Vec3::new(-h, BELT_HEIGHT_M, -h), Vec3::new(h, b, h), &hull, |l| l.y);
+                (Function::Conveyor { bed, zone: CellSet::new(zone), moves, detours, pace, walls }, clear)
             }
             MachineKind::Elevator => {
                 let head = (blocks - 1) as f32 * b;
@@ -1919,6 +1917,7 @@ impl MachineSystem {
         let mut processed = 0;
         let mut budgeted = 0;
         let mut scratch = Vec::new();
+        let mut column: Vec<(IVec3, MaterialId)> = Vec::new();
         let mut belt_moves = BeltMoves::default();
         let materials = world.materials().clone();
         let granular = |m: MaterialId| materials.is_granular(m);
@@ -2032,17 +2031,20 @@ impl MachineSystem {
                         }
                     }
                 }
-                (State::Conveyor { progress, .. }, Function::Conveyor { zone, moves, support, detours, pace, .. }) => {
+                (State::Conveyor { progress, .. }, Function::Conveyor { zone, moves, detours, pace, .. }) => {
                     *progress += rates.belt_steps * pace;
+                    // Columns stand along gravity, not the belt's own up: on a tilted belt the
+                    // pile still rides as one heap.
+                    let up = dominant_axis(world.up_at(machine.placement.origin));
                     while *progress >= 1.0 {
                         *progress -= 1.0;
                         zone.matching(world, granular, &mut scratch);
-                        // Decided before anything moves, so a whole column steps together.
-                        scratch.retain(|&i| support[i as usize].is_none_or(|below| granular(world.get(below))));
                         for &i in &scratch {
-                            let from = zone.cells[i as usize];
-                            let m = world.get(from);
-                            if !granular(m) {
+                            let base = zone.cells[i as usize];
+                            // The belt grips the bottom grain of each column; grains above it ride
+                            // along with it. On a staircase bed that grain may rest on a
+                            // diagonal step rather than straight on the bed.
+                            if !granular(world.get(base)) || granular(world.get(base - up)) {
                                 continue;
                             }
                             let step = moves[i as usize];
@@ -2062,12 +2064,32 @@ impl MachineSystem {
                             // Matter queueing behind matter just waits; only a wall or the bed
                             // in the way sends it around.
                             if target.is_none() && walled {
-                                target = detours.iter().map(|&n| from + n).find(|&c| world.get(c) == AIR);
+                                target = detours.iter().map(|&n| base + n).find(|&c| world.get(c) == AIR);
                             }
                             let Some(target) = target else { continue };
-                            world.set(target, m);
-                            world.set(from, AIR);
-                            belt_moves.record(from, target, m);
+                            // The whole column on this grain moves by the same step, up to the
+                            // first cell that finds no room; what is above it stays supported.
+                            // A step always has headway along the belt, so it never lands inside
+                            // its own column: one pass decides.
+                            let shift = target - base;
+                            // A step straight along gravity (a belt standing on end) would land in
+                            // its own column; then only the grain itself moves.
+                            let tall = if shift == up || shift == -up { 1 } else { rates.belt_column };
+                            column.clear();
+                            let mut c = base;
+                            while column.len() < tall {
+                                let m = world.get(c);
+                                if !granular(m) || (c != base && world.get(c + shift) != AIR) {
+                                    break;
+                                }
+                                column.push((c, m));
+                                c += up;
+                            }
+                            for &(c, m) in &column {
+                                world.set(c, AIR);
+                                world.set(c + shift, m);
+                                belt_moves.record(c, c + shift, m);
+                            }
                         }
                     }
                 }
