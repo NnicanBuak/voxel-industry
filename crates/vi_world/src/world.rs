@@ -247,6 +247,11 @@ impl World {
         self.generator.radius()
     }
 
+    /// Distance from the moon centre, voxels, that free-moving bodies cannot pass.
+    pub fn boundary_radius(&self) -> f32 {
+        self.body.boundary_radius()
+    }
+
     /// The moon as a physical body: mass ledger, gravity field, spin.
     pub fn body(&self) -> &MoonBody {
         &self.body

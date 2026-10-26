@@ -236,13 +236,20 @@ impl WorldGenPanel {
         }
     }
 
+    /// Starts generating the moon described by the current settings without waiting for the
+    /// panel; used at start-up while a stand-in moon is on screen.
+    pub fn generate_now(&mut self) {
+        self.draft = self.current.clone();
+        self.start_generation();
+    }
+
     fn start_generation(&mut self) {
         let config = self.draft.clone();
         let materials = self.materials.clone();
         let (sender, receiver) = mpsc::channel();
         let job = config.clone();
         let spawned = std::thread::Builder::new().name("world-generation".into()).spawn(move || {
-            let _ = sender.send(Game::new(job, materials));
+            let _ = sender.send(crate::background::run(|| Game::new(job, materials)));
         });
         match spawned {
             Ok(_) => self.generation = Some((receiver, Instant::now(), config)),
@@ -272,7 +279,7 @@ impl WorldGenPanel {
             let color = self.materials.id(&config.regolith.material).map_or([0.5; 3], |m| self.materials.get(m).color);
             let (sender, receiver) = mpsc::channel();
             std::thread::spawn(move || {
-                let _ = sender.send(render_preview(config, color));
+                let _ = sender.send(crate::background::run(|| render_preview(config, color)));
             });
             self.preview_job = Some(receiver);
         }

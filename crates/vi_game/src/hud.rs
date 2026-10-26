@@ -122,7 +122,7 @@ pub fn draw(
     hud: &mut HudState,
     upload: UploadStats,
     grabbed: bool,
-    generating: bool,
+    generating: Option<&str>,
 ) -> HudActions {
     let mut actions = HudActions::default();
     let materials = game.materials.clone();
@@ -159,13 +159,18 @@ pub fn draw(
             if depth > 0.5 {
                 ui.label(format!("Depth {depth:.1} m   [{mode}]"));
             } else {
-                ui.label(format!("Altitude {:.1} m   [{mode}]", -depth));
+                let limit_m = (game.world.boundary_radius() - game.world.radius()) * vi_core::units::WORLD_VOXEL_SIZE_M;
+                if -depth > limit_m * 0.5 {
+                    ui.label(format!("Altitude {:.1} m / {limit_m:.0} m max   [{mode}]", -depth));
+                } else {
+                    ui.label(format!("Altitude {:.1} m   [{mode}]", -depth));
+                }
             }
             if game.paused {
                 ui.label(RichText::new("SIMULATION PAUSED [P]").color(Color32::YELLOW));
             }
-            if generating {
-                ui.label(RichText::new("Generating a new moon… [F2]").color(Color32::from_rgb(150, 220, 150)));
+            if let Some(text) = generating {
+                ui.label(RichText::new(text).color(Color32::from_rgb(150, 220, 150)));
             }
             moon_lines(ui, &game.moon_report());
             ui.separator();

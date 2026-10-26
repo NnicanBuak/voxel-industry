@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+use crate::background;
 use crate::game::{FrameInput, Game, MovementTiming};
 use crate::hud::{self, HudState};
 use crate::tools::Tool;
@@ -32,6 +34,8 @@ pub const DEFAULT_FPS_LIMIT: u32 = 60;
 const RENDER_SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.35];
 /// Poll GPU completion without blocking the window's input queue.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
+/// How often an unfocused window checks on a moon still being generated.
+const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct KeyboardState {
     held: HashMap<KeyCode, Instant>,
@@ -81,9 +85,26 @@ impl KeyboardState {
     }
 }
 
+/// A moon built off the window thread: the game and the renderer that already holds its terrain.
+type Prepared = Result<(Game, VoxelRenderer)>;
+
+/// Moon whose renderer is being built in the background.
+struct Handover {
+    receiver: Receiver<Prepared>,
+    started: Instant,
+}
+
 /// `fps_limit` caps redraws per second; 0 renders as fast as vsync allows.
-pub fn run(mut game: Game, worldgen: WorldGenPanel, fps_limit: u32) -> Result<()> {
-    game.start_background_simulation()?;
+///
+/// With `stand_in` the given game is only a tiny placeholder: the window opens and renders it
+/// at once while the real moon from `worldgen` is generated and uploaded in the background.
+pub fn run(mut game: Game, mut worldgen: WorldGenPanel, fps_limit: u32, stand_in: bool) -> Result<()> {
+    if stand_in {
+        // Started before the window exists, so generation overlaps window and GPU set-up.
+        worldgen.generate_now();
+    } else {
+        game.start_background_simulation()?;
+    }
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let frame_interval = (fps_limit > 0).then(|| Duration::from_secs_f64(1.0 / fps_limit as f64));
@@ -105,6 +126,10 @@ pub fn run(mut game: Game, worldgen: WorldGenPanel, fps_limit: u32) -> Result<()
         hud: HudState::new(),
         worldgen,
         error: None,
+        stand_in,
+        handover: None,
+        started: Instant::now(),
+        first_frame_logged: false,
     };
     event_loop.run_app(&mut app)?;
     match app.error {
@@ -149,6 +174,11 @@ struct App {
     hud: HudState,
     worldgen: WorldGenPanel,
     error: Option<anyhow::Error>,
+    /// The game is a placeholder until the first generated moon arrives.
+    stand_in: bool,
+    handover: Option<Handover>,
+    started: Instant,
+    first_frame_logged: bool,
 }
 
 impl Gfx {
@@ -156,10 +186,19 @@ impl Gfx {
         let attributes = Window::default_attributes()
             .with_title("Voxel Industry")
             .with_inner_size(LogicalSize::new(1600.0, 900.0));
+        let started = Instant::now();
         let window = Arc::new(event_loop.create_window(attributes)?);
+        let created = started.elapsed();
         let instance = game.graphics_backend.instance();
         let surface = instance.create_surface(window.clone())?;
+        let instanced = started.elapsed();
         let gpu = pollster::block_on(Gpu::new(instance, Some(&surface)))?;
+        log::info!(
+            "window {:.0} ms, graphics instance {:.0} ms, device {:.0} ms",
+            created.as_secs_f32() * 1000.0,
+            (instanced - created).as_secs_f32() * 1000.0,
+            (started.elapsed() - instanced).as_secs_f32() * 1000.0
+        );
 
         let caps = surface.get_capabilities(&gpu.adapter);
         let format = caps
@@ -181,7 +220,9 @@ impl Gfx {
         };
         surface.configure(&gpu.device, &config);
 
+        let built = Instant::now();
         let renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
+        log::info!("renderer built in {:.0} ms", built.elapsed().as_secs_f32() * 1000.0);
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
@@ -332,17 +373,67 @@ impl App {
         }
     }
 
-    /// Swaps in a freshly generated moon; the old one's simulation worker stops on drop.
-    fn replace_game(&mut self, mut game: Game) -> Result<()> {
+    /// Passes a freshly generated moon to a background thread that starts its simulation and
+    /// builds its renderer (pipelines, terrain upload, first mesh). All of that is slow, so the
+    /// window keeps drawing the current moon until [`Self::finish_handover`] swaps the result in.
+    fn begin_handover(&mut self, mut game: Game) {
+        let Some(gfx) = &self.gfx else { return };
         game.graphics_backend = self.game.graphics_backend;
         game.sim_budget = self.game.sim_budget;
-        game.start_background_simulation()?;
-        self.game = game;
-        if let Some(gfx) = &mut self.gfx {
-            gfx.renderer = VoxelRenderer::new(&gfx.gpu.device, &gfx.gpu.queue, gfx.config.format, &self.game.world);
+        game.render_scale = self.game.render_scale;
+        let device = gfx.gpu.device.clone();
+        let queue = gfx.gpu.queue.clone();
+        let format = gfx.config.format;
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("moon-handover".into()).spawn(move || {
+            let prepared = background::run(|| {
+                game.start_background_simulation()?;
+                let renderer = VoxelRenderer::new(&device, &queue, format, &game.world);
+                Ok((game, renderer))
+            });
+            let _ = sender.send(prepared);
+        });
+        match spawned {
+            Ok(_) => self.handover = Some(Handover { receiver, started: Instant::now() }),
+            Err(e) => self.error = Some(e.into()),
         }
-        self.reset_frame_input();
-        Ok(())
+    }
+
+    /// Picks up a finished moon and swaps in a prepared one; cheap enough to call every frame.
+    fn poll_background(&mut self) {
+        if let Some(game) = self.worldgen.take_generated() {
+            self.begin_handover(game);
+        }
+        self.finish_handover();
+    }
+
+    /// Swaps in the moon prepared by [`Self::begin_handover`] once it is ready.
+    fn finish_handover(&mut self) {
+        let Some(handover) = &self.handover else { return };
+        let prepared = match handover.receiver.try_recv() {
+            Ok(prepared) => prepared,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("moon preparation stopped unexpectedly")),
+        };
+        let seconds = handover.started.elapsed().as_secs_f32();
+        self.handover = None;
+        match prepared {
+            Ok((game, renderer)) => {
+                if let Some(gfx) = &mut self.gfx {
+                    gfx.renderer = renderer;
+                }
+                // Dropping a game joins its simulation worker; keep that wait off the frame.
+                let old = std::mem::replace(&mut self.game, game);
+                std::thread::spawn(move || drop(old));
+                self.stand_in = false;
+                self.reset_frame_input();
+                log::info!(
+                    "moon on screen {:.0} ms after the window loop started (renderer and upload took {seconds:.2} s in the background)",
+                    self.started.elapsed().as_secs_f32() * 1000.0
+                );
+            }
+            Err(error) => self.error = Some(error),
+        }
     }
 
     fn reset_frame_input(&mut self) {
@@ -413,8 +504,8 @@ impl App {
         let input = FrameInput {
             movement,
             movement_timing: Some(self.keys.movement_timing(now)),
-            primary: self.grabbed && self.primary,
-            secondary: self.grabbed && self.secondary,
+            primary: self.grabbed && self.primary && !self.stand_in,
+            secondary: self.grabbed && self.secondary && !self.stand_in,
         };
         if let Err(error) = self.game.update(dt, &input) {
             self.error = Some(error);
@@ -467,8 +558,15 @@ impl App {
         let hud_state = &mut self.hud;
         let worldgen = &mut self.worldgen;
         let grabbed = self.grabbed;
+        let generating = if !self.stand_in {
+            (worldgen.generating() || self.handover.is_some()).then(|| "Generating a new moon… [F2]".to_string())
+        } else if worldgen.generating() || self.handover.is_some() {
+            Some(format!("Generating the moon… {:.0} s", self.started.elapsed().as_secs_f32()))
+        } else {
+            Some("Moon generation failed, see the generator [F2]".to_string())
+        };
         let output = gfx.egui_ctx.run(raw_input, |ctx| {
-            actions = hud::draw(ctx, game, hud_state, upload, grabbed, worldgen.generating());
+            actions = hud::draw(ctx, game, hud_state, upload, grabbed, generating.as_deref());
             worldgen.draw(ctx);
         });
         gfx.egui_state
@@ -519,6 +617,10 @@ impl App {
         let frame_done = Arc::clone(&gfx.frame_done);
         gfx.gpu.queue.on_submitted_work_done(move || frame_done.store(true, Ordering::Release));
         frame.present();
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            log::info!("first frame presented {:.0} ms after the window loop started", self.started.elapsed().as_secs_f32() * 1000.0);
+        }
 
         if let Some(tool) = actions.select_tool {
             self.game.tools.tool = tool;
@@ -529,12 +631,7 @@ impl App {
         if actions.world_generator {
             self.worldgen.open = !self.worldgen.open;
         }
-        if let Some(game) = self.worldgen.take_generated() {
-            if let Err(error) = self.replace_game(game) {
-                self.error = Some(error);
-                return;
-            }
-        }
+        self.poll_background();
         // Messages are shown once by the HUD; clear so the same text can repeat later.
         self.game.tools.message = None;
     }
@@ -652,7 +749,14 @@ impl ApplicationHandler for App {
         // NOTE: the frame loop also submits simulation ticks, so the world is paused too
         // while the window is in the background.
         if !self.focused {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            // A moon finished while in the background is still swapped in, so it is there on return.
+            self.poll_background();
+            let busy = self.worldgen.generating() || self.handover.is_some();
+            event_loop.set_control_flow(if busy {
+                ControlFlow::WaitUntil(Instant::now() + BACKGROUND_POLL_INTERVAL)
+            } else {
+                ControlFlow::Wait
+            });
             return;
         }
         match gfx.frame_ready() {

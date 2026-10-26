@@ -16,6 +16,11 @@ World settings come from `assets/world.ron`. The in-game world generator (F2) ed
 with sliders, previews the surface, builds a new moon in the background and saves to
 `assets/world.user.ron`, which takes precedence at start-up; delete it to return to the defaults.
 
+The window opens and renders at once on a tiny stand-in moon (HUD: "Generating the moon…").
+The configured moon is generated, meshed and uploaded in the background, on a separate thread
+pool below normal priority with one core left free, and replaces the stand-in when it is ready.
+Runs with `--scenario`, `--pitch`/`--walk` or a capture/benchmark flag still build the moon first.
+
 Select the graphics API with `--backend auto|vulkan|dx12|gl` (`opengl` also works).
 The same wgpu renderer and shaders serve all three native backends; a forced backend
 reports failure rather than silently switching API.

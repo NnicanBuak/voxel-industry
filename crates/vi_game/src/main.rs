@@ -2,6 +2,7 @@
 
 mod app;
 mod args;
+mod background;
 mod build;
 mod game;
 mod headless;
@@ -38,6 +39,10 @@ fn main() -> Result<()> {
         config.radius_voxels = radius;
     }
 
+    if args.opens_before_world() {
+        return open_window_first(&args, files, materials, config);
+    }
+
     let mut game = Game::new(config.clone(), materials.clone())?;
     game.graphics_backend = args.backend;
     game.render_scale = args.render_scale.unwrap_or(1.0);
@@ -67,5 +72,30 @@ fn main() -> Result<()> {
     // the window starts at half resolution unless asked otherwise (F4 cycles it).
     game.render_scale = args.render_scale.unwrap_or(app::DEFAULT_RENDER_SCALE);
     let worldgen = worldgen::WorldGenPanel::new(files, materials, config);
-    app::run(game, worldgen, args.fps_limit.unwrap_or(app::DEFAULT_FPS_LIMIT))
+    app::run(game, worldgen, args.fps_limit.unwrap_or(app::DEFAULT_FPS_LIMIT), false)
+}
+
+/// Radius of the stand-in moon shown while the real one is generated, voxels.
+const STAND_IN_RADIUS_VOXELS: u32 = 128;
+
+/// Opens the window on a tiny stand-in moon and renders at once; the configured moon is
+/// generated and uploaded in the background and replaces the stand-in when ready.
+fn open_window_first(
+    args: &Args,
+    files: worldgen::WorldFiles,
+    materials: Arc<MaterialRegistry>,
+    config: WorldConfig,
+) -> Result<()> {
+    let mut small = config.clone();
+    small.radius_voxels = STAND_IN_RADIUS_VOXELS;
+    small.margin_voxels = STAND_IN_RADIUS_VOXELS;
+    small.heightmap_resolution = None;
+    let mut game = Game::new(small, materials.clone())?;
+    game.graphics_backend = args.backend;
+    game.render_scale = args.render_scale.unwrap_or(app::DEFAULT_RENDER_SCALE);
+    if args.sim_unlimited {
+        game.sim_budget = None;
+    }
+    let worldgen = worldgen::WorldGenPanel::new(files, materials, config);
+    app::run(game, worldgen, args.fps_limit.unwrap_or(app::DEFAULT_FPS_LIMIT), true)
 }

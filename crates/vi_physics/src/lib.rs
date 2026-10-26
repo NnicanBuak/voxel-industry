@@ -278,6 +278,7 @@ impl Player {
 
         if self.noclip {
             self.fly(world, input, dt, heading, right, up);
+            self.confine(world);
             self.eye_offset = 0.0;
             self.landing_pressure_g = 0.0;
             self.foot_contact_mask = 0;
@@ -389,6 +390,7 @@ impl Player {
                 }
             }
         }
+        self.confine(world);
         self.eye_offset *= (-dt / 0.10).exp();
         let horizontal_velocity = self.velocity - up * self.velocity.dot(up);
         let horizontal_speed_m_s = horizontal_velocity.length() / vi_core::units::VOXELS_PER_METRE;
@@ -397,6 +399,21 @@ impl Player {
             self.walk_phase =
                 (self.walk_phase + horizontal_speed_m_s * dt * 2.8) % std::f32::consts::TAU;
         }
+    }
+
+    /// Keeps the player inside the moon's gravity well: at the boundary radius the position is
+    /// pulled back onto the sphere and the outward part of the velocity is dropped.
+    fn confine(&mut self, world: &World) {
+        let centre = world.center();
+        let offset = self.feet - centre;
+        let r = offset.length();
+        let limit = world.boundary_radius();
+        if r <= limit {
+            return;
+        }
+        let radial = offset / r;
+        self.feet = centre + radial * limit;
+        self.velocity -= radial * self.velocity.dot(radial).max(0.0);
     }
 
     /// Free flight. Near the ground W/S follow the view; far from the moon they swing the camera
@@ -716,6 +733,26 @@ mod tests {
         assert!((offset.length() - r0).abs() < r0 * 0.01, "altitude drifted to {}", offset.length());
         assert!((swept - ORBIT_RATE * 2.0).abs() < 0.05, "swept {swept} rad");
         assert!(offset.z > 0.0, "orbited away from the heading");
+    }
+
+    #[test]
+    fn flight_stops_where_gravity_falls_to_a_thousandth() {
+        let world = small_world(640);
+        let limit = world.boundary_radius();
+        let surface_g = world.body().reference_gravity();
+        // The limit sits where the intact moon pulls with 0.1% of its surface gravity.
+        let pull = world.body().sphere_gravity().accel(limit);
+        assert!((pull / surface_g - 0.001).abs() < 1e-4, "pull at limit {pull}");
+
+        let mut player = Player::new(world.center() + Vec3::Y * limit * 0.5, Vec3::Z, PlayerConfig::default());
+        player.noclip = true;
+        player.pitch = -1.5;
+        let climb = PlayerInput { up: 1.0, sprint: true, ..Default::default() };
+        for _ in 0..3000 {
+            player.update(&world, &climb, 1.0 / 60.0);
+        }
+        let r = (player.feet - world.center()).length();
+        assert!((r - limit).abs() < limit * 1e-3, "flew to {r}, limit {limit}");
     }
 
     #[test]

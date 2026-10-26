@@ -14,6 +14,8 @@ const SPHERE_STEP: f32 = 0.5;
 /// Softening of block sources relative to the block edge; keeps the field finite and smooth
 /// inside the block a mass change is recorded in.
 const SOFTENING_BLOCKS: f32 = 0.6;
+/// Pull at the outer limit of free movement, as a fraction of the intact moon's surface gravity.
+pub const BOUNDARY_GRAVITY_FRACTION: f32 = 0.001;
 
 /// Everything needed to create a [`MoonBody`].
 pub struct BodyParams<'a> {
@@ -232,6 +234,16 @@ impl MoonBody {
 
     pub fn center(&self) -> Vec3 {
         self.center
+    }
+
+    /// Distance from the moon centre, voxels, beyond which free-moving bodies may not go: where
+    /// the intact moon's pull drops to [`BOUNDARY_GRAVITY_FRACTION`] of its surface gravity.
+    /// NOTE: derived from the intact mass, not the current one, so mining or generators never
+    /// move the limit and nothing can drift out of the gravity well.
+    pub fn boundary_radius(&self) -> f32 {
+        let gm = self.g_const * self.profile.total_kg();
+        let g_min = self.config.surface_gravity as f64 * BOUNDARY_GRAVITY_FRACTION as f64;
+        ((gm / g_min).sqrt() / self.voxel_m as f64) as f32
     }
 
     pub fn voxel_m(&self) -> f32 {

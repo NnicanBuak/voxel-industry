@@ -60,6 +60,16 @@ pub struct Args {
 const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--fps-limit N (0 = off)]";
 
 impl Args {
+    /// Whether the run ends in the interactive window rather than a capture or benchmark.
+    pub fn opens_window(&self) -> bool {
+        self.screenshot.is_none() && !self.bench_sim && self.bench_frames == 0 && self.bench_render == 0
+    }
+
+    /// Whether the window can open before the moon exists: no scripted setup needs the world.
+    pub fn opens_before_world(&self) -> bool {
+        self.opens_window() && self.scenario.is_none() && self.pitch.is_none() && self.walk <= 0.0
+    }
+
     pub fn parse() -> Result<Self> {
         let mut args = Self {
             screenshot: None,
