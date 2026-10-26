@@ -239,6 +239,7 @@ impl ToolPalette {
 fn held_parts(held: HeldTool) -> Vec<Part> {
     let mut extra: Vec<Part> = Vec::new();
     let model = match held.tool {
+        Tool::Empty => return Vec::new(),
         Tool::HandDrill => DRILL,
         Tool::Vacuum => {
             let top = 0.5 + 4.0 * held.fill.clamp(0.0, 1.0);

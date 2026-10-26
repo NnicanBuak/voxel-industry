@@ -253,6 +253,7 @@ pub fn draw(
                 }
             });
             let hint = match game.tools.tool {
+                Tool::Empty => "Hands are empty: press a slot key to take a tool".to_string(),
                 Tool::HandDrill => "LMB: break rock into rubble".to_string(),
                 Tool::Vacuum => format!(
                     "Hold LMB: suck loose matter   Hold RMB: blow the backpack out   {:.0}% full",

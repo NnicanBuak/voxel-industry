@@ -300,7 +300,8 @@ impl App {
             KeyCode::Digit9,
         ];
         if let Some(i) = digits.iter().position(|&d| d == code) {
-            self.game.tools.tool = Tool::HOTBAR[i];
+            let tool = Tool::HOTBAR[i];
+            self.game.tools.tool = if self.game.tools.tool == tool { Tool::Empty } else { tool };
             return;
         }
         let fine =
@@ -320,6 +321,7 @@ impl App {
         }
         match code {
             KeyCode::Escape => self.set_grab(false),
+            KeyCode::KeyX => self.game.tools.tool = Tool::Empty,
             KeyCode::KeyF if self.grabbed => self.game.press_remove(),
             KeyCode::F7 => self.game.player.noclip = !self.game.player.noclip,
             KeyCode::KeyG => self.game.tools.reset_rotation(),
