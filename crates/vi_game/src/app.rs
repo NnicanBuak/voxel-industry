@@ -605,8 +605,9 @@ impl App {
         );
         gfx.renderer.render_scale = self.game.graphics.render_scale;
         gfx.renderer.progressive = self.game.graphics.progressive;
-        gfx.renderer.hard_shadows = self.game.graphics.hard_shadows;
+        gfx.renderer.shadows = self.game.graphics.shadows;
         gfx.renderer.ray_cost = self.game.graphics.ray_cost;
+        gfx.renderer.raster_near = self.game.graphics.raster_near as f32;
         gfx.renderer.render(
             &gfx.gpu.device,
             &gfx.gpu.queue,

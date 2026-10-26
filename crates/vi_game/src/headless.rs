@@ -21,8 +21,9 @@ pub fn benchmark_render(
     let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
     renderer.render_scale = game.graphics.render_scale;
     renderer.progressive = game.graphics.progressive;
-    renderer.hard_shadows = game.graphics.hard_shadows;
+    renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
+    renderer.raster_near = game.graphics.raster_near as f32;
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
     let upload = renderer.upload_stats();
@@ -86,8 +87,21 @@ pub fn benchmark_render(
         size.0, size.1, renderer.render_scale, frames as f32 / elapsed, percentile(0.5), percentile(0.99), times[times.len() - 1],
         game.machines.count(), game.world.resident_chunks().count(), game.world.flights().len());
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
-        log::info!("GPU passes: clipmaps {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
-            t.clipmaps, t.world, t.objects, t.composite, t.clipmaps + t.world + t.objects + t.composite);
+        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
+            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.composite);
+    }
+    if renderer.raster_near > 0.0 {
+        // The frozen frames reuse one face set; time a fresh build separately.
+        renderer.invalidate_near_raster();
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("near mesh rebuild") });
+        renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, size, &camera, &scene);
+        gpu.queue.submit([encoder.finish()]);
+        let mesh = renderer.read_pass_times(&gpu.device).map_or(0.0, |t| t.mesh);
+        if let Some(s) = renderer.near_raster_stats(&gpu.device, &gpu.queue) {
+            log::info!("near raster: radius {} voxels, {} regions, {} faces in {} pages ({:.1} MiB, {} drawn){}, full mesh build {:.2} ms",
+                renderer.raster_near, s.regions, s.faces, s.pages, s.pages as f64 * 128.0 / (1024.0 * 1024.0), s.drawn_pages,
+                if s.overflow { ", POOL OVERFLOW: traced instead" } else { "" }, mesh);
+        }
     }
     if let Some(path) = path {
         let pixels = vi_render::read_texture_rgba8(&gpu, &texture)?;
@@ -103,8 +117,9 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
     renderer.render_scale = game.graphics.render_scale;
     renderer.progressive = game.graphics.progressive;
-    renderer.hard_shadows = game.graphics.hard_shadows;
+    renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
+    renderer.raster_near = game.graphics.raster_near as f32;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("frame benchmark"),
         size: wgpu::Extent3d {
@@ -124,6 +139,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let warmup = 60;
     let mut times = Vec::with_capacity(frames as usize);
     let mut stages = [0.0f64; 4];
+    let mut meshed = 0u64;
     let mut previous = Instant::now();
     let mut initial_ticks = 0;
     let mut measured = Instant::now();
@@ -166,6 +182,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
             stages[1] += uploaded.duration_since(updated).as_secs_f64() * 1000.0;
             stages[2] += scene_ready.duration_since(uploaded).as_secs_f64() * 1000.0;
             stages[3] += scene_ready.elapsed().as_secs_f64() * 1000.0;
+            meshed += renderer.near_raster_meshed() as u64;
         }
     }
     let elapsed = measured.elapsed().as_secs_f32();
@@ -181,9 +198,12 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     );
     log::info!("frame stages avg: update {:.2} ms, upload {:.2} ms, scene {:.2} ms, encode/GPU wait {:.2} ms",
         stages[0] / frames as f64, stages[1] / frames as f64, stages[2] / frames as f64, stages[3] / frames as f64);
+    if renderer.raster_near > 0.0 {
+        log::info!("near raster: {:.1} regions meshed per frame", meshed as f64 / frames as f64);
+    }
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
-        log::info!("GPU passes: clipmaps {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
-            t.clipmaps, t.world, t.objects, t.composite, t.clipmaps + t.world + t.objects + t.composite);
+        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
+            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.composite);
     }
     Ok(())
 }
@@ -224,8 +244,9 @@ pub fn capture(
     let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
     renderer.render_scale = game.graphics.render_scale;
     renderer.progressive = game.graphics.progressive;
-    renderer.hard_shadows = game.graphics.hard_shadows;
+    renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
+    renderer.raster_near = game.graphics.raster_near as f32;
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
     let stats = renderer.upload_stats();
@@ -310,13 +331,14 @@ pub fn capture(
     );
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
         log::info!(
-            "GPU passes: clipmaps {:.2} ms, world {:.2} ms, objects {:.2} ms ({} boxes), composite {:.2} ms, total {:.2} ms",
+            "GPU passes: clipmaps {:.2} ms, near raster {:.2} ms, world {:.2} ms, objects {:.2} ms ({} boxes), composite {:.2} ms, total {:.2} ms",
             t.clipmaps,
+            t.raster,
             t.world,
             t.objects,
             game.object_instances().len(),
             t.composite,
-            t.clipmaps + t.world + t.objects + t.composite
+            t.clipmaps + t.raster + t.world + t.objects + t.composite
         );
     }
 

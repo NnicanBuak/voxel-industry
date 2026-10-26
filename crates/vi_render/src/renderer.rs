@@ -4,6 +4,7 @@ use vi_core::{MaterialRegistry, MaterialState};
 use vi_world::World;
 
 use crate::clipmaps::{ClipLevel, Clipmaps, CLIP_LEVELS};
+use crate::near_raster::{NearRaster, RasterStats};
 use crate::voxel_buffers::{GpuWorld, UploadStats};
 
 /// Apparent angular radius of the sun disk, radians. Mirrors `SUN_RADIUS` in common.wgsl.
@@ -14,6 +15,8 @@ const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Progressive history: reversed-Z depth (0 = sky) and the view stamp it was traced for.
 const HISTORY_AUX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+/// Near raster pass: index + 1 of the face under each pixel, 0 = none.
+const RASTER_ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 /// View stamps stay exactly representable in the f32 history channel.
 const STAMP_WRAP: u32 = 1 << 20;
 const FEEDBACK_WORDS: usize = 65_536;
@@ -30,13 +33,36 @@ pub struct Camera {
     pub fov_y: f32,
 }
 
+/// Sun shadows of the world, buildings and flying voxels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ShadowMode {
+    /// Several sun rays per pixel spread over a cone, dithered between pixels.
+    #[default]
+    Soft,
+    /// One sun ray per pixel.
+    Hard,
+    /// No sun rays: every surface facing the sun is lit.
+    Off,
+}
+
+impl ShadowMode {
+    /// `frame.params.w` in common.wgsl: 1 soft, 0 hard, -1 off.
+    fn softness(self) -> f32 {
+        match self {
+            Self::Soft => 1.0,
+            Self::Hard => 0.0,
+            Self::Off => -1.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ProgressiveView {
     camera: Camera,
     internal: (u32, u32),
     block: u32,
     debug_flags: u32,
-    hard_shadows: bool,
+    shadows: ShadowMode,
 }
 
 /// History tolerance for camera pose: voxels, and radians (0.1 degree).
@@ -58,7 +84,7 @@ impl ProgressiveView {
             && self.internal == other.internal
             && self.block == other.block
             && self.debug_flags == other.debug_flags
-            && self.hard_shadows == other.hard_shadows
+            && self.shadows == other.shadows
     }
 }
 
@@ -131,7 +157,7 @@ struct FrameUniforms {
     preview_x: [f32; 4],
     preview_y: [f32; 4],
     preview_z: [f32; 4],
-    /// Near plane (voxels), internal/output resolution x and y, shadow softness (0 = hard, 1 = soft).
+    /// Near plane (voxels), internal/output resolution x and y, shadow softness (-1 off, 0 hard, 1 soft).
     params: [f32; 4],
     /// xyz reserved; w shadow reach in world voxels.
     lod_distances: [f32; 4],
@@ -214,9 +240,13 @@ pub struct PassTimes {
     pub world: f32,
     pub objects: f32,
     pub composite: f32,
+    /// Near raster pass (0 when disabled).
+    pub raster: f32,
+    /// Near mesh build of the last frame that rebuilt it.
+    pub mesh: f32,
 }
 
-/// Timestamp queries around the three passes (two per pass).
+/// Timestamp queries around the passes (two per pass).
 struct GpuTimer {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
@@ -225,7 +255,7 @@ struct GpuTimer {
     period: f32,
 }
 
-const TIMESTAMPS: u32 = 8;
+const TIMESTAMPS: u32 = 12;
 
 impl GpuTimer {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
@@ -278,6 +308,9 @@ struct Targets {
     sample_color: wgpu::TextureView,
     sample_aux: wgpu::TextureView,
     merge_group: wgpu::BindGroup,
+    /// Near raster pass output and its reader for the hybrid world pass.
+    raster_ids: wgpu::TextureView,
+    hybrid_group: wgpu::BindGroup,
 }
 
 /// Renders a frame in three passes: the voxel world raymarched into an HDR target with depth,
@@ -290,6 +323,9 @@ pub struct VoxelRenderer {
     world_progressive_pipeline: wgpu::RenderPipeline,
     world_merge_pipeline: wgpu::RenderPipeline,
     world_fill_pipeline: wgpu::RenderPipeline,
+    world_hybrid_pipeline: wgpu::RenderPipeline,
+    raster_pipeline: wgpu::RenderPipeline,
+    near_raster: NearRaster,
     fill_layout: wgpu::BindGroupLayout,
     object_pipeline: wgpu::RenderPipeline,
     object_inside_pipeline: wgpu::RenderPipeline,
@@ -334,10 +370,13 @@ pub struct VoxelRenderer {
     /// Progressive world tracing: block edge 2 or 4 traces one pixel per block each frame;
     /// 1 traces every pixel. A still view converges to the full image after edge² frames.
     pub progressive: u32,
-    /// Use a single sun ray without cone dithering, regardless of resolution or progressive mode.
-    pub hard_shadows: bool,
+    /// Sun shadow quality, regardless of resolution or progressive mode.
+    pub shadows: ShadowMode,
     /// Debug view of primary ray classes and traversal cost instead of the shaded world.
     pub ray_cost: bool,
+    /// Primary hits within this many world voxels are rasterized from 32-bit faces instead
+    /// of traced; 0 traces everything. Progressive mode always traces.
+    pub raster_near: f32,
     progressive_phase: u32,
     progressive_stamp: u32,
     /// Everything that invalidates the history: camera, internal size, mode and debug flags.
@@ -530,7 +569,11 @@ impl VoxelRenderer {
                 ),
             })
         };
-        let world_shader = module("world pass", include_str!("shaders/world.wgsl"));
+        let world_shader = module(
+            "world pass",
+            &format!("{}
+{}", include_str!("shaders/raster.wgsl"), include_str!("shaders/world.wgsl")),
+        );
         let object_shader = module("object pass", include_str!("shaders/objects.wgsl"));
         let particle_shader = module("particle pass", include_str!("shaders/particles.wgsl"));
         let composite_shader = module("composite pass", include_str!("shaders/composite.wgsl"));
@@ -696,6 +739,65 @@ impl VoxelRenderer {
             cache: None,
         });
 
+        let near_raster = NearRaster::new(device, &source_layout, world.materials());
+        let hybrid_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hybrid world layout"),
+            bind_group_layouts: &[&layout, &near_raster.hybrid_layout],
+            push_constant_ranges: &[],
+        });
+        let world_hybrid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hybrid world pass"),
+            layout: Some(&hybrid_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &world_shader,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &world_shader,
+                entry_point: Some("fs_world_hybrid"),
+                targets: &hdr_target,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: depth_state(wgpu::CompareFunction::Always),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let raster_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("near raster layout"),
+            bind_group_layouts: &[&layout, &near_raster.geometry_layout],
+            push_constant_ranges: &[],
+        });
+        let raster_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("near raster pass"),
+            layout: Some(&raster_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &world_shader,
+                entry_point: Some("vs_raster"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &world_shader,
+                entry_point: Some("fs_raster"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: RASTER_ID_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            // vs_raster rejects back faces itself; corner order does not encode the side.
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: depth_state(wgpu::CompareFunction::Greater),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let instance_attributes = wgpu::vertex_attr_array![
             0 => Float32x3,
             1 => Float32,
@@ -822,6 +924,9 @@ impl VoxelRenderer {
             world_progressive_pipeline,
             world_merge_pipeline,
             world_fill_pipeline,
+            world_hybrid_pipeline,
+            raster_pipeline,
+            near_raster,
             fill_layout,
             object_pipeline,
             object_inside_pipeline,
@@ -857,8 +962,9 @@ impl VoxelRenderer {
             world_visible: true,
             render_scale: 1.0,
             progressive: 1,
-            hard_shadows: false,
+            shadows: ShadowMode::Soft,
             ray_cost: false,
+            raster_near: 0.0,
             progressive_phase: 0,
             progressive_stamp: 0,
             progressive_key: None,
@@ -1013,6 +1119,8 @@ impl VoxelRenderer {
         };
         let fill_group = pair_group("progressive history", &history_color, &history_aux);
         let merge_group = pair_group("progressive samples", &sample_color, &sample_aux);
+        let raster_ids = texture("near raster face ids", RASTER_ID_FORMAT, usage);
+        let hybrid_group = self.near_raster.hybrid_group(device, &raster_ids);
         self.targets = Some(Targets {
             size,
             hdr,
@@ -1024,6 +1132,8 @@ impl VoxelRenderer {
             sample_color,
             sample_aux,
             merge_group,
+            raster_ids,
+            hybrid_group,
         });
         // Fresh history textures hold no valid samples.
         self.progressive_key = None;
@@ -1040,7 +1150,7 @@ impl VoxelRenderer {
             self.progressive_key = None;
             return (1, 0, 0);
         }
-        let key = ProgressiveView { camera: *camera, internal, block, debug_flags, hard_shadows: self.hard_shadows };
+        let key = ProgressiveView { camera: *camera, internal, block, debug_flags, shadows: self.shadows };
         if self.progressive_key.is_some_and(|previous| previous.matches(&key)) {
             self.progressive_phase = (self.progressive_phase + 1) % (block * block);
         } else {
@@ -1266,12 +1376,18 @@ impl VoxelRenderer {
         };
         let debug_flags = scene.show_flagged_chunks as u32 | (self.ray_cost as u32) << 1;
         let (block, phase, stamp) = self.progressive_state(camera, internal, debug_flags);
-        self.clipmaps.prepare(
-            queue,
-            camera.position,
-            &std::mem::take(&mut self.gpu_world.changed_regions),
-            self.gpu_world.dims(),
-        );
+        let changed = std::mem::take(&mut self.gpu_world.changed_regions);
+        // The face set is built for the configured radius, so resolution changes do not
+        // rebuild it; hits stop where a pixel spans a voxel, as traced rays do.
+        let raster = self.raster_near > 0.0 && block == 1 && self.world_visible && {
+            let terrain = (self.terrain[0], self.terrain[1]);
+            self.near_raster.prepare(queue, &self.gpu_world, camera.position, self.raster_near, &changed, self.center, terrain)
+        };
+        if !raster {
+            self.near_raster.invalidate();
+        }
+        let raster_radius = if raster { self.raster_near.min(pixel_angle.recip()) } else { 0.0 };
+        self.clipmaps.prepare(queue, camera.position, &changed, self.gpu_world.dims());
         let uniforms = FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             cam_pos: camera.position.extend(pixel_angle).to_array(),
@@ -1307,9 +1423,9 @@ impl VoxelRenderer {
                 NEAR,
                 internal.0 as f32 / size.0.max(1) as f32,
                 internal.1 as f32 / size.1.max(1) as f32,
-                if self.hard_shadows { 0.0 } else { 1.0 },
+                self.shadows.softness(),
             ],
-            lod_distances: [0.0, 0.0, 0.0, 2.0 * self.radius],
+            lod_distances: [raster_radius, 0.0, 0.0, 2.0 * self.radius],
             terrain: self.terrain,
             dims: [
                 self.gpu_world.dims(),
@@ -1332,9 +1448,48 @@ impl VoxelRenderer {
                     end_of_pass_write_index: Some(7),
                 }),
         );
+        if raster {
+            self.near_raster.encode(
+                encoder,
+                &self.source_group,
+                self.timer.as_ref().map(|timer| wgpu::ComputePassTimestampWrites {
+                    query_set: &timer.queries,
+                    beginning_of_pass_write_index: Some(10),
+                    end_of_pass_write_index: Some(11),
+                }),
+            );
+        }
         let targets = self.targets.as_ref().expect("targets created above");
 
         let timer = self.timer.as_ref();
+        if raster {
+            // Its depth only orders faces; the world pass clears it again.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("near raster"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.raster_ids,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: timer.and_then(|t| t.writes(4)),
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.raster_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(1, &self.near_raster.geometry_group, &[]);
+            pass.draw_indirect(&self.near_raster.alloc, 0);
+        }
         if self.world_visible && block > 1 {
             let history = |view, load| {
                 Some(wgpu::RenderPassColorAttachment {
@@ -1391,7 +1546,11 @@ impl VoxelRenderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_pipeline(&self.sky_pipeline);
             pass.draw(0..3, 0..1);
-            if self.world_visible {
+            if raster {
+                pass.set_bind_group(1, &targets.hybrid_group, &[]);
+                pass.set_pipeline(&self.world_hybrid_pipeline);
+                pass.draw(0..3, 0..1);
+            } else if self.world_visible {
                 pass.set_pipeline(&self.world_pipeline);
                 pass.draw(0..3, 0..1);
             }
@@ -1472,7 +1631,24 @@ impl VoxelRenderer {
             world: ms(0),
             objects: ms(1),
             composite: ms(2),
+            raster: ms(4),
+            mesh: ms(5),
         })
+    }
+
+    /// Rebuilds the near faces on the next frame, e.g. to time the mesh build.
+    pub fn invalidate_near_raster(&mut self) {
+        self.near_raster.invalidate();
+    }
+
+    /// Regions meshed for the last rendered frame.
+    pub fn near_raster_meshed(&self) -> u32 {
+        self.near_raster.meshed()
+    }
+
+    /// Blocking readback of the near face pool. Benchmarks only.
+    pub fn near_raster_stats(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<RasterStats> {
+        self.near_raster.stats(device, queue)
     }
 }
 
@@ -1679,7 +1855,7 @@ mod tests {
             internal: (1920, 1080),
             block: 4,
             debug_flags: 0,
-            hard_shadows: false,
+            shadows: ShadowMode::Soft,
         }
     }
 
@@ -1734,7 +1910,7 @@ mod tests {
                 4 => view.internal.0 -= 1,
                 5 => view.block = 2,
                 6 => view.debug_flags = 2,
-                _ => view.hard_shadows = true,
+                _ => view.shadows = ShadowMode::Hard,
             }
             assert!(!reference.matches(&view), "change {change} must invalidate history");
         }
@@ -1801,7 +1977,7 @@ mod tests {
                 assert_eq!(renderer.progressive_stamp, stamp, "unexpected reset at frame {frame}");
                 assert_eq!(renderer.progressive_phase, frame % (block * block));
             }
-            renderer.hard_shadows = !renderer.hard_shadows;
+            renderer.shadows = if renderer.shadows == ShadowMode::Soft { ShadowMode::Hard } else { ShadowMode::Soft };
             draw(&mut renderer, &camera);
             assert_ne!(renderer.progressive_stamp, stamp, "changing shadows must reset history");
             assert_eq!(renderer.progressive_phase, 0);
@@ -1819,6 +1995,87 @@ mod tests {
         }
         let pixels = crate::read_texture_rgba8(&gpu, &texture).unwrap();
         assert!(pixels.chunks_exact(4).any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0));
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; compares rasterized and traced primary hits"]
+    fn near_raster_matches_tracing_after_incremental_edits() {
+        let gpu = pollster::block_on(crate::Gpu::new(
+            crate::GraphicsBackend::Vulkan.instance(), None,
+        )).unwrap();
+        let mut world = vi_world::test_util::small_world(64);
+        let size = 256;
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("near raster regression"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new(
+            &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world,
+        );
+        renderer.sync(&gpu.device, &gpu.queue, &mut world);
+        let scene = SceneParams {
+            sun_dir: Vec3::new(0.4, 1.0, 0.3).normalize(),
+            sun_intensity: 1.0,
+            sun_visibility: 0.0,
+            earth_dir: Vec3::Z,
+            earth_radius: 0.02,
+            highlight: None,
+            preview: None,
+            show_flagged_chunks: false,
+            time: 0.0,
+            tick_alpha: 1.0,
+        };
+        let mut camera = progressive_test_view().camera;
+        camera.position = world.center() + Vec3::new(0.0, 90.0, 40.0);
+        camera.forward = Vec3::new(0.0, -1.0, -0.6).normalize();
+        camera.up = Vec3::Y;
+        let mut frame = |renderer: &mut VoxelRenderer, world: &mut World, radius: f32| {
+            renderer.raster_near = radius;
+            renderer.sync(&gpu.device, &gpu.queue, world);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (size, size), &camera, &scene);
+            gpu.queue.submit([encoder.finish()]);
+            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            crate::read_texture_rgba8(&gpu, &texture).unwrap()
+        };
+        let differing = |a: &[u8], b: &[u8]| {
+            a.chunks_exact(4).zip(b.chunks_exact(4))
+                .filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 16))
+                .count() as f32 / (size * size) as f32
+        };
+        let traced = frame(&mut renderer, &mut world, 0.0);
+        let rasterized = frame(&mut renderer, &mut world, 256.0);
+        let full = renderer.near_raster_stats(&gpu.device, &gpu.queue).unwrap();
+        assert!(full.faces > 0 && !full.overflow, "{full:?}");
+        assert!(differing(&traced, &rasterized) < 0.005, "full build differs from tracing");
+
+        // A raised block and a pit, then an incremental update of the touched regions only.
+        let basalt = world.materials().require("basalt").unwrap();
+        let c = world.center().as_ivec3();
+        for x in -6..6 { for z in -6..6 {
+            for y in 0..90 { if world.get(c + IVec3::new(x + 12, y, z)) == vi_core::AIR { world.set(c + IVec3::new(x + 12, y, z), basalt); break; } }
+            for y in (0..90).rev() { if world.get(c + IVec3::new(x - 12, y, z)) != vi_core::AIR { world.set(c + IVec3::new(x - 12, y, z), vi_core::AIR); world.set(c + IVec3::new(x - 12, y - 1, z), vi_core::AIR); break; } }
+            for y in 0..8 { world.set(c + IVec3::new(x + 12, 66 + y, z), basalt); }
+        } }
+        let edited = frame(&mut renderer, &mut world, 256.0);
+        let meshed = renderer.near_raster_meshed();
+        assert!(meshed > 0 && meshed < full.regions, "{meshed} of {} regions meshed", full.regions);
+        assert!(differing(&rasterized, &edited) > 0.001, "the edit must be visible");
+        let edited_traced = frame(&mut renderer, &mut world, 0.0);
+        assert!(differing(&edited_traced, &edited) < 0.005, "incremental update differs from tracing");
+        // The ray cost view marks rasterized hits teal; without them the comparison is vacuous.
+        renderer.ray_cost = true;
+        let cost = frame(&mut renderer, &mut world, 256.0);
+        let teal = cost.chunks_exact(4).filter(|p| p[0] < 20 && p[1] > 60 && p[2] > 80).count();
+        assert!(teal as f32 > 0.2 * (size * size) as f32, "only {teal} rasterized pixels");
+        println!("near raster: {} regions, {} faces, {teal} rasterized pixels; edit re-meshed {meshed} regions", full.regions, full.faces);
     }
 
     #[test]
