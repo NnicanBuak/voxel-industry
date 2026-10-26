@@ -34,6 +34,17 @@ const SUCTION_M3: f32 = 1.5;
 const DRILL_BUFFER_M3: f32 = 2.0;
 /// Most bore layers a rig clears in one tick, bounding its cost in soft rock.
 const DRILL_LAYERS_PER_TICK: usize = 16;
+/// Speed matter rides the auger up the casing to the spout, m/s. A deep rig keeps its
+/// throughput but takes depth / speed to deliver its first grains.
+const AUGER_LIFT_SPEED: f32 = 1.0;
+/// Auger turns per second while it lifts.
+const AUGER_TURNS_PER_S: f32 = 1.5;
+/// Casing wall band at the edge of the bore, voxels. Tilted off the lattice, a one-voxel wall
+/// leaks sand diagonally (see [`BELT_WALL_VOXELS`]).
+const CASING_WALL_VOXELS: f32 = 1.5;
+/// Spacing of the drawn auger blades and casing rings, metres.
+const AUGER_BLADE_PITCH_M: f32 = 0.125;
+const CASING_RING_PITCH_M: f32 = 0.5;
 /// Elevator chain speed, m/s. Lifts ~0.06 m³/s, about what one [`OUTPUT_LAYER_M`] layer on a
 /// belt carries away at [`BELT_SPEED`].
 const ELEVATOR_SPEED: f32 = 0.3;
@@ -606,7 +617,22 @@ impl Bucket {
 
 #[derive(Clone)]
 enum State {
-    Drill { work: f32, buffer: VecDeque<MaterialId>, depth: usize, front: usize, layer: Vec<IVec3>, status: DrillStatus },
+    Drill {
+        work: f32,
+        /// Matter at the top of the casing waiting for room in the port.
+        buffer: VecDeque<MaterialId>,
+        depth: usize,
+        front: usize,
+        /// Cells of the layer being dug; `true` marks the casing wall band.
+        layer: Vec<(IVec3, bool)>,
+        status: DrillStatus,
+        /// Matter riding the auger, oldest first.
+        lift: VecDeque<LiftBatch>,
+        lift_held: usize,
+        /// Ticks the auger has turned; stops while the top is backed up.
+        clock: u64,
+        turning: bool,
+    },
     /// Fractional belt steps carried over between ticks; side walls (left, right).
     Conveyor { progress: f32, walls: [BeltWall; 2] },
     /// Chain position of bucket 0, metres along [`ChainPath`]; `stalled` while the outlet in
@@ -624,6 +650,15 @@ struct BeltWall {
     closed: bool,
     /// Player's choice overriding the automatic one.
     manual: Option<bool>,
+}
+
+/// Grains of one material dug in one tick from one layer, reaching the top at `arrival`
+/// (auger clock ticks).
+#[derive(Clone, Copy, Debug)]
+struct LiftBatch {
+    arrival: u64,
+    material: MaterialId,
+    count: u32,
 }
 
 /// What a drill rig is doing, for the HUD.
@@ -719,21 +754,29 @@ impl Occupancy {
 /// layer. Precomputing every voxel down to 48 m scales cubically with voxel resolution.
 struct DrillBore {
     transform: Xform,
-    samples: Vec<Vec3>,
+    /// Cross-section samples; `true` for the wall band that becomes casing.
+    samples: Vec<(Vec3, bool)>,
     layers: usize,
 }
 
 impl DrillBore {
-    fn layer(&self, depth: usize, voxel_m: f32) -> Vec<IVec3> {
-        let mut seen = HashSet::new();
+    /// Cells of one layer, each once; a cell hit by any wall sample is wall, so the casing
+    /// stays closed where the layer is off the lattice.
+    fn layer(&self, depth: usize, voxel_m: f32) -> Vec<(IVec3, bool)> {
+        let mut seen: HashMap<IVec3, usize> = HashMap::new();
+        let mut out: Vec<(IVec3, bool)> = Vec::new();
         let y = -(depth as f32 + 0.5) * voxel_m;
-        self.samples
-            .iter()
-            .filter_map(|sample| {
-                let cell = (self.transform.to_world(*sample + Vec3::Y * y)).floor().as_ivec3();
-                seen.insert(cell).then_some(cell)
-            })
-            .collect()
+        for &(sample, wall) in &self.samples {
+            let cell = (self.transform.to_world(sample + Vec3::Y * y)).floor().as_ivec3();
+            match seen.entry(cell) {
+                std::collections::hash_map::Entry::Occupied(e) => out[*e.get()].1 |= wall,
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(out.len());
+                    out.push((cell, wall));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1043,10 +1086,12 @@ impl MachineSystem {
                 // Square bore of the block's footprint, so a row of rigs cuts one trench.
                 let step = v * 0.5;
                 let n = ((h - step * 0.5) / step).floor() as i32;
+                let inner = h - CASING_WALL_VOXELS * v;
                 let mut samples = Vec::new();
                 for iz in -n..=n {
                     for ix in -n..=n {
-                        samples.push(Vec3::new(ix as f32 * step, 0.0, iz as f32 * step));
+                        let s = Vec3::new(ix as f32 * step, 0.0, iz as f32 * step);
+                        samples.push((s, s.x.abs().max(s.z.abs()) > inner));
                     }
                 }
                 let bore = DrillBore { transform: x, samples, layers: (DRILL_MAX_DEPTH_M / v) as usize };
@@ -1271,9 +1316,18 @@ impl MachineSystem {
             bricks.extend(walls.iter().flatten().map(|&c| Occupancy::address(c).0));
         }
         let state = match &layout.function {
-            Function::Drill { .. } => {
-                State::Drill { work: 0.0, buffer: VecDeque::new(), depth: 0, front: 0, layer: Vec::new(), status: DrillStatus::Drilling }
-            }
+            Function::Drill { .. } => State::Drill {
+                work: 0.0,
+                buffer: VecDeque::new(),
+                depth: 0,
+                front: 0,
+                layer: Vec::new(),
+                status: DrillStatus::Drilling,
+                lift: VecDeque::new(),
+                lift_held: 0,
+                clock: 0,
+                turning: false,
+            },
             // A belt steps only every few ticks; spreading the phase over belts keeps those
             // steps from all landing on the same tick (tick p99), at the same throughput.
             Function::Conveyor { .. } => State::Conveyor { progress: (id as f32 * 0.618_034).fract(), walls: [BeltWall::default(); 2] },
@@ -1607,6 +1661,59 @@ impl MachineSystem {
                         });
                     }
                 }
+                (State::Drill { front, lift, clock, turning, .. }, Function::Drill { .. }) if *front > 0 => {
+                    let v = self.rates.voxel_m;
+                    let bottom = -(*front as f32) * v;
+                    // Casing drawn as an open truss so the auger shows; the wall itself is the
+                    // invisible structure band of the shaft.
+                    let t = CASING_WALL_VOXELS * v;
+                    for (sx, sz) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                        let (cx, cz) = (sx * (h - t * 0.5), sz * (h - t * 0.5));
+                        out.push(plain(Vec3::new(cx - t * 0.5, bottom, cz - t * 0.5), Vec3::new(cx + t * 0.5, 0.0, cz + t * 0.5), self.palette.frame));
+                    }
+                    let rings = (-bottom / CASING_RING_PITCH_M) as usize;
+                    for k in 1..=rings {
+                        let y = -(k as f32) * CASING_RING_PITCH_M;
+                        let (lo, hi) = (y - t * 0.5, y + t * 0.5);
+                        out.push(plain(Vec3::new(-h, lo, -h), Vec3::new(h, hi, -h + t), self.palette.frame));
+                        out.push(plain(Vec3::new(-h, lo, h - t), Vec3::new(h, hi, h), self.palette.frame));
+                        out.push(plain(Vec3::new(-h, lo, -h + t), Vec3::new(-h + t, hi, h - t), self.palette.frame));
+                        out.push(plain(Vec3::new(h - t, lo, -h + t), Vec3::new(h, hi, h - t), self.palette.frame));
+                    }
+                    // Auger: a rod and one blade per pitch, a quarter turn apart, grown to the front.
+                    out.push(plain(Vec3::new(-0.025, bottom, -0.025), Vec3::new(0.025, 0.0, 0.025), self.palette.light));
+                    let turned = (*clock as f32 + if *turning { alpha } else { 0.0 }) / TICK_HZ;
+                    let spin = turned * AUGER_TURNS_PER_S * std::f32::consts::TAU;
+                    let blades = (-bottom / AUGER_BLADE_PITCH_M) as usize;
+                    // Height of each batch on the auger; a blade carrying one is drawn loaded.
+                    let mut loads: Vec<Option<MaterialId>> = vec![None; blades];
+                    for batch in lift {
+                        let left_s = (batch.arrival as f32 - *clock as f32 - if *turning { alpha } else { 0.0 }) / TICK_HZ;
+                        let y = BLOCK_M - left_s.max(0.0) * AUGER_LIFT_SPEED;
+                        if y < 0.0 && y > bottom {
+                            let blade = ((-y / AUGER_BLADE_PITCH_M) as usize).min(blades.saturating_sub(1));
+                            loads[blade].get_or_insert(batch.material);
+                        }
+                    }
+                    let radius = h - t - 0.02;
+                    for (i, load) in loads.iter().enumerate() {
+                        let y = -(i as f32 + 0.5) * AUGER_BLADE_PITCH_M;
+                        let angle = spin + i as f32 * std::f32::consts::FRAC_PI_4;
+                        let blade = |half: Vec3, lift_m: f32, material| Visual {
+                            obb: Obb {
+                                center: x.to_world(Vec3::new(0.0, y + lift_m, 0.0)),
+                                half_extents: half * x.scale,
+                                rotation: m.placement.rotation * Quat::from_rotation_y(angle),
+                            },
+                            material,
+                            block: 0.0,
+                        };
+                        out.push(blade(Vec3::new(radius, 0.01, 0.04), 0.0, self.palette.dark));
+                        if let Some(material) = *load {
+                            out.push(blade(Vec3::new(radius * 0.8, 0.02, 0.035), 0.03, material));
+                        }
+                    }
+                }
                 (State::Elevator { phase, buckets, stalled, .. }, Function::Elevator { path, .. }) => {
                     let spacing = path.length() / buckets.len() as f32;
                     let phase = if *stalled { *phase } else { phase + alpha * self.rates.chain_step_m };
@@ -1635,9 +1742,10 @@ impl MachineSystem {
         let name = m.placement.kind.display_name();
         let v = self.rates.voxel_m;
         Some(match (&m.state, m.function.as_ref()) {
-            (State::Drill { buffer, depth, status, .. }, _) => format!(
-                "{name}: depth {:.1} m, buffer {}/{}, {status:?}, power {:.0}%",
+            (State::Drill { buffer, depth, status, lift_held, .. }, _) => format!(
+                "{name}: depth {:.1} m, lifting {:.2} m3, buffer {}/{}, {status:?}, power {:.0}%",
                 *depth as f32 * v,
+                *lift_held as f32 * v.powi(3),
                 buffer.len(),
                 self.rates.drill_buffer,
                 drill_efficiency(world, m.placement.kind, m.placement.origin) * 100.0
@@ -1734,7 +1842,10 @@ impl MachineSystem {
         let mut out = Vec::new();
         for m in &self.machines {
             let mass: f64 = match &m.state {
-                State::Drill { buffer, .. } => buffer.iter().map(|&mat| kg(mat, 1.0)).sum(),
+                State::Drill { buffer, lift, .. } => {
+                    buffer.iter().map(|&mat| kg(mat, 1.0)).sum::<f64>()
+                        + lift.iter().map(|b| kg(b.material, b.count as f64)).sum::<f64>()
+                }
                 State::Elevator { buckets, feed, .. } => {
                     buckets.iter().flat_map(|b| b.load.iter()).map(|&(mat, n)| kg(mat, n as f64)).sum::<f64>()
                         + feed.iter().map(|&mat| kg(mat, 1.0)).sum::<f64>()
@@ -1825,6 +1936,9 @@ impl MachineSystem {
             })
             .collect();
         let mut deliveries: Vec<(usize, MaterialId)> = Vec::new();
+        // Casing walls of finished bore layers, stamped after the pass (ownership is read
+        // during it).
+        let mut casings: Vec<(usize, Vec<IVec3>)> = Vec::new();
         let occupied = &self.occupied;
         let elevator_at = |cell: IVec3, from: usize| {
             let j = *index_of.get(occupied.get(&cell)?)?;
@@ -1846,36 +1960,74 @@ impl MachineSystem {
             machine.last_served = tick;
             processed += 1;
             match (&mut machine.state, machine.function.as_ref()) {
-                (State::Drill { work, buffer, depth, front, layer, status }, Function::Drill { bore, port, front: slot }) => {
+                (
+                    State::Drill { work, buffer, depth, front, layer, status, lift, lift_held, clock, turning },
+                    Function::Drill { bore, port, front: slot },
+                ) => {
+                    // The top of the auger empties into the buffer; with the buffer full the
+                    // auger stops, and with it the digging.
+                    *turning = true;
+                    while let Some(batch) = lift.front_mut() {
+                        if batch.arrival > *clock {
+                            break;
+                        }
+                        let room = rates.drill_buffer.saturating_sub(buffer.len()).min(batch.count as usize);
+                        buffer.extend(std::iter::repeat_n(batch.material, room));
+                        batch.count -= room as u32;
+                        *lift_held -= room;
+                        if batch.count > 0 {
+                            *turning = false;
+                            break;
+                        }
+                        lift.pop_front();
+                    }
+                    if *turning {
+                        *clock += 1;
+                    }
                     // Room for output this tick: an elevator facing the rig takes it straight
                     // into its buckets, otherwise the free cells of the outlet layer.
                     let target = elevator_at(*slot, index);
-                    let room = match target {
+                    let out_room = match target {
                         Some(j) => feed_room[j],
                         None => {
                             port.matching(world, |m| m == AIR, &mut scratch);
                             scratch.len().min(rates.suction_per_tick)
                         }
                     };
+                    // The auger holds what a full-rate dig puts on it on the way up.
+                    let capacity = rates.drill_buffer + rates.suction_per_tick * lift_ticks(rates, *front) as usize;
+                    let room = if *turning { capacity.saturating_sub(buffer.len() + *lift_held) } else { 0 };
                     // Nowhere to put matter: the whole rig waits, it does not even grind.
                     if room == 0 {
                         *status = DrillStatus::Backed;
                     } else {
-                        if buffer.len() < room.min(rates.drill_buffer) {
-                            let gain = rates.drill_work_per_tick * drill_efficiency(world, machine.placement.kind, machine.placement.origin);
-                            drill_dig(world, &self.occupied, machine.id, rates, gain, bore, work, buffer, depth, front, layer, status);
-                        }
-                        let out = room.min(buffer.len());
-                        match target {
-                            Some(j) => {
-                                deliveries.extend(buffer.drain(..out).map(|m| (j, m)));
-                                feed_room[j] -= out;
+                        let gain = rates.drill_work_per_tick * drill_efficiency(world, machine.placement.kind, machine.placement.origin);
+                        let (mut dug, mut casing) = (Vec::new(), Vec::new());
+                        drill_dig(
+                            world, &self.occupied, machine.id, rates, gain, bore, room, work, &mut dug, &mut casing, depth, front, layer, status,
+                        );
+                        for (material, from) in dug {
+                            let arrival = *clock + lift_ticks(rates, from);
+                            match lift.back_mut() {
+                                Some(b) if b.arrival == arrival && b.material == material => b.count += 1,
+                                _ => lift.push_back(LiftBatch { arrival, material, count: 1 }),
                             }
-                            None => {
-                                for &i in &scratch[..out] {
-                                    let m = buffer.pop_front().expect("counted above");
-                                    world.set(port.cells[i as usize], m);
-                                }
+                            *lift_held += 1;
+                        }
+                        if !casing.is_empty() {
+                            casings.push((index, casing));
+                        }
+                    }
+                    let out = out_room.min(buffer.len());
+                    match target {
+                        Some(j) => {
+                            deliveries.extend(buffer.drain(..out).map(|m| (j, m)));
+                            feed_room[j] -= out;
+                        }
+                        None => {
+                            for &i in &scratch[..out] {
+                                let m = buffer.pop_front().expect("counted above");
+                                world.set(port.cells[i as usize], m);
                             }
                         }
                     }
@@ -2026,6 +2178,22 @@ impl MachineSystem {
                 feed.push_back(m);
             }
         }
+        for (index, cells) in casings {
+            let machine = &mut self.machines[index];
+            let occupied = Arc::make_mut(&mut self.occupied);
+            let mut bricks: HashSet<IVec3> = machine.bricks.iter().copied().collect();
+            let before = bricks.len();
+            for c in cells {
+                if !occupied.contains_key(&c) && world.get(c) == AIR {
+                    world.set(c, self.palette.hull);
+                    occupied.insert(c, machine.id);
+                    bricks.insert(Occupancy::address(c).0);
+                }
+            }
+            if bricks.len() != before {
+                machine.bricks = Arc::from(bricks.into_iter().collect::<Vec<_>>());
+            }
+        }
         if !belt_moves.moves.is_empty() {
             // A belt steps a cell only every few ticks; each cube glides for the whole interval.
             let interval = (1.0 / self.rates.belt_steps).round().max(1.0) as u16;
@@ -2033,6 +2201,11 @@ impl MachineSystem {
         }
         self.stats = MachineStats { processed, deferred: self.machines.len() - processed, tick_ms: started.elapsed().as_secs_f32() * 1000.0 };
     }
+}
+
+/// Auger ticks from bore layer `layer` up through the rig to its spout.
+fn lift_ticks(rates: &Rates, layer: usize) -> u64 {
+    (((layer as f32 + 0.5) * rates.voxel_m + BLOCK_M) / AUGER_LIFT_SPEED * TICK_HZ).ceil() as u64
 }
 
 /// How much of its nominal grinding power a drill rig delivers at `origin` (world voxels).
@@ -2047,8 +2220,9 @@ fn drill_efficiency(world: &World, kind: MachineKind, origin: Vec3) -> f32 {
 }
 
 /// Drill rig dig step: suck loose matter and grind rock at the digging front, layer after
-/// layer while grinding power lasts. Matter falling into the cleared shaft reaches the front
-/// through ordinary gravity.
+/// layer while grinding power lasts. At most `room` grains are taken; each goes to `dug` with
+/// its layer. A finished layer's wall band goes to `casing`: the caller turns it into structure,
+/// so the shaft walls hold and the ground around does not pour in.
 #[allow(clippy::too_many_arguments)]
 fn drill_dig(
     world: &mut World,
@@ -2057,16 +2231,18 @@ fn drill_dig(
     rates: &Rates,
     work_gain: f32,
     bore: &DrillBore,
+    room: usize,
     work: &mut f32,
-    buffer: &mut VecDeque<MaterialId>,
+    dug: &mut Vec<(MaterialId, usize)>,
+    casing: &mut Vec<IVec3>,
     depth: &mut usize,
     front: &mut usize,
-    layer: &mut Vec<IVec3>,
+    layer: &mut Vec<(IVec3, bool)>,
     status: &mut DrillStatus,
 ) {
     *status = DrillStatus::Bottom;
     *work += work_gain;
-    let mut sucked = 0;
+    let limit = room.min(rates.suction_per_tick);
     let mut layers = 0;
     let mut blocked = None;
     'layers: while *front < bore.layers && layers < DRILL_LAYERS_PER_TICK {
@@ -2075,7 +2251,7 @@ fn drill_dig(
         }
         let mut any = false;
         let mut left = false;
-        for &c in layer.iter() {
+        for &(c, _) in layer.iter() {
             if let Some(&id) = occupied.get(&c) {
                 if id == owner {
                     continue;
@@ -2088,12 +2264,11 @@ fn drill_dig(
             }
             any = true;
             let material = world.materials().get(m);
-            let room = buffer.len() < rates.drill_buffer && sucked < rates.suction_per_tick;
+            let has_room = dug.len() < limit;
             match material.state {
-                MaterialState::Granular if room => {
+                MaterialState::Granular if has_room => {
                     world.set(c, AIR);
-                    buffer.push_back(m);
-                    sucked += 1;
+                    dug.push((m, *front));
                 }
                 MaterialState::Solid if material.hardness > DRILL_MAX_HARDNESS => {
                     blocked = Some(DrillStatus::TooHard);
@@ -2106,10 +2281,9 @@ fn drill_dig(
                 MaterialState::Solid if *work >= material.hardness => {
                     *work -= material.hardness;
                     let product = material.fracture_product;
-                    if room && world.materials().is_granular(product) {
+                    if has_room && world.materials().is_granular(product) {
                         world.set(c, AIR);
-                        buffer.push_back(product);
-                        sucked += 1;
+                        dug.push((product, *front));
                     } else {
                         fracture(world, c);
                         left = true;
@@ -2125,12 +2299,13 @@ fn drill_dig(
         if left {
             break;
         }
+        casing.extend(layer.iter().filter(|&&(_, wall)| wall).map(|&(c, _)| c));
         *front += 1;
         layer.clear();
         layers += 1;
     }
     *work = work.min(work_gain + DRILL_MAX_HARDNESS);
-    if buffer.len() >= rates.drill_buffer {
+    if room == 0 {
         *status = DrillStatus::Backed;
     } else if let Some(reason) = blocked {
         *status = reason;
