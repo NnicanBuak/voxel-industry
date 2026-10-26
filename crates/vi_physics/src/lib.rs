@@ -367,6 +367,20 @@ impl Player {
                 self.grounded = true;
             }
         }
+        // Static friction: on voxel edges the contact normal turns each tick's fall into a slow
+        // creep, which shakes the camera of a standing player. A displacement no larger than a
+        // few ticks of free fall is not a deliberate move, so the feet stay put while idle.
+        if self.grounded && was_grounded && wish == Vec3::ZERO && !input.jump && dt > 0.0 {
+            let creep = (self.feet - frame_start).length();
+            let rest_limit = 4.0 * self.vox(local_g) * dt * dt;
+            if creep <= rest_limit
+                && !self.overlaps(world, frame_start, up)
+                && self.overlaps(world, frame_start - up * (CONTACT_SKIN * 2.0), up)
+            {
+                self.feet = frame_start;
+                self.velocity = Vec3::ZERO;
+            }
+        }
         if self.grounded {
             // Edge normals may redirect horizontal speed upward; that is a step, not a jump.
             if !input.jump {
@@ -666,6 +680,30 @@ mod tests {
             assert_eq!(before.axes, after.axes);
             assert_eq!(before.half, after.half);
         }
+    }
+
+    #[test]
+    fn standing_camera_stays_within_a_tenth_of_a_voxel() {
+        let world = small_world(640);
+        let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
+        let start = world.center() + dir * (world.generator().surface_radius(dir) + 12.0);
+        let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        for _ in 0..600 {
+            player.update(&world, &PlayerInput::default(), 1.0 / 60.0);
+        }
+        let (eye0, fwd0, up0) = (player.eye(&world), player.view_dir(&world), player.up(&world));
+        let (mut dp, mut df, mut du) = (0.0f32, 0.0f32, 0.0f32);
+        for _ in 0..600 {
+            player.update(&world, &PlayerInput::default(), 1.0 / 60.0);
+            dp = dp.max((player.eye(&world) - eye0).abs().max_element());
+            df = df.max((player.view_dir(&world) - fwd0).abs().max_element());
+            du = du.max((player.up(&world) - up0).abs().max_element());
+            if std::env::var("TRACE").is_ok() {
+                println!("g={} feet={:?} v={:?} off={:e}", player.grounded, player.feet, player.velocity, player.eye_offset);
+            }
+        }
+        println!("standing drift: eye {dp:e} voxels, forward {df:e}, up {du:e}");
+        assert!(dp < 0.1 && df < 1.7e-3 && du < 1.7e-3, "eye {dp}, forward {df}, up {du}");
     }
 
     #[test]

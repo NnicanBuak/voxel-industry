@@ -39,18 +39,21 @@ struct ProgressiveView {
     hard_shadows: bool,
 }
 
+/// History tolerance for camera pose: voxels, and radians (0.1 degree).
+const VIEW_POSITION_EPS: f32 = 0.1;
+const VIEW_DIRECTION_EPS: f32 = 0.1 * std::f32::consts::PI / 180.0;
+
 impl ProgressiveView {
     fn matches(&self, other: &Self) -> bool {
-        // The player reprojects and normalizes its basis even with zero input. Ignore
-        // roundoff in that basis and in the resulting eye offset at world-coordinate
-        // precision. The stored reference changes only when history is invalidated, so
-        // slow real motion still accumulates into a reset.
+        // The camera is compared to one decimal: 0.1 voxel (5 mm) and 0.1 degree. Float
+        // roundoff and sub-step contact jitter fall below it. The stored reference changes
+        // only when history is invalidated, so slow real motion still accumulates into a reset.
         let position_epsilon = (self.camera.position.abs().max(other.camera.position.abs())
             * f32::EPSILON)
-            .max(Vec3::splat(1e-4));
+            .max(Vec3::splat(VIEW_POSITION_EPS));
         (self.camera.position - other.camera.position).abs().cmple(position_epsilon).all()
-            && self.camera.forward.abs_diff_eq(other.camera.forward, 1e-6)
-            && self.camera.up.abs_diff_eq(other.camera.up, 1e-6)
+            && self.camera.forward.abs_diff_eq(other.camera.forward, VIEW_DIRECTION_EPS)
+            && self.camera.up.abs_diff_eq(other.camera.up, VIEW_DIRECTION_EPS)
             && self.camera.fov_y == other.camera.fov_y
             && self.internal == other.internal
             && self.block == other.block
@@ -1724,9 +1727,9 @@ mod tests {
         for change in 0..8 {
             let mut view = reference;
             match change {
-                0 => view.camera.position.x += 0.05,
-                1 => view.camera.forward.x += 0.001,
-                2 => view.camera.up.x += 0.001,
+                0 => view.camera.position.x += 0.15,
+                1 => view.camera.forward.x += 0.003,
+                2 => view.camera.up.x += 0.003,
                 3 => view.camera.fov_y += 0.01,
                 4 => view.internal.0 -= 1,
                 5 => view.block = 2,
@@ -1739,7 +1742,7 @@ mod tests {
         // must eventually accumulate into a reset instead of reusing history forever.
         let mut view = reference;
         for _ in 0..1000 {
-            view.camera.forward.x += 1e-7;
+            view.camera.forward.x += 1e-5;
         }
         assert!(!reference.matches(&view));
     }
