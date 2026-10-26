@@ -41,7 +41,7 @@ defaults plus explicit flags, independently of saved window preferences.
 | Window focus / Click | capture / recapture mouse |
 | Esc | open graphics settings / save and resume |
 | WASD, Space, Shift | walk, jump, sprint |
-| F (hold) | mark a red zone from the aimed block or ground to the crosshair; releasing removes every building in it, keeping the selected tool |
+| F (hold, build menu only) | mark a red zone from the aimed block or ground to the crosshair; releasing removes every building in it, keeping the selected building |
 | F7 | fly (Space / Ctrl up and down). Far from the moon W/S/A/D orbit it and Space/Ctrl zoom |
 | F1 | show/hide the player's body and first-person arms |
 | F2 | world generator: sliders, live preview, generate a new moon, save settings |

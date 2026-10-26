@@ -389,8 +389,14 @@ impl App {
         }
         match code {
             KeyCode::KeyX => self.game.tools.tool = Tool::Empty,
-            KeyCode::KeyB => self.game.tools.toggle_build_menu(),
-            KeyCode::KeyF if self.grabbed => self.game.press_remove(),
+            KeyCode::KeyB => {
+                self.game.tools.toggle_build_menu();
+                if !self.game.tools.build_menu {
+                    self.game.cancel_remove();
+                }
+            }
+            // Demolition belongs to the build menu; with hand tools out F does nothing.
+            KeyCode::KeyF if self.grabbed && self.game.tools.build_menu => self.game.press_remove(),
             KeyCode::F7 => self.game.player.noclip = !self.game.player.noclip,
             KeyCode::KeyG => self.game.tools.reset_rotation(),
             KeyCode::KeyP => self.game.paused = !self.game.paused,
