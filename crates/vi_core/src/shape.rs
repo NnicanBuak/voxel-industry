@@ -492,6 +492,24 @@ mod tests {
     }
 
     #[test]
+    fn capsule_has_rounded_caps_and_separates_voxel_edges() {
+        let capsule = OrientedCapsule { center: Vec3::new(10.0, 15.0, 10.0), axis: Vec3::Y, radius: 2.0, half_segment: 3.0 };
+        assert!(capsule.separation_from_block(IVec3::new(11, 9, 11), 1).is_none(), "outside the rounded bottom");
+        assert!(capsule.separation_from_block(IVec3::new(9, 9, 9), 1).is_none(), "touching the sole");
+        for cell in [IVec3::new(9, 10, 9), IVec3::new(11, 11, 10), IVec3::new(9, 14, 9)] {
+            let correction = capsule.separation_from_block(cell, 1).unwrap();
+            let shifted = OrientedCapsule { center: capsule.center + correction * 1.001, ..capsule };
+            assert!(shifted.separation_from_block(cell, 1).is_none(), "failed separation at {cell:?}: {correction:?}");
+        }
+        let rotated = OrientedCapsule { axis: Vec3::new(0.3, 0.9, 0.3).normalize(), ..capsule };
+        for cell in [IVec3::new(9, 14, 9), IVec3::new(11, 16, 10)] {
+            let correction = rotated.separation_from_block(cell, 1).unwrap();
+            let shifted = OrientedCapsule { center: rotated.center + correction * 1.001, ..rotated };
+            assert!(shifted.separation_from_block(cell, 1).is_none());
+        }
+    }
+
+    #[test]
     fn touching_faces_do_not_overlap_but_penetration_does() {
         let b = upright(Vec3::new(10.0, 10.0, 10.0), Vec3::new(2.0, 3.0, 2.0));
         assert!(

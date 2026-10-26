@@ -246,7 +246,7 @@ fn conveyor_has_no_rails_above_its_belt() {
         assert_ne!(v.material, rail);
         let (top_y, width) = (v.obb.center.y + v.obb.half_extents.y, 2.0 * v.obb.half_extents.x * voxel_m());
         assert!(top_y <= walls, "part sticks out above the side walls: {:?}", v.obb);
-        assert!(top_y <= top || width < 0.1, "only thin side walls may rise over the belt: {:?}", v.obb);
+        assert!(top_y <= top || width < 2.0 * voxel_m() + 1e-3, "only thin side walls may rise over the belt: {:?}", v.obb);
     }
 }
 
@@ -682,4 +682,97 @@ fn blast_debris_lands_nearby_on_the_intact_moon_and_escapes_from_a_hollow_one() 
 
     let (thrown, stats, _) = blast(true, 1500);
     assert!(stats.escaped as usize > thrown / 10, "only {} of {thrown} grains escaped", stats.escaped);
+}
+
+/// Result of [`tilted_belt_run`], in voxels of sand.
+struct BeltRun {
+    loaded: usize,
+    on_belt: usize,
+    elsewhere: usize,
+    in_hopper: u32,
+}
+
+/// Belts on the sphere stand tilted and turned against the voxel lattice. Lays a heap of
+/// `layers` voxel layers over the first two blocks of a six-block belt row below a hopper, runs
+/// belts and sand for `ticks` and counts where the sand ended up.
+fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32) -> BeltRun {
+    let mut world = small_world(640);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let mut machines = system(&world);
+    let dir = direction.normalize();
+    let surface = world.center() + dir * (world.generator().surface_radius(dir) + vox(2.0));
+    let up = world.up_at(surface);
+    let rotation = basis_rotation(up, Quat::from_axis_angle(up, yaw_deg.to_radians()) * up.any_orthonormal_vector());
+    let b = vox(BLOCK_M);
+    let (belts, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, surface, rotation, IVec3::Z, 6));
+    assert_eq!((belts.len(), refused), (6, None));
+    machines.place(&mut world, Placement::new(MachineKind::Hopper, surface + rotation * Vec3::Z * 6.0 * b, rotation)).unwrap();
+
+    let to_world = |local_m: Vec3| surface + rotation * (local_m / voxel_m());
+    let to_local = |world: Vec3| rotation.inverse() * (world - surface) * voxel_m();
+    let (half, wall) = (BLOCK_M * 0.5, 2.0 * voxel_m());
+    let mut loaded = 0;
+    // The first rows stay empty: the belt's back end is open and its heap slumps off it.
+    for iz in 5..(2.0 * b) as i32 {
+        for ix in 0..((BLOCK_M - 2.0 * wall) / voxel_m()) as i32 {
+            for iy in 0..layers as i32 {
+                let local = Vec3::new(
+                    -half + wall + (ix as f32 + 0.5) * voxel_m(),
+                    BLOCK_M + (iy as f32 + 0.5) * voxel_m(),
+                    -half + (iz as f32 + 0.5) * voxel_m(),
+                );
+                let cell = to_world(local).floor().as_ivec3();
+                if world.get(cell) == AIR {
+                    world.set(cell, sand);
+                    loaded += 1;
+                }
+            }
+        }
+    }
+    let mut sim = vi_sim::GranularSim::new(&world);
+    for _ in 0..ticks {
+        sim.step(&mut world);
+        machines.tick(&mut world);
+    }
+    let (mut on_belt, mut elsewhere) = (0, 0);
+    let reach = (8.0 * b) as i32;
+    let centre = surface.floor().as_ivec3();
+    for z in -reach..=reach {
+        for y in -reach..=reach {
+            for x in -reach..=reach {
+                let c = centre + IVec3::new(x, y, z);
+                if world.get(c) != sand {
+                    continue;
+                }
+                let l = to_local(c.as_vec3() + Vec3::splat(0.5));
+                if l.x.abs() <= half && l.y > BLOCK_M - 0.01 && l.z > -half && l.z < 5.5 * BLOCK_M {
+                    on_belt += 1;
+                } else {
+                    elsewhere += 1;
+                }
+            }
+        }
+    }
+    BeltRun { loaded, on_belt, elsewhere, in_hopper: machines.hopper_contents().get(&sand).copied().unwrap_or(0) }
+}
+
+#[test]
+fn belts_off_the_lattice_keep_sand_inside_their_walls_and_deliver_it() {
+    let mut failures = Vec::new();
+    for direction in [Vec3::new(0.30, 1.0, 0.17), Vec3::new(-0.45, 1.0, 0.25)] {
+        for yaw in [0.0, 15.0, 30.0, 45.0, 60.0, 120.0, 200.0] {
+            for layers in [4] {
+                let run = tilted_belt_run(layers, 900, direction, yaw);
+                if run.on_belt != 0 || run.elsewhere != 0 || run.in_hopper as usize != run.loaded {
+                    failures.push(format!(
+                        "tilt {direction}, yaw {yaw}, {layers} layers: loaded {}, on belt {}, elsewhere {}, hopper {}",
+                        run.loaded, run.on_belt, run.elsewhere, run.in_hopper
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "belts that lost or held back sand:
+{}", failures.join("
+"));
 }

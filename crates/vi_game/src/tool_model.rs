@@ -257,9 +257,8 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
             }
             DYNAMITE
         }
-        Tool::Build(_) | Tool::Remove => {
+        Tool::Build(_) => {
             let (stripe, lens) = match held.tool {
-                Tool::Remove => (Paint::Accent, Paint::Accent),
                 Tool::Build(MachineKind::Conveyor) => (Paint::Dark, Paint::Glow),
                 _ => (Paint::Frame, Paint::Glow),
             };

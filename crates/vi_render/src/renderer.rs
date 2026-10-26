@@ -5,6 +5,7 @@ use vi_world::World;
 
 use crate::clipmaps::{ClipLevel, Clipmaps, CLIP_LEVELS};
 use crate::voxel_buffers::{GpuWorld, UploadStats};
+use crate::surface::{SurfaceGpu, SurfaceStats};
 
 /// Apparent angular radius of the sun disk, radians. Mirrors `SUN_RADIUS` in common.wgsl.
 pub const SUN_ANGULAR_RADIUS: f32 = 0.010;
@@ -26,6 +27,14 @@ pub struct Camera {
     pub up: Vec3,
     /// Vertical field of view, radians.
     pub fov_y: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Projection {
+    #[default]
+    Perspective,
+    /// Vertical extent in world voxels. Uses the camera's position/forward/up.
+    Orthographic { vertical_size: f32 },
 }
 
 /// Oriented ghost box shown while placing a machine, world voxel coordinates.
@@ -182,10 +191,18 @@ fn visible_objects(
 /// GPU time spent in each pass of the last measured frame, milliseconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassTimes {
+    pub surface_reset: f32,
+    pub surface_cull: f32,
     pub clipmaps: f32,
     pub world: f32,
     pub objects: f32,
     pub composite: f32,
+}
+
+impl PassTimes {
+    pub fn total_ms(self) -> f32 {
+        self.surface_reset + self.surface_cull + self.clipmaps + self.world + self.objects + self.composite
+    }
 }
 
 /// Timestamp queries around the three passes (two per pass).
@@ -197,7 +214,7 @@ struct GpuTimer {
     period: f32,
 }
 
-const TIMESTAMPS: u32 = 8;
+const TIMESTAMPS: u32 = 12;
 
 impl GpuTimer {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
@@ -244,10 +261,11 @@ struct Targets {
     composite_group: wgpu::BindGroup,
 }
 
-/// Renders a frame in three passes: the voxel world raymarched into an HDR target with depth,
+/// Renders a frame with one opaque voxel indirect draw into an HDR target with depth,
 /// buildings rasterized on top with depth testing, and a composite pass that tone maps and
 /// adds display-space effects into the output view.
 pub struct VoxelRenderer {
+    surface: SurfaceGpu,
     clipmaps: Clipmaps,
     sky_pipeline: wgpu::RenderPipeline,
     world_pipeline: wgpu::RenderPipeline,
@@ -293,6 +311,7 @@ pub struct VoxelRenderer {
     /// Internal resolution of the world and object passes relative to the output, 0.25..1.
     /// Raymarching cost scales with pixel count; composite upsamples to the output size.
     pub render_scale: f32,
+    pub projection: Projection,
 }
 
 /// Lowest accepted `render_scale`; below it the upsampled image loses voxel-scale shapes.
@@ -306,6 +325,7 @@ impl VoxelRenderer {
         world: &World,
     ) -> Self {
         let gpu_world = GpuWorld::new(device, queue, world);
+        let surface = SurfaceGpu::new(device, queue, world);
         let (height_view, terrain) = create_height_texture(device, queue, world);
         let feedback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("visible chunks"),
@@ -473,7 +493,7 @@ impl VoxelRenderer {
                 ),
             })
         };
-        let world_shader = module("world pass", include_str!("shaders/world.wgsl"));
+        let world_shader = module("world pass", &format!("{}\n{}", include_str!("shaders/packed.wgsl"), include_str!("shaders/world.wgsl")));
         let object_shader = module("object pass", include_str!("shaders/objects.wgsl"));
         let particle_shader = module("particle pass", include_str!("shaders/particles.wgsl"));
         let composite_shader = module("composite pass", include_str!("shaders/composite.wgsl"));
@@ -481,6 +501,11 @@ impl VoxelRenderer {
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene layout"),
             bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let surface_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("one opaque voxel draw layout"),
+            bind_group_layouts: &[&layout, &surface.render_layout],
             push_constant_ranges: &[],
         });
         let composite_pipeline_layout =
@@ -527,11 +552,11 @@ impl VoxelRenderer {
         });
 
         let world_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world pass"),
-            layout: Some(&scene_layout),
+            label: Some("ONE opaque voxel indirect draw"),
+            layout: Some(&surface_layout),
             vertex: wgpu::VertexState {
                 module: &world_shader,
-                entry_point: Some("vs_fullscreen"),
+                entry_point: Some("vs_world"),
                 buffers: &[],
                 compilation_options: Default::default(),
             },
@@ -541,8 +566,8 @@ impl VoxelRenderer {
                 targets: &hdr_target,
                 compilation_options: Default::default(),
             }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: depth_state(wgpu::CompareFunction::Always),
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            depth_stencil: depth_state(wgpu::CompareFunction::GreaterEqual),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
@@ -668,6 +693,7 @@ impl VoxelRenderer {
             Some(&clipmaps),
         );
         Self {
+            surface,
             clipmaps,
             sky_pipeline,
             source_layout,
@@ -705,6 +731,7 @@ impl VoxelRenderer {
             center: world.center(),
             radius: world.radius(),
             render_scale: 1.0,
+            projection: Projection::Perspective,
             hidden,
             particles,
             flight_version: 0,
@@ -878,6 +905,7 @@ impl VoxelRenderer {
         }
         world.stream_visible(&visible, self.focus);
         self.gpu_world.sync(device, queue, world);
+        self.surface.sync(device, queue, world, &self.gpu_world.changed_regions, self.focus);
         if self.gpu_world.generation != self.bound_generation {
             self.bind_group = Self::make_bind_group(
                 device,
@@ -1010,8 +1038,16 @@ impl VoxelRenderer {
             + self.feedback.size()
             + self.feedback_readback.size()
             + self.flags.size()
-            + self.clipmaps.bytes();
+            + self.clipmaps.bytes()
+            + self.surface.stats.gpu_bytes;
         stats
+    }
+
+    pub fn surface_stats(&self) -> SurfaceStats { self.surface.stats }
+
+    /// Benchmark-only GPU counters. Never used to generate the draw command.
+    pub fn read_surface_counts(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<[u32; 8]> {
+        self.surface.read_counts(device, queue)
     }
 
     /// Chunks tinted when `show_flagged_chunks` is on (e.g. active simulation chunks).
@@ -1059,7 +1095,15 @@ impl VoxelRenderer {
         let earth_y = earth_x.cross(earth_dir);
         // Camera-relative so object vertices keep precision far from the world origin.
         let view_matrix = Mat4::look_to_rh(Vec3::ZERO, forward, up);
-        let proj = Mat4::perspective_infinite_reverse_rh(camera.fov_y, aspect, NEAR);
+        let (proj, ortho_size, ortho_far) = match self.projection {
+            Projection::Perspective => (Mat4::perspective_infinite_reverse_rh(camera.fov_y, aspect, NEAR), 0.0, 0.0),
+            Projection::Orthographic { vertical_size } => {
+                assert!(vertical_size.is_finite() && vertical_size > 0.0);
+                let h = vertical_size * 0.5;
+                let far = self.radius * 16.0 + camera.position.distance(self.center);
+                (Mat4::orthographic_rh(-h*aspect, h*aspect, -h, h, far, NEAR), vertical_size, far)
+            }
+        };
         let view_proj = proj * view_matrix;
         self.prepare_objects(device, queue, camera.position, view_proj);
         let (preview_center, preview_axes) = match scene.preview {
@@ -1118,7 +1162,7 @@ impl VoxelRenderer {
                 NEAR,
                 internal.0 as f32 / size.0.max(1) as f32,
                 internal.1 as f32 / size.1.max(1) as f32,
-                0.0,
+                self.surface.wireframe as u32 as f32,
             ],
             lod_distances: [0.0, 0.0, 0.0, 2.0 * self.radius],
             terrain: self.terrain,
@@ -1128,11 +1172,16 @@ impl VoxelRenderer {
                 self.feedback_frame,
                 self.gpu_world.dims().div_ceil(8),
             ],
-            anim: [scene.tick_alpha.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+            anim: [scene.tick_alpha.clamp(0.0, 1.0), ortho_size, ortho_far, 0.0],
             hidden: [self.hidden_mask, self.hidden_count, 0, 0],
             clip_levels: self.clipmaps.levels,
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
+        self.surface.prepare(queue, camera.position, forward, view_proj, ortho_size > 0.0);
+        let compute_times = |i: u32| self.timer.as_ref().map(|timer| wgpu::ComputePassTimestampWrites {
+            query_set: &timer.queries, beginning_of_pass_write_index: Some(i*2), end_of_pass_write_index: Some(i*2+1),
+        });
+        self.surface.encode(encoder, compute_times(4), compute_times(5));
         self.clipmaps.encode(
             encoder,
             &self.source_group,
@@ -1153,7 +1202,7 @@ impl VoxelRenderer {
             pass.set_pipeline(&self.sky_pipeline);
             pass.draw(0..3, 0..1);
             pass.set_pipeline(&self.world_pipeline);
-            pass.draw(0..3, 0..1);
+            self.surface.draw(&mut pass);
         }
         {
             let mut pass = scene_pass(encoder, targets, timer, "objects", false, 1);
@@ -1225,6 +1274,8 @@ impl VoxelRenderer {
         t.readback.unmap();
         let ms = |i: usize| ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f32 * t.period / 1e6;
         Some(PassTimes {
+            surface_reset: ms(4),
+            surface_cull: ms(5),
             clipmaps: ms(3),
             world: ms(0),
             objects: ms(1),

@@ -13,6 +13,8 @@
 
 mod gravity;
 
+mod footprint;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
@@ -20,7 +22,7 @@ use std::time::Instant;
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;
 use vi_core::noise::hash3;
-use vi_core::{CollisionShape, MaterialId, MaterialRegistry, OrientedBox, AIR};
+use vi_core::{CollisionShape, FootPressure, MaterialId, MaterialRegistry, OrientedBox, AIR};
 use vi_moon::{GravityGenerator, MoonBody, SphereGravity};
 use vi_world::{Brick, Chunk, World, CHUNK_SIZE};
 
@@ -355,108 +357,15 @@ impl GranularSim {
         self.advance(world, Some((focus, budget)), obstacles);
     }
 
-    /// Pushes a bounded number of grains out from beneath the feet after a hard landing.
-    /// Pressure is measured in lunar-gravity multiples; every displaced grain is conserved.
+    /// Applies supported mass through selected 16×16 boot treads. Only loose soil is displaced;
+    /// short ballistic motion preserves every grain and uses the local gravity.
     pub fn apply_foot_pressure(
         &self,
         world: &mut World,
         feet: &[OrientedBox; 2],
-        obstacles: &[CollisionShape],
-        pressure_g: f32,
+        pressure: FootPressure,
     ) -> u32 {
-        if pressure_g < 0.75 || !pressure_g.is_finite() {
-            return 0;
-        }
-        let count_per_foot = (pressure_g.sqrt() * 2.0).ceil().clamp(1.0, 12.0) as usize;
-        let depth = 1.0 + pressure_g.sqrt().min(3.5) * 2.0;
-        let mut moved = Vec::new();
-
-        for (foot_index, foot) in feet.iter().enumerate() {
-            let press = foot.extended_down(depth);
-            let bounds = press.aabb_half();
-            let lo = (press.center - bounds).floor().as_ivec3();
-            let hi = (press.center + bounds).floor().as_ivec3();
-            let mut candidates = Vec::new();
-            for z in lo.z..=hi.z {
-                for y in lo.y..=hi.y {
-                    for x in lo.x..=hi.x {
-                        let cell = IVec3::new(x, y, z);
-                        let material = world.get(cell);
-                        if !self.props.granular[material as usize] || !press.overlaps_cell(cell) {
-                            continue;
-                        }
-                        let below_foot =
-                            (cell.as_vec3() + Vec3::splat(0.5) - foot.center).dot(foot.axes[1]);
-                        if below_foot < -foot.half.y - 0.5 {
-                            let priority = hash3(
-                                cell,
-                                self.tick as u32 ^ (foot_index as u32).wrapping_mul(0x9e37_79b9),
-                            );
-                            candidates.push((priority, cell, material));
-                        }
-                    }
-                }
-            }
-            candidates.sort_unstable_by_key(|&(priority, _, _)| priority);
-
-            let mut axes = [
-                (Vec3::X, Vec3::X.abs().dot(foot.axes[1]).abs()),
-                (Vec3::Y, Vec3::Y.abs().dot(foot.axes[1]).abs()),
-                (Vec3::Z, Vec3::Z.abs().dot(foot.axes[1]).abs()),
-            ];
-            axes.sort_by(|a, b| a.1.total_cmp(&b.1));
-            let to_cell = |axis: Vec3| {
-                if axis.x != 0.0 {
-                    IVec3::new(axis.x as i32, 0, 0)
-                } else if axis.y != 0.0 {
-                    IVec3::new(0, axis.y as i32, 0)
-                } else {
-                    IVec3::new(0, 0, axis.z as i32)
-                }
-            };
-            let directions = [
-                to_cell(axes[0].0),
-                to_cell(-axes[0].0),
-                to_cell(axes[1].0),
-                to_cell(-axes[1].0),
-                to_cell(axes[2].0),
-                to_cell(-axes[2].0),
-            ];
-
-            let mut displaced = 0;
-            for (_, from, material) in candidates {
-                if displaced >= count_per_foot {
-                    break;
-                }
-                if world.get(from) != material {
-                    continue;
-                }
-                let destination = directions.into_iter().find_map(|direction| {
-                    let axis = direction.as_vec3().abs();
-                    let clearance = obstacles
-                        .iter()
-                        .map(|shape| shape.support_radius(axis))
-                        .fold(0.0_f32, f32::max);
-                    let stride = clearance.ceil() as i32 + 1;
-                    (stride..=stride + 3).find_map(|distance| {
-                        let to = from + direction * distance;
-                        (world.in_bounds(to)
-                            && world.get(to) == AIR
-                            && !obstacles.iter().any(|shape| shape.overlaps_cell(to)))
-                        .then_some(to)
-                    })
-                });
-                let Some(to) = destination else { continue };
-                if world.set(to, material) && world.set(from, AIR) {
-                    moved.push((from, to, material));
-                    displaced += 1;
-                }
-            }
-        }
-
-        let count = moved.len() as u32;
-        world.record_moves(moved.into_iter());
-        count
+        footprint::stamp(world, feet, pressure)
     }
 
     fn advance(

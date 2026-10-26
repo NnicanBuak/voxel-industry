@@ -65,7 +65,7 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4f {
     let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
     let natural = mat.w < -0.5;
     let dist = length(in.world - frame.cam_pos.xyz);
-    let footprint = dist * pixel_angle();
+    let footprint = pixel_footprint(dist);
     // Same albedo and shading rules as the ground the grain left, so moving sand does not
     // change brightness: the source voxel's patches, no outline, two-scale AO.
     var albedo = mat.rgb;

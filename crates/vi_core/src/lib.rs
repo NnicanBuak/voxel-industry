@@ -4,9 +4,11 @@ pub mod assets;
 pub mod config;
 pub mod material;
 pub mod noise;
+pub mod pressure;
 pub mod shape;
 pub mod units;
 
 pub use glam;
 pub use material::{Material, MaterialId, MaterialRegistry, MaterialState, AIR};
+pub use pressure::FootPressure;
 pub use shape::{CollisionShape, OrientedBox, OrientedCapsule, OrientedCylinder};

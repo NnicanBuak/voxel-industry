@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use glam::Vec3;
-use vi_core::{CollisionShape, OrientedBox};
+use vi_core::{CollisionShape, FootPressure, OrientedBox};
 use vi_machines::{MachineBudget, MachineSystem};
 use vi_moon::MoonBody;
 use vi_sim::{GranularSim, SimBudget, SimStats};
@@ -44,7 +44,7 @@ pub struct TickRequest {
     pub focus: Vec3,
     pub collision_shapes: [CollisionShape; 5],
     pub foot_shapes: [OrientedBox; 2],
-    pub foot_pressure_g: f32,
+    pub foot_pressure: FootPressure,
     pub paused: bool,
     pub sell: bool,
     /// Fraction of the moon's mass to ship off (debug key).
@@ -105,12 +105,11 @@ impl SimWorker {
                         ship_fraction(&mut world, fraction);
                     }
                     if !request.paused {
-                        if request.foot_pressure_g > 0.0 {
+                        if request.foot_pressure.feet != 0 {
                             sim.apply_foot_pressure(
                                 &mut world,
                                 &request.foot_shapes,
-                                &request.collision_shapes,
-                                request.foot_pressure_g,
+                                request.foot_pressure,
                             );
                         }
                         configure_simulation_area(&mut sim, &world, &machines, request.focus);
@@ -252,7 +251,7 @@ mod tests {
                     half: Vec3::ONE,
                 },
             ],
-            foot_pressure_g: 0.0,
+            foot_pressure: FootPressure::default(),
             paused,
             sell: false,
             ship_fraction: None,

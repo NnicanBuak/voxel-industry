@@ -4,12 +4,14 @@
 //! of movement collision, and short terrain corrections are filtered out of the eye position.
 
 use glam::{IVec3, Vec2, Vec3};
-use vi_core::{CollisionShape, OrientedBox, OrientedCapsule, AIR};
+use vi_core::{CollisionShape, FootPressure, OrientedBox, OrientedCapsule, AIR};
 use vi_world::{World, BRICK_SIZE};
 
 /// Physical constants in metres/seconds; converted to voxels internally.
 #[derive(Clone, Copy, Debug)]
 pub struct PlayerConfig {
+    /// Supported mass, including the suit, kg.
+    pub mass_kg: f32,
     /// Reference gravity for jumping, m/s²: the pull the legs are tuned for. Actual gravity
     /// comes from the world, so jumps get higher as the moon loses mass.
     pub gravity: f32,
@@ -33,6 +35,7 @@ pub struct PlayerConfig {
 impl Default for PlayerConfig {
     fn default() -> Self {
         Self {
+            mass_kg: 80.0,
             gravity: 1.62,
             walk_speed: 2.2,
             sprint_multiplier: 1.8,
@@ -78,6 +81,8 @@ pub struct Player {
     pub walk_amount: f32,
     /// Contact load waiting for a footprint stamp at the next simulation tick.
     landing_pressure_g: f32,
+    foot_contact_mask: u8,
+    next_foot: u8,
     footprint_distance_m: f32,
     /// Visual height compensation only; never feeds back into collision or gravity.
     eye_offset: f32,
@@ -120,6 +125,8 @@ impl Player {
             walk_phase: 0.0,
             walk_amount: 0.0,
             landing_pressure_g: 0.0,
+            foot_contact_mask: 0,
+            next_foot: 0,
             footprint_distance_m: 0.0,
             eye_offset: 0.0,
         }
@@ -223,7 +230,21 @@ impl Player {
 
     /// Consumes the strongest landing or walking contact since the last simulation tick.
     pub fn take_landing_pressure_g(&mut self) -> f32 {
-        std::mem::take(&mut self.landing_pressure_g)
+        self.take_foot_pressure().load_factor
+    }
+
+    pub fn pending_foot_pressure(&self) -> FootPressure {
+        FootPressure { mass_kg: self.config.mass_kg, load_factor: self.landing_pressure_g, feet: self.foot_contact_mask }
+    }
+
+    pub fn take_foot_pressure(&mut self) -> FootPressure {
+        let pressure = self.pending_foot_pressure();
+        if pressure.feet.count_ones() == 1 {
+            self.next_foot ^= 1;
+        }
+        self.foot_contact_mask = 0;
+        self.landing_pressure_g = 0.0;
+        pressure
     }
 
     /// Reads the strongest landing load without consuming it.
@@ -259,6 +280,7 @@ impl Player {
             self.fly(world, input, dt, heading, right, up);
             self.eye_offset = 0.0;
             self.landing_pressure_g = 0.0;
+            self.foot_contact_mask = 0;
             self.footprint_distance_m = 0.0;
             return;
         }
@@ -352,6 +374,7 @@ impl Player {
             let delta = self.feet - frame_start;
             if !was_grounded {
                 self.landing_pressure_g = self.landing_pressure_g.max(1.0);
+                self.foot_contact_mask = 3;
                 self.footprint_distance_m = 0.0;
             } else if dt > 0.0 && !input.jump {
                 let rise = delta.dot(up);
@@ -359,6 +382,9 @@ impl Player {
                 self.footprint_distance_m += (delta - up * rise).length() / vi_core::units::VOXELS_PER_METRE;
                 if self.footprint_distance_m >= 0.45 {
                     self.landing_pressure_g = self.landing_pressure_g.max(1.0);
+                    if self.foot_contact_mask == 0 {
+                        self.foot_contact_mask = 1 << self.next_foot;
+                    }
                     self.footprint_distance_m %= 0.45;
                 }
             }
@@ -529,6 +555,100 @@ impl Player {
 mod tests {
     use super::*;
     use vi_world::test_util::{moon_world, small_world};
+
+    fn stair_world() -> (World, Vec3) {
+        let mut world = small_world(640);
+        let rock = world.materials().require("anorthosite").unwrap();
+        let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 12.0)).floor().as_ivec3();
+        for z in -24..=110 {
+            let rise = z.max(0) / 6;
+            for x in -14..=14 {
+                for y in -1..=rise { world.set(base + IVec3::new(x, y, z), rock); }
+            }
+        }
+        (world, base.as_vec3() + Vec3::new(0.5, 3.0, -12.0))
+    }
+
+    #[test]
+    fn small_voxel_stairs_keep_the_camera_smooth_and_feet_in_contact() {
+        let (world, start) = stair_world();
+        let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        for _ in 0..180 { player.update(&world, &PlayerInput::default(), 1.0 / 60.0); }
+        assert!(player.grounded);
+        player.take_landing_pressure_g();
+        for _ in 0..120 { player.update(&world, &PlayerInput::default(), 1.0 / 60.0); }
+        assert_eq!(player.take_landing_pressure_g(), 0.0, "idle must not keep excavating");
+        let mut max_eye_rise = 0.0_f32;
+        let mut max_body_rise = 0.0_f32;
+        let mut contacts = 0;
+        let mut previous_foot = 2;
+        let mut grounded = 0;
+        for _ in 0..120 {
+            let up = player.up(&world);
+            let (eye, feet) = (player.eye(&world), player.feet);
+            player.update(&world, &PlayerInput { forward: 1.0, ..Default::default() }, 1.0 / 60.0);
+            max_eye_rise = max_eye_rise.max((player.eye(&world) - eye).dot(up));
+            max_body_rise = max_body_rise.max((player.feet - feet).dot(up));
+            let contact = player.take_foot_pressure();
+            if contact.feet != 0 {
+                assert_eq!(contact.feet, previous_foot ^ 3, "walking contacts must alternate");
+                previous_foot = contact.feet;
+                contacts += 1;
+            }
+            grounded += usize::from(player.grounded);
+        }
+        assert!(player.feet.z > start.z + 70.0, "caught on small steps: {:?}", player.feet - start);
+        assert!(max_body_rise < 1.1, "oversized step: {max_body_rise} voxels");
+        assert!(max_eye_rise < 0.5 && max_eye_rise < max_body_rise * 0.9,
+            "eye/body peak rise: {max_eye_rise}/{max_body_rise} voxels");
+        assert!(grounded > 110, "bounced off the steps: grounded {grounded}/120");
+        assert!((5..=12).contains(&contacts), "wrong footprint cadence: {contacts}");
+        assert!(!player.overlaps(&world, player.feet, player.up(&world)));
+    }
+
+    #[test]
+    fn a_delayed_simulation_tick_keeps_one_foot_and_alternates_after_consumption() {
+        let (world, start) = stair_world();
+        let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        for _ in 0..180 { player.update(&world, &PlayerInput::default(), 1.0 / 60.0); }
+        assert_eq!(player.take_foot_pressure().feet, 3, "a landing loads both soles");
+        let walk = PlayerInput { forward: 1.0, ..Default::default() };
+        for _ in 0..50 { player.update(&world, &walk, 1.0 / 60.0); }
+        assert_eq!(player.take_foot_pressure().feet, 1, "queued walking must not merge the two soles");
+        for _ in 0..50 { player.update(&world, &walk, 1.0 / 60.0); }
+        assert_eq!(player.take_foot_pressure().feet, 2);
+    }
+
+    #[test]
+    fn stepping_uses_only_required_height_and_cannot_climb_a_tall_wall() {
+        let (mut world, start) = stair_world();
+        let player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        let target = start + Vec3::new(0.0, -2.5, 0.0);
+        let stepped = player.try_step(&world, target, Vec3::Y).unwrap();
+        assert!((stepped.y - target.y - 0.5).abs() < 0.03, "excessive lift: {}", stepped.y - target.y);
+        let rock = world.materials().require("anorthosite").unwrap();
+        let base = target.floor().as_ivec3();
+        for y in 0..50 {
+            for x in -8..=8 { for z in -8..=8 { world.set(base + IVec3::new(x, y, z), rock); } }
+        }
+        assert!(player.try_step(&world, target, Vec3::Y).is_none(), "must not step through a wall");
+    }
+
+    #[test]
+    fn boot_contacts_do_not_swing_with_walk_animation() {
+        let world = small_world(96);
+        let mut player = Player::new(world.center() + Vec3::Y * 100.0, Vec3::Z, PlayerConfig::default());
+        let before = player.foot_colliders(&world);
+        player.walk_amount = 1.0;
+        player.walk_phase = 1.3;
+        player.pitch = -1.0;
+        let after = player.foot_colliders(&world);
+        for (before, after) in before.iter().zip(after) {
+            assert_eq!(before.center, after.center);
+            assert_eq!(before.axes, after.axes);
+            assert_eq!(before.half, after.half);
+        }
+    }
 
     #[test]
     fn falls_onto_surface_and_stands() {

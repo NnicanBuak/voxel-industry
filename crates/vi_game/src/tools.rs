@@ -5,7 +5,7 @@ use vi_core::{MaterialId, AIR};
 use vi_machines::{explode, rotate_local, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, RotateAxis};
 use vi_world::{RayHit, World};
 
-use crate::build::{aim_block, line_to, LineStart};
+use crate::build::{aim_block, line_aligned_to, line_to, BuildPlan, LineStart};
 
 /// Hand drill power: cubic metres of hardness-1 rock per second.
 const HAND_DRILL_POWER_M3: f32 = 1.25;
@@ -60,13 +60,11 @@ pub enum Tool {
     /// LMB throws a stick of dynamite that blows up when its fuse burns out.
     Dynamite,
     Build(MachineKind),
-    /// LMB removes the machine under the crosshair.
-    Remove,
 }
 
 impl Tool {
-    /// Number keys 1-9, 0 select these in order; the mouse wheel cycles through them.
-    pub const HOTBAR: [Tool; 10] = [
+    /// Number keys 1-9 select these in order; the mouse wheel cycles through them.
+    pub const HOTBAR: [Tool; 9] = [
         Tool::HandDrill,
         Tool::Vacuum,
         Tool::Dynamite,
@@ -76,7 +74,6 @@ impl Tool {
         Tool::Build(MachineKind::Hopper),
         Tool::Build(MachineKind::FlyingDrill),
         Tool::Build(MachineKind::GravityGenerator),
-        Tool::Remove,
     ];
 
     pub fn label(self) -> &'static str {
@@ -85,7 +82,6 @@ impl Tool {
             Tool::Vacuum => "Vacuum",
             Tool::Dynamite => "Dynamite",
             Tool::Build(kind) => kind.display_name(),
-            Tool::Remove => "Remove",
         }
     }
 
@@ -117,6 +113,8 @@ pub struct Dynamite {
 /// Mouse state relevant to tools for one simulation tick.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ToolInput {
+    /// Building cell captured when F was pressed, independent of the selected tool.
+    pub remove: Option<IVec3>,
     pub primary: bool,
     pub secondary: bool,
     /// Primary went down since the last tick.
@@ -262,19 +260,27 @@ impl Toolbelt {
     /// Row the build tool would make now: from the dragged-out first block towards the
     /// crosshair, or the single block under the crosshair.
     pub fn build_line(&self, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<LineSpec> {
+        self.build_plan(world, machines, hit, eye, look).map(|plan| plan.line)
+    }
+
+    /// A grid under the current aim can align the whole row after the drag has started.
+    /// This is a preview calculation: the original free anchor remains available on aim-away.
+    pub fn build_plan(&self, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<BuildPlan> {
         let Tool::Build(kind) = self.tool else { return None };
-        let start = match self.line_start {
-            Some(start) if start.kind == kind => start,
-            _ => {
-                let (origin, rotation) = aim_block(world, machines, hit, eye, look, self.adjust);
-                LineStart { kind, origin, rotation }
-            }
+        let aim = aim_block(world, machines, hit, eye, look, self.adjust);
+        let line = match self.line_start.filter(|start| start.kind == kind) {
+            Some(start) if aim.grid_aligned => line_aligned_to(start, self.elevator_height_m, aim),
+            Some(start) => line_to(start, self.elevator_height_m, eye, look),
+            None => LineSpec {
+                kind,
+                origin: aim.origin,
+                rotation: aim.rotation,
+                step: IVec3::ZERO,
+                count: 1,
+                height_m: self.elevator_height_m,
+            },
         };
-        let mut spec = line_to(start, self.elevator_height_m, eye, look);
-        if self.line_start.is_none() {
-            spec.count = 1;
-        }
-        Some(spec)
+        Some(BuildPlan { line, grid_aligned: aim.grid_aligned })
     }
 
     /// Build tool for one tick: the button going down picks the first block, releasing it
@@ -296,8 +302,8 @@ impl Toolbelt {
             return;
         }
         if input.primary_pressed && self.line_start.is_none() {
-            let (origin, rotation) = aim_block(world, machines, hit, eye, look, self.adjust);
-            self.line_start = Some(LineStart { kind, origin, rotation });
+            let aim = aim_block(world, machines, hit, eye, look, self.adjust);
+            self.line_start = Some(LineStart { kind, origin: aim.origin, rotation: aim.rotation });
         }
         if input.primary || self.line_start.is_none() {
             return;
@@ -333,6 +339,13 @@ impl Toolbelt {
         self.cooldown = self.cooldown.saturating_sub(1);
         // Thrown sticks burn down whatever the player holds now.
         self.step_dynamite(world, dt);
+        if let Some(cell) = input.remove {
+            self.line_start = None;
+            if machines.remove_at(world, cell) {
+                self.message = Some("Machine removed".into());
+            }
+            return;
+        }
         if !matches!(self.tool, Tool::Build(_)) {
             self.line_start = None;
         }
@@ -371,11 +384,6 @@ impl Toolbelt {
                 }
             }
             Tool::Vacuum | Tool::Dynamite | Tool::Build(_) => {}
-            Tool::Remove => {
-                if input.primary_pressed && machines.remove_at(world, hit.cell) {
-                    self.message = Some("Machine removed".into());
-                }
-            }
         }
     }
 
@@ -763,8 +771,8 @@ mod tests {
     #[test]
     fn wheel_cycles_through_the_hotbar_and_wraps() {
         assert_eq!(Tool::HandDrill.cycled(1), Tool::Vacuum);
-        assert_eq!(Tool::HandDrill.cycled(-1), Tool::Remove);
-        assert_eq!(Tool::Remove.cycled(1), Tool::HandDrill);
+        assert_eq!(Tool::HandDrill.cycled(-1), Tool::Build(MachineKind::GravityGenerator));
+        assert_eq!(Tool::Build(MachineKind::GravityGenerator).cycled(1), Tool::HandDrill);
         assert_eq!(Tool::Vacuum.cycled(Tool::HOTBAR.len() as i32), Tool::Vacuum);
     }
 }
@@ -775,44 +783,83 @@ mod bench {
 
     use super::*;
 
-    /// Load of a continuous vacuum stream: 20 s of blowing with debris and the granular automaton.
+    /// Continuous vacuum stream into one pile, including dynamic gravity and material accounting.
+    /// VI_BLOW_TICKS overrides the default 1,800 ticks (60 simulated seconds).
     /// `cargo test --release -p vi_game --bin voxel-industry blow_load -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn blow_load() {
         let mut world = moon_world(1200);
         let mut machines = MachineSystem::new(world.materials()).unwrap();
-        let regolith = world.materials().require("regolith").unwrap();
+        let regolith = world.materials().require("anorthosite_sand").unwrap();
         let r = world.generator().surface_radius(Vec3::Y) + 60.0;
         let eye = world.center() + Vec3::Y * r;
         let look = (world.up_at(eye).any_orthonormal_vector() + world.up_at(eye) * 0.3).normalize();
         let mut tools = Toolbelt::new();
         tools.tool = Tool::Vacuum;
-        tools.backpack.insert(regolith, 1_000_000);
+        tools.backpack.insert(regolith, tools.backpack_capacity());
         let input = ToolInput { secondary: true, ..Default::default() };
         let mut times = Vec::new();
         let mut peak = 0;
         let start = tools.backpack_total();
         let mut sim = vi_sim::GranularSim::new(&world);
         let mut sim_ms = Vec::new();
-        for _ in 0..600 {
+        let mut total_ms = Vec::new();
+        let mut debris_ms = Vec::new();
+        let mut body_ms = Vec::new();
+        let mut processed = 0usize;
+        let mut deferred = 0usize;
+        let mut moves = 0u64;
+        let ticks: usize = std::env::var("VI_BLOW_TICKS").map_or(1800, |v| v.parse().unwrap());
+        assert!(ticks > 0);
+        let started = std::time::Instant::now();
+        for tick in 0..ticks {
             let t = std::time::Instant::now();
             world.advance_flights();
             tools.apply(&mut world, &mut machines, None, eye, look, input, 1.0 / SIM_HZ);
-            world.step_debris(1.0 / SIM_HZ);
             times.push(t.elapsed().as_secs_f32() * 1000.0);
-            let t = std::time::Instant::now();
+            let phase = std::time::Instant::now();
             sim.step_budgeted_with_obstacles(&mut world, eye, vi_sim::SimBudget::default(), &[]);
-            sim_ms.push(t.elapsed().as_secs_f32() * 1000.0);
+            sim_ms.push(phase.elapsed().as_secs_f32() * 1000.0);
+            processed += sim.stats.processed_bricks;
+            deferred += sim.stats.deferred_bricks;
+            moves += sim.stats.moves;
+            let phase = std::time::Instant::now();
+            world.step_debris(1.0 / SIM_HZ);
+            debris_ms.push(phase.elapsed().as_secs_f32() * 1000.0);
+            let phase = std::time::Instant::now();
+            let mut cargo = world.debris_cargo();
+            cargo.push(vi_moon::Cargo { position: eye, mass_kg: tools.backpack_mass_kg(&world) });
+            world.body_mut().set_cargo(cargo);
+            world.body_mut().tick(1.0 / SIM_HZ);
+            body_ms.push(phase.elapsed().as_secs_f32() * 1000.0);
+            total_ms.push(t.elapsed().as_secs_f32() * 1000.0);
             peak = peak.max(world.grain_count());
+            world.drain_dirty();
+            if (tick + 1) % 300 == 0 {
+                let s = world.debris_stats();
+                eprintln!("blow tick={} last_ms={:.3} active_chunks={} deferred_chunks={} flying={} landed={} lost={} backpack={}", tick + 1, total_ms[tick], sim.stats.active_bricks, sim.stats.deferred_bricks, s.flying, s.landed, s.lost, tools.backpack_total());
+            }
         }
+        let elapsed = started.elapsed().as_secs_f64();
         times.sort_by(f32::total_cmp);
         sim_ms.sort_by(f32::total_cmp);
-        eprintln!("granular sim: p50 {:.2} ms p99 {:.2} ms max {:.2} ms (default budget)", sim_ms[300], sim_ms[594], sim_ms[599]);
-        let p = |q: f32| times[((times.len() - 1) as f32 * q) as usize];
+        total_ms.sort_by(f32::total_cmp);
+        debris_ms.sort_by(f32::total_cmp);
+        body_ms.sort_by(f32::total_cmp);
+        let p = |values: &[f32], q: f32| values[((values.len() - 1) as f32 * q).round() as usize];
         let s = world.debris_stats();
-        eprintln!("blow 20 s: tick p50 {:.2} ms p99 {:.2} ms max {:.2} ms | blown {} grains ({:.1} m3), peak in flight {}, landed {}, lost {}, escaped {}",
-            p(0.5), p(0.99), p(1.0), start - tools.backpack_total(),
-            (start - tools.backpack_total()) as f32 * 0.025f32.powi(3), peak, s.landed, s.lost, s.escaped);
+        let blown = start - tools.backpack_total();
+        let cubic_metres = blown as f32 * vi_core::units::WORLD_VOXEL_SIZE_M.powi(3);
+        eprintln!("blow ticks={ticks} simulated_s={:.1} voxel_m={} radius_m=60 threads={} warmup=0 budget_chunks=4096 budget_ms=12 machines=0 render=none | total p50 {:.3} p99 {:.3} max {:.3} ms | granular p50 {:.3} p99 {:.3} max {:.3} | debris p50 {:.3} p99 {:.3} max {:.3} | body p50 {:.3} p99 {:.3} | tool p50 {:.3} p99 {:.3} | wall_s={elapsed:.3} throughput_tps={:.2} processed_chunks={processed} deferred_chunk_ticks={deferred} moves={moves} blown={blown} volume_m3={cubic_metres:.3} flow_m3_per_sim_s={:.3} peak_flying={peak} flying={} landed={} lost={} escaped={}",
+            ticks as f32 / SIM_HZ, vi_core::units::WORLD_VOXEL_SIZE_M, rayon::current_num_threads(),
+            p(&total_ms, 0.5), p(&total_ms, 0.99), p(&total_ms, 1.0),
+            p(&sim_ms, 0.5), p(&sim_ms, 0.99), p(&sim_ms, 1.0),
+            p(&debris_ms, 0.5), p(&debris_ms, 0.99), p(&debris_ms, 1.0),
+            p(&body_ms, 0.5), p(&body_ms, 0.99), p(&times, 0.5), p(&times, 0.99),
+            ticks as f64 / elapsed, cubic_metres / (ticks as f32 / SIM_HZ), s.flying, s.landed, s.lost, s.escaped);
+        assert_eq!(blown as u64, s.landed + s.flying as u64 + s.escaped + s.lost,
+            "every grain leaving the backpack must remain accounted for");
+        assert_eq!(s.lost, 0, "congestion must not delete material");
     }
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use glam::{Vec2, Vec3};
 use vi_core::config::WorldConfig;
-use vi_core::MaterialRegistry;
+use vi_core::{FootPressure, MaterialRegistry};
 use vi_machines::{MachineBudget, MachineSystem};
 use vi_physics::{Player, PlayerConfig, PlayerInput};
 use vi_render::{Camera, GraphicsBackend, ObjectInstance, PreviewBox, SceneParams};
@@ -25,6 +25,10 @@ pub const PHYSICS_HZ: f32 = 60.0;
 pub const REACH_M: f32 = 20.0;
 const MAX_SIM_TICKS_PER_FRAME: u32 = 3;
 const MAX_PHYSICS_STEPS_PER_FRAME: u32 = 6;
+
+#[cfg(test)]
+#[path = "locomotion_tests.rs"]
+mod locomotion_tests;
 
 /// Snapshot of the moon's physical state for the HUD and logs.
 #[derive(Clone, Copy, Debug)]
@@ -251,6 +255,8 @@ pub struct Game {
     /// Clicks waiting for the next simulation tick.
     primary_latched: bool,
     secondary_latched: bool,
+    /// Building cell under the crosshair when F was pressed, retained until a tick accepts it.
+    remove_latched: Option<glam::IVec3>,
     worker: Option<SimWorker>,
     background_active: Vec<u32>,
     /// Grains in flight in the simulated world, as of the last finished worker tick.
@@ -310,6 +316,7 @@ impl Game {
             generator_revision: u64::MAX,
             primary_latched: false,
             secondary_latched: false,
+            remove_latched: None,
             worker: None,
             background_active: Vec::new(),
             background_grains: 0,
@@ -328,6 +335,10 @@ impl Game {
 
     pub fn press_secondary(&mut self) {
         self.secondary_latched = true;
+    }
+
+    pub fn press_remove(&mut self) {
+        self.remove_latched = self.target.map(|hit| hit.cell);
     }
 
     /// Advances physics and simulation by a frame of `dt` seconds.
@@ -398,6 +409,7 @@ impl Game {
                 let request = TickRequest {
                     controls: self.tools.clone(),
                     input: ToolInput {
+                        remove: self.remove_latched,
                         primary: input.primary,
                         secondary: input.secondary,
                         primary_pressed: self.primary_latched,
@@ -409,10 +421,10 @@ impl Game {
                     focus: self.player.feet,
                     collision_shapes,
                     foot_shapes,
-                    foot_pressure_g: if self.paused {
-                        0.0
+                    foot_pressure: if self.paused {
+                        FootPressure::default()
                     } else {
-                        self.player.pending_landing_pressure_g()
+                        self.player.pending_foot_pressure()
                     },
                     paused: self.paused,
                     sell: self.sell_pending,
@@ -421,10 +433,11 @@ impl Game {
                 };
                 worker.submit(request)?;
                 if !self.paused {
-                    self.player.take_landing_pressure_g();
+                    self.player.take_foot_pressure();
                 }
                 self.primary_latched = false;
                 self.secondary_latched = false;
+                self.remove_latched = None;
                 self.sell_pending = false;
                 self.sim_acc -= sim_dt;
             }
@@ -435,6 +448,7 @@ impl Game {
         let mut ticks = 0;
         while self.sim_acc >= sim_dt && ticks < MAX_SIM_TICKS_PER_FRAME {
             let tool_input = ToolInput {
+                remove: self.remove_latched,
                 primary: input.primary,
                 secondary: input.secondary,
                 primary_pressed: self.primary_latched,
@@ -442,6 +456,7 @@ impl Game {
             };
             self.primary_latched = false;
             self.secondary_latched = false;
+            self.remove_latched = None;
             self.tick(tool_input);
             self.sim_acc -= sim_dt;
             ticks += 1;
@@ -529,13 +544,12 @@ impl Game {
             let dt = 1.0 / SIM_HZ;
             let collision_shapes = self.player.collision_shapes(&self.world);
             let foot_shapes = self.player.foot_colliders(&self.world);
-            let pressure_g = self.player.take_landing_pressure_g();
-            if pressure_g > 0.0 {
+            let pressure = self.player.take_foot_pressure();
+            if pressure.feet != 0 {
                 self.sim.apply_foot_pressure(
                     &mut self.world,
                     &foot_shapes,
-                    &collision_shapes,
-                    pressure_g,
+                    pressure,
                 );
             }
             configure_simulation_area(&mut self.sim, &self.world, &self.machines, self.player.feet);
@@ -669,9 +683,9 @@ impl Game {
         })
     }
 
-    /// Row the build tool would make now, for the HUD.
-    pub fn build_line(&self) -> Option<vi_machines::LineSpec> {
-        self.tools.build_line(
+    /// Row and grid alignment state under the crosshair, for the HUD.
+    pub fn build_plan(&self) -> Option<crate::build::BuildPlan> {
+        self.tools.build_plan(
             &self.world,
             &self.machines,
             self.target.as_ref(),

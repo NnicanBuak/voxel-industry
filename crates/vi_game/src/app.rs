@@ -257,7 +257,6 @@ impl App {
             KeyCode::Digit7,
             KeyCode::Digit8,
             KeyCode::Digit9,
-            KeyCode::Digit0,
         ];
         if let Some(i) = digits.iter().position(|&d| d == code) {
             self.game.tools.tool = Tool::HOTBAR[i];
@@ -280,7 +279,8 @@ impl App {
         }
         match code {
             KeyCode::Escape => self.set_grab(false),
-            KeyCode::KeyF => self.game.player.noclip = !self.game.player.noclip,
+            KeyCode::KeyF if self.grabbed => self.game.press_remove(),
+            KeyCode::F7 => self.game.player.noclip = !self.game.player.noclip,
             KeyCode::KeyG => self.game.tools.reset_rotation(),
             KeyCode::KeyP => self.game.paused = !self.game.paused,
             KeyCode::KeyH => self.hud.show_help = !self.hud.show_help,
@@ -291,7 +291,7 @@ impl App {
                 }
             }
             KeyCode::F3 => self.show_active = !self.show_active,
-            KeyCode::F7 => self.game.player_model_visible = !self.game.player_model_visible,
+            KeyCode::F1 => self.game.player_model_visible = !self.game.player_model_visible,
             KeyCode::F11 => {
                 if let Some(gfx) = &self.gfx {
                     // Borderless on the current monitor: no display mode switch, instant alt-tab.
@@ -576,11 +576,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(true) => {
                 self.focused = true;
+                gfx.window.request_redraw();
                 self.set_grab(true);
                 // Restart pacing, so the first frame neither waits nor sees the idle gap as dt.
                 self.next_frame = Instant::now();
                 self.last_frame = Instant::now();
-                gfx.window.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else {

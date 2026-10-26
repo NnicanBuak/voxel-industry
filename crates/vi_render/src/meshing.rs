@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use bytemuck::{Pod, Zeroable};
 use glam::IVec3;
 use vi_core::{MaterialId, AIR};
-use vi_world::{brick_index, Chunk, World, CHUNK_SIZE, FACE_NEIGHBORS};
+use vi_world::{Chunk, World, CHUNK_SIZE, FACE_NEIGHBORS};
+use vi_world::chunk::brick_index;
 
 pub const PROXY_STEP: i32 = 8;
 
@@ -58,7 +59,7 @@ impl<'a> SurfaceSampler<'a> {
         for m in world.materials().iter() { opaque[m.id as usize] = m.id != AIR && !m.invisible; }
         Self {
             world, opaque,
-            hidden: world.flights().iter().map(|f| f.to).collect(),
+            hidden: world.flights().iter().take(131_072).filter(|f| f.hides_destination).map(|f| f.destination()).collect(),
             height_range: world.generator().height_range_global(),
         }
     }

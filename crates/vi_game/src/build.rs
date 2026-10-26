@@ -1,11 +1,12 @@
 //! Where the build tool puts a block, and rows of blocks dragged out from it.
 //!
 //! Every building is one block. A press picks the first block, the drag follows the crosshair
-//! along one of that block's axes, and the release builds the whole row. Blocks stand up along
-//! local gravity unless they snap onto an existing building, and can be placed in the air.
+//! along one of that block's axes, and the release builds the whole row. Aiming beside an
+//! existing building aligns the whole row to its grid, even after a free start. Blocks stand
+//! up along local gravity otherwise, and can be placed in the air.
 
 use glam::{IVec3, Quat, Vec3};
-use vi_machines::{gravity_rotation, LineSpec, MachineKind, MachineSystem, BLOCK_M, MAX_LINE_BLOCKS};
+use vi_machines::{dominant_axis, gravity_rotation, LineSpec, MachineKind, MachineSystem, BLOCK_M, MAX_LINE_BLOCKS};
 use vi_world::{RayHit, World};
 
 /// Distance in front of the eye a block goes when nothing is under the crosshair, metres.
@@ -15,7 +16,7 @@ const SNAP_NEAR_M: f32 = 0.2;
 /// Heading step of the gravity-aligned default orientation, degrees.
 const YAW_STEP_DEG: f32 = 15.0;
 
-/// First block of the row being dragged.
+/// Original first block of the row being dragged; temporary grid alignment never changes it.
 #[derive(Clone, Copy, Debug)]
 pub struct LineStart {
     pub kind: MachineKind,
@@ -23,42 +24,79 @@ pub struct LineStart {
     pub rotation: Quat,
 }
 
+/// Block under the crosshair, with an explicit indication that its pose came from a grid.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockAim {
+    pub origin: Vec3,
+    pub rotation: Quat,
+    pub grid_aligned: bool,
+}
+
+/// Shared by the placement ghost, HUD and the actual build on mouse release.
+#[derive(Clone, Copy, Debug)]
+pub struct BuildPlan {
+    pub line: LineSpec,
+    pub grid_aligned: bool,
+}
+
 /// Origin and rotation of the block under the crosshair. Aiming at a building puts the block
 /// against the aimed face on that building's grid, and aiming next to one puts it on the
 /// nearest free place of that grid. Otherwise the block stands along local
 /// gravity, turned towards the view and then by the player's `adjust`: on the aimed ground,
 /// out from an aimed wall or ceiling, or [`AIR_BUILD_M`] ahead in the air.
-pub fn aim_block(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, adjust: Quat) -> (Vec3, Quat) {
+pub fn aim_block(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, adjust: Quat) -> BlockAim {
     let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
     let half = BLOCK_M * 0.5 / voxel_m;
     let upright = |at: Vec3| {
         let up = world.up_at(at);
         (up, gravity_rotation(up, look, YAW_STEP_DEG.to_radians()) * adjust)
     };
+    let on_grid = |(origin, rotation)| BlockAim { origin, rotation, grid_aligned: true };
     if let Some(hit) = hit {
         if let Some(snapped) = machines.snap_to_building(hit.cell, hit.point, hit.normal) {
-            return snapped;
+            return on_grid(snapped);
         }
     }
     let reach = hit.map_or(crate::game::REACH_M / voxel_m, |hit| hit.distance);
     if let Some(snapped) = machines.snap_along_ray(eye, look, reach) {
-        return snapped;
+        return on_grid(snapped);
     }
     if let Some(hit) = hit {
         let (up, rotation) = upright(hit.point);
         let normal = hit.normal.as_vec3();
         let origin = if normal.dot(up) > 0.7 { hit.point } else { hit.point + normal * half - up * half };
         if let Some(snapped) = machines.snap_near(origin + up * half, SNAP_NEAR_M / voxel_m) {
-            return snapped;
+            return on_grid(snapped);
         }
-        return (origin, rotation);
+        return BlockAim { origin, rotation, grid_aligned: false };
     }
     let center = eye + look.normalize_or_zero() * (AIR_BUILD_M / voxel_m);
     if let Some(snapped) = machines.snap_near(center, SNAP_NEAR_M / voxel_m) {
-        return snapped;
+        return on_grid(snapped);
     }
     let (up, rotation) = upright(center);
-    (center - up * half, rotation)
+    BlockAim { origin: center - up * half, rotation, grid_aligned: false }
+}
+
+/// Joins the row's aimed end to a neighbouring grid slot. Project the original start onto
+/// the nearest axis through that slot and round its length in that grid, so every block
+/// lines up and the end stays attached. Keep `start` intact so aiming away restores free drag.
+pub fn line_aligned_to(start: LineStart, height_m: f32, target: BlockAim) -> LineSpec {
+    let block = BLOCK_M / vi_core::units::WORLD_VOXEL_SIZE_M;
+    let first_center = start.origin + start.rotation * Vec3::Y * (block * 0.5);
+    let target_center = target.origin + target.rotation * Vec3::Y * (block * 0.5);
+    let delta = target.rotation.inverse() * (target_center - first_center) / block;
+    let axis = dominant_axis(delta);
+    let steps = delta.dot(axis.as_vec3()).round().clamp(0.0, (MAX_LINE_BLOCKS - 1) as f32) as usize;
+    let step = if steps == 0 { IVec3::ZERO } else { axis };
+    LineSpec {
+        kind: start.kind,
+        origin: target.origin - target.rotation * step.as_vec3() * (steps as f32 * block),
+        rotation: target.rotation,
+        step,
+        count: steps + 1,
+        height_m,
+    }
 }
 
 /// Row from `start` towards the crosshair: along whichever axis of the first block the view
@@ -121,14 +159,16 @@ mod tests {
         let adjust = Quat::from_rotation_z(0.3);
         let center = eye + look * vox(AIR_BUILD_M);
         let up = world.up_at(center);
-        let (placed, rotation) = aim_block(&world, &machines, None, eye, look, adjust);
+        let BlockAim { origin: placed, rotation, grid_aligned } = aim_block(&world, &machines, None, eye, look, adjust);
+        assert!(!grid_aligned);
         assert!(placed.distance(center - up * vox(BLOCK_M * 0.5)) < 1e-3);
         let expected = gravity_rotation(up, look, YAW_STEP_DEG.to_radians()) * adjust;
         assert!(rotation.dot(expected).abs() > 0.9999);
 
         let point = origin + Vec3::new(0.37, 0.0, 0.19);
         let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: vox(2.0), material: vi_core::AIR };
-        let (placed, _) = aim_block(&world, &machines, Some(&hit), eye, -Vec3::Y, adjust);
+        let BlockAim { origin: placed, grid_aligned, .. } = aim_block(&world, &machines, Some(&hit), eye, -Vec3::Y, adjust);
+        assert!(!grid_aligned);
         assert!(placed.distance(point) < 1e-3, "free placement moved off the aimed point");
     }
 
@@ -141,14 +181,15 @@ mod tests {
         let center = expected + rotation * Vec3::Y * vox(BLOCK_M * 0.5);
         let look = rotation * Vec3::Z;
         let eye = center - look * vox(6.0);
-        let (placed, q) = aim_block(&world, &machines, None, eye, look, Quat::IDENTITY);
+        let BlockAim { origin: placed, rotation: q, grid_aligned } = aim_block(&world, &machines, None, eye, look, Quat::IDENTITY);
+        assert!(grid_aligned);
         assert!(placed.distance(expected) < 1e-3, "missed the adjacent grid slot: {placed} vs {expected}");
         assert!(q.dot(rotation).abs() > 0.9999);
 
         // A background surface does not take the ghost away from the empty neighbour cell.
         let point = eye + look * vox(10.0);
         let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::NEG_Z, point, distance: vox(10.0), material: vi_core::AIR };
-        let (placed, _) = aim_block(&world, &machines, Some(&hit), eye, look, Quat::IDENTITY);
+        let BlockAim { origin: placed, .. } = aim_block(&world, &machines, Some(&hit), eye, look, Quat::IDENTITY);
         assert!(placed.distance(expected) < 1e-3);
     }
 
@@ -161,7 +202,7 @@ mod tests {
         let point = origin + Vec3::new(vox(2.0) + 0.37, vox(4.0), 0.19);
         let eye = point + Vec3::Y * vox(2.0);
         let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: vox(2.0), material: vi_core::AIR };
-        let (placed, _) = aim_block(&world, &machines, Some(&hit), eye, -Vec3::Y, Quat::IDENTITY);
+        let BlockAim { origin: placed, .. } = aim_block(&world, &machines, Some(&hit), eye, -Vec3::Y, Quat::IDENTITY);
         assert!(placed.distance(point) < 1e-3, "a distant tower pulled free placement onto its grid");
     }
 
@@ -173,13 +214,13 @@ mod tests {
         let eye = center - Vec3::Z * vox(6.0);
         let point = eye + Vec3::Z * vox(2.0);
         let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::NEG_Z, point, distance: vox(2.0), material: vi_core::AIR };
-        let (placed, _) = aim_block(&world, &machines, Some(&hit), eye, Vec3::Z, Quat::IDENTITY);
+        let BlockAim { origin: placed, .. } = aim_block(&world, &machines, Some(&hit), eye, Vec3::Z, Quat::IDENTITY);
         let half = vox(BLOCK_M * 0.5);
         let expected = point - Vec3::Z * half - world.up_at(point) * half;
         assert!(placed.distance(expected) < 1e-3, "a foreground surface failed to occlude the grid");
 
         let eye = center - Vec3::Z * vox(crate::game::REACH_M + 1.0);
-        let (placed, _) = aim_block(&world, &machines, None, eye, Vec3::Z, Quat::IDENTITY);
+        let BlockAim { origin: placed, .. } = aim_block(&world, &machines, None, eye, Vec3::Z, Quat::IDENTITY);
         let free_center = eye + Vec3::Z * vox(AIR_BUILD_M);
         assert!(placed.distance(free_center - world.up_at(free_center) * half) < 1e-3);
     }
@@ -220,7 +261,9 @@ mod tests {
         let free_eye = free_center + Vec3::Y * vox(AIR_BUILD_M);
         let mut tools = Toolbelt::new();
         tools.tool = Tool::Build(MachineKind::Conveyor);
-        let free = tools.build_line(&world, &machines, None, free_eye, Vec3::NEG_Y).unwrap();
+        let free_plan = tools.build_plan(&world, &machines, None, free_eye, Vec3::NEG_Y).unwrap();
+        assert!(!free_plan.grid_aligned);
+        let free = free_plan.line;
         assert!(free.origin.distance(target) > vox(2.0));
         let press = ToolInput { primary: true, primary_pressed: true, ..Default::default() };
         tools.apply(&mut world, &mut machines, None, free_eye, Vec3::NEG_Y, press, 1.0 / 30.0);
@@ -228,7 +271,9 @@ mod tests {
 
         let look = rotation * Vec3::Z;
         let eye = target + rotation * Vec3::Y * vox(BLOCK_M * 0.5) - look * vox(3.0);
-        let aligned = tools.build_line(&world, &machines, None, eye, look).unwrap();
+        let aligned_plan = tools.build_plan(&world, &machines, None, eye, look).unwrap();
+        assert!(aligned_plan.grid_aligned);
+        let aligned = aligned_plan.line;
         assert!(aligned.rotation.dot(rotation).abs() > 0.9999, "the row kept its original free orientation");
         assert_eq!(aligned.step, IVec3::NEG_X);
         assert_eq!(aligned.count, 6);
@@ -243,7 +288,9 @@ mod tests {
         assert!(machines.check_line_quick(&world, &aligned).is_ok());
 
         // Moving the aim away restores the original free anchor, without accumulating drift.
-        let away = tools.build_line(&world, &machines, None, eye, -look).unwrap();
+        let away_plan = tools.build_plan(&world, &machines, None, eye, -look).unwrap();
+        assert!(!away_plan.grid_aligned);
+        let away = away_plan.line;
         assert!(away.origin.distance(start.origin) < 1e-3);
         assert!(away.rotation.dot(start.rotation).abs() > 0.9999);
         let again = tools.build_line(&world, &machines, None, eye, look).unwrap();
@@ -257,10 +304,64 @@ mod tests {
         for p in placements {
             let expected = machines.bounds(&p);
             assert!(visuals.iter().any(|v| {
-                v.obb.center.distance(expected.center) < 1e-3
-                    && v.obb.half_extents.distance(expected.half_extents) < 1e-3
+                let foot = v.obb.center - v.obb.rotation * Vec3::Y * v.obb.half_extents.y;
+                v.block > 0.0
+                    && foot.distance(p.origin) < 1e-3
+                    && (v.obb.half_extents.x - expected.half_extents.x).abs() < 1e-3
+                    && (v.obb.half_extents.z - expected.half_extents.z).abs() < 1e-3
                     && v.obb.rotation.dot(expected.rotation).abs() > 0.9999
             }), "a placed belt differs from the aligned preview");
         }
+    }
+
+    #[test]
+    fn aligned_rows_round_length_on_all_axes_and_keep_the_target_within_the_limit() {
+        let block = vox(BLOCK_M);
+        let rotation = Quat::from_rotation_y(0.33) * Quat::from_rotation_x(0.2);
+        let target = BlockAim { origin: Vec3::new(20.37, 50.23, -30.91), rotation, grid_aligned: true };
+        let end_center = target.origin + rotation * Vec3::Y * (block * 0.5);
+        for axis in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+            for requested in [1, 3, MAX_LINE_BLOCKS, MAX_LINE_BLOCKS + 50] {
+                let first_center = end_center - rotation * axis.as_vec3() * ((requested as f32 - 0.8) * block);
+                let start = LineStart { kind: MachineKind::Elevator, origin: first_center - Vec3::Y * (block * 0.5), rotation: Quat::IDENTITY };
+                let line = line_aligned_to(start, 2.5, target);
+                assert_eq!(line.count, requested.min(MAX_LINE_BLOCKS));
+                assert_eq!(line.step, if requested == 1 { IVec3::ZERO } else { axis });
+                assert_eq!(line.height_m, 2.5);
+                assert!(line.rotation.dot(rotation).abs() > 0.9999);
+                let end = line.origin + line.rotation * line.step.as_vec3() * ((line.count - 1) as f32 * block);
+                assert!(end.distance(target.origin) < 1e-3, "axis {axis}, count {requested}: detached end");
+                let grid = rotation.inverse() * (line.origin - target.origin) / block;
+                assert!(grid.distance(grid.round()) < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_surface_in_front_hides_row_alignment_and_right_click_cancels_it() {
+        let (mut world, mut machines, origin) = scene();
+        machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, Quat::IDENTITY)).unwrap();
+        let target = origin + Vec3::X * vox(BLOCK_M);
+        let start = LineStart {
+            kind: MachineKind::Hopper,
+            origin: target + Vec3::new(vox(4.2 * BLOCK_M), 0.0, vox(0.2 * BLOCK_M)),
+            rotation: Quat::from_rotation_y(0.3),
+        };
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(start.kind);
+        tools.line_start = Some(start);
+        let eye = target + Vec3::Y * vox(BLOCK_M * 0.5) - Vec3::Z * vox(3.0);
+        assert!(tools.build_plan(&world, &machines, None, eye, Vec3::Z).unwrap().grid_aligned);
+        let point = eye + Vec3::Z * vox(1.0);
+        let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::NEG_Z, point, distance: vox(1.0), material: vi_core::AIR };
+        let hidden = tools.build_plan(&world, &machines, Some(&hit), eye, Vec3::Z).unwrap();
+        assert!(!hidden.grid_aligned);
+        assert!(hidden.line.origin.distance(start.origin) < 1e-3);
+        assert!(hidden.line.rotation.dot(start.rotation).abs() > 0.9999);
+        let cancel = ToolInput { primary: true, secondary: true, secondary_pressed: true, ..Default::default() };
+        tools.apply(&mut world, &mut machines, None, eye, Vec3::Z, cancel, 1.0 / 30.0);
+        assert!(tools.line_start.is_none());
+        assert_eq!(machines.count(), 1, "cancelling the aligned row must not build it");
+        assert_eq!(tools.build_plan(&world, &machines, None, eye, Vec3::Z).unwrap().line.count, 1);
     }
 }

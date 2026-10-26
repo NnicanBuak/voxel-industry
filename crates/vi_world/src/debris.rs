@@ -87,10 +87,6 @@ impl SettleSearch {
 #[derive(Default)]
 struct SettleSpace {
     air: HashMap<IVec3, [u64; 8]>,
-    profile: bool,
-    gravity_ns: u128,
-    searches: usize,
-    expanded: usize,
 }
 
 impl SettleSpace {
@@ -134,7 +130,9 @@ impl SettleSpace {
         }
     }
 
-    fn any_air(&mut self, world: &World, lo: IVec3, hi: IVec3) -> bool {
+    /// Enumerate a small vacancy set; dense space is cheaper to search in candidate order.
+    fn free_cells(&mut self, world: &World, lo: IVec3, hi: IVec3, cells: &mut [IVec3; 16]) -> Option<usize> {
+        let mut count = 0;
         let lo = lo.max(IVec3::ZERO);
         let hi = hi.min(IVec3::splat(world.size_voxels() - 1));
         let first = lo.div_euclid(IVec3::splat(8));
@@ -149,16 +147,42 @@ impl SettleSpace {
                     let mask = self.tile(world, tile);
                     for iz in a.z..=b.z {
                         for iy in a.y..=b.y {
-                            if mask[iz as usize] & (row << (iy * 8)) != 0 {
-                                return true;
+                            let mut bits = mask[iz as usize] & (row << (iy * 8));
+                            while bits != 0 {
+                                if count == cells.len() {
+                                    return None;
+                                }
+                                let bit = bits.trailing_zeros() as i32;
+                                bits &= bits - 1;
+                                cells[count] = tile * 8 + IVec3::new(bit % 8, bit / 8, iz);
+                                count += 1;
                             }
                         }
                     }
                 }
             }
         }
-        false
+        Some(count)
     }
+}
+
+/// Index in SETTLE_OFFSETS without scanning all preceding square rings.
+fn settle_rank(a: i32, k: i32, b: i32) -> usize {
+    let ring = a.abs().max(b.abs());
+    let column = if ring == 0 {
+        0
+    } else {
+        let before = (2 * ring - 1).pow(2);
+        let perimeter = if a == -ring {
+            b + ring
+        } else if a == ring {
+            6 * ring - 1 + b + ring
+        } else {
+            2 * ring + 1 + 2 * (a + ring - 1) + i32::from(b == ring)
+        };
+        before + perimeter
+    };
+    (column * (SETTLE_REACH + 1) + k) as usize
 }
 
 /// Counters for the HUD and tests.
@@ -206,8 +230,6 @@ impl World {
             return;
         }
         let voxel_m = self.body.voxel_m();
-        let profile = std::env::var_os("VI_PROFILE_DEBRIS").is_some();
-        let profile_started = std::time::Instant::now();
         let mut grains = std::mem::take(&mut self.grains);
 
         // The slowly varying part of gravity is evaluated once per cell of grains.
@@ -257,8 +279,6 @@ impl World {
         let mut trail = Vec::with_capacity(results.len());
         let mut settling = HashMap::new();
         let mut space = SettleSpace::default();
-        space.profile = profile;
-        let integrate_ms = profile_started.elapsed().as_secs_f64() * 1000.0;
         for ((grain, fate), before) in results.into_iter().zip(before) {
             match fate {
                 Fate::Flying => {
@@ -272,6 +292,13 @@ impl World {
                 }
                 Fate::Land => {
                     let cell = grain.pos.floor().as_ivec3();
+                    // The usual impact still has its last free cell. Avoid allocating search
+                    // state and decoding a whole vacancy tile for this single write.
+                    if self.in_bounds(cell) && self.get(cell) == AIR && self.set(cell, grain.material) {
+                        space.claim(cell);
+                        stats.landed += 1;
+                        continue;
+                    }
                     let search = settling.entry(cell).or_insert_with(|| SettleSearch::new(cell));
                     if self.settle(grain.material, search, &mut space) {
                         stats.landed += 1;
@@ -287,9 +314,6 @@ impl World {
             }
         }
         stats.flying = flying.len();
-        if profile {
-            eprintln!("debris-profile grains={} integrate_ms={integrate_ms:.3} settle_ms={:.3} gravity_ms={:.3} searches={} expanded={} impact_cells={} vacancy_tiles={}", grains.len(), profile_started.elapsed().as_secs_f64()*1000.0-integrate_ms, space.gravity_ns as f64/1e6, space.searches, space.expanded, settling.len(), space.air.len());
-        }
         self.debris_stats = stats;
         self.grains = flying;
         // A grain's position is its centre; the cube is drawn from its corner.
@@ -326,7 +350,6 @@ impl World {
     /// A dense stream lands hundreds of grains on one spot within a tick, before the automaton
     /// spreads the pile, so when that column is full the neighbouring columns take the grain.
     fn settle(&mut self, material: MaterialId, search: &mut SettleSearch, space: &mut SettleSpace) -> bool {
-        space.searches += 1;
         if search.cursor == SETTLE_CANDIDATES {
             return false;
         }
@@ -339,9 +362,7 @@ impl World {
             }
         }
         let [side, up, side2] = *search.basis.get_or_insert_with(|| {
-            let started = std::time::Instant::now();
             let up = self.up_at(search.origin);
-            if space.profile { space.gravity_ns += started.elapsed().as_nanos(); }
             let side = up.any_orthonormal_vector();
             [side, up, up.cross(side)]
         });
@@ -351,12 +372,43 @@ impl World {
         let rise = up * SETTLE_REACH as f32;
         let lo = (search.origin - extent + rise.min(Vec3::ZERO)).floor().as_ivec3();
         let hi = (search.origin + extent + rise.max(Vec3::ZERO)).floor().as_ivec3();
-        if !space.any_air(self, lo, hi) {
+        let mut free = [IVec3::ZERO; 16];
+        if let Some(count) = space.free_cells(self, lo, hi, &mut free) {
+            let mut best = SETTLE_CANDIDATES;
+            let mut destination = IVec3::ZERO;
+            for &cell in &free[..count] {
+                let delta = cell.as_vec3() + Vec3::splat(0.5) - search.origin;
+                let a0 = delta.dot(side).round() as i32;
+                let k0 = delta.dot(up).round() as i32;
+                let b0 = delta.dot(side2).round() as i32;
+                // Rotating a cell's rounding error changes each local coordinate by < 1.
+                // These integer neighbours include every offset that could floor to `cell`.
+                for a in (a0 - 1).max(-SETTLE_SPREAD)..=(a0 + 1).min(SETTLE_SPREAD) {
+                    for b in (b0 - 1).max(-SETTLE_SPREAD)..=(b0 + 1).min(SETTLE_SPREAD) {
+                        for k in (k0 - 1).max(0)..=(k0 + 1).min(SETTLE_REACH) {
+                            let rank = settle_rank(a, k, b);
+                            if rank < search.cursor || rank >= best {
+                                continue;
+                            }
+                            let position = search.origin + side * a as f32 + side2 * b as f32
+                                + up * k as f32;
+                            if position.floor().as_ivec3() == cell {
+                                best = rank;
+                                destination = cell;
+                            }
+                        }
+                    }
+                }
+            }
+            if best != SETTLE_CANDIDATES && self.set(destination, material) {
+                space.claim(destination);
+                search.cursor = best + 1;
+                return true;
+            }
             search.cursor = SETTLE_CANDIDATES;
             return false;
         }
         while search.cursor < SETTLE_CANDIDATES {
-            space.expanded += 1;
             let offset = SETTLE_OFFSETS[search.cursor];
             search.cursor += 1;
             let position = search.origin + side * offset.x as f32 + side2 * offset.z as f32
@@ -534,6 +586,47 @@ mod tests {
             assert_eq!(world.get(cell + axis.as_ivec3()), sand,
                 "landing must follow the updated field, not the previous tick's search");
             assert_eq!(world.grain_count(), 0);
+        }
+    }
+
+    #[test]
+    fn sparse_vacancy_search_matches_exhaustive_search_under_tilted_gravity() {
+        for direction in [Vec3::Y, Vec3::X, Vec3::new(1.0, 2.0, 3.0), Vec3::new(-2.0, 1.0, -3.0)] {
+            let mut world = moon_world(1200);
+            let cell = launch_cell(&world);
+            let solid = world.materials().require("anorthosite").unwrap();
+            let sand = world.materials().require("anorthosite_sand").unwrap();
+            for z in -10..=10 {
+                for y in -10..=10 {
+                    for x in -10..=10 {
+                        let p = cell + IVec3::new(x, y, z);
+                        let hole = vi_core::noise::hash3(p, 17) % 97 == 0;
+                        world.set(p, if hole { AIR } else { solid });
+                    }
+                }
+            }
+            world.body_mut().set_generators(vec![vi_moon::GravityGenerator {
+                center: cell.as_vec3(), down: -direction.normalize(), radius: 100.0, strength: 1000.0,
+            }]);
+            let origin = cell.as_vec3() + Vec3::splat(0.5);
+            let up = world.up_at(origin);
+            let side = up.any_orthonormal_vector();
+            let side2 = up.cross(side);
+            let mut reference = world.simulation_snapshot();
+            let mut search = SettleSearch::new(cell);
+            let mut space = SettleSpace::default();
+            for _ in 0..20 {
+                let expected = SETTLE_OFFSETS.iter().find_map(|o| {
+                    let p = (origin + side * o.x as f32 + side2 * o.z as f32 + up * o.y as f32)
+                        .floor().as_ivec3();
+                    (reference.get(p) == AIR).then_some(p)
+                });
+                assert_eq!(world.settle(sand, &mut search, &mut space), expected.is_some());
+                if let Some(p) = expected {
+                    assert_eq!(world.get(p), sand, "changed landing order under {direction:?}");
+                    reference.set(p, sand);
+                }
+            }
         }
     }
 }

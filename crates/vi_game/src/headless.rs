@@ -83,9 +83,10 @@ pub fn benchmark_render(
         size.0, size.1, renderer.render_scale, frames as f32 / elapsed, percentile(0.5), percentile(0.99), times[times.len() - 1],
         game.machines.count(), game.world.resident_chunks().count());
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
-        log::info!("GPU passes: clipmaps {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
-            t.clipmaps, t.world, t.objects, t.composite, t.clipmaps + t.world + t.objects + t.composite);
+        log::info!("GPU passes: reset {:.3} ms, cull/compact {:.3} ms, clipmaps {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
+            t.surface_reset, t.surface_cull, t.clipmaps, t.world, t.objects, t.composite, t.total_ms());
     }
+    log_surface(&renderer, &gpu);
     if let Some(path) = path {
         let pixels = vi_render::read_texture_rgba8(&gpu, &texture)?;
         image::save_buffer(path, &pixels, size.0, size.1, image::ColorType::Rgba8)?;
@@ -176,9 +177,10 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     log::info!("frame stages avg: update {:.2} ms, upload {:.2} ms, scene {:.2} ms, encode/GPU wait {:.2} ms",
         stages[0] / frames as f64, stages[1] / frames as f64, stages[2] / frames as f64, stages[3] / frames as f64);
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
-        log::info!("GPU passes: clipmaps {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
-            t.clipmaps, t.world, t.objects, t.composite, t.clipmaps + t.world + t.objects + t.composite);
+        log::info!("GPU passes: reset {:.3} ms, cull/compact {:.3} ms, clipmaps {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
+            t.surface_reset, t.surface_cull, t.clipmaps, t.world, t.objects, t.composite, t.total_ms());
     }
+    log_surface(&renderer, &gpu);
     Ok(())
 }
 
@@ -301,15 +303,19 @@ pub fn capture(
     );
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
         log::info!(
-            "GPU passes: clipmaps {:.2} ms, world {:.2} ms, objects {:.2} ms ({} boxes), composite {:.2} ms, total {:.2} ms",
+            "GPU passes: reset {:.3} ms, cull/compact {:.3} ms, clipmaps {:.2} ms, world {:.2} ms, objects {:.2} ms ({} boxes), composite {:.2} ms, total {:.2} ms",
+            t.surface_reset,
+            t.surface_cull,
             t.clipmaps,
             t.world,
             t.objects,
             game.object_instances().len(),
             t.composite,
-            t.clipmaps + t.world + t.objects + t.composite
+            t.total_ms()
         );
     }
+
+    log_surface(&renderer, &gpu);
 
     let started = Instant::now();
     let mut encoder = gpu
@@ -342,6 +348,15 @@ pub fn capture(
 /// Camera for the benchmarks, which do not take `--yaw`, `--height` or `--tilt`.
 fn camera_for(game: &Game, view: View) -> Camera {
     camera_with(game, view, 0.0, 3.0, 0.1)
+}
+
+fn log_surface(renderer: &VoxelRenderer, gpu: &Gpu) {
+    let s = renderer.surface_stats();
+    if let Some(args) = renderer.read_surface_counts(&gpu.device, &gpu.queue) {
+        log::info!("opaque voxels: {} draw, {} vertices/instance, {} quads before culling, {} after region frustum, {} after face culling; {} regions, {} pending mesh regions, surface buffers {:.2} MiB; last mesh {:.2} ms ({} regions), upload {:.2} ms / {} bytes; draw-count readbacks in normal frames: 0 (this is an explicit diagnostic readback)",
+            s.opaque_draws, args[0], s.quads, args[4], args[1], s.regions, s.pending_regions,
+            s.gpu_bytes as f64 / (1024.0*1024.0), s.mesh_ms, s.meshed_regions, s.upload_ms, s.upload_bytes);
+    }
 }
 
 fn camera_with(game: &Game, view: View, yaw_deg: f32, height_m: f32, tilt: f32) -> Camera {

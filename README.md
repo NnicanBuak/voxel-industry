@@ -26,9 +26,11 @@ reports failure rather than silently switching API.
 |---|---|
 | Window focus / Esc / Click | capture / release / recapture mouse |
 | WASD, Space, Shift | walk, jump, sprint |
-| F | fly (Space / Ctrl up and down). Far from the moon W/S/A/D orbit it and Space/Ctrl zoom |
+| F | remove the building under the crosshair, keeping the selected tool |
+| F7 | fly (Space / Ctrl up and down). Far from the moon W/S/A/D orbit it and Space/Ctrl zoom |
+| F1 | show/hide the player's body and first-person arms |
 | F2 | world generator: sliders, live preview, generate a new moon, save settings |
-| Mouse wheel, 1–9, 0 | switch tool: Hand drill, Vacuum, Dynamite, Drill rig, Conveyor belt, Elevator, Hopper, Hover drill rig, Gravity generator, Remove |
+| Mouse wheel, 1–9 | switch tool: Hand drill, Vacuum, Dynamite, Drill rig, Conveyor belt, Elevator, Hopper, Hover drill rig, Gravity generator |
 | LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to suck loose matter along the view, hold RMB to blow the backpack back out; dynamite: LMB throws a stick that blows after 2.5 s) |
 | ←/→, ↑/↓, Q/E | rotate the build ghost: yaw, pitch, roll by 15° (5° with Shift); R = yaw, G = reset |
 | Ctrl + wheel | elevator height, or yaw of other build ghosts |
@@ -46,7 +48,9 @@ Every building is one 0.5 m block (an elevator is a column of them): drill rig (
 shaft of its footprint and drops the rubble onto the block in front), conveyor (carries loose
 matter resting on it forward, always running), elevator (a bucket chain scoops rubble around
 its foot and throws it onto the block in front of its top), hopper (takes what lands on it).
-Belts have half-block side walls; a wall opens by itself where a belt or machine feeds in from
+Belts have half-block side walls, two voxels thick so that sand cannot slip through them
+however the belt is turned against the voxel lattice, and carry matter along their own
+direction at any heading; a wall opens by itself where a belt or machine feeds in from
 that side, and RMB on a belt side opens or closes it by hand. Hold LMB and drag to build a row:
 belts turn to run the way you drag, an elevator dragged up gets that tall. Blocks stand along
 local gravity where aimed, freely on the ground or 3 m ahead in the air. Aiming at a building
@@ -54,6 +58,11 @@ or into an empty cell against one of its faces joins that building's grid and ro
 when the view ray misses the building itself. Terrain blocks this grid selection; away from
 adjacent cells placement stays free. Smooth boxes render the blocks; invisible world
 hulls provide collisions and shadows.
+
+A row can start freely and join an existing grid during the drag: hold LMB, aim its end into
+an empty cell beside the existing blocks, then release. The whole row shifts and rotates to
+that grid, with its end attached to the aimed cell. The crosshair readout shows **Grid aligned**
+or **Free placement**; aiming away restores the original free start until the row is built.
 
 Grains fall straight along local gravity, not along the nearest of the 26 lattice directions:
 each step advances the dominant axis and steps sideways where the gravity line crosses a cell

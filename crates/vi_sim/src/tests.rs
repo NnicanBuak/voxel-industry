@@ -79,7 +79,7 @@ fn player_shape_is_a_solid_target_for_grains() {
 }
 
 #[test]
-fn hard_landing_pressure_pushes_grains_out_from_under_each_foot() {
+fn hard_landing_pressure_launches_grains_from_the_loaded_foot() {
     let mut world = small_world(96);
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let surface = world.generator().surface_radius(Vec3::Y);
@@ -100,29 +100,16 @@ fn hard_landing_pressure_pushes_grains_out_from_under_each_foot() {
             half: Vec3::new(2.0, 4.0, 3.0),
         },
     ];
-    let body = OrientedBox {
-        center: from.as_vec3() + Vec3::new(0.5, 36.0, 0.5),
-        axes: upright,
-        half: Vec3::new(14.0, 36.0, 14.0),
-    };
-    let obstacles = [body, feet[0], feet[1]].map(CollisionShape::Box);
-
-    let moved = sim.apply_foot_pressure(&mut world, &feet, &obstacles, 4.0);
+    let moved = sim.apply_foot_pressure(&mut world, &feet, FootPressure { mass_kg: 80.0, load_factor: 4.0, feet: 3 });
 
     assert_eq!(moved, 1, "only the loaded foot's grain should move");
     assert_eq!(world.get(from), AIR);
     assert_eq!(
         world.grain_count(),
-        before,
+        before + moved as usize,
         "pressure must conserve the sand"
     );
-    let escaped = [IVec3::X, -IVec3::X, IVec3::Z, -IVec3::Z]
-        .into_iter()
-        .any(|axis| world.get(from + axis * 15) == sand);
-    assert!(
-        escaped,
-        "the grain should be displaced beyond the character collider"
-    );
+    assert_eq!(world.debris_stats().lost, 0);
 }
 
 #[test]

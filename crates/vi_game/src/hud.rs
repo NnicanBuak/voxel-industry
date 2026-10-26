@@ -240,7 +240,7 @@ pub fn draw(
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (i, &tool) in Tool::HOTBAR.iter().enumerate() {
-                    let key = (i + 1) % 10;
+                    let key = i + 1;
                     let text = format!("{key} {}", tool.label());
                     if ui.add(egui::Button::new(text).selected(game.tools.tool == tool)).clicked() {
                         actions.select_tool = Some(tool);
@@ -274,11 +274,11 @@ pub fn draw(
                     vi_machines::GENERATOR_RADIUS_M
                 ),
                 Tool::Build(_) => "LMB: build   hold and drag: a row".to_string(),
-                Tool::Remove => "LMB: remove machine".to_string(),
             };
             ui.label(RichText::new(hint).weak());
+            ui.label(RichText::new("F: remove the aimed building").weak());
             if matches!(game.tools.tool, Tool::Build(_)) {
-                ui.label(RichText::new("Place freely; aim beside a block to join its grid").weak());
+                ui.label(RichText::new("Start freely; drag beside a block to align the whole row to its grid").weak());
                 let r = game.tools.adjust_degrees();
                 ui.label(
                     RichText::new(format!(
@@ -293,23 +293,30 @@ pub fn draw(
 
     // Row readout under the crosshair while building.
     if let Tool::Build(kind) = game.tools.tool {
-        let readout = game.build_line().map(|line| {
+        let readout = game.build_plan().map(|plan| {
+            let line = plan.line;
             let blocks = line.count;
-            match kind {
+            let text = match kind {
                 vi_machines::MachineKind::Elevator if line.step.y != 0 && blocks > 1 => {
                     format!("Elevator {:.1} m", blocks as f32 * vi_machines::BLOCK_M)
                 }
                 _ if blocks > 1 => format!("{} x {blocks}   (release to build)", kind.display_name()),
                 vi_machines::MachineKind::Elevator => format!("Elevator {:.1} m   (Ctrl + wheel ±0.5 m)", game.tools.elevator_height_m),
                 _ => kind.display_name().to_string(),
-            }
+            };
+            (text, plan.grid_aligned)
         });
-        if let Some(text) = readout {
+        if let Some((text, grid_aligned)) = readout {
             egui::Area::new(egui::Id::new("build_size"))
                 .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.label(RichText::new(text).strong().color(Color32::WHITE));
+                        if grid_aligned {
+                            ui.label(RichText::new("Grid aligned").color(Color32::LIGHT_GREEN));
+                        } else {
+                            ui.label(RichText::new("Free placement").weak());
+                        }
                     });
                 });
         }
@@ -341,14 +348,14 @@ pub fn draw(
                 for line in [
                     "Window focus: capture mouse   Esc: release   Click: recapture",
                     "WASD move, Space jump, Shift sprint",
-                    "F: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
+                    "F: remove the aimed building   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
                     "Wheel or 1-0: switch tool   Ctrl+wheel: elevator height / yaw",
                     "Vacuum: LMB suck, RMB blow out   Dynamite: LMB throw",
                     "Build rotation: arrows, Q/E (Shift: fine), G reset",
                     "V: sell all   P: pause sim",
                     "M: test, ship 5% of the moon's mass",
                     "F3: show active sim regions   H: hide help",
-                    "F7: toggle player model   F4: render resolution   F11: fullscreen",
+                    "F1: toggle player model   F4: render resolution   F11: fullscreen",
                 ] {
                     ui.label(line);
                 }

@@ -43,7 +43,10 @@ const BUCKET_M3: f32 = 0.05;
 const ELEVATOR_INTAKE_M: f32 = 0.25;
 /// Side walls of a belt: half a block tall over the belt, along its outer edges, metres.
 const BELT_WALL_HEIGHT_M: f32 = BLOCK_M * 0.5;
-const BELT_WALL_THICKNESS_M: f32 = 0.05;
+/// Wall thickness, voxels. Belts stand at any angle to the voxel lattice, and a slab rasterized
+/// by voxel centres blocks every lattice step (up to √3 voxels across the slab) only from two
+/// voxels up; one voxel thick, tilted walls leak sand diagonally.
+const BELT_WALL_VOXELS: f32 = 2.0;
 /// Hopper capacity, m³.
 const HOPPER_CAPACITY_M3: f32 = 500.0;
 /// Height above a hopper's top it takes matter from, metres.
@@ -413,12 +416,18 @@ enum Function {
         bore: DrillBore,
         port: CellSet,
     },
-    /// Cells of the layer resting on the belt with the cell each one is pushed into (and a
-    /// straight-ahead fallback), ordered from the front edge back so one pass moves a whole
-    /// row of matter forward together. `zone.cells[i]` is `moves[i].0`.
+    /// Cells of the layer resting on the belt with the cells each one is pushed into, ordered
+    /// from the front edge back so one pass moves a whole row of matter forward together.
+    /// `moves[i]` belongs to `zone.cells[i]`.
     Conveyor {
         zone: CellSet,
-        moves: Vec<(IVec3, IVec3, IVec3)>,
+        moves: Vec<BeltMove>,
+        /// Steps tried, nearest the lane first, by matter whose own steps are blocked; the walls
+        /// are jagged along a belt that is not aligned with the lattice.
+        detours: Vec<IVec3>,
+        /// Dominant-axis cells per unit of belt travel; belt steps are scaled by it so a
+        /// diagonal belt carries at the same speed in metres per second.
+        pace: f32,
         /// Cells of the left (-x) and right (+x) side walls; stamped while a wall is closed.
         walls: [Vec<IVec3>; 2],
     },
@@ -435,6 +444,51 @@ enum Function {
         intake: CellSet,
     },
     Generator,
+}
+
+/// Where a belt pushes the matter of one cell, in order of preference.
+#[derive(Clone, Copy)]
+struct BeltMove {
+    /// Lane step, steered inwards on the outer voxels so matter does not slip off an open side.
+    to: IVec3,
+    /// Lattice line parallel to the belt.
+    ahead: IVec3,
+}
+
+/// Lattice lines parallel to a belt's direction.
+///
+/// NOTE: rounding `cell + direction` sends every cell the same way, so a belt that is not
+/// aligned with the lattice pushes matter along one axis and into its own wall. Each step
+/// advances one cell along the dominant axis and steps a minor axis whenever the ideal line
+/// crosses a cell boundary (Bresenham); the minor step depends only on the dominant coordinate,
+/// so neighbouring lanes stay parallel to the walls.
+#[derive(Clone, Copy)]
+struct Course {
+    major: usize,
+    sign: i32,
+    /// Minor-axis displacement per cell along the dominant axis, |slope| <= 1.
+    minors: [(usize, f32); 2],
+}
+
+impl Course {
+    fn new(direction: Vec3) -> Self {
+        let a = direction.abs();
+        let major = if a.x >= a.y && a.x >= a.z { 0 } else if a.y >= a.z { 1 } else { 2 };
+        let along = direction[major];
+        let minors = [(major + 1) % 3, (major + 2) % 3].map(|axis| (axis, direction[axis] / along));
+        Self { major, sign: if along < 0.0 { -1 } else { 1 }, minors }
+    }
+
+    fn step(&self, cell: IVec3) -> IVec3 {
+        let mut step = IVec3::ZERO;
+        step[self.major] = self.sign;
+        let a = cell[self.major] as f32;
+        let next = a + self.sign as f32;
+        for (axis, slope) in self.minors {
+            step[axis] = (next * slope).floor() as i32 - (a * slope).floor() as i32;
+        }
+        step
+    }
 }
 
 /// Matter in one elevator bucket, run-length by material.
@@ -727,13 +781,15 @@ impl MachineSystem {
     /// elevator column, intakes/outlets and a skirt for piles. Elevated outlets also keep
     /// their fall to the terrain active, even when the player has left the factory.
     pub fn simulation_regions(&self, world: &World) -> Vec<(Vec3, Vec3)> {
-        self.machines.iter().map(|m| {
+        let mut regions = Vec::new();
+        for m in &self.machines {
             let p = &m.placement;
             let xform = Xform::new(p, self.rates.voxel_m);
             if p.kind == MachineKind::GravityGenerator {
                 let center = xform.to_world(Vec3::Y * (BLOCK_M * 0.5));
                 let reach = Vec3::splat(GENERATOR_RADIUS_M / self.rates.voxel_m);
-                return (center - reach, center + reach);
+                regions.push((center - reach, center + reach));
+                continue;
             }
             let (mut lo, mut hi) = Self::column(p);
             lo -= Vec3::splat(2.0);
@@ -741,18 +797,35 @@ impl MachineSystem {
             if p.kind.is_drill() {
                 lo.y -= DRILL_MAX_DEPTH_M;
             }
-            let obb = xform.obb(lo, hi);
-            let half = (obb.rotation * Vec3::X).abs() * obb.half_extents.x
-                + (obb.rotation * Vec3::Y).abs() * obb.half_extents.y
-                + (obb.rotation * Vec3::Z).abs() * obb.half_extents.z;
             let radial = p.origin - world.center();
             let up = radial.normalize_or(Vec3::Y);
             let height = (radial.length() - world.generator().surface_radius(up)).max(0.0);
             let drop = -world.up_at(p.origin) * height;
-            let min = obb.center - half;
-            let max = obb.center + half;
-            (min.min(min + drop), max.max(max + drop))
-        }).collect()
+            // Short bounds follow tilted shafts and falling streams. One box enclosing an
+            // entire 48 m diagonal shaft would also admit terrain far away from the shaft.
+            // These are cached interest bounds, independent of simulation task sizes.
+            let slices = ((hi.y - lo.y) / 4.0).ceil().max(1.0) as usize;
+            let drops = (height * self.rates.voxel_m / 4.0).ceil().max(1.0) as usize;
+            for slice in 0..slices {
+                let mut bottom = lo;
+                let mut top = hi;
+                bottom.y = lo.y + (hi.y - lo.y) * slice as f32 / slices as f32;
+                top.y = lo.y + (hi.y - lo.y) * (slice + 1) as f32 / slices as f32;
+                let obb = xform.obb(bottom, top);
+                let half = (obb.rotation * Vec3::X).abs() * obb.half_extents.x
+                    + (obb.rotation * Vec3::Y).abs() * obb.half_extents.y
+                    + (obb.rotation * Vec3::Z).abs() * obb.half_extents.z;
+                for step in 0..drops {
+                    let from = drop * (step as f32 / drops as f32);
+                    let to = drop * ((step + 1) as f32 / drops as f32);
+                    regions.push((
+                        obb.center - half + from.min(to),
+                        obb.center + half + from.max(to),
+                    ));
+                }
+            }
+        }
+        regions
     }
 
     /// Fixed boxes of a building in local metres.
@@ -888,31 +961,45 @@ impl MachineSystem {
             }
             MachineKind::Conveyor => {
                 let zone = x.cells(Vec3::new(-h, b, -h), Vec3::new(h, 2.0 * b, h), &hull, |l| -l.z);
-                let forward = p.rotation * Vec3::Z;
+                let forward = (p.rotation * Vec3::Z).normalize();
                 let right = p.rotation * Vec3::X;
+                let up = p.rotation * Vec3::Y;
+                let course = Course::new(forward);
+                // Lattice steps within a voxel of the belt's plane that make headway, those closest
+                // to the belt's direction first.
+                let off_lane = |n: IVec3| n.as_vec3() - forward * n.as_vec3().dot(forward);
+                let mut detours: Vec<IVec3> = (-1..=1)
+                    .flat_map(|dz| (-1..=1).flat_map(move |dy| (-1..=1).map(move |dx| IVec3::new(dx, dy, dz))))
+                    .filter(|n| n.as_vec3().dot(forward) > 0.25 && n.as_vec3().dot(up).abs() < 1.0)
+                    .collect();
+                let rank = |n: &IVec3| n.as_vec3().dot(forward) - 0.6 * off_lane(*n).length();
+                detours.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
                 let moves = zone
                     .iter()
                     .map(|&cell| {
-                        let centre = cell.as_vec3() + Vec3::splat(0.5);
-                        let side = x.to_local(centre).x;
-                        let ahead = (centre + forward).floor().as_ivec3();
+                        let side = x.to_local(cell.as_vec3() + Vec3::splat(0.5)).x;
+                        let ahead = cell + course.step(cell);
                         // Matter on the outermost voxels is also steered inwards so it does not
                         // slip off the open sides; the rest keeps its lane, so the belt's full
                         // width carries load.
-                        let steered = if side.abs() > h - 2.0 * v {
-                            (centre + forward - right * side.signum() * 0.75).floor().as_ivec3()
+                        let to = if side.abs() > h - 2.0 * v {
+                            let inwards = -right * side.signum();
+                            let score = |n: &IVec3| n.as_vec3().dot(forward) + 1.5 * n.as_vec3().dot(inwards);
+                            let best = detours.iter().max_by(|a, b| score(a).total_cmp(&score(b))).copied().unwrap_or(ahead - cell);
+                            cell + best
                         } else {
                             ahead
                         };
-                        (cell, if steered == cell { ahead } else { steered }, ahead)
+                        BeltMove { to, ahead }
                     })
                     .collect();
-                let (t, top) = (BELT_WALL_THICKNESS_M, b + BELT_WALL_HEIGHT_M);
+                let (t, top) = (BELT_WALL_VOXELS * v, b + BELT_WALL_HEIGHT_M);
                 let walls = [
                     x.cells(Vec3::new(-h, b, -h), Vec3::new(-h + t, top, h), &hull, |l| l.z),
                     x.cells(Vec3::new(h - t, b, -h), Vec3::new(h, top, h), &hull, |l| l.z),
                 ];
-                (Function::Conveyor { zone: CellSet::new(zone.clone()), moves, walls }, zone)
+                let pace = forward[course.major].abs();
+                (Function::Conveyor { zone: CellSet::new(zone.clone()), moves, detours, pace, walls }, zone)
             }
             MachineKind::Elevator => {
                 let top = blocks as f32 * b;
@@ -1325,7 +1412,7 @@ impl MachineSystem {
             let plain = |min: Vec3, max: Vec3, material: MaterialId| Visual { obb: x.obb(min, max), material, block: 0.0 };
             match (&m.state, m.function.as_ref()) {
                 (State::Conveyor { walls, .. }, _) => {
-                    let (t, top) = (BELT_WALL_THICKNESS_M, b + BELT_WALL_HEIGHT_M);
+                    let (t, top) = (BELT_WALL_VOXELS * self.rates.voxel_m, b + BELT_WALL_HEIGHT_M);
                     if walls[0].closed {
                         out.push(plain(Vec3::new(-h, b, -h), Vec3::new(-h + t, top, h), self.palette.light));
                     }
@@ -1563,24 +1650,37 @@ impl MachineSystem {
                         world.set(port.cells[i as usize], m);
                     }
                 }
-                (State::Conveyor { progress, .. }, Function::Conveyor { zone, moves, .. }) => {
-                    *progress += rates.belt_steps;
+                (State::Conveyor { progress, .. }, Function::Conveyor { zone, moves, detours, pace, .. }) => {
+                    *progress += rates.belt_steps * pace;
                     while *progress >= 1.0 {
                         *progress -= 1.0;
                         zone.matching(world, granular, &mut scratch);
                         for &i in &scratch {
-                            let (from, to, ahead) = moves[i as usize];
+                            let from = zone.cells[i as usize];
                             let m = world.get(from);
                             if !granular(m) {
                                 continue;
                             }
-                            let target = if world.get(to) == AIR {
-                                to
-                            } else if ahead != to && world.get(ahead) == AIR {
-                                ahead
-                            } else {
-                                continue;
-                            };
+                            let step = moves[i as usize];
+                            let mut target = None;
+                            let mut walled = false;
+                            for (k, c) in [step.to, step.ahead].into_iter().enumerate() {
+                                if k == 1 && c == step.to {
+                                    break;
+                                }
+                                let ahead = world.get(c);
+                                if ahead == AIR {
+                                    target = Some(c);
+                                    break;
+                                }
+                                walled |= !granular(ahead);
+                            }
+                            // Matter queueing behind matter just waits; only a wall or the bed
+                            // in the way sends it around.
+                            if target.is_none() && walled {
+                                target = detours.iter().map(|&n| from + n).find(|&c| world.get(c) == AIR);
+                            }
+                            let Some(target) = target else { continue };
                             world.set(target, m);
                             world.set(from, AIR);
                             belt_moves.record(from, target, m);

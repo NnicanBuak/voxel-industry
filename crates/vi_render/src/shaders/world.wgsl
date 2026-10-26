@@ -1,5 +1,44 @@
-// Voxel world pass: raymarches the planet into the HDR target and writes reversed-Z depth so
-// rasterized buildings composite against it. Building hulls are skipped by primary rays.
+// One indirect voxel surface draw. Lighting/AO/shadows are evaluated at the actual fragment
+// position, so greedy merging never interpolates incompatible per-voxel light or stretches UV.
+
+@group(1) @binding(0) var<storage, read> surface_faces: array<PackedFace>;
+@group(1) @binding(1) var<storage, read> surface_regions: array<RegionMeta>;
+@group(1) @binding(2) var<storage, read> surface_visible: array<u32>;
+
+struct SurfaceOut {
+    @builtin(position) pos: vec4f,
+    @location(0) world: vec3f,
+    @location(1) @interpolate(flat) direction: u32,
+    @location(2) @interpolate(flat) material: u32,
+    @location(3) @interpolate(flat) lod: u32,
+    @location(4) quad_uv: vec2f,
+};
+
+@vertex
+fn vs_world(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> SurfaceOut {
+    let face = surface_faces[surface_visible[instance]];
+    let region = surface_regions[face.region];
+    let direction = (face.word0 >> 25u) & 7u;
+    let axis = direction / 2u;
+    let width = f32(((face.word0 >> 15u) & 31u) + 1u);
+    let height = f32(((face.word0 >> 20u) & 31u) + 1u);
+    let corners = array<vec2f,6>(vec2f(0,0), vec2f(1,0), vec2f(0,1), vec2f(0,1), vec2f(1,0), vec2f(1,1));
+    var uv = corners[vertex];
+    // Cyclic tangent axes have cross(U,V)=+axis. Reverse U on the negative face.
+    if ((direction & 1u) != 0u) { uv.x = 1.0 - uv.x; }
+    var local = face_base(face);
+    local[(axis+1u)%3u] += uv.x * width;
+    local[(axis+2u)%3u] += uv.y * height;
+    let relative = (vec3f(region.origin.xyz) - frame.cam_pos.xyz) + local;
+    var out: SurfaceOut;
+    out.pos = frame.view_proj * vec4f(relative,1.0);
+    out.world = vec3f(region.origin.xyz) + local;
+    out.direction = direction;
+    out.material = (face.word0 >> 28u) | ((face.word1 & 15u) << 4u);
+    out.lod = 1u << ((face.word1 >> 4u) & 7u);
+    out.quad_uv = uv;
+    return out;
+}
 
 struct WorldOut {
     @location(0) color: vec4f,
@@ -16,30 +55,29 @@ fn fs_sky(in: FullscreenOut) -> WorldOut {
 }
 
 @fragment
-fn fs_world(in: FullscreenOut) -> WorldOut {
+fn fs_world(in: SurfaceOut) -> WorldOut {
     let ro = frame.cam_pos.xyz;
-    let rd = pixel_ray(in.pos.xy);
-    let hit = trace(ro, rd, 1e6, MAX_STEPS, 0.0, true);
+    let p = in.world;
+    let rd = normalize(p - ro);
+    let normal = face_normal(in.direction);
+    let lod_size = i32(in.lod);
+    let cell = vec3i(floor((p - normal * 0.01) / f32(lod_size))) * lod_size;
+    let hit = Hit(true, length(p-ro), in.material, cell, i32(in.direction/2u), lod_size);
     var out: WorldOut;
-
-    if (!hit.hit) {
-        discard;
-    }
 
     let mat = materials[hit.mat];
     let natural = mat.w < -0.5;
     request_detail(hit.cell, hit.t);
-    let p = ro + rd * hit.t;
     var axis = hit.axis;
     if (axis < 0) { axis = 1; }
     let av = axis_vec(axis);
-    let face_sign = select(1, -1, rd[axis] > 0.0);
+    let face_sign = select(-1, 1, (in.direction & 1u) == 0u);
     let n_i = av * face_sign;
     let n = vec3f(n_i);
 
     // Detail that would alias at this distance fades out: `fine` is per-voxel detail,
     // `cell_fine` detail at the size of the cell that was hit.
-    let footprint = hit.t * pixel_angle();
+    let footprint = pixel_footprint(hit.t);
     let lod = f32(hit.lod);
     let fine = 1.0 - smoothstep(0.35, 1.0, footprint);
     let cell_fine = 1.0 - smoothstep(0.35, 1.0, footprint / lod);
@@ -150,7 +188,14 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
         col = mix(col * 1.25 + vec3f(0.03), vec3f(1.0, 1.0, 1.0), outline * 0.8);
     }
 
+    if (frame.params.w > 0.5) {
+        let edge_uv = min(in.quad_uv, 1.0-in.quad_uv);
+        let aa = max(fwidth(in.quad_uv), vec2f(1e-5));
+        let border = min(edge_uv.x/aa.x, edge_uv.y/aa.y);
+        let diagonal = abs(in.quad_uv.x+in.quad_uv.y-1.0) / max(aa.x+aa.y, 1e-5);
+        col = mix(vec3f(0.03,0.9,0.2), col, smoothstep(0.5,1.2,min(border,diagonal)));
+    }
     out.color = vec4f(col, 1.0);
-    out.depth = depth_of(hit.t, rd);
+    out.depth = in.pos.z;
     return out;
 }
