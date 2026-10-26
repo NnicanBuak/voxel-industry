@@ -181,6 +181,23 @@ pub struct PassTimes {
     pub composite: f32,
 }
 
+/// Camera drift below this stays within one history sample: position in voxels (~1 mm),
+/// direction components in radians (~1/10 pixel at 1080p, 75° FOV). Standing physics
+/// jitters by about 1e-4, which an exact comparison turned into a reset every frame.
+const VIEW_POSITION_EPS: f32 = 0.02;
+const VIEW_DIRECTION_EPS: f32 = 1.5e-4;
+
+/// Compares a progressive key against the key the history was started with. Everything but
+/// the pose (FOV, resolution, block size, flags) must match exactly.
+fn same_view(anchor: &[f32; 14], key: &[f32; 14]) -> bool {
+    let close = |range: std::ops::Range<usize>, eps: f32| {
+        range.into_iter().all(|i| (anchor[i] - key[i]).abs() <= eps)
+    };
+    close(0..3, VIEW_POSITION_EPS)
+        && close(3..9, VIEW_DIRECTION_EPS)
+        && anchor[9..] == key[9..]
+}
+
 /// Timestamp queries around the three passes (two per pass).
 struct GpuTimer {
     queries: wgpu::QuerySet,
@@ -1007,7 +1024,7 @@ impl VoxelRenderer {
             p.x, p.y, p.z, f.x, f.y, f.z, u.x, u.y, u.z, camera.fov_y,
             internal.0 as f32, internal.1 as f32, block as f32, debug_flags as f32,
         ];
-        if self.progressive_key == Some(key) {
+        if self.progressive_key.is_some_and(|anchor| same_view(&anchor, &key)) {
             self.progressive_phase = (self.progressive_phase + 1) % (block * block);
         } else {
             self.progressive_key = Some(key);
@@ -1630,6 +1647,24 @@ fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn view_key(position: Vec3, forward: Vec3) -> [f32; 14] {
+        [
+            position.x, position.y, position.z, forward.x, forward.y, forward.z, 0.0, 1.0, 0.0,
+            1.3, 1920.0, 1080.0, 2.0, 0.0,
+        ]
+    }
+
+    #[test]
+    fn standing_player_jitter_keeps_progressive_history() {
+        let anchor = view_key(Vec3::new(100.0, 50.0, 100.0), Vec3::Z);
+        let jitter = view_key(Vec3::new(100.0 + 1e-4, 50.0 - 2e-4, 100.0), Vec3::new(1e-4, 0.0, 1.0).normalize());
+        assert!(same_view(&anchor, &jitter));
+        let moved = view_key(Vec3::new(100.05, 50.0, 100.0), Vec3::Z);
+        assert!(!same_view(&anchor, &moved));
+        let turned = view_key(Vec3::new(100.0, 50.0, 100.0), Vec3::new(2e-3, 0.0, 1.0).normalize());
+        assert!(!same_view(&anchor, &turned));
+    }
 
     #[test]
     #[ignore = "requires a native GPU; verifies actual toroidal cache contents"]
