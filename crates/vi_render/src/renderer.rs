@@ -291,6 +291,7 @@ pub struct VoxelRenderer {
     gpu_world: GpuWorld,
     center: Vec3,
     radius: f32,
+    world_visible: bool,
     particles: wgpu::Buffer,
     flight_version: u64,
     particle_count: u32,
@@ -707,6 +708,7 @@ impl VoxelRenderer {
             gpu_world,
             center: world.center(),
             radius: world.radius(),
+            world_visible: true,
             render_scale: 1.0,
             projection: Projection::Perspective,
             particles,
@@ -949,6 +951,11 @@ impl VoxelRenderer {
         }
     }
 
+    /// Shows or hides the terrain and world objects while keeping the sky pass active.
+    pub fn set_world_visible(&mut self, visible: bool) {
+        self.world_visible = visible;
+    }
+
     fn prepare_objects(
         &mut self,
         device: &wgpu::Device,
@@ -1144,17 +1151,19 @@ impl VoxelRenderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_pipeline(&self.sky_pipeline);
             pass.draw(0..3, 0..1);
-            pass.set_pipeline(&self.world_pipeline);
-            self.surface.draw(&mut pass);
+            if self.world_visible {
+                pass.set_pipeline(&self.world_pipeline);
+                self.surface.draw(&mut pass);
+            }
         }
         {
             let mut pass = scene_pass(encoder, targets, timer, "objects", false, 1);
-            if self.particle_count > 0 {
+            if self.world_visible && self.particle_count > 0 {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_pipeline(&self.particle_pipeline);
                 pass.draw(0..36, 0..self.particle_count);
             }
-            if self.instance_count > 0 {
+            if self.world_visible && self.instance_count > 0 {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_pipeline(&self.object_pipeline);
                 pass.set_vertex_buffer(0, self.instances.slice(..));

@@ -182,7 +182,7 @@ struct App {
 }
 
 impl Gfx {
-    fn new(event_loop: &ActiveEventLoop, game: &Game) -> Result<Self> {
+    fn new(event_loop: &ActiveEventLoop, game: &Game, world_visible: bool) -> Result<Self> {
         let attributes = Window::default_attributes()
             .with_title("Voxel Industry")
             .with_inner_size(LogicalSize::new(1600.0, 900.0));
@@ -221,7 +221,8 @@ impl Gfx {
         surface.configure(&gpu.device, &config);
 
         let built = Instant::now();
-        let renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
+        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
+        renderer.set_world_visible(world_visible);
         log::info!("renderer built in {:.0} ms", built.elapsed().as_secs_f32() * 1000.0);
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -644,7 +645,7 @@ impl ApplicationHandler for App {
         if self.gfx.is_some() {
             return;
         }
-        match Gfx::new(event_loop, &self.game) {
+        match Gfx::new(event_loop, &self.game, !self.stand_in) {
             Ok(gfx) => {
                 // A window opened behind other windows must not lock the pointer: the grab
                 // follows focus (Focused(true)) or the first click.
