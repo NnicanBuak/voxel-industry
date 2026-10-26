@@ -17,6 +17,17 @@ pub struct RayHit {
 
 /// Voxel DDA (Amanatides–Woo). `dir` need not be normalized; distances are in its units.
 pub fn raycast(world: &World, origin: Vec3, dir: Vec3, max_distance: f32) -> Option<RayHit> {
+    raycast_where(world, origin, dir, max_distance, |_, _| true)
+}
+
+/// Like [`raycast`], but passes through non-air voxels for which `stops` returns false.
+pub fn raycast_where(
+    world: &World,
+    origin: Vec3,
+    dir: Vec3,
+    max_distance: f32,
+    mut stops: impl FnMut(IVec3, MaterialId) -> bool,
+) -> Option<RayHit> {
     let dir = dir.normalize_or_zero();
     if dir == Vec3::ZERO {
         return None;
@@ -30,7 +41,7 @@ pub fn raycast(world: &World, origin: Vec3, dir: Vec3, max_distance: f32) -> Opt
         let size = world.air_skip_size(cell);
         if size == 1 {
             let material = world.get(cell);
-            if material != AIR {
+            if material != AIR && stops(cell, material) {
                 return Some(RayHit { cell, normal, distance: t, point: origin + dir * t, material });
             }
         }
@@ -65,5 +76,29 @@ fn safe_inv(v: f32) -> f32 {
         1.0 / v
     } else {
         f32::INFINITY
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::small_world;
+
+    #[test]
+    fn filtered_ray_sees_through_rejected_voxels() {
+        let mut world = small_world(640);
+        let sand = world.materials().require("anorthosite_sand").unwrap();
+        let rock = world.materials().require("regolith").unwrap();
+        let eye = world.center() + Vec3::splat(0.5);
+        let start = eye.floor().as_ivec3();
+        for x in 0..8 {
+            world.set(start + IVec3::X * x, AIR);
+        }
+        let (veil, wall) = (start + IVec3::X * 3, start + IVec3::X * 6);
+        world.set(veil, sand);
+        world.set(wall, rock);
+        assert_eq!(raycast(&world, eye, Vec3::X, 20.0).unwrap().cell, veil);
+        let hit = raycast_where(&world, eye, Vec3::X, 20.0, |cell, _| cell != veil).unwrap();
+        assert_eq!(hit.cell, wall);
     }
 }

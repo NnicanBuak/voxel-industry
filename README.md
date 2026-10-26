@@ -45,9 +45,10 @@ defaults plus explicit flags, independently of saved window preferences.
 | F7 | fly (Space / Ctrl up and down). Far from the moon W/S/A/D orbit it and Space/Ctrl zoom |
 | F1 | show/hide the player's body and first-person arms |
 | F2 | world generator: sliders, live preview, generate a new moon, save settings |
-| Mouse wheel, 1–9 | switch tool: Hand drill, Vacuum, Dynamite, Drill rig, Conveyor belt, Elevator, Hopper, Hover drill rig, Gravity generator |
+| B | switch the hotbar between hand tools and the build menu; each bar remembers its last pick |
+| Mouse wheel, 1–6 | switch slot on the open bar. Tools: Hand drill, Vacuum, Dynamite, Asteroid. Build: Drill rig, Conveyor belt, Elevator, Hopper, Hover drill rig, Gravity generator |
 | LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to suck loose matter along the view, hold RMB to blow the backpack back out; dynamite: LMB throws a stick that blows after 2.5 s) |
-| ←/→, ↑/↓, Q/E | rotate the build ghost: yaw (←/→, Q/E), pitch (↑/↓) by 15° (5° with Shift); R = yaw, G = reset |
+| ←/→, ↑/↓, Q/E | rotate the build ghost: yaw (←/→, Q/E), pitch (↑/↓) by 15° (5° with Shift); beside a building's grid every turn is 90° and lines up with it; R = yaw, G = reset |
 | Ctrl + wheel | elevator height, or roll of other build ghosts (wheel up tips them away from you) |
 | Build tools | LMB click: one block; hold LMB and drag: a row; RMB: cancel the row, or open/close the aimed belt wall |
 | V | sell backpack and hopper contents (the cargo leaves the moon) |
@@ -61,9 +62,19 @@ Rock never disappears when mined: it turns into loose rubble of its own layer, w
 slides and piles up. Deeper layers are denser, harder (slower to break) and worth more; the
 core is cheese. The hand drill stops at hardness 7, so iron-nickel and cheese need a drill rig.
 Buildings use a 0.5 m placement grid (an elevator is a column of blocks): drill rig (bores a
-shaft of its footprint and drops the rubble onto the block in front), conveyor (carries loose
-matter resting on it forward, always running), elevator (a bucket chain scoops rubble around
-its foot and throws it onto the block in front of its top), hopper (takes what lands on it).
+shaft of its footprint and lays the rubble out through its front face as a 15 cm layer onto
+the belt in front), conveyor (carries forward the loose matter resting on it, including a pile
+up to 0.5 m above its walls; always running), elevator (at least 3 blocks: the boot and every
+shaft block take rubble pressed against their sides, excavator-style buckets lift it, and the
+closed head block throws it out through its front face), hopper (takes what lands on it).
+Drill rigs and elevators only fill that output layer, no wider than the belt between its
+walls, so they never mine or lift more than the belt in front carries away; when the slot in
+front is full or covered by another building, a rig stops completely and so does an elevator,
+until there is room again. A rig or elevator head facing an elevator is not blocked: it hands
+its output straight into that elevator's buckets. Belts move at 0.75 m/s and carry resting
+objects such as a burning dynamite stick along with the sand. All buildings are orange; belt
+and elevator shaft blocks are cages of eight edges (four posts, four top edges), and belts
+keep opaque orange side walls.
 A belt bed is one world voxel (5 cm) thick, with no pedestal. Its surface and moving
 markings follow the same world cells as the sand collisions, including tilted seams.
 The belt occupies a full building slot: the thin bed rests at its bottom, and side walls
@@ -72,7 +83,7 @@ Belts have side walls two voxels thick so that sand cannot slip through them
 however the belt is turned against the voxel lattice, and carry matter along their own
 direction at any heading; a wall opens by itself where a belt or machine feeds in from
 that side, and RMB on a belt side opens or closes it by hand. Hold LMB and drag to build a row:
-belts turn to run the way you drag, an elevator dragged up gets that tall. Blocks stand along
+belts turn to run the way you drag, an elevator dragged up gets that tall (3 blocks or more). Blocks stand along
 local gravity where aimed, freely on the ground or 3 m ahead in the air. Aiming at a building
 or into an empty cell against one of its faces joins that building's grid and rotation, even
 when the view ray misses the building itself. Terrain blocks this grid selection; away from

@@ -278,20 +278,34 @@ fn conveyor_bed_is_one_visible_world_voxel_without_a_pedestal() {
 }
 
 #[test]
-fn conveyor_has_no_rails_above_its_belt() {
+fn conveyor_is_a_cage_of_eight_edges_with_orange_side_walls() {
     let mut world = small_world(640);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     machines.place(&mut world, Placement::new(MachineKind::Conveyor, origin, Quat::IDENTITY)).unwrap();
     let rail = world.materials().require("rail").unwrap();
+    let frame = world.materials().require("machine_frame").unwrap();
+    let b = vox(BLOCK_M);
     let top = origin.y + vox(BELT_HEIGHT_M + 0.01);
-    let walls = origin.y + vox(BLOCK_M + 0.01);
+    let (mut edges, mut walls) = (0, 0);
     for v in machines.visuals(0.0) {
         assert_ne!(v.material, rail);
-        let (top_y, width) = (v.obb.center.y + v.obb.half_extents.y, 2.0 * v.obb.half_extents.x * voxel_m());
-        assert!(top_y <= walls, "part sticks out above the side walls: {:?}", v.obb);
-        assert!(top_y <= top || width < 2.0 * voxel_m() + 1e-3, "only thin side walls may rise over the belt: {:?}", v.obb);
+        let top_y = v.obb.center.y + v.obb.half_extents.y;
+        assert!(top_y <= origin.y + b + 0.01, "part sticks out above the block: {:?}", v.obb);
+        if top_y <= top {
+            continue;
+        }
+        // Everything rising over the bed is building-coloured: cage edges (thin along two
+        // axes) and the two side walls (thin across the belt only).
+        assert_eq!(v.material, frame, "not orange: {:?}", v.obb);
+        let size = v.obb.half_extents * 2.0 * voxel_m();
+        match size.to_array().iter().filter(|&&e| e < 0.05).count() {
+            2 | 3 => edges += 1,
+            _ if size.x <= 2.0 * voxel_m() + 1e-3 => walls += 1,
+            _ => panic!("unexpected part over the belt: {:?}", v.obb),
+        }
     }
+    assert_eq!((edges, walls), (8, 2), "four posts and four top edges, plus two closed walls");
 }
 
 #[test]
@@ -333,9 +347,11 @@ fn belt_row_carries_voxels_into_a_hopper() {
 
     let loaded = load_belt(&mut world, origin, regolith);
     assert!(loaded >= 16, "loaded {loaded}");
+    // A belt steps a cell every other tick; each step glides over both.
     machines.tick(&mut world);
-    assert!(!world.flights().is_empty(), "belt moves are animated");
-    for _ in 0..120 {
+    machines.tick(&mut world);
+    assert!(world.flights().iter().any(|f| f.duration == 2), "belt moves are animated over the step interval");
+    for _ in 0..240 {
         machines.tick(&mut world);
     }
     assert_eq!(machines.hopper_contents().get(&regolith).copied(), Some(loaded as u32), "voxels lost or duplicated");
@@ -485,25 +501,27 @@ fn machine_snapshots_keep_inventory_and_geometry_independent() {
 }
 
 #[test]
-fn tilted_drill_drops_its_output_onto_the_block_in_front() {
+fn tilted_drill_lays_its_output_through_its_front_face() {
     let mut world = small_world(640);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(0.25);
     let rotation = Quat::from_rotation_y(30f32.to_radians()) * Quat::from_rotation_x(15f32.to_radians());
     let drill = machines.place(&mut world, Placement::new(MachineKind::Drill, origin, rotation)).unwrap();
     let (front, rot) = machines.output_block(drill).unwrap();
-    let center = (front + rot * Vec3::Y * vox(BLOCK_M * 1.5)).floor().as_ivec3();
+    // The output layer rests on the bed of the slot in front, not on top of it.
+    let center = (front + rot * Vec3::Y * vox(0.1)).floor().as_ivec3();
     let extent = IVec3::splat(vox(0.3) as i32);
     let granular = |world: &World| count_in_box(world, center - extent, center + extent, |m| world.materials().is_granular(m));
-    assert_eq!(granular(&world), 0);
+    // The slot reaches the ground, whose loose surface counts too.
+    let before = granular(&world);
     for _ in 0..30 {
         machines.tick(&mut world);
     }
-    assert!(granular(&world) > 0, "tilted drill did not emit material");
+    assert!(granular(&world) > before, "tilted drill did not emit material");
 }
 
 #[test]
-fn elevator_buckets_scoop_at_the_foot_and_tip_out_at_the_top() {
+fn elevator_buckets_scoop_at_the_foot_and_the_head_throws_out_its_front() {
     let mut world = small_world(640);
     let regolith = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
@@ -520,11 +538,12 @@ fn elevator_buckets_scoop_at_the_foot_and_tip_out_at_the_top() {
     }
     let o = origin.floor().as_ivec3();
     let r = vox(BLOCK_M * 0.5) as i32;
-    let lo = IVec3::new(o.x - r, o.y + vox(height) as i32 - 1, o.z + r - 1);
-    let hi = IVec3::new(o.x + r, o.y + vox(height + BLOCK_M) as i32, o.z + vox(0.75) as i32 + 1);
+    let head = height - BLOCK_M;
+    let lo = IVec3::new(o.x - r, o.y + vox(head) as i32 - 1, o.z + r - 1);
+    let hi = IVec3::new(o.x + r, o.y + vox(head + BLOCK_M * 0.5) as i32, o.z + vox(0.75) as i32 + 1);
     let mut delivered = 0;
     let mut rode_buckets = false;
-    for _ in 0..240 {
+    for _ in 0..900 {
         machines.tick(&mut world);
         rode_buckets |= !machines.cargo(world.materials()).is_empty();
         delivered = count_in_box(&world, lo, hi, |m| m == regolith);
@@ -534,12 +553,12 @@ fn elevator_buckets_scoop_at_the_foot_and_tip_out_at_the_top() {
     }
     assert!(feed.iter().all(|&c| world.get(c) == AIR), "buckets did not scoop the foot");
     assert!(rode_buckets, "matter must ride the buckets");
-    assert_eq!(delivered, feed.len(), "everything scooped must come out at the top");
+    assert_eq!(delivered, feed.len(), "everything scooped must come out in front of the head");
     let shaft = (origin + Vec3::Y * vox(1.0)).floor().as_ivec3();
     assert!(machines.describe(&world, shaft).unwrap().contains("buckets"));
     let (a, b) = (machines.visuals(0.0), machines.visuals(0.9));
     assert_eq!(a.len(), b.len());
-    assert!(a.iter().zip(&b).any(|(x, y)| x.obb.center.distance(y.obb.center) > 0.5), "buckets glide between ticks");
+    assert!(a.iter().zip(&b).any(|(x, y)| x.obb.center.distance(y.obb.center) > 0.1), "buckets glide between ticks");
 }
 
 #[test]
@@ -674,10 +693,24 @@ fn ground_rig_is_helpless_without_weight_and_a_hover_rig_is_not() {
         }
         let mut machines = system(&world);
         let origin = bare_rock_point(&mut world);
-        machines.place(&mut world, Placement::new(kind, origin, Quat::IDENTITY)).unwrap();
+        let rig = machines.place(&mut world, Placement::new(kind, origin, Quat::IDENTITY)).unwrap();
         let before = rock_below(&world, origin);
+        // Stand-in for a belt hauling the output away, so only grinding limits the rig.
+        let (front, rotation) = machines.output_block(rig).unwrap();
+        let outlet = (front + rotation * Vec3::Y * vox(0.1)).floor().as_ivec3();
+        let reach = IVec3::splat(vox(0.3) as i32);
         for _ in 0..60 {
             machines.tick(&mut world);
+            for z in -reach.z..=reach.z {
+                for y in -reach.y..=reach.y {
+                    for x in -reach.x..=reach.x {
+                        let c = outlet + IVec3::new(x, y, z);
+                        if world.materials().is_granular(world.get(c)) {
+                            world.set(c, AIR);
+                        }
+                    }
+                }
+            }
         }
         before - rock_below(&world, origin)
     };
@@ -844,4 +877,117 @@ fn belts_off_the_lattice_keep_sand_inside_their_walls_and_deliver_it() {
     assert!(failures.is_empty(), "belts that lost or held back sand:
 {}", failures.join("
 "));
+}
+
+#[test]
+fn drill_stops_digging_while_its_outlet_is_covered() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(0.25);
+    let drill = machines.place(&mut world, Placement::new(MachineKind::Drill, origin, Quat::IDENTITY)).unwrap();
+    let (front, rotation) = machines.output_block(drill).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Hopper, front, rotation)).unwrap();
+    let body = (origin + Vec3::Y * vox(BLOCK_M * 0.5)).floor().as_ivec3();
+    for _ in 0..600 {
+        machines.tick(&mut world);
+    }
+    let status = machines.describe(&world, body).unwrap();
+    assert!(status.contains("Backed"), "{status}");
+    for _ in 0..60 {
+        machines.tick(&mut world);
+    }
+    assert_eq!(machines.describe(&world, body).unwrap(), status, "a backed-up rig must not keep digging");
+}
+
+#[test]
+fn elevator_chain_stops_while_its_head_outlet_is_covered() {
+    let mut world = small_world(640);
+    let regolith = world.materials().require("regolith").unwrap();
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(0.5);
+    let mut placement = Placement::new(MachineKind::Elevator, origin, Quat::IDENTITY);
+    placement.length_m = 3.0 * BLOCK_M;
+    let elevator = machines.place(&mut world, placement).unwrap();
+    let (front, rotation) = machines.output_block(elevator).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Hopper, front, rotation)).unwrap();
+    for k in 0..200 {
+        let c = (origin + Vec3::new(vox(0.3), 2.0 + (k / 20) as f32, (k % 20) as f32 - 10.0)).floor().as_ivec3();
+        world.set(c, regolith);
+    }
+    for _ in 0..900 {
+        machines.tick(&mut world);
+    }
+    let shaft = (origin + Vec3::Y * vox(BLOCK_M)).floor().as_ivec3();
+    let status = machines.describe(&world, shaft).unwrap();
+    assert!(status.contains("stopped"), "{status}");
+    let (a, b) = (machines.visuals(0.0), machines.visuals(0.9));
+    assert!(a.iter().zip(&b).all(|(x, y)| x.obb.center.distance(y.obb.center) < 1e-3), "a stopped chain must not glide");
+}
+
+#[test]
+fn belt_carries_the_whole_pile_resting_on_it() {
+    let mut world = small_world(640);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let mut machines = system(&world);
+    let origin = (ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0)).floor() + Vec3::new(0.5, 0.0, 0.5);
+    machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 3));
+    // A column from the bed to well above the block top.
+    let base = origin.floor().as_ivec3() + IVec3::Y * vox(BELT_HEIGHT_M).round() as i32;
+    let tall = vox(BLOCK_M * 1.5).round() as i32;
+    for y in 0..tall {
+        world.set(base + IVec3::Y * y, sand);
+    }
+    let top = base + IVec3::Y * (tall - 1);
+    for _ in 0..4 {
+        machines.tick(&mut world);
+    }
+    assert_eq!(world.get(top), AIR, "the top of the pile stayed behind");
+    assert!((1..8).any(|dz| world.get(top + IVec3::Z * dz) == sand), "the top of the pile was not carried forward");
+}
+
+#[test]
+fn elevators_are_at_least_three_blocks_tall() {
+    let world = small_world(640);
+    let machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO);
+    let dragged = machines.line_placements(&row(MachineKind::Elevator, origin, Quat::IDENTITY, IVec3::Y, 2));
+    assert!((dragged[0].length_m - ELEVATOR_MIN_BLOCKS as f32 * BLOCK_M).abs() < 1e-4);
+    let mut short = Placement::new(MachineKind::Elevator, origin, Quat::IDENTITY);
+    short.length_m = BLOCK_M;
+    let height = machines.bounds(&short).half_extents.y * 2.0 * voxel_m();
+    assert!((height - ELEVATOR_MIN_BLOCKS as f32 * BLOCK_M).abs() < 1e-4, "height {height}");
+}
+
+#[test]
+fn right_angle_snap_picks_the_nearest_grid_pose() {
+    let near = snap_right_angles(Quat::from_rotation_y(80f32.to_radians()) * Quat::from_rotation_x(10f32.to_radians()));
+    assert!(near.dot(Quat::from_rotation_y(90f32.to_radians())).abs() > 0.9999);
+    let tipped = snap_right_angles(Quat::from_rotation_z(100f32.to_radians()));
+    assert!(tipped.dot(Quat::from_rotation_z(90f32.to_radians())).abs() > 0.9999);
+}
+
+#[test]
+fn drill_facing_an_elevator_feeds_its_buckets_directly() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(0.25);
+    let drill = machines.place(&mut world, Placement::new(MachineKind::Drill, origin, Quat::IDENTITY)).unwrap();
+    let (front, rotation) = machines.output_block(drill).unwrap();
+    let mut lift = Placement::new(MachineKind::Elevator, front, rotation);
+    lift.length_m = 4.0 * BLOCK_M;
+    let elevator = machines.place(&mut world, lift).unwrap();
+    let (head_out, head_rot) = machines.output_block(elevator).unwrap();
+    let out = (head_out + head_rot * Vec3::Y * vox(0.1)).floor().as_ivec3();
+    let reach = IVec3::splat(vox(0.3) as i32);
+    let granular = |world: &World| count_in_box(world, out - reach, out + reach, |m| world.materials().is_granular(m));
+    let before = granular(&world);
+    for _ in 0..900 {
+        machines.tick(&mut world);
+    }
+    let body = (origin + Vec3::Y * vox(BLOCK_M * 0.5)).floor().as_ivec3();
+    let status = machines.describe(&world, body).unwrap();
+    assert!(granular(&world) > before, "nothing came out of the elevator head; drill: {status}");
+    // The elevator boot covers the rig's outlet, yet the rig was not blocked: it dug. (It backs
+    // up in the end only because nothing clears the elevator's own outlet here.)
+    assert!(!status.contains("depth 0.0"), "{status}");
 }

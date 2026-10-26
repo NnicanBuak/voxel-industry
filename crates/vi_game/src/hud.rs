@@ -378,7 +378,9 @@ pub fn draw(
     egui::Area::new(egui::Id::new("toolbar")).anchor(Align2::CENTER_BOTTOM, [0.0, -12.0]).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                for (i, &tool) in Tool::HOTBAR.iter().enumerate() {
+                let menu = if game.tools.build_menu { "Build [B]" } else { "Tools [B]" };
+                ui.label(RichText::new(menu).strong());
+                for (i, &tool) in Tool::bar(game.tools.build_menu).iter().enumerate() {
                     let key = (i + 1) % 10;
                     let text = format!("{key} {}", tool.label());
                     if ui.add(egui::Button::new(text).selected(game.tools.tool == tool)).clicked() {
@@ -402,7 +404,7 @@ pub fn draw(
                     "Hold LMB and drag: a row of belts running the way you drag   RMB on a belt side: open/close its wall".to_string()
                 }
                 Tool::Build(vi_machines::MachineKind::Elevator) => format!(
-                    "Drag up: an elevator that tall   click: {:.1} m (Ctrl+wheel)   feed its foot, it throws out over the front",
+                    "Drag up: an elevator that tall (3 blocks or more)   click: {:.1} m (Ctrl+wheel)   feed any block's side, the head throws out its front",
                     game.tools.elevator_height_m
                 ),
                 Tool::Build(vi_machines::MachineKind::FlyingDrill) => format!(
@@ -423,7 +425,7 @@ pub fn draw(
                 let r = game.tools.adjust_degrees();
                 ui.label(
                     RichText::new(format!(
-                        "Rotate: Q/E or Left/Right yaw {:.0}°   Up/Down pitch {:.0}°   Ctrl+wheel roll {:.0}°   Shift: 5° steps   G: reset",
+                        "Rotate: Q/E or Left/Right yaw {:.0}°   Up/Down pitch {:.0}°   Ctrl+wheel roll {:.0}°   Shift: 5° steps (90° beside a grid)   G: reset",
                         r.x, r.y, r.z
                     ))
                     .weak(),
@@ -495,9 +497,9 @@ pub fn draw(
                     "Esc: graphics settings / resume   Click: recapture mouse",
                     "WASD move, Space jump, Shift sprint",
                     "Hold F + release: remove buildings in the red zone   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
-                    "Wheel or 1-0: switch tool   Ctrl+wheel: elevator height / roll",
+                    "B: tools / build menu   Wheel or 1-9: switch slot   Ctrl+wheel: elevator height / roll",
                     "Vacuum: LMB suck, RMB blow out   Dynamite: LMB throw   4: астероид (ЛКМ)",
-                    "Build rotation: arrows, Q/E yaw, Ctrl+wheel roll (Shift: fine), G reset",
+                    "Build rotation: arrows, Q/E yaw, Ctrl+wheel roll (Shift: fine; 90° beside a grid), G reset",
                     "V: sell all   P: pause sim",
                     "M: test, ship 5% of the moon's mass",
                     "F3: toggle debug menu and active sim chunks   H: hide help",

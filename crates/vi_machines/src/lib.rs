@@ -13,10 +13,10 @@ pub mod placement;
 
 pub use machines::{
     DrillStatus, LineSpec, MachineBudget, MachineKind, MachineStats, MachineSystem, Obb, PlaceError, Placement, Visual, BELT_HEIGHT_M, BELT_SPEED, BLOCK_M,
-    GENERATOR_RADIUS_M, GENERATOR_STRENGTH, HOVER_DRILL_EFFICIENCY, MAX_LINE_BLOCKS,
+    ELEVATOR_MIN_BLOCKS, GENERATOR_RADIUS_M, GENERATOR_STRENGTH, HOVER_DRILL_EFFICIENCY, MAX_LINE_BLOCKS,
 };
 pub use mining::{blast_energy_j, explode, explode_energy, fracture, MineOutcome, Miner};
-pub use placement::{basis_rotation, dominant_axis, gravity_rotation, rotate_local, RotateAxis};
+pub use placement::{basis_rotation, dominant_axis, gravity_rotation, rotate_local, snap_right_angles, RotateAxis};
 
 #[cfg(test)]
 mod tests;

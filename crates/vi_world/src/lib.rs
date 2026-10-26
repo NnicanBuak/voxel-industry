@@ -13,7 +13,7 @@ pub use debris::DebrisStats;
 pub use chunk::{voxel_index, Brick, Chunk, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_VOLUME, CHUNK_SIZE};
 pub use flight::{Flight, MAX_MOVE_FLIGHTS};
 pub use generator::Generator;
-pub use raycast::{raycast, RayHit};
+pub use raycast::{raycast, raycast_where, RayHit};
 pub use world::{BrickView, GenStats, World, FACE_NEIGHBORS};
 
 /// Helpers for tests in this and downstream crates.

@@ -8,7 +8,7 @@ use vi_machines::{MachineBudget, MachineSystem};
 use vi_physics::{Player, PlayerConfig, PlayerInput};
 use vi_render::{Camera, GraphicsBackend, ObjectInstance, PreviewBox, SceneParams};
 use vi_sim::{GranularSim, SimBudget};
-use vi_world::{raycast, RayHit, World};
+use vi_world::{raycast, raycast_where, RayHit, World};
 
 use crate::moon_step::{sell_cargo, ship_fraction, step_body};
 use crate::player_model::{ModelPose, PlayerModel};
@@ -338,7 +338,7 @@ impl Game {
 
     /// F went down: the aimed cell (building or ground) becomes one corner of the demolition zone.
     pub fn press_remove(&mut self) {
-        self.remove_zone = self.target.map(|hit| (hit.cell, hit.cell));
+        self.remove_zone = self.structure_hit().map(|hit| (hit.cell, hit.cell));
     }
 
     /// F went up: every building touching the zone is queued for removal.
@@ -664,15 +664,31 @@ impl Game {
 
     pub fn refresh_target(&mut self) {
         let camera = self.camera();
-        self.target = raycast(
-            &self.world,
-            camera.position,
-            camera.forward,
-            REACH_M * vi_core::units::VOXELS_PER_METRE,
-        );
+        self.target = if matches!(self.tools.tool, Tool::Build(_)) || self.remove_zone.is_some() {
+            self.structure_hit()
+        } else {
+            raycast(&self.world, camera.position, camera.forward, REACH_M * vi_core::units::VOXELS_PER_METRE)
+        };
         if let (Some(zone), Some(hit)) = (&mut self.remove_zone, self.target) {
             zone.1 = hit.cell;
         }
+    }
+
+    /// Crosshair hit for building and demolition zones. Grains in motion (falling, riding a
+    /// belt, thrown out of a machine) are seen through, so a passing stream never grabs the
+    /// aim; resting sand still counts as ground.
+    fn structure_hit(&self) -> Option<RayHit> {
+        let camera = self.camera();
+        let materials = &self.materials;
+        // Built only once the ray meets loose matter; a frame holds up to tens of thousands of flights.
+        let mut moving: Option<std::collections::HashSet<glam::IVec3>> = None;
+        raycast_where(&self.world, camera.position, camera.forward, REACH_M * vi_core::units::VOXELS_PER_METRE, |cell, m| {
+            if !materials.is_granular(m) {
+                return true;
+            }
+            let moving = moving.get_or_insert_with(|| self.world.flights().iter().map(|f| f.destination()).collect());
+            !moving.contains(&cell)
+        })
     }
 
     /// Fraction of the current simulation tick that has elapsed, for animating moves between
