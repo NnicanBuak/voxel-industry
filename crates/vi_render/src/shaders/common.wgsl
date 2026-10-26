@@ -779,15 +779,22 @@ fn sky(rd: vec3f) -> vec3f {
     let sun = frame.sun_dir.xyz;
     var col = vec3f(0.0);
 
-    // Stars: one candidate per cell of a cube lattice intersected by the unit sphere.
-    let q = rd * 260.0;
+    // Stars: one candidate per cell of a cube lattice intersected by the unit sphere. Sparse on
+    // purpose: tiny moving points cost video bitrate. The spot radius follows the render pixel
+    // (>= ~1.5 px), so a downscaled frame gets a soft blob instead of a sub-pixel point that
+    // flickers under camera motion; wider spots are dimmed to keep the total energy similar.
+    const STAR_SCALE: f32 = 120.0;
+    let q = rd * STAR_SCALE;
     let cell = vec3i(floor(q));
     let h = hash3f(cell);
-    if (h.x > 0.965) {
-        let star = vec3f(cell) + vec3f(0.5) + (hash3f(cell + vec3i(7, 3, 1)) - 0.5) * 0.6;
+    if (h.x > 0.996) {
+        // Radius in cell units; jitter (+-0.1) + radius (<= 0.4) stays inside the cell.
+        let radius = clamp(pixel_angle() * STAR_SCALE * 1.5, 0.12, 0.4);
+        let star = vec3f(cell) + vec3f(0.5) + (hash3f(cell + vec3i(7, 3, 1)) - 0.5) * 0.2;
         let d = length(q - star);
         let tint = mix(vec3f(0.8, 0.85, 1.0), vec3f(1.0, 0.9, 0.75), h.y);
-        col += tint * smoothstep(0.32, 0.0, d) * (0.4 + 2.5 * pow(h.z, 6.0));
+        let falloff = smoothstep(radius, 0.0, d);
+        col += tint * falloff * falloff * (0.5 + 2.0 * pow(h.z, 6.0)) * min(1.0, 0.18 / radius);
     }
 
     // Celestial disks are composited independently of the volume shader.
