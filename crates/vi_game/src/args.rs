@@ -30,6 +30,10 @@ pub struct Args {
     pub height: f32,
     /// Downward tilt for `--view ground`, 0 = horizon, 1 = straight down.
     pub tilt: f32,
+    /// Look pitch for captures, degrees (negative looks down).
+    pub pitch: Option<f32>,
+    /// Seconds of scripted forward walking before a capture (after settling on the ground).
+    pub walk: f32,
     /// Override `radius_voxels` from world.ron.
     pub radius: Option<u32>,
     /// Simulation ticks to run before a capture.
@@ -47,9 +51,13 @@ pub struct Args {
     pub sim_unlimited: bool,
     /// Size multiplier for stress scenarios (`factory`: production lines x N).
     pub scale: u32,
+    /// World render resolution relative to the output, 0.25..1. Default: window 0.5, captures 1.
+    pub render_scale: Option<f32>,
+    /// Window frame rate cap, 0 = uncapped. Default: 60.
+    pub fps_limit: Option<u32>,
 }
 
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--fps-limit N (0 = off)]";
 
 impl Args {
     pub fn parse() -> Result<Self> {
@@ -60,6 +68,8 @@ impl Args {
             yaw: 0.0,
             height: 3.0,
             tilt: 0.1,
+            pitch: None,
+            walk: 0.0,
             radius: None,
             ticks: 0,
             scenario: None,
@@ -69,6 +79,8 @@ impl Args {
             backend: vi_render::GraphicsBackend::Auto,
             sim_unlimited: false,
             scale: 1,
+            render_scale: None,
+            fps_limit: None,
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -93,6 +105,8 @@ impl Args {
                 "--tilt" => args.tilt = value()?.parse()?,
                 "--height" => args.height = value()?.parse()?,
                 "--yaw" => args.yaw = value()?.parse()?,
+                "--pitch" => args.pitch = Some(value()?.parse()?),
+                "--walk" => args.walk = value()?.parse()?,
                 "--radius" => args.radius = Some(value()?.parse()?),
                 "--ticks" => args.ticks = value()?.parse()?,
                 "--scenario" => args.scenario = Some(value()?),
@@ -101,6 +115,14 @@ impl Args {
                 "--bench-render" => args.bench_render = value()?.parse()?,
                 "--backend" => args.backend = value()?.parse()?,
                 "--sim-unlimited" => args.sim_unlimited = true,
+                "--render-scale" => {
+                    let v: f32 = value()?.parse()?;
+                    if !(vi_render::MIN_RENDER_SCALE..=1.0).contains(&v) {
+                        bail!("--render-scale must be in {}..1", vi_render::MIN_RENDER_SCALE);
+                    }
+                    args.render_scale = Some(v);
+                }
+                "--fps-limit" => args.fps_limit = Some(value()?.parse()?),
                 "--scale" => args.scale = value()?.parse::<u32>()?.max(1),
                 "-h" | "--help" => {
                     println!("{USAGE}");

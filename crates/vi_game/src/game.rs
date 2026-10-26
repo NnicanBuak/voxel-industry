@@ -11,6 +11,7 @@ use vi_sim::{GranularSim, SimBudget};
 use vi_world::{raycast, RayHit, World};
 
 use crate::moon_step::{sell_cargo, ship_fraction, step_body};
+use crate::player_model::{ModelPose, PlayerModel};
 use crate::scene::{SkyLayout, Spawn};
 use crate::sim_worker::{SimWorker, TickRequest};
 use crate::tools::{Tool, ToolInput, Toolbelt};
@@ -56,6 +57,8 @@ pub struct FrameInput {
 /// Window-independent game state shared by the interactive app and offscreen captures.
 pub struct Game {
     pub graphics_backend: GraphicsBackend,
+    /// World render resolution relative to the output (see `VoxelRenderer::render_scale`).
+    pub render_scale: f32,
     pub materials: Arc<MaterialRegistry>,
     pub world: World,
     pub spawn: Spawn,
@@ -63,6 +66,11 @@ pub struct Game {
     pub sim_budget: Option<SimBudget>,
     pub machines: MachineSystem,
     pub player: Player,
+    /// Whether the player's visible body and first-person arms are rendered.
+    pub player_model_visible: bool,
+    player_model: PlayerModel,
+    /// 0..1 smoothed "tool in use" state that raises the first-person hands.
+    arm_work: f32,
     pub tools: Toolbelt,
     /// Voxel under the crosshair.
     pub target: Option<RayHit>,
@@ -104,14 +112,18 @@ impl Game {
             world.heap_bytes() / (1024 * 1024)
         );
         let spawn = Spawn::new(&world, Vec3::from_array(config.spawn_direction));
-        world.body_mut().set_initial_sky(spawn.sky.earth_dir, spawn.sky.sun_dir);
+        world
+            .body_mut()
+            .set_initial_sky(spawn.sky.earth_dir, spawn.sky.sun_dir);
         let player_config = PlayerConfig::default();
         let player = Player::new(spawn.feet, spawn.frame.north, player_config);
         let sim = GranularSim::new(&world);
         let machines = MachineSystem::new(&materials)?;
         let tools = Toolbelt::new();
+        let player_model = PlayerModel::new(&materials);
         Ok(Self {
             graphics_backend: GraphicsBackend::Auto,
+            render_scale: 1.0,
             materials,
             world,
             spawn,
@@ -119,6 +131,9 @@ impl Game {
             sim_budget: Some(SimBudget::default()),
             machines,
             player,
+            player_model_visible: true,
+            player_model,
+            arm_work: 0.0,
             tools,
             target: None,
             paused: false,
@@ -156,14 +171,19 @@ impl Game {
         let dt = dt.min(0.1);
         if !self.player.noclip {
             let pad = Vec3::splat(vi_core::units::VOXELS_PER_METRE * 0.7);
-            let top = self.player.feet + self.player.up(&self.world) * (1.8 * vi_core::units::VOXELS_PER_METRE);
+            let top = self.player.feet
+                + self.player.up(&self.world) * (1.8 * vi_core::units::VOXELS_PER_METRE);
             let sweep = self.player.velocity * dt;
-            self.world.prepare_region(self.player.feet.min(top).min(self.player.feet + sweep) - pad,
-                self.player.feet.max(top).max(top + sweep) + pad);
+            self.world.prepare_region(
+                self.player.feet.min(top).min(self.player.feet + sweep) - pad,
+                self.player.feet.max(top).max(top + sweep) + pad,
+            );
         }
         let active = self.active_sim_chunks().to_vec();
         self.world.protect_simulation(&active);
         self.time += dt;
+        let working = if input.primary || input.secondary { 1.0 } else { 0.0 };
+        self.arm_work += (working - self.arm_work) * (dt * 10.0).min(1.0);
 
         let physics_dt = 1.0 / PHYSICS_HZ;
         self.physics_acc += dt;
@@ -180,7 +200,14 @@ impl Game {
         }
         if movement.look != Vec2::ZERO {
             // No physics step this frame: still turn the camera.
-            self.player.update(&self.world, &PlayerInput { look: movement.look, ..Default::default() }, 0.0);
+            self.player.update(
+                &self.world,
+                &PlayerInput {
+                    look: movement.look,
+                    ..Default::default()
+                },
+                0.0,
+            );
         }
 
         self.refresh_target();
@@ -189,6 +216,8 @@ impl Game {
         self.sim_acc += dt;
         if let Some(worker) = &mut self.worker {
             if self.sim_acc >= sim_dt && !worker.busy() {
+                let collision_shapes = self.player.collision_shapes(&self.world);
+                let foot_shapes = self.player.foot_colliders(&self.world);
                 let request = TickRequest {
                     controls: self.tools.clone(),
                     input: ToolInput {
@@ -201,12 +230,22 @@ impl Game {
                     eye: self.player.eye(&self.world),
                     look: self.player.view_dir(&self.world),
                     focus: self.player.feet,
+                    collision_shapes,
+                    foot_shapes,
+                    foot_pressure_g: if self.paused {
+                        0.0
+                    } else {
+                        self.player.pending_landing_pressure_g()
+                    },
                     paused: self.paused,
                     sell: self.sell_pending,
                     ship_fraction: self.debug_ship_pending.take(),
                     budget: self.sim_budget,
                 };
                 worker.submit(request)?;
+                if !self.paused {
+                    self.player.take_landing_pressure_g();
+                }
                 self.primary_latched = false;
                 self.secondary_latched = false;
                 self.sell_pending = false;
@@ -244,14 +283,26 @@ impl Game {
             let world = self.world.simulation_snapshot();
             let sim = std::mem::replace(&mut self.sim, GranularSim::new(&self.world));
             self.sim.stats = stats;
-            self.worker = Some(SimWorker::new(world, sim, self.machines.clone(), self.tools.clone(), self.generator_revision)?);
+            self.worker = Some(SimWorker::new(
+                world,
+                sim,
+                self.machines.clone(),
+                self.tools.clone(),
+                self.generator_revision,
+            )?);
             self.world.drain_wake_bricks();
         }
         Ok(())
     }
 
     fn poll_simulation(&mut self) -> Result<()> {
-        if let Some(result) = self.worker.as_mut().map(SimWorker::poll).transpose()?.flatten() {
+        if let Some(result) = self
+            .worker
+            .as_mut()
+            .map(SimWorker::poll)
+            .transpose()?
+            .flatten()
+        {
             self.world.apply_simulation_updates(result.updates);
             self.world.set_flights(result.flights);
             self.world.set_body(result.body);
@@ -274,7 +325,11 @@ impl Game {
     }
 
     pub fn active_sim_chunks(&self) -> &[u32] {
-        if self.worker.is_some() { &self.background_active } else { self.sim.active_chunks() }
+        if self.worker.is_some() {
+            &self.background_active
+        } else {
+            self.sim.active_chunks()
+        }
     }
 
     /// One simulation tick: tools, flying debris, granular automaton, machines, then the moon
@@ -284,27 +339,67 @@ impl Game {
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);
         self.world.advance_flights();
-        self.tools.apply(&mut self.world, &mut self.machines, self.target, eye, look, tool_input, 1.0 / SIM_HZ);
+        self.tools.apply(
+            &mut self.world,
+            &mut self.machines,
+            self.target,
+            eye,
+            look,
+            tool_input,
+            1.0 / SIM_HZ,
+        );
         if !self.paused {
             let dt = 1.0 / SIM_HZ;
+            let collision_shapes = self.player.collision_shapes(&self.world);
+            let foot_shapes = self.player.foot_colliders(&self.world);
+            let pressure_g = self.player.take_landing_pressure_g();
+            if pressure_g > 0.0 {
+                self.sim.apply_foot_pressure(
+                    &mut self.world,
+                    &foot_shapes,
+                    &collision_shapes,
+                    pressure_g,
+                );
+            }
             if let Some(budget) = self.sim_budget {
-                self.sim.step_budgeted(&mut self.world, self.player.feet, budget);
-                self.machines.tick_budgeted(&mut self.world, self.player.feet, MachineBudget {
-                    max_machines: 1024,
-                    max_ms: (1000.0 / SIM_HZ - self.sim.stats.tick_ms - 4.0).max(0.5),
-                });
+                self.sim.step_budgeted_with_obstacles(
+                    &mut self.world,
+                    self.player.feet,
+                    budget,
+                    &collision_shapes,
+                );
+                self.machines.tick_budgeted(
+                    &mut self.world,
+                    self.player.feet,
+                    MachineBudget {
+                        max_machines: 1024,
+                        max_ms: (1000.0 / SIM_HZ - self.sim.stats.tick_ms - 4.0).max(0.5),
+                    },
+                );
             } else {
-                self.sim.step(&mut self.world);
+                self.sim
+                    .step_with_obstacles(&mut self.world, &collision_shapes);
                 self.machines.tick(&mut self.world);
             }
             self.world.step_debris(dt);
-            step_body(&mut self.world, &self.machines, &self.tools, self.player.feet, &mut self.generator_revision, dt);
+            step_body(
+                &mut self.world,
+                &self.machines,
+                &self.tools,
+                self.player.feet,
+                &mut self.generator_revision,
+                dt,
+            );
         }
     }
 
     /// Grains of debris in flight.
     pub fn grain_count(&self) -> usize {
-        if self.worker.is_some() { self.background_grains } else { self.world.grain_count() }
+        if self.worker.is_some() {
+            self.background_grains
+        } else {
+            self.world.grain_count()
+        }
     }
 
     /// Test aid: ships off `fraction` of the intact moon's mass without touching the voxels.
@@ -319,7 +414,11 @@ impl Game {
     /// Earth, the sun and their directions as the spinning moon sees them now.
     pub fn sky(&self) -> SkyLayout {
         let (earth_dir, sun_dir) = self.world.body().sky_directions();
-        SkyLayout { sun_dir, earth_dir, earth_radius: self.spawn.sky.earth_radius }
+        SkyLayout {
+            sun_dir,
+            earth_dir,
+            earth_radius: self.spawn.sky.earth_radius,
+        }
     }
 
     /// Physical state of the moon around the player.
@@ -343,9 +442,13 @@ impl Game {
     }
 
     pub fn refresh_target(&mut self) {
-        let eye = self.player.eye(&self.world);
-        let dir = self.player.view_dir(&self.world);
-        self.target = raycast(&self.world, eye, dir, REACH_M * vi_core::units::VOXELS_PER_METRE);
+        let camera = self.camera();
+        self.target = raycast(
+            &self.world,
+            camera.position,
+            camera.forward,
+            REACH_M * vi_core::units::VOXELS_PER_METRE,
+        );
     }
 
     /// Fraction of the current simulation tick that has elapsed, for animating moves between
@@ -373,7 +476,8 @@ impl Game {
     /// Placement ghost for the current build tool.
     pub fn preview(&self) -> Option<PreviewBox> {
         let hit = self.target?;
-        if self.tools.tool == Tool::Build(MachineKind::Conveyor) && self.tools.belt_start.is_none() {
+        if self.tools.tool == Tool::Build(MachineKind::Conveyor) && self.tools.belt_start.is_none()
+        {
             // Start marker; it shrinks onto the port when snapped.
             let end = self.tools.belt_end(&self.world, &self.machines, &hit, true);
             let half = if end.machine.is_some() { 1.0 } else { 1.6 };
@@ -384,7 +488,12 @@ impl Game {
                 valid: true,
             });
         }
-        let placement = self.tools.placement(&self.world, &self.machines, &hit, self.player.view_dir(&self.world))?;
+        let placement = self.tools.placement(
+            &self.world,
+            &self.machines,
+            &hit,
+            self.player.view_dir(&self.world),
+        )?;
         let obb = self.machines.bounds(&placement);
         Some(PreviewBox {
             center: obb.center,
@@ -396,7 +505,8 @@ impl Game {
 
     /// Boxes for the object pass: building blocks, belt segments and belt items.
     pub fn object_instances(&self) -> Vec<ObjectInstance> {
-        self.machines
+        let mut objects: Vec<ObjectInstance> = self
+            .machines
             .visuals()
             .into_iter()
             .map(|v| ObjectInstance {
@@ -406,7 +516,13 @@ impl Game {
                 material: v.material as u32,
                 rotation: v.obb.rotation.to_array(),
             })
-            .collect()
+            .collect();
+        // Scripted captures use their own camera, which is not inside the helmet.
+        if self.player_model_visible && self.camera_override.is_none() {
+            let pose = ModelPose { time: self.time, work: self.arm_work };
+            self.player_model.append(&mut objects, &self.player, &self.world, pose);
+        }
+        objects
     }
 
     /// Sells backpack and hopper contents; returns credits earned. The cargo leaves the moon
@@ -416,7 +532,12 @@ impl Game {
             self.sell_pending = true;
             return 0.0;
         }
-        sell_cargo(&mut self.world, &mut self.machines, &mut self.tools, self.player.feet)
+        sell_cargo(
+            &mut self.world,
+            &mut self.machines,
+            &mut self.tools,
+            self.player.feet,
+        )
     }
 
     /// Depth below the local surface in metres (negative above ground).
@@ -471,7 +592,11 @@ impl Game {
             sun_visibility: self.sun_visibility(camera.position),
             earth_dir: sky.earth_dir,
             earth_radius: sky.earth_radius,
-            highlight: if build { None } else { self.target.map(|h| h.cell) },
+            highlight: if build {
+                None
+            } else {
+                self.target.map(|h| h.cell)
+            },
             preview: if build { self.preview() } else { None },
             show_flagged_chunks: show_active,
             time: self.time,

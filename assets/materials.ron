@@ -75,4 +75,14 @@
     // but is not drawn; the building itself is rendered as smooth blocks.
     (name: "machine_hull", display_name: "Structure", state: Machine,
      density: 5.0, color: (0.5, 0.5, 0.5), invisible: true),
+
+    // --- Player suit -----------------------------------------------------
+    (name: "player_suit", display_name: "Player suit", state: Machine,
+     density: 5.0, color: (0.76, 0.78, 0.78)),
+    (name: "player_visor", display_name: "Player visor", state: Machine,
+     density: 5.0, color: (0.12, 0.47, 0.66)),
+    (name: "player_accent", display_name: "Player accent", state: Machine,
+     density: 5.0, color: (0.82, 0.10, 0.08)),
+    (name: "player_trim", display_name: "Player trim", state: Machine,
+     density: 5.0, color: (0.26, 0.28, 0.30)),
 ]

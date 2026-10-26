@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use glam::Vec3;
+use vi_core::{CollisionShape, OrientedBox};
 use vi_machines::{MachineBudget, MachineSystem};
 use vi_moon::MoonBody;
 use vi_sim::{GranularSim, SimBudget, SimStats};
@@ -22,6 +23,9 @@ pub struct TickRequest {
     pub eye: Vec3,
     pub look: Vec3,
     pub focus: Vec3,
+    pub collision_shapes: [CollisionShape; 5],
+    pub foot_shapes: [OrientedBox; 2],
+    pub foot_pressure_g: f32,
     pub paused: bool,
     pub sell: bool,
     /// Fraction of the moon's mass to ship off (debug key).
@@ -61,65 +65,88 @@ impl SimWorker {
     ) -> Result<Self> {
         let (requests, receiver) = mpsc::sync_channel::<TickRequest>(1);
         let (sender, results) = mpsc::channel();
-        let thread = thread::Builder::new().name("voxel-simulation".into()).spawn(move || {
-            while let Ok(request) = receiver.recv() {
-                let started = Instant::now();
-                tools.copy_controls_from(&request.controls);
-                tools.message = None;
-                world.advance_flights();
-                tools.apply(
-                    &mut world,
-                    &mut machines,
-                    request.target,
-                    request.eye,
-                    request.look,
-                    request.input,
-                    1.0 / SIM_HZ,
-                );
-                if let Some(fraction) = request.ship_fraction {
-                    ship_fraction(&mut world, fraction);
-                }
-                if !request.paused {
-                    if let Some(budget) = request.budget {
-                        sim.step_budgeted(&mut world, request.focus, budget);
-                        machines.tick_budgeted(
-                            &mut world,
-                            request.focus,
-                            MachineBudget {
-                                max_machines: 1024,
-                                max_ms: (1000.0 / SIM_HZ - sim.stats.tick_ms - 4.0).max(0.5),
-                            },
-                        );
-                    } else {
-                        sim.step(&mut world);
-                        machines.tick(&mut world);
+        let thread = thread::Builder::new()
+            .name("voxel-simulation".into())
+            .spawn(move || {
+                while let Ok(request) = receiver.recv() {
+                    let started = Instant::now();
+                    tools.copy_controls_from(&request.controls);
+                    tools.message = None;
+                    world.advance_flights();
+                    tools.apply(
+                        &mut world,
+                        &mut machines,
+                        request.target,
+                        request.eye,
+                        request.look,
+                        request.input,
+                        1.0 / SIM_HZ,
+                    );
+                    if let Some(fraction) = request.ship_fraction {
+                        ship_fraction(&mut world, fraction);
                     }
-                    world.step_debris(1.0 / SIM_HZ);
-                    step_body(&mut world, &machines, &tools, request.focus, &mut generator_revision, 1.0 / SIM_HZ);
+                    if !request.paused {
+                        if request.foot_pressure_g > 0.0 {
+                            sim.apply_foot_pressure(
+                                &mut world,
+                                &request.foot_shapes,
+                                &request.collision_shapes,
+                                request.foot_pressure_g,
+                            );
+                        }
+                        if let Some(budget) = request.budget {
+                            sim.step_budgeted_with_obstacles(
+                                &mut world,
+                                request.focus,
+                                budget,
+                                &request.collision_shapes,
+                            );
+                            machines.tick_budgeted(
+                                &mut world,
+                                request.focus,
+                                MachineBudget {
+                                    max_machines: 1024,
+                                    max_ms: (1000.0 / SIM_HZ - sim.stats.tick_ms - 4.0).max(0.5),
+                                },
+                            );
+                        } else {
+                            sim.step_with_obstacles(&mut world, &request.collision_shapes);
+                            machines.tick(&mut world);
+                        }
+                        world.step_debris(1.0 / SIM_HZ);
+                        step_body(
+                            &mut world,
+                            &machines,
+                            &tools,
+                            request.focus,
+                            &mut generator_revision,
+                            1.0 / SIM_HZ,
+                        );
+                    }
+                    if request.sell {
+                        let earned =
+                            sell_cargo(&mut world, &mut machines, &mut tools, request.focus);
+                        tools.message = Some(format!("Sold for {earned:.0} credits"));
+                    }
+                    world.protect_simulation(sim.active_chunks());
+                    world.stream_visible(&[], request.focus);
+                    let updates = world.drain_simulation_updates();
+                    let result = TickResult {
+                        updates,
+                        machines: machines.clone(),
+                        tools: tools.clone(),
+                        stats: sim.stats,
+                        active: sim.active_chunks().to_vec(),
+                        flights: world.flights().to_vec(),
+                        body: world.body_query_copy(),
+                        grains: world.grain_count(),
+                        tick_ms: started.elapsed().as_secs_f32() * 1000.0,
+                    };
+                    if sender.send(result).is_err() {
+                        break;
+                    }
                 }
-                if request.sell {
-                    let earned = sell_cargo(&mut world, &mut machines, &mut tools, request.focus);
-                    tools.message = Some(format!("Sold for {earned:.0} credits"));
-                }
-                world.protect_simulation(sim.active_chunks());
-                world.stream_visible(&[], request.focus);
-                let updates = world.drain_simulation_updates();
-                let result = TickResult {
-                    updates,
-                    machines: machines.clone(),
-                    tools: tools.clone(),
-                    stats: sim.stats,
-                    active: sim.active_chunks().to_vec(),
-                    flights: world.flights().to_vec(),
-                    body: world.body_query_copy(),
-                    grains: world.grain_count(),
-                    tick_ms: started.elapsed().as_secs_f32() * 1000.0,
-                };
-                if sender.send(result).is_err() {
-                    break;
-                }
-            }
-        })?;
+            })?;
         Ok(Self {
             requests: Some(requests),
             results,
@@ -152,7 +179,9 @@ impl SimWorker {
                 Ok(Some(result))
             }
             Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err(anyhow!("simulation worker stopped unexpectedly")),
+            Err(TryRecvError::Disconnected) => {
+                Err(anyhow!("simulation worker stopped unexpectedly"))
+            }
         }
     }
 }
@@ -185,6 +214,24 @@ mod tests {
             eye: focus,
             look: Vec3::Z,
             focus,
+            collision_shapes: [CollisionShape::Box(OrientedBox {
+                center: Vec3::ZERO,
+                axes: [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z],
+                half: Vec3::ONE,
+            }); 5],
+            foot_shapes: [
+                OrientedBox {
+                    center: Vec3::ZERO,
+                    axes: [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z],
+                    half: Vec3::ONE,
+                },
+                OrientedBox {
+                    center: Vec3::ZERO,
+                    axes: [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z],
+                    half: Vec3::ONE,
+                },
+            ],
+            foot_pressure_g: 0.0,
             paused,
             sell: false,
             ship_fraction: None,
@@ -214,7 +261,14 @@ mod tests {
         world.set(p, sand);
         let sim = GranularSim::new(&world);
         let machines = MachineSystem::new(world.materials()).unwrap();
-        let mut worker = SimWorker::new(world.simulation_snapshot(), sim, machines, Toolbelt::new(), 0).unwrap();
+        let mut worker = SimWorker::new(
+            world.simulation_snapshot(),
+            sim,
+            machines,
+            Toolbelt::new(),
+            0,
+        )
+        .unwrap();
         worker.submit(request(p.as_vec3(), false)).unwrap();
         assert!(
             worker.submit(request(p.as_vec3(), false)).is_err(),
@@ -242,7 +296,8 @@ mod tests {
         machines.credits = 10.0;
         let mut tools = Toolbelt::new();
         tools.backpack.insert(sand, 7);
-        let mut worker = SimWorker::new(world.simulation_snapshot(), sim, machines, tools, 0).unwrap();
+        let mut worker =
+            SimWorker::new(world.simulation_snapshot(), sim, machines, tools, 0).unwrap();
         let mut sell = request(Vec3::ZERO, true);
         sell.sell = true;
         worker.submit(sell).unwrap();
@@ -283,7 +338,11 @@ mod tests {
             for y in -12..=4 {
                 for x in -12..=12 {
                     let cell = p + IVec3::new(x, y, z);
-                    assert_eq!(world.get(cell), mirror.get(cell), "worker snapshot differs at {cell}");
+                    assert_eq!(
+                        world.get(cell),
+                        mirror.get(cell),
+                        "worker snapshot differs at {cell}"
+                    );
                 }
             }
         }

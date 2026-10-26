@@ -6,6 +6,7 @@ mod game;
 mod headless;
 mod hud;
 mod moon_step;
+mod player_model;
 mod scenarios;
 mod scene;
 mod sim_worker;
@@ -34,12 +35,16 @@ fn main() -> Result<()> {
 
     let mut game = Game::new(config, materials)?;
     game.graphics_backend = args.backend;
+    game.render_scale = args.render_scale.unwrap_or(1.0);
     if args.sim_unlimited {
         game.sim_budget = None;
     }
 
     if let Some(name) = &args.scenario {
         scenarios::run(&mut game, name, args.ticks, args.scale)?;
+    }
+    if args.pitch.is_some() || args.walk > 0.0 {
+        headless::pose_player(&mut game, args.pitch, args.walk)?;
     }
     if args.bench_render > 0 {
         return headless::benchmark_render(&mut game, args.view, args.size, args.bench_render, args.screenshot.as_deref());
@@ -53,5 +58,8 @@ fn main() -> Result<()> {
     if args.bench_sim || args.bench_frames > 0 {
         return Ok(());
     }
-    app::run(game)
+    // The full-resolution raymarch saturates the GPU and starves the desktop compositor;
+    // the window starts at half resolution unless asked otherwise (F4 cycles it).
+    game.render_scale = args.render_scale.unwrap_or(app::DEFAULT_RENDER_SCALE);
+    app::run(game, args.fps_limit.unwrap_or(app::DEFAULT_FPS_LIMIT))
 }

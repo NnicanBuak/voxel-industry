@@ -1,12 +1,11 @@
 //! First-person controller on a spherical voxel world.
 //!
-//! The body is three spheres stacked along local up (towards space). Collision pushes each
-//! sphere out of the closest point of overlapping voxel boxes, which works for any up vector,
-//! unlike an axis-aligned box.
+//! The torso cylinder and independently animated leg boxes use voxel collision, so the controller
+//! remains stable while walking over the moon's curved surface.
 
-use glam::{IVec3, Vec2, Vec3};
-use vi_core::AIR;
-use vi_world::World;
+use glam::{IVec3, Quat, Vec2, Vec3};
+use vi_core::{CollisionShape, OrientedBox, OrientedCylinder, AIR};
+use vi_world::{World, BRICK_SIZE};
 
 /// Physical constants in metres/seconds; converted to voxels internally.
 #[derive(Clone, Copy, Debug)]
@@ -22,6 +21,9 @@ pub struct PlayerConfig {
     pub radius: f32,
     /// Eye height above feet, metres.
     pub eye_height: f32,
+    /// Eye offset ahead of the body axis, metres. Past the chest, so looking down shows only the
+    /// front of the torso and the hands, never its top.
+    pub eye_forward: f32,
     /// Free-fly speed, m/s.
     pub fly_speed: f32,
     /// Tallest ledge walked up without jumping, metres.
@@ -37,7 +39,8 @@ impl Default for PlayerConfig {
             jump_height: 1.4,
             height: 1.8,
             radius: 0.35,
-            eye_height: 1.65,
+            eye_height: 1.74,
+            eye_forward: 0.20,
             fly_speed: 12.0,
             step_height: 0.55,
         }
@@ -69,10 +72,20 @@ pub struct Player {
     pub grounded: bool,
     pub noclip: bool,
     pub config: PlayerConfig,
+    /// Radians around the walk cycle.
+    pub walk_phase: f32,
+    /// Animation strength, from 0 at rest to 1 while moving.
+    pub walk_amount: f32,
+    /// Peak landing load, in lunar-gravity multiples, waiting for a simulation tick.
+    landing_pressure_g: f32,
 }
 
 /// Steering authority left on the ground when gravity has all but vanished.
 const MIN_GRIP: f32 = 0.15;
+/// Rate at which ground velocity approaches the wish velocity, 1/s at full grip.
+const GROUND_RESPONSE: f32 = 36.0;
+/// Same, with no movement keys held.
+const GROUND_BRAKE: f32 = 60.0;
 /// Largest move per collision substep, voxels.
 const MAX_SUBSTEP: f32 = 0.35;
 /// Submillimetre separation avoids re-entering a contact through f32 rounding at world scale.
@@ -80,7 +93,18 @@ const CONTACT_SKIN: f32 = 0.01;
 
 impl Player {
     pub fn new(feet: Vec3, heading: Vec3, config: PlayerConfig) -> Self {
-        Self { feet, velocity: Vec3::ZERO, heading, pitch: -0.1, grounded: false, noclip: false, config }
+        Self {
+            feet,
+            velocity: Vec3::ZERO,
+            heading,
+            pitch: -0.1,
+            grounded: false,
+            noclip: false,
+            config,
+            walk_phase: 0.0,
+            walk_amount: 0.0,
+            landing_pressure_g: 0.0,
+        }
     }
 
     fn vox(&self, metres: f32) -> f32 {
@@ -93,12 +117,126 @@ impl Player {
     }
 
     pub fn eye(&self, world: &World) -> Vec3 {
-        self.feet + self.up(world) * self.vox(self.config.eye_height)
+        let forward = self.heading.normalize_or_zero();
+        self.feet + self.up(world) * self.vox(self.config.eye_height) + forward * self.vox(self.config.eye_forward)
     }
 
     pub fn view_dir(&self, world: &World) -> Vec3 {
         let up = self.up(world);
         (self.heading * self.pitch.cos() + up * self.pitch.sin()).normalize()
+    }
+
+    /// Cylindrical torso collider, ending above the independently colliding legs.
+    pub fn collider(&self, world: &World) -> OrientedCylinder {
+        self.collider_at(self.feet, self.up(world))
+    }
+
+    fn collider_at(&self, feet: Vec3, up: Vec3) -> OrientedCylinder {
+        let top_m = 1.51_f32.min(self.config.height - 0.05);
+        // The torso collider stops at the top of the leg colliders (their rest pose is y=0.65m).
+        let bottom_m = 0.65_f32.min(top_m - 0.05).max(0.0);
+        OrientedCylinder {
+            center: feet + up * self.vox((top_m + bottom_m) * 0.5),
+            axis: up,
+            radius: self.vox(self.config.radius * 0.9),
+            half_height: self.vox((top_m - bottom_m) * 0.5),
+        }
+    }
+
+    fn leg_colliders_at(&self, feet: Vec3, up: Vec3) -> [OrientedBox; 2] {
+        let mut heading = self.heading - up * self.heading.dot(up);
+        if heading.length_squared() < 1e-8 {
+            heading = up.any_orthonormal_vector();
+        }
+        heading = heading.normalize();
+        let right = heading.cross(up).normalize();
+        let base_axes = [right, up, right.cross(up)];
+        std::array::from_fn(|index| {
+            let phase = self.walk_phase + index as f32 * std::f32::consts::PI;
+            let stride_m = phase.sin() * 0.13 * self.walk_amount;
+            let lift_m = phase.cos().max(0.0) * 0.045 * self.walk_amount;
+            let swing = -phase.sin() * 0.38 * self.walk_amount;
+            let rotation = Quat::from_axis_angle(right, swing);
+            let axes = base_axes.map(|axis| rotation * axis);
+            let side = if index == 0 { -1.0 } else { 1.0 };
+            OrientedBox {
+                center: feet
+                    + right * (side * self.vox(0.16))
+                    + up * self.vox(0.37 + lift_m)
+                    + heading * self.vox(stride_m),
+                axes,
+                half: Vec3::new(self.vox(0.13), self.vox(0.28), self.vox(0.14)),
+            }
+        })
+    }
+
+    /// Two foot contacts that follow the animated legs.
+    pub fn foot_colliders(&self, world: &World) -> [OrientedBox; 2] {
+        self.foot_colliders_at(self.feet, self.up(world))
+    }
+
+    fn foot_colliders_at(&self, feet: Vec3, up: Vec3) -> [OrientedBox; 2] {
+        let mut heading = self.heading - up * self.heading.dot(up);
+        if heading.length_squared() < 1e-8 {
+            heading = up.any_orthonormal_vector();
+        }
+        heading = heading.normalize();
+        let right = heading.cross(up).normalize();
+        let base_axes = [right, up, right.cross(up)];
+        std::array::from_fn(|index| {
+            let phase = self.walk_phase + index as f32 * std::f32::consts::PI;
+            let stride_m = phase.sin() * 0.13 * self.walk_amount;
+            let lift_m = phase.cos().max(0.0) * 0.045 * self.walk_amount;
+            let rotation = Quat::from_axis_angle(right, -phase.sin() * 0.38 * self.walk_amount);
+            let axes = base_axes.map(|axis| rotation * axis);
+            let side = if index == 0 { -1.0 } else { 1.0 };
+            OrientedBox {
+                center: feet
+                    + right * (side * self.vox(0.16))
+                    + up * self.vox(0.105 + lift_m)
+                    + heading * self.vox(stride_m + 0.05),
+                axes,
+                half: Vec3::new(self.vox(0.17), self.vox(0.105), self.vox(0.23)),
+            }
+        })
+    }
+
+    fn colliders_at(&self, feet: Vec3, up: Vec3) -> [CollisionShape; 5] {
+        let body = self.collider_at(feet, up);
+        let legs = self.leg_colliders_at(feet, up);
+        let feet_shapes = self.foot_colliders_at(feet, up);
+        [
+            CollisionShape::Cylinder(body),
+            CollisionShape::Box(legs[0]),
+            CollisionShape::Box(legs[1]),
+            CollisionShape::Box(feet_shapes[0]),
+            CollisionShape::Box(feet_shapes[1]),
+        ]
+    }
+
+    /// Body, animated legs, and feet as temporary solids for granular simulation.
+    pub fn collision_shapes(&self, world: &World) -> [CollisionShape; 5] {
+        let up = self.up(world);
+        let body = self.collider_at(self.feet, up);
+        let legs = self.leg_colliders_at(self.feet, up);
+        let feet = self.foot_colliders(world);
+        [
+            CollisionShape::Cylinder(body),
+            CollisionShape::Box(legs[0]),
+            CollisionShape::Box(legs[1]),
+            CollisionShape::Box(feet[0]),
+            CollisionShape::Box(feet[1]),
+        ]
+    }
+
+    /// Consumes the strongest landing since the last simulation tick.
+    pub fn take_landing_pressure_g(&mut self) -> f32 {
+        std::mem::take(&mut self.landing_pressure_g)
+    }
+
+    /// Reads the strongest landing load without consuming it.
+    pub fn pending_landing_pressure_g(&self) -> f32 {
+        self.landing_pressure_g
     }
 
     /// Re-projects the heading onto the current tangent plane (parallel transport while walking
@@ -131,6 +269,7 @@ impl Player {
             self.velocity = wish.normalize_or_zero() * speed;
             self.feet += self.velocity * dt;
             self.grounded = false;
+            self.walk_amount = 0.0;
             return;
         }
 
@@ -144,7 +283,15 @@ impl Player {
         // Feet need weight to push against: grip, and with it steering, fades with gravity.
         let local_g = world.gravity_at(self.feet).length();
         let grip = world.body().traction(local_g).max(MIN_GRIP);
-        let control = if self.grounded { 14.0 * grip } else { 2.0 };
+        // Ground response is high so movement follows the keys; braking is stronger still, so the
+        // body stops within a few centimetres of releasing them. Airborne it keeps its momentum.
+        let control = if !self.grounded {
+            2.0
+        } else if wish == Vec3::ZERO {
+            GROUND_BRAKE * grip
+        } else {
+            GROUND_RESPONSE * grip
+        };
         v_h += (wish - v_h) * (control * dt).min(1.0);
         let mut v_up = v_up - self.vox(local_g) * dt;
         if input.jump && self.grounded {
@@ -156,12 +303,26 @@ impl Player {
         let steps = (travel / MAX_SUBSTEP).ceil().max(1.0) as u32;
         let sub_dt = dt / steps as f32;
         let was_grounded = self.grounded;
+        let mut landing_pending = !was_grounded;
         let step_height = self.vox(self.config.step_height);
         self.grounded = false;
         for _ in 0..steps {
+            let grounded_before_step = self.grounded;
+            let incoming_velocity = self.velocity;
             let before = self.feet;
             self.feet += self.velocity * sub_dt;
             let blocked_sideways = self.resolve(world, up);
+            if landing_pending && !grounded_before_step && self.grounded {
+                let impact_speed_m_s =
+                    (-incoming_velocity.dot(up)).max(0.0) / vi_core::units::VOXELS_PER_METRE;
+                if impact_speed_m_s > 0.15 {
+                    // A fixed contact response keeps the estimate independent of the collision substep.
+                    self.landing_pressure_g = self
+                        .landing_pressure_g
+                        .max(impact_speed_m_s / (0.075 * local_g.max(0.1)));
+                }
+                landing_pending = false;
+            }
             if blocked_sideways && was_grounded && wish != Vec3::ZERO {
                 let stepped = before + self.velocity * sub_dt + up * step_height;
                 if !self.overlaps(world, stepped, up) {
@@ -171,81 +332,110 @@ impl Player {
         }
         // Resting contact: in weak gravity a frame's fall is shorter than the contact skin, so the
         // body hovers just above the ground without ever being pushed out of it.
-        if !self.grounded && self.velocity.dot(up) <= 0.0 && self.overlaps(world, self.feet - up * (CONTACT_SKIN * 2.0), up) {
+        if !self.grounded
+            && self.velocity.dot(up) <= 0.0
+            && self.overlaps(world, self.feet - up * (CONTACT_SKIN * 2.0), up)
+        {
             self.grounded = true;
+        }
+        let horizontal_velocity = self.velocity - up * self.velocity.dot(up);
+        let horizontal_speed_m_s = horizontal_velocity.length() / vi_core::units::VOXELS_PER_METRE;
+        self.walk_amount = (horizontal_speed_m_s / self.config.walk_speed.max(0.1)).clamp(0.0, 1.0);
+        if dt > 0.0 {
+            self.walk_phase =
+                (self.walk_phase + horizontal_speed_m_s * dt * 2.8) % std::f32::consts::TAU;
         }
     }
 
-    fn sphere_offsets(&self) -> [f32; 3] {
-        let r = self.vox(self.config.radius);
-        let h = self.vox(self.config.height);
-        [r, h * 0.5, h - r]
-    }
-
-    /// Pushes the body out of solid voxels. Returns `true` if a wall (not floor or ceiling)
-    /// blocked the lowest sphere, which is the cue for stepping up.
+    /// Pushes the body, animated legs and feet out of solid voxels.
     fn resolve(&mut self, world: &World, up: Vec3) -> bool {
-        let r = self.vox(self.config.radius);
         let mut blocked = false;
-        for _ in 0..4 {
-            let mut any = false;
-            for (i, offset) in self.sphere_offsets().into_iter().enumerate() {
-                let mut centre = self.feet + up * offset;
-                let lo = (centre - Vec3::splat(r)).floor().as_ivec3();
-                let hi = (centre + Vec3::splat(r)).floor().as_ivec3();
-                for z in lo.z..=hi.z {
-                    for y in lo.y..=hi.y {
-                        for x in lo.x..=hi.x {
-                            let cell = IVec3::new(x, y, z);
-                            let min = cell.as_vec3();
-                            let closest = centre.clamp(min, min + Vec3::ONE);
-                            let d = centre - closest;
-                            let dist2 = d.length_squared();
-                            if dist2 >= r * r || world.get(cell) == AIR {
+        for _ in 0..8 {
+            let colliders = self.colliders_at(self.feet, up);
+            let mut correction_found = None;
+            'shapes: for collider in colliders {
+                let bounds = collider.aabb_half();
+                let center = collider.center();
+                let lo = (center - bounds).floor().as_ivec3();
+                let hi = (center + bounds).floor().as_ivec3();
+                let brick_lo = lo.div_euclid(IVec3::splat(BRICK_SIZE));
+                let brick_hi = hi.div_euclid(IVec3::splat(BRICK_SIZE));
+                for bz in brick_lo.z..=brick_hi.z {
+                    for by in brick_lo.y..=brick_hi.y {
+                        for bx in brick_lo.x..=brick_hi.x {
+                            let brick_min = IVec3::new(bx, by, bz) * BRICK_SIZE;
+                            if world.brick_is_air(brick_min) {
                                 continue;
                             }
-                            let dist = dist2.sqrt();
-                            let n = if dist > 1e-5 { d / dist } else { up };
-                            let correction = n * (r - dist + CONTACT_SKIN);
-                            self.feet += correction;
-                            // Later contacts must use the corrected sphere centre. At fine
-                            // voxel scales dozens of contacts otherwise push the body repeatedly.
-                            centre += correction;
-                            let into = self.velocity.dot(n);
-                            if into < 0.0 {
-                                self.velocity -= n * into;
+                            let cell_lo = lo.max(brick_min);
+                            let cell_hi = hi.min(brick_min + IVec3::splat(BRICK_SIZE - 1));
+                            for z in cell_lo.z..=cell_hi.z {
+                                for y in cell_lo.y..=cell_hi.y {
+                                    for x in cell_lo.x..=cell_hi.x {
+                                        let cell = IVec3::new(x, y, z);
+                                        if world.get(cell) == AIR {
+                                            continue;
+                                        }
+                                        if let Some(correction) =
+                                            collider.separation_from_block(cell, 1)
+                                        {
+                                            correction_found = Some(correction);
+                                            break 'shapes;
+                                        }
+                                    }
+                                }
                             }
-                            let vertical = n.dot(up);
-                            if vertical > 0.6 {
-                                self.grounded = true;
-                            } else if i == 0 && vertical.abs() < 0.5 {
-                                blocked = true;
-                            }
-                            any = true;
                         }
                     }
                 }
             }
-            if !any {
+            let Some(correction) = correction_found else {
                 break;
+            };
+            let normal = correction.normalize_or(up);
+            self.feet += correction + normal * CONTACT_SKIN;
+            let into = self.velocity.dot(normal);
+            if into < 0.0 {
+                self.velocity -= normal * into;
+            }
+            let vertical = normal.dot(up);
+            if vertical > 0.6 {
+                self.grounded = true;
+            } else if vertical.abs() < 0.5 {
+                blocked = true;
             }
         }
         blocked
     }
 
     fn overlaps(&self, world: &World, feet: Vec3, up: Vec3) -> bool {
-        let r = self.vox(self.config.radius);
-        for offset in self.sphere_offsets() {
-            let centre = feet + up * offset;
-            let lo = (centre - Vec3::splat(r)).floor().as_ivec3();
-            let hi = (centre + Vec3::splat(r)).floor().as_ivec3();
-            for z in lo.z..=hi.z {
-                for y in lo.y..=hi.y {
-                    for x in lo.x..=hi.x {
-                        let cell = IVec3::new(x, y, z);
-                        let min = cell.as_vec3();
-                        if (centre - centre.clamp(min, min + Vec3::ONE)).length_squared() < r * r && world.get(cell) != AIR {
-                            return true;
+        for collider in self.colliders_at(feet, up) {
+            let bounds = collider.aabb_half();
+            let center = collider.center();
+            let lo = (center - bounds).floor().as_ivec3();
+            let hi = (center + bounds).floor().as_ivec3();
+            let brick_lo = lo.div_euclid(IVec3::splat(BRICK_SIZE));
+            let brick_hi = hi.div_euclid(IVec3::splat(BRICK_SIZE));
+            for bz in brick_lo.z..=brick_hi.z {
+                for by in brick_lo.y..=brick_hi.y {
+                    for bx in brick_lo.x..=brick_hi.x {
+                        let brick_min = IVec3::new(bx, by, bz) * BRICK_SIZE;
+                        if world.brick_is_air(brick_min) {
+                            continue;
+                        }
+                        let cell_lo = lo.max(brick_min);
+                        let cell_hi = hi.min(brick_min + IVec3::splat(BRICK_SIZE - 1));
+                        for z in cell_lo.z..=cell_hi.z {
+                            for y in cell_lo.y..=cell_hi.y {
+                                for x in cell_lo.x..=cell_hi.x {
+                                    let cell = IVec3::new(x, y, z);
+                                    if world.get(cell) != AIR
+                                        && collider.separation_from_block(cell, 1).is_some()
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -271,9 +461,19 @@ mod tests {
             player.update(&world, &PlayerInput::default(), 1.0 / 60.0);
         }
         assert!(player.grounded, "never landed");
+        assert!(
+            player.pending_landing_pressure_g() > 0.75,
+            "landing should produce a foot load"
+        );
         let r = (player.feet - world.center()).length();
-        assert!((r - surface).abs() < 8.0, "feet at r={r}, surface ~{surface}");
-        assert!(!player.overlaps(&world, player.feet, player.up(&world)), "stuck inside terrain");
+        assert!(
+            (r - surface).abs() < 8.0,
+            "feet at r={r}, surface ~{surface}"
+        );
+        assert!(
+            !player.overlaps(&world, player.feet, player.up(&world)),
+            "stuck inside terrain"
+        );
     }
 
     #[test]
@@ -283,8 +483,19 @@ mod tests {
         let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
         player.noclip = true;
         let screen_right = Vec3::Z.cross(Vec3::Y);
-        player.update(&world, &PlayerInput { look: Vec2::new(0.3, 0.0), ..Default::default() }, 0.0);
-        assert!(player.heading.dot(screen_right) > 0.2, "heading {}", player.heading);
+        player.update(
+            &world,
+            &PlayerInput {
+                look: Vec2::new(0.3, 0.0),
+                ..Default::default()
+            },
+            0.0,
+        );
+        assert!(
+            player.heading.dot(screen_right) > 0.2,
+            "heading {}",
+            player.heading
+        );
     }
 
     #[test]
@@ -297,7 +508,10 @@ mod tests {
         for _ in 0..300 {
             player.update(&world, &idle, 1.0 / 60.0);
         }
-        let walk = PlayerInput { forward: 1.0, ..Default::default() };
+        let walk = PlayerInput {
+            forward: 1.0,
+            ..Default::default()
+        };
         let from = player.feet;
         for _ in 0..240 {
             player.update(&world, &walk, 1.0 / 60.0);
@@ -316,7 +530,14 @@ mod tests {
         }
         assert!(player.grounded, "never landed");
         let (stand, up) = (player.feet, player.up(world));
-        player.update(world, &PlayerInput { jump: true, ..Default::default() }, 1.0 / 60.0);
+        player.update(
+            world,
+            &PlayerInput {
+                jump: true,
+                ..Default::default()
+            },
+            1.0 / 60.0,
+        );
         let mut apex = 0.0f32;
         for _ in 0..1800 {
             player.update(world, &PlayerInput::default(), 1.0 / 60.0);
@@ -330,13 +551,43 @@ mod tests {
         let mut world = moon_world(640);
         let normal = jump_apex(&mut world);
         // 1.4 m at 2.5 cm per voxel is about 56 voxels.
-        assert!((40.0..72.0).contains(&normal), "normal jump apex {normal} voxels");
+        assert!(
+            (40.0..72.0).contains(&normal),
+            "normal jump apex {normal} voxels"
+        );
 
         let mass = world.body().intact_mass_kg();
         let center = world.center();
         world.body_mut().add_mass(center, -0.9 * mass);
         world.body_mut().tick(0.0);
         let light = jump_apex(&mut world);
-        assert!(light > normal * 2.5, "weak-gravity jump {light} vs {normal}");
+        assert!(
+            light > normal * 2.5,
+            "weak-gravity jump {light} vs {normal}"
+        );
+    }
+
+    #[test]
+    fn walking_starts_and_stops_with_the_keys() {
+        let world = small_world(640);
+        let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
+        let start = world.center() + dir * (world.generator().surface_radius(dir) + 6.0);
+        let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        for _ in 0..300 {
+            player.update(&world, &PlayerInput::default(), 1.0 / 60.0);
+        }
+        let ground_speed = |p: &Player| {
+            let up = p.up(&world);
+            (p.velocity - up * p.velocity.dot(up)).length() / vi_core::units::VOXELS_PER_METRE
+        };
+        let walk = PlayerInput { forward: 1.0, ..Default::default() };
+        for _ in 0..6 {
+            player.update(&world, &walk, 1.0 / 60.0);
+        }
+        assert!(ground_speed(&player) > 0.8 * player.config.walk_speed, "slow to start: {}", ground_speed(&player));
+        for _ in 0..6 {
+            player.update(&world, &PlayerInput::default(), 1.0 / 60.0);
+        }
+        assert!(ground_speed(&player) < 0.05 * player.config.walk_speed, "keeps sliding: {}", ground_speed(&player));
     }
 }

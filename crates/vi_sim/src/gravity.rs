@@ -58,10 +58,16 @@ impl GravityTable {
     }
 
     fn candidates(g: Vec3) -> FallCandidates {
-        let mut order: Vec<(f32, u8)> =
-            NEIGHBORS.iter().enumerate().map(|(i, o)| (o.as_vec3().normalize().dot(g), i as u8)).collect();
+        let mut order: Vec<(f32, u8)> = NEIGHBORS
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (o.as_vec3().normalize().dot(g), i as u8))
+            .collect();
         order.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut c = FallCandidates { down: order[0].1, ..Default::default() };
+        let mut c = FallCandidates {
+            down: order[0].1,
+            ..Default::default()
+        };
         for &(dot, index) in &order[1..] {
             if dot < 0.45 || c.slide_count as usize == c.slides.len() {
                 break;

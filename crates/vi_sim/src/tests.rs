@@ -1,7 +1,7 @@
 use glam::{IVec3, Vec3};
-use vi_core::AIR;
+use vi_core::{OrientedBox, AIR};
 use vi_world::test_util::{moon_world, small_world};
-use vi_world::World;
+use vi_world::{Chunk, World};
 
 use super::*;
 
@@ -50,6 +50,81 @@ fn sky_point(world: &World) -> IVec3 {
 }
 
 #[test]
+fn player_shape_is_a_solid_target_for_grains() {
+    let world = small_world(96);
+    let sim = GranularSim::new(&world);
+    let cell = IVec3::new(12, 12, 12);
+    let shape = OrientedBox {
+        center: cell.as_vec3() + Vec3::splat(0.5),
+        axes: [Vec3::X, Vec3::Y, Vec3::Z],
+        half: Vec3::splat(1.0),
+    };
+    let obstacles = [shape];
+    let mut outcome = Outcome::default();
+    let context = ChunkCtx {
+        sim: &sim,
+        world: &world,
+        body: world.body(),
+        origin: IVec3::ZERO,
+        center: world.center(),
+        deviation: Vec3::ZERO,
+        generators: Vec::new(),
+        obstacles: &obstacles,
+        moved: [0; 512],
+        pending: FastSet::default(),
+        out: &mut outcome,
+    };
+    assert_eq!(context.read(&Chunk::Uniform(AIR), cell), BLOCKED);
+}
+
+#[test]
+fn hard_landing_pressure_pushes_grains_out_from_under_each_foot() {
+    let mut world = small_world(96);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let surface = world.generator().surface_radius(Vec3::Y);
+    let from = (world.center() + Vec3::Y * (surface + 10.0)).as_ivec3();
+    assert!(world.set(from, sand));
+    let before = world.grain_count();
+    let sim = GranularSim::new(&world);
+    let upright = [Vec3::X, Vec3::Y, Vec3::Z];
+    let feet = [
+        OrientedBox {
+            center: from.as_vec3() + Vec3::new(0.5, 5.2, 0.5),
+            axes: upright,
+            half: Vec3::new(2.0, 4.0, 3.0),
+        },
+        OrientedBox {
+            center: from.as_vec3() + Vec3::new(120.5, 5.2, 0.5),
+            axes: upright,
+            half: Vec3::new(2.0, 4.0, 3.0),
+        },
+    ];
+    let body = OrientedBox {
+        center: from.as_vec3() + Vec3::new(0.5, 36.0, 0.5),
+        axes: upright,
+        half: Vec3::new(14.0, 36.0, 14.0),
+    };
+    let obstacles = [body, feet[0], feet[1]];
+
+    let moved = sim.apply_foot_pressure(&mut world, &feet, &obstacles, 4.0);
+
+    assert_eq!(moved, 1, "only the loaded foot's grain should move");
+    assert_eq!(world.get(from), AIR);
+    assert_eq!(
+        world.grain_count(),
+        before,
+        "pressure must conserve the sand"
+    );
+    let escaped = [IVec3::X, -IVec3::X, IVec3::Z, -IVec3::Z]
+        .into_iter()
+        .any(|axis| world.get(from + axis * 15) == sand);
+    assert!(
+        escaped,
+        "the grain should be displaced beyond the character collider"
+    );
+}
+
+#[test]
 fn falling_blob_conserves_mass_and_settles_lower() {
     let mut world = small_world(96);
     let cells = drop_blob(&mut world, 20.0, 5);
@@ -79,7 +154,10 @@ fn falling_blob_conserves_mass_and_settles_lower() {
     let after = census(&world, center_cell, 40);
     assert_eq!(before, after, "material counts changed");
     let top_after = top(&world);
-    assert!(top_after < top_before - 15.0, "blob did not fall: {top_before} -> {top_after}");
+    assert!(
+        top_after < top_before - 15.0,
+        "blob did not fall: {top_before} -> {top_after}"
+    );
 }
 
 #[test]
@@ -88,13 +166,21 @@ fn pile_falls_asleep() {
     drop_blob(&mut world, 10.0, 4);
     let mut sim = GranularSim::new(&world);
     run(&mut world, &mut sim, 600);
-    assert_eq!(sim.active_chunks().len(), 0, "chunks still awake: {:?}", sim.stats);
+    assert_eq!(
+        sim.active_chunks().len(),
+        0,
+        "chunks still awake: {:?}",
+        sim.stats
+    );
 }
 
 #[test]
 fn parallel_result_matches_single_thread() {
     let simulate = |threads: usize| {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
         pool.install(|| {
             let mut world = small_world(96);
             let cells = drop_blob(&mut world, 12.0, 6);
@@ -133,13 +219,24 @@ fn a_voxel_edit_wakes_only_touching_bricks() {
     let origin = IVec3::new(96, 224, 128);
     world.set(origin + IVec3::splat(4), sand);
     let wakes = world.drain_wake_bricks();
-    assert_eq!(wakes, vec![(world.chunk_index(World::chunk_of(origin)).unwrap() as u32, 1)]);
+    assert_eq!(
+        wakes,
+        vec![(
+            world.chunk_index(World::chunk_of(origin)).unwrap() as u32,
+            1
+        )]
+    );
 
     world.set(origin + IVec3::splat(7), sand);
     let wakes = world.drain_wake_bricks();
-    let expected = [0, 1, 4, 5, 16, 17, 20, 21].into_iter().fold(0u64, |mask, b| mask | (1 << b));
+    let expected = [0, 1, 4, 5, 16, 17, 20, 21]
+        .into_iter()
+        .fold(0u64, |mask, b| mask | (1 << b));
     assert_eq!(wakes.len(), 1);
-    assert_eq!(wakes[0].1, expected, "brick corner must wake all touching neighbours");
+    assert_eq!(
+        wakes[0].1, expected,
+        "brick corner must wake all touching neighbours"
+    );
 
     world.set(origin + IVec3::splat(31), sand);
     let wakes = world.drain_wake_bricks();
@@ -156,7 +253,10 @@ fn a_budget_prioritizes_nearby_work_and_eventually_serves_distant_work() {
     world.set(near, sand);
     world.set(far, sand);
     let mut sim = GranularSim::new(&world);
-    let budget = SimBudget { max_bricks: 1, max_ms: f32::INFINITY };
+    let budget = SimBudget {
+        max_bricks: 1,
+        max_ms: f32::INFINITY,
+    };
     sim.step_budgeted(&mut world, near.as_vec3(), budget);
     assert_eq!(world.get(near), AIR, "nearby grain should move first");
     assert_eq!(world.get(far), sand, "distant grain should initially wait");
@@ -182,7 +282,14 @@ fn deferred_bricks_keep_their_sleep_timers() {
     world.set(p, sand);
     let mut sim = GranularSim::new(&world);
     for tick in 0..SLEEP_TICKS * 2 {
-        sim.step_budgeted(&mut world, p.as_vec3(), SimBudget { max_bricks: if tick % 2 == 0 { 0 } else { 64 }, max_ms: 0.0 });
+        sim.step_budgeted(
+            &mut world,
+            p.as_vec3(),
+            SimBudget {
+                max_bricks: if tick % 2 == 0 { 0 } else { 64 },
+                max_ms: 0.0,
+            },
+        );
         assert_eq!(sim.stats.processed_bricks, 0);
         assert_eq!(sim.stats.active_bricks, 1);
         assert_eq!(sim.stats.deferred_bricks, 1);
@@ -205,9 +312,13 @@ fn removing_support_wakes_a_sleeping_grain_across_a_chunk_boundary() {
         }
     }
     // Isolate support waking from stochastic sideways rolling on the test platform.
-    for z in -1..=1 { for x in -1..=1 {
-        if x != 0 || z != 0 { world.set(p + IVec3::new(x, 0, z), hull); }
-    }}
+    for z in -1..=1 {
+        for x in -1..=1 {
+            if x != 0 || z != 0 {
+                world.set(p + IVec3::new(x, 0, z), hull);
+            }
+        }
+    }
     world.set(p, sand);
     let mut sim = GranularSim::new(&world);
     run(&mut world, &mut sim, 2 * SLEEP_TICKS as u32);
@@ -216,7 +327,11 @@ fn removing_support_wakes_a_sleeping_grain_across_a_chunk_boundary() {
     world.set(p - IVec3::Y, AIR);
     sim.step(&mut world);
     assert_eq!(world.get(p), AIR);
-    assert_eq!(world.get(p - IVec3::Y), sand, "a grain must move only once even across chunk passes");
+    assert_eq!(
+        world.get(p - IVec3::Y),
+        sand,
+        "a grain must move only once even across chunk passes"
+    );
 }
 
 #[test]
@@ -227,7 +342,14 @@ fn a_partial_budget_conserves_every_material() {
     let before = census(&world, center, 40);
     let mut sim = GranularSim::new(&world);
     for _ in 0..180 {
-        sim.step_budgeted(&mut world, center.as_vec3(), SimBudget { max_bricks: 16, max_ms: f32::INFINITY });
+        sim.step_budgeted(
+            &mut world,
+            center.as_vec3(),
+            SimBudget {
+                max_bricks: 16,
+                max_ms: f32::INFINITY,
+            },
+        );
         assert!(sim.stats.processed_bricks <= 16);
     }
     assert_eq!(before, census(&world, center, 40));
@@ -241,7 +363,11 @@ fn selecting_partial_bricks_rotates_without_starvation() {
     for _ in 0..64 {
         let selected = activity.select(1);
         assert_eq!(selected.count_ones(), 1);
-        assert_eq!(selected & visited, 0, "a brick repeated before all others were served");
+        assert_eq!(
+            selected & visited,
+            0,
+            "a brick repeated before all others were served"
+        );
         visited |= selected;
     }
     assert_eq!(visited, u64::MAX);
@@ -250,14 +376,24 @@ fn selecting_partial_bricks_rotates_without_starvation() {
 #[test]
 fn budgeted_results_match_across_worker_counts() {
     let simulate = |threads| {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
         pool.install(|| {
             let mut world = small_world(96);
             let cells = drop_blob(&mut world, 12.0, 5);
             let focus = cells[0];
             let mut sim = GranularSim::new(&world);
             for _ in 0..90 {
-                sim.step_budgeted(&mut world, focus.as_vec3(), SimBudget { max_bricks: 7, max_ms: f32::INFINITY });
+                sim.step_budgeted(
+                    &mut world,
+                    focus.as_vec3(),
+                    SimBudget {
+                        max_bricks: 7,
+                        max_ms: f32::INFINITY,
+                    },
+                );
             }
             census_cells(&world, focus, 30)
         })
@@ -272,9 +408,16 @@ fn moves_are_recorded_as_one_tick_flights() {
     let mut sim = GranularSim::new(&world);
     sim.step(&mut world);
     assert!(!world.flights().is_empty());
-    assert!(world.flights().iter().all(|f| f.duration == 1 && f.age == 0 && f.hides_destination));
+    assert!(world
+        .flights()
+        .iter()
+        .all(|f| f.duration == 1 && f.age == 0 && f.hides_destination));
     for f in world.flights() {
-        assert_eq!(world.get(f.destination()), f.material, "destination already holds the voxel");
+        assert_eq!(
+            world.get(f.destination()),
+            f.material,
+            "destination already holds the voxel"
+        );
     }
 }
 
@@ -317,11 +460,17 @@ fn rubble_settles_slower_when_the_moon_has_lost_its_pull() {
     hollow.body_mut().add_mass(center, -mass);
     hollow.body_mut().tick(0.0);
     let probe = center + Vec3::Y * (hollow.generator().radius() + 40.0);
-    assert!(hollow.gravity_at(probe).length() < 0.4 * 1.62, "test setup: gravity not weak enough");
+    assert!(
+        hollow.gravity_at(probe).length() < 0.4 * 1.62,
+        "test setup: gravity not weak enough"
+    );
     let slow = fall_distance(&mut hollow, 30);
 
     assert!(fast > 10.0, "normal blob only fell {fast}");
-    assert!(slow < fast * 0.75, "weak gravity should slow the fall: {slow} vs {fast}");
+    assert!(
+        slow < fast * 0.75,
+        "weak gravity should slow the fall: {slow} vs {fast}"
+    );
 }
 
 #[test]
@@ -331,15 +480,23 @@ fn artificial_gravity_redirects_falling_rubble() {
     let start = cells[cells.len() / 2];
     let before = regolith_centroid(&world, start, 30);
     // A strong generator whose pull points along +X, centred on the blob.
-    world.body_mut().set_generators(vec![vi_moon::GravityGenerator {
-        center: start.as_vec3(),
-        down: Vec3::X,
-        radius: 60.0,
-        strength: 16.0,
-    }]);
+    world
+        .body_mut()
+        .set_generators(vec![vi_moon::GravityGenerator {
+            center: start.as_vec3(),
+            down: Vec3::X,
+            radius: 60.0,
+            strength: 16.0,
+        }]);
     let mut sim = GranularSim::new(&world);
     run(&mut world, &mut sim, 30);
     let moved = regolith_centroid(&world, start, 30) - before;
-    assert!(moved.x > 5.0, "blob did not follow the generator: {moved:?}");
-    assert!(moved.x > moved.y.abs() * 3.0, "generator should dominate: {moved:?}");
+    assert!(
+        moved.x > 5.0,
+        "blob did not follow the generator: {moved:?}"
+    );
+    assert!(
+        moved.x > moved.y.abs() * 3.0,
+        "generator should dominate: {moved:?}"
+    );
 }

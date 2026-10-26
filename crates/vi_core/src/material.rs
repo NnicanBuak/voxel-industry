@@ -83,7 +83,8 @@ pub struct MaterialRegistry {
 impl MaterialRegistry {
     /// Loads `materials.ron`. Air is inserted implicitly as id 0.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         Self::from_ron_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
@@ -97,7 +98,10 @@ impl MaterialRegistry {
         let mut by_name = HashMap::new();
         by_name.insert("air".to_string(), AIR);
         for (i, desc) in descs.iter().enumerate() {
-            if by_name.insert(desc.name.clone(), (i + 1) as MaterialId).is_some() {
+            if by_name
+                .insert(desc.name.clone(), (i + 1) as MaterialId)
+                .is_some()
+            {
                 bail!("duplicate material name '{}'", desc.name);
             }
         }
@@ -121,9 +125,12 @@ impl MaterialRegistry {
         for (i, desc) in descs.into_iter().enumerate() {
             let id = (i + 1) as MaterialId;
             let fracture_product = match (&desc.fracture_product, desc.state) {
-                (Some(name), _) => *by_name
-                    .get(name)
-                    .with_context(|| format!("material '{}': unknown fracture_product '{}'", desc.name, name))?,
+                (Some(name), _) => *by_name.get(name).with_context(|| {
+                    format!(
+                        "material '{}': unknown fracture_product '{}'",
+                        desc.name, name
+                    )
+                })?,
                 (None, MaterialState::Granular) => id,
                 (None, _) => AIR,
             };
@@ -144,13 +151,19 @@ impl MaterialRegistry {
             });
         }
 
-        Ok(Self { materials, by_name, granular })
+        Ok(Self {
+            materials,
+            by_name,
+            granular,
+        })
     }
 
     /// Material by id; unknown ids resolve to air.
     #[inline]
     pub fn get(&self, id: MaterialId) -> &Material {
-        self.materials.get(id as usize).unwrap_or(&self.materials[0])
+        self.materials
+            .get(id as usize)
+            .unwrap_or(&self.materials[0])
     }
 
     /// Looks up a material id by its `name`.
@@ -160,7 +173,8 @@ impl MaterialRegistry {
 
     /// Like [`Self::id`] but fails with a readable error.
     pub fn require(&self, name: &str) -> Result<MaterialId> {
-        self.id(name).with_context(|| format!("material '{name}' is not defined in materials.ron"))
+        self.id(name)
+            .with_context(|| format!("material '{name}' is not defined in materials.ron"))
     }
 
     #[inline]
