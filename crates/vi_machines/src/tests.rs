@@ -835,6 +835,60 @@ fn tick_until(machines: &mut MachineSystem, world: &mut World, phase: RocketPhas
 }
 
 #[test]
+fn launch_site_stands_in_a_level_crater_with_stairs_on_four_sides() {
+    let mut world = moon_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO);
+    let started = std::time::Instant::now();
+    machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+    eprintln!("launch site built in {:.2} s", started.elapsed().as_secs_f32());
+    let center = world.center();
+    let floor_r = (origin - center).length() - vox(3.0);
+    // Highest solid radius along a ray from the moon centre, scanning down from above the deck.
+    let top = |dir: Vec3| {
+        let mut r = floor_r + vox(6.0);
+        while world.get((center + dir * r).floor().as_ivec3()) == AIR {
+            r -= 0.25;
+        }
+        r
+    };
+    // The floor is level for gravity: the same radius beside the deck, between the stairs and
+    // near the wall, although the moon curves away from the deck plane by over a metre there.
+    for (angle, arc_m) in [(0.8, 4.5), (2.4, 6.0), (3.9, 9.5), (5.5, 9.0)] {
+        let t = Vec3::new((angle as f32).cos(), 0.0, (angle as f32).sin());
+        let a = vox(arc_m) / floor_r;
+        let dir = Vec3::Y * a.cos() + t * a.sin();
+        let r = top(dir);
+        assert!((r - floor_r).abs() < 1.5, "floor at {arc_m} m, angle {angle}: {:.1} voxels off", r - floor_r);
+    }
+    // The wall rises outward and meets the original surface.
+    let wall = top((Vec3::Y + Vec3::X * (vox(13.0) / floor_r).tan()).normalize());
+    assert!(wall > floor_r + vox(0.8) && wall < floor_r + vox(1.6), "wall {:.1} m over the floor", (wall - floor_r) * voxel_m());
+
+    // Each flight climbs from the floor to the deck in steps the player can take.
+    for dir in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z] {
+        let height = |d: f32| {
+            let column = origin + dir * vox(d);
+            let mut y = origin.y + 4.0;
+            while world.get(Vec3::new(column.x, y, column.z).floor().as_ivec3()) == AIR {
+                y -= 1.0;
+            }
+            (y + 1.0 - origin.y) * voxel_m()
+        };
+        let mut last = height(PAD_RADIUS_M - 0.2);
+        assert!(last.abs() < 0.1, "deck edge at {last} m");
+        let mut d = PAD_RADIUS_M;
+        while d < 10.0 {
+            let h = height(d);
+            assert!(h <= last + 0.06 && last - h <= 0.3, "stair {dir:?} at {d:.2} m: {last:.2} -> {h:.2} m");
+            last = h;
+            d += 0.05;
+        }
+        assert!(last < -2.9, "the stairs end on the crater floor, not at {last:.2} m");
+    }
+}
+
+#[test]
 fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     let mut world = moon_world(640);
     let regolith = world.materials().require("regolith").unwrap();
@@ -844,8 +898,9 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     let origin = ground_point(&world, IVec3::ZERO);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
 
-    // The pad survives a blast, and the rocket cannot be demolished.
-    let pad_cell = (origin + Vec3::new(vox(2.0), -1.5, vox(2.0))).floor().as_ivec3();
+    // The orange perimeter survives a blast, and the rocket cannot be demolished.
+    // The deck interior is now an open grate rather than a solid slab.
+    let pad_cell = (origin + Vec3::new(vox(3.95), 0.0, 0.0)).floor().as_ivec3();
     assert_eq!(world.get(pad_cell), pad);
     explode(&mut world, pad_cell + IVec3::Y * 4, vox(1.0), 20.0);
     assert_eq!(world.get(pad_cell), pad, "a blast broke the launch pad");

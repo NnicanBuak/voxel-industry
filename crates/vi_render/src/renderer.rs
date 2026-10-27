@@ -6,7 +6,7 @@ use vi_world::{World, CHUNK_SIZE};
 use crate::clipmaps::{ClipLevel, Clipmaps, CLIP_LEVELS};
 use crate::smooth_volume::SmoothVolume;
 use crate::sample_budget::{SampleBudget, SamplesStats, SAMPLE_TILE};
-use crate::sample_lighting::{self, LightFrame, LightLayouts, SampleLighting};
+use crate::sample_lighting::{self, LightLayouts, SampleLighting};
 use crate::near_raster::{NearRaster, RasterStats};
 use crate::voxel_buffers::{GpuWorld, UploadStats};
 
@@ -519,6 +519,8 @@ struct PreparedModePipelines {
     near_compute: Option<(wgpu::ComputePipeline, wgpu::ComputePipeline)>,
     sample_scene: Option<ScenePipelines>,
     geometry_world: Option<wgpu::RenderPipeline>,
+    geometry_scene: Option<ScenePipelines>,
+    light_trace: Option<wgpu::RenderPipeline>,
     light_history: Option<wgpu::RenderPipeline>,
     light_compose: Option<wgpu::RenderPipeline>,
 }
@@ -555,7 +557,10 @@ pub struct VoxelRenderer {
     world_direct_pipeline: Option<wgpu::RenderPipeline>,
     /// Samples mode: full-resolution trace blended into the history as a running average.
     world_samples_pipeline: Option<wgpu::RenderPipeline>,
-    sample_geometry_pipeline: Option<wgpu::RenderPipeline>,
+    /// Split-lighting Samples: buildings and flights into the full-resolution surface buffers.
+    /// The world variant lives in `cached_traces[smooth].geometry`.
+    geometry_scene: Option<ScenePipelines>,
+    light_trace_pipeline: Option<wgpu::RenderPipeline>,
     light_history_pipeline: Option<wgpu::RenderPipeline>,
     light_compose_pipeline: Option<wgpu::RenderPipeline>,
     lighting_layouts: LightLayouts,
@@ -566,7 +571,6 @@ pub struct VoxelRenderer {
     world_hybrid_pipeline: Option<wgpu::RenderPipeline>,
     raster_pipeline: Option<wgpu::RenderPipeline>,
     world_shader: wgpu::ShaderModule,
-    base_shader_common: String,
     pipeline_cache: Option<std::sync::Arc<crate::ShaderCache>>,
     smooth_shader_source: String,
     scene_pipeline_layout: wgpu::PipelineLayout,
@@ -642,6 +646,9 @@ pub struct VoxelRenderer {
     pub raster_near: f32,
     /// Experimental: draw only the smoothed occupancy surface; never fall back to voxel faces.
     pub smooth_voxels: bool,
+    /// Samples with full-resolution surface buffers and separately traced sun visibility
+    /// (SAMPLES_PLAN.md). Not a user setting yet; stage 1 traces every pixel each frame.
+    pub samples_split_lighting: bool,
     progressive_phase: u32,
     progressive_stamp: u32,
     /// Counts world uploads and flight changes so accumulated samples never outlive their scene.
@@ -1104,7 +1111,8 @@ impl VoxelRenderer {
             world_progressive_pipeline: None,
             world_direct_pipeline: None,
             world_samples_pipeline: None,
-            sample_geometry_pipeline: None,
+            geometry_scene: None,
+            light_trace_pipeline: None,
             light_history_pipeline: None,
             light_compose_pipeline: None,
             lighting_layouts,
@@ -1115,7 +1123,6 @@ impl VoxelRenderer {
             world_hybrid_pipeline: None,
             raster_pipeline: None,
             world_shader,
-            base_shader_common: base_common,
             pipeline_cache,
             smooth_shader_source: smooth_world_pass,
             scene_pipeline_layout: scene_layout,
@@ -1175,6 +1182,7 @@ impl VoxelRenderer {
             ray_cost: false,
             raster_near: 0.0,
             smooth_voxels: false,
+            samples_split_lighting: false,
             progressive_phase: 0,
             progressive_stamp: 0,
             world_revision: 0,
@@ -1256,7 +1264,8 @@ impl VoxelRenderer {
 
     fn install_mode_pipelines(&mut self, pipelines: PreparedModePipelines) {
         if let Some(pipeline) = &pipelines.geometry_world { self.cached_traces[pipelines.smooth_enabled as usize].geometry = Some(pipeline.clone()); }
-        self.sample_geometry_pipeline = pipelines.geometry_world.or(self.sample_geometry_pipeline.take());
+        if let Some(pipelines) = pipelines.geometry_scene { self.geometry_scene = Some(pipelines); }
+        self.light_trace_pipeline = pipelines.light_trace.or(self.light_trace_pipeline.take());
         self.light_history_pipeline = pipelines.light_history.or(self.light_history_pipeline.take());
         self.light_compose_pipeline = pipelines.light_compose.or(self.light_compose_pipeline.take());
         if let Some(pipelines) = pipelines.sample_scene { self.sample_scene = Some(pipelines); }
@@ -1331,12 +1340,17 @@ impl VoxelRenderer {
         }
         let smooth_enabled = self.smooth_voxels;
         let smooth_update = smooth_enabled && !self.smooth_volume.pipeline_ready();
-        let smooth_fast = smooth_enabled && self.progressive == PROGRESSIVE_SAMPLES && self.smooth_fast_pipeline.is_none();
-        let sample_scene = self.progressive == PROGRESSIVE_SAMPLES && self.sample_scene.is_none();
+        let old_samples = self.progressive == PROGRESSIVE_SAMPLES && !self.samples_split_lighting;
+        let smooth_fast = smooth_enabled && old_samples && self.smooth_fast_pipeline.is_none();
+        let sample_scene = old_samples && self.sample_scene.is_none();
         let cached = &self.cached_traces[smooth_enabled as usize];
-        if self.progressive == PROGRESSIVE_SAMPLES && cached.samples.is_some() && cached.geometry.is_some() {
+        let split = self.progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting;
+        let split_world = split && cached.geometry.is_none();
+        let split_lighting = split && (self.light_trace_pipeline.is_none()
+            || self.light_history_pipeline.is_none() || self.light_compose_pipeline.is_none());
+        let geometry_scene = split && self.geometry_scene.is_none();
+        if self.progressive == PROGRESSIVE_SAMPLES && cached.samples.is_some() {
             self.world_samples_pipeline = cached.samples.clone();
-            self.sample_geometry_pipeline = cached.geometry.clone();
             self.samples_pipeline_smooth = Some(smooth_enabled);
         }
         if self.progressive > 1 && cached.progressive.is_some() && cached.direct.is_some() {
@@ -1345,7 +1359,7 @@ impl VoxelRenderer {
             self.progressive_pipeline_smooth = Some(smooth_enabled);
         }
         let full_world = self.progressive == 1 && !smooth_enabled && self.full_world_pipeline.is_none();
-        let samples = self.progressive == PROGRESSIVE_SAMPLES
+        let samples = self.progressive == PROGRESSIVE_SAMPLES && !split
             && (self.world_samples_pipeline.is_none()
                 || self.world_samples_merge_pipeline.is_none()
                 || self.world_fill_pipeline.is_none()
@@ -1363,14 +1377,14 @@ impl VoxelRenderer {
                 || self.world_hybrid_pipeline.is_none()
                 || !self.near_raster.pipeline_ready());
         let smooth_world = smooth_enabled && self.progressive == 1 && self.smooth_world_pipeline.is_none();
-        if !samples && !progressive && !raster && !smooth_world && !full_world && !smooth_update && !sample_scene && !smooth_fast {
+        if !samples && !progressive && !raster && !smooth_world && !full_world && !smooth_update && !sample_scene && !smooth_fast
+            && !split_world && !split_lighting && !geometry_scene {
             return;
         }
 
         let device = device.clone();
         let pipeline_cache = self.pipeline_cache.clone();
         let base_shader = self.world_shader.clone();
-        let base_shader_common = self.base_shader_common.clone();
         let lighting_layouts = self.lighting_layouts.clone();
         let smooth_shader_source = self.smooth_shader_source.clone();
         let smooth_update_module = self.smooth_volume.module.clone();
@@ -1501,6 +1515,38 @@ impl VoxelRenderer {
                             "vs_object_samples", "fs_object_samples", Some(wgpu::Face::Back), cache_ref),
                         particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle_samples", cache_ref),
                     });
+                }
+                if split_world {
+                    pipelines.geometry_world = Some(Self::make_world_mode_pipeline(
+                        &device, &shader, &scene_layout, "samples surface buffers",
+                        "vs_fullscreen", "fs_world_geometry", &sample_lighting::geometry_targets(),
+                        Some(depth_state(wgpu::CompareFunction::Always)), smooth_enabled, cache_ref,
+                    ));
+                }
+                if geometry_scene {
+                    pipelines.geometry_scene = Some(ScenePipelines {
+                        inside: make_object_pipeline(&device, &object_shader, &scene_layout,
+                            "vs_object_inside", "fs_object_geometry", None, cache_ref),
+                        objects: make_object_pipeline(&device, &object_shader, &scene_layout,
+                            "vs_object", "fs_object_geometry", Some(wgpu::Face::Back), cache_ref),
+                        particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle_geometry", cache_ref),
+                    });
+                }
+                if split_lighting {
+                    // Smooth shadows are selected by the frame flag, so one module serves both.
+                    let module = create_world_shader_module(&device, "samples lighting",
+                        include_str!("shaders/common.wgsl"), include_str!("shaders/sample_lighting.wgsl"));
+                    let light = |label, layout, entry, format, depth| Self::make_world_mode_pipeline(
+                        &device, &module, layout, label, "vs_fullscreen", entry,
+                        &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                        depth, false, cache_ref,
+                    );
+                    pipelines.light_trace = Some(light("samples sun visibility trace", &lighting_layouts.trace_pipeline,
+                        "fs_light_trace", HDR_FORMAT, None));
+                    pipelines.light_history = Some(light("samples lighting history", &lighting_layouts.history_pipeline,
+                        "fs_light_history", sample_lighting::LIGHT_FORMAT, None));
+                    pipelines.light_compose = Some(light("samples lighting compose", &lighting_layouts.compose_pipeline,
+                        "fs_light_compose", HDR_FORMAT, Some(depth_state(wgpu::CompareFunction::Always))));
                 }
                 if progressive {
                     let targets = Self::history_targets(None);
@@ -1767,8 +1813,9 @@ impl VoxelRenderer {
             raster_ids,
             hybrid_group,
         });
-        // Fresh history textures hold no valid samples.
+        // Fresh history textures hold no valid samples; the lighting buffers bind the old atlas.
         self.progressive_key = None;
+        self.sample_lighting = None;
     }
 
     /// Advances the progressive phase, or starts a new view stamp when anything the history
@@ -2012,6 +2059,12 @@ impl VoxelRenderer {
         let scaled = |v: u32| ((v as f32 * scale).round() as u32).max(1);
         let internal = (scaled(size.0), scaled(size.1));
         self.ensure_targets(device, internal);
+        if self.progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting
+            && self.sample_lighting.as_ref().is_none_or(|lighting| lighting.size != internal)
+        {
+            let raw_light = &self.targets.as_ref().expect("targets created above").sample_color;
+            self.sample_lighting = Some(SampleLighting::new(device, internal, &self.lighting_layouts, raw_light));
+        }
         let forward = camera.forward.normalize();
         let right = forward.cross(camera.up).normalize();
         let up = right.cross(forward);
@@ -2047,6 +2100,7 @@ impl VoxelRenderer {
             None => ([0.0; 4], [[0.0; 4]; 3]),
         };
         let progressive_ready = match self.progressive {
+            PROGRESSIVE_SAMPLES if self.samples_split_lighting => self.split_lighting_ready(),
             PROGRESSIVE_SAMPLES => self.world_samples_pipeline.is_some()
                 && self.sample_scene.is_some()
                 && (!self.smooth_voxels || self.smooth_fast_pipeline.is_some())
@@ -2060,12 +2114,15 @@ impl VoxelRenderer {
             _ => true,
         };
         let progressive = if progressive_ready { self.progressive } else { 1 };
+        let split = progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting;
         let smooth_active = self.smooth_voxels && match progressive {
+            // Readiness above already required the matching surface variant.
+            PROGRESSIVE_SAMPLES if split => true,
             PROGRESSIVE_SAMPLES => self.samples_pipeline_smooth == Some(true),
             2 | 4 => self.progressive_pipeline_smooth == Some(true),
             _ => self.smooth_world_pipeline.is_some(),
         };
-        let accumulate = progressive == PROGRESSIVE_SAMPLES;
+        let accumulate = progressive == PROGRESSIVE_SAMPLES && !split;
         if accumulate && !self.ray_cost && (self.sample_object_reference.len() != self.objects.len()
             || self.sample_object_reference.iter().zip(&self.objects).any(|(a, b)| {
                 a.material != b.material || a.block != b.block
@@ -2091,12 +2148,15 @@ impl VoxelRenderer {
         }
         self.seen_flight_version = self.flight_version;
         let lighting = scene.sun_dir.normalize().extend(scene.sun_intensity);
-        let (block, phase, stamp) = self.progressive_state(progressive, camera, internal, debug_flags, lighting);
+        let (block, phase, stamp) = self.progressive_state(if split { 1 } else { progressive }, camera, internal, debug_flags, lighting);
         let tiles_x = internal.0.div_ceil(SAMPLE_TILE);
         let tiles = tiles_x * internal.1.div_ceil(SAMPLE_TILE);
         let sweep = tiles * SAMPLE_TILE * SAMPLE_TILE;
         let sample_count = if accumulate {
             self.sample_budget.count(tiles, sweep).min(sweep - self.sample_cursor)
+        } else if split {
+            // Stage 1: every pixel gets its sun ray each frame; the budget comes in stage 2.
+            sweep
         } else { 0 };
         let seed_samples = accumulate && phase == 0 && self.sample_cursor == 0;
         self.last_samples_seeded = seed_samples;
@@ -2113,6 +2173,7 @@ impl VoxelRenderer {
         let raster = self.raster_near > 0.0
             && block == 1
             && !accumulate
+            && !split
             && !self.smooth_voxels
             && self.world_visible
             && raster_ready
@@ -2174,13 +2235,13 @@ impl VoxelRenderer {
             ],
             anim: [scene.tick_alpha.clamp(0.0, 1.0), block as f32,
                 if accumulate { phase % SAMPLE_WRAP } else { phase } as f32, stamp as f32],
-            samples: [self.sample_cursor, sample_count, tiles_x, tiles],
+            samples: [if split { 0 } else { self.sample_cursor }, sample_count, tiles_x, tiles],
             clip_levels: self.clipmaps.levels,
-            // NOTE: filled by SampleLighting::begin once the separate lighting pass is wired;
-            // zero `previous_cam_pos.w` makes the light shaders reject reprojection.
+            // NOTE: stage 1 restarts the lighting mean every frame (history_state.y); zero
+            // `previous_cam_pos.w` makes the light shaders reject reprojection until stage 3.
             previous_view_proj: [[0.0; 4]; 4],
             previous_cam_pos: [0.0; 4],
-            history_state: [0; 4],
+            history_state: [0, 1, 0, 0],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         self.clipmaps.encode(
@@ -2241,7 +2302,9 @@ impl VoxelRenderer {
             pass.set_bind_group(1, &self.near_raster.geometry_group, &[]);
             pass.draw_indirect(&self.near_raster.alloc, 0);
         }
-        if self.world_visible && accumulate {
+        if self.world_visible && split {
+            self.encode_split_lighting(encoder, targets, timer);
+        } else if self.world_visible && accumulate {
             if seed_samples {
                 {
                     // Every pixel gets its own current primary hit, including while the
@@ -2457,7 +2520,7 @@ impl VoxelRenderer {
             }
         }
         // The ray cost view shows primary rays only; rasterized boxes would cover them.
-        if self.world_visible && !self.ray_cost && !accumulate {
+        if self.world_visible && !self.ray_cost && !accumulate && !split {
             let mut pass = scene_pass(encoder, targets, timer, "objects", false, 1);
             if self.particle_count > 0 {
                 pass.set_bind_group(0, &self.bind_group, &[]);
@@ -2514,12 +2577,91 @@ impl VoxelRenderer {
                 self.sample_budget.record(encoder, &t.resolve, sample_count, seed_samples);
             }
         }
+        if split {
+            if let Some(lighting) = &mut self.sample_lighting { lighting.finish(); }
+        }
         if accumulate {
             self.sample_cursor += sample_count;
             self.sample_budget.stats.rays = sample_count;
             self.sample_budget.stats.pixels = internal.0 * internal.1;
             self.sample_budget.stats.completed_sweeps = phase;
         }
+    }
+
+    fn split_lighting_ready(&self) -> bool {
+        self.cached_traces[self.smooth_voxels as usize].geometry.is_some()
+            && self.geometry_scene.is_some()
+            && self.light_trace_pipeline.is_some()
+            && self.light_history_pipeline.is_some()
+            && self.light_compose_pipeline.is_some()
+    }
+
+    /// Split-lighting Samples: surface buffers at full resolution with sun visibility traced
+    /// separately, so the lighting history never holds geometry. Timers: 0 surfaces, 6 sun
+    /// rays, 9 lighting history, 7 composition (reported together as the world pass).
+    fn encode_split_lighting(&self, encoder: &mut wgpu::CommandEncoder, targets: &Targets, timer: Option<&GpuTimer>) {
+        let lighting = self.sample_lighting.as_ref().expect("lighting buffers created with the targets");
+        let i = lighting.index;
+        let surfaces = &lighting.geometry[i];
+        let cleared = |view| Some(wgpu::RenderPassColorAttachment {
+            view, resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("samples surface buffers"),
+                color_attachments: &[cleared(&surfaces.base), cleared(&surfaces.normal), cleared(&surfaces.emission)],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &surfaces.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: timer.and_then(|t| t.writes(0)),
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_pipeline(self.cached_traces[self.smooth_voxels as usize].geometry.as_ref().expect("surface pipeline prepared"));
+            pass.draw(0..3, 0..1);
+            let scene = self.geometry_scene.as_ref().expect("surface scene pipelines prepared");
+            if !self.ray_cost {
+                if self.particle_count > 0 {
+                    pass.set_pipeline(&scene.particles);
+                    pass.draw(0..18, 0..self.particle_count);
+                }
+                if self.instance_count > 0 {
+                    pass.set_pipeline(&scene.objects);
+                    pass.set_vertex_buffer(0, self.instances.slice(..));
+                    pass.draw(0..18, 0..self.outside_count);
+                    if self.outside_count < self.instance_count {
+                        pass.set_pipeline(&scene.inside);
+                        pass.draw(0..36, self.outside_count..self.instance_count);
+                    }
+                }
+            }
+        }
+        let fullscreen = |encoder: &mut wgpu::CommandEncoder, label, view, index, pipeline: &Option<wgpu::RenderPipeline>, groups: &[&wgpu::BindGroup]| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label), color_attachments: &[cleared(view)], depth_stencil_attachment: None,
+                timestamp_writes: timer.and_then(|t| t.writes(index)), occlusion_query_set: None,
+            });
+            pass.set_pipeline(pipeline.as_ref().expect("lighting pipeline prepared"));
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            for (group, bind) in groups.iter().enumerate() {
+                pass.set_bind_group(group as u32 + 1, *bind, &[]);
+            }
+            pass.draw(0..3, 0..1);
+        };
+        fullscreen(encoder, "samples sun visibility", &targets.sample_color, 6, &self.light_trace_pipeline,
+            &[&lighting.geometry_group[i]]);
+        fullscreen(encoder, "samples lighting history", &lighting.light[i], 9, &self.light_history_pipeline,
+            &[&lighting.geometry_group[i], &lighting.history_group[i]]);
+        let mut pass = scene_pass(encoder, targets, timer, "samples lighting compose", true, 7);
+        pass.set_pipeline(self.light_compose_pipeline.as_ref().expect("lighting pipeline prepared"));
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, &lighting.geometry_group[i], &[]);
+        pass.set_bind_group(2, &self.lighting_layouts.empty_group, &[]);
+        pass.set_bind_group(3, &lighting.compose_group[i], &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// GPU time per pass of the most recently submitted frame. Blocks until the GPU is idle,
@@ -2538,7 +2680,9 @@ impl VoxelRenderer {
         let ms = |i: usize| ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f32 * t.period / 1e6;
         Some(PassTimes {
             clipmaps: ms(3),
-            world: ms(0) + if self.progressive == PROGRESSIVE_SAMPLES && self.samples_pipeline_smooth == Some(self.smooth_voxels) {
+            world: ms(0) + if self.progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting && self.split_lighting_ready() {
+                ms(6) + ms(9) + ms(7)
+            } else if self.progressive == PROGRESSIVE_SAMPLES && self.samples_pipeline_smooth == Some(self.smooth_voxels) {
                 ms(6) + ms(7) + if self.last_samples_seeded { ms(9) + ms(10) } else { 0.0 }
             } else { 0.0 },
             objects: ms(1),
@@ -2555,6 +2699,7 @@ impl VoxelRenderer {
 
     pub fn preparing(&self) -> bool {
         self.pending_scene_pipelines.is_some() || match self.progressive {
+            PROGRESSIVE_SAMPLES if self.samples_split_lighting => !self.split_lighting_ready(),
             PROGRESSIVE_SAMPLES => self.samples_pipeline_smooth != Some(self.smooth_voxels)
                 || self.sample_scene.is_none()
                 || (self.smooth_voxels && self.smooth_fast_pipeline.is_none())
@@ -3811,5 +3956,86 @@ mod tests {
         assert_eq!(renderer.progressive_stamp, stamp);
         assert!(!renderer.last_samples_seeded, "jitter wrap must keep accumulated pixels");
 
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; compares split-lighting surface buffers with the full renderer"]
+    fn split_lighting_surfaces_match_the_full_scene() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(64);
+        let rock = world.materials().require("anorthosite").unwrap();
+        let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 6.0)).floor().as_ivec3();
+        // A stair block casts sun shadows on the ground and on itself.
+        for y in 0..12 {
+            for x in 0..6 {
+                for z in 0..6 {
+                    if x + z > y / 2 { world.set(base + IVec3::new(x, y, z), rock); }
+                }
+            }
+        }
+        let (width, height) = (127, 129);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("split lighting regression"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world, gpu.pipeline_cache.clone());
+        let aim = base.as_vec3() + Vec3::new(2.5, 7.0, 2.5);
+        let position = aim + Vec3::new(-18.0, 8.0, -22.0);
+        let camera = Camera { position, forward: (aim - position).normalize(), up: Vec3::Y, fov_y: 55f32.to_radians() };
+        let scene = SceneParams {
+            sun_dir: Vec3::new(-0.5, 0.7, 0.4).normalize(), sun_intensity: 1.0,
+            sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02, highlight: None,
+            preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5,
+        };
+        let mut object = box_at(aim + Vec3::new(-5.0, 2.0, -3.0), Vec3::splat(2.0));
+        object.material = world.materials().require("rocket_blue").unwrap() as u32;
+        renderer.set_objects(&gpu.device, &gpu.queue, &[object]);
+        world.fly(base + IVec3::new(-3, 14, 2), base + IVec3::new(-3, 12, 2), rock, u16::MAX);
+        let mut draw = |renderer: &mut VoxelRenderer, frames: u32| {
+            renderer.wait_for_active_pipelines(&gpu.device);
+            for _ in 0..frames {
+                renderer.sync(&gpu.device, &gpu.queue, &mut world);
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (width, height), &camera, &scene);
+                gpu.queue.submit([encoder.finish()]);
+                gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            }
+            crate::read_texture_rgba8(&gpu, &texture).unwrap()
+        };
+        let difference = |a: &[u8], b: &[u8]| {
+            let mean = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u64).sum::<u64>() as f64 / a.len() as f64;
+            let large = a.chunks_exact(4).zip(b.chunks_exact(4))
+                .filter(|(p, q)| p.iter().zip(q.iter()).take(3).any(|(x, y)| x.abs_diff(*y) > 8)).count();
+            (mean, large)
+        };
+        // Streaming must settle before the two paths can see the same world.
+        renderer.progressive = 1;
+        draw(&mut renderer, 96);
+        for smooth in [false, true] {
+            for shadows in [ShadowMode::Hard, ShadowMode::Off] {
+                renderer.smooth_voxels = smooth;
+                renderer.shadows = shadows;
+                renderer.samples_split_lighting = false;
+                renderer.progressive = 1;
+                let full = draw(&mut renderer, 8);
+                let full_times = renderer.read_pass_times(&gpu.device);
+                renderer.samples_split_lighting = true;
+                renderer.progressive = PROGRESSIVE_SAMPLES;
+                let split = draw(&mut renderer, 2);
+                assert!(renderer.split_lighting_ready(), "split lighting pipelines were not prepared");
+                let times = renderer.read_pass_times(&gpu.device);
+                let (mean, large) = difference(&full, &split);
+                println!("split lighting, Smooth={smooth}, {shadows:?}: mean difference {mean:.4}/255, {large} pixels over 8/255; GPU world+objects ms: full {:?}, split {:?}",
+                    full_times.map(|t| t.world + t.objects), times.map(|t| t.world));
+                assert!(full.chunks_exact(4).any(|p| p[0] > 20 || p[1] > 20 || p[2] > 20), "black reference frame");
+                assert!(mean < 0.25 && large < (width * height / 500) as usize,
+                    "Smooth={smooth}, {shadows:?}: surface buffers differ from the full renderer ({mean}, {large} pixels)");
+            }
+        }
     }
 }

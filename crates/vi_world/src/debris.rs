@@ -217,12 +217,25 @@ impl World {
     /// Takes the grains in flight within `radius` voxels of `center` out of the air and returns
     /// their materials. Their mass stays cargo: the caller holds it now.
     pub fn catch_grains(&mut self, center: Vec3, radius: f32) -> Vec<MaterialId> {
+        self.catch_grains_with_positions(center, radius)
+            .into_iter()
+            .map(|(_, material)| material)
+            .collect()
+    }
+
+    /// Takes nearby grains out of the air and returns their positions and materials, so a
+    /// receiving machine can draw their last visible flight into its intake.
+    pub fn catch_grains_with_positions(
+        &mut self,
+        center: Vec3,
+        radius: f32,
+    ) -> Vec<(Vec3, MaterialId)> {
         let r2 = radius * radius;
         let mut caught = Vec::new();
         self.grains.retain(|g| {
             let near = g.pos.distance_squared(center) <= r2;
             if near {
-                caught.push(g.material);
+                caught.push((g.pos, g.material));
             }
             !near
         });

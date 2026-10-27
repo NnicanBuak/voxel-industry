@@ -79,7 +79,8 @@ fn irradiance_ratio(px: vec2i) -> vec3f {
         var start = p;
         if (kind == 2u) {
             let up = normalize(p - frame.world.xyz);
-            start += select(face, n, smoothed) * 0.05 + up * 0.5;
+            // Matches shade_particle: rounded grains start off the sphere, cubes above the cell.
+            start += select(face * 0.05 + up * 0.5, n * 0.05, smoothed);
         } else {
             start += select(face * 0.05, n * 0.3, smoothed);
             if (natural) {

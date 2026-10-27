@@ -955,6 +955,24 @@ fn smooth_origin() -> vec3f {
 // it reads the 4³-box occupancy cache with trilinear filtering; farther out the density
 // clipmaps, which smooth over four voxels and more. The two blend over the window's border.
 fn smooth_density(p: vec3f) -> f32 {
+    var corners = far_corners();
+    return smooth_density_cached(p, &corners);
+}
+
+// Chunk fills around the last far sample. A surface search steps a fraction of a voxel at a
+// time, so consecutive samples mostly share their eight chunks.
+struct FarCorners {
+    cell: vec3i,
+    fill: array<f32, 8>,
+};
+
+fn far_corners() -> FarCorners {
+    var corners: FarCorners;
+    corners.cell = vec3i(-0x7fffffff);
+    return corners;
+}
+
+fn smooth_density_cached(p: vec3f, corners: ptr<function, FarCorners>) -> f32 {
     var near = 0.0;
     let w = smooth_window_weight(p);
     if (w > 0.0) {
@@ -966,23 +984,28 @@ fn smooth_density(p: vec3f) -> f32 {
         near = mix(a, b, gz - floor(gz));
         if (w >= 1.0) { return near; }
     }
-    return mix(smooth_far_density(p), near, w);
+    return mix(smooth_far_density(p, corners), near, w);
 }
 
 // Occupancy (0..1) of the smooth field outside the near window. Edited regions use their own
 // chunk fill, like distant resident rays: coarse clipmap levels hand over to the height map,
 // which is the moon before any digging, so piles and pits there would find no surface and
 // vanish. Only natural matter counts, as in the near window.
-fn smooth_far_density(p: vec3f) -> f32 {
+fn smooth_far_density(p: vec3f, corners: ptr<function, FarCorners>) -> f32 {
     if (resident_at(p)) {
         let g = p / 8.0 - 0.5;
         let b = vec3i(floor(g));
         let f = g - floor(g);
+        if (any(b != (*corners).cell)) {
+            (*corners).cell = b;
+            for (var i = 0; i < 8; i++) {
+                (*corners).fill[i] = natural_brick_fill(b + vec3i(i & 1, (i >> 1) & 1, i >> 2));
+            }
+        }
         var occupancy = 0.0;
         for (var i = 0; i < 8; i++) {
-            let o = vec3i(i & 1, (i >> 1) & 1, i >> 2);
-            let w = select(1.0 - f, f, o == vec3i(1));
-            occupancy += natural_brick_fill(b + o) * w.x * w.y * w.z;
+            let w = select(1.0 - f, f, vec3i(i & 1, (i >> 1) & 1, i >> 2) == vec3i(1));
+            occupancy += (*corners).fill[i] * w.x * w.y * w.z;
         }
         return occupancy;
     }
@@ -1055,7 +1078,12 @@ fn structure_field(p: vec3f, skip_hidden: bool) -> StructureField {
 // Smooth each model independently, then join them over a narrow contact band. The maximum
 // displacement from this union is a fraction of a voxel, preserving the deck's open cells.
 fn smooth_field_at(p: vec3f, skip_hidden: bool) -> f32 {
-    let ground = smooth_density(p);
+    var corners = far_corners();
+    return smooth_field_cached(p, skip_hidden, &corners);
+}
+
+fn smooth_field_cached(p: vec3f, skip_hidden: bool, corners: ptr<function, FarCorners>) -> f32 {
+    let ground = smooth_density_cached(p, corners);
     let structure = structure_field(p, skip_hidden).density;
     let h = max(SMOOTH_CONTACT - abs(ground - structure), 0.0) / SMOOTH_CONTACT;
     return max(ground, structure) + h * h * SMOOTH_CONTACT * 0.25;
@@ -1096,19 +1124,20 @@ fn smooth_window_weight(p: vec3f) -> f32 {
 // of them, ridges and corners are cut behind. `scale` widens the search for coarser fields.
 fn smooth_crossing(ro: vec3f, rd: vec3f, t0: f32, scale: f32, tmax: f32, skip_hidden: bool) -> f32 {
     var t = max(t0 - 2.5 * scale, 0.0);
-    if (smooth_field_at(ro + rd * t, skip_hidden) >= SMOOTH_ISO) { return t; }
+    var corners = far_corners();
+    if (smooth_field_cached(ro + rd * t, skip_hidden, &corners) >= SMOOTH_ISO) { return t; }
     let end = min(t0 + 3.5 * scale, tmax);
     // Even a terrain candidate can have a thin structure immediately behind it.
     let step = min(SMOOTH_STEP * scale, 0.4);
     loop {
         if (t >= end) { break; }
         let t1 = min(t + step, end);
-        if (smooth_field_at(ro + rd * t1, skip_hidden) >= SMOOTH_ISO) {
+        if (smooth_field_cached(ro + rd * t1, skip_hidden, &corners) >= SMOOTH_ISO) {
             var lo = t;
             var hi = t1;
             for (var k = 0; k < 5; k++) {
                 let mid = (lo + hi) * 0.5;
-                if (smooth_field_at(ro + rd * mid, skip_hidden) >= SMOOTH_ISO) { hi = mid; } else { lo = mid; }
+                if (smooth_field_cached(ro + rd * mid, skip_hidden, &corners) >= SMOOTH_ISO) { hi = mid; } else { lo = mid; }
             }
             return hi;
         }
@@ -1268,7 +1297,7 @@ fn clip_occupancy(p: vec3f, reach: f32) -> f32 {
     // Once the height map enters the blend, the field shows the moon before any digging: a
     // crater wall would be occluded by the ground removed in front of it. Edited regions use
     // their own chunk fill there.
-    if (false && (field.level > 6u || clip_analytic_weight(field.level + 1u) > 0.0) && resident_at(p)) {
+    if ((field.level > 6u || clip_analytic_weight(field.level + 1u) > 0.0) && resident_at(p)) {
         return clamp(resident_field(p) / 8.0 + 0.5, 0.0, 1.0);
     }
     let step = select(f32(frame.clip_levels[min(field.level, 7u)].w), reach, field.level > 7u);

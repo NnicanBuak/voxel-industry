@@ -579,6 +579,112 @@ impl World {
         self.write(p, value, false)
     }
 
+    /// Construction-time terrain shaping over the voxel box `lo..hi`: `edit(cell, old)` returns
+    /// the new material or `None` to keep it. `may_edit(centre, radius)` rejects regions and
+    /// chunks by their bounding spheres (world voxels) before they are generated or read, so a
+    /// curved shell costs only its own volume. Regions are generated and edited in parallel.
+    /// The simulation stays asleep and mass reaches the ledger as with [`Self::set`];
+    /// procedural regions next to an edit get coarse proxies.
+    pub fn rewrite_quiet(
+        &mut self,
+        lo: IVec3,
+        hi: IVec3,
+        may_edit: impl Fn(Vec3, f32) -> bool + Sync,
+        edit: impl Fn(IVec3, MaterialId) -> Option<MaterialId> + Sync,
+    ) {
+        /// Regions per parallel batch; bounds the change lists kept for the mass ledger.
+        const BATCH: usize = 64;
+        let region_reach = CHUNK_SIZE as f32 * 0.5 * 3f32.sqrt();
+        let brick_reach = BRICK_SIZE as f32 * 0.5 * 3f32.sqrt();
+        let lo = lo.max(IVec3::ZERO);
+        let hi = hi.min(IVec3::splat(self.size_voxels() - 1));
+        let (clo, chi) = (Self::chunk_of(lo), Self::chunk_of(hi));
+        let mut regions = Vec::new();
+        for cz in clo.z..=chi.z {
+            for cy in clo.y..=chi.y {
+                for cx in clo.x..=chi.x {
+                    let c = IVec3::new(cx, cy, cz);
+                    if may_edit((c * CHUNK_SIZE).as_vec3() + Vec3::splat(CHUNK_SIZE as f32 * 0.5), region_reach) {
+                        regions.push((self.chunk_index(c).expect("in bounds"), c));
+                    }
+                }
+            }
+        }
+        // Changed voxels of one region: local index | old << 16 | new << 24.
+        let edit_region = |c: IVec3, chunk: &mut Chunk| -> (u64, Vec<u32>) {
+            let origin = c * CHUNK_SIZE;
+            let mut mask = 0u64;
+            let mut changes = Vec::new();
+            for b in 0..crate::chunk::BRICKS_PER_CHUNK as i32 {
+                let bmin = origin + IVec3::new(b % 4, b / 4 % 4, b / 16) * BRICK_SIZE;
+                if !may_edit(bmin.as_vec3() + Vec3::splat(BRICK_SIZE as f32 * 0.5), brick_reach) {
+                    continue;
+                }
+                for i in 0..crate::chunk::BRICK_VOLUME as i32 {
+                    let p = bmin + IVec3::new(i % 8, i / 8 % 8, i / 64);
+                    if p.cmplt(lo).any() || p.cmpgt(hi).any() {
+                        continue;
+                    }
+                    let l = p - origin;
+                    let old = chunk.get(l.x, l.y, l.z).unwrap_or(AIR);
+                    let Some(value) = edit(p, old) else { continue };
+                    if chunk.set(l.x, l.y, l.z, value) {
+                        mask |= 1 << b;
+                        changes.push((l.x | l.y << 5 | l.z << 10) as u32 | (old as u32) << 16 | (value as u32) << 24);
+                    }
+                }
+            }
+            if mask != 0 {
+                chunk.compact();
+            }
+            (mask, changes)
+        };
+        let mut edited = Vec::new();
+        for batch in regions.chunks(BATCH) {
+            let generator = &self.generator;
+            let fresh: Vec<(usize, Chunk)> = batch
+                .par_iter()
+                .filter(|(i, _)| {
+                    matches!(self.chunk(*i), Chunk::Procedural | Chunk::Coarse(_)) && !self.archives.contains_key(i)
+                })
+                .map(|&(i, c)| (i, generator.generate_chunk(c)))
+                .collect();
+            for (i, chunk) in fresh {
+                self.chunks.insert(i, chunk);
+                self.mark_resident(i);
+                self.mark_dirty(i, u64::MAX);
+            }
+            let mut taken: Vec<(usize, IVec3, Chunk)> = batch
+                .iter()
+                .map(|&(i, c)| {
+                    // Restores archived edits; fresh regions were generated above.
+                    self.materialize(i);
+                    (i, c, self.chunks.remove(&i).expect("materialized"))
+                })
+                .collect();
+            let results: Vec<(u64, Vec<u32>)> = taken.par_iter_mut().map(|(_, c, chunk)| edit_region(*c, chunk)).collect();
+            for ((i, c, chunk), (mask, changes)) in taken.into_iter().zip(results) {
+                self.chunks.insert(i, chunk);
+                if mask == 0 {
+                    continue;
+                }
+                for change in changes {
+                    let l = IVec3::new((change & 31) as i32, (change >> 5 & 31) as i32, (change >> 10 & 31) as i32);
+                    let (old, new) = ((change >> 16) as u8, (change >> 24) as u8);
+                    self.body.record_voxel(c * CHUNK_SIZE + l, self.densities[old as usize], self.densities[new as usize]);
+                }
+                self.mark_dirty(i, mask);
+                self.mark_modified(i);
+                edited.push(c);
+            }
+        }
+        for c in edited {
+            for offset in FACE_NEIGHBORS {
+                self.expose_region(c + offset);
+            }
+        }
+    }
+
     fn write(&mut self, p: IVec3, value: MaterialId, wake: bool) -> bool {
         if !self.in_bounds(p) {
             return false;
@@ -630,22 +736,23 @@ impl World {
         for offset in FACE_NEIGHBORS {
             let c = Self::chunk_of(p + offset);
             if c != own {
-                if let Some(i) = self.chunk_index(c) {
-                    // Newly exposed rock initially receives a small coarse proxy.
-                    if matches!(self.chunk(i), Chunk::Procedural) {
-                        let origin = c * CHUNK_SIZE;
-                        let coarse = Box::new(std::array::from_fn(|b| {
-                            let b = b as i32;
-                            self.generator.voxel(
-                                origin + IVec3::new(b % 4, b / 4 % 4, b / 16) * 8 + IVec3::splat(4),
-                            )
-                        }));
-                        self.chunks.insert(i, Chunk::Coarse(coarse));
-                        self.mark_resident(i);
-                        self.mark_dirty(i, u64::MAX);
-                    }
-                }
+                self.expose_region(c);
             }
+        }
+    }
+
+    /// Newly exposed rock of a procedural region initially receives a small coarse proxy.
+    fn expose_region(&mut self, c: IVec3) {
+        let Some(i) = self.chunk_index(c) else { return };
+        if matches!(self.chunk(i), Chunk::Procedural) {
+            let origin = c * CHUNK_SIZE;
+            let coarse = Box::new(std::array::from_fn(|b| {
+                let b = b as i32;
+                self.generator.voxel(origin + IVec3::new(b % 4, b / 4 % 4, b / 16) * 8 + IVec3::splat(4))
+            }));
+            self.chunks.insert(i, Chunk::Coarse(coarse));
+            self.mark_resident(i);
+            self.mark_dirty(i, u64::MAX);
         }
     }
 

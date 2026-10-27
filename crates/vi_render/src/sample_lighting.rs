@@ -63,6 +63,8 @@ pub(crate) struct Geometry {
     pub depth: wgpu::TextureView,
 }
 
+// TODO: stage 3 of SAMPLES_PLAN.md feeds `begin` into the frame uniforms for reprojection.
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct PreviousView {
     camera: Camera,
@@ -74,6 +76,7 @@ struct PreviousView {
     temporal: bool,
 }
 
+#[allow(dead_code)]
 pub(crate) struct LightFrame {
     pub previous_view_proj: [[f32; 4]; 4],
     pub previous_camera: [f32; 4],
@@ -81,12 +84,15 @@ pub(crate) struct LightFrame {
 }
 
 pub(crate) struct SampleLighting {
+    /// Internal resolution of every buffer, pixels.
+    pub size: (u32, u32),
     pub geometry: [Geometry; 2],
     pub light: [wgpu::TextureView; 2],
     pub geometry_group: [wgpu::BindGroup; 2],
     pub history_group: [wgpu::BindGroup; 2],
     pub compose_group: [wgpu::BindGroup; 2],
     pub index: usize,
+    #[allow(dead_code)]
     previous: Option<PreviousView>,
 }
 
@@ -118,9 +124,10 @@ impl SampleLighting {
             &[&geometry[1-i].normal, &geometry[1-i].depth, &light[1-i], raw_light]));
         let compose_group = std::array::from_fn(|i| group("Samples current lighting", &layouts.compose,
             &[&geometry[i].emission, &light[i]]));
-        Self { geometry, light, geometry_group, history_group, compose_group, index: 0, previous: None }
+        Self { size, geometry, light, geometry_group, history_group, compose_group, index: 0, previous: None }
     }
 
+    #[allow(dead_code)]
     pub fn begin(&mut self, camera: Camera, view_proj: Mat4, revision: u32, light: Vec4, shadows: ShadowMode, smooth: bool) -> LightFrame {
         let old = self.previous;
         let moving = old.is_some_and(|old| !camera.position.abs_diff_eq(old.camera.position, 0.1)

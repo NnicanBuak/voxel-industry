@@ -385,8 +385,10 @@ struct Palette {
     white: MaterialId,
     blue: MaterialId,
     glass: MaterialId,
-    /// Launch pad slab.
+    /// Orange platform frame.
     pad: MaterialId,
+    /// Metal bars of the open extraction deck.
+    grate: MaterialId,
 }
 
 impl Palette {
@@ -904,6 +906,7 @@ impl MachineSystem {
                 blue: materials.require("rocket_blue")?,
                 glass: materials.require("player_visor")?,
                 pad: materials.require("launch_pad")?,
+                grate: materials.require("extraction_grate")?,
             },
             rates: Rates {
                 voxel_m: voxel_size_m,
@@ -946,6 +949,12 @@ impl MachineSystem {
             let (mut lo, mut hi) = Self::column(p);
             lo -= Vec3::splat(2.0);
             hi += Vec3::splat(2.0);
+            if p.kind == MachineKind::Rocket {
+                lo.x = -PAD_RADIUS_M;
+                lo.z = -PAD_RADIUS_M;
+                hi.x = PAD_RADIUS_M;
+                hi.z = PAD_RADIUS_M;
+            }
             if p.kind.is_drill() {
                 lo.y -= DRILL_MAX_DEPTH_M;
             }
@@ -1078,7 +1087,7 @@ impl MachineSystem {
         let blocks = column_blocks(p);
         let hull_cells = self.hull_cells(p);
         let hull: HashSet<IVec3> = hull_cells.iter().copied().collect();
-        let mut visuals: Vec<Visual> = Self::parts(p.kind, blocks)
+        let visuals: Vec<Visual> = Self::parts(p.kind, blocks)
             .into_iter()
             .map(|part| Visual {
                 obb: x.obb(part.min, part.max),
@@ -1086,9 +1095,7 @@ impl MachineSystem {
                 block: if part.grid { BLOCK_M * x.scale } else { 0.0 },
             })
             .collect();
-        if p.kind == MachineKind::Rocket {
-            visuals = rocket::pad_visuals(x, &self.palette);
-        }
+        // The deck, its markings, and its supporting frame are stored as voxels in the world.
         let v = self.rates.voxel_m;
         let (h, b) = (BLOCK_M * 0.5, BLOCK_M);
         // Output layer through the front face of the block at `base` (local metres): resting on
@@ -1877,7 +1884,7 @@ impl MachineSystem {
     pub fn place_launch_site(&mut self, world: &mut World, origin: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
         let placement = Placement::new(MachineKind::Rocket, origin, rotation);
         self.check(world, &placement)?;
-        rocket::build_pad(Xform::new(&placement, self.rates.voxel_m), world, self.palette.pad);
+        rocket::build_pad(Xform::new(&placement, self.rates.voxel_m), world, &self.palette);
         self.place(world, placement)
     }
 
