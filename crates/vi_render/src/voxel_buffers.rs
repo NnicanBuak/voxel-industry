@@ -124,6 +124,9 @@ fn masked_brick_entry(brick: &Brick, hidden: &[u16]) -> Result<u32, Box<[Materia
 pub struct GpuWorld {
     /// Regions whose GPU representation changed since the last clipmap update.
     pub changed_regions: Vec<usize>,
+    /// (region, chunk mask) edited by the simulation or flights since the renderer last took
+    /// them. Whole-region uploads are streaming and stay out, so loading keeps its progressive fill.
+    pub edited_chunks: Vec<(usize, u64)>,
     dims: u32,
     grid: Vec<u32>,
     chunk_slot: std::collections::HashMap<usize, u32>,
@@ -231,7 +234,7 @@ impl GpuWorld {
             table_buf: create_init(device, "region tables", bytemuck::cast_slice(&tables), usage),
             brick_buf: create_init(device, "voxel chunks", &vec![0; 16_384 * BRICK_VOLUME], usage),
             brick_lod_buf: create_init(device, "chunk lod", &vec![0; 16_384 * LOD_STRIDE as usize], usage),
-            grid, tables, generation: 0, stats: UploadStats::default(), changed_regions: Vec::new(),
+            grid, tables, generation: 0, stats: UploadStats::default(), changed_regions: Vec::new(), edited_chunks: Vec::new(),
         };
         result.refresh_stats();
         result
@@ -246,6 +249,7 @@ impl GpuWorld {
         for (&index, cells) in self.hidden.iter().chain(next.iter()) {
             let mask = cells.iter().fold(0u64, |m, &(b, _)| m | 1 << b);
             *self.pending.entry(index).or_default() |= mask;
+            self.edited_chunks.push((index, mask));
         }
         self.hidden = next;
     }
@@ -261,7 +265,13 @@ impl GpuWorld {
         self.stats.bricks = 0;
         self.stats.writes = 0;
         self.stats.upload_bytes = 0;
-        for (index, mask) in world.drain_dirty() { *self.pending.entry(index as usize).or_default() |= mask; }
+        for (index, mask) in world.drain_dirty() {
+            *self.pending.entry(index as usize).or_default() |= mask;
+            // NOTE: streaming always replaces whole regions; edits mark only touched chunks.
+            if mask != u64::MAX {
+                self.edited_chunks.push((index as usize, mask));
+            }
+        }
         let mut pending: Vec<_> = self.pending.drain().collect();
         pending.sort_unstable_by_key(|&(index, _)| index);
         for (index, mask) in pending {

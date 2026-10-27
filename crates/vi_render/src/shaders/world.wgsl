@@ -294,6 +294,17 @@ fn fs_world_progressive(in: FullscreenOut) -> HistoryOut {
     return out;
 }
 
+// Full-resolution trace into the history, scissored to screen tiles over edited voxels:
+// moving material updates at once instead of one pixel per block per frame.
+@fragment
+fn fs_world_direct(in: FullscreenOut) -> HistoryOut {
+    let shade = shade_world(in.pos.xy);
+    var out: HistoryOut;
+    out.color = select(vec4f(0.0), shade.color, shade.hit);
+    out.aux = vec2f(select(0.0, shade.depth, shade.hit), frame.anim.w);
+    return out;
+}
+
 // Writes this frame's compact samples into the history; other pixels keep theirs.
 @fragment
 fn fs_world_merge(in: FullscreenOut) -> HistoryOut {

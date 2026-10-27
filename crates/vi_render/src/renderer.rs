@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
-use glam::{IVec3, Mat4, Quat, Vec3};
+use glam::{IVec3, Mat4, Quat, Vec2, Vec3};
 use vi_core::{MaterialRegistry, MaterialState};
-use vi_world::World;
+use vi_world::{World, CHUNK_SIZE};
 
 use crate::clipmaps::{ClipLevel, Clipmaps, CLIP_LEVELS};
 use crate::near_raster::{NearRaster, RasterStats};
@@ -86,6 +86,89 @@ impl ProgressiveView {
             && self.debug_flags == other.debug_flags
             && self.shadows == other.shadows
     }
+}
+
+/// Screen tile edge for the full-resolution trace of edited voxels, internal pixels.
+const EDIT_TILE: u32 = 32;
+
+/// Scissor rects (x, y, width, height) in internal pixels covering the edited 8³ chunks of
+/// each (region, chunk mask), grown by one voxel for smoothed normals and AO. Rows of marked
+/// tiles become runs, so the draw count stays bounded by the screen size, not the edit count.
+fn edit_rects(
+    edits: &[(usize, u64)],
+    dims: u32,
+    camera: Vec3,
+    view_proj: Mat4,
+    internal: (u32, u32),
+) -> Vec<[u32; 4]> {
+    let (w, h) = internal;
+    let full = vec![[0, 0, w, h]];
+    let (tw, th) = (w.div_ceil(EDIT_TILE), h.div_ceil(EDIT_TILE));
+    let mut tiles = vec![false; (tw * th) as usize];
+    let n = dims as i32;
+    let mut marked = 0;
+    for &(region, mask) in edits {
+        let r = region as i32;
+        let origin = IVec3::new(r % n, r / n % n, r / (n * n)) * CHUNK_SIZE;
+        for b in (0..64).filter(|b| mask >> b & 1 != 0) {
+            let min = (origin + IVec3::new(b % 4, b / 4 % 4, b / 16) * 8).as_vec3() - 1.0 - camera;
+            let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+            let mut behind = 0;
+            for corner in 0..8 {
+                let offset = Vec3::new((corner & 1) as f32, (corner >> 1 & 1) as f32, (corner >> 2) as f32) * 10.0;
+                let clip = view_proj * (min + offset).extend(1.0);
+                if clip.w <= NEAR {
+                    behind += 1;
+                    continue;
+                }
+                let ndc = Vec2::new(clip.x, clip.y) / clip.w;
+                lo = lo.min(ndc);
+                hi = hi.max(ndc);
+            }
+            match behind {
+                0 => {}
+                8 => continue,
+                // Straddles the camera plane: the projection is unbounded.
+                _ => return full,
+            }
+            if hi.x < -1.0 || hi.y < -1.0 || lo.x > 1.0 || lo.y > 1.0 {
+                continue;
+            }
+            // NDC y points up, pixel rows down (see pixel_ray in common.wgsl).
+            let tile = |v: f32, size: u32, tiles: u32| {
+                ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * size as f32 / EDIT_TILE as f32).min(tiles as f32 - 1.0) as u32
+            };
+            let (x0, x1) = (tile(lo.x, w, tw), tile(hi.x, w, tw));
+            let (y0, y1) = (tile(-hi.y, h, th), tile(-lo.y, h, th));
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let t = &mut tiles[(y * tw + x) as usize];
+                    marked += !*t as usize;
+                    *t = true;
+                }
+            }
+        }
+    }
+    if marked == tiles.len() {
+        return full;
+    }
+    let mut rects = Vec::new();
+    for y in 0..th {
+        let mut x = 0;
+        while x < tw {
+            if !tiles[(y * tw + x) as usize] {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < tw && tiles[(y * tw + x) as usize] {
+                x += 1;
+            }
+            let (px, py) = (start * EDIT_TILE, y * EDIT_TILE);
+            rects.push([px, py, (x * EDIT_TILE).min(w) - px, (py + EDIT_TILE).min(h) - py]);
+        }
+    }
+    rects
 }
 
 /// Oriented ghost box shown while placing a machine, world voxel coordinates.
@@ -321,6 +404,8 @@ pub struct VoxelRenderer {
     sky_pipeline: wgpu::RenderPipeline,
     world_pipeline: wgpu::RenderPipeline,
     world_progressive_pipeline: wgpu::RenderPipeline,
+    /// Progressive mode: traces every pixel of screen tiles covering edited voxels.
+    world_direct_pipeline: wgpu::RenderPipeline,
     world_merge_pipeline: wgpu::RenderPipeline,
     world_fill_pipeline: wgpu::RenderPipeline,
     world_hybrid_pipeline: wgpu::RenderPipeline,
@@ -648,8 +733,8 @@ impl VoxelRenderer {
             cache: None,
         });
 
-        let world_progressive_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("progressive world trace"),
+        let history_trace_pipeline = |label, entry_point| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
             layout: Some(&scene_layout),
             vertex: wgpu::VertexState {
                 module: &world_shader,
@@ -659,7 +744,7 @@ impl VoxelRenderer {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &world_shader,
-                entry_point: Some("fs_world_progressive"),
+                entry_point: Some(entry_point),
                 targets: &[
                     Some(wgpu::ColorTargetState {
                         format: HDR_FORMAT,
@@ -680,6 +765,8 @@ impl VoxelRenderer {
             multiview: None,
             cache: None,
         });
+        let world_progressive_pipeline = history_trace_pipeline("progressive world trace", "fs_world_progressive");
+        let world_direct_pipeline = history_trace_pipeline("progressive world edits", "fs_world_direct");
         let fill_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("progressive fill layout"),
             bind_group_layouts: &[&layout, &fill_layout],
@@ -922,6 +1009,7 @@ impl VoxelRenderer {
             source_group,
             world_pipeline,
             world_progressive_pipeline,
+            world_direct_pipeline,
             world_merge_pipeline,
             world_fill_pipeline,
             world_hybrid_pipeline,
@@ -1376,6 +1464,12 @@ impl VoxelRenderer {
         };
         let debug_flags = scene.show_flagged_chunks as u32 | (self.ray_cost as u32) << 1;
         let (block, phase, stamp) = self.progressive_state(camera, internal, debug_flags);
+        let edits = std::mem::take(&mut self.gpu_world.edited_chunks);
+        let edit_rects = if block > 1 {
+            edit_rects(&edits, self.gpu_world.dims(), camera.position, view_proj, internal)
+        } else {
+            Vec::new()
+        };
         let changed = std::mem::take(&mut self.gpu_world.changed_regions);
         // The face set is built for the configured radius, so resolution changes do not
         // rebuild it; hits stop where a pixel spans a voxel, as traced rays do.
@@ -1533,6 +1627,14 @@ impl VoxelRenderer {
                 pass.set_bind_group(1, &targets.merge_group, &[]);
                 pass.set_pipeline(&self.world_merge_pipeline);
                 pass.draw(0..3, 0..1);
+                if !edit_rects.is_empty() {
+                    // After the merge, so these fresh pixels win over the sampled ones.
+                    pass.set_pipeline(&self.world_direct_pipeline);
+                    for &[x, y, w, h] in &edit_rects {
+                        pass.set_scissor_rect(x, y, w, h);
+                        pass.draw(0..3, 0..1);
+                    }
+                }
             }
             let mut pass = scene_pass(encoder, targets, None, "world fill", true, 0);
             pass.set_bind_group(0, &self.bind_group, &[]);
@@ -1857,6 +1959,29 @@ mod tests {
             debug_flags: 0,
             shadows: ShadowMode::Soft,
         }
+    }
+
+    #[test]
+    fn edit_rects_cover_only_the_projected_chunk() {
+        let dims = 4;
+        let internal = (1920, 1080);
+        // Chunk 0 of region 0 spans voxels 0..8; the camera looks at it from 64 voxels away.
+        let camera = Vec3::new(4.0, 4.0, 72.0);
+        let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let aspect = internal.0 as f32 / internal.1 as f32;
+        let view_proj = Mat4::perspective_infinite_reverse_rh(75f32.to_radians(), aspect, NEAR) * view;
+        let rects = edit_rects(&[(0, 1)], dims, camera, view_proj, internal);
+        assert!(!rects.is_empty());
+        let centre = (internal.0 / 2, internal.1 / 2);
+        assert!(rects.iter().any(|&[x, y, w, h]| (x..x + w).contains(&centre.0) && (y..y + h).contains(&centre.1)));
+        let area: u32 = rects.iter().map(|r| r[2] * r[3]).sum();
+        assert!(area < internal.0 * internal.1 / 8, "a small chunk must not retrace the screen: {area}");
+        // Behind the camera: nothing to retrace.
+        let behind = Vec3::new(4.0, 4.0, -64.0);
+        assert!(edit_rects(&[(0, 1)], dims, behind, view_proj, internal).is_empty());
+        // Camera inside the chunk: the whole screen.
+        let inside = edit_rects(&[(0, 1)], dims, Vec3::splat(4.0), view_proj, internal);
+        assert_eq!(inside, vec![[0, 0, internal.0, internal.1]]);
     }
 
     fn idle_camera_forward(heading: &mut Vec3) -> Vec3 {
