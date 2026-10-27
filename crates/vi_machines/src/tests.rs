@@ -1134,3 +1134,141 @@ fn drill_facing_an_elevator_feeds_its_buckets_directly() {
     // up in the end only because nothing clears the elevator's own outlet here.)
     assert!(!status.contains("depth 0.0"), "{status}");
 }
+
+#[test]
+fn a_settled_pile_rides_the_belt_whole_with_sand_physics_running() {
+    let mut world = small_world(640);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let mut machines = system(&world);
+    let origin = (ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0)).floor() + Vec3::new(0.5, 0.0, 0.5);
+    machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 12));
+    let base = origin.floor().as_ivec3() + IVec3::Y * vox(BELT_HEIGHT_M).round() as i32;
+    let layers = 6;
+    for y in 0..layers {
+        for z in 10..18 {
+            for x in -3..=3 {
+                world.set(base + IVec3::new(x, y, z), sand);
+            }
+        }
+    }
+    // Let the heap settle to rest before the belt moves.
+    let mut sim = vi_sim::GranularSim::new(&world);
+    for _ in 0..120 {
+        sim.step(&mut world);
+    }
+    let layer = |world: &World, y: i32| {
+        let (mut sum, mut n) = (0i64, 0i64);
+        for z in -10..140 {
+            for x in -5..=5 {
+                if world.get(base + IVec3::new(x, y, z)) == sand {
+                    sum += z as i64;
+                    n += 1;
+                }
+            }
+        }
+        (n, sum as f32 / n.max(1) as f32)
+    };
+    let before: Vec<_> = (0..layers).map(|y| layer(&world, y)).collect();
+    assert!(before[layers as usize - 2].0 > 0, "fixture: the settled heap must keep upper layers");
+    let ticks = 40;
+    for _ in 0..ticks {
+        sim.step(&mut world);
+        machines.tick(&mut world);
+    }
+    // Riding the belt does not wake the heap: no layer slumps, every layer advances at belt speed.
+    let travel = BELT_SPEED / voxel_m() * ticks as f32 / 30.0;
+    for y in 0..layers {
+        let ((n0, z0), (n1, z1)) = (before[y as usize], layer(&world, y));
+        assert_eq!(n1, n0, "layer {y} lost or gained grains: the heap slumped on the belt");
+        assert!(z1 - z0 > travel * 0.8, "layer {y} moved {:.1} of {travel:.1} voxels", z1 - z0);
+    }
+}
+
+#[test]
+fn belts_tilted_against_the_lattice_never_let_sand_through_their_bed() {
+    let mut leaks = Vec::new();
+    for direction in [Vec3::new(0.30, 1.0, 0.17), Vec3::new(-0.45, 1.0, 0.25), Vec3::new(0.6, 1.0, -0.4)] {
+        for (yaw, pitch, roll) in [(0.0, 8.0, 0.0), (30.0, -6.0, 5.0), (60.0, 12.0, -9.0), (200.0, 0.0, 14.0)] {
+            let mut world = small_world(640);
+            let sand = world.materials().require("anorthosite_sand").unwrap();
+            let mut machines = system(&world);
+            let dir = Vec3::from(direction).normalize();
+            let surface = world.center() + dir * (world.generator().surface_radius(dir) + vox(3.0));
+            let up = world.up_at(surface);
+            let level = basis_rotation(up, Quat::from_axis_angle(up, f32::to_radians(yaw)) * up.any_orthonormal_vector());
+            let rotation = level * Quat::from_rotation_x(f32::to_radians(pitch)) * Quat::from_rotation_z(f32::to_radians(roll));
+            let (built, _) = machines.place_line(&mut world, &row(MachineKind::Conveyor, surface, rotation, IVec3::Z, 6));
+            assert_eq!(built.len(), 6);
+            let to_world = |l: Vec3| surface + rotation * (l / voxel_m());
+            let to_local = |w: Vec3| rotation.inverse() * (w - surface) * voxel_m();
+            // A heap three layers deep over the first two blocks, inside the walls.
+            let (half, wall) = (BLOCK_M * 0.5, 2.0 * voxel_m());
+            for iz in 0..20 {
+                for ix in 0..((BLOCK_M - 2.0 * wall) / voxel_m()) as i32 {
+                    for iy in 0..3 {
+                        let l = Vec3::new(-half + wall + (ix as f32 + 0.5) * voxel_m(), BELT_HEIGHT_M + (iy as f32 + 0.5) * voxel_m(), -half + (iz as f32 + 0.5) * voxel_m());
+                        let c = to_world(l).floor().as_ivec3();
+                        if world.get(c) == AIR {
+                            world.set(c, sand);
+                        }
+                    }
+                }
+            }
+            // A grain through the bed shows up right under it, away from the open ends and the
+            // walls; grains spilling off an end fall clear of that band. The band is sampled on
+            // the belt's own grid; a set keeps each cell once.
+            let band: Vec<IVec3> = {
+                let mut cells = std::collections::BTreeSet::new();
+                let step = voxel_m() * 0.5;
+                let mut z = -half + 0.15;
+                while z < 5.5 * BLOCK_M - 0.15 {
+                    let mut x = -half + wall;
+                    while x < half - wall {
+                        for y in [-0.025, -0.075, -0.125] {
+                            let c = to_world(Vec3::new(x, y, z)).floor().as_ivec3();
+                            let l = to_local(c.as_vec3() + Vec3::splat(0.5));
+                            if l.y < 0.0 && l.y > -0.15 && l.x.abs() < half - wall {
+                                cells.insert((c.x, c.y, c.z));
+                            }
+                        }
+                        x += step;
+                    }
+                    z += step;
+                }
+                cells.into_iter().map(|(x, y, z)| IVec3::new(x, y, z)).collect()
+            };
+            let under = |world: &World| band.iter().filter(|&&c| world.get(c) == sand).count();
+            let mut sim = vi_sim::GranularSim::new(&world);
+            let mut below = 0;
+            for _ in 0..200 {
+                sim.step(&mut world);
+                machines.tick(&mut world);
+                below += under(&world);
+            }
+            if below > 0 {
+                leaks.push(format!("dir {direction}, yaw {yaw}, pitch {pitch}, roll {roll}: {below} grain-ticks under the bed"));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "sand through belt beds with sand physics running:\n{}", leaks.join("\n"));
+}
+
+#[test]
+fn a_tilted_elevator_feeding_a_belt_from_behind_keeps_both_walls_closed() {
+    for (pitch, roll) in [(0.0, 0.0), (0.0, 12.0), (-12.0, 6.0), (10.0, -15.0)] {
+        let mut world = small_world(640);
+        let mut machines = system(&world);
+        let foot = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(0.3);
+        let rotation = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(f32::to_radians(pitch)) * Quat::from_rotation_z(f32::to_radians(roll));
+        let mut lift = Placement::new(MachineKind::Elevator, foot, rotation);
+        lift.length_m = 8.0 * BLOCK_M;
+        let elevator = machines.place(&mut world, lift).unwrap();
+        let (start, rot) = machines.output_block(elevator).unwrap();
+        let (built, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, start, rot, IVec3::Z, 2));
+        assert_eq!((built.len(), refused), (2, None));
+        // The head feeds the belt over its back end, not over a side: both side walls stay.
+        let bed = (start + rot * Vec3::Y * vox(BELT_HEIGHT_M * 0.5)).floor().as_ivec3();
+        let status = machines.describe(&world, bed).unwrap();
+        assert!(status.contains("left wall, right wall"), "pitch {pitch}, roll {roll}: {status}");
+    }
+}
