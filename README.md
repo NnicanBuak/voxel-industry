@@ -69,6 +69,9 @@ executable. It records Windows edition/build, CPU, RAM, selected GPU and driver,
 limits, shader compilation errors, device loss and Rust panics (including worker-thread
 backtraces). Fatal startup errors are recorded too. `RUST_LOG` controls the console;
 disk logs always retain errors and startup system information.
+The log header and every panic or native-exception report carry the build identity:
+`commit=<git sha>` (`+dirty` with uncommitted edits) and `sha256=<hash of the executable>`.
+Equal hashes mean the same binary; it matches the `.sha256` file that packaging writes.
 If the executable directory is not writable, logs fall back to
 `%LOCALAPPDATA%/voxel-industry/logs`, then the temporary directory. `VI_LOG_DIR` overrides
 the preferred directory. The actual log path is printed at startup.

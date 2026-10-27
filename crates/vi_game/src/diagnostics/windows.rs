@@ -107,7 +107,8 @@ unsafe extern "system" fn unhandled_exception(exception: *const EXCEPTION_POINTE
                 let record = &*(*exception).ExceptionRecord;
                 let _ = writeln!(
                     report,
-                    "\n=== NATIVE EXCEPTION ===\ncode=0x{:08x}; address={:p}; thread={}",
+                    "\n=== NATIVE EXCEPTION | {} ===\ncode=0x{:08x}; address={:p}; thread={}",
+                    super::build_id(),
                     record.ExceptionCode as u32,
                     record.ExceptionAddress,
                     GetCurrentThreadId()

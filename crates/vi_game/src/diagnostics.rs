@@ -1,7 +1,7 @@
 //! Persistent diagnostics, installed before argument parsing and graphics initialization.
 use std::backtrace::Backtrace;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +11,29 @@ mod windows;
 
 const DEFAULT_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn";
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+static BUILD_ID: OnceLock<String> = OnceLock::new();
+
+/// SHA-256 of the running executable, lowercase hex; matches the `.sha256` file packaging writes.
+fn executable_sha256() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(std::env::current_exe().ok()?).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Identifies the running build in every report: git commit (`+dirty` with uncommitted edits)
+/// and the executable hash, so two logs can be matched to the same binary.
+pub fn build_id() -> &'static str {
+    BUILD_ID.get().map_or("build unknown", String::as_str)
+}
 
 struct FlushedFile(File);
 
@@ -101,6 +124,11 @@ fn create_log() -> io::Result<(PathBuf, File)> {
 }
 
 pub fn init() {
+    let _ = BUILD_ID.set(format!(
+        "commit={} sha256={}",
+        env!("VI_GIT_COMMIT"),
+        executable_sha256().as_deref().unwrap_or("unavailable")
+    ));
     let mut console =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_FILTER));
     console.format(format_record);
@@ -137,8 +165,9 @@ pub fn init() {
         log::info!("diagnostic log: {}", path.display());
     }
     log::info!(
-        "Voxel Industry {} | {}-{} | debug={} | PID={}",
+        "Voxel Industry {} | {} | {}-{} | debug={} | PID={}",
         env!("CARGO_PKG_VERSION"),
+        build_id(),
         std::env::consts::OS,
         std::env::consts::ARCH,
         cfg!(debug_assertions),
@@ -178,7 +207,8 @@ fn install_panic_hook() {
         if let Some(path) = LOG_PATH.get() {
             let thread = std::thread::current();
             let report = format!(
-                "\n=== RUST PANIC | thread={} | time={:?} ===\n{info}\nstack backtrace:\n{}\n",
+                "\n=== RUST PANIC | {} | thread={} | time={:?} ===\n{info}\nstack backtrace:\n{}\n",
+                build_id(),
                 thread.name().unwrap_or("unnamed"),
                 SystemTime::now(),
                 Backtrace::force_capture()
@@ -241,6 +271,7 @@ mod tests {
             .unwrap();
         let report = std::fs::read_to_string(path).unwrap();
         assert!(report.contains("Voxel Industry") && report.contains("logical CPUs available:"));
+        assert!(report.contains("commit=") && report.contains("sha256="));
         #[cfg(windows)]
         assert!(
             report.contains("OS: Windows") && report.contains("CPU:") && report.contains("RAM:")
@@ -259,7 +290,7 @@ mod tests {
     fn worker_panic_saves_message_thread_and_backtrace() {
         let (directory, report) = child_report("panic");
         assert!(
-            report.contains("RUST PANIC")
+            report.contains("RUST PANIC | commit=")
                 && report.contains("shader-worker")
                 && report.contains("panic sentinel")
                 && report.contains("stack backtrace:")
@@ -284,7 +315,7 @@ mod tests {
     #[cfg(windows)]
     fn native_exception_saves_code_and_minidump() {
         let (directory, report) = child_report("native");
-        assert!(report.contains("NATIVE EXCEPTION") && report.contains("0xe0425649"));
+        assert!(report.contains("NATIVE EXCEPTION | commit=") && report.contains("0xe0425649"));
         let dump = std::fs::read_dir(&directory)
             .unwrap()
             .map(|entry| entry.unwrap().path())
