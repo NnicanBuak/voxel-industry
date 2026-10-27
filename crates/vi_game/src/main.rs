@@ -4,6 +4,7 @@ mod app;
 mod args;
 mod background;
 mod build;
+mod diagnostics;
 mod game;
 mod graphics;
 mod headless;
@@ -29,8 +30,17 @@ use crate::game::Game;
 use crate::graphics::GraphicsSettings;
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"))
-        .init();
+    diagnostics::init();
+    let result = run();
+    match &result {
+        Ok(()) => log::info!("normal shutdown"),
+        Err(error) => log::error!("fatal error: {error:#}\n{}", std::backtrace::Backtrace::force_capture()),
+    }
+    log::logger().flush();
+    result
+}
+
+fn run() -> Result<()> {
     let args = Args::parse()?;
 
     let assets = vi_core::assets::find_assets_dir()?;

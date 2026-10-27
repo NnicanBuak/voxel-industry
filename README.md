@@ -25,6 +25,19 @@ Select the graphics API with `--backend auto|vulkan|dx12|gl` (`opengl` also work
 The same wgpu renderer and shaders serve all three native backends; a forced backend
 reports failure rather than silently switching API.
 
+Each launch automatically creates a separate `logs/game-<timestamp>-<pid>.log` beside the
+executable. It records Windows edition/build, CPU, RAM, selected GPU and driver, graphics
+limits, shader compilation errors, device loss and Rust panics (including worker-thread
+backtraces). Fatal startup errors are recorded too. `RUST_LOG` controls the console;
+disk logs always retain errors and startup system information.
+If the executable directory is not writable, logs fall back to
+`%LOCALAPPDATA%/voxel-industry/logs`, then the temporary directory. `VI_LOG_DIR` overrides
+the preferred directory. The actual log path is printed at startup.
+On Windows, unhandled native exceptions also attempt to write a `.dmp` beside the log.
+Send the log and any matching dump when reporting a crash; keep the matching build's
+`.pdb` for symbolication. Native reports are best effort: forced process termination,
+fail-fast errors and severe stack/heap corruption can prevent crash handlers from running.
+
 Graphics settings are available on **Esc**: VSync, frame limit, render resolution,
 fullscreen, progressive rendering, the player model and ray traversal diagnostics.
 Changes apply immediately and are saved to `assets/graphics.user.ron` when resuming or

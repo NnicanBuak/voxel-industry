@@ -32,7 +32,13 @@ impl GraphicsBackend {
             Self::Dx12 => wgpu::Backends::DX12,
             Self::Gl => wgpu::Backends::GL,
         };
-        wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() })
+        let descriptor = wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::from_env_or_default()
+        };
+        log::info!("graphics API request: {self:?}; validation flags: {:?}; DX12 compiler: {:?}",
+            descriptor.flags, descriptor.backend_options.dx12.shader_compiler);
+        wgpu::Instance::new(&descriptor)
     }
 }
 
@@ -59,6 +65,10 @@ impl Gpu {
             .context("no compatible GPU adapter")?;
         let info = adapter.get_info();
         log::info!("GPU: {} ({:?})", info.name, info.backend);
+        log::info!("GPU details: type={:?}; vendor=0x{:04x}; device=0x{:04x}; driver={:?}; driver_info={:?}",
+            info.device_type, info.vendor, info.device, info.driver, info.driver_info);
+        log::info!("GPU features: {:?}; limits: {:?}; downlevel: {:?}",
+            adapter.features(), adapter.limits(), adapter.get_downlevel_capabilities());
 
         // Per-pass GPU timers when the hardware has them; rendering works without.
         let optional = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_CACHE;
@@ -72,6 +82,14 @@ impl Gpu {
             })
             .await
             .context("request_device failed")?;
+
+        device.set_device_lost_callback(|reason, message| {
+            if reason == wgpu::DeviceLostReason::Destroyed {
+                log::info!("GPU device destroyed: {message}");
+            } else {
+                log::error!("GPU device lost: {reason:?}: {message}");
+            }
+        });
 
         let pipeline_cache = crate::ShaderCache::load(&device, &info);
         Ok(Self { instance, adapter, device, queue, pipeline_cache })
