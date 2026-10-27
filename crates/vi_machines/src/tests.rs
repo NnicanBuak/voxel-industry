@@ -1201,7 +1201,6 @@ fn several_trips_pay_and_grant_once_and_cards_stay_fixed_within_a_quota() {
         assert_eq!(machines.rocket().unwrap().flights, trip);
         assert_eq!(machines.campaign().quota, trip + 1);
         assert!(machines.credits > credits, "the cargo was not paid for");
-        credits = machines.credits;
         // Each chosen reward is applied exactly once.
         let mut expected = before.clone();
         for reward in chosen {
