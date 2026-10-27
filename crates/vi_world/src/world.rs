@@ -939,6 +939,55 @@ impl World {
         }
     }
 
+    /// Every edited 32³ region as raw cells in x-fastest order, for a save file. Untouched
+    /// regions are left out: the generator rebuilds them.
+    pub fn export_edits(&self) -> Vec<(u32, Vec<MaterialId>)> {
+        let mut out: Vec<(u32, Vec<MaterialId>)> = self
+            .modified
+            .iter()
+            .map(|&i| {
+                let raw = match (self.chunk(i), self.archives.get(&i)) {
+                    (Chunk::Bricked(_) | Chunk::Uniform(_), _) => Archive::new(self.chunk(i)).to_raw(),
+                    (_, Some(archive)) => archive.to_raw(),
+                    // NOTE: an edit is never dropped without an archive; fall back to the
+                    // generator so a missing archive cannot corrupt the save.
+                    _ => {
+                        let origin = self.chunk_coord(i) * CHUNK_SIZE;
+                        (0..32 * 32 * 32)
+                            .map(|v| self.generator.voxel(origin + IVec3::new(v % 32, v / 32 % 32, v / 1024)))
+                            .collect()
+                    }
+                };
+                (i as u32, raw)
+            })
+            .collect();
+        out.sort_unstable_by_key(|&(i, _)| i);
+        out
+    }
+
+    /// Installs regions saved by [`Self::export_edits`] as cold archives behind coarse proxies,
+    /// so loading costs no meshing until they come into view. The mass ledger is not touched:
+    /// it is restored separately with the moon's body. Loose matter in them is woken.
+    pub fn import_edits(&mut self, edits: Vec<(u32, Vec<MaterialId>)>) {
+        for (i, raw) in edits {
+            let index = i as usize;
+            if index >= self.chunk_count() || raw.len() != 32 * 32 * 32 {
+                log::warn!("skipping saved region {i}: outside this world or malformed");
+                continue;
+            }
+            let raw: Box<[MaterialId; 32 * 32 * 32]> = raw.into_boxed_slice().try_into().expect("checked length");
+            let archive = Archive::from_raw(raw);
+            let restored = archive.restore();
+            let coarse = Box::new(std::array::from_fn(|b| coarse_sample(&restored, b)));
+            self.chunks.insert(index, Chunk::Coarse(coarse));
+            self.archives.insert(index, archive);
+            self.modified.insert(index);
+            self.mark_resident(index);
+            self.mark_dirty(index, u64::MAX);
+            self.request_wake(index);
+        }
+    }
+
     /// Approximate memory held by chunk storage, bytes.
     pub fn heap_bytes(&self) -> usize {
         self.chunks.values().map(Chunk::heap_bytes).sum::<usize>()

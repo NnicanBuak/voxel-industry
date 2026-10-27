@@ -181,6 +181,12 @@ impl Player {
         self.jet_heat
     }
 
+    /// Restores the overload gauge (0..1) and lock, e.g. from a save file.
+    pub fn restore_jet(&mut self, heat: f32, locked: bool) {
+        self.jet_heat = heat.clamp(0.0, 1.0);
+        self.jet_locked = locked;
+    }
+
     /// The gauge hit 100% and the jetpack is off until it has cooled to zero.
     pub fn jet_locked(&self) -> bool {
         self.jet_locked

@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use glam::{DMat3, DVec3, Vec3};
+use serde::{Deserialize, Serialize};
 use vi_core::config::PhysicsConfig;
 
 use crate::field::{GravityGenerator, SphereGravity};
-use crate::ledger::{Cargo, MassLedger};
+use crate::ledger::{Cargo, LedgerState, MassLedger};
 use crate::orbit::Orbit;
 use crate::profile::MassProfile;
 use crate::spin::{Sky, Spin};
@@ -71,6 +72,17 @@ pub struct MoonBody {
     com: DVec3,
     inertia: DMat3,
     shipped_kg: f64,
+}
+
+/// What a save file keeps of a [`MoonBody`]; everything else is derived from the world config
+/// or rebuilt by [`MoonBody::refresh`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BodyState {
+    pub ledger: LedgerState,
+    pub generators: Vec<GravityGenerator>,
+    pub spin: Spin,
+    pub sky: Sky,
+    pub shipped_kg: f64,
 }
 
 /// Mass change of one block with its dipole, premultiplied by G.
@@ -154,6 +166,31 @@ impl MoonBody {
     /// record voxels or rebuild its sources.
     pub fn query_copy(&self) -> Self {
         Self { ledger: self.ledger.totals_only(), ..self.clone() }
+    }
+
+    /// State for a save file. Call on the body that records the edits, not on a
+    /// [`Self::query_copy`], whose ledger has no blocks.
+    pub fn save_state(&self) -> BodyState {
+        BodyState {
+            ledger: self.ledger.state(),
+            generators: self.generators.clone(),
+            spin: self.spin.clone(),
+            sky: self.sky,
+            shipped_kg: self.shipped_kg,
+        }
+    }
+
+    /// Restores a saved [`Self::save_state`] and rebuilds mass totals, inertia and sources.
+    /// Cargo is not saved: the next simulation tick pushes it again.
+    pub fn restore_state(&mut self, state: &BodyState) {
+        self.ledger.restore(&state.ledger);
+        self.generators = state.generators.clone();
+        self.spin = state.spin.clone();
+        self.sky = state.sky;
+        self.shipped_kg = state.shipped_kg;
+        self.cargo.clear();
+        self.cargo_dirty = true;
+        self.refresh();
     }
 
     // --- Mass bookkeeping ---------------------------------------------------------------

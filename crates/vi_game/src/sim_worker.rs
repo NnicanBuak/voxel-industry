@@ -1,6 +1,6 @@
 //! One simulation tick in flight; rendering and player movement use the last complete snapshot.
 
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -15,6 +15,7 @@ use vi_world::{Chunk, Flight, RayHit, World};
 use crate::game::SIM_HZ;
 use crate::meteors::MeteorSystem;
 use crate::moon_step::{ship_fraction, step_body};
+use crate::save::{capture_world, WorldCapture};
 use crate::tools::{ToolInput, Toolbelt};
 
 /// Covers the 20 m tool reach and the player's height, with a small activity-grid fringe.
@@ -56,6 +57,13 @@ pub struct TickRequest {
     pub budget: Option<SimBudget>,
 }
 
+/// Work for the simulation thread.
+enum Job {
+    Tick(Box<TickRequest>),
+    /// Capture the world part of a save between ticks; `eye` and `look` place the hand tool.
+    Save { eye: Vec3, look: Vec3, reply: Sender<WorldCapture> },
+}
+
 pub struct TickResult {
     pub updates: Vec<(u32, u64, Chunk, bool)>,
     pub machines: MachineSystem,
@@ -73,7 +81,7 @@ pub struct TickResult {
 }
 
 pub struct SimWorker {
-    requests: Option<SyncSender<TickRequest>>,
+    requests: Option<SyncSender<Job>>,
     results: Receiver<TickResult>,
     thread: Option<JoinHandle<()>>,
     busy: bool,
@@ -88,12 +96,21 @@ impl SimWorker {
         mut meteors: MeteorSystem,
         mut generator_revision: u64,
     ) -> Result<Self> {
-        let (requests, receiver) = mpsc::sync_channel::<TickRequest>(1);
+        let (requests, receiver) = mpsc::sync_channel::<Job>(1);
         let (sender, results) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("voxel-simulation".into())
             .spawn(move || {
-                while let Ok(request) = receiver.recv() {
+                while let Ok(job) = receiver.recv() {
+                    let request = match job {
+                        Job::Tick(request) => request,
+                        Job::Save { eye, look, reply } => {
+                            // Settled grains and released tool matter reach the render
+                            // world with the next tick's updates.
+                            let _ = reply.send(capture_world(&mut world, &mut machines, &mut tools, eye, look));
+                            continue;
+                        }
+                    };
                     let started = Instant::now();
                     tools.copy_controls_from(&request.controls);
                     tools.message = None;
@@ -204,10 +221,22 @@ impl SimWorker {
         self.requests
             .as_ref()
             .expect("live simulation worker")
-            .send(request)
+            .send(Job::Tick(Box::new(request)))
             .map_err(|_| anyhow!("simulation worker stopped"))?;
         self.busy = true;
         Ok(())
+    }
+
+    /// Asks for the world part of a save, captured after the tick in flight (if any).
+    /// Blocks only while a submitted tick still waits to be picked up.
+    pub fn request_save(&mut self, eye: Vec3, look: Vec3) -> Result<Receiver<WorldCapture>> {
+        let (reply, receiver) = mpsc::channel();
+        self.requests
+            .as_ref()
+            .expect("live simulation worker")
+            .send(Job::Save { eye, look, reply })
+            .map_err(|_| anyhow!("simulation worker stopped"))?;
+        Ok(receiver)
     }
 
     pub fn poll(&mut self) -> Result<Option<TickResult>> {

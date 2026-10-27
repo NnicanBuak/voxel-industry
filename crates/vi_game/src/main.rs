@@ -12,6 +12,7 @@ mod hud;
 mod meteors;
 mod moon_step;
 mod player_model;
+mod save;
 mod scenarios;
 mod scene;
 mod sim_worker;
@@ -58,6 +59,8 @@ fn run() -> Result<()> {
     graphics.apply_args(&args);
     let materials = Arc::new(MaterialRegistry::load(&assets.join("materials.ron"))?);
     let files = worldgen::WorldFiles::new(&assets);
+    // Only interactive play reads and writes saves; captures and scenarios stay reproducible.
+    let saves = (args.opens_window() && args.scenario.is_none()).then(|| assets.join(save::SAVES_DIR));
     let (mut config, source): (WorldConfig, _) = files.load()?;
     log::info!("world settings from {}", source.display());
     if let Some(radius) = args.radius {
@@ -65,14 +68,15 @@ fn run() -> Result<()> {
     }
 
     if args.opens_before_world() {
-        return open_window_first(&args, files, materials, config, graphics, graphics_path);
+        return open_window_first(&args, files, materials, config, graphics, graphics_path, saves);
     }
 
-    let mut game = Game::new(config.clone(), materials.clone())?;
-    // Scenarios measure their own layouts; play starts at the launch site.
-    if args.scenario.is_none() {
-        game.install_launch_site();
-    }
+    // Scenarios measure their own layouts; play starts from the save or at the launch site.
+    let mut game = if args.scenario.is_none() {
+        save::new_or_loaded(config.clone(), materials.clone(), saves.as_deref())?
+    } else {
+        Game::new(config.clone(), materials.clone())?
+    };
     game.graphics_backend = graphics.backend;
     game.graphics = graphics;
     if args.sim_unlimited {
@@ -100,8 +104,8 @@ fn run() -> Result<()> {
     // Scenarios may provide a fixed composition for captures. Interactive play should
     // always use the player camera so movement and mouse look remain visible.
     game.camera_override = None;
-    let worldgen = worldgen::WorldGenPanel::new(files, materials, config);
-    app::run(game, worldgen, graphics_path, false)
+    let worldgen = worldgen::WorldGenPanel::new(files, materials, config, saves.clone());
+    app::run(game, worldgen, graphics_path, false, saves)
 }
 
 /// Radius of the stand-in moon shown while the real one is generated, voxels.
@@ -116,6 +120,7 @@ fn open_window_first(
     config: WorldConfig,
     graphics: GraphicsSettings,
     graphics_path: PathBuf,
+    saves: Option<PathBuf>,
 ) -> Result<()> {
     let mut small = config.clone();
     small.radius_voxels = STAND_IN_RADIUS_VOXELS;
@@ -127,6 +132,6 @@ fn open_window_first(
     if args.sim_unlimited {
         game.sim_budget = None;
     }
-    let worldgen = worldgen::WorldGenPanel::new(files, materials, config);
-    app::run(game, worldgen, graphics_path, true)
+    let worldgen = worldgen::WorldGenPanel::new(files, materials, config, saves.clone());
+    app::run(game, worldgen, graphics_path, true, saves)
 }

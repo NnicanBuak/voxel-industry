@@ -239,6 +239,8 @@ mod input_tests {
 
 /// Window-independent game state shared by the interactive app and offscreen captures.
 pub struct Game {
+    /// Settings the moon was generated from; a save is tied to its seed and size.
+    pub config: WorldConfig,
     pub graphics_backend: GraphicsBackend,
     pub graphics: crate::graphics::GraphicsSettings,
     pub materials: Arc<MaterialRegistry>,
@@ -293,6 +295,7 @@ pub struct Game {
 
 impl Game {
     pub fn new(config: WorldConfig, materials: Arc<MaterialRegistry>) -> Result<Self> {
+        let world_config = config.clone();
         let (mut world, stats) = World::generate(&config, materials.clone())?;
         log::info!(
             "moon R={} generated in {:.2}s: {} surface / {} procedural / {} uniform regions, {} MiB",
@@ -320,6 +323,7 @@ impl Game {
         let player_model = PlayerModel::new(&materials);
         let tool_palette = ToolPalette::new(&materials);
         Ok(Self {
+            config: world_config,
             graphics_backend: GraphicsBackend::Auto,
             graphics: crate::graphics::GraphicsSettings::default(),
             materials,
@@ -575,6 +579,17 @@ impl Game {
             self.background_ticks += 1;
         }
         Ok(())
+    }
+
+    /// World part of a save: taken at once without a worker, otherwise the worker answers on
+    /// the returned channel after its current tick.
+    pub(crate) fn capture_world(&mut self) -> Result<std::result::Result<crate::save::WorldCapture, std::sync::mpsc::Receiver<crate::save::WorldCapture>>> {
+        let eye = self.player.eye(&self.world);
+        let look = self.player.view_dir(&self.world);
+        match &mut self.worker {
+            Some(worker) => Ok(Err(worker.request_save(eye, look)?)),
+            None => Ok(Ok(crate::save::capture_world(&mut self.world, &mut self.machines, &mut self.tools, eye, look))),
+        }
     }
 
     /// Simulation ticks finished so far, whether run on the worker thread or inline.
@@ -904,13 +919,30 @@ impl Game {
         let rotation = basis_rotation(up, -north);
         match self.machines.place_launch_site(&mut self.world, origin, rotation) {
             Ok(_) => {
-                let feet = origin + rotation * glam::Vec3::Z * m(LAUNCH_SITE_AHEAD_M + PLAYER_BEHIND_M) + up * m(0.05);
-                self.player = Player::new(feet, north, self.player.config);
-                // Look up enough to see the hologram over the rocket.
-                self.player.pitch = SPAWN_PITCH_RAD;
+                self.stand_at_rocket();
             }
             Err(e) => log::warn!("no room for the launch site: {e:?}"),
         }
+    }
+
+    /// Where the player starts on the pad, facing the rocket: feet (world voxels), heading and
+    /// view pitch. `None` without a rocket.
+    pub fn rocket_stand(&self) -> Option<(Vec3, Vec3, f32)> {
+        let m = |metres: f32| metres / vi_core::units::WORLD_VOXEL_SIZE_M;
+        let (origin, rotation) = self.machines.rocket_placement()?;
+        // The rocket's own axes: in near-zero gravity the local up is no guide.
+        let back = rotation * Vec3::Z;
+        let feet = origin + back * m(LAUNCH_SITE_AHEAD_M + PLAYER_BEHIND_M) + rotation * Vec3::Y * m(0.05);
+        // Look up enough to see the hologram over the rocket.
+        Some((feet, -back, SPAWN_PITCH_RAD))
+    }
+
+    /// Puts the player on the pad facing the rocket, at rest. Returns `false` without a rocket.
+    pub fn stand_at_rocket(&mut self) -> bool {
+        let Some((feet, heading, pitch)) = self.rocket_stand() else { return false };
+        self.player = Player::new(feet, heading, self.player.config);
+        self.player.pitch = pitch;
+        true
     }
 
     /// Depth below the local surface in metres (negative above ground).

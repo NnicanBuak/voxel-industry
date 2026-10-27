@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::f32::consts::PI;
 
 use glam::{IVec3, Quat, Vec3};
+use serde::{Deserialize, Serialize};
 use vi_core::{MaterialId, MaterialRegistry, AIR};
 use vi_moon::{Cargo, MassProfile};
 use vi_world::World;
@@ -102,7 +103,7 @@ const HOLOGRAM_FADE_S: f32 = 0.5;
 const DOOR_OPEN_RAD: f32 = 100.0 * PI / 180.0;
 
 /// What the rocket is doing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RocketPhase {
     /// Bays open: takes cargo until the quota is aboard.
     Loading,
@@ -158,7 +159,7 @@ pub struct QuotaRequirement {
 }
 
 /// Cargo and flight state of one rocket.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Rocket {
     pub contents: BTreeMap<MaterialId, u32>,
     pub mass_kg: f64,

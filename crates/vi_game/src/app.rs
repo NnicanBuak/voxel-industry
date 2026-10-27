@@ -23,6 +23,7 @@ use crate::background;
 use crate::game::{FrameInput, Game, MovementTiming};
 use crate::graphics::{self, GraphicsSettings};
 use crate::hud::{self, HudState};
+use crate::save::AutoSaver;
 use crate::tools::Tool;
 use crate::worldgen::WorldGenPanel;
 
@@ -101,7 +102,8 @@ struct Handover {
 }
 
 /// With `stand_in` the window shows the sky while the real moon is generated and uploaded.
-pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, stand_in: bool) -> Result<()> {
+/// `saves` is the save root for autosaves and the save on exit; `None` turns saving off.
+pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, stand_in: bool, saves: Option<PathBuf>) -> Result<()> {
     if stand_in {
         // Started before the window exists, so generation overlaps window and GPU set-up.
         worldgen.generate_now();
@@ -139,8 +141,11 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         loading_preview: None,
         started: Instant::now(),
         first_frame_logged: false,
+        autosave: saves.map(AutoSaver::new),
     };
     event_loop.run_app(&mut app)?;
+    // Closing saves already; a restart for the graphics API or a fatal error still has to.
+    app.save_on_exit();
     let restart = app.restart;
     let error = app.error.take();
     // Release the window, GPU and background threads before the new process claims them.
@@ -222,6 +227,7 @@ struct App {
     loading_preview: Option<LoadingPreview>,
     started: Instant,
     first_frame_logged: bool,
+    autosave: Option<AutoSaver>,
 }
 
 impl Gfx {
@@ -595,6 +601,9 @@ impl App {
                 let old = std::mem::replace(&mut self.game, game);
                 std::thread::spawn(move || drop(old));
                 self.stand_in = false;
+                if let Some(autosave) = &mut self.autosave {
+                    autosave.reset();
+                }
                 self.reset_frame_input();
                 log::info!(
                     "moon on screen {:.0} ms after the window loop started (renderer and upload took {seconds:.2} s in the background)",
@@ -602,6 +611,30 @@ impl App {
                 );
             }
             Err(error) => self.error = Some(error),
+        }
+    }
+
+    /// Runs the periodic save while a real moon is being played.
+    fn update_autosave(&mut self) {
+        if self.stand_in || self.handover.is_some() {
+            return;
+        }
+        let Some(autosave) = &mut self.autosave else { return };
+        if let Some(error) = autosave.update(&mut self.game) {
+            self.hud.notify(format!("Autosave failed: {error}"), self.game.time);
+        }
+    }
+
+    /// Final save before the window closes; blocks until the file is written. Runs once.
+    fn save_on_exit(&mut self) {
+        if self.stand_in {
+            return;
+        }
+        let Some(mut autosave) = self.autosave.take() else { return };
+        let started = Instant::now();
+        match autosave.save_now(&mut self.game) {
+            Ok(()) => log::info!("saved on exit in {:.0} ms", started.elapsed().as_secs_f32() * 1000.0),
+            Err(error) => log::error!("save on exit failed: {error:#}"),
         }
     }
 
@@ -869,6 +902,7 @@ impl App {
             self.next_frame = Instant::now();
         }
         self.poll_background();
+        self.update_autosave();
         // Messages are shown once by the HUD; clear so the same text can repeat later.
         self.game.tools.message = None;
     }
@@ -913,6 +947,7 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => {
                 self.save_graphics();
+                self.save_on_exit();
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => gfx.resize(size.width, size.height),

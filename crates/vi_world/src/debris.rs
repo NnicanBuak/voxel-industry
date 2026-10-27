@@ -370,6 +370,67 @@ impl World {
         self.record_flights(trail.into_iter().map(|(from, to, m)| (from - Vec3::splat(0.5), to - Vec3::splat(0.5), m)));
     }
 
+    /// Grains in flight as (centre, velocity voxels/s, material), for a save file.
+    pub fn export_grains(&self) -> Vec<(Vec3, Vec3, MaterialId)> {
+        self.grains.iter().map(|g| (g.pos, g.vel, g.material)).collect()
+    }
+
+    /// Puts saved grains back in flight; see [`Self::export_grains`].
+    pub fn import_grains(&mut self, grains: &[(Vec3, Vec3, MaterialId)]) {
+        self.grains.extend(grains.iter().map(|&(pos, vel, material)| Grain { pos, vel, material, waited: 0 }));
+        self.debris_stats.flying = self.grains.len();
+    }
+
+    /// Drops every grain in flight straight along the local gravity onto the ground below it
+    /// and settles it there at once, so a save does not have to keep matter in the air.
+    /// Grains with no ground under them (or no room in the pile) stay in flight. Returns the
+    /// number that settled.
+    pub fn settle_grains_now(&mut self) -> usize {
+        /// Longest drop searched, voxels.
+        const MAX_DROP: i32 = 4096;
+        let grains = std::mem::take(&mut self.grains);
+        let mut flying = Vec::new();
+        let mut settling = HashMap::new();
+        let mut space = SettleSpace::default();
+        let mut landed = 0;
+        for grain in grains {
+            let down = -self.up_at(grain.pos);
+            let mut pos = grain.pos;
+            let mut ground = None;
+            for _ in 0..MAX_DROP * 2 {
+                let next = pos + down * MAX_SUBSTEP;
+                let cell = next.floor().as_ivec3();
+                if !self.in_bounds(cell) {
+                    break;
+                }
+                if blocks(self, cell) {
+                    ground = Some(pos.floor().as_ivec3());
+                    break;
+                }
+                pos = next;
+            }
+            let Some(cell) = ground else {
+                flying.push(grain);
+                continue;
+            };
+            if self.get(cell) == AIR && self.set(cell, grain.material) {
+                space.claim(cell);
+                landed += 1;
+                continue;
+            }
+            let search = settling.entry(cell).or_insert_with(|| SettleSearch::new(cell));
+            if self.settle(grain.material, search, &mut space) {
+                landed += 1;
+            } else {
+                flying.push(grain);
+            }
+        }
+        self.debris_stats.landed += landed as u64;
+        self.debris_stats.flying = flying.len();
+        self.grains = flying;
+        landed
+    }
+
     /// Orbit the grain at `index` is on under the moon's gravity as it is now.
     pub fn grain_orbit(&self, index: usize) -> Option<Orbit> {
         let g = self.grains.get(index)?;
