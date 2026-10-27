@@ -1,0 +1,39 @@
+(
+    tool_strength: (0.25, 0.40, 0.63, 1.0),
+    shovel_capacity_voxels: (216, 346, 544, 864),
+    backpack_capacity_voxels: (25000, 40000, 63000, 100000),
+    dynamite_energy: (1.0, 2.0, 4.0, 8.0),
+    // Jetpack levels I-IV: seconds of thrust before the overload gauge fills, lift (m/s^2) and
+    // the rise rate it stops adding speed at (m/s). The gauge always takes 15 s to cool.
+    jetpack: (
+        (fill_s: 2.0, lift_m_s2: 2.0, max_rise_m_s: 3.0),
+        (fill_s: 3.0, lift_m_s2: 2.5, max_rise_m_s: 3.75),
+        (fill_s: 4.5, lift_m_s2: 3.0, max_rise_m_s: 4.5),
+        (fill_s: 6.0, lift_m_s2: 3.5, max_rise_m_s: 5.25),
+    ),
+    quota_growth: 1.25,
+    quotas: [
+        (material: "regolith", starts_at: 1, initial_voxels: 1000),
+        (material: "breccia_rubble", starts_at: 4, initial_voxels: 250),
+        (material: "anorthosite_sand", starts_at: 7, initial_voxels: 250),
+        (material: "basalt_gravel", starts_at: 10, initial_voxels: 250),
+        (material: "ilmenite_sand", starts_at: 13, initial_voxels: 250),
+        (material: "olivine_sand", starts_at: 16, initial_voxels: 250),
+        (material: "iron_grit", starts_at: 19, initial_voxels: 250),
+    ],
+    building_prices: [
+        (kind: Block, credits: 10.0),
+        (kind: Conveyor, credits: 50.0),
+        (kind: Elevator, credits: 100.0),
+        (kind: Drill, credits: 1000.0),
+        (kind: FlyingDrill, credits: 2500.0),
+        (kind: GravityGenerator, credits: 2000.0),
+    ],
+    meteors: (
+        radii_m: (0.15, 0.3, 0.6),
+        energy_kj: (12.5, 100.0, 800.0),
+        mean_interval_s: (120.0, 600.0, 2400.0),
+        speed_m_s: 14.142136,
+        lifetime_s: 120.0,
+    ),
+)

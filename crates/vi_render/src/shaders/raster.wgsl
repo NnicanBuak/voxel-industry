@@ -67,10 +67,10 @@ fn vs_raster(@builtin(vertex_index) vi: u32) -> RasterOut {
     let side = cam[f.axis] - f32(plane);
     if (select(side >= 0.0, side <= 0.0, f.positive)) { return out; }
     let uv = RASTER_QUAD[vi % 6u];
-    var corner = f.cell;
-    corner[f.axis] = plane;
-    corner[(f.axis + 1) % 3] += uv.x;
-    corner[(f.axis + 2) % 3] += uv.y;
+    let axis = u32(f.axis);
+    var corner = select(f.cell, vec3i(plane), axis_mask(axis));
+    corner += select(vec3i(0), vec3i(uv.x), axis_mask((axis + 1u) % 3u));
+    corner += select(vec3i(0), vec3i(uv.y), axis_mask((axis + 2u) % 3u));
     // Integer offset first: world coordinates reach thousands of voxels.
     let base = vec3i(floor(cam));
     let rel = vec3f(corner - base) - (cam - vec3f(base));

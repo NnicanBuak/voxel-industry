@@ -11,6 +11,8 @@ vi_world.workspace = true
 glam.workspace = true
 anyhow.workspace = true
 rayon.workspace = true
+serde.workspace = true
+ron.workspace = true
 
 [dev-dependencies]
 vi_sim.workspace = true

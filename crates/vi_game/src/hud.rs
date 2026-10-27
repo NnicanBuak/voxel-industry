@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use egui::{Align2, Color32, RichText};
 use vi_core::{MaterialId, MaterialRegistry};
-use vi_machines::{RocketPhase, RocketStatus};
+use vi_machines::{Reward, RocketPhase, RocketStatus};
 use vi_render::UploadStats;
 
 use crate::game::{Game, MoonReport};
@@ -37,6 +37,10 @@ pub struct HudActions {
     pub select_tool: Option<Tool>,
     /// Toggle the world generator panel.
     pub world_generator: bool,
+    /// Reward card indices toggled by the player.
+    pub reward_toggles: Vec<usize>,
+    /// Close the contextual rocket menu.
+    pub close_rocket_menu: bool,
 }
 
 impl HudState {
@@ -93,9 +97,9 @@ fn cargo_list(
 
 /// Gravity, mass and spin of the moon; gets loud as the moon dies.
 /// Rocket line of the cargo panel.
-fn rocket_panel(ui: &mut egui::Ui, rocket: &RocketStatus) {
+fn rocket_panel(ui: &mut egui::Ui, rocket: &RocketStatus, materials: &MaterialRegistry) {
     let text = match rocket.phase {
-        RocketPhase::Loading => format!("Rocket: {:.0} / {:.0} kg", rocket.loaded_kg, rocket.quota_kg),
+        RocketPhase::Loading => format!("Rocket · quota {}", rocket.quota),
         RocketPhase::Closing => "Rocket: quota loaded, closing bays".to_string(),
         RocketPhase::Countdown => format!("Rocket: lift-off in {:.0} s", rocket.seconds_left.ceil()),
         RocketPhase::Flight => format!("Rocket away: back in {:.0} s", rocket.seconds_left.ceil()),
@@ -103,9 +107,302 @@ fn rocket_panel(ui: &mut egui::Ui, rocket: &RocketStatus) {
     };
     ui.label(RichText::new(text).strong());
     if matches!(rocket.phase, RocketPhase::Loading | RocketPhase::Closing) {
-        let fill = (rocket.loaded_kg / rocket.quota_kg.max(1.0)).clamp(0.0, 1.0) as f32;
-        ui.add(egui::ProgressBar::new(fill).text(format!("worth {:.0} cr", rocket.value)));
+        for requirement in &rocket.requirements {
+            let material = materials.get(requirement.material);
+            ui.label(format!("{} — {} / {} voxels", material.display_name, requirement.loaded, requirement.required));
+        }
+        ui.label(RichText::new(format!("Cargo mass: {:.1} kg · value: {:.0} cr", rocket.loaded_kg, rocket.value)).weak());
     }
+}
+
+/// Accent colour of a card by branch: collecting, breaking, backpack, explosives, buildings.
+fn card_accent(reward: Reward) -> Color32 {
+    match reward.branch() {
+        0 => Color32::from_rgb(255, 170, 60),
+        1 => Color32::from_rgb(235, 90, 80),
+        2 => Color32::from_rgb(110, 210, 120),
+        3 => Color32::from_rgb(250, 215, 70),
+        5 => Color32::from_rgb(180, 130, 240),
+        _ => Color32::from_rgb(90, 200, 235),
+    }
+}
+
+/// Filled bar of width `w` between two points of an icon.
+fn icon_bar(p: &egui::Painter, a: egui::Pos2, b: egui::Pos2, w: f32, color: Color32) {
+    let d = (b - a).normalized();
+    let n = egui::vec2(-d.y, d.x) * (w * 0.5);
+    p.add(egui::Shape::convex_polygon(vec![a + n, b + n, b - n, a - n], color, egui::Stroke::NONE));
+}
+
+/// Draws the icon of a reward inside the square of half-size `s` around `c`.
+fn paint_icon(p: &egui::Painter, c: egui::Pos2, s: f32, reward: Reward, accent: Color32) {
+    let pt = |x: f32, y: f32| c + egui::vec2(x, y) * s;
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32| egui::Rect::from_min_max(pt(x0, y0), pt(x1, y1));
+    let steel = Color32::from_rgb(200, 206, 216);
+    let dark = Color32::from_rgb(70, 78, 92);
+    let line = |w: f32| egui::Stroke::new(w, accent);
+    match reward {
+        Reward::Shovel => {
+            icon_bar(p, pt(-0.85, 0.85), pt(0.1, -0.1), s * 0.16, dark);
+            icon_bar(p, pt(-0.95, 0.75), pt(-0.7, 0.95), s * 0.12, steel);
+            p.add(egui::Shape::convex_polygon(vec![pt(0.0, -0.2), pt(0.3, 0.1), pt(0.85, -0.45), pt(0.55, -0.85)], accent, egui::Stroke::new(2.0, steel)));
+        }
+        Reward::Hammer => {
+            icon_bar(p, pt(-0.75, 0.9), pt(0.2, -0.2), s * 0.16, dark);
+            p.add(egui::Shape::convex_polygon(vec![pt(-0.1, -0.45), pt(0.3, -0.85), pt(0.95, -0.2), pt(0.55, 0.2)], accent, egui::Stroke::new(2.0, steel)));
+        }
+        Reward::Vacuum => {
+            p.rect_filled(rect(-0.8, -0.2, 0.15, 0.55), 6.0, steel);
+            p.rect_filled(rect(0.15, 0.0, 0.9, 0.35), 3.0, accent);
+            p.rect_filled(rect(0.8, -0.1, 0.95, 0.45), 2.0, dark);
+            p.circle_filled(pt(-0.45, -0.5), s * 0.3, dark);
+            p.circle_stroke(pt(-0.45, -0.5), s * 0.3, line(2.5));
+            p.line_segment([pt(-0.3, 0.55), pt(-0.5, 0.85)], egui::Stroke::new(s * 0.14, dark));
+        }
+        Reward::Drill => {
+            p.rect_filled(rect(-0.85, -0.3, 0.15, 0.35), 5.0, steel);
+            p.rect_filled(rect(-0.7, -0.15, -0.2, 0.05), 2.0, accent);
+            p.add(egui::Shape::convex_polygon(vec![pt(0.15, -0.3), pt(0.95, 0.02), pt(0.15, 0.35)], accent, egui::Stroke::new(2.0, steel)));
+            icon_bar(p, pt(-0.45, 0.3), pt(-0.45, 0.9), s * 0.2, dark);
+        }
+        Reward::Backpack => {
+            p.rect_filled(rect(-0.6, -0.65, 0.6, 0.8), 10.0, accent);
+            p.rect_filled(rect(-0.4, 0.05, 0.4, 0.55), 5.0, dark);
+            p.line_segment([pt(-0.2, -0.65), pt(-0.2, -0.9)], egui::Stroke::new(s * 0.1, steel));
+            p.line_segment([pt(0.2, -0.65), pt(0.2, -0.9)], egui::Stroke::new(s * 0.1, steel));
+            p.line_segment([pt(-0.2, -0.9), pt(0.2, -0.9)], egui::Stroke::new(s * 0.1, steel));
+            p.line_segment([pt(-0.6, -0.2), pt(0.6, -0.2)], egui::Stroke::new(2.0, dark));
+        }
+        Reward::Jetpack => {
+            p.rect_filled(rect(-0.6, -0.8, 0.6, 0.35), 10.0, steel);
+            p.rect_filled(rect(-0.4, -0.55, 0.4, -0.15), 4.0, dark);
+            for x in [-0.4f32, 0.4] {
+                p.rect_filled(rect(x - 0.2, 0.35, x + 0.2, 0.55), 2.0, dark);
+                p.add(egui::Shape::convex_polygon(vec![pt(x - 0.18, 0.55), pt(x + 0.18, 0.55), pt(x, 0.95)], accent, egui::Stroke::NONE));
+            }
+        }
+        Reward::Dynamite => {
+            for x in [-0.55f32, 0.0, 0.55] {
+                p.rect_filled(rect(x - 0.22, -0.4, x + 0.22, 0.85), 3.0, accent);
+                p.rect_filled(rect(x - 0.23, 0.05, x + 0.23, 0.3), 1.0, steel);
+            }
+            p.line_segment([pt(0.0, -0.4), pt(0.25, -0.75)], egui::Stroke::new(2.5, steel));
+            p.circle_filled(pt(0.3, -0.82), s * 0.13, Color32::from_rgb(255, 245, 160));
+        }
+        Reward::Building(kind) => match kind {
+            vi_machines::MachineKind::Conveyor => {
+                p.rect_filled(rect(-0.9, 0.0, 0.9, 0.5), s * 0.25, dark);
+                p.circle_filled(pt(-0.7, 0.25), s * 0.3, steel);
+                p.circle_filled(pt(0.7, 0.25), s * 0.3, steel);
+                p.add(egui::Shape::convex_polygon(vec![pt(-0.5, -0.55), pt(0.1, -0.55), pt(0.1, -0.8), pt(0.7, -0.35), pt(0.1, 0.0), pt(0.1, -0.2), pt(-0.5, -0.2)], accent, egui::Stroke::NONE));
+            }
+            vi_machines::MachineKind::Elevator => {
+                p.rect_stroke(rect(-0.45, -0.9, 0.45, 0.9), 4.0, line(3.0), egui::StrokeKind::Inside);
+                p.add(egui::Shape::convex_polygon(vec![pt(0.0, -0.65), pt(0.3, -0.2), pt(0.1, -0.2), pt(0.1, 0.3), pt(-0.1, 0.3), pt(-0.1, -0.2), pt(-0.3, -0.2)], accent, egui::Stroke::NONE));
+                p.rect_filled(rect(-0.28, 0.4, 0.28, 0.75), 3.0, steel);
+            }
+            vi_machines::MachineKind::Drill => {
+                p.add(egui::Shape::convex_polygon(vec![pt(-0.65, 0.3), pt(0.65, 0.3), pt(0.0, -0.9)], Color32::TRANSPARENT, line(3.0)));
+                p.line_segment([pt(-0.3, -0.2), pt(0.3, -0.2)], line(2.5));
+                p.add(egui::Shape::convex_polygon(vec![pt(-0.3, 0.3), pt(0.3, 0.3), pt(0.0, 0.95)], steel, egui::Stroke::NONE));
+            }
+            vi_machines::MachineKind::FlyingDrill => {
+                p.rect_filled(rect(-0.75, -0.55, 0.75, 0.05), 6.0, steel);
+                p.rect_filled(rect(-0.35, -0.85, 0.35, -0.55), 4.0, accent);
+                for x in [-0.5f32, 0.0, 0.5] {
+                    p.add(egui::Shape::convex_polygon(vec![pt(x - 0.18, 0.12), pt(x + 0.18, 0.12), pt(x, 0.7 + 0.15 * x.abs())], accent, egui::Stroke::NONE));
+                }
+            }
+            _ => {
+                p.circle_filled(pt(0.0, 0.0), s * 0.3, accent);
+                p.circle_stroke(pt(0.0, 0.0), s * 0.6, line(3.0));
+                p.circle_stroke(pt(0.0, 0.0), s * 0.9, egui::Stroke::new(2.0, accent.gamma_multiply(0.5)));
+            }
+        },
+    }
+}
+
+/// One big reward card; returns true when it was clicked.
+#[allow(clippy::too_many_arguments)]
+fn reward_card(
+    ui: &mut egui::Ui,
+    info: &vi_machines::CardInfo,
+    reward: Reward,
+    selected: bool,
+    enabled: bool,
+) -> bool {
+    let size = egui::vec2(232.0, 318.0);
+    let (rect, response) = ui.allocate_exact_size(size, if enabled || selected { egui::Sense::click() } else { egui::Sense::hover() });
+    let p = ui.painter_at(rect);
+    let accent = card_accent(reward);
+    let hovered = response.hovered() && (enabled || selected);
+    let fill = if selected {
+        Color32::from_rgb(24, 52, 66)
+    } else if hovered {
+        Color32::from_rgb(38, 46, 60)
+    } else if enabled {
+        Color32::from_rgb(28, 34, 46)
+    } else {
+        Color32::from_rgb(22, 25, 32)
+    };
+    p.rect_filled(rect, 12.0, fill);
+    let border = if selected { egui::Stroke::new(3.0, accent) } else { egui::Stroke::new(1.5, accent.gamma_multiply(if enabled { 0.55 } else { 0.2 })) };
+    p.rect_stroke(rect, 12.0, border, egui::StrokeKind::Inside);
+    let dim = if enabled || selected { 1.0 } else { 0.4 };
+    let centre = egui::pos2(rect.center().x, rect.top() + 82.0);
+    p.circle_filled(centre, 58.0, Color32::from_rgb(14, 18, 26));
+    p.circle_stroke(centre, 58.0, egui::Stroke::new(2.0, accent.gamma_multiply(0.7 * dim)));
+    paint_icon(&p, centre, 34.0, reward, accent.gamma_multiply(dim));
+    p.text(
+        egui::pos2(rect.center().x, rect.top() + 150.0),
+        Align2::CENTER_TOP,
+        &info.title,
+        egui::FontId::proportional(22.0),
+        Color32::WHITE.gamma_multiply(dim),
+    );
+    match info.level {
+        Some(level) => {
+            // Four pips: the ones up to the card's level are lit.
+            for i in 0..4u8 {
+                let x = rect.center().x + (i as f32 - 1.5) * 20.0;
+                let pip = egui::Rect::from_center_size(egui::pos2(x, rect.top() + 190.0), egui::vec2(14.0, 8.0));
+                let color = if i < level { accent } else { Color32::from_rgb(52, 58, 70) };
+                p.rect_filled(pip, 2.0, color.gamma_multiply(dim));
+            }
+        }
+        None => {
+            p.text(
+                egui::pos2(rect.center().x, rect.top() + 184.0),
+                Align2::CENTER_TOP,
+                "NEW BUILDING",
+                egui::FontId::proportional(13.0),
+                accent.gamma_multiply(dim),
+            );
+        }
+    }
+    let galley = p.layout(info.description.clone(), egui::FontId::proportional(15.0), Color32::from_gray(205).gamma_multiply(dim), size.x - 32.0);
+    p.galley(egui::pos2(rect.left() + 16.0, rect.top() + 208.0), galley, Color32::WHITE);
+    let (badge, badge_color) = if selected {
+        ("SELECTED", accent)
+    } else if enabled {
+        ("SELECT", Color32::from_gray(150))
+    } else {
+        ("TWO CARDS CHOSEN", Color32::from_gray(90))
+    };
+    p.text(
+        egui::pos2(rect.center().x, rect.bottom() - 26.0),
+        Align2::CENTER_CENTER,
+        badge,
+        egui::FontId::proportional(14.0),
+        badge_color,
+    );
+    response.clicked()
+}
+
+fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, actions: &mut HudActions) {
+    let campaign = game.machines.campaign();
+    let cfg = game.machines.progression();
+    ui.label(RichText::new(format!("CARGO ROCKET  ·  QUOTA {}", rocket.quota)).strong().size(22.0));
+    ui.add_space(4.0);
+    ui.label(RichText::new("Load every resource below (voxels), then the rocket flies on its own.").weak());
+    for requirement in &rocket.requirements {
+        let material = materials.get(requirement.material);
+        ui.horizontal(|ui| {
+            swatch(ui, material.color);
+            let fill = (requirement.loaded as f32 / requirement.required.max(1) as f32).clamp(0.0, 1.0);
+            ui.add(
+                egui::ProgressBar::new(fill)
+                    .desired_width(520.0)
+                    .text(format!("{} — {} / {}", material.display_name, requirement.loaded, requirement.required)),
+            );
+        });
+    }
+    ui.add_space(8.0);
+    ui.separator();
+    let needed = rocket.offers.len().min(2);
+    if rocket.offers.is_empty() {
+        ui.label("Every upgrade is unlocked. The rocket leaves as soon as the quota is aboard.");
+    } else {
+        ui.label(
+            RichText::new(format!("Choose {needed} of {} upgrades ({} chosen)", rocket.offers.len(), rocket.selected_offers.len()))
+                .strong()
+                .size(17.0),
+        );
+        ui.add_space(6.0);
+        let full = rocket.selected_offers.len() >= needed;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            for (index, &reward) in rocket.offers.iter().enumerate() {
+                let selected = rocket.selected_offers.contains(&index);
+                // A card shows the level it brings after the selected cards before it.
+                let earlier: Vec<usize> = rocket.selected_offers.iter().copied().filter(|&i| i < index).collect();
+                let info = campaign.card_info(reward, &earlier, cfg);
+                if reward_card(ui, &info, reward, selected, !full) {
+                    actions.reward_toggles.push(index);
+                }
+            }
+        });
+    }
+    ui.add_space(6.0);
+    if !rocket.selection_preview.is_empty() {
+        ui.label(RichText::new(format!("Result: {}", rocket.selection_preview.join("  →  "))).color(Color32::from_rgb(170, 220, 255)));
+    }
+    if rocket.selected_offers.len() < needed {
+        ui.label(RichText::new("The rocket waits for the remaining choice even when the cargo is full.").weak());
+    } else {
+        ui.label(RichText::new("Order placed: the rocket launches when every required resource is aboard.").color(Color32::LIGHT_GREEN));
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("Cargo: {:.1} kg · sale value {:.0} cr", rocket.loaded_kg, rocket.value)).weak());
+        if ui.button("Close [E]").clicked() {
+            actions.close_rocket_menu = true;
+        }
+    });
+}
+
+/// Overload gauge of the jetpack, bottom left.
+fn jetpack_gauge(ctx: &egui::Context, game: &Game) {
+    if game.player.jetpack.is_none() {
+        return;
+    }
+    let heat = game.player.jet_heat();
+    let locked = game.player.jet_locked();
+    egui::Area::new(egui::Id::new("jetpack"))
+        .anchor(Align2::LEFT_BOTTOM, [14.0, -14.0])
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                let (label, color) = if locked {
+                    ("JETPACK OVERLOAD", Color32::from_rgb(235, 80, 70))
+                } else if game.player.jetting() {
+                    ("JETPACK", Color32::from_rgb(255, 190, 70))
+                } else {
+                    ("JETPACK  [Shift in the air]", Color32::from_gray(190))
+                };
+                ui.label(RichText::new(label).strong().color(color));
+                let bar = if locked {
+                    Color32::from_rgb(220, 60, 55)
+                } else if heat > 0.7 {
+                    Color32::from_rgb(240, 150, 50)
+                } else {
+                    Color32::from_rgb(90, 200, 230)
+                };
+                ui.add(
+                    egui::ProgressBar::new(heat)
+                        .desired_width(200.0)
+                        .fill(bar)
+                        .text(format!("{:.0}%", heat * 100.0)),
+                );
+            });
+        });
+}
+
+fn quota_fill(rocket: &RocketStatus) -> f32 {
+    if rocket.requirements.is_empty() { return 1.0; }
+    let (loaded, required) = rocket.requirements.iter().fold((0u64, 0u64), |(loaded, required), line| {
+        (loaded + line.loaded.min(line.required) as u64, required + line.required as u64)
+    });
+    if required == 0 { 1.0 } else { loaded as f32 / required as f32 }
 }
 
 /// Screen point (points) of a world point and its distance along the view, metres; `None`
@@ -174,16 +471,19 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
         painter.text(pos, Align2::CENTER_CENTER, s, egui::FontId::proportional(size * k), holo(alpha));
     };
     text(egui::pos2(center.x, rect.top() + 16.0 * k), "CARGO QUOTA".into(), 13.0, 0.8);
-    let label = match rocket.phase {
-        RocketPhase::Opening => format!("NEW: {:.0} kg", rocket.quota_kg),
-        _ => format!("{:.0} / {:.0} kg", rocket.loaded_kg, rocket.quota_kg),
+    let required: u64 = rocket.requirements.iter().map(|line| line.required as u64).sum();
+    let loaded: u64 = rocket.requirements.iter().map(|line| line.loaded.min(line.required) as u64).sum();
+    let label = if rocket.phase == RocketPhase::Opening {
+        format!("NEXT QUOTA {}", rocket.quota)
+    } else {
+        format!("{loaded} / {required} voxels")
     };
     text(egui::pos2(center.x, rect.top() + 42.0 * k), label, 24.0, 1.0);
     let bar = egui::Rect::from_min_size(
         egui::pos2(rect.left() + 16.0 * k, rect.top() + 64.0 * k),
         egui::vec2(width - 32.0 * k, 12.0 * k),
     );
-    let fill = (rocket.loaded_kg / rocket.quota_kg.max(1.0)).clamp(0.0, 1.0) as f32;
+    let fill = quota_fill(rocket);
     painter.rect_stroke(bar, 2.0 * k, egui::Stroke::new(1.0, holo(0.8)), egui::StrokeKind::Inside);
     painter.rect_filled(
         egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fill, bar.height())),
@@ -478,11 +778,16 @@ pub fn draw(
                     .size(18.0),
             );
             ui.separator();
-            ui.label(format!(
-                "Backpack {}/{}",
-                game.tools.backpack_total(),
-                game.tools.backpack_capacity()
-            ));
+            if game.tools.backpack_level() > 0 {
+                ui.label(format!(
+                    "Backpack {} · up to {} voxels of each resource",
+                    ["I", "II", "III", "IV"][game.tools.backpack_level().clamp(1, 4) as usize - 1],
+                    game.tools.backpack_capacity()
+                ));
+            }
+            if game.tools.shovel_total() > 0 {
+                ui.label(format!("Shovel: {} / {} voxels", game.tools.shovel_total(), game.tools.shovel_capacity()));
+            }
             cargo_list(
                 ui,
                 &materials,
@@ -491,19 +796,33 @@ pub fn draw(
             );
             if let Some(rocket) = game.machines.rocket() {
                 ui.separator();
-                rocket_panel(ui, &rocket);
+                rocket_panel(ui, &rocket, &materials);
                 if rocket.phase == RocketPhase::Loading || rocket.phase == RocketPhase::Closing {
                     cargo_list(ui, &materials, &game.machines.rocket_contents(), None);
                 }
             }
         });
 
+    if game.rocket_menu_open {
+        if let Some(rocket) = game.machines.rocket() {
+            egui::Window::new("Cargo rocket")
+                .title_bar(false)
+                .frame(egui::Frame::window(&ctx.style()).fill(Color32::from_rgb(15, 19, 27)).inner_margin(16.0))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| rocket_menu(ui, game, &rocket, &materials, &mut actions));
+        }
+    }
+
+    jetpack_gauge(ctx, game);
+
     egui::Area::new(egui::Id::new("toolbar")).anchor(Align2::CENTER_BOTTOM, [0.0, -12.0]).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let menu = if game.tools.build_menu { "Build [Tab]" } else { "Tools [Tab]" };
                 ui.label(RichText::new(menu).strong());
-                for (i, &tool) in Tool::bar(game.tools.build_menu).iter().enumerate() {
+                for (i, tool) in game.tools.tool_bar().into_iter().enumerate() {
                     let key = (i + 1) % 10;
                     let text = format!("{key} {}", tool.label());
                     if ui.add(egui::Button::new(text).selected(game.tools.tool == tool)).clicked() {
@@ -516,16 +835,17 @@ pub fn draw(
                 Tool::HandDrill => "LMB: drill rock and eject chips".to_string(),
                 Tool::Hammer => "Hold LMB: swing the hammer and knock chips out of rock".to_string(),
                 Tool::Shovel => format!(
-                    "Hold LMB: scoop loose matter   Hold RMB: pour the selected resource   Shift+wheel: choose resource   {:.0}% full",
-                    game.tools.backpack_fill() * 100.0
+                    "Hold LMB: scoop one portion onto the blade   RMB: pour it out   changing the tool drops it   {} / {} voxels",
+                    game.tools.shovel_total(),
+                    game.tools.shovel_capacity()
                 ),
                 Tool::Vacuum => format!(
-                    "Hold LMB: suck loose matter   Hold RMB: blow out the selected resource   Shift+wheel: choose resource   {:.0}% full",
+                    "Hold LMB: suck loose matter (releasing drops what is still flying)   RMB: blow out the selected resource   Shift+wheel: choose resource   fullest resource {:.0}%",
                     game.tools.backpack_fill() * 100.0
                 ),
-                Tool::Asteroid => format!("ЛКМ: запустить астероид — энергия удара ×10 динамита; в полёте: {}", game.tools.asteroids.len()),
                 Tool::Dynamite => format!(
-                    "LMB: throw a stick (blasts rock up to basalt after the fuse)   burning: {}",
+                    "LMB: throw a charge of level {} (blasts rock up to basalt after the fuse)   burning: {}",
+                    game.tools.tool_level(Tool::Dynamite),
                     game.tools.dynamites.len()
                 ),
                 Tool::Build(vi_machines::MachineKind::Block) => {
@@ -588,14 +908,25 @@ pub fn draw(
                 ),
                 _ => kind.display_name().to_string(),
             };
-            (text, plan.grid_aligned)
+            let cost = game.machines.line_cost(&line);
+            (text, plan.grid_aligned, cost)
         });
-        if let Some((text, grid_aligned)) = readout {
+        if let Some((text, grid_aligned, cost)) = readout {
             egui::Area::new(egui::Id::new("build_size"))
                 .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.label(RichText::new(text).strong().color(Color32::WHITE));
+                        let affordable = cost <= game.machines.credits;
+                        let colour = if affordable { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED };
+                        let note = if !game.machines.building_unlocked(kind) {
+                            " (locked)"
+                        } else if !affordable {
+                            " (not enough credits)"
+                        } else {
+                            ""
+                        };
+                        ui.label(RichText::new(format!("Cost: {cost:.0} cr{note}")).color(colour));
                         if grid_aligned {
                             ui.label(RichText::new("Grid aligned").color(Color32::LIGHT_GREEN));
                         } else {
@@ -610,14 +941,16 @@ pub fn draw(
         if hud.rocket_flights.is_some_and(|seen| rocket.flights > seen) {
             hud.notify(
                 format!(
-                    "Rocket is back: +{:.0} cr for the cargo. Next quota {:.0} kg",
-                    rocket.last_payment, rocket.quota_kg
+                    "Rocket is back: +{:.0} cr for the cargo. Quota {} is ready",
+                    rocket.last_payment, rocket.quota
                 ),
                 game.time,
             );
         }
         hud.rocket_flights = Some(rocket.flights);
-        rocket_hologram(ctx, game, &rocket);
+        if !game.rocket_menu_open {
+            rocket_hologram(ctx, game, &rocket);
+        }
     }
 
     // The app clears the message after each frame, so any message here is a new event.
@@ -646,9 +979,9 @@ pub fn draw(
                 for line in [
                     "Esc: graphics settings / resume   Click: recapture mouse",
                     "WASD move, Space jump, Shift sprint",
-                    "Build menu (Tab): hold F to select blocks on the starting grid; release to remove   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
+                    "Build menu (Tab): hold F to select blocks on the starting grid; release to remove   Shift in the air: jetpack once unlocked (overloads at 100%, cools for 15 s)   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
                     "Tab: tools / build menu   Wheel or 1-9: switch slot   Ctrl+wheel: elevator height / roll",
-                    "Vacuum/Shovel: LMB suck, RMB blow out, Shift+wheel picks the resource   Hammer: LMB dig   Dynamite: LMB throw   6: астероид (ЛКМ)",
+                    "Vacuum/Shovel: LMB collect, RMB eject   Hammer: LMB strike   Dynamite: LMB throw",
                     "Build rotation: arrows, Q/E yaw, Shift+Q/E pitch, Ctrl+wheel roll (Shift+arrows: fine; 90° beside a grid), G reset",
                     "Rocket: fill its bays by belt or by blowing sand in; it flies the quota off and pays on return   P: pause sim",
                     "M: test, ship 5% of the moon's mass   N: test, launch the rocket now",
@@ -665,18 +998,6 @@ pub fn draw(
                         "Deeper rock is denser, harder and pricier.\nThe core is cheese.",
                     )
                     .weak(),
-                );
-            });
-    }
-
-    if !grabbed {
-        egui::Area::new(egui::Id::new("grab"))
-            .anchor(Align2::CENTER_CENTER, [0.0, 40.0])
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("Click to play")
-                        .size(20.0)
-                        .color(Color32::WHITE),
                 );
             });
     }

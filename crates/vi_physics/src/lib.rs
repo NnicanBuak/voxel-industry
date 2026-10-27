@@ -101,6 +101,28 @@ pub struct Player {
     footprint_distance_m: f32,
     /// Visual height compensation only; never feeds back into collision or gravity.
     eye_offset: f32,
+    /// The jetpack the player has been given, if any.
+    pub jetpack: Option<Jetpack>,
+    /// Jetpack overload, 0 (cool) .. 1 (overloaded).
+    jet_heat: f32,
+    /// Overloaded: the jetpack stays off until the gauge has cooled back to zero.
+    jet_locked: bool,
+    /// The jetpack burned this update.
+    jetting: bool,
+}
+
+/// Seconds the overload gauge takes to fall from full to zero.
+pub const JET_COOL_S: f32 = 15.0;
+
+/// A jetpack of one level; a player without one has `None`.
+#[derive(Clone, Copy, Debug)]
+pub struct Jetpack {
+    /// Seconds of continuous thrust that fill the overload gauge.
+    pub fill_s: f32,
+    /// Upward acceleration the thrust adds on top of cancelling the local pull, m/s².
+    pub lift_m_s2: f32,
+    /// The thrust stops adding speed beyond this rise rate, m/s.
+    pub max_rise_m_s: f32,
 }
 
 /// Steering authority left on the ground when gravity has all but vanished.
@@ -147,7 +169,26 @@ impl Player {
             next_foot: 0,
             footprint_distance_m: 0.0,
             eye_offset: 0.0,
+            jetpack: None,
+            jet_heat: 0.0,
+            jet_locked: false,
+            jetting: false,
         }
+    }
+
+    /// Jetpack overload gauge, 0..1.
+    pub fn jet_heat(&self) -> f32 {
+        self.jet_heat
+    }
+
+    /// The gauge hit 100% and the jetpack is off until it has cooled to zero.
+    pub fn jet_locked(&self) -> bool {
+        self.jet_locked
+    }
+
+    /// The jetpack is burning.
+    pub fn jetting(&self) -> bool {
+        self.jetting
     }
 
     fn vox(&self, metres: f32) -> f32 {
@@ -324,6 +365,9 @@ impl Player {
             self.landing_speed_m_s = 0.0;
             self.foot_contact_mask = 0;
             self.footprint_distance_m = 0.0;
+            self.jetting = false;
+            self.jet_heat = 0.0;
+            self.jet_locked = false;
             return;
         }
 
@@ -361,6 +405,24 @@ impl Player {
         };
         v_h += (wish - v_h) * (control * dt).min(1.0);
         let mut v_up = v_up - self.vox(local_g) * dt;
+        // Jetpack: Shift held in the air thrusts upwards while the gauge fills; at 100% it cuts
+        // out and the gauge needs JET_COOL_S to fall back to zero.
+        let jet = self.jetpack;
+        self.jetting = jet.is_some() && input.sprint && !self.grounded && !self.jet_locked && !self.crouching;
+        if let (true, Some(jet)) = (self.jetting, jet) {
+            self.jet_heat = (self.jet_heat + dt / jet.fill_s.max(0.1)).min(1.0);
+            if self.jet_heat >= 1.0 {
+                self.jet_locked = true;
+            }
+            if v_up < self.vox(jet.max_rise_m_s) {
+                v_up = (v_up + self.vox(local_g + jet.lift_m_s2) * dt).min(self.vox(jet.max_rise_m_s).max(v_up));
+            }
+        } else {
+            self.jet_heat = (self.jet_heat - dt / JET_COOL_S).max(0.0);
+            if self.jet_heat == 0.0 {
+                self.jet_locked = false;
+            }
+        }
         if input.jump && self.grounded && !self.crouching {
             v_up = (2.0 * self.vox(self.config.gravity) * self.vox(self.config.jump_height)).sqrt();
         }
@@ -968,6 +1030,64 @@ mod tests {
             light > normal * 2.5,
             "weak-gravity jump {light} vs {normal}"
         );
+    }
+
+    /// A player standing on the surface of the test moon.
+    fn grounded_player(world: &World) -> Player {
+        let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
+        let start = world.center() + dir * (world.generator().surface_radius(dir) + 6.0);
+        let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        for _ in 0..300 {
+            player.update(world, &PlayerInput::default(), 1.0 / 60.0);
+        }
+        assert!(player.grounded, "never landed");
+        player
+    }
+
+    #[test]
+    fn the_jetpack_lifts_in_the_air_fills_a_gauge_and_cools_in_fifteen_seconds() {
+        let world = moon_world(640);
+        let mut player = grounded_player(&world);
+        // Without a jetpack Shift in the air does nothing.
+        player.update(&world, &PlayerInput { jump: true, ..Default::default() }, 1.0 / 60.0);
+        for _ in 0..30 {
+            player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, 1.0 / 60.0);
+            assert!(!player.jetting() && player.jet_heat() == 0.0, "thrust without a jetpack");
+        }
+        let mut player = grounded_player(&world);
+        player.jetpack = Some(Jetpack { fill_s: 3.5, lift_m_s2: 3.0, max_rise_m_s: 4.5 });
+        let up = player.up(&world);
+        let stand = player.feet;
+        let dt = 1.0 / 60.0;
+        // On the ground Shift only sprints: no thrust and no heat.
+        player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
+        assert!(!player.jetting() && player.jet_heat() == 0.0);
+        // Jump, then hold Shift in the air.
+        player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+        let mut peak = 0.0f32;
+        let mut locked_at = None;
+        for tick in 0..(10.0 / dt) as usize {
+            player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
+            peak = peak.max((player.feet - stand).dot(up) / vi_core::units::VOXELS_PER_METRE);
+            if locked_at.is_none() && player.jet_locked() {
+                locked_at = Some(tick as f32 * dt);
+            }
+        }
+        let locked_at = locked_at.expect("the gauge never overloaded");
+        assert!((3.0..3.7).contains(&locked_at), "overloaded after {locked_at} s");
+        assert!(peak > 4.0, "the jetpack only reached {peak} m (a plain jump is 1.4 m)");
+        // Once overloaded, Shift does nothing until the gauge is back at zero.
+        assert!(player.jet_locked() || player.grounded);
+        let mut cooled = 0.0;
+        while player.jet_heat() > 0.0 && cooled < 20.0 {
+            player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
+            assert!(!player.jetting(), "thrust while overloaded");
+            cooled += dt;
+        }
+        // The gauge started falling the moment it overloaded, 10 s into the loop.
+        let total = cooled + 10.0 - locked_at;
+        assert!((14.5..=15.3).contains(&total), "cooled in {total} s");
+        assert!(!player.jet_locked());
     }
 
     #[test]

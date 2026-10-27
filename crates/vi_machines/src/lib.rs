@@ -10,13 +10,15 @@
 pub mod machines;
 pub mod mining;
 pub mod placement;
+pub mod progression;
 
 pub use machines::{
-    DrillStatus, LineSpec, MachineBudget, MachineKind, MachineStats, MachineSystem, Obb, PlaceError, Placement, RocketPhase, RocketStatus, Visual,
+    DrillStatus, LineSpec, MachineBudget, MachineKind, MachineStats, MachineSystem, Obb, PlaceError, Placement, QuotaRequirement, RocketPhase, RocketStatus, Visual,
     BELT_HEIGHT_M, BELT_SPEED, BLOCK_M, ELEVATOR_MIN_BLOCKS, FLIGHT_S, PAD_RADIUS_M, ROCKET_HALF_M, ROCKET_HEIGHT_M, GENERATOR_RADIUS_M, GENERATOR_STRENGTH, HOVER_DRILL_EFFICIENCY, MAX_LINE_BLOCKS, MAX_PLATFORM_BLOCKS,
 };
 pub use mining::{blast_energy_j, explode, explode_energy, fracture, MineOutcome, Miner};
 pub use placement::{basis_rotation, dominant_axis, gravity_rotation, rotate_local, snap_right_angles, RotateAxis};
+pub use progression::{CampaignProgress, CardInfo, JetLevel, ProgressionConfig, Reward, BUILDING_ORDER};
 
 #[cfg(test)]
 mod tests;

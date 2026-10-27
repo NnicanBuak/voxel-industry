@@ -41,12 +41,10 @@ fn particle_vertex(vi: u32, ii: u32) -> ParticleOut {
     if (!positive) {
         u = 1.0 - u;
     }
-    var corner = vec3f(0.0);
-    corner[axis] = select(0.0, 1.0, positive);
-    corner[(axis + 1u) % 3u] = u;
-    corner[(axis + 2u) % 3u] = v;
-    var n = vec3f(0.0);
-    n[axis] = select(-1.0, 1.0, positive);
+    let corner = select(vec3f(0.0), vec3f(select(0.0, 1.0, positive)), axis_mask(axis))
+        + select(vec3f(0.0), vec3f(u), axis_mask((axis + 1u) % 3u))
+        + select(vec3f(0.0), vec3f(v), axis_mask((axis + 2u) % 3u));
+    let n = select(vec3f(0.0), vec3f(select(-1.0, 1.0, positive)), axis_mask(axis));
 
     let w = origin + corner;
 
@@ -239,10 +237,9 @@ fn vs_smoke(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     var u = f32(k & 1u);
     let v = f32(k >> 1u);
     if (!positive) { u = 1.0 - u; }
-    var corner = vec3f(0.0);
-    corner[axis] = select(0.0, 1.0, positive);
-    corner[(axis + 1u) % 3u] = u;
-    corner[(axis + 2u) % 3u] = v;
+    let corner = select(vec3f(0.0), vec3f(select(0.0, 1.0, positive)), axis_mask(axis))
+        + select(vec3f(0.0), vec3f(u), axis_mask((axis + 1u) % 3u))
+        + select(vec3f(0.0), vec3f(v), axis_mask((axis + 2u) % 3u));
     let w = center + (corner - 0.5) * (2.0 * SMOKE_REACH * radius);
     var o: SmokeOut;
     o.pos = frame.view_proj * vec4f(w - frame.cam_pos.xyz, 1.0);

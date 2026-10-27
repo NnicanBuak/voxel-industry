@@ -28,7 +28,13 @@ pub struct Flight {
     /// The grid already holds the voxel at `to` (a plain move): that cell is hidden while the
     /// cube is drawn.
     pub hides_destination: bool,
+    /// Who drew it: [`FLIGHT_TAG_INTAKE`] marks cubes streaming into a hand tool, which are
+    /// dropped when the suction is released.
+    pub tag: u8,
 }
+
+/// Cosmetic cubes of matter being pulled into a hand tool.
+pub const FLIGHT_TAG_INTAKE: u8 = 1;
 
 impl Flight {
     /// The grid cell the cube ends in.
@@ -68,8 +74,32 @@ impl World {
             age: 0,
             duration: duration.max(1),
             hides_destination: false,
+            tag: 0,
         });
         self.flights_version += 1;
+    }
+
+    /// [`Self::fly`] for matter streaming into a hand tool, from a free point to a free point.
+    pub fn fly_intake(&mut self, from: Vec3, to: Vec3, material: MaterialId, duration: u16) {
+        self.flights.push(Flight {
+            from,
+            to,
+            material,
+            age: 0,
+            duration: duration.max(1),
+            hides_destination: false,
+            tag: FLIGHT_TAG_INTAKE,
+        });
+        self.flights_version += 1;
+    }
+
+    /// Stops drawing the cubes streaming into a hand tool (the suction was released).
+    pub fn cancel_intake_flights(&mut self) {
+        let before = self.flights.len();
+        self.flights.retain(|f| f.tag != FLIGHT_TAG_INTAKE);
+        if self.flights.len() != before {
+            self.flights_version += 1;
+        }
     }
 
     /// Like [`Self::fly`], but the grid already holds the voxel at `to`: that cell is hidden
@@ -82,6 +112,7 @@ impl World {
             age: 0,
             duration: duration.max(1),
             hides_destination: true,
+            tag: 0,
         });
         self.flights_version += 1;
     }
@@ -95,6 +126,7 @@ impl World {
             age: 0,
             duration: duration.max(1),
             hides_destination: false,
+            tag: 0,
         });
         self.flights_version += 1;
     }
@@ -129,6 +161,7 @@ impl World {
                 age: 0,
                 duration: duration.max(1),
                 hides_destination: true,
+                tag: 0,
             });
         }
         if self.flights.len() != before {
@@ -140,7 +173,7 @@ impl World {
     pub(crate) fn record_flights(&mut self, flights: impl Iterator<Item = (Vec3, Vec3, MaterialId)>) {
         let before = self.flights.len();
         for (from, to, material) in flights {
-            self.flights.push(Flight { from, to, material, age: 0, duration: 1, hides_destination: false });
+            self.flights.push(Flight { from, to, material, age: 0, duration: 1, hides_destination: false, tag: 0 });
         }
         if self.flights.len() != before {
             self.flights_version += 1;

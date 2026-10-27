@@ -368,6 +368,10 @@ impl App {
 
     fn on_key_pressed(&mut self, code: KeyCode) {
         if code == KeyCode::Escape {
+            if self.game.rocket_menu_open {
+                self.game.rocket_menu_open = false;
+                return;
+            }
             if self.graphics_menu_open {
                 // Let egui consume pending text edits before saving and closing.
                 self.graphics_close_requested = true;
@@ -383,6 +387,17 @@ impl App {
         if self.graphics_menu_open {
             return;
         }
+        if code == KeyCode::KeyE {
+            if self.game.rocket_menu_open {
+                self.game.rocket_menu_open = false;
+                return;
+            }
+            if self.game.toggle_rocket_menu() {
+                self.set_grab(false);
+                return;
+            }
+        }
+        if self.game.rocket_menu_open { return; }
         let digits = [
             KeyCode::Digit1,
             KeyCode::Digit2,
@@ -466,6 +481,7 @@ impl App {
     /// Wheel up selects the previous tool, as in Astroneer and Sandustry; Ctrl + wheel tunes
     /// the build ghost instead (elevator height or roll).
     fn on_wheel(&mut self, steps: i32) {
+        if self.game.rocket_menu_open { return; }
         let ctrl = self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
         if ctrl && matches!(self.game.tools.tool, Tool::Build(_)) {
             let fine = self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
@@ -611,25 +627,26 @@ impl App {
         }
 
         let fly = self.game.player.noclip;
+        let menu_open = self.game.rocket_menu_open;
         let movement = PlayerInput {
-            forward: self.key(KeyCode::KeyW) - self.key(KeyCode::KeyS),
-            right: self.key(KeyCode::KeyD) - self.key(KeyCode::KeyA),
+            forward: if menu_open { 0.0 } else { self.key(KeyCode::KeyW) - self.key(KeyCode::KeyS) },
+            right: if menu_open { 0.0 } else { self.key(KeyCode::KeyD) - self.key(KeyCode::KeyA) },
             up: if fly {
-                self.key(KeyCode::Space) - self.key(KeyCode::ControlLeft)
+                if menu_open { 0.0 } else { self.key(KeyCode::Space) - self.key(KeyCode::ControlLeft) }
             } else {
                 0.0
             },
-            jump: self.keys.contains(&KeyCode::Space),
-            sprint: self.keys.contains(&KeyCode::ShiftLeft),
-            crouch: !fly && self.keys.contains(&KeyCode::ControlLeft),
-            look: self.mouse_delta * MOUSE_SENSITIVITY,
+            jump: !menu_open && self.keys.contains(&KeyCode::Space),
+            sprint: !menu_open && self.keys.contains(&KeyCode::ShiftLeft),
+            crouch: !menu_open && !fly && self.keys.contains(&KeyCode::ControlLeft),
+            look: if menu_open { Vec2::ZERO } else { self.mouse_delta * MOUSE_SENSITIVITY },
         };
         self.mouse_delta = Vec2::ZERO;
         let input = FrameInput {
             movement,
             movement_timing: Some(self.keys.movement_timing(now)),
-            primary: self.grabbed && self.primary && !self.stand_in,
-            secondary: self.grabbed && self.secondary && !self.stand_in,
+            primary: self.grabbed && !menu_open && self.primary && !self.stand_in,
+            secondary: self.grabbed && !menu_open && self.secondary && !self.stand_in,
         };
         if let Err(error) = self.game.update(dt, &input) {
             self.error = Some(error);
@@ -798,6 +815,12 @@ impl App {
         }
 
         if !self.graphics_menu_open {
+            for index in actions.reward_toggles.drain(..) {
+                self.game.queue_reward_toggle(index);
+            }
+            if actions.close_rocket_menu {
+                self.game.rocket_menu_open = false;
+            }
             if let Some(tool) = actions.select_tool {
                 self.game.tools.select(tool);
             }

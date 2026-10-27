@@ -13,6 +13,7 @@ use vi_sim::{GranularSim, SimBudget, SimStats};
 use vi_world::{Chunk, Flight, RayHit, World};
 
 use crate::game::SIM_HZ;
+use crate::meteors::MeteorSystem;
 use crate::moon_step::{ship_fraction, step_body};
 use crate::tools::{ToolInput, Toolbelt};
 
@@ -50,6 +51,8 @@ pub struct TickRequest {
     pub ship_fraction: Option<f64>,
     /// Launch the rocket now (debug key).
     pub send_rocket: bool,
+    /// Reward cards selected by the player since the previous simulation tick.
+    pub reward_toggles: Vec<usize>,
     pub budget: Option<SimBudget>,
 }
 
@@ -57,6 +60,7 @@ pub struct TickResult {
     pub updates: Vec<(u32, u64, Chunk, bool)>,
     pub machines: MachineSystem,
     pub tools: Toolbelt,
+    pub meteors: MeteorSystem,
     pub stats: SimStats,
     pub active: Vec<u32>,
     /// Voxels in flight after this tick, for the renderer to animate.
@@ -81,6 +85,7 @@ impl SimWorker {
         mut sim: GranularSim,
         mut machines: MachineSystem,
         mut tools: Toolbelt,
+        mut meteors: MeteorSystem,
         mut generator_revision: u64,
     ) -> Result<Self> {
         let (requests, receiver) = mpsc::sync_channel::<TickRequest>(1);
@@ -92,6 +97,12 @@ impl SimWorker {
                     let started = Instant::now();
                     tools.copy_controls_from(&request.controls);
                     tools.message = None;
+                    for &index in &request.reward_toggles { machines.toggle_reward(index); }
+                    let progression = machines.progression().clone();
+                    tools.sync_campaign(
+                        machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
+                        progression.shovel_capacity_voxels, progression.dynamite_energy,
+                    );
                     world.advance_flights();
                     tools.apply(
                         &mut world,
@@ -136,6 +147,9 @@ impl SimWorker {
                             sim.step_with_obstacles(&mut world, &request.collision_shapes);
                             machines.tick(&mut world);
                         }
+                        if let Some(strike) = meteors.step(&mut world, 1.0 / SIM_HZ).last() {
+                            tools.message = Some(crate::meteors::strike_message(strike));
+                        }
                         world.step_debris(1.0 / SIM_HZ);
                         step_body(
                             &mut world,
@@ -146,6 +160,11 @@ impl SimWorker {
                             1.0 / SIM_HZ,
                         );
                     }
+                    let progression = machines.progression().clone();
+                    tools.sync_campaign(
+                        machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
+                        progression.shovel_capacity_voxels, progression.dynamite_energy,
+                    );
                     world.protect_simulation(sim.active_chunks());
                     world.stream_visible(&[], request.focus);
                     let updates = world.drain_simulation_updates();
@@ -153,6 +172,7 @@ impl SimWorker {
                         updates,
                         machines: machines.clone(),
                         tools: tools.clone(),
+                        meteors: meteors.clone(),
                         stats: sim.stats,
                         active: sim.active_chunks().to_vec(),
                         flights: world.flights().to_vec(),
@@ -254,6 +274,7 @@ mod tests {
             paused,
             ship_fraction: None,
             send_rocket: false,
+            reward_toggles: Vec::new(),
             budget: None,
         }
     }
@@ -285,6 +306,7 @@ mod tests {
             sim,
             machines,
             Toolbelt::new(),
+            MeteorSystem::quiet(),
             0,
         )
         .unwrap();
@@ -315,7 +337,7 @@ mod tests {
             let sim = GranularSim::new(&world);
             let machines = MachineSystem::new(world.materials()).unwrap();
             let mut worker = SimWorker::new(
-                world.simulation_snapshot(), sim, machines, Toolbelt::new(), 0,
+                world.simulation_snapshot(), sim, machines, Toolbelt::new(), MeteorSystem::quiet(), 0,
             ).unwrap();
             for _ in 0..vi_sim::SLEEP_TICKS * 3 {
                 let mut far = request(p.as_vec3() + Vec3::X * 1024.0, false);
@@ -505,6 +527,7 @@ mod tests {
             GranularSim::new(&world),
             machines,
             Toolbelt::new(),
+            MeteorSystem::quiet(),
             0,
         )
         .unwrap();

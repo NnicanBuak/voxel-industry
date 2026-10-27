@@ -9,6 +9,7 @@ mod game;
 mod graphics;
 mod headless;
 mod hud;
+mod meteors;
 mod moon_step;
 mod player_model;
 mod scenarios;

@@ -1176,8 +1176,7 @@ fn smooth_voxel_normal(p: vec3f, fallback: vec3f) -> vec3f {
     // One call site in a loop: each smooth_field_at call inlines both occupancy filters.
     var samples: array<f32, 6>;
     for (var k = 0; k < 6; k++) {
-        var offset = vec3f(0.0);
-        offset[k / 2] = select(h, -h, (k & 1) == 1);
+        let offset = select(vec3f(0.0), vec3f(select(h, -h, (k & 1) == 1)), axis_mask(u32(k / 2)));
         samples[k] = smooth_field_at(p + offset, true);
     }
     let g = vec3f(samples[0] - samples[1], samples[2] - samples[3], samples[4] - samples[5]);
@@ -1527,6 +1526,12 @@ fn aces(x: vec3f) -> vec3f {
 fn vertex_ao(side1: f32, side2: f32, corner: f32) -> f32 {
     if (side1 > 0.5 && side2 > 0.5) { return 0.0; }
     return (3.0 - side1 - side2 - corner) / 3.0;
+}
+
+// Per-component flags selecting `axis`. Replaces `v[axis] = x`: FXC (the DX12 compiler)
+// rejects writes to a vector component through a dynamic index.
+fn axis_mask(axis: u32) -> vec3<bool> {
+    return vec3<bool>(axis == 0u, axis == 1u, axis == 2u);
 }
 
 fn axis_vec(axis: i32) -> vec3i {

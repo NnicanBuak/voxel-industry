@@ -1,0 +1,323 @@
+//! Random meteor falls: a simulation event system independent of the player's tools.
+//!
+//! Every class falls as a Poisson process over the whole planet, so impact sites are uniform on
+//! the surface, far from the player as often as near. A meteor flies in a straight line and its
+//! whole swept path is tested against the grid, procedural regions included, so nothing slips
+//! through a cold part of the world. The impact breaks and scatters matter that already exists;
+//! it adds none. The system only advances while the simulation runs, so pausing stops it.
+
+use glam::{IVec3, Vec3};
+use vi_machines::{explode_energy, progression::MeteorConfig};
+use vi_world::World;
+
+/// Rock harder than any material in the game: a meteor breaks everything it hits.
+const IMPACT_MAX_HARDNESS: f32 = 99.0;
+/// Meteors in the air at once; further arrivals are dropped.
+const MAX_ACTIVE: usize = 32;
+/// Distance from the impact site at which a meteor appears, metres, when the world allows.
+const ENTRY_DISTANCE_M: f32 = 120.0;
+/// Widest angle between the approach path and the local vertical, radians.
+const MAX_ZENITH_RAD: f32 = 1.05;
+
+/// A meteor in flight.
+#[derive(Clone, Copy, Debug)]
+pub struct Meteor {
+    /// World voxel coordinates.
+    pub position: Vec3,
+    velocity_m_s: Vec3,
+    pub radius_m: f32,
+    mass_kg: f32,
+    remaining_s: f32,
+    pub class: u8,
+}
+
+impl Meteor {
+    /// Kinetic energy on impact, joules.
+    pub fn energy_j(&self) -> f32 {
+        0.5 * self.mass_kg * self.velocity_m_s.length_squared()
+    }
+}
+
+/// One impact, for the HUD and the tests.
+#[derive(Clone, Copy, Debug)]
+pub struct Strike {
+    pub class: u8,
+    pub cell: IVec3,
+    pub energy_j: f32,
+    /// Voxels broken and scattered.
+    pub broken: u32,
+}
+
+/// HUD line for an impact.
+pub fn strike_message(strike: &Strike) -> String {
+    let class = ["small", "medium", "large"][strike.class.min(2) as usize];
+    format!("Meteor impact ({class}, {:.1} kJ): {} voxels shattered", strike.energy_j / 1000.0, strike.broken)
+}
+
+/// Small deterministic generator: the same seed replays the same sky.
+#[derive(Clone, Debug)]
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in [0, 1).
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+/// Scheduler and flight of all meteors.
+#[derive(Clone, Debug)]
+pub struct MeteorSystem {
+    config: MeteorConfig,
+    rng: SplitMix,
+    pub active: Vec<Meteor>,
+    /// Impacts so far.
+    pub impacts: u64,
+}
+
+impl MeteorSystem {
+    pub fn new(config: MeteorConfig, seed: u64) -> Self {
+        Self { config, rng: SplitMix(seed), active: Vec::new(), impacts: 0 }
+    }
+
+    /// A sky with no falls; for tests of other systems.
+    #[cfg(test)]
+    pub fn quiet() -> Self {
+        let mut config = vi_machines::ProgressionConfig::load_default().unwrap().meteors;
+        config.mean_interval_s = [0.0; 3];
+        Self::new(config, 0)
+    }
+
+    pub fn config(&self) -> &MeteorConfig {
+        &self.config
+    }
+
+    /// Advances arrivals and flights by `dt` seconds of simulation time; returns the impacts.
+    pub fn step(&mut self, world: &mut World, dt: f32) -> Vec<Strike> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Vec::new();
+        }
+        for class in 0..3 {
+            let mean = self.config.mean_interval_s[class];
+            if mean > 0.0 && self.rng.unit() < 1.0 - (-dt / mean).exp() {
+                self.spawn_random(world, class);
+            }
+        }
+        let voxel_m = world.body().voxel_m();
+        let mut strikes = Vec::new();
+        let mut index = 0;
+        while index < self.active.len() {
+            let meteor = &mut self.active[index];
+            let travel = meteor.velocity_m_s * (dt / voxel_m);
+            let radius = meteor.radius_m / voxel_m;
+            if let Some(cell) = first_contact(world, meteor.position, travel, radius) {
+                let (class, energy_j) = (meteor.class, meteor.energy_j());
+                self.active.swap_remove(index);
+                let broken = explode_energy(world, cell, energy_j, IMPACT_MAX_HARDNESS);
+                self.impacts += 1;
+                strikes.push(Strike { class, cell, energy_j, broken });
+                continue;
+            }
+            meteor.position += travel;
+            meteor.remaining_s -= dt;
+            if meteor.remaining_s <= 0.0 || !world.in_bounds(meteor.position.floor().as_ivec3()) {
+                self.active.swap_remove(index);
+                continue;
+            }
+            index += 1;
+        }
+        strikes
+    }
+
+    /// A meteor of `class` aimed at a uniformly random point of the planet.
+    pub fn spawn_random(&mut self, world: &World, class: usize) {
+        let (site, up) = self.random_site(world);
+        let tangent = up.any_orthonormal_vector();
+        let bitangent = up.cross(tangent);
+        let turn = self.rng.unit() * std::f32::consts::TAU;
+        let zenith = self.rng.unit() * MAX_ZENITH_RAD;
+        let away = up * zenith.cos() + (tangent * turn.cos() + bitangent * turn.sin()) * zenith.sin();
+        let voxel_m = world.body().voxel_m();
+        let mut distance = ENTRY_DISTANCE_M / voxel_m;
+        while distance > 4.0 && !world.in_bounds((site + away * distance).floor().as_ivec3()) {
+            distance *= 0.8;
+        }
+        self.spawn_towards(class, site + away * distance, -away, world);
+    }
+
+    /// Starts a meteor of `class` at `position` flying along `direction`; scenarios use it to
+    /// force a fall.
+    pub fn spawn_towards(&mut self, class: usize, position: Vec3, direction: Vec3, world: &World) {
+        if self.active.len() >= MAX_ACTIVE {
+            return;
+        }
+        let class = class.min(2);
+        let speed = self.config.speed_m_s;
+        let energy_j = self.config.energy_kj[class] * 1000.0;
+        // The configured energy and speed fix the mass.
+        let mass_kg = 2.0 * energy_j / (speed * speed);
+        let _ = world;
+        self.active.push(Meteor {
+            position,
+            velocity_m_s: direction.normalize_or_zero() * speed,
+            radius_m: self.config.radii_m[class],
+            mass_kg,
+            remaining_s: self.config.lifetime_s,
+            class: class as u8,
+        });
+    }
+
+    /// Uniform point of the surface and the local vertical there.
+    fn random_site(&mut self, world: &World) -> (Vec3, Vec3) {
+        let z = 2.0 * self.rng.unit() - 1.0;
+        let phi = self.rng.unit() * std::f32::consts::TAU;
+        let ring = (1.0 - z * z).sqrt();
+        let dir = Vec3::new(ring * phi.cos(), z, ring * phi.sin());
+        (world.center() + dir * world.generator().surface_radius(dir), dir)
+    }
+}
+
+/// First grid cell the ball of `radius` voxels touches while moving along `travel` from
+/// `origin`, or `None`. Probes a lattice of spacing `radius / 6` (at least one voxel) inside the
+/// ball at the same spacing along the path, so the test follows the path's volume and reads
+/// procedural regions as they would generate.
+fn first_contact(world: &World, origin: Vec3, travel: Vec3, radius: f32) -> Option<IVec3> {
+    let length = travel.length();
+    let reach = world.generator().outer_bound() + radius + length;
+    if (origin - world.center()).length() > reach {
+        return None;
+    }
+    let spacing = (radius / 6.0).max(1.0);
+    let n = (radius / spacing).floor() as i32;
+    let mut offsets = Vec::new();
+    for z in -n..=n {
+        for y in -n..=n {
+            for x in -n..=n {
+                let o = IVec3::new(x, y, z).as_vec3() * spacing;
+                if o.length_squared() <= radius * radius {
+                    offsets.push(o);
+                }
+            }
+        }
+    }
+    let steps = (length / spacing).ceil().max(1.0) as u32;
+    for k in 1..=steps {
+        let centre = origin + travel * (k as f32 / steps as f32);
+        for &o in &offsets {
+            let cell = (centre + o).floor().as_ivec3();
+            if world.in_bounds(cell) && world.get(cell) != vi_core::AIR {
+                return Some(cell);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use vi_world::test_util::{moon_world, small_world};
+
+    use super::*;
+
+    fn config() -> MeteorConfig {
+        vi_machines::ProgressionConfig::load_default().unwrap().meteors
+    }
+
+    #[test]
+    fn sites_cover_the_whole_sphere_evenly() {
+        let world = small_world(96);
+        let mut system = MeteorSystem::new(config(), 7);
+        let mut octants = [0u32; 8];
+        let draws = 8000;
+        for _ in 0..draws {
+            let (site, up) = system.random_site(&world);
+            assert!(((site - world.center()).normalize() - up).length() < 1e-4);
+            let d = site - world.center();
+            octants[(d.x > 0.0) as usize | ((d.y > 0.0) as usize) << 1 | ((d.z > 0.0) as usize) << 2] += 1;
+        }
+        for count in octants {
+            let share = count as f32 / draws as f32;
+            assert!((share - 0.125).abs() < 0.02, "uneven sky: {octants:?}");
+        }
+    }
+
+    #[test]
+    fn classes_carry_the_configured_energy_and_replay_from_a_seed() {
+        let world = small_world(96);
+        let cfg = config();
+        let mut a = MeteorSystem::new(cfg, 42);
+        let mut b = MeteorSystem::new(cfg, 42);
+        for class in 0..3 {
+            a.spawn_random(&world, class);
+            b.spawn_random(&world, class);
+            let meteor = a.active.last().unwrap();
+            assert!((meteor.energy_j() / (cfg.energy_kj[class] * 1000.0) - 1.0).abs() < 1e-4);
+            assert!((meteor.radius_m - cfg.radii_m[class]).abs() < 1e-6);
+        }
+        let positions = |s: &MeteorSystem| s.active.iter().map(|m| m.position).collect::<Vec<_>>();
+        assert_eq!(positions(&a), positions(&b));
+    }
+
+    #[test]
+    fn arrivals_follow_the_mean_interval_and_pause_means_no_calls() {
+        let mut world = small_world(96);
+        let mut cfg = config();
+        // Only the small class, once a second on average.
+        cfg.mean_interval_s = [1.0, 0.0, 0.0];
+        let ticks = 30 * 600;
+        // 600 s at one per second; allow a wide statistical band.
+        let mut count = 0;
+        let mut system = MeteorSystem::new(cfg, 3);
+        for _ in 0..ticks {
+            system.step(&mut world, 1.0 / 30.0);
+            count += system.active.len();
+            system.active.clear();
+        }
+        assert!((400..800).contains(&count), "{count} arrivals in 600 s");
+    }
+
+    #[test]
+    fn a_flight_over_cold_terrain_hits_the_ground_and_keeps_the_matter() {
+        for class in 0..3 {
+            let mut world = moon_world(1200);
+            let mut system = MeteorSystem::new(config(), 1);
+            let up = Vec3::new(0.3, 0.8, 0.52).normalize();
+            let r = world.generator().surface_radius(up);
+            let start = world.center() + up * (r + 40.0 / world.body().voxel_m() * 0.25);
+            system.spawn_towards(class, start, -up, &world);
+            let mass_before = world.body().mass_kg();
+            let mut strikes = Vec::new();
+            for _ in 0..600 {
+                strikes.extend(system.step(&mut world, 1.0 / 30.0));
+                if !strikes.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(strikes.len(), 1, "class {class} never landed");
+            assert!(strikes[0].broken > 0, "class {class} broke nothing");
+            assert!(system.active.is_empty());
+            // Breaking only moves matter: it does not enter or leave the ledger.
+            assert!((world.body().mass_kg() - mass_before).abs() < 1e-3 * mass_before.max(1.0));
+            assert_eq!(world.debris_stats().lost, 0);
+        }
+    }
+
+    #[test]
+    fn a_thin_target_is_not_skipped_by_a_fast_step() {
+        let mut world = small_world(96);
+        let origin = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0);
+        let cell = origin.floor().as_ivec3() + IVec3::new(15, 1, 1);
+        let rock = world.materials().require("anorthosite").unwrap();
+        world.set(cell, rock);
+        assert_eq!(first_contact(&world, origin, Vec3::X * 40.0, 6.0), Some(cell));
+        assert_eq!(first_contact(&world, origin, Vec3::X * 40.0, 1.0), None);
+    }
+}

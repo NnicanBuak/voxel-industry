@@ -4,16 +4,18 @@ use std::time::Instant;
 
 use anyhow::Result;
 use glam::{IVec3, Quat, Vec3};
+use serde::Deserialize;
 use vi_core::{MaterialId, MaterialRegistry, MaterialState, AIR};
 use vi_moon::{Cargo, GravityGenerator, MassProfile};
 use vi_world::{voxel_index, BrickView, World};
 
 use crate::mining::fracture_with_impulse;
 use crate::placement::{dominant_axis, ray_box_entry};
+use crate::progression::{CampaignProgress, ProgressionConfig};
 
 mod rocket;
 
-pub use rocket::{RocketPhase, RocketStatus, FLIGHT_S, PAD_RADIUS_M, ROCKET_HALF_M, ROCKET_HEIGHT_M};
+pub use rocket::{QuotaRequirement, RocketPhase, RocketStatus, FLIGHT_S, PAD_RADIUS_M, ROCKET_HALF_M, ROCKET_HEIGHT_M};
 
 /// Edge of one building block, metres. Every building is one such block (an elevator is a
 /// column of them) in its own grid, independent of the planet's voxel grid.
@@ -97,7 +99,7 @@ pub const GENERATOR_RADIUS_M: f32 = 24.0;
 /// Pull at the heart of a generator's field, m/s²: the moon's original surface gravity.
 pub const GENERATOR_STRENGTH: f32 = 1.62;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
 pub enum MachineKind {
     /// Bores a square shaft under itself, shattering rock and sucking up the loose matter;
     /// lays it out through its front face onto the block in front, and stops when that is full.
@@ -714,6 +716,8 @@ struct Machine {
     last_served: u64,
     /// Part of the launch site: the player cannot remove it.
     fixed: bool,
+    /// Credits actually paid by the player; scenario and launch-site objects stay at zero.
+    paid_cost: f64,
 }
 
 /// Ownership follows the world's 8³ bricks. Solid interiors use one owner id per brick;
@@ -817,6 +821,8 @@ impl DrillBore {
 pub enum PlaceError {
     OutOfWorld,
     Overlap,
+    Locked,
+    InsufficientCredits,
 }
 
 /// Per-voxel rates derived from the metric constants and the voxel size.
@@ -871,6 +877,9 @@ pub struct MachineSystem {
     generator_revision: u64,
     /// Credits from sold material.
     pub credits: f64,
+    progression: ProgressionConfig,
+    campaign: CampaignProgress,
+    quota_materials: Vec<(u32, MaterialId, u32)>,
     pub stats: MachineStats,
 }
 
@@ -916,6 +925,12 @@ impl MachineSystem {
     pub fn new(materials: &MaterialRegistry) -> Result<Self> {
         let voxel_size_m = vi_core::units::WORLD_VOXEL_SIZE_M;
         let voxel_volume = voxel_size_m.powi(3);
+        let progression = ProgressionConfig::load_default()?;
+        let quota_materials = progression.quotas.iter().filter_map(|rule| {
+            materials.id(&rule.material).map(|material| (rule.starts_at, material, rule.initial_voxels))
+        }).collect();
+        let mut campaign = CampaignProgress::default();
+        campaign.refresh_offers(1);
         Ok(Self {
             palette: Palette {
                 frame: materials.require("machine_frame")?,
@@ -945,7 +960,10 @@ impl MachineSystem {
             next_id: 1,
             tick: 0,
             generator_revision: 0,
-            credits: 0.0,
+            credits: 100.0,
+            progression,
+            campaign,
+            quota_materials,
             stats: MachineStats::default(),
         })
     }
@@ -1365,6 +1383,60 @@ impl MachineSystem {
         self.place_as(world, placement, false)
     }
 
+    /// Places one player building and charges its configured price only after placement succeeds.
+    pub fn place_paid(&mut self, world: &mut World, placement: Placement) -> Result<u32, PlaceError> {
+        if !self.campaign.unlocked(placement.kind) { return Err(PlaceError::Locked); }
+        let price = self.placement_price(&placement);
+        if self.credits + f64::EPSILON < price { return Err(PlaceError::InsufficientCredits); }
+        let id = self.place(world, placement)?;
+        if let Some(machine) = self.machines.iter_mut().find(|machine| machine.id == id) {
+            machine.paid_cost = price;
+        }
+        self.credits -= price;
+        Ok(id)
+    }
+
+    fn placement_price(&self, placement: &Placement) -> f64 {
+        let Some(price) = self.progression.building_price(placement.kind) else { return f64::INFINITY };
+        if placement.kind == MachineKind::Elevator { price * column_blocks(placement) as f64 } else { price }
+    }
+
+    /// Total configured cost of a proposed line, regardless of placement validity.
+    pub fn line_cost(&self, spec: &LineSpec) -> f64 {
+        self.line_placements(spec).iter().map(|placement| self.placement_price(placement)).sum()
+    }
+
+    /// Scenario and test helper: every building unlocked and credits to spare.
+    pub fn grant_everything(&mut self) {
+        self.campaign.buildings.extend(MachineKind::ALL);
+        self.credits = self.credits.max(1.0e9);
+    }
+
+    pub fn building_unlocked(&self, kind: MachineKind) -> bool {
+        self.campaign.unlocked(kind)
+    }
+
+    pub fn campaign(&self) -> &CampaignProgress { &self.campaign }
+
+    /// Selects or deselects a reward card in the current rocket offer set.
+    pub fn toggle_reward(&mut self, index: usize) -> bool {
+        if !self.order_open() { return false; }
+        self.campaign.toggle_offer(index)
+    }
+
+    /// The order is fixed once the rocket starts closing; it can be changed while loading and
+    /// right after a return, when the next quota's cards are already on offer.
+    pub fn order_open(&self) -> bool {
+        self.machines.iter().all(|m| match &m.state {
+            State::Rocket(rocket) => matches!(rocket.phase, RocketPhase::Loading | RocketPhase::Opening),
+            _ => true,
+        })
+    }
+
+    pub fn reward_choices_complete(&self) -> bool { self.campaign.choices_complete() }
+
+    pub fn progression(&self) -> &ProgressionConfig { &self.progression }
+
     /// [`Self::place`]; a `fixed` building cannot be removed.
     fn place_as(&mut self, world: &mut World, placement: Placement, fixed: bool) -> Result<u32, PlaceError> {
         let layout = self.layout(&placement);
@@ -1427,6 +1499,7 @@ impl MachineSystem {
             state,
             last_served: self.tick,
             fixed,
+            paid_cost: 0.0,
         });
         self.refresh_walls(world, placement.origin);
         Ok(id)
@@ -1539,6 +1612,23 @@ impl MachineSystem {
         (built, refused)
     }
 
+    /// Player building route: locked kinds are rejected and each successful block is charged.
+    /// A line stops when the next valid placement cannot be paid for.
+    pub fn place_line_paid(&mut self, world: &mut World, spec: &LineSpec) -> (Vec<u32>, Option<PlaceError>) {
+        let mut built = Vec::new();
+        let mut refused = None;
+        for placement in self.line_placements(spec) {
+            match self.place_paid(world, placement) {
+                Ok(id) => built.push(id),
+                Err(error) => {
+                    refused.get_or_insert(error);
+                    if error == PlaceError::InsufficientCredits || error == PlaceError::Locked { break; }
+                }
+            }
+        }
+        (built, refused)
+    }
+
     /// Removes the machine owning `cell`. Buffered material is lost; matter resting on a belt
     /// stays and falls.
     pub fn remove_at(&mut self, world: &mut World, cell: IVec3) -> bool {
@@ -1604,6 +1694,7 @@ impl MachineSystem {
             return false;
         }
         let machine = self.machines.remove(index);
+        self.credits += machine.paid_cost;
         if machine.placement.kind == MachineKind::GravityGenerator {
             self.generator_revision += 1;
         }
@@ -1911,7 +2002,8 @@ impl MachineSystem {
                 )
             }
             (State::Rocket(rocket), _) => {
-                let status = rocket.status(Xform::new(&m.placement, v), self.tick);
+                let requirements = self.current_quota_requirements();
+                let status = rocket.status(Xform::new(&m.placement, v), self.tick, self.campaign.quota, &requirements, &self.campaign.offers, &self.campaign.selected_offers);
                 match status.phase {
                     RocketPhase::Loading => format!(
                         "{name}: loading {:.0} / {:.0} kg, worth {:.0} cr",
@@ -1949,20 +2041,47 @@ impl MachineSystem {
         out
     }
 
+    fn current_quota_requirements(&self) -> BTreeMap<MaterialId, u32> {
+        self.quota_materials.iter().filter(|(starts_at, _, _)| self.campaign.quota >= *starts_at).map(|&(starts_at, material, initial)| {
+            let exponent = self.campaign.quota.saturating_sub(starts_at).min(i32::MAX as u32) as i32;
+            let voxels = (initial as f64 * self.progression.quota_growth.powi(exponent)).ceil().clamp(0.0, u32::MAX as f64) as u32;
+            (material, voxels)
+        }).collect()
+    }
+
     /// The first rocket's state, for the HUD.
     pub fn rocket(&self) -> Option<RocketStatus> {
+        let requirements = self.current_quota_requirements();
         self.machines.iter().find_map(|m| match &m.state {
-            State::Rocket(rocket) => Some(rocket.status(Xform::new(&m.placement, self.rates.voxel_m), self.tick)),
+            State::Rocket(rocket) => {
+                let mut status = rocket.status(
+                    Xform::new(&m.placement, self.rates.voxel_m), self.tick, self.campaign.quota, &requirements,
+                    &self.campaign.offers, &self.campaign.selected_offers,
+                );
+                status.offer_labels = self.campaign.offers.iter().map(|&reward| self.campaign.reward_label(reward, &[])).collect();
+                let mut earlier = Vec::new();
+                for &index in &self.campaign.selected_offers {
+                    if let Some(&reward) = self.campaign.offers.get(index) {
+                        status.selection_preview.push(self.campaign.reward_label(reward, &earlier));
+                        earlier.push(index);
+                    }
+                }
+                Some(status)
+            }
             _ => None,
         })
     }
 
-    /// Overrides the quota of every rocket, kg; a test and debugging aid.
-    pub fn set_rocket_quota(&mut self, kg: f64) {
-        for m in &mut self.machines {
-            if let State::Rocket(rocket) = &mut m.state {
-                rocket.set_quota(kg);
-            }
+    /// Whether the voxel under the crosshair belongs to the rocket hull.
+    pub fn is_rocket_cell(&self, cell: IVec3) -> bool {
+        let Some(&id) = self.occupied.get(&cell) else { return false };
+        self.machines.iter().any(|machine| machine.id == id && matches!(&machine.state, State::Rocket(_)))
+    }
+
+    /// Sets the first-quota size of every required resource, voxels; a test and debugging aid.
+    pub fn set_quota_voxels(&mut self, voxels: u32) {
+        for rule in &mut self.quota_materials {
+            rule.2 = voxels;
         }
     }
 
@@ -2101,6 +2220,8 @@ impl MachineSystem {
         let mut deliveries: Vec<(usize, MaterialId)> = Vec::new();
         let hull_material = self.palette.hull;
         let mut earned = 0.0;
+        let quota_requirements = self.current_quota_requirements();
+        let mut quota_returned = false;
         // Casing walls of finished bore layers, stamped after the pass (ownership is read
         // during it).
         let mut casings: Vec<(usize, Vec<IVec3>)> = Vec::new();
@@ -2392,6 +2513,7 @@ impl MachineSystem {
                 }
                 (State::Rocket(rocket), Function::Rocket(layout)) => {
                     let id = machine.id;
+                    let flights_before = rocket.flights;
                     earned += rocket.step(
                         layout,
                         world,
@@ -2399,14 +2521,23 @@ impl MachineSystem {
                         rates.voxel_m,
                         hull_material,
                         machine.placement.origin,
+                        &quota_requirements,
+                        &self.campaign.offers,
+                        &self.campaign.selected_offers,
                         |c| occupied.get(&c) == Some(&id),
                         &mut scratch,
                     );
+                    quota_returned |= rocket.flights > flights_before;
                 }
                 _ => {}
             }
         }
         self.credits += earned;
+        if quota_returned {
+            let next_quota = self.campaign.quota.saturating_add(1);
+            self.campaign.grant_selected();
+            self.campaign.refresh_offers(next_quota);
+        }
         for (j, m) in deliveries {
             if let State::Elevator { feed, .. } = &mut self.machines[j].state {
                 feed.push_back(m);

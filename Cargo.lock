@@ -2723,6 +2723,8 @@ dependencies = [
  "anyhow",
  "glam",
  "rayon",
+ "ron",
+ "serde",
  "vi_core",
  "vi_moon",
  "vi_sim",

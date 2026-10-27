@@ -5,17 +5,21 @@ use glam::{Vec2, Vec3};
 use vi_core::config::WorldConfig;
 use vi_core::{FootPressure, MaterialRegistry};
 use vi_machines::{basis_rotation, MachineBudget, MachineSystem};
-use vi_physics::{Player, PlayerConfig, PlayerInput};
+use vi_physics::{Jetpack, Player, PlayerConfig, PlayerInput};
 use vi_render::{Camera, GraphicsBackend, ObjectInstance, PreviewBox, SceneParams};
 use vi_sim::{GranularSim, SimBudget};
 use vi_world::{raycast, raycast_where, RayHit, World};
 
+use crate::meteors::MeteorSystem;
 use crate::moon_step::{ship_fraction, step_body};
 use crate::player_model::{ModelPose, PlayerModel};
 use crate::scene::{top_solid_radius, SkyLayout, Spawn};
 use crate::sim_worker::{configure_simulation_area, SimWorker, TickRequest};
-use crate::tool_model::{HeldTool, ToolPalette};
+use crate::tool_model::{self, Basis, HeldTool, ToolPalette};
 use crate::tools::{Tool, ToolInput, Toolbelt};
+
+/// Seed of the meteor sky; the same seed replays the same falls.
+const METEOR_SEED: u64 = 0x4D45_5445_4F52;
 
 /// Granular simulation and machine rate, ticks per second.
 pub const SIM_HZ: f32 = 30.0;
@@ -254,6 +258,8 @@ pub struct Game {
     pub paused: bool,
     /// Fixed camera for scripted captures; `None` follows the player.
     pub camera_override: Option<Camera>,
+    /// Tool models drawn free-standing for captures: frame and what is held.
+    pub showcase: Vec<(Basis, HeldTool)>,
     /// Seconds since start.
     pub time: f32,
     /// Simulation ticks executed since start; the HUD derives TPS from its growth.
@@ -277,6 +283,10 @@ pub struct Game {
     debug_ship_pending: Option<f64>,
     /// The rocket is to launch on the next worker tick (debug key).
     debug_send_rocket: bool,
+    reward_toggles_pending: Vec<usize>,
+    pub rocket_menu_open: bool,
+    /// Random meteor falls; advances with the simulation.
+    pub meteors: MeteorSystem,
     pub background_tick_ms: f32,
     pub background_ticks: u64,
 }
@@ -301,7 +311,12 @@ impl Game {
         let player = Player::new(spawn.feet, spawn.frame.north, player_config);
         let sim = GranularSim::new(&world);
         let machines = MachineSystem::new(&materials)?;
-        let tools = Toolbelt::new();
+        let mut tools = Toolbelt::new();
+        let progression = machines.progression().clone();
+        tools.sync_campaign(
+            machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
+            progression.shovel_capacity_voxels, progression.dynamite_energy,
+        );
         let player_model = PlayerModel::new(&materials);
         let tool_palette = ToolPalette::new(&materials);
         Ok(Self {
@@ -321,6 +336,7 @@ impl Game {
             target: None,
             paused: false,
             camera_override: None,
+            showcase: Vec::new(),
             time: 0.0,
             tick_count: 0,
             physics_acc: 0.0,
@@ -335,6 +351,9 @@ impl Game {
             background_grains: 0,
             debug_ship_pending: None,
             debug_send_rocket: false,
+            reward_toggles_pending: Vec::new(),
+            rocket_menu_open: false,
+            meteors: MeteorSystem::new(progression.meteors, METEOR_SEED),
             background_tick_ms: 0.0,
             background_ticks: 0,
         })
@@ -385,6 +404,7 @@ impl Game {
     /// Advances physics and simulation by a frame of `dt` seconds.
     pub fn update(&mut self, dt: f32, input: &FrameInput) -> Result<()> {
         self.poll_simulation()?;
+        self.player.jetpack = self.jetpack();
         let dt = dt.min(0.1);
         if !self.player.noclip {
             let pad = Vec3::splat(vi_core::units::VOXELS_PER_METRE * 0.7);
@@ -443,6 +463,7 @@ impl Game {
 
         let sim_dt = 1.0 / SIM_HZ;
         self.sim_acc += dt;
+        let anchor = self.tool_anchor();
         if let Some(worker) = &mut self.worker {
             if self.sim_acc >= sim_dt && !worker.busy() {
                 let collision_shapes = self.player.collision_shapes(&self.world);
@@ -455,6 +476,7 @@ impl Game {
                         secondary: input.secondary,
                         primary_pressed: self.primary_latched,
                         secondary_pressed: self.secondary_latched,
+                        anchor,
                     },
                     target: self.target,
                     eye: self.player.eye(&self.world),
@@ -470,6 +492,7 @@ impl Game {
                     paused: self.paused,
                     ship_fraction: self.debug_ship_pending.take(),
                     send_rocket: std::mem::take(&mut self.debug_send_rocket),
+                    reward_toggles: std::mem::take(&mut self.reward_toggles_pending),
                     budget: self.sim_budget,
                 };
                 worker.submit(request)?;
@@ -493,6 +516,7 @@ impl Game {
                 secondary: input.secondary,
                 primary_pressed: self.primary_latched,
                 secondary_pressed: self.secondary_latched,
+                anchor: self.tool_anchor(),
             };
             self.primary_latched = false;
             self.secondary_latched = false;
@@ -520,6 +544,7 @@ impl Game {
                 sim,
                 self.machines.clone(),
                 self.tools.clone(),
+                self.meteors.clone(),
                 self.generator_revision,
             )?);
             self.world.drain_wake_bricks();
@@ -543,6 +568,7 @@ impl Game {
             let controls = self.tools.clone();
             self.tools = result.tools;
             self.tools.copy_controls_from(&controls);
+            self.meteors = result.meteors;
             self.sim.stats = result.stats;
             self.background_active = result.active;
             self.background_tick_ms = result.tick_ms;
@@ -568,6 +594,7 @@ impl Game {
     /// itself (gravity sources, cargo mass, rotation).
     pub fn tick(&mut self, tool_input: ToolInput) {
         self.tick_count += 1;
+        for index in self.reward_toggles_pending.drain(..) { self.machines.toggle_reward(index); }
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);
         self.world.advance_flights();
@@ -613,6 +640,9 @@ impl Game {
                     .step_with_obstacles(&mut self.world, &collision_shapes);
                 self.machines.tick(&mut self.world);
             }
+            if let Some(strike) = self.meteors.step(&mut self.world, dt).last() {
+                self.tools.message = Some(crate::meteors::strike_message(strike));
+            }
             self.world.step_debris(dt);
             step_body(
                 &mut self.world,
@@ -623,6 +653,11 @@ impl Game {
                 dt,
             );
         }
+        let progression = self.machines.progression().clone();
+        self.tools.sync_campaign(
+            self.machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
+            progression.shovel_capacity_voxels, progression.dynamite_energy,
+        );
     }
 
     /// Grains of debris in flight.
@@ -650,6 +685,27 @@ impl Game {
         } else {
             self.machines.send_rockets_off();
         }
+    }
+
+    pub fn queue_reward_toggle(&mut self, index: usize) {
+        self.reward_toggles_pending.push(index);
+    }
+
+    /// Toggles the contextual rocket panel if the crosshair is on its hull within three metres.
+    pub fn toggle_rocket_menu(&mut self) -> bool {
+        if self.rocket_menu_open {
+            self.rocket_menu_open = false;
+            return true;
+        }
+        let Some(hit) = self.target else { return false };
+        if !self.machines.is_rocket_cell(hit.cell) || hit.distance * vi_core::units::WORLD_VOXEL_SIZE_M > 3.0 {
+            return false;
+        }
+        self.rocket_menu_open = true;
+        self.primary_latched = false;
+        self.secondary_latched = false;
+        self.remove_latched = None;
+        true
     }
 
     /// Earth, the sun and their directions as the spinning moon sees them now.
@@ -771,6 +827,36 @@ impl Game {
         )
     }
 
+    /// The jetpack of the current level, `None` until its card has been taken.
+    fn jetpack(&self) -> Option<Jetpack> {
+        let level = self.machines.campaign().jetpack;
+        let spec = self.machines.progression().jetpack.get((level as usize).checked_sub(1)?)?;
+        Some(Jetpack { fill_s: spec.fill_s, lift_m_s2: spec.lift_m_s2, max_rise_m_s: spec.max_rise_m_s })
+    }
+
+    /// What the right hand holds, with the tool's level and the portion on a shovel blade.
+    fn held_tool(&self, swing: Option<f32>) -> HeldTool {
+        let tool = self.tools.tool;
+        HeldTool {
+            tool,
+            fill: self.tools.backpack_fill(),
+            working: self.arm_work > 0.5,
+            time: self.time,
+            swing,
+            level: self.tools.tool_level(tool),
+            payload: self.tools.shovel_payload().map(|(material, fill)| (u32::from(material), fill)),
+        }
+    }
+
+    /// Frame of the tool in the player's hand as the suit model shows it, which the simulation
+    /// uses for the tool's working point.
+    fn tool_anchor(&self) -> Option<Basis> {
+        let held = self.held_tool(self.tools.swing_phase(0.0));
+        let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held), backpack: self.tools.backpack_level() };
+        let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
+        Some(tool_model::held_basis(hand, held.tool, held.swing))
+    }
+
     /// Boxes for the object pass: building blocks, belt marks, elevator buckets, the player's suit
     /// and tool, and thrown dynamite.
     pub fn object_instances(&self) -> Vec<ObjectInstance> {
@@ -788,14 +874,8 @@ impl Game {
             .collect();
         // Scripted captures use their own camera, which is not inside the helmet.
         if self.graphics.player_model_visible && self.camera_override.is_none() {
-            let held = HeldTool {
-                tool: self.tools.tool,
-                fill: self.tools.backpack_fill(),
-                working: self.arm_work > 0.5,
-                time: self.time,
-                swing: self.tools.swing_phase(self.tick_alpha()),
-            };
-            let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
+            let held = self.held_tool(self.tools.swing_phase(self.tick_alpha()));
+            let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held), backpack: self.tools.backpack_level() };
             self.player_model.append(&mut objects, &self.player, &self.world, pose);
         }
         let eye = self.player.eye(&self.world);
@@ -804,7 +884,10 @@ impl Game {
             self.tool_palette.append_dig_marker(&mut objects, center, normal, radius);
         }
         self.tool_palette.append_dynamite(&mut objects, &self.tools.dynamites);
-        self.tool_palette.append_asteroids(&mut objects, &self.tools.asteroids);
+        for &(basis, held) in &self.showcase {
+            self.tool_palette.append_held(&mut objects, basis, held);
+        }
+        self.tool_palette.append_meteors(&mut objects, &self.meteors.active);
         objects
     }
 

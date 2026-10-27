@@ -1041,8 +1041,9 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     assert_eq!(world.get(body), hull);
     assert!(!machines.remove_at(&mut world, body));
     assert_eq!(machines.remove_in_box(&mut world, body - IVec3::splat(4), body + IVec3::splat(4)), 0);
+    assert_eq!(machines.credits, 100.0, "the game starts with 100 credits");
 
-    machines.set_rocket_quota(0.5);
+    machines.set_quota_voxels(9);
     let bay = bay_cell(origin);
     for dz in -1..=1 {
         for dx in -1..=1 {
@@ -1050,8 +1051,15 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
         }
     }
     machines.tick(&mut world);
+    // The cargo is complete but the order is not: two cards must be chosen first.
+    assert_eq!(machines.rocket().unwrap().phase, RocketPhase::Loading, "the rocket left without an order");
+    assert_eq!(machines.rocket().unwrap().requirements[0].loaded, 9);
+    assert_eq!(machines.campaign().offers.len(), 3);
+    assert!(machines.toggle_reward(0) && machines.toggle_reward(1));
+    assert!(!machines.toggle_reward(2), "a third card must not be selectable");
+    machines.tick(&mut world);
     let loaded = machines.rocket().unwrap();
-    assert_eq!(loaded.phase, RocketPhase::Closing, "quota aboard: the bays shut");
+    assert_eq!(loaded.phase, RocketPhase::Closing, "quota aboard and order placed: the bays shut");
     assert_eq!(machines.rocket_contents().get(&regolith), Some(&9));
     let voxel = (voxel_m() as f64).powi(3);
     assert!((loaded.loaded_kg / (9.0 * voxel * 1500.0) - 1.0).abs() < 1e-6);
@@ -1059,6 +1067,7 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     assert!((cargo - loaded.loaded_kg).abs() < 1e-9, "cargo on the pad still belongs to the moon");
     assert!(loaded.value > 0.0);
     let on_pad = machines.visuals(0.0).len();
+    assert!(!machines.toggle_reward(1), "the order is fixed once the rocket is closing");
 
     // Lift-off: the cargo leaves the moon and the hull leaves the grid; nothing is paid yet.
     let shipped = world.body().shipped_kg();
@@ -1068,10 +1077,13 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     assert!((world.body().shipped_kg() - shipped - loaded.loaded_kg).abs() < 1e-9);
     assert!(machines.cargo(world.materials()).is_empty());
     assert_eq!(world.get(body), AIR);
-    assert_eq!(machines.credits, 0.0);
+    assert_eq!(machines.credits, 100.0, "nothing is paid before the return");
+    assert_eq!(machines.campaign().quota, 1, "the next quota waits for the return");
+    let before = machines.campaign().clone();
     for _ in 0..(20.0 * 30.0) as usize {
         machines.tick(&mut world);
     }
+    assert_eq!(machines.campaign().shovel, before.shovel, "upgrades are not granted in flight");
     assert!(machines.visuals(0.0).len() < on_pad, "the rocket is out of sight mid-flight");
     assert!(machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, Quat::IDENTITY)).is_err(), "built over the landing spot");
 
@@ -1079,12 +1091,139 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     world.set(body, regolith);
     tick_until(&mut machines, &mut world, RocketPhase::Opening, (FLIGHT_S * 30.0) as usize);
     let landed = machines.rocket().unwrap();
-    assert!((machines.credits - loaded.value).abs() < 1e-9, "paid {} for cargo worth {}", machines.credits, loaded.value);
+    assert!((machines.credits - 100.0 - loaded.value).abs() < 1e-9, "paid {} for cargo worth {}", machines.credits, loaded.value);
     assert_eq!(landed.flights, 1);
-    assert!(landed.quota_kg > 0.5, "the next quota is larger");
+    assert_eq!(landed.quota, 2, "the next quota opens on return");
+    assert!(landed.selected_offers.is_empty(), "new cards start unselected");
     assert_eq!(world.get(body), hull);
     assert_eq!(machines.rocket_contents().get(&regolith), Some(&1));
     tick_until(&mut machines, &mut world, RocketPhase::Loading, 120);
+}
+
+#[test]
+fn quotas_follow_the_schedule_and_grow_by_a_quarter_per_trip() {
+    let world = small_world(96);
+    let materials = world.materials();
+    let cfg = crate::ProgressionConfig::load_default().unwrap();
+    let id = |name: &str| materials.id(name).unwrap();
+    let q1 = cfg.quota_for(1, materials);
+    assert_eq!(q1.len(), 1);
+    assert_eq!(q1[&id("regolith")], 1000);
+    assert_eq!(cfg.quota_for(2, materials)[&id("regolith")], 1250);
+    assert_eq!(cfg.quota_for(3, materials)[&id("regolith")], 1563, "round up");
+    assert_eq!(cfg.quota_for(4, materials)[&id("breccia_rubble")], 250);
+    assert_eq!(cfg.quota_for(5, materials)[&id("breccia_rubble")], 313);
+    for (quota, name) in [(7, "anorthosite_sand"), (10, "basalt_gravel"), (13, "ilmenite_sand"), (16, "olivine_sand"), (19, "iron_grit")] {
+        assert!(!cfg.quota_for(quota - 1, materials).contains_key(&id(name)), "{name} appears early");
+        assert_eq!(cfg.quota_for(quota, materials)[&id(name)], 250, "{name}");
+        assert!(cfg.quota_for(quota + 9, materials).contains_key(&id(name)), "earlier resources stay");
+    }
+    assert_eq!(cfg.quota_for(19, materials).len(), 7);
+    for quota in 1..40 {
+        assert!(!cfg.quota_for(quota, materials).contains_key(&id("cheese_crumbs")), "cheese in the quota");
+    }
+}
+
+#[test]
+fn cheese_is_accepted_without_limit_sold_and_never_counted_towards_the_quota() {
+    let mut world = moon_world(640);
+    let regolith = world.materials().require("regolith").unwrap();
+    let cheese = world.materials().require("cheese_crumbs").unwrap();
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO);
+    machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+    machines.set_quota_voxels(9);
+    let bay = bay_cell(origin);
+    for round in 0..4u32 {
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                world.set(bay + IVec3::new(dx, 0, dz), cheese);
+            }
+        }
+        machines.tick(&mut world);
+        assert_eq!(machines.rocket_contents().get(&cheese), Some(&(9 * (round + 1))), "cheese was refused");
+    }
+    machines.toggle_reward(0);
+    machines.toggle_reward(1);
+    machines.tick(&mut world);
+    let status = machines.rocket().unwrap();
+    assert_eq!(status.phase, RocketPhase::Loading, "cheese filled the regolith quota");
+    assert_eq!(status.requirements[0].loaded, 0);
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            world.set(bay + IVec3::new(dx, 0, dz), regolith);
+        }
+    }
+    machines.tick(&mut world);
+    let status = machines.rocket().unwrap();
+    assert_eq!(status.phase, RocketPhase::Closing);
+    let cheese_price = world.materials().get(cheese).price as f64;
+    assert!(status.value >= 36.0 * cheese_price, "cheese is sold with the cargo");
+}
+
+#[test]
+fn several_trips_pay_and_grant_once_and_cards_stay_fixed_within_a_quota() {
+    let mut world = moon_world(640);
+    let regolith = world.materials().require("regolith").unwrap();
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO);
+    machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+    machines.set_quota_voxels(9);
+    let bay = bay_cell(origin);
+    let mut credits = machines.credits;
+    for trip in 1..=3u32 {
+        assert_eq!(machines.campaign().quota, trip);
+        let offers = machines.campaign().offers.clone();
+        // Nothing reshuffles the cards while the quota stays open.
+        for _ in 0..5 {
+            machines.tick(&mut world);
+            assert_eq!(machines.campaign().offers, offers);
+        }
+        let before = machines.campaign().clone();
+        machines.toggle_reward(0);
+        machines.toggle_reward(1.min(offers.len() - 1));
+        let chosen: Vec<_> = machines.campaign().selected_offers.iter().map(|&i| offers[i]).collect();
+        for _ in 0..40 {
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    if world.get(bay + IVec3::new(dx, 0, dz)) == AIR {
+                        world.set(bay + IVec3::new(dx, 0, dz), regolith);
+                    }
+                }
+            }
+            machines.tick(&mut world);
+            if machines.rocket().unwrap().phase != RocketPhase::Loading {
+                break;
+            }
+        }
+        tick_until(&mut machines, &mut world, RocketPhase::Flight, 400);
+        tick_until(&mut machines, &mut world, RocketPhase::Opening, (FLIGHT_S * 30.0) as usize + 60);
+        assert_eq!(machines.rocket().unwrap().flights, trip);
+        assert_eq!(machines.campaign().quota, trip + 1);
+        assert!(machines.credits > credits, "the cargo was not paid for");
+        credits = machines.credits;
+        // Each chosen reward is applied exactly once.
+        let mut expected = before.clone();
+        for reward in chosen {
+            expected.grant(reward);
+        }
+        let now = machines.campaign();
+        assert_eq!(
+            (now.shovel, now.hammer, now.vacuum, now.drill, now.backpack, now.dynamite, now.jetpack),
+            (expected.shovel, expected.hammer, expected.vacuum, expected.drill, expected.backpack, expected.dynamite, expected.jetpack)
+        );
+        assert_eq!(now.buildings, expected.buildings);
+        tick_until(&mut machines, &mut world, RocketPhase::Loading, 120);
+        // The bay may still hold sand on the pad; only compare after the cargo is settled.
+        let quota = machines.campaign().quota;
+        let paid = machines.credits;
+        for _ in 0..2 {
+            machines.tick(&mut world);
+        }
+        assert_eq!(machines.campaign().quota, quota, "a quota advanced twice");
+        assert_eq!(machines.credits, paid, "payment repeated");
+        credits = machines.credits;
+    }
 }
 
 #[test]
@@ -1581,4 +1720,91 @@ fn launch_site_block_count() {
     let started = std::time::Instant::now();
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
     eprintln!("built {} machines in {:.2} s", machines.count(), started.elapsed().as_secs_f32());
+}
+
+#[test]
+fn closed_buildings_cannot_be_built_and_the_first_block_costs_ten() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    assert_eq!(machines.credits, 100.0);
+    assert!(machines.building_unlocked(MachineKind::Block));
+    for kind in [MachineKind::Conveyor, MachineKind::Elevator, MachineKind::Drill, MachineKind::FlyingDrill, MachineKind::GravityGenerator] {
+        assert!(!machines.building_unlocked(kind), "{kind:?} should start closed");
+        let result = machines.place_paid(&mut world, Placement::new(kind, origin, Quat::IDENTITY));
+        assert_eq!(result, Err(PlaceError::Locked), "{kind:?} was built while closed");
+    }
+    assert_eq!(machines.credits, 100.0, "a refused building must not cost anything");
+    assert_eq!(machines.count(), 0);
+    machines.place_paid(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).unwrap();
+    assert_eq!(machines.credits, 90.0);
+}
+
+#[test]
+fn building_prices_follow_the_config_and_a_line_is_priced_before_it_is_built() {
+    let world = small_world(640);
+    let mut machines = system(&world);
+    machines.grant_everything();
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let price = |kind: MachineKind| machines.line_cost(&row(kind, origin, Quat::IDENTITY, IVec3::X, 1));
+    assert_eq!(price(MachineKind::Block), 10.0);
+    assert_eq!(price(MachineKind::Conveyor), 50.0);
+    assert_eq!(price(MachineKind::Drill), 1000.0);
+    assert_eq!(price(MachineKind::FlyingDrill), 2500.0);
+    assert_eq!(price(MachineKind::GravityGenerator), 2000.0);
+    assert_eq!(machines.line_cost(&row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::X, 7)), 350.0);
+    let mut elevator = row(MachineKind::Elevator, origin, Quat::IDENTITY, IVec3::ZERO, 1);
+    elevator.height_m = 3.0;
+    assert_eq!(machines.line_cost(&elevator), 600.0, "100 per block of height: 6 blocks");
+}
+
+#[test]
+fn a_line_stops_when_money_runs_out_and_only_built_blocks_are_paid() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let spec = row(MachineKind::Block, origin, Quat::IDENTITY, IVec3::X, 14);
+    assert_eq!(machines.line_cost(&spec), 140.0);
+    let (built, refused) = machines.place_line_paid(&mut world, &spec);
+    assert_eq!(built.len(), 10, "100 credits buy ten blocks");
+    assert_eq!(refused, Some(PlaceError::InsufficientCredits));
+    assert_eq!(machines.credits, 0.0);
+    // Overlapping blocks are not paid for either.
+    let mut again = system(&world);
+    again.grant_everything();
+    again.credits = 100.0;
+    let first = again.place_paid(&mut world, Placement::new(MachineKind::Block, origin + Vec3::Z * vox(5.0), Quat::IDENTITY)).unwrap();
+    let overlapping = again.place_paid(&mut world, Placement::new(MachineKind::Block, origin + Vec3::Z * vox(5.0), Quat::IDENTITY));
+    assert_eq!(overlapping, Err(PlaceError::Overlap));
+    assert_eq!(again.credits, 90.0, "a refused placement was charged");
+    let _ = first;
+}
+
+#[test]
+fn demolishing_returns_what_was_paid_and_free_objects_return_nothing() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let paid_cell = origin + Vec3::new(vox(0.25), vox(0.25), vox(0.25));
+    machines.place_paid(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).unwrap();
+    assert_eq!(machines.credits, 90.0);
+    assert!(machines.remove_at(&mut world, paid_cell.floor().as_ivec3()));
+    assert_eq!(machines.credits, 100.0, "the full price comes back");
+    // A scenario block is free and gives nothing back; no money can be farmed from it.
+    let free_origin = origin + Vec3::X * vox(5.0);
+    machines.place(&mut world, Placement::new(MachineKind::Block, free_origin, Quat::IDENTITY)).unwrap();
+    assert_eq!(machines.credits, 100.0);
+    assert!(machines.remove_at(&mut world, (free_origin + Vec3::splat(vox(0.25))).floor().as_ivec3()));
+    assert_eq!(machines.credits, 100.0, "a free object paid out on removal");
+}
+
+#[test]
+fn the_launch_site_gives_no_money_and_cannot_be_removed() {
+    let mut world = moon_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO);
+    machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+    let pad_cell = (origin + Vec3::new(vox(3.95), -vox(0.1), 0.0)).floor().as_ivec3();
+    assert!(!machines.remove_at(&mut world, pad_cell));
+    assert_eq!(machines.credits, 100.0);
 }

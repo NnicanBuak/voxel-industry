@@ -10,7 +10,8 @@ use vi_core::MaterialRegistry;
 use vi_machines::MachineKind;
 use vi_render::ObjectInstance;
 
-use crate::tools::{Asteroid, Dynamite, Tool, ASTEROID_RADIUS_M};
+use crate::meteors::Meteor;
+use crate::tools::{Dynamite, Tool};
 
 /// Material slot of a model part, resolved through [`ToolPalette`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +26,8 @@ enum Paint {
     Stick,
     Paper,
     Spark,
+    /// The material carried on the blade.
+    Payload,
 }
 
 /// One box of a model, model voxels.
@@ -54,66 +57,185 @@ const HELD_PITCH: f32 = 0.08;
 
 const GRIP: Part = part([-1.0, -4.0, -1.0], [1.0, 0.0, 1.0], Paint::Trim);
 
-const DRILL: &[Part] = &[
-    GRIP,
-    part([-2.0, 0.0, -4.0], [2.0, 4.0, 5.0], Paint::Frame),
-    part([-1.5, 4.0, -3.0], [1.5, 5.0, 3.0], Paint::Dark),
-    part([-0.5, 5.0, -1.0], [0.5, 5.3, 0.0], Paint::Glow),
-    part([-1.5, 0.5, -6.0], [1.5, 3.5, -4.0], Paint::Accent),
-    part([-1.5, 0.5, 5.0], [1.5, 3.5, 7.0], Paint::Metal),
-    spinning([-0.5, 1.5, 7.0], [0.5, 2.5, 15.0], Paint::Metal),
-    spinning([-1.0, 1.3, 8.0], [1.0, 2.7, 9.0], Paint::Dark),
-    spinning([-0.7, 1.0, 10.5], [0.7, 3.0, 11.5], Paint::Dark),
-    spinning([-1.0, 1.3, 13.0], [1.0, 2.7, 14.0], Paint::Dark),
-];
+/// Tool levels run I..IV; anything outside is clamped.
+fn tier(level: u8) -> usize {
+    (level.clamp(1, 4) - 1) as usize
+}
 
-/// Vacuum gun; the fill window and the nozzle glow are added by [`append_held`].
-const VACUUM: &[Part] = &[
-    GRIP,
-    part([-2.5, 0.0, -5.0], [2.5, 5.0, 3.0], Paint::Light),
-    part([-0.5, 5.0, -3.0], [0.5, 6.0, 1.0], Paint::Trim),
-    part([-2.6, 0.4, -4.4], [2.6, 0.6, 2.4], Paint::Dark),
-    part([-1.5, 1.0, 3.0], [1.5, 4.0, 11.0], Paint::Dark),
-    part([-2.5, 0.0, 11.0], [2.5, 5.0, 13.0], Paint::Frame),
-];
+/// Drill: the body and the bit stay put, higher levels add reinforcement and modules.
+fn drill_parts(level: u8) -> Vec<Part> {
+    let mut parts = vec![
+        GRIP,
+        part([-2.0, 0.0, -4.0], [2.0, 4.0, 5.0], Paint::Frame),
+        part([-1.5, 4.0, -3.0], [1.5, 5.0, 3.0], Paint::Dark),
+        part([-0.5, 5.0, -1.0], [0.5, 5.3, 0.0], Paint::Glow),
+        part([-1.5, 0.5, -6.0], [1.5, 3.5, -4.0], Paint::Accent),
+        part([-1.5, 0.5, 5.0], [1.5, 3.5, 7.0], Paint::Metal),
+        spinning([-0.5, 1.5, 7.0], [0.5, 2.5, 15.0], Paint::Metal),
+        spinning([-1.0, 1.3, 8.0], [1.0, 2.7, 9.0], Paint::Dark),
+        spinning([-0.7, 1.0, 10.5], [0.7, 3.0, 11.5], Paint::Dark),
+        spinning([-1.0, 1.3, 13.0], [1.0, 2.7, 14.0], Paint::Dark),
+    ];
+    if level >= 2 {
+        parts.push(part([-2.4, 0.5, -2.0], [-2.0, 3.5, 3.5], Paint::Metal));
+        parts.push(part([2.0, 0.5, -2.0], [2.4, 3.5, 3.5], Paint::Metal));
+        parts.push(part([-1.0, 5.0, 1.0], [1.0, 5.6, 3.0], Paint::Metal));
+    }
+    if level >= 3 {
+        parts.push(part([-2.0, 0.2, 5.2], [2.0, 3.8, 6.2], Paint::Frame));
+        parts.push(part([-1.2, 1.0, -9.0], [1.2, 3.0, -6.0], Paint::Dark));
+    }
+    if level >= 4 {
+        parts.push(part([-1.0, 5.6, -3.0], [-0.6, 6.4, 0.5], Paint::Glow));
+        parts.push(part([0.6, 5.6, -3.0], [1.0, 6.4, 0.5], Paint::Glow));
+        parts.push(spinning([-0.4, 1.6, 15.0], [0.4, 2.4, 18.0], Paint::Metal));
+    }
+    parts
+}
+
+/// Mouth of the vacuum nozzle along the model's z axis, per level.
+const VACUUM_TIP_Z: [f32; 4] = [13.0, 13.0, 15.0, 17.0];
+/// Half width of the glowing mouth, per level.
+const VACUUM_MOUTH_HALF: [f32; 4] = [1.5, 1.5, 2.0, 2.4];
+
+/// Vacuum gun; the fill window and the nozzle glow are added by [`held_parts`]. Higher levels
+/// bolt on reservoirs and a longer, flared nozzle.
+fn vacuum_parts(level: u8) -> Vec<Part> {
+    let mut parts = vec![
+        GRIP,
+        part([-2.5, 0.0, -5.0], [2.5, 5.0, 3.0], Paint::Light),
+        part([-0.5, 5.0, -3.0], [0.5, 6.0, 1.0], Paint::Trim),
+        part([-2.6, 0.4, -4.4], [2.6, 0.6, 2.4], Paint::Dark),
+        part([-1.5, 1.0, 3.0], [1.5, 4.0, 11.0], Paint::Dark),
+        part([-2.5, 0.0, 11.0], [2.5, 5.0, 13.0], Paint::Frame),
+    ];
+    if level >= 2 {
+        parts.push(part([-4.6, 0.5, -4.0], [-2.5, 4.5, 1.0], Paint::Metal));
+        parts.push(part([-4.4, 4.5, -3.5], [-2.7, 5.0, 0.5], Paint::Accent));
+    }
+    if level >= 3 {
+        parts.push(part([-1.8, 6.0, -4.0], [1.8, 8.2, 1.5], Paint::Light));
+        parts.push(part([-1.9, 7.0, -3.0], [1.9, 7.4, 0.5], Paint::Accent));
+        parts.push(part([-2.0, 0.5, 13.0], [2.0, 4.5, 15.0], Paint::Frame));
+    }
+    if level >= 4 {
+        parts.push(part([-4.4, 0.5, 1.5], [-2.5, 4.0, 3.0], Paint::Metal));
+        parts.push(part([-3.0, -0.5, 15.0], [3.0, 5.5, 17.0], Paint::Dark));
+    }
+    parts
+}
 
 /// Upright hammer: the handle rises from the fist, the head's striking faces point
-/// forward/back along Z so the forward face swings down onto the rock.
-const HAMMER: &[Part] = &[
-    part([-0.65, -3.0, -0.65], [0.65, 1.0, 0.65], Paint::Trim),
-    part([-0.5, 1.0, -0.5], [0.5, 11.0, 0.5], Paint::Trim),
-    part([-1.0, -3.5, -1.0], [1.0, -2.5, 1.0], Paint::Dark),
-    part([-1.5, 11.0, -3.0], [1.5, 15.5, 3.0], Paint::Metal),
-    part([-1.0, 11.5, -3.3], [1.0, 15.0, -3.0], Paint::Dark),
-    part([-1.0, 11.5, 3.0], [1.0, 15.0, 3.3], Paint::Dark),
-];
+/// forward/back along Z so the forward face swings down onto the rock. The head grows with the
+/// level; the handle stays in the palm.
+fn hammer_parts(level: u8) -> Vec<Part> {
+    let k = tier(level) as f32;
+    let (hw, hz, top) = (1.5 + 0.4 * k, 3.0 + 0.6 * k, 15.5 + 0.9 * k);
+    let mut parts = vec![
+        part([-0.65, -3.0, -0.65], [0.65, 1.0, 0.65], Paint::Trim),
+        part([-0.5, 1.0, -0.5], [0.5, 11.0, 0.5], Paint::Trim),
+        part([-1.0, -3.5, -1.0], [1.0, -2.5, 1.0], Paint::Dark),
+        part([-hw, 11.0, -hz], [hw, top, hz], Paint::Metal),
+        part([-(hw - 0.5), 11.5, -hz - 0.3], [hw - 0.5, top - 0.5, -hz], Paint::Dark),
+        part([-(hw - 0.5), 11.5, hz], [hw - 0.5, top - 0.5, hz + 0.3], Paint::Dark),
+    ];
+    if level >= 2 {
+        parts.push(part([-1.0, 9.4, -1.0], [1.0, 10.6, 1.0], Paint::Accent));
+    }
+    if level >= 3 {
+        parts.push(part([-0.8, top, -0.8], [0.8, top + 1.5, 0.8], Paint::Metal));
+        parts.push(part([-hw - 0.25, 11.4, -hz + 0.6], [-hw, top - 0.4, hz - 0.6], Paint::Accent));
+        parts.push(part([hw, 11.4, -hz + 0.6], [hw + 0.25, top - 0.4, hz - 0.6], Paint::Accent));
+    }
+    if level >= 4 {
+        parts.push(part([-(hw - 1.0), 12.0, -hz - 0.55], [hw - 1.0, top - 1.5, -hz - 0.3], Paint::Glow));
+        parts.push(part([-(hw - 1.0), 12.0, hz + 0.3], [hw - 1.0, top - 1.5, hz + 0.55], Paint::Glow));
+    }
+    parts
+}
 
-/// Shovel: a long handle and a flat blade out front.
-const SHOVEL: &[Part] = &[
-    GRIP,
-    part([-0.5, 0.0, -4.0], [0.5, 1.0, 9.0], Paint::Trim),
-    part([-1.0, -1.0, -4.5], [1.0, 1.5, -2.5], Paint::Dark),
-    part([-2.5, -0.5, 9.0], [2.5, 0.5, 15.0], Paint::Metal),
-    part([-2.4, 0.5, 9.0], [2.4, 1.5, 9.5], Paint::Dark),
-];
+/// Blade extents of the shovel (half width, far end along z), per level.
+const SHOVEL_BLADE: [(f32, f32); 4] = [(2.5, 15.0), (3.2, 16.5), (3.9, 18.0), (4.6, 19.5)];
 
-/// Held stick, upright in the fist.
-const DYNAMITE: &[Part] = &[
-    part([-1.0, -2.0, -1.0], [1.0, 7.0, 1.0], Paint::Stick),
-    part([-1.1, 0.0, -1.1], [1.1, 1.0, 1.1], Paint::Paper),
-    part([-1.1, 4.0, -1.1], [1.1, 5.0, 1.1], Paint::Paper),
-    part([-0.25, 7.0, -0.25], [0.25, 8.5, 0.25], Paint::Paper),
-];
+/// Shovel: a long handle and a flat blade out front that widens and lengthens with the level.
+fn shovel_parts(level: u8) -> Vec<Part> {
+    let (hw, far) = SHOVEL_BLADE[tier(level)];
+    let mut parts = vec![
+        GRIP,
+        part([-0.5, 0.0, -4.0], [0.5, 1.0, 9.0], Paint::Trim),
+        part([-1.0, -1.0, -4.5], [1.0, 1.5, -2.5], Paint::Dark),
+        part([-hw, -0.5, 9.0], [hw, 0.5, far], Paint::Metal),
+        part([-(hw - 0.1), 0.5, 9.0], [hw - 0.1, 1.5, 9.5], Paint::Dark),
+    ];
+    if level >= 2 {
+        parts.push(part([-hw, 0.5, 9.5], [-hw + 0.5, 1.2, far - 1.0], Paint::Dark));
+        parts.push(part([hw - 0.5, 0.5, 9.5], [hw, 1.2, far - 1.0], Paint::Dark));
+    }
+    if level >= 3 {
+        parts.push(part([-0.4, -1.0, 9.5], [0.4, -0.5, far - 1.0], Paint::Accent));
+    }
+    if level >= 4 {
+        parts.push(part([-hw + 0.4, 0.5, far - 0.5], [hw - 0.4, 0.8, far], Paint::Glow));
+    }
+    parts
+}
 
-/// Thrown stick, centred on its position.
-const THROWN: &[Part] = &[
-    part([-1.0, -4.5, -1.0], [1.0, 4.5, 1.0], Paint::Stick),
-    part([-1.1, -2.5, -1.1], [1.1, -1.5, 1.1], Paint::Paper),
-    part([-1.1, 1.5, -1.1], [1.1, 2.5, 1.1], Paint::Paper),
-    part([-0.25, 4.5, -0.25], [0.25, 6.0, 0.25], Paint::Paper),
-];
+/// Centre of the blade's top face, where a scooped portion sits, model voxels.
+fn shovel_blade_centre(level: u8) -> Vec3 {
+    let (_, far) = SHOVEL_BLADE[tier(level)];
+    Vec3::new(0.0, 0.5, (9.0 + far) * 0.5)
+}
 
-/// Builder gun; its stripe and lens colour are added by [`append_held`].
+/// Offsets (x, z) of the sticks in a bundle: one, a pair, a square, a ring of eight.
+fn bundle(level: u8) -> Vec<(f32, f32)> {
+    match tier(level) {
+        0 => vec![(0.0, 0.0)],
+        1 => vec![(-1.2, 0.0), (1.2, 0.0)],
+        2 => vec![(-1.2, -1.2), (1.2, -1.2), (-1.2, 1.2), (1.2, 1.2)],
+        _ => (0..9).filter(|&i| i != 4).map(|i| ((i % 3) as f32 * 2.3 - 2.3, (i / 3) as f32 * 2.3 - 2.3)).collect(),
+    }
+}
+
+/// Half width of the tie band round a bundle, model voxels.
+fn bundle_reach(level: u8) -> f32 {
+    bundle(level).iter().fold(0.0f32, |m, &(x, z)| m.max(x.abs()).max(z.abs())) + 1.3
+}
+
+/// Held bundle, upright in the fist; a tie band holds the larger ones together.
+fn dynamite_parts(level: u8) -> Vec<Part> {
+    let mut parts = Vec::new();
+    for (x, z) in bundle(level) {
+        let o = |a: [f32; 3], b: [f32; 3], paint| part([a[0] + x, a[1], a[2] + z], [b[0] + x, b[1], b[2] + z], paint);
+        parts.push(o([-1.0, -2.0, -1.0], [1.0, 7.0, 1.0], Paint::Stick));
+        parts.push(o([-1.1, 0.0, -1.1], [1.1, 1.0, 1.1], Paint::Paper));
+        parts.push(o([-1.1, 4.0, -1.1], [1.1, 5.0, 1.1], Paint::Paper));
+        parts.push(o([-0.25, 7.0, -0.25], [0.25, 8.5, 0.25], Paint::Paper));
+    }
+    if level >= 2 {
+        let reach = bundle_reach(level);
+        parts.push(part([-reach, 2.0, -reach], [reach, 3.0, reach], Paint::Trim));
+    }
+    parts
+}
+
+/// Thrown bundle, centred on its position.
+fn thrown_parts(level: u8) -> Vec<Part> {
+    let mut parts = Vec::new();
+    for (x, z) in bundle(level) {
+        let o = |a: [f32; 3], b: [f32; 3], paint| part([a[0] + x, a[1], a[2] + z], [b[0] + x, b[1], b[2] + z], paint);
+        parts.push(o([-1.0, -4.5, -1.0], [1.0, 4.5, 1.0], Paint::Stick));
+        parts.push(o([-1.1, -2.5, -1.1], [1.1, -1.5, 1.1], Paint::Paper));
+        parts.push(o([-1.1, 1.5, -1.1], [1.1, 2.5, 1.1], Paint::Paper));
+        parts.push(o([-0.25, 4.5, -0.25], [0.25, 6.0, 0.25], Paint::Paper));
+    }
+    if level >= 2 {
+        let reach = bundle_reach(level);
+        parts.push(part([-reach, -0.5, -reach], [reach, 0.5, reach], Paint::Trim));
+    }
+    parts
+}
+
+/// Builder gun; its stripe and lens colour are added by [`held_parts`].
 const BUILDER: &[Part] = &[
     GRIP,
     part([-2.0, 0.0, -4.0], [2.0, 4.0, 4.0], Paint::Light),
@@ -151,6 +273,10 @@ pub struct HeldTool {
     pub time: f32,
     /// Progress 0..1 of a hammer blow or a shovelful in progress.
     pub swing: Option<f32>,
+    /// Level I..IV of the tool, which sizes its model.
+    pub level: u8,
+    /// Material and fill (0..1) of the portion lying on the shovel blade.
+    pub payload: Option<(u32, f32)>,
 }
 
 /// Where the working hand goes during a swing, relative to its resting place.
@@ -206,6 +332,22 @@ pub fn swing_pose(tool: Tool, phase: f32) -> SwingPose {
     rest
 }
 
+/// Model-space point of the working end: the nozzle mouth of the vacuum, the middle of the
+/// shovel blade. Other tools work where they strike, so the palm stands in for them.
+pub fn working_point(tool: Tool, level: u8) -> Vec3 {
+    match tool {
+        Tool::Vacuum => Vec3::new(0.0, 2.5, VACUUM_TIP_Z[tier(level)]),
+        Tool::Shovel => shovel_blade_centre(level),
+        _ => Vec3::ZERO,
+    }
+}
+
+/// The tool's own frame given the frame of the hand holding it: the held tilt plus the swing's.
+pub fn held_basis(hand: Basis, tool: Tool, swing: Option<f32>) -> Basis {
+    let swing = swing.map_or(0.0, |phase| swing_pose(tool, phase).pitch);
+    hand.pitched(HELD_PITCH + swing)
+}
+
 /// Placement of a model in the world.
 #[derive(Clone, Copy, Debug)]
 pub struct Basis {
@@ -217,6 +359,11 @@ pub struct Basis {
 }
 
 impl Basis {
+    /// World voxel position of a model-space point.
+    pub fn point(&self, local: Vec3) -> Vec3 {
+        self.origin + self.right * local.x + self.up * local.y + self.forward * local.z
+    }
+
     /// The same basis turned up about its right axis by `angle` radians.
     pub fn pitched(self, angle: f32) -> Self {
         let (s, c) = angle.sin_cos();
@@ -262,16 +409,17 @@ impl ToolPalette {
             Paint::Stick => self.stick,
             Paint::Paper => self.paper,
             Paint::Spark => self.spark,
+            Paint::Payload => self.dark,
         }
     }
 
     /// Appends the tool held in the right hand.
     pub fn append_held(&self, out: &mut Vec<ObjectInstance>, basis: Basis, held: HeldTool) {
-        let swing = held.swing.map_or(0.0, |phase| swing_pose(held.tool, phase).pitch);
-        let basis = basis.pitched(HELD_PITCH + swing);
+        let basis = held_basis(basis, held.tool, held.swing);
         let spin = if held.working { held.time * BIT_RATE } else { 0.0 };
+        let payload = held.payload.map_or(self.dark, |(material, _)| material);
         for p in held_parts(held) {
-            self.push(out, &basis, &p, spin);
+            self.push(out, &basis, &p, spin, payload);
         }
     }
 
@@ -314,26 +462,27 @@ impl ToolPalette {
     /// Appends thrown sticks; the fuse blinks faster in its last second.
     pub fn append_dynamite(&self, out: &mut Vec<ObjectInstance>, sticks: &[Dynamite]) {
         for d in sticks {
+            let model = thrown_parts(d.level);
             let basis = Basis {
                 origin: d.position,
                 right: d.rotation * Vec3::X,
                 up: d.rotation * Vec3::Y,
                 forward: d.rotation * Vec3::NEG_Z,
             };
-            for p in THROWN {
-                self.push(out, &basis, p, 0.0);
+            for p in &model {
+                self.push(out, &basis, p, 0.0, self.dark);
             }
             let blink = if d.fuse < 30 { 2 } else { 6 };
             if (d.fuse / blink) % 2 == 0 {
-                self.push(out, &basis, &part([-0.6, 6.0, -0.6], [0.6, 7.2, 0.6], Paint::Spark), 0.0);
+                self.push(out, &basis, &part([-0.6, 6.0, -0.6], [0.6, 7.2, 0.6], Paint::Spark), 0.0, self.dark);
             }
         }
     }
 
-    pub fn append_asteroids(&self, out: &mut Vec<ObjectInstance>, asteroids: &[Asteroid]) {
-        let r = ASTEROID_RADIUS_M * vi_core::units::VOXELS_PER_METRE;
-        for asteroid in asteroids {
-            // Interlocking rock blocks form a jagged silhouette.
+    /// Jagged rock blocks for the meteors in flight.
+    pub fn append_meteors(&self, out: &mut Vec<ObjectInstance>, meteors: &[Meteor]) {
+        for meteor in meteors {
+            let r = meteor.radius_m * vi_core::units::VOXELS_PER_METRE;
             for (offset, half, material) in [
                 (Vec3::ZERO, Vec3::new(0.8, 0.7, 0.8), self.rock),
                 (Vec3::new(0.2, 0.0, 0.0), Vec3::new(0.8, 0.45, 0.5), self.crust),
@@ -341,7 +490,7 @@ impl ToolPalette {
                 (Vec3::new(0.35, 0.3, -0.3), Vec3::new(0.3, 0.3, 0.3), self.rock),
             ] {
                 out.push(ObjectInstance {
-                    center: (asteroid.position + offset * r).to_array(),
+                    center: (meteor.position + offset * r).to_array(),
                     half_extents: (half * r).to_array(),
                     material,
                     block: 0.0,
@@ -351,7 +500,7 @@ impl ToolPalette {
         }
     }
 
-    fn push(&self, out: &mut Vec<ObjectInstance>, basis: &Basis, p: &Part, spin: f32) {
+    fn push(&self, out: &mut Vec<ObjectInstance>, basis: &Basis, p: &Part, spin: f32, payload: u32) {
         let (min, max) = (Vec3::from_array(p.min), Vec3::from_array(p.max));
         let half = (max - min) * 0.5;
         let mut c = (min + max) * 0.5;
@@ -368,7 +517,7 @@ impl ToolPalette {
             center: (basis.origin + basis.right * c.x + basis.up * c.y + basis.forward * c.z).to_array(),
             block: 0.0,
             half_extents: half.to_array(),
-            material: self.material(p.paint),
+            material: if p.paint == Paint::Payload { payload } else { self.material(p.paint) },
             rotation: rotation.to_array(),
         });
     }
@@ -376,44 +525,52 @@ impl ToolPalette {
 
 /// Parts of the held tool in model voxels, including the ones that show its state.
 fn held_parts(held: HeldTool) -> Vec<Part> {
-    let mut extra: Vec<Part> = Vec::new();
-    let model = match held.tool {
-        Tool::Empty => return Vec::new(),
-        Tool::HandDrill => DRILL,
-        Tool::Hammer => HAMMER,
-        Tool::Shovel => SHOVEL,
+    let level = held.level.clamp(1, 4);
+    match held.tool {
+        Tool::Empty => Vec::new(),
+        Tool::HandDrill => drill_parts(level),
+        Tool::Hammer => hammer_parts(level),
+        Tool::Shovel => {
+            let mut parts = shovel_parts(level);
+            if let Some((_, fill)) = held.payload {
+                // A heap of the scooped material on the blade, sized by how full the blade is.
+                let (hw, far) = SHOVEL_BLADE[tier(level)];
+                let height = 0.4 + 2.2 * fill.clamp(0.0, 1.0);
+                parts.push(part([-(hw - 0.6), 0.5, 10.0], [hw - 0.6, 0.5 + height, far - 1.2], Paint::Payload));
+            }
+            parts
+        }
         Tool::Vacuum => {
+            let mut parts = vacuum_parts(level);
             let top = 0.5 + 4.0 * held.fill.clamp(0.0, 1.0);
             if top > 0.6 {
-                extra.push(part([2.5, 0.5, -4.0], [2.7, top, 2.0], Paint::Glow));
+                parts.push(part([2.5, 0.5, -4.0], [2.7, top, 2.0], Paint::Glow));
             }
             if held.working {
-                extra.push(part([-1.5, 1.0, 13.0], [1.5, 4.0, 13.3], Paint::Glow));
+                let (tip, half) = (VACUUM_TIP_Z[tier(level)], VACUUM_MOUTH_HALF[tier(level)]);
+                parts.push(part([-half, 1.0, tip], [half, 4.0, tip + 0.3], Paint::Glow));
             }
-            VACUUM
+            parts
         }
         Tool::Dynamite => {
+            let mut parts = dynamite_parts(level);
             // The lit fuse flickers.
             if (held.time * 12.0).sin() > -0.3 {
-                extra.push(part([-0.5, 8.5, -0.5], [0.5, 9.5, 0.5], Paint::Spark));
+                parts.push(part([-0.5, 8.5, -0.5], [0.5, 9.5, 0.5], Paint::Spark));
             }
-            DYNAMITE
-        }
-        Tool::Asteroid => {
-            extra.push(part([-1.0, 4.2, -2.0], [1.0, 4.5, 0.0], Paint::Accent));
-            BUILDER
+            parts
         }
         Tool::Build(_) => {
             let (stripe, lens) = match held.tool {
                 Tool::Build(MachineKind::Conveyor) => (Paint::Dark, Paint::Glow),
                 _ => (Paint::Frame, Paint::Glow),
             };
-            extra.push(part([-2.1, 3.0, -4.1], [2.1, 4.1, 1.0], stripe));
-            extra.push(part([-1.0, 1.0, 7.0], [1.0, 3.0, 7.5], lens));
-            BUILDER
+            let mut parts = BUILDER.to_vec();
+            parts.push(part([-2.1, 3.0, -4.1], [2.1, 4.1, 1.0], stripe));
+            parts.push(part([-1.0, 1.0, 7.0], [1.0, 3.0, 7.5], lens));
+            parts
         }
-    };
-    model.iter().copied().chain(extra).collect()
+    }
 }
 
 #[cfg(test)]
@@ -445,13 +602,16 @@ mod tests {
 
     #[test]
     fn no_two_parts_share_a_visible_face_plane() {
-        let mut models: Vec<(String, Vec<Part>)> = Tool::HOTBAR
-            .iter()
-            .map(|&tool| (format!("{tool:?}"), held_parts(HeldTool { tool, fill: 1.0, working: true, time: 0.0, swing: None })))
-            .collect();
-        let mut thrown = THROWN.to_vec();
-        thrown.push(part([-0.6, 6.0, -0.6], [0.6, 7.2, 0.6], Paint::Spark));
-        models.push(("thrown dynamite".into(), thrown));
+        let mut models: Vec<(String, Vec<Part>)> = Vec::new();
+        for level in 1..=4 {
+            for &tool in &Tool::HOTBAR {
+                let held = HeldTool { tool, fill: 1.0, working: true, time: 0.0, swing: None, level, payload: Some((0, 1.0)) };
+                models.push((format!("{tool:?} {level}"), held_parts(held)));
+            }
+            let mut thrown = thrown_parts(level);
+            thrown.push(part([-0.6, 6.0, -0.6], [0.6, 7.2, 0.6], Paint::Spark));
+            models.push((format!("thrown dynamite {level}"), thrown));
+        }
         for (name, parts) in &models {
             for (i, a) in parts.iter().enumerate() {
                 for b in &parts[i + 1..] {
@@ -467,15 +627,39 @@ mod tests {
     fn every_hotbar_tool_has_a_model() {
         let palette = palette();
         let basis = Basis { origin: Vec3::ZERO, right: Vec3::X, up: Vec3::Y, forward: Vec3::Z };
-        for tool in Tool::HOTBAR {
-            let mut out = Vec::new();
-            palette.append_held(&mut out, basis, HeldTool { tool, fill: 0.5, working: true, time: 1.0, swing: None });
-            assert!(out.len() >= 4, "{tool:?} has {} parts", out.len());
-            // Small enough to sit in a hand: within 0.5 m of the palm.
-            for o in &out {
-                assert!(Vec3::from_array(o.center).length() < 20.0, "{tool:?} part at {:?}", o.center);
+        for level in 1..=4 {
+            for tool in Tool::HOTBAR {
+                let mut out = Vec::new();
+                palette.append_held(&mut out, basis, HeldTool { tool, fill: 0.5, working: true, time: 1.0, swing: None, level, payload: None });
+                assert!(out.len() >= 4, "{tool:?} {level} has {} parts", out.len());
+                // Small enough to sit in a hand: within 1 m of the palm.
+                for o in &out {
+                    assert!(Vec3::from_array(o.center).length() < 24.0, "{tool:?} {level} part at {:?}", o.center);
+                }
             }
         }
+    }
+
+    #[test]
+    fn levels_grow_the_working_part_and_keep_the_palm_grip() {
+        let size = |tool: Tool, level: u8| {
+            let parts = held_parts(HeldTool { tool, fill: 0.0, working: false, time: 0.0, swing: None, level, payload: None });
+            parts.iter().map(|p| {
+                let d = Vec3::from_array(p.max) - Vec3::from_array(p.min);
+                d.x * d.y * d.z
+            }).sum::<f32>()
+        };
+        for tool in [Tool::Shovel, Tool::Hammer, Tool::HandDrill, Tool::Vacuum, Tool::Dynamite] {
+            for level in 1..4 {
+                assert!(size(tool, level + 1) > size(tool, level), "{tool:?} level {} is not bigger than {level}", level + 1);
+            }
+        }
+        // The handle stays in the palm: the part count never loses the first part.
+        for level in 1..=4 {
+            assert_eq!(held_parts(HeldTool { tool: Tool::Shovel, fill: 0.0, working: false, time: 0.0, swing: None, level, payload: None })[0].min, GRIP.min);
+        }
+        assert!(working_point(Tool::Vacuum, 4).z > working_point(Tool::Vacuum, 1).z);
+        assert!(working_point(Tool::Shovel, 4).z > working_point(Tool::Shovel, 1).z);
     }
 
     #[test]
@@ -484,9 +668,9 @@ mod tests {
         let basis = Basis { origin: Vec3::ZERO, right: Vec3::X, up: Vec3::Y, forward: Vec3::Z };
         let bit = |time: f32| {
             let mut out = Vec::new();
-            palette.append_held(&mut out, basis, HeldTool { tool: Tool::HandDrill, fill: 0.0, working: true, time, swing: None });
+            palette.append_held(&mut out, basis, HeldTool { tool: Tool::HandDrill, fill: 0.0, working: true, time, swing: None, level: 1, payload: None });
             // The bit core is the first spinning part.
-            let i = DRILL.iter().position(|p| p.spins).unwrap();
+            let i = drill_parts(1).iter().position(|p| p.spins).unwrap();
             Vec3::from_array(out[i].center)
         };
         let a = bit(0.0);

@@ -9,7 +9,8 @@ use vi_machines::{explode, gravity_rotation, LineSpec, MachineKind, Placement, B
 use vi_render::Camera;
 
 use crate::game::{Game, SIM_HZ};
-use crate::tools::{spawn_blob, ToolInput};
+use crate::tool_model::{Basis, HeldTool};
+use crate::tools::{spawn_blob, Tool, ToolInput};
 
 /// Air cell resting on the ground in the column through `p` along local up.
 fn ground_cell(game: &Game, p: Vec3) -> IVec3 {
@@ -256,11 +257,36 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             let c = c.as_vec3();
             game.camera_override = Some(look_at(c + up * m(7.0) - north * m(8.0), c, up));
         }
-        "asteroid" => {
+        "tools" => {
+            // Every hand tool at levels I..IV in a grid: tools in rows, levels in columns.
+            let regolith = game.materials.require("regolith")?;
+            let tools = [Tool::Shovel, Tool::Hammer, Tool::Vacuum, Tool::HandDrill, Tool::Dynamite];
+            let base = ground_point(game, site) + up * m(0.9) - east * m(1.4);
+            for (row, &tool) in tools.iter().enumerate() {
+                for level in 1..=4u8 {
+                    let origin = base + east * m(0.95 * (level - 1) as f32) + north * m(1.15 * row as f32);
+                    let basis = Basis { origin, right: east, up, forward: north };
+                    let payload = (tool == Tool::Shovel).then(|| (u32::from(regolith), 0.7));
+                    let held = HeldTool { tool, fill: 0.6, working: false, time: 0.0, swing: None, level, payload };
+                    game.showcase.push((basis, held));
+                }
+            }
+            let middle = base + east * m(1.4) + north * m(2.3);
+            game.camera_override = Some(look_at(middle - north * m(2.6) + up * m(3.2), middle, up));
+        }
+        "menu" => {
+            // The rocket card menu over the launch site, with the first two cards picked.
+            game.install_launch_site();
+            game.rocket_menu_open = true;
+            game.queue_reward_toggle(0);
+            game.queue_reward_toggle(1);
+        }
+        "asteroid" | "meteor" => {
             // Asteroid in flight towards the ground; `--ticks` advances it until impact.
             let c = ground_point(game, site);
             let start = c + up * m(2.0) - north * m(0.8);
-            game.tools.spawn_asteroid(start, -up * 0.9 + north * 0.1);
+            let direction = -up * 0.9 + north * 0.1;
+            game.meteors.spawn_towards(1, start, direction, &game.world);
             game.camera_override = Some(look_at(start - east * m(1.6) + up * m(0.2), start, up));
         }
         "dig" => {

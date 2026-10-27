@@ -269,7 +269,8 @@ mod tests {
 
     fn scene() -> (World, MachineSystem, Vec3) {
         let world = small_world(96);
-        let machines = MachineSystem::new(world.materials()).unwrap();
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        machines.grant_everything();
         let origin = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + vox(1.0));
         (world, machines, origin)
     }

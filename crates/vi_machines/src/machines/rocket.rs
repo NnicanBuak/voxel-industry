@@ -15,6 +15,7 @@ use vi_moon::{Cargo, MassProfile};
 use vi_world::World;
 
 use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, BLOCK_M, TICK_HZ};
+use crate::progression::Reward;
 
 /// Half the rocket's footprint, metres: three building blocks across, so a belt beside it
 /// joins its grid with the middle block in front of a bay.
@@ -116,7 +117,7 @@ pub enum RocketPhase {
 }
 
 /// Rocket state for the HUD and its hologram.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RocketStatus {
     pub phase: RocketPhase,
     pub loaded_kg: f64,
@@ -135,6 +136,25 @@ pub struct RocketStatus {
     pub flights: u32,
     /// Credits paid on the last touchdown.
     pub last_payment: f64,
+    /// Current quota number.
+    pub quota: u32,
+    /// Required materials and the amount already loaded, in voxels.
+    pub requirements: Vec<QuotaRequirement>,
+    /// Stable reward draw for the current quota.
+    pub offers: Vec<Reward>,
+    /// Selected card indices in `offers`.
+    pub selected_offers: Vec<usize>,
+    /// Human-readable result shown on each card.
+    pub offer_labels: Vec<String>,
+    /// Sequential result for the selected cards.
+    pub selection_preview: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct QuotaRequirement {
+    pub material: MaterialId,
+    pub loaded: u32,
+    pub required: u32,
 }
 
 /// Cargo and flight state of one rocket.
@@ -147,7 +167,7 @@ pub(super) struct Rocket {
     pub phase: RocketPhase,
     /// Machine tick the phase began on.
     since: u64,
-    flights: u32,
+    pub(super) flights: u32,
     /// Price of the cargo in flight, paid on touchdown.
     payment: f64,
     last_payment: f64,
@@ -190,11 +210,6 @@ impl Rocket {
             compartment_mass_kg: [0.0; 4],
             next_compartment: 0,
         }
-    }
-
-    /// Overrides the current quota; for tests and debugging.
-    pub fn set_quota(&mut self, kg: f64) {
-        self.quota_kg = kg;
     }
 
     /// Starts the launch with whatever is aboard; a loading rocket only. Test aid.
@@ -289,7 +304,15 @@ impl Rocket {
         }
     }
 
-    pub fn status(&self, x: Xform, tick: u64) -> RocketStatus {
+    pub fn status(
+        &self,
+        x: Xform,
+        tick: u64,
+        quota: u32,
+        requirements: &BTreeMap<MaterialId, u32>,
+        offers: &[Reward],
+        selected_offers: &[usize],
+    ) -> RocketStatus {
         let t = self.elapsed_s(tick, 0.0);
         let length = match self.phase {
             RocketPhase::Loading => t,
@@ -309,6 +332,16 @@ impl Rocket {
             up: (x.rotation * Vec3::Y).normalize(),
             flights: self.flights,
             last_payment: self.last_payment,
+            quota,
+            requirements: requirements.iter().map(|(&material, &required)| QuotaRequirement {
+                material,
+                loaded: self.contents.get(&material).copied().unwrap_or(0),
+                required,
+            }).collect(),
+            offers: offers.to_vec(),
+            selected_offers: selected_offers.to_vec(),
+            offer_labels: Vec::new(),
+            selection_preview: Vec::new(),
         }
     }
 
@@ -323,6 +356,9 @@ impl Rocket {
         voxel_m: f32,
         hull_material: MaterialId,
         origin: Vec3,
+        requirements: &BTreeMap<MaterialId, u32>,
+        offers: &[Reward],
+        selected_offers: &[usize],
         owns: impl Fn(IVec3) -> bool,
         scratch: &mut Vec<u32>,
     ) -> f64 {
@@ -356,7 +392,10 @@ impl Rocket {
                         self.load(&materials, voxel_m3, m, compartment);
                     }
                 }
-                if self.mass_kg >= self.quota_kg {
+                let quota_met = requirements.iter().all(|(material, required)| self.contents.get(material).copied().unwrap_or(0) >= *required);
+                let choices_needed = offers.len().min(2);
+                let choices_done = selected_offers.len() >= choices_needed;
+                if quota_met && choices_done {
                     self.enter(RocketPhase::Closing, tick);
                 }
             }
