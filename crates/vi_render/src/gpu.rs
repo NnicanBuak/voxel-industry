@@ -1,11 +1,13 @@
 use anyhow::{Context, Result};
 
-/// Explicit native API choice. Automatic mode retains platform adapter selection.
+/// Explicit native API choice. Automatic mode picks the platform default: DX12 on Windows,
+/// Vulkan elsewhere.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GraphicsBackend {
     #[default]
     Auto,
     Vulkan,
+    Metal,
     Dx12,
     Gl,
 }
@@ -17,18 +19,33 @@ impl std::str::FromStr for GraphicsBackend {
         match value {
             "auto" => Ok(Self::Auto),
             "vulkan" => Ok(Self::Vulkan),
+            "metal" => Ok(Self::Metal),
             "dx12" => Ok(Self::Dx12),
             "gl" | "opengl" => Ok(Self::Gl),
-            _ => anyhow::bail!("unknown graphics backend '{value}' (auto, vulkan, dx12, gl)"),
+            _ => anyhow::bail!("unknown graphics backend '{value}' (auto, vulkan, metal, dx12, gl)"),
         }
     }
 }
 
 impl GraphicsBackend {
+    /// Backends requested by `Auto`.
+    fn platform_default() -> wgpu::Backends {
+        if cfg!(target_os = "windows") {
+            wgpu::Backends::DX12
+        } else if cfg!(target_os = "macos") {
+            // NOTE: wgpu builds its Vulkan backend on macOS only with `vulkan-portability`
+            // (plus MoltenVK installed); without it Metal is the only adapter that exists.
+            wgpu::Backends::VULKAN | wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }
+    }
+
     pub fn instance(self) -> wgpu::Instance {
         let backends = match self {
-            Self::Auto => wgpu::Backends::all(),
+            Self::Auto => Self::platform_default(),
             Self::Vulkan => wgpu::Backends::VULKAN,
+            Self::Metal => wgpu::Backends::METAL,
             Self::Dx12 => wgpu::Backends::DX12,
             Self::Gl => wgpu::Backends::GL,
         };

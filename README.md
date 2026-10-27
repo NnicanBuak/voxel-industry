@@ -26,9 +26,35 @@ The configured moon is generated and uploaded in the background, on a separate t
 pool below normal priority with one core left free, and appears when it is ready.
 Runs with `--scenario`, `--pitch`/`--walk` or a capture/benchmark flag still build the moon first.
 
-Select the graphics API with `--backend auto|vulkan|dx12|gl` (`opengl` also works).
-The same wgpu renderer and shaders serve all three native backends; a forced backend
+Select the graphics API with `--backend auto|vulkan|metal|dx12|gl` (`opengl` also works).
+`auto` (default) means DirectX 12 on Windows and Vulkan on Linux and macOS; on macOS
+Metal is the fallback because wgpu ships no Vulkan backend there without MoltenVK.
+The same wgpu renderer and shaders serve the native backends; a forced backend
 reports failure rather than silently switching API.
+
+### Сборка для распространения
+
+Скрипт собирает релизный файл под ОС, на которой запущен (Windows, Linux или macOS),
+Rust нужен только сборщику:
+
+```bash
+python scripts/package.py
+```
+
+Результат в `dist/`: исполняемый файл (`voxel-industry-windows-x64.exe`,
+`voxel-industry-linux-x64`, `voxel-industry-macos-arm64`), архив (`.zip` на Windows,
+`.tar.gz` на Linux и macOS) и контрольные суммы SHA-256. Шейдеры и стандартные ресурсы
+встроены в бинарник: для распространения достаточно одного файла, `assets/` и `logs/`
+создаются рядом с ним при запуске. Архив нужен там, где скачивание теряет бит
+исполнения (Linux, macOS).
+
+Сборка под другую ОС с этой машины невозможна: на macOS нужны Xcode Command Line Tools
+(`xcode-select --install`), и бинарник подписывается ad-hoc, без Apple notarization.
+Workflow **Release builds** в GitHub (Actions → Run workflow) запускает тесты и собирает
+Windows x64, Linux x64 и macOS ARM64 на своих раннерах; артефакты скачиваются со страницы
+запуска. Перед запуском отправьте в репозиторий все нужные исходники и ресурсы.
+Сборка не подтверждает работоспособность шейдеров или скорость на конкретном компьютере:
+для этого нужен запуск игры на нём. Для явного выбора API: `./voxel-industry --backend metal`.
 
 Each launch automatically creates a separate `logs/game-<timestamp>-<pid>.log` beside the
 executable. It records Windows edition/build, CPU, RAM, selected GPU and driver, graphics
@@ -69,14 +95,15 @@ Captures can override distance/density with `--fog-distance M --fog-density N`.
 |---|---|
 | Window focus / Click | capture / recapture mouse |
 | Esc | open graphics settings / save and resume |
-| WASD, Space, Shift | walk, jump, sprint |
+| WASD, Space, Shift | walk, jump, sprint; once the jetpack card is taken (levels I-IV), Shift held in the air fires it: the overload gauge fills with thrust, at 100% it cuts out and takes 15 s to fall back to 0 |
 | F (hold, build menu only) | mark a red zone from the aimed block or ground to the crosshair; releasing removes every building in it, keeping the selected building |
 | F7 | fly (Space / Ctrl up and down). Far from the moon W/S/A/D orbit it and Space/Ctrl zoom |
 | F1 | show/hide the player's body and first-person arms |
 | F2 | world generator: sliders, live preview, generate a new moon, save settings |
 | Tab | switch the hotbar between hand tools and the build menu; each bar remembers its last pick |
-| Mouse wheel, 1–6 | switch slot on the open bar. Tools: Hand drill, Vacuum, Dynamite, Asteroid. Build: Block, Drill rig, Conveyor belt, Elevator, Hover drill rig, Gravity generator |
-| LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to suck loose matter along the view, hold RMB to blow the backpack back out; dynamite: LMB throws a stick that blows after 2.5 s) |
+| Mouse wheel, 1–6 | switch slot on the open bar. Tools (as they are unlocked): Shovel, Hammer, Vacuum, Hand drill, Dynamite. Build (as they are unlocked): Block, Conveyor belt, Elevator, Drill rig, Hover drill rig, Gravity generator |
+| E at the rocket (within 3 m) | open the quota and upgrade-card menu; the cursor is freed and movement and tools are off, the simulation keeps running. Elsewhere E still turns the build ghost |
+| LMB / RMB | use tool (hammer / hand drill: break rock; shovel: LMB scoops one portion onto the blade, RMB pours it out, changing tool drops it; vacuum: hold LMB to pull loose matter from the nozzle towards the aim point into the backpack, releasing drops whatever is still flying, RMB blows the selected resource out; dynamite: LMB throws a charge of the current level that blows after 2.5 s) |
 | ←/→, ↑/↓, Q/E | rotate the build ghost: yaw (←/→, Q/E), pitch (↑/↓) by 15° (5° with Shift); beside a building's grid every turn is 90° and lines up with it; R = yaw, G = reset |
 | Ctrl + wheel | elevator height, or roll of other build ghosts (wheel up tips them away from you) |
 | Build tools | LMB click: one block; hold LMB and drag: a row; RMB: cancel the row, or open/close the aimed belt wall |
@@ -267,3 +294,27 @@ The frame benchmark has one GPU frame in flight and reports actual elapsed frame
 frame percentiles, simulation ticks/second, and CPU stages. It is offscreen without UI or
 vsync. GPU pass time alone is not a measurement of the full game's FPS. Set `RUST_LOG=info`
 if the shell overrides the default logging filter.
+
+## Campaign progression
+
+The campaign state lives in the simulation and is tuned in `assets/progression.ron`
+(level tables, quota schedule, building prices, meteor classes). Progress lasts for the
+current session only.
+
+- **Start:** shovel I, hammer I, the plain block and 100 credits.
+- **Quotas:** each trip needs a list of voxels per resource (regolith 1000; breccia from quota 4,
+  anorthosite 7, basalt 10, ilmenite 13, olivine 16, iron-nickel 19, 250 each), growing x1.25
+  per quota after a resource appears. Cheese never counts towards a quota, is accepted
+  without limit and is sold with the cargo.
+- **Cards:** three random cards per quota (fixed until the quota ends), two to choose, shown as
+  large cards with icon, name and description. Upgrades come first and a shovel or vacuum card is
+  always on offer until the vacuum is maxed; buildings open one at a time (conveyor, elevator,
+  drill rig, hover rig, gravity generator) only after all upgrades are taken. Upgrades are
+  tool levels I-IV (shovel, hammer, vacuum after shovel IV, hand drill after hammer IV,
+  dynamite after the drill, backpack with the vacuum, jetpack I-IV) and building unlocks. The rocket leaves
+  when the quota is aboard and the two cards are chosen; upgrades and money arrive once on its
+  return.
+- **Economy:** buildings cost credits (block 10, belt 50, elevator 100 per block of height,
+  drill rig 1000, hover rig 2500, gravity generator 2000); demolishing refunds what was paid.
+- **Meteors:** a separate simulation event system drops small, medium and large meteors at
+  uniformly random points of the planet; they break and scatter existing matter only.
