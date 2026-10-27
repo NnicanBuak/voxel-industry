@@ -77,6 +77,25 @@ const VACUUM: &[Part] = &[
     part([-2.5, 0.0, 11.0], [2.5, 5.0, 13.0], Paint::Frame),
 ];
 
+/// Hammer: a handle with a heavy head across its end.
+const HAMMER: &[Part] = &[
+    GRIP,
+    part([-0.5, 0.0, -4.0], [0.5, 1.0, 9.0], Paint::Trim),
+    part([-1.0, -1.0, -4.5], [1.0, 1.5, -2.5], Paint::Dark),
+    part([-3.0, -1.5, 9.0], [3.0, 3.0, 12.0], Paint::Metal),
+    part([-3.3, -1.0, 9.5], [-3.0, 2.5, 11.5], Paint::Dark),
+    part([3.0, -1.0, 9.5], [3.3, 2.5, 11.5], Paint::Dark),
+];
+
+/// Shovel: a long handle and a flat blade out front.
+const SHOVEL: &[Part] = &[
+    GRIP,
+    part([-0.5, 0.0, -4.0], [0.5, 1.0, 9.0], Paint::Trim),
+    part([-1.0, -1.0, -4.5], [1.0, 1.5, -2.5], Paint::Dark),
+    part([-2.5, -0.5, 9.0], [2.5, 0.5, 15.0], Paint::Metal),
+    part([-2.4, 0.5, 9.0], [2.4, 1.5, 9.5], Paint::Dark),
+];
+
 /// Held stick, upright in the fist.
 const DYNAMITE: &[Part] = &[
     part([-1.0, -2.0, -1.0], [1.0, 7.0, 1.0], Paint::Stick),
@@ -116,6 +135,7 @@ pub struct ToolPalette {
     stick: u32,
     paper: u32,
     spark: u32,
+    marker: u32,
 }
 
 /// What the right hand holds this frame.
@@ -128,6 +148,61 @@ pub struct HeldTool {
     pub working: bool,
     /// Seconds since start.
     pub time: f32,
+    /// Progress 0..1 of a hammer blow or a shovelful in progress.
+    pub swing: Option<f32>,
+}
+
+/// Where the working hand goes during a swing, relative to its resting place.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SwingPose {
+    /// Wrist offset along the body's up axis, metres.
+    pub lift: f32,
+    /// Wrist offset forward, metres.
+    pub reach: f32,
+    /// Extra upward tilt of the tool, radians.
+    pub pitch: f32,
+}
+
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn lerp_pose(a: SwingPose, b: SwingPose, t: f32) -> SwingPose {
+    let t = ease(t);
+    SwingPose { lift: a.lift + (b.lift - a.lift) * t, reach: a.reach + (b.reach - a.reach) * t, pitch: a.pitch + (b.pitch - a.pitch) * t }
+}
+
+/// Hand pose of `tool` at `phase` (0..1) of its cycle. The hammer is raised slowly, comes down
+/// fast and lands at phase 0.5; the shovel is thrust forward and down, drawn up through the
+/// pile (phase 0.3 to 0.55), then lifted and brought back.
+pub fn swing_pose(tool: Tool, phase: f32) -> SwingPose {
+    let rest = SwingPose::default();
+    let keys: &[(f32, SwingPose)] = match tool {
+        Tool::Hammer => &[
+            (0.0, rest),
+            (0.42, SwingPose { lift: 0.30, reach: -0.06, pitch: 1.15 }),
+            (0.5, SwingPose { lift: -0.06, reach: 0.14, pitch: -0.45 }),
+            (0.62, SwingPose { lift: -0.06, reach: 0.14, pitch: -0.45 }),
+            (1.0, rest),
+        ],
+        Tool::Shovel => &[
+            (0.0, rest),
+            (0.3, SwingPose { lift: -0.10, reach: 0.20, pitch: -0.65 }),
+            (0.55, SwingPose { lift: 0.04, reach: 0.08, pitch: 0.25 }),
+            (0.8, SwingPose { lift: 0.14, reach: 0.04, pitch: 0.45 }),
+            (1.0, rest),
+        ],
+        _ => return rest,
+    };
+    let phase = phase.clamp(0.0, 1.0);
+    for pair in keys.windows(2) {
+        let ((t0, a), (t1, b)) = (pair[0], pair[1]);
+        if phase <= t1 {
+            return lerp_pose(a, b, (phase - t0) / (t1 - t0));
+        }
+    }
+    rest
 }
 
 /// Placement of a model in the world.
@@ -170,6 +245,7 @@ impl ToolPalette {
             stick: id("dynamite", accent),
             paper: id("dynamite_paper", dark),
             spark: id("spark", accent),
+            marker: id("tool_marker", accent),
         }
     }
 
@@ -190,11 +266,48 @@ impl ToolPalette {
 
     /// Appends the tool held in the right hand.
     pub fn append_held(&self, out: &mut Vec<ObjectInstance>, basis: Basis, held: HeldTool) {
-        let basis = basis.pitched(HELD_PITCH);
+        let swing = held.swing.map_or(0.0, |phase| swing_pose(held.tool, phase).pitch);
+        let basis = basis.pitched(HELD_PITCH + swing);
         let spin = if held.working { held.time * BIT_RATE } else { 0.0 };
         for p in held_parts(held) {
             self.push(out, &basis, &p, spin);
         }
+    }
+
+    /// Appends the dig-area marker: a ring and rings of dots lying flat on the ground plane
+    /// at `center` (voxels) with the given `normal`, hovering just above it.
+    pub fn append_dig_marker(&self, out: &mut Vec<ObjectInstance>, center: Vec3, normal: Vec3, radius: f32) {
+        const SEGMENTS: usize = 48;
+        const HOVER: f32 = 0.35;
+        let up = normal.normalize_or(Vec3::Y);
+        let across = up.any_orthonormal_vector();
+        let along = up.cross(across);
+        let origin = center + up * HOVER;
+        let mut flat = |at: f32, radial: Vec3, half: Vec3| {
+            let tangent = up.cross(radial);
+            let rotation = Quat::from_mat3(&Mat3::from_cols(tangent, up, radial));
+            out.push(ObjectInstance {
+                center: (origin + radial * at).to_array(),
+                block: 0.0,
+                half_extents: half.to_array(),
+                material: self.marker,
+                rotation: rotation.to_array(),
+            });
+        };
+        let direction = |angle: f32| across * angle.cos() + along * angle.sin();
+        let half_chord = std::f32::consts::PI * radius / SEGMENTS as f32 * 1.1;
+        for i in 0..SEGMENTS {
+            let angle = std::f32::consts::TAU * i as f32 / SEGMENTS as f32;
+            flat(radius, direction(angle), Vec3::new(half_chord, 0.05, 0.22));
+        }
+        // Dots on concentric rings, each ring turned half a step from the last.
+        for (ring, (scale, count)) in [(0.38, 7usize), (0.72, 14)].into_iter().enumerate() {
+            for i in 0..count {
+                let angle = std::f32::consts::TAU * (i as f32 + 0.5 * ring as f32) / count as f32;
+                flat(radius * scale, direction(angle), Vec3::new(0.35, 0.05, 0.35));
+            }
+        }
+        flat(0.0, across, Vec3::new(0.35, 0.05, 0.35));
     }
 
     /// Appends thrown sticks; the fuse blinks faster in its last second.
@@ -266,6 +379,8 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
     let model = match held.tool {
         Tool::Empty => return Vec::new(),
         Tool::HandDrill => DRILL,
+        Tool::Hammer => HAMMER,
+        Tool::Shovel => SHOVEL,
         Tool::Vacuum => {
             let top = 0.5 + 4.0 * held.fill.clamp(0.0, 1.0);
             if top > 0.6 {
@@ -331,7 +446,7 @@ mod tests {
     fn no_two_parts_share_a_visible_face_plane() {
         let mut models: Vec<(String, Vec<Part>)> = Tool::HOTBAR
             .iter()
-            .map(|&tool| (format!("{tool:?}"), held_parts(HeldTool { tool, fill: 1.0, working: true, time: 0.0 })))
+            .map(|&tool| (format!("{tool:?}"), held_parts(HeldTool { tool, fill: 1.0, working: true, time: 0.0, swing: None })))
             .collect();
         let mut thrown = THROWN.to_vec();
         thrown.push(part([-0.6, 6.0, -0.6], [0.6, 7.2, 0.6], Paint::Spark));
@@ -353,7 +468,7 @@ mod tests {
         let basis = Basis { origin: Vec3::ZERO, right: Vec3::X, up: Vec3::Y, forward: Vec3::Z };
         for tool in Tool::HOTBAR {
             let mut out = Vec::new();
-            palette.append_held(&mut out, basis, HeldTool { tool, fill: 0.5, working: true, time: 1.0 });
+            palette.append_held(&mut out, basis, HeldTool { tool, fill: 0.5, working: true, time: 1.0, swing: None });
             assert!(out.len() >= 4, "{tool:?} has {} parts", out.len());
             // Small enough to sit in a hand: within 0.5 m of the palm.
             for o in &out {
@@ -368,7 +483,7 @@ mod tests {
         let basis = Basis { origin: Vec3::ZERO, right: Vec3::X, up: Vec3::Y, forward: Vec3::Z };
         let bit = |time: f32| {
             let mut out = Vec::new();
-            palette.append_held(&mut out, basis, HeldTool { tool: Tool::HandDrill, fill: 0.0, working: true, time });
+            palette.append_held(&mut out, basis, HeldTool { tool: Tool::HandDrill, fill: 0.0, working: true, time, swing: None });
             // The bit core is the first spinning part.
             let i = DRILL.iter().position(|p| p.spins).unwrap();
             Vec3::from_array(out[i].center)

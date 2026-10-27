@@ -214,6 +214,22 @@ impl World {
         self.debris_stats.flying = self.grains.len();
     }
 
+    /// Takes the grains in flight within `radius` voxels of `center` out of the air and returns
+    /// their materials. Their mass stays cargo: the caller holds it now.
+    pub fn catch_grains(&mut self, center: Vec3, radius: f32) -> Vec<MaterialId> {
+        let r2 = radius * radius;
+        let mut caught = Vec::new();
+        self.grains.retain(|g| {
+            let near = g.pos.distance_squared(center) <= r2;
+            if near {
+                caught.push(g.material);
+            }
+            !near
+        });
+        self.debris_stats.flying = self.grains.len();
+        caught
+    }
+
     /// Grains in flight.
     pub fn grain_count(&self) -> usize {
         self.grains.len()

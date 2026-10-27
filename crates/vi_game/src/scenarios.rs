@@ -87,10 +87,12 @@ fn factory_extent(scale: u32) -> (f32, f32) {
 
 /// Stress test: a grid of production lines that never stop moving matter, on two levels.
 /// Lines cycle through four kinds:
-/// 0. ground: drill -> 8 belts -> hopper;
-/// 1. tower: drill -> 4 belts -> 8 m elevator -> 6 elevated belts -> hopper in the air;
-/// 2. cascade: drill -> 4 belts -> elevator -> 6 elevated belts with an open end, raining 8 m down;
+/// 0. ground: drill -> 8 belts with an open end;
+/// 1. tower: drill -> 4 belts -> 8 m elevator -> 6 elevated belts with an open end;
+/// 2. cascade: the same as the tower, raining 8 m down;
 /// 3. spill: drill -> 8 belts with an open end.
+/// NOTE: kinds 0 and 1 ended in hoppers until hoppers were removed; the one cargo rocket of the
+/// game cannot serve a grid of lines, so every line now spills.
 fn build_factory(game: &mut Game, site: Vec3, scale: u32) -> Result<()> {
     let v = vi_core::units::WORLD_VOXEL_SIZE_M;
     let m = |metres: f32| metres / v;
@@ -136,19 +138,12 @@ fn build_line(game: &mut Game, base: Vec3, kind: usize) -> Result<()> {
     let rot = gravity_rotation(up, north, 15f32.to_radians());
     let drill = place(game, Placement::new(MachineKind::Drill, drill_at, rot))?;
     match kind {
-        0 => {
-            let (end, rot) = belts_from(game, drill, 8)?;
-            place(game, Placement::new(MachineKind::Hopper, end, rot))?;
-        }
         1 | 2 => {
             let (foot, rot) = belts_from(game, drill, 4)?;
             let mut lift = Placement::new(MachineKind::Elevator, foot, rot);
             lift.length_m = TOWER_M;
             let elevator = place(game, lift)?;
-            let (end, rot) = belts_from(game, elevator, 6)?;
-            if kind == 1 {
-                place(game, Placement::new(MachineKind::Hopper, end, rot))?;
-            }
+            belts_from(game, elevator, 6)?;
         }
         _ => {
             belts_from(game, drill, 8)?;
@@ -279,19 +274,18 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             game.camera_override = Some(look_at(c + up * m(5.0) - north * m(7.0), c, up));
         }
         "chain" => {
-            // Drill rig -> belts north, a corner, belts east -> hopper.
+            // Drill rig -> belts north, a corner, belts east with an open end.
             let drill_at = ground_point(game, site);
             let drill = place(game, Placement::new(MachineKind::Drill, drill_at, rot))?;
             let (corner, rot) = belts_from(game, drill, 8)?;
             row(game, MachineKind::Conveyor, corner, rot, IVec3::X, 6)?;
-            let hopper_at = block_from(corner, rot, Vec3::X, 6.0);
-            place(game, Placement::new(MachineKind::Hopper, hopper_at, rot))?;
-            let mid = (drill_at + hopper_at) * 0.5;
+            let end = block_from(corner, rot, Vec3::X, 6.0);
+            let mid = (drill_at + end) * 0.5;
             game.camera_override = Some(look_at(mid + up * m(3.0) - east * m(3.5) - north * m(1.5), mid, up));
         }
         "pit" => {
             // Sandustry-style quarry: rubble at the bottom is lifted out by an elevator, then a
-            // belt takes it to a hopper.
+            // belt carries it away and spills it.
             let rim = ground_cell(game, site);
             let depth = 7.0;
             let radius = m(3.0);
@@ -319,8 +313,7 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             let mut lift = Placement::new(MachineKind::Elevator, floor, rot);
             lift.length_m = depth + 0.5;
             let elevator = place(game, lift)?;
-            let (end, rot) = belts_from(game, elevator, 16)?;
-            place(game, Placement::new(MachineKind::Hopper, end, rot))?;
+            belts_from(game, elevator, 16)?;
             let focus = rim.as_vec3() + north * m(3.0) - up * m(2.0);
             game.camera_override = Some(look_at(focus + up * m(9.0) + east * m(10.0) - north * m(6.0), focus, up));
         }
@@ -366,7 +359,15 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             let c = game.world.center();
             game.camera_override = Some(look_at(c + (flank + up * 0.4).normalize() * game.world.radius() * 2.6, c, north));
         }
-        other => bail!("unknown scenario '{other}' (explode, dig, chain, pit, factory, visual, dismantle)"),
+        // The launch site as play starts there; `launch` sends the rocket off at once, so
+        // `--ticks` picks the moment of the flight to capture.
+        "rocket" | "launch" => {
+            game.install_launch_site();
+            if name == "launch" {
+                game.debug_send_rocket();
+            }
+        }
+        other => bail!("unknown scenario '{other}' (explode, dig, chain, pit, factory, visual, dismantle, rocket, launch)"),
     }
 
     let sand = game.materials.require("regolith")?;
@@ -403,12 +404,6 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
         log::info!("  {line}");
     }
     log_moon("now", &game.moon_report());
-    let contents = game.machines.hopper_contents();
-    if !contents.is_empty() {
-        let summary: Vec<String> =
-            contents.iter().map(|(&m, &n)| format!("{} x{n}", game.materials.get(m).display_name)).collect();
-        log::info!("hoppers: {}", summary.join(", "));
-    }
     Ok(())
 }
 

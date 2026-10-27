@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Instant;
 
@@ -236,6 +237,7 @@ pub fn capture(
     height_m: f32,
     tilt: f32,
     size: (u32, u32),
+    hud: bool,
     path: &Path,
 ) -> Result<()> {
     let gpu = pollster::block_on(Gpu::new(game.graphics_backend.instance(), None))?;
@@ -357,7 +359,12 @@ pub fn capture(
         &camera,
         &scene,
     );
-    gpu.queue.submit([encoder.finish()]);
+    let extra = if hud {
+        draw_hud(&gpu, game, &mut encoder, &view_tex, format, size, renderer.upload_stats())
+    } else {
+        Vec::new()
+    };
+    gpu.queue.submit(extra.into_iter().chain([encoder.finish()]));
     let pixels = vi_render::read_texture_rgba8(&gpu, &texture)?;
     log::info!(
         "frame rendered in {:.1} ms (includes readback)",
@@ -417,4 +424,55 @@ fn camera_with(game: &Game, view: View, yaw_deg: f32, height_m: f32, tilt: f32) 
             }
         }
     }
+}
+
+/// Draws the in-game HUD over a captured frame as the window would at the same size, with the
+/// mouse captured and the help panel hidden. Returns command buffers to submit first.
+fn draw_hud(
+    gpu: &Gpu,
+    game: &Game,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    size: (u32, u32),
+    upload: vi_render::UploadStats,
+) -> Vec<wgpu::CommandBuffer> {
+    let ctx = egui::Context::default();
+    let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false);
+    let mut state = crate::hud::HudState::new();
+    state.show_help = false;
+    let frametimes = VecDeque::new();
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0 as f32, size.1 as f32));
+    // The first pass sizes the windows and builds the font atlas; the second is drawn.
+    let mut deltas = Vec::new();
+    let mut output = None;
+    for _ in 0..2 {
+        let out = ctx.run(egui::RawInput { screen_rect: Some(screen_rect), ..Default::default() }, |ctx| {
+            crate::hud::draw(ctx, game, &mut state, upload, true, None, false, &frametimes);
+        });
+        deltas.push(out.textures_delta.clone());
+        output = Some(out);
+    }
+    let output = output.expect("two HUD passes ran");
+    for delta in &deltas {
+        for (id, image) in &delta.set {
+            renderer.update_texture(&gpu.device, &gpu.queue, *id, image);
+        }
+    }
+    let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+    let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [size.0, size.1], pixels_per_point: output.pixels_per_point };
+    let extra = renderer.update_buffers(&gpu.device, &gpu.queue, encoder, &primitives, &screen);
+    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("hud"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    });
+    renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
+    extra
 }

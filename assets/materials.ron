@@ -101,4 +101,16 @@
      density: 5.0, color: (0.07, 0.065, 0.06)),
     (name: "asteroid_rock_dark", display_name: "Asteroid crust", state: Machine,
      density: 5.0, color: (0.035, 0.033, 0.032)),
+    // Dig-area marker of the hand tools; emissive like "glow".
+    (name: "tool_marker", display_name: "Tool marker", state: Machine,
+     density: 5.0, color: (0.15, 0.95, 0.30)),
+
+    // --- Launch site -----------------------------------------------------
+    // Pad under the cargo rocket: a structure, so tools and blasts cannot break it.
+    (name: "launch_pad", display_name: "Launch pad", state: Machine,
+     density: 5.0, color: (0.025, 0.025, 0.028)),
+    (name: "rocket_white", display_name: "Rocket hull", state: Machine,
+     density: 5.0, color: (0.86, 0.88, 0.90)),
+    (name: "rocket_blue", display_name: "Rocket stripe", state: Machine,
+     density: 5.0, color: (0.08, 0.30, 0.85)),
 ]

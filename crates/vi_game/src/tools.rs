@@ -15,10 +15,22 @@ const HAND_DRILL_POWER_M3: f32 = 1.25;
 /// Hardest rock the hand drill can break; iron-nickel and cheese need a drill rig.
 pub const HAND_DRILL_MAX_HARDNESS: f32 = 7.0;
 const HAND_DRILL_RADIUS_M: f32 = 0.5;
-/// Vacuum beam: radius at the nozzle, growth per metre of range, and reach.
-const VACUUM_NOZZLE_M: f32 = 0.25;
-const VACUUM_SPREAD: f32 = 0.1;
-const VACUUM_REACH_M: f32 = 3.0;
+/// Hammer: slower and narrower than the hand drill, same rock limit.
+const HAMMER_POWER_M3: f32 = 0.35;
+const HAMMER_RADIUS_M: f32 = 0.3;
+/// One hammer blow: raise, strike, recover. The rock breaks at the impact tick, with the work
+/// of the whole cycle, so the average rate stays `HAMMER_POWER_M3`.
+const HAMMER_CYCLE_TICKS: u32 = 36;
+const HAMMER_IMPACT_TICK: u32 = 18;
+/// One shovelful: thrust into the pile, scoop, lift. Matter is taken only during the scoop
+/// ticks (a fraction of the cycle) at a boosted rate, so the average stays the shovel's intake.
+const SHOVEL_CYCLE_TICKS: u32 = 54;
+const SHOVEL_SCOOP_TICKS: std::ops::Range<u32> = 16..30;
+/// Suction beams: radius at the nozzle (m), growth per metre of range, reach (m), intake and
+/// outflow (m³/s), speed of blown grains (m/s) and edge of the blown ball (voxels).
+const VACUUM_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.25, spread: 0.1, reach_m: 3.0, m3_s: 0.3, eject_m_s: 4.0, ball: 6 };
+/// The shovel scoops and pours like the vacuum, only slower, shorter and in small lumps.
+const SHOVEL_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.2, spread: 0.0, reach_m: 2.2, m3_s: 0.06, eject_m_s: 1.5, ball: 3 };
 /// The nozzle sits this far in front of the eye.
 const VACUUM_NOZZLE_OFFSET_M: f32 = 0.2;
 /// Depth of a pile the beam reaches into, from the first grain it touches.
@@ -27,12 +39,6 @@ const VACUUM_PILE_DEPTH_M: f32 = 0.5;
 const VACUUM_GRAIN_SPEED_M_S: f32 = 5.0;
 /// Cosmetic intake flights per tick, independent of the amount of material collected.
 const VACUUM_PARTICLES_PER_TICK: usize = 4;
-/// Vacuum intake and outflow, m³/s.
-const VACUUM_M3: f32 = 0.3;
-/// Speed of grains blown out of the nozzle, m/s; a few metres of throw in lunar gravity.
-const VACUUM_EJECT_SPEED_M_S: f32 = 4.0;
-/// Half-angle of the blown stream, radians.
-const VACUUM_EJECT_SPREAD: f32 = 0.06;
 /// Blown grains leave this far in front of the eye, past the held tool, metres.
 const VACUUM_EJECT_OFFSET_M: f32 = 0.7;
 /// Backpack volume, m³.
@@ -68,6 +74,10 @@ pub enum Tool {
     /// Hold LMB: pulls loose matter along the view direction into the backpack.
     /// Hold RMB: blows the backpack contents back out as a stream of grains.
     Vacuum,
+    /// Hold LMB: slowly digs rock into rubble, like the hand drill but slower.
+    Hammer,
+    /// Hold LMB: scoops loose matter, hold RMB: pours the selected resource out. A weak vacuum.
+    Shovel,
     /// LMB throws a stick of dynamite that blows up when its fuse burns out.
     Dynamite,
     /// LMB launches a test asteroid along the sight line; it impacts on contact.
@@ -78,15 +88,16 @@ pub enum Tool {
 impl Tool {
     /// Every selectable tool: [`Self::TOOLS`] then [`Self::BUILDINGS`]; tests sweep it.
     #[cfg(test)]
-    pub const HOTBAR: [Tool; 10] = [
+    pub const HOTBAR: [Tool; 11] = [
+        Tool::Hammer,
         Tool::HandDrill,
+        Tool::Shovel,
         Tool::Vacuum,
         Tool::Dynamite,
         Tool::Asteroid,
         Tool::Build(MachineKind::Drill),
         Tool::Build(MachineKind::Conveyor),
         Tool::Build(MachineKind::Elevator),
-        Tool::Build(MachineKind::Hopper),
         Tool::Build(MachineKind::FlyingDrill),
         Tool::Build(MachineKind::GravityGenerator),
     ];
@@ -96,6 +107,8 @@ impl Tool {
             Tool::Empty => "Empty hands",
             Tool::HandDrill => "Hand drill",
             Tool::Vacuum => "Vacuum",
+            Tool::Hammer => "Hammer",
+            Tool::Shovel => "Shovel",
             Tool::Dynamite => "Dynamite",
             Tool::Asteroid => "Астероид",
             Tool::Build(kind) => kind.display_name(),
@@ -103,14 +116,13 @@ impl Tool {
     }
 
     /// Hand tools: the hotbar while the build menu is closed.
-    pub const TOOLS: [Tool; 4] = [Tool::HandDrill, Tool::Vacuum, Tool::Dynamite, Tool::Asteroid];
+    pub const TOOLS: [Tool; 6] = [Tool::Hammer, Tool::HandDrill, Tool::Shovel, Tool::Vacuum, Tool::Dynamite, Tool::Asteroid];
 
     /// Buildings: the hotbar while the build menu (Tab) is open.
-    pub const BUILDINGS: [Tool; 6] = [
+    pub const BUILDINGS: [Tool; 5] = [
         Tool::Build(MachineKind::Drill),
         Tool::Build(MachineKind::Conveyor),
         Tool::Build(MachineKind::Elevator),
-        Tool::Build(MachineKind::Hopper),
         Tool::Build(MachineKind::FlyingDrill),
         Tool::Build(MachineKind::GravityGenerator),
     ];
@@ -119,6 +131,60 @@ impl Tool {
     pub fn bar(build_menu: bool) -> &'static [Tool] {
         if build_menu { &Self::BUILDINGS } else { &Self::TOOLS }
     }
+}
+
+/// Radius of the ball of cells that defines the smoothed ground around an aim point, voxels.
+const SURFACE_PROBE: i32 = 7;
+
+/// Smooth plane through the ground around `hit`, ignoring the voxel staircase: the plane's
+/// normal points away from the centre of mass of the solid cells in a ball, its height follows
+/// from the solid fraction. Returns the point where the line of sight crosses that plane and the
+/// plane's normal, so the aim point glides instead of jumping from voxel to voxel.
+fn smooth_surface(world: &World, hit: &RayHit, eye: Vec3, look: Vec3) -> (Vec3, Vec3) {
+    let r = SURFACE_PROBE;
+    let mut total = 0u32;
+    let mut solid = 0u32;
+    let mut sum = Vec3::ZERO;
+    for z in -r..=r {
+        for y in -r..=r {
+            for x in -r..=r {
+                let o = IVec3::new(x, y, z);
+                if o.length_squared() > r * r {
+                    continue;
+                }
+                total += 1;
+                if world.get(hit.cell + o) != AIR {
+                    solid += 1;
+                    sum += o.as_vec3();
+                }
+            }
+        }
+    }
+    let fallback = hit.normal.as_vec3();
+    if solid == 0 || total == 0 {
+        return (hit.point, fallback);
+    }
+    let centroid = sum / solid as f32;
+    let mut normal = if centroid.length() > 0.05 { -centroid.normalize() } else { fallback };
+    if normal.dot(look) >= 0.0 {
+        normal = fallback;
+    }
+    // Solid fraction of a ball cut by a plane `u` radii from its centre: 0.5 - 0.75u + 0.25u^3.
+    let fraction = solid as f32 / total as f32;
+    let (mut lo, mut hi) = (-1.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if 0.5 - 0.75 * mid + 0.25 * mid.powi(3) > fraction { lo = mid } else { hi = mid }
+    }
+    let plane_point = hit.cell.as_vec3() + Vec3::splat(0.5) - normal * (0.5 * (lo + hi) * r as f32);
+    let denom = look.dot(normal);
+    if denom.abs() > 0.05 {
+        let t = (plane_point - eye).dot(normal) / denom;
+        if t > 0.0 && (t - hit.distance).abs() < 4.0 {
+            return (eye + look * t, normal);
+        }
+    }
+    (hit.point - normal * (hit.point - plane_point).dot(normal), normal)
 }
 
 /// A thrown stick of dynamite: flies under the local gravity, stops where it hits the ground
@@ -160,19 +226,56 @@ pub struct ToolInput {
     pub secondary_pressed: bool,
 }
 
+/// Physical parameters of a suction tool, SI units.
+#[derive(Clone, Copy)]
+struct BeamSpec {
+    nozzle_m: f32,
+    spread: f32,
+    reach_m: f32,
+    m3_s: f32,
+    eject_m_s: f32,
+    /// Edge of the ball of grains blown at once, voxels.
+    ball: i32,
+}
+
+/// [`BeamSpec`] converted to voxels for the current voxel size.
+#[derive(Clone, Copy)]
+struct Beam {
+    /// Beam radius at the nozzle, voxels.
+    nozzle: f32,
+    /// Radius growth per voxel of range.
+    spread: f32,
+    reach: f32,
+    /// Voxels pulled or blown per tick; fractions carry over.
+    per_tick: f32,
+    eject_m_s: f32,
+    ball: i32,
+}
+
+impl Beam {
+    fn new(spec: BeamSpec, voxel_m: f32) -> Self {
+        Self {
+            nozzle: spec.nozzle_m / voxel_m,
+            spread: spec.spread,
+            reach: spec.reach_m / voxel_m,
+            per_tick: spec.m3_s / voxel_m.powi(3) / SIM_HZ,
+            eject_m_s: spec.eject_m_s,
+            ball: spec.ball,
+        }
+    }
+}
+
 /// Tool sizes converted to voxels for the current voxel size.
 #[derive(Clone)]
 struct Sizes {
     drill_radius: i32,
-    /// Beam radius at the nozzle, voxels.
-    vacuum_nozzle: f32,
-    vacuum_reach: f32,
+    hammer_radius: i32,
+    vacuum: Beam,
+    shovel: Beam,
     vacuum_nozzle_offset: f32,
     vacuum_pile_depth: f32,
     /// Voxels a streaming grain covers per tick.
     vacuum_grain_speed: f32,
-    /// Voxels pulled or blown per tick; fractions carry over.
-    vacuum_per_tick: f32,
     vacuum_eject_offset: f32,
     backpack: u32,
     explosion_radius: f32,
@@ -185,6 +288,11 @@ struct Sizes {
 pub struct Toolbelt {
     pub tool: Tool,
     pub backpack: BTreeMap<MaterialId, u32>,
+    /// Resource the vacuum and the shovel pour out (Shift + wheel); the first one in the
+    /// backpack while this is unset or has run out.
+    selected: Option<MaterialId>,
+    /// Pouring this tick: the dig-area marker is hidden.
+    blowing: bool,
     /// Player rotation applied on top of the gravity-aligned default, machine-local.
     pub adjust: Quat,
     /// First block of the row being dragged out, set when the build button goes down.
@@ -196,12 +304,13 @@ pub struct Toolbelt {
     last_tool: Tool,
     last_build: Tool,
     hand_drill: Miner,
+    hammer: Miner,
+    /// Ticks into the current hammer blow or shovelful; it runs to its end once started.
+    swing: Option<u32>,
     sizes: Sizes,
     /// Voxel edge, metres.
     voxel_m: f32,
     vacuum_carry: f32,
-    /// Grains blown so far; seeds the spread of the stream.
-    blown: u32,
     /// Sticks thrown and not yet blown up.
     pub dynamites: Vec<Dynamite>,
     pub asteroids: Vec<Asteroid>,
@@ -215,6 +324,7 @@ impl Toolbelt {
     /// Copy current player choices without overwriting inventory or in-flight tool state.
     pub fn copy_controls_from(&mut self, source: &Self) {
         self.tool = source.tool;
+        self.selected = source.selected;
         self.adjust = source.adjust;
         self.elevator_height_m = source.elevator_height_m;
         self.build_menu = source.build_menu;
@@ -227,6 +337,8 @@ impl Toolbelt {
         Self {
             tool: Tool::HandDrill,
             backpack: BTreeMap::new(),
+            selected: None,
+            blowing: false,
             adjust: Quat::IDENTITY,
             line_start: None,
             elevator_height_m: MachineKind::Elevator.default_length_m(),
@@ -234,14 +346,16 @@ impl Toolbelt {
             last_tool: Tool::HandDrill,
             last_build: Tool::BUILDINGS[0],
             hand_drill: Miner::new(per_voxel(HAND_DRILL_POWER_M3), HAND_DRILL_MAX_HARDNESS),
+            hammer: Miner::new(per_voxel(HAMMER_POWER_M3), HAND_DRILL_MAX_HARDNESS),
+            swing: None,
             sizes: Sizes {
                 drill_radius: vox(HAND_DRILL_RADIUS_M),
-                vacuum_nozzle: VACUUM_NOZZLE_M / voxel_size_m,
-                vacuum_reach: VACUUM_REACH_M / voxel_size_m,
+                hammer_radius: vox(HAMMER_RADIUS_M),
+                vacuum: Beam::new(VACUUM_BEAM, voxel_size_m),
+                shovel: Beam::new(SHOVEL_BEAM, voxel_size_m),
                 vacuum_nozzle_offset: VACUUM_NOZZLE_OFFSET_M / voxel_size_m,
                 vacuum_pile_depth: VACUUM_PILE_DEPTH_M / voxel_size_m,
                 vacuum_grain_speed: VACUUM_GRAIN_SPEED_M_S / voxel_size_m / SIM_HZ,
-                vacuum_per_tick: per_voxel(VACUUM_M3) / SIM_HZ,
                 vacuum_eject_offset: VACUUM_EJECT_OFFSET_M / voxel_size_m,
                 backpack: per_voxel(BACKPACK_M3) as u32,
                 explosion_radius: EXPLOSION_RADIUS_M / voxel_size_m,
@@ -250,7 +364,6 @@ impl Toolbelt {
             },
             voxel_m: voxel_size_m,
             vacuum_carry: 0.0,
-            blown: 0,
             dynamites: Vec::new(),
             asteroids: Vec::new(),
             cooldown: 0,
@@ -265,6 +378,74 @@ impl Toolbelt {
 
     pub fn backpack_capacity(&self) -> u32 {
         self.sizes.backpack
+    }
+
+    /// Resource the vacuum and the shovel pour out: the chosen one if the backpack still holds it,
+    /// otherwise the first.
+    pub fn selected_material(&self) -> Option<MaterialId> {
+        self.selected.filter(|m| self.backpack.contains_key(m)).or_else(|| self.backpack.keys().next().copied())
+    }
+
+    /// Shift + wheel: moves the pour selection by `steps` through the backpack's resources.
+    pub fn cycle_resource(&mut self, steps: i32) {
+        let n = self.backpack.len() as i32;
+        if n == 0 {
+            return;
+        }
+        let current = self.selected_material().and_then(|m| self.backpack.keys().position(|&k| k == m)).unwrap_or(0) as i32;
+        self.selected = self.backpack.keys().nth((current + steps).rem_euclid(n) as usize).copied();
+    }
+
+    /// The tool pours a selected resource (Shift + wheel picks it).
+    pub fn pours(&self) -> bool {
+        matches!(self.tool, Tool::Vacuum | Tool::Shovel)
+    }
+
+    /// Progress of the current blow or shovelful, 0..1, with `alpha` the elapsed fraction of the
+    /// current tick; `None` while the tool rests.
+    pub fn swing_phase(&self, alpha: f32) -> Option<f32> {
+        let cycle = match self.tool {
+            Tool::Hammer => HAMMER_CYCLE_TICKS,
+            Tool::Shovel => SHOVEL_CYCLE_TICKS,
+            _ => return None,
+        };
+        self.swing.map(|t| ((t as f32 + alpha) / cycle as f32).min(1.0))
+    }
+
+    /// Steps the swing by one tick: starts a cycle when `held`, restarts it while still held and
+    /// ends it otherwise. A started cycle is always played to the end.
+    fn advance_swing(&mut self, held: bool, cycle: u32) {
+        self.swing = match self.swing {
+            None => held.then_some(0),
+            Some(t) if t + 1 >= cycle => held.then_some(0),
+            Some(t) => Some(t + 1),
+        };
+    }
+
+    /// Radius, voxels, of the area the dig or suction tool takes under the crosshair. `None` while
+    /// pouring, with another tool, or without a surface in reach.
+    pub fn dig_radius(&self, hit: Option<&RayHit>) -> Option<f32> {
+        let hit = hit?;
+        match self.tool {
+            Tool::HandDrill => Some(self.sizes.drill_radius as f32 + 0.5),
+            Tool::Hammer => Some(self.sizes.hammer_radius as f32 + 0.5),
+            Tool::Vacuum | Tool::Shovel if !self.blowing => {
+                let beam = self.beam();
+                (hit.distance <= beam.reach).then(|| beam.nozzle + beam.spread * hit.distance + 0.5)
+            }
+            _ => None,
+        }
+    }
+
+    /// Dig area as a disc lying on the smoothed ground: (centre, normal, radius), voxels.
+    pub fn dig_marker(&self, world: &World, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(Vec3, Vec3, f32)> {
+        let radius = self.dig_radius(hit)?;
+        let (center, normal) = smooth_surface(world, hit?, eye, look);
+        Some((center, normal, radius))
+    }
+
+    fn beam(&self) -> Beam {
+        if self.tool == Tool::Shovel { self.sizes.shovel } else { self.sizes.vacuum }
     }
 
     /// Selects the neighbour `steps` slots away on the current bar (mouse wheel).
@@ -439,14 +620,50 @@ impl Toolbelt {
         if !matches!(self.tool, Tool::Build(_)) {
             self.line_start = None;
         }
+        if !self.pours() {
+            self.blowing = false;
+        }
+        if !matches!(self.tool, Tool::Hammer | Tool::Shovel) {
+            self.swing = None;
+        }
         match self.tool {
             Tool::Vacuum => {
+                let beam = self.beam();
+                self.blowing = !input.primary && input.secondary;
                 if input.primary {
-                    self.vacuum(world, eye, look);
+                    self.vacuum(world, eye, look, beam);
                 } else if input.secondary {
-                    self.blow(world, eye, look);
+                    self.blow(world, eye, look, beam);
                 } else {
                     self.vacuum_carry = 0.0;
+                }
+                return;
+            }
+            Tool::Shovel => {
+                let mut beam = self.beam();
+                self.blowing = !input.primary && input.secondary && self.swing.is_none();
+                if self.blowing {
+                    self.blow(world, eye, look, beam);
+                    return;
+                }
+                self.advance_swing(input.primary, SHOVEL_CYCLE_TICKS);
+                if self.swing.is_some_and(|t| SHOVEL_SCOOP_TICKS.contains(&t)) {
+                    beam.per_tick *= SHOVEL_CYCLE_TICKS as f32 / SHOVEL_SCOOP_TICKS.len() as f32;
+                    self.vacuum(world, eye, look, beam);
+                } else {
+                    self.vacuum_carry = 0.0;
+                }
+                return;
+            }
+            Tool::Hammer => {
+                self.advance_swing(input.primary, HAMMER_CYCLE_TICKS);
+                if self.swing == Some(HAMMER_IMPACT_TICK) {
+                    if let Some(hit) = hit.as_ref() {
+                        let out = self.hammer.mine(world, hit.cell, self.sizes.hammer_radius, HAMMER_CYCLE_TICKS as f32 * dt);
+                        if out.too_hard && out.broken == 0 {
+                            self.message = Some("Too hard for the hammer: build a Drill rig".into());
+                        }
+                    }
                 }
                 return;
             }
@@ -479,19 +696,19 @@ impl Toolbelt {
                     }
                 }
             }
-            Tool::Empty | Tool::Vacuum | Tool::Dynamite | Tool::Asteroid | Tool::Build(_) => {}
+            Tool::Empty | Tool::Vacuum | Tool::Hammer | Tool::Shovel | Tool::Dynamite | Tool::Asteroid | Tool::Build(_) => {}
         }
     }
 
     /// Pulls loose matter through a narrow cone along `look`, best-aligned and nearest grains
     /// first, a few per tick so the pile is eaten gradually along the gaze. Rock in the beam's
     /// path blocks it. A sample of the collected grains streams into the nozzle as flying cubes.
-    fn vacuum(&mut self, world: &mut World, eye: Vec3, look: Vec3) {
+    fn vacuum(&mut self, world: &mut World, eye: Vec3, look: Vec3, beam: Beam) {
         let look = look.normalize_or_zero();
         if look == Vec3::ZERO {
             return;
         }
-        self.vacuum_carry += self.sizes.vacuum_per_tick;
+        self.vacuum_carry += beam.per_tick;
         let budget = self.vacuum_carry as usize;
         if budget == 0 {
             return;
@@ -509,7 +726,7 @@ impl Toolbelt {
         let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
         let forward = if look[axis] > 0.0 { 1 } else { -1 };
         let first = eye[axis].floor() as i32;
-        let slices = (self.sizes.vacuum_reach * look[axis].abs()).ceil() as i32 + 1;
+        let slices = (beam.reach * look[axis].abs()).ceil() as i32 + 1;
         let pile_depth = self.sizes.vacuum_pile_depth;
 
         // (score, cell, material): lower scores are taken first.
@@ -518,11 +735,11 @@ impl Toolbelt {
         for k in 0..slices {
             let coord = first + forward * k;
             let s = ((coord as f32 + 0.5) - eye[axis]) / look[axis];
-            if s < 0.0 || s > self.sizes.vacuum_reach {
+            if s < 0.0 || s > beam.reach {
                 continue;
             }
             let centre = eye + look * s;
-            let rho = self.sizes.vacuum_nozzle + VACUUM_SPREAD * s;
+            let rho = beam.nozzle + beam.spread * s;
             // A slice cuts the cone at up to 1/cos(angle to the axis) of its radius.
             let w = (rho * 1.8 + 1.0).ceil() as i32;
             let (ca, cb) = (centre[a].floor() as i32, centre[b].floor() as i32);
@@ -535,7 +752,7 @@ impl Toolbelt {
                     let to_cell = cell.as_vec3() + Vec3::splat(0.5) - eye;
                     let along = to_cell.dot(look);
                     let perp = (to_cell - look * along).length();
-                    if perp > self.sizes.vacuum_nozzle + VACUUM_SPREAD * along.max(0.0) + 0.5 {
+                    if perp > beam.nozzle + beam.spread * along.max(0.0) + 0.5 {
                         continue;
                     }
                     let m = world.get(cell);
@@ -571,7 +788,7 @@ impl Toolbelt {
         let mut taken = 0;
         for (i, (_, cell, m)) in candidates.into_iter().enumerate() {
             if self.backpack_total() >= self.sizes.backpack {
-                self.message = Some("Backpack full: sell [V] or blow it out [RMB]".into());
+                self.message = Some("Backpack full: blow it into a rocket bay [RMB]".into());
                 break;
             }
             world.set(cell, AIR);
@@ -586,40 +803,64 @@ impl Toolbelt {
         self.vacuum_carry = (self.vacuum_carry - taken as f32).min(1.0);
     }
 
-    /// Blows backpack contents out of the nozzle along `look` as flying grains, at the intake
-    /// rate. Nothing is created: every grain leaves the backpack, and it lands as rubble where
-    /// the debris flight ends. A nozzle pressed into rock blows nothing.
-    fn blow(&mut self, world: &mut World, eye: Vec3, look: Vec3) {
+    /// Blows the selected resource out of the nozzle as balls of independent grains, at the
+    /// intake rate. A ball is a voxelised sphere ahead of the nozzle whose grains share one
+    /// velocity; from then on every grain flies and lands on its own, so a ball that hits a wall
+    /// splits. With less of the resource left than a ball holds, the ball is filled with what
+    /// remains. Nothing is created: every grain leaves the backpack. Ball cells inside rock are
+    /// skipped and their grains stay in the backpack.
+    fn blow(&mut self, world: &mut World, eye: Vec3, look: Vec3, beam: Beam) {
         let look = look.normalize_or_zero();
         let nozzle = (eye + look * self.sizes.vacuum_eject_offset).floor().as_ivec3();
-        if look == Vec3::ZERO || world.get(nozzle) != AIR || self.backpack.is_empty() {
+        let Some(material) = self.selected_material() else {
+            self.vacuum_carry = 0.0;
+            return;
+        };
+        if look == Vec3::ZERO || world.get(nozzle) != AIR {
             self.vacuum_carry = 0.0;
             return;
         }
-        self.vacuum_carry += self.sizes.vacuum_per_tick;
-        let side = look.any_orthonormal_vector();
-        let side2 = look.cross(side);
-        let mut blown = 0;
-        while blown < self.vacuum_carry as usize {
-            let Some((&m, count)) = self.backpack.iter_mut().next() else { break };
-            *count -= 1;
-            if *count == 0 {
-                self.backpack.remove(&m);
+        let edge = beam.ball as f32;
+        // Cells of the ball centre-out, so a partial ball is still round.
+        let mut offsets: Vec<(f32, IVec3)> = Vec::new();
+        for z in 0..beam.ball {
+            for y in 0..beam.ball {
+                for x in 0..beam.ball {
+                    let o = IVec3::new(x, y, z);
+                    let d2 = (o.as_vec3() + Vec3::splat(0.5 - edge * 0.5)).length_squared();
+                    if d2 <= edge * edge * 0.25 + 0.5 {
+                        offsets.push((d2, o));
+                    }
+                }
             }
-            // Golden-angle disc: an even, deterministic spread without a random generator. Grains
-            // leave across the nozzle mouth, not from one cell, so the stream does not land on one spot.
-            let k = self.blown as f32;
-            let angle = k * 2.399_963;
-            let r = ((k * 0.618_034).fract()).sqrt();
-            let radial = side * angle.cos() + side2 * angle.sin();
-            let dir = (look + radial * (r * VACUUM_EJECT_SPREAD)).normalize();
-            let mouth = (nozzle.as_vec3() + Vec3::splat(0.5) + radial * (r * self.sizes.vacuum_nozzle * 0.5)).floor().as_ivec3();
-            let from = if world.get(mouth) == AIR { mouth } else { nozzle };
-            world.launch_grain(from, m, dir * VACUUM_EJECT_SPEED_M_S);
-            self.blown = self.blown.wrapping_add(1);
+        }
+        offsets.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| (a.1.x, a.1.y, a.1.z).cmp(&(b.1.x, b.1.y, b.1.z))));
+        let available = self.backpack.get(&material).copied().unwrap_or(0) as usize;
+        let need = offsets.len().min(available);
+        self.vacuum_carry += beam.per_tick;
+        if need == 0 || self.vacuum_carry < need as f32 {
+            self.vacuum_carry = self.vacuum_carry.min(need as f32);
+            return;
+        }
+        // The ball sits one radius ahead of the nozzle so it starts in front of the mouth.
+        let center = nozzle.as_vec3() + Vec3::splat(0.5) + look * (edge * 0.5);
+        let base = (center - Vec3::splat(edge * 0.5)).round().as_ivec3();
+        let mut blown = 0;
+        for (_, o) in offsets.into_iter().take(need) {
+            let cell = base + o;
+            if world.get(cell) != AIR {
+                continue;
+            }
+            world.launch_grain(cell, material, look * beam.eject_m_s);
             blown += 1;
         }
-        self.vacuum_carry -= blown as f32;
+        if let Some(count) = self.backpack.get_mut(&material) {
+            *count -= blown;
+            if *count == 0 {
+                self.backpack.remove(&material);
+            }
+        }
+        self.vacuum_carry -= need as f32;
     }
 
     /// Throws a stick from the hand along `look`. Facing a wall at point-blank range drops it at
@@ -760,12 +1001,6 @@ impl Toolbelt {
             .sum()
     }
 
-    /// Sells the backpack; returns credits earned.
-    pub fn sell_backpack(&mut self, world: &World) -> f64 {
-        let earned: f64 = self.backpack.iter().map(|(&m, &n)| world.materials().get(m).price as f64 * n as f64).sum();
-        self.backpack.clear();
-        earned
-    }
 }
 
 /// Fills empty cells in a ball with `material`.
@@ -866,7 +1101,7 @@ mod tests {
             }
         }
         let mut tools = Toolbelt::new();
-        let per_tick = tools.sizes.vacuum_per_tick as u32;
+        let per_tick = tools.sizes.vacuum.per_tick as u32;
         assert!(per_tick > 4);
         let mut peak = 0;
         let mut times = Vec::new();
@@ -878,7 +1113,7 @@ mod tests {
             let started = std::time::Instant::now();
             world.advance_flights();
             let before = world.flights().len();
-            tools.vacuum(&mut world, eye, look);
+            tools.vacuum(&mut world, eye, look, tools.sizes.vacuum);
             times.push(started.elapsed().as_secs_f64() * 1000.0);
             let spawned = world.flights().len() - before;
             assert!((1..=4).contains(&spawned), "tick {tick}: {spawned} particles");
@@ -898,14 +1133,14 @@ mod tests {
         world.set(origin, regolith);
         world.set_flights(Vec::new());
         let before = tools.backpack_total();
-        tools.vacuum(&mut world, eye, look);
+        tools.vacuum(&mut world, eye, look, tools.sizes.vacuum);
         assert_eq!(tools.backpack_total(), before + 1);
         assert_eq!(world.flights().len(), 1, "a sparse stream must stay visible");
 
         tools.backpack.insert(regolith, tools.backpack_capacity());
         world.set(origin, regolith);
         world.set_flights(Vec::new());
-        tools.vacuum(&mut world, eye, look);
+        tools.vacuum(&mut world, eye, look, tools.sizes.vacuum);
         assert_eq!(world.get(origin), regolith);
         assert!(world.flights().is_empty(), "full backpack must not create particles");
     }
@@ -994,8 +1229,8 @@ mod tests {
         let mut machines = MachineSystem::new(world.materials()).unwrap();
         let (eye, down) = stand(&world);
         let mut tools = Toolbelt::new();
-        assert_eq!(Tool::HOTBAR[3], Tool::Asteroid);
-        assert_eq!(Tool::HOTBAR[9], Tool::Build(MachineKind::GravityGenerator));
+        assert_eq!(Tool::HOTBAR[5], Tool::Asteroid);
+        assert_eq!(Tool::HOTBAR[10], Tool::Build(MachineKind::GravityGenerator));
         tools.tool = Tool::Asteroid;
         tools.apply(&mut world, &mut machines, None, eye, down,
             ToolInput { primary: true, primary_pressed: true, ..Default::default() }, 1.0 / SIM_HZ);
@@ -1027,12 +1262,30 @@ mod tests {
     }
 
     #[test]
+    fn a_swing_runs_to_its_end_and_restarts_only_while_held() {
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Hammer;
+        assert_eq!(tools.swing_phase(0.0), None);
+        tools.advance_swing(true, HAMMER_CYCLE_TICKS);
+        tools.advance_swing(false, HAMMER_CYCLE_TICKS);
+        assert_eq!(tools.swing, Some(1), "releasing the button does not cut the blow short");
+        for _ in 0..HAMMER_CYCLE_TICKS - 2 {
+            tools.advance_swing(false, HAMMER_CYCLE_TICKS);
+        }
+        assert_eq!(tools.swing, Some(HAMMER_CYCLE_TICKS - 1));
+        tools.advance_swing(true, HAMMER_CYCLE_TICKS);
+        assert_eq!(tools.swing, Some(0), "held: the next blow starts");
+        let pose = crate::tool_model::swing_pose(Tool::Hammer, 0.5);
+        assert!(pose.pitch < 0.0, "the head is down at the impact");
+    }
+
+    #[test]
     fn wheel_and_keys_stay_on_the_open_bar_and_b_switches_bars() {
         let mut tools = Toolbelt::new();
         tools.tool = Tool::HandDrill;
         tools.cycle(1);
-        assert_eq!(tools.tool, Tool::Vacuum);
-        tools.cycle(-2);
+        assert_eq!(tools.tool, Tool::Shovel);
+        tools.cycle(-3);
         assert_eq!(tools.tool, Tool::Asteroid, "the tool bar wraps without reaching buildings");
         tools.toggle_build_menu();
         assert_eq!(tools.tool, Tool::Build(MachineKind::Drill));

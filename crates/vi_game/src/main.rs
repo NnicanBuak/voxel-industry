@@ -58,6 +58,10 @@ fn main() -> Result<()> {
     }
 
     let mut game = Game::new(config.clone(), materials.clone())?;
+    // Scenarios measure their own layouts; play starts at the launch site.
+    if args.scenario.is_none() {
+        game.install_launch_site();
+    }
     game.graphics_backend = args.backend;
     game.graphics = graphics;
     if args.sim_unlimited {
@@ -77,7 +81,7 @@ fn main() -> Result<()> {
         headless::benchmark_frames(&mut game, args.view, args.size, args.bench_frames)?;
     }
     if let Some(path) = &args.screenshot {
-        return headless::capture(&mut game, args.view, args.yaw, args.height, args.tilt, args.size, path);
+        return headless::capture(&mut game, args.view, args.yaw, args.height, args.tilt, args.size, args.hud, path);
     }
     if args.bench_sim || args.bench_frames > 0 {
         return Ok(());

@@ -64,6 +64,17 @@ fn load_belt(world: &mut World, origin: Vec3, material: vi_core::MaterialId) -> 
     placed
 }
 
+/// Rocket whose bay takes what reaches the one-block slot `slot`: it stands one block further
+/// along local +z, its back bay facing the slot.
+fn rocket_after(slot: Vec3, rotation: Quat) -> Placement {
+    Placement::new(MachineKind::Rocket, slot + rotation * Vec3::Z * vox(BLOCK_M), rotation)
+}
+
+/// A cell in the intake in front of the +z bay of an unrotated rocket at `origin`.
+fn bay_cell(origin: Vec3) -> IVec3 {
+    (origin + Vec3::new(0.0, vox(0.5), vox(0.95))).floor().as_ivec3()
+}
+
 #[test]
 fn mining_turns_rock_into_its_rubble() {
     let mut world = small_world(640);
@@ -134,8 +145,8 @@ fn demolition_box_removes_only_buildings_it_touches() {
     let mut machines = system(&world);
     let near = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let far = near + Vec3::X * vox(6.0);
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, near, Quat::IDENTITY)).unwrap();
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, far, Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, near, Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, far, Quat::IDENTITY)).unwrap();
 
     let c = near.as_ivec3();
     let reach = IVec3::splat(vox(1.0) as i32);
@@ -152,25 +163,25 @@ fn aiming_at_a_block_face_snaps_the_next_block_onto_it() {
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let rotation = Quat::from_rotation_y(20f32.to_radians());
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, rotation)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, rotation)).unwrap();
     let local_of = |p: Vec3| rotation.inverse() * (p - origin) * voxel_m();
 
     // Top face, off centre: the new block stands on top.
     let aim = origin + rotation * Vec3::new(vox(0.1), vox(BLOCK_M), vox(-0.12));
     let cell = (origin + rotation * Vec3::new(vox(0.1), vox(0.4), vox(-0.12))).floor().as_ivec3();
-    let (snapped, rot) = machines.snap_to_building(cell, aim, IVec3::Y).expect("aimed at the hopper");
+    let (snapped, rot) = machines.snap_to_building(cell, aim, IVec3::Y).expect("aimed at the block");
     assert!((rot.dot(rotation)).abs() > 0.9999);
     assert!(local_of(snapped).distance(Vec3::new(0.0, BLOCK_M, 0.0)) < 1e-3, "on top: {}", local_of(snapped));
 
     // Side face: the new block stands beside it on the same level.
     let aim = origin + rotation * Vec3::new(vox(BLOCK_M * 0.5), vox(0.2), vox(0.05));
     let cell = (origin + rotation * Vec3::new(vox(0.15), vox(0.2), vox(0.05))).floor().as_ivec3();
-    let (snapped, _) = machines.snap_to_building(cell, aim, IVec3::X).expect("aimed at the hopper");
+    let (snapped, _) = machines.snap_to_building(cell, aim, IVec3::X).expect("aimed at the block");
     assert!(local_of(snapped).distance(Vec3::new(BLOCK_M, 0.0, 0.0)) < 1e-3, "beside: {}", local_of(snapped));
 
     // A block in the air nearby joins the same grid.
     let free = origin + rotation * Vec3::new(vox(1.07), vox(0.8), vox(-0.46));
-    let (snapped, _) = machines.snap_near(free, vox(3.0)).expect("near the hopper");
+    let (snapped, _) = machines.snap_near(free, vox(3.0)).expect("near the block");
     let local = local_of(snapped);
     for v in [local.x, local.y, local.z] {
         let blocks = v / BLOCK_M;
@@ -216,7 +227,7 @@ fn grid_picking_respects_reach_direction_and_occupied_slots() {
     let mut world = small_world(96);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, Quat::IDENTITY)).unwrap();
     let next = origin + Vec3::X * vox(BLOCK_M);
     let center = next + Vec3::Y * vox(BLOCK_M * 0.5);
     let eye = center - Vec3::Z * vox(6.0);
@@ -226,7 +237,7 @@ fn grid_picking_respects_reach_direction_and_occupied_slots() {
     assert!(machines.snap_along_ray(eye, Vec3::NEG_Z, vox(10.0)).is_none());
     assert!(machines.snap_along_ray(eye, Vec3::ZERO, vox(10.0)).is_none());
     assert!(machines.snap_along_ray(eye + Vec3::X * vox(1.0), Vec3::Z, vox(10.0)).is_none());
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, next, Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, next, Quat::IDENTITY)).unwrap();
     assert!(machines.snap_near(center, vox(0.2)).is_none(), "an occupied slot must not attract the ghost to a different cell");
 }
 
@@ -247,7 +258,7 @@ fn rows_turn_belts_along_the_drag_and_stack_elevators() {
     assert!((up[0].length_m - 6.0 * BLOCK_M).abs() < 1e-4);
     let down = machines.line_placements(&row(MachineKind::Elevator, origin, Quat::IDENTITY, IVec3::NEG_Y, 6));
     assert!((down[0].origin - (origin - Vec3::Y * vox(5.0 * BLOCK_M))).length() < 1e-2, "dragged down: foot at the low end");
-    let bounds = machines.line_bounds(&row(MachineKind::Hopper, origin, Quat::IDENTITY, IVec3::Z, 3));
+    let bounds = machines.line_bounds(&row(MachineKind::GravityGenerator, origin, Quat::IDENTITY, IVec3::Z, 3));
     assert!((bounds.half_extents * 2.0 * voxel_m() - Vec3::new(BLOCK_M, BLOCK_M, 3.0 * BLOCK_M)).length() < 1e-3);
 }
 
@@ -380,14 +391,14 @@ fn belt_walls_open_where_belts_join_and_on_demand() {
 }
 
 #[test]
-fn belt_row_carries_voxels_into_a_hopper() {
+fn belt_row_carries_voxels_into_a_rocket() {
     let mut world = small_world(640);
     let regolith = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let (belts, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 6));
     assert_eq!((belts.len(), refused), (6, None));
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, origin + Vec3::Z * vox(6.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, rocket_after(origin + Vec3::Z * vox(6.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
 
     let loaded = load_belt(&mut world, origin, regolith);
     assert!(loaded >= 16, "loaded {loaded}");
@@ -398,7 +409,7 @@ fn belt_row_carries_voxels_into_a_hopper() {
     for _ in 0..240 {
         machines.tick(&mut world);
     }
-    assert_eq!(machines.hopper_contents().get(&regolith).copied(), Some(loaded as u32), "voxels lost or duplicated");
+    assert_eq!(machines.rocket_contents().get(&regolith).copied(), Some(loaded as u32), "voxels lost or duplicated");
 }
 
 #[test]
@@ -409,11 +420,11 @@ fn forty_eight_belt_lines_deliver_their_full_load_without_loss() {
     let base = ground_point(&world, IVec3::ZERO) + Vec3::new(-vox(3.0), vox(2.0), -vox(10.0));
     let mut loaded = 0;
     for lane in 0..48 {
-        let origin = base + Vec3::new(vox((lane % 8) as f32 * 0.8), 0.0, vox((lane / 8) as f32 * 4.0));
+        // Lanes far enough apart for the rockets at their ends.
+        let origin = base + Vec3::new(vox((lane % 8) as f32 * 1.6), 0.0, vox((lane / 8) as f32 * 5.0));
         let (built, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 6));
         assert_eq!((built.len(), refused), (6, None), "lane {lane} was not fully built");
-        let hopper = origin + Vec3::new(0.0, 0.0, vox(6.0 * BLOCK_M));
-        machines.place(&mut world, Placement::new(MachineKind::Hopper, hopper, Quat::IDENTITY)).unwrap();
+        machines.place(&mut world, rocket_after(origin + Vec3::Z * vox(6.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
         loaded += load_belt(&mut world, origin, sand);
     }
     assert_eq!(machines.count(), 48 * 7);
@@ -423,7 +434,7 @@ fn forty_eight_belt_lines_deliver_their_full_load_without_loss() {
         machines.tick(&mut world);
         assert_eq!(machines.stats.deferred, 0);
     }
-    assert_eq!(machines.hopper_contents().get(&sand).copied(), Some(loaded as u32));
+    assert_eq!(machines.rocket_contents().get(&sand).copied(), Some(loaded as u32));
 }
 
 #[test]
@@ -433,13 +444,13 @@ fn belts_keep_running_past_the_machine_budget() {
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 4));
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, origin + Vec3::Z * vox(4.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, rocket_after(origin + Vec3::Z * vox(4.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
     let loaded = load_belt(&mut world, origin, regolith) as u32;
     let starved = MachineBudget { max_machines: 0, max_ms: 0.0 };
     for _ in 0..30 {
         machines.tick_budgeted(&mut world, origin, starved);
     }
-    // The hopper waited, but every belt ran: the load has moved off the first block.
+    // The rocket waited, but every belt ran: the load has moved off the first block.
     assert_eq!(machines.stats.processed, 4);
     assert_eq!(machines.stats.deferred, 1);
     let r = vox(BLOCK_M * 0.5) as i32;
@@ -449,7 +460,7 @@ fn belts_keep_running_past_the_machine_budget() {
     for _ in 0..60 {
         machines.tick(&mut world);
     }
-    assert_eq!(machines.hopper_contents().get(&regolith).copied(), Some(loaded));
+    assert_eq!(machines.rocket_contents().get(&regolith).copied(), Some(loaded));
 }
 
 #[test]
@@ -498,18 +509,18 @@ fn open_belt_end_spills_voxels() {
 }
 
 #[test]
-fn machine_budget_prioritizes_nearby_hoppers_without_starving_distant_ones() {
+fn machine_budget_prioritizes_nearby_rockets_without_starving_distant_ones() {
     let mut world = small_world(640);
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let mut machines = system(&world);
     let near = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let far = near + Vec3::Z * vox(8.0);
     for origin in [near, far] {
-        machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, Quat::IDENTITY)).unwrap();
-        world.set((origin + Vec3::Y * vox(0.75)).floor().as_ivec3(), sand);
+        machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
+        world.set(bay_cell(origin), sand);
     }
-    let near_feed = (near + Vec3::Y * vox(0.75)).floor().as_ivec3();
-    let far_feed = (far + Vec3::Y * vox(0.75)).floor().as_ivec3();
+    let near_feed = bay_cell(near);
+    let far_feed = bay_cell(far);
     let budget = MachineBudget { max_machines: 1, max_ms: f32::INFINITY };
     machines.tick_budgeted(&mut world, near, budget);
     assert_eq!(world.get(near_feed), AIR);
@@ -520,8 +531,8 @@ fn machine_budget_prioritizes_nearby_hoppers_without_starving_distant_ones() {
         machines.tick_budgeted(&mut world, near, budget);
         assert!(machines.stats.processed <= 1);
     }
-    assert_eq!(world.get(far_feed), AIR, "distant hopper starved");
-    assert_eq!(machines.hopper_contents().get(&sand), Some(&2), "budgeting lost or duplicated material");
+    assert_eq!(world.get(far_feed), AIR, "distant rocket starved");
+    assert_eq!(machines.rocket_contents().get(&sand), Some(&2), "budgeting lost or duplicated material");
 }
 
 #[test]
@@ -530,15 +541,18 @@ fn machine_snapshots_keep_inventory_and_geometry_independent() {
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, Quat::IDENTITY)).unwrap();
-    world.set((origin + Vec3::Y * vox(0.75)).floor().as_ivec3(), sand);
+    machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
+    let block = origin + Vec3::X * vox(3.0);
+    machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, block, Quat::IDENTITY)).unwrap();
+    world.set(bay_cell(origin), sand);
     machines.tick(&mut world);
     let mut snapshot = machines.clone();
-    snapshot.sell_hoppers(world.materials());
-    assert_eq!(machines.hopper_contents().get(&sand), Some(&1));
-    assert!(snapshot.hopper_contents().is_empty());
-    let hull_cell = (origin + Vec3::Y * vox(0.25)).floor().as_ivec3();
     let mut other_world = world.simulation_snapshot();
+    other_world.set(bay_cell(origin), sand);
+    snapshot.tick(&mut other_world);
+    assert_eq!(machines.rocket_contents().get(&sand), Some(&1));
+    assert_eq!(snapshot.rocket_contents().get(&sand), Some(&2));
+    let hull_cell = (block + Vec3::Y * vox(0.25)).floor().as_ivec3();
     assert!(snapshot.remove_at(&mut other_world, hull_cell));
     assert!(snapshot.describe(&other_world, hull_cell).is_none());
     assert!(machines.describe(&world, hull_cell).is_some(), "snapshot removal changed the source ownership");
@@ -606,7 +620,7 @@ fn elevator_buckets_scoop_at_the_foot_and_the_head_throws_out_its_front() {
 }
 
 #[test]
-fn drill_belt_elevator_hopper_chain_collects_material() {
+fn drill_belt_elevator_rocket_chain_collects_material() {
     let mut world = small_world(640);
     let mut sim = vi_sim::GranularSim::new(&world);
     let mut machines = system(&world);
@@ -624,15 +638,15 @@ fn drill_belt_elevator_hopper_chain_collects_material() {
     let (top, _) = machines.output_block(elevator).unwrap();
     let (_, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, top, rot, IVec3::Z, 3));
     assert_eq!(refused, None);
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, top + Vec3::Z * 3.0 * b, rot)).unwrap();
+    machines.place(&mut world, rocket_after(top + Vec3::Z * 3.0 * b, rot)).unwrap();
 
     for _ in 0..900 {
         sim.step(&mut world);
         machines.tick(&mut world);
     }
-    let collected: u32 = machines.hopper_contents().values().sum();
-    assert!(collected > 500, "hopper collected only {collected}");
-    assert!(machines.sell_hoppers(world.materials()) > 0.0);
+    let collected: u32 = machines.rocket_contents().values().sum();
+    assert!(collected > 500, "rocket collected only {collected}");
+    assert!(machines.rocket().unwrap().value > 0.0);
 }
 
 /// Removes nearly the moon's whole pull (as far as the ledger's block softening allows).
@@ -766,41 +780,95 @@ fn ground_rig_is_helpless_without_weight_and_a_hover_rig_is_not() {
     assert!(ground_weak * 10 < ground_full, "ground rig should slow down with gravity: {ground_weak} vs {ground_full}");
 }
 
+/// Ticks `machines` until the first rocket is in `phase`; panics after `limit` ticks.
+fn tick_until(machines: &mut MachineSystem, world: &mut World, phase: RocketPhase, limit: usize) {
+    for _ in 0..limit {
+        if machines.rocket().unwrap().phase == phase {
+            return;
+        }
+        machines.tick(world);
+    }
+    panic!("rocket stuck in {:?}, expected {phase:?}", machines.rocket().unwrap().phase);
+}
+
 #[test]
-fn cargo_stays_on_the_moon_until_it_is_sold() {
+fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     let mut world = moon_world(640);
     let regolith = world.materials().require("regolith").unwrap();
+    let hull = world.materials().require("machine_hull").unwrap();
+    let pad = world.materials().require("launch_pad").unwrap();
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO);
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, Quat::IDENTITY)).unwrap();
-    let o = origin.floor().as_ivec3();
-    let reach = vox(0.2) as i32;
-    for z in -reach..=reach {
-        for x in -reach..=reach {
-            world.set(o + IVec3::new(x, vox(0.9) as i32, z), regolith);
+    machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+
+    // The pad survives a blast, and the rocket cannot be demolished.
+    let pad_cell = (origin + Vec3::new(vox(2.0), -1.5, vox(2.0))).floor().as_ivec3();
+    assert_eq!(world.get(pad_cell), pad);
+    explode(&mut world, pad_cell + IVec3::Y * 4, vox(1.0), 20.0);
+    assert_eq!(world.get(pad_cell), pad, "a blast broke the launch pad");
+    let body = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
+    assert_eq!(world.get(body), hull);
+    assert!(!machines.remove_at(&mut world, body));
+    assert_eq!(machines.remove_in_box(&mut world, body - IVec3::splat(4), body + IVec3::splat(4)), 0);
+
+    machines.set_rocket_quota(0.5);
+    let bay = bay_cell(origin);
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            world.set(bay + IVec3::new(dx, 0, dz), regolith);
         }
     }
-    for _ in 0..30 {
+    machines.tick(&mut world);
+    let loaded = machines.rocket().unwrap();
+    assert_eq!(loaded.phase, RocketPhase::Closing, "quota aboard: the bays shut");
+    assert_eq!(machines.rocket_contents().get(&regolith), Some(&9));
+    let voxel = (voxel_m() as f64).powi(3);
+    assert!((loaded.loaded_kg / (9.0 * voxel * 1500.0) - 1.0).abs() < 1e-6);
+    let cargo: f64 = machines.cargo(world.materials()).iter().map(|c| c.mass_kg).sum();
+    assert!((cargo - loaded.loaded_kg).abs() < 1e-9, "cargo on the pad still belongs to the moon");
+    assert!(loaded.value > 0.0);
+    let on_pad = machines.visuals(0.0).len();
+
+    // Lift-off: the cargo leaves the moon and the hull leaves the grid; nothing is paid yet.
+    let shipped = world.body().shipped_kg();
+    tick_until(&mut machines, &mut world, RocketPhase::Countdown, 200);
+    assert_eq!(machines.rocket().unwrap().hologram, 0.0, "the hologram is off once the bays are shut");
+    tick_until(&mut machines, &mut world, RocketPhase::Flight, 200);
+    assert!((world.body().shipped_kg() - shipped - loaded.loaded_kg).abs() < 1e-9);
+    assert!(machines.cargo(world.materials()).is_empty());
+    assert_eq!(world.get(body), AIR);
+    assert_eq!(machines.credits, 0.0);
+    for _ in 0..(20.0 * 30.0) as usize {
         machines.tick(&mut world);
     }
-    let held: u32 = machines.hopper_contents().values().sum();
-    assert!(held > 20, "hopper took only {held}");
-    let cargo = machines.cargo(world.materials());
-    let kg: f64 = cargo.iter().map(|c| c.mass_kg).sum();
-    let voxel = (voxel_m() as f64).powi(3);
-    assert!((kg / (held as f64 * voxel * 1500.0) - 1.0).abs() < 1e-6, "cargo {kg} kg for {held} voxels");
+    assert!(machines.visuals(0.0).len() < on_pad, "the rocket is out of sight mid-flight");
+    assert!(machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, Quat::IDENTITY)).is_err(), "built over the landing spot");
 
-    world.body_mut().tick(0.0);
-    let without = world.body().mass_kg();
-    world.body_mut().set_cargo(cargo);
-    world.body_mut().tick(0.0);
-    let counted = world.body().mass_kg() - without;
-    assert!((counted / kg - 1.0).abs() < 1e-6, "hopper contents must still count: {counted} of {kg} kg");
+    // Sand that slid onto the empty spot goes aboard on touchdown.
+    world.set(body, regolith);
+    tick_until(&mut machines, &mut world, RocketPhase::Opening, (FLIGHT_S * 30.0) as usize);
+    let landed = machines.rocket().unwrap();
+    assert!((machines.credits - loaded.value).abs() < 1e-9, "paid {} for cargo worth {}", machines.credits, loaded.value);
+    assert_eq!(landed.flights, 1);
+    assert!(landed.quota_kg > 0.5, "the next quota is larger");
+    assert_eq!(world.get(body), hull);
+    assert_eq!(machines.rocket_contents().get(&regolith), Some(&1));
+    tick_until(&mut machines, &mut world, RocketPhase::Loading, 120);
+}
 
-    let (credits, shipped) = machines.take_hopper_cargo(world.materials());
-    assert!(credits > 0.0 && shipped.len() == 1);
-    assert!((shipped[0].mass_kg - kg).abs() < 1e-6);
-    assert!(machines.cargo(world.materials()).is_empty());
+#[test]
+fn rocket_pulls_in_grains_flying_past_a_bay() {
+    let mut world = small_world(640);
+    let sand = world.materials().require("anorthosite_sand").unwrap();
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
+    let mouth = origin + Vec3::new(0.0, vox(0.6), vox(1.2));
+    world.launch_grain(mouth.floor().as_ivec3(), sand, Vec3::NEG_Z);
+    world.launch_grain((mouth + Vec3::X * vox(3.0)).floor().as_ivec3(), sand, Vec3::NEG_Z);
+    machines.tick(&mut world);
+    assert_eq!(machines.rocket_contents().get(&sand), Some(&1));
+    assert_eq!(world.grain_count(), 1, "a grain far from the bays was taken");
 }
 
 #[test]
@@ -835,11 +903,11 @@ struct BeltRun {
     loaded: usize,
     on_belt: usize,
     elsewhere: usize,
-    in_hopper: u32,
+    in_rocket: u32,
 }
 
 /// Belts on the sphere stand tilted and turned against the voxel lattice. Lays a heap of
-/// `layers` voxel layers over the first two blocks of a six-block belt row below a hopper, runs
+/// `layers` voxel layers over the first two blocks of a six-block belt row into a rocket, runs
 /// belts and sand for `ticks` and counts where the sand ended up.
 fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32) -> BeltRun {
     let mut world = small_world(640);
@@ -852,7 +920,7 @@ fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32) -
     let b = vox(BLOCK_M);
     let (belts, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, surface, rotation, IVec3::Z, 6));
     assert_eq!((belts.len(), refused), (6, None));
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, surface + rotation * (Vec3::Z * 6.0 * b), rotation)).unwrap();
+    machines.place(&mut world, rocket_after(surface + rotation * (Vec3::Z * 6.0 * b), rotation)).unwrap();
 
     let to_world = |local_m: Vec3| surface + rotation * (local_m / voxel_m());
     let to_local = |world: Vec3| rotation.inverse() * (world - surface) * voxel_m();
@@ -916,7 +984,7 @@ fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32) -
             }
         }
     }
-    BeltRun { loaded, on_belt, elsewhere, in_hopper: machines.hopper_contents().get(&sand).copied().unwrap_or(0) }
+    BeltRun { loaded, on_belt, elsewhere, in_rocket: machines.rocket_contents().get(&sand).copied().unwrap_or(0) }
 }
 
 #[test]
@@ -926,10 +994,10 @@ fn belts_off_the_lattice_keep_sand_inside_their_walls_and_deliver_it() {
         for yaw in [0.0, 15.0, 30.0, 45.0, 60.0, 120.0, 200.0] {
             for layers in [4] {
                 let run = tilted_belt_run(layers, 900, direction, yaw);
-                if run.on_belt != 0 || run.elsewhere != 0 || run.in_hopper as usize != run.loaded {
+                if run.on_belt != 0 || run.elsewhere != 0 || run.in_rocket as usize != run.loaded {
                     failures.push(format!(
-                        "tilt {direction}, yaw {yaw}, {layers} layers: loaded {}, on belt {}, elsewhere {}, hopper {}",
-                        run.loaded, run.on_belt, run.elsewhere, run.in_hopper
+                        "tilt {direction}, yaw {yaw}, {layers} layers: loaded {}, on belt {}, elsewhere {}, rocket {}",
+                        run.loaded, run.on_belt, run.elsewhere, run.in_rocket
                     ));
                 }
             }
@@ -947,7 +1015,7 @@ fn drill_stops_digging_while_its_outlet_is_covered() {
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(0.25);
     let drill = machines.place(&mut world, Placement::new(MachineKind::Drill, origin, Quat::IDENTITY)).unwrap();
     let (front, rotation) = machines.output_block(drill).unwrap();
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, front, rotation)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, front, rotation)).unwrap();
     let body = (origin + Vec3::Y * vox(BLOCK_M * 0.5)).floor().as_ivec3();
     for _ in 0..600 {
         machines.tick(&mut world);
@@ -970,7 +1038,7 @@ fn elevator_chain_stops_while_its_head_outlet_is_covered() {
     placement.length_m = 3.0 * BLOCK_M;
     let elevator = machines.place(&mut world, placement).unwrap();
     let (front, rotation) = machines.output_block(elevator).unwrap();
-    machines.place(&mut world, Placement::new(MachineKind::Hopper, front, rotation)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, front, rotation)).unwrap();
     for k in 0..200 {
         let c = (origin + Vec3::new(vox(0.3), 2.0 + (k / 20) as f32, (k % 20) as f32 - 10.0)).floor().as_ivec3();
         world.set(c, regolith);

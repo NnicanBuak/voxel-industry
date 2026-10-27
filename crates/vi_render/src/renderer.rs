@@ -1906,7 +1906,7 @@ fn max_mips(res: u32, base: &[f32]) -> Vec<(u32, Vec<f32>)> {
 fn material_render_flag(material: &vi_core::Material) -> f32 {
     if material.invisible && material.id != vi_core::AIR {
         2.0
-    } else if material.name == "glow" || material.name == "spark" {
+    } else if matches!(material.name.as_str(), "glow" | "spark" | "tool_marker") {
         1.0
     } else if material.name.starts_with("asteroid_rock") {
         // Objects shader tiles a 4x4-texel rock texture per voxel over it; the albedo stays the base colour.

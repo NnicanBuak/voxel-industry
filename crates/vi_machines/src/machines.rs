@@ -11,6 +11,10 @@ use vi_world::{voxel_index, BrickView, World};
 use crate::mining::fracture;
 use crate::placement::{dominant_axis, ray_box_entry};
 
+mod rocket;
+
+pub use rocket::{RocketPhase, RocketStatus, FLIGHT_S, PAD_RADIUS_M, ROCKET_HALF_M, ROCKET_HEIGHT_M};
+
 /// Edge of one building block, metres. Every building is one such block (an elevator is a
 /// column of them) in its own grid, independent of the planet's voxel grid.
 pub const BLOCK_M: f32 = vi_core::units::BUILDING_BLOCK_SIZE_M;
@@ -27,16 +31,16 @@ pub const DRILL_MAX_DEPTH_M: f32 = 48.0;
 /// Rig limit; cheese (14) is reachable but slow.
 pub const DRILL_MAX_HARDNESS: f32 = 20.0;
 /// Drill grinding power: cubic metres of hardness-1 rock per second.
-const DRILL_POWER_M3: f32 = 1.2;
+const DRILL_POWER_M3: f32 = 0.15;
 /// Loose matter the drill can suck up and push out of its port, m³/s.
-const SUCTION_M3: f32 = 1.5;
+const SUCTION_M3: f32 = 0.3;
 /// Drill buffer, m³.
-const DRILL_BUFFER_M3: f32 = 2.0;
+const DRILL_BUFFER_M3: f32 = 0.5;
 /// Most bore layers a rig clears in one tick, bounding its cost in soft rock.
 const DRILL_LAYERS_PER_TICK: usize = 16;
 /// Speed matter rides the auger up the casing to the spout, m/s. A deep rig keeps its
 /// throughput but takes depth / speed to deliver its first grains.
-const AUGER_LIFT_SPEED: f32 = 1.0;
+const AUGER_LIFT_SPEED: f32 = 3.0;
 /// Auger turns per second while it lifts.
 const AUGER_TURNS_PER_S: f32 = 1.5;
 /// Casing wall band at the edge of the bore, voxels. Tilted off the lattice, a one-voxel wall
@@ -72,10 +76,6 @@ const BELT_WALL_HEIGHT_M: f32 = BLOCK_M - BELT_HEIGHT_M;
 /// by voxel centres blocks every lattice step (up to √3 voxels across the slab) only from two
 /// voxels up; one voxel thick, tilted walls leak sand diagonally.
 const BELT_WALL_VOXELS: f32 = 2.0;
-/// Hopper capacity, m³.
-const HOPPER_CAPACITY_M3: f32 = 500.0;
-/// Height above a hopper's top it takes matter from, metres.
-const HOPPER_INTAKE_M: f32 = 0.75;
 /// Simulation rate the machines are ticked at, Hz.
 const TICK_HZ: f32 = 30.0;
 /// How far outside a block face a voxel centre may lie and still count as the block's, voxels.
@@ -104,8 +104,10 @@ pub enum MachineKind {
     /// along its sides; the head block throws it out through its front face. The chain stops
     /// while that output is full.
     Elevator,
-    /// Stores loose matter landing on top, for sale.
-    Hopper,
+    /// Cargo rocket on its launch pad: takes loose matter through bays at its foot and flies
+    /// it off for sale once the quota is aboard. Built with the world, not by the player, and
+    /// cannot be removed.
+    Rocket,
     /// Drill rig on thrusters: bores like [`MachineKind::Drill`] but needs no grip on the ground,
     /// so it keeps its pace as the moon's gravity fades.
     FlyingDrill,
@@ -119,7 +121,7 @@ impl MachineKind {
         MachineKind::Drill,
         MachineKind::Conveyor,
         MachineKind::Elevator,
-        MachineKind::Hopper,
+        MachineKind::Rocket,
         MachineKind::FlyingDrill,
         MachineKind::GravityGenerator,
     ];
@@ -139,7 +141,7 @@ impl MachineKind {
             MachineKind::Drill => "Drill rig",
             MachineKind::Conveyor => "Conveyor",
             MachineKind::Elevator => "Elevator",
-            MachineKind::Hopper => "Hopper",
+            MachineKind::Rocket => "Cargo rocket",
             MachineKind::FlyingDrill => "Hover drill rig",
             MachineKind::GravityGenerator => "Gravity generator",
         }
@@ -149,6 +151,7 @@ impl MachineKind {
     pub fn default_length_m(self) -> f32 {
         match self {
             MachineKind::Elevator => ELEVATOR_HEIGHT_M,
+            MachineKind::Rocket => ROCKET_HEIGHT_M,
             _ => BLOCK_M,
         }
     }
@@ -377,6 +380,13 @@ struct Palette {
     belt: MaterialId,
     glow: MaterialId,
     hull: MaterialId,
+    spark: MaterialId,
+    stripe: MaterialId,
+    white: MaterialId,
+    blue: MaterialId,
+    glass: MaterialId,
+    /// Launch pad slab.
+    pad: MaterialId,
 }
 
 impl Palette {
@@ -534,9 +544,7 @@ enum Function {
         front: IVec3,
         buckets: usize,
     },
-    Hopper {
-        intake: CellSet,
-    },
+    Rocket(rocket::RocketLayout),
     Generator,
 }
 
@@ -637,7 +645,7 @@ enum State {
     /// front of the head is full or covered, which stops the whole elevator. `feed` holds matter
     /// handed straight in by a rig or elevator facing it, scooped before the skirt.
     Elevator { phase: f32, buckets: Vec<Bucket>, stalled: bool, feed: VecDeque<MaterialId> },
-    Hopper { contents: BTreeMap<MaterialId, u32>, total: u32 },
+    Rocket(rocket::Rocket),
     Generator,
 }
 
@@ -792,7 +800,6 @@ struct Rates {
     drill_work_per_tick: f32,
     suction_per_tick: usize,
     drill_buffer: usize,
-    hopper_capacity: u32,
     /// Voxel steps a belt makes per tick.
     belt_steps: f32,
     bucket_capacity: u32,
@@ -863,10 +870,19 @@ fn elevator_blocks(length_m: f32) -> i32 {
 
 /// Blocks in a placement's column.
 fn column_blocks(p: &Placement) -> i32 {
-    if p.kind == MachineKind::Elevator {
-        elevator_blocks(p.length_m)
+    match p.kind {
+        MachineKind::Elevator => elevator_blocks(p.length_m),
+        MachineKind::Rocket => (ROCKET_HEIGHT_M / BLOCK_M).round() as i32,
+        _ => 1,
+    }
+}
+
+/// Half the width of a building's footprint, metres.
+fn footprint_half(kind: MachineKind) -> f32 {
+    if kind == MachineKind::Rocket {
+        ROCKET_HALF_M
     } else {
-        1
+        BLOCK_M * 0.5
     }
 }
 
@@ -882,13 +898,18 @@ impl MachineSystem {
                 belt: materials.require("belt")?,
                 glow: materials.require("glow")?,
                 hull: materials.require("machine_hull")?,
+                spark: materials.require("spark")?,
+                stripe: materials.require("rail")?,
+                white: materials.require("rocket_white")?,
+                blue: materials.require("rocket_blue")?,
+                glass: materials.require("player_visor")?,
+                pad: materials.require("launch_pad")?,
             },
             rates: Rates {
                 voxel_m: voxel_size_m,
                 drill_work_per_tick: DRILL_POWER_M3 / TICK_HZ / voxel_volume,
                 suction_per_tick: ((SUCTION_M3 / TICK_HZ / voxel_volume) as usize).max(1),
                 drill_buffer: ((DRILL_BUFFER_M3 / voxel_volume) as usize).max(8),
-                hopper_capacity: (HOPPER_CAPACITY_M3 / voxel_volume) as u32,
                 belt_steps: BELT_SPEED / TICK_HZ / voxel_size_m,
                 bucket_capacity: ((BUCKET_M3 / voxel_volume) as u32).max(4),
                 chain_step_m: ELEVATOR_SPEED / TICK_HZ,
@@ -1013,18 +1034,8 @@ impl MachineSystem {
                 }
                 parts
             }
-            MachineKind::Hopper => {
-                let mut parts = vec![
-                    block_part([-h, 0.0, -h], [h, b, h], Frame),
-                    part([-h + 0.05, b - 0.002, -h + 0.05], [h - 0.05, b + 0.003, h - 0.05], Dark),
-                    part([-0.04, 0.2, h], [0.04, 0.28, h + 0.01], Glow),
-                ];
-                for (x, z) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
-                    let c = Vec3::new(x * (h - 0.03), 0.0, z * (h - 0.03));
-                    parts.push(part([c.x - 0.03, b, c.z - 0.03], [c.x + 0.03, b + 0.06, c.z + 0.03], Dark));
-                }
-                parts
-            }
+            // The pad and the rocket are drawn by `rocket`; the body moves in flight.
+            MachineKind::Rocket => Vec::new(),
             MachineKind::GravityGenerator => vec![
                 block_part([-h, 0.0, -h], [h, b, h], Frame),
                 part([-h - e, 0.20, -h - e], [h + e, 0.28, h + e], Glow),
@@ -1040,11 +1051,14 @@ impl MachineSystem {
 
     /// Local box of a placement's block column, metres.
     fn column(p: &Placement) -> (Vec3, Vec3) {
-        let h = BLOCK_M * 0.5;
+        let h = footprint_half(p.kind);
         (Vec3::new(-h, 0.0, -h), Vec3::new(h, column_blocks(p) as f32 * BLOCK_M, h))
     }
 
     fn hull_cells(&self, p: &Placement) -> Vec<IVec3> {
+        if p.kind == MachineKind::Rocket {
+            return rocket::hull_cells(Xform::new(p, self.rates.voxel_m));
+        }
         let (mut lo, mut hi) = Self::column(p);
         if p.kind == MachineKind::Conveyor {
             hi.y = BELT_HEIGHT_M;
@@ -1064,7 +1078,7 @@ impl MachineSystem {
         let blocks = column_blocks(p);
         let hull_cells = self.hull_cells(p);
         let hull: HashSet<IVec3> = hull_cells.iter().copied().collect();
-        let visuals = Self::parts(p.kind, blocks)
+        let mut visuals: Vec<Visual> = Self::parts(p.kind, blocks)
             .into_iter()
             .map(|part| Visual {
                 obb: x.obb(part.min, part.max),
@@ -1072,6 +1086,9 @@ impl MachineSystem {
                 block: if part.grid { BLOCK_M * x.scale } else { 0.0 },
             })
             .collect();
+        if p.kind == MachineKind::Rocket {
+            visuals = rocket::pad_visuals(x, &self.palette);
+        }
         let v = self.rates.voxel_m;
         let (h, b) = (BLOCK_M * 0.5, BLOCK_M);
         // Output layer through the front face of the block at `base` (local metres): resting on
@@ -1161,11 +1178,7 @@ impl MachineSystem {
                 };
                 (function, port)
             }
-            MachineKind::Hopper => {
-                let apron = 2.0 * v;
-                let intake = x.cells(Vec3::new(-h - apron, BELT_HEIGHT_M, -h - apron), Vec3::new(h + apron, b + HOPPER_INTAKE_M, h + apron), &hull, |l| l.y);
-                (Function::Hopper { intake: CellSet::new(intake) }, Vec::new())
-            }
+            MachineKind::Rocket => (Function::Rocket(rocket::layout(x, &hull)), Vec::new()),
             MachineKind::GravityGenerator => (Function::Generator, Vec::new()),
         };
         Layout { hull: hull_cells, clear, visuals, function }
@@ -1227,7 +1240,7 @@ impl MachineSystem {
             return self.check(world, p);
         }
         let x = Xform::new(p, self.rates.voxel_m);
-        let h = BLOCK_M * 0.5 - self.rates.voxel_m;
+        let h = footprint_half(p.kind) - self.rates.voxel_m;
         for j in 0..column_blocks(p) {
             let y0 = j as f32 * BLOCK_M;
             for ix in [-h, 0.0, h] {
@@ -1261,10 +1274,11 @@ impl MachineSystem {
     fn check_cells(&self, world: &World, p: &Placement, hull: &[IVec3]) -> Result<(), PlaceError> {
         let block = (BLOCK_M / self.rates.voxel_m).round() + 1.0;
         let column = column_blocks(p) as f32 * (block - 1.0) + 1.0;
+        let width = (2.0 * footprint_half(p.kind) / self.rates.voxel_m).round() + 1.0;
         let allowed = if p.kind == MachineKind::Conveyor {
             (2.0 * block * SEAM_LAYERS) as usize
         } else {
-            (block * column * SEAM_LAYERS) as usize
+            (width * column * SEAM_LAYERS) as usize
         };
         let mut shared = 0;
         for c in hull {
@@ -1328,7 +1342,7 @@ impl MachineSystem {
             // steps from all landing on the same tick (tick p99), at the same throughput.
             Function::Conveyor { .. } => State::Conveyor { progress: (id as f32 * 0.618_034).fract(), walls: [BeltWall::default(); 2] },
             Function::Elevator { buckets, .. } => State::Elevator { phase: 0.0, buckets: vec![Bucket::default(); *buckets], stalled: false, feed: VecDeque::new() },
-            Function::Hopper { .. } => State::Hopper { contents: BTreeMap::new(), total: 0 },
+            Function::Rocket(_) => State::Rocket(rocket::Rocket::new(self.tick)),
             Function::Generator => State::Generator,
         };
         if placement.kind == MachineKind::GravityGenerator {
@@ -1485,8 +1499,12 @@ impl MachineSystem {
         ids.into_iter().filter(|&id| self.remove_machine(world, id)).count()
     }
 
+    /// Rockets stay: the game has no way to build another.
     fn remove_machine(&mut self, world: &mut World, id: u32) -> bool {
         let Some(index) = self.machines.iter().position(|m| m.id == id) else { return false };
+        if self.machines[index].placement.kind == MachineKind::Rocket {
+            return false;
+        }
         let machine = self.machines.remove(index);
         if machine.placement.kind == MachineKind::GravityGenerator {
             self.generator_revision += 1;
@@ -1533,9 +1551,20 @@ impl MachineSystem {
             let local = x.to_local(center);
             let blocks = column_blocks(&m.placement) as f32;
             let level = (local.y / BLOCK_M - 0.5).round().clamp(0.0, blocks - 1.0);
+            // Slot centres beside the footprint, in blocks; a wide footprint has several per side.
+            let out = footprint_half(m.placement.kind) / BLOCK_M + 0.5;
+            let across = |v: f32| (v / BLOCK_M).round().clamp(1.0 - out, out - 1.0);
+            let (ax, az) = (across(local.x), across(local.z));
             // Four side slots at the aimed level and the two ends: constant work even for a tower.
             let side = Vec3::Y * level;
-            for slot in [side + Vec3::X, side - Vec3::X, side + Vec3::Z, side - Vec3::Z, Vec3::Y * blocks, Vec3::NEG_Y] {
+            for slot in [
+                side + Vec3::new(out, 0.0, az),
+                side + Vec3::new(-out, 0.0, az),
+                side + Vec3::new(ax, 0.0, out),
+                side + Vec3::new(ax, 0.0, -out),
+                Vec3::new(ax, blocks, az),
+                Vec3::new(ax, -1.0, az),
+            ] {
                 let slot = slot * BLOCK_M;
                 let center = slot + Vec3::Y * (BLOCK_M * 0.5);
                 let distance = center.distance_squared(local);
@@ -1563,8 +1592,11 @@ impl MachineSystem {
             let x = Xform::new(&m.placement, self.rates.voxel_m);
             let eye = x.to_local(eye);
             let dir = m.placement.rotation.inverse() * look;
-            let h = BLOCK_M * 0.5;
+            let h = footprint_half(m.placement.kind);
             let (lo, hi) = (Vec3::new(-h, 0.0, -h), Vec3::new(h, column_blocks(&m.placement) as f32 * BLOCK_M, h));
+            // Slots beside a wide footprint line up with the block the ray passes.
+            let reach = (h / BLOCK_M - 0.5).max(0.0);
+            let across = |v: f32| (v / BLOCK_M).round().clamp(-reach, reach) * BLOCK_M;
             for axis in 0..3 {
                 for sign in [-1.0, 1.0] {
                     let (mut a, mut b) = (lo, hi);
@@ -1573,8 +1605,12 @@ impl MachineSystem {
                     let Some(distance) = ray_box_entry(eye, dir, a, b, closest) else { continue };
                     let point = eye + dir * (distance + 1e-4);
                     let level = (point.y / BLOCK_M).floor().clamp(0.0, column_blocks(&m.placement) as f32 - 1.0);
-                    let mut slot = Vec3::Y * (level * BLOCK_M);
-                    slot[axis] = if axis == 1 && sign > 0.0 { hi.y } else { sign * BLOCK_M };
+                    let mut slot = Vec3::new(across(point.x), level * BLOCK_M, across(point.z));
+                    slot[axis] = match axis {
+                        1 if sign > 0.0 => hi.y,
+                        1 => -BLOCK_M,
+                        _ => sign * (h + BLOCK_M * 0.5),
+                    };
                     let center = x.to_world(slot + Vec3::Y * (BLOCK_M * 0.5)).floor().as_ivec3();
                     if self.occupied.contains_key(&center) {
                         continue;
@@ -1723,6 +1759,7 @@ impl MachineSystem {
                         out.extend(bucket_visuals(x, c, path.tangent(s), fill, self.palette.dark, self.palette.frame));
                     }
                 }
+                (State::Rocket(rocket), _) => rocket::rocket_visuals(x, rocket, self.tick, alpha, &self.palette, &mut out),
                 _ => {}
             }
         }
@@ -1767,9 +1804,16 @@ impl MachineSystem {
                     if *stalled { ", output full: stopped" } else { "" }
                 )
             }
-            (State::Hopper { contents, total }, _) => {
-                let value: f32 = contents.iter().map(|(&mat, &n)| world.materials().get(mat).price * n as f32).sum();
-                format!("{name}: {total} voxels, worth {value:.0}")
+            (State::Rocket(rocket), _) => {
+                let status = rocket.status(Xform::new(&m.placement, v), self.tick);
+                match status.phase {
+                    RocketPhase::Loading => format!(
+                        "{name}: loading {:.0} / {:.0} kg, worth {:.0} cr",
+                        status.loaded_kg, status.quota_kg, status.value
+                    ),
+                    RocketPhase::Flight => format!("{name}: in flight, back in {:.0} s", status.seconds_left),
+                    phase => format!("{name}: {phase:?}"),
+                }
             }
             _ => name.to_string(),
         })
@@ -1786,12 +1830,12 @@ impl MachineSystem {
             .collect()
     }
 
-    /// Combined hopper contents.
-    pub fn hopper_contents(&self) -> BTreeMap<MaterialId, u32> {
+    /// Cargo aboard all rockets.
+    pub fn rocket_contents(&self) -> BTreeMap<MaterialId, u32> {
         let mut out = BTreeMap::new();
         for m in &self.machines {
-            if let State::Hopper { contents, .. } = &m.state {
-                for (&mat, &n) in contents {
+            if let State::Rocket(rocket) = &m.state {
+                for (&mat, &n) in &rocket.contents {
                     *out.entry(mat).or_insert(0) += n;
                 }
             }
@@ -1799,37 +1843,46 @@ impl MachineSystem {
         out
     }
 
-    /// Sells everything stored in hoppers; returns the credits earned.
-    pub fn sell_hoppers(&mut self, materials: &MaterialRegistry) -> f64 {
-        self.take_hopper_cargo(materials).0
+    /// The first rocket's state, for the HUD.
+    pub fn rocket(&self) -> Option<RocketStatus> {
+        self.machines.iter().find_map(|m| match &m.state {
+            State::Rocket(rocket) => Some(rocket.status(Xform::new(&m.placement, self.rates.voxel_m), self.tick)),
+            _ => None,
+        })
     }
 
-    /// Like [`Self::sell_hoppers`], but also reports the mass that leaves the moon and where
-    /// from, so the caller can book the angular momentum it takes along.
-    pub fn take_hopper_cargo(&mut self, materials: &MaterialRegistry) -> (f64, Vec<Cargo>) {
-        let voxel = (self.rates.voxel_m as f64).powi(3);
-        let mut earned = 0.0;
-        let mut shipped = Vec::new();
+    /// Overrides the quota of every rocket, kg; a test and debugging aid.
+    pub fn set_rocket_quota(&mut self, kg: f64) {
         for m in &mut self.machines {
-            if let State::Hopper { contents, total } = &mut m.state {
-                let mut kg = 0.0;
-                for (&mat, &n) in contents.iter() {
-                    earned += materials.get(mat).price as f64 * n as f64;
-                    kg += MassProfile::kg(voxel * n as f64, materials.get(mat).density);
-                }
-                if kg > 0.0 {
-                    shipped.push(Cargo { position: m.placement.origin + Vec3::splat(0.5), mass_kg: kg });
-                }
-                contents.clear();
-                *total = 0;
+            if let State::Rocket(rocket) = &mut m.state {
+                rocket.set_quota(kg);
             }
         }
-        self.credits += earned;
-        (earned, shipped)
     }
 
-    /// Mass held inside machines (drill buffers, elevator buckets, hoppers), one entry per
-    /// machine. It still belongs to the moon until sold; matter on belts is in the voxel grid.
+    /// Test aid: every loading rocket shuts its bays and launches with what it holds; the
+    /// quota stays.
+    pub fn send_rockets_off(&mut self) {
+        let tick = self.tick;
+        for m in &mut self.machines {
+            if let State::Rocket(rocket) = &mut m.state {
+                rocket.send_off(tick);
+            }
+        }
+    }
+
+    /// Lays the indestructible launch pad with its top plane through `origin` (world voxels)
+    /// and stands a rocket in its middle; `rotation` turns a bay towards the local +z.
+    pub fn place_launch_site(&mut self, world: &mut World, origin: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
+        let placement = Placement::new(MachineKind::Rocket, origin, rotation);
+        self.check(world, &placement)?;
+        rocket::build_pad(Xform::new(&placement, self.rates.voxel_m), world, self.palette.pad);
+        self.place(world, placement)
+    }
+
+    /// Mass held inside machines (drill buffers, elevator buckets, rockets on the pad), one
+    /// entry per machine. It still belongs to the moon until the rocket lifts off; matter on
+    /// belts is in the voxel grid.
     pub fn cargo(&self, materials: &MaterialRegistry) -> Vec<Cargo> {
         let voxel = (self.rates.voxel_m as f64).powi(3);
         let kg = |material: MaterialId, voxels: f64| MassProfile::kg(voxel * voxels, materials.get(material).density);
@@ -1844,7 +1897,7 @@ impl MachineSystem {
                     buckets.iter().flat_map(|b| b.load.iter()).map(|&(mat, n)| kg(mat, n as f64)).sum::<f64>()
                         + feed.iter().map(|&mat| kg(mat, 1.0)).sum::<f64>()
                 }
-                State::Hopper { contents, .. } => contents.iter().map(|(&mat, &n)| kg(mat, n as f64)).sum(),
+                State::Rocket(rocket) => rocket.mass_kg,
                 State::Conveyor { .. } | State::Generator => 0.0,
             };
             if mass > 0.0 {
@@ -1889,7 +1942,7 @@ impl MachineSystem {
         self.advance(world, None);
     }
 
-    /// Like [`Self::tick`], but drills and hoppers beyond the budget wait, nearest to `focus`
+    /// Like [`Self::tick`], but drills and rockets beyond the budget wait, nearest to `focus`
     /// and longest waiting first. Conveyors and elevators always run.
     pub fn tick_budgeted(&mut self, world: &mut World, focus: Vec3, budget: MachineBudget) {
         self.advance(world, Some((focus, budget)));
@@ -1931,6 +1984,8 @@ impl MachineSystem {
             })
             .collect();
         let mut deliveries: Vec<(usize, MaterialId)> = Vec::new();
+        let hull_material = self.palette.hull;
+        let mut earned = 0.0;
         // Casing walls of finished bore layers, stamped after the pass (ownership is read
         // during it).
         let mut casings: Vec<(usize, Vec<IVec3>)> = Vec::new();
@@ -2207,26 +2262,23 @@ impl MachineSystem {
                         }
                     }
                 }
-                (State::Hopper { contents, total }, Function::Hopper { intake }) => {
-                    if *total < rates.hopper_capacity {
-                        intake.matching(world, granular, &mut scratch);
-                        for &i in &scratch {
-                            if *total >= rates.hopper_capacity {
-                                break;
-                            }
-                            let c = intake.cells[i as usize];
-                            let mat = world.get(c);
-                            if granular(mat) {
-                                world.set(c, AIR);
-                                *contents.entry(mat).or_insert(0) += 1;
-                                *total += 1;
-                            }
-                        }
-                    }
+                (State::Rocket(rocket), Function::Rocket(layout)) => {
+                    let id = machine.id;
+                    earned += rocket.step(
+                        layout,
+                        world,
+                        tick,
+                        rates.voxel_m,
+                        hull_material,
+                        machine.placement.origin,
+                        |c| occupied.get(&c) == Some(&id),
+                        &mut scratch,
+                    );
                 }
                 _ => {}
             }
         }
+        self.credits += earned;
         for (j, m) in deliveries {
             if let State::Elevator { feed, .. } = &mut self.machines[j].state {
                 feed.push_back(m);
