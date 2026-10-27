@@ -29,7 +29,7 @@ fn vox(metres: f32) -> f32 {
 }
 
 fn row(kind: MachineKind, origin: Vec3, rotation: Quat, step: IVec3, count: usize) -> LineSpec {
-    LineSpec { kind, origin, rotation, step, count, height_m: kind.default_length_m() }
+    LineSpec { kind, origin, rotation, step, count, across: IVec3::ZERO, rows: 1, height_m: kind.default_length_m() }
 }
 
 fn count_in_box(world: &World, lo: IVec3, hi: IVec3, pred: impl Fn(vi_core::MaterialId) -> bool) -> usize {
@@ -890,7 +890,7 @@ fn launch_site_stands_in_a_level_crater_with_stairs_on_four_sides() {
     };
     // The floor is level for gravity: the same radius beside the deck, between the stairs and
     // near the wall, although the moon curves away from the deck plane by over a metre there.
-    for (angle, arc_m) in [(0.8, 4.5), (2.4, 6.0), (3.9, 9.5), (5.5, 9.0)] {
+    for (angle, arc_m) in [(0.8, 6.5), (2.4, 6.0), (3.9, 9.5), (5.5, 9.0)] {
         let t = Vec3::new((angle as f32).cos(), 0.0, (angle as f32).sin());
         let a = vox(arc_m) / floor_r;
         let dir = Vec3::Y * a.cos() + t * a.sin();
@@ -901,7 +901,7 @@ fn launch_site_stands_in_a_level_crater_with_stairs_on_four_sides() {
     let wall = top((Vec3::Y + Vec3::X * (vox(13.0) / floor_r).tan()).normalize());
     assert!(wall > floor_r + vox(0.8) && wall < floor_r + vox(1.6), "wall {:.1} m over the floor", (wall - floor_r) * voxel_m());
 
-    // Each flight climbs from the floor to the deck in steps the player can take.
+    // Each flight climbs from the floor to the deck in one-block steps.
     for dir in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z] {
         let height = |d: f32| {
             let column = origin + dir * vox(d);
@@ -916,7 +916,7 @@ fn launch_site_stands_in_a_level_crater_with_stairs_on_four_sides() {
         let mut d = PAD_RADIUS_M;
         while d < 10.0 {
             let h = height(d);
-            assert!(h <= last + 0.06 && last - h <= 0.3, "stair {dir:?} at {d:.2} m: {last:.2} -> {h:.2} m");
+            assert!(h <= last + 0.06 && last - h <= BLOCK_M + 0.06, "stair {dir:?} at {d:.2} m: {last:.2} -> {h:.2} m");
             last = h;
             d += 0.05;
         }
@@ -925,21 +925,76 @@ fn launch_site_stands_in_a_level_crater_with_stairs_on_four_sides() {
 }
 
 #[test]
+fn launch_deck_is_made_of_blocks_on_pillars_down_to_the_crater_floor() {
+    let mut world = moon_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO);
+    machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+    let hull = world.materials().require("machine_hull").unwrap();
+    let blocks = machines.count() - 1;
+    assert!(blocks > 400, "only {blocks} deck blocks");
+    // Plain blocks are never ticked and never take a budgeted machine slot from the rocket.
+    machines.tick_budgeted(&mut world, origin, MachineBudget { max_machines: 1, max_ms: f32::INFINITY });
+    assert_eq!((machines.stats.processed, machines.stats.deferred), (1, 0));
+    assert!(machines.simulation_regions(&world).len() < 64, "every block keeps sand awake");
+    // The deck is solid under the collection ring, so poured matter waits there for the rocket.
+    for x in [-1.0, -0.4, 0.4, 1.0] {
+        let below = (origin + Vec3::new(vox(x), -vox(0.25), vox(1.0))).floor().as_ivec3();
+        assert_eq!(world.get(below), hull, "hole in the deck at {x} m");
+    }
+    let center = world.center();
+    let floor_r = (origin - center).length() - vox(3.0);
+    // Corner pillar: solid from the deck down into the floor, open beside it.
+    for (dx, dz, solid) in [(3.25, 3.25, true), (-3.0, 3.0, true), (0.0, 2.0, false), (2.0, 0.6, false)] {
+        let column = origin + Vec3::new(vox(dx), 0.0, vox(dz));
+        let mut y = column.y - vox(0.6);
+        let mut gap = 0;
+        while (Vec3::new(column.x, y, column.z) - center).length() > floor_r + 1.0 {
+            if world.get(Vec3::new(column.x, y, column.z).floor().as_ivec3()) == AIR {
+                gap += 1;
+            }
+            y -= 1.0;
+        }
+        assert_eq!(gap == 0, solid, "column at ({dx}, {dz}) m: {gap} air voxels under the girders");
+    }
+}
+
+#[test]
+fn plain_blocks_drag_out_into_a_platform() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let mut spec = row(MachineKind::Block, origin, Quat::IDENTITY, IVec3::X, 4);
+    spec.across = IVec3::NEG_Z;
+    spec.rows = 3;
+    let (built, refused) = machines.place_line(&mut world, &spec);
+    assert_eq!((built.len(), refused), (12, None));
+    let far = origin + Vec3::new(vox(3.0 * BLOCK_M), vox(0.25), -vox(2.0 * BLOCK_M));
+    assert!(machines.describe(&world, far.floor().as_ivec3()).is_some_and(|d| d == "Block"));
+    let bounds = machines.line_bounds(&spec);
+    assert!((bounds.half_extents - Vec3::new(vox(1.0), vox(0.25), vox(0.75))).length() < 1e-3);
+    assert!(machines.remove_at(&mut world, far.floor().as_ivec3()), "a player's block stays removable");
+}
+
+#[test]
 fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     let mut world = moon_world(640);
     let regolith = world.materials().require("regolith").unwrap();
     let hull = world.materials().require("machine_hull").unwrap();
-    let pad = world.materials().require("launch_pad").unwrap();
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
 
-    // The orange perimeter survives a blast, and the rocket cannot be demolished.
-    // The deck interior is now an open grate rather than a solid slab.
-    let pad_cell = (origin + Vec3::new(vox(3.95), 0.0, 0.0)).floor().as_ivec3();
-    assert_eq!(world.get(pad_cell), pad);
+    // The deck of building blocks survives a blast and cannot be demolished, nor can the rocket.
+    let pad_cell = (origin + Vec3::new(vox(3.95), -vox(0.1), 0.0)).floor().as_ivec3();
+    assert_eq!(world.get(pad_cell), hull);
+    assert!(machines.describe(&world, pad_cell).is_some_and(|d| d.starts_with("Launch pad")));
     explode(&mut world, pad_cell + IVec3::Y * 4, vox(1.0), 20.0);
-    assert_eq!(world.get(pad_cell), pad, "a blast broke the launch pad");
+    assert_eq!(world.get(pad_cell), hull, "a blast broke the launch pad");
+    assert!(!machines.remove_at(&mut world, pad_cell), "the launch pad was demolished");
+    let stair = (origin + Vec3::new(vox(PAD_RADIUS_M + 0.25), -vox(0.75), 0.0)).floor().as_ivec3();
+    assert_eq!(world.get(stair), hull, "the stairs are blocks too");
+    assert!(!machines.remove_at(&mut world, stair), "a stair was demolished");
     let body = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
     assert_eq!(world.get(body), hull);
     assert!(!machines.remove_at(&mut world, body));
@@ -1473,4 +1528,15 @@ fn a_tilted_elevator_feeding_a_belt_from_behind_keeps_both_walls_closed() {
         let status = machines.describe(&world, bed).unwrap();
         assert!(status.contains("left wall, right wall"), "pitch {pitch}, roll {roll}: {status}");
     }
+}
+
+#[test]
+#[ignore]
+fn launch_site_block_count() {
+    let mut world = moon_world(2560);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO);
+    let started = std::time::Instant::now();
+    machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+    eprintln!("built {} machines in {:.2} s", machines.count(), started.elapsed().as_secs_f32());
 }

@@ -75,7 +75,7 @@ Captures can override distance/density with `--fog-distance M --fog-density N`.
 | F1 | show/hide the player's body and first-person arms |
 | F2 | world generator: sliders, live preview, generate a new moon, save settings |
 | Tab | switch the hotbar between hand tools and the build menu; each bar remembers its last pick |
-| Mouse wheel, 1–6 | switch slot on the open bar. Tools: Hand drill, Vacuum, Dynamite, Asteroid. Build: Drill rig, Conveyor belt, Elevator, Hover drill rig, Gravity generator |
+| Mouse wheel, 1–6 | switch slot on the open bar. Tools: Hand drill, Vacuum, Dynamite, Asteroid. Build: Block, Drill rig, Conveyor belt, Elevator, Hover drill rig, Gravity generator |
 | LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to suck loose matter along the view, hold RMB to blow the backpack back out; dynamite: LMB throws a stick that blows after 2.5 s) |
 | ←/→, ↑/↓, Q/E | rotate the build ghost: yaw (←/→, Q/E), pitch (↑/↓) by 15° (5° with Shift); beside a building's grid every turn is 90° and lines up with it; R = yaw, G = reset |
 | Ctrl + wheel | elevator height, or roll of other build ghosts (wheel up tips them away from you) |
@@ -87,8 +87,15 @@ Captures can override distance/density with `--fog-distance M --fog-density N`.
 
 ## Gameplay loop
 
-The player starts on an indestructible black launch pad (4 m radius) beside a cargo rocket
-about 2.5 times their height. The rocket is the only buyer: its four bays at the foot stay
+The player starts on the launch deck beside a cargo rocket about 2.5 times their height.
+The deck is built from ordinary orange building blocks on the rocket's grid: 17 blocks
+(8.5 m) across with cut corners, a girder under its rim and across its middle, and pillars
+down to the floor of a level crater 3 m below: a core under the rocket, a pier behind each
+flight of stairs, one in each corner and four between them. Player buildings join that grid,
+but the launch site's blocks cannot be removed or blasted. On the four bay sides a flight of
+stairs, three blocks wide with one-block (0.5 m) steps the player walks up, leads from the
+crater floor to the deck; a white ring marks the collection zone, from which the rocket pulls
+loose matter into its bays. The rocket is the only buyer: its four bays at the foot stay
 open while it loads, and loose matter is taken aboard when it lands within about half a
 metre in front of a bay (the end of a belt pointing at it, an elevator's spout) or flies past
 a bay mouth (blown by the vacuum or poured from the bucket). A hologram over the rocket shows
@@ -101,7 +108,9 @@ Scenario runs (`--scenario`) have no launch site.
 Rock never disappears when mined: it turns into loose rubble of its own layer, which falls,
 slides and piles up. Deeper layers are denser, harder (slower to break) and worth more; the
 core is cheese. The hand drill stops at hardness 7, so iron-nickel and cheese need a drill rig.
-Buildings use a 0.5 m placement grid (an elevator is a column of blocks): drill rig (bores a
+Buildings use a 0.5 m placement grid (an elevator is a column of blocks): block (a plain
+orange block that does nothing; hold LMB and drag over the ground to lay a platform of up to
+16 × 16 blocks, drag upwards for a column), drill rig (bores a
 shaft of its footprint and lays the rubble out through its front face as a 15 cm layer onto
 the belt in front), conveyor (carries forward the loose matter resting on it, including a pile
 up to 0.5 m above its walls; always running), elevator (at least 3 blocks: the boot and every

@@ -22,6 +22,8 @@ pub const BLOCK_M: f32 = vi_core::units::BUILDING_BLOCK_SIZE_M;
 pub const ELEVATOR_HEIGHT_M: f32 = 4.0;
 /// Most blocks one dragged line builds.
 pub const MAX_LINE_BLOCKS: usize = 64;
+/// Most blocks along either side of a dragged platform of [`MachineKind::Block`].
+pub const MAX_PLATFORM_BLOCKS: usize = 16;
 /// Belt surface speed, m/s.
 pub const BELT_SPEED: f32 = 0.75;
 /// Physical belt bed thickness, one world voxel; independent of the building footprint.
@@ -116,10 +118,14 @@ pub enum MachineKind {
     /// Local artificial gravity: pulls loose rock, machines and cargo towards its base inside
     /// its reach, whatever the moon itself does.
     GravityGenerator,
+    /// Plain orange block: does nothing, but stands and stacks on the building grid. Dragged
+    /// over the ground it lays a whole platform. The launch pad is built from them.
+    Block,
 }
 
 impl MachineKind {
-    pub const ALL: [MachineKind; 6] = [
+    pub const ALL: [MachineKind; 7] = [
+        MachineKind::Block,
         MachineKind::Drill,
         MachineKind::Conveyor,
         MachineKind::Elevator,
@@ -138,6 +144,16 @@ impl MachineKind {
         matches!(self, MachineKind::Conveyor | MachineKind::Elevator)
     }
 
+    /// Never ticked and never counted against the machine budget.
+    pub fn is_passive(self) -> bool {
+        self == MachineKind::Block
+    }
+
+    /// Dragging over the ground lays a rectangle of these instead of a row.
+    pub fn builds_platforms(self) -> bool {
+        self == MachineKind::Block
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             MachineKind::Drill => "Drill rig",
@@ -146,6 +162,7 @@ impl MachineKind {
             MachineKind::Rocket => "Cargo rocket",
             MachineKind::FlyingDrill => "Hover drill rig",
             MachineKind::GravityGenerator => "Gravity generator",
+            MachineKind::Block => "Block",
         }
     }
 
@@ -193,6 +210,10 @@ pub struct LineSpec {
     pub step: IVec3,
     /// Blocks in the row, at least 1.
     pub count: usize,
+    /// Unit step between parallel rows of a platform, along another local axis; zero for one row.
+    pub across: IVec3,
+    /// Rows of a platform, at least 1.
+    pub rows: usize,
     /// Elevator height when the row does not run vertically, metres.
     pub height_m: f32,
 }
@@ -387,10 +408,6 @@ struct Palette {
     white: MaterialId,
     blue: MaterialId,
     glass: MaterialId,
-    /// Orange platform frame.
-    pad: MaterialId,
-    /// Metal bars of the open extraction deck.
-    grate: MaterialId,
 }
 
 impl Palette {
@@ -550,6 +567,8 @@ enum Function {
     },
     Rocket(rocket::RocketLayout),
     Generator,
+    /// Nothing to do: a plain block.
+    Passive,
 }
 
 /// Where a belt pushes the matter of one cell, in order of preference.
@@ -651,6 +670,7 @@ enum State {
     Elevator { phase: f32, buckets: Vec<Bucket>, stalled: bool, feed: VecDeque<MaterialId> },
     Rocket(rocket::Rocket),
     Generator,
+    Passive,
 }
 
 /// One side wall of a belt. It closes by itself unless something feeds the belt from that
@@ -692,6 +712,8 @@ struct Machine {
     function: Arc<Function>,
     state: State,
     last_served: u64,
+    /// Part of the launch site: the player cannot remove it.
+    fixed: bool,
 }
 
 /// Ownership follows the world's 8³ bricks. Solid interiors use one owner id per brick;
@@ -907,8 +929,6 @@ impl MachineSystem {
                 white: materials.require("rocket_white")?,
                 blue: materials.require("rocket_blue")?,
                 glass: materials.require("player_visor")?,
-                pad: materials.require("launch_pad")?,
-                grate: materials.require("extraction_grate")?,
             },
             rates: Rates {
                 voxel_m: voxel_size_m,
@@ -942,6 +962,9 @@ impl MachineSystem {
         for m in &self.machines {
             let p = &m.placement;
             let xform = Xform::new(p, self.rates.voxel_m);
+            if p.kind.is_passive() {
+                continue;
+            }
             if p.kind == MachineKind::GravityGenerator {
                 let center = xform.to_world(Vec3::Y * (BLOCK_M * 0.5));
                 let reach = Vec3::splat(GENERATOR_RADIUS_M / self.rates.voxel_m);
@@ -1052,6 +1075,7 @@ impl MachineSystem {
                 part([-h - e, 0.20, -h - e], [h + e, 0.28, h + e], Glow),
                 part([-0.12, b, -0.12], [0.12, b + 0.05, 0.12], Dark),
             ],
+            MachineKind::Block => vec![block_part([-h, 0.0, -h], [h, b, h], Frame)],
         }
     }
 
@@ -1089,7 +1113,7 @@ impl MachineSystem {
         let blocks = column_blocks(p);
         let hull_cells = self.hull_cells(p);
         let hull: HashSet<IVec3> = hull_cells.iter().copied().collect();
-        let visuals: Vec<Visual> = Self::parts(p.kind, blocks)
+        let mut visuals: Vec<Visual> = Self::parts(p.kind, blocks)
             .into_iter()
             .map(|part| Visual {
                 obb: x.obb(part.min, part.max),
@@ -1097,7 +1121,9 @@ impl MachineSystem {
                 block: if part.grid { BLOCK_M * x.scale } else { 0.0 },
             })
             .collect();
-        // The deck, its markings, and its supporting frame are stored as voxels in the world.
+        if p.kind == MachineKind::Rocket {
+            rocket::pad_markings(x, &self.palette, &mut visuals);
+        }
         let v = self.rates.voxel_m;
         let (h, b) = (BLOCK_M * 0.5, BLOCK_M);
         // Output layer through the front face of the block at `base` (local metres): resting on
@@ -1189,6 +1215,7 @@ impl MachineSystem {
             }
             MachineKind::Rocket => (Function::Rocket(rocket::layout(x, &hull)), Vec::new()),
             MachineKind::GravityGenerator => (Function::Generator, Vec::new()),
+            MachineKind::Block => (Function::Passive, Vec::new()),
         };
         Layout { hull: hull_cells, clear, visuals, function }
     }
@@ -1201,8 +1228,21 @@ impl MachineSystem {
 
     /// Buildings a dragged row makes. A conveyor row turns every belt to run along the row; an
     /// elevator row dragged up or down becomes one elevator that tall, at least
-    /// [`ELEVATOR_MIN_BLOCKS`] blocks.
+    /// [`ELEVATOR_MIN_BLOCKS`] blocks. Several rows make a platform, row after row.
     pub fn line_placements(&self, spec: &LineSpec) -> Vec<Placement> {
+        let rows = spec.rows.clamp(1, MAX_PLATFORM_BLOCKS);
+        if rows > 1 && spec.across != IVec3::ZERO {
+            let s = BLOCK_M / self.rates.voxel_m;
+            let count = spec.count.clamp(1, MAX_PLATFORM_BLOCKS);
+            let (step, across) = (spec.step.as_vec3(), spec.across.as_vec3());
+            return (0..rows)
+                .flat_map(|r| (0..count).map(move |i| (r, i)))
+                .map(|(r, i)| {
+                    let at = spec.origin + spec.rotation * ((step * i as f32 + across * r as f32) * s);
+                    Placement::new(spec.kind, at, spec.rotation)
+                })
+                .collect();
+        }
         let count = spec.count.clamp(1, MAX_LINE_BLOCKS);
         let step = spec.step.as_vec3();
         let s = BLOCK_M / self.rates.voxel_m;
@@ -1278,8 +1318,10 @@ impl MachineSystem {
         self.check_cells(world, p, &self.hull_cells(p))
     }
 
-    /// Hull cells must lie in the world and may share at most a seam with other buildings:
-    /// up to one voxel layer of the column's largest face (doubled for float noise).
+    /// Hull cells must lie in the world and may share at most a seam with other buildings.
+    /// A box-shaped hull may share any cell within [`SEAM_LAYERS`] of its faces, so a block
+    /// can touch neighbours on all sides; belts and rockets may share up to one voxel layer of
+    /// the column's largest face (doubled for float noise).
     fn check_cells(&self, world: &World, p: &Placement, hull: &[IVec3]) -> Result<(), PlaceError> {
         let block = (BLOCK_M / self.rates.voxel_m).round() + 1.0;
         let column = column_blocks(p) as f32 * (block - 1.0) + 1.0;
@@ -1289,16 +1331,29 @@ impl MachineSystem {
         } else {
             (width * column * SEAM_LAYERS) as usize
         };
+        let boxed = !matches!(p.kind, MachineKind::Conveyor | MachineKind::Rocket);
+        let x = Xform::new(p, self.rates.voxel_m);
+        let (lo, hi) = Self::column(p);
+        let (middle, half) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
+        let seam = SEAM_LAYERS * self.rates.voxel_m;
         let mut shared = 0;
         for c in hull {
             if !world.in_bounds(*c) {
                 return Err(PlaceError::OutOfWorld);
             }
-            if self.occupied.contains_key(c) {
-                shared += 1;
-                if shared > allowed {
+            if !self.occupied.contains_key(c) {
+                continue;
+            }
+            if boxed {
+                let depth = (half - (x.to_local(c.as_vec3() + Vec3::splat(0.5)) - middle).abs()).min_element();
+                if depth > seam {
                     return Err(PlaceError::Overlap);
                 }
+                continue;
+            }
+            shared += 1;
+            if shared > allowed {
+                return Err(PlaceError::Overlap);
             }
         }
         Ok(())
@@ -1307,6 +1362,11 @@ impl MachineSystem {
     /// Builds a machine. Terrain inside its working space is excavated; its hull replaces
     /// whatever voxels it covers, except seam cells a neighbour already owns.
     pub fn place(&mut self, world: &mut World, placement: Placement) -> Result<u32, PlaceError> {
+        self.place_as(world, placement, false)
+    }
+
+    /// [`Self::place`]; a `fixed` building cannot be removed.
+    fn place_as(&mut self, world: &mut World, placement: Placement, fixed: bool) -> Result<u32, PlaceError> {
         let layout = self.layout(&placement);
         self.check_cells(world, &placement, &layout.hull)?;
         let id = self.next_id;
@@ -1353,6 +1413,7 @@ impl MachineSystem {
             Function::Elevator { buckets, .. } => State::Elevator { phase: 0.0, buckets: vec![Bucket::default(); *buckets], stalled: false, feed: VecDeque::new() },
             Function::Rocket(_) => State::Rocket(rocket::Rocket::new(self.tick)),
             Function::Generator => State::Generator,
+            Function::Passive => State::Passive,
         };
         if placement.kind == MachineKind::GravityGenerator {
             self.generator_revision += 1;
@@ -1365,6 +1426,7 @@ impl MachineSystem {
             function: Arc::new(layout.function),
             state,
             last_served: self.tick,
+            fixed,
         });
         self.refresh_walls(world, placement.origin);
         Ok(id)
@@ -1511,7 +1573,7 @@ impl MachineSystem {
     /// Rockets stay: the game has no way to build another.
     fn remove_machine(&mut self, world: &mut World, id: u32) -> bool {
         let Some(index) = self.machines.iter().position(|m| m.id == id) else { return false };
-        if self.machines[index].placement.kind == MachineKind::Rocket {
+        if self.machines[index].placement.kind == MachineKind::Rocket || self.machines[index].fixed {
             return false;
         }
         let machine = self.machines.remove(index);
@@ -1780,7 +1842,7 @@ impl MachineSystem {
     pub fn describe(&self, world: &World, cell: IVec3) -> Option<String> {
         let id = *self.occupied.get(&cell)?;
         let m = self.machines.iter().find(|m| m.id == id)?;
-        let name = m.placement.kind.display_name();
+        let name = if m.fixed { "Launch pad" } else { m.placement.kind.display_name() };
         let v = self.rates.voxel_m;
         Some(match (&m.state, m.function.as_ref()) {
             (State::Drill { buffer, depth, status, lift_held, .. }, _) => format!(
@@ -1886,7 +1948,15 @@ impl MachineSystem {
     pub fn place_launch_site(&mut self, world: &mut World, origin: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
         let placement = Placement::new(MachineKind::Rocket, origin, rotation);
         self.check(world, &placement)?;
-        rocket::build_pad(Xform::new(&placement, self.rates.voxel_m), world, &self.palette);
+        let x = Xform::new(&placement, self.rates.voxel_m);
+        let crater = rocket::Crater::new(x, world);
+        rocket::carve_crater(&crater, world);
+        // The deck, its girders, pillars and stairs are ordinary building blocks on the rocket's grid,
+        // so player buildings join that grid; only the player cannot take them down.
+        for at in rocket::pad_blocks(x, &crater) {
+            // NOTE: a block that overlaps an earlier building is simply left out.
+            let _ = self.place_as(world, Placement::new(MachineKind::Block, at, rotation), true);
+        }
         self.place(world, placement)
     }
 
@@ -1908,7 +1978,7 @@ impl MachineSystem {
                         + feed.iter().map(|&mat| kg(mat, 1.0)).sum::<f64>()
                 }
                 State::Rocket(rocket) => rocket.mass_kg,
-                State::Conveyor { .. } | State::Generator => 0.0,
+                State::Conveyor { .. } | State::Generator | State::Passive => 0.0,
             };
             if mass > 0.0 {
                 out.push(Cargo { position: m.placement.origin + Vec3::splat(0.5), mass_kg: mass });
@@ -1963,7 +2033,8 @@ impl MachineSystem {
         self.tick += 1;
         let tick = self.tick;
         let rates = &self.rates;
-        let mut order: Vec<usize> = (0..self.machines.len()).collect();
+        let mut order: Vec<usize> = (0..self.machines.len()).filter(|&i| !self.machines[i].placement.kind.is_passive()).collect();
+        let active = order.len();
         if let Some((focus, _)) = budget {
             let priority = |index: usize| {
                 let machine = &self.machines[index];
@@ -2328,7 +2399,7 @@ impl MachineSystem {
             let interval = (1.0 / self.rates.belt_steps).round().max(1.0) as u16;
             world.record_moves_over(belt_moves.moves.into_iter(), interval);
         }
-        self.stats = MachineStats { processed, deferred: self.machines.len() - processed, tick_ms: started.elapsed().as_secs_f32() * 1000.0 };
+        self.stats = MachineStats { processed, deferred: active - processed, tick_ms: started.elapsed().as_secs_f32() * 1000.0 };
     }
 }
 

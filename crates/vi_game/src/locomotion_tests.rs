@@ -66,3 +66,42 @@ fn pressure_walk_load() {
     assert_eq!(deferred, 0);
     assert_eq!(game.world.debris_stats().lost, 0);
 }
+
+#[test]
+fn the_player_walks_down_and_back_up_the_block_stairs_of_the_launch_site() {
+    let mut game = Game::new(load_config(1200), load_materials()).unwrap();
+    game.install_launch_site();
+    let center = game.world.center();
+    let height_m = |feet: Vec3| (feet - center).length() * vi_core::units::WORLD_VOXEL_SIZE_M;
+    for _ in 0..60 {
+        game.player.update(&game.world, &PlayerInput::default(), 1.0 / PHYSICS_HZ);
+    }
+    let deck = height_m(game.player.feet);
+    let north = game.spawn.frame.north;
+    let walk = |game: &mut Game, heading: Vec3, seconds: f32| {
+        game.player = Player::new(game.player.feet, heading, game.player.config);
+        let input = PlayerInput { forward: 1.0, ..Default::default() };
+        for _ in 0..(seconds * PHYSICS_HZ) as usize {
+            game.player.update(&game.world, &input, 1.0 / PHYSICS_HZ);
+        }
+    };
+    // Away from the rocket, down the flight on the player's side onto the crater floor.
+    walk(&mut game, -north, 3.0);
+    let floor = height_m(game.player.feet);
+    assert!(deck - floor > 2.8, "did not get down to the crater floor: {:.2} m below the deck", deck - floor);
+    // And back up the one-block steps.
+    walk(&mut game, north, 4.0);
+    let back = height_m(game.player.feet);
+    assert!((back - deck).abs() < 0.1, "stuck {:.2} m below the deck", deck - back);
+    // Every flight lies differently against the voxel lattice; each must be climbable.
+    let v = vi_core::units::WORLD_VOXEL_SIZE_M;
+    let frame = game.spawn.frame;
+    let rocket = game.spawn.feet + north * (1.5 / v);
+    for side in [north, -north, frame.east, -frame.east] {
+        let start = rocket + side * (8.5 / v) + frame.up * (1.0 / v);
+        game.player = Player::new(start, -side, game.player.config);
+        walk(&mut game, -side, 3.0);
+        let top = height_m(game.player.feet);
+        assert!((top - deck).abs() < 0.1, "flight {side}: {:.2} m below the deck", deck - top);
+    }
+}

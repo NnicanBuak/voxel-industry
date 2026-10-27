@@ -8,7 +8,7 @@ use vi_machines::{
 };
 use vi_world::{RayHit, World};
 
-use crate::build::{aim_block, line_aligned_to, line_to, BuildPlan, LineStart};
+use crate::build::{aim_block, area_to, line_aligned_to, line_to, BuildPlan, LineStart};
 
 /// Hand drill power: cubic metres of hardness-1 rock per second.
 const HAND_DRILL_POWER_M3: f32 = 1.25;
@@ -97,13 +97,14 @@ pub enum Tool {
 impl Tool {
     /// Every selectable tool: [`Self::TOOLS`] then [`Self::BUILDINGS`]; tests sweep it.
     #[cfg(test)]
-    pub const HOTBAR: [Tool; 11] = [
+    pub const HOTBAR: [Tool; 12] = [
         Tool::Hammer,
         Tool::HandDrill,
         Tool::Shovel,
         Tool::Vacuum,
         Tool::Dynamite,
         Tool::Asteroid,
+        Tool::Build(MachineKind::Block),
         Tool::Build(MachineKind::Drill),
         Tool::Build(MachineKind::Conveyor),
         Tool::Build(MachineKind::Elevator),
@@ -128,7 +129,8 @@ impl Tool {
     pub const TOOLS: [Tool; 6] = [Tool::Hammer, Tool::HandDrill, Tool::Shovel, Tool::Vacuum, Tool::Dynamite, Tool::Asteroid];
 
     /// Buildings: the hotbar while the build menu (Tab) is open.
-    pub const BUILDINGS: [Tool; 5] = [
+    pub const BUILDINGS: [Tool; 6] = [
+        Tool::Build(MachineKind::Block),
         Tool::Build(MachineKind::Drill),
         Tool::Build(MachineKind::Conveyor),
         Tool::Build(MachineKind::Elevator),
@@ -547,13 +549,15 @@ impl Toolbelt {
         let aim = aim_block(world, machines, hit, eye, look, self.adjust);
         let line = match self.line_start.filter(|start| start.kind == kind) {
             Some(start) if aim.grid_aligned => line_aligned_to(start, self.elevator_height_m, aim),
-            Some(start) => line_to(start, self.elevator_height_m, eye, look),
+            Some(start) => area_to(start, self.elevator_height_m, eye, look).unwrap_or_else(|| line_to(start, self.elevator_height_m, eye, look)),
             None => LineSpec {
                 kind,
                 origin: aim.origin,
                 rotation: aim.rotation,
                 step: IVec3::ZERO,
                 count: 1,
+                across: IVec3::ZERO,
+                rows: 1,
                 height_m: self.elevator_height_m,
             },
         };
@@ -1247,7 +1251,7 @@ mod tests {
             y -= 1;
         }
         let origin = Vec3::new(column.x as f32 + 0.5, (y + 1) as f32, column.z as f32 + 0.5) + Vec3::Y * 20.0;
-        let row = LineSpec { kind: MachineKind::Conveyor, origin, rotation: Quat::IDENTITY, step: IVec3::Z, count: 4, height_m: BLOCK_M };
+        let row = LineSpec { kind: MachineKind::Conveyor, origin, rotation: Quat::IDENTITY, step: IVec3::Z, count: 4, across: IVec3::ZERO, rows: 1, height_m: BLOCK_M };
         assert_eq!(machines.place_line(&mut world, &row).1, None);
         let mut tools = Toolbelt::new();
         tools.tool = Tool::Empty;
@@ -1276,7 +1280,7 @@ mod tests {
         let (eye, down) = stand(&world);
         let mut tools = Toolbelt::new();
         assert_eq!(Tool::HOTBAR[5], Tool::Asteroid);
-        assert_eq!(Tool::HOTBAR[10], Tool::Build(MachineKind::GravityGenerator));
+        assert_eq!(Tool::HOTBAR[11], Tool::Build(MachineKind::GravityGenerator));
         tools.tool = Tool::Asteroid;
         tools.apply(&mut world, &mut machines, None, eye, down,
             ToolInput { primary: true, primary_pressed: true, ..Default::default() }, 1.0 / SIM_HZ);
@@ -1334,8 +1338,8 @@ mod tests {
         tools.cycle(-3);
         assert_eq!(tools.tool, Tool::Asteroid, "the tool bar wraps without reaching buildings");
         tools.toggle_build_menu();
-        assert_eq!(tools.tool, Tool::Build(MachineKind::Drill));
-        tools.select_slot(2);
+        assert_eq!(tools.tool, Tool::Build(MachineKind::Block), "the plain block is the first building");
+        tools.select_slot(3);
         assert_eq!(tools.tool, Tool::Build(MachineKind::Elevator));
         tools.cycle(Tool::BUILDINGS.len() as i32);
         assert_eq!(tools.tool, Tool::Build(MachineKind::Elevator));
@@ -1343,7 +1347,7 @@ mod tests {
         assert_eq!(tools.tool, Tool::Asteroid, "each bar keeps its last pick");
         tools.toggle_build_menu();
         assert_eq!(tools.tool, Tool::Build(MachineKind::Elevator));
-        tools.select_slot(2);
+        tools.select_slot(3);
         assert_eq!(tools.tool, Tool::Empty);
     }
 }

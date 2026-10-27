@@ -528,6 +528,9 @@ pub fn draw(
                     "LMB: throw a stick (blasts rock up to basalt after the fuse)   burning: {}",
                     game.tools.dynamites.len()
                 ),
+                Tool::Build(vi_machines::MachineKind::Block) => {
+                    "LMB: a block   hold and drag over the ground: a platform   drag upwards: a column".to_string()
+                }
                 Tool::Build(vi_machines::MachineKind::Conveyor) => {
                     "Hold LMB and drag: a row of belts running the way you drag   RMB on a belt side: open/close its wall".to_string()
                 }
@@ -572,6 +575,9 @@ pub fn draw(
             let text = match kind {
                 vi_machines::MachineKind::Elevator if line.step.y != 0 && blocks > 1 => {
                     format!("Elevator {:.1} m", blocks as f32 * vi_machines::BLOCK_M)
+                }
+                _ if line.rows > 1 => {
+                    format!("{} {blocks} x {}   (release to build)", kind.display_name(), line.rows)
                 }
                 _ if blocks > 1 => {
                     format!("{} x {blocks}   (release to build)", kind.display_name())

@@ -21,32 +21,32 @@ use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, BLOCK_M, TICK_HZ};
 pub const ROCKET_HALF_M: f32 = 1.5 * BLOCK_M;
 /// From the pad to the antenna tip, metres: about 2.5 times the player's height.
 pub const ROCKET_HEIGHT_M: f32 = 4.5;
-/// Launch pad radius, metres.
-pub const PAD_RADIUS_M: f32 = 4.0;
+/// Blocks of the square deck on each side of the middle one: it is `2 * n + 1` blocks across.
+const DECK_HALF_BLOCKS: i32 = 8;
+/// Deck blocks whose grid offsets `|i| + |k|` exceed this are left out, cutting the corners.
+const DECK_CHAMFER_BLOCKS: i32 = 14;
+/// Half the side of the launch deck, metres: from the rocket's axis to the deck edge.
+pub const PAD_RADIUS_M: f32 = (DECK_HALF_BLOCKS as f32 + 0.5) * BLOCK_M;
 /// Lift-off to touchdown, seconds.
 pub const FLIGHT_S: f32 = 60.0;
 
-/// Depth of the open circular frame below the deck, metres.
-const PAD_FOOTING_M: f32 = 3.0;
-/// Rock and loose matter over the pad are cleared to this height, metres.
-const PAD_CLEARANCE_M: f32 = 5.5;
-/// Radius of the circular material-collection zone, metres. The white voxel ring marks its edge.
+/// Radius of the circular material-collection zone, metres. A white ring on the deck marks it.
 const EXTRACTION_RADIUS_M: f32 = 1.25;
 /// Height above the deck searched for loose matter, metres.
-const EXTRACTION_HEIGHT_M: f32 = PAD_CLEARANCE_M;
+const EXTRACTION_HEIGHT_M: f32 = 5.5;
 /// Loose voxels moved into the rocket's receivers per machine tick.
 const EXTRACTION_PER_TICK: usize = 16;
 /// Speed of the visible stream into a rocket receiver, metres per second.
 const EXTRACTION_SPEED_M_S: f32 = 2.5;
-const PAD_GRATE_SPACING_VOXELS: i32 = 5;
-const PAD_FRAME_POSTS: usize = 64;
-const PAD_FRAME_WIDTH_M: f32 = 0.12;
-const PAD_BRACE_WIDTH_M: f32 = 0.1;
-const PAD_BRACE_HEIGHT_M: f32 = 1.5;
-/// Crater floor depth below the deck, metres: the open frame stands on it. The floor is a
+/// Segments and width of the ring marking the collection zone, metres.
+const RING_SEGMENTS: usize = 48;
+const RING_WIDTH_M: f32 = 0.06;
+/// Deepest pillar under the deck, in blocks: footings on a sharply curved small moon.
+const MAX_PILLAR_BLOCKS: i32 = 12;
+/// Crater floor depth below the deck, metres: the pillars stand on it. The floor is a
 /// sphere about the moon's centre, so it is level for gravity everywhere instead of a plane
 /// that would climb the curvature away from the pad.
-const CRATER_DEPTH_M: f32 = PAD_FOOTING_M;
+const CRATER_DEPTH_M: f32 = 3.0;
 /// Arc radius of the level crater floor, metres; it leaves room past the foot of the stairs.
 const CRATER_FLOOR_RADIUS_M: f32 = 10.0;
 /// Rise of the crater wall per metre outward. Gentler than one voxel up per voxel across,
@@ -54,13 +54,10 @@ const CRATER_FLOOR_RADIUS_M: f32 = 10.0;
 const CRATER_WALL_SLOPE: f32 = 0.4;
 /// Relief above the deck level that the wall still cuts through at its outer edge, metres.
 const CRATER_RELIEF_M: f32 = 2.0;
-/// Stairs from the crater floor up to the deck on the four bay sides, metres. The riser
-/// stays well under the player's step height.
-const STAIR_HALF_WIDTH_M: f32 = 0.6;
-const STAIR_RISE_M: f32 = 0.25;
-const STAIR_RUN_M: f32 = 0.3;
-/// Orange nosing along the outer edge of every tread, metres.
-const STAIR_NOSING_M: f32 = 0.06;
+/// Blocks across each flight of stairs on either side of its middle.
+const STAIR_HALF_BLOCKS: i32 = 1;
+/// A flight ends once the floor is at most this far below its last tread, metres.
+const STAIR_LANDING_M: f32 = 0.25;
 
 /// Apothem of the twelve-sided body, metres.
 const BODY_R: f32 = 0.70;
@@ -514,54 +511,85 @@ pub(super) fn layout(x: Xform, hull: &HashSet<IVec3>) -> RocketLayout {
     }
 }
 
-/// Builds the launch site: a level crater, the open metal deck on its orange frame over the
-/// crater floor, and stairs from the floor up to the deck on all four sides.
-pub(super) fn build_pad(x: Xform, world: &mut World, pal: &Palette) {
-    let crater = Crater::new(x, world);
-    carve_crater(&crater, world);
-    let r = PAD_RADIUS_M;
-    // The floor sinks below the deck plane towards the rim, so posts reach a little deeper.
-    let obb = x.obb(Vec3::new(-r, -PAD_FOOTING_M - 1.0, -r), Vec3::new(r, PAD_CLEARANCE_M, r));
-    let materials = world.materials().clone();
-    let voxel_m = 1.0 / x.scale;
-    for c in obb_cells(&obb) {
-        let l = x.to_local(c.as_vec3() + Vec3::splat(0.5));
-        if l.x * l.x + l.z * l.z > r * r {
-            continue;
+/// Bottom-centre origins (world voxels) of the launch site's blocks on the rocket's grid: a
+/// square deck with cut corners one block under the rocket's foot, a girder under its rim and
+/// across its middle, pillars from there down to the crater floor (a core under the rocket, a
+/// pier behind each flight of stairs, one in each corner and four between them), and on the
+/// four bay sides a flight of one-block steps from the deck edge down to the floor.
+pub(super) fn pad_blocks(x: Xform, crater: &Crater) -> Vec<Vec3> {
+    let n = DECK_HALF_BLOCKS;
+    let on_deck = |i: i32, k: i32| i.abs() <= n && k.abs() <= n && i.abs() + k.abs() <= DECK_CHAMFER_BLOCKS;
+    let pillar = |i: i32, k: i32| {
+        let (a, b) = (i.abs().max(k.abs()), i.abs().min(k.abs()));
+        let core = a <= 1;
+        let pier = a >= n - 1 && b <= 1;
+        let corner = (n - 2..n).contains(&a) && (n - 2..n).contains(&b);
+        let middle = (3..=4).contains(&a) && (3..=4).contains(&b);
+        core || pier || corner || middle
+    };
+    let at = |i: i32, level: i32, k: i32| x.to_world(Vec3::new(i as f32, level as f32, k as f32) * BLOCK_M);
+    // Blocks from level `top` down until the foot is in the floor, which sinks away from the
+    // axis on the curved moon.
+    let column = |i: i32, k: i32, top: i32, out: &mut Vec<Vec3>| {
+        for level in (top - MAX_PILLAR_BLOCKS..=top).rev() {
+            out.push(at(i, level, k));
+            if crater.height_m(at(i, level, k), x.scale) <= 0.025 {
+                break;
+            }
         }
-        let m = world.get(c);
-        if l.y >= 0.0 {
-            if l.y <= voxel_m * 0.55 && !materials.is_machine(m) {
-                if let Some(material) = pad_surface_material(l.x, l.z, voxel_m, pal) {
-                    world.set(c, material);
-                    continue;
-                }
+    };
+    let mut out = Vec::new();
+    for k in -n..=n {
+        for i in -n..=n {
+            if !on_deck(i, k) {
+                continue;
             }
-            if m != AIR && !materials.is_machine(m) {
-                world.set(c, AIR);
+            out.push(at(i, -1, k));
+            let rim = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(di, dk)| !on_deck(i + di, k + dk));
+            if pillar(i, k) {
+                column(i, k, -2, &mut out);
+            } else if rim || i == 0 || k == 0 {
+                out.push(at(i, -2, k));
             }
-        } else if l.y >= -voxel_m * 1.55 && l.x.hypot(l.z) <= EXTRACTION_RADIUS_M + voxel_m {
-            // A closed plate under the collection circle: loose matter stops in the grate cells
-            // over it, where the rocket pulls it in, instead of dropping to the crater floor.
-            if !materials.is_machine(m) {
-                world.set(c, pad_surface_material(l.x, l.z, voxel_m, pal).unwrap_or(pal.grate));
-            }
-        } else if l.y >= -voxel_m * 0.55 {
-            if !materials.is_machine(m) {
-                if let Some(material) = pad_surface_material(l.x, l.z, voxel_m, pal) {
-                    world.set(c, material);
-                }
-            }
-        } else if underframe_voxel(l.x, l.y, l.z, crater.above_floor(c)) {
-            world.set(c, pal.pad);
         }
     }
-    build_stairs(x, &crater, world, pal);
+    // Step `s` tops out `s` blocks below the deck; the flight ends near the floor.
+    for face in 0..4 {
+        let turn = |along: i32, across: i32| match face {
+            0 => (across, along),
+            1 => (along, -across),
+            2 => (-across, -along),
+            _ => (-along, across),
+        };
+        for step in 1..=MAX_PILLAR_BLOCKS {
+            let (i, k) = turn(n + step, 0);
+            if crater.height_m(at(i, -step, k), x.scale) <= STAIR_LANDING_M {
+                break;
+            }
+            for across in -STAIR_HALF_BLOCKS..=STAIR_HALF_BLOCKS {
+                let (i, k) = turn(n + step, across);
+                column(i, k, -step - 1, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// White ring on the deck around the collection zone, drawn with the rocket's machine.
+pub(super) fn pad_markings(x: Xform, pal: &Palette, out: &mut Vec<Visual>) {
+    let r = EXTRACTION_RADIUS_M;
+    let half_len = PI * r / RING_SEGMENTS as f32 * 1.08;
+    for k in 0..RING_SEGMENTS {
+        let angle = k as f32 * std::f32::consts::TAU / RING_SEGMENTS as f32;
+        let turn = Quat::from_rotation_y(angle);
+        let center = turn * Vec3::new(0.0, 0.007, r);
+        out.push(Visual { obb: turned(x, center, Vec3::new(half_len, 0.005, RING_WIDTH_M * 0.5), turn), material: pal.light, block: 0.0 });
+    }
 }
 
 /// Level crater around the pad, in world voxels. Distances along the floor are arcs on the
 /// floor sphere, so the floor and the wall follow the moon's curvature.
-struct Crater {
+pub(super) struct Crater {
     center: Vec3,
     /// Outward unit vector through the pad.
     axis: Vec3,
@@ -572,7 +600,7 @@ struct Crater {
 }
 
 impl Crater {
-    fn new(x: Xform, world: &World) -> Self {
+    pub(super) fn new(x: Xform, world: &World) -> Self {
         let center = world.center();
         let deck_r = (x.origin - center).length();
         let floor_r = deck_r - CRATER_DEPTH_M * x.scale;
@@ -594,14 +622,15 @@ impl Crater {
         self.floor_r + (s - self.floor_arc).max(0.0) * CRATER_WALL_SLOPE
     }
 
-    fn above_floor(&self, c: IVec3) -> bool {
-        (c.as_vec3() + Vec3::splat(0.5) - self.center).length() >= self.floor_r
+    /// Height of `p` (world voxels) over the floor, metres.
+    fn height_m(&self, p: Vec3, scale: f32) -> f32 {
+        ((p - self.center).length() - self.floor_r) / scale
     }
 }
 
 /// Removes natural matter above the crater surface. Buildings are left in place; nothing is
 /// woken, the carved slopes stay as cut until something disturbs them.
-fn carve_crater(crater: &Crater, world: &mut World) {
+pub(super) fn carve_crater(crater: &Crater, world: &mut World) {
     let materials = world.materials().clone();
     let generator = world.generator().clone();
     let reach = Vec3::splat(crater.outer_arc * 1.1 + 64.0);
@@ -630,88 +659,6 @@ fn carve_crater(crater: &Crater, world: &mut World) {
             (s <= crater.outer_arc && r >= crater.surface_r(s)).then_some(AIR)
         },
     );
-}
-
-/// Straight flights from the crater floor to the deck edge in front of each bay: metal treads
-/// with an orange nosing. Each tread is solid down to the floor.
-fn build_stairs(x: Xform, crater: &Crater, world: &mut World, pal: &Palette) {
-    let start = PAD_RADIUS_M - PAD_FRAME_WIDTH_M;
-    let steps = ((CRATER_DEPTH_M + 1.0) / STAIR_RISE_M).ceil();
-    let end = PAD_RADIUS_M + steps * STAIR_RUN_M;
-    for k in 0..4 {
-        let f = face(x, k);
-        let obb = f.obb(
-            Vec3::new(-STAIR_HALF_WIDTH_M, -CRATER_DEPTH_M - 1.5, start),
-            Vec3::new(STAIR_HALF_WIDTH_M, 0.0, end),
-        );
-        for c in obb_cells(&obb) {
-            if world.get(c) != AIR || !crater.above_floor(c) {
-                continue;
-            }
-            let l = f.to_local(c.as_vec3() + Vec3::splat(0.5));
-            let step = ((l.z - PAD_RADIUS_M) / STAIR_RUN_M).floor().max(0.0);
-            let top = -(step + 1.0) * STAIR_RISE_M;
-            if l.y > top {
-                continue;
-            }
-            let nosing = l.z >= PAD_RADIUS_M + (step + 1.0) * STAIR_RUN_M - STAIR_NOSING_M && l.y > top - STAIR_NOSING_M;
-            world.set_quiet(c, if nosing { pal.pad } else { pal.grate });
-        }
-    }
-}
-
-/// Orange perimeter frame, posts down to the crater floor and sparse cross braces under the
-/// open deck. `above_floor` is false for cells in the floor, which posts must not replace.
-fn underframe_voxel(x: f32, y: f32, z: f32, above_floor: bool) -> bool {
-    let radius = x.hypot(z);
-    if radius > PAD_RADIUS_M {
-        return false;
-    }
-    let frame_radius = PAD_RADIUS_M - PAD_FRAME_WIDTH_M * 0.5;
-    let radial_dist = (radius - frame_radius).abs();
-    let half_width = PAD_FRAME_WIDTH_M * 0.5;
-    let around_ring = radial_dist <= half_width;
-    let levels = [-PAD_FOOTING_M, -2.0, -1.0];
-    if around_ring && levels.iter().any(|&level| (y - level).abs() <= half_width) {
-        return true;
-    }
-    let angle = z.atan2(x);
-    let post = (angle / std::f32::consts::TAU * PAD_FRAME_POSTS as f32).round();
-    let post_angle = post * std::f32::consts::TAU / PAD_FRAME_POSTS as f32;
-    let post_distance = (angle - post_angle).sin().abs() * radius;
-    if around_ring && above_floor && y <= 0.0 && post_distance <= half_width {
-        return true;
-    }
-    // Eight narrow spokes brace the deck halfway down while leaving most of the lunar surface
-    // beneath it open for excavation.
-    if (y + PAD_BRACE_HEIGHT_M).abs() > PAD_BRACE_WIDTH_M * 0.5 || radius < 0.75 {
-        return false;
-    }
-    (0..8).any(|k| {
-        let turn = Quat::from_rotation_y(k as f32 * PI * 0.25);
-        let local = turn.inverse() * Vec3::new(x, 0.0, z);
-        local.x.abs() <= PAD_BRACE_WIDTH_M * 0.5 && local.z <= frame_radius
-    })
-}
-
-/// Voxelized deck: metal bars with open cells between them, plus metal and orange circular rails.
-fn pad_surface_material(x: f32, z: f32, voxel_m: f32, pal: &Palette) -> Option<MaterialId> {
-    let radius = x.hypot(z);
-    if radius >= PAD_RADIUS_M - PAD_FRAME_WIDTH_M {
-        return Some(pal.pad);
-    }
-    if (radius - EXTRACTION_RADIUS_M).abs() <= voxel_m * 0.75 {
-        return Some(pal.light);
-    }
-    let grid_x = (x / voxel_m).round() as i32;
-    let grid_z = (z / voxel_m).round() as i32;
-    if grid_x.rem_euclid(PAD_GRATE_SPACING_VOXELS) == 0
-        || grid_z.rem_euclid(PAD_GRATE_SPACING_VOXELS) == 0
-    {
-        Some(pal.grate)
-    } else {
-        None
-    }
 }
 
 /// Draws boxes in a frame of local metres raised by `lift` world voxels.

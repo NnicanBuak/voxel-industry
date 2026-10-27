@@ -41,7 +41,7 @@ fn place(game: &mut Game, placement: Placement) -> Result<u32> {
 
 /// Builds a row of `count` blocks from `origin` along the local axis `step` of `rotation`.
 fn row(game: &mut Game, kind: MachineKind, origin: Vec3, rotation: Quat, step: IVec3, count: usize) -> Result<()> {
-    let spec = LineSpec { kind, origin, rotation, step, count, height_m: kind.default_length_m() };
+    let spec = LineSpec { kind, origin, rotation, step, count, across: IVec3::ZERO, rows: 1, height_m: kind.default_length_m() };
     match game.machines.place_line(&mut game.world, &spec) {
         (_, None) => Ok(()),
         (built, Some(e)) => bail!("{count} x {kind:?}: only {} built ({e:?})", built.len()),

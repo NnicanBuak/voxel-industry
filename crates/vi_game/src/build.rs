@@ -1,12 +1,13 @@
 //! Where the build tool puts a block, and rows of blocks dragged out from it.
 //!
 //! Every building is one block. A press picks the first block, the drag follows the crosshair
-//! along one of that block's axes, and the release builds the whole row. Aiming beside an
+//! along one of that block's axes, and the release builds the whole row. Plain blocks dragged
+//! over the ground lay a rectangular platform instead. Aiming beside an
 //! existing building aligns the whole row to its grid, even after a free start. Blocks stand
 //! up along local gravity otherwise, and can be placed in the air.
 
 use glam::{IVec3, Quat, Vec3};
-use vi_machines::{dominant_axis, gravity_rotation, snap_right_angles, LineSpec, MachineKind, MachineSystem, BLOCK_M, MAX_LINE_BLOCKS};
+use vi_machines::{dominant_axis, gravity_rotation, snap_right_angles, LineSpec, MachineKind, MachineSystem, BLOCK_M, MAX_LINE_BLOCKS, MAX_PLATFORM_BLOCKS};
 use vi_world::{RayHit, World};
 
 /// Distance in front of the eye a block goes when nothing is under the crosshair, metres.
@@ -94,6 +95,10 @@ pub fn line_aligned_to(start: LineStart, height_m: f32, target: BlockAim) -> Lin
     let target_center = target.origin + target.rotation * Vec3::Y * (block * 0.5);
     let delta = target.rotation.inverse() * (target_center - first_center) / block;
     let axis = dominant_axis(delta);
+    if start.kind.builds_platforms() && axis.y == 0 {
+        // Laid out from the aimed slot, so that corner stays attached; the start rounds onto its grid.
+        return platform(start.kind, target.origin, target.rotation, -delta.x, -delta.z, height_m);
+    }
     let steps = delta.dot(axis.as_vec3()).round().clamp(0.0, (MAX_LINE_BLOCKS - 1) as f32) as usize;
     let step = if steps == 0 { IVec3::ZERO } else { axis };
     LineSpec {
@@ -102,6 +107,46 @@ pub fn line_aligned_to(start: LineStart, height_m: f32, target: BlockAim) -> Lin
         rotation: target.rotation,
         step,
         count: steps + 1,
+        across: IVec3::ZERO,
+        rows: 1,
+        height_m,
+    }
+}
+
+/// Platform of plain blocks from `start` to where the view ray meets the ground plane of the
+/// first block. `None` when the ray does not come down to that plane, so a drag aimed upwards
+/// still raises a column.
+pub fn area_to(start: LineStart, height_m: f32, eye: Vec3, look: Vec3) -> Option<LineSpec> {
+    if !start.kind.builds_platforms() {
+        return None;
+    }
+    let block = BLOCK_M / vi_core::units::WORLD_VOXEL_SIZE_M;
+    let up = start.rotation * Vec3::Y;
+    let look = look.normalize_or_zero();
+    let down = -look.dot(up);
+    if down < 1e-3 {
+        return None;
+    }
+    let t = (eye - start.origin).dot(up) / down;
+    if t < 0.0 {
+        return None;
+    }
+    let local = start.rotation.inverse() * (eye + look * t - start.origin) / block;
+    Some(platform(start.kind, start.origin, start.rotation, local.x, local.z, height_m))
+}
+
+/// Rows along local x and z from the block at `origin` to the one `dx`, `dz` blocks away.
+fn platform(kind: MachineKind, origin: Vec3, rotation: Quat, dx: f32, dz: f32, height_m: f32) -> LineSpec {
+    let reach = (MAX_PLATFORM_BLOCKS - 1) as f32;
+    let (dx, dz) = (dx.round().clamp(-reach, reach) as i32, dz.round().clamp(-reach, reach) as i32);
+    LineSpec {
+        kind,
+        origin,
+        rotation,
+        step: IVec3::X * dx.signum(),
+        count: dx.unsigned_abs() as usize + 1,
+        across: IVec3::Z * dz.signum(),
+        rows: dz.unsigned_abs() as usize + 1,
         height_m,
     }
 }
@@ -135,7 +180,7 @@ pub fn line_to(start: LineStart, height_m: f32, eye: Vec3, look: Vec3) -> LineSp
     }
     let (_, axis, blocks) = best;
     let (step, count) = if blocks == 0.0 { (IVec3::ZERO, 1) } else { (axis * blocks.signum() as i32, blocks.abs() as usize + 1) };
-    LineSpec { kind: start.kind, origin: start.origin, rotation: start.rotation, step, count, height_m }
+    LineSpec { kind: start.kind, origin: start.origin, rotation: start.rotation, step, count, across: IVec3::ZERO, rows: 1, height_m }
 }
 
 #[cfg(test)]
@@ -278,6 +323,31 @@ mod tests {
                 && v.obb.half_extents.distance(expected.half_extents) < 1e-3
                 && v.obb.rotation.dot(expected.rotation).abs() > 0.9999
         }), "the built block differs from the preview");
+    }
+
+    #[test]
+    fn dragging_plain_blocks_over_the_ground_lays_a_platform() {
+        let (mut world, mut machines, origin) = scene();
+        let point = origin + Vec3::new(0.3, 0.0, 0.2);
+        let eye = point + Vec3::new(0.0, vox(1.6), -vox(1.0));
+        let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: vox(1.9), material: vi_core::AIR };
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(MachineKind::Block);
+        let press = ToolInput { primary: true, primary_pressed: true, ..Default::default() };
+        tools.apply(&mut world, &mut machines, Some(hit), eye, (point - eye).normalize(), press, 1.0 / 30.0);
+        let start = tools.line_start.unwrap();
+        // Aim 3 blocks across and 4 ahead of the first block, on its ground plane.
+        let corner = start.origin + start.rotation * Vec3::new(vox(3.0 * BLOCK_M), 0.0, vox(4.0 * BLOCK_M));
+        let look = (corner - eye).normalize();
+        let line = tools.build_line(&world, &machines, None, eye, look).unwrap();
+        assert_eq!((line.count, line.rows), (4, 5));
+        let held = ToolInput { primary: true, ..Default::default() };
+        tools.apply(&mut world, &mut machines, None, eye, look, held, 1.0 / 30.0);
+        tools.apply(&mut world, &mut machines, None, eye, look, ToolInput::default(), 1.0 / 30.0);
+        assert_eq!(machines.count(), 20, "{:?}", tools.message);
+        // Looking up from the first block raises a column instead.
+        let line = area_to(start, BLOCK_M, eye, Vec3::Y);
+        assert!(line.is_none());
     }
 
     #[test]
