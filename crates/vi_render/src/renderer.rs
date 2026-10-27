@@ -2970,37 +2970,9 @@ fn create_height_texture(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        bytemuck::cast_slice(data),
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(res * 4),
-            rows_per_image: Some(res),
-        },
-        texture.size(),
-    );
+    write_height_level(queue, &texture, 0, res, data);
     for (m, (size, level)) in levels.iter().enumerate() {
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: m as u32 + 1,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(level),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(size * 4),
-                rows_per_image: Some(*size),
-            },
-            wgpu::Extent3d { width: *size, height: *size, depth_or_array_layers: 6 },
-        );
+        write_height_level(queue, &texture, m as u32 + 1, *size, level);
     }
     let (min, max) = world.generator().height_range_global();
     let terrain = [
@@ -3014,6 +2986,44 @@ fn create_height_texture(
         ..Default::default()
     });
     (view, terrain)
+}
+
+/// D3D12 requires buffer-to-texture copy offsets to be multiples of 512 bytes.
+const COPY_PLACEMENT_ALIGNMENT: u64 = 512;
+
+/// True when `queue.write_texture` of all six faces at once places a face at an offset that
+/// D3D12 rejects. wgpu stages each face as `rows_per_image` rows padded to 256 bytes, so a
+/// 1 x 1 level puts the second face at byte 256.
+fn faces_misaligned_in_one_write(size: u32) -> bool {
+    let row_pitch = (size as u64 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
+    (row_pitch * size as u64) % COPY_PLACEMENT_ALIGNMENT != 0
+}
+
+/// Uploads one mip level of the six-face `R32Float` height map; `texels` holds the faces back to back.
+/// NOTE: a misaligned level is written face by face; each write then starts at offset 0.
+fn write_height_level(queue: &wgpu::Queue, texture: &wgpu::Texture, mip_level: u32, size: u32, texels: &[f32]) {
+    let layout = wgpu::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(size * 4),
+        rows_per_image: Some(size),
+    };
+    let faces_at_once = !faces_misaligned_in_one_write(size);
+    let (writes, depth) = if faces_at_once { (1, 6) } else { (6, 1) };
+    let face_texels = size as usize * size as usize;
+    for write in 0..writes {
+        let range = if faces_at_once { 0..texels.len() } else { write * face_texels..(write + 1) * face_texels };
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: if faces_at_once { 0 } else { write as u32 } },
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&texels[range]),
+            layout,
+            wgpu::Extent3d { width: size, height: size, depth_or_array_layers: depth },
+        );
+    }
 }
 
 /// Maximum pyramid of the six `res`² height-map faces, mip 1 upwards: (edge, texels). Each
@@ -3089,6 +3099,16 @@ fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn height_map_levels_that_break_d3d12_copy_alignment_are_written_per_face() {
+        // 1 x 1: one 256-byte row per face -> second face at offset 256.
+        assert!(faces_misaligned_in_one_write(1));
+        assert!(faces_misaligned_in_one_write(3));
+        for size in [2, 4, 64, 2048] {
+            assert!(!faces_misaligned_in_one_write(size), "size {size}");
+        }
+    }
 
     #[test]
     fn dust_emission_is_bounded_and_does_not_change_voxel_flights() {
