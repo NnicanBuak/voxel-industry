@@ -1,35 +1,57 @@
+use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 
-/// Locates the `assets` directory: `VI_ASSETS` env var, then the working directory,
-/// then up to five parents of the executable (covers `target/<profile>/` layouts).
+const DEFAULT_ASSETS: [(&str, &[u8]); 2] = [
+    (
+        "materials.ron",
+        include_bytes!("../../../assets/materials.ron"),
+    ),
+    ("world.ron", include_bytes!("../../../assets/world.ron")),
+];
+
+/// Prepares assets beside the executable, or in the explicit `VI_ASSETS` directory.
+/// Missing defaults are extracted from the binary; existing files are never overwritten.
 pub fn find_assets_dir() -> Result<PathBuf> {
-    if let Ok(dir) = std::env::var("VI_ASSETS") {
-        let path = PathBuf::from(dir);
-        if path.is_dir() {
-            return Ok(path);
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let candidate = cwd.join("assets");
-        if candidate.is_dir() {
-            return Ok(candidate);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut dir = exe.parent().map(Path::to_path_buf);
-        for _ in 0..5 {
-            let Some(current) = dir else { break };
-            let candidate = current.join("assets");
-            if candidate.is_dir() {
-                return Ok(candidate);
+    let exe = std::env::current_exe().context("locating executable for assets")?;
+    let override_dir = std::env::var_os("VI_ASSETS").filter(|path| !path.is_empty());
+    prepare_assets_dir(&exe, override_dir.as_deref())
+}
+
+fn prepare_assets_dir(exe: &Path, override_dir: Option<&OsStr>) -> Result<PathBuf> {
+    let path = match override_dir {
+        Some(path) => PathBuf::from(path),
+        None => exe
+            .parent()
+            .context("executable has no parent directory")?
+            .join("assets"),
+    };
+    std::fs::create_dir_all(&path)
+        .with_context(|| format!("creating assets directory {}", path.display()))?;
+    for (name, data) in DEFAULT_ASSETS {
+        let destination = path.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&destination)
+        {
+            Ok(mut file) => {
+                file.write_all(data).with_context(|| {
+                    format!("extracting embedded asset {}", destination.display())
+                })?;
             }
-            dir = current.parent().map(Path::to_path_buf);
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && destination.is_file() => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("creating asset {}", destination.display()))
+            }
         }
     }
-    bail!("assets directory not found (set VI_ASSETS or run from the project root)")
+    Ok(path)
 }
 
 /// Reads and deserializes a RON file.
@@ -37,4 +59,93 @@ pub fn load_ron<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     ron::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("vi-assets-{}-{stamp}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn exe(&self) -> PathBuf {
+            self.0.join("game.exe")
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn empty_install_extracts_loadable_defaults_next_to_executable() {
+        let directory = TestDir::new();
+        let assets = prepare_assets_dir(&directory.exe(), None).unwrap();
+        assert_eq!(assets, directory.0.join("assets"));
+        for (name, data) in DEFAULT_ASSETS {
+            assert_eq!(std::fs::read(assets.join(name)).unwrap(), data);
+        }
+        let materials = crate::MaterialRegistry::load(&assets.join("materials.ron")).unwrap();
+        let config: crate::config::WorldConfig = load_ron(&assets.join("world.ron")).unwrap();
+        assert!(config.radius_voxels > 0);
+        assert!(materials.require("regolith").is_ok());
+    }
+
+    #[test]
+    fn missing_default_is_restored_without_changing_existing_or_user_files() {
+        let directory = TestDir::new();
+        let assets = prepare_assets_dir(&directory.exe(), None).unwrap();
+        let preserved = [
+            ("world.ron", b"custom world defaults".as_slice()),
+            ("world.user.ron", b"saved world settings".as_slice()),
+            ("graphics.user.ron", b"saved graphics settings".as_slice()),
+        ];
+        for (name, data) in preserved {
+            std::fs::write(assets.join(name), data).unwrap();
+        }
+        std::fs::remove_file(assets.join("materials.ron")).unwrap();
+        prepare_assets_dir(&directory.exe(), None).unwrap();
+        assert_eq!(
+            std::fs::read(assets.join("materials.ron")).unwrap(),
+            DEFAULT_ASSETS[0].1
+        );
+        for (name, data) in preserved {
+            assert_eq!(std::fs::read(assets.join(name)).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn explicit_override_is_initialized_instead_of_executable_directory() {
+        let directory = TestDir::new();
+        let override_dir = directory.0.join("custom-data");
+        assert_eq!(
+            prepare_assets_dir(&directory.exe(), Some(override_dir.as_os_str())).unwrap(),
+            override_dir
+        );
+        assert!(override_dir.join("materials.ron").is_file());
+        assert!(!directory.0.join("assets").exists());
+    }
+
+    #[test]
+    fn conflicting_directory_is_reported_without_replacing_it() {
+        let directory = TestDir::new();
+        let conflict = directory.0.join("assets/materials.ron");
+        std::fs::create_dir_all(&conflict).unwrap();
+        let error = prepare_assets_dir(&directory.exe(), None).unwrap_err();
+        assert!(error.to_string().contains("materials.ron"));
+        assert!(conflict.is_dir());
+    }
 }

@@ -9,8 +9,13 @@ mining machines. Custom engine in Rust + wgpu; the world is rendered by GPU raym
 cargo run --release -p vi_game
 ```
 
-Smaller moon for quick iteration: `--radius 256`. Assets are read from `assets/`
-(override with `VI_ASSETS`).
+Smaller moon for quick iteration: `--radius 256`. On startup, the game creates an `assets/`
+directory beside its executable and extracts any missing `materials.ron` and `world.ron`
+from defaults embedded at build time. Existing defaults and saved user settings are never
+overwritten. Distributing the executable alone is sufficient; shaders and the footprint
+mask are embedded too. `VI_ASSETS` explicitly selects another directory (also initialized
+if missing), for example `VI_ASSETS=assets` to use the repository's source settings.
+The selected directory must be writable when resources are missing.
 
 World settings come from `assets/world.ron`. The in-game world generator (F2) edits them
 with sliders, previews the surface, builds a new moon in the background and saves to
