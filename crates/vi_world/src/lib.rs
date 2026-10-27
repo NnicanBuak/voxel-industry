@@ -34,9 +34,11 @@ pub mod test_util {
         Arc::new(MaterialRegistry::load(&assets_dir().join("materials.ron")).expect("materials.ron"))
     }
 
-    /// Project world config with an overridden radius, for fast tests.
+    /// Stable world fixture with an overridden radius, for fast tests.
     pub fn load_config(radius: u32) -> WorldConfig {
-        let mut cfg: WorldConfig = vi_core::assets::load_ron(&assets_dir().join("world.ron")).expect("world.ron");
+        // Gameplay defaults can change without changing the terrain under machine/physics tests.
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/world.ron");
+        let mut cfg: WorldConfig = vi_core::assets::load_ron(&fixture).expect("test world.ron");
         cfg.radius_voxels = radius;
         cfg.margin_voxels = (12.0 * vi_core::units::VOXELS_PER_METRE) as u32;
         cfg.heightmap_resolution = Some(radius.min(256));
