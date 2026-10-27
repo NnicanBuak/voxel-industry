@@ -17,9 +17,9 @@ mod orbit;
 mod profile;
 mod spin;
 
-pub use body::{BodyParams, MoonBody};
+pub use body::{BodyParams, BodyState, MoonBody};
 pub use field::{GravityGenerator, SphereGravity};
-pub use ledger::{Cargo, ChangedBlock, MassLedger, Moments};
+pub use ledger::{Cargo, ChangedBlock, LedgerState, MassLedger, Moments};
 pub use orbit::{circular_speed, escape_speed, Orbit};
 pub use profile::MassProfile;
 pub use spin::{Sky, Spin};

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use glam::{IVec3, Quat, Vec3};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use vi_core::{MaterialId, MaterialRegistry, MaterialState, AIR};
 use vi_moon::{Cargo, GravityGenerator, MassProfile};
 use vi_world::{voxel_index, BrickView, World};
@@ -99,7 +99,7 @@ pub const GENERATOR_RADIUS_M: f32 = 24.0;
 /// Pull at the heart of a generator's field, m/s²: the moon's original surface gravity.
 pub const GENERATOR_STRENGTH: f32 = 1.62;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum MachineKind {
     /// Bores a square shaft under itself, shattering rock and sucking up the loose matter;
     /// lays it out through its front face onto the block in front, and stops when that is full.
@@ -184,7 +184,7 @@ impl MachineKind {
 /// A building is one [`BLOCK_M`] block in machine-local metres (x right, y up, z forward;
 /// x and z in ±half a block, y from 0 at `origin` up). The planet only receives an invisible
 /// hull of the block, for physics and shadows.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Placement {
     pub kind: MachineKind,
     /// Centre of the block's bottom face, world voxel coordinates.
@@ -619,7 +619,7 @@ impl Course {
 }
 
 /// Matter in one elevator bucket, run-length by material.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Bucket {
     load: Vec<(MaterialId, u32)>,
     total: u32,
@@ -646,7 +646,7 @@ impl Bucket {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 enum State {
     Drill {
         work: f32,
@@ -677,7 +677,7 @@ enum State {
 
 /// One side wall of a belt. It closes by itself unless something feeds the belt from that
 /// side; the player can force it either way.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 struct BeltWall {
     closed: bool,
     /// Player's choice overriding the automatic one.
@@ -686,7 +686,7 @@ struct BeltWall {
 
 /// Grains of one material dug in one tick from one layer, reaching the top at `arrival`
 /// (auger clock ticks).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct LiftBatch {
     arrival: u64,
     material: MaterialId,
@@ -694,7 +694,7 @@ struct LiftBatch {
 }
 
 /// What a drill rig is doing, for the HUD.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DrillStatus {
     Drilling,
     /// Buffer full while the output in front is full or covered: digging waits.
@@ -718,6 +718,39 @@ struct Machine {
     fixed: bool,
     /// Credits actually paid by the player; scenario and launch-site objects stay at zero.
     paid_cost: f64,
+}
+
+/// One machine as a save file keeps it; its layout is rebuilt from the placement.
+#[derive(Clone, Serialize, Deserialize)]
+struct MachineSave {
+    id: u32,
+    placement: Placement,
+    bricks: Vec<IVec3>,
+    state: State,
+    last_served: u64,
+    fixed: bool,
+    paid_cost: f64,
+}
+
+/// Owners of one 8³ brick of hull cells: a single id or 512 per-voxel ids.
+#[derive(Clone, Serialize, Deserialize)]
+enum OwnersSave {
+    Uniform(u32),
+    Dense(Vec<u32>),
+}
+
+/// Everything a save file keeps of a [`MachineSystem`] except the campaign, which belongs to
+/// the progression module and is saved by the caller. The hull cells themselves are part of
+/// the saved voxels; occupancy is stored as is, so seams keep their original owners.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MachinesSave {
+    machines: Vec<MachineSave>,
+    occupancy: Vec<(IVec3, OwnersSave)>,
+    next_id: u32,
+    tick: u64,
+    generator_revision: u64,
+    credits: f64,
+    quota_materials: Vec<(u32, MaterialId, u32)>,
 }
 
 /// Ownership follows the world's 8³ bricks. Solid interiors use one owner id per brick;
@@ -970,6 +1003,79 @@ impl MachineSystem {
 
     pub fn count(&self) -> usize {
         self.machines.len()
+    }
+
+    /// State for a save file; see [`MachinesSave`].
+    pub fn save_state(&self) -> MachinesSave {
+        MachinesSave {
+            machines: self.machines.iter().map(|m| MachineSave {
+                id: m.id,
+                placement: m.placement,
+                bricks: m.bricks.to_vec(),
+                state: m.state.clone(),
+                last_served: m.last_served,
+                fixed: m.fixed,
+                paid_cost: m.paid_cost,
+            }).collect(),
+            occupancy: self.occupied.bricks.iter().map(|(&brick, owners)| (brick, match owners {
+                Owners::Uniform(id) => OwnersSave::Uniform(*id),
+                Owners::Dense(ids) => OwnersSave::Dense(ids.to_vec()),
+            })).collect(),
+            next_id: self.next_id,
+            tick: self.tick,
+            generator_revision: self.generator_revision,
+            credits: self.credits,
+            quota_materials: self.quota_materials.clone(),
+        }
+    }
+
+    /// Replaces every machine with a saved [`Self::save_state`]. The world is not written:
+    /// its saved voxels already hold the hulls. The generator revision moves forward, so the
+    /// moon picks up the restored gravity generators.
+    pub fn restore_state(&mut self, save: MachinesSave) {
+        self.machines = save.machines.into_iter().map(|m| {
+            let layout = self.layout(&m.placement);
+            Machine {
+                id: m.id,
+                placement: m.placement,
+                bricks: Arc::from(m.bricks),
+                visuals: Arc::from(layout.visuals),
+                function: Arc::new(layout.function),
+                state: m.state,
+                last_served: m.last_served,
+                fixed: m.fixed,
+                paid_cost: m.paid_cost,
+            }
+        }).collect();
+        let mut occupied = Occupancy::default();
+        for (brick, owners) in save.occupancy {
+            let owners = match owners {
+                OwnersSave::Uniform(id) => Owners::Uniform(id),
+                OwnersSave::Dense(ids) => match <[u32; 512]>::try_from(ids) {
+                    Ok(ids) => Owners::Dense(Arc::new(ids)),
+                    Err(_) => continue,
+                },
+            };
+            occupied.bricks.insert(brick, owners);
+        }
+        self.occupied = Arc::new(occupied);
+        self.next_id = save.next_id.max(self.machines.iter().map(|m| m.id + 1).max().unwrap_or(1));
+        self.tick = save.tick;
+        self.generator_revision = save.generator_revision.max(self.generator_revision) + 1;
+        self.credits = save.credits;
+        if !save.quota_materials.is_empty() {
+            self.quota_materials = save.quota_materials;
+        }
+    }
+
+    /// Replaces the campaign progress (loading a save).
+    pub fn set_campaign(&mut self, campaign: CampaignProgress) {
+        self.campaign = campaign;
+    }
+
+    /// Origin and orientation of the first rocket, `None` before the launch site is built.
+    pub fn rocket_placement(&self) -> Option<(Vec3, Quat)> {
+        self.machines.iter().find(|m| m.placement.kind == MachineKind::Rocket).map(|m| (m.placement.origin, m.placement.rotation))
     }
 
     /// Persistent granular simulation areas, in world voxels. Include the whole drill shaft,

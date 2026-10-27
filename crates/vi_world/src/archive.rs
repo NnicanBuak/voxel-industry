@@ -19,9 +19,13 @@ impl Archive {
     }
 
     pub fn new(chunk: &Chunk) -> Self {
-        let raw = Box::new(std::array::from_fn(|i| {
+        Self::from_raw(Box::new(std::array::from_fn(|i| {
             chunk.get((i % 32) as i32, (i / 32 % 32) as i32, (i / 1024) as i32).unwrap()
-        }));
+        })))
+    }
+
+    /// Cells in x-fastest order, as [`Self::get`] indexes them.
+    pub fn from_raw(raw: Box<[MaterialId; VOLUME]>) -> Self {
         let mut runs = Vec::new();
         let mut value = raw[0];
         for i in 1..=VOLUME {
@@ -43,6 +47,20 @@ impl Archive {
         match self {
             Self::Raw(raw) => raw[i],
             Self::Runs(runs) => runs[runs.partition_point(|&(end, _)| end as usize <= i)].1,
+        }
+    }
+
+    /// Every cell in x-fastest order; the inverse of [`Self::from_raw`].
+    pub fn to_raw(&self) -> Vec<MaterialId> {
+        match self {
+            Self::Raw(raw) => raw.to_vec(),
+            Self::Runs(runs) => {
+                let mut out = Vec::with_capacity(VOLUME);
+                for &(end, m) in runs {
+                    out.resize(end as usize, m);
+                }
+                out
+            }
         }
     }
 

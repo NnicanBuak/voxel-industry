@@ -90,6 +90,8 @@ pub struct WorldGenPanel {
     preview_job: Option<Receiver<PreviewImage>>,
     changed_at: Option<Instant>,
     generation: Option<(Receiver<Result<Game>>, Instant, WorldConfig)>,
+    /// Save root, `None` where saves are off.
+    saves: Option<PathBuf>,
 }
 
 /// Terrain inputs of the preview; any change in them needs a new image.
@@ -189,7 +191,8 @@ fn log_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::
 }
 
 impl WorldGenPanel {
-    pub fn new(files: WorldFiles, materials: Arc<MaterialRegistry>, current: WorldConfig) -> Self {
+    /// `saves` is the save root; the first moon is loaded from there when its save fits.
+    pub fn new(files: WorldFiles, materials: Arc<MaterialRegistry>, current: WorldConfig, saves: Option<PathBuf>) -> Self {
         let saved = files.load().map(|(c, _)| c).unwrap_or_else(|_| current.clone());
         Self {
             open: false,
@@ -205,6 +208,7 @@ impl WorldGenPanel {
             preview_job: None,
             changed_at: Some(Instant::now()),
             generation: None,
+            saves,
         }
     }
 
@@ -240,19 +244,19 @@ impl WorldGenPanel {
     /// panel; used at start-up while a stand-in moon is on screen.
     pub fn generate_now(&mut self) {
         self.draft = self.current.clone();
-        self.start_generation();
+        self.start_generation(true);
     }
 
-    fn start_generation(&mut self) {
+    /// `resume` loads the moon's save if one fits; a moon generated from the panel is new.
+    fn start_generation(&mut self, resume: bool) {
         let config = self.draft.clone();
+        let saves = self.saves.clone().filter(|_| resume);
         let materials = self.materials.clone();
         let (sender, receiver) = mpsc::channel();
         let job = config.clone();
         let spawned = std::thread::Builder::new().name("world-generation".into()).spawn(move || {
             let _ = sender.send(crate::background::run(|| -> anyhow::Result<Game> {
-                let mut game = Game::new(job, materials)?;
-                game.install_launch_site();
-                Ok(game)
+                crate::save::new_or_loaded(job, materials, saves.as_deref())
             }));
         });
         match spawned {
@@ -523,7 +527,7 @@ impl WorldGenPanel {
                 .on_hover_text("Replaces the current moon, its machines and your progress")
                 .clicked()
             {
-                self.start_generation();
+                self.start_generation(false);
             }
             if ui.add_enabled(self.draft != self.saved, egui::Button::new("Save settings")).clicked() {
                 match self.files.save(&self.draft) {
@@ -605,7 +609,7 @@ mod tests {
         let materials = Arc::new(MaterialRegistry::load(&assets().join("materials.ron")).unwrap());
         let mut config: WorldConfig = vi_core::assets::load_ron(&assets().join(DEFAULT_WORLD_FILE)).unwrap();
         config.radius_voxels = 1024;
-        let mut panel = WorldGenPanel::new(WorldFiles::new(&assets()), materials, config);
+        let mut panel = WorldGenPanel::new(WorldFiles::new(&assets()), materials, config, None);
         panel.open = true;
         let ctx = egui::Context::default();
         let deadline = Instant::now() + Duration::from_secs(20);

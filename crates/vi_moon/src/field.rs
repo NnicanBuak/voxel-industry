@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use glam::Vec3;
+use serde::{Deserialize, Serialize};
 
 /// Pull of a spherically symmetric body, tabulated by radius so the granular simulation can
 /// evaluate it per voxel without touching the mass profile.
@@ -47,7 +48,7 @@ impl SphereGravity {
 
 /// Artificial gravity source: a ball of uniform pull along `down` that fades out at its edge.
 /// Lets industry keep loose rock, machines and cargo in place where the moon's own pull is gone.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GravityGenerator {
     /// World voxel coordinates.
     pub center: Vec3,

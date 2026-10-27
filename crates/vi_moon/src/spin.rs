@@ -1,6 +1,7 @@
 use std::f64::consts::TAU;
 
 use glam::{DMat3, DQuat, DVec3, Vec3};
+use serde::{Deserialize, Serialize};
 
 /// Rotation of the moon as a free rigid body.
 ///
@@ -8,7 +9,7 @@ use glam::{DMat3, DQuat, DVec3, Vec3};
 /// moon ([`Spin::depart`]). The angular velocity follows from the current inertia, so moving mass
 /// inwards spins the moon up, taking mass from the equator or lifting it out of deep pits slows
 /// it, and an uneven moon precesses.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Spin {
     /// Body-to-inertial rotation.
     orientation: DQuat,
@@ -88,7 +89,7 @@ impl Spin {
 /// Earth circles the sky once per orbit in the inertial frame (the orbit of the moon is not
 /// affected by its mass); a tidally locked moon turns at the same rate and keeps Earth still.
 /// The sun is fixed in inertial space (the yearly motion is ignored).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Sky {
     earth0: Vec3,
     sun: Vec3,
