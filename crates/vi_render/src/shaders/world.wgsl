@@ -59,8 +59,9 @@ fn ray_cost_color(hit: Hit) -> vec3f {
 }
 
 fn world_hit(pos: vec2f) -> Hit {
+    var smoothed = false;
     // @smooth-voxel-dispatch
-    return trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true);
+    return trace_surface(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true, smoothed);
 }
 
 fn shade_world(pos: vec2f) -> WorldShade {
@@ -118,6 +119,13 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
         // The smooth surface has its own continuous normal; voxel-face blending would bring
         // the cubes back into the shading.
         ns = smooth_voxel_normal(p, n);
+        if (natural) {
+            // Untouched terrain follows the continuous height field. Quantized chunk fills
+            // must not paint regular bands across it; excavations and protruding rocks keep
+            // the normals of their actual occupancy surface.
+            let agreement = 1.0 - smoothstep(1.5, 4.0, abs(analytic_density(p)));
+            if (agreement > 0.0) { ns = normalize(mix(ns, procedural_normal(p, footprint), agreement)); }
+        }
         smooth_w = 0.0;
     }
     // @smooth-voxel-normal-end
@@ -171,12 +179,9 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     // face a gradient towards its occluded edges, the density cache darkens larger hollows.
     var near_ao = 0.85;
     // @smooth-voxel-ao-start
-    if (ENABLE_SMOOTH_VOXELS && hit.smooth_surface) {
-        // Occupancy one voxel out along the normal darkens creases and contacts without
-        // the per-face corner pattern. The wider field outside the near window still reaches
-        // that close, so its probe steps out past the filter or open slopes shade in stripes.
-        let probe = mix(6.0, 2.0, smooth_window_weight(p));
-        near_ao = mix(0.85, 0.95 - 0.45 * smooth_density(p + ns * probe), fine);
+    if (ENABLE_SMOOTH_VOXELS && (frame.dims.y & SMOOTH_VOXELS) != 0u) {
+        // Disable AO for the entire Smooth mode, independently of the hit's surface tag.
+        near_ao = 1.0;
     } else
     // @smooth-voxel-ao-end
     if (fine > 0.0) {
@@ -194,7 +199,8 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
         let ao = mix(mix(ao00, ao10, fs.x), mix(ao01, ao11, fs.x), fs.y);
         near_ao = mix(0.85, select(0.4 + 0.6 * ao, 0.5 + 0.5 * ao, natural), fine);
     }
-    let ao_term = near_ao * wide_ao(p, ns, footprint);
+    var ao_term = near_ao;
+    if (!(ENABLE_SMOOTH_VOXELS && (frame.dims.y & SMOOTH_VOXELS) != 0u)) { ao_term *= wide_ao(p, ns, footprint); }
 
     // Low-frequency patches only, as on real regolith; no per-voxel noise that would
     // sparkle when grains move.
@@ -217,11 +223,11 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
         // cast shadows. This changes shading only, never geometry or simulation.
         // A smooth hit can lie below the cube face; start from the shading normal only.
         let lift = select(n * 0.05, ns * 0.3, ENABLE_SMOOTH_VOXELS && hit.smooth_surface);
+        var start = p + lift + ns * max(footprint * 1.5, select(0.0, 0.5, ENABLE_SMOOTH_VOXELS && hit.smooth_surface));
         if (natural) {
-            shadow = natural_shadow(p + lift + ns * max(select(1.25, 0.15, ENABLE_SMOOTH_VOXELS && hit.smooth_surface), footprint * 1.5), hit.t, pos);
-        } else {
-            shadow = soft_shadow(p + lift + ns * max(footprint * 1.5, select(0.0, 0.5, ENABLE_SMOOTH_VOXELS && hit.smooth_surface)), hit.t, pos);
+            start = natural_shadow_start(p + lift + ns * max(select(1.25, 0.15, ENABLE_SMOOTH_VOXELS && hit.smooth_surface), footprint * 1.5));
         }
+        shadow = soft_shadow(start, hit.t, pos);
     }
     var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
     var emission = vec3f(0.0);
@@ -288,7 +294,8 @@ fn fs_world_fast(in: FullscreenOut) -> WorldOut {
     // @smooth-voxel-fast-normal-start
     if (ENABLE_SMOOTH_VOXELS && hit.smooth_surface) { n = smooth_voxel_normal(p, n); }
     // @smooth-voxel-fast-normal-end
-    out.color = vec4f(mat.rgb * lighting(p, n, 1.0, 0.85), 1.0);
+    let ao = select(0.85, 1.0, ENABLE_SMOOTH_VOXELS && (frame.dims.y & SMOOTH_VOXELS) != 0u);
+    out.color = vec4f(mat.rgb * lighting(p, n, 1.0, ao), 1.0);
     out.depth = depth_of(hit.t, rd);
     return out;
 }
@@ -351,25 +358,37 @@ fn progressive_offset(phase: u32, block: u32) -> vec2u {
     return bayer2(phase & 3u) * 2u + bayer2((phase >> 2u) & 3u);
 }
 
-// One fragment per block of the internal resolution. Discarding the other pixels of a
-// full-size pass would leave most shader lanes idle while the traced lane runs.
-@fragment
-fn fs_world_progressive(in: FullscreenOut) -> HistoryOut {
-    let block = u32(frame.anim.y);
-    let px = vec2u(in.pos.xy) * block + progressive_offset(u32(frame.anim.z), block);
-    // Same pixel centre as the full-resolution pass, so a converged image is identical.
-    let shade = shade_world(vec2f(px) + 0.5);
-    var out: HistoryOut;
-    out.color = select(vec4f(0.0), shade.color, shade.hit);
-    out.aux = vec2f(select(0.0, shade.depth, shade.hit), frame.anim.w);
+struct ProgressiveIn {
+    @builtin(position) pos: vec4f,
+    // Instance 1 draws edited tiles at full resolution.
+    @location(0) @interpolate(flat) direct: u32,
+};
+
+@vertex
+fn vs_progressive(@builtin(vertex_index) i: u32, @builtin(instance_index) direct: u32) -> ProgressiveIn {
+    // Same triangle as vs_fullscreen, which as an entry point cannot be called.
+    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    var out: ProgressiveIn;
+    out.pos = vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
+    out.direct = direct;
     return out;
 }
 
-// Full-resolution trace into the history, scissored to screen tiles over edited voxels:
-// moving material updates at once instead of one pixel per block per frame.
+// Instance 0: one fragment per block of the internal resolution. Discarding the other pixels
+// of a full-size pass would leave most shader lanes idle while the traced lane runs.
+// Instance 1: full-resolution trace into the history, scissored to screen tiles over edited
+// voxels: moving material updates at once instead of one pixel per block per frame.
+// One entry point, so the shading code is compiled once for both.
 @fragment
-fn fs_world_direct(in: FullscreenOut) -> HistoryOut {
-    let shade = shade_world(in.pos.xy);
+fn fs_world_progressive(in: ProgressiveIn) -> HistoryOut {
+    var pos = in.pos.xy;
+    if (in.direct == 0u) {
+        let block = u32(frame.anim.y);
+        let px = vec2u(in.pos.xy) * block + progressive_offset(u32(frame.anim.z), block);
+        // Same pixel centre as the full-resolution pass, so a converged image is identical.
+        pos = vec2f(px) + 0.5;
+    }
+    let shade = shade_world(pos);
     var out: HistoryOut;
     out.color = select(vec4f(0.0), shade.color, shade.hit);
     out.aux = vec2f(select(0.0, shade.depth, shade.hit), frame.anim.w);

@@ -74,7 +74,7 @@ pub struct Clipmaps {
 }
 
 impl Clipmaps {
-    pub fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("3D density/normal clipmaps (16 MiB)"),
             size: wgpu::Extent3d {
@@ -174,7 +174,7 @@ impl Clipmaps {
             module: &module,
             entry_point: Some("update_clipmaps"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         Self {
             texture,

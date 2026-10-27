@@ -52,6 +52,17 @@ Command-line flags override saved settings: `--no-vsync --fps-limit 120` sets a 
 limit without VSync; `--vsync` enables synchronization. Captures and benchmarks use
 defaults plus explicit flags, independently of saved window preferences.
 
+**Smooth voxels** smooths the terrain and clipmap transitions and disables terrain AO.
+Flying particles always remain voxel cubes. **Dust** is a separate checkbox: sparse,
+transparent puffs rise and fade alongside moving grains with Smooth either on or off.
+Use `--dust` or `--no-dust` to override it for captures and runs. Dust is visual only;
+it does not replace grains or change their destinations, simulation or material totals.
+
+**Volumetric Fog** has separate start-distance, density and color controls in **Esc**.
+Defaults: **60 m**, **0.010 per metre**, neutral gray. A density of zero disables fog.
+The volume follows the moon and softens distant terrain without filling empty space.
+Captures can override distance/density with `--fog-distance M --fog-density N`.
+
 ### Controls
 
 | Key | Action |

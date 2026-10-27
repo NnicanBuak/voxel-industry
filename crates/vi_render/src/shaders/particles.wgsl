@@ -1,4 +1,4 @@
-// Voxels in flight, drawn independently until landing: cubes normally, spheres in Smooth.
+// Voxels in flight always remain cubes. Optional dust is an additional transparent pass.
 // Their actual surface depth is tested against the raymarched world.
 // A flight's position depends only on the simulation tick counter: `age` ticks done plus
 // `frame.anim.x`, the fraction of the current tick that has elapsed.
@@ -25,8 +25,6 @@ struct ParticleOut {
 };
 
 const QUAD: array<u32, 6> = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
-// Sphere with the volume of one voxel. The grid and mass ledger remain unchanged.
-const GRAIN_RADIUS: f32 = 0.6203505;
 
 fn particle_vertex(vi: u32, ii: u32) -> ParticleOut {
     let fl = flights[ii];
@@ -50,8 +48,7 @@ fn particle_vertex(vi: u32, ii: u32) -> ParticleOut {
     var n = vec3f(0.0);
     n[axis] = select(-1.0, 1.0, positive);
 
-    let extent = select(1.0, GRAIN_RADIUS * 2.0, (frame.dims.y & SMOOTH_VOXELS) != 0u);
-    let w = origin + 0.5 + (corner - 0.5) * extent;
+    let w = origin + corner;
 
     var o: ParticleOut;
     o.pos = frame.view_proj * vec4f(w - frame.cam_pos.xyz, 1.0);
@@ -85,20 +82,6 @@ fn particle_surface(in: ParticleOut) -> ParticleSurface {
     surface.world = in.world;
     surface.normal = in.normal;
     surface.depth = in.pos.z;
-    if ((frame.dims.y & SMOOTH_VOXELS) != 0u) {
-        let rd = normalize(in.world - frame.cam_pos.xyz);
-        let oc = frame.cam_pos.xyz - in.center;
-        let along = dot(oc, rd);
-        // Closest approach avoids subtracting two large squared distances far from a grain.
-        let closest = oc - rd * along;
-        let d = GRAIN_RADIUS * GRAIN_RADIUS - dot(closest, closest);
-        if (d < 0.0) { discard; }
-        let t = -along - sqrt(d);
-        if (t <= 0.0) { discard; }
-        surface.world = frame.cam_pos.xyz + rd * t;
-        surface.normal = normalize(surface.world - in.center);
-        surface.depth = depth_of(t, rd);
-    }
     return surface;
 }
 
@@ -107,7 +90,8 @@ fn fs_particle_fast(in: ParticleOut) -> ParticleColor {
     let surface = particle_surface(in);
     let mat = materials[in.material];
     var out: ParticleColor;
-    out.color = vec4f(mat.rgb * lighting(surface.world, surface.normal, 1.0, 0.85), 1.0);
+    let ao = select(0.85, 1.0, (frame.dims.y & SMOOTH_VOXELS) != 0u);
+    out.color = vec4f(mat.rgb * lighting(surface.world, surface.normal, 1.0, ao), 1.0);
     out.depth = surface.depth;
     return out;
 }
@@ -116,7 +100,6 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
     let mat = materials[in.material];
     let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
     let natural = mat.w < -0.5;
-    let rounded = (frame.dims.y & SMOOTH_VOXELS) != 0u;
     let dist = length(surface.world - frame.cam_pos.xyz);
     let footprint = dist * pixel_angle();
     // Same albedo and shading rules as the ground the grain left, so moving sand does not
@@ -124,15 +107,17 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
     var albedo = mat.rgb;
     if (natural) {
         albedo *= natural_blotch(vec3i(floor(in.center)), footprint);
-    } else if (!rounded) {
+    } else {
         albedo *= mix(0.84, 1.0, smoothstep(0.0, 0.07, edge));
     }
     let up = normalize(in.center - frame.world.xyz);
-    let ao = 0.85 * wide_ao(in.center, up, footprint);
+    // Smooth mode has no ambient occlusion, like the smoothed ground the grains land on.
+    var ao = 1.0;
+    if ((frame.dims.y & SMOOTH_VOXELS) == 0u) { ao = 0.85 * wide_ao(in.center, up, footprint); }
     // Grains take the smooth normal of the ground around them, like static natural voxels;
     // away from solid mass that is the radial up vector.
     var ns = surface.normal;
-    if (natural && !rounded) {
+    if (natural) {
         let sf = smooth_field(in.center);
         let sn = natural_mass_normal(sf.xyz, in.center, sf.w);
         ns = normalize(mix(in.normal, sn, NATURAL_SMOOTH_NORMAL));
@@ -143,9 +128,9 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
         shadow = 1.0;
     } else if (dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
         // The grain's own cell is hidden from shadow rays; start just off its face.
-        let start = surface.world + surface.normal * 0.05 + up * select(0.5, 0.0, rounded);
-        if (natural) { shadow = natural_shadow(start, dist, pixel); }
-        else { shadow = soft_shadow(start, dist, pixel); }
+        var start = surface.world + surface.normal * 0.05 + up * 0.5;
+        if (natural) { start = natural_shadow_start(start); }
+        shadow = soft_shadow(start, dist, pixel);
     }
     var col = albedo * lighting(surface.world, ns, shadow * mix(1.0, ao, AO_DIRECT), ao);
     var emission = vec3f(0.0);
@@ -200,5 +185,94 @@ fn fs_particle_geometry(in: ParticleOut) -> GBufferOut {
     if (n.y > n.x) { axis = 1u; }
     if (n.z > n[axis]) { axis = 2u; }
     return surface_buffer(shade_particle(in, surface, in.pos.xy), in.material, 2u, axis,
-        (frame.dims.y & SMOOTH_VOXELS) != 0u, surface.depth);
+        false, surface.depth);
+}
+
+// Independent, short-lived dust accompanying opaque voxel flights. The volume integral
+// stops at scene depth, so both terrain and flying cubes occlude the dust.
+@group(1) @binding(0) var smoke_scene_depth: texture_depth_2d;
+struct DustPuff {
+    center: vec3f,
+    material: u32,
+    born: f32,
+    seed: f32,
+    pad: vec2f,
+};
+@group(1) @binding(1) var<storage, read> dust_puffs: array<DustPuff>;
+const DUST_LIFETIME: f32 = 1.2;
+
+// Gaussian radius of a puff, voxels; the drawn box reaches SMOKE_REACH radii.
+const SMOKE_RADIUS: f32 = 2.8;
+const SMOKE_REACH: f32 = 2.6;
+// Optical depth through the puff centre.
+const SMOKE_DENSITY: f32 = 0.055;
+
+struct SmokeOut {
+    @builtin(position) pos: vec4f,
+    @location(0) @interpolate(flat) center: vec3f,
+    @location(1) @interpolate(flat) material: u32,
+    @location(2) @interpolate(flat) radius: f32,
+    @location(3) @interpolate(flat) fade: f32,
+};
+
+// Abramowitz-Stegun style approximation, absolute error below 2e-4.
+fn erf_approx(x: f32) -> f32 {
+    let x2 = x * x;
+    let a = 0.147;
+    return sign(x) * sqrt(1.0 - exp(-x2 * (1.2732395 + a * x2) / (1.0 + a * x2)));
+}
+
+@vertex
+fn vs_smoke(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> SmokeOut {
+    let puff = dust_puffs[ii];
+    let age = clamp(frame.resolution.z - puff.born, 0.0, DUST_LIFETIME);
+    let life = age / DUST_LIFETIME;
+    let up = normalize(puff.center - frame.world.xyz);
+    let drift = normalize(cross(up, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(up.x) > 0.9)));
+    let center = puff.center + up * (age * 9.0) + drift * ((puff.seed - 0.5) * age * 4.0);
+    let radius = SMOKE_RADIUS * (1.0 + life * 1.8);
+    // All six faces, counter-clockwise seen from outside; the pipeline keeps the back faces,
+    // so every covered pixel is shaded once, also with the camera inside the box.
+    let axis = vi / 12u;
+    let positive = (vi / 6u) % 2u == 1u;
+    let k = QUAD[vi % 6u];
+    var u = f32(k & 1u);
+    let v = f32(k >> 1u);
+    if (!positive) { u = 1.0 - u; }
+    var corner = vec3f(0.0);
+    corner[axis] = select(0.0, 1.0, positive);
+    corner[(axis + 1u) % 3u] = u;
+    corner[(axis + 2u) % 3u] = v;
+    let w = center + (corner - 0.5) * (2.0 * SMOKE_REACH * radius);
+    var o: SmokeOut;
+    o.pos = frame.view_proj * vec4f(w - frame.cam_pos.xyz, 1.0);
+    o.center = center;
+    o.material = puff.material;
+    o.radius = radius;
+    o.fade = (1.0 - life) * (1.0 - life);
+    return o;
+}
+
+@fragment
+fn fs_smoke(in: SmokeOut) -> @location(0) vec4f {
+    let rd = pixel_ray(in.pos.xy);
+    let t_far = distance_of(textureLoad(smoke_scene_depth, vec2i(in.pos.xy), 0), rd);
+    let oc = frame.cam_pos.xyz - in.center;
+    let tc = -dot(oc, rd);
+    let closest = oc + rd * tc;
+    let r = in.radius;
+    // Line integral of exp(-|x - c|² / r²) from the camera to the scene surface.
+    let along = 0.88622693 * r * (erf_approx((t_far - tc) / r) - erf_approx(-tc / r));
+    let line = exp(-dot(closest, closest) / (r * r)) * along;
+    // Low-frequency drift keeps neighbouring puffs from looking identical.
+    let at = frame.cam_pos.xyz + rd * clamp(tc, 0.0, t_far);
+    let wisp = mix(0.6, 1.4, value_noise(at * 0.35 + vec3f(0.0, frame.resolution.z * 0.5, 0.0)));
+    let tau = SMOKE_DENSITY / (1.7724539 * r) * line * wisp * in.fade;
+    let alpha = 1.0 - exp(-tau);
+    if (alpha < 0.0005) { discard; }
+    let up = normalize(in.center - frame.world.xyz);
+    let mat = materials[in.material];
+    // Dust scatters light without a self-shadow ray; lit like ground facing up.
+    let color = mat.rgb * lighting(in.center, up, 1.0, 1.0);
+    return vec4f(color * alpha, alpha);
 }

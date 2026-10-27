@@ -70,9 +70,13 @@ pub struct Args {
     pub raster_near: Option<u32>,
     /// Experimental smooth voxel surfaces.
     pub smooth_voxels: bool,
+    /// Dust accompanying voxel flights, independently of Smooth.
+    pub dust: Option<bool>,
+    pub fog_distance_m: Option<f32>,
+    pub fog_density: Option<f32>,
 }
 
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--progressive 0|1|2|4] [--ray-cost] [--shadows soft|hard|off] [--raster-near VOXELS (0 = off)] [--smooth]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--progressive 0|1|2|4] [--ray-cost] [--shadows soft|hard|off] [--raster-near VOXELS (0 = off)] [--smooth] [--dust|--no-dust] [--fog-distance M] [--fog-density 0..1]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -113,6 +117,9 @@ impl Args {
             shadows: None,
             raster_near: None,
             smooth_voxels: false,
+            dust: None,
+            fog_distance_m: None,
+            fog_density: None,
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -176,6 +183,18 @@ impl Args {
                 }
                 "--raster-near" => args.raster_near = Some(value()?.parse()?),
                 "--smooth" => args.smooth_voxels = true,
+                "--dust" => args.dust = Some(true),
+                "--no-dust" => args.dust = Some(false),
+                "--fog-distance" => {
+                    let distance: f32 = value()?.parse()?;
+                    if !distance.is_finite() || distance < 0.0 { bail!("--fog-distance must be finite and nonnegative (metres)"); }
+                    args.fog_distance_m = Some(distance);
+                }
+                "--fog-density" => {
+                    let density: f32 = value()?.parse()?;
+                    if !density.is_finite() || !(0.0..=1.0).contains(&density) { bail!("--fog-density must be in 0..1 per metre"); }
+                    args.fog_density = Some(density);
+                }
                 "--scale" => args.scale = value()?.parse::<u32>()?.max(1),
                 "-h" | "--help" => {
                     println!("{USAGE}");

@@ -20,6 +20,34 @@ fn hdr_bilinear(ip: vec2f) -> vec3f {
     return mix(mix(a, b, f.x), mix(d, e, f.x), f.y);
 }
 
+// Integrate a shallow, world-space fog volume around the moon, ending at scene depth.
+// Deterministic samples keep the volume steady while Samples refines its lighting.
+fn volumetric_fog(col: vec3f, ro: vec3f, rd: vec3f, scene_t: f32) -> vec3f {
+    if (frame.fog.y <= 0.0 || (frame.dims.y & DEBUG_RAY_COST) != 0u) { return col; }
+    let relative = ro - frame.world.xyz;
+    let along = dot(relative, rd);
+    let closest = relative - rd * along;
+    let discriminant = frame.fog.z * frame.fog.z - dot(closest, closest);
+    if (discriminant <= 0.0) { return col; }
+    let reach = sqrt(discriminant);
+    let start = max(max(-along - reach, 0.0), frame.fog.x);
+    let end = min(-along + reach, scene_t);
+    if (end <= start) { return col; }
+    let step = (end - start) / 8.0;
+    var optical_depth = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let t = start + (f32(i) + 0.5) * step;
+        let height = max(length(relative + rd * t) - frame.terrain.y, 0.0);
+        let ramp = smoothstep(0.0, max(8.0, frame.fog.x * 0.15), t - frame.fog.x);
+        optical_depth += exp(-height / max(frame.fog.w, 1.0)) * ramp * step * frame.fog.y;
+    }
+    let transmission = exp(-min(optical_depth, 32.0));
+    let toward_sun = pow(max(dot(rd, frame.sun_dir.xyz), 0.0), 8.0);
+    let light = max(frame.sun_dir.w, 0.0);
+    let scattering = frame.fog_color.rgb * (0.08 + light * (0.35 + 0.65 * toward_sun));
+    return col * transmission + scattering * (1.0 - transmission);
+}
+
 @fragment
 fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
     // Scene targets may be smaller than the output (render scale); all scene-space lookups
@@ -40,6 +68,7 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
         let earth = earth_color(rd, frame.sun_dir.xyz);
         col = mix(col, earth.rgb, earth.a) + select(earth.rgb, vec3f(0.0), earth.a > 0.5);
     }
+    col = volumetric_fog(col, ro, rd, scene_t);
 
     // Build limit: faint grid on the world box faces, fading in as the camera approaches.
     if (is_sky) {

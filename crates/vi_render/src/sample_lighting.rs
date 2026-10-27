@@ -63,8 +63,6 @@ pub(crate) struct Geometry {
     pub depth: wgpu::TextureView,
 }
 
-// TODO: stage 3 of SAMPLES_PLAN.md feeds `begin` into the frame uniforms for reprojection.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct PreviousView {
     camera: Camera,
@@ -73,14 +71,13 @@ struct PreviousView {
     light: Vec4,
     shadows: ShadowMode,
     smooth: bool,
-    temporal: bool,
 }
 
-#[allow(dead_code)]
 pub(crate) struct LightFrame {
     pub previous_view_proj: [[f32; 4]; 4],
     pub previous_camera: [f32; 4],
     pub state: [u32; 4],
+    pub sample_index: u32,
 }
 
 pub(crate) struct SampleLighting {
@@ -92,8 +89,8 @@ pub(crate) struct SampleLighting {
     pub history_group: [wgpu::BindGroup; 2],
     pub compose_group: [wgpu::BindGroup; 2],
     pub index: usize,
-    #[allow(dead_code)]
     previous: Option<PreviousView>,
+    sample_index: u32,
 }
 
 impl SampleLighting {
@@ -124,26 +121,31 @@ impl SampleLighting {
             &[&geometry[1-i].normal, &geometry[1-i].depth, &light[1-i], raw_light]));
         let compose_group = std::array::from_fn(|i| group("Samples current lighting", &layouts.compose,
             &[&geometry[i].emission, &light[i]]));
-        Self { size, geometry, light, geometry_group, history_group, compose_group, index: 0, previous: None }
+        Self { size, geometry, light, geometry_group, history_group, compose_group, index: 0, previous: None, sample_index: 0 }
     }
 
-    #[allow(dead_code)]
     pub fn begin(&mut self, camera: Camera, view_proj: Mat4, revision: u32, light: Vec4, shadows: ShadowMode, smooth: bool) -> LightFrame {
         let old = self.previous;
         let moving = old.is_some_and(|old| !camera.position.abs_diff_eq(old.camera.position, 0.1)
             || !camera.forward.abs_diff_eq(old.camera.forward, 0.00174533)
             || !camera.up.abs_diff_eq(old.camera.up, 0.00174533)
             || camera.fov_y != old.camera.fov_y);
-        let changed = old.is_some_and(|old| old.revision != revision || !old.light.abs_diff_eq(light, 0.001));
-        let temporal = moving || changed;
+        let world_changed = old.is_some_and(|old| old.revision != revision);
+        let light_changed = old.is_some_and(|old| !old.light.abs_diff_eq(light, 0.001));
+        let temporal = moving || light_changed;
         let compatible = old.is_some_and(|old| old.shadows == shadows && old.smooth == smooth);
-        self.previous = Some(PreviousView { camera, view_proj, revision, light, shadows, smooth, temporal });
+        self.previous = Some(PreviousView { camera, view_proj, revision, light, shadows, smooth });
         LightFrame {
             previous_view_proj: old.map_or(Mat4::IDENTITY, |old| old.view_proj).to_cols_array_2d(),
             previous_camera: old.map_or(Vec4::ZERO, |old| old.camera.position.extend(compatible as u32 as f32)).to_array(),
-            state: [temporal as u32, old.is_some_and(|old| old.temporal && !temporal) as u32, 0, 0],
+            // World updates bound the old weight; they never reseed the whole screen.
+            state: [temporal as u32, 0, world_changed as u32, 0],
+            sample_index: self.sample_index,
         }
     }
 
-    pub fn finish(&mut self) { self.index = 1 - self.index; }
+    pub fn finish(&mut self) {
+        self.index = 1 - self.index;
+        self.sample_index = self.sample_index.wrapping_add(1) % 65536;
+    }
 }

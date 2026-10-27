@@ -27,8 +27,16 @@ pub struct GraphicsSettings {
     /// Rasterize primary hits within this many world voxels, 0 = trace every pixel.
     /// Applies only without progressive rendering.
     pub raster_near: u32,
-    /// Experimental smoothed occupancy surface; individual voxel faces and flights are hidden.
+    /// Experimental smoothed occupancy surface; flights remain voxel cubes.
     pub smooth_voxels: bool,
+    /// Light dust accompanying moving voxels, independently of Smooth.
+    pub dust: bool,
+    /// Distance from the camera at which volumetric fog starts, metres.
+    pub fog_distance_m: f32,
+    /// Extinction per metre; zero disables fog.
+    pub fog_density: f32,
+    /// Linear RGB scattering tint, edited with egui's linear RGB picker.
+    pub fog_color: [f32; 3],
     pub player_model_visible: bool,
 }
 
@@ -44,6 +52,10 @@ impl Default for GraphicsSettings {
             ray_cost: false,
             raster_near: 0,
             smooth_voxels: false,
+            dust: true,
+            fog_distance_m: 60.0,
+            fog_density: 0.010,
+            fog_color: [0.5, 0.5, 0.5],
             player_model_visible: true,
         }
     }
@@ -60,6 +72,11 @@ impl GraphicsSettings {
         }
         if ![PROGRESSIVE_SAMPLES, 1, 2, 4].contains(&settings.progressive) {
             bail!("progressive mode must be 0 (samples), 1, 2 or 4");
+        }
+        if !settings.fog_distance_m.is_finite() || settings.fog_distance_m < 0.0
+            || !settings.fog_density.is_finite() || !(0.0..=1.0).contains(&settings.fog_density)
+            || settings.fog_color.iter().any(|c| !c.is_finite() || !(0.0..=1.0).contains(c)) {
+            bail!("fog distance must be finite and nonnegative; density and RGB channels must be in 0..1");
         }
         Ok(settings)
     }
@@ -100,6 +117,11 @@ impl GraphicsSettings {
         if args.smooth_voxels {
             self.smooth_voxels = true;
         }
+        if let Some(dust) = args.dust {
+            self.dust = dust;
+        }
+        if let Some(distance) = args.fog_distance_m { self.fog_distance_m = distance; }
+        if let Some(density) = args.fog_density { self.fog_density = density; }
     }
 
     pub fn frame_interval(&self) -> Option<Duration> {
@@ -191,11 +213,29 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
 
                 ui.label("Smooth voxels (experimental)");
                 ui.checkbox(&mut settings.smooth_voxels, "Enable")
-                    .on_hover_text("Renders only the smoothed occupancy surface. Isolated voxels and in-flight grains are hidden. Turns near rasterization off.");
+                    .on_hover_text("Renders only the smoothed occupancy surface. Isolated voxels are hidden. Turns ambient occlusion (AO) and near rasterization off.");
+                ui.end_row();
+
+                ui.label("Dust");
+                ui.checkbox(&mut settings.dust, "Enable")
+                    .on_hover_text("Light rising dust accompanies moving voxel particles. Works with Smooth on or off.");
                 ui.end_row();
 
                 ui.label("Player body and arms");
                 ui.checkbox(&mut settings.player_model_visible, "Show");
+                ui.end_row();
+
+                ui.label("Volumetric Fog distance");
+                ui.add(egui::DragValue::new(&mut settings.fog_distance_m).range(0.0..=10000.0).speed(1.0).suffix(" m"))
+                    .on_hover_text("Distance from the camera where fog starts. Set it near the FarFields transition to soften distant terrain.");
+                ui.end_row();
+                ui.label("Fog density");
+                ui.add(egui::DragValue::new(&mut settings.fog_density).range(0.0..=1.0).speed(0.001).max_decimals(3).suffix(" / m"))
+                    .on_hover_text("Fog density per metre. Zero disables fog. Applies immediately in every rendering mode.");
+                ui.end_row();
+                ui.label("Fog color");
+                ui.color_edit_button_rgb(&mut settings.fog_color)
+                    .on_hover_text("Scattering color of the fog. Applies immediately and is saved with the graphics settings.");
                 ui.end_row();
             });
         ui.add_space(8.0);
@@ -204,7 +244,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
             ui.colored_label(egui::Color32::YELLOW, "This graphics backend requires VSync.");
         }
         if settings.progressive == PROGRESSIVE_SAMPLES {
-            ui.small("Full resolution from the first frame. A still view averages more shadow samples every frame; any movement or world change restarts it.");
+            ui.small("Full-resolution surfaces and lighting every frame. Soft shadows refine over time; camera movement reprojects lighting, and moving voxels do not restart the whole image.");
             ui.small("Soft Shades benefit most; Hard Shades and Off have no noise to average.");
         } else if settings.progressive > 1 {
             ui.small(format!(
@@ -268,5 +308,24 @@ mod tests {
         assert_eq!(old.shadows, ShadowMode::Soft);
         let text = ron::to_string(&GraphicsSettings { shadows: ShadowMode::Off, ..Default::default() }).unwrap();
         assert_eq!(ron::from_str::<GraphicsSettings>(&text).unwrap().shadows, ShadowMode::Off);
+    }
+
+    #[test]
+    fn dust_is_independent_of_smooth_and_legacy_particle_settings() {
+        for legacy in ["Voxels", "Spheres", "Smoke"] {
+            let old: GraphicsSettings = ron::from_str(&format!("(smooth_voxels: false, particles: {legacy})")).unwrap();
+            assert!(!old.smooth_voxels);
+            assert!(old.dust);
+        }
+        for smooth in [false, true] {
+            for dust in [false, true] {
+                let settings = GraphicsSettings { smooth_voxels: smooth, dust,
+                    fog_distance_m: 60.0, fog_density: 0.010, fog_color: [0.1, 0.4, 0.9], ..Default::default() };
+                let saved = ron::to_string(&settings).unwrap();
+                assert!(!saved.contains("particles:"));
+                assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), settings);
+                let _ = egui::Context::default().run(Default::default(), |ctx| { draw(ctx, &mut settings.clone(), true); });
+            }
+        }
     }
 }

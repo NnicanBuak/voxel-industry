@@ -79,8 +79,8 @@ fn irradiance_ratio(px: vec2i) -> vec3f {
         var start = p;
         if (kind == 2u) {
             let up = normalize(p - frame.world.xyz);
-            // Matches shade_particle: rounded grains start off the sphere, cubes above the cell.
-            start += select(face * 0.05 + up * 0.5, n * 0.05, smoothed);
+            // Flights always have voxel faces, independently of terrain smoothing.
+            start += face * 0.05 + up * 0.5;
         } else {
             start += select(face * 0.05, n * 0.3, smoothed);
             if (natural) {
@@ -89,7 +89,7 @@ fn irradiance_ratio(px: vec2i) -> vec3f {
                 start += n * max(footprint * 1.5, select(0.0, 0.5, smoothed));
             }
         }
-        if (natural && !smoothed) {
+        if (natural && (frame.dims.y & SMOOTH_VOXELS) == 0u) {
             let up = normalize(start - frame.world.xyz);
             start += frame.sun_dir.xyz * min(SHADOW_MIN_HEIGHT / max(dot(up, frame.sun_dir.xyz), 0.05), SHADOW_MAX_SKIP);
         }
@@ -102,30 +102,15 @@ fn irradiance_ratio(px: vec2i) -> vec3f {
 
 @fragment
 fn fs_light_trace(in: FullscreenOut) -> @location(0) vec4f {
-    let tile_size = vec2u(frame.samples.z, frame.samples.w / frame.samples.z);
-    let atlas = vec2u(in.pos.xy) / tile_size;
-    let local = vec2u(in.pos.xy) % tile_size;
-    let index = (atlas.y * 8u + atlas.x) * frame.samples.w + local.y * frame.samples.z + local.x;
-    if (index >= frame.samples.y) { discard; }
-    let rank = frame.samples.x + index;
-    let tile = rank % frame.samples.w;
-    let px = vec2u(tile % frame.samples.z, tile / frame.samples.z) * 8u + sample_offset(rank / frame.samples.w);
-    if (any(px >= textureDimensions(geometry_depth))) { discard; }
-    return vec4f(irradiance_ratio(vec2i(px)), 1.0);
+    let px = vec2i(in.pos.xy);
+    if (any(px >= vec2i(textureDimensions(geometry_depth)))) { discard; }
+    return vec4f(irradiance_ratio(px), 1.0);
 }
 
 fn fresh_light(px: vec2i) -> vec4f {
     let size = vec2i(textureDimensions(geometry_depth));
     if (any(px < vec2i(0)) || any(px >= size)) { return vec4f(0.0); }
-    let p = vec2u(px);
-    let tile = (p.y / 8u) * frame.samples.z + p.x / 8u;
-    let rank = sample_rank(p % vec2u(8u)) * frame.samples.w + tile;
-    if (rank < frame.samples.x || rank >= frame.samples.x + frame.samples.y) { return vec4f(0.0); }
-    let phase = (rank - frame.samples.x) / frame.samples.w;
-    let tile_size = vec2u(frame.samples.z, frame.samples.w / frame.samples.z);
-    let source = vec2i(vec2u(tile % frame.samples.z, tile / frame.samples.z)
-        + vec2u(phase % 8u, phase / 8u) * tile_size);
-    return textureLoad(raw_light, source, 0);
+    return textureLoad(raw_light, px, 0);
 }
 
 struct LightNeighbours {
@@ -145,11 +130,8 @@ fn spatial_fresh(px: vec2i, position: vec3f, normal: vec3f) -> LightNeighbours {
         result.low = own.rgb;
         result.high = own.rgb;
     }
-    let phases = max(frame.samples.y / frame.samples.w, 1u);
-    let first = frame.samples.x / frame.samples.w;
     for (var i = 0u; i < 12u; i++) {
-        let tile = vec2i(floor((vec2f(px) + POISSON[i] * 18.0) / 8.0));
-        let q = tile * 8 + vec2i(sample_offset(first + i % phases));
+        let q = px + vec2i(POISSON[i] * 4.0);
         let w = surface_weight(position, normal, q, 2.0);
         if (w <= 0.0) { continue; }
         let fresh = fresh_light(q);
@@ -191,9 +173,11 @@ fn fs_light_history(in: FullscreenOut) -> @location(0) vec4f {
     if (depth <= 0.0) { return vec4f(0.0); }
     let data = textureLoad(geometry_normal, px, 0);
     let position = light_position(px, depth);
+    let fresh = fresh_light(px);
+    // Deterministic hard/off lighting is already complete on the first frame.
+    if (frame.params.w <= 0.0) { return vec4f(fresh.rgb, 1.0); }
     let spatial = spatial_fresh(px, position, data.xyz);
     let old = reproject_light(position, data.xyz, u32(data.w + 0.5));
-    let fresh = fresh_light(px);
     if (frame.history_state.x != 0u) {
         var value = spatial.mean;
         if (any(old.rgb > vec3f(0.0))) {
@@ -202,14 +186,14 @@ fn fs_light_history(in: FullscreenOut) -> @location(0) vec4f {
             value = select(history, mix(history, spatial.mean, 0.5), spatial.weight > 0.0);
         }
         // Negative count denotes bounded temporal history, never raw independent samples.
-        return vec4f(value, -1.0);
+        return vec4f(value, -min(max(abs(old.a), 1.0) + 1.0, 8.0));
     }
-    var count = max(old.a, 0.0);
-    if (frame.history_state.y != 0u) { count = 0.0; }
+    var count = abs(old.a);
+    if (frame.history_state.z != 0u) { count = min(count, 8.0); }
     var mean = select(spatial.mean, old.rgb, any(old.rgb > vec3f(0.0)));
     if (fresh.a > 0.0) {
-        count += 1.0;
-        // Rgba32Float keeps the arithmetic mean and its actual count; no 128-sample EMA.
+        count = min(count + 1.0, 256.0);
+        // Full-resolution probes refine illumination without reseeding the geometry.
         mean += (fresh.rgb - mean) / count;
     }
     return vec4f(mean, count);
@@ -226,7 +210,7 @@ fn fs_light_compose(in: FullscreenOut) -> WorldOut {
     let data = textureLoad(geometry_normal, px, 0);
     let own = textureLoad(resolved_light, px, 0);
     var light = own.rgb;
-    if (frame.params.w > 0.0 || own.a <= 0.0) {
+    if (frame.params.w > 0.0) {
         let position = light_position(px, depth);
         var sum = own.rgb;
         var weights = 1.0;

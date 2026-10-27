@@ -245,6 +245,10 @@ impl Gfx {
             renderer.progressive = game.graphics.progressive;
             renderer.raster_near = game.graphics.raster_near as f32;
             renderer.smooth_voxels = game.graphics.smooth_voxels;
+            renderer.dust = game.graphics.dust;
+            renderer.fog_distance_m = game.graphics.fog_distance_m;
+            renderer.fog_density = game.graphics.fog_density;
+            renderer.fog_color = game.graphics.fog_color;
             renderer.prepare_active_pipelines(&gpu.device);
             log::info!("renderer built in {:.0} ms", built.elapsed().as_secs_f32() * 1000.0);
             Some(renderer)
@@ -502,6 +506,10 @@ impl App {
                 renderer.progressive = graphics.progressive;
                 renderer.raster_near = graphics.raster_near as f32;
                 renderer.smooth_voxels = graphics.smooth_voxels;
+                renderer.dust = graphics.dust;
+                renderer.fog_distance_m = graphics.fog_distance_m;
+                renderer.fog_density = graphics.fog_density;
+                renderer.fog_color = graphics.fog_color;
                 renderer.prepare_active_pipelines(&device);
                 Ok((game, renderer))
             });
@@ -660,6 +668,10 @@ impl App {
             renderer.ray_cost = self.game.graphics.ray_cost;
             renderer.raster_near = self.game.graphics.raster_near as f32;
             renderer.smooth_voxels = self.game.graphics.smooth_voxels;
+            renderer.dust = self.game.graphics.dust;
+            renderer.fog_distance_m = self.game.graphics.fog_distance_m;
+            renderer.fog_density = self.game.graphics.fog_density;
+            renderer.fog_color = self.game.graphics.fog_color;
             renderer.render(
                 &gfx.gpu.device,
                 &gfx.gpu.queue,

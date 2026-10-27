@@ -26,6 +26,10 @@ pub fn benchmark_render(
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
     renderer.smooth_voxels = game.graphics.smooth_voxels;
+    renderer.dust = game.graphics.dust;
+    renderer.fog_distance_m = game.graphics.fog_distance_m;
+    renderer.fog_density = game.graphics.fog_density;
+    renderer.fog_color = game.graphics.fog_color;
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
@@ -86,8 +90,13 @@ pub fn benchmark_render(
     let elapsed = started.elapsed().as_secs_f32();
     if renderer.progressive == vi_render::PROGRESSIVE_SAMPLES {
         let samples = renderer.samples_stats();
-        log::info!("Samples: {} rays in the last batch / {} image pixels, {} completed accumulated sweeps; last asynchronous trace {:.2} ms, renderer passes {:.2} ms, target 8.00 ms (no simulation/UI/presentation)",
+        if renderer.samples_split_lighting {
+            log::info!("Samples: full-resolution lighting, {} pixels per frame, {} lighting frames; sparse 8 ms budget disabled (no simulation/UI/presentation)",
+                samples.pixels, samples.completed_sweeps);
+        } else {
+            log::info!("Samples: {} rays in the last batch / {} image pixels, {} completed accumulated sweeps; last asynchronous trace {:.2} ms, renderer passes {:.2} ms, target 8.00 ms (no simulation/UI/presentation)",
             samples.rays, samples.pixels, samples.completed_sweeps, samples.trace_ms, samples.render_ms);
+        }
     }
     times.sort_by(f32::total_cmp);
     let percentile = |p: f32| times[((times.len() - 1) as f32 * p).round() as usize];
@@ -129,6 +138,10 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
     renderer.smooth_voxels = game.graphics.smooth_voxels;
+    renderer.dust = game.graphics.dust;
+    renderer.fog_distance_m = game.graphics.fog_distance_m;
+    renderer.fog_density = game.graphics.fog_density;
+    renderer.fog_color = game.graphics.fog_color;
     renderer.wait_for_active_pipelines(&gpu.device);
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("frame benchmark"),
@@ -259,6 +272,10 @@ pub fn capture(
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
     renderer.smooth_voxels = game.graphics.smooth_voxels;
+    renderer.dust = game.graphics.dust;
+    renderer.fog_distance_m = game.graphics.fog_distance_m;
+    renderer.fog_density = game.graphics.fog_density;
+    renderer.fog_color = game.graphics.fog_color;
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
