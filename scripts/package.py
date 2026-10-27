@@ -134,6 +134,10 @@ def main():
         # Ad-hoc signature only: Apple Silicon refuses unsigned binaries. No notarization.
         subprocess.run(["codesign", "--force", "--sign", "-", str(executable)], check=True)
         subprocess.run(["codesign", "--verify", "--strict", str(executable)], check=True)
+    elif system == "Linux":
+        # DWARF from the release profile (debug = 1) is ~90% of the ELF. The symbol table stays,
+        # so crash backtraces in logs/ still name functions.
+        subprocess.run(["strip", "--strip-debug", str(executable)], check=True)
     elif system == "Windows":
         dxc = fetch_dxc(dxc_arch)
         for dll in DXC_DLLS:
