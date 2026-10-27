@@ -25,6 +25,7 @@ pub fn benchmark_render(
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
+    renderer.smooth_voxels = game.graphics.smooth_voxels;
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
     let upload = renderer.upload_stats();
@@ -121,6 +122,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
+    renderer.smooth_voxels = game.graphics.smooth_voxels;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("frame benchmark"),
         size: wgpu::Extent3d {
@@ -249,6 +251,7 @@ pub fn capture(
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
+    renderer.smooth_voxels = game.graphics.smooth_voxels;
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
     let stats = renderer.upload_stats();

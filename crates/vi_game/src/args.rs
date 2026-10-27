@@ -68,9 +68,11 @@ pub struct Args {
     pub shadows: Option<vi_render::ShadowMode>,
     /// Near rasterization radius in world voxels, 0 = off.
     pub raster_near: Option<u32>,
+    /// Experimental smooth voxel surfaces.
+    pub smooth_voxels: bool,
 }
 
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--progressive 1|2|4] [--ray-cost] [--shadows soft|hard|off] [--raster-near VOXELS (0 = off)]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--progressive 0|1|2|4] [--ray-cost] [--shadows soft|hard|off] [--raster-near VOXELS (0 = off)] [--smooth]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -110,6 +112,7 @@ impl Args {
             ray_cost: false,
             shadows: None,
             raster_near: None,
+            smooth_voxels: false,
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -157,8 +160,8 @@ impl Args {
                 "--no-vsync" => args.vsync = Some(false),
                 "--progressive" => {
                     let block = value()?.parse()?;
-                    if ![1, 2, 4].contains(&block) {
-                        bail!("--progressive must be 1, 2 or 4");
+                    if ![0, 1, 2, 4].contains(&block) {
+                        bail!("--progressive must be 0 (samples), 1, 2 or 4");
                     }
                     args.progressive = Some(block);
                 }
@@ -172,6 +175,7 @@ impl Args {
                     });
                 }
                 "--raster-near" => args.raster_near = Some(value()?.parse()?),
+                "--smooth" => args.smooth_voxels = true,
                 "--scale" => args.scale = value()?.parse::<u32>()?.max(1),
                 "-h" | "--help" => {
                     println!("{USAGE}");
