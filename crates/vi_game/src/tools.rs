@@ -89,7 +89,7 @@ pub enum Tool {
     Vacuum,
     /// Hold LMB: slowly digs rock into rubble, like the hand drill but slower.
     Hammer,
-    /// Hold LMB: scoops loose matter, hold RMB: pours the selected resource out. A weak vacuum.
+    /// Click LMB: completes one scoop onto the blade; hold RMB: pours the portion out.
     Shovel,
     /// LMB throws a stick of dynamite that blows up when its fuse burns out.
     Dynamite,
@@ -724,7 +724,9 @@ impl Toolbelt {
             self.release_pending(world);
             self.prev_tool = self.tool;
         }
-        if !input.primary || !matches!(self.tool, Tool::Vacuum | Tool::Shovel) {
+        if (self.tool == Tool::Vacuum && !input.primary)
+            || !matches!(self.tool, Tool::Vacuum | Tool::Shovel)
+        {
             self.release_pending(world);
         }
         self.update_muzzle(world, hit.as_ref(), eye, look, input.anchor);
@@ -771,8 +773,9 @@ impl Toolbelt {
                     }
                     return;
                 }
-                self.advance_swing(input.primary, SHOVEL_CYCLE_TICKS);
-                if input.primary && self.swing.is_some_and(|t| SHOVEL_SCOOP_TICKS.contains(&t)) {
+                // A click commits the whole scoop, including grains still flying to the blade.
+                self.advance_swing(input.primary || input.primary_pressed, SHOVEL_CYCLE_TICKS);
+                if self.swing.is_some_and(|t| SHOVEL_SCOOP_TICKS.contains(&t)) {
                     beam.per_tick *= SHOVEL_CYCLE_TICKS as f32 / SHOVEL_SCOOP_TICKS.len() as f32;
                     self.collect(world, beam, true);
                 } else {
@@ -1611,6 +1614,33 @@ mod tests {
         let flying = world.grain_count();
         tools.apply(&mut world, &mut machines, None, eye, level, blow(false, true), 1.0 / SIM_HZ);
         assert_eq!(world.grain_count(), flying);
+    }
+
+    #[test]
+    fn a_short_shovel_click_finishes_the_scoop_and_keeps_flying_matter() {
+        for primary in [false, true] {
+            let mut world = moon_world(1200);
+            let mut machines = MachineSystem::new(world.materials()).unwrap();
+            let regolith = world.materials().require("regolith").unwrap();
+            let (eye, _) = stand(&world);
+            let look = world.up_at(eye).any_orthonormal_vector();
+            let cells = pile(&mut world, (eye + look * 30.0).floor().as_ivec3(), regolith);
+            let mut tools = Toolbelt::new();
+            let click = ToolInput { primary, primary_pressed: true, ..Default::default() };
+            tools.apply(&mut world, &mut machines, None, eye, look, click, 1.0 / SIM_HZ);
+            let mut saw_pending = false;
+            for _ in 0..SHOVEL_CYCLE_TICKS + 30 {
+                tools.apply(&mut world, &mut machines, None, eye, look, ToolInput::default(), 1.0 / SIM_HZ);
+                saw_pending |= !tools.pending.is_empty();
+                assert_eq!(world.grain_count(), 0, "releasing the shovel dropped matter");
+            }
+            assert!(saw_pending, "the click never scooped matter");
+            assert!(tools.shovel_total() > 0);
+            assert!(tools.pending.is_empty());
+            assert!(tools.swing.is_none(), "one click repeated the swing");
+            let left = cells.iter().filter(|&&c| world.get(c) == regolith).count() as u32;
+            assert_eq!(tools.shovel_total() + left, cells.len() as u32);
+        }
     }
 
     #[test]

@@ -1,0 +1,29 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-14udli4ugxo0u\s-hnltv0pi46-0lpmsxu-working`
+
+warning: `vi_core` (lib) generated 1 warning
+   Compiling vi_game v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\voxel_industry-3e8k2vakidruj\s-hnm01ekamf-1ulfhim-working`
+
+warning: field `cell` is never read
+  --> crates\vi_game\src\meteors.rs:45:9
+   |
+43 | pub struct Strike {
+   |            ------ field in this struct
+44 |     pub class: u8,
+45 |     pub cell: IVec3,
+   |         ^^^^
+   |
+   = note: `Strike` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+   = note: `#[warn(dead_code)]` on by default
+
+warning: method `config` is never used
+  --> crates\vi_game\src\meteors.rs:99:12
+   |
+86 | impl MeteorSystem {
+   | ----------------- method in this implementation
+...
+99 |     pub fn config(&self) -> &MeteorConfig {
+   |            ^^^^^^
+
+warning: `vi_game` (bin "voxel-industry") generated 3 warnings
+    Finished `dev` profile [optimized + debuginfo] target(s) in 11.31s
