@@ -22,7 +22,7 @@ struct Frame {
     preview_x: vec4f,      // unit box axis xyz, half extent w (voxels)
     preview_y: vec4f,
     preview_z: vec4f,
-    params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow softness
+    params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow softness (-1 off, 0 hard, 1 soft)
     lod_distances: vec4f, // xyz reserved, w shadow reach (world voxels)
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
@@ -75,6 +75,10 @@ const SHADOW_MAX_SKIP: f32 = 16.0;
 const AO_DIRECT: f32 = 0.35;
 // Minimum weight of the smooth density normal in natural-surface shading (0 = voxel faces).
 const NATURAL_SMOOTH_NORMAL: f32 = 0.8;
+// Fill of the fullest neighbouring chunk (0..1) below which the smooth normal of natural
+// material gives way to the radial up vector, and above which it is used unchanged.
+const NATURAL_MASS_MIN: f32 = 0.55;
+const NATURAL_MASS_FULL: f32 = 0.9;
 
 struct FullscreenOut {
     @builtin(position) pos: vec4f,
@@ -541,27 +545,53 @@ fn far_material(p: vec3f) -> u32 {
 // continuous across 8³ chunk borders (the plain trilinear gradient jumps there and shades
 // curved ground as flat panels).
 fn smooth_normal(p: vec3f) -> vec3f {
+    return smooth_field(p).xyz;
+}
+
+// Smooth normal (xyz, zero where the field is flat) and the fill of the fullest chunk the
+// gradient reads, up to one chunk outside the surrounding 2³ (w, 0..1). A low w means the field
+// has no solid mass here: thin sand on a raised belt or grains in the air are smaller than a
+// chunk, and their gradient direction is meaningless. Ground always has a full chunk in reach.
+fn smooth_field(p: vec3f) -> vec4f {
     let g = p / 8.0 - 0.5;
     let b = vec3i(floor(g));
     let f = g - floor(g);
     var c: array<f32, 8>;
+    var mass = 0.0;
     for (var i = 0; i < 8; i++) {
         c[i] = brick_fill(b + vec3i(i & 1, (i >> 1) & 1, i >> 2));
+        mass = max(mass, c[i]);
     }
     var grad = vec3f(0.0);
     for (var i = 0; i < 8; i++) {
         let o = vec3i(i & 1, (i >> 1) & 1, i >> 2);
         // Opposite corner along each axis, and the brick one step outside the 2³ block.
-        let gx = select(c[i ^ 1] - brick_fill(b + o - vec3i(1, 0, 0)), brick_fill(b + o + vec3i(1, 0, 0)) - c[i ^ 1], o.x == 1);
-        let gy = select(c[i ^ 2] - brick_fill(b + o - vec3i(0, 1, 0)), brick_fill(b + o + vec3i(0, 1, 0)) - c[i ^ 2], o.y == 1);
-        let gz = select(c[i ^ 4] - brick_fill(b + o - vec3i(0, 0, 1)), brick_fill(b + o + vec3i(0, 0, 1)) - c[i ^ 4], o.z == 1);
+        let side = select(vec3i(-1), vec3i(1), o == vec3i(1));
+        let ox = brick_fill(b + o + vec3i(side.x, 0, 0));
+        let oy = brick_fill(b + o + vec3i(0, side.y, 0));
+        let oz = brick_fill(b + o + vec3i(0, 0, side.z));
+        mass = max(mass, max(ox, max(oy, oz)));
+        let gx = select(c[i ^ 1] - ox, ox - c[i ^ 1], o.x == 1);
+        let gy = select(c[i ^ 2] - oy, oy - c[i ^ 2], o.y == 1);
+        let gz = select(c[i ^ 4] - oz, oz - c[i ^ 4], o.z == 1);
         let w = select(1.0 - f, f, o == vec3i(1));
         grad += vec3f(gx, gy, gz) * (w.x * w.y * w.z);
     }
     if (dot(grad, grad) < 1e-6) {
-        return vec3f(0.0);
+        return vec4f(0.0, 0.0, 0.0, mass);
     }
-    return -normalize(grad);
+    return vec4f(-normalize(grad), mass);
+}
+
+// Natural shading normal `sn` faded to the radial up vector where the density field has no solid
+// mass (`mass` from smooth_field): such sand is lit like the ground it came from instead of by a
+// sideways or downward gradient that left it nearly black. Bulky piles and the ground keep `sn`.
+fn natural_mass_normal(sn: vec3f, p: vec3f, mass: f32) -> vec3f {
+    let up = normalize(p - frame.world.xyz);
+    let w = smoothstep(NATURAL_MASS_MIN, NATURAL_MASS_FULL, mass);
+    if (dot(sn, sn) < 0.5) { return up; }
+    let m = mix(up, sn, w);
+    return select(up, normalize(m), dot(m, m) > 1e-4);
 }
 
 // ---------------------------------------------------------------- traversal
@@ -885,6 +915,10 @@ fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
     let sun = frame.sun_dir.xyz;
     // The user selects shadow softness independently of resolution and progressive mode.
     let softness = frame.params.w;
+    // Shadows off: no sun rays at all, the most expensive part of shading a pixel.
+    if (softness < 0.0) {
+        return 1.0;
+    }
     if (softness == 0.0) {
         return select(1.0, 0.0, trace(p, sun, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit);
     }

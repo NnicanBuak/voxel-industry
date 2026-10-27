@@ -114,6 +114,12 @@ impl World {
 
     /// Records this tick's voxel moves as one-tick flights.
     pub fn record_moves(&mut self, moves: impl Iterator<Item = (IVec3, IVec3, MaterialId)>) {
+        self.record_moves_over(moves, 1);
+    }
+
+    /// Like [`Self::record_moves`], but each cube glides over `duration` ticks: matter that only
+    /// steps every few ticks (a slow belt) moves smoothly instead of jumping and resting.
+    pub fn record_moves_over(&mut self, moves: impl Iterator<Item = (IVec3, IVec3, MaterialId)>, duration: u16) {
         let before = self.flights.len();
         for (from, to, material) in moves.take(MAX_MOVE_FLIGHTS) {
             self.flights.push(Flight {
@@ -121,7 +127,7 @@ impl World {
                 to: to.as_vec3(),
                 material,
                 age: 0,
-                duration: 1,
+                duration: duration.max(1),
                 hides_destination: true,
             });
         }

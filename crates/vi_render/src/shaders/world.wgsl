@@ -3,6 +3,7 @@
 // Progressive mode traces one pixel per block each frame into a compact target, merges
 // it into a persistent history and fills the scene targets from that; a still camera
 // converges to the full image after block² frames.
+// The hybrid pass takes near primary hits from the raster pass (raster.wgsl) and traces the rest.
 
 struct WorldOut {
     @location(0) color: vec4f,
@@ -42,14 +43,20 @@ fn ray_cost_color(hit: Hit) -> vec3f {
     let level = clamp(log2(f32(hit.steps) + 1.0) / 9.0, 0.0, 1.0);
     var c = vec3f(1.0, 0.08, 0.08);
     if (hit.hit) { c = select(vec3f(0.15, 0.3, 1.0), vec3f(0.08, 1.0, 0.15), hit.lod < 16); }
+    // Rasterized near hits skip traversal entirely.
+    if (hit.hit && hit.steps == 0) { return vec3f(0.0, 0.35, 0.45); }
     // Stays below the bright end of the tone curve, so step counts remain distinguishable.
     return c * (0.04 + 0.9 * level * level);
 }
 
 fn shade_world(pos: vec2f) -> WorldShade {
+    return shade_hit(pos, trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true));
+}
+
+// Shades the primary hit of the ray through `pos`, whether traced or rasterized.
+fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     let ro = frame.cam_pos.xyz;
     let rd = pixel_ray(pos);
-    let hit = trace(ro, rd, 1e6, MAX_STEPS, 0.0, true);
     var out: WorldShade;
 
     if ((frame.dims.y & DEBUG_RAY_COST) != 0u) {
@@ -94,8 +101,13 @@ fn shade_world(pos: vec2f) -> WorldShade {
     if (natural) { smooth_w = max(smooth_w, NATURAL_SMOOTH_NORMAL); }
     if (smooth_w > 0.0) {
         var sn = vec3f(0.0);
+        var mass = 1.0;
         if (hit.lod == 16) { sn = procedural_normal(p, footprint); }
-        else { sn = smooth_normal(p); }
+        else {
+            let sf = smooth_field(p);
+            sn = sf.xyz;
+            mass = sf.w;
+        }
         if (natural && hit.lod != 32) {
             let field = clip_field(p);
             let strength = length(field.gradient);
@@ -117,6 +129,9 @@ fn shade_world(pos: vec2f) -> WorldShade {
             let agree = (1.0 - smoothstep(1.0, 3.0, abs(analytic_density(p))))
                 * smoothstep(0.5, 1.5, footprint);
             if (agree > 0.0) { sn = normalize(mix(sn, procedural_normal(p, footprint), agree)); }
+        }
+        if (natural && hit.lod < 16 && mass < NATURAL_MASS_FULL) {
+            sn = natural_mass_normal(sn, p, mass);
         }
         if (dot(sn, sn) > 0.5) {
             ns = normalize(mix(n, sn, smooth_w));
@@ -207,6 +222,53 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
     return out;
 }
 
+// Group 1 of the hybrid world pass: face index + 1 per pixel from the near raster pass, and
+// the mesh allocator (index 5 is set when the page pool overflowed and faces are missing).
+@group(1) @binding(5) var raster_ids: texture_2d<u32>;
+@group(1) @binding(6) var<storage, read> raster_state: array<u32>;
+
+// Primary hit rebuilt from the rasterized face under the pixel: the same cell, axis and
+// distance a traced ray reports for that face. Beyond `lod_distances.x` rays switch to
+// coarser representations, so those pixels and pixels without a face are traced instead.
+fn raster_hit(pos: vec2f) -> Hit {
+    var hit: Hit;
+    hit.hit = false;
+    hit.axis = -1;
+    hit.lod = 1;
+    hit.steps = 0;
+    let id = textureLoad(raster_ids, vec2i(pos), 0).x;
+    if (id == 0u || raster_state[5] != 0u) { return hit; }
+    let index = id - 1u;
+    let f = raster_face(raster_pages[index / RASTER_PAGE], raster_faces[index]);
+    let ro = frame.cam_pos.xyz;
+    let rd = pixel_ray(pos);
+    let t = (f32(raster_plane(f)) - ro[f.axis]) / rd[f.axis];
+    if (!(t >= 0.0) || t > frame.lod_distances.x) { return hit; }
+    hit.hit = true;
+    hit.t = t;
+    hit.mat = f.mat;
+    hit.cell = f.cell;
+    hit.axis = f.axis;
+    hit.lod = select(1, 8, f.coarse);
+    return hit;
+}
+
+@fragment
+fn fs_world_hybrid(in: FullscreenOut) -> WorldOut {
+    var hit = raster_hit(in.pos.xy);
+    if (!hit.hit) {
+        hit = trace(frame.cam_pos.xyz, pixel_ray(in.pos.xy), 1e6, MAX_STEPS, 0.0, true);
+    }
+    let shade = shade_hit(in.pos.xy, hit);
+    if (!shade.hit) {
+        discard;
+    }
+    var out: WorldOut;
+    out.color = shade.color;
+    out.depth = shade.depth;
+    return out;
+}
+
 // Ordered 2x2 position: the first samples of a block are spread before neighbours fill in.
 fn bayer2(i: u32) -> vec2u {
     return vec2u(u32(i == 1u || i == 2u), u32(i == 1u || i == 3u));
@@ -232,10 +294,10 @@ fn fs_world_progressive(in: FullscreenOut) -> HistoryOut {
     return out;
 }
 
-// Full-resolution pass of the sample accumulation mode. The blend state averages the colour
-// into the history; depth and stamp replace it, so a primary ray never changes between samples.
+// Full-resolution trace into the history, scissored to screen tiles over edited voxels:
+// moving material updates at once instead of one pixel per block per frame.
 @fragment
-fn fs_world_samples(in: FullscreenOut) -> HistoryOut {
+fn fs_world_direct(in: FullscreenOut) -> HistoryOut {
     let shade = shade_world(in.pos.xy);
     var out: HistoryOut;
     out.color = select(vec4f(0.0), shade.color, shade.hit);

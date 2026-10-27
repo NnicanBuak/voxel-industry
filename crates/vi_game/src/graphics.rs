@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use vi_render::{wgpu::PresentMode, MIN_RENDER_SCALE, PROGRESSIVE_SAMPLES};
+use vi_render::{wgpu::PresentMode, ShadowMode, MIN_RENDER_SCALE, PROGRESSIVE_SAMPLES};
 
 use crate::args::Args;
 
@@ -21,9 +21,12 @@ pub struct GraphicsSettings {
     pub render_scale: f32,
     /// One traces every pixel; two/four update one pixel per block each frame.
     pub progressive: u32,
-    /// A single sun ray without cone dithering, independent of render resolution.
-    pub hard_shadows: bool,
+    /// Sun shadow quality, independent of render resolution.
+    pub shadows: ShadowMode,
     pub ray_cost: bool,
+    /// Rasterize primary hits within this many world voxels, 0 = trace every pixel.
+    /// Applies only without progressive rendering.
+    pub raster_near: u32,
     pub player_model_visible: bool,
 }
 
@@ -35,8 +38,9 @@ impl Default for GraphicsSettings {
             fullscreen: false,
             render_scale: 1.0,
             progressive: 1,
-            hard_shadows: false,
+            shadows: ShadowMode::Soft,
             ray_cost: false,
+            raster_near: 0,
             player_model_visible: true,
         }
     }
@@ -81,8 +85,14 @@ impl GraphicsSettings {
         if let Some(block) = args.progressive {
             self.progressive = block;
         }
+        if let Some(shadows) = args.shadows {
+            self.shadows = shadows;
+        }
         if args.ray_cost {
             self.ray_cost = true;
+        }
+        if let Some(radius) = args.raster_near {
+            self.raster_near = radius;
         }
     }
 
@@ -153,12 +163,24 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
 
                 ui.label("Shadows");
                 egui::ComboBox::from_id_salt("shadow mode")
-                    .selected_text(shadow_name(settings.hard_shadows))
+                    .selected_text(shadow_name(settings.shadows))
                     .show_ui(ui, |ui| {
-                        for hard in [false, true] {
-                            ui.selectable_value(&mut settings.hard_shadows, hard, shadow_name(hard));
+                        for mode in [ShadowMode::Soft, ShadowMode::Hard, ShadowMode::Off] {
+                            ui.selectable_value(&mut settings.shadows, mode, shadow_name(mode));
                         }
                     });
+                ui.end_row();
+
+                ui.label("Near rasterization");
+                ui.add_enabled_ui(settings.progressive == 1, |ui| {
+                    egui::ComboBox::from_id_salt("near rasterization")
+                        .selected_text(raster_name(settings.raster_near))
+                        .show_ui(ui, |ui| {
+                            for radius in [0, 128, vi_render::DEFAULT_RASTER_RADIUS, 512] {
+                                ui.selectable_value(&mut settings.raster_near, radius, raster_name(radius));
+                            }
+                        });
+                });
                 ui.end_row();
 
                 ui.label("Player body and arms");
@@ -172,7 +194,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
         }
         if settings.progressive == PROGRESSIVE_SAMPLES {
             ui.small("Full resolution from the first frame. A still view averages more shadow samples every frame; any movement or world change restarts it.");
-            ui.small("Soft Shades benefit most; Hard Shades have no noise to average.");
+            ui.small("Soft Shades benefit most; Hard Shades and Off have no noise to average.");
         } else if settings.progressive > 1 {
             ui.small(format!(
                 "A still view reaches full detail after {} frames. Moving views have coarser detail.",
@@ -199,8 +221,20 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
     resume
 }
 
-pub fn shadow_name(hard: bool) -> &'static str {
-    if hard { "Hard Shades" } else { "Soft Shades" }
+pub fn raster_name(radius: u32) -> String {
+    if radius == 0 {
+        "Off".into()
+    } else {
+        format!("{:.1} m", radius as f32 * vi_core::units::WORLD_VOXEL_SIZE_M)
+    }
+}
+
+pub fn shadow_name(mode: ShadowMode) -> &'static str {
+    match mode {
+        ShadowMode::Soft => "Soft Shades",
+        ShadowMode::Hard => "Hard Shades",
+        ShadowMode::Off => "Off",
+    }
 }
 
 fn progressive_name(block: u32) -> &'static str {
@@ -209,5 +243,19 @@ fn progressive_name(block: u32) -> &'static str {
         2 => "2 x 2 (4 frames)",
         4 => "4 x 4 (16 frames)",
         _ => "Off (full frame)",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_saved_before_shadow_modes_still_load() {
+        let old: GraphicsSettings = ron::from_str("(vsync: false, hard_shadows: true)").unwrap();
+        assert!(!old.vsync);
+        assert_eq!(old.shadows, ShadowMode::Soft);
+        let text = ron::to_string(&GraphicsSettings { shadows: ShadowMode::Off, ..Default::default() }).unwrap();
+        assert_eq!(ron::from_str::<GraphicsSettings>(&text).unwrap().shadows, ShadowMode::Off);
     }
 }

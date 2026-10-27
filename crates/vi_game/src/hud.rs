@@ -177,7 +177,7 @@ fn camera_debug(ui: &mut egui::Ui, game: &Game, grabbed: bool) {
             "Camera position: world voxels\nYaw (local): {yaw:.9} deg\nPitch (local): {pitch:.9} deg\n{camera:#?}\nRender scale: {}\nProgressive block: {}\nShadows: {}\nRay cost view: {}",
             game.graphics.render_scale,
             game.graphics.progressive,
-            crate::graphics::shadow_name(game.graphics.hard_shadows),
+            crate::graphics::shadow_name(game.graphics.shadows),
             game.graphics.ray_cost,
         ));
     }
@@ -242,7 +242,7 @@ pub fn draw(
                     });
                 }
                 ui.label(format!("Render scale: {:.0}%", game.graphics.render_scale * 100.0));
-                ui.label(format!("Shadows: {}", crate::graphics::shadow_name(game.graphics.hard_shadows)));
+                ui.label(format!("Shadows: {}", crate::graphics::shadow_name(game.graphics.shadows)));
                 let progressive = match game.graphics.progressive {
                     vi_render::PROGRESSIVE_SAMPLES => "samples (full resolution, accumulated)",
                     2 => "2x2 (one pixel per block per frame)",
@@ -379,7 +379,9 @@ pub fn draw(
     egui::Area::new(egui::Id::new("toolbar")).anchor(Align2::CENTER_BOTTOM, [0.0, -12.0]).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                for (i, &tool) in Tool::HOTBAR.iter().enumerate() {
+                let menu = if game.tools.build_menu { "Build [Tab]" } else { "Tools [Tab]" };
+                ui.label(RichText::new(menu).strong());
+                for (i, &tool) in Tool::bar(game.tools.build_menu).iter().enumerate() {
                     let key = (i + 1) % 10;
                     let text = format!("{key} {}", tool.label());
                     if ui.add(egui::Button::new(text).selected(game.tools.tool == tool)).clicked() {
@@ -403,7 +405,7 @@ pub fn draw(
                     "Hold LMB and drag: a row of belts running the way you drag   RMB on a belt side: open/close its wall".to_string()
                 }
                 Tool::Build(vi_machines::MachineKind::Elevator) => format!(
-                    "Drag up: an elevator that tall   click: {:.1} m (Ctrl+wheel)   feed its foot, it throws out over the front",
+                    "Drag up: an elevator that tall (3 blocks or more)   click: {:.1} m (Ctrl+wheel)   feed any block's side, the head throws out its front",
                     game.tools.elevator_height_m
                 ),
                 Tool::Build(vi_machines::MachineKind::FlyingDrill) => format!(
@@ -418,13 +420,15 @@ pub fn draw(
                 Tool::Build(_) => "LMB: build   hold and drag: a row".to_string(),
             };
             ui.label(RichText::new(hint).weak());
-            ui.label(RichText::new("Hold F, aim at the opposite corner, release: remove buildings in the red zone").weak());
+            if game.tools.build_menu {
+                ui.label(RichText::new("Hold F, aim at the opposite corner, release: remove buildings in the red zone").weak());
+            }
             if matches!(game.tools.tool, Tool::Build(_)) {
                 ui.label(RichText::new("Start freely; drag beside a block to align the whole row to its grid").weak());
                 let r = game.tools.adjust_degrees();
                 ui.label(
                     RichText::new(format!(
-                        "Rotate: Q/E or Left/Right yaw {:.0}°   Up/Down pitch {:.0}°   Ctrl+wheel roll {:.0}°   Shift: 5° steps   G: reset",
+                        "Rotate: Q/E or Left/Right yaw {:.0}°   Up/Down pitch {:.0}°   Ctrl+wheel roll {:.0}°   Shift: 5° steps (90° beside a grid)   G: reset",
                         r.x, r.y, r.z
                     ))
                     .weak(),
@@ -495,10 +499,10 @@ pub fn draw(
                 for line in [
                     "Esc: graphics settings / resume   Click: recapture mouse",
                     "WASD move, Space jump, Shift sprint",
-                    "Hold F + release: remove buildings in the red zone   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
-                    "Wheel or 1-0: switch tool   Ctrl+wheel: elevator height / roll",
+                    "Build menu (Tab): hold F + release removes buildings in the red zone   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
+                    "Tab: tools / build menu   Wheel or 1-9: switch slot   Ctrl+wheel: elevator height / roll",
                     "Vacuum: LMB suck, RMB blow out   Dynamite: LMB throw   4: астероид (ЛКМ)",
-                    "Build rotation: arrows, Q/E yaw, Ctrl+wheel roll (Shift: fine), G reset",
+                    "Build rotation: arrows, Q/E yaw, Ctrl+wheel roll (Shift: fine; 90° beside a grid), G reset",
                     "V: sell all   P: pause sim",
                     "M: test, ship 5% of the moon's mass",
                     "F3: toggle debug menu and active sim chunks   H: hide help",

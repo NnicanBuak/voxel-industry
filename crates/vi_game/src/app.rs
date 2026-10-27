@@ -368,8 +368,7 @@ impl App {
             KeyCode::Digit0,
         ];
         if let Some(i) = digits.iter().position(|&d| d == code) {
-            let tool = Tool::HOTBAR[i];
-            self.game.tools.tool = if self.game.tools.tool == tool { Tool::Empty } else { tool };
+            self.game.tools.select_slot(i);
             return;
         }
         let fine =
@@ -384,12 +383,20 @@ impl App {
             _ => None,
         };
         if let Some((axis, direction)) = rotation {
-            self.game.tools.rotate(axis, direction, fine);
+            let on_grid = self.game.build_plan().is_some_and(|plan| plan.grid_aligned);
+            self.game.tools.rotate(axis, direction, fine, on_grid);
             return;
         }
         match code {
             KeyCode::KeyX => self.game.tools.tool = Tool::Empty,
-            KeyCode::KeyF if self.grabbed => self.game.press_remove(),
+            KeyCode::Tab => {
+                self.game.tools.toggle_build_menu();
+                if !self.game.tools.build_menu {
+                    self.game.cancel_remove();
+                }
+            }
+            // Demolition belongs to the build menu; with hand tools out F does nothing.
+            KeyCode::KeyF if self.grabbed && self.game.tools.build_menu => self.game.press_remove(),
             KeyCode::F7 => self.game.player.noclip = !self.game.player.noclip,
             KeyCode::KeyG => self.game.tools.reset_rotation(),
             KeyCode::KeyP => self.game.paused = !self.game.paused,
@@ -424,7 +431,8 @@ impl App {
         if ctrl && matches!(self.game.tools.tool, Tool::Build(_)) {
             let fine = self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
             let sign = self.game.tilt_sign();
-            self.game.tools.adjust_build(steps, fine, sign);
+            let on_grid = self.game.build_plan().is_some_and(|plan| plan.grid_aligned);
+            self.game.tools.adjust_build(steps, fine, sign, on_grid);
         } else {
             self.game.tools.cycle(-steps);
         }
@@ -605,8 +613,9 @@ impl App {
         );
         gfx.renderer.render_scale = self.game.graphics.render_scale;
         gfx.renderer.progressive = self.game.graphics.progressive;
-        gfx.renderer.hard_shadows = self.game.graphics.hard_shadows;
+        gfx.renderer.shadows = self.game.graphics.shadows;
         gfx.renderer.ray_cost = self.game.graphics.ray_cost;
+        gfx.renderer.raster_near = self.game.graphics.raster_near as f32;
         gfx.renderer.render(
             &gfx.gpu.device,
             &gfx.gpu.queue,
@@ -709,7 +718,7 @@ impl App {
 
         if !self.graphics_menu_open {
             if let Some(tool) = actions.select_tool {
-                self.game.tools.tool = tool;
+                self.game.tools.select(tool);
             }
             if actions.sell {
                 self.sell();

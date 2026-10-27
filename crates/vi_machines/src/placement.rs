@@ -64,6 +64,16 @@ pub fn basis_rotation(up: Vec3, forward: Vec3) -> Quat {
     Quat::from_mat3(&Mat3::from_cols(right, up, forward)).normalize()
 }
 
+/// Nearest of the 24 right-angle rotations: each local axis turned to the grid axis it is
+/// closest to. Up is kept first, so a nearly upright block stays upright.
+pub fn snap_right_angles(q: Quat) -> Quat {
+    let up = dominant_axis(q * Vec3::Y).as_vec3();
+    let mut forward = q * Vec3::Z;
+    forward -= up * forward.dot(up);
+    let forward = if forward.length_squared() < 1e-6 { up.any_orthonormal_vector() } else { dominant_axis(forward).as_vec3() };
+    basis_rotation(up, forward)
+}
+
 /// Local rotation axis for player adjustments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RotateAxis {
