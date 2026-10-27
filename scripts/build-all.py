@@ -89,16 +89,19 @@ def main():
     args = parser.parse_args()
 
     host = host_platform_name()
-    run(sys.executable, str(ROOT / "scripts" / "package.py"))
-    done = [host]
     if not args.local:
+        # Checked before the slow local build so a missing push fails at once.
         branch = capture("git", "rev-parse", "--abbrev-ref", "HEAD")
         sha = capture("git", "rev-parse", "HEAD")
         run("git", "fetch", "origin", branch)
         if capture("git", "rev-parse", f"origin/{branch}") != sha:
-            raise SystemExit(f"Push {branch} first: CI builds the pushed commit, and HEAD is not on origin.")
+            raise SystemExit(f"Push {branch} first: CI builds the pushed commit, and HEAD is not on origin. "
+                             "Use --local to build this OS only.")
         if capture("git", "status", "--porcelain", "--untracked-files=no"):
             print("Warning: uncommitted changes are not part of the CI builds.")
+    run(sys.executable, str(ROOT / "scripts" / "package.py"))
+    done = [host]
+    if not args.local:
         run_id = dispatch_and_wait(branch, sha)
         for name in PLATFORMS:
             if name == host:
