@@ -427,7 +427,7 @@ pub fn draw(
                 let r = game.tools.adjust_degrees();
                 ui.label(
                     RichText::new(format!(
-                        "Rotate: Q/E or Left/Right yaw {:.0}°   Up/Down pitch {:.0}°   Ctrl+wheel roll {:.0}°   Shift: 5° steps (90° beside a grid)   G: reset",
+                        "Rotate: Q/E or Left/Right yaw {:.0}°   Shift+Q/E or Up/Down pitch {:.0}°   Ctrl+wheel roll {:.0}°   Shift+arrows: 5° steps (90° beside a grid)   G: reset",
                         r.x, r.y, r.z
                     ))
                     .weak(),
@@ -501,7 +501,7 @@ pub fn draw(
                     "Build menu (Tab): hold F + release removes buildings in the red zone   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
                     "Tab: tools / build menu   Wheel or 1-9: switch slot   Ctrl+wheel: elevator height / roll",
                     "Vacuum: LMB suck, RMB blow out   Dynamite: LMB throw   4: астероид (ЛКМ)",
-                    "Build rotation: arrows, Q/E yaw, Ctrl+wheel roll (Shift: fine; 90° beside a grid), G reset",
+                    "Build rotation: arrows, Q/E yaw, Shift+Q/E pitch, Ctrl+wheel roll (Shift+arrows: fine; 90° beside a grid), G reset",
                     "V: sell all   P: pause sim",
                     "M: test, ship 5% of the moon's mass",
                     "F3: toggle debug menu and active sim chunks   H: hide help",

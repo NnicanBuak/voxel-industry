@@ -373,13 +373,20 @@ impl App {
         }
         let fine =
             self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+        // Q/E: yaw about the gravity axis; Shift + Q/E: pitch about the right axis. Shift is
+        // the axis switch there, so only the arrows keep it as the fine-step modifier.
+        let mut fine = fine;
         let rotation = match code {
             KeyCode::ArrowLeft => Some((RotateAxis::Yaw, 1.0)),
             KeyCode::ArrowRight | KeyCode::KeyR => Some((RotateAxis::Yaw, -1.0)),
             KeyCode::ArrowUp => Some((RotateAxis::Pitch, -1.0)),
             KeyCode::ArrowDown => Some((RotateAxis::Pitch, 1.0)),
-            KeyCode::KeyQ => Some((RotateAxis::Yaw, 1.0)),
-            KeyCode::KeyE => Some((RotateAxis::Yaw, -1.0)),
+            KeyCode::KeyQ | KeyCode::KeyE => {
+                let sign = if code == KeyCode::KeyQ { -1.0 } else { 1.0 };
+                let axis = if fine { RotateAxis::Pitch } else { RotateAxis::Yaw };
+                fine = false;
+                Some((axis, sign))
+            }
             _ => None,
         };
         if let Some((axis, direction)) = rotation {
