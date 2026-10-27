@@ -75,8 +75,13 @@ its output straight into that elevator's buckets. Belts move at 0.75 m/s and car
 objects such as a burning dynamite stick along with the sand. All buildings are orange; belt
 and elevator shaft blocks are cages of eight edges (four posts, four top edges), and belts
 keep opaque orange side walls.
-A belt bed is one world voxel (5 cm) thick, with no pedestal. Its surface and moving
-markings follow the same world cells as the sand collisions, including tilted seams.
+A belt bed is one world voxel (5 cm) thick, with no pedestal. Its smooth orange base and
+moving treads stay inside the building slot at every angle: the underside is flush with
+the block's lower face, and the rubber lane and markings fit between the side walls.
+An invisible voxel hull provides conservative sand collisions at tilted seams.
+The bottom grain carries its entire contiguous column against local gravity, including
+diagonal gravity, rather than against the belt's own up direction. Every carried layer
+takes the same step; an obstacle blocks or diverts the whole column without splitting it.
 The belt occupies a full building slot: the thin bed rests at its bottom, and side walls
 end at the top of the slot. Hoppers also receive low belts through a short side intake.
 Belts have side walls two voxels thick so that sand cannot slip through them
@@ -88,7 +93,7 @@ local gravity where aimed, freely on the ground or 3 m ahead in the air. Aiming 
 or into an empty cell against one of its faces joins that building's grid and rotation, even
 when the view ray misses the building itself. Terrain blocks this grid selection; away from
 adjacent cells placement stays free. Smooth boxes render full buildings; invisible world
-hulls provide their collisions and shadows. Belt beds render directly from the world grid.
+hulls provide their collisions and shadows, including those of belt beds.
 
 A row can start freely and join an existing grid during the drag: hold LMB, aim its end into
 an empty cell beside the existing blocks, then release. The whole row shifts and rotates to

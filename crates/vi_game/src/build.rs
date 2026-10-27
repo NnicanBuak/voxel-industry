@@ -329,10 +329,10 @@ mod tests {
         tools.apply(&mut world, &mut machines, None, eye, look, ToolInput::default(), 1.0 / 30.0);
         assert_eq!(machines.count(), placements.len() + 1, "the aligned row did not build: {:?}", tools.message);
         assert!(tools.line_start.is_none());
-        let belt = world.materials().require("belt").unwrap();
+        let hull = world.materials().require("machine_hull").unwrap();
         for p in placements {
             let bed = (p.origin + p.rotation * Vec3::Y * vox(BELT_HEIGHT_M * 0.5)).floor().as_ivec3();
-            assert_eq!(world.get(bed), belt, "the built bed differs from the aligned preview");
+            assert_eq!(world.get(bed), hull, "the built collision bed differs from the aligned preview");
             assert!((machines.bounds(&p).half_extents.y * 2.0 - vox(BLOCK_M)).abs() < 1e-3);
         }
     }

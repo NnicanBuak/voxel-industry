@@ -167,6 +167,10 @@ struct Timings {
     deferred_peak: usize,
     budget_ticks: usize,
     moves_peak: u64,
+    moves_total: u64,
+    processed_chunks: u64,
+    processed_machines: u64,
+    deferred_machines_peak: usize,
 }
 
 impl Timings {
@@ -208,6 +212,17 @@ impl Timings {
             self.budget_ticks,
             n,
         );
+        log::info!(
+            "simulation work: {:.2} ticks/s over {:.3} s | chunks processed {} | material moves {} | \
+             machines processed {}, deferred peak {}, last {}",
+            n as f32 * 1000.0 / total_ms.max(1e-3),
+            total_ms / 1000.0,
+            self.processed_chunks,
+            self.moves_total,
+            self.processed_machines,
+            self.deferred_machines_peak,
+            game.machines.stats.deferred,
+        );
     }
 }
 
@@ -228,8 +243,8 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
 
     match name {
         "visual" => {
-            // A long row of belt blocks under grazing sunlight. No production load: this view
-            // exposes interpolation seams and self-shadowing on planar faces.
+            // A long row under grazing sunlight. The elevated view exposes the bed's sides,
+            // moving treads and wall joins without hiding them behind the nearer wall.
             let start = ground_point(game, site) + up * m(0.7) - east * m(2.0);
             let east_rot = gravity_rotation(up, east, 15f32.to_radians());
             row(game, MachineKind::Conveyor, start, east_rot, IVec3::Z, 8)?;
@@ -237,7 +252,7 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             // Simulate a settled, idle structure rather than keeping placement wake flags.
             game.world.drain_wake_bricks();
             let middle = (start + end) * 0.5;
-            game.camera_override = Some(look_at(middle - north * m(3.0) + up * m(0.35), middle + up * m(0.1), up));
+            game.camera_override = Some(look_at(middle - north * m(2.0) + up * m(4.0), middle + up * m(0.1), up));
         }
         "explode" => {
             let c = ground_cell(game, site);
@@ -378,6 +393,10 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
         timings.deferred_peak = timings.deferred_peak.max(game.sim.stats.deferred_bricks);
         timings.budget_ticks += usize::from(game.sim.stats.budget_exhausted);
         timings.moves_peak = timings.moves_peak.max(game.sim.stats.moves);
+        timings.moves_total += game.sim.stats.moves;
+        timings.processed_chunks += game.sim.stats.processed_bricks as u64;
+        timings.processed_machines += game.machines.stats.processed as u64;
+        timings.deferred_machines_peak = timings.deferred_machines_peak.max(game.machines.stats.deferred);
     }
     timings.report(name, game);
     for line in game.machines.describe_all(&game.world).iter().take(40) {

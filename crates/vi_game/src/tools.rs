@@ -76,7 +76,8 @@ pub enum Tool {
 }
 
 impl Tool {
-    /// Every selectable tool: [`Self::TOOLS`] then [`Self::BUILDINGS`].
+    /// Every selectable tool: [`Self::TOOLS`] then [`Self::BUILDINGS`]; tests sweep it.
+    #[cfg(test)]
     pub const HOTBAR: [Tool; 10] = [
         Tool::HandDrill,
         Tool::Vacuum,

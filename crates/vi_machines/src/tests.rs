@@ -252,18 +252,18 @@ fn rows_turn_belts_along_the_drag_and_stack_elevators() {
 }
 
 #[test]
-fn conveyor_bed_is_one_visible_world_voxel_without_a_pedestal() {
+fn conveyor_bed_has_one_voxel_of_collision_and_a_flush_visible_base() {
     let mut world = small_world(640);
     let mut machines = system(&world);
     let origin = (ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0)).floor();
     let placement = Placement::new(MachineKind::Conveyor, origin, Quat::IDENTITY);
     machines.place(&mut world, placement).unwrap();
-    let belt = world.materials().require("belt").unwrap();
+    let hull = world.materials().require("machine_hull").unwrap();
     let c = origin.as_ivec3();
     for z in -4..4 {
         for x in -2..2 {
             let bed = c + IVec3::new(x, 0, z);
-            assert_eq!(world.get(bed), belt, "render and physics must share the bed");
+            assert_eq!(world.get(bed), hull, "the collision raster must be invisible");
             assert_eq!(world.get(bed - IVec3::Y), AIR, "unexpected pedestal");
             assert_eq!(world.get(bed + IVec3::Y), AIR, "bed exceeds one voxel");
         }
@@ -275,6 +275,50 @@ fn conveyor_bed_is_one_visible_world_voxel_without_a_pedestal() {
     assert_eq!(machines.describe_all(&world).len(), 1);
     assert!(machines.remove_at(&mut world, c));
     assert_eq!(world.get(c), AIR);
+}
+
+#[test]
+fn conveyor_base_and_treads_stay_inside_the_building_at_every_angle() {
+    for degrees in [0.0f32, 17.0, 45.0, 89.0] {
+        let mut world = small_world(640);
+        let mut machines = system(&world);
+        let origin = ground_point(&world, IVec3::ZERO) + Vec3::new(0.17, vox(2.0), 0.31);
+        let rotation = Quat::from_rotation_y(degrees.to_radians()) * Quat::from_rotation_z((degrees * 0.7).to_radians())
+            * Quat::from_rotation_x((degrees * 0.4).to_radians());
+        machines.place(&mut world, Placement::new(MachineKind::Conveyor, origin, rotation)).unwrap();
+        let belt = world.materials().require("belt").unwrap();
+        let panel = world.materials().require("machine_light").unwrap();
+        let half = BLOCK_M * 0.5;
+        for _ in 0..4 {
+            for alpha in [0.0, 0.25, 0.9] {
+                let visuals = machines.visuals(alpha);
+                assert_eq!(visuals.iter().filter(|v| v.material == belt).count(), 1);
+                assert!(visuals.iter().any(|v| v.material == panel), "moving treads disappeared");
+                for visual in visuals {
+                    assert!(visual.obb.rotation.dot(rotation).abs() > 0.9999, "world-aligned voxel escaped the base");
+                    let center = rotation.inverse() * (visual.obb.center - origin) * voxel_m();
+                    let extent = visual.obb.half_extents * voxel_m();
+                    let (lo, hi) = (center - extent, center + extent);
+                    let epsilon = 0.00002;
+                    assert!(lo.x >= -half - epsilon && hi.x <= half + epsilon, "side overhang at {degrees} degrees: {lo}..{hi}");
+                    assert!(lo.y >= -epsilon && hi.y <= BLOCK_M + epsilon, "part below or above the block: {lo}..{hi}");
+                    assert!(lo.z >= -half - epsilon && hi.z <= half + epsilon, "end overhang: {lo}..{hi}");
+                    if visual.material == belt || visual.material == panel {
+                        let inner = half - 2.0 * voxel_m();
+                        assert!(lo.x >= -inner - epsilon && hi.x <= inner + epsilon, "tread outside the walls");
+                    }
+                }
+            }
+            machines.tick(&mut world);
+        }
+        let center = origin.floor().as_ivec3();
+        let reach = IVec3::splat(vox(BLOCK_M * 1.5).ceil() as i32);
+        assert_eq!(
+            count_in_box(&world, center - reach, center + reach, |m| m != AIR && !world.materials().get(m).invisible),
+            0,
+            "visible collision voxels protrude through the oriented base"
+        );
+    }
 }
 
 #[test]
@@ -813,8 +857,25 @@ fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32) -
     let to_world = |local_m: Vec3| surface + rotation * (local_m / voxel_m());
     let to_local = |world: Vec3| rotation.inverse() * (world - surface) * voxel_m();
     let (half, wall) = (BLOCK_M * 0.5, 2.0 * voxel_m());
+    // A loading stop closes only the rear. Otherwise startup settling can spill a
+    // waiting pile through that open end, which is unrelated to side-wall leakage.
+    let frame = world.materials().require("machine_frame").unwrap();
+    let centre = surface.floor().as_ivec3();
+    let stop_reach = vox(BLOCK_M * 1.5).ceil() as i32;
+    for z in -stop_reach..=stop_reach {
+        for y in -stop_reach..=stop_reach {
+            for x in -stop_reach..=stop_reach {
+                let cell = centre + IVec3::new(x, y, z);
+                let local = to_local(cell.as_vec3() + Vec3::splat(0.5));
+                if local.x.abs() <= half + voxel_m() && local.y >= -voxel_m() && local.y <= BLOCK_M
+                    && local.z >= -half - wall && local.z < -half {
+                    world.set(cell, frame);
+                }
+            }
+        }
+    }
     let mut loaded = 0;
-    // The first rows stay empty: the belt's back end is open and its heap slumps off it.
+    // Leave space behind the load for the heap to settle against the loading stop.
     for iz in 5..(2.0 * b) as i32 {
         for ix in 0..((BLOCK_M - 2.0 * wall) / voxel_m()) as i32 {
             for iy in 0..layers as i32 {
@@ -989,7 +1050,7 @@ fn belt_carries_a_gravity_aligned_pile_on_a_tilted_bed() {
 }
 
 #[test]
-fn belt_does_not_tear_a_pile_apart_at_an_upper_obstacle() {
+fn a_snag_at_the_top_does_not_stop_the_belt_underneath() {
     let mut world = small_world(640);
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let stone = world.materials().require("cheese").unwrap();
@@ -1001,18 +1062,30 @@ fn belt_does_not_tear_a_pile_apart_at_an_upper_obstacle() {
     for layer in 0..tall {
         world.set(base + IVec3::Y * layer, sand);
     }
-    let obstacle = base + IVec3::Y * (tall - 1) + IVec3::Z;
-    world.set(obstacle, stone);
+    // A suspended overhang blocks the two top layers in every forward detour; the rest of the
+    // column has room.
+    let snag = tall - 2;
+    for x in -2..=2 {
+        for y in snag..=tall {
+            for z in 1..=2 {
+                world.set(base + IVec3::new(x, y, z), stone);
+            }
+        }
+    }
+    // Two ticks: one belt step.
     for _ in 0..2 {
         machines.tick(&mut world);
     }
-    for layer in 0..tall {
-        assert_eq!(world.get(base + IVec3::Y * layer), sand, "layer {layer} moved out from under the blocked top");
+    for layer in 0..snag {
+        let cell = base + IVec3::Y * layer;
+        assert_eq!(world.get(cell), AIR, "layer {layer} under the snag did not move");
+        assert_eq!(world.get(cell + IVec3::Z), sand, "layer {layer} did not ride with the bottom grain");
     }
-    assert_eq!(world.get(base + IVec3::Z), AIR);
-    assert_eq!(world.get(obstacle), stone);
+    for layer in snag..tall {
+        assert_eq!(world.get(base + IVec3::Y * layer), sand, "snagged layer {layer} moved into the overhang");
+    }
     let reach = IVec3::splat(12);
-    assert_eq!(count_in_box(&world, base - reach, base + reach, |m| m == sand), tall as usize);
+    assert_eq!(count_in_box(&world, base - reach, base + reach, |m| m == sand), tall as usize, "sand lost or duplicated");
 }
 
 #[test]

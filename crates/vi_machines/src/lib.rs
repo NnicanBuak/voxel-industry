@@ -1,10 +1,10 @@
 //! Player-built machines and rock breaking.
 //!
 //! Buildings use a free 0.5 m placement grid; elevators are columns of blocks. Belts
-//! reserve a full building block, with a one-world-voxel bed at its bottom and no pedestal. The world
-//! renders their rasterized bed directly, so the visible treads and granular collisions
-//! agree even at arbitrary angles. Other buildings use smooth boxes with invisible
-//! voxel hulls for physics and shadows. Everything they move is real material: drills
+//! reserve a full building block, with a one-world-voxel bed at its bottom and no pedestal.
+//! Smooth oriented bases and moving treads fit inside each building block at any angle;
+//! invisible voxel hulls provide conservative granular collisions and shadows. Belts carry
+//! whole contiguous piles along gravity, including on tilted beds. Everything they move is real material: drills
 //! turn rock into rubble, belts carry it, elevator buckets lift it, and hoppers store it.
 
 pub mod machines;
