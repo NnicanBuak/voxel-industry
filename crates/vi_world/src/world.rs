@@ -568,6 +568,18 @@ impl World {
     /// Writes a voxel. Records render dirtiness, wakes the simulation around it and
     /// materializes procedural neighbours that become exposed to air.
     pub fn set(&mut self, p: IVec3, value: MaterialId) -> bool {
+        self.write(p, value, true)
+    }
+
+    /// Like [`Self::set`], but leaves the simulation asleep around `p`. For matter carried
+    /// rigidly with its support (a pile riding a belt): waking it would let the resting heap
+    /// creep and slump at every step although nothing changed under it. The caller wakes
+    /// cells that really lost support.
+    pub fn set_quiet(&mut self, p: IVec3, value: MaterialId) -> bool {
+        self.write(p, value, false)
+    }
+
+    fn write(&mut self, p: IVec3, value: MaterialId, wake: bool) -> bool {
         if !self.in_bounds(p) {
             return false;
         }
@@ -587,7 +599,9 @@ impl World {
         );
         self.mark_dirty(index, 1u64 << brick_index(x, y, z));
         self.mark_modified(index);
-        self.wake_around(p);
+        if wake {
+            self.wake_around(p);
+        }
         if value == AIR {
             self.expose_neighbors(p);
         }
