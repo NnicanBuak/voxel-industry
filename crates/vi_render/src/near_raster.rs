@@ -48,8 +48,10 @@ pub struct RasterStats {
 }
 
 pub struct NearRaster {
-    release: wgpu::ComputePipeline,
-    mesh: wgpu::ComputePipeline,
+    release: Option<wgpu::ComputePipeline>,
+    mesh: Option<wgpu::ComputePipeline>,
+    pub(crate) module: wgpu::ShaderModule,
+    pub(crate) pipeline_layout: wgpu::PipelineLayout,
     mesh_group: wgpu::BindGroup,
     /// Faces, pages and regions for the raster pass (group 1).
     pub geometry_layout: wgpu::BindGroupLayout,
@@ -156,24 +158,16 @@ impl NearRaster {
             bind_group_layouts: &[source_layout, &mesh_layout],
             push_constant_ranges: &[],
         });
-        let pipeline = |entry_point| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry_point),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(entry_point),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
         let mut stops = [false; 256];
         for m in registry.iter() {
             // Same rule as `stops(m, true)`: primary rays pass through invisible building hulls.
             stops[m.id as usize] = m.id != AIR && !m.invisible;
         }
         Self {
-            release: pipeline("release_near"),
-            mesh: pipeline("mesh_near"),
+            release: None,
+            mesh: None,
+            module,
+            pipeline_layout,
             mesh_group, geometry_layout, geometry_group, hybrid_layout,
             faces, pages, regions, alloc, work, readback, readback_map: None, readback_recorded: false, stops,
             slots: HashMap::new(), free_slots: Vec::new(), built: None,
@@ -196,6 +190,13 @@ impl NearRaster {
                 buffer(6, &self.alloc),
             ],
         })
+    }
+
+    pub(crate) fn pipeline_ready(&self) -> bool { self.mesh.is_some() }
+
+    pub(crate) fn set_pipelines(&mut self, release: wgpu::ComputePipeline, mesh: wgpu::ComputePipeline) {
+        self.release = Some(release);
+        self.mesh = Some(mesh);
     }
 
     /// Drops every face; the next [`Self::prepare`] meshes the whole near set again.
@@ -330,11 +331,11 @@ impl NearRaster {
             pass.set_bind_group(0, source_group, &[]);
             pass.set_bind_group(1, &self.mesh_group, &[]);
             if self.release_pending {
-                pass.set_pipeline(&self.release);
+                pass.set_pipeline(self.release.as_ref().expect("near pipelines prepared"));
                 pass.dispatch_workgroups(PAGES.max(SLOTS).div_ceil(64), 1, 1);
             }
             if self.mesh_pending > 0 {
-                pass.set_pipeline(&self.mesh);
+                pass.set_pipeline(self.mesh.as_ref().expect("near pipelines prepared"));
                 pass.dispatch_workgroups(4, 4, self.mesh_pending * GROUPS_Z);
             }
         }

@@ -28,7 +28,11 @@ struct Frame {
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
     anim: vec4f,         // x = progress through the current simulation tick (0..1),
                          // y = progressive block edge (1 = off), z = block phase, w = view stamp
+    samples: vec4u,      // sparse sample cursor, count, tiles per row, total tiles
     clip_levels: array<vec4i, 8>, // toroidal origins (sample coordinates), voxel spacing
+    previous_view_proj: mat4x4f,
+    previous_cam_pos: vec4f,
+    history_state: vec4u, // temporal motion/change, first still frame, reserved
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -60,10 +64,16 @@ const ACCUMULATE_SAMPLES: u32 = 4u;
 // Experimental smooth voxels: near surfaces follow the iso level of a strongly smoothed
 // occupancy field instead of cube faces, and flying grains are traced as spheres.
 const SMOOTH_VOXELS: u32 = 8u;
+// Pipeline-specialized so the normal renderer can drop the smooth tracing call graph.
+override ENABLE_SMOOTH_VOXELS: bool = false;
+override EVALUATE_SHADOWS: bool = true;
+// NOTE: naga 25 SPIR-V output panics ("Expression is not cached") on overrides inside
+// select(); test them in plain `if` branches only.
 const SMOOTH_ISO: f32 = 0.5;
-// Ray step while searching the smooth surface, voxels. A lone grain's ball is about 0.9
-// voxel wide, so this step still crosses it from any side.
+// Ray step while searching the smooth terrain surface, voxels.
 const SMOOTH_STEP: f32 = 0.4;
+// Thin manufactured surfaces keep a one-voxel filter; only their contact with terrain blends.
+const SMOOTH_CONTACT: f32 = 0.08;
 // Smooth occupancy window (smooth_volume.rs): texel edge in voxels and texels per axis.
 const SMOOTH_SPACING: i32 = 2;
 const SMOOTH_TEXELS: i32 = 128;
@@ -528,6 +538,12 @@ fn resident_field(p: vec3f) -> f32 {
     return (density - 0.5) * 8.0;
 }
 
+// Whether `p` lies in a region with explicit GPU data (edited, streamed or a coarse proxy).
+fn resident_at(p: vec3f) -> bool {
+    let v = vec3i(floor(p));
+    return all(v >= vec3i(0)) && all(v < vec3i(world_size())) && chunk_entry(v >> vec3u(5u)) != PROCEDURAL_FLAG;
+}
+
 fn terrain_field(p: vec3f, resident: bool) -> ClipField {
     if (!resident) { return clip_field(p); }
     var field: ClipField;
@@ -695,6 +711,8 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
     var carry: ClipField;
     // Outside the window of the last cache-blended level, the field is the height map alone.
     let analytic_from = first_analytic_level();
+    // Last coarse proxy region that requested its detail, so each crossing asks only once.
+    var requested_region = vec3i(-1);
     var window_lo = vec3f(0.0);
     var window_hi = vec3f(0.0);
     if (analytic_from > 0u && analytic_from < 8u) {
@@ -712,6 +730,13 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         carried = false;
         let cc = vox >> vec3u(5u);
         let e = chunk_entry(cc);
+        // A coarse proxy keeps one sample per chunk, so grates, thin decks and small rocks can
+        // be missing and the ray crosses the region without a hit. Visibility of the crossing
+        // itself requests the exact data; otherwise lost detail could never be loaded again.
+        if (skip_hidden && (e & (COARSE_FLAG | UNIFORM_FLAG)) == COARSE_FLAG && any(cc != requested_region)) {
+            requested_region = cc;
+            request_detail(vox, t + t_base);
+        }
         let resident_far = e != PROCEDURAL_FLAG && (t + t_base) * pixel_angle() > 1.0;
         if (e == PROCEDURAL_FLAG || resident_far) {
             // Skip a whole unallocated macro cell if it cannot intersect the moon.
@@ -916,8 +941,9 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
     return hit;
 }
 
+// @smooth-voxel-functions-start
 fn smooth_voxels() -> bool {
-    return (frame.dims.y & SMOOTH_VOXELS) != 0u;
+    return ENABLE_SMOOTH_VOXELS && (frame.dims.y & SMOOTH_VOXELS) != 0u;
 }
 
 // Minimum texel of the smooth occupancy window; the same formula as SmoothVolume::prepare.
@@ -940,28 +966,122 @@ fn smooth_density(p: vec3f) -> f32 {
         near = mix(a, b, gz - floor(gz));
         if (w >= 1.0) { return near; }
     }
-    let field = clip_field(p);
-    let step = select(f32(frame.clip_levels[min(field.level, 7u)].w), 4.0, field.level > 7u);
-    let far = clamp(0.5 + 0.5 * field.density / step, 0.0, 1.0);
-    return mix(far, near, w);
+    return mix(smooth_far_density(p), near, w);
 }
 
-// The smoothed occupancy itself defines the surface. Isolated voxels below the isovalue
-// intentionally disappear instead of being drawn as separate spherical bumps.
-fn smooth_field_at(p: vec3f) -> f32 {
-    return smooth_density(p);
+// Occupancy (0..1) of the smooth field outside the near window. Edited regions use their own
+// chunk fill, like distant resident rays: coarse clipmap levels hand over to the height map,
+// which is the moon before any digging, so piles and pits there would find no surface and
+// vanish. Only natural matter counts, as in the near window.
+fn smooth_far_density(p: vec3f) -> f32 {
+    if (resident_at(p)) {
+        let g = p / 8.0 - 0.5;
+        let b = vec3i(floor(g));
+        let f = g - floor(g);
+        var occupancy = 0.0;
+        for (var i = 0; i < 8; i++) {
+            let o = vec3i(i & 1, (i >> 1) & 1, i >> 2);
+            let w = select(1.0 - f, f, o == vec3i(1));
+            occupancy += natural_brick_fill(b + o) * w.x * w.y * w.z;
+        }
+        return occupancy;
+    }
+    let field = clip_field(p);
+    let step = select(f32(frame.clip_levels[min(field.level, 7u)].w), 4.0, field.level > 7u);
+    return clamp(0.5 + 0.5 * field.density / step, 0.0, 1.0);
+}
+
+// Fill (0..1) of the 8³ brick `b` when its dominant material is natural, else 0. One storage
+// walk instead of separate `field_material` and `brick_fill` reads: this runs at every step of
+// a smooth surface search outside the near window.
+fn natural_brick_fill(b: vec3i) -> f32 {
+    let p = b * 8;
+    if (any(p < vec3i(0)) || any(p >= vec3i(world_size()))) { return 0.0; }
+    let e = chunk_entry(p >> vec3u(5u));
+    var m = 0u;
+    var fill = 1.0;
+    if (e == PROCEDURAL_FLAG) {
+        m = procedural_material(vec3f(p) + 4.0);
+    } else if ((e & UNIFORM_FLAG) != 0u) {
+        m = e & 0xFFu;
+    } else {
+        let l = b & vec3i(3);
+        let be = tables[(e & ~COARSE_FLAG) * 64u + u32(l.x + l.y * 4 + l.z * 16)];
+        if ((be & UNIFORM_FLAG) != 0u) {
+            m = be & 0xFFu;
+        } else {
+            let lod = brick_lod[be];
+            m = (lod.z >> 8u) & 0xFFu;
+            fill = f32(lod.w) / 512.0;
+        }
+    }
+    return select(0.0, fill, m != 0u && materials[m].w < -0.5);
+}
+
+struct StructureField {
+    density: f32,
+    material: u32,
+    cell: vec3i,
+};
+
+// Interpolate manufactured occupancy at voxel centres instead of feeding thin bars and
+// grates into the terrain's wide blur. Hidden collision hulls participate in shadows only.
+fn structure_field(p: vec3f, skip_hidden: bool) -> StructureField {
+    let g = p - 0.5;
+    let lo = vec3i(floor(g));
+    let f = fract(g);
+    var field: StructureField;
+    var strongest = 0.0;
+    for (var z = 0; z < 2; z++) {
+        for (var y = 0; y < 2; y++) {
+            for (var x = 0; x < 2; x++) {
+                let cell = lo + vec3i(x, y, z);
+                let m = voxel_at(cell);
+                if (!stops(m, skip_hidden) || materials[m].w < -0.5) { continue; }
+                let w = select(1.0 - f, f, vec3i(x, y, z) == vec3i(1));
+                let weight = w.x * w.y * w.z;
+                field.density += weight;
+                if (weight > strongest) {
+                    strongest = weight;
+                    field.material = m;
+                    field.cell = cell;
+                }
+            }
+        }
+    }
+    return field;
+}
+
+// Smooth each model independently, then join them over a narrow contact band. The maximum
+// displacement from this union is a fraction of a voxel, preserving the deck's open cells.
+fn smooth_field_at(p: vec3f, skip_hidden: bool) -> f32 {
+    let ground = smooth_density(p);
+    let structure = structure_field(p, skip_hidden).density;
+    let h = max(SMOOTH_CONTACT - abs(ground - structure), 0.0) / SMOOTH_CONTACT;
+    return max(ground, structure) + h * h * SMOOTH_CONTACT * 0.25;
 }
 
 // Outward normal of the smoothed surface. Differences one texel (two voxels) to each side
-// span the creases of the trilinear field, which would otherwise shade as bands.
+// span the creases of the trilinear field, which would otherwise shade as bands. Outside the
+// near window the chunk-fill field creases at every chunk centre, which on a long slope shades
+// as stripes a metre apart; the interpolated chunk gradient of `smooth_field` is continuous.
 fn smooth_voxel_normal(p: vec3f, fallback: vec3f) -> vec3f {
-    let h = 2.0;
+    let thin = smoothstep(0.2, 0.45, structure_field(p, true).density);
+    let near = max(smooth_window_weight(p), thin);
+    var far = vec3f(0.0);
+    if (near < 1.0) {
+        far = smooth_field(p).xyz;
+        if (near <= 0.0 && dot(far, far) > 0.5) { return far; }
+    }
+    let h = mix(2.0, 0.25, thin);
     let g = vec3f(
-        smooth_field_at(p + vec3f(h, 0.0, 0.0)) - smooth_field_at(p - vec3f(h, 0.0, 0.0)),
-        smooth_field_at(p + vec3f(0.0, h, 0.0)) - smooth_field_at(p - vec3f(0.0, h, 0.0)),
-        smooth_field_at(p + vec3f(0.0, 0.0, h)) - smooth_field_at(p - vec3f(0.0, 0.0, h)));
-    if (dot(g, g) < 1e-8) { return fallback; }
-    return -normalize(g);
+        smooth_field_at(p + vec3f(h, 0.0, 0.0), true) - smooth_field_at(p - vec3f(h, 0.0, 0.0), true),
+        smooth_field_at(p + vec3f(0.0, h, 0.0), true) - smooth_field_at(p - vec3f(0.0, h, 0.0), true),
+        smooth_field_at(p + vec3f(0.0, 0.0, h), true) - smooth_field_at(p - vec3f(0.0, 0.0, h), true));
+    var n = fallback;
+    if (dot(g, g) >= 1e-8) { n = -normalize(g); }
+    if (dot(far, far) < 0.5) { return n; }
+    return normalize(mix(far, n, near));
 }
 
 // Reach (0..1) of the near occupancy window at `p`; beyond it the clipmaps smooth twice as wide.
@@ -974,20 +1094,21 @@ fn smooth_window_weight(p: vec3f) -> f32 {
 // First crossing of the smoothed surface near an exact voxel hit at `t0`, or -1. The filter
 // moves surfaces by up to about one filter width from the cube faces: hollows fill in front
 // of them, ridges and corners are cut behind. `scale` widens the search for coarser fields.
-fn smooth_crossing(ro: vec3f, rd: vec3f, t0: f32, scale: f32) -> f32 {
+fn smooth_crossing(ro: vec3f, rd: vec3f, t0: f32, scale: f32, tmax: f32, skip_hidden: bool) -> f32 {
     var t = max(t0 - 2.5 * scale, 0.0);
-    if (smooth_field_at(ro + rd * t) >= SMOOTH_ISO) { return t; }
-    let end = t0 + 3.5 * scale;
-    let step = SMOOTH_STEP * scale;
+    if (smooth_field_at(ro + rd * t, skip_hidden) >= SMOOTH_ISO) { return t; }
+    let end = min(t0 + 3.5 * scale, tmax);
+    // Even a terrain candidate can have a thin structure immediately behind it.
+    let step = min(SMOOTH_STEP * scale, 0.4);
     loop {
         if (t >= end) { break; }
-        let t1 = t + step;
-        if (smooth_field_at(ro + rd * t1) >= SMOOTH_ISO) {
+        let t1 = min(t + step, end);
+        if (smooth_field_at(ro + rd * t1, skip_hidden) >= SMOOTH_ISO) {
             var lo = t;
             var hi = t1;
             for (var k = 0; k < 5; k++) {
                 let mid = (lo + hi) * 0.5;
-                if (smooth_field_at(ro + rd * mid) >= SMOOTH_ISO) { hi = mid; } else { lo = mid; }
+                if (smooth_field_at(ro + rd * mid, skip_hidden) >= SMOOTH_ISO) { hi = mid; } else { lo = mid; }
             }
             return hi;
         }
@@ -999,30 +1120,43 @@ fn smooth_crossing(ro: vec3f, rd: vec3f, t0: f32, scale: f32) -> f32 {
 // Primary ray in smooth mode: voxel traversal only supplies candidate distances. Every visible
 // hit must come from the smoothed occupancy field or an already smooth clipmap surface; exact
 // voxel faces are never returned as geometry.
-fn trace_smooth(ro: vec3f, rd: vec3f) -> Hit {
-    var hit = trace(ro, rd, 1e6, MAX_STEPS, 0.0, true);
+fn trace_smooth_surface(ro: vec3f, rd: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_hidden: bool) -> Hit {
+    var hit = trace(ro, rd, tmax, max_steps, t_base, skip_hidden);
     var offset = 0.0;
     var steps = 0;
-    for (var attempt = 0; attempt < 3; attempt++) {
+    for (var attempt = 0; attempt < 16; attempt++) {
         steps += hit.steps;
         if (!hit.hit) { break; }
         // Clipmap hits are already continuous isosurfaces, not cube faces.
         if (hit.lod >= 16) {
+            hit.t += offset;
             hit.smooth_surface = true;
             hit.steps = steps;
             return hit;
         }
         let t0 = offset + hit.t;
         let scale = max(f32(hit.lod), mix(2.0, 1.0, smooth_window_weight(ro + rd * t0)));
-        let t = smooth_crossing(ro, rd, t0, scale);
+        let t = smooth_crossing(ro, rd, t0, scale, tmax, skip_hidden);
         if (t >= 0.0) {
             hit.t = t;
+            let point = ro + rd * t;
+            let structure = structure_field(point, skip_hidden);
+            if (structure.density > smooth_density(point) && structure.material != 0u) {
+                hit.mat = structure.material;
+                hit.cell = structure.cell;
+            } else if (materials[hit.mat].w >= -0.5) {
+                // A manufactured candidate may lead to terrain behind it; do not paint
+                // that terrain with the candidate's metal material.
+                hit.mat = u32(frame.terrain.w);
+                hit.cell = vec3i(floor(point));
+            }
             hit.smooth_surface = true;
             hit.steps = steps;
             return hit;
         }
         offset = t0 + 3.5 * scale;
-        hit = trace(ro + rd * offset, rd, 1e6, MAX_STEPS, offset, true);
+        if (offset >= tmax || steps >= max_steps) { break; }
+        hit = trace(ro + rd * offset, rd, tmax - offset, max_steps - steps, t_base + offset, skip_hidden);
     }
     // No smooth crossing was found. Do not fall back to the candidate cube: that would put
     // voxel-shaped patches back into the smooth mode.
@@ -1032,9 +1166,24 @@ fn trace_smooth(ro: vec3f, rd: vec3f) -> Hit {
     return hit;
 }
 
+fn trace_smooth(ro: vec3f, rd: vec3f) -> Hit {
+    return trace_smooth_surface(ro, rd, 1e6, MAX_STEPS, 0.0, true);
+}
+// @smooth-voxel-functions-end
+
+fn shadow_hit(p: vec3f, direction: vec3f, t_base: f32) -> bool {
+    // @smooth-voxel-shadow-start
+    // Scene objects share a pipeline between modes, so use the frame flag here.
+    if ((frame.dims.y & SMOOTH_VOXELS) != 0u) {
+        return trace_smooth_surface(p, direction, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit;
+    }
+    // @smooth-voxel-shadow-end
+    return trace(p, direction, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit;
+}
+
 // Whether the sun is blocked from `p` (world voxels); `t_base` is the camera distance of `p`.
 fn in_shadow(p: vec3f, t_base: f32) -> bool {
-    return trace(p, frame.sun_dir.xyz, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit;
+    return shadow_hit(p, frame.sun_dir.xyz, t_base);
 }
 
 // Fraction of the sun visible from `p`. Rays are spread over a cone far wider than the real
@@ -1051,7 +1200,7 @@ fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
         return 1.0;
     }
     if (softness == 0.0) {
-        return select(1.0, 0.0, trace(p, sun, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit);
+        return select(1.0, 0.0, shadow_hit(p, sun, t_base));
     }
     let tx = normalize(cross(sun, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(sun.y) > 0.9)));
     let ty = cross(sun, tx);
@@ -1070,7 +1219,7 @@ fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
         let r = select(sqrt((f32(i) + radial) / f32(taps)), 0.0, taps == 1);
         let a = rot + f32(i) * 2.3999632;
         let d = normalize(sun + (tx * cos(a) + ty * sin(a)) * (r * SHADOW_CONE * softness));
-        lit += select(1.0, 0.0, trace(p, d, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit);
+        lit += select(1.0, 0.0, shadow_hit(p, d, t_base));
     }
     return lit / f32(taps);
 }
@@ -1080,18 +1229,35 @@ fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
 // the radial up vector, not the voxel face, so it is identical for neighbouring voxels.
 // Large rocks and buildings closer than the skip still shadow: the ray then starts inside them.
 fn natural_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
+    // Smoothed terrain no longer needs to skip cube-sized occluders near its surface.
+    if ((frame.dims.y & SMOOTH_VOXELS) != 0u) { return soft_shadow(p, t_base, frag); }
     let sun = frame.sun_dir.xyz;
     let up = normalize(p - frame.world.xyz);
     let skip = min(SHADOW_MIN_HEIGHT / max(dot(up, sun), 0.05), SHADOW_MAX_SKIP);
     return soft_shadow(p + sun * skip, t_base, frag);
 }
 
-// Albedo factor of natural ground: low-frequency patches of the voxel at `cell`, faded out
-// where they would alias. Shared by the world and by grains in flight so both match.
+// Albedo factor of natural ground at `cell`, summed in stops over three scales: bright and
+// dark provinces (~600 voxels), patches (~110 voxels) and mottling (~22 voxels). Each scale
+// fades to neutral once the pixel footprint (voxels) would alias it. Still no per-voxel noise,
+// so moving grains do not sparkle. Shared by the world and by grains in flight so both match.
 fn natural_blotch(cell: vec3i, footprint: f32) -> f32 {
-    let blotch = fbm3(vec3f(cell) * 0.045, 3);
+    let p = vec3f(cell);
+    let province = fbm3(p * 0.0017 + vec3f(31.7, 5.3, 12.9), 2);
+    var stops = 0.6 * (smoothstep(0.3, 0.6, province) * 2.0 - 1.0);
+    let patch_fade = 1.0 - smoothstep(20.0, 60.0, footprint);
+    if (patch_fade > 0.0) {
+        let patches = fbm3(p * 0.009 + vec3f(4.1, 27.3, 8.6), 2);
+        stops += patch_fade * 0.55 * (smoothstep(0.25, 0.6, patches) * 2.0 - 1.0);
+    }
     let fine = 1.0 - smoothstep(6.0, 20.0, footprint);
-    return mix(0.98, 0.92 + 0.14 * smoothstep(0.25, 0.65, blotch), fine);
+    if (fine > 0.0) {
+        let blotch = fbm3(p * 0.045, 3);
+        stops += fine * 0.3 * (smoothstep(0.25, 0.65, blotch) * 2.0 - 1.0);
+    }
+    // Where all scales agree the factor would reach 0.37..2.7; clamp so bright ground stays
+    // below anorthosite and dark ground above basalt.
+    return clamp(exp2(stops), 0.5, 1.9);
 }
 
 // Solid fraction (0..1) of the density field around `p`, sampled `reach` voxels off the
@@ -1099,6 +1265,12 @@ fn natural_blotch(cell: vec3i, footprint: f32) -> f32 {
 // distance: normalizing by the smaller of the two keeps open flat ground at zero for both.
 fn clip_occupancy(p: vec3f, reach: f32) -> f32 {
     let field = clip_field(p);
+    // Once the height map enters the blend, the field shows the moon before any digging: a
+    // crater wall would be occluded by the ground removed in front of it. Edited regions use
+    // their own chunk fill there.
+    if (false && (field.level > 6u || clip_analytic_weight(field.level + 1u) > 0.0) && resident_at(p)) {
+        return clamp(resident_field(p) / 8.0 + 0.5, 0.0, 1.0);
+    }
     let step = select(f32(frame.clip_levels[min(field.level, 7u)].w), reach, field.level > 7u);
     return clamp(0.5 + 0.5 * field.density / min(step, reach), 0.0, 1.0);
 }
@@ -1274,4 +1446,67 @@ fn lighting(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
     let ambient = vec3f(0.24, 0.25, 0.27) * hemi * day + vec3f(0.02, 0.03, 0.05);
     let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
     return sun_col * ndl * shadow + ambient * ao;
+}
+
+// Bayer-ordered screen samples, shared by primary rays and rasterized scene geometry.
+fn sample_digit(i: u32) -> vec2u {
+    return vec2u(u32(i == 1u || i == 2u), u32(i == 1u || i == 3u));
+}
+fn sample_offset(phase: u32) -> vec2u {
+    return sample_digit(phase & 3u) * 4u
+        + sample_digit((phase >> 2u) & 3u) * 2u + sample_digit((phase >> 4u) & 3u);
+}
+
+fn sample_rank(offset: vec2u) -> u32 {
+    // Interleave the inverse Bayer digits from the most significant coordinate bit.
+    let a = (((offset.x >> 2u) ^ (offset.y >> 2u)) & 1u) * 2u + ((offset.y >> 2u) & 1u);
+    let b = (((offset.x >> 1u) ^ (offset.y >> 1u)) & 1u) * 2u + ((offset.y >> 1u) & 1u);
+    let c = ((offset.x ^ offset.y) & 1u) * 2u + (offset.y & 1u);
+    return a + b * 4u + c * 16u;
+}
+
+
+struct SceneSampleOut {
+    @location(0) color: vec4f,
+    @location(1) aux: vec2f,
+};
+
+fn sample_pixel(atlas_pixel: vec2f) -> vec2f {
+    let tile_size = vec2u(frame.samples.z, frame.samples.w / frame.samples.z);
+    let p = vec2u(atlas_pixel);
+    let atlas = p / tile_size;
+    let phase = frame.samples.x / frame.samples.w + atlas.y * 8u + atlas.x;
+    return vec2f((p % tile_size) * 8u + sample_offset(phase)) + 0.5;
+}
+
+// The small viewport samples the exact same subpixel locations as the primary ray batch.
+fn sample_project(clip: vec4f, batch_phase: u32) -> vec4f {
+    let size = round(2.0 / frame.resolution.xy);
+    let padded = vec2f(vec2u(frame.samples.z, frame.samples.w / frame.samples.z)) * 8.0;
+    let offset = vec2f(sample_offset(frame.samples.x / frame.samples.w + batch_phase));
+    let shift = (size - padded + 7.0 - 2.0 * offset) / padded;
+    return vec4f(clip.xy * size / padded + clip.w * shift * vec2f(1.0, -1.0), clip.zw);
+}
+
+struct SurfaceShade {
+    color: vec4f,
+    normal: vec3f,
+    ao: f32,
+    emission: vec3f,
+};
+
+struct GBufferOut {
+    @location(0) base: vec4f,
+    @location(1) normal: vec4f,
+    @location(2) emission: vec4f,
+    @builtin(frag_depth) depth: f32,
+};
+
+fn surface_buffer(shade: SurfaceShade, material: u32, kind: u32, axis: u32, smoothed: bool, depth: f32) -> GBufferOut {
+    var out: GBufferOut;
+    out.base = vec4f(shade.color.rgb - shade.emission, shade.ao);
+    out.normal = vec4f(shade.normal, f32(material | (kind << 8u) | (min(axis, 2u) << 10u) | select(0u, 4096u, smoothed)));
+    out.emission = vec4f(shade.emission, 0.0);
+    out.depth = depth;
+    return out;
 }

@@ -3,14 +3,16 @@ struct SmoothUpdate { min: vec4i, extent: vec4u };
 @group(1) @binding(1) var output: texture_storage_2d_array<rgba8unorm, write>;
 
 // Occupancy (0..1) of the 4³ visible voxels centred on texel `c`, which spans voxels
-// 2c .. 2c + 1. Hidden building hulls never count, as for primary rays.
+// 2c .. 2c + 1. Manufactured structures have their own narrow field, so neither visible
+// metal nor hidden collision hulls can swell the terrain or disappear into its wide blur.
 fn box_occupancy(c: vec3i) -> f32 {
     let lo = c * 2 - vec3i(1);
     var s = 0.0;
     for (var z = 0; z < 4; z++) {
         for (var y = 0; y < 4; y++) {
             for (var x = 0; x < 4; x++) {
-                if (stops(voxel_at(lo + vec3i(x, y, z)), true)) { s += 1.0; }
+                let m = voxel_at(lo + vec3i(x, y, z));
+                if (m != 0u && materials[m].w < -0.5) { s += 1.0; }
             }
         }
     }

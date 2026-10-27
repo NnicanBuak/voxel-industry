@@ -19,13 +19,14 @@ pub fn benchmark_render(
 ) -> Result<()> {
     let gpu = pollster::block_on(Gpu::new(game.graphics_backend.instance(), None))?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
+    let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
     renderer.render_scale = game.graphics.render_scale;
     renderer.progressive = game.graphics.progressive;
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
     renderer.smooth_voxels = game.graphics.smooth_voxels;
+    renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
     let upload = renderer.upload_stats();
@@ -83,6 +84,11 @@ pub fn benchmark_render(
         }
     }
     let elapsed = started.elapsed().as_secs_f32();
+    if renderer.progressive == vi_render::PROGRESSIVE_SAMPLES {
+        let samples = renderer.samples_stats();
+        log::info!("Samples: {} rays in the last batch / {} image pixels, {} completed accumulated sweeps; last asynchronous trace {:.2} ms, renderer passes {:.2} ms, target 8.00 ms (no simulation/UI/presentation)",
+            samples.rays, samples.pixels, samples.completed_sweeps, samples.trace_ms, samples.render_ms);
+    }
     times.sort_by(f32::total_cmp);
     let percentile = |p: f32| times[((times.len() - 1) as f32 * p).round() as usize];
     log::info!("frozen render: {}x{} at render scale {:.2}, {frames} frames after {warmup} warmup, {:.1} FPS | frame p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms | {} machines, {} resident regions, {} voxels in flight (no simulation, no streaming, no UI/vsync)",
@@ -116,13 +122,14 @@ pub fn benchmark_render(
 pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u32) -> Result<()> {
     let gpu = pollster::block_on(Gpu::new(game.graphics_backend.instance(), None))?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
+    let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
     renderer.render_scale = game.graphics.render_scale;
     renderer.progressive = game.graphics.progressive;
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
     renderer.smooth_voxels = game.graphics.smooth_voxels;
+    renderer.wait_for_active_pipelines(&gpu.device);
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("frame benchmark"),
         size: wgpu::Extent3d {
@@ -245,13 +252,14 @@ pub fn capture(
     let gpu = pollster::block_on(Gpu::new(game.graphics_backend.instance(), None))?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let started = Instant::now();
-    let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
+    let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
     renderer.render_scale = game.graphics.render_scale;
     renderer.progressive = game.graphics.progressive;
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
     renderer.smooth_voxels = game.graphics.smooth_voxels;
+    renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
     let stats = renderer.upload_stats();

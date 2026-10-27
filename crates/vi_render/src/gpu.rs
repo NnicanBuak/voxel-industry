@@ -42,6 +42,7 @@ pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    pub pipeline_cache: Option<std::sync::Arc<crate::ShaderCache>>,
 }
 
 impl Gpu {
@@ -60,7 +61,7 @@ impl Gpu {
         log::info!("GPU: {} ({:?})", info.name, info.backend);
 
         // Per-pass GPU timers when the hardware has them; rendering works without.
-        let optional = wgpu::Features::TIMESTAMP_QUERY;
+        let optional = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_CACHE;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("vi device"),
@@ -72,7 +73,8 @@ impl Gpu {
             .await
             .context("request_device failed")?;
 
-        Ok(Self { instance, adapter, device, queue })
+        let pipeline_cache = crate::ShaderCache::load(&device, &info);
+        Ok(Self { instance, adapter, device, queue, pipeline_cache })
     }
 
     /// Instance with the platform's preferred backends.

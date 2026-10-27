@@ -82,7 +82,14 @@ fn rock_texel(face_uv: vec2f) -> f32 {
 }
 
 @fragment
-fn fs_object(in: ObjectOut) -> @location(0) vec4f {
+fn fs_object_fast(in: ObjectOut) -> @location(0) vec4f {
+    let mat = materials[in.material];
+    var col = mat.rgb * lighting(in.world, normalize(in.normal), 1.0, 0.9);
+    if (mat.w > 0.5 && mat.w < 1.5) { col += mat.rgb * 1.2; }
+    return vec4f(col, 1.0);
+}
+
+fn shade_object(in: ObjectOut, pixel: vec2f) -> SurfaceShade {
     let mat = materials[in.material];
     let n = normalize(in.normal);
     var rock = 1.0;
@@ -109,13 +116,56 @@ fn fs_object(in: ObjectOut) -> @location(0) vec4f {
     // shadow data resident. Request the region just inside the rendered face here.
     request_detail(vec3i(floor(in.world - n * 0.5)), dist);
     var shadow = 0.0;
-    if (dot(n, frame.sun_dir.xyz) > 0.0) {
+    if (!EVALUATE_SHADOWS) {
+        shadow = 1.0;
+    } else if (dot(n, frame.sun_dir.xyz) > 0.0) {
         // Start past this building's own hull voxels.
-        shadow = soft_shadow(in.world + n * 1.5, dist, in.pos.xy);
+        shadow = soft_shadow(in.world + n * 1.5, dist, pixel);
     }
     var col = albedo * lighting(in.world, n, shadow, ao);
+    var emission = vec3f(0.0);
     if (mat.w > 0.5 && mat.w < 1.5) {
-        col += mat.rgb * 1.2;
+        emission = mat.rgb * 1.2;
+        col += emission;
     }
-    return vec4f(col, 1.0);
+    var out: SurfaceShade;
+    out.color = vec4f(col, 1.0);
+    out.normal = n;
+    out.ao = ao;
+    out.emission = emission;
+    return out;
+}
+
+@vertex
+fn vs_object_samples(@builtin(vertex_index) vi: u32, inst: Instance) -> ObjectOut {
+    let vertex = vi % 18u;
+    let axis = vertex / 6u;
+    let positive = ((inst.material >> (8u + axis)) & 1u) != 0u;
+    var out = object_vertex(axis * 2u + select(1u, 0u, positive), vertex % 6u, inst);
+    out.pos = sample_project(out.pos, vi / 18u);
+    return out;
+}
+
+@vertex
+fn vs_object_inside_samples(@builtin(vertex_index) vi: u32, inst: Instance) -> ObjectOut {
+    let vertex = vi % 36u;
+    var out = object_vertex(vertex / 6u, vertex % 6u, inst);
+    out.pos = sample_project(out.pos, vi / 36u);
+    return out;
+}
+
+@fragment
+fn fs_object(in: ObjectOut) -> @location(0) vec4f { return shade_object(in, in.pos.xy).color; }
+
+@fragment
+fn fs_object_samples(in: ObjectOut) -> SceneSampleOut {
+    var out: SceneSampleOut;
+    out.color = shade_object(in, sample_pixel(in.pos.xy)).color;
+    out.aux = vec2f(in.pos.z, frame.anim.w);
+    return out;
+}
+
+@fragment
+fn fs_object_geometry(in: ObjectOut) -> GBufferOut {
+    return surface_buffer(shade_object(in, in.pos.xy), in.material, 1u, in.local_axis, false, in.pos.z);
 }

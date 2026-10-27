@@ -11,10 +11,19 @@ struct WorldOut {
 };
 
 // One shaded primary ray; `hit` false lets the sky show through.
+struct SampleWorldOut {
+    @location(0) color: vec4f,
+    @location(1) aux: vec2f,
+    @builtin(frag_depth) depth: f32,
+};
+
 struct WorldShade {
     hit: bool,
     color: vec4f,
     depth: f32,
+    normal: vec3f,
+    ao: f32,
+    emission: vec3f,
 };
 
 // Progressive history: shaded colour, and reversed-Z depth (0 = sky) with the view stamp.
@@ -49,11 +58,13 @@ fn ray_cost_color(hit: Hit) -> vec3f {
     return c * (0.04 + 0.9 * level * level);
 }
 
+fn world_hit(pos: vec2f) -> Hit {
+    // @smooth-voxel-dispatch
+    return trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true);
+}
+
 fn shade_world(pos: vec2f) -> WorldShade {
-    if (smooth_voxels()) {
-        return shade_hit(pos, trace_smooth(frame.cam_pos.xyz, pixel_ray(pos)));
-    }
-    return shade_hit(pos, trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true));
+    return shade_hit(pos, world_hit(pos));
 }
 
 // Shades the primary hit of the ray through `pos`, whether traced or rasterized.
@@ -102,12 +113,14 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     // clipmap hits have no voxels to show and are shaded entirely from the density field.
     var smooth_w = select(smoothstep(0.15, 0.65, footprint), 1.0, natural && hit.lod >= 16);
     if (natural) { smooth_w = max(smooth_w, NATURAL_SMOOTH_NORMAL); }
-    if (hit.smooth_surface) {
+    // @smooth-voxel-normal-start
+    if (ENABLE_SMOOTH_VOXELS && hit.smooth_surface) {
         // The smooth surface has its own continuous normal; voxel-face blending would bring
         // the cubes back into the shading.
         ns = smooth_voxel_normal(p, n);
         smooth_w = 0.0;
     }
+    // @smooth-voxel-normal-end
     if (smooth_w > 0.0) {
         var sn = vec3f(0.0);
         var mass = 1.0;
@@ -157,11 +170,16 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     // Two-scale ambient occlusion replaces per-voxel random tints: corner AO gives every
     // face a gradient towards its occluded edges, the density cache darkens larger hollows.
     var near_ao = 0.85;
-    if (hit.smooth_surface) {
+    // @smooth-voxel-ao-start
+    if (ENABLE_SMOOTH_VOXELS && hit.smooth_surface) {
         // Occupancy one voxel out along the normal darkens creases and contacts without
-        // the per-face corner pattern.
-        near_ao = mix(0.85, 0.95 - 0.45 * smooth_density(p + ns * 2.0), fine);
-    } else if (fine > 0.0) {
+        // the per-face corner pattern. The wider field outside the near window still reaches
+        // that close, so its probe steps out past the filter or open slopes shade in stripes.
+        let probe = mix(6.0, 2.0, smooth_window_weight(p));
+        near_ao = mix(0.85, 0.95 - 0.45 * smooth_density(p + ns * probe), fine);
+    } else
+    // @smooth-voxel-ao-end
+    if (fine > 0.0) {
         let front = hit.cell + n_i;
         let s_u0 = solid_at(front - u_v);
         let s_u1 = solid_at(front + u_v);
@@ -180,7 +198,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
 
     // Low-frequency patches only, as on real regolith; no per-voxel noise that would
     // sparkle when grains move.
-    let edge = select(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), 0.5, hit.smooth_surface);
+    let edge = select(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), 0.5, ENABLE_SMOOTH_VOXELS && hit.smooth_surface);
     var albedo = mat.rgb;
     if (natural) {
         albedo *= natural_blotch(hit.cell, footprint);
@@ -192,35 +210,44 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     }
 
     var shadow = 0.0;
-    if (dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
+    if (!EVALUATE_SHADOWS) {
+        shadow = 1.0;
+    } else if (dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
         // Exclude voxel-scale self-shadow acne while retaining larger occluders and
         // cast shadows. This changes shading only, never geometry or simulation.
         // A smooth hit can lie below the cube face; start from the shading normal only.
-        let lift = select(n * 0.05, ns * 0.3, hit.smooth_surface);
+        let lift = select(n * 0.05, ns * 0.3, ENABLE_SMOOTH_VOXELS && hit.smooth_surface);
         if (natural) {
-            shadow = natural_shadow(p + lift + ns * max(1.25, footprint * 1.5), hit.t, pos);
+            shadow = natural_shadow(p + lift + ns * max(select(1.25, 0.15, ENABLE_SMOOTH_VOXELS && hit.smooth_surface), footprint * 1.5), hit.t, pos);
         } else {
-            shadow = soft_shadow(p + lift + ns * max(footprint * 1.5, select(0.0, 0.5, hit.smooth_surface)), hit.t, pos);
+            shadow = soft_shadow(p + lift + ns * max(footprint * 1.5, select(0.0, 0.5, ENABLE_SMOOTH_VOXELS && hit.smooth_surface)), hit.t, pos);
         }
     }
     var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
+    var emission = vec3f(0.0);
 
     // Indicator voxels glow slightly.
     if (mat.w > 0.5 && mat.w < 1.5) {
-        col += mat.rgb * 0.8;
+        emission = mat.rgb * 0.8;
+        col += emission;
     }
 
     if ((frame.dims.y & DEBUG_ACTIVE_CHUNKS) != 0u && chunk_flagged(hit.cell)) {
         col = mix(col, vec3f(1.0, 0.15, 0.1), 0.35);
+        emission = mix(emission, vec3f(1.0, 0.15, 0.1), 0.35);
     }
 
     if (frame.highlight.w == 1 && all(hit.cell == frame.highlight.xyz)) {
         let outline = 1.0 - smoothstep(0.04, 0.09, edge);
-        col = mix(col * 1.25 + vec3f(0.03), vec3f(1.0, 1.0, 1.0), outline * 0.8);
+        col = mix(col * 1.25 + vec3f(0.03), vec3f(1.0), outline * 0.8);
+        emission = mix(emission * 1.25 + vec3f(0.03), vec3f(1.0), outline * 0.8);
     }
 
     out.hit = true;
     out.color = vec4f(col, 1.0);
+    out.normal = ns;
+    out.ao = ao_term;
+    out.emission = emission;
     out.depth = depth_of(hit.t, rd);
     return out;
 }
@@ -234,6 +261,35 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
     var out: WorldOut;
     out.color = shade.color;
     out.depth = shade.depth;
+    return out;
+}
+
+// First actual voxel frame: the same primary geometry, with inexpensive lighting while
+// the selected shadow/sampling pipeline compiles. No stand-in sphere or world-detail loss.
+@fragment
+fn fs_world_fast(in: FullscreenOut) -> WorldOut {
+    let rd = pixel_ray(in.pos.xy);
+    let hit = world_hit(in.pos.xy);
+    let debug = (frame.dims.y & DEBUG_RAY_COST) != 0u;
+    if (!hit.hit && !debug) { discard; }
+    var out: WorldOut;
+    if (debug) {
+        out.color = vec4f(ray_cost_color(hit), 1.0);
+        out.depth = select(1e-9, depth_of(hit.t, rd), hit.hit);
+        return out;
+    }
+    request_detail(hit.cell, hit.t);
+    let p = frame.cam_pos.xyz + rd * hit.t;
+    let mat = materials[hit.mat];
+    var n = normalize(p - frame.world.xyz);
+    if (mat.w >= -0.5 && hit.axis >= 0) {
+        n = vec3f(axis_vec(hit.axis)) * select(1.0, -1.0, rd[hit.axis] > 0.0);
+    }
+    // @smooth-voxel-fast-normal-start
+    if (ENABLE_SMOOTH_VOXELS && hit.smooth_surface) { n = smooth_voxel_normal(p, n); }
+    // @smooth-voxel-fast-normal-end
+    out.color = vec4f(mat.rgb * lighting(p, n, 1.0, 0.85), 1.0);
+    out.depth = depth_of(hit.t, rd);
     return out;
 }
 
@@ -320,6 +376,46 @@ fn fs_world_direct(in: FullscreenOut) -> HistoryOut {
     return out;
 }
 
+// Samples trace a contiguous compact batch. Its order first spreads one ray over every
+// 8x8 tile, then refines the tile in a Bayer order. No full-resolution ray pass is needed.
+@fragment
+fn fs_world_samples(in: FullscreenOut) -> SampleWorldOut {
+    let tile_size = vec2u(frame.samples.z, frame.samples.w / frame.samples.z);
+    let atlas = vec2u(in.pos.xy) / tile_size;
+    let local = vec2u(in.pos.xy) % tile_size;
+    let index = (atlas.y * 8u + atlas.x) * frame.samples.w + local.y * frame.samples.z + local.x;
+    if (index >= frame.samples.y) { discard; }
+    let rank = frame.samples.x + index;
+    let tile = rank % frame.samples.w;
+    let px = vec2u(tile % frame.samples.z, tile / frame.samples.z) * 8u
+        + sample_offset(rank / frame.samples.w);
+    let size = vec2u(round(2.0 / frame.resolution.xy));
+    if (any(px >= size)) { discard; }
+    let shade = shade_world(vec2f(px) + 0.5);
+    var out: SampleWorldOut;
+    out.color = select(vec4f(0.0), shade.color, shade.hit);
+    out.aux = vec2f(select(0.0, shade.depth, shade.hit), frame.anim.w);
+    out.depth = select(0.0, shade.depth, shade.hit);
+    return out;
+}
+
+@fragment
+fn fs_world_samples_merge(in: FullscreenOut) -> HistoryOut {
+    let px = vec2u(in.pos.xy);
+    let tile = (px.y / 8u) * frame.samples.z + px.x / 8u;
+    let rank = sample_rank(px % vec2u(8u)) * frame.samples.w + tile;
+    if (rank < frame.samples.x || rank >= frame.samples.x + frame.samples.y) { discard; }
+    let index = rank - frame.samples.x;
+    let phase = index / frame.samples.w;
+    let tile_size = vec2u(frame.samples.z, frame.samples.w / frame.samples.z);
+    let source = vec2i(vec2u(tile % frame.samples.z, tile / frame.samples.z)
+        + vec2u(phase % 8u, phase / 8u) * tile_size);
+    var out: HistoryOut;
+    out.color = textureLoad(progressive_color, source, 0);
+    out.aux = textureLoad(progressive_aux, source, 0).xy;
+    return out;
+}
+
 // Writes this frame's compact samples into the history; other pixels keep theirs.
 @fragment
 fn fs_world_merge(in: FullscreenOut) -> HistoryOut {
@@ -346,6 +442,7 @@ fn fs_world_fill(in: FullscreenOut) -> WorldOut {
     var source = px;
     var aux = textureLoad(progressive_aux, px, 0).xy;
     if (aux.y != stamp) {
+        if ((frame.dims.y & ACCUMULATE_SAMPLES) != 0u) { discard; }
         let size = vec2i(textureDimensions(progressive_aux));
         let base = px - px % vec2i(block);
         var best = 1 << 30;
@@ -370,4 +467,17 @@ fn fs_world_fill(in: FullscreenOut) -> WorldOut {
     out.color = textureLoad(progressive_color, source, 0);
     out.depth = aux.x;
     return out;
+}
+
+@fragment
+fn fs_world_geometry(in: FullscreenOut) -> GBufferOut {
+    let hit = world_hit(in.pos.xy);
+    let shade = shade_hit(in.pos.xy, hit);
+    if (!shade.hit) { discard; }
+    var surface: SurfaceShade;
+    surface.color = shade.color;
+    surface.normal = shade.normal;
+    surface.ao = shade.ao;
+    surface.emission = shade.emission;
+    return surface_buffer(surface, hit.mat, 0u, u32(max(hit.axis, 0)), hit.smooth_surface, shade.depth);
 }

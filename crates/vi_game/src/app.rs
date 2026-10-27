@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use vi_machines::RotateAxis;
 use vi_physics::PlayerInput;
-use vi_render::{wgpu, Gpu, VoxelRenderer};
+use vi_render::{wgpu, Camera, Gpu, SceneParams, StartupPreview, VoxelRenderer};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{
@@ -86,6 +86,14 @@ impl KeyboardState {
 /// A moon built off the window thread: the game and the renderer that already holds its terrain.
 type Prepared = Result<(Game, VoxelRenderer)>;
 
+#[derive(Clone, Copy)]
+struct LoadingPreview {
+    camera: Camera,
+    scene: SceneParams,
+    center: Vec3,
+    radius: f32,
+}
+
 /// Moon whose renderer is being built in the background.
 struct Handover {
     receiver: Receiver<Prepared>,
@@ -127,6 +135,7 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         error: None,
         stand_in,
         handover: None,
+        loading_preview: None,
         started: Instant::now(),
         first_frame_logged: false,
     };
@@ -142,7 +151,8 @@ struct Gfx {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
-    renderer: VoxelRenderer,
+    renderer: Option<VoxelRenderer>,
+    preview: StartupPreview,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -181,6 +191,7 @@ struct App {
     /// The game is a placeholder until the first generated moon arrives.
     stand_in: bool,
     handover: Option<Handover>,
+    loading_preview: Option<LoadingPreview>,
     started: Instant,
     first_frame_logged: bool,
 }
@@ -225,11 +236,22 @@ impl Gfx {
         };
         surface.configure(&gpu.device, &config);
         log::info!("presentation mode: {:?}, render resolution: {:.0}%", config.present_mode, game.graphics.render_scale * 100.0);
+        let preview = StartupPreview::new(&gpu.device, format);
 
-        let built = Instant::now();
-        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &game.world);
-        renderer.set_world_visible(world_visible);
-        log::info!("renderer built in {:.0} ms", built.elapsed().as_secs_f32() * 1000.0);
+        let renderer = if world_visible {
+            let built = Instant::now();
+            let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
+            renderer.set_world_visible(true);
+            renderer.progressive = game.graphics.progressive;
+            renderer.raster_near = game.graphics.raster_near as f32;
+            renderer.smooth_voxels = game.graphics.smooth_voxels;
+            renderer.prepare_active_pipelines(&gpu.device);
+            log::info!("renderer built in {:.0} ms", built.elapsed().as_secs_f32() * 1000.0);
+            Some(renderer)
+        } else {
+            log::info!("deferring hidden stand-in renderer until the generated moon is ready");
+            None
+        };
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
@@ -246,6 +268,7 @@ impl Gfx {
             config,
             gpu,
             renderer,
+            preview,
             egui_ctx,
             egui_state,
             egui_renderer,
@@ -457,17 +480,29 @@ impl App {
     /// window keeps drawing the current moon until [`Self::finish_handover`] swaps the result in.
     fn begin_handover(&mut self, mut game: Game) {
         let Some(gfx) = &self.gfx else { return };
+        self.loading_preview = Some(LoadingPreview {
+            camera: game.camera(),
+            scene: game.scene_params(false),
+            center: game.world.center(),
+            radius: game.world.radius(),
+        });
         game.graphics_backend = self.game.graphics_backend;
         game.sim_budget = self.game.sim_budget;
         game.graphics = self.game.graphics;
         let device = gfx.gpu.device.clone();
         let queue = gfx.gpu.queue.clone();
         let format = gfx.config.format;
+        let graphics = game.graphics;
+        let pipeline_cache = gfx.gpu.pipeline_cache.clone();
         let (sender, receiver) = mpsc::channel();
         let spawned = std::thread::Builder::new().name("moon-handover".into()).spawn(move || {
             let prepared = background::run(|| {
                 game.start_background_simulation()?;
-                let renderer = VoxelRenderer::new(&device, &queue, format, &game.world);
+                let mut renderer = VoxelRenderer::new_cached(&device, &queue, format, &game.world, pipeline_cache);
+                renderer.progressive = graphics.progressive;
+                renderer.raster_near = graphics.raster_near as f32;
+                renderer.smooth_voxels = graphics.smooth_voxels;
+                renderer.prepare_active_pipelines(&device);
                 Ok((game, renderer))
             });
             let _ = sender.send(prepared);
@@ -501,8 +536,9 @@ impl App {
                 // These can change while the new moon is being prepared.
                 game.graphics = self.game.graphics;
                 if let Some(gfx) = &mut self.gfx {
-                    gfx.renderer = renderer;
+                    gfx.renderer = Some(renderer);
                 }
+                self.loading_preview = None;
                 // Dropping a game joins its simulation worker; keep that wait off the frame.
                 let old = std::mem::replace(&mut self.game, game);
                 std::thread::spawn(move || drop(old));
@@ -593,15 +629,6 @@ impl App {
         }
 
         let Some(gfx) = &mut self.gfx else { return };
-        gfx.renderer
-            .sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
-        if self.show_debug {
-            gfx.renderer.set_flagged_chunks(
-                &gfx.gpu.queue,
-                self.game.active_sim_chunks().iter().copied(),
-            );
-        }
-
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -614,30 +641,57 @@ impl App {
             });
         let camera = self.game.camera();
         let scene = self.game.scene_params(self.show_debug);
-        gfx.renderer.set_objects(
-            &gfx.gpu.device,
-            &gfx.gpu.queue,
-            &self.game.object_instances(),
-        );
-        gfx.renderer.render_scale = self.game.graphics.render_scale;
-        gfx.renderer.progressive = self.game.graphics.progressive;
-        gfx.renderer.shadows = self.game.graphics.shadows;
-        gfx.renderer.ray_cost = self.game.graphics.ray_cost;
-        gfx.renderer.raster_near = self.game.graphics.raster_near as f32;
-        gfx.renderer.smooth_voxels = self.game.graphics.smooth_voxels;
-        gfx.renderer.render(
-            &gfx.gpu.device,
-            &gfx.gpu.queue,
-            &mut encoder,
-            &view,
-            size,
-            &camera,
-            &scene,
-        );
+        if let Some(renderer) = gfx.renderer.as_mut() {
+            renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
+            if self.show_debug {
+                renderer.set_flagged_chunks(
+                    &gfx.gpu.queue,
+                    self.game.active_sim_chunks().iter().copied(),
+                );
+            }
+            renderer.set_objects(
+                &gfx.gpu.device,
+                &gfx.gpu.queue,
+                &self.game.object_instances(),
+            );
+            renderer.render_scale = self.game.graphics.render_scale;
+            renderer.progressive = self.game.graphics.progressive;
+            renderer.shadows = self.game.graphics.shadows;
+            renderer.ray_cost = self.game.graphics.ray_cost;
+            renderer.raster_near = self.game.graphics.raster_near as f32;
+            renderer.smooth_voxels = self.game.graphics.smooth_voxels;
+            renderer.render(
+                &gfx.gpu.device,
+                &gfx.gpu.queue,
+                &mut encoder,
+                &view,
+                size,
+                &camera,
+                &scene,
+            );
+        } else {
+            let preview = self.loading_preview.unwrap_or(LoadingPreview {
+                camera,
+                scene,
+                center: self.game.world.center(),
+                radius: self.game.world.radius(),
+            });
+            gfx.preview.render(
+                &gfx.gpu.queue,
+                &mut encoder,
+                &view,
+                size,
+                &preview.camera,
+                &preview.scene,
+                preview.center,
+                preview.radius,
+            );
+        }
 
         // UI pass.
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
-        let upload = gfx.renderer.upload_stats();
+        let upload = gfx.renderer.as_ref().map(VoxelRenderer::upload_stats).unwrap_or_default();
+        let preparing_renderer = gfx.renderer.as_ref().is_some_and(VoxelRenderer::preparing);
         let mut actions = hud::HudActions::default();
         let game = &mut self.game;
         let hud_state = &mut self.hud;
@@ -650,8 +704,14 @@ impl App {
             .iter().any(|mode| gfx.present_modes.contains(mode));
         let mut close_graphics = false;
         let generating = if !self.stand_in {
-            (worldgen.generating() || self.handover.is_some()).then(|| "Generating a new moon… [F2]".to_string())
-        } else if worldgen.generating() || self.handover.is_some() {
+            if worldgen.generating() || self.handover.is_some() {
+                Some("Generating a new moon… [F2]".to_string())
+            } else {
+                preparing_renderer.then(|| "Preparing renderer".to_string())
+            }
+        } else if let Some(handover) = &self.handover {
+            Some(format!("Preparing renderer… {:.0} s", handover.started.elapsed().as_secs_f32()))
+        } else if worldgen.generating() {
             Some(format!("Generating the moon… {:.0} s", self.started.elapsed().as_secs_f32()))
         } else {
             Some("Moon generation failed, see the generator [F2]".to_string())

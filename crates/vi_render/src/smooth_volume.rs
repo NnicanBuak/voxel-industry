@@ -73,7 +73,9 @@ pub struct SmoothVolume {
     pub origin: IVec3,
     texture: wgpu::Texture,
     initialized: bool,
-    pipeline: wgpu::ComputePipeline,
+    pipeline: Option<wgpu::ComputePipeline>,
+    pub(crate) module: wgpu::ShaderModule,
+    pub(crate) pipeline_layout: wgpu::PipelineLayout,
     updates: wgpu::Buffer,
     update_group: wgpu::BindGroup,
     pending: Vec<Update>,
@@ -164,20 +166,14 @@ impl SmoothVolume {
             bind_group_layouts: &[layout, &update_layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("smooth voxel occupancy"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("update_smooth_volume"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
         Self {
             view,
             origin: IVec3::ZERO,
             texture,
             initialized: false,
-            pipeline,
+            pipeline: None,
+            module,
+            pipeline_layout,
             updates,
             update_group,
             pending: Vec::new(),
@@ -189,11 +185,17 @@ impl SmoothVolume {
         e.width as u64 * e.height as u64 * e.depth_or_array_layers as u64 * 4 + self.updates.size()
     }
 
+    pub(crate) fn pipeline_ready(&self) -> bool { self.pipeline.is_some() }
+
+    pub(crate) fn set_pipeline(&mut self, pipeline: wgpu::ComputePipeline) {
+        self.pipeline = Some(pipeline);
+    }
+
     /// Plans this frame's texel updates. While `active` is false nothing is updated and the
     /// next activation refills the window, so the mode costs nothing when it is off.
     pub fn prepare(&mut self, queue: &wgpu::Queue, camera: Vec3, dirty: &[usize], dims: u32, active: bool) {
         self.pending.clear();
-        if !active {
+        if !active || self.pipeline.is_none() {
             self.initialized = false;
             return;
         }
@@ -237,15 +239,18 @@ impl SmoothVolume {
         }
     }
 
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup) {
-        if self.pending.is_empty() {
+    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>) {
+        if self.pending.is_empty() && timestamps.is_none() {
             return;
         }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("smooth voxel occupancy"),
-            timestamp_writes: None,
+            timestamp_writes: timestamps,
         });
-        pass.set_pipeline(&self.pipeline);
+        // Until the pipeline compiles the pass only carries timestamps; `prepare` plans nothing
+        // then and refills the whole window once it is ready.
+        let Some(pipeline) = &self.pipeline else { return };
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group, &[]);
         for (i, update) in self.pending.iter().enumerate() {
             pass.set_bind_group(1, &self.update_group, &[(i * UPDATE_STRIDE) as u32]);

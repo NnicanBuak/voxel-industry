@@ -423,7 +423,7 @@ pub fn draw(
                 }
                 if let Some(text) = generating {
                     ui.label(
-                        RichText::new(format!("World generation: {text}"))
+                        RichText::new(format!("Loading: {text}"))
                             .color(Color32::from_rgb(150, 220, 150)),
                     );
                 }
@@ -675,8 +675,24 @@ pub fn draw(
             });
     }
 
-    if grabbed {
-        // Crosshair.
+    if generating.is_some() {
+        // A small dotted spinner replaces the crosshair while a world is loading.
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("loading spinner"),
+        ));
+        let c = ctx.screen_rect().center();
+        let time = ctx.input(|input| input.time) as f32;
+        let rotation = time * 3.0;
+        for i in 0..12 {
+            let trail = i as f32 / 12.0;
+            let angle = rotation - trail * std::f32::consts::TAU;
+            let point = c + egui::vec2(angle.cos(), angle.sin()) * 9.0;
+            let alpha = (55.0 + 200.0 * (1.0 - trail)) as u8;
+            let radius = 0.9 + 0.7 * (1.0 - trail);
+            painter.circle_filled(point, radius, Color32::from_white_alpha(alpha));
+        }
+    } else if grabbed {
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("crosshair"),
