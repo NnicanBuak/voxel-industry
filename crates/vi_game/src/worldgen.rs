@@ -249,7 +249,11 @@ impl WorldGenPanel {
         let (sender, receiver) = mpsc::channel();
         let job = config.clone();
         let spawned = std::thread::Builder::new().name("world-generation".into()).spawn(move || {
-            let _ = sender.send(crate::background::run(|| Game::new(job, materials)));
+            let _ = sender.send(crate::background::run(|| -> anyhow::Result<Game> {
+                let mut game = Game::new(job, materials)?;
+                game.install_launch_site();
+                Ok(game)
+            }));
         });
         match spawned {
             Ok(_) => self.generation = Some((receiver, Instant::now(), config)),

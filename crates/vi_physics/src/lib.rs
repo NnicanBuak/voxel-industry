@@ -23,6 +23,11 @@ pub struct PlayerConfig {
     pub radius: f32,
     /// Eye height above feet, metres.
     pub eye_height: f32,
+    /// Body and eye height while crouched, metres.
+    pub crouch_height: f32,
+    pub crouch_eye_height: f32,
+    /// Walk speed factor while crouched; sprint is ignored.
+    pub crouch_speed_multiplier: f32,
     /// Eye offset ahead of the body axis, metres. Past the chest, so looking down shows only the
     /// front of the torso and the hands, never its top.
     pub eye_forward: f32,
@@ -43,6 +48,9 @@ impl Default for PlayerConfig {
             height: 1.8,
             radius: 0.35,
             eye_height: 1.74,
+            crouch_height: 1.2,
+            crouch_eye_height: 1.14,
+            crouch_speed_multiplier: 0.45,
             eye_forward: 0.20,
             fly_speed: 12.0,
             step_height: 0.55,
@@ -60,6 +68,8 @@ pub struct PlayerInput {
     pub up: f32,
     pub jump: bool,
     pub sprint: bool,
+    /// Held crouch key; takes effect on the ground and ignored in noclip.
+    pub crouch: bool,
     /// Mouse delta, radians.
     pub look: Vec2,
 }
@@ -79,6 +89,10 @@ pub struct Player {
     pub walk_phase: f32,
     /// Animation strength, from 0 at rest to 1 while moving.
     pub walk_amount: f32,
+    /// Collision body is the short one. Standing up waits for headroom.
+    crouching: bool,
+    /// Eased 0 (standing) .. 1 (crouched); drives the camera only.
+    crouch_amount: f32,
     /// Contact load waiting for a footprint stamp at the next simulation tick.
     landing_pressure_g: f32,
     landing_speed_m_s: f32,
@@ -125,6 +139,8 @@ impl Player {
             config,
             walk_phase: 0.0,
             walk_amount: 0.0,
+            crouching: false,
+            crouch_amount: 0.0,
             landing_pressure_g: 0.0,
             landing_speed_m_s: 0.0,
             foot_contact_mask: 0,
@@ -145,7 +161,21 @@ impl Player {
 
     pub fn eye(&self, world: &World) -> Vec3 {
         let forward = self.heading.normalize_or_zero();
-        self.feet + self.up(world) * (self.vox(self.config.eye_height) + self.eye_offset) + forward * self.vox(self.config.eye_forward)
+        let eye_height = self.config.eye_height + (self.config.crouch_eye_height - self.config.eye_height) * self.crouch_amount;
+        self.feet + self.up(world) * (self.vox(eye_height) + self.eye_offset) + forward * self.vox(self.config.eye_forward)
+    }
+
+    pub fn is_crouching(&self) -> bool {
+        self.crouching
+    }
+
+    /// Vertical scale of the visible body: 1 standing, down to the eye-height ratio crouched.
+    pub fn crouch_scale(&self) -> f32 {
+        1.0 + (self.config.crouch_eye_height / self.config.eye_height - 1.0) * self.crouch_amount
+    }
+
+    fn body_height_m(&self) -> f32 {
+        if self.crouching { self.config.crouch_height } else { self.config.height }
     }
 
     pub fn view_dir(&self, world: &World) -> Vec3 {
@@ -159,8 +189,12 @@ impl Player {
     }
 
     fn collider_at(&self, feet: Vec3, up: Vec3) -> OrientedCapsule {
+        self.collider_with_height(feet, up, self.body_height_m())
+    }
+
+    fn collider_with_height(&self, feet: Vec3, up: Vec3, height_m: f32) -> OrientedCapsule {
         let radius = self.vox(self.config.radius);
-        let height = self.vox(self.config.height).max(radius * 2.0);
+        let height = self.vox(height_m).max(radius * 2.0);
         OrientedCapsule {
             center: feet + up * (height * 0.5),
             axis: up,
@@ -177,14 +211,15 @@ impl Player {
         heading = heading.normalize();
         let right = heading.cross(up).normalize();
         let base_axes = [right, up, right.cross(up)];
+        let squash = self.crouch_scale();
         std::array::from_fn(|index| {
             let side = if index == 0 { -1.0 } else { 1.0 };
             OrientedBox {
                 center: feet
                     + right * (side * self.vox(0.16))
-                    + up * self.vox(0.37),
+                    + up * self.vox(0.37 * squash),
                 axes: base_axes,
-                half: Vec3::new(self.vox(0.13), self.vox(0.28), self.vox(0.14)),
+                half: Vec3::new(self.vox(0.13), self.vox(0.28 * squash), self.vox(0.14)),
             }
         })
     }
@@ -283,6 +318,8 @@ impl Player {
             self.fly(world, input, dt, heading, right, up);
             self.confine(world);
             self.eye_offset = 0.0;
+            self.crouching = false;
+            self.crouch_amount = 0.0;
             self.landing_pressure_g = 0.0;
             self.landing_speed_m_s = 0.0;
             self.foot_contact_mask = 0;
@@ -290,8 +327,21 @@ impl Player {
             return;
         }
 
+        // Crouching starts only on the ground, then holds with the key until there is headroom.
+        if input.crouch && (self.grounded || self.crouching) {
+            self.crouching = true;
+        } else if self.crouching
+            && !self.overlaps_height(world, self.feet, up, self.config.height)
+        {
+            self.crouching = false;
+        }
+        let crouch_target = if self.crouching { 1.0 } else { 0.0 };
+        self.crouch_amount += (crouch_target - self.crouch_amount) * (dt * 14.0).min(1.0);
+
         let mut speed = self.vox(self.config.walk_speed);
-        if input.sprint {
+        if self.crouching {
+            speed *= self.config.crouch_speed_multiplier;
+        } else if input.sprint {
             speed *= self.config.sprint_multiplier;
         }
         let wish = (heading * input.forward + right * input.right).normalize_or_zero() * speed;
@@ -311,7 +361,7 @@ impl Player {
         };
         v_h += (wish - v_h) * (control * dt).min(1.0);
         let mut v_up = v_up - self.vox(local_g) * dt;
-        if input.jump && self.grounded {
+        if input.jump && self.grounded && !self.crouching {
             v_up = (2.0 * self.vox(self.config.gravity) * self.vox(self.config.jump_height)).sqrt();
         }
         self.velocity = v_h + up * v_up;
@@ -547,7 +597,11 @@ impl Player {
     }
 
     fn overlaps(&self, world: &World, feet: Vec3, up: Vec3) -> bool {
-        for collider in [CollisionShape::Capsule(self.collider_at(feet, up))] {
+        self.overlaps_height(world, feet, up, self.body_height_m())
+    }
+
+    fn overlaps_height(&self, world: &World, feet: Vec3, up: Vec3, height_m: f32) -> bool {
+        for collider in [CollisionShape::Capsule(self.collider_with_height(feet, up, height_m))] {
             let bounds = collider.aabb_half();
             let center = collider.center();
             let lo = (center - bounds).floor().as_ivec3();
@@ -599,6 +653,36 @@ mod tests {
             }
         }
         (world, base.as_vec3() + Vec3::new(0.5, 3.0, -12.0))
+    }
+
+    #[test]
+    fn crouch_lowers_the_eye_on_the_ground_and_stands_up_on_release() {
+        let (world, start) = stair_world();
+        let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        for _ in 0..180 { player.update(&world, &PlayerInput::default(), 1.0 / 60.0); }
+        assert!(player.grounded);
+        let up = player.up(&world);
+        let eye_height = |player: &Player| (player.eye(&world) - player.feet).dot(up);
+        let standing = eye_height(&player);
+
+        let crouch = PlayerInput { crouch: true, ..Default::default() };
+        for _ in 0..60 { player.update(&world, &crouch, 1.0 / 60.0); }
+        assert!(player.is_crouching() && player.grounded);
+        let crouched = eye_height(&player);
+        assert!(standing - crouched > player.vox(0.5), "eye barely moved: {standing} -> {crouched}");
+
+        for _ in 0..60 { player.update(&world, &PlayerInput::default(), 1.0 / 60.0); }
+        assert!(!player.is_crouching());
+        assert!((eye_height(&player) - standing).abs() < player.vox(0.02));
+    }
+
+    #[test]
+    fn crouch_is_ignored_in_the_air() {
+        let (world, start) = stair_world();
+        let mut player = Player::new(start + Vec3::Y * 20.0, Vec3::Z, PlayerConfig::default());
+        let crouch = PlayerInput { crouch: true, ..Default::default() };
+        player.update(&world, &crouch, 1.0 / 60.0);
+        assert!(!player.grounded && !player.is_crouching());
     }
 
     #[test]

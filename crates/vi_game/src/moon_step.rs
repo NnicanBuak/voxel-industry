@@ -33,8 +33,8 @@ pub(crate) fn step_body(
     world.body_mut().tick(dt);
 }
 
-/// Mass held outside the voxel grid still belongs to the moon: hoppers and buffers, the
-/// backpack, grains that are in flight.
+/// Mass held outside the voxel grid still belongs to the moon: machine buffers, a rocket on
+/// its pad, the backpack, grains that are in flight.
 fn refresh_cargo(world: &mut World, machines: &MachineSystem, tools: &Toolbelt, position: Vec3) {
     let mut cargo = machines.cargo(world.materials());
     let kg = tools.backpack_mass_kg(world);
@@ -43,24 +43,6 @@ fn refresh_cargo(world: &mut World, machines: &MachineSystem, tools: &Toolbelt, 
     }
     cargo.extend(world.debris_cargo());
     world.body_mut().set_cargo(cargo);
-}
-
-/// Sells backpack and hopper contents; returns credits earned. The cargo leaves the moon with
-/// the angular momentum of the ground it was sold from.
-pub(crate) fn sell_cargo(world: &mut World, machines: &mut MachineSystem, tools: &mut Toolbelt, position: Vec3) -> f64 {
-    let backpack_kg = tools.backpack_mass_kg(world);
-    let backpack = tools.sell_backpack(world);
-    machines.credits += backpack;
-    let (hoppers, shipped) = machines.take_hopper_cargo(world.materials());
-    let body = world.body_mut();
-    for cargo in shipped {
-        body.ship(cargo, Vec3::ZERO);
-    }
-    if backpack_kg > 0.0 {
-        body.ship(Cargo { position, mass_kg: backpack_kg }, Vec3::ZERO);
-    }
-    refresh_cargo(world, machines, tools, position);
-    backpack + hoppers
 }
 
 /// Test aid: ships off `fraction` of the intact moon's mass without touching the voxels, taken

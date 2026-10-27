@@ -13,7 +13,7 @@ use vi_sim::{GranularSim, SimBudget, SimStats};
 use vi_world::{Chunk, Flight, RayHit, World};
 
 use crate::game::SIM_HZ;
-use crate::moon_step::{sell_cargo, ship_fraction, step_body};
+use crate::moon_step::{ship_fraction, step_body};
 use crate::tools::{ToolInput, Toolbelt};
 
 /// Covers the 20 m tool reach and the player's height, with a small activity-grid fringe.
@@ -46,9 +46,10 @@ pub struct TickRequest {
     pub foot_shapes: [OrientedBox; 2],
     pub foot_pressure: FootPressure,
     pub paused: bool,
-    pub sell: bool,
     /// Fraction of the moon's mass to ship off (debug key).
     pub ship_fraction: Option<f64>,
+    /// Launch the rocket now (debug key).
+    pub send_rocket: bool,
     pub budget: Option<SimBudget>,
 }
 
@@ -104,6 +105,9 @@ impl SimWorker {
                     if let Some(fraction) = request.ship_fraction {
                         ship_fraction(&mut world, fraction);
                     }
+                    if request.send_rocket {
+                        machines.send_rockets_off();
+                    }
                     if !request.paused {
                         if request.foot_pressure.feet != 0 {
                             sim.apply_foot_pressure(
@@ -141,11 +145,6 @@ impl SimWorker {
                             &mut generator_revision,
                             1.0 / SIM_HZ,
                         );
-                    }
-                    if request.sell {
-                        let earned =
-                            sell_cargo(&mut world, &mut machines, &mut tools, request.focus);
-                        tools.message = Some(format!("Sold for {earned:.0} credits"));
                     }
                     world.protect_simulation(sim.active_chunks());
                     world.stream_visible(&[], request.focus);
@@ -253,8 +252,8 @@ mod tests {
             ],
             foot_pressure: FootPressure::default(),
             paused,
-            sell: false,
             ship_fraction: None,
+            send_rocket: false,
             budget: None,
         }
     }
@@ -412,16 +411,18 @@ mod tests {
         let mut feeds = Vec::new();
         for line in 0..96 {
             let origin = Vec3::new(
-                world.center().x + (line % 12) as f32 * 24.0 - 132.0,
+                // Lanes far enough apart for the rockets at their ends.
+                world.center().x + (line % 12) as f32 * 36.0 - 198.0,
                 top,
-                world.center().z + (line / 12) as f32 * 110.0 - 385.0,
+                world.center().z + (line / 12) as f32 * 120.0 - 420.0,
             );
             for belt in 0..8 {
                 let p = origin + Vec3::Z * (belt as f32 * block);
                 machines.place(&mut world, Placement::new(MachineKind::Conveyor, p, Quat::IDENTITY)).unwrap();
             }
+            // The rocket's back bay faces the end of the row.
             machines.place(&mut world, Placement::new(
-                MachineKind::Hopper, origin + Vec3::Z * (8.0 * block), Quat::IDENTITY,
+                MachineKind::Rocket, origin + Vec3::Z * (9.0 * block), Quat::IDENTITY,
             )).unwrap();
             for z in -3..3 {
                 for x in -3..3 {
@@ -467,12 +468,12 @@ mod tests {
                 assert_eq!(m.stats.deferred, 0);
                 assert_eq!(s.stats.deferred_bricks, 0);
             }
-            delivered = machines.hopper_contents().values().sum::<u32>();
-            assert_eq!(machines.hopper_contents(), reference_machines.hopper_contents(),
+            delivered = machines.rocket_contents().values().sum::<u32>();
+            assert_eq!(machines.rocket_contents(), reference_machines.rocket_contents(),
                 "production rate changed on tick {tick}");
         }
         assert!(delivered > 0, "the test must actually deliver material");
-        assert_eq!(delivered, loaded, "all feed material must reach the hoppers");
+        assert_eq!(delivered, loaded, "all feed material must reach the rockets");
         assert!(moves[1] > 0, "the test must exercise falling material as well as transport");
         assert_eq!(moves[0], moves[1], "the factory must perform the same granular work");
         for index in 0..2 {
@@ -486,30 +487,6 @@ mod tests {
                 summary(&mut totals[index]), summary(&mut granular[index]), summary(&mut machine_times[index]),
                 240_000.0 / totals[index].iter().sum::<f64>(), moves[index], delivered as f64 / 8.0);
         }
-    }
-
-    #[test]
-    fn selling_in_the_worker_credits_inventory_once() {
-        let world = small_world(96);
-        let sand = world.materials().require("regolith").unwrap();
-        let price = world.materials().get(sand).price as f64;
-        let sim = GranularSim::new(&world);
-        let mut machines = MachineSystem::new(world.materials()).unwrap();
-        machines.credits = 10.0;
-        let mut tools = Toolbelt::new();
-        tools.backpack.insert(sand, 7);
-        let mut worker =
-            SimWorker::new(world.simulation_snapshot(), sim, machines, tools, 0).unwrap();
-        let mut sell = request(Vec3::ZERO, true);
-        sell.sell = true;
-        worker.submit(sell).unwrap();
-        let first = finish(&mut worker);
-        assert!(first.tools.backpack.is_empty());
-        assert_eq!(first.machines.credits, 10.0 + 7.0 * price);
-        let mut sell = request(Vec3::ZERO, true);
-        sell.sell = true;
-        worker.submit(sell).unwrap();
-        assert_eq!(finish(&mut worker).machines.credits, first.machines.credits);
     }
 
     #[test]

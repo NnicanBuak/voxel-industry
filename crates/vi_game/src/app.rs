@@ -78,6 +78,7 @@ impl KeyboardState {
             up: self.axis_age(KeyCode::Space, KeyCode::ControlLeft, now),
             jump: self.age(KeyCode::Space, now),
             sprint: self.age(KeyCode::ShiftLeft, now),
+            crouch: self.age(KeyCode::ControlLeft, now),
         }
     }
 }
@@ -396,7 +397,8 @@ impl App {
         }
         match code {
             KeyCode::KeyX => self.game.tools.tool = Tool::Empty,
-            KeyCode::Tab => {
+            // Alt+Tab belongs to the window manager.
+            KeyCode::Tab if !self.keys.contains(&KeyCode::AltLeft) && !self.keys.contains(&KeyCode::AltRight) => {
                 self.game.tools.toggle_build_menu();
                 if !self.game.tools.build_menu {
                     self.game.cancel_remove();
@@ -421,7 +423,10 @@ impl App {
             KeyCode::F11 => {
                 self.game.graphics.fullscreen = !self.game.graphics.fullscreen;
             }
-            KeyCode::KeyV => self.sell(),
+            KeyCode::KeyN => {
+                self.game.debug_send_rocket();
+                self.game.tools.message = Some("Test: the rocket launches with what it holds".into());
+            }
             KeyCode::KeyM => {
                 self.game.debug_ship_mass(0.05);
                 self.game.tools.message =
@@ -440,6 +445,8 @@ impl App {
             let sign = self.game.tilt_sign();
             let on_grid = self.game.build_plan().is_some_and(|plan| plan.grid_aligned);
             self.game.tools.adjust_build(steps, fine, sign, on_grid);
+        } else if self.game.tools.pours() && (self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight)) {
+            self.game.tools.cycle_resource(-steps);
         } else {
             self.game.tools.cycle(-steps);
         }
@@ -519,13 +526,6 @@ impl App {
         self.fps_timer = (Instant::now(), 0, self.game.completed_ticks());
     }
 
-    fn sell(&mut self) {
-        let earned = self.game.sell_all();
-        if earned > 0.0 {
-            self.game.tools.message = Some(format!("Sold for {earned:.0} credits"));
-        }
-    }
-
     fn frame(&mut self) {
         let Some(gfx) = &mut self.gfx else { return };
         if !self.focused {
@@ -577,6 +577,7 @@ impl App {
             },
             jump: self.keys.contains(&KeyCode::Space),
             sprint: self.keys.contains(&KeyCode::ShiftLeft),
+            crouch: !fly && self.keys.contains(&KeyCode::ControlLeft),
             look: self.mouse_delta * MOUSE_SENSITIVITY,
         };
         self.mouse_delta = Vec2::ZERO;
@@ -726,9 +727,6 @@ impl App {
         if !self.graphics_menu_open {
             if let Some(tool) = actions.select_tool {
                 self.game.tools.select(tool);
-            }
-            if actions.sell {
-                self.sell();
             }
             if actions.world_generator {
                 self.worldgen.open = !self.worldgen.open;

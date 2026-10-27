@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use egui::{Align2, Color32, RichText};
 use vi_core::{MaterialId, MaterialRegistry};
+use vi_machines::{RocketPhase, RocketStatus};
 use vi_render::UploadStats;
 
 use crate::game::{Game, MoonReport};
@@ -9,6 +10,15 @@ use crate::tools::Tool;
 
 const MESSAGE_SECONDS: f32 = 3.5;
 const FRAMETIME_GRAPH_MS: f32 = 50.0;
+/// Hologram over the rocket: width in metres, and limits of its on-screen width in points.
+const HOLOGRAM_WIDTH_M: f32 = 2.2;
+const HOLOGRAM_MIN_PT: f32 = 150.0;
+const HOLOGRAM_MAX_PT: f32 = 520.0;
+/// Beyond this distance the hologram is not drawn, metres.
+const HOLOGRAM_RANGE_M: f32 = 150.0;
+/// Its emitter is the antenna tip, this far under the hologram's centre, metres.
+const HOLOGRAM_EMITTER_BELOW_M: f32 = 0.9;
+const HOLO: (u8, u8, u8) = (90, 230, 255);
 
 /// UI-only state.
 pub struct HudState {
@@ -17,12 +27,13 @@ pub struct HudState {
     pub tps: f32,
     pub show_help: bool,
     message: Option<(String, f32)>,
+    /// Rocket flights seen so far; a new one announces the payment.
+    rocket_flights: Option<u32>,
 }
 
 /// Actions requested by clicking HUD widgets.
 #[derive(Default)]
 pub struct HudActions {
-    pub sell: bool,
     pub select_tool: Option<Tool>,
     /// Toggle the world generator panel.
     pub world_generator: bool,
@@ -35,6 +46,7 @@ impl HudState {
             tps: 0.0,
             show_help: true,
             message: None,
+            rocket_flights: None,
         }
     }
 
@@ -53,6 +65,7 @@ fn cargo_list(
     ui: &mut egui::Ui,
     materials: &MaterialRegistry,
     items: &BTreeMap<MaterialId, u32>,
+    selected: Option<MaterialId>,
 ) -> f64 {
     let mut total = 0.0;
     if items.is_empty() {
@@ -64,7 +77,12 @@ fn cargo_list(
         total += value;
         ui.horizontal(|ui| {
             swatch(ui, mat.color);
-            ui.label(format!("{} ×{n}", mat.display_name));
+            let text = format!("{} ×{n}", mat.display_name);
+            if selected == Some(m) {
+                ui.label(RichText::new(format!("▶ {text}")).strong().color(Color32::from_rgb(255, 214, 64)));
+            } else {
+                ui.label(text);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(format!("{value:.0} cr")).weak());
             });
@@ -74,6 +92,112 @@ fn cargo_list(
 }
 
 /// Gravity, mass and spin of the moon; gets loud as the moon dies.
+/// Rocket line of the cargo panel.
+fn rocket_panel(ui: &mut egui::Ui, rocket: &RocketStatus) {
+    let text = match rocket.phase {
+        RocketPhase::Loading => format!("Rocket: {:.0} / {:.0} kg", rocket.loaded_kg, rocket.quota_kg),
+        RocketPhase::Closing => "Rocket: quota loaded, closing bays".to_string(),
+        RocketPhase::Countdown => format!("Rocket: lift-off in {:.0} s", rocket.seconds_left.ceil()),
+        RocketPhase::Flight => format!("Rocket away: back in {:.0} s", rocket.seconds_left.ceil()),
+        RocketPhase::Opening => "Rocket: landed, opening bays".to_string(),
+    };
+    ui.label(RichText::new(text).strong());
+    if matches!(rocket.phase, RocketPhase::Loading | RocketPhase::Closing) {
+        let fill = (rocket.loaded_kg / rocket.quota_kg.max(1.0)).clamp(0.0, 1.0) as f32;
+        ui.add(egui::ProgressBar::new(fill).text(format!("worth {:.0} cr", rocket.value)));
+    }
+}
+
+/// Screen point (points) of a world point and its distance along the view, metres; `None`
+/// behind the camera.
+fn project(ctx: &egui::Context, camera: &vi_render::Camera, p: glam::Vec3) -> Option<(egui::Pos2, f32)> {
+    let screen = ctx.screen_rect();
+    let forward = camera.forward.normalize();
+    let right = forward.cross(camera.up).normalize();
+    let up = right.cross(forward);
+    let d = p - camera.position;
+    let depth = d.dot(forward);
+    if depth <= 1.0 {
+        return None;
+    }
+    let tan = (camera.fov_y * 0.5).tan();
+    let aspect = screen.width() / screen.height().max(1.0);
+    let x = d.dot(right) / (depth * tan * aspect);
+    let y = d.dot(up) / (depth * tan);
+    let pos = screen.center() + egui::vec2(x * screen.width() * 0.5, -y * screen.height() * 0.5);
+    Some((pos, depth * vi_core::units::WORLD_VOXEL_SIZE_M))
+}
+
+/// Billboard over the rocket with the quota, always facing the camera. It fades out when the
+/// bays shut and is hidden behind terrain.
+fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
+    if rocket.hologram <= 0.01 {
+        return;
+    }
+    let camera = game.camera();
+    let Some((center, distance_m)) = project(ctx, &camera, rocket.hologram_at) else { return };
+    if distance_m > HOLOGRAM_RANGE_M {
+        return;
+    }
+    let to = rocket.hologram_at - camera.position;
+    if let Some(hit) = vi_world::raycast(&game.world, camera.position, to.normalize(), to.length()) {
+        if hit.distance < to.length() - 4.0 {
+            return;
+        }
+    }
+    let screen = ctx.screen_rect();
+    let points_per_m = screen.height() / (2.0 * (camera.fov_y * 0.5).tan() * distance_m);
+    let width = (HOLOGRAM_WIDTH_M * points_per_m).clamp(HOLOGRAM_MIN_PT, HOLOGRAM_MAX_PT);
+    let k = width / 260.0;
+    let rect = egui::Rect::from_center_size(center, egui::vec2(width, 112.0 * k));
+    let a = rocket.hologram;
+    let holo = |alpha: f32| Color32::from_rgba_unmultiplied(HOLO.0, HOLO.1, HOLO.2, (alpha * a * 255.0) as u8);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("rocket_hologram")));
+
+    // Projection cone from the antenna tip.
+    let emitter = rocket.hologram_at - rocket.up * (HOLOGRAM_EMITTER_BELOW_M / vi_core::units::WORLD_VOXEL_SIZE_M);
+    if let Some((tip, _)) = project(ctx, &camera, emitter) {
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, rect.right_bottom(), rect.left_bottom()],
+            holo(0.08),
+            egui::Stroke::NONE,
+        ));
+    }
+    painter.rect(rect, 6.0 * k, holo(0.16), egui::Stroke::new(1.5 * k.max(0.7), holo(0.85)), egui::StrokeKind::Inside);
+    // Scan lines.
+    let mut y = rect.top() + 3.0 * k;
+    while y < rect.bottom() {
+        painter.line_segment([egui::pos2(rect.left() + 2.0, y), egui::pos2(rect.right() - 2.0, y)], egui::Stroke::new(1.0, holo(0.06)));
+        y += 4.0 * k.max(0.75);
+    }
+    let text = |pos: egui::Pos2, s: String, size: f32, alpha: f32| {
+        painter.text(pos, Align2::CENTER_CENTER, s, egui::FontId::proportional(size * k), holo(alpha));
+    };
+    text(egui::pos2(center.x, rect.top() + 16.0 * k), "CARGO QUOTA".into(), 13.0, 0.8);
+    let label = match rocket.phase {
+        RocketPhase::Opening => format!("NEW: {:.0} kg", rocket.quota_kg),
+        _ => format!("{:.0} / {:.0} kg", rocket.loaded_kg, rocket.quota_kg),
+    };
+    text(egui::pos2(center.x, rect.top() + 42.0 * k), label, 24.0, 1.0);
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 16.0 * k, rect.top() + 64.0 * k),
+        egui::vec2(width - 32.0 * k, 12.0 * k),
+    );
+    let fill = (rocket.loaded_kg / rocket.quota_kg.max(1.0)).clamp(0.0, 1.0) as f32;
+    painter.rect_stroke(bar, 2.0 * k, egui::Stroke::new(1.0, holo(0.8)), egui::StrokeKind::Inside);
+    painter.rect_filled(
+        egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fill, bar.height())),
+        2.0 * k,
+        holo(0.55),
+    );
+    text(
+        egui::pos2(center.x, rect.top() + 94.0 * k),
+        format!("worth {:.0} cr   ·   flight {}", rocket.value, rocket.flights + 1),
+        12.0,
+        0.75,
+    );
+}
+
 fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
     let weak = moon.gravity_fraction < 0.5;
     let gravity = format!(
@@ -358,20 +482,18 @@ pub fn draw(
                 game.tools.backpack_total(),
                 game.tools.backpack_capacity()
             ));
-            let backpack = cargo_list(ui, &materials, &game.tools.backpack);
-            ui.separator();
-            ui.label(format!(
-                "Hoppers ({} machines built)",
-                game.machines.count()
-            ));
-            let hoppers = cargo_list(ui, &materials, &game.machines.hopper_contents());
-            ui.separator();
-            let label = format!("Sell all  +{:.0} cr  [V]", backpack + hoppers);
-            if ui
-                .add_enabled(backpack + hoppers > 0.0, egui::Button::new(label))
-                .clicked()
-            {
-                actions.sell = true;
+            cargo_list(
+                ui,
+                &materials,
+                &game.tools.backpack,
+                if game.tools.pours() { game.tools.selected_material() } else { None },
+            );
+            if let Some(rocket) = game.machines.rocket() {
+                ui.separator();
+                rocket_panel(ui, &rocket);
+                if rocket.phase == RocketPhase::Loading || rocket.phase == RocketPhase::Closing {
+                    cargo_list(ui, &materials, &game.machines.rocket_contents(), None);
+                }
             }
         });
 
@@ -391,8 +513,13 @@ pub fn draw(
             let hint = match game.tools.tool {
                 Tool::Empty => "Hands are empty: press a slot key to take a tool".to_string(),
                 Tool::HandDrill => "LMB: break rock into rubble".to_string(),
+                Tool::Hammer => "Hold LMB: dig rock slowly (slower than the hand drill)".to_string(),
+                Tool::Shovel => format!(
+                    "Hold LMB: scoop loose matter   Hold RMB: pour the selected resource   Shift+wheel: choose resource   {:.0}% full",
+                    game.tools.backpack_fill() * 100.0
+                ),
                 Tool::Vacuum => format!(
-                    "Hold LMB: suck loose matter   Hold RMB: blow the backpack out   {:.0}% full",
+                    "Hold LMB: suck loose matter   Hold RMB: blow out the selected resource   Shift+wheel: choose resource   {:.0}% full",
                     game.tools.backpack_fill() * 100.0
                 ),
                 Tool::Asteroid => format!("ЛКМ: запустить астероид — энергия удара ×10 динамита; в полёте: {}", game.tools.asteroids.len()),
@@ -472,6 +599,20 @@ pub fn draw(
         }
     }
 
+    if let Some(rocket) = game.machines.rocket() {
+        if hud.rocket_flights.is_some_and(|seen| rocket.flights > seen) {
+            hud.notify(
+                format!(
+                    "Rocket is back: +{:.0} cr for the cargo. Next quota {:.0} kg",
+                    rocket.last_payment, rocket.quota_kg
+                ),
+                game.time,
+            );
+        }
+        hud.rocket_flights = Some(rocket.flights);
+        rocket_hologram(ctx, game, &rocket);
+    }
+
     // The app clears the message after each frame, so any message here is a new event.
     if let Some(text) = game.tools.message.clone() {
         hud.notify(text, game.time);
@@ -500,10 +641,10 @@ pub fn draw(
                     "WASD move, Space jump, Shift sprint",
                     "Build menu (Tab): hold F + release removes buildings in the red zone   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
                     "Tab: tools / build menu   Wheel or 1-9: switch slot   Ctrl+wheel: elevator height / roll",
-                    "Vacuum: LMB suck, RMB blow out   Dynamite: LMB throw   4: астероид (ЛКМ)",
+                    "Vacuum/Shovel: LMB suck, RMB blow out, Shift+wheel picks the resource   Hammer: LMB dig   Dynamite: LMB throw   6: астероид (ЛКМ)",
                     "Build rotation: arrows, Q/E yaw, Shift+Q/E pitch, Ctrl+wheel roll (Shift+arrows: fine; 90° beside a grid), G reset",
-                    "V: sell all   P: pause sim",
-                    "M: test, ship 5% of the moon's mass",
+                    "Rocket: fill its bays by belt or by blowing sand in; it flies the quota off and pays on return   P: pause sim",
+                    "M: test, ship 5% of the moon's mass   N: test, launch the rocket now",
                     "F3: toggle debug menu and active sim chunks   H: hide help",
                     "Graphics settings: Esc   F1: show/hide body and arms   F11: fullscreen",
                 ] {

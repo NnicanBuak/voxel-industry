@@ -183,7 +183,7 @@ mod tests {
     fn aiming_beside_a_distant_rotated_block_joins_its_grid() {
         let (mut world, mut machines, origin) = scene();
         let rotation = Quat::from_rotation_y(0.37) * Quat::from_rotation_z(0.2);
-        machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, rotation)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, rotation)).unwrap();
         let expected = origin + rotation * Vec3::X * vox(BLOCK_M);
         let center = expected + rotation * Vec3::Y * vox(BLOCK_M * 0.5);
         let look = rotation * Vec3::Z;
@@ -204,7 +204,7 @@ mod tests {
     fn turns_beside_a_grid_are_right_angles_about_the_block_centre() {
         let (mut world, mut machines, origin) = scene();
         let rotation = Quat::from_rotation_y(0.37);
-        machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, rotation)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, rotation)).unwrap();
         let slot = origin + rotation * Vec3::X * vox(BLOCK_M);
         let center = slot + rotation * Vec3::Y * vox(BLOCK_M * 0.5);
         let look = rotation * Vec3::Z;
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn foreground_surface_hides_grid_and_out_of_reach_blocks_stay_free() {
         let (mut world, mut machines, origin) = scene();
-        machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, Quat::IDENTITY)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, Quat::IDENTITY)).unwrap();
         let center = origin + Vec3::new(vox(BLOCK_M), vox(BLOCK_M * 0.5), 0.0);
         let eye = center - Vec3::Z * vox(6.0);
         let point = eye + Vec3::Z * vox(2.0);
@@ -258,12 +258,12 @@ mod tests {
     fn preview_and_click_place_the_same_snapped_block() {
         let (mut world, mut machines, origin) = scene();
         let rotation = Quat::from_rotation_y(0.37) * Quat::from_rotation_z(0.2);
-        machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, rotation)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, rotation)).unwrap();
         let center = origin + rotation * Vec3::new(vox(BLOCK_M), vox(BLOCK_M * 0.5), 0.0);
         let look = rotation * Vec3::Z;
         let eye = center - look * vox(6.0);
         let mut tools = Toolbelt::new();
-        tools.tool = Tool::Build(MachineKind::Hopper);
+        tools.tool = Tool::Build(MachineKind::GravityGenerator);
         let preview = tools.build_line(&world, &machines, None, eye, look).unwrap();
         let expected = machines.line_bounds(&preview);
         assert_eq!(preview.count, 1);
@@ -284,7 +284,7 @@ mod tests {
     fn a_row_started_freely_can_align_to_an_existing_grid_during_the_drag() {
         let (mut world, mut machines, origin) = scene();
         let rotation = Quat::from_rotation_y(0.43) * Quat::from_rotation_z(0.2);
-        machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, rotation)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, rotation)).unwrap();
         let target = origin + rotation * Vec3::X * vox(BLOCK_M);
         let free_center = target + rotation * Vec3::new(vox(5.18 * BLOCK_M), vox(0.69 * BLOCK_M), vox(0.23 * BLOCK_M));
         let free_eye = free_center + Vec3::Y * vox(AIR_BUILD_M);
@@ -375,10 +375,10 @@ mod tests {
     #[test]
     fn a_surface_in_front_hides_row_alignment_and_right_click_cancels_it() {
         let (mut world, mut machines, origin) = scene();
-        machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, Quat::IDENTITY)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, Quat::IDENTITY)).unwrap();
         let target = origin + Vec3::X * vox(BLOCK_M);
         let start = LineStart {
-            kind: MachineKind::Hopper,
+            kind: MachineKind::GravityGenerator,
             origin: target + Vec3::new(vox(4.2 * BLOCK_M), 0.0, vox(0.2 * BLOCK_M)),
             rotation: Quat::from_rotation_y(0.3),
         };

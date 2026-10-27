@@ -4,15 +4,15 @@ use anyhow::Result;
 use glam::{Vec2, Vec3};
 use vi_core::config::WorldConfig;
 use vi_core::{FootPressure, MaterialRegistry};
-use vi_machines::{MachineBudget, MachineSystem};
+use vi_machines::{basis_rotation, MachineBudget, MachineSystem};
 use vi_physics::{Player, PlayerConfig, PlayerInput};
 use vi_render::{Camera, GraphicsBackend, ObjectInstance, PreviewBox, SceneParams};
 use vi_sim::{GranularSim, SimBudget};
 use vi_world::{raycast, raycast_where, RayHit, World};
 
-use crate::moon_step::{sell_cargo, ship_fraction, step_body};
+use crate::moon_step::{ship_fraction, step_body};
 use crate::player_model::{ModelPose, PlayerModel};
-use crate::scene::{SkyLayout, Spawn};
+use crate::scene::{top_solid_radius, SkyLayout, Spawn};
 use crate::sim_worker::{configure_simulation_area, SimWorker, TickRequest};
 use crate::tool_model::{HeldTool, ToolPalette};
 use crate::tools::{Tool, ToolInput, Toolbelt};
@@ -23,6 +23,13 @@ pub const SIM_HZ: f32 = 30.0;
 pub const PHYSICS_HZ: f32 = 60.0;
 /// Tool reach, metres.
 pub const REACH_M: f32 = 20.0;
+/// The rocket stands this far north of the spawn point, metres; the player starts
+/// [`PLAYER_BEHIND_M`] south of the spawn point, on the pad. Scenarios build 9 m north of it,
+/// beyond the pad.
+const LAUNCH_SITE_AHEAD_M: f32 = 1.5;
+const PLAYER_BEHIND_M: f32 = 2.1;
+/// View pitch at the launch site, radians (positive looks up).
+const SPAWN_PITCH_RAD: f32 = 0.28;
 const MAX_SIM_TICKS_PER_FRAME: u32 = 3;
 const MAX_PHYSICS_STEPS_PER_FRAME: u32 = 6;
 
@@ -59,18 +66,19 @@ pub struct MovementTiming {
     pub up: f32,
     pub jump: f32,
     pub sprint: f32,
+    pub crouch: f32,
 }
 
 impl Default for MovementTiming {
     fn default() -> Self {
         Self { forward: f32::INFINITY, right: f32::INFINITY, up: f32::INFINITY,
-            jump: f32::INFINITY, sprint: f32::INFINITY }
+            jump: f32::INFINITY, sprint: f32::INFINITY, crouch: f32::INFINITY }
     }
 }
 
 impl MovementTiming {
-    fn changes(self) -> [f32; 5] {
-        [self.forward, self.right, self.up, self.jump, self.sprint]
+    fn changes(self) -> [f32; 6] {
+        [self.forward, self.right, self.up, self.jump, self.sprint, self.crouch]
     }
 
     fn at(self, mut input: PlayerInput, seconds_ago: f32) -> PlayerInput {
@@ -79,6 +87,7 @@ impl MovementTiming {
         if self.up < seconds_ago { input.up = 0.0; }
         if self.jump < seconds_ago { input.jump = false; }
         if self.sprint < seconds_ago { input.sprint = false; }
+        if self.crouch < seconds_ago { input.crouch = false; }
         input
     }
 }
@@ -262,9 +271,10 @@ pub struct Game {
     background_grains: usize,
     /// Fraction of the moon's mass to ship off on the next worker tick (debug key).
     debug_ship_pending: Option<f64>,
+    /// The rocket is to launch on the next worker tick (debug key).
+    debug_send_rocket: bool,
     pub background_tick_ms: f32,
     pub background_ticks: u64,
-    sell_pending: bool,
 }
 
 impl Game {
@@ -320,9 +330,9 @@ impl Game {
             background_active: Vec::new(),
             background_grains: 0,
             debug_ship_pending: None,
+            debug_send_rocket: false,
             background_tick_ms: 0.0,
             background_ticks: 0,
-            sell_pending: false,
         })
     }
 
@@ -456,8 +466,8 @@ impl Game {
                         self.player.pending_foot_pressure()
                     },
                     paused: self.paused,
-                    sell: self.sell_pending,
                     ship_fraction: self.debug_ship_pending.take(),
+                    send_rocket: std::mem::take(&mut self.debug_send_rocket),
                     budget: self.sim_budget,
                 };
                 worker.submit(request)?;
@@ -467,7 +477,6 @@ impl Game {
                 self.primary_latched = false;
                 self.secondary_latched = false;
                 self.remove_latched = None;
-                self.sell_pending = false;
                 self.sim_acc -= sim_dt;
             }
             // Keep a single pending tick; a slow worker cannot create a catch-up queue.
@@ -632,6 +641,15 @@ impl Game {
         }
     }
 
+    /// Test aid: the rocket launches now with whatever it holds.
+    pub fn debug_send_rocket(&mut self) {
+        if self.worker.is_some() {
+            self.debug_send_rocket = true;
+        } else {
+            self.machines.send_rockets_off();
+        }
+    }
+
     /// Earth, the sun and their directions as the spinning moon sees them now.
     pub fn sky(&self) -> SkyLayout {
         let (earth_dir, sun_dir) = self.world.body().sky_directions();
@@ -774,28 +792,41 @@ impl Game {
                 fill: self.tools.backpack_fill(),
                 working: self.arm_work > 0.5,
                 time: self.time,
+                swing: self.tools.swing_phase(self.tick_alpha()),
             };
             let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
             self.player_model.append(&mut objects, &self.player, &self.world, pose);
+        }
+        let eye = self.player.eye(&self.world);
+        let look = self.player.view_dir(&self.world);
+        if let Some((center, normal, radius)) = self.tools.dig_marker(&self.world, self.target.as_ref(), eye, look) {
+            self.tool_palette.append_dig_marker(&mut objects, center, normal, radius);
         }
         self.tool_palette.append_dynamite(&mut objects, &self.tools.dynamites);
         self.tool_palette.append_asteroids(&mut objects, &self.tools.asteroids);
         objects
     }
 
-    /// Sells backpack and hopper contents; returns credits earned. The cargo leaves the moon
-    /// with the angular momentum of the ground it was sold from.
-    pub fn sell_all(&mut self) -> f64 {
-        if self.worker.is_some() {
-            self.sell_pending = true;
-            return 0.0;
+    /// Lays the launch pad with the cargo rocket just ahead of the spawn point and stands the
+    /// player on the pad, facing the rocket. Call before the background simulation starts.
+    pub fn install_launch_site(&mut self) {
+        let m = |metres: f32| metres / vi_core::units::WORLD_VOXEL_SIZE_M;
+        let north = self.spawn.frame.north;
+        let ahead = self.spawn.feet + north * m(LAUNCH_SITE_AHEAD_M);
+        let dir = (ahead - self.world.center()).normalize();
+        let origin = self.world.center() + dir * top_solid_radius(&self.world, dir);
+        let up = self.world.up_at(origin);
+        // A bay faces the player.
+        let rotation = basis_rotation(up, -north);
+        match self.machines.place_launch_site(&mut self.world, origin, rotation) {
+            Ok(_) => {
+                let feet = origin + rotation * glam::Vec3::Z * m(LAUNCH_SITE_AHEAD_M + PLAYER_BEHIND_M) + up * m(0.05);
+                self.player = Player::new(feet, north, self.player.config);
+                // Look up enough to see the hologram over the rocket.
+                self.player.pitch = SPAWN_PITCH_RAD;
+            }
+            Err(e) => log::warn!("no room for the launch site: {e:?}"),
         }
-        sell_cargo(
-            &mut self.world,
-            &mut self.machines,
-            &mut self.tools,
-            self.player.feet,
-        )
     }
 
     /// Depth below the local surface in metres (negative above ground).
@@ -844,13 +875,14 @@ impl Game {
     pub fn scene_params_for_camera(&self, show_active: bool, camera: &Camera) -> SceneParams {
         let sky = self.sky();
         let build = matches!(self.tools.tool, Tool::Build(_));
+        let dig_area = self.tools.dig_radius(self.target.as_ref()).is_some();
         SceneParams {
             sun_dir: sky.sun_dir,
             sun_intensity: 1.2,
             sun_visibility: self.sun_visibility(camera.position),
             earth_dir: sky.earth_dir,
             earth_radius: sky.earth_radius,
-            highlight: if build || self.remove_zone.is_some() {
+            highlight: if build || dig_area || self.remove_zone.is_some() {
                 None
             } else {
                 self.target.map(|h| h.cell)

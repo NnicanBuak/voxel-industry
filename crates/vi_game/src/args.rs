@@ -22,6 +22,8 @@ pub enum View {
 pub struct Args {
     /// Render one frame offscreen to this PNG and exit.
     pub screenshot: Option<PathBuf>,
+    /// Draw the in-game HUD (panels, rocket hologram) over the capture.
+    pub hud: bool,
     pub view: View,
     pub size: (u32, u32),
     /// Heading for `--view ground`, degrees clockwise from north.
@@ -38,7 +40,8 @@ pub struct Args {
     pub radius: Option<u32>,
     /// Simulation ticks to run before a capture.
     pub ticks: u32,
-    /// Scripted setup before a capture: `explode`, `dig`, `chain`, `pit`, `factory`, `visual`, `dismantle`.
+    /// Scripted setup before a capture: `explode`, `dig`, `chain`, `pit`, `factory`, `visual`, `dismantle`,
+    /// `rocket`, `launch`.
     pub scenario: Option<String>,
     /// Print simulation timings for the scenario and exit.
     pub bench_sim: bool,
@@ -67,7 +70,7 @@ pub struct Args {
     pub raster_near: Option<u32>,
 }
 
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--progressive 1|2|4] [--ray-cost] [--shadows soft|hard|off] [--raster-near VOXELS (0 = off)]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--progressive 1|2|4] [--ray-cost] [--shadows soft|hard|off] [--raster-near VOXELS (0 = off)]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -83,6 +86,7 @@ impl Args {
     pub fn parse() -> Result<Self> {
         let mut args = Self {
             screenshot: None,
+            hud: false,
             view: View::Surface,
             size: (1600, 900),
             yaw: 0.0,
@@ -136,6 +140,7 @@ impl Args {
                 "--ticks" => args.ticks = value()?.parse()?,
                 "--scenario" => args.scenario = Some(value()?),
                 "--bench-sim" => args.bench_sim = true,
+                "--hud" => args.hud = true,
                 "--bench-frames" => args.bench_frames = value()?.parse()?,
                 "--bench-render" => args.bench_render = value()?.parse()?,
                 "--backend" => args.backend = value()?.parse()?,

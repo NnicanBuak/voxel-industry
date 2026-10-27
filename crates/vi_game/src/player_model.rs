@@ -12,7 +12,8 @@ use vi_physics::Player;
 use vi_render::ObjectInstance;
 use vi_world::World;
 
-use crate::tool_model::{Basis, HeldTool, ToolPalette};
+use crate::tool_model::{swing_pose, Basis, HeldTool, ToolPalette};
+use crate::tools::Tool;
 
 /// Edge of the seam grid drawn on suit faces, voxels (10 cm), which gives the voxel-art look.
 const SEAM: f32 = 4.0;
@@ -57,12 +58,19 @@ struct Frame {
     right: Vec3,
     up: Vec3,
     forward: Vec3,
+    /// Vertical scale of the body, 1 standing; below 1 while crouched.
+    squash: f32,
 }
 
 impl Frame {
     /// Local metres (x right, y up, z forward) to world voxels.
     fn point(&self, p: Vec3) -> Vec3 {
-        self.origin + (self.right * p.x + self.up * p.y + self.forward * p.z) * VPM
+        self.origin + (self.right * p.x + self.up * p.y * self.squash + self.forward * p.z) * VPM
+    }
+
+    /// Distance in metres between two local points after squashing.
+    fn length(&self, a: Vec3, b: Vec3) -> f32 {
+        (self.point(a) - self.point(b)).length() / VPM
     }
 
     fn rotation(&self) -> Quat {
@@ -93,12 +101,13 @@ impl PlayerModel {
             forward = up.any_orthonormal_vector();
         }
         let forward = forward.normalize();
-        let frame = Frame { origin: player.feet, right: forward.cross(up).normalize(), up, forward };
+        let frame = Frame { origin: player.feet, right: forward.cross(up).normalize(), up, forward, squash: player.crouch_scale() };
         self.torso(out, &frame);
         self.arms(out, &frame, player, pose);
-        for shape in &player.collision_shapes(world)[1..] {
+        // Shapes 1..3 are the legs, 3..5 the boots.
+        for (index, shape) in player.collision_shapes(world)[1..].iter().enumerate() {
             if let CollisionShape::Box(shape) = shape {
-                self.limb(out, shape);
+                self.limb(out, shape, index < 2);
             }
         }
     }
@@ -117,7 +126,7 @@ impl PlayerModel {
             });
         };
         // Pelvis, vertical; its front lines up with the bottom of the chest slope.
-        put(Vec3::new(0.0, 0.745, 0.075), Vec3::new(0.25, 0.065, 0.19), self.suit, SEAM);
+        put(Vec3::new(0.0, 0.745, 0.075), Vec3::new(0.25, 0.065 * f.squash, 0.19), self.suit, SEAM);
         let mut slab = |t: (f32, f32), half_x: f32, thickness: f32, lift: f32, x: f32, material: u32, block: f32| {
             let (top, bottom) = (CHEST_TOP, CHEST_BOTTOM);
             let (from, to) = (top.lerp(bottom, t.0), top.lerp(bottom, t.1));
@@ -126,7 +135,7 @@ impl PlayerModel {
             out.push(ObjectInstance {
                 center: f.point(center).to_array(),
                 block,
-                half_extents: Vec3::new(half_x * VPM, (to - from).length() * 0.5 * VPM, thickness * VPM).to_array(),
+                half_extents: Vec3::new(half_x * VPM, f.length(to, from) * 0.5 * VPM, thickness * VPM).to_array(),
                 material,
                 rotation: segment_rotation(f, top, bottom).to_array(),
             });
@@ -148,27 +157,35 @@ impl PlayerModel {
         let stride = player.walk_phase.sin() * player.walk_amount;
         let bob = (player.walk_phase * 2.0).sin() * player.walk_amount;
         let breathe = (pose.time * 1.7).sin() * 0.004;
-        let shake = (pose.time * 52.0).sin() * 0.006 * pose.work;
-        let reach = 0.10 * pose.work;
+        // Hammer and shovel work in slow swings: no drill shake, the swing moves the hand instead.
+        let swings = pose.held.is_some_and(|h| matches!(h.tool, Tool::Hammer | Tool::Shovel));
+        let work = if swings { 0.0 } else { pose.work };
+        let hand = pose.held.and_then(|h| h.swing.map(|phase| swing_pose(h.tool, phase))).unwrap_or_default();
+        let shake = (pose.time * 52.0).sin() * 0.006 * work;
+        let reach = 0.10 * work + hand.reach;
         let (sin, cos) = player.pitch.sin_cos();
         let up = f.up * cos - f.forward * sin;
         let forward = f.forward * cos + f.up * sin;
         for side in [-1.0_f32, 1.0] {
             // Opposite arms swing opposite ways; the left arm follows the right leg.
             let swing = stride * side * 0.05;
-            let shoulder = Vec3::new(side * 0.33, 1.34, 0.04);
+            // The arm frame is not squashed: its points are squashed with the body here instead.
+            let squash = f.squash;
+            let shoulder = Vec3::new(side * 0.33, 1.34 * squash, 0.04);
             // Keep the shoulder fixed while rotating the entire arm and held tool.
             let arm_frame = Frame {
-                origin: f.point(shoulder) - (f.right * shoulder.x + up * shoulder.y + forward * shoulder.z) * VPM,
+                origin: f.point(Vec3::new(side * 0.33, 1.34, 0.04))
+                    - (f.right * shoulder.x + up * shoulder.y + forward * shoulder.z) * VPM,
                 right: f.right,
                 up,
                 forward,
+                squash: 1.0,
             };
             let f = &arm_frame;
-            let elbow = Vec3::new(side * 0.31, 1.05 + breathe + bob * 0.006, 0.24 - swing * 0.4 + reach * 0.3);
+            let elbow = Vec3::new(side * 0.31, 1.05 * squash + breathe + bob * 0.006, 0.24 - swing * 0.4 + reach * 0.3);
             let wrist = Vec3::new(
                 side * 0.25,
-                1.24 + breathe + bob * 0.012 + 0.04 * pose.work + shake,
+                1.24 * squash + breathe + bob * 0.012 + 0.04 * work + shake + hand.lift,
                 0.60 + swing + reach,
             );
             let hand = wrist + (wrist - elbow).normalize() * 0.075;
@@ -233,14 +250,14 @@ impl PlayerModel {
         out.push(ObjectInstance {
             center: f.point((from + to) * 0.5).to_array(),
             block: if material == self.suit { SEAM } else { NO_SEAM },
-            half_extents: Vec3::new(half * VPM, (to - from).length() * 0.5 * VPM, half * VPM).to_array(),
+            half_extents: Vec3::new(half * VPM, f.length(to, from) * 0.5 * VPM, half * VPM).to_array(),
             material,
             rotation: segment_rotation(f, from, to).to_array(),
         });
     }
 
     /// Leg or boot built on one collision box: the box itself sets position, tilt and size.
-    fn limb(&self, out: &mut Vec<ObjectInstance>, shape: &OrientedBox) {
+    fn limb(&self, out: &mut Vec<ObjectInstance>, shape: &OrientedBox, is_leg: bool) {
         let rot = Quat::from_mat3(&Mat3::from_cols(shape.axes[0], shape.axes[1], shape.axes[2]));
         let half = shape.half / VPM;
         let mut put = |center: Vec3, size: Vec3, material: u32, block: f32| {
@@ -253,11 +270,12 @@ impl PlayerModel {
                 rotation: rot.to_array(),
             });
         };
-        if half.y > 0.2 {
-            // Leg: thigh, knee band, shin. Local +z is backwards.
-            put(Vec3::new(0.0, 0.14, 0.0), Vec3::new(half.x, 0.14, half.z), self.suit, SEAM);
-            put(Vec3::new(0.0, 0.0, 0.0), Vec3::new(half.x + 0.008, 0.03, half.z + 0.008), self.trim, NO_SEAM);
-            put(Vec3::new(0.0, -0.155, 0.0), Vec3::new(half.x - 0.015, 0.125, half.z - 0.015), self.suit, SEAM);
+        if is_leg {
+            // Leg: thigh, knee band, shin. Local +z is backwards. Squashes with the crouch.
+            let k = half.y / 0.28;
+            put(Vec3::new(0.0, 0.14 * k, 0.0), Vec3::new(half.x, 0.14 * k, half.z), self.suit, SEAM);
+            put(Vec3::new(0.0, 0.0, 0.0), Vec3::new(half.x + 0.008, 0.03 * k, half.z + 0.008), self.trim, NO_SEAM);
+            put(Vec3::new(0.0, -0.155 * k, 0.0), Vec3::new(half.x - 0.015, 0.125 * k, half.z - 0.015), self.suit, SEAM);
         } else {
             // Boot: sole, upper, ankle band and a red toe stripe.
             put(Vec3::new(0.0, -half.y + 0.02, 0.0), Vec3::new(half.x, 0.02, half.z), self.sole, NO_SEAM);
@@ -277,7 +295,7 @@ fn segment_rotation(f: &Frame, a: Vec3, b: Vec3) -> Quat {
 
 #[cfg(test)]
 mod tests {
-    use vi_physics::PlayerConfig;
+    use vi_physics::{PlayerConfig, PlayerInput};
     use vi_world::test_util::small_world;
 
     use super::*;
@@ -294,6 +312,7 @@ mod tests {
             right: rotation * Vec3::X,
             up: rotation * Vec3::Y,
             forward: rotation * Vec3::NEG_Z,
+            squash: 1.0,
         };
         for work in [0.0, 1.0] {
             player.walk_phase = 1.2;
@@ -301,7 +320,7 @@ mod tests {
             let pose = ModelPose {
                 time: 0.8,
                 work,
-                held: Some(HeldTool { tool: Tool::HandDrill, fill: 0.0, working: work > 0.5, time: 0.8 }),
+                held: Some(HeldTool { tool: Tool::HandDrill, fill: 0.0, working: work > 0.5, time: 0.8, swing: None }),
             };
             player.pitch = 0.0;
             let mut bare_arms = Vec::new();
@@ -345,12 +364,25 @@ mod tests {
             [(-0.1, 0.15), (-1.55, 0.05), (-0.8, 0.05), (0.0, 0.15), (0.8, 0.05), (1.55, 0.05)]
                 .map(|(pitch, margin)| (pose, pitch, margin))
         });
-        for ((phase, walk, work), pitch, margin_m) in poses {
+        let poses: Vec<_> = poses.collect();
+        for _ in 0..60 {
+            player.update(&world, &PlayerInput::default(), 1.0 / 60.0);
+        }
+        assert!(player.grounded);
+        // Standing first, then settled into a crouch.
+        let cases = poses.iter().map(|&pose| (pose, false)).chain(poses.iter().map(|&pose| (pose, true)));
+        for (((phase, walk, work), pitch, margin_m), crouched) in cases {
+            if crouched && !player.is_crouching() {
+                for _ in 0..60 {
+                    player.update(&world, &PlayerInput { crouch: true, ..Default::default() }, 1.0 / 60.0);
+                }
+                assert!(player.is_crouching() && player.crouch_scale() < 0.7);
+            }
             player.pitch = pitch;
             player.walk_phase = phase;
             player.walk_amount = walk;
             let mut parts = Vec::new();
-            let held = Some(HeldTool { tool: Tool::HOTBAR[(phase as usize) % Tool::HOTBAR.len()], fill: 1.0, working: work > 0.5, time: 3.0 });
+            let held = Some(HeldTool { tool: Tool::HOTBAR[(phase as usize) % Tool::HOTBAR.len()], fill: 1.0, working: work > 0.5, time: 3.0, swing: None });
             model.append(&mut parts, &player, &world, ModelPose { time: 3.0, work, held });
             assert!(parts.len() > 20, "suit is missing parts: {}", parts.len());
             let eye = player.eye(&world);
@@ -358,7 +390,9 @@ mod tests {
                 let rot = Quat::from_array(part.rotation);
                 let local = rot.conjugate() * (eye - Vec3::from_array(part.center));
                 let half = Vec3::from_array(part.half_extents);
-                let margin = margin_m * VPM;
+                // Squashed torso brings the chest 3 cm closer to the eye; the 15 cm reserve
+                // is a standing-pose target.
+                let margin = if crouched { f32::min(margin_m, 0.10) } else { margin_m } * VPM;
                 assert!(
                     local.abs().cmpge(half + Vec3::splat(margin)).any(),
                     "part {i} at {:?} is within {margin} voxels of the eye (pose {phase}/{walk}/{work}, pitch {pitch}), local {local:?}, half {half:?}",
