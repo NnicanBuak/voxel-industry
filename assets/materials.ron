@@ -1,5 +1,5 @@
 // Material table. Id = position in this list + 1 (0 is air).
-// Mining converts a Solid voxel into its `fracture_product` (loose rubble) in place.
+// Mining breaks a Solid voxel into its `fracture_product` (loose rubble), kicked out as debris.
 // Deeper layers: denser, harder to break, more valuable.
 [
     // --- Surface ---------------------------------------------------------

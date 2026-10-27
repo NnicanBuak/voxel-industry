@@ -103,11 +103,47 @@ fn miner_respects_hardness_limit() {
         }
     }
     let mut weak = Miner::new(100.0, 5.0);
-    let out = weak.mine(&mut world, target, 0, 1.0);
+    let out = weak.mine(&mut world, target, 0, 1.0, Vec3::Y);
     assert_eq!(out.broken, 0);
     assert!(out.too_hard);
     let mut strong = Miner::new(100.0, 20.0);
-    assert_eq!(strong.mine(&mut world, target, 0, 1.0).broken, 1);
+    assert_eq!(strong.mine(&mut world, target, 0, 1.0, Vec3::Y).broken, 1);
+}
+
+#[test]
+fn both_drill_rigs_kick_chips_before_the_auger_collects_them() {
+    for kind in [MachineKind::Drill, MachineKind::FlyingDrill] {
+        let mut world = small_world(96);
+        let mut machines = system(&world);
+        let origin = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 60.0)).floor() + Vec3::new(0.5, 0.0, 0.5);
+        machines.place(&mut world, Placement::new(kind, origin, Quat::IDENTITY)).unwrap();
+        let rock = world.materials().require("anorthosite").unwrap();
+        let rubble = world.materials().get(rock).fracture_product;
+        let cells = [origin.floor().as_ivec3() - IVec3::Y];
+        world.set(cells[0], rock);
+        // Ground rigs accumulate work according to local gravity and rock hardness.
+        for _ in 0..60 {
+            machines.tick(&mut world);
+            if world.grain_count() > 0 {
+                break;
+            }
+        }
+        assert!(cells.iter().all(|&cell| world.get(cell) == AIR), "{kind:?} must chip the rock");
+        assert_eq!(world.grain_count(), cells.len(), "{kind:?} must launch every chip");
+        assert!(machines.cargo(world.materials()).is_empty(), "chips must fly before entering the auger");
+        let (mass, energy, momentum) = world.debris_kinetics();
+        assert!((energy - 0.5 * mass * 1.5f64.powi(2)).abs() < 1e-5);
+        assert!((momentum - mass * 1.5).abs() < 1e-5);
+
+        // One real physics step, then pick up chips still flying or settled back at the face.
+        world.step_debris(1.0 / 30.0);
+        machines.tick(&mut world);
+        let kg_per_grain = world.materials().get(rubble).density as f64 * 1000.0 * (voxel_m() as f64).powi(3);
+        let held: f64 = machines.cargo(world.materials()).iter().map(|c| c.mass_kg).sum();
+        assert!((held / kg_per_grain - cells.len() as f64).abs() < 1e-4, "{kind:?}: the auger must recover every chip, held {held}");
+        assert_eq!(world.grain_count(), 0);
+        assert_eq!(world.debris_stats().lost, 0);
+    }
 }
 
 #[test]

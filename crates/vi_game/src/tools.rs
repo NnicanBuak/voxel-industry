@@ -18,6 +18,9 @@ const HAND_DRILL_RADIUS_M: f32 = 0.5;
 /// Hammer: slower and narrower than the hand drill, same rock limit.
 const HAMMER_POWER_M3: f32 = 0.35;
 const HAMMER_RADIUS_M: f32 = 0.3;
+/// Chip launch speeds, m/s: a discrete hammer blow kicks harder than a drill's teeth.
+const HAMMER_CHIP_SPEED_M_S: f32 = 3.5;
+const HAND_DRILL_CHIP_SPEED_M_S: f32 = 2.0;
 /// One hammer blow: raise, strike, recover. The rock breaks at the impact tick, with the work
 /// of the whole cycle, so the average rate stays `HAMMER_POWER_M3`.
 const HAMMER_CYCLE_TICKS: u32 = 36;
@@ -64,6 +67,12 @@ const ASTEROID_LIFETIME_S: f32 = 10.0;
 pub const ROTATE_STEP_DEG: f32 = 15.0;
 pub const ROTATE_FINE_STEP_DEG: f32 = 5.0;
 const SIM_HZ: f32 = 30.0;
+
+/// Chips leave the contacted face, with a slight lift even when mining a vertical wall.
+fn chip_velocity(world: &World, hit: &RayHit, look: Vec3, speed_m_s: f32) -> Vec3 {
+    let outward = hit.normal.as_vec3().normalize_or(-look.normalize_or(Vec3::Y));
+    (outward + world.up_at(hit.point) * 0.35).normalize_or(outward) * speed_m_s
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -659,7 +668,8 @@ impl Toolbelt {
                 self.advance_swing(input.primary, HAMMER_CYCLE_TICKS);
                 if self.swing == Some(HAMMER_IMPACT_TICK) {
                     if let Some(hit) = hit.as_ref() {
-                        let out = self.hammer.mine(world, hit.cell, self.sizes.hammer_radius, HAMMER_CYCLE_TICKS as f32 * dt);
+                        let velocity = chip_velocity(world, hit, look, HAMMER_CHIP_SPEED_M_S);
+                        let out = self.hammer.mine(world, hit.cell, self.sizes.hammer_radius, HAMMER_CYCLE_TICKS as f32 * dt, velocity);
                         if out.too_hard && out.broken == 0 {
                             self.message = Some("Too hard for the hammer: build a Drill rig".into());
                         }
@@ -690,7 +700,8 @@ impl Toolbelt {
         match self.tool {
             Tool::HandDrill => {
                 if input.primary {
-                    let out = self.hand_drill.mine(world, hit.cell, self.sizes.drill_radius, dt);
+                    let velocity = chip_velocity(world, &hit, look, HAND_DRILL_CHIP_SPEED_M_S);
+                    let out = self.hand_drill.mine(world, hit.cell, self.sizes.drill_radius, dt, velocity);
                     if out.too_hard && out.broken == 0 {
                         self.message = Some("Too hard for the hand drill: build a Drill rig".into());
                     }
@@ -1069,6 +1080,41 @@ mod tests {
 
     fn blow(primary: bool, secondary: bool) -> ToolInput {
         ToolInput { primary, secondary, ..Default::default() }
+    }
+
+    #[test]
+    fn hand_tools_kick_real_chips_and_hammer_only_hits_at_impact() {
+        for tool in [Tool::Hammer, Tool::HandDrill] {
+            let mut world = vi_world::test_util::small_world(96);
+            let cell = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
+            let rock = world.materials().require("anorthosite").unwrap();
+            world.set(cell, rock);
+            let point = cell.as_vec3() + Vec3::new(0.5, 1.0, 0.5);
+            let hit = RayHit { cell, normal: IVec3::Y, point, distance: 1.0, material: rock };
+            let mut machines = MachineSystem::new(world.materials()).unwrap();
+            let mut tools = Toolbelt::new();
+            tools.tool = tool;
+            let impact = if tool == Tool::Hammer { HAMMER_IMPACT_TICK } else { 0 };
+            for tick in 0..=impact {
+                // Releasing the hammer during its rise must still finish this blow.
+                tools.apply(&mut world, &mut machines, Some(hit), point + Vec3::Y, -Vec3::Y,
+                    ToolInput { primary: tick == 0, ..Default::default() }, 1.0 / SIM_HZ);
+                if tick < impact {
+                    assert_eq!(world.get(cell), rock);
+                    assert_eq!(world.grain_count(), 0);
+                }
+            }
+            assert_eq!(world.get(cell), AIR, "{tool:?} must remove the broken voxel");
+            assert_eq!(world.grain_count(), 1, "{tool:?} must preserve its material in flight");
+            let (mass, energy, momentum) = world.debris_kinetics();
+            let speed = if tool == Tool::Hammer { HAMMER_CHIP_SPEED_M_S } else { HAND_DRILL_CHIP_SPEED_M_S } as f64;
+            assert!((energy - 0.5 * mass * speed.powi(2)).abs() < 1e-5);
+            assert!((momentum - mass * speed).abs() < 1e-5);
+            for _ in 0..HAMMER_CYCLE_TICKS {
+                tools.apply(&mut world, &mut machines, Some(hit), point + Vec3::Y, -Vec3::Y, ToolInput::default(), 1.0 / SIM_HZ);
+            }
+            assert_eq!(world.grain_count(), 1, "releasing the tool must not repeat a hit");
+        }
     }
 
     #[test]

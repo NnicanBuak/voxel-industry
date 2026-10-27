@@ -26,6 +26,29 @@ pub fn fracture(world: &mut World, p: IVec3) -> bool {
     world.set(p, product)
 }
 
+/// Fractures one rock voxel and transfers the kick to its real loose material.
+/// Velocity is in m/s; mass moves from the grid to debris exactly once.
+pub fn fracture_with_impulse(world: &mut World, p: IVec3, velocity_m_s: Vec3) -> bool {
+    let material = world.materials().get(world.get(p));
+    if material.state != MaterialState::Solid {
+        return false;
+    }
+    let product = material.fracture_product;
+    if !world.materials().is_granular(product) {
+        return fracture(world, p);
+    }
+    if !world.set(p, AIR) {
+        return false;
+    }
+    // Deterministic spread keeps chips from following identical trajectories. Preserve
+    // speed, so the kick's energy per unit mass does not depend on voxel size or spread.
+    let speed = velocity_m_s.length();
+    let direction = (velocity_m_s.normalize_or_zero() + (rand3(p, 0xc41f_1200) - Vec3::splat(0.5)) * 0.5)
+        .normalize_or_zero();
+    world.launch_grain(p, product, direction * speed);
+    true
+}
+
 /// Result of one mining step.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MineOutcome {
@@ -50,7 +73,8 @@ impl Miner {
     }
 
     /// Spends `dt` seconds of work on solid voxels within `radius` of `target`, nearest first.
-    pub fn mine(&mut self, world: &mut World, target: IVec3, radius: i32, dt: f32) -> MineOutcome {
+    /// Every broken voxel becomes physical debris with the supplied chip velocity in m/s.
+    pub fn mine(&mut self, world: &mut World, target: IVec3, radius: i32, dt: f32, velocity_m_s: Vec3) -> MineOutcome {
         let mut outcome = MineOutcome::default();
         let mut candidates: Vec<(i32, IVec3, f32)> = Vec::new();
         for z in -radius..=radius {
@@ -84,7 +108,7 @@ impl Miner {
             if self.work < hardness {
                 break;
             }
-            if fracture(world, p) {
+            if fracture_with_impulse(world, p, velocity_m_s) {
                 self.work -= hardness;
                 outcome.broken += 1;
             }
@@ -247,6 +271,31 @@ mod tests {
     use vi_world::test_util::small_world;
 
     use super::*;
+
+    #[test]
+    fn mining_kick_preserves_material_speed_and_direction() {
+        let mut world = small_world(96);
+        let target = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
+        let rock = world.materials().require("anorthosite").unwrap();
+        let rubble = world.materials().get(rock).fracture_product;
+        world.set(target, rock);
+        let mut miner = Miner::new(100.0, 7.0);
+        let out = miner.mine(&mut world, target, 0, 1.0, Vec3::X * 3.5);
+        assert_eq!(out.broken, 1);
+        assert_eq!(world.get(target), AIR);
+        assert_eq!(world.grain_count(), 1);
+        let (mass, energy, momentum) = world.debris_kinetics();
+        let expected_mass = world.materials().get(rubble).density as f64 * 1000.0 * (world.body().voxel_m() as f64).powi(3);
+        assert!((mass - expected_mass).abs() < 1e-6);
+        assert!((energy - 0.5 * mass * 3.5f64.powi(2)).abs() < 1e-5);
+        assert!((momentum - mass * 3.5).abs() < 1e-5);
+        world.step_debris(1.0 / 30.0);
+        let caught = world.catch_grains_with_positions(target.as_vec3(), 20.0);
+        assert_eq!(caught.len(), 1);
+        assert_eq!(caught[0].1, rubble);
+        assert!(caught[0].0.x > target.x as f32 + 1.5, "the real chip must move away from the impact");
+        assert_eq!(world.debris_stats().lost, 0);
+    }
 
     fn solid_count(world: &World, center: IVec3, extent: i32) -> u32 {
         let mut n = 0;

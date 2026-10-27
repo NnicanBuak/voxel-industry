@@ -8,7 +8,7 @@ use vi_core::{MaterialId, MaterialRegistry, MaterialState, AIR};
 use vi_moon::{Cargo, GravityGenerator, MassProfile};
 use vi_world::{voxel_index, BrickView, World};
 
-use crate::mining::fracture;
+use crate::mining::fracture_with_impulse;
 use crate::placement::{dominant_axis, ray_box_entry};
 
 mod rocket;
@@ -32,6 +32,8 @@ pub const DRILL_MAX_DEPTH_M: f32 = 48.0;
 pub const DRILL_MAX_HARDNESS: f32 = 20.0;
 /// Drill grinding power: cubic metres of hardness-1 rock per second.
 const DRILL_POWER_M3: f32 = 0.15;
+/// Teeth kick chips up the bore before the auger catches them, m/s.
+const DRILL_CHIP_SPEED_M_S: f32 = 1.5;
 /// Loose matter the drill can suck up and push out of its port, m³/s.
 const SUCTION_M3: f32 = 0.3;
 /// Drill buffer, m³.
@@ -2061,6 +2063,19 @@ impl MachineSystem {
                     } else {
                         let gain = rates.drill_work_per_tick * drill_efficiency(world, machine.placement.kind, machine.placement.origin);
                         let (mut dug, mut casing) = (Vec::new(), Vec::new());
+                        // Catch last tick's chips inside this shaft only. New chips get a
+                        // physical flight step before they can enter the auger on a later tick.
+                        let x = bore.transform;
+                        let bottom = -(*front as f32 + 1.0) * rates.voxel_m;
+                        let caught = world.catch_grains_where(room.min(rates.suction_per_tick), |pos| {
+                            let p = x.to_local(pos);
+                            p.x.abs() <= BLOCK_M * 0.5 && p.z.abs() <= BLOCK_M * 0.5
+                                && p.y >= bottom - rates.voxel_m && p.y <= 0.0
+                        });
+                        for (pos, material) in caught {
+                            let from = (-x.to_local(pos).y / rates.voxel_m).max(0.0) as usize;
+                            dug.push((material, from));
+                        }
                         drill_dig(
                             world, &self.occupied, machine.id, rates, gain, bore, room, work, &mut dug, &mut casing, depth, front, layer, status,
                         );
@@ -2357,6 +2372,7 @@ fn drill_dig(
     *status = DrillStatus::Bottom;
     *work += work_gain;
     let limit = room.min(rates.suction_per_tick);
+    let mut thrown = 0;
     let mut layers = 0;
     let mut blocked = None;
     'layers: while *front < bore.layers && layers < DRILL_LAYERS_PER_TICK {
@@ -2378,7 +2394,7 @@ fn drill_dig(
             }
             any = true;
             let material = world.materials().get(m);
-            let has_room = dug.len() < limit;
+            let has_room = dug.len() + thrown < limit;
             match material.state {
                 MaterialState::Granular if has_room => {
                     world.set(c, AIR);
@@ -2392,16 +2408,13 @@ fn drill_dig(
                     blocked = Some(DrillStatus::NoGrip);
                     left = true;
                 }
-                MaterialState::Solid if *work >= material.hardness => {
+                MaterialState::Solid if has_room && *work >= material.hardness => {
                     *work -= material.hardness;
-                    let product = material.fracture_product;
-                    if has_room && world.materials().is_granular(product) {
-                        world.set(c, AIR);
-                        dug.push((product, *front));
-                    } else {
-                        fracture(world, c);
-                        left = true;
-                    }
+                    let velocity = bore.transform.rotation * Vec3::Y * DRILL_CHIP_SPEED_M_S;
+                    fracture_with_impulse(world, c, velocity);
+                    thrown += 1;
+                    // Don't stamp casing over chips or advance past their pickup layer.
+                    left = true;
                 }
                 _ => left = true,
             }

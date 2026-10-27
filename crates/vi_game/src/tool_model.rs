@@ -77,14 +77,15 @@ const VACUUM: &[Part] = &[
     part([-2.5, 0.0, 11.0], [2.5, 5.0, 13.0], Paint::Frame),
 ];
 
-/// Hammer: a handle with a heavy head across its end.
+/// Upright hammer: the handle rises from the fist, the head's striking faces point
+/// forward/back along Z so the forward face swings down onto the rock.
 const HAMMER: &[Part] = &[
-    GRIP,
-    part([-0.5, 0.0, -4.0], [0.5, 1.0, 9.0], Paint::Trim),
-    part([-1.0, -1.0, -4.5], [1.0, 1.5, -2.5], Paint::Dark),
-    part([-3.0, -1.5, 9.0], [3.0, 3.0, 12.0], Paint::Metal),
-    part([-3.3, -1.0, 9.5], [-3.0, 2.5, 11.5], Paint::Dark),
-    part([3.0, -1.0, 9.5], [3.3, 2.5, 11.5], Paint::Dark),
+    part([-0.65, -3.0, -0.65], [0.65, 1.0, 0.65], Paint::Trim),
+    part([-0.5, 1.0, -0.5], [0.5, 11.0, 0.5], Paint::Trim),
+    part([-1.0, -3.5, -1.0], [1.0, -2.5, 1.0], Paint::Dark),
+    part([-1.5, 11.0, -3.0], [1.5, 15.5, 3.0], Paint::Metal),
+    part([-1.0, 11.5, -3.3], [1.0, 15.0, -3.0], Paint::Dark),
+    part([-1.0, 11.5, 3.0], [1.0, 15.0, 3.3], Paint::Dark),
 ];
 
 /// Shovel: a long handle and a flat blade out front.
@@ -181,9 +182,9 @@ pub fn swing_pose(tool: Tool, phase: f32) -> SwingPose {
     let keys: &[(f32, SwingPose)] = match tool {
         Tool::Hammer => &[
             (0.0, rest),
-            (0.42, SwingPose { lift: 0.30, reach: -0.06, pitch: 1.15 }),
-            (0.5, SwingPose { lift: -0.06, reach: 0.14, pitch: -0.45 }),
-            (0.62, SwingPose { lift: -0.06, reach: 0.14, pitch: -0.45 }),
+            (0.42, SwingPose { lift: 0.30, reach: -0.06, pitch: 0.45 }),
+            (0.5, SwingPose { lift: -0.06, reach: 0.14, pitch: -1.25 }),
+            (0.62, SwingPose { lift: -0.06, reach: 0.14, pitch: -1.25 }),
             (1.0, rest),
         ],
         Tool::Shovel => &[

@@ -231,9 +231,19 @@ impl World {
         radius: f32,
     ) -> Vec<(Vec3, MaterialId)> {
         let r2 = radius * radius;
+        self.catch_grains_where(usize::MAX, |pos| pos.distance_squared(center) <= r2)
+    }
+
+    /// Takes at most `limit` grains within an intake, retaining the rest in flight.
+    /// The caller takes ownership of their mass, just like a spherical intake above.
+    pub fn catch_grains_where(
+        &mut self,
+        limit: usize,
+        inside: impl Fn(Vec3) -> bool,
+    ) -> Vec<(Vec3, MaterialId)> {
         let mut caught = Vec::new();
         self.grains.retain(|g| {
-            let near = g.pos.distance_squared(center) <= r2;
+            let near = caught.len() < limit && inside(g.pos);
             if near {
                 caught.push((g.pos, g.material));
             }
@@ -479,6 +489,24 @@ fn blocks(world: &World, cell: IVec3) -> bool {
 mod tests {
     use super::*;
     use crate::test_util::moon_world;
+
+    #[test]
+    fn bounded_intake_keeps_excess_and_outside_grains_in_flight() {
+        let mut world = moon_world(96);
+        let cell = launch_cell(&world);
+        let sand = world.materials().require("regolith").unwrap();
+        for i in 0..5 {
+            world.launch_grain(cell + IVec3::X * i, sand, Vec3::Y);
+        }
+        assert!(world.catch_grains_where(0, |_| true).is_empty());
+        let caught = world.catch_grains_where(2, |pos| pos.x < cell.x as f32 + 3.0);
+        assert_eq!(caught.len(), 2);
+        assert_eq!(world.grain_count(), 3);
+        let remaining = world.catch_grains_where(10, |_| true);
+        assert_eq!(remaining.len(), 3);
+        assert!(remaining.iter().any(|(pos, _)| pos.x > cell.x as f32 + 4.0));
+        assert_eq!(world.grain_count(), 0);
+    }
 
     /// Free cell a few voxels above the surface along +Y.
     fn launch_cell(world: &World) -> IVec3 {

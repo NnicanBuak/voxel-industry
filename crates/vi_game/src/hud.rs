@@ -513,8 +513,8 @@ pub fn draw(
             });
             let hint = match game.tools.tool {
                 Tool::Empty => "Hands are empty: press a slot key to take a tool".to_string(),
-                Tool::HandDrill => "LMB: break rock into rubble".to_string(),
-                Tool::Hammer => "Hold LMB: dig rock slowly (slower than the hand drill)".to_string(),
+                Tool::HandDrill => "LMB: drill rock and eject chips".to_string(),
+                Tool::Hammer => "Hold LMB: swing the hammer and knock chips out of rock".to_string(),
                 Tool::Shovel => format!(
                     "Hold LMB: scoop loose matter   Hold RMB: pour the selected resource   Shift+wheel: choose resource   {:.0}% full",
                     game.tools.backpack_fill() * 100.0
