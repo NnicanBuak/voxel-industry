@@ -559,6 +559,49 @@ fn machine_snapshots_keep_inventory_and_geometry_independent() {
 }
 
 #[test]
+fn shallow_drills_render_while_lifting_their_first_material() {
+    for kind in [MachineKind::Drill, MachineKind::FlyingDrill] {
+        for layers in 0..=3 {
+            let mut world = small_world(96);
+            let mut machines = system(&world);
+            let sand = world.materials().require("regolith").unwrap();
+            let barrier = world.materials().require("machine_hull").unwrap();
+            let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+            let base = origin.floor().as_ivec3();
+            let reach = vox(BLOCK_M * 0.5) as i32;
+            // A thin loose deposit over an undrillable floor keeps the auger shallow.
+            for z in -reach..=reach {
+                for x in -reach..=reach {
+                    for depth in 1..=layers + 1 {
+                        let material = if depth <= layers { sand } else { barrier };
+                        world.set(base + IVec3::new(x, -depth, z), material);
+                    }
+                }
+            }
+            let rig = machines.place(&mut world, Placement::new(kind, origin, Quat::IDENTITY)).unwrap();
+            let (output, _) = machines.output_block(rig).unwrap();
+            let output = output.floor().as_ivec3();
+            let mut lifted = false;
+            for _ in 0..30 {
+                machines.tick(&mut world);
+                lifted |= !machines.cargo(world.materials()).is_empty();
+                for alpha in [0.0, 0.25, 0.5, 0.9] {
+                    let visuals = machines.visuals(alpha);
+                    assert!(!visuals.is_empty());
+                    assert!(visuals.iter().all(|v| v.obb.center.is_finite() && v.obb.half_extents.is_finite()));
+                }
+            }
+            if layers > 0 {
+                assert!(lifted, "{kind:?}, {layers} layers: no material lifted");
+                let reach = IVec3::splat(reach);
+                assert!(count_in_box(&world, output - reach, output + reach, |m| m == sand) > 0,
+                    "{kind:?}, {layers} layers: no material delivered");
+            }
+        }
+    }
+}
+
+#[test]
 fn tilted_drill_lays_its_output_through_its_front_face() {
     let mut world = small_world(640);
     let mut machines = system(&world);

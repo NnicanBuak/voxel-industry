@@ -1720,8 +1720,9 @@ impl MachineSystem {
                     for batch in lift {
                         let left_s = (batch.arrival as f32 - *clock as f32 - if *turning { alpha } else { 0.0 }) / TICK_HZ;
                         let y = BLOCK_M - left_s.max(0.0) * AUGER_LIFT_SPEED;
-                        if y < 0.0 && y > bottom {
-                            let blade = ((-y / AUGER_BLADE_PITCH_M) as usize).min(blades.saturating_sub(1));
+                        // A shallow shaft can already carry material before its first full blade fits.
+                        if blades > 0 && y < 0.0 && y > bottom {
+                            let blade = ((-y / AUGER_BLADE_PITCH_M) as usize).min(blades - 1);
                             loads[blade].get_or_insert(batch.material);
                         }
                     }
