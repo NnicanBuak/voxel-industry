@@ -228,8 +228,8 @@ pub struct Asteroid {
 /// Mouse state relevant to tools for one simulation tick.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ToolInput {
-    /// Inclusive cell box (min, max) selected with F, independent of the selected tool.
-    pub remove: Option<(IVec3, IVec3)>,
+    /// Oriented whole-block volume selected with F, independent of the selected tool.
+    pub remove: Option<vi_machines::Obb>,
     pub primary: bool,
     pub secondary: bool,
     /// Primary went down since the last tick.
@@ -621,9 +621,9 @@ impl Toolbelt {
         // Thrown sticks burn down whatever the player holds now.
         self.step_dynamite(world, machines, dt);
         self.step_asteroids(world, dt);
-        if let Some((min, max)) = input.remove {
+        if let Some(bounds) = input.remove {
             self.line_start = None;
-            match machines.remove_in_box(world, min, max) {
+            match machines.remove_in_obb(world, bounds) {
                 0 => {}
                 1 => self.message = Some("Machine removed".into()),
                 n => self.message = Some(format!("Removed {n} machines")),

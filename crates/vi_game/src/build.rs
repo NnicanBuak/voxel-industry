@@ -40,6 +40,46 @@ pub struct BuildPlan {
     pub grid_aligned: bool,
 }
 
+/// Whole-block demolition volume in the grid captured on F press.
+#[derive(Clone, Copy, Debug)]
+pub struct RemoveZone {
+    origin: Vec3,
+    rotation: Quat,
+    end: IVec3,
+}
+
+impl RemoveZone {
+    pub fn start(world: &World, machines: &MachineSystem, hit: &RayHit, look: Vec3) -> Self {
+        let (origin, rotation) = machines.aimed_block(hit.cell, hit.point, hit.normal)
+            .unwrap_or_else(|| {
+                let rotation = gravity_rotation(world.up_at(hit.point), look, YAW_STEP_DEG.to_radians());
+                let face = dominant_axis(rotation.inverse() * hit.normal.as_vec3());
+                let half = BLOCK_M * 0.5 / vi_core::units::WORLD_VOXEL_SIZE_M;
+                (hit.point - rotation * (face.as_vec3() + Vec3::Y) * half, rotation)
+            });
+        Self { origin, rotation, end: IVec3::ZERO }
+    }
+
+    pub fn update(&mut self, hit: &RayHit) {
+        let block = BLOCK_M / vi_core::units::WORLD_VOXEL_SIZE_M;
+        // Bias inside the aimed face, using the captured grid even over other buildings.
+        let face = dominant_axis(self.rotation.inverse() * hit.normal.as_vec3());
+        let local = self.rotation.inverse() * (hit.point - self.origin) - face.as_vec3() * 0.5;
+        self.end = (local / block + Vec3::new(0.5, 0.0, 0.5)).floor().as_ivec3();
+    }
+
+    pub fn bounds(self) -> vi_machines::Obb {
+        let block = BLOCK_M / vi_core::units::WORLD_VOXEL_SIZE_M;
+        let min = self.end.min(IVec3::ZERO).as_vec3();
+        let max = self.end.max(IVec3::ZERO).as_vec3();
+        vi_machines::Obb {
+            center: self.origin + self.rotation * ((min + max + Vec3::Y) * (block * 0.5)),
+            half_extents: (max - min + Vec3::ONE) * (block * 0.5),
+            rotation: self.rotation,
+        }
+    }
+}
+
 /// Origin and rotation of the block under the crosshair. Aiming at a building puts the block
 /// against the aimed face on that building's grid, and aiming next to one puts it on the
 /// nearest free place of that grid. Otherwise the block stands along local
@@ -194,6 +234,37 @@ mod tests {
 
     fn vox(m: f32) -> f32 {
         m / vi_core::units::WORLD_VOXEL_SIZE_M
+    }
+
+    #[test]
+    fn removal_snaps_both_corners_to_whole_blocks_on_the_captured_grid() {
+        let block = vox(BLOCK_M);
+        let rotation = Quat::from_rotation_y(0.43) * Quat::from_rotation_z(0.2);
+        let origin = Vec3::new(2037.37, 50.23, -3000.91);
+        for end in [IVec3::ZERO, IVec3::new(3, 2, 4), IVec3::new(-3, -2, -4), IVec3::new(-2, 1, 3)] {
+            let mut zone = RemoveZone { origin, rotation, end: IVec3::ZERO };
+            // Off-centre points on the same top face must all pick the same block.
+            for offset in [-0.35, 0.0, 0.35] {
+                let point = origin + rotation * (end.as_vec3() + Vec3::new(offset, 1.0, -offset)) * block;
+                zone.update(&RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: 1.0, material: vi_core::AIR });
+                assert_eq!(zone.end, end);
+                let bounds = zone.bounds();
+                assert!(bounds.rotation.dot(rotation).abs() > 0.99999);
+                assert!(bounds.half_extents.distance((end.abs().as_vec3() + Vec3::ONE) * (block * 0.5)) < 1e-3);
+                let local_center = rotation.inverse() * (bounds.center - origin) / block;
+                assert!(local_center.distance((end.as_vec3() + Vec3::Y) * 0.5) < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn removal_started_on_ground_stays_one_whole_block_after_refresh() {
+        let (world, machines, origin) = scene();
+        let hit = RayHit { cell: origin.floor().as_ivec3(), normal: IVec3::Y, point: origin, distance: 1.0, material: vi_core::AIR };
+        let mut zone = RemoveZone::start(&world, &machines, &hit, Vec3::Z);
+        zone.update(&hit);
+        assert_eq!(zone.end, IVec3::ZERO);
+        assert!(zone.bounds().half_extents.distance(Vec3::splat(vox(BLOCK_M * 0.5))) < 1e-3);
     }
 
     fn scene() -> (World, MachineSystem, Vec3) {

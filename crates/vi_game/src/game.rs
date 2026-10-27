@@ -37,6 +37,10 @@ const MAX_PHYSICS_STEPS_PER_FRAME: u32 = 6;
 #[path = "locomotion_tests.rs"]
 mod locomotion_tests;
 
+#[cfg(test)]
+#[path = "removal_tests.rs"]
+mod removal_tests;
+
 /// Snapshot of the moon's physical state for the HUD and logs.
 #[derive(Clone, Copy, Debug)]
 pub struct MoonReport {
@@ -261,10 +265,10 @@ pub struct Game {
     /// Clicks waiting for the next simulation tick.
     primary_latched: bool,
     secondary_latched: bool,
-    /// Building cell under the crosshair when F was pressed, retained until a tick accepts it.
-    remove_latched: Option<(glam::IVec3, glam::IVec3)>,
-    /// Corner cells of the demolition zone while F is held; the second follows the crosshair.
-    remove_zone: Option<(glam::IVec3, glam::IVec3)>,
+    /// Released selection, retained until a simulation tick accepts it.
+    remove_latched: Option<vi_machines::Obb>,
+    /// Whole blocks on the grid captured when F was pressed.
+    remove_zone: Option<crate::build::RemoveZone>,
     worker: Option<SimWorker>,
     background_active: Vec<u32>,
     /// Grains in flight in the simulated world, as of the last finished worker tick.
@@ -346,25 +350,23 @@ impl Game {
         self.secondary_latched = true;
     }
 
-    /// F went down: the aimed cell (building or ground) becomes one corner of the demolition zone.
+    /// F went down: capture the aimed block's grid and select that entire block.
     pub fn press_remove(&mut self) {
-        self.remove_zone = self.structure_hit().map(|hit| (hit.cell, hit.cell));
+        self.remove_zone = self.structure_hit().map(|hit| {
+            crate::build::RemoveZone::start(&self.world, &self.machines, &hit, self.camera().forward)
+        });
     }
 
     /// F went up: every building touching the zone is queued for removal.
     pub fn release_remove(&mut self) {
         if let Some(zone) = self.remove_zone.take() {
-            self.remove_latched = Some(Self::zone_bounds(zone));
+            self.remove_latched = Some(zone.bounds());
         }
     }
 
     /// Abandons a zone in progress (focus lost, cursor released).
     pub fn cancel_remove(&mut self) {
         self.remove_zone = None;
-    }
-
-    fn zone_bounds((a, b): (glam::IVec3, glam::IVec3)) -> (glam::IVec3, glam::IVec3) {
-        (a.min(b), a.max(b))
     }
 
     /// Sign for Ctrl + wheel roll so that wheel-up tips the block's top away from the player.
@@ -688,7 +690,7 @@ impl Game {
             raycast(&self.world, camera.position, camera.forward, REACH_M * vi_core::units::VOXELS_PER_METRE)
         };
         if let (Some(zone), Some(hit)) = (&mut self.remove_zone, self.target) {
-            zone.1 = hit.cell;
+            zone.update(&hit);
         }
     }
 
@@ -734,12 +736,11 @@ impl Game {
     /// Placement ghost for the current build tool.
     pub fn preview(&self) -> Option<PreviewBox> {
         if let Some(zone) = self.remove_zone {
-            let (min, max) = Self::zone_bounds(zone);
-            let size = (max - min + glam::IVec3::ONE).as_vec3();
+            let bounds = zone.bounds();
             return Some(PreviewBox {
-                center: min.as_vec3() + size * 0.5,
-                half_extents: size * 0.5,
-                rotation: glam::Quat::IDENTITY,
+                center: bounds.center,
+                half_extents: bounds.half_extents,
+                rotation: bounds.rotation,
                 valid: false,
             });
         }

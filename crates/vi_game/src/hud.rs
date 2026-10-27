@@ -551,7 +551,7 @@ pub fn draw(
             };
             ui.label(RichText::new(hint).weak());
             if game.tools.build_menu {
-                ui.label(RichText::new("Hold F, aim at the opposite corner, release: remove buildings in the red zone").weak());
+                ui.label(RichText::new("Hold F: select whole blocks on the starting block's grid; release to remove").weak());
             }
             if matches!(game.tools.tool, Tool::Build(_)) {
                 ui.label(RichText::new("Start freely; drag beside a block to align the whole row to its grid").weak());
@@ -646,7 +646,7 @@ pub fn draw(
                 for line in [
                     "Esc: graphics settings / resume   Click: recapture mouse",
                     "WASD move, Space jump, Shift sprint",
-                    "Build menu (Tab): hold F + release removes buildings in the red zone   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
+                    "Build menu (Tab): hold F to select blocks on the starting grid; release to remove   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
                     "Tab: tools / build menu   Wheel or 1-9: switch slot   Ctrl+wheel: elevator height / roll",
                     "Vacuum/Shovel: LMB suck, RMB blow out, Shift+wheel picks the resource   Hammer: LMB dig   Dynamite: LMB throw   6: астероид (ЛКМ)",
                     "Build rotation: arrows, Q/E yaw, Shift+Q/E pitch, Ctrl+wheel roll (Shift+arrows: fine; 90° beside a grid), G reset",

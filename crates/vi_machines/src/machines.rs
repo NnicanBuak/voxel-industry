@@ -1570,7 +1570,34 @@ impl MachineSystem {
         ids.into_iter().filter(|&id| self.remove_machine(world, id)).count()
     }
 
-    /// Rockets stay: the game has no way to build another.
+    /// Removes buildings with owned voxel centres inside the oriented selection.
+    /// Ignore shared seam cells on its faces so adjacent grid blocks stay intact.
+    pub fn remove_in_obb(&mut self, world: &mut World, bounds: Obb) -> usize {
+        let inv = bounds.rotation.inverse();
+        let half = bounds.half_extents - Vec3::splat(SEAM_TOLERANCE * 2.0);
+        let reach = (bounds.rotation * Vec3::X).abs() * half.x
+            + (bounds.rotation * Vec3::Y).abs() * half.y
+            + (bounds.rotation * Vec3::Z).abs() * half.z;
+        let min = (bounds.center - reach).floor().as_ivec3();
+        let max = (bounds.center + reach).floor().as_ivec3();
+        let ids: Vec<_> = self.machines.iter().filter(|machine| {
+            machine.bricks.iter().any(|&brick| {
+                let lo = (brick * 8).max(min);
+                let hi = (brick * 8 + IVec3::splat(7)).min(max);
+                if lo.cmpgt(hi).any() {
+                    return false;
+                }
+                (lo.z..=hi.z).any(|z| (lo.y..=hi.y).any(|y| (lo.x..=hi.x).any(|x| {
+                    let cell = IVec3::new(x, y, z);
+                    let local = inv * (cell.as_vec3() + Vec3::splat(0.5) - bounds.center);
+                    local.abs().cmplt(half).all() && self.occupied.get(&cell) == Some(&machine.id)
+                })))
+            })
+        }).map(|m| m.id).collect();
+        ids.into_iter().filter(|&id| self.remove_machine(world, id)).count()
+    }
+
+    /// Rockets and the launch pad stay: the game has no way to build another.
     fn remove_machine(&mut self, world: &mut World, id: u32) -> bool {
         let Some(index) = self.machines.iter().position(|m| m.id == id) else { return false };
         if self.machines[index].placement.kind == MachineKind::Rocket || self.machines[index].fixed {
@@ -1602,6 +1629,13 @@ impl MachineSystem {
     /// If `cell` belongs to a building, the block next to the aimed face on that building's grid
     /// (origin, rotation), so new blocks stack onto and line up with existing ones.
     pub fn snap_to_building(&self, cell: IVec3, point: Vec3, normal: IVec3) -> Option<(Vec3, Quat)> {
+        let (origin, rotation) = self.aimed_block(cell, point, normal)?;
+        let face = dominant_axis(rotation.inverse() * normal.as_vec3());
+        Some((origin + rotation * face.as_vec3() * (BLOCK_M / self.rates.voxel_m), rotation))
+    }
+
+    /// Bottom centre and rotation of the aimed building block, including column levels.
+    pub fn aimed_block(&self, cell: IVec3, point: Vec3, normal: IVec3) -> Option<(Vec3, Quat)> {
         let id = *self.occupied.get(&cell)?;
         let m = self.machines.iter().find(|m| m.id == id)?;
         let x = Xform::new(&m.placement, self.rates.voxel_m);
@@ -1609,7 +1643,7 @@ impl MachineSystem {
         // Step just inside the face to find the aimed block.
         let local = x.to_local(point) - face.as_vec3() * (self.rates.voxel_m * 0.5);
         let aimed = IVec3::new((local.x / BLOCK_M).round() as i32, (local.y / BLOCK_M).floor() as i32, (local.z / BLOCK_M).round() as i32);
-        Some((x.to_world((aimed + face).as_vec3() * BLOCK_M), m.placement.rotation))
+        Some((x.to_world(aimed.as_vec3() * BLOCK_M), m.placement.rotation))
     }
 
     /// Closest free face-adjacent grid slot within `radius` of the aimed block's `center`

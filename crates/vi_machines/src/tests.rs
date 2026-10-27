@@ -194,6 +194,48 @@ fn demolition_box_removes_only_buildings_it_touches() {
 }
 
 #[test]
+fn rotated_demolition_keeps_all_six_face_neighbours() {
+    for rotation in [Quat::IDENTITY, Quat::from_rotation_y(0.43) * Quat::from_rotation_z(0.2)] {
+        let mut world = small_world(96);
+        let mut machines = system(&world);
+        let origin = world.center() + Vec3::new(100.37, 230.23, -80.91);
+        let block = vox(BLOCK_M);
+        let neighbours = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+        machines.place(&mut world, Placement::new(MachineKind::Block, origin, rotation)).unwrap();
+        for axis in neighbours {
+            machines.place(&mut world, Placement::new(MachineKind::Block, origin + rotation * axis * block, rotation)).unwrap();
+        }
+        let bounds = Obb { center: origin + rotation * Vec3::Y * (block * 0.5), half_extents: Vec3::splat(block * 0.5), rotation };
+        assert_eq!(machines.remove_in_obb(&mut world, bounds), 1);
+        assert_eq!(machines.remove_in_obb(&mut world, bounds), 0);
+        assert_eq!(machines.count(), 6);
+        for axis in neighbours {
+            let cell = (origin + rotation * (axis + Vec3::Y * 0.5) * block).floor().as_ivec3();
+            assert!(machines.remove_at(&mut world, cell), "lost neighbour {axis} with rotation {rotation}");
+        }
+    }
+}
+
+#[test]
+fn aimed_block_identifies_the_selected_elevator_level() {
+    let mut world = small_world(96);
+    let mut machines = system(&world);
+    let origin = world.center() + Vec3::Y * 200.0;
+    let rotation = Quat::from_rotation_y(0.43) * Quat::from_rotation_z(0.2);
+    let mut placement = Placement::new(MachineKind::Elevator, origin, rotation);
+    placement.length_m = BLOCK_M * 5.0;
+    machines.place(&mut world, placement).unwrap();
+    let block = vox(BLOCK_M);
+    for level in 0..5 {
+        let point = origin + rotation * Vec3::new(block * 0.5, (level as f32 + 0.5) * block, 0.0);
+        let cell = (point - rotation * Vec3::X).floor().as_ivec3();
+        let (base, q) = machines.aimed_block(cell, point, IVec3::X).unwrap();
+        assert!(base.distance(origin + rotation * Vec3::Y * (level as f32 * block)) < 1e-3);
+        assert!(q.dot(rotation).abs() > 0.99999);
+    }
+}
+
+#[test]
 fn aiming_at_a_block_face_snaps_the_next_block_onto_it() {
     let mut world = small_world(640);
     let mut machines = system(&world);
