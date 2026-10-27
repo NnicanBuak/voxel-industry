@@ -244,6 +244,7 @@ pub fn draw(
                 ui.label(format!("Render scale: {:.0}%", game.graphics.render_scale * 100.0));
                 ui.label(format!("Shadows: {}", crate::graphics::shadow_name(game.graphics.hard_shadows)));
                 let progressive = match game.graphics.progressive {
+                    vi_render::PROGRESSIVE_SAMPLES => "samples (full resolution, accumulated)",
                     2 => "2x2 (one pixel per block per frame)",
                     4 => "4x4 (one pixel per block per frame)",
                     _ => "off (all pixels every frame)",

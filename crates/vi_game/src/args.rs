@@ -63,7 +63,7 @@ pub struct Args {
     pub ray_cost: bool,
 }
 
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--progressive 1|2|4] [--ray-cost]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--progressive 0|1|2|4] [--ray-cost]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -146,8 +146,8 @@ impl Args {
                 "--no-vsync" => args.vsync = Some(false),
                 "--progressive" => {
                     let block = value()?.parse()?;
-                    if ![1, 2, 4].contains(&block) {
-                        bail!("--progressive must be 1, 2 or 4");
+                    if ![0, 1, 2, 4].contains(&block) {
+                        bail!("--progressive must be 0 (samples), 1, 2 or 4");
                     }
                     args.progressive = Some(block);
                 }

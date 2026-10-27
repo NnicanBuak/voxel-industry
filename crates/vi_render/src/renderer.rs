@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use glam::{IVec3, Mat4, Quat, Vec3};
+use glam::{IVec3, Mat4, Quat, Vec3, Vec4};
 use vi_core::{MaterialRegistry, MaterialState};
 use vi_world::World;
 
@@ -37,7 +37,22 @@ struct ProgressiveView {
     block: u32,
     debug_flags: u32,
     hard_shadows: bool,
+    /// Sun direction and intensity; tracked only while accumulating samples.
+    lighting: Vec4,
+    /// Bumped when voxels or flights changed; tracked only while accumulating samples.
+    world_revision: u32,
 }
+
+/// `VoxelRenderer::progressive` value that accumulates samples at full resolution instead of
+/// tracing pixel blocks.
+pub const PROGRESSIVE_SAMPLES: u32 = 0;
+/// Debug-flag bit telling the shaders that frames are accumulated samples.
+const ACCUMULATE_FLAG: u32 = 4;
+/// Samples averaged equally before the history becomes an exponential moving average.
+/// Rgba16Float cannot hold much smaller blend weights.
+const SAMPLE_WINDOW: u32 = 128;
+/// Sample counter wrap; the counter feeds the shader's jitter sequence and stays exact in f32.
+const SAMPLE_WRAP: u32 = 1 << 16;
 
 /// History tolerance for camera pose: voxels, and radians (0.1 degree).
 const VIEW_POSITION_EPS: f32 = 0.1;
@@ -59,6 +74,9 @@ impl ProgressiveView {
             && self.block == other.block
             && self.debug_flags == other.debug_flags
             && self.hard_shadows == other.hard_shadows
+            && self.lighting.truncate().abs_diff_eq(other.lighting.truncate(), VIEW_DIRECTION_EPS)
+            && (self.lighting.w - other.lighting.w).abs() <= 1e-3
+            && self.world_revision == other.world_revision
     }
 }
 
@@ -288,6 +306,7 @@ pub struct VoxelRenderer {
     sky_pipeline: wgpu::RenderPipeline,
     world_pipeline: wgpu::RenderPipeline,
     world_progressive_pipeline: wgpu::RenderPipeline,
+    world_samples_pipeline: wgpu::RenderPipeline,
     world_merge_pipeline: wgpu::RenderPipeline,
     world_fill_pipeline: wgpu::RenderPipeline,
     fill_layout: wgpu::BindGroupLayout,
@@ -333,6 +352,8 @@ pub struct VoxelRenderer {
     pub render_scale: f32,
     /// Progressive world tracing: block edge 2 or 4 traces one pixel per block each frame;
     /// 1 traces every pixel. A still view converges to the full image after edge² frames.
+    /// [`PROGRESSIVE_SAMPLES`] traces every pixel each frame with a different shadow sample and
+    /// averages them while the view stays still.
     pub progressive: u32,
     /// Use a single sun ray without cone dithering, regardless of resolution or progressive mode.
     pub hard_shadows: bool,
@@ -340,6 +361,9 @@ pub struct VoxelRenderer {
     pub ray_cost: bool,
     progressive_phase: u32,
     progressive_stamp: u32,
+    /// Counts world uploads and flight changes so accumulated samples never outlive their scene.
+    world_revision: u32,
+    seen_flight_version: u64,
     /// Everything that invalidates the history: camera, internal size, mode and debug flags.
     progressive_key: Option<ProgressiveView>,
 }
@@ -637,6 +661,44 @@ impl VoxelRenderer {
             multiview: None,
             cache: None,
         });
+        let sample_blend = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Constant,
+            dst_factor: wgpu::BlendFactor::OneMinusConstant,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let world_samples_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sample accumulation world trace"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &world_shader,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &world_shader,
+                entry_point: Some("fs_world_samples"),
+                targets: &[
+                    // Running average: new * constant + history * (1 - constant).
+                    Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState { color: sample_blend, alpha: sample_blend }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: HISTORY_AUX_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
         let fill_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("progressive fill layout"),
             bind_group_layouts: &[&layout, &fill_layout],
@@ -820,6 +882,7 @@ impl VoxelRenderer {
             source_group,
             world_pipeline,
             world_progressive_pipeline,
+            world_samples_pipeline,
             world_merge_pipeline,
             world_fill_pipeline,
             fill_layout,
@@ -861,6 +924,8 @@ impl VoxelRenderer {
             ray_cost: false,
             progressive_phase: 0,
             progressive_stamp: 0,
+            world_revision: 0,
+            seen_flight_version: 0,
             progressive_key: None,
             particles,
             flight_version: 0,
@@ -1030,19 +1095,39 @@ impl VoxelRenderer {
     }
 
     /// Advances the progressive phase, or starts a new view stamp when anything the history
-    /// depends on changed. Returns the block edge (1 = off), phase and stamp.
-    fn progressive_state(&mut self, camera: &Camera, internal: (u32, u32), debug_flags: u32) -> (u32, u32, u32) {
+    /// depends on changed. Returns the block edge (1 = off or samples), phase and stamp. The
+    /// phase is the frame within a block cycle, or the sample index when accumulating.
+    fn progressive_state(
+        &mut self,
+        camera: &Camera,
+        internal: (u32, u32),
+        debug_flags: u32,
+        lighting: Vec4,
+    ) -> (u32, u32, u32) {
+        let accumulate = self.progressive == PROGRESSIVE_SAMPLES;
         let block = match self.progressive {
             2 | 4 => self.progressive,
             _ => 1,
         };
-        if block == 1 {
+        if block == 1 && !accumulate {
             self.progressive_key = None;
             return (1, 0, 0);
         }
-        let key = ProgressiveView { camera: *camera, internal, block, debug_flags, hard_shadows: self.hard_shadows };
+        let key = ProgressiveView {
+            camera: *camera,
+            internal,
+            block,
+            debug_flags,
+            hard_shadows: self.hard_shadows,
+            lighting: if accumulate { lighting } else { Vec4::ZERO },
+            world_revision: if accumulate { self.world_revision } else { 0 },
+        };
         if self.progressive_key.is_some_and(|previous| previous.matches(&key)) {
-            self.progressive_phase = (self.progressive_phase + 1) % (block * block);
+            self.progressive_phase = if accumulate {
+                (self.progressive_phase + 1) % SAMPLE_WRAP
+            } else {
+                (self.progressive_phase + 1) % (block * block)
+            };
         } else {
             self.progressive_key = Some(key);
             self.progressive_phase = 0;
@@ -1264,8 +1349,16 @@ impl VoxelRenderer {
             }
             None => ([0.0; 4], [[0.0; 4]; 3]),
         };
-        let debug_flags = scene.show_flagged_chunks as u32 | (self.ray_cost as u32) << 1;
-        let (block, phase, stamp) = self.progressive_state(camera, internal, debug_flags);
+        let accumulate = self.progressive == PROGRESSIVE_SAMPLES;
+        let debug_flags = scene.show_flagged_chunks as u32
+            | (self.ray_cost as u32) << 1
+            | if accumulate { ACCUMULATE_FLAG } else { 0 };
+        if !self.gpu_world.changed_regions.is_empty() || self.seen_flight_version != self.flight_version {
+            self.world_revision = self.world_revision.wrapping_add(1);
+            self.seen_flight_version = self.flight_version;
+        }
+        let lighting = scene.sun_dir.normalize().extend(scene.sun_intensity);
+        let (block, phase, stamp) = self.progressive_state(camera, internal, debug_flags, lighting);
         self.clipmaps.prepare(
             queue,
             camera.position,
@@ -1335,7 +1428,42 @@ impl VoxelRenderer {
         let targets = self.targets.as_ref().expect("targets created above");
 
         let timer = self.timer.as_ref();
-        if self.world_visible && block > 1 {
+        if self.world_visible && accumulate {
+            // The first sample replaces the history; later ones blend in with weight 1/(n+1).
+            let weight = 1.0 / (phase.min(SAMPLE_WINDOW) + 1) as f64;
+            let load = if phase == 0 {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            } else {
+                wgpu::LoadOp::Load
+            };
+            let attachment = |view| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                })
+            };
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("world (sample accumulation)"),
+                    color_attachments: &[attachment(&targets.history_color), attachment(&targets.history_aux)],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: timer.and_then(|t| t.writes(0)),
+                    occlusion_query_set: None,
+                });
+                pass.set_blend_constant(wgpu::Color { r: weight, g: weight, b: weight, a: weight });
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_pipeline(&self.world_samples_pipeline);
+                pass.draw(0..3, 0..1);
+            }
+            let mut pass = scene_pass(encoder, targets, None, "world fill", true, 0);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.draw(0..3, 0..1);
+            pass.set_bind_group(1, &targets.fill_group, &[]);
+            pass.set_pipeline(&self.world_fill_pipeline);
+            pass.draw(0..3, 0..1);
+        } else if self.world_visible && block > 1 {
             let history = |view, load| {
                 Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -1680,6 +1808,8 @@ mod tests {
             block: 4,
             debug_flags: 0,
             hard_shadows: false,
+            lighting: Vec4::ZERO,
+            world_revision: 0,
         }
     }
 
@@ -2258,5 +2388,115 @@ mod tests {
         for i in 0..96 {
             assert!(found.contains(&(44 + i * 65536)));
         }
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; checks that accumulated samples reduce shadow noise"]
+    fn sample_accumulation_reduces_noise_and_restarts_on_change() {
+        let gpu = pollster::block_on(crate::Gpu::new(
+            crate::GraphicsBackend::Vulkan.instance(), None,
+        )).unwrap();
+        let mut world = vi_world::test_util::small_world(64);
+        let rock = world.materials().require("anorthosite").unwrap();
+        let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 2.0))
+            .floor()
+            .as_ivec3();
+        for y in 0..24 {
+            for x in 0..5 {
+                for z in 0..5 {
+                    world.set(base + IVec3::new(x, y, z), rock);
+                }
+            }
+        }
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sample accumulation regression"),
+            size: wgpu::Extent3d { width: 192, height: 192, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new(
+            &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world,
+        );
+        renderer.sync(&gpu.device, &gpu.queue, &mut world);
+        renderer.progressive = PROGRESSIVE_SAMPLES;
+        let scene = SceneParams {
+            sun_dir: Vec3::new(0.7, 0.45, 0.3).normalize(),
+            sun_intensity: 1.0,
+            sun_visibility: 0.0,
+            earth_dir: Vec3::Z,
+            earth_radius: 0.02,
+            highlight: None,
+            preview: None,
+            show_flagged_chunks: false,
+            time: 0.0,
+            tick_alpha: 1.0,
+        };
+        let centre = base.as_vec3() + Vec3::new(2.5, 6.0, 2.5);
+        let position = centre + Vec3::new(-30.0, 14.0, -30.0);
+        let camera = Camera {
+            position,
+            forward: (centre - position).normalize(),
+            up: Vec3::Y,
+            fov_y: 60f32.to_radians(),
+        };
+        let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
+            renderer.sync(&gpu.device, &gpu.queue, world);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (192, 192), camera, &scene);
+            gpu.queue.submit([encoder.finish()]);
+            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            crate::read_texture_rgba8(&gpu, &texture).unwrap()
+        };
+        let diff = |a: &[u8], b: &[u8]| {
+            a.iter().zip(b).map(|(x, y)| (*x as f32 - *y as f32).abs()).sum::<f32>() / a.len() as f32
+        };
+        // Streaming uploads reset the history until the visible world has settled.
+        let mut previous = draw(&mut renderer, &mut world, &camera);
+        let mut settled = 0;
+        for _ in 0..400 {
+            let revision = renderer.world_revision;
+            previous = draw(&mut renderer, &mut world, &camera);
+            settled = if renderer.world_revision == revision { settled + 1 } else { 0 };
+            if settled >= 16 {
+                break;
+            }
+        }
+        assert!(settled >= 16, "world never stopped changing");
+        // Restart the counter so the measured run begins at sample 0.
+        renderer.hard_shadows = true;
+        draw(&mut renderer, &mut world, &camera);
+        renderer.hard_shadows = false;
+        previous = draw(&mut renderer, &mut world, &camera);
+        assert_eq!(renderer.progressive_phase, 0);
+        let stamp = renderer.progressive_stamp;
+        let mut early = 0.0;
+        let mut late = 0.0;
+        for frame in 1..=160 {
+            let image = draw(&mut renderer, &mut world, &camera);
+            assert_eq!(renderer.progressive_stamp, stamp, "unexpected reset at frame {frame}");
+            assert_eq!(renderer.progressive_phase, frame);
+            let change = diff(&previous, &image);
+            if frame <= 3 {
+                early += change / 3.0;
+            }
+            if frame > 157 {
+                late += change / 3.0;
+            }
+            previous = image;
+        }
+        println!("sample accumulation: frame-to-frame change {early:.4} over samples 1-3, {late:.4} over samples 158-160");
+        assert!(early > 0.05, "fixture must show shadow noise, got {early}");
+        assert!(late < early * 0.2, "noise did not shrink: {early} -> {late}");
+
+        // World edits restart the accumulation.
+        world.set(base + IVec3::new(10, 3, 10), rock);
+        draw(&mut renderer, &mut world, &camera);
+        assert_ne!(renderer.progressive_stamp, stamp, "voxel changes must reset history");
+        assert_eq!(renderer.progressive_phase, 0);
     }
 }

@@ -232,6 +232,17 @@ fn fs_world_progressive(in: FullscreenOut) -> HistoryOut {
     return out;
 }
 
+// Full-resolution pass of the sample accumulation mode. The blend state averages the colour
+// into the history; depth and stamp replace it, so a primary ray never changes between samples.
+@fragment
+fn fs_world_samples(in: FullscreenOut) -> HistoryOut {
+    let shade = shade_world(in.pos.xy);
+    var out: HistoryOut;
+    out.color = select(vec4f(0.0), shade.color, shade.hit);
+    out.aux = vec2f(select(0.0, shade.depth, shade.hit), frame.anim.w);
+    return out;
+}
+
 // Writes this frame's compact samples into the history; other pixels keep theirs.
 @fragment
 fn fs_world_merge(in: FullscreenOut) -> HistoryOut {

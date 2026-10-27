@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use vi_render::{wgpu::PresentMode, MIN_RENDER_SCALE};
+use vi_render::{wgpu::PresentMode, MIN_RENDER_SCALE, PROGRESSIVE_SAMPLES};
 
 use crate::args::Args;
 
@@ -51,8 +51,8 @@ impl GraphicsSettings {
         if !(MIN_RENDER_SCALE..=1.0).contains(&settings.render_scale) {
             bail!("render scale must be in {MIN_RENDER_SCALE}..1");
         }
-        if ![1, 2, 4].contains(&settings.progressive) {
-            bail!("progressive block edge must be 1, 2 or 4");
+        if ![PROGRESSIVE_SAMPLES, 1, 2, 4].contains(&settings.progressive) {
+            bail!("progressive mode must be 0 (samples), 1, 2 or 4");
         }
         Ok(settings)
     }
@@ -145,7 +145,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                 egui::ComboBox::from_id_salt("progressive rendering")
                     .selected_text(progressive_name(settings.progressive))
                     .show_ui(ui, |ui| {
-                        for block in [1, 2, 4] {
+                        for block in [1, 2, 4, PROGRESSIVE_SAMPLES] {
                             ui.selectable_value(&mut settings.progressive, block, progressive_name(block));
                         }
                     });
@@ -170,7 +170,10 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
         if !settings.vsync && !can_disable_vsync {
             ui.colored_label(egui::Color32::YELLOW, "This graphics backend requires VSync.");
         }
-        if settings.progressive > 1 {
+        if settings.progressive == PROGRESSIVE_SAMPLES {
+            ui.small("Full resolution from the first frame. A still view averages more shadow samples every frame; any movement or world change restarts it.");
+            ui.small("Soft Shades benefit most; Hard Shades have no noise to average.");
+        } else if settings.progressive > 1 {
             ui.small(format!(
                 "A still view reaches full detail after {} frames. Moving views have coarser detail.",
                 settings.progressive * settings.progressive
@@ -202,6 +205,7 @@ pub fn shadow_name(hard: bool) -> &'static str {
 
 fn progressive_name(block: u32) -> &'static str {
     match block {
+        PROGRESSIVE_SAMPLES => "Samples (full resolution)",
         2 => "2 x 2 (4 frames)",
         4 => "4 x 4 (16 frames)",
         _ => "Off (full frame)",

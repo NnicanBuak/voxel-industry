@@ -52,6 +52,9 @@ const SHADOW_STEPS: i32 = 600;
 const DEBUG_ACTIVE_CHUNKS: u32 = 1u;
 // Shows the class and traversal cost of every primary ray instead of the shaded world.
 const DEBUG_RAY_COST: u32 = 2u;
+// Frames are accumulated samples: shadow taps move to a new low-discrepancy position each frame
+// (`frame.anim.z` is the sample index) and the history averages them.
+const ACCUMULATE_SAMPLES: u32 = 4u;
 // Shadow rays are spread over a cone of this half-angle (tangent) around the sun direction.
 // Far wider than the real sun: the penumbra grows with the distance to the occluder, so
 // one-voxel steps blur into a gradient while large shadows keep their shape.
@@ -887,13 +890,19 @@ fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
     }
     let tx = normalize(cross(sun, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(sun.y) > 0.9)));
     let ty = cross(sun, tx);
-    let rot = 6.2831853 * fract(52.9829189 * fract(dot(frag, vec2f(0.06711056, 0.00583715))));
+    let accumulate = (frame.dims.y & ACCUMULATE_SAMPLES) != 0u;
+    let sample_index = select(0.0, frame.anim.z, accumulate);
+    // Golden-ratio steps rotate the spiral and shift its radii each frame, so the taps of
+    // successive frames interleave instead of repeating.
+    let rot = 6.2831853 * fract(52.9829189 * fract(dot(frag, vec2f(0.06711056, 0.00583715)))
+        + sample_index * 0.61803399);
+    let radial = select(0.5, fract(0.5 + sample_index * 0.75487767), accumulate);
     let taps = select(SHADOW_TAPS_NEAR, SHADOW_TAPS_FAR, t_base * pixel_angle() > 0.5);
     var lit = 0.0;
     for (var i = 0; i < taps; i++) {
         // A single far tap follows the sun itself: a rotated cone offset would turn every
         // distant penumbra into per-pixel dither.
-        let r = select(sqrt((f32(i) + 0.5) / f32(taps)), 0.0, taps == 1);
+        let r = select(sqrt((f32(i) + radial) / f32(taps)), 0.0, taps == 1);
         let a = rot + f32(i) * 2.3999632;
         let d = normalize(sun + (tx * cos(a) + ty * sin(a)) * (r * SHADOW_CONE * softness));
         lit += select(1.0, 0.0, trace(p, d, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit);
