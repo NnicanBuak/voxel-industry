@@ -145,11 +145,11 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, s: f32, reward: Reward, accent: 
         Reward::Shovel => {
             icon_bar(p, pt(-0.85, 0.85), pt(0.1, -0.1), s * 0.16, dark);
             icon_bar(p, pt(-0.95, 0.75), pt(-0.7, 0.95), s * 0.12, steel);
-            p.add(egui::Shape::convex_polygon(vec![pt(0.0, -0.2), pt(0.3, 0.1), pt(0.85, -0.45), pt(0.55, -0.85)], accent, egui::Stroke::new(2.0, steel)));
+            p.add(egui::Shape::convex_polygon(vec![pt(0.0, -0.2), pt(0.3, 0.1), pt(0.85, -0.45), pt(0.55, -0.85)], accent, egui::Stroke::new(2.0_f32, steel)));
         }
         Reward::Hammer => {
             icon_bar(p, pt(-0.75, 0.9), pt(0.2, -0.2), s * 0.16, dark);
-            p.add(egui::Shape::convex_polygon(vec![pt(-0.1, -0.45), pt(0.3, -0.85), pt(0.95, -0.2), pt(0.55, 0.2)], accent, egui::Stroke::new(2.0, steel)));
+            p.add(egui::Shape::convex_polygon(vec![pt(-0.1, -0.45), pt(0.3, -0.85), pt(0.95, -0.2), pt(0.55, 0.2)], accent, egui::Stroke::new(2.0_f32, steel)));
         }
         Reward::Vacuum => {
             p.rect_filled(rect(-0.8, -0.2, 0.15, 0.55), 6.0, steel);
@@ -162,7 +162,7 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, s: f32, reward: Reward, accent: 
         Reward::Drill => {
             p.rect_filled(rect(-0.85, -0.3, 0.15, 0.35), 5.0, steel);
             p.rect_filled(rect(-0.7, -0.15, -0.2, 0.05), 2.0, accent);
-            p.add(egui::Shape::convex_polygon(vec![pt(0.15, -0.3), pt(0.95, 0.02), pt(0.15, 0.35)], accent, egui::Stroke::new(2.0, steel)));
+            p.add(egui::Shape::convex_polygon(vec![pt(0.15, -0.3), pt(0.95, 0.02), pt(0.15, 0.35)], accent, egui::Stroke::new(2.0_f32, steel)));
             icon_bar(p, pt(-0.45, 0.3), pt(-0.45, 0.9), s * 0.2, dark);
         }
         Reward::Backpack => {
@@ -171,7 +171,7 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, s: f32, reward: Reward, accent: 
             p.line_segment([pt(-0.2, -0.65), pt(-0.2, -0.9)], egui::Stroke::new(s * 0.1, steel));
             p.line_segment([pt(0.2, -0.65), pt(0.2, -0.9)], egui::Stroke::new(s * 0.1, steel));
             p.line_segment([pt(-0.2, -0.9), pt(0.2, -0.9)], egui::Stroke::new(s * 0.1, steel));
-            p.line_segment([pt(-0.6, -0.2), pt(0.6, -0.2)], egui::Stroke::new(2.0, dark));
+            p.line_segment([pt(-0.6, -0.2), pt(0.6, -0.2)], egui::Stroke::new(2.0_f32, dark));
         }
         Reward::Jetpack => {
             p.rect_filled(rect(-0.6, -0.8, 0.6, 0.35), 10.0, steel);
@@ -186,7 +186,7 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, s: f32, reward: Reward, accent: 
                 p.rect_filled(rect(x - 0.22, -0.4, x + 0.22, 0.85), 3.0, accent);
                 p.rect_filled(rect(x - 0.23, 0.05, x + 0.23, 0.3), 1.0, steel);
             }
-            p.line_segment([pt(0.0, -0.4), pt(0.25, -0.75)], egui::Stroke::new(2.5, steel));
+            p.line_segment([pt(0.0, -0.4), pt(0.25, -0.75)], egui::Stroke::new(2.5_f32, steel));
             p.circle_filled(pt(0.3, -0.82), s * 0.13, Color32::from_rgb(255, 245, 160));
         }
         Reward::Building(kind) => match kind {
@@ -216,7 +216,7 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, s: f32, reward: Reward, accent: 
             _ => {
                 p.circle_filled(pt(0.0, 0.0), s * 0.3, accent);
                 p.circle_stroke(pt(0.0, 0.0), s * 0.6, line(3.0));
-                p.circle_stroke(pt(0.0, 0.0), s * 0.9, egui::Stroke::new(2.0, accent.gamma_multiply(0.5)));
+                p.circle_stroke(pt(0.0, 0.0), s * 0.9, egui::Stroke::new(2.0_f32, accent.gamma_multiply(0.5)));
             }
         },
     }
@@ -246,12 +246,12 @@ fn reward_card(
         Color32::from_rgb(22, 25, 32)
     };
     p.rect_filled(rect, 12.0, fill);
-    let border = if selected { egui::Stroke::new(3.0, accent) } else { egui::Stroke::new(1.5, accent.gamma_multiply(if enabled { 0.55 } else { 0.2 })) };
+    let border = if selected { egui::Stroke::new(3.0_f32, accent) } else { egui::Stroke::new(1.5_f32, accent.gamma_multiply(if enabled { 0.55 } else { 0.2 })) };
     p.rect_stroke(rect, 12.0, border, egui::StrokeKind::Inside);
     let dim = if enabled || selected { 1.0 } else { 0.4 };
     let centre = egui::pos2(rect.center().x, rect.top() + 82.0);
     p.circle_filled(centre, 58.0, Color32::from_rgb(14, 18, 26));
-    p.circle_stroke(centre, 58.0, egui::Stroke::new(2.0, accent.gamma_multiply(0.7 * dim)));
+    p.circle_stroke(centre, 58.0, egui::Stroke::new(2.0_f32, accent.gamma_multiply(0.7 * dim)));
     paint_icon(&p, centre, 34.0, reward, accent.gamma_multiply(dim));
     p.text(
         egui::pos2(rect.center().x, rect.top() + 150.0),
@@ -389,7 +389,7 @@ fn jetpack_gauge(ctx: &egui::Context, game: &Game) {
                     p.rect_filled(rect, 4.0, Color32::from_rgb(20, 24, 32));
                     let fill = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - rect.height() * heat), rect.max);
                     p.rect_filled(fill, 4.0, color);
-                    p.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, Color32::from_gray(120)), egui::StrokeKind::Inside);
+                    p.rect_stroke(rect, 4.0, egui::Stroke::new(1.5_f32, Color32::from_gray(120)), egui::StrokeKind::Inside);
                     ui.label(RichText::new(format!("{:.0}%", heat * 100.0)).size(13.0).color(color));
                     if locked {
                         ui.label(RichText::new("HOT").strong().size(12.0).color(color));
@@ -425,6 +425,63 @@ fn project(ctx: &egui::Context, camera: &vi_render::Camera, p: glam::Vec3) -> Op
     let y = d.dot(up) / (depth * tan);
     let pos = screen.center() + egui::vec2(x * screen.width() * 0.5, -y * screen.height() * 0.5);
     Some((pos, depth * vi_core::units::WORLD_VOXEL_SIZE_M))
+}
+
+/// A screen-edge bearing also works when the launch site is behind the camera.
+fn rocket_bearing(screen: egui::Rect, camera: &vi_render::Camera, target: glam::Vec3) -> (egui::Pos2, bool) {
+    let forward = camera.forward.normalize();
+    let right = forward.cross(camera.up).normalize();
+    let up = right.cross(forward);
+    let d = target - camera.position;
+    let depth = d.dot(forward);
+    let scale = screen.height() * 0.5 / (camera.fov_y * 0.5).tan();
+    let offset = egui::vec2(d.dot(right), -d.dot(up)) * (scale / depth.abs().max(1.0));
+    let bounds = screen.shrink2(egui::vec2(64.0, 64.0));
+    let projected = screen.center() + offset;
+    if depth > 1.0 && bounds.contains(projected) {
+        return (projected, false);
+    }
+    let direction = if offset.length_sq() < 0.001 { egui::vec2(0.0, 1.0) } else { offset };
+    let factor = (bounds.width().max(1.0) * 0.5 / direction.x.abs().max(0.001))
+        .min(bounds.height().max(1.0) * 0.5 / direction.y.abs().max(0.001));
+    (screen.center() + direction * factor, true)
+}
+
+/// Navigation stays anchored to the launch pad, including while the rocket is away.
+fn rocket_beacon(ctx: &egui::Context, game: &Game) {
+    let Some((origin, rotation)) = game.machines.rocket_placement() else { return };
+    let camera = game.camera();
+    let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
+    let distance_m = origin.distance(camera.position) * voxel_m;
+    if distance_m < 20.0 { return; }
+    let target = origin + rotation * glam::Vec3::Y * (vi_machines::ROCKET_HEIGHT_M / voxel_m);
+    if distance_m < HOLOGRAM_RANGE_M {
+        let to = target - camera.position;
+        let hidden = vi_world::raycast(&game.world, camera.position, to.normalize(), to.length())
+            .is_some_and(|hit| hit.distance < to.length() - 4.0);
+        if !hidden { return; }
+    }
+    let (center, edge) = rocket_bearing(ctx.screen_rect(), &camera, target);
+    let color = Color32::from_rgb(HOLO.0, HOLO.1, HOLO.2);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("rocket_beacon")));
+    painter.circle_filled(center, 17.0, Color32::from_black_alpha(190));
+    painter.circle_stroke(center, 17.0, egui::Stroke::new(2.0, color));
+    // Rocket silhouette, independent of the installed font's symbol coverage.
+    painter.add(egui::Shape::convex_polygon(vec![
+        center + egui::vec2(0.0, -11.0), center + egui::vec2(5.0, -3.0),
+        center + egui::vec2(5.0, 7.0), center + egui::vec2(-5.0, 7.0),
+        center + egui::vec2(-5.0, -3.0),
+    ], color, egui::Stroke::NONE));
+    painter.line_segment([center + egui::vec2(0.0, 8.0), center + egui::vec2(0.0, 12.0)], egui::Stroke::new(2.0, color));
+    if edge {
+        let dir = (center - ctx.screen_rect().center()).normalized();
+        let side = egui::vec2(-dir.y, dir.x);
+        let tip = center + dir * 26.0;
+        painter.line_segment([tip - dir * 6.0 + side * 5.0, tip], egui::Stroke::new(2.0, color));
+        painter.line_segment([tip - dir * 6.0 - side * 5.0, tip], egui::Stroke::new(2.0, color));
+    }
+    painter.text(center + egui::vec2(0.0, 23.0), Align2::CENTER_TOP,
+        format!("ROCKET · {distance_m:.0} m"), egui::FontId::proportional(13.0), Color32::WHITE);
 }
 
 /// Billboard over the rocket with the quota, always facing the camera. It fades out when the
@@ -466,7 +523,7 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
     // Scan lines.
     let mut y = rect.top() + 3.0 * k;
     while y < rect.bottom() {
-        painter.line_segment([egui::pos2(rect.left() + 2.0, y), egui::pos2(rect.right() - 2.0, y)], egui::Stroke::new(1.0, holo(0.06)));
+        painter.line_segment([egui::pos2(rect.left() + 2.0, y), egui::pos2(rect.right() - 2.0, y)], egui::Stroke::new(1.0_f32, holo(0.06)));
         y += 4.0 * k.max(0.75);
     }
     let text = |pos: egui::Pos2, s: String, size: f32, alpha: f32| {
@@ -486,7 +543,7 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
         egui::vec2(width - 32.0 * k, 12.0 * k),
     );
     let fill = quota_fill(rocket);
-    painter.rect_stroke(bar, 2.0 * k, egui::Stroke::new(1.0, holo(0.8)), egui::StrokeKind::Inside);
+    painter.rect_stroke(bar, 2.0 * k, egui::Stroke::new(1.0_f32, holo(0.8)), egui::StrokeKind::Inside);
     painter.rect_filled(
         egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fill, bar.height())),
         2.0 * k,
@@ -553,7 +610,7 @@ fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
             egui::pos2(rect.left(), threshold_y),
             egui::pos2(rect.right(), threshold_y),
         ],
-        egui::Stroke::new(1.0, Color32::from_rgb(100, 110, 85)),
+        egui::Stroke::new(1.0_f32, Color32::from_rgb(100, 110, 85)),
     );
     painter.text(
         egui::pos2(rect.right() - 3.0, threshold_y - 2.0),
@@ -576,7 +633,7 @@ fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
         .collect();
     painter.add(egui::Shape::line(
         points,
-        egui::Stroke::new(1.5, Color32::from_rgb(110, 195, 255)),
+        egui::Stroke::new(1.5_f32, Color32::from_rgb(110, 195, 255)),
     ));
 }
 
@@ -962,6 +1019,7 @@ pub fn draw(
         hud.rocket_flights = Some(rocket.flights);
         if !game.rocket_menu_open {
             rocket_hologram(ctx, game, &rocket);
+            rocket_beacon(ctx, game);
         }
     }
 
@@ -1037,7 +1095,7 @@ pub fn draw(
             egui::Id::new("crosshair"),
         ));
         let c = ctx.screen_rect().center();
-        let stroke = egui::Stroke::new(1.5, Color32::from_white_alpha(220));
+        let stroke = egui::Stroke::new(1.5_f32, Color32::from_white_alpha(220));
         painter.line_segment([c - egui::vec2(8.0, 0.0), c + egui::vec2(8.0, 0.0)], stroke);
         painter.line_segment([c - egui::vec2(0.0, 8.0), c + egui::vec2(0.0, 8.0)], stroke);
     }
