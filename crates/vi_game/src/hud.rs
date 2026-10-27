@@ -361,7 +361,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     });
 }
 
-/// Overload gauge of the jetpack, bottom left.
+/// Vertical overload gauge of the jetpack, bottom right; only drawn once the jetpack is unlocked.
 fn jetpack_gauge(ctx: &egui::Context, game: &Game) {
     if game.player.jetpack.is_none() {
         return;
@@ -369,30 +369,32 @@ fn jetpack_gauge(ctx: &egui::Context, game: &Game) {
     let heat = game.player.jet_heat();
     let locked = game.player.jet_locked();
     egui::Area::new(egui::Id::new("jetpack"))
-        .anchor(Align2::LEFT_BOTTOM, [14.0, -14.0])
+        .anchor(Align2::RIGHT_BOTTOM, [-14.0, -14.0])
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                let (label, color) = if locked {
-                    ("JETPACK OVERLOAD", Color32::from_rgb(235, 80, 70))
-                } else if game.player.jetting() {
-                    ("JETPACK", Color32::from_rgb(255, 190, 70))
-                } else {
-                    ("JETPACK  [Shift in the air]", Color32::from_gray(190))
-                };
-                ui.label(RichText::new(label).strong().color(color));
-                let bar = if locked {
+                ui.set_width(44.0);
+                let color = if locked {
                     Color32::from_rgb(220, 60, 55)
                 } else if heat > 0.7 {
                     Color32::from_rgb(240, 150, 50)
+                } else if game.player.jetting() {
+                    Color32::from_rgb(255, 200, 80)
                 } else {
                     Color32::from_rgb(90, 200, 230)
                 };
-                ui.add(
-                    egui::ProgressBar::new(heat)
-                        .desired_width(200.0)
-                        .fill(bar)
-                        .text(format!("{:.0}%", heat * 100.0)),
-                );
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("JET").strong().size(13.0).color(if locked { color } else { Color32::from_gray(200) }));
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 180.0), egui::Sense::hover());
+                    let p = ui.painter_at(rect);
+                    p.rect_filled(rect, 4.0, Color32::from_rgb(20, 24, 32));
+                    let fill = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - rect.height() * heat), rect.max);
+                    p.rect_filled(fill, 4.0, color);
+                    p.rect_stroke(rect, 4.0, egui::Stroke::new(1.5, Color32::from_gray(120)), egui::StrokeKind::Inside);
+                    ui.label(RichText::new(format!("{:.0}%", heat * 100.0)).size(13.0).color(color));
+                    if locked {
+                        ui.label(RichText::new("HOT").strong().size(12.0).color(color));
+                    }
+                });
             });
         });
 }
