@@ -73,7 +73,7 @@ fn run() -> Result<()> {
     if args.scenario.is_none() {
         game.install_launch_site();
     }
-    game.graphics_backend = args.backend;
+    game.graphics_backend = graphics.backend;
     game.graphics = graphics;
     if args.sim_unlimited {
         game.sim_budget = None;
@@ -122,7 +122,7 @@ fn open_window_first(
     small.margin_voxels = STAND_IN_RADIUS_VOXELS;
     small.heightmap_resolution = None;
     let mut game = Game::new(small, materials.clone())?;
-    game.graphics_backend = args.backend;
+    game.graphics_backend = graphics.backend;
     game.graphics = graphics;
     if args.sim_unlimited {
         game.sim_budget = None;

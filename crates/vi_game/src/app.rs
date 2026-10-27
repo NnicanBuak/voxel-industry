@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use glam::{Vec2, Vec3};
 use vi_machines::RotateAxis;
 use vi_physics::PlayerInput;
-use vi_render::{wgpu, Camera, Gpu, SceneParams, StartupPreview, VoxelRenderer};
+use vi_render::{wgpu, Camera, GraphicsBackend, Gpu, SceneParams, StartupPreview, VoxelRenderer};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{
@@ -123,6 +123,7 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         show_debug: false,
         graphics_menu_open: false,
         graphics_close_requested: false,
+        restart: false,
         graphics_path,
         frametimes_ms: VecDeque::with_capacity(FRAMETIME_HISTORY),
         last_frame: Instant::now(),
@@ -140,10 +141,35 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         first_frame_logged: false,
     };
     event_loop.run_app(&mut app)?;
-    match app.error {
+    let restart = app.restart;
+    let error = app.error.take();
+    // Release the window, GPU and background threads before the new process claims them.
+    drop(app);
+    if restart {
+        relaunch()?;
+    }
+    match error {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// Starts a fresh copy of the game with the same arguments, minus `--backend`: the API
+/// comes from the settings file that was just saved.
+fn relaunch() -> Result<()> {
+    let exe = std::env::current_exe().context("locating executable to restart")?;
+    let mut args = std::env::args_os().skip(1);
+    let mut kept = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--backend" {
+            args.next();
+        } else {
+            kept.push(arg);
+        }
+    }
+    log::info!("restarting to apply the graphics API");
+    std::process::Command::new(exe).args(kept).spawn().context("restarting the game")?;
+    Ok(())
 }
 
 struct Gfx {
@@ -174,6 +200,8 @@ struct App {
     show_debug: bool,
     graphics_menu_open: bool,
     graphics_close_requested: bool,
+    /// Exit the loop and start a new process (graphics API changed).
+    restart: bool,
     graphics_path: PathBuf,
     frametimes_ms: VecDeque<f32>,
     last_frame: Instant,
@@ -831,6 +859,10 @@ impl App {
         if close_graphics || self.graphics_close_requested {
             self.toggle_graphics_menu();
         }
+        if self.game.graphics.backend != self.game.graphics_backend {
+            self.save_graphics();
+            self.restart = true;
+        }
         let interval = self.game.graphics.frame_interval();
         if self.frame_interval != interval {
             self.frame_interval = interval;
@@ -856,6 +888,14 @@ impl ApplicationHandler for App {
                 if self.focused && focused {
                     self.set_grab(true);
                 }
+            }
+            Err(e) if self.game.graphics.backend != GraphicsBackend::Auto => {
+                // A saved API that cannot start must not lock the player out.
+                log::error!("graphics API {:?} failed: {e:#}; resetting to Auto", self.game.graphics.backend);
+                self.game.graphics.backend = GraphicsBackend::Auto;
+                self.save_graphics();
+                self.restart = true;
+                event_loop.exit();
             }
             Err(e) => {
                 self.error = Some(e);
@@ -963,7 +1003,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.error.is_some() {
+        if self.error.is_some() || self.restart {
             event_loop.exit();
             return;
         }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use vi_render::{wgpu::PresentMode, ShadowMode, MIN_RENDER_SCALE, PROGRESSIVE_SAMPLES};
+use vi_render::{wgpu::PresentMode, GraphicsBackend, ShadowMode, MIN_RENDER_SCALE, PROGRESSIVE_SAMPLES};
 
 use crate::args::Args;
 
@@ -14,6 +14,9 @@ pub const USER_GRAPHICS_FILE: &str = "graphics.user.ron";
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GraphicsSettings {
+    /// Native graphics API. Unlike the other options it is read at start-up only, so
+    /// changing it in the menu restarts the game.
+    pub backend: GraphicsBackend,
     pub vsync: bool,
     /// Software frame limit while VSync is disabled. Zero means uncapped.
     pub fps_limit: u32,
@@ -43,6 +46,7 @@ pub struct GraphicsSettings {
 impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
+            backend: GraphicsBackend::Auto,
             vsync: true,
             fps_limit: 60,
             fullscreen: false,
@@ -93,6 +97,9 @@ impl GraphicsSettings {
     }
 
     pub fn apply_args(&mut self, args: &Args) {
+        if let Some(backend) = args.backend {
+            self.backend = backend;
+        }
         if let Some(vsync) = args.vsync {
             self.vsync = vsync;
         }
@@ -154,6 +161,18 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
             .num_columns(2)
             .spacing([20.0, 12.0])
             .show(ui, |ui| {
+                ui.label("Graphics API");
+                egui::ComboBox::from_id_salt("graphics api")
+                    .selected_text(settings.backend.label())
+                    .show_ui(ui, |ui| {
+                        for backend in GraphicsBackend::selectable() {
+                            ui.selectable_value(&mut settings.backend, *backend, backend.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text("Changing the API saves the settings and restarts the game at once; the current moon is not kept.");
+                ui.end_row();
+
                 ui.label("VSync");
                 ui.checkbox(&mut settings.vsync, "Synchronize with the display");
                 ui.end_row();
@@ -262,7 +281,8 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button("Defaults").clicked() {
-                *settings = GraphicsSettings::default();
+                // The API is not a live option: resetting it would restart the game.
+                *settings = GraphicsSettings { backend: settings.backend, ..GraphicsSettings::default() };
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 resume = ui.button("Resume [Esc]").clicked();
@@ -300,6 +320,15 @@ fn progressive_name(block: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_api_choice_is_saved_and_defaults_to_auto() {
+        assert_eq!(ron::from_str::<GraphicsSettings>("(vsync: false)").unwrap().backend, GraphicsBackend::Auto);
+        for backend in [GraphicsBackend::Auto, GraphicsBackend::Vulkan, GraphicsBackend::Dx12] {
+            let text = ron::to_string(&GraphicsSettings { backend, ..Default::default() }).unwrap();
+            assert_eq!(ron::from_str::<GraphicsSettings>(&text).unwrap().backend, backend);
+        }
+    }
 
     #[test]
     fn settings_saved_before_shadow_modes_still_load() {

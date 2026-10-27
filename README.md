@@ -29,30 +29,37 @@ Runs with `--scenario`, `--pitch`/`--walk` or a capture/benchmark flag still bui
 Select the graphics API with `--backend auto|vulkan|metal|dx12|gl` (`opengl` also works).
 `auto` (default) means DirectX 12 on Windows and Vulkan on Linux and macOS; on macOS
 Metal is the fallback because wgpu ships no Vulkan backend there without MoltenVK.
+DX12 compiles shaders with DXC, which needs `dxcompiler.dll` and `dxil.dll` beside the
+executable (the FXC fallback rejects the render shaders). Without them `auto` uses Vulkan.
+For `cargo run` on Windows, copy them once: `python scripts/package.py --dxc-to target/release`.
 The same wgpu renderer and shaders serve the native backends; a forced backend
 reports failure rather than silently switching API.
 
 ### Сборка для распространения
 
-Скрипт собирает релизный файл под ОС, на которой запущен (Windows, Linux или macOS),
-Rust нужен только сборщику:
+Одна команда собирает все платформы в `dist/<платформа>/` (`windows-x64`, `linux-x64`,
+`macos-arm64`); в каждой папке только исполняемый файл, `assets/` (стандартные ресурсы,
+они же встроены в бинарник) и на Windows `dxcompiler.dll`, `dxil.dll` и `licenses/`
+(лицензии DXC). Rust нужен только сборщику:
 
 ```bash
-python scripts/package.py
+python scripts/build-all.py          # эта ОС локально, остальные через GitHub Actions
+python scripts/build-all.py --local  # только эта ОС (то же, что scripts/package.py)
 ```
 
-Результат в `dist/`: исполняемый файл (`voxel-industry-windows-x64.exe`,
-`voxel-industry-linux-x64`, `voxel-industry-macos-arm64`), архив (`.zip` на Windows,
-`.tar.gz` на Linux и macOS) и контрольные суммы SHA-256. Шейдеры и стандартные ресурсы
-встроены в бинарник: для распространения достаточно одного файла, `assets/` и `logs/`
-создаются рядом с ним при запуске. Архив нужен там, где скачивание теряет бит
-исполнения (Linux, macOS).
+Linux и macOS с Windows (и наоборот) собрать нельзя, поэтому остальные платформы собирает
+workflow **Release builds**: скрипт запускает его для текущей ветки, ждёт и распаковывает
+артефакты. Нужен `gh` с авторизацией, а коммит должен быть отправлен в `origin`: CI
+собирает именно его. Рядом с папкой `package.py` кладёт архив (`.zip` на Windows,
+`.tar.gz` на Linux и macOS, он сохраняет бит исполнения) и SHA-256. DXC скачивается из
+официального релиза Microsoft (версия и SHA-256 закреплены) в `target/dxc`.
+На macOS нужны Xcode Command Line Tools (`xcode-select --install`), бинарник подписывается
+ad-hoc, без Apple notarization.
 
-Сборка под другую ОС с этой машины невозможна: на macOS нужны Xcode Command Line Tools
-(`xcode-select --install`), и бинарник подписывается ad-hoc, без Apple notarization.
-Workflow **Release builds** в GitHub (Actions → Run workflow) запускает тесты и собирает
-Windows x64, Linux x64 и macOS ARM64 на своих раннерах; артефакты скачиваются со страницы
-запуска. Перед запуском отправьте в репозиторий все нужные исходники и ресурсы.
+API выбирается в меню Esc → Graphics → Graphics API и сохраняется в
+`assets/graphics.user.ron`; после смены игра сразу перезапускается (текущая луна не
+сохраняется). Если сохранённый API не запускается, игра сбрасывает его на Auto.
+Флаг `--backend` перекрывает сохранённый выбор на один запуск.
 Сборка не подтверждает работоспособность шейдеров или скорость на конкретном компьютере:
 для этого нужен запуск игры на нём. Для явного выбора API: `./voxel-industry --backend metal`.
 

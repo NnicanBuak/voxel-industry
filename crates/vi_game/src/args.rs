@@ -49,7 +49,8 @@ pub struct Args {
     pub bench_frames: u32,
     /// Measure a frozen render snapshot; no simulation or detail streaming during measurement.
     pub bench_render: u32,
-    pub backend: vi_render::GraphicsBackend,
+    /// Overrides the saved graphics API for this launch.
+    pub backend: Option<vi_render::GraphicsBackend>,
     /// Run all active simulation bricks, ignoring the interactive tick budget.
     pub sim_unlimited: bool,
     /// Size multiplier for stress scenarios (`factory`: production lines x N).
@@ -76,7 +77,7 @@ pub struct Args {
     pub fog_density: Option<f32>,
 }
 
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|metal|dx12|gl] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--progressive 0|1|2|4] [--ray-cost] [--shadows soft|hard|off] [--raster-near VOXELS (0 = off)] [--smooth] [--dust|--no-dust] [--fog-distance M] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--progressive 0|1|2|4] [--ray-cost] [--shadows soft|hard|off] [--raster-near VOXELS (0 = off)] [--smooth] [--dust|--no-dust] [--fog-distance M] [--fog-density 0..1]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -106,7 +107,7 @@ impl Args {
             bench_sim: false,
             bench_frames: 0,
             bench_render: 0,
-            backend: vi_render::GraphicsBackend::Auto,
+            backend: None,
             sim_unlimited: false,
             scale: 1,
             render_scale: None,
@@ -153,7 +154,7 @@ impl Args {
                 "--hud" => args.hud = true,
                 "--bench-frames" => args.bench_frames = value()?.parse()?,
                 "--bench-render" => args.bench_render = value()?.parse()?,
-                "--backend" => args.backend = value()?.parse()?,
+                "--backend" => args.backend = Some(value()?.parse()?),
                 "--sim-unlimited" => args.sim_unlimited = true,
                 "--render-scale" => {
                     let v: f32 = value()?.parse()?;
