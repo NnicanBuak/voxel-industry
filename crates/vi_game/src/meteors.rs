@@ -42,7 +42,6 @@ impl Meteor {
 #[derive(Clone, Copy, Debug)]
 pub struct Strike {
     pub class: u8,
-    pub cell: IVec3,
     pub energy_j: f32,
     /// Voxels broken and scattered.
     pub broken: u32,
@@ -96,10 +95,6 @@ impl MeteorSystem {
         Self::new(config, 0)
     }
 
-    pub fn config(&self) -> &MeteorConfig {
-        &self.config
-    }
-
     /// Advances arrivals and flights by `dt` seconds of simulation time; returns the impacts.
     pub fn step(&mut self, world: &mut World, dt: f32) -> Vec<Strike> {
         if !dt.is_finite() || dt <= 0.0 {
@@ -123,7 +118,7 @@ impl MeteorSystem {
                 self.active.swap_remove(index);
                 let broken = explode_energy(world, cell, energy_j, IMPACT_MAX_HARDNESS);
                 self.impacts += 1;
-                strikes.push(Strike { class, cell, energy_j, broken });
+                strikes.push(Strike { class, energy_j, broken });
                 continue;
             }
             meteor.position += travel;
