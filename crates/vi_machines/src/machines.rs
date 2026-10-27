@@ -2097,12 +2097,30 @@ impl MachineSystem {
                             }) {
                                 riding = k;
                             }
+                            // The pile rides rigidly with the belt, so the simulation is left
+                            // asleep: woken, a resting heap would slump at every step though
+                            // nothing changed under it. Only grains that really lost support
+                            // are woken.
                             for &(c, _) in &column[..riding] {
-                                world.set(c, AIR);
+                                world.set_quiet(c, AIR);
                             }
                             for &(c, m) in &column[..riding] {
-                                world.set(c + shift, m);
+                                world.set_quiet(c + shift, m);
                                 belt_moves.record(c, c + shift, m);
+                            }
+                            // Carried off the belt's end or edge onto nothing.
+                            if riding > 0 && world.get(target + down.step(target)) == AIR {
+                                world.wake_around(target);
+                            }
+                            // Left behind without the layers under it: a snagged top, or the
+                            // part of a pile taller than the belt carries.
+                            if let Some(&(rest, _)) = column.get(riding) {
+                                world.wake_around(rest);
+                            } else if let Some(&(top, _)) = column.last() {
+                                let above = top + up.step(top);
+                                if granular(world.get(above)) {
+                                    world.wake_around(above);
+                                }
                             }
                         }
                     }
