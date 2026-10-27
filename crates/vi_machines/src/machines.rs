@@ -2078,6 +2078,19 @@ impl MachineSystem {
         self.machines.iter().any(|machine| machine.id == id && matches!(&machine.state, State::Rocket(_)))
     }
 
+    /// Pours `count` voxels of `material` from a hand tool into the rocket owning `cell`;
+    /// returns how many it took (0 unless its bays are open for loading).
+    pub fn load_rocket_at(&mut self, materials: &MaterialRegistry, cell: IVec3, material: MaterialId, count: u32) -> u32 {
+        let Some(&id) = self.occupied.get(&cell) else { return 0 };
+        let voxel_m3 = (self.rates.voxel_m as f64).powi(3);
+        self.machines.iter_mut()
+            .find(|machine| machine.id == id)
+            .map_or(0, |machine| match &mut machine.state {
+                State::Rocket(rocket) => rocket.load_from_hand(materials, voxel_m3, material, count),
+                _ => 0,
+            })
+    }
+
     /// Sets the first-quota size of every required resource, voxels; a test and debugging aid.
     pub fn set_quota_voxels(&mut self, voxels: u32) {
         for rule in &mut self.quota_materials {

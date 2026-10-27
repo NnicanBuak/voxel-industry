@@ -691,14 +691,20 @@ impl Game {
         self.reward_toggles_pending.push(index);
     }
 
+    /// The crosshair is on the rocket hull within three metres, close enough to open its panel.
+    pub fn rocket_in_reach(&self) -> bool {
+        self.target.is_some_and(|hit| {
+            self.machines.is_rocket_cell(hit.cell) && hit.distance * vi_core::units::WORLD_VOXEL_SIZE_M <= 3.0
+        })
+    }
+
     /// Toggles the contextual rocket panel if the crosshair is on its hull within three metres.
     pub fn toggle_rocket_menu(&mut self) -> bool {
         if self.rocket_menu_open {
             self.rocket_menu_open = false;
             return true;
         }
-        let Some(hit) = self.target else { return false };
-        if !self.machines.is_rocket_cell(hit.cell) || hit.distance * vi_core::units::WORLD_VOXEL_SIZE_M > 3.0 {
+        if !self.rocket_in_reach() {
             return false;
         }
         self.rocket_menu_open = true;

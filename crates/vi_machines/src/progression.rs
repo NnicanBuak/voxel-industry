@@ -177,16 +177,23 @@ impl CampaignProgress {
         let mut branch_counts = [0u8; 6];
         let mut seed = (quota as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0xD1B5_4A32_D192_ED03);
         self.offers.clear();
+        // A card may continue a branch drawn earlier in this offer, but never open a branch that
+        // only an earlier card would unlock: each card must be usable when picked alone.
+        let open: Vec<u8> = self.next_rewards().iter().map(|reward| reward.branch()).collect();
         for slot in 0..3 {
             let mut candidates: Vec<_> = preview.next_rewards().into_iter()
+                .filter(|reward| matches!(reward, Reward::Building(_)) || open.contains(&reward.branch()))
                 // Two cards of one upgrade branch read as successive levels; buildings must stay
                 // in order, so one building card per offer.
                 .filter(|reward| branch_counts[reward.branch() as usize] < if matches!(reward, Reward::Building(_)) { 1 } else { 2 })
                 .collect();
-            if slot == 0 {
-                // Until the vacuum is maxed out the offer always holds a shovel or vacuum card.
-                let collect: Vec<_> = candidates.iter().copied().filter(|r| matches!(r, Reward::Shovel | Reward::Vacuum)).collect();
-                if !collect.is_empty() { candidates = collect; }
+            if slot < 2 {
+                // The two tool lines come first: slot 0 prefers shovel/vacuum, slot 1
+                // hammer/drill, each falling back to the other line until both are maxed out.
+                let preferred = slot as u8;
+                let core: Vec<_> = candidates.iter().copied().filter(|r| r.branch() == preferred).collect();
+                let other: Vec<_> = candidates.iter().copied().filter(|r| r.branch() == 1 - preferred).collect();
+                if !core.is_empty() { candidates = core; } else if !other.is_empty() { candidates = other; }
             }
             if candidates.is_empty() { break; }
             // Small deterministic PRNG: the offer stays the same when the menu is reopened,
@@ -400,6 +407,25 @@ mod tests {
         assert!(p.offers.is_empty(), "no invented upgrades at the end of the tree");
         assert_eq!(p.required_choices(), 0);
         assert!(p.choices_complete(), "the rocket must be free to fly without a reward");
+    }
+
+    #[test]
+    fn offers_never_open_a_branch_another_card_unlocks_and_lead_with_tools() {
+        for quota in 1..300 {
+            let mut p = CampaignProgress::default();
+            p.shovel = 4;
+            p.hammer = 4;
+            p.refresh_offers(quota);
+            assert!(!p.offers.contains(&Reward::Backpack), "backpack before the vacuum: {:?}", p.offers);
+            assert!(!p.offers.contains(&Reward::Dynamite), "dynamite before the drill: {:?}", p.offers);
+
+            let mut p = CampaignProgress::default();
+            p.refresh_offers(quota);
+            let tools = p.offers.iter().filter(|r| r.branch() <= 1).count();
+            assert!(tools >= 2, "tool lines take two slots: {:?}", p.offers);
+            assert_eq!(p.offers[0].branch(), 0);
+            assert_eq!(p.offers[1].branch(), 1);
+        }
     }
 
     #[test]

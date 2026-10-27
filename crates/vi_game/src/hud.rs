@@ -889,6 +889,16 @@ pub fn draw(
         });
     });
 
+    if !game.rocket_menu_open && game.rocket_in_reach() {
+        egui::Area::new(egui::Id::new("rocket_hint"))
+            .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(RichText::new("[E] Rocket cargo").strong().color(Color32::WHITE));
+                });
+            });
+    }
+
     // Row readout under the crosshair while building.
     if let Tool::Build(kind) = game.tools.tool {
         let readout = game.build_plan().map(|plan| {

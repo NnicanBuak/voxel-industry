@@ -244,6 +244,19 @@ impl Rocket {
         self.value += m.price as f64;
     }
 
+    /// Takes up to `count` voxels poured straight from a hand tool while the bays are open;
+    /// returns how many went aboard.
+    pub(crate) fn load_from_hand(&mut self, materials: &MaterialRegistry, voxel_m3: f64, material: MaterialId, count: u32) -> u32 {
+        if self.phase != RocketPhase::Loading {
+            return 0;
+        }
+        for _ in 0..count {
+            let compartment = self.next_compartment();
+            self.load(materials, voxel_m3, material, compartment);
+        }
+        count
+    }
+
     fn next_compartment(&mut self) -> usize {
         let compartment = self.next_compartment;
         self.next_compartment = (compartment + 1) % self.compartments.len();
