@@ -5,7 +5,8 @@ The folder holds the executable, the default assets (also embedded in the execut
 restores missing ones at launch) and, on Windows, the DXC shader compiler DLLs: the DX12
 backend cannot compile the render shaders without them (the game falls back to Vulkan if they
 are missing). An archive of the folder is written next to it for transfer and CI artifacts.
-Run on the OS you are building for; use scripts/build-all.py for every platform at once.
+Build natively or with a configured cross-toolchain; macOS packaging requires macOS.
+Use scripts/build-all.py to combine local builds and macOS artifacts from CI.
 """
 import argparse
 import hashlib
@@ -46,8 +47,51 @@ def host_platform(machine):
     raise SystemExit(f"Unsupported host OS: {system}")
 
 
+def target_platform(target):
+    """Packaging follows the target OS, including when cross-compiling."""
+    arch = "arm64" if target.startswith("aarch64-") else "x64"
+    if not target.startswith(("x86_64-", "aarch64-")):
+        raise SystemExit(f"Unsupported target architecture: {target}")
+    if "-windows-" in target:
+        return f"windows-{arch}", ".exe"
+    if "-linux-" in target:
+        return f"linux-{arch}", ""
+    if target.endswith("-apple-darwin"):
+        return f"macos-{arch}", ""
+    raise SystemExit(f"Unsupported package target: {target}")
+
+
 def sha256_file(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def archive_package(package, name):
+    """Archives an existing package, including Unix executable permissions on Windows hosts."""
+    output = package.parent
+    files = sorted(path for path in package.rglob("*") if path.is_file())
+    executable = package / (BIN + (".exe" if name.startswith("windows-") else ""))
+    if not executable.is_file():
+        raise SystemExit(f"Executable not found: {executable}")
+    top = f"{BIN}-{name}"
+    if name.startswith("windows-"):
+        archive = output / f"{top}.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+            for file in files:
+                zf.write(file, f"{top}/{file.relative_to(package).as_posix()}")
+    else:
+        archive = output / f"{top}.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for file in files:
+                info = tar.gettarinfo(str(file), arcname=f"{top}/{file.relative_to(package).as_posix()}")
+                info.mode = 0o755 if file == executable else 0o644
+                with file.open("rb") as source:
+                    tar.addfile(info, source)
+    archive.with_name(archive.name + ".sha256").write_text(
+        f"{sha256_file(archive)}  {archive.name}\n", encoding="ascii",
+    )
+    print(f"Folder:  {package}")
+    print(f"Archive: {archive}")
+    return archive
 
 
 def fetch_dxc(arch):
@@ -76,17 +120,25 @@ def fetch_dxc(arch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--target", help="Rust target triple; defaults to the host's native target.")
+    parser.add_argument("--strip-tool", help="Target-compatible strip tool for Linux cross-compilation.")
     parser.add_argument("--skip-build", action="store_true", help="Package the existing build output.")
+    parser.add_argument("--archive-only", choices=("windows-x64", "linux-x64", "macos-arm64"),
+                        help="Archive an existing dist folder without rebuilding or changing its contents.")
     parser.add_argument("--dxc-to", metavar="DIR",
                         help="Windows only: copy the DXC DLLs into DIR (e.g. target/release for dev runs) and exit.")
     args = parser.parse_args()
 
+    if args.archive_only:
+        archive_package(ROOT / "dist" / args.archive_only, args.archive_only)
+        return
+
     native_target, name, suffix = host_platform(platform.machine())
     target = args.target or native_target
-    if args.target and args.target.split("-", 1)[0] != native_target.split("-", 1)[0]:
-        # Same OS only: the archive format follows the host.
-        name = args.target
-    system = platform.system()
+    name, suffix = target_platform(target)
+    host_system = platform.system()
+    system = "Windows" if name.startswith("windows-") else "Darwin" if name.startswith("macos-") else "Linux"
+    if system == "Darwin" and host_system != "Darwin":
+        raise SystemExit("macOS packaging requires Apple's SDK and signing tools; use the macOS workflow.")
     dxc_arch = "arm64" if target.startswith("aarch64") else "x64"
 
     if args.dxc_to:
@@ -137,7 +189,10 @@ def main():
     elif system == "Linux":
         # DWARF from the release profile (debug = 1) is ~90% of the ELF. The symbol table stays,
         # so crash backtraces in logs/ still name functions.
-        subprocess.run(["strip", "--strip-debug", str(executable)], check=True)
+        strip = args.strip_tool or ("strip" if host_system == "Linux" else f"{target.split('-')[0]}-linux-gnu-strip")
+        if not shutil.which(strip):
+            raise SystemExit(f"Linux strip tool not found: {strip}; configure --strip-tool or build in WSL.")
+        subprocess.run([strip, "--strip-debug", str(executable)], check=True)
     elif system == "Windows":
         dxc = fetch_dxc(dxc_arch)
         for dll in DXC_DLLS:
@@ -146,25 +201,7 @@ def main():
         for notice in DXC_LICENSES:
             shutil.copy2(dxc / notice, package / "licenses" / notice)
 
-    files = sorted(path for path in package.rglob("*") if path.is_file())
-    top = f"{BIN}-{name}"
-    if system == "Windows":
-        archive = output / f"{top}.zip"
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
-            for file in files:
-                zf.write(file, f"{top}/{file.relative_to(package).as_posix()}")
-    else:
-        # tar keeps the Unix executable bit that a bare download loses.
-        archive = output / f"{top}.tar.gz"
-        with tarfile.open(archive, "w:gz") as tar:
-            for file in files:
-                tar.add(file, arcname=f"{top}/{file.relative_to(package).as_posix()}")
-
-    archive.with_name(archive.name + ".sha256").write_text(
-        f"{sha256_file(archive)}  {archive.name}\n", encoding="ascii",
-    )
-    print(f"Folder:  {package}")
-    print(f"Archive: {archive}")
+    archive_package(package, name)
 
 
 if __name__ == "__main__":

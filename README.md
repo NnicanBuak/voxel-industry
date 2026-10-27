@@ -44,22 +44,39 @@ reports failure rather than silently switching API.
 (лицензии DXC). Rust нужен только сборщику:
 
 ```bash
-python scripts/build-all.py          # эта ОС локально, остальные через GitHub Actions
-python scripts/build-all.py --local  # только эта ОС (то же, что scripts/package.py)
+python scripts/build-all.py          # Windows локально, Linux через WSL, macOS через Actions
+python scripts/build-all.py --local  # Windows + Linux через WSL, без Actions
+python scripts/build-all.py --platforms windows-x64  # только Windows
+python scripts/build-all.py --local --linux-builder cross  # Windows + Linux без WSL, с кросс-тулчейном
 ```
 
-Linux и macOS с Windows (и наоборот) собрать нельзя, поэтому остальные платформы собирает
-workflow **Release builds**: скрипт запускает его для текущей ветки, ждёт и распаковывает
-артефакты. Нужен `gh` с авторизацией, а коммит должен быть отправлен в `origin`: CI
-собирает именно его. Рядом с папкой `package.py` кладёт архив (`.zip` на Windows,
-`.tar.gz` на Linux и macOS, он сохраняет бит исполнения) и SHA-256. DXC скачивается из
+На Windows сборка Windows идёт напрямую, Linux — в локальной Ubuntu WSL (нужны Rust,
+Python 3, C-компилятор и `strip`; другая дистрибуция задаётся через `--wsl-distro`).
+WSL не обязателен: `--linux-builder cross` использует настроенный в Windows кросс-тулчейн
+для `x86_64-unknown-linux-gnu`. Одного `rustup target add` недостаточно: нужны Linux-линкер,
+целевые C-библиотеки и C-компилятор для нативных зависимостей. Линкер задаётся средствами Cargo,
+например `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER`; инструмент удаления отладочных символов —
+через `--linux-strip-tool` (по умолчанию `x86_64-linux-gnu-strip`).
+Совместимость Linux-пакета зависит от glibc выбранной дистрибуции; текущая Ubuntu использует
+glibc 2.39. На Linux локально собирается Linux, macOS загружается из Actions; Windows в этом
+случае нужно собирать отдельно на Windows. На macOS выполняется только нативная сборка.
+Workflow **Release builds** собирает и упаковывает только macOS ARM64, без запуска тестов.
+Для загрузки macOS на Windows/Linux нужен `gh` с авторизацией, а коммит должен быть отправлен
+в `origin`: CI собирает именно его. Скрипт сохраняет скачанный архив и SHA-256 в `dist/`,
+проверяет контрольную сумму и распаковывает пакет. `package.py` также кладёт рядом с папкой
+архив (`.zip` на Windows, `.tar.gz` на Linux и macOS, он сохраняет бит исполнения) и SHA-256.
+Упаковать уже существующую папку без пересборки: `python scripts/package.py --archive-only linux-x64`
+(также поддерживаются `windows-x64` и `macos-arm64`). Это не обновляет её бинарник и ресурсы.
+DXC скачивается из
 официального релиза Microsoft (версия и SHA-256 закреплены) в `target/dxc`.
 На macOS нужны Xcode Command Line Tools (`xcode-select --install`), бинарник подписывается
 ad-hoc, без Apple notarization.
 
 Публикация релиза: тег `v*` в `main` (`git tag v0.1.0 && git push origin v0.1.0`) запускает
-workflow, и после успешных сборок архивы всех платформ с контрольными суммами появляются
-на странице Releases репозитория. Без тега сборки доступны как артефакты запуска Actions
+workflow, и после успешной сборки архив macOS с контрольной суммой появляется
+на странице Releases репозитория. Windows/Linux нужно собрать локально и добавить командой
+`gh release upload v0.1.0 dist/voxel-industry-windows-x64.zip dist/voxel-industry-windows-x64.zip.sha256 dist/voxel-industry-linux-x64.tar.gz dist/voxel-industry-linux-x64.tar.gz.sha256`.
+Без тега macOS доступна как артефакт запуска Actions
 (`gh run download <id>`), они хранятся ограниченное время.
 
 API выбирается в меню Esc → Graphics → Graphics API и сохраняется в
@@ -76,7 +93,8 @@ backtraces). Fatal startup errors are recorded too. `RUST_LOG` controls the cons
 disk logs always retain errors and startup system information.
 The log header and every panic or native-exception report carry the build identity:
 `commit=<git sha>` (`+dirty` with uncommitted edits) and `sha256=<hash of the executable>`.
-Equal hashes mean the same binary; it matches the `.sha256` file that packaging writes.
+Equal executable hashes mean the same binary. Packaging writes a separate `.sha256`
+for the entire distribution archive; verify it against the archive, not the executable.
 If the executable directory is not writable, logs fall back to
 `%LOCALAPPDATA%/voxel-industry/logs`, then the temporary directory. `VI_LOG_DIR` overrides
 the preferred directory. The actual log path is printed at startup.

@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Build every platform with one command into dist/<platform>/.
 
-The host platform is built locally. The others are built by the "Release builds" GitHub
-Actions workflow (macOS and Linux cannot be built from Windows and vice versa): the script
-dispatches it for the current branch, waits and unpacks the artifacts. The workflow builds
-the pushed commit, so push before running. Requires the GitHub CLI (`gh`) logged in.
+Windows is built natively and Linux through Ubuntu WSL on Windows. Only macOS uses the
+"Release builds" GitHub Actions workflow. The workflow builds the pushed commit, so push
+before running. Requires the GitHub CLI (`gh`) logged in for macOS downloads. Archives and
+their verified SHA-256 files are kept in dist/ alongside the unpacked folders.
 
     python scripts/build-all.py             # local host + the other platforms from CI
-    python scripts/build-all.py --local     # host platform only, no CI
+    python scripts/build-all.py --local     # local builds only (Windows + WSL Linux on Windows)
 """
 import argparse
 import calendar
+import hashlib
 import json
 from pathlib import Path
 import platform
@@ -69,7 +70,8 @@ def dispatch_and_wait(branch, sha):
 
 def unpack(archive, dest):
     """Extracts a package archive (one top-level folder) into dest, replacing it."""
-    shutil.rmtree(dest, ignore_errors=True)
+    if dest.resolve().parent != (ROOT / "dist").resolve() or dest.name not in PLATFORMS:
+        raise SystemExit(f"Refusing to replace package outside dist/: {dest}")
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         if archive.suffix == ".zip":
@@ -80,16 +82,60 @@ def unpack(archive, dest):
                 # Archives come from our own CI run; the data filter still refuses escapes.
                 tar.extractall(tmp, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
         (top,) = [p for p in tmp.iterdir() if p.is_dir()]
+        shutil.rmtree(dest, ignore_errors=True)
         shutil.move(str(top), str(dest))
+
+
+def retain_download(download, name):
+    """Validates the downloaded checksum before retaining and unpacking the archive."""
+    extension = ".zip" if name.startswith("windows-") else ".tar.gz"
+    archive = download / f"voxel-industry-{name}{extension}"
+    checksum = archive.with_name(archive.name + ".sha256")
+    expected, filename = checksum.read_text(encoding="ascii").strip().split(maxsplit=1)
+    if filename != archive.name or hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
+        raise SystemExit(f"Archive SHA-256 mismatch: {archive}")
+    output = ROOT / "dist"
+    output.mkdir(exist_ok=True)
+    for path in (archive, checksum):
+        shutil.copy2(path, output / path.name)
+    unpack(output / archive.name, output / name)
+
+
+def wsl_root(distro):
+    """Checks the WSL toolchain before any slow builds or remote dispatch."""
+    if not shutil.which("wsl"):
+        raise SystemExit("Linux builds require WSL Ubuntu; use --platforms windows-x64 for Windows only.")
+    prefix = ("wsl", "-d", distro, "--exec")
+    path = capture(*prefix, "wslpath", "-a", str(ROOT))
+    run("wsl", "-d", distro, "--cd", path, "--exec", "bash", "-lc",
+        "command -v cargo && command -v python3 && command -v cc && command -v strip")
+    return path
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--local", action="store_true", help="Build the host platform only.")
+    parser.add_argument("--local", action="store_true", help="Build locally available platforms only; no CI.")
+    parser.add_argument("--platforms", help="Comma-separated platforms; on Windows defaults to all three.")
+    parser.add_argument("--wsl-distro", default="Ubuntu", help="WSL distribution for Linux builds on Windows.")
+    parser.add_argument("--linux-builder", choices=("wsl", "cross"), default="wsl",
+                        help="Linux on Windows: WSL Ubuntu (default) or a configured native cross-toolchain.")
+    parser.add_argument("--linux-strip-tool", help="Linux-compatible strip executable for --linux-builder cross.")
     args = parser.parse_args()
 
     host = host_platform_name()
-    if not args.local:
+    available = [host] + (["linux-x64"] if host == "windows-x64" else [])
+    defaults = available + (["macos-arm64"] if not args.local else [])
+    requested = list(dict.fromkeys(args.platforms.split(",") if args.platforms else defaults))
+    unknown = set(requested) - set(PLATFORMS)
+    if unknown:
+        raise SystemExit(f"Unsupported platforms: {', '.join(sorted(unknown))}")
+    remote = [name for name in requested if name not in available]
+    if any(name != "macos-arm64" for name in remote) or (remote and args.local):
+        raise SystemExit(f"Cannot build {', '.join(remote)} locally on {host}; select --platforms explicitly.")
+    linux_path = wsl_root(args.wsl_distro) if (
+        host == "windows-x64" and "linux-x64" in requested and args.linux_builder == "wsl"
+    ) else None
+    if remote:
         # Checked before the slow local build so a missing push fails at once.
         branch = capture("git", "rev-parse", "--abbrev-ref", "HEAD")
         sha = capture("git", "rev-parse", "HEAD")
@@ -99,17 +145,27 @@ def main():
                              "Use --local to build this OS only.")
         if capture("git", "status", "--porcelain", "--untracked-files=no"):
             print("Warning: uncommitted changes are not part of the CI builds.")
-    run(sys.executable, str(ROOT / "scripts" / "package.py"))
-    done = [host]
-    if not args.local:
+    done = []
+    for name in requested:
+        if name == host:
+            run(sys.executable, str(ROOT / "scripts" / "package.py"))
+        elif name == "linux-x64" and linux_path:
+            run("wsl", "-d", args.wsl_distro, "--cd", linux_path, "--exec",
+                "python3", "scripts/package.py")
+        elif name == "linux-x64" and host == "windows-x64" and args.linux_builder == "cross":
+            cmd = [sys.executable, str(ROOT / "scripts" / "package.py"), "--target", "x86_64-unknown-linux-gnu"]
+            if args.linux_strip_tool:
+                cmd += ["--strip-tool", args.linux_strip_tool]
+            run(*cmd)
+        else:
+            continue
+        done.append(name)
+    if remote:
         run_id = dispatch_and_wait(branch, sha)
-        for name in PLATFORMS:
-            if name == host:
-                continue
+        for name in remote:
             with tempfile.TemporaryDirectory() as tmp:
                 run("gh", "run", "download", str(run_id), "--name", f"voxel-industry-{name}", "--dir", tmp)
-                (archive,) = [p for p in Path(tmp).iterdir() if p.suffix in (".zip", ".gz")]
-                unpack(archive, ROOT / "dist" / name)
+                retain_download(Path(tmp), name)
             done.append(name)
 
     print("\nBuilds in dist/:")

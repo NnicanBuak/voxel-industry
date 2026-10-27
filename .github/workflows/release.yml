@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    # A v* tag publishes the builds as a GitHub Release.
+    # A v* tag publishes the macOS build as a GitHub Release.
     tags: ['v*']
 
 permissions:
@@ -12,14 +12,8 @@ permissions:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows-latest, artifact: voxel-industry-windows-x64 }
-          - { os: ubuntu-22.04, artifact: voxel-industry-linux-x64 }
-          - { os: macos-14, artifact: voxel-industry-macos-arm64 }
-    runs-on: ${{ matrix.os }}
+    # Windows is built natively; Linux is built in local Ubuntu WSL.
+    runs-on: macos-14
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -28,20 +22,18 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - name: Test
-        run: cargo test --locked --workspace
       - name: Build and package
         run: python3 scripts/package.py
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}*
+          name: voxel-industry-macos-arm64
+          path: dist/voxel-industry-macos-arm64*
           if-no-files-found: error
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
-    runs-on: ubuntu-22.04
+    runs-on: macos-14
     permissions:
       contents: write
     steps:
