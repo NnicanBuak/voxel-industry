@@ -57,6 +57,11 @@ workflow **Release builds**: скрипт запускает его для те�
 На macOS нужны Xcode Command Line Tools (`xcode-select --install`), бинарник подписывается
 ad-hoc, без Apple notarization.
 
+Публикация релиза: тег `v*` в `main` (`git tag v0.1.0 && git push origin v0.1.0`) запускает
+workflow, и после успешных сборок архивы всех платформ с контрольными суммами появляются
+на странице Releases репозитория. Без тега сборки доступны как артефакты запуска Actions
+(`gh run download <id>`), они хранятся ограниченное время.
+
 API выбирается в меню Esc → Graphics → Graphics API и сохраняется в
 `assets/graphics.user.ron`; после смены игра сразу перезапускается (текущая луна не
 сохраняется). Если сохранённый API не запускается, игра сбрасывает его на Auto.
