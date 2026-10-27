@@ -26,7 +26,8 @@ The configured moon is generated and uploaded in the background, on a separate t
 pool below normal priority with one core left free, and appears when it is ready.
 Runs with `--scenario`, `--pitch`/`--walk` or a capture/benchmark flag still build the moon first.
 
-Select the graphics API with `--backend auto|vulkan|metal|dx12|gl` (`opengl` also works).
+Select the graphics API with `--backend auto|vulkan|metal|dx12`.
+OpenGL is not supported: the GLSL translator cannot read the depth textures the render passes use.
 `auto` (default) means DirectX 12 on Windows and Vulkan on Linux and macOS; on macOS
 Metal is the fallback because wgpu ships no Vulkan backend there without MoltenVK.
 DX12 compiles shaders with DXC, which needs `dxcompiler.dll` and `dxil.dll` beside the
@@ -293,7 +294,7 @@ cargo run --release -p vi_game -- --scenario factory --scale 1 --ticks 90 --benc
 # CPU + GPU frame loop with background simulation, after 60 warm-up frames.
 cargo run --release -p vi_game -- --scenario factory --scale 1 --ticks 90 --bench-frames 180 --size 1600x900
 # Frozen render snapshot: 30 warm-up frames, no simulation or streaming during measurement.
-# Repeat with dx12 and gl to compare APIs on the same adapter and scene.
+# Repeat with dx12 to compare APIs on the same adapter and scene.
 cargo run --release -p vi_game -- --backend vulkan --scenario factory --scale 1 --ticks 0 --bench-render 120 --size 1600x900
 ```
 
