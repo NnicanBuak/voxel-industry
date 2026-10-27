@@ -6,6 +6,7 @@ pub enum GraphicsBackend {
     #[default]
     Auto,
     Vulkan,
+    Metal,
     Dx12,
     Gl,
 }
@@ -17,9 +18,10 @@ impl std::str::FromStr for GraphicsBackend {
         match value {
             "auto" => Ok(Self::Auto),
             "vulkan" => Ok(Self::Vulkan),
+            "metal" => Ok(Self::Metal),
             "dx12" => Ok(Self::Dx12),
             "gl" | "opengl" => Ok(Self::Gl),
-            _ => anyhow::bail!("unknown graphics backend '{value}' (auto, vulkan, dx12, gl)"),
+            _ => anyhow::bail!("unknown graphics backend '{value}' (auto, vulkan, metal, dx12, gl)"),
         }
     }
 }
@@ -29,6 +31,7 @@ impl GraphicsBackend {
         let backends = match self {
             Self::Auto => wgpu::Backends::all(),
             Self::Vulkan => wgpu::Backends::VULKAN,
+            Self::Metal => wgpu::Backends::METAL,
             Self::Dx12 => wgpu::Backends::DX12,
             Self::Gl => wgpu::Backends::GL,
         };

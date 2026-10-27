@@ -26,9 +26,33 @@ The configured moon is generated and uploaded in the background, on a separate t
 pool below normal priority with one core left free, and appears when it is ready.
 Runs with `--scenario`, `--pitch`/`--walk` or a capture/benchmark flag still build the moon first.
 
-Select the graphics API with `--backend auto|vulkan|dx12|gl` (`opengl` also works).
-The same wgpu renderer and shaders serve all three native backends; a forced backend
+Select the graphics API with `--backend auto|vulkan|metal|dx12|gl` (`opengl` also works).
+The same wgpu renderer and shaders serve the native backends; a forced backend
 reports failure rather than silently switching API.
+
+### Сборка для MacBook с Apple Silicon
+
+Целевая архитектура — `aarch64-apple-darwin` (ARM64, M1 и новее).
+На Mac установите Rust через rustup и Xcode Command Line Tools (`xcode-select --install`),
+затем выполните в каталоге проекта:
+
+```bash
+cargo test --locked --workspace --target aarch64-apple-darwin
+python3 scripts/build-macos.py
+```
+
+Результат: `dist/voxel-industry-macos-arm64.tar.gz` и контрольная сумма SHA-256.
+Распакуйте архив в доступную для записи папку и откройте `Play.command`;
+Rust получателю не нужен. Настройки и логи создаются рядом с игрой.
+Для явного выбора Metal: `./voxel-industry --backend metal`.
+Архив содержит ad-hoc подписанный бинарный файл, без Apple notarization.
+Сборка не подтверждает работоспособность шейдеров или скорость на конкретном Mac:
+для этого нужен запуск игры на Apple Silicon.
+
+В GitHub доступен ручной workflow **macOS Apple Silicon** (Actions → Run workflow),
+который запускает тесты и сохраняет архив в артефактах. Перед запуском отправьте
+в репозиторий все нужные исходники и ресурсы. Из Windows этот скрипт не собирает
+macOS-файл: требуется Mac с Apple SDK либо macOS runner.
 
 Each launch automatically creates a separate `logs/game-<timestamp>-<pid>.log` beside the
 executable. It records Windows edition/build, CPU, RAM, selected GPU and driver, graphics

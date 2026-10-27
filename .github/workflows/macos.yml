@@ -1,0 +1,29 @@
+name: macOS Apple Silicon
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
+          rustup default stable
+      - name: Test
+        run: cargo test --locked --workspace --target aarch64-apple-darwin
+      - name: Build and package
+        run: python3 scripts/build-macos.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voxel-industry-macos-arm64
+          path: dist/voxel-industry-macos-arm64.tar.gz*
+          if-no-files-found: error
