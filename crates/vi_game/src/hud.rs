@@ -378,7 +378,7 @@ pub fn draw(
     egui::Area::new(egui::Id::new("toolbar")).anchor(Align2::CENTER_BOTTOM, [0.0, -12.0]).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let menu = if game.tools.build_menu { "Build [B]" } else { "Tools [B]" };
+                let menu = if game.tools.build_menu { "Build [Tab]" } else { "Tools [Tab]" };
                 ui.label(RichText::new(menu).strong());
                 for (i, &tool) in Tool::bar(game.tools.build_menu).iter().enumerate() {
                     let key = (i + 1) % 10;
@@ -498,8 +498,8 @@ pub fn draw(
                 for line in [
                     "Esc: graphics settings / resume   Click: recapture mouse",
                     "WASD move, Space jump, Shift sprint",
-                    "Build menu (B): hold F + release removes buildings in the red zone   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
-                    "B: tools / build menu   Wheel or 1-9: switch slot   Ctrl+wheel: elevator height / roll",
+                    "Build menu (Tab): hold F + release removes buildings in the red zone   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
+                    "Tab: tools / build menu   Wheel or 1-9: switch slot   Ctrl+wheel: elevator height / roll",
                     "Vacuum: LMB suck, RMB blow out   Dynamite: LMB throw   4: астероид (ЛКМ)",
                     "Build rotation: arrows, Q/E yaw, Ctrl+wheel roll (Shift: fine; 90° beside a grid), G reset",
                     "V: sell all   P: pause sim",

@@ -389,7 +389,7 @@ impl App {
         }
         match code {
             KeyCode::KeyX => self.game.tools.tool = Tool::Empty,
-            KeyCode::KeyB => {
+            KeyCode::Tab => {
                 self.game.tools.toggle_build_menu();
                 if !self.game.tools.build_menu {
                     self.game.cancel_remove();

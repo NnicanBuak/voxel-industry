@@ -105,7 +105,7 @@ impl Tool {
     /// Hand tools: the hotbar while the build menu is closed.
     pub const TOOLS: [Tool; 4] = [Tool::HandDrill, Tool::Vacuum, Tool::Dynamite, Tool::Asteroid];
 
-    /// Buildings: the hotbar while the build menu (B) is open.
+    /// Buildings: the hotbar while the build menu (Tab) is open.
     pub const BUILDINGS: [Tool; 6] = [
         Tool::Build(MachineKind::Drill),
         Tool::Build(MachineKind::Conveyor),
@@ -190,7 +190,7 @@ pub struct Toolbelt {
     /// First block of the row being dragged out, set when the build button goes down.
     pub line_start: Option<LineStart>,
     pub elevator_height_m: f32,
-    /// Hotbar shows buildings instead of hand tools (B).
+    /// Hotbar shows buildings instead of hand tools (Tab).
     pub build_menu: bool,
     /// What each bar had selected when it was last left, restored when it comes back.
     last_tool: Tool,
@@ -292,7 +292,7 @@ impl Toolbelt {
         self.tool = tool;
     }
 
-    /// B: switches the hotbar between hand tools and buildings, taking what that bar held last.
+    /// Tab: switches the hotbar between hand tools and buildings, taking what that bar held last.
     pub fn toggle_build_menu(&mut self) {
         if self.tool != Tool::Empty {
             if self.build_menu { self.last_build = self.tool } else { self.last_tool = self.tool }

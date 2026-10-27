@@ -45,7 +45,7 @@ defaults plus explicit flags, independently of saved window preferences.
 | F7 | fly (Space / Ctrl up and down). Far from the moon W/S/A/D orbit it and Space/Ctrl zoom |
 | F1 | show/hide the player's body and first-person arms |
 | F2 | world generator: sliders, live preview, generate a new moon, save settings |
-| B | switch the hotbar between hand tools and the build menu; each bar remembers its last pick |
+| Tab | switch the hotbar between hand tools and the build menu; each bar remembers its last pick |
 | Mouse wheel, 1–6 | switch slot on the open bar. Tools: Hand drill, Vacuum, Dynamite, Asteroid. Build: Drill rig, Conveyor belt, Elevator, Hopper, Hover drill rig, Gravity generator |
 | LMB / RMB | use tool (hand drill: break rock; vacuum: hold LMB to suck loose matter along the view, hold RMB to blow the backpack back out; dynamite: LMB throws a stick that blows after 2.5 s) |
 | ←/→, ↑/↓, Q/E | rotate the build ghost: yaw (←/→, Q/E), pitch (↑/↓) by 15° (5° with Shift); beside a building's grid every turn is 90° and lines up with it; R = yaw, G = reset |
