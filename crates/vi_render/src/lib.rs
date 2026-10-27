@@ -4,6 +4,7 @@ mod gpu;
 mod clipmaps;
 mod near_raster;
 mod renderer;
+mod smooth_volume;
 mod voxel_buffers;
 
 pub use gpu::{read_texture_rgba8, Gpu, GraphicsBackend};

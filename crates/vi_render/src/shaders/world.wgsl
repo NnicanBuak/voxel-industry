@@ -50,6 +50,9 @@ fn ray_cost_color(hit: Hit) -> vec3f {
 }
 
 fn shade_world(pos: vec2f) -> WorldShade {
+    if (smooth_voxels()) {
+        return shade_hit(pos, trace_smooth(frame.cam_pos.xyz, pixel_ray(pos)));
+    }
     return shade_hit(pos, trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true));
 }
 
@@ -99,6 +102,12 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     // clipmap hits have no voxels to show and are shaded entirely from the density field.
     var smooth_w = select(smoothstep(0.15, 0.65, footprint), 1.0, natural && hit.lod >= 16);
     if (natural) { smooth_w = max(smooth_w, NATURAL_SMOOTH_NORMAL); }
+    if (hit.smooth_surface) {
+        // The smooth surface has its own continuous normal; voxel-face blending would bring
+        // the cubes back into the shading.
+        ns = smooth_voxel_normal(p, n);
+        smooth_w = 0.0;
+    }
     if (smooth_w > 0.0) {
         var sn = vec3f(0.0);
         var mass = 1.0;
@@ -148,7 +157,11 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     // Two-scale ambient occlusion replaces per-voxel random tints: corner AO gives every
     // face a gradient towards its occluded edges, the density cache darkens larger hollows.
     var near_ao = 0.85;
-    if (fine > 0.0) {
+    if (hit.smooth_surface) {
+        // Occupancy one voxel out along the normal darkens creases and contacts without
+        // the per-face corner pattern.
+        near_ao = mix(0.85, 0.95 - 0.45 * smooth_density(p + ns * 2.0), fine);
+    } else if (fine > 0.0) {
         let front = hit.cell + n_i;
         let s_u0 = solid_at(front - u_v);
         let s_u1 = solid_at(front + u_v);
@@ -167,7 +180,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
 
     // Low-frequency patches only, as on real regolith; no per-voxel noise that would
     // sparkle when grains move.
-    let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
+    let edge = select(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), 0.5, hit.smooth_surface);
     var albedo = mat.rgb;
     if (natural) {
         albedo *= natural_blotch(hit.cell, footprint);
@@ -182,10 +195,12 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     if (dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
         // Exclude voxel-scale self-shadow acne while retaining larger occluders and
         // cast shadows. This changes shading only, never geometry or simulation.
+        // A smooth hit can lie below the cube face; start from the shading normal only.
+        let lift = select(n * 0.05, ns * 0.3, hit.smooth_surface);
         if (natural) {
-            shadow = natural_shadow(p + n * 0.05 + ns * max(1.25, footprint * 1.5), hit.t, pos);
+            shadow = natural_shadow(p + lift + ns * max(1.25, footprint * 1.5), hit.t, pos);
         } else {
-            shadow = soft_shadow(p + n * 0.05 + ns * footprint * 1.5, hit.t, pos);
+            shadow = soft_shadow(p + lift + ns * max(footprint * 1.5, select(0.0, 0.5, hit.smooth_surface)), hit.t, pos);
         }
     }
     var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);

@@ -616,6 +616,7 @@ impl App {
         gfx.renderer.shadows = self.game.graphics.shadows;
         gfx.renderer.ray_cost = self.game.graphics.ray_cost;
         gfx.renderer.raster_near = self.game.graphics.raster_near as f32;
+        gfx.renderer.smooth_voxels = self.game.graphics.smooth_voxels;
         gfx.renderer.render(
             &gfx.gpu.device,
             &gfx.gpu.queue,

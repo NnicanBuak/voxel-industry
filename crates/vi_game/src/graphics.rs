@@ -27,6 +27,8 @@ pub struct GraphicsSettings {
     /// Rasterize primary hits within this many world voxels, 0 = trace every pixel.
     /// Applies only without progressive rendering.
     pub raster_near: u32,
+    /// Experimental smoothed occupancy surface; individual voxel faces and flights are hidden.
+    pub smooth_voxels: bool,
     pub player_model_visible: bool,
 }
 
@@ -41,6 +43,7 @@ impl Default for GraphicsSettings {
             shadows: ShadowMode::Soft,
             ray_cost: false,
             raster_near: 0,
+            smooth_voxels: false,
             player_model_visible: true,
         }
     }
@@ -93,6 +96,9 @@ impl GraphicsSettings {
         }
         if let Some(radius) = args.raster_near {
             self.raster_near = radius;
+        }
+        if args.smooth_voxels {
+            self.smooth_voxels = true;
         }
     }
 
@@ -181,6 +187,11 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                             }
                         });
                 });
+                ui.end_row();
+
+                ui.label("Smooth voxels (experimental)");
+                ui.checkbox(&mut settings.smooth_voxels, "Enable")
+                    .on_hover_text("Renders only the smoothed occupancy surface. Isolated voxels and in-flight grains are hidden. Turns near rasterization off.");
                 ui.end_row();
 
                 ui.label("Player body and arms");

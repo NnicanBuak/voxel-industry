@@ -43,6 +43,8 @@ struct Frame {
 @group(0) @binding(8) var height_map: texture_2d_array<f32>;
 @group(0) @binding(9) var clip_samples: texture_2d_array<f32>;
 @group(0) @binding(10) var clip_sampler: sampler;
+// Four z-texels per texel, one per channel; see smooth_volume.rs.
+@group(0) @binding(12) var smooth_volume: texture_2d_array<f32>;
 
 const UNIFORM_FLAG: u32 = 0x80000000u;
 const PROCEDURAL_FLAG: u32 = 0x40000000u;
@@ -55,6 +57,16 @@ const DEBUG_RAY_COST: u32 = 2u;
 // Frames are accumulated samples: shadow taps move to a new low-discrepancy position each frame
 // (`frame.anim.z` is the sample index) and the history averages them.
 const ACCUMULATE_SAMPLES: u32 = 4u;
+// Experimental smooth voxels: near surfaces follow the iso level of a strongly smoothed
+// occupancy field instead of cube faces, and flying grains are traced as spheres.
+const SMOOTH_VOXELS: u32 = 8u;
+const SMOOTH_ISO: f32 = 0.5;
+// Ray step while searching the smooth surface, voxels. A lone grain's ball is about 0.9
+// voxel wide, so this step still crosses it from any side.
+const SMOOTH_STEP: f32 = 0.4;
+// Smooth occupancy window (smooth_volume.rs): texel edge in voxels and texels per axis.
+const SMOOTH_SPACING: i32 = 2;
+const SMOOTH_TEXELS: i32 = 128;
 // Shadow rays are spread over a cone of this half-angle (tangent) around the sun direction.
 // Far wider than the real sun: the penumbra grows with the distance to the occluder, so
 // one-voxel steps blur into a gradient while large shadows keep their shape.
@@ -606,6 +618,8 @@ struct Hit {
     lod: i32,
     // Traversal iterations spent by the ray, for the ray cost view.
     steps: i32,
+    // `t` lies on the smooth voxel surface rather than on a cube face.
+    smooth_surface: bool,
 };
 
 // Moves the ray out of the cell [cmin, cmin + size) and returns the exit parameter.
@@ -645,6 +659,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
     hit.hit = false;
     hit.axis = -1;
     hit.lod = 1;
+    hit.smooth_surface = false;
     let rd = safe_dir(rd_in);
     let inv = 1.0 / rd;
     let size_i = world_size();
@@ -897,6 +912,122 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             }
         }
     }
+    hit.steps = steps;
+    return hit;
+}
+
+fn smooth_voxels() -> bool {
+    return (frame.dims.y & SMOOTH_VOXELS) != 0u;
+}
+
+// Minimum texel of the smooth occupancy window; the same formula as SmoothVolume::prepare.
+fn smooth_origin() -> vec3f {
+    return floor(frame.cam_pos.xyz / f32(SMOOTH_SPACING * 8)) * 8.0 - f32(SMOOTH_TEXELS / 2);
+}
+
+// Occupancy (0..1) of the strongly smoothed world at `p`. Inside the window around the camera
+// it reads the 4³-box occupancy cache with trilinear filtering; farther out the density
+// clipmaps, which smooth over four voxels and more. The two blend over the window's border.
+fn smooth_density(p: vec3f) -> f32 {
+    var near = 0.0;
+    let w = smooth_window_weight(p);
+    if (w > 0.0) {
+        let gz = p.z / f32(SMOOTH_SPACING) - 0.5;
+        let z = i32(floor(gz));
+        let uv = p.xy / f32(SMOOTH_SPACING * SMOOTH_TEXELS);
+        let a = textureSampleLevel(smooth_volume, clip_sampler, uv, (z >> 2u) & 31, 0.0)[z & 3];
+        let b = textureSampleLevel(smooth_volume, clip_sampler, uv, ((z + 1) >> 2u) & 31, 0.0)[(z + 1) & 3];
+        near = mix(a, b, gz - floor(gz));
+        if (w >= 1.0) { return near; }
+    }
+    let field = clip_field(p);
+    let step = select(f32(frame.clip_levels[min(field.level, 7u)].w), 4.0, field.level > 7u);
+    let far = clamp(0.5 + 0.5 * field.density / step, 0.0, 1.0);
+    return mix(far, near, w);
+}
+
+// The smoothed occupancy itself defines the surface. Isolated voxels below the isovalue
+// intentionally disappear instead of being drawn as separate spherical bumps.
+fn smooth_field_at(p: vec3f) -> f32 {
+    return smooth_density(p);
+}
+
+// Outward normal of the smoothed surface. Differences one texel (two voxels) to each side
+// span the creases of the trilinear field, which would otherwise shade as bands.
+fn smooth_voxel_normal(p: vec3f, fallback: vec3f) -> vec3f {
+    let h = 2.0;
+    let g = vec3f(
+        smooth_field_at(p + vec3f(h, 0.0, 0.0)) - smooth_field_at(p - vec3f(h, 0.0, 0.0)),
+        smooth_field_at(p + vec3f(0.0, h, 0.0)) - smooth_field_at(p - vec3f(0.0, h, 0.0)),
+        smooth_field_at(p + vec3f(0.0, 0.0, h)) - smooth_field_at(p - vec3f(0.0, 0.0, h)));
+    if (dot(g, g) < 1e-8) { return fallback; }
+    return -normalize(g);
+}
+
+// Reach (0..1) of the near occupancy window at `p`; beyond it the clipmaps smooth twice as wide.
+fn smooth_window_weight(p: vec3f) -> f32 {
+    let g = p / f32(SMOOTH_SPACING) - smooth_origin();
+    let edge = min(min(min(g.x, g.y), g.z), f32(SMOOTH_TEXELS) - max(max(g.x, g.y), g.z));
+    return clamp((edge - 2.0) / 8.0, 0.0, 1.0);
+}
+
+// First crossing of the smoothed surface near an exact voxel hit at `t0`, or -1. The filter
+// moves surfaces by up to about one filter width from the cube faces: hollows fill in front
+// of them, ridges and corners are cut behind. `scale` widens the search for coarser fields.
+fn smooth_crossing(ro: vec3f, rd: vec3f, t0: f32, scale: f32) -> f32 {
+    var t = max(t0 - 2.5 * scale, 0.0);
+    if (smooth_field_at(ro + rd * t) >= SMOOTH_ISO) { return t; }
+    let end = t0 + 3.5 * scale;
+    let step = SMOOTH_STEP * scale;
+    loop {
+        if (t >= end) { break; }
+        let t1 = t + step;
+        if (smooth_field_at(ro + rd * t1) >= SMOOTH_ISO) {
+            var lo = t;
+            var hi = t1;
+            for (var k = 0; k < 5; k++) {
+                let mid = (lo + hi) * 0.5;
+                if (smooth_field_at(ro + rd * mid) >= SMOOTH_ISO) { hi = mid; } else { lo = mid; }
+            }
+            return hi;
+        }
+        t = t1;
+    }
+    return -1.0;
+}
+
+// Primary ray in smooth mode: voxel traversal only supplies candidate distances. Every visible
+// hit must come from the smoothed occupancy field or an already smooth clipmap surface; exact
+// voxel faces are never returned as geometry.
+fn trace_smooth(ro: vec3f, rd: vec3f) -> Hit {
+    var hit = trace(ro, rd, 1e6, MAX_STEPS, 0.0, true);
+    var offset = 0.0;
+    var steps = 0;
+    for (var attempt = 0; attempt < 3; attempt++) {
+        steps += hit.steps;
+        if (!hit.hit) { break; }
+        // Clipmap hits are already continuous isosurfaces, not cube faces.
+        if (hit.lod >= 16) {
+            hit.smooth_surface = true;
+            hit.steps = steps;
+            return hit;
+        }
+        let t0 = offset + hit.t;
+        let scale = max(f32(hit.lod), mix(2.0, 1.0, smooth_window_weight(ro + rd * t0)));
+        let t = smooth_crossing(ro, rd, t0, scale);
+        if (t >= 0.0) {
+            hit.t = t;
+            hit.smooth_surface = true;
+            hit.steps = steps;
+            return hit;
+        }
+        offset = t0 + 3.5 * scale;
+        hit = trace(ro + rd * offset, rd, 1e6, MAX_STEPS, offset, true);
+    }
+    // No smooth crossing was found. Do not fall back to the candidate cube: that would put
+    // voxel-shaped patches back into the smooth mode.
+    hit.hit = false;
+    hit.smooth_surface = false;
     hit.steps = steps;
     return hit;
 }

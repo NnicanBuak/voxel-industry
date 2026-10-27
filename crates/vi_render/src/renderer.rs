@@ -4,6 +4,7 @@ use vi_core::{MaterialRegistry, MaterialState};
 use vi_world::{World, CHUNK_SIZE};
 
 use crate::clipmaps::{ClipLevel, Clipmaps, CLIP_LEVELS};
+use crate::smooth_volume::SmoothVolume;
 use crate::near_raster::{NearRaster, RasterStats};
 use crate::voxel_buffers::{GpuWorld, UploadStats};
 
@@ -74,6 +75,8 @@ struct ProgressiveView {
 pub const PROGRESSIVE_SAMPLES: u32 = 0;
 /// Debug-flag bit telling the shaders that frames are accumulated samples.
 const ACCUMULATE_FLAG: u32 = 4;
+/// Debug-flag bit for the experimental smooth voxel surfaces (common.wgsl SMOOTH_VOXELS).
+const SMOOTH_FLAG: u32 = 8;
 /// Samples averaged equally before the history becomes an exponential moving average.
 /// Rgba16Float cannot hold much smaller blend weights.
 const SAMPLE_WINDOW: u32 = 128;
@@ -419,6 +422,8 @@ struct Targets {
 /// adds display-space effects into the output view.
 pub struct VoxelRenderer {
     clipmaps: Clipmaps,
+    /// Blurred occupancy near the camera for `smooth_voxels`; idle while that mode is off.
+    smooth_volume: SmoothVolume,
     sky_pipeline: wgpu::RenderPipeline,
     world_pipeline: wgpu::RenderPipeline,
     world_progressive_pipeline: wgpu::RenderPipeline,
@@ -468,6 +473,8 @@ pub struct VoxelRenderer {
     world_visible: bool,
     particles: wgpu::Buffer,
     flight_version: u64,
+    /// Whether in-flight voxels are drawn as individual particles.
+    flight_render_enabled: bool,
     particle_count: u32,
     /// Internal resolution of the world and object passes relative to the output, 0.25..1.
     /// Raymarching cost scales with pixel count; composite upsamples to the output size.
@@ -484,6 +491,8 @@ pub struct VoxelRenderer {
     /// Primary hits within this many world voxels are rasterized from 32-bit faces instead
     /// of traced; 0 traces everything. Progressive mode always traces.
     pub raster_near: f32,
+    /// Experimental: draw only the smoothed occupancy surface; never fall back to voxel faces.
+    pub smooth_voxels: bool,
     progressive_phase: u32,
     progressive_stamp: u32,
     /// Counts world uploads and flight changes so accumulated samples never outlive their scene.
@@ -613,12 +622,23 @@ impl VoxelRenderer {
                 count: None,
             },
             storage(11, wgpu::ShaderStages::VERTEX),
+            wgpu::BindGroupLayoutEntry {
+                binding: 12,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ]);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("voxel layout"),
             entries: &layout_entries,
         });
         let clipmaps = Clipmaps::new(device, &source_layout);
+        let smooth_volume = SmoothVolume::new(device, &source_layout);
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("composite layout"),
             entries: &[
@@ -1064,10 +1084,11 @@ impl VoxelRenderer {
             &feedback,
             &height_view,
             Some(&particles),
-            Some(&clipmaps),
+            Some((&clipmaps, &smooth_volume)),
         );
         Self {
             clipmaps,
+            smooth_volume,
             sky_pipeline,
             source_layout,
             source_group,
@@ -1118,6 +1139,7 @@ impl VoxelRenderer {
             shadows: ShadowMode::Soft,
             ray_cost: false,
             raster_near: 0.0,
+            smooth_voxels: false,
             progressive_phase: 0,
             progressive_stamp: 0,
             world_revision: 0,
@@ -1125,6 +1147,7 @@ impl VoxelRenderer {
             progressive_key: None,
             particles,
             flight_version: 0,
+            flight_render_enabled: true,
             particle_count: 0,
         }
     }
@@ -1140,7 +1163,7 @@ impl VoxelRenderer {
         feedback: &wgpu::Buffer,
         height_view: &wgpu::TextureView,
         particles: Option<&wgpu::Buffer>,
-        clipmaps: Option<&Clipmaps>,
+        clipmaps: Option<(&Clipmaps, &SmoothVolume)>,
     ) -> wgpu::BindGroup {
         let mut entries = vec![
             wgpu::BindGroupEntry {
@@ -1180,7 +1203,7 @@ impl VoxelRenderer {
                 resource: wgpu::BindingResource::TextureView(height_view),
             },
         ];
-        if let Some(cache) = clipmaps {
+        if let Some((cache, smooth)) = clipmaps {
             entries.push(wgpu::BindGroupEntry {
                 binding: 9,
                 resource: wgpu::BindingResource::TextureView(&cache.view),
@@ -1188,6 +1211,10 @@ impl VoxelRenderer {
             entries.push(wgpu::BindGroupEntry {
                 binding: 10,
                 resource: wgpu::BindingResource::Sampler(&cache.sampler),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 12,
+                resource: wgpu::BindingResource::TextureView(&smooth.view),
             });
         }
         if let Some(flights) = particles {
@@ -1378,7 +1405,7 @@ impl VoxelRenderer {
                 &self.feedback,
                 &self.height_view,
                 Some(&self.particles),
-                Some(&self.clipmaps),
+                Some((&self.clipmaps, &self.smooth_volume)),
             );
             self.source_group = Self::make_bind_group(
                 device,
@@ -1399,10 +1426,20 @@ impl VoxelRenderer {
     /// Uploads the in-flight voxels and hides their destination cells in the GPU copy of the
     /// grid. Runs before the voxel upload so the grid and the cubes always describe one tick.
     fn sync_flights(&mut self, queue: &wgpu::Queue, world: &World) {
-        if world.flights_version() == self.flight_version {
+        let render_flights = !self.smooth_voxels;
+        if world.flights_version() == self.flight_version
+            && self.flight_render_enabled == render_flights
+        {
             return;
         }
         self.flight_version = world.flights_version();
+        self.flight_render_enabled = render_flights;
+        if !render_flights {
+            self.particle_count = 0;
+            // Smooth mode represents only voxels that have landed in the world field.
+            self.gpu_world.set_hidden(std::iter::empty());
+            return;
+        }
         let flights = &world.flights()[..world.flights().len().min(MAX_PARTICLES)];
 
         let instances: Vec<GpuFlight> = flights
@@ -1482,7 +1519,8 @@ impl VoxelRenderer {
             + self.feedback.size()
             + self.feedback_readback.size()
             + self.flags.size()
-            + self.clipmaps.bytes();
+            + self.clipmaps.bytes()
+            + self.smooth_volume.bytes();
         stats
     }
 
@@ -1552,14 +1590,15 @@ impl VoxelRenderer {
         let accumulate = self.progressive == PROGRESSIVE_SAMPLES;
         let debug_flags = scene.show_flagged_chunks as u32
             | (self.ray_cost as u32) << 1
-            | if accumulate { ACCUMULATE_FLAG } else { 0 };
+            | if accumulate { ACCUMULATE_FLAG } else { 0 }
+            | if self.smooth_voxels { SMOOTH_FLAG } else { 0 };
         if !self.gpu_world.changed_regions.is_empty()
             || !self.gpu_world.edited_chunks.is_empty()
-            || self.seen_flight_version != self.flight_version
+            || (!self.smooth_voxels && self.seen_flight_version != self.flight_version)
         {
             self.world_revision = self.world_revision.wrapping_add(1);
-            self.seen_flight_version = self.flight_version;
         }
+        self.seen_flight_version = self.flight_version;
         let lighting = scene.sun_dir.normalize().extend(scene.sun_intensity);
         let (block, phase, stamp) = self.progressive_state(camera, internal, debug_flags, lighting);
         let edits = std::mem::take(&mut self.gpu_world.edited_chunks);
@@ -1571,7 +1610,7 @@ impl VoxelRenderer {
         let changed = std::mem::take(&mut self.gpu_world.changed_regions);
         // The face set is built for the configured radius, so resolution changes do not
         // rebuild it; hits stop where a pixel spans a voxel, as traced rays do.
-        let raster = self.raster_near > 0.0 && block == 1 && !accumulate && self.world_visible && {
+        let raster = self.raster_near > 0.0 && block == 1 && !accumulate && !self.smooth_voxels && self.world_visible && {
             let terrain = (self.terrain[0], self.terrain[1]);
             self.near_raster.prepare(queue, &self.gpu_world, camera.position, self.raster_near, &changed, self.center, terrain)
         };
@@ -1580,6 +1619,8 @@ impl VoxelRenderer {
         }
         let raster_radius = if raster { self.raster_near.min(pixel_angle.recip()) } else { 0.0 };
         self.clipmaps.prepare(queue, camera.position, &changed, self.gpu_world.dims());
+        let smooth_active = self.smooth_voxels && self.world_visible;
+        self.smooth_volume.prepare(queue, camera.position, &changed, self.gpu_world.dims(), smooth_active);
         let uniforms = FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             cam_pos: camera.position.extend(pixel_angle).to_array(),
@@ -1640,6 +1681,7 @@ impl VoxelRenderer {
                     end_of_pass_write_index: Some(7),
                 }),
         );
+        self.smooth_volume.encode(encoder, &self.source_group);
         if raster {
             self.near_raster.encode(
                 encoder,
@@ -1793,7 +1835,7 @@ impl VoxelRenderer {
         // The ray cost view shows primary rays only; rasterized boxes would cover them.
         if self.world_visible && !self.ray_cost {
             let mut pass = scene_pass(encoder, targets, timer, "objects", false, 1);
-            if self.particle_count > 0 {
+            if self.particle_count > 0 && !self.smooth_voxels {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_pipeline(&self.particle_pipeline);
                 // Three camera-facing faces per cube (see vs_particle).
