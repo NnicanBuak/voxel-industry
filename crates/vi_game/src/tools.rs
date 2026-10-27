@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use glam::{IVec3, Quat, Vec3};
 use vi_core::{Impact, MaterialId, OrientedCapsule, AIR};
-use vi_machines::{blast_energy_j, explode, explode_energy, rotate_local, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, RotateAxis};
+use vi_machines::{
+    blast_energy_j, explode, explode_energy, rotate_local, snap_right_angles, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, RotateAxis, BLOCK_M,
+    ELEVATOR_MIN_BLOCKS,
+};
 use vi_world::{RayHit, World};
 
 use crate::build::{aim_block, line_aligned_to, line_to, BuildPlan, LineStart};
@@ -73,7 +76,8 @@ pub enum Tool {
 }
 
 impl Tool {
-    /// Number keys 1-0 select these in order; the mouse wheel cycles through them.
+    /// Every selectable tool: [`Self::TOOLS`] then [`Self::BUILDINGS`]; tests sweep it.
+    #[cfg(test)]
     pub const HOTBAR: [Tool; 10] = [
         Tool::HandDrill,
         Tool::Vacuum,
@@ -98,11 +102,22 @@ impl Tool {
         }
     }
 
-    /// Hotbar neighbour `steps` slots away, wrapping around.
-    pub fn cycled(self, steps: i32) -> Tool {
-        let n = Self::HOTBAR.len() as i32;
-        let i = Self::HOTBAR.iter().position(|&t| t == self).unwrap_or(0) as i32;
-        Self::HOTBAR[(i + steps).rem_euclid(n) as usize]
+    /// Hand tools: the hotbar while the build menu is closed.
+    pub const TOOLS: [Tool; 4] = [Tool::HandDrill, Tool::Vacuum, Tool::Dynamite, Tool::Asteroid];
+
+    /// Buildings: the hotbar while the build menu (B) is open.
+    pub const BUILDINGS: [Tool; 6] = [
+        Tool::Build(MachineKind::Drill),
+        Tool::Build(MachineKind::Conveyor),
+        Tool::Build(MachineKind::Elevator),
+        Tool::Build(MachineKind::Hopper),
+        Tool::Build(MachineKind::FlyingDrill),
+        Tool::Build(MachineKind::GravityGenerator),
+    ];
+
+    /// Slots of the tool bar or the build menu.
+    pub fn bar(build_menu: bool) -> &'static [Tool] {
+        if build_menu { &Self::BUILDINGS } else { &Self::TOOLS }
     }
 }
 
@@ -175,6 +190,11 @@ pub struct Toolbelt {
     /// First block of the row being dragged out, set when the build button goes down.
     pub line_start: Option<LineStart>,
     pub elevator_height_m: f32,
+    /// Hotbar shows buildings instead of hand tools (B).
+    pub build_menu: bool,
+    /// What each bar had selected when it was last left, restored when it comes back.
+    last_tool: Tool,
+    last_build: Tool,
     hand_drill: Miner,
     sizes: Sizes,
     /// Voxel edge, metres.
@@ -197,6 +217,7 @@ impl Toolbelt {
         self.tool = source.tool;
         self.adjust = source.adjust;
         self.elevator_height_m = source.elevator_height_m;
+        self.build_menu = source.build_menu;
     }
 
     pub fn new() -> Self {
@@ -209,6 +230,9 @@ impl Toolbelt {
             adjust: Quat::IDENTITY,
             line_start: None,
             elevator_height_m: MachineKind::Elevator.default_length_m(),
+            build_menu: false,
+            last_tool: Tool::HandDrill,
+            last_build: Tool::BUILDINGS[0],
             hand_drill: Miner::new(per_voxel(HAND_DRILL_POWER_M3), HAND_DRILL_MAX_HARDNESS),
             sizes: Sizes {
                 drill_radius: vox(HAND_DRILL_RADIUS_M),
@@ -243,20 +267,50 @@ impl Toolbelt {
         self.sizes.backpack
     }
 
-    /// Selects the hotbar neighbour `steps` slots away (mouse wheel).
+    /// Selects the neighbour `steps` slots away on the current bar (mouse wheel).
     pub fn cycle(&mut self, steps: i32) {
-        self.tool = self.tool.cycled(steps);
+        let bar = Tool::bar(self.build_menu);
+        let n = bar.len() as i32;
+        self.tool = match bar.iter().position(|&t| t == self.tool) {
+            Some(i) => bar[(i as i32 + steps).rem_euclid(n) as usize],
+            None => bar[if steps >= 0 { 0 } else { bar.len() - 1 }],
+        };
+    }
+
+    /// Number key `slot` (0-based) of the current bar; pressing the held slot again empties
+    /// the hands.
+    pub fn select_slot(&mut self, slot: usize) {
+        let Some(&tool) = Tool::bar(self.build_menu).get(slot) else { return };
+        self.tool = if self.tool == tool { Tool::Empty } else { tool };
+    }
+
+    /// Takes `tool` and shows the bar it belongs to.
+    pub fn select(&mut self, tool: Tool) {
+        if tool != Tool::Empty {
+            self.build_menu = matches!(tool, Tool::Build(_));
+        }
+        self.tool = tool;
+    }
+
+    /// B: switches the hotbar between hand tools and buildings, taking what that bar held last.
+    pub fn toggle_build_menu(&mut self) {
+        if self.tool != Tool::Empty {
+            if self.build_menu { self.last_build = self.tool } else { self.last_tool = self.tool }
+        }
+        self.build_menu = !self.build_menu;
+        self.tool = if self.build_menu { self.last_build } else { self.last_tool };
     }
 
     /// Ctrl + wheel while building: elevator height in half-metre steps, otherwise a roll
     /// about the Q/E axis. `tilt_sign` (+1/-1) makes wheel-up tip the block away from the player.
-    pub fn adjust_build(&mut self, delta: i32, fine: bool, tilt_sign: f32) {
+    pub fn adjust_build(&mut self, delta: i32, fine: bool, tilt_sign: f32, on_grid: bool) {
         match self.tool {
             Tool::Build(MachineKind::Elevator) => {
                 let d = delta as f32 * 0.5;
-                self.elevator_height_m = (self.elevator_height_m + d).clamp(1.0, 32.0);
+                let lowest = ELEVATOR_MIN_BLOCKS as f32 * BLOCK_M;
+                self.elevator_height_m = (self.elevator_height_m + d).clamp(lowest, 32.0);
             }
-            Tool::Build(_) => self.rotate(RotateAxis::Roll, delta as f32 * tilt_sign, fine),
+            Tool::Build(_) => self.rotate(RotateAxis::Roll, delta as f32 * tilt_sign, fine, on_grid),
             _ => {}
         }
     }
@@ -266,8 +320,15 @@ impl Toolbelt {
         self.backpack_total() as f32 / self.sizes.backpack.max(1) as f32
     }
 
-    /// Rotates the build ghost about one of its own axes by one step.
-    pub fn rotate(&mut self, axis: RotateAxis, direction: f32, fine: bool) {
+    /// Rotates the build ghost about one of its own axes by one step. Aimed at a building's
+    /// grid (`on_grid`), the step is a right angle from the nearest right-angle pose, so the
+    /// block keeps lining up with its neighbours.
+    pub fn rotate(&mut self, axis: RotateAxis, direction: f32, fine: bool, on_grid: bool) {
+        if on_grid {
+            let turned = rotate_local(snap_right_angles(self.adjust), axis, direction * 90f32.to_radians());
+            self.adjust = snap_right_angles(turned);
+            return;
+        }
         let step = if fine { ROTATE_FINE_STEP_DEG } else { ROTATE_STEP_DEG };
         self.adjust = rotate_local(self.adjust, axis, direction * step.to_radians());
     }
@@ -364,7 +425,7 @@ impl Toolbelt {
     ) {
         self.cooldown = self.cooldown.saturating_sub(1);
         // Thrown sticks burn down whatever the player holds now.
-        self.step_dynamite(world, dt);
+        self.step_dynamite(world, machines, dt);
         self.step_asteroids(world, dt);
         if let Some((min, max)) = input.remove {
             self.line_start = None;
@@ -586,7 +647,7 @@ impl Toolbelt {
     }
 
     /// Moves thrown sticks one tick and blows up those whose fuse ran out.
-    fn step_dynamite(&mut self, world: &mut World, dt: f32) {
+    fn step_dynamite(&mut self, world: &mut World, machines: &MachineSystem, dt: f32) {
         if self.dynamites.is_empty() {
             return;
         }
@@ -600,6 +661,14 @@ impl Toolbelt {
             }
             let g = world.gravity_at(d.position);
             if d.stuck {
+                // A belt carries a resting stick like the sand around it, until it runs into
+                // something or off the end.
+                if let Some(drift) = machines.belt_drift(d.position) {
+                    let next = d.position + drift * dt;
+                    if world.get(next.floor().as_ivec3()) == AIR {
+                        d.position = next;
+                    }
+                }
                 // Resting on something; falls again once the ground below is dug or blasted away.
                 let below = (d.position + g.normalize_or_zero()).floor().as_ivec3();
                 if world.get(below) != AIR {
@@ -888,6 +957,38 @@ mod tests {
     }
 
     #[test]
+    fn a_belt_carries_a_resting_stick_like_sand() {
+        let mut world = vi_world::test_util::small_world(640);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let column = world.center().as_ivec3();
+        let mut y = world.size_voxels() - 1;
+        while world.get(IVec3::new(column.x, y, column.z)) == AIR {
+            y -= 1;
+        }
+        let origin = Vec3::new(column.x as f32 + 0.5, (y + 1) as f32, column.z as f32 + 0.5) + Vec3::Y * 20.0;
+        let row = LineSpec { kind: MachineKind::Conveyor, origin, rotation: Quat::IDENTITY, step: IVec3::Z, count: 4, height_m: BLOCK_M };
+        assert_eq!(machines.place_line(&mut world, &row).1, None);
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Empty;
+        let start = origin + Vec3::new(0.0, 1.5, -3.0);
+        tools.dynamites.push(Dynamite {
+            position: start,
+            velocity: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            spin: Vec3::ZERO,
+            fuse: 1000,
+            stuck: true,
+        });
+        let ticks = 30;
+        for _ in 0..ticks {
+            tools.apply(&mut world, &mut machines, None, start, Vec3::Z, ToolInput::default(), 1.0 / SIM_HZ);
+        }
+        let carried = tools.dynamites[0].position - start;
+        let expected = vi_machines::BELT_SPEED / tools.voxel_m * ticks as f32 / SIM_HZ;
+        assert!((carried.z - expected).abs() < 1.0 && carried.x.abs() < 0.1, "carried {carried} instead of {expected} along the belt");
+    }
+
+    #[test]
     fn asteroid_has_ten_times_dynamite_energy_and_impacts_after_switching_tools() {
         let mut world = moon_world(1200);
         let mut machines = MachineSystem::new(world.materials()).unwrap();
@@ -926,11 +1027,25 @@ mod tests {
     }
 
     #[test]
-    fn wheel_cycles_through_the_hotbar_and_wraps() {
-        assert_eq!(Tool::HandDrill.cycled(1), Tool::Vacuum);
-        assert_eq!(Tool::HandDrill.cycled(-1), Tool::Build(MachineKind::GravityGenerator));
-        assert_eq!(Tool::Build(MachineKind::GravityGenerator).cycled(1), Tool::HandDrill);
-        assert_eq!(Tool::Vacuum.cycled(Tool::HOTBAR.len() as i32), Tool::Vacuum);
+    fn wheel_and_keys_stay_on_the_open_bar_and_b_switches_bars() {
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::HandDrill;
+        tools.cycle(1);
+        assert_eq!(tools.tool, Tool::Vacuum);
+        tools.cycle(-2);
+        assert_eq!(tools.tool, Tool::Asteroid, "the tool bar wraps without reaching buildings");
+        tools.toggle_build_menu();
+        assert_eq!(tools.tool, Tool::Build(MachineKind::Drill));
+        tools.select_slot(2);
+        assert_eq!(tools.tool, Tool::Build(MachineKind::Elevator));
+        tools.cycle(Tool::BUILDINGS.len() as i32);
+        assert_eq!(tools.tool, Tool::Build(MachineKind::Elevator));
+        tools.toggle_build_menu();
+        assert_eq!(tools.tool, Tool::Asteroid, "each bar keeps its last pick");
+        tools.toggle_build_menu();
+        assert_eq!(tools.tool, Tool::Build(MachineKind::Elevator));
+        tools.select_slot(2);
+        assert_eq!(tools.tool, Tool::Empty);
     }
 }
 

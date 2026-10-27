@@ -6,7 +6,7 @@
 //! up along local gravity otherwise, and can be placed in the air.
 
 use glam::{IVec3, Quat, Vec3};
-use vi_machines::{dominant_axis, gravity_rotation, LineSpec, MachineKind, MachineSystem, BLOCK_M, MAX_LINE_BLOCKS};
+use vi_machines::{dominant_axis, gravity_rotation, snap_right_angles, LineSpec, MachineKind, MachineSystem, BLOCK_M, MAX_LINE_BLOCKS};
 use vi_world::{RayHit, World};
 
 /// Distance in front of the eye a block goes when nothing is under the crosshair, metres.
@@ -51,7 +51,14 @@ pub fn aim_block(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, 
         let up = world.up_at(at);
         (up, gravity_rotation(up, look, YAW_STEP_DEG.to_radians()) * adjust)
     };
-    let on_grid = |(origin, rotation)| BlockAim { origin, rotation, grid_aligned: true };
+    // On a grid the player's turn counts only in right angles, about the block's centre, so the
+    // new block still lines up with its neighbours.
+    let turn = snap_right_angles(adjust);
+    let on_grid = |(origin, rotation): (Vec3, Quat)| {
+        let center = origin + rotation * Vec3::Y * half;
+        let rotation = rotation * turn;
+        BlockAim { origin: center - rotation * Vec3::Y * half, rotation, grid_aligned: true }
+    };
     if let Some(hit) = hit {
         if let Some(snapped) = machines.snap_to_building(hit.cell, hit.point, hit.normal) {
             return on_grid(snapped);
@@ -194,6 +201,28 @@ mod tests {
     }
 
     #[test]
+    fn turns_beside_a_grid_are_right_angles_about_the_block_centre() {
+        let (mut world, mut machines, origin) = scene();
+        let rotation = Quat::from_rotation_y(0.37);
+        machines.place(&mut world, Placement::new(MachineKind::Hopper, origin, rotation)).unwrap();
+        let slot = origin + rotation * Vec3::X * vox(BLOCK_M);
+        let center = slot + rotation * Vec3::Y * vox(BLOCK_M * 0.5);
+        let look = rotation * Vec3::Z;
+        let eye = center - look * vox(6.0);
+        // A free 30° turn does not tilt the block off its neighbour's grid.
+        let aim = aim_block(&world, &machines, None, eye, look, Quat::from_rotation_y(30f32.to_radians()));
+        assert!(aim.grid_aligned && aim.rotation.dot(rotation).abs() > 0.9999);
+        // A right-angle turn lies on the side, still filling the same slot.
+        let mut tools = Toolbelt::new();
+        tools.rotate(vi_machines::RotateAxis::Roll, 1.0, false, true);
+        let aim = aim_block(&world, &machines, None, eye, look, tools.adjust);
+        let expected = rotation * Quat::from_rotation_z(90f32.to_radians());
+        assert!(aim.rotation.dot(expected).abs() > 0.9999);
+        let placed_center = aim.origin + aim.rotation * Vec3::Y * vox(BLOCK_M * 0.5);
+        assert!(placed_center.distance(center) < 1e-2, "turned block left its slot");
+    }
+
+    #[test]
     fn tall_elevator_does_not_capture_free_placement_metres_away() {
         let (mut world, mut machines, origin) = scene();
         let mut elevator = Placement::new(MachineKind::Elevator, origin, Quat::IDENTITY);
@@ -300,10 +329,10 @@ mod tests {
         tools.apply(&mut world, &mut machines, None, eye, look, ToolInput::default(), 1.0 / 30.0);
         assert_eq!(machines.count(), placements.len() + 1, "the aligned row did not build: {:?}", tools.message);
         assert!(tools.line_start.is_none());
-        let belt = world.materials().require("belt").unwrap();
+        let hull = world.materials().require("machine_hull").unwrap();
         for p in placements {
             let bed = (p.origin + p.rotation * Vec3::Y * vox(BELT_HEIGHT_M * 0.5)).floor().as_ivec3();
-            assert_eq!(world.get(bed), belt, "the built bed differs from the aligned preview");
+            assert_eq!(world.get(bed), hull, "the built collision bed differs from the aligned preview");
             assert!((machines.bounds(&p).half_extents.y * 2.0 - vox(BLOCK_M)).abs() < 1e-3);
         }
     }
