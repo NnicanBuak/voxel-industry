@@ -26,6 +26,9 @@ pub struct HudState {
     /// Measured simulation ticks per second.
     pub tps: f32,
     pub show_help: bool,
+    pub hardware: crate::hardware::HardwareStats,
+    /// The adapter actually selected by the renderer, including its native API.
+    pub gpu_name: String,
     message: Option<(String, f32)>,
     /// Rocket flights seen so far; a new one announces the payment.
     rocket_flights: Option<u32>,
@@ -49,6 +52,8 @@ impl HudState {
             fps: 0.0,
             tps: 0.0,
             show_help: true,
+            hardware: Default::default(),
+            gpu_name: String::new(),
             message: None,
             rocket_flights: None,
         }
@@ -685,6 +690,8 @@ pub fn draw(
             .resizable(false)
             .anchor(Align2::LEFT_TOP, [10.0, 10.0])
             .default_width(300.0)
+            .max_height((ctx.screen_rect().height() - 20.0).max(100.0))
+            .vscroll(true)
             .show(ctx, |ui| {
                 camera_debug(ui, game, grabbed);
                 ui.separator();
@@ -700,6 +707,22 @@ pub fn draw(
                     crate::game::SIM_HZ
                 ));
                 frametime_graph(ui, frametimes_ms);
+                ui.separator();
+                ui.label(RichText::new("Hardware · 1 s samples").strong());
+                let hardware = &hud.hardware;
+                let load = |value: Option<f32>| match value {
+                    Some(value) => format!("{value:.1}%"),
+                    None if !hardware.sampled => "sampling…".into(),
+                    None => "unavailable".into(),
+                };
+                ui.label(format!("CPU: {}", hardware.cpu_name));
+                ui.label(format!("Logical CPUs available: {}", hardware.logical_cpus));
+                ui.label(format!("CPU system load: {}", load(hardware.cpu_system)));
+                ui.label(format!("CPU game load: {}", load(hardware.cpu_game)))
+                    .on_hover_text("Share of total CPU capacity used by all game threads; 100% means all logical CPUs are busy.");
+                ui.label(format!("GPU: {}", hud.gpu_name));
+                ui.label(format!("GPU game load: {}", load(hardware.gpu_game)))
+                    .on_hover_text("Utilization of this game's busiest GPU engine (3D, compute or copy). Engines are not added together. Windows counter; unavailable when the driver does not expose it.");
                 ui.separator();
                 ui.label(RichText::new("Simulation").strong());
                 ui.label(format!(

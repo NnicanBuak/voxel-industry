@@ -7,6 +7,7 @@ mod build;
 mod diagnostics;
 mod game;
 mod graphics;
+mod hardware;
 mod headless;
 mod hud;
 mod meteors;

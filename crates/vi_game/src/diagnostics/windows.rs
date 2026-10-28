@@ -68,13 +68,7 @@ pub(super) fn log_system_info() {
         registry_u32(key, "UBR").unwrap_or(0),
         std::env::consts::ARCH
     );
-    let cpu = registry_string(
-        r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
-        "ProcessorNameString",
-    )
-    .or_else(|| std::env::var("PROCESSOR_IDENTIFIER").ok())
-    .unwrap_or_else(|| "unknown".into());
-    log::info!("CPU: {cpu}");
+    log::info!("CPU: {}", cpu_name());
     let mut memory = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
@@ -90,6 +84,15 @@ pub(super) fn log_system_info() {
     } else {
         log::warn!("RAM: unavailable: {}", std::io::Error::last_os_error());
     }
+}
+
+pub(super) fn cpu_name() -> String {
+    registry_string(
+        r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        "ProcessorNameString",
+    )
+    .or_else(|| std::env::var("PROCESSOR_IDENTIFIER").ok())
+    .unwrap_or_else(|| "Unknown CPU".into())
 }
 
 pub(super) fn install_exception_handler() {

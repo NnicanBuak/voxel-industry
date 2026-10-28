@@ -123,6 +123,7 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         wheel: 0.0,
         grabbed: false,
         show_debug: false,
+        hardware_monitor: None,
         graphics_menu_open: false,
         graphics_close_requested: false,
         restart: false,
@@ -203,6 +204,7 @@ struct App {
     wheel: f32,
     grabbed: bool,
     show_debug: bool,
+    hardware_monitor: Option<crate::hardware::HardwareMonitor>,
     graphics_menu_open: bool,
     graphics_close_requested: bool,
     /// Exit the loop and start a new process (graphics API changed).
@@ -491,7 +493,21 @@ impl App {
                     self.set_grab(false);
                 }
             }
-            KeyCode::F3 => self.show_debug = !self.show_debug,
+            KeyCode::F3 => {
+                self.show_debug = !self.show_debug;
+                self.hud.hardware = Default::default();
+                self.hardware_monitor = if self.show_debug {
+                    match crate::hardware::HardwareMonitor::start() {
+                        Ok(monitor) => Some(monitor),
+                        Err(error) => {
+                            log::warn!("hardware telemetry unavailable: {error}");
+                            self.hud.hardware.cpu_name = "Unavailable".into();
+                            self.hud.hardware.sampled = true;
+                            None
+                        }
+                    }
+                } else { None };
+            }
             KeyCode::F1 => {
                 self.game.graphics.player_model_visible = !self.game.graphics.player_model_visible;
             }
@@ -776,6 +792,15 @@ impl App {
         }
 
         // UI pass.
+        if self.show_debug {
+            if self.hud.gpu_name.is_empty() {
+                let info = gfx.gpu.adapter.get_info();
+                self.hud.gpu_name = format!("{} ({:?})", info.name, info.backend);
+            }
+            if let Some(sample) = self.hardware_monitor.as_ref().and_then(|monitor| monitor.poll()) {
+                self.hud.hardware = sample;
+            }
+        }
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let upload = gfx.renderer.as_ref().map(VoxelRenderer::upload_stats).unwrap_or_default();
         let preparing_renderer = gfx.renderer.as_ref().is_some_and(VoxelRenderer::preparing);

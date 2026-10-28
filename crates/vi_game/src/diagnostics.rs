@@ -9,6 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub(crate) fn cpu_name() -> String { windows::cpu_name() }
+
 const DEFAULT_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn";
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static BUILD_ID: OnceLock<String> = OnceLock::new();

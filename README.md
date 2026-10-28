@@ -354,3 +354,5 @@ current session only.
   drill rig 1000, hover rig 2500, gravity generator 2000); demolishing refunds what was paid.
 - **Meteors:** a separate simulation event system drops small, medium and large meteors at
   uniformly random points of the planet; they break and scatter existing matter only.
+
+The F3 panel shows the CPU model, active GPU model/API, CPU system/game utilization and the game's busiest GPU engine utilization. Samples refresh once per second on a worker while F3 is open. CPU game load is normalized to total CPU capacity; GPU engines are not summed. Windows GPU counters may be unavailable on some drivers.
