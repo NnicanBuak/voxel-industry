@@ -289,7 +289,7 @@ struct Sizes {
 pub struct Toolbelt {
     pub tool: Tool,
     pub backpack: BTreeMap<MaterialId, u32>,
-    /// Resource the vacuum and the shovel pour out (Shift + wheel); the first one in the
+    /// Resource the vacuum and the shovel pour out (Alt + wheel); the first one in the
     /// backpack while this is unset or has run out.
     selected: Option<MaterialId>,
     /// Pouring this tick: the dig-area marker is hidden.
@@ -347,15 +347,6 @@ struct Pending {
     to_shovel: bool,
 }
 
-/// Nearby cells ordered from the release point outward.
-fn spread_order(radius: i32) -> Vec<IVec3> {
-    let mut cells: Vec<IVec3> = (-radius..=radius)
-        .flat_map(|z| (-radius..=radius).flat_map(move |y| (-radius..=radius).map(move |x| IVec3::new(x, y, z))))
-        .collect();
-    cells.sort_by_key(|c| (c.length_squared(), c.x, c.y, c.z));
-    cells
-}
-
 impl Toolbelt {
     /// Copy current player choices without overwriting inventory or in-flight tool state.
     pub fn copy_controls_from(&mut self, source: &Self) {
@@ -382,7 +373,7 @@ impl Toolbelt {
         // Grow the capture area with the volume collected per swing.
         self.sizes.shovel.nozzle = (0.4 / self.voxel_m) * (portion as f32 / shovel_capacity[0] as f32).sqrt();
         if self.campaign.vacuum > 0 {
-            self.sizes.vacuum.per_tick = self.base_vacuum_rate * 0.25 * (1 << tier(self.campaign.vacuum)) as f32;
+            self.sizes.vacuum.per_tick = self.base_vacuum_rate * 0.5 * (1 << tier(self.campaign.vacuum)) as f32;
             self.sizes.vacuum.reach = VACUUM_REACH_M[tier(self.campaign.vacuum)] / self.voxel_m;
         }
         let vacuum_capacity = backpack[0].saturating_mul(4u32.pow(tier(self.campaign.vacuum) as u32));
@@ -405,10 +396,10 @@ impl Toolbelt {
     /// Hand tools the player has been given.
     fn hand_tools(&self) -> Vec<Tool> {
         [
-            (self.campaign.shovel > 0, Tool::Shovel),
-            (self.campaign.hammer > 0, Tool::Hammer),
             (self.campaign.vacuum > 0, Tool::Vacuum),
+            (self.campaign.vacuum == 0 && self.campaign.shovel > 0, Tool::Shovel),
             (self.campaign.drill > 0, Tool::HandDrill),
+            (self.campaign.drill == 0 && self.campaign.hammer > 0, Tool::Hammer),
             (self.campaign.dynamite > 0, Tool::Dynamite),
         ].into_iter().filter_map(|(unlocked, tool)| unlocked.then_some(tool)).collect()
     }
@@ -491,7 +482,7 @@ impl Toolbelt {
         self.selected.filter(|m| self.backpack.contains_key(m)).or_else(|| self.backpack.keys().next().copied())
     }
 
-    /// Shift + wheel: moves the pour selection by `steps` through the backpack's resources.
+    /// Alt + wheel: moves the pour selection by `steps` through the backpack's resources.
     pub fn cycle_resource(&mut self, steps: i32) {
         let n = self.backpack.len() as i32;
         if n == 0 {
@@ -501,7 +492,7 @@ impl Toolbelt {
         self.selected = self.backpack.keys().nth((current + steps).rem_euclid(n) as usize).copied();
     }
 
-    /// The tool pours a selected resource (Shift + wheel picks it).
+    /// The tool pours a selected resource (Alt + wheel picks it).
     pub fn pours(&self) -> bool {
         matches!(self.tool, Tool::Vacuum | Tool::Shovel)
     }
@@ -727,9 +718,6 @@ impl Toolbelt {
         self.advance_pending();
         self.retry_loose(world);
         if self.prev_tool != self.tool {
-            if self.prev_tool == Tool::Shovel {
-                self.drop_shovel_load(world);
-            }
             self.release_pending(world);
             self.prev_tool = self.tool;
         }
@@ -985,39 +973,6 @@ impl Toolbelt {
         }
         self.reserved.clear();
         self.shovel_reserved = 0;
-    }
-
-    /// The portion on the blade falls off.
-    fn drop_shovel_load(&mut self, world: &mut World) {
-        let at = self.muzzle.0;
-        let load = std::mem::take(&mut self.shovel_load);
-        let total = load.values().copied().sum::<u32>() as f32;
-        let radius = ((total.cbrt().ceil() as i32) / 2 + 2).max(3);
-        let order = spread_order(radius);
-        let base = at.floor().as_ivec3();
-        let mut launches = Vec::new();
-        let mut materials = Vec::new();
-        for (material, count) in load {
-            let mut remaining = count;
-            for offset in &order {
-                if remaining == 0 { break; }
-                let cell = base + *offset;
-                if world.in_bounds(cell) && world.get(cell) == AIR {
-                    launches.push((cell, material, Vec3::ZERO));
-                    materials.push(material);
-                    remaining -= 1;
-                }
-            }
-            if remaining > 0 {
-                *self.shovel_load.entry(material).or_insert(0) += remaining;
-            }
-        }
-        let launched = world.launch_grains(launches);
-        for (material, launched) in materials.into_iter().zip(launched) {
-            if !launched {
-                *self.shovel_load.entry(material).or_insert(0) += 1;
-            }
-        }
     }
 
     /// Releases up to a bounded batch of queued voxels; occupied spawn cells stay queued.
@@ -1812,7 +1767,7 @@ mod tests {
     }
 
     #[test]
-    fn shovel_takes_one_portion_pours_it_and_drops_it_on_a_tool_change() {
+    fn shovel_keeps_its_load_when_switching_tools() {
         let mut world = moon_world(1200);
         let mut machines = MachineSystem::new(world.materials()).unwrap();
         let regolith = world.materials().require("regolith").unwrap();
@@ -1845,7 +1800,7 @@ mod tests {
         }
         assert!(tools.shovel_total() < held);
         assert_eq!(held - tools.shovel_total(), (world.grain_count() - grains) as u32);
-        // Changing the tool drops what is left.
+        // Switching tools keeps what is left on the blade.
         let rest = tools.shovel_total();
         if rest == 0 {
             tools.shovel_load.insert(regolith, 5);
@@ -1854,8 +1809,8 @@ mod tests {
         let grains_before_drop = world.grain_count();
         tools.tool = Tool::Hammer;
         tools.apply(&mut world, &mut machines, None, eye, level, ToolInput::default(), 1.0 / SIM_HZ);
-        assert_eq!(tools.shovel_total() + (world.grain_count() - grains_before_drop) as u32, rest,
-            "tool change must release the shovel load without loss");
+        assert_eq!(tools.shovel_total(), rest, "tool change must preserve the shovel load");
+        assert_eq!(world.grain_count(), grains_before_drop, "tool change must not spill shovel contents");
     }
 
     #[test]

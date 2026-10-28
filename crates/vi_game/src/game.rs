@@ -129,7 +129,8 @@ mod input_tests {
         }
         game.world.fly_to(from.floor().as_ivec3(), origin, material, 10);
         assert_eq!(game.suction_funnels().len(), 1);
-        let funnel = game.suction_funnels()[0];
+        let funnels = game.suction_funnels();
+        let funnel = &funnels[0];
         assert!((funnel.mouth - receiver).length() < 1e-5);
         assert!(funnel.axis.dot(rotation * Vec3::Z) > 0.99);
     }
@@ -997,7 +998,10 @@ impl Game {
                 let (mouth, axis) = tool_model::held_mouth(hand, held);
                 let mut funnel = Funnel::new(mouth, axis, 1.8, 12.0, 4.5);
                 for f in self.world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_INTAKE) {
-                    funnel.enclose(f.from + Vec3::splat(0.5));
+                    let t = ((f.age as f32 + self.tick_alpha()) / f.duration.max(1) as f32).clamp(0.0, 1.0);
+                    let position = f.from.lerp(f.to, t) + Vec3::splat(0.5);
+                    let velocity = (f.to - f.from) / f.duration.max(1) as f32 * SIM_HZ;
+                    funnel.add_influence(position, velocity);
                 }
                 funnels.push(funnel);
             }
@@ -1018,7 +1022,10 @@ impl Game {
                     funnels.push(Funnel::new(mouth, rotation * outward, 2.5, 8.0, 4.5));
                     funnels.len() - 1
                 });
-                funnels[index].enclose(f.from + Vec3::splat(0.5));
+                let t = ((f.age as f32 + self.tick_alpha()) / f.duration.max(1) as f32).clamp(0.0, 1.0);
+                let position = f.from.lerp(f.to, t) + Vec3::splat(0.5);
+                let velocity = (f.to - f.from) / f.duration.max(1) as f32 * SIM_HZ;
+                funnels[index].add_influence(position, velocity);
             }
         }
         funnels

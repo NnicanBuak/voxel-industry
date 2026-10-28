@@ -198,9 +198,10 @@ terrain without filling empty space. Captures can override density with `--fog-d
 | F2 | world generator: sliders, live preview, generate a new moon, save settings |
 | Tab | switch the hotbar between hand tools and the build menu; each bar remembers its last pick |
 | Mouse wheel, 1–6 | switch slot on the open bar. Tools (as they are unlocked): Shovel, Hammer, Vacuum, Hand drill, Dynamite. Build (as they are unlocked): Block, Conveyor belt, Elevator, Drill rig, Hover drill rig, Gravity generator |
+| Alt + mouse wheel | choose the backpack resource to pour |
 | E at the rocket (within 3 m) | open the quota and upgrade-card menu; the cursor is freed and movement and tools are off, the simulation keeps running. Elsewhere E still turns the build ghost |
 | LMB / RMB | use tool (hammer / hand drill: break rock; shovel: LMB scoops one portion onto the blade, RMB pours it out, changing tool drops it; vacuum: hold LMB to pull loose matter from the nozzle towards the aim point into the backpack, releasing drops whatever is still flying, RMB blows the selected resource out; dynamite: LMB throws a charge of the current level that blows after 2.5 s) |
-| ←/→, ↑/↓, Q/E | rotate the build ghost: yaw (←/→, Q/E), pitch (↑/↓) by 15° (5° with Shift); beside a building's grid every turn is 90° and lines up with it; R = yaw, G = reset |
+| ←/→, ↑/↓, Q/E | rotate the build ghost: yaw (←/→, Q/E), pitch (↑/↓) by 15° (5° with Alt); Alt+Q/E selects pitch; beside a building's grid every turn is 90° and lines up with it; R = yaw, G = reset |
 | Ctrl + wheel | elevator height, or roll of other build ghosts (wheel up tips them away from you) |
 | Build tools | LMB click: one block; hold LMB and drag: a row; RMB: cancel the row, or open/close the aimed belt wall |
 | M | test aid: ship 5 % of the moon's mass off-world without digging |

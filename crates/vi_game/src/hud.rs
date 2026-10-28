@@ -430,6 +430,59 @@ fn jetpack_gauge(ctx: &egui::Context, game: &Game) {
         });
 }
 
+/// Fill of the selected collecting tool, bottom left. The count below the bar replaces the
+/// old text readout in the toolbar and cargo panel.
+fn tool_fill_gauge(ctx: &egui::Context, game: &Game) {
+    let tool_fill = match game.tools.tool {
+        Tool::Shovel => (
+            game.tools.shovel_total() as f32 / game.tools.shovel_capacity().max(1) as f32,
+            game.tools.shovel_total(),
+        ).into(),
+        Tool::Vacuum => Some((game.tools.backpack_fill(), game.tools.backpack_total())),
+        _ => None,
+    };
+    if tool_fill.is_none() && (game.tools.backpack_level() == 0 || game.tools.backpack.is_empty()) {
+        return;
+    }
+    egui::Area::new(egui::Id::new("tool_fill"))
+        .anchor(Align2::LEFT_BOTTOM, [14.0, -14.0])
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some((fill, count)) = tool_fill {
+                        ui.set_width(44.0);
+                        ui.vertical_centered(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 140.0), egui::Sense::hover());
+                            let p = ui.painter_at(rect);
+                            p.rect_filled(rect, 4.0, Color32::from_rgb(20, 24, 32));
+                            let fill = egui::Rect::from_min_max(
+                                egui::pos2(rect.left(), rect.bottom() - rect.height() * fill.clamp(0.0, 1.0)),
+                                rect.max,
+                            );
+                            p.rect_filled(fill, 4.0, Color32::from_rgb(100, 190, 225));
+                            p.rect_stroke(rect, 4.0, egui::Stroke::new(1.5_f32, Color32::from_gray(120)), egui::StrokeKind::Inside);
+                            ui.label(RichText::new(count.to_string()).size(13.0));
+                        });
+                    }
+                    if game.tools.backpack_level() > 0 {
+                        ui.vertical(|ui| {
+                            for (&material, &amount) in &game.tools.backpack {
+                                let material = game.materials.get(material);
+                                let color: Color32 = egui::Rgba::from_rgb(material.color[0], material.color[1], material.color[2]).into();
+                                ui.add(
+                                    egui::ProgressBar::new(amount as f32 / game.tools.backpack_capacity().max(1) as f32)
+                                        .desired_width(180.0)
+                                        .fill(color)
+                                        .text(format!("{} · {amount}", material.display_name)),
+                                );
+                            }
+                        });
+                    }
+                });
+            });
+        });
+}
+
 fn quota_fill(rocket: &RocketStatus) -> f32 {
     if rocket.requirements.is_empty() { return 1.0; }
     let (loaded, required) = rocket.requirements.iter().fold((0u64, 0u64), |(loaded, required), line| {
@@ -903,12 +956,6 @@ pub fn draw(
                     game.tools.backpack_capacity()
                 ));
             }
-            if game.tools.backpack_level() == 0 && game.tools.tool == crate::tools::Tool::Vacuum {
-                ui.label(format!("Vacuum: {} / {} resources; one resource", game.tools.backpack_total(), game.tools.backpack_capacity()));
-            }
-            if game.tools.shovel_total() > 0 {
-                ui.label(format!("Shovel: {} / {} resources", game.tools.shovel_total(), game.tools.shovel_capacity()));
-            }
             cargo_list(
                 ui,
                 &materials,
@@ -940,6 +987,7 @@ pub fn draw(
     }
 
     jetpack_gauge(ctx, game);
+    tool_fill_gauge(ctx, game);
 
     egui::Area::new(egui::Id::new("toolbar")).anchor(Align2::CENTER_BOTTOM, [0.0, -12.0]).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -958,15 +1006,8 @@ pub fn draw(
                 Tool::Empty => "Hands are empty: press a slot key to take a tool".to_string(),
                 Tool::HandDrill => "LMB: drill rock and eject chips".to_string(),
                 Tool::Hammer => "Hold LMB: swing the hammer and knock chips out of rock".to_string(),
-                Tool::Shovel => format!(
-                    "Hold LMB: scoop one portion onto the blade   RMB: pour it out   changing the tool drops it   {} / {} resources",
-                    game.tools.shovel_total(),
-                    game.tools.shovel_capacity()
-                ),
-                Tool::Vacuum => format!(
-                    "Hold LMB: suck loose matter (releasing drops what is still flying)   RMB: blow out the selected resource   Shift+wheel: choose resource   fullest resource {:.0}%",
-                    game.tools.backpack_fill() * 100.0
-                ),
+                Tool::Shovel => "Hold LMB: scoop one portion onto the blade   RMB: pour it out   load stays on the blade when switching tools".to_string(),
+                Tool::Vacuum => "Hold LMB: suck loose matter (releasing drops what is still flying)   RMB: blow out the selected resource   Alt+wheel: choose resource".to_string(),
                 Tool::Dynamite => format!(
                     "LMB: throw a charge of level {} (blasts rock up to basalt after the fuse)   burning: {}",
                     game.tools.tool_level(Tool::Dynamite),
@@ -1002,7 +1043,7 @@ pub fn draw(
                 let r = game.tools.adjust_degrees();
                 ui.label(
                     RichText::new(format!(
-                        "Rotate: Q/E or Left/Right yaw {:.0}°   Shift+Q/E or Up/Down pitch {:.0}°   Ctrl+wheel roll {:.0}°   Shift+arrows: 5° steps (90° beside a grid)   G: reset",
+                        "Rotate: Q/E or Left/Right yaw {:.0}°   Alt+Q/E or Up/Down pitch {:.0}°   Ctrl+wheel roll {:.0}°   Alt+arrows: 5° steps (90° beside a grid)   G: reset",
                         r.x, r.y, r.z
                     ))
                     .weak(),

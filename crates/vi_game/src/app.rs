@@ -491,10 +491,9 @@ impl App {
             self.game.tools.select_slot(i);
             return;
         }
-        let fine =
-            self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
-        // Q/E: yaw about the gravity axis; Shift + Q/E: pitch about the right axis. Shift is
-        // the axis switch there, so only the arrows keep it as the fine-step modifier.
+        let fine = self.keys.alt_pressed();
+        // Q/E: yaw about the gravity axis; Alt + Q/E: pitch about the right axis. Alt + arrows
+        // also select the fine step.
         let mut fine = fine;
         let rotation = match code {
             KeyCode::ArrowLeft => Some((RotateAxis::Yaw, 1.0)),
@@ -577,17 +576,16 @@ impl App {
         }
     }
 
-    /// Wheel up selects the previous tool, as in Astroneer and Sandustry; Ctrl + wheel tunes
-    /// the build ghost instead (elevator height or roll).
+    /// Wheel up selects the previous tool, Alt + wheel selects cargo to pour, and Ctrl + wheel
+    /// tunes the build ghost instead (elevator height or roll).
     fn on_wheel(&mut self, steps: i32) {
         if self.game.rocket_menu_open { return; }
         let ctrl = self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
         if ctrl && matches!(self.game.tools.tool, Tool::Build(_)) {
-            let fine = self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
             let sign = self.game.tilt_sign();
             let on_grid = self.game.build_plan().is_some_and(|plan| plan.grid_aligned);
-            self.game.tools.adjust_build(steps, fine, sign, on_grid);
-        } else if self.game.tools.pours() && (self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight)) {
+            self.game.tools.adjust_build(steps, false, sign, on_grid);
+        } else if self.game.tools.pours() && self.keys.alt_pressed() {
             self.game.tools.cycle_resource(-steps);
         } else {
             self.game.tools.cycle(-steps);

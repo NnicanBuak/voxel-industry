@@ -457,8 +457,8 @@ impl ApplicationHandler for WebApp {
                                     } else if self.game.toggle_rocket_menu() {
                                         self.release_input();
                                     } else {
-                                        let pitch = self.keys.contains_key(&KeyCode::ShiftLeft)
-                                            || self.keys.contains_key(&KeyCode::ShiftRight);
+                                        let pitch = self.keys.contains_key(&KeyCode::AltLeft)
+                                            || self.keys.contains_key(&KeyCode::AltRight);
                                         let axis = if pitch {
                                             vi_machines::RotateAxis::Pitch
                                         } else {
@@ -482,8 +482,8 @@ impl ApplicationHandler for WebApp {
                                 | KeyCode::ArrowRight
                                 | KeyCode::ArrowUp
                                 | KeyCode::ArrowDown => {
-                                    let fine = self.keys.contains_key(&KeyCode::ShiftLeft)
-                                        || self.keys.contains_key(&KeyCode::ShiftRight);
+                                    let fine = self.keys.contains_key(&KeyCode::AltLeft)
+                                        || self.keys.contains_key(&KeyCode::AltRight);
                                     let (axis, direction, fine) = match code {
                                         KeyCode::ArrowLeft => {
                                             (vi_machines::RotateAxis::Yaw, 1.0, fine)
@@ -572,16 +572,16 @@ impl ApplicationHandler for WebApp {
                 };
                 if amount != 0.0 {
                     let steps = if amount > 0.0 { -1 } else { 1 };
-                    let fine = self.keys.contains_key(&KeyCode::ShiftLeft)
-                        || self.keys.contains_key(&KeyCode::ShiftRight);
                     let ctrl = self.keys.contains_key(&KeyCode::ControlLeft)
                         || self.keys.contains_key(&KeyCode::ControlRight);
+                    let alt = self.keys.contains_key(&KeyCode::AltLeft)
+                        || self.keys.contains_key(&KeyCode::AltRight);
                     if ctrl && self.game.tools.build_menu {
                         let on_grid = self.game.build_plan().is_some_and(|plan| plan.grid_aligned);
                         self.game
                             .tools
-                            .adjust_build(-steps, fine, self.game.tilt_sign(), on_grid);
-                    } else if fine && self.game.tools.pours() {
+                            .adjust_build(-steps, false, self.game.tilt_sign(), on_grid);
+                    } else if alt && self.game.tools.pours() {
                         self.game.tools.cycle_resource(steps);
                     } else {
                         self.game.tools.cycle(steps);

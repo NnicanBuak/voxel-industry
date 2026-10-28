@@ -1,135 +1,279 @@
-//! A single transparent, textured funnel per intake. No 3D particle instances.
+//! Procedural, camera-facing ribbon streams around active suction intakes.
+use egui::{Color32, Mesh, Pos2, Shape};
 use glam::Vec3;
 
+const AXIS_SAMPLES: usize = 17;
+const RIBBONS: usize = 64;
+const RIBBON_SEGMENTS: usize = 16;
+
+/// Tunable visual settings. Distances use world voxels (0.1 m per voxel).
 #[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    pub ribbons: usize,
+    pub segments: usize,
+    pub influence_radius: f32,
+    pub bend_strength: f32,
+    pub swirl_strength: f32,
+    pub speed: f32,
+    pub far_radius: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { ribbons: RIBBONS, segments: RIBBON_SEGMENTS, influence_radius: 5.0,
+            bend_strength: 0.72, swirl_strength: 0.85, speed: 8.0, far_radius: 4.5 }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Influence {
+    pub position: Vec3,
+    pub velocity: Vec3,
+}
+
+#[derive(Clone, Debug)]
 pub struct Funnel {
     pub mouth: Vec3,
     pub axis: Vec3,
     pub near_radius: f32,
     pub length: f32,
-    slope: f32,
+    pub settings: Settings,
+    pub influences: Vec<Influence>,
+    axis_curve: [Vec3; AXIS_SAMPLES],
+}
+
+#[derive(Clone)]
+struct AxisSnapshot {
+    mouth: Vec3,
+    axis: Vec3,
+    curve: [Vec3; AXIS_SAMPLES],
+}
+
+#[derive(Clone, Default)]
+struct VisualState {
+    funnels: Vec<AxisSnapshot>,
+    last_time: Option<f64>,
 }
 
 impl Funnel {
     pub fn new(mouth: Vec3, axis: Vec3, near_radius: f32, length: f32, far_radius: f32) -> Self {
-        Self { mouth, axis: axis.normalize_or(Vec3::Z), near_radius, length,
-            slope: ((far_radius - near_radius) / length).max(0.0) }
+        let mut settings = Settings::default();
+        settings.far_radius = far_radius.max(near_radius);
+        Self { mouth, axis: axis.normalize_or(Vec3::Z), near_radius,
+            length: length.max(1.0), settings,
+            influences: Vec::with_capacity(96), axis_curve: [Vec3::ZERO; AXIS_SAMPLES] }
     }
-    pub fn radius(&self, along: f32) -> f32 { self.near_radius + self.slope * along.max(0.0) }
-    pub fn enclose(&mut self, point: Vec3) {
-        let delta = point - self.mouth;
-        let along = delta.dot(self.axis);
-        if along < 1.0 { return; }
-        let perpendicular = (delta - self.axis * along).length() + 0.8;
-        self.slope = self.slope.max((perpendicular - self.near_radius) / along);
-        self.length = self.length.max(along);
+
+    pub fn add_influence(&mut self, position: Vec3, velocity: Vec3) {
+        self.length = self.length.max((position - self.mouth).dot(self.axis).max(0.0) + 1.0);
+        self.influences.push(Influence { position, velocity });
+    }
+
+    fn base_radius(&self, s: f32) -> f32 {
+        self.near_radius + (self.settings.far_radius - self.near_radius) * (s / self.length.max(1.0)).clamp(0.0, 1.0)
+    }
+
+    fn raw_center(&self, s: f32) -> Vec3 {
+        let baseline = self.mouth + self.axis * s;
+        let sigma = self.settings.influence_radius.max(0.1);
+        let mut offset = Vec3::ZERO;
+        let mut weight_sum = 0.0;
+        for item in &self.influences {
+            let relative = item.position - self.mouth;
+            let along = relative.dot(self.axis);
+            let predicted_along = along - (item.velocity.dot(-self.axis) * 0.12).clamp(0.0, 1.5);
+            let transverse = relative - self.axis * along;
+            let longitudinal = (s - predicted_along) / sigma;
+            let weight = (-0.5 * longitudinal * longitudinal).exp();
+            // Recent trajectory leads the local influence slightly along the incoming path.
+            offset += (transverse + item.velocity.reject_from(self.axis) * 0.06) * weight;
+            weight_sum += weight;
+        }
+        let fade = (s / 3.0).clamp(0.0, 1.0);
+        if weight_sum > 0.001 {
+            let confidence = weight_sum / (weight_sum + 0.8);
+            baseline + offset / weight_sum * confidence * fade * self.settings.bend_strength
+        } else { baseline }
+    }
+
+    fn prepare_axis(&mut self) {
+        for i in 0..AXIS_SAMPLES {
+            let s = self.length * i as f32 / (AXIS_SAMPLES - 1) as f32;
+            self.axis_curve[i] = self.raw_center(s);
+        }
+    }
+
+    fn center(&self, s: f32) -> Vec3 {
+        let t = (s / self.length.max(1.0)).clamp(0.0, 1.0) * (AXIS_SAMPLES - 1) as f32;
+        let i = (t.floor() as usize).min(AXIS_SAMPLES - 2);
+        self.axis_curve[i].lerp(self.axis_curve[i + 1], t - i as f32)
+    }
+
+    fn tangent(&self, s: f32) -> Vec3 {
+        (self.center((s + 0.2).min(self.length)) - self.center((s - 0.2).max(0.0)))
+            .normalize_or(self.axis)
+    }
+
+    fn radius(&self, s: f32) -> f32 {
+        let base = self.base_radius(s);
+        let mut local = 0.0;
+        for item in &self.influences {
+            let along = (item.position - self.mouth).dot(self.axis);
+            let d = ((s - along) / self.settings.influence_radius.max(0.1)).abs();
+            local += (-0.5 * d * d).exp();
+        }
+        base * (1.0 + (local * 0.08).min(0.22))
     }
 }
 
-/// White streak sprite; transparent texels carry no coloured glow.
-fn stripe_sprite() -> egui::ColorImage {
-    let size = 128;
-    let mut rgba = vec![255u8; size * size * 4];
-    for y in 0..size { for x in 0..size {
-        let band = x / 16;
-        let cross = (x % 16) as f32 - 7.5;
-        let phase = ((y + band * 37) % size) as f32 / size as f32;
-        let edge = (1.0 - cross.abs() / 3.0).max(0.0);
-        let tail = (phase / 0.04).min((0.35 - phase) / 0.08).clamp(0.0, 1.0);
-        rgba[(y * size + x) * 4 + 3] = (edge * tail * 255.0) as u8;
-    } }
-    egui::ColorImage::from_rgba_unmultiplied([size, size], &rgba)
-}
+fn alpha_byte(value: f32) -> u8 { (value.clamp(0.0, 1.0) * 255.0) as u8 }
 
-fn stripe_texture(ctx: &egui::Context) -> egui::TextureHandle {
-    let id = egui::Id::new("suction_stripe_sprite");
-    let existing = ctx.data_mut(|data| data.get_temp::<egui::TextureHandle>(id));
-    if let Some(texture) = existing { return texture; }
-    // Texture allocation takes context locks; never call it inside data_mut.
-    let texture = ctx.load_texture("white suction stripes", stripe_sprite(), egui::TextureOptions {
-        wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::LINEAR
-    });
-    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
-    texture
-}
-
+/// Draws every intake ribbon as one translucent mesh. The three cross-ribbon samples provide
+/// feathered edges; the longitudinal profile fades both ends and varies smoothly per strand.
 pub fn draw(ctx: &egui::Context, game: &crate::game::Game) {
-    let funnels = game.suction_funnels();
+    let mut funnels = game.suction_funnels();
     if funnels.is_empty() { return; }
-    let texture = stripe_texture(ctx);
+    let state_id = egui::Id::new("suction_ribbon_axis_state");
+    let mut state = ctx.data_mut(|data| data.get_temp::<VisualState>(state_id)).unwrap_or_default();
+    let now = ctx.input(|input| input.time);
+    let dt = state.last_time.map_or(1.0 / 60.0, |previous| (now - previous) as f32)
+        .clamp(1.0 / 240.0, 0.1);
+    let blend = 1.0 - (-dt / 0.12).exp();
+    let mut snapshots = Vec::with_capacity(funnels.len());
+    for funnel in &mut funnels {
+        funnel.prepare_axis();
+        let previous = state.funnels.iter()
+            .filter(|old| old.axis.dot(funnel.axis) > 0.5)
+            .min_by(|a, b| a.mouth.distance_squared(funnel.mouth)
+                .total_cmp(&b.mouth.distance_squared(funnel.mouth)));
+        if let Some(previous) = previous.filter(|old| old.mouth.distance_squared(funnel.mouth) < 100.0) {
+            let mouth_delta = funnel.mouth - previous.mouth;
+            for (i, point) in funnel.axis_curve.iter_mut().enumerate() {
+                *point = (previous.curve[i] + mouth_delta).lerp(*point, blend);
+            }
+            funnel.axis_curve[0] = funnel.mouth;
+        }
+        snapshots.push(AxisSnapshot { mouth: funnel.mouth, axis: funnel.axis, curve: funnel.axis_curve });
+    }
+    state.funnels = snapshots;
+    state.last_time = Some(now);
+    ctx.data_mut(|data| data.insert_temp(state_id, state));
     let camera = game.camera();
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("suction surfaces")));
-    const RINGS: usize = 8;
-    const SIDES: usize = 32;
-    for funnel in funnels {
-        let right = funnel.axis.any_orthonormal_vector();
-        let up = funnel.axis.cross(right);
-        let mut mesh = egui::Mesh::with_texture(texture.id());
-        let mut points = Vec::new();
-        let mut visible = Vec::new();
-        for ring in 0..=RINGS {
-            let t = ring as f32 / RINGS as f32;
-            let along = 0.15 + t * funnel.length;
-            let center = funnel.mouth + funnel.axis * along;
-            let delta = center - camera.position;
+    let view = camera.forward.normalize_or(Vec3::Z);
+    let screen = ctx.screen_rect();
+    let mut mesh = Mesh::default();
+    for (funnel_index, funnel) in funnels.iter().enumerate() {
+        let mut axis_visible = [true; AXIS_SAMPLES];
+        for (i, visible) in axis_visible.iter_mut().enumerate() {
+            let s = funnel.length * i as f32 / (AXIS_SAMPLES - 1) as f32;
+            let delta = funnel.center(s) - camera.position;
             let distance = delta.length();
-            let open = vi_world::raycast(&game.world, camera.position, delta.normalize_or(Vec3::Z), (distance - 1.0).max(0.0))
+            *visible = distance <= 1.0 || vi_world::raycast(&game.world, camera.position,
+                delta.normalize_or(Vec3::Z), (distance - 1.0).max(0.0))
                 .is_none_or(|hit| hit.distance >= distance - 2.0);
-            visible.push(open);
-            for side in 0..=SIDES {
-                let u = side as f32 / SIDES as f32;
-                let angle = u * std::f32::consts::TAU;
+        }
+        let count = funnel.settings.ribbons.min(96);
+        let segments = funnel.settings.segments.clamp(8, 24);
+        for strand in 0..count {
+            let seed = (strand as f32 + funnel_index as f32 * 31.0) * 12.9898;
+            let phase = (seed.sin() * 43_758.547).fract().abs() * std::f32::consts::TAU;
+            let start_phase = (game.time * funnel.settings.speed + phase * funnel.length)
+                .rem_euclid(funnel.length.max(1.0));
+            let start = (funnel.length * (0.46 + ((seed * 1.71).cos().abs() * 0.54)) - start_phase)
+                .rem_euclid(funnel.length.max(1.0));
+            let end_fraction = 0.05 + (seed * 2.31).sin().abs() * 0.28;
+            let strand_len = start * (0.42 + (seed * 0.91).sin().abs() * 0.58);
+            let base_width = 0.09 + (seed * 1.37).cos().abs() * 0.13;
+            let swirl = funnel.settings.swirl_strength * (0.18 + (seed * 0.73).sin().abs() * 0.95);
+            let first = mesh.vertices.len() as u32;
+            for segment in 0..=segments {
+                let u = segment as f32 / segments as f32;
+                let s = (start - strand_len * u).max(0.04).min(funnel.length);
+                let axis_index = ((s / funnel.length * (AXIS_SAMPLES - 1) as f32).round() as usize)
+                    .min(AXIS_SAMPLES - 1);
+                let tangent = funnel.tangent(s);
+                let mut right = tangent.cross(view).normalize_or(tangent.any_orthonormal_vector());
+                let up = tangent.cross(right).normalize_or(Vec3::Y);
+                let angle = phase + swirl * (1.0 - s / funnel.length) * 4.8
+                    + game.time * (0.18 + funnel.settings.speed * 0.025)
+                    + (game.time * (1.1 + swirl) + phase).sin() * 0.22;
                 let radial = right * angle.cos() + up * angle.sin();
-                let point = center + radial * funnel.radius(along);
-                points.push((point, (radial - funnel.axis * funnel.slope).normalize()));
-                let projected = crate::hud::project(ctx, &camera, point);
-                let fade = ((1.0 - t) * 4.0).min(1.0) * (t * 8.0).min(1.0);
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos: projected.map_or(egui::Pos2::ZERO, |(p, _)| p),
-                    uv: egui::pos2(u, t * 1.5 + game.time * 1.8),
-                    color: egui::Color32::from_white_alpha(if projected.is_some() { (fade * 255.0) as u8 } else { 0 }),
-                });
+                let radius = funnel.radius(s);
+                let mut center = funnel.center(s) + radial * radius * (end_fraction + (1.0 - end_fraction) * (s / start).clamp(0.0, 1.0));
+                // Nearby incoming voxels pull only local portions of strands toward their path.
+                let mut attraction = Vec3::ZERO;
+                let mut attraction_weight = 0.0;
+                for target in &funnel.influences {
+                    let delta = target.position - center;
+                    let d = delta.length();
+                    let w = (-d * d / (2.0 * funnel.settings.influence_radius.powi(2).max(0.1))).exp();
+                    attraction += (delta * 0.65 + target.velocity * 0.035) * w;
+                    attraction_weight += w;
+                }
+                if attraction_weight > 0.0 {
+                    center += attraction / attraction_weight * (attraction_weight / (attraction_weight + 0.6)).min(0.62);
+                }
+                let wobble = (u * 6.0 + game.time * 1.7 + phase).sin() * 0.16
+                    + (u * 11.0 - game.time * 1.1 + phase * 0.7).sin() * 0.07;
+                center += (right * (angle + wobble).cos() + up * (angle + wobble).sin())
+                    * radius * 0.08 * swirl;
+                let taper = (std::f32::consts::PI * u).sin().max(0.0).powf(0.7);
+                let opacity = taper * (0.42 + (seed * 0.61).sin().abs() * 0.38)
+                    * (0.82 + 0.18 * (u * 8.0 + phase).sin());
+                let width = base_width * taper * (1.0 + wobble * 0.18);
+                // Camera-facing ribbon cross section, with transparent feathered edges.
+                right = (tangent.cross(view)).normalize_or(right);
+                let projected_center = crate::hud::project(ctx, &camera, center);
+                let projected_left = crate::hud::project(ctx, &camera, center - right * width);
+                let projected_right = crate::hud::project(ctx, &camera, center + right * width);
+                let middle = projected_center.map_or(Pos2::ZERO, |v| v.0);
+                let left = projected_left.map_or(middle, |v| v.0);
+                let right = projected_right.map_or(middle, |v| v.0);
+                let tint = (200.0 + (seed * 0.41).sin().abs() * 55.0) as u8;
+                for (point, edge) in [(left, 0.0), (middle, 1.0), (right, 0.0)] {
+                    let visible = axis_visible[axis_index] && projected_center.is_some() && point.x >= screen.left() - 4.0
+                        && point.x <= screen.right() + 4.0 && point.y >= screen.top() - 4.0
+                        && point.y <= screen.bottom() + 4.0;
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: point,
+                        uv: Pos2::ZERO,
+                        color: Color32::from_rgba_unmultiplied(tint, 239, 255,
+                            alpha_byte(if visible { opacity * edge } else { 0.0 })),
+                    });
+                }
+            }
+            for segment in 0..segments as u32 {
+                let a = first + segment * 3;
+                let b = a + 3;
+                mesh.add_triangle(a, a + 1, b + 1);
+                mesh.add_triangle(a, b + 1, b);
+                mesh.add_triangle(a + 1, a + 2, b + 2);
+                mesh.add_triangle(a + 1, b + 2, b + 1);
             }
         }
-        for ring in 0..RINGS { for side in 0..SIDES {
-            let a = ring * (SIDES + 1) + side;
-            let b = a + SIDES + 1;
-            // Only the camera-facing sheet: no double intensity through both cone walls.
-            let (point, normal) = points[a];
-            if !visible[ring] || !visible[ring + 1] || normal.dot(camera.position - point) <= 0.0 { continue; }
-            if [a, a + 1, b, b + 1].iter().any(|&i| mesh.vertices[i].color.a() == 0 && crate::hud::project(ctx, &camera, points[i].0).is_none()) { continue; }
-            mesh.add_triangle(a as u32, b as u32, (a + 1) as u32);
-            mesh.add_triangle((a + 1) as u32, b as u32, (b + 1) as u32);
-        } }
-        painter.add(egui::Shape::mesh(mesh));
     }
+    if !mesh.indices.is_empty() { ctx.layer_painter(egui::LayerId::new(egui::Order::Background,
+        egui::Id::new("suction ribbons"))).add(Shape::mesh(mesh)); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn funnel_encloses_the_stream_and_only_widens_away_from_the_mouth() {
-        let mut funnel = Funnel::new(Vec3::ZERO, Vec3::Z, 2.0, 8.0, 4.0);
-        funnel.enclose(Vec3::new(8.0, 0.0, 20.0));
-        assert!(funnel.length >= 20.0);
-        assert!(funnel.radius(20.0) >= 8.8 - 1e-5);
-        assert!(funnel.radius(20.0) > funnel.radius(10.0));
-        assert!(funnel.radius(10.0) > funnel.radius(0.0));
+    fn centerline_returns_to_the_mouth_and_bends_toward_a_side_flight() {
+        let mut funnel = Funnel::new(Vec3::ZERO, Vec3::Z, 1.8, 12.0, 4.5);
+        funnel.add_influence(Vec3::new(6.0, 0.0, 9.0), Vec3::new(-1.0, 0.0, -8.0));
+        funnel.prepare_axis();
+        assert!(funnel.center(0.0).length() < 1e-5);
+        assert!(funnel.center(9.0).x > 1.0);
+        assert!(funnel.radius(10.0) > funnel.radius(1.0));
     }
+
     #[test]
-    fn sprite_initialization_and_reuse_do_not_hold_context_locks() {
-        let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            let first = stripe_texture(ctx);
-            assert_eq!(stripe_texture(ctx).id(), first.id());
-        });
-    }
-    #[test]
-    fn sprite_contains_only_white_streaks_and_transparent_space() {
-        let image = stripe_sprite();
-        assert!(image.pixels.iter().any(|p| p.a() == 0));
-        assert!(image.pixels.iter().any(|p| p.a() > 0));
-        assert!(image.pixels.iter().all(|p| p.r() == p.g() && p.g() == p.b()));
+    fn no_influences_keep_the_axis_straight() {
+        let mut funnel = Funnel::new(Vec3::new(1.0, 2.0, 3.0), Vec3::Z, 1.8, 12.0, 4.5);
+        funnel.prepare_axis();
+        assert!(funnel.center(6.0).distance(Vec3::new(1.0, 2.0, 9.0)) < 1e-5);
     }
 }

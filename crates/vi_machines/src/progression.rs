@@ -349,7 +349,7 @@ impl CampaignProgress {
             Reward::Vacuum => format!("Suction x{}, capacity x{}; full storage takes {} times longer to fill than level I.", 1 << tier, 4u32.pow(tier as u32), 1 << tier),
             Reward::Drill if first => format!("New tool. Grinds rock continuously at {power}% power."),
             Reward::Drill => format!("Faster bit: grinds rock at {power}% power."),
-            Reward::Backpack => format!("Stores different resources; Shift + wheel selects which to pour. Capacity per resource: {:.2}x the vacuum capacity.", cfg.backpack_capacity_voxels[tier] as f32 / cfg.backpack_capacity_voxels[0].max(1) as f32),
+            Reward::Backpack => format!("Stores different resources; Alt + wheel selects which to pour. Capacity per resource: {:.2}x the vacuum capacity.", cfg.backpack_capacity_voxels[tier] as f32 / cfg.backpack_capacity_voxels[0].max(1) as f32),
             Reward::Dynamite if first => format!("New tool. Throw a charge that shatters rock after its fuse."),
             Reward::Dynamite => format!("A bigger bundle: blast energy x{}.", cfg.dynamite_energy[tier]),
             Reward::Jetpack if first => format!("New gear. Hold Shift in the air to fly; {:.0} s of thrust before it overloads, then 15 s to cool.", cfg.jetpack[tier].fill_s),

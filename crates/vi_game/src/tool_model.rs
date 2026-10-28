@@ -54,6 +54,8 @@ const BIT_AXIS: [f32; 2] = [0.0, 2.0];
 const BIT_RATE: f32 = 40.0;
 /// Upward tilt of a held tool, radians.
 const HELD_PITCH: f32 = 0.08;
+/// Compact tools should be a little wider than the hammer, not several times its size.
+const COMPACT_TOOL_SCALE: f32 = 0.3;
 
 const GRIP: Part = part([-1.0, -4.0, -1.0], [1.0, 0.0, 1.0], Paint::Trim);
 
@@ -354,11 +356,12 @@ pub fn swing_pose(tool: Tool, phase: f32) -> SwingPose {
 /// Model-space point of the working end: the nozzle mouth of the vacuum, the middle of the
 /// shovel blade. Other tools work where they strike, so the palm stands in for them.
 pub fn working_point(tool: Tool, level: u8) -> Vec3 {
-    match tool {
+    let point = match tool {
         Tool::Vacuum => Vec3::new(0.0, 2.5, VACUUM_TIP_Z[tier(level)]),
         Tool::Shovel => shovel_blade_centre(level),
         _ => Vec3::ZERO,
-    }
+    };
+    if matches!(tool, Tool::Vacuum | Tool::HandDrill) { point * COMPACT_TOOL_SCALE } else { point }
 }
 
 /// The tool's own frame given the frame of the hand holding it: the held tilt plus the swing's.
@@ -584,7 +587,7 @@ impl ToolPalette {
 /// Parts of the held tool in model voxels, including the ones that show its state.
 fn held_parts(held: HeldTool) -> Vec<Part> {
     let level = held.level.clamp(1, 4);
-    match held.tool {
+    let mut parts = match held.tool {
         Tool::Empty => Vec::new(),
         Tool::HandDrill => drill_parts(level),
         Tool::Hammer => hammer_parts(level),
@@ -628,7 +631,16 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
             parts.push(part([-1.0, 1.0, 7.0], [1.0, 3.0, 7.5], lens));
             parts
         }
+    };
+    if matches!(held.tool, Tool::Vacuum | Tool::HandDrill) {
+        for part in &mut parts {
+            for axis in 0..3 {
+                part.min[axis] *= COMPACT_TOOL_SCALE;
+                part.max[axis] *= COMPACT_TOOL_SCALE;
+            }
+        }
     }
+    parts
 }
 
 #[cfg(test)]
