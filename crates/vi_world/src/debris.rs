@@ -6,7 +6,7 @@
 //! widen and the fastest grains leave the moon for good. The mass of grains in the air is cargo
 //! of the moon's ledger ([`World::debris_cargo`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;
@@ -212,6 +212,24 @@ impl World {
         let voxel_m = self.body.voxel_m();
         self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0 });
         self.debris_stats.flying = self.grains.len();
+    }
+
+    /// Launches grains from distinct empty cells, skipping cells occupied by matter already
+    /// flying or launched by this batch. Returns whether each grain entered flight.
+    pub fn launch_grains(&mut self, grains: impl IntoIterator<Item = (IVec3, MaterialId, Vec3)>) -> Vec<bool> {
+        let mut occupied: HashSet<IVec3> = self.grains.iter().map(|grain| grain.pos.floor().as_ivec3()).collect();
+        let mut launched = Vec::new();
+        for (cell, material, velocity) in grains {
+            if !self.in_bounds(cell) || self.get(cell) != AIR || !occupied.insert(cell) {
+                launched.push(false);
+                continue;
+            }
+            let voxel_m = self.body.voxel_m();
+            self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0 });
+            launched.push(true);
+        }
+        self.debris_stats.flying = self.grains.len();
+        launched
     }
 
     /// Takes the grains in flight within `radius` voxels of `center` out of the air and returns

@@ -50,6 +50,8 @@ const VACUUM_PILE_DEPTH_M: f32 = 0.5;
 const VACUUM_GRAIN_SPEED_M_S: f32 = 5.0;
 /// Cosmetic intake flights per tick, independent of the amount of material collected.
 const VACUUM_PARTICLES_PER_TICK: usize = 4;
+/// Maximum number of carried voxels deposited by a tool in one simulation tick.
+const TOOL_UNLOAD_VOXELS_PER_TICK: usize = 16;
 /// Blown grains leave this far in front of the eye, past the held tool, metres.
 const VACUUM_EJECT_OFFSET_M: f32 = 0.7;
 /// Backpack volume, m³.
@@ -345,9 +347,11 @@ struct Pending {
     to_shovel: bool,
 }
 
-/// Cells around a point in order of distance, for placing released voxels.
-fn spread_order() -> Vec<IVec3> {
-    let mut cells: Vec<IVec3> = (-3..=3).flat_map(|z| (-3..=3).flat_map(move |y| (-3..=3).map(move |x| IVec3::new(x, y, z)))).collect();
+/// Nearby cells ordered from the release point outward.
+fn spread_order(radius: i32) -> Vec<IVec3> {
+    let mut cells: Vec<IVec3> = (-radius..=radius)
+        .flat_map(|z| (-radius..=radius).flat_map(move |y| (-radius..=radius).map(move |x| IVec3::new(x, y, z))))
+        .collect();
     cells.sort_by_key(|c| (c.length_squared(), c.x, c.y, c.z));
     cells
 }
@@ -981,35 +985,59 @@ impl Toolbelt {
         }
         self.reserved.clear();
         self.shovel_reserved = 0;
-        self.retry_loose(world);
     }
 
     /// The portion on the blade falls off.
     fn drop_shovel_load(&mut self, world: &mut World) {
         let at = self.muzzle.0;
-        for (material, count) in std::mem::take(&mut self.shovel_load) {
-            self.loose.extend((0..count).map(|_| (at, material)));
+        let load = std::mem::take(&mut self.shovel_load);
+        let total = load.values().copied().sum::<u32>() as f32;
+        let radius = ((total.cbrt().ceil() as i32) / 2 + 2).max(3);
+        let order = spread_order(radius);
+        let base = at.floor().as_ivec3();
+        let mut launches = Vec::new();
+        let mut materials = Vec::new();
+        for (material, count) in load {
+            let mut remaining = count;
+            for offset in &order {
+                if remaining == 0 { break; }
+                let cell = base + *offset;
+                if world.in_bounds(cell) && world.get(cell) == AIR {
+                    launches.push((cell, material, Vec3::ZERO));
+                    materials.push(material);
+                    remaining -= 1;
+                }
+            }
+            if remaining > 0 {
+                *self.shovel_load.entry(material).or_insert(0) += remaining;
+            }
         }
-        self.retry_loose(world);
+        let launched = world.launch_grains(launches);
+        for (material, launched) in materials.into_iter().zip(launched) {
+            if !launched {
+                *self.shovel_load.entry(material).or_insert(0) += 1;
+            }
+        }
     }
 
-    /// Hands loose voxels to the debris physics at rest; the ones with no free cell around
-    /// them wait for the next tick.
+    /// Releases up to a bounded batch of queued voxels; occupied spawn cells stay queued.
     fn retry_loose(&mut self, world: &mut World) {
         if self.loose.is_empty() {
             return;
         }
-        let order = spread_order();
-        let mut kept = Vec::new();
-        for (i, (position, material)) in std::mem::take(&mut self.loose).into_iter().enumerate() {
-            let base = position.floor().as_ivec3();
-            let found = (0..order.len()).map(|k| base + order[(i % 27 + k) % order.len()]).find(|&cell| world.in_bounds(cell) && world.get(cell) == AIR);
-            match found {
-                Some(cell) => world.launch_grain(cell, material, Vec3::ZERO),
-                None => kept.push((position, material)),
+        let mut pending = std::mem::take(&mut self.loose);
+        let batch_len = pending.len().min(TOOL_UNLOAD_VOXELS_PER_TICK);
+        let batch: Vec<_> = pending.drain(..batch_len).collect();
+        let launches = batch.iter().map(|&(position, material)| {
+            (position.floor().as_ivec3(), material, Vec3::ZERO)
+        }).collect::<Vec<_>>();
+        let launched = world.launch_grains(launches);
+        for ((position, material), launched) in batch.into_iter().zip(launched) {
+            if !launched {
+                pending.push((position, material));
             }
         }
-        self.loose = kept;
+        self.loose = pending;
     }
 
     /// Pulls loose matter through a narrow cone from the tool towards the aim point, best-aligned
@@ -1130,6 +1158,7 @@ impl Toolbelt {
         self.vacuum_carry = (self.vacuum_carry - taken as f32).min(1.0);
     }
 
+    /// Manually blows the selected resource (or shovel portion) as a ball of grains ahead of the mouth.
     /// Blows the selected resource (or the shovel's portion) out of the tool as balls of
     /// independent grains, at the intake rate. A ball is a voxelised sphere ahead of the mouth
     /// whose grains share one velocity; from then on every grain flies and lands on its own, so a
@@ -1171,8 +1200,7 @@ impl Toolbelt {
         true
     }
 
-    /// `pressed` (the button went down this tick) releases one ball at once, so a single click
-    /// pours even when the rate would need several ticks to fill a ball.
+    /// A short click releases one ball at once, preserving the hand tool's direct blow behavior.
     fn blow(&mut self, world: &mut World, beam: Beam, from_shovel: bool, pressed: bool) {
         let (origin, look) = self.muzzle;
         let look = look.normalize_or_zero();
@@ -1215,15 +1243,14 @@ impl Toolbelt {
         // The ball sits one radius ahead of the mouth so it starts in front of it.
         let center = nozzle.as_vec3() + Vec3::splat(0.5) + look * (edge * 0.5);
         let base = (center - Vec3::splat(edge * 0.5)).round().as_ivec3();
-        let mut blown = 0;
-        for (_, o) in offsets.into_iter().take(need) {
+        let launches = offsets.into_iter().take(need).filter_map(|(_, o)| {
             let cell = base + o;
             if world.get(cell) != AIR {
-                continue;
+                return None;
             }
-            world.launch_grain(cell, material, look * beam.eject_m_s);
-            blown += 1;
-        }
+            Some((cell, material, look * beam.eject_m_s))
+        }).collect::<Vec<_>>();
+        let blown = world.launch_grains(launches).into_iter().filter(|&launched| launched).count() as u32;
         let source = if from_shovel { &mut self.shovel_load } else { &mut self.backpack };
         if let Some(count) = source.get_mut(&material) {
             *count -= blown;
@@ -1598,8 +1625,8 @@ mod tests {
         assert!(tools.pending.is_empty() && tools.reserved.is_empty());
         assert!(world.flights().iter().all(|f| f.tag == 0), "intake cubes outlived the suction");
         let carried = tools.backpack_total();
-        assert_eq!(world.grain_count() as u32, flying, "released voxels must become debris");
-        assert_eq!(carried + world.grain_count() as u32 + in_pile, total);
+        assert_eq!(tools.loose.len() as u32, flying, "released voxels should queue for gradual spawning");
+        assert_eq!(carried + tools.loose.len() as u32 + in_pile, total);
         let (_, kinetic, _) = world.debris_kinetics();
         assert!(kinetic.abs() < 1e-9, "released grains kept a directed speed");
     }
@@ -1820,15 +1847,15 @@ mod tests {
         assert_eq!(held - tools.shovel_total(), (world.grain_count() - grains) as u32);
         // Changing the tool drops what is left.
         let rest = tools.shovel_total();
-        let grains = world.grain_count();
         if rest == 0 {
             tools.shovel_load.insert(regolith, 5);
         }
         let rest = tools.shovel_total();
+        let grains_before_drop = world.grain_count();
         tools.tool = Tool::Hammer;
         tools.apply(&mut world, &mut machines, None, eye, level, ToolInput::default(), 1.0 / SIM_HZ);
-        assert_eq!(tools.shovel_total(), 0);
-        assert_eq!(world.grain_count() - grains, rest as usize);
+        assert_eq!(tools.shovel_total() + (world.grain_count() - grains_before_drop) as u32, rest,
+            "tool change must release the shovel load without loss");
     }
 
     #[test]

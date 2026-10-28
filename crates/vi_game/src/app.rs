@@ -902,9 +902,17 @@ impl App {
         });
         gfx.egui_state
             .handle_platform_output(&gfx.window, output.platform_output);
-        let primitives = gfx
+        let mut primitives = gfx
             .egui_ctx
             .tessellate(output.shapes, output.pixels_per_point);
+        // egui-wgpu 0.32.3 slices one GPU buffer range per mesh. An empty mesh
+        // produces an invalid `start..start` range and panics in `wgpu::Buffer::slice`.
+        primitives.retain(|primitive| match &primitive.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => {
+                !mesh.vertices.is_empty() && !mesh.indices.is_empty()
+            }
+            egui::epaint::Primitive::Callback(_) => true,
+        });
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [size.0, size.1],
             pixels_per_point: output.pixels_per_point,

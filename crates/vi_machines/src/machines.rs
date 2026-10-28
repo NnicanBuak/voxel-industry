@@ -91,6 +91,9 @@ const SEAM_TOLERANCE: f32 = 0.02;
 const SEAM_LAYERS: f32 = 1.5;
 /// Most animated grains one machine launches per tick; the rest just appear.
 const MAX_FLIGHTS_PER_MACHINE: usize = 96;
+/// Spread direct voxel output from drills and elevators across simulation ticks.
+const OUTPUT_SPAWN_INTERVAL_TICKS: u64 = 3;
+const OUTPUT_SPAWN_VOXELS_PER_TICK: usize = 16;
 /// Hover drill output relative to a ground rig with full grip. Thrusters hold it against the
 /// reaction of the bit, so it does not care about gravity, but it pays for the lift.
 pub const HOVER_DRILL_EFFICIENCY: f32 = 0.55;
@@ -2397,6 +2400,7 @@ impl MachineSystem {
         };
         for index in order {
             let machine = &mut self.machines[index];
+            let output_tick = tick % OUTPUT_SPAWN_INTERVAL_TICKS == machine.id as u64 % OUTPUT_SPAWN_INTERVAL_TICKS;
             if !machine.placement.kind.is_transport() {
                 if let Some((_, budget)) = budget {
                     if budgeted >= budget.max_machines
@@ -2442,7 +2446,11 @@ impl MachineSystem {
                         Some(j) => feed_room[j],
                         None => {
                             port.matching(world, |m| m == AIR, &mut scratch);
-                            scratch.len().min(rates.suction_per_tick)
+                            if output_tick {
+                                scratch.len().min(rates.suction_per_tick).min(OUTPUT_SPAWN_VOXELS_PER_TICK)
+                            } else {
+                                0
+                            }
                         }
                     };
                     // The auger holds what a full-rate dig puts on it on the way up.
@@ -2614,7 +2622,8 @@ impl MachineSystem {
                     let spacing = path.length() / buckets.len() as f32;
                     let cap = rates.bucket_capacity;
                     let per_tick = |len: f32| ((cap as f32 * rates.chain_step_m / len * 1.25).ceil() as u32).max(1);
-                    let (scoop_rate, dump_rate) = (per_tick(path.scoop_length()), per_tick(2.0 * path.z));
+                    let dump_limit = if target.is_some() { u32::MAX } else { OUTPUT_SPAWN_VOXELS_PER_TICK as u32 };
+                    let (scoop_rate, dump_rate) = (per_tick(path.scoop_length()), per_tick(2.0 * path.z).min(dump_limit));
                     // Free intake cells, read once per tick and only when a bucket needs them.
                     let mut loose: Option<(Vec<u32>, usize)> = None;
                     let mut next_free = 0;
@@ -2651,7 +2660,7 @@ impl MachineSystem {
                                 }
                             }
                         }
-                        if path.discharging(s) && bucket.total > 0 {
+                        if path.discharging(s) && bucket.total > 0 && (target.is_some() || output_tick) {
                             let mut quota = (dump_rate.min(bucket.total) as usize).min(room);
                             while quota > 0 {
                                 let Some(m) = bucket.pop() else { break };
