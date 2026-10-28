@@ -1,0 +1,44 @@
+   Compiling windows-sys v0.61.2
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-14udli4ugxo0u\s-hnltv0pi46-0lpmsxu-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-1q5f3y9k3e301\s-hnm0z8rygi-0og8k9w-working`
+
+warning: `vi_world` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-3vnqyvwhd7v1f\s-hnm0z94tg9-0441qph-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_physics-2cmxqjvu10xt3\s-hnmgrwrfpq-1l62mmj-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_sim-36k31h4g99hc9\s-hnm0z951ub-0jkcp5i-working`
+
+warning: `vi_machines` (lib) generated 1 warning
+warning: `vi_physics` (lib) generated 1 warning
+warning: `vi_sim` (lib) generated 1 warning
+   Compiling vi_game v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+   Compiling winapi-util v0.1.11
+   Compiling anstyle-query v1.1.5
+   Compiling anstyle-wincon v3.0.11
+   Compiling arboard v3.7.0
+   Compiling anstream v1.0.0
+   Compiling termcolor v1.4.1
+   Compiling egui-winit v0.32.3
+   Compiling codespan-reporting v0.12.0
+   Compiling env_logger v0.11.11
+   Compiling naga v25.0.1
+   Compiling wgpu-hal v25.0.2
+   Compiling wgpu-core-deps-windows-linux-android v25.0.0
+   Compiling wgpu-core v25.0.2
+   Compiling wgpu v25.0.2
+   Compiling vi_render v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+   Compiling egui-wgpu v0.32.3
+    Finished `test` profile [optimized + debuginfo] target(s) in 56.48s
+     Running unittests src\main.rs (target\debug\deps\voxel_industry-7734902f5f0b0409.exe)
+
+running 4 tests
+test hardware::tests::native_hardware_sample ... ignored, samples native hardware counters for two seconds
+test hardware::tests::cpu_load_uses_deltas_and_normalizes_the_process_to_total_capacity ... ok
+test hardware::tests::failed_or_reset_counters_do_not_invent_load ... ok
+test hardware::windows::tests::gpu_load_uses_the_busiest_engine_and_preserves_missing_data ... ok
+
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 79 filtered out; finished in 0.00s
+

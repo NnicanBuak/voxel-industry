@@ -1,0 +1,32 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-14udli4ugxo0u\s-hnltv0pi46-0lpmsxu-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-1q5f3y9k3e301\s-hnm0z8rygi-0og8k9w-working`
+
+warning: `vi_world` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_physics-2cmxqjvu10xt3\s-hnmgrwrfpq-1l62mmj-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-3vnqyvwhd7v1f\s-hnm0z94tg9-0441qph-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_sim-36k31h4g99hc9\s-hnm0z951ub-0jkcp5i-working`
+
+warning: `vi_physics` (lib) generated 1 warning
+warning: `vi_machines` (lib) generated 1 warning
+warning: `vi_sim` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\voxel_industry-079kcmewwgygp\s-hnmhl0i5n0-05kwduv-working`
+
+warning: `vi_game` (bin "voxel-industry" test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.36s
+     Running unittests src\main.rs (target\debug\deps\voxel_industry-7734902f5f0b0409.exe)
+
+running 1 test
+[2026-10-28T05:59:34Z WARN  wgpu_hal::vulkan::instance] InstanceFlags::VALIDATION requested, but unable to find layer: VK_LAYER_KHRONOS_validation
+[2026-10-28T05:59:34Z WARN  wgpu_hal::vulkan::instance] GENERAL [Loader Message (0x0)]
+    	windows_read_data_files_in_registry: Registry lookup failed to get layer manifest files.
+[2026-10-28T05:59:34Z WARN  wgpu_hal::vulkan::instance] 	objects: (type: INSTANCE, hndl: 0x19dfd5c9ff0, name: ?)
+GPU model: Intel(R) Arc(TM) B580 Graphics
+HardwareStats { cpu_name: "AMD Ryzen 5 7600 6-Core Processor", logical_cpus: 12, cpu_system: Some(47.435898), cpu_game: Some(2.6923077), gpu_game: Some(36.39358), sampled: true }
+test hardware::tests::native_hardware_sample ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 82 filtered out; finished in 3.66s
+

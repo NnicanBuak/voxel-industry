@@ -1,0 +1,644 @@
+info: component 'rust-std' for target 'wasm32-unknown-unknown' is up to date
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded wasm-bindgen-cli v0.2.129
+  Installing wasm-bindgen-cli v0.2.129
+    Updating crates.io index
+warning: package `yoke-derive v0.8.3` in Cargo.lock is yanked in registry `crates-io`, consider running without --locked
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded alloc-stdlib v0.2.4
+  Downloaded chunked_transfer v1.5.0
+  Downloaded httpdate v1.0.3
+  Downloaded wasm-bindgen-test-shared v0.2.129
+  Downloaded subtle v2.6.1
+  Downloaded leb128 v0.2.7
+  Downloaded quick-error v1.2.3
+  Downloaded untrusted v0.9.0
+  Downloaded id-arena v2.3.0
+  Downloaded sha1_smol v1.0.1
+  Downloaded walrus-macro v0.26.0
+  Downloaded strsim v0.11.1
+  Downloaded yoke-derive v0.8.3
+  Downloaded num_cpus v1.17.0
+  Downloaded time-core v0.1.9
+  Downloaded threadpool v1.8.1
+  Downloaded alloc-no-stdlib v2.0.4
+  Downloaded powerfmt v0.2.0
+  Downloaded mime v0.3.17
+  Downloaded defmt-parser v1.0.0
+  Downloaded tempfile v3.27.0
+  Downloaded zerovec-derive v0.11.6
+  Downloaded zeroize v1.9.0
+  Downloaded utf8-zero v0.8.1
+  Downloaded defmt-macros v1.1.1
+  Downloaded unicase v2.9.0
+  Downloaded deranged v0.5.8
+  Downloaded defmt v1.1.1
+  Downloaded httparse v1.10.1
+  Downloaded crc32fast v1.5.2
+  Downloaded yoke v0.8.3
+  Downloaded icu_provider v2.3.1
+  Downloaded ascii v1.1.0
+  Downloaded icu_normalizer_data v2.3.0
+  Downloaded ureq-proto v0.6.4
+  Downloaded icu_locale_core v2.3.0
+  Downloaded wasm-encoder v0.245.1
+  Downloaded zerovec v0.11.8
+  Downloaded rand v0.8.8
+  Downloaded ureq v3.4.2
+  Downloaded clap_builder v4.6.7
+  Downloaded icu_properties_data v2.3.0
+  Downloaded webpki-roots v1.0.9
+  Downloaded walrus v0.27.2
+  Downloaded brotli-decompressor v5.0.3
+  Downloaded zerocopy v0.8.58
+  Downloaded wasmparser v0.245.1
+  Downloaded time v0.3.55
+  Downloaded gimli v0.32.3
+  Downloaded wasm-bindgen-cli-support v0.2.129
+  Downloaded rustls v0.23.45
+  Downloaded chrono v0.4.45
+  Downloaded hashbrown v0.16.1
+  Downloaded icu_properties v2.3.0
+  Downloaded http v1.5.0
+  Downloaded cc v1.4.7
+  Downloaded base64 v0.23.1
+  Downloaded rustls-webpki v0.103.15
+  Downloaded icu_normalizer v2.3.0
+  Downloaded rouille v3.6.2
+  Downloaded icu_collections v2.3.0
+  Downloaded clap v4.6.7
+  Downloaded base64 v0.13.1
+  Downloaded tiny_http v0.12.0
+  Downloaded multipart v0.18.0
+  Downloaded clap_derive v4.6.7
+  Downloaded tinystr v0.8.4
+  Downloaded smallvec v1.16.2
+  Downloaded rustls-pki-types v1.15.1
+  Downloaded getrandom v0.2.17
+  Downloaded jiff v0.2.37
+  Downloaded buf_redux v0.8.4
+  Downloaded rustc-demangle v0.1.28
+  Downloaded rand_core v0.6.4
+  Downloaded mime_guess v2.0.5
+  Downloaded filetime v0.2.29
+  Downloaded fallible-iterator v0.3.0
+  Downloaded either v1.18.0
+  Downloaded safemem v0.3.3
+  Downloaded rand_chacha v0.3.1
+  Downloaded ppv-lite86 v0.2.21
+  Downloaded find-msvc-tools v0.1.13
+  Downloaded twoway v0.1.8
+  Downloaded num-conv v0.2.2
+  Downloaded foldhash v0.2.0
+  Downloaded fastrand v2.5.0
+  Downloaded clap_lex v1.1.1
+  Downloaded leb128fmt v0.1.0
+  Downloaded ring v0.17.14
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.26
+   Compiling stable_deref_trait v1.2.1
+   Compiling cfg-if v1.0.5
+   Compiling serde_core v1.0.229
+   Compiling memchr v2.8.3
+   Compiling windows-link v0.2.1
+   Compiling log v0.4.34
+   Compiling crossbeam-utils v0.8.23
+   Compiling crossbeam-epoch v0.9.21
+   Compiling shlex v2.0.1
+   Compiling windows-sys v0.61.2
+   Compiling getrandom v0.2.17
+   Compiling find-msvc-tools v0.1.13
+   Compiling litemap v0.8.3
+   Compiling writeable v0.6.4
+   Compiling utf8_iter v1.0.4
+   Compiling icu_normalizer_data v2.3.0
+   Compiling zerocopy v0.8.58
+   Compiling icu_properties_data v2.3.0
+   Compiling cc v1.4.7
+   Compiling crossbeam-deque v0.8.8
+   Compiling httparse v1.10.1
+   Compiling rayon-core v1.13.0
+   Compiling itoa v1.0.18
+   Compiling serde v1.0.229
+   Compiling once_cell v1.21.4
+   Compiling anstyle v1.0.14
+   Compiling syn v3.0.6
+   Compiling heck v0.5.0
+   Compiling zeroize v1.9.0
+   Compiling smallvec v1.16.2
+   Compiling autocfg v1.5.1
+   Compiling hashbrown v0.17.1
+   Compiling unicase v2.9.0
+   Compiling getrandom v0.4.3
+   Compiling equivalent v1.0.2
+   Compiling zmij v1.0.23
+   Compiling utf8parse v0.2.2
+   Compiling once_cell_polyfill v1.70.2
+   Compiling mime_guess v2.0.5
+   Compiling num-traits v0.2.19
+   Compiling anstyle-parse v1.0.0
+   Compiling anstyle-wincon v3.0.11
+   Compiling rustls-pki-types v1.15.1
+   Compiling ring v0.17.14
+   Compiling anstyle-query v1.1.5
+   Compiling aho-corasick v1.1.5
+   Compiling rand_core v0.6.4
+   Compiling untrusted v0.9.0
+   Compiling foldhash v0.2.0
+   Compiling colorchoice v1.0.5
+   Compiling anyhow v1.0.104
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling regex-syntax v0.8.11
+   Compiling indexmap v2.14.2
+   Compiling crc32fast v1.5.2
+   Compiling either v1.18.0
+   Compiling serde_json v1.0.151
+   Compiling percent-encoding v2.3.2
+   Compiling rayon v1.12.0
+   Compiling anstream v1.0.0
+   Compiling hashbrown v0.16.1
+   Compiling regex-automata v0.4.18
+   Compiling syn v2.0.119
+   Compiling bytes v1.12.1
+   Compiling bitflags v2.13.2
+   Compiling adler2 v2.0.1
+   Compiling mime v0.3.17
+   Compiling ppv-lite86 v0.2.21
+   Compiling wasm-bindgen-shared v0.2.129
+   Compiling alloc-no-stdlib v2.0.4
+   Compiling fallible-iterator v0.3.0
+   Compiling synstructure v0.14.0
+   Compiling rand_chacha v0.3.1
+   Compiling safemem v0.3.3
+   Compiling leb128fmt v0.1.0
+   Compiling simd-adler32 v0.3.10
+   Compiling fastrand v2.5.0
+   Compiling semver v1.0.28
+   Compiling rustls v0.23.45
+   Compiling tempfile v3.27.0
+   Compiling id-arena v2.3.0
+   Compiling regex v1.13.1
+   Compiling miniz_oxide v0.9.1
+   Compiling wasm-encoder v0.245.1
+   Compiling rand v0.8.8
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.3
+   Compiling zerovec-derive v0.11.6
+   Compiling displaydoc v0.2.7
+   Compiling serde_derive v1.0.229
+   Compiling walrus-macro v0.26.0
+   Compiling rustls-webpki v0.103.15
+   Compiling gimli v0.32.3
+   Compiling buf_redux v0.8.4
+   Compiling zerofrom v0.1.8
+   Compiling http v1.5.0
+   Compiling yoke v0.8.3
+   Compiling alloc-stdlib v0.2.4
+   Compiling zerovec v0.11.8
+   Compiling zerotrie v0.2.5
+   Compiling tinystr v0.8.4
+   Compiling potential_utf v0.1.6
+   Compiling icu_locale_core v2.3.0
+   Compiling icu_collections v2.3.0
+   Compiling form_urlencoded v1.2.2
+   Compiling twoway v0.1.8
+   Compiling quick-error v1.2.3
+   Compiling ascii v1.1.0
+   Compiling icu_provider v2.3.1
+   Compiling jiff-core v0.1.1
+   Compiling httpdate v1.0.3
+   Compiling num_cpus v1.17.0
+   Compiling icu_normalizer v2.3.0
+   Compiling icu_properties v2.3.0
+   Compiling base64 v0.23.1
+   Compiling num-conv v0.2.2
+   Compiling wasmparser v0.245.1
+   Compiling strsim v0.11.1
+   Compiling leb128 v0.2.7
+   Compiling time-core v0.1.9
+   Compiling chunked_transfer v1.5.0
+   Compiling powerfmt v0.2.0
+   Compiling clap_lex v1.1.1
+   Compiling subtle v2.6.1
+   Compiling idna_adapter v1.2.2
+   Compiling deranged v0.5.8
+   Compiling idna v1.1.0
+   Compiling clap_builder v4.6.7
+   Compiling tiny_http v0.12.0
+   Compiling url v2.5.8
+   Compiling jiff v0.2.37
+   Compiling ureq-proto v0.6.4
+   Compiling time v0.3.55
+   Compiling threadpool v1.8.1
+   Compiling multipart v0.18.0
+   Compiling flate2 v1.1.10
+   Compiling chrono v0.4.45
+   Compiling brotli-decompressor v5.0.3
+   Compiling clap_derive v4.6.7
+   Compiling env_filter v2.0.0
+   Compiling webpki-roots v1.0.9
+   Compiling walrus v0.27.2
+   Compiling filetime v0.2.29
+   Compiling base64 v0.13.1
+   Compiling rustc-demangle v0.1.28
+   Compiling utf8-zero v0.8.1
+   Compiling sha1_smol v1.0.1
+   Compiling base64 v0.22.1
+   Compiling rouille v3.6.2
+   Compiling ureq v3.4.2
+   Compiling env_logger v0.11.11
+   Compiling wasm-bindgen-test-shared v0.2.129
+   Compiling clap v4.6.7
+   Compiling shlex v1.3.0
+   Compiling wasm-bindgen-cli-support v0.2.129
+   Compiling wasm-bindgen-cli v0.2.129
+    Finished `release` profile [optimized] target(s) in 1m 25s
+warning: the following packages contain code that will be rejected by a future version of Rust: buf_redux v0.8.4, multipart v0.18.0
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+  Installing C:\Users\Nnican\.cargo\bin\wasm-bindgen-test-runner.exe
+  Installing C:\Users\Nnican\.cargo\bin\wasm-bindgen.exe
+  Installing C:\Users\Nnican\.cargo\bin\wasm2es6js.exe
+   Installed package `wasm-bindgen-cli v0.2.129` (executables `wasm-bindgen-test-runner.exe`, `wasm-bindgen.exe`, `wasm2es6js.exe`)
+    Blocking waiting for file lock on build directory
+   Compiling cfg-if v1.0.5
+   Compiling unicode-ident v1.0.27
+   Compiling once_cell v1.21.4
+   Compiling pin-project-lite v0.2.17
+   Compiling slab v0.4.12
+   Compiling futures-core v0.3.34
+   Compiling serde_core v1.0.229
+   Compiling futures-task v0.3.34
+   Compiling log v0.4.34
+   Compiling bytemuck v1.25.2
+   Compiling crossbeam-utils v0.8.23
+   Compiling smallvec v1.16.4
+   Compiling wasm-bindgen-shared v0.2.129
+   Compiling base64 v0.22.1
+   Compiling scopeguard v1.2.0
+   Compiling futures-util v0.3.34
+   Compiling anyhow v1.0.104
+   Compiling simd-adler32 v0.3.10
+   Compiling wasm-bindgen v0.2.129
+   Compiling parking_lot_core v0.9.12
+   Compiling lock_api v0.4.14
+   Compiling ttf-parser v0.25.1
+   Compiling either v1.19.0
+   Compiling profiling v1.0.18
+   Compiling crossbeam-epoch v0.9.21
+   Compiling parking_lot v0.12.5
+   Compiling emath v0.32.3
+   Compiling zerocopy v0.8.63
+   Compiling crossbeam-deque v0.8.8
+   Compiling memchr v2.8.3
+   Compiling typenum v1.20.1
+   Compiling rayon-core v1.13.0
+   Compiling raw-window-handle v0.6.2
+   Compiling ab_glyph_rasterizer v0.1.10
+   Compiling adler2 v2.0.1
+   Compiling bitflags v2.13.2
+   Compiling js-sys v0.3.106
+   Compiling serde v1.0.229
+   Compiling glam v0.30.10
+   Compiling rayon v1.12.0
+   Compiling owned_ttf_parser v0.25.1
+   Compiling generic-array v0.14.7
+   Compiling aho-corasick v1.1.5
+   Compiling ab_glyph v0.2.32
+   Compiling ron v0.10.1
+   Compiling thiserror v2.0.21
+   Compiling ecolor v0.32.3
+   Compiling tracing-core v0.1.36
+   Compiling foldhash v0.1.5
+   Compiling nohash-hasher v0.2.0
+   Compiling epaint_default_fonts v0.32.3
+   Compiling regex-syntax v0.8.11
+   Compiling tracing v0.1.44
+   Compiling hashbrown v0.15.5
+   Compiling ahash v0.8.12
+   Compiling pin-project v1.1.13
+   Compiling crc32fast v1.5.3
+   Compiling miniz_oxide v0.9.1
+   Compiling cursor-icon v1.2.0
+   Compiling epaint v0.32.3
+   Compiling static_assertions v1.1.0
+   Compiling smol_str v0.2.2
+   Compiling unicode-segmentation v1.13.3
+   Compiling regex-automata v0.4.18
+   Compiling arrayvec v0.7.8
+   Compiling dpi v0.1.2
+   Compiling utf8parse v0.2.2
+   Compiling anstyle-parse v1.0.0
+   Compiling flate2 v1.1.10
+   Compiling egui v0.32.3
+   Compiling num-traits v0.2.19
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling miniz_oxide v0.8.9
+   Compiling regex v1.13.1
+   Compiling fdeflate v0.3.7
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling vi_core v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_core)
+   Compiling anstyle v1.0.14
+   Compiling vi_moon v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_moon)
+   Compiling pxfm v0.1.30
+   Compiling anstyle-query v1.1.5
+   Compiling jiff-core v0.1.1
+   Compiling rustc-hash v2.1.3
+   Compiling colorchoice v1.0.5
+   Compiling anstream v1.0.0
+   Compiling type-map v0.5.1
+   Compiling png v0.18.1
+   Compiling web-time v1.1.0
+   Compiling web-sys v0.3.106
+   Compiling wasm-bindgen-futures v0.4.79
+   Compiling vi_world v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+   Compiling jiff v0.2.38
+   Compiling moxcms v0.8.1
+   Compiling thiserror v1.0.69
+   Compiling env_filter v2.0.0
+   Compiling digest v0.10.7
+   Compiling pollster v0.4.0
+   Compiling byteorder-lite v0.1.0
+   Compiling vi_game v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+   Compiling sha2 v0.10.9
+   Compiling image v0.25.10
+   Compiling env_logger v0.11.11
+   Compiling vi_machines v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_machines)
+   Compiling vi_sim v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_sim)
+   Compiling vi_physics v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_physics)
+   Compiling bincode v1.3.3
+   Compiling console_error_panic_hook v0.1.7
+   Compiling wgpu-types v25.0.0
+   Compiling wgpu v25.0.2
+   Compiling winit v0.30.13
+   Compiling console_log v1.1.0
+   Compiling egui-winit v0.32.3
+   Compiling egui-wgpu v0.32.3
+   Compiling vi_render v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+warning: unused import: `Sender`
+ --> crates\vi_game\src\sim_worker.rs:3:39
+  |
+3 | use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+  |                                       ^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` on by default
+
+warning: enum `View` is never used
+ --> crates\vi_game\src\args.rs:7:10
+  |
+7 | pub enum View {
+  |          ^^^^
+  |
+  = note: `#[warn(dead_code)]` on by default
+
+warning: struct `Args` is never constructed
+  --> crates\vi_game\src\args.rs:22:12
+   |
+22 | pub struct Args {
+   |            ^^^^
+
+warning: constant `USAGE` is never used
+  --> crates\vi_game\src\args.rs:79:7
+   |
+79 | const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG]...
+   |       ^^^^^
+
+warning: associated items `opens_window`, `opens_before_world`, and `parse` are never used
+  --> crates\vi_game\src\args.rs:83:12
+   |
+81 | impl Args {
+   | --------- associated items in this implementation
+82 |     /// Whether the run ends in the interactive window rather than a capture or benchmark.
+83 |     pub fn opens_window(&self) -> bool {
+   |            ^^^^^^^^^^^^
+...
+88 |     pub fn opens_before_world(&self) -> bool {
+   |            ^^^^^^^^^^^^^^^^^^
+...
+92 |     pub fn parse() -> Result<Self> {
+   |            ^^^^^
+
+warning: constant `LAUNCH_SITE_AHEAD_M` is never used
+  --> crates\vi_game\src\game.rs:33:7
+   |
+33 | const LAUNCH_SITE_AHEAD_M: f32 = 1.5;
+   |       ^^^^^^^^^^^^^^^^^^^
+
+warning: constant `PLAYER_BEHIND_M` is never used
+  --> crates\vi_game\src\game.rs:34:7
+   |
+34 | const PLAYER_BEHIND_M: f32 = 2.1;
+   |       ^^^^^^^^^^^^^^^
+
+warning: constant `SPAWN_PITCH_RAD` is never used
+  --> crates\vi_game\src\game.rs:36:7
+   |
+36 | const SPAWN_PITCH_RAD: f32 = 0.28;
+   |       ^^^^^^^^^^^^^^^
+
+warning: fields `config` and `graphics_backend` are never read
+   --> crates\vi_game\src\game.rs:243:9
+    |
+241 | pub struct Game {
+    |            ---- fields in this struct
+242 |     /// Settings the moon was generated from; a save is tied to its seed and size.
+243 |     pub config: WorldConfig,
+    |         ^^^^^^
+244 |     pub graphics_backend: GraphicsBackend,
+    |         ^^^^^^^^^^^^^^^^
+
+warning: multiple methods are never used
+   --> crates\vi_game\src\game.rs:539:12
+    |
+296 | impl Game {
+    | --------- methods in this implementation
+...
+539 |     pub fn start_background_simulation(&mut self) -> Result<()> {
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+597 |     pub fn completed_ticks(&self) -> u64 {
+    |            ^^^^^^^^^^^^^^^
+...
+689 |     pub fn debug_ship_mass(&mut self, fraction: f64) {
+    |            ^^^^^^^^^^^^^^^
+...
+698 |     pub fn debug_send_rocket(&mut self) {
+    |            ^^^^^^^^^^^^^^^^^
+...
+923 |     pub fn install_launch_site(&mut self) {
+    |            ^^^^^^^^^^^^^^^^^^^
+...
+942 |     pub fn rocket_stand(&self) -> Option<(Vec3, Vec3, f32)> {
+    |            ^^^^^^^^^^^^
+...
+953 |     pub fn stand_at_rocket(&mut self) -> bool {
+    |            ^^^^^^^^^^^^^^^
+
+warning: constant `USER_GRAPHICS_FILE` is never used
+  --> crates\vi_game\src\graphics.rs:12:11
+   |
+12 | pub const USER_GRAPHICS_FILE: &str = "graphics.user.ron";
+   |           ^^^^^^^^^^^^^^^^^^
+
+warning: associated items `load`, `save`, `apply_args`, `frame_interval`, and `present_mode` are never used
+   --> crates\vi_game\src\graphics.rs:66:12
+    |
+65  | impl GraphicsSettings {
+    | --------------------- associated items in this implementation
+66  |     pub fn load(path: &Path) -> Result<Self> {
+    |            ^^^^
+...
+84  |     pub fn save(&self, path: &Path) -> Result<()> {
+    |            ^^^^
+...
+95  |     pub fn apply_args(&mut self, args: &Args) {
+    |            ^^^^^^^^^^
+...
+129 |     pub fn frame_interval(&self) -> Option<Duration> {
+    |            ^^^^^^^^^^^^^^
+...
+134 |     pub fn present_mode(&self, supported: &[PresentMode]) -> PresentMode {
+    |            ^^^^^^^^^^^^
+
+warning: function `draw` is never used
+   --> crates\vi_game\src\graphics.rs:148:8
+    |
+148 | pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vsync: bool) -> bool {
+    |        ^^^^
+
+warning: function `raster_name` is never used
+   --> crates\vi_game\src\graphics.rs:279:8
+    |
+279 | pub fn raster_name(radius: u32) -> String {
+    |        ^^^^^^^^^^^
+
+warning: function `progressive_name` is never used
+   --> crates\vi_game\src\graphics.rs:294:4
+    |
+294 | fn progressive_name(block: u32) -> &'static str {
+    |    ^^^^^^^^^^^^^^^^
+
+warning: struct `HardwareMonitor` is never constructed
+  --> crates\vi_game\src\hardware.rs:36:12
+   |
+36 | pub struct HardwareMonitor {
+   |            ^^^^^^^^^^^^^^^
+
+warning: associated items `start` and `poll` are never used
+  --> crates\vi_game\src\hardware.rs:42:12
+   |
+41 | impl HardwareMonitor {
+   | -------------------- associated items in this implementation
+42 |     pub fn start() -> std::io::Result<Self> {
+   |            ^^^^^
+...
+79 |     pub fn poll(&self) -> Option<HardwareStats> {
+   |            ^^^^
+
+warning: struct `CpuTimes` is never constructed
+  --> crates\vi_game\src\hardware.rs:91:8
+   |
+91 | struct CpuTimes {
+   |        ^^^^^^^^
+
+warning: function `cpu_load` is never used
+  --> crates\vi_game\src\hardware.rs:97:4
+   |
+97 | fn cpu_load(before: CpuTimes, after: CpuTimes) -> (Option<f32>, Option<f32>) {
+   |    ^^^^^^^^
+
+warning: function `percentage` is never used
+   --> crates\vi_game\src\hardware.rs:113:4
+    |
+113 | fn percentage(value: f64) -> Option<f32> {
+    |    ^^^^^^^^^^
+
+warning: function `cpu_name` is never used
+   --> crates\vi_game\src\hardware.rs:177:4
+    |
+177 | fn cpu_name() -> String {
+    |    ^^^^^^^^
+
+warning: function `cpu_times` is never used
+   --> crates\vi_game\src\hardware.rs:181:4
+    |
+181 | fn cpu_times() -> Option<CpuTimes> {
+    |    ^^^^^^^^^
+
+warning: function `ship_fraction` is never used
+  --> crates\vi_game\src\moon_step.rs:50:15
+   |
+50 | pub(crate) fn ship_fraction(world: &mut World, fraction: f64) {
+   |               ^^^^^^^^^^^^^
+
+warning: multiple fields are never read
+  --> crates\vi_game\src\sim_worker.rs:42:9
+   |
+41 | pub struct TickRequest {
+   |            ----------- fields in this struct
+42 |     pub controls: Toolbelt,
+   |         ^^^^^^^^
+43 |     pub input: ToolInput,
+   |         ^^^^^
+44 |     pub target: Option<RayHit>,
+   |         ^^^^^^
+45 |     pub eye: Vec3,
+   |         ^^^
+46 |     pub look: Vec3,
+   |         ^^^^
+47 |     pub focus: Vec3,
+   |         ^^^^^
+48 |     pub collision_shapes: [CollisionShape; 5],
+   |         ^^^^^^^^^^^^^^^^
+49 |     pub foot_shapes: [OrientedBox; 2],
+   |         ^^^^^^^^^^^
+50 |     pub foot_pressure: FootPressure,
+   |         ^^^^^^^^^^^^^
+51 |     pub paused: bool,
+   |         ^^^^^^
+52 |     /// Fraction of the moon's mass to ship off (debug key).
+53 |     pub ship_fraction: Option<f64>,
+   |         ^^^^^^^^^^^^^
+54 |     /// Launch the rocket now (debug key).
+55 |     pub send_rocket: bool,
+   |         ^^^^^^^^^^^
+56 |     /// Reward cards selected by the player since the previous simulation tick.
+57 |     pub reward_toggles: Vec<usize>,
+   |         ^^^^^^^^^^^^^^
+58 |     pub budget: Option<SimBudget>,
+   |         ^^^^^^
+
+warning: field `0` is never read
+  --> crates\vi_game\src\sim_worker.rs:63:10
+   |
+63 |     Tick(Box<TickRequest>),
+   |     ---- ^^^^^^^^^^^^^^^^
+   |     |
+   |     field in this variant
+   |
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+   |
+63 -     Tick(Box<TickRequest>),
+63 +     Tick(()),
+   |
+
+warning: associated function `new` is never used
+  --> crates\vi_game\src\sim_worker.rs:93:12
+   |
+92 | impl SimWorker {
+   | -------------- associated function in this implementation
+93 |     pub fn new(
+   |            ^^^
+
+warning: function `spawn_blob` is never used
+    --> crates\vi_game\src\tools.rs:1300:8
+     |
+1300 | pub fn spawn_blob(world: &mut World, center: IVec3, radius: i32, material: MaterialId) {
+     |        ^^^^^^^^^^
+
+warning: `vi_game` (bin "voxel-industry") generated 27 warnings (run `cargo fix --bin "voxel-industry"` to apply 1 suggestion)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 1m 19s
+Web build: C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\dist\web

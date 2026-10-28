@@ -21,6 +21,7 @@ use winit::{
 
 use crate::{
     game::{FrameInput, Game},
+    graphics,
     hud::{self, HudState},
 };
 
@@ -31,6 +32,7 @@ pub fn report_error(message: &str) {
         .and_then(|d| d.get_element_by_id("status"))
     {
         status.set_text_content(Some(message));
+        let _ = status.remove_attribute("hidden");
         let _ = status.set_attribute("class", "error");
     }
 }
@@ -107,11 +109,6 @@ pub async fn run() -> Result<()> {
         Some(gpu.device.limits().max_texture_dimension_2d as usize),
     );
     let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, render_format, None, 1, false);
-    if let Some(status) = document.get_element_by_id("status") {
-        status.set_text_content(Some(
-            "Щёлкните по игре для управления. Esc — освободить курсор.",
-        ));
-    }
     event_loop.spawn_app(WebApp {
         window,
         canvas,
@@ -131,6 +128,8 @@ pub async fn run() -> Result<()> {
         grabbed: false,
         focused: true,
         show_debug: false,
+        graphics_menu_open: false,
+        page_ready: false,
         last_frame: Instant::now(),
         frametimes: VecDeque::new(),
     });
@@ -138,9 +137,7 @@ pub async fn run() -> Result<()> {
 }
 
 fn canvas_size(canvas: &web_sys::HtmlCanvasElement) -> PhysicalSize<u32> {
-    let ratio = web_sys::window()
-        .map_or(1.0, |w| w.device_pixel_ratio())
-        .min(2.0);
+    let ratio = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio());
     PhysicalSize::new(
         (canvas.client_width() as f64 * ratio).max(1.0) as u32,
         (canvas.client_height() as f64 * ratio).max(1.0) as u32,
@@ -166,11 +163,40 @@ struct WebApp {
     grabbed: bool,
     focused: bool,
     show_debug: bool,
+    graphics_menu_open: bool,
+    page_ready: bool,
     last_frame: Instant,
     frametimes: VecDeque<f32>,
 }
 
 impl WebApp {
+    fn toggle_graphics_menu(&mut self) {
+        self.graphics_menu_open = !self.graphics_menu_open;
+        self.game.rocket_menu_open = false;
+        self.release_input();
+        self.window.request_redraw();
+    }
+
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        if (self.config.width, self.config.height) != (size.width, size.height) {
+            self.config.width = size.width;
+            self.config.height = size.height;
+            self.surface.configure(&self.gpu.device, &self.config);
+            self.window.request_redraw();
+        }
+    }
+
+    fn sync_canvas_size(&mut self) {
+        let size = canvas_size(&self.canvas);
+        if self.window.inner_size() != size {
+            let _ = self.window.request_inner_size(size);
+        }
+        self.resize(size);
+    }
+
     fn release_input(&mut self) {
         self.keys.clear();
         self.primary = false;
@@ -191,6 +217,7 @@ impl WebApp {
     }
 
     fn frame(&mut self) -> Result<()> {
+        self.sync_canvas_size();
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
@@ -206,7 +233,8 @@ impl WebApp {
         if self.grabbed && !locked {
             self.release_input();
         }
-        let movement = if self.grabbed && !self.game.rocket_menu_open {
+        let playing = self.grabbed && !self.game.rocket_menu_open && !self.graphics_menu_open;
+        let movement = if playing {
             PlayerInput {
                 forward: self.key(KeyCode::KeyW) - self.key(KeyCode::KeyS),
                 right: self.key(KeyCode::KeyD) - self.key(KeyCode::KeyA),
@@ -242,8 +270,8 @@ impl WebApp {
             &FrameInput {
                 movement,
                 movement_timing: Some(timing),
-                primary: self.grabbed && !self.game.rocket_menu_open && self.primary,
-                secondary: self.grabbed && !self.game.rocket_menu_open && self.secondary,
+                primary: playing && self.primary,
+                secondary: playing && self.secondary,
             },
         )?;
         let frame = match self.surface.get_current_texture() {
@@ -268,6 +296,11 @@ impl WebApp {
             &self.game.object_instances(),
         );
         renderer.render_scale = self.game.graphics.render_scale;
+        renderer.progressive = self.game.graphics.progressive;
+        renderer.gi = self.game.graphics.gi;
+        renderer.shadows = self.game.graphics.shadows;
+        renderer.raster_near = self.game.graphics.raster_near as f32;
+        renderer.smooth_voxels = self.game.graphics.smooth_voxels;
         renderer.dust = self.game.graphics.dust;
         renderer.fog_density = self.game.graphics.fog_density;
         renderer.fog_color = self.game.graphics.fog_color;
@@ -282,6 +315,7 @@ impl WebApp {
         );
         let raw = self.egui_state.take_egui_input(&self.window);
         let mut actions = hud::HudActions::default();
+        let mut close_graphics = false;
         let output = self.egui_ctx.run(raw, |ctx| {
             actions = hud::draw(
                 ctx,
@@ -293,6 +327,9 @@ impl WebApp {
                 self.show_debug,
                 &self.frametimes,
             );
+            if self.graphics_menu_open {
+                close_graphics = graphics::draw(ctx, &mut self.game.graphics, false);
+            }
         });
         self.egui_state
             .handle_platform_output(&self.window, output.platform_output);
@@ -336,6 +373,16 @@ impl WebApp {
             .queue
             .submit(extra.into_iter().chain([encoder.finish()]));
         frame.present();
+        if !self.page_ready {
+            self.page_ready = true;
+            if let Some(status) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id("status"))
+            {
+                status.set_text_content(None);
+                let _ = status.set_attribute("hidden", "");
+            }
+        }
         for id in &output.textures_delta.free {
             self.egui_renderer.free_texture(id);
         }
@@ -347,6 +394,9 @@ impl WebApp {
         }
         if let Some(tool) = actions.select_tool {
             self.game.tools.select(tool);
+        }
+        if close_graphics {
+            self.toggle_graphics_menu();
         }
         self.game.tools.message = None;
         Ok(())
@@ -368,9 +418,7 @@ impl ApplicationHandler for WebApp {
                 self.last_frame = Instant::now();
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                self.config.width = size.width;
-                self.config.height = size.height;
-                self.surface.configure(&self.gpu.device, &self.config);
+                self.resize(size);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
@@ -380,10 +428,9 @@ impl ApplicationHandler for WebApp {
                             self.game.release_remove();
                         }
                     } else if !event.repeat {
-                        if code == KeyCode::Escape {
-                            self.game.rocket_menu_open = false;
-                            self.release_input();
-                        } else if self.grabbed || !response.consumed {
+                        if code == KeyCode::Backspace {
+                            self.toggle_graphics_menu();
+                        } else if !self.graphics_menu_open && (self.grabbed || !response.consumed) {
                             self.keys.insert(code, Instant::now());
                             match code {
                                 KeyCode::KeyP => self.game.paused = !self.game.paused,
@@ -484,6 +531,7 @@ impl ApplicationHandler for WebApp {
                 if !self.grabbed {
                     if pressed
                         && button == MouseButton::Left
+                        && !self.graphics_menu_open
                         && !self.egui_ctx.wants_pointer_input()
                     {
                         if self.window.set_cursor_grab(CursorGrabMode::Locked).is_ok() {
@@ -532,7 +580,7 @@ impl ApplicationHandler for WebApp {
                     }
                 }
             }
-            WindowEvent::RedrawRequested if self.focused => {
+            WindowEvent::RedrawRequested => {
                 if let Err(error) = self.frame() {
                     report_error(&format!("{error:#}"));
                     event_loop.exit();
@@ -551,10 +599,7 @@ impl ApplicationHandler for WebApp {
     }
 
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
-        let size = canvas_size(&self.canvas);
-        if self.window.inner_size() != size {
-            let _ = self.window.request_inner_size(size);
-        }
+        self.sync_canvas_size();
         if self.focused {
             self.window.request_redraw();
         }

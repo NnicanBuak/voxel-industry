@@ -1,0 +1,68 @@
+   Compiling vi_game v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+   Compiling vi_render v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+error[E0631]: type mismatch in function arguments
+   --> crates\vi_render\src\clipmaps.rs:194:67
+    |
+34  |     fn samples(self) -> u32 {
+    |     ----------------------- found signature defined here
+...
+194 |     pub fn updated_texels(&self) -> u32 { self.pending.iter().map(Update::samples).sum() }
+    |                                                               --- ^^^^^^^^^^^^^^^ expected due to this
+    |                                                               |
+    |                                                               required by a bound introduced by this call
+    |
+    = note: expected function signature `fn(&clipmaps::Update) -> _`
+               found function signature `fn(clipmaps::Update) -> _`
+note: required by a bound in `map`
+   --> C:\Users\Nnican\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/core/src/iter/traits/iterator.rs:775:12
+    |
+772 |     fn map<B, F>(self, f: F) -> Map<Self, F>
+    |        --- required by a bound in this associated function
+...
+775 |         F: FnMut(Self::Item) -> B,
+    |            ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Iterator::map`
+help: consider wrapping the function in a closure
+    |
+194 |     pub fn updated_texels(&self) -> u32 { self.pending.iter().map(|arg0: &clipmaps::Update| Update::samples(*arg0)).sum() }
+    |                                                                   +++++++++++++++++++++++++                +++++++
+help: consider adjusting the signature so it borrows its argument
+    |
+34  |     fn samples(&self) -> u32 {
+    |                +
+
+error[E0599]: the method `sum` exists for struct `Map<Iter<'_, Update>, fn(Update) -> u32 {Update::samples}>`, but its trait bounds were not satisfied
+   --> crates\vi_render\src\clipmaps.rs:194:84
+    |
+194 |     pub fn updated_texels(&self) -> u32 { self.pending.iter().map(Update::samples).sum() }
+    |                                                                                    ^^^ method cannot be called due to unsatisfied trait bounds
+    |
+   ::: C:\Users\Nnican\.rustup\toolchains\stable-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/core/src/iter/adapters/map.rs:61:1
+    |
+61  | pub struct Map<I, F> {
+    | -------------------- doesn't satisfy `_: Iterator`
+    |
+    = note: the following trait bounds were not satisfied:
+            `<fn(clipmaps::Update) -> u32 {clipmaps::Update::samples} as FnOnce<(&clipmaps::Update,)>>::Output = _`
+            which is required by `std::iter::Map<std::slice::Iter<'_, clipmaps::Update>, fn(clipmaps::Update) -> u32 {clipmaps::Update::samples}>: std::iter::Iterator`
+            `fn(clipmaps::Update) -> u32 {clipmaps::Update::samples}: FnMut<(&clipmaps::Update,)>`
+            which is required by `std::iter::Map<std::slice::Iter<'_, clipmaps::Update>, fn(clipmaps::Update) -> u32 {clipmaps::Update::samples}>: std::iter::Iterator`
+            `std::iter::Map<std::slice::Iter<'_, clipmaps::Update>, fn(clipmaps::Update) -> u32 {clipmaps::Update::samples}>: std::iter::Iterator`
+            which is required by `&mut std::iter::Map<std::slice::Iter<'_, clipmaps::Update>, fn(clipmaps::Update) -> u32 {clipmaps::Update::samples}>: std::iter::Iterator`
+
+Some errors have detailed explanations: E0599, E0631.
+For more information about an error, try `rustc --explain E0599`.
+error: could not compile `vi_render` (lib) due to 2 previous errors
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\build-web.py", line 69, in <module>
+    main()
+    ~~~~^^
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\build-web.py", line 44, in main
+    run(*command)
+    ~~~^^^^^^^^^^
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\build-web.py", line 19, in run
+    subprocess.run(args, cwd=ROOT, check=True)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\subprocess.py", line 577, in run
+    raise CalledProcessError(retcode, process.args,
+                             output=stdout, stderr=stderr)
+subprocess.CalledProcessError: Command '('cargo', 'build', '--locked', '-p', 'vi_game', '--bin', 'voxel-industry', '--target', 'wasm32-unknown-unknown', '--release')' returned non-zero exit status 101.

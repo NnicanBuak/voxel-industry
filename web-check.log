@@ -1,0 +1,167 @@
+    Updating crates.io index
+     Locking 2 packages to latest compatible versions
+      Adding console_error_panic_hook v0.1.7
+      Adding console_log v1.1.0
+ Downloading crates ...
+  Downloaded console_log v1.1.0
+  Downloaded console_error_panic_hook v0.1.7
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+    Checking cfg-if v1.0.5
+   Compiling wasm-bindgen-shared v0.2.129
+   Compiling rustversion v1.0.23
+    Checking unicode-ident v1.0.27
+   Compiling serde_core v1.0.229
+    Checking once_cell v1.21.4
+   Compiling bumpalo v3.20.3
+    Checking pin-project-lite v0.2.17
+    Checking futures-core v0.3.34
+    Checking slab v0.4.12
+    Checking futures-task v0.3.34
+    Checking log v0.4.34
+    Checking stable_deref_trait v1.2.1
+   Compiling version_check v0.9.5
+    Checking smallvec v1.16.4
+   Compiling crossbeam-utils v0.8.23
+   Compiling serde v1.0.229
+   Compiling crossbeam-epoch v0.9.21
+    Checking writeable v0.6.4
+    Checking futures-util v0.3.34
+   Compiling crossbeam-deque v0.8.8
+    Checking litemap v0.8.3
+   Compiling anyhow v1.0.104
+   Compiling cfg_aliases v0.2.2
+   Compiling parking_lot_core v0.9.12
+   Compiling icu_normalizer_data v2.4.0
+   Compiling icu_properties_data v2.4.0
+    Checking scopeguard v1.2.0
+    Checking base64 v0.22.1
+   Compiling rayon-core v1.13.0
+    Checking utf8_iter v1.0.4
+    Checking lock_api v0.4.14
+   Compiling syn v3.0.9
+   Compiling syn v2.0.119
+   Compiling zerocopy v0.8.63
+    Checking parking_lot v0.12.5
+   Compiling generic-array v0.14.7
+   Compiling ahash v0.8.12
+    Checking profiling v1.0.18
+    Checking bitflags v2.13.2
+    Checking simd-adler32 v0.3.10
+   Compiling thiserror v2.0.21
+    Checking ttf-parser v0.25.1
+    Checking either v1.19.0
+   Compiling crc32fast v1.5.3
+    Checking adler2 v2.0.1
+    Checking ab_glyph_rasterizer v0.1.10
+    Checking rayon v1.12.0
+    Checking typenum v1.20.1
+    Checking memchr v2.8.3
+   Compiling wasm-bindgen v0.2.129
+    Checking raw-window-handle v0.6.2
+   Compiling autocfg v1.5.1
+    Checking aho-corasick v1.1.5
+   Compiling wgpu v25.0.2
+   Compiling winit v0.30.13
+    Checking nohash-hasher v0.2.0
+    Checking percent-encoding v2.3.2
+   Compiling litrs v1.0.1
+    Checking regex-syntax v0.8.11
+    Checking tracing-core v0.1.36
+    Checking epaint_default_fonts v0.32.3
+    Checking foldhash v0.1.5
+    Checking tracing v0.1.44
+    Checking hashbrown v0.15.5
+    Checking form_urlencoded v1.2.2
+    Checking miniz_oxide v0.9.1
+    Checking regex-automata v0.4.18
+   Compiling thiserror v1.0.69
+    Checking owned_ttf_parser v0.25.1
+   Compiling num-traits v0.2.19
+    Checking dpi v0.1.2
+    Checking ab_glyph v0.2.32
+    Checking utf8parse v0.2.2
+   Compiling wasm-bindgen-macro-support v0.2.129
+   Compiling synstructure v0.14.0
+    Checking unicode-segmentation v1.13.3
+    Checking static_assertions v1.1.0
+    Checking smol_str v0.2.2
+    Checking arrayvec v0.7.8
+   Compiling document-features v0.2.12
+    Checking cursor-icon v1.2.0
+    Checking anstyle-parse v1.0.0
+    Checking flate2 v1.1.10
+    Checking crypto-common v0.1.7
+    Checking block-buffer v0.10.4
+    Checking miniz_oxide v0.8.9
+    Checking fdeflate v0.3.7
+    Checking jiff-core v0.1.1
+    Checking colorchoice v1.0.5
+    Checking pxfm v0.1.30
+    Checking is_terminal_polyfill v1.70.2
+    Checking rustc-hash v2.1.3
+    Checking anstyle v1.0.14
+    Checking anstyle-query v1.1.5
+    Checking type-map v0.5.1
+    Checking png v0.18.1
+    Checking regex v1.13.1
+    Checking digest v0.10.7
+    Checking anstream v1.0.0
+   Compiling vi_game v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+    Checking pollster v0.4.0
+    Checking byteorder-lite v0.1.0
+    Checking env_filter v2.0.0
+    Checking arboard v3.7.0
+    Checking jiff v0.2.38
+error[E0433]: failed to resolve: could not find `Clipboard` in `platform`
+  --> C:\Users\Nnican\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\arboard-3.7.0\src\lib.rs:82:38
+   |
+82 |         Ok(Clipboard { platform: platform::Clipboard::new()? })
+   |                                            ^^^^^^^^^ could not find `Clipboard` in `platform`
+
+error[E0433]: failed to resolve: could not find `Clear` in `platform`
+   --> C:\Users\Nnican\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\arboard-3.7.0\src\lib.rs:162:31
+    |
+162 |         Clear { platform: platform::Clear::new(&mut self.platform) }
+    |                                     ^^^^^ could not find `Clear` in `platform`
+
+error[E0433]: failed to resolve: could not find `Get` in `platform`
+   --> C:\Users\Nnican\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\arboard-3.7.0\src\lib.rs:167:29
+    |
+167 |         Get { platform: platform::Get::new(&mut self.platform) }
+    |                                   ^^^ could not find `Get` in `platform`
+
+error[E0433]: failed to resolve: could not find `Set` in `platform`
+   --> C:\Users\Nnican\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\arboard-3.7.0\src\lib.rs:172:29
+    |
+172 |         Set { platform: platform::Set::new(&mut self.platform) }
+    |                                   ^^^ could not find `Set` in `platform`
+
+error[E0412]: cannot find type `Clipboard` in module `platform`
+  --> C:\Users\Nnican\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\arboard-3.7.0\src\lib.rs:71:33
+   |
+71 |     pub(crate) platform: platform::Clipboard,
+   |                                    ^^^^^^^^^ not found in `platform`
+
+error[E0412]: cannot find type `Get` in module `platform`
+   --> C:\Users\Nnican\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\arboard-3.7.0\src\lib.rs:184:33
+    |
+184 |     pub(crate) platform: platform::Get<'clipboard>,
+    |                                    ^^^ not found in `platform`
+
+error[E0412]: cannot find type `Set` in module `platform`
+   --> C:\Users\Nnican\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\arboard-3.7.0\src\lib.rs:223:33
+    |
+223 |     pub(crate) platform: platform::Set<'clipboard>,
+    |                                    ^^^ not found in `platform`
+
+error[E0412]: cannot find type `Clear` in module `platform`
+   --> C:\Users\Nnican\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\arboard-3.7.0\src\lib.rs:269:33
+    |
+269 |     pub(crate) platform: platform::Clear<'clipboard>,
+    |                                    ^^^^^ not found in `platform`
+
+Some errors have detailed explanations: E0412, E0433.
+For more information about an error, try `rustc --explain E0412`.
+error: could not compile `arboard` (lib) due to 8 previous errors
+warning: build failed, waiting for other jobs to finish...

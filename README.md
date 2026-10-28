@@ -156,9 +156,15 @@ limit without VSync; `--vsync` enables synchronization. Captures and benchmarks 
 defaults plus explicit flags, independently of saved window preferences.
 
 **Shadows** offers Hard (default) and Off; `--shadows hard|off` overrides it.
-Legacy saved Soft shadows load as Hard. **Near rasterization** offers Off or
-6.4/12.8/25.6 m and only runs in full-frame voxel mode, without Smooth or Samples.
-It clips geometry at the near radius and uses tracing beyond it. For the renderer
+Legacy saved Soft shadows load as Hard. **Render mode** offers Standard and Cached
+Progressive: full-resolution primary intersections are reprojected and reused,
+with local edits and a four-frame refresh deadline during motion. Legacy Samples,
+2×2 and 4×4 preferences migrate to Cached Progressive. Standard remains the default.
+**GI** is an independent, optional diffuse bounce, disabled by default.
+Use `--render-mode standard|cached` and `--gi|--no-gi`.
+**Near rasterization** offers Off or 6.4/12.8/25.6 m, works with either render mode
+without Smooth, and clips geometry at the near radius. Beyond it, rays are traced.
+See [cached rendering](CACHED_RENDERING.md) for diagnostics and current limitations. For the renderer
 comparison and optimization tradeoffs, see [GVOX comparison](RENDER_GVOX_COMPARISON.md).
 
 **Smooth voxels** smooths the terrain and clipmap transitions and disables terrain AO.

@@ -1,0 +1,433 @@
+test_bad_checksum_does_not_replace_existing_package (test_packaging.PackagingTests.test_bad_checksum_does_not_replace_existing_package) ... ERROR
+test_cross_linux_does_not_call_wsl_or_ci (test_packaging.PackagingTests.test_cross_linux_does_not_call_wsl_or_ci) ... ERROR
+test_download_keeps_archive_checksum_and_extracted_files (test_packaging.PackagingTests.test_download_keeps_archive_checksum_and_extracted_files) ... ERROR
+test_manifest_version_selects_separate_output_folders (test_packaging.PackagingTests.test_manifest_version_selects_separate_output_folders) ... ERROR
+test_target_os_controls_filename_and_suffix (test_packaging.PackagingTests.test_target_os_controls_filename_and_suffix) ... ok
+test_unix_archive_has_executable_mode_and_valid_checksum (test_packaging.PackagingTests.test_unix_archive_has_executable_mode_and_valid_checksum) ... ERROR
+test_unpack_refuses_destination_outside_dist (test_packaging.PackagingTests.test_unpack_refuses_destination_outside_dist) ... ERROR
+test_version_cannot_escape_distribution_directory (test_packaging.PackagingTests.test_version_cannot_escape_distribution_directory) ... ERROR
+
+======================================================================
+ERROR: test_bad_checksum_does_not_replace_existing_package (test_packaging.PackagingTests.test_bad_checksum_does_not_replace_existing_package)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 85, in test_bad_checksum_does_not_replace_existing_package
+    output = self.versioned_output(root)
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 40, in versioned_output
+    (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 555, in write_text
+    return PathBase.write_text(self, data, encoding, errors, newline)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_abc.py", line 651, in write_text
+    with self.open(mode='w', encoding=encoding, errors=errors, newline=newline) as f:
+         ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 537, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [Errno 13] Permission denied: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmp0h92cey4\\Cargo.toml'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Python313\Lib\shutil.py", line 631, in _rmtree_unsafe
+    os.rmdir(path)
+    ~~~~~~~~^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmp0h92cey4'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 83, in test_bad_checksum_does_not_replace_existing_package
+    with tempfile.TemporaryDirectory() as tmp:
+         ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 951, in __exit__
+    self.cleanup()
+    ~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 955, in cleanup
+    self._rmtree(self.name, ignore_errors=self._ignore_cleanup_errors)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 935, in _rmtree
+    _shutil.rmtree(name, onexc=onexc)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\shutil.py", line 790, in rmtree
+    return _rmtree_unsafe(path, onexc)
+  File "C:\Python313\Lib\shutil.py", line 635, in _rmtree_unsafe
+    onexc(os.rmdir, path, err)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 907, in onexc
+    _resetperms(path)
+    ~~~~~~~~~~~^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 287, in _resetperms
+    _dont_follow_symlinks(_os.chmod, path, 0o700)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 276, in _dont_follow_symlinks
+    func(path, *args, follow_symlinks=False)
+    ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmp0h92cey4'
+
+======================================================================
+ERROR: test_cross_linux_does_not_call_wsl_or_ci (test_packaging.PackagingTests.test_cross_linux_does_not_call_wsl_or_ci)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 105, in test_cross_linux_does_not_call_wsl_or_ci
+    output = self.versioned_output(root)
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 40, in versioned_output
+    (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 555, in write_text
+    return PathBase.write_text(self, data, encoding, errors, newline)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_abc.py", line 651, in write_text
+    with self.open(mode='w', encoding=encoding, errors=errors, newline=newline) as f:
+         ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 537, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [Errno 13] Permission denied: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmp3jrl4p06\\Cargo.toml'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Python313\Lib\shutil.py", line 631, in _rmtree_unsafe
+    os.rmdir(path)
+    ~~~~~~~~^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmp3jrl4p06'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 103, in test_cross_linux_does_not_call_wsl_or_ci
+    with tempfile.TemporaryDirectory() as tmp:
+         ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 951, in __exit__
+    self.cleanup()
+    ~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 955, in cleanup
+    self._rmtree(self.name, ignore_errors=self._ignore_cleanup_errors)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 935, in _rmtree
+    _shutil.rmtree(name, onexc=onexc)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\shutil.py", line 790, in rmtree
+    return _rmtree_unsafe(path, onexc)
+  File "C:\Python313\Lib\shutil.py", line 635, in _rmtree_unsafe
+    onexc(os.rmdir, path, err)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 907, in onexc
+    _resetperms(path)
+    ~~~~~~~~~~~^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 287, in _resetperms
+    _dont_follow_symlinks(_os.chmod, path, 0o700)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 276, in _dont_follow_symlinks
+    func(path, *args, follow_symlinks=False)
+    ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmp3jrl4p06'
+
+======================================================================
+ERROR: test_download_keeps_archive_checksum_and_extracted_files (test_packaging.PackagingTests.test_download_keeps_archive_checksum_and_extracted_files)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 70, in test_download_keeps_archive_checksum_and_extracted_files
+    output = self.versioned_output(root)
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 40, in versioned_output
+    (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 555, in write_text
+    return PathBase.write_text(self, data, encoding, errors, newline)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_abc.py", line 651, in write_text
+    with self.open(mode='w', encoding=encoding, errors=errors, newline=newline) as f:
+         ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 537, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [Errno 13] Permission denied: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmp03wwzo5w\\Cargo.toml'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Python313\Lib\shutil.py", line 631, in _rmtree_unsafe
+    os.rmdir(path)
+    ~~~~~~~~^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmp03wwzo5w'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 68, in test_download_keeps_archive_checksum_and_extracted_files
+    with tempfile.TemporaryDirectory() as tmp:
+         ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 951, in __exit__
+    self.cleanup()
+    ~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 955, in cleanup
+    self._rmtree(self.name, ignore_errors=self._ignore_cleanup_errors)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 935, in _rmtree
+    _shutil.rmtree(name, onexc=onexc)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\shutil.py", line 790, in rmtree
+    return _rmtree_unsafe(path, onexc)
+  File "C:\Python313\Lib\shutil.py", line 635, in _rmtree_unsafe
+    onexc(os.rmdir, path, err)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 907, in onexc
+    _resetperms(path)
+    ~~~~~~~~~~~^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 287, in _resetperms
+    _dont_follow_symlinks(_os.chmod, path, 0o700)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 276, in _dont_follow_symlinks
+    func(path, *args, follow_symlinks=False)
+    ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmp03wwzo5w'
+
+======================================================================
+ERROR: test_manifest_version_selects_separate_output_folders (test_packaging.PackagingTests.test_manifest_version_selects_separate_output_folders)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 25, in test_manifest_version_selects_separate_output_folders
+    previous = self.versioned_output(root, "1.2.3")
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 40, in versioned_output
+    (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 555, in write_text
+    return PathBase.write_text(self, data, encoding, errors, newline)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_abc.py", line 651, in write_text
+    with self.open(mode='w', encoding=encoding, errors=errors, newline=newline) as f:
+         ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 537, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [Errno 13] Permission denied: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmp1_nawdtd\\Cargo.toml'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Python313\Lib\shutil.py", line 631, in _rmtree_unsafe
+    os.rmdir(path)
+    ~~~~~~~~^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmp1_nawdtd'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 23, in test_manifest_version_selects_separate_output_folders
+    with tempfile.TemporaryDirectory() as tmp:
+         ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 951, in __exit__
+    self.cleanup()
+    ~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 955, in cleanup
+    self._rmtree(self.name, ignore_errors=self._ignore_cleanup_errors)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 935, in _rmtree
+    _shutil.rmtree(name, onexc=onexc)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\shutil.py", line 790, in rmtree
+    return _rmtree_unsafe(path, onexc)
+  File "C:\Python313\Lib\shutil.py", line 635, in _rmtree_unsafe
+    onexc(os.rmdir, path, err)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 907, in onexc
+    _resetperms(path)
+    ~~~~~~~~~~~^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 287, in _resetperms
+    _dont_follow_symlinks(_os.chmod, path, 0o700)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 276, in _dont_follow_symlinks
+    func(path, *args, follow_symlinks=False)
+    ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmp1_nawdtd'
+
+======================================================================
+ERROR: test_unix_archive_has_executable_mode_and_valid_checksum (test_packaging.PackagingTests.test_unix_archive_has_executable_mode_and_valid_checksum)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Python313\Lib\pathlib\_local.py", line 722, in mkdir
+    os.mkdir(self, mode)
+    ~~~~~~~~^^^^^^^^^^^^
+FileNotFoundError: [WinError 3] ������� �� ������� ����� ��������� ����: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmpy32zdxef\\linux-x64\\assets'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 60, in test_unix_archive_has_executable_mode_and_valid_checksum
+    archive = self.make_package(Path(tmp), "linux-x64")
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 45, in make_package
+    (folder / "assets").mkdir(parents=True)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 726, in mkdir
+    self.parent.mkdir(parents=True, exist_ok=True)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 722, in mkdir
+    os.mkdir(self, mode)
+    ~~~~~~~~^^^^^^^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmpy32zdxef\\linux-x64'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Python313\Lib\shutil.py", line 631, in _rmtree_unsafe
+    os.rmdir(path)
+    ~~~~~~~~^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmpy32zdxef'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 59, in test_unix_archive_has_executable_mode_and_valid_checksum
+    with tempfile.TemporaryDirectory() as tmp:
+         ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 951, in __exit__
+    self.cleanup()
+    ~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 955, in cleanup
+    self._rmtree(self.name, ignore_errors=self._ignore_cleanup_errors)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 935, in _rmtree
+    _shutil.rmtree(name, onexc=onexc)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\shutil.py", line 790, in rmtree
+    return _rmtree_unsafe(path, onexc)
+  File "C:\Python313\Lib\shutil.py", line 635, in _rmtree_unsafe
+    onexc(os.rmdir, path, err)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 907, in onexc
+    _resetperms(path)
+    ~~~~~~~~~~~^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 287, in _resetperms
+    _dont_follow_symlinks(_os.chmod, path, 0o700)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 276, in _dont_follow_symlinks
+    func(path, *args, follow_symlinks=False)
+    ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmpy32zdxef'
+
+======================================================================
+ERROR: test_unpack_refuses_destination_outside_dist (test_packaging.PackagingTests.test_unpack_refuses_destination_outside_dist)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 98, in test_unpack_refuses_destination_outside_dist
+    self.versioned_output(root)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 40, in versioned_output
+    (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 555, in write_text
+    return PathBase.write_text(self, data, encoding, errors, newline)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_abc.py", line 651, in write_text
+    with self.open(mode='w', encoding=encoding, errors=errors, newline=newline) as f:
+         ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 537, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [Errno 13] Permission denied: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmpw1wz44qs\\Cargo.toml'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Python313\Lib\shutil.py", line 631, in _rmtree_unsafe
+    os.rmdir(path)
+    ~~~~~~~~^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmpw1wz44qs'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 96, in test_unpack_refuses_destination_outside_dist
+    with tempfile.TemporaryDirectory() as tmp:
+         ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 951, in __exit__
+    self.cleanup()
+    ~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 955, in cleanup
+    self._rmtree(self.name, ignore_errors=self._ignore_cleanup_errors)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 935, in _rmtree
+    _shutil.rmtree(name, onexc=onexc)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\shutil.py", line 790, in rmtree
+    return _rmtree_unsafe(path, onexc)
+  File "C:\Python313\Lib\shutil.py", line 635, in _rmtree_unsafe
+    onexc(os.rmdir, path, err)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 907, in onexc
+    _resetperms(path)
+    ~~~~~~~~~~~^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 287, in _resetperms
+    _dont_follow_symlinks(_os.chmod, path, 0o700)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 276, in _dont_follow_symlinks
+    func(path, *args, follow_symlinks=False)
+    ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmpw1wz44qs'
+
+======================================================================
+ERROR: test_version_cannot_escape_distribution_directory (test_packaging.PackagingTests.test_version_cannot_escape_distribution_directory)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 35, in test_version_cannot_escape_distribution_directory
+    self.versioned_output(root, "../../elsewhere")
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 40, in versioned_output
+    (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 555, in write_text
+    return PathBase.write_text(self, data, encoding, errors, newline)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_abc.py", line 651, in write_text
+    with self.open(mode='w', encoding=encoding, errors=errors, newline=newline) as f:
+         ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\pathlib\_local.py", line 537, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [Errno 13] Permission denied: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmpt7meqnvz\\Cargo.toml'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Python313\Lib\shutil.py", line 631, in _rmtree_unsafe
+    os.rmdir(path)
+    ~~~~~~~~^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmpt7meqnvz'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\scripts\test_packaging.py", line 33, in test_version_cannot_escape_distribution_directory
+    with tempfile.TemporaryDirectory() as tmp:
+         ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 951, in __exit__
+    self.cleanup()
+    ~~~~~~~~~~~~^^
+  File "C:\Python313\Lib\tempfile.py", line 955, in cleanup
+    self._rmtree(self.name, ignore_errors=self._ignore_cleanup_errors)
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 935, in _rmtree
+    _shutil.rmtree(name, onexc=onexc)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\shutil.py", line 790, in rmtree
+    return _rmtree_unsafe(path, onexc)
+  File "C:\Python313\Lib\shutil.py", line 635, in _rmtree_unsafe
+    onexc(os.rmdir, path, err)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 907, in onexc
+    _resetperms(path)
+    ~~~~~~~~~~~^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 287, in _resetperms
+    _dont_follow_symlinks(_os.chmod, path, 0o700)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Python313\Lib\tempfile.py", line 276, in _dont_follow_symlinks
+    func(path, *args, follow_symlinks=False)
+    ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+PermissionError: [WinError 5] �������� � �������: 'C:\\Users\\Nnican\\AppData\\Local\\Packages\\sandbox.{0b894670-f746-4c16-9024-d2e718f5860d}\\AC\\Temp\\tmpt7meqnvz'
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.048s
+
+FAILED (errors=7)

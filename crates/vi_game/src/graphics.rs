@@ -153,13 +153,19 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
     let mut resume = false;
     egui::Modal::new(egui::Id::new("graphics settings")).show(ctx, |ui| {
         ui.set_width(400.0);
-        ui.heading("Graphics");
-        ui.label("Changes apply immediately. Resume to save them.");
+        ui.heading(if cfg!(target_arch = "wasm32") { "Graphics [Backspace]" } else { "Graphics" });
+        ui.label(if cfg!(target_arch = "wasm32") {
+            "Changes apply immediately for this session."
+        } else {
+            "Changes apply immediately. Resume to save them."
+        });
         ui.separator();
         egui::Grid::new("graphics options")
             .num_columns(2)
             .spacing([20.0, 12.0])
             .show(ui, |ui| {
+                // Presentation and fullscreen belong to the browser or the hosting page.
+                if !cfg!(target_arch = "wasm32") {
                 ui.label("Graphics API");
                 egui::ComboBox::from_id_salt("graphics api")
                     .selected_text(settings.backend.label())
@@ -186,6 +192,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                 ui.label("Fullscreen");
                 ui.checkbox(&mut settings.fullscreen, "Borderless");
                 ui.end_row();
+                }
 
                 ui.label("Render resolution");
                 egui::ComboBox::from_id_salt("render resolution")
@@ -258,9 +265,11 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                 ui.end_row();
             });
         ui.add_space(8.0);
-        ui.small("0 FPS removes the software limit. VSync follows the display refresh rate.");
-        if !settings.vsync && !can_disable_vsync {
-            ui.colored_label(egui::Color32::YELLOW, "This graphics backend requires VSync.");
+        if !cfg!(target_arch = "wasm32") {
+            ui.small("0 FPS removes the software limit. VSync follows the display refresh rate.");
+            if !settings.vsync && !can_disable_vsync {
+                ui.colored_label(egui::Color32::YELLOW, "This graphics backend requires VSync.");
+            }
         }
         if settings.progressive != 1 {
             ui.small("Full-resolution geometry reuse. Moving views refresh within four frames; scene edits update immediately.");

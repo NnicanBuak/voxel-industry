@@ -1,0 +1,13 @@
+test_bad_checksum_does_not_replace_existing_package (test_packaging.PackagingTests.test_bad_checksum_does_not_replace_existing_package) ... ok
+test_cross_linux_does_not_call_wsl_or_ci (test_packaging.PackagingTests.test_cross_linux_does_not_call_wsl_or_ci) ... ok
+test_download_keeps_archive_checksum_and_extracted_files (test_packaging.PackagingTests.test_download_keeps_archive_checksum_and_extracted_files) ... ok
+test_manifest_version_selects_separate_output_folders (test_packaging.PackagingTests.test_manifest_version_selects_separate_output_folders) ... ok
+test_target_os_controls_filename_and_suffix (test_packaging.PackagingTests.test_target_os_controls_filename_and_suffix) ... ok
+test_unix_archive_has_executable_mode_and_valid_checksum (test_packaging.PackagingTests.test_unix_archive_has_executable_mode_and_valid_checksum) ... ok
+test_unpack_refuses_destination_outside_dist (test_packaging.PackagingTests.test_unpack_refuses_destination_outside_dist) ... ok
+test_version_cannot_escape_distribution_directory (test_packaging.PackagingTests.test_version_cannot_escape_distribution_directory) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.108s
+
+OK
