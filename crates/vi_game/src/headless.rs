@@ -27,7 +27,6 @@ pub fn benchmark_render(
     renderer.raster_near = game.graphics.raster_near as f32;
     renderer.smooth_voxels = game.graphics.smooth_voxels;
     renderer.dust = game.graphics.dust;
-    renderer.fog_distance_m = game.graphics.fog_distance_m;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
     renderer.wait_for_active_pipelines(&gpu.device);
@@ -139,7 +138,6 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     renderer.raster_near = game.graphics.raster_near as f32;
     renderer.smooth_voxels = game.graphics.smooth_voxels;
     renderer.dust = game.graphics.dust;
-    renderer.fog_distance_m = game.graphics.fog_distance_m;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
     renderer.wait_for_active_pipelines(&gpu.device);
@@ -273,7 +271,6 @@ pub fn capture(
     renderer.raster_near = game.graphics.raster_near as f32;
     renderer.smooth_voxels = game.graphics.smooth_voxels;
     renderer.dust = game.graphics.dust;
-    renderer.fog_distance_m = game.graphics.fog_distance_m;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
     renderer.wait_for_active_pipelines(&gpu.device);

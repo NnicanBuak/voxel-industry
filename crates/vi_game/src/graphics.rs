@@ -34,8 +34,6 @@ pub struct GraphicsSettings {
     pub smooth_voxels: bool,
     /// Light dust accompanying moving voxels, independently of Smooth.
     pub dust: bool,
-    /// Distance from the camera at which volumetric fog starts, metres.
-    pub fog_distance_m: f32,
     /// Extinction per metre; zero disables fog.
     pub fog_density: f32,
     /// Linear RGB scattering tint, edited with egui's linear RGB picker.
@@ -57,9 +55,8 @@ impl Default for GraphicsSettings {
             raster_near: 0,
             smooth_voxels: false,
             dust: true,
-            fog_distance_m: 23.0,
             fog_density: 0.020,
-            fog_color: [0.73046, 0.83880, 0.91310],
+            fog_color: [0.564712, 0.715694, 0.822786],
             player_model_visible: true,
         }
     }
@@ -77,10 +74,9 @@ impl GraphicsSettings {
         if ![PROGRESSIVE_SAMPLES, 1, 2, 4].contains(&settings.progressive) {
             bail!("progressive mode must be 0 (samples), 1, 2 or 4");
         }
-        if !settings.fog_distance_m.is_finite() || settings.fog_distance_m < 0.0
-            || !settings.fog_density.is_finite() || !(0.0..=1.0).contains(&settings.fog_density)
+        if !settings.fog_density.is_finite() || !(0.0..=1.0).contains(&settings.fog_density)
             || settings.fog_color.iter().any(|c| !c.is_finite() || !(0.0..=1.0).contains(c)) {
-            bail!("fog distance must be finite and nonnegative; density and RGB channels must be in 0..1");
+            bail!("fog density and RGB channels must be in 0..1");
         }
         Ok(settings)
     }
@@ -127,7 +123,6 @@ impl GraphicsSettings {
         if let Some(dust) = args.dust {
             self.dust = dust;
         }
-        if let Some(distance) = args.fog_distance_m { self.fog_distance_m = distance; }
         if let Some(density) = args.fog_density { self.fog_density = density; }
     }
 
@@ -244,10 +239,6 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                 ui.checkbox(&mut settings.player_model_visible, "Show");
                 ui.end_row();
 
-                ui.label("Volumetric Fog distance");
-                ui.add(egui::DragValue::new(&mut settings.fog_distance_m).range(0.0..=10000.0).speed(1.0).suffix(" m"))
-                    .on_hover_text("Distance from the camera where fog starts. Set it near the FarFields transition to soften distant terrain.");
-                ui.end_row();
                 ui.label("Fog density");
                 ui.add(egui::DragValue::new(&mut settings.fog_density).range(0.0..=1.0).speed(0.001).max_decimals(3).suffix(" / m"))
                     .on_hover_text("Fog density per metre. Zero disables fog. Applies immediately in every rendering mode.");
@@ -322,6 +313,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_fog_distance_is_ignored_and_not_saved() {
+        let settings: GraphicsSettings = ron::from_str("(fog_distance_m: 999.0)").unwrap();
+        assert_eq!(settings, GraphicsSettings::default());
+        assert!(!ron::to_string(&settings).unwrap().contains("fog_distance"));
+    }
+
+    #[test]
     fn graphics_api_choice_is_saved_and_defaults_to_auto() {
         assert_eq!(ron::from_str::<GraphicsSettings>("(vsync: false)").unwrap().backend, GraphicsBackend::Auto);
         for backend in [GraphicsBackend::Auto, GraphicsBackend::Vulkan, GraphicsBackend::Dx12] {
@@ -349,7 +347,7 @@ mod tests {
         for smooth in [false, true] {
             for dust in [false, true] {
                 let settings = GraphicsSettings { smooth_voxels: smooth, dust,
-                    fog_distance_m: 60.0, fog_density: 0.010, fog_color: [0.1, 0.4, 0.9], ..Default::default() };
+                    fog_density: 0.010, fog_color: [0.1, 0.4, 0.9], ..Default::default() };
                 let saved = ron::to_string(&settings).unwrap();
                 assert!(!saved.contains("particles:"));
                 assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), settings);

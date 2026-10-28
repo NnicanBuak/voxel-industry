@@ -118,10 +118,12 @@ transparent puffs rise and fade alongside moving grains with Smooth either on or
 Use `--dust` or `--no-dust` to override it for captures and runs. Dust is visual only;
 it does not replace grains or change their destinations, simulation or material totals.
 
-**Volumetric Fog** has separate start-distance, density and color controls in **Esc**.
-Defaults: **60 m**, **0.010 per metre**, neutral gray. A density of zero disables fog.
-The volume follows the moon and softens distant terrain without filling empty space.
-Captures can override distance/density with `--fog-distance M --fog-density N`.
+**Volumetric Fog** start distance follows the planet's radius: **25 m** for the
+Moon's default radius of **1024 voxels**, scaling proportionally for other sizes.
+Distance is not a user preference. Density and color remain available in **Esc**.
+Defaults: **0.020 per metre**, **RGB(198, 220, 234)** (sRGB).
+A density of zero disables fog. The volume follows the moon and softens distant
+terrain without filling empty space. Captures can override density with `--fog-density N`.
 
 ### Controls
 

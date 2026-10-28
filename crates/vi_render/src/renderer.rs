@@ -1259,9 +1259,9 @@ impl VoxelRenderer {
             smooth_voxels: false,
             samples_split_lighting: true,
             dust: true,
-            fog_distance_m: 23.0,
+            fog_distance_m: moon_fog_distance_m(world.radius()),
             fog_density: 0.020,
-            fog_color: [0.73046, 0.83880, 0.91310],
+            fog_color: [0.564712, 0.715694, 0.822786],
             dust_puffs: Vec::new(),
             dust_buffer,
             smoke_pipeline: None,
@@ -3096,8 +3096,21 @@ fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) ->
     buffer
 }
 
+/// Moon fog profile: 25 metres at the default 1024-voxel radius.
+/// Keep the reference fixed so changing planet size scales the visible distance.
+fn moon_fog_distance_m(radius_voxels: f32) -> f32 {
+    25.0 * radius_voxels / 1024.0
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn moon_fog_distance_scales_with_planet_radius() {
+        assert_eq!(super::moon_fog_distance_m(1024.0), 25.0);
+        assert_eq!(super::moon_fog_distance_m(512.0), 12.5);
+        assert_eq!(super::moon_fog_distance_m(2048.0), 50.0);
+    }
+
     use super::*;
 
     #[test]
