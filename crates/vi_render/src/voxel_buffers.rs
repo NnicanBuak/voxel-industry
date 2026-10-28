@@ -278,7 +278,7 @@ impl GpuWorld {
             self.update_chunk(device, queue, world, index, mask);
             if self.brick_writes.len() * (BRICK_VOLUME + LOD_STRIDE as usize) >= UPLOAD_BATCH_BYTES {
                 self.flush_uploads(queue);
-                if self.first_upload {
+                if self.first_upload && !cfg!(target_arch = "wasm32") {
                     queue.submit([]);
                     device.poll(wgpu::PollType::Wait).expect("initial voxel upload failed");
                 }

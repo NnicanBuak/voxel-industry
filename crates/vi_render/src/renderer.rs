@@ -775,8 +775,8 @@ impl VoxelRenderer {
         pipeline_cache: Option<std::sync::Arc<crate::ShaderCache>>,
     ) -> Self {
         let cache_ref = pipeline_cache.as_ref().map(|cache| &cache.pipeline);
-        let renderer_startup = std::time::Instant::now();
-        let gpu_world_started = std::time::Instant::now();
+        let renderer_startup = web_time::Instant::now();
+        let gpu_world_started = web_time::Instant::now();
         let gpu_world = GpuWorld::new(device, queue, world);
         log::info!(
             "renderer startup: voxel GPU buffers ready in {:.2}s",
@@ -912,13 +912,13 @@ impl VoxelRenderer {
             label: Some("voxel layout"),
             entries: &layout_entries,
         });
-        let clipmaps_started = std::time::Instant::now();
+        let clipmaps_started = web_time::Instant::now();
         let clipmaps = Clipmaps::new(device, &source_layout, cache_ref);
         log::info!(
             "renderer startup: clipmap resources ready in {:.2}s",
             clipmaps_started.elapsed().as_secs_f32()
         );
-        let smooth_volume_started = std::time::Instant::now();
+        let smooth_volume_started = web_time::Instant::now();
         let smooth_volume = SmoothVolume::new(device, &source_layout);
         log::info!(
             "renderer startup: smooth-volume resources ready in {:.2}s",
@@ -1009,7 +1009,7 @@ impl VoxelRenderer {
             "// @smooth-voxel-dispatch",
             "smoothed = smooth_voxels();",
         );
-        let shader_modules_started = std::time::Instant::now();
+        let shader_modules_started = web_time::Instant::now();
         let world_shader =
             create_world_shader_module(device, "world pass", &base_common, &base_world_pass);
         let object_shader = module("object pass", include_str!("shaders/objects.wgsl"));
@@ -1069,7 +1069,7 @@ impl VoxelRenderer {
             cache: cache_ref,
         });
 
-        let world_pipeline_started = std::time::Instant::now();
+        let world_pipeline_started = web_time::Instant::now();
         let world_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world pass"),
             layout: Some(&scene_layout),
@@ -1144,7 +1144,7 @@ impl VoxelRenderer {
             let device = device.clone();
             let scene_layout = scene_layout.clone();
             let (sender, receiver) = std::sync::mpsc::channel();
-            match std::thread::Builder::new().name("scene-shadow-pipelines".into()).spawn(move || {
+            match crate::spawn_pipeline("scene-shadow-pipelines", move || {
                 let cache_ref = pipeline_cache.as_ref().map(|cache| &cache.pipeline);
                 let stage = crate::ShaderCache::stage(&pipeline_cache, "shadowed buildings and flights");
                 let pipelines = ScenePipelines {
@@ -1535,9 +1535,7 @@ impl VoxelRenderer {
         let smoke_layout = self.smoke_pipeline_layout.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         self.pending_mode_pipelines = Some(receiver);
-        let spawned = std::thread::Builder::new()
-            .name("optional-render-pipelines".into())
-            .spawn(move || {
+        let spawned = crate::spawn_pipeline("optional-render-pipelines", move || {
                 let cache_ref = pipeline_cache.as_ref().map(|cache| &cache.pipeline);
                 let shader = if smooth_enabled {
                     create_world_shader_module(
@@ -4349,7 +4347,7 @@ mod tests {
             view_formats: &[],
         });
         let target = texture.create_view(&Default::default());
-        let construction = std::time::Instant::now();
+        let construction = web_time::Instant::now();
         let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world, gpu.pipeline_cache.clone());
         println!("initial voxel renderer construction: {:.2}s", construction.elapsed().as_secs_f32());
         renderer.shadows = ShadowMode::Off;

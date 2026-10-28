@@ -1,0 +1,562 @@
+//! Browser entry point: asynchronous WebGPU startup and inline simulation (no OS threads).
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use glam::Vec2;
+use vi_core::{config::WorldConfig, MaterialRegistry};
+use vi_physics::PlayerInput;
+use vi_render::{wgpu, Gpu, VoxelRenderer};
+use wasm_bindgen::JsCast;
+use web_time::Instant;
+use winit::{
+    application::ApplicationHandler,
+    dpi::PhysicalSize,
+    event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{KeyCode, PhysicalKey},
+    platform::web::{EventLoopExtWebSys, WindowAttributesExtWebSys},
+    window::{CursorGrabMode, Window, WindowId},
+};
+
+use crate::{
+    game::{FrameInput, Game},
+    hud::{self, HudState},
+};
+
+pub fn report_error(message: &str) {
+    log::error!("{message}");
+    if let Some(status) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("status"))
+    {
+        status.set_text_content(Some(message));
+        let _ = status.set_attribute("class", "error");
+    }
+}
+
+pub async fn run() -> Result<()> {
+    let browser = web_sys::window().context("browser window unavailable")?;
+    let document = browser.document().context("document unavailable")?;
+    let canvas = document
+        .get_element_by_id("game")
+        .context("game canvas missing")?
+        .dyn_into::<web_sys::HtmlCanvasElement>()
+        .map_err(|_| anyhow::anyhow!("game must be a canvas"))?;
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let attributes = Window::default_attributes()
+        .with_title("Voxel Industry")
+        .with_canvas(Some(canvas.clone()))
+        .with_inner_size(canvas_size(&canvas));
+    // Created before awaiting the device: the browser must keep servicing its event loop.
+    #[allow(deprecated)]
+    let window = event_loop.create_window(attributes)?;
+    let instance = Gpu::default_instance();
+    let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))?;
+    let gpu = Gpu::new(instance, Some(&surface)).await?;
+    let caps = surface.get_capabilities(&gpu.adapter);
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|f| f.is_srgb())
+        .or_else(|| caps.formats.first().copied())
+        .context("no surface format")?;
+    // Browser surfaces commonly expose only Unorm; opt into an sRGB texture view.
+    let render_format = format.add_srgb_suffix();
+    let size = window.inner_size();
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: size.width.max(1),
+        height: size.height.max(1),
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 1,
+        alpha_mode: caps.alpha_modes[0],
+        view_formats: if render_format == format {
+            vec![]
+        } else {
+            vec![render_format]
+        },
+    };
+    surface.configure(&gpu.device, &config);
+    let materials = Arc::new(MaterialRegistry::from_ron_str(include_str!(
+        "../../../assets/materials.ron"
+    ))?);
+    let mut world: WorldConfig = ron::from_str(include_str!("../../../assets/world.ron"))?;
+    // Bound startup work and memory on the single browser thread. Voxel size stays unchanged.
+    world.radius_voxels = 256;
+    world.margin_voxels = 256;
+    world.heightmap_resolution = Some(256);
+    let mut game = Game::new(world, materials)?;
+    game.graphics.render_scale = 0.75;
+    game.graphics.dust = false;
+    let mut renderer =
+        VoxelRenderer::new_cached(&gpu.device, &gpu.queue, render_format, &game.world, None);
+    renderer.set_world_visible(true);
+    renderer.dust = game.graphics.dust;
+    renderer.prepare_active_pipelines(&gpu.device);
+    let egui_ctx = egui::Context::default();
+    let egui_state = egui_winit::State::new(
+        egui_ctx.clone(),
+        egui_ctx.viewport_id(),
+        &window,
+        Some(window.scale_factor() as f32),
+        None,
+        Some(gpu.device.limits().max_texture_dimension_2d as usize),
+    );
+    let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, render_format, None, 1, false);
+    if let Some(status) = document.get_element_by_id("status") {
+        status.set_text_content(Some(
+            "Щёлкните по игре для управления. Esc — освободить курсор.",
+        ));
+    }
+    event_loop.spawn_app(WebApp {
+        window,
+        canvas,
+        surface,
+        config,
+        gpu,
+        renderer,
+        game,
+        egui_ctx,
+        egui_state,
+        egui_renderer,
+        hud: HudState::new(),
+        keys: HashMap::new(),
+        mouse: Vec2::ZERO,
+        primary: false,
+        secondary: false,
+        grabbed: false,
+        focused: true,
+        show_debug: false,
+        last_frame: Instant::now(),
+        frametimes: VecDeque::new(),
+    });
+    Ok(())
+}
+
+fn canvas_size(canvas: &web_sys::HtmlCanvasElement) -> PhysicalSize<u32> {
+    let ratio = web_sys::window()
+        .map_or(1.0, |w| w.device_pixel_ratio())
+        .min(2.0);
+    PhysicalSize::new(
+        (canvas.client_width() as f64 * ratio).max(1.0) as u32,
+        (canvas.client_height() as f64 * ratio).max(1.0) as u32,
+    )
+}
+
+struct WebApp {
+    window: Window,
+    canvas: web_sys::HtmlCanvasElement,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    gpu: Gpu,
+    renderer: VoxelRenderer,
+    game: Game,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    hud: HudState,
+    keys: HashMap<KeyCode, Instant>,
+    mouse: Vec2,
+    primary: bool,
+    secondary: bool,
+    grabbed: bool,
+    focused: bool,
+    show_debug: bool,
+    last_frame: Instant,
+    frametimes: VecDeque<f32>,
+}
+
+impl WebApp {
+    fn release_input(&mut self) {
+        self.keys.clear();
+        self.primary = false;
+        self.secondary = false;
+        self.mouse = Vec2::ZERO;
+        self.game.cancel_remove();
+        self.grabbed = false;
+        let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+        self.window.set_cursor_visible(true);
+    }
+
+    fn key(&self, key: KeyCode) -> f32 {
+        if self.keys.contains_key(&key) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    fn frame(&mut self) -> Result<()> {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+        self.frametimes.push_back(dt * 1000.0);
+        if self.frametimes.len() > 120 {
+            self.frametimes.pop_front();
+        }
+        // Escape can release browser pointer lock without a winit keyboard event.
+        let locked = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.pointer_lock_element())
+            .is_some();
+        if self.grabbed && !locked {
+            self.release_input();
+        }
+        let movement = if self.grabbed && !self.game.rocket_menu_open {
+            PlayerInput {
+                forward: self.key(KeyCode::KeyW) - self.key(KeyCode::KeyS),
+                right: self.key(KeyCode::KeyD) - self.key(KeyCode::KeyA),
+                up: self.key(KeyCode::Space) - self.key(KeyCode::ControlLeft),
+                jump: self.keys.contains_key(&KeyCode::Space),
+                sprint: self.keys.contains_key(&KeyCode::ShiftLeft),
+                crouch: self.keys.contains_key(&KeyCode::ControlLeft) && !self.game.player.noclip,
+                look: self.mouse * 0.0022,
+            }
+        } else {
+            PlayerInput::default()
+        };
+        self.mouse = Vec2::ZERO;
+        let age = |positive, negative| match (self.keys.get(&positive), self.keys.get(&negative)) {
+            (Some(since), None) | (None, Some(since)) => now.duration_since(*since).as_secs_f32(),
+            _ => f32::INFINITY,
+        };
+        let timing = crate::game::MovementTiming {
+            forward: age(KeyCode::KeyW, KeyCode::KeyS),
+            right: age(KeyCode::KeyD, KeyCode::KeyA),
+            up: age(KeyCode::Space, KeyCode::ControlLeft),
+            jump: self
+                .keys
+                .get(&KeyCode::Space)
+                .map_or(f32::INFINITY, |since| {
+                    now.duration_since(*since).as_secs_f32()
+                }),
+            sprint: age(KeyCode::ShiftLeft, KeyCode::ShiftRight),
+            crouch: age(KeyCode::ControlLeft, KeyCode::ControlRight),
+        };
+        self.game.update(
+            dt,
+            &FrameInput {
+                movement,
+                movement_timing: Some(timing),
+                primary: self.grabbed && !self.game.rocket_menu_open && self.primary,
+                secondary: self.grabbed && !self.game.rocket_menu_open && self.secondary,
+            },
+        )?;
+        let frame = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.gpu.device, &self.config);
+                return Ok(());
+            }
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.config.format.add_srgb_suffix()),
+            ..Default::default()
+        });
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let renderer = &mut self.renderer;
+        renderer.sync(&self.gpu.device, &self.gpu.queue, &mut self.game.world);
+        renderer.set_objects(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &self.game.object_instances(),
+        );
+        renderer.render_scale = self.game.graphics.render_scale;
+        renderer.dust = self.game.graphics.dust;
+        renderer.fog_density = self.game.graphics.fog_density;
+        renderer.fog_color = self.game.graphics.fog_color;
+        renderer.render(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &mut encoder,
+            &view,
+            (self.config.width, self.config.height),
+            &self.game.camera(),
+            &self.game.scene_params(false),
+        );
+        let raw = self.egui_state.take_egui_input(&self.window);
+        let mut actions = hud::HudActions::default();
+        let output = self.egui_ctx.run(raw, |ctx| {
+            actions = hud::draw(
+                ctx,
+                &self.game,
+                &mut self.hud,
+                self.renderer.upload_stats(),
+                self.grabbed,
+                None,
+                self.show_debug,
+                &self.frametimes,
+            );
+        });
+        self.egui_state
+            .handle_platform_output(&self.window, output.platform_output);
+        let primitives = self
+            .egui_ctx
+            .tessellate(output.shapes, output.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: output.pixels_per_point,
+        };
+        for (id, delta) in &output.textures_delta.set {
+            self.egui_renderer
+                .update_texture(&self.gpu.device, &self.gpu.queue, *id, delta);
+        }
+        let extra = self.egui_renderer.update_buffers(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &mut encoder,
+            &primitives,
+            &screen,
+        );
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("web HUD"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.egui_renderer
+                .render(&mut pass.forget_lifetime(), &primitives, &screen);
+        }
+        self.gpu
+            .queue
+            .submit(extra.into_iter().chain([encoder.finish()]));
+        frame.present();
+        for id in &output.textures_delta.free {
+            self.egui_renderer.free_texture(id);
+        }
+        for index in actions.reward_toggles {
+            self.game.queue_reward_toggle(index);
+        }
+        if actions.close_rocket_menu {
+            self.game.rocket_menu_open = false;
+        }
+        if let Some(tool) = actions.select_tool {
+            self.game.tools.select(tool);
+        }
+        self.game.tools.message = None;
+        Ok(())
+    }
+}
+
+impl ApplicationHandler for WebApp {
+    fn resumed(&mut self, _: &ActiveEventLoop) {}
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let response = self.egui_state.on_window_event(&self.window, &event);
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                if !focused {
+                    self.release_input();
+                }
+                self.last_frame = Instant::now();
+            }
+            WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                self.config.width = size.width;
+                self.config.height = size.height;
+                self.surface.configure(&self.gpu.device, &self.config);
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if event.state == ElementState::Released {
+                        self.keys.remove(&code);
+                        if code == KeyCode::KeyF {
+                            self.game.release_remove();
+                        }
+                    } else if !event.repeat {
+                        if code == KeyCode::Escape {
+                            self.game.rocket_menu_open = false;
+                            self.release_input();
+                        } else if self.grabbed || !response.consumed {
+                            self.keys.insert(code, Instant::now());
+                            match code {
+                                KeyCode::KeyP => self.game.paused = !self.game.paused,
+                                KeyCode::KeyF if self.game.tools.build_menu => {
+                                    self.game.press_remove()
+                                }
+                                KeyCode::Tab => {
+                                    self.game.tools.toggle_build_menu();
+                                    if !self.game.tools.build_menu {
+                                        self.game.cancel_remove();
+                                    }
+                                }
+                                KeyCode::KeyX => self.game.tools.tool = crate::tools::Tool::Empty,
+                                KeyCode::KeyG => self.game.tools.reset_rotation(),
+                                KeyCode::F7 => self.game.player.noclip = !self.game.player.noclip,
+                                KeyCode::KeyE => {
+                                    if self.game.toggle_rocket_menu() {
+                                        self.release_input();
+                                    } else {
+                                        let pitch = self.keys.contains_key(&KeyCode::ShiftLeft)
+                                            || self.keys.contains_key(&KeyCode::ShiftRight);
+                                        let axis = if pitch {
+                                            vi_machines::RotateAxis::Pitch
+                                        } else {
+                                            vi_machines::RotateAxis::Yaw
+                                        };
+                                        let on_grid = self
+                                            .game
+                                            .build_plan()
+                                            .is_some_and(|plan| plan.grid_aligned);
+                                        self.game.tools.rotate(axis, 1.0, false, on_grid);
+                                    }
+                                }
+                                KeyCode::F3 => self.show_debug = !self.show_debug,
+                                KeyCode::F1 => {
+                                    self.game.graphics.player_model_visible =
+                                        !self.game.graphics.player_model_visible
+                                }
+                                KeyCode::KeyR
+                                | KeyCode::KeyQ
+                                | KeyCode::ArrowLeft
+                                | KeyCode::ArrowRight
+                                | KeyCode::ArrowUp
+                                | KeyCode::ArrowDown => {
+                                    let fine = self.keys.contains_key(&KeyCode::ShiftLeft)
+                                        || self.keys.contains_key(&KeyCode::ShiftRight);
+                                    let (axis, direction, fine) = match code {
+                                        KeyCode::ArrowLeft => {
+                                            (vi_machines::RotateAxis::Yaw, 1.0, fine)
+                                        }
+                                        KeyCode::ArrowUp => {
+                                            (vi_machines::RotateAxis::Pitch, -1.0, fine)
+                                        }
+                                        KeyCode::ArrowDown => {
+                                            (vi_machines::RotateAxis::Pitch, 1.0, fine)
+                                        }
+                                        KeyCode::KeyQ => (
+                                            if fine {
+                                                vi_machines::RotateAxis::Pitch
+                                            } else {
+                                                vi_machines::RotateAxis::Yaw
+                                            },
+                                            -1.0,
+                                            false,
+                                        ),
+                                        _ => (vi_machines::RotateAxis::Yaw, -1.0, fine),
+                                    };
+                                    let on_grid = self
+                                        .game
+                                        .build_plan()
+                                        .is_some_and(|plan| plan.grid_aligned);
+                                    self.game.tools.rotate(axis, direction, fine, on_grid);
+                                }
+                                code => {
+                                    let digits = [
+                                        KeyCode::Digit1,
+                                        KeyCode::Digit2,
+                                        KeyCode::Digit3,
+                                        KeyCode::Digit4,
+                                        KeyCode::Digit5,
+                                        KeyCode::Digit6,
+                                        KeyCode::Digit7,
+                                        KeyCode::Digit8,
+                                        KeyCode::Digit9,
+                                        KeyCode::Digit0,
+                                    ];
+                                    if let Some(slot) = digits.iter().position(|&key| key == code) {
+                                        self.game.tools.select_slot(slot);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                if !self.grabbed {
+                    if pressed
+                        && button == MouseButton::Left
+                        && !self.egui_ctx.wants_pointer_input()
+                    {
+                        if self.window.set_cursor_grab(CursorGrabMode::Locked).is_ok() {
+                            self.grabbed = true;
+                            self.window.set_cursor_visible(false);
+                        }
+                    }
+                } else {
+                    match button {
+                        MouseButton::Left => {
+                            self.primary = pressed;
+                            if pressed {
+                                self.game.press_primary();
+                            }
+                        }
+                        MouseButton::Right => {
+                            self.secondary = pressed;
+                            if pressed {
+                                self.game.press_secondary();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.grabbed => {
+                let amount = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                if amount != 0.0 {
+                    let steps = if amount > 0.0 { -1 } else { 1 };
+                    let fine = self.keys.contains_key(&KeyCode::ShiftLeft)
+                        || self.keys.contains_key(&KeyCode::ShiftRight);
+                    let ctrl = self.keys.contains_key(&KeyCode::ControlLeft)
+                        || self.keys.contains_key(&KeyCode::ControlRight);
+                    if ctrl && self.game.tools.build_menu {
+                        let on_grid = self.game.build_plan().is_some_and(|plan| plan.grid_aligned);
+                        self.game
+                            .tools
+                            .adjust_build(-steps, fine, self.game.tilt_sign(), on_grid);
+                    } else if fine && self.game.tools.pours() {
+                        self.game.tools.cycle_resource(steps);
+                    } else {
+                        self.game.tools.cycle(steps);
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested if self.focused => {
+                if let Err(error) = self.frame() {
+                    report_error(&format!("{error:#}"));
+                    event_loop.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if self.grabbed {
+                self.mouse += Vec2::new(delta.0 as f32, delta.1 as f32);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        let size = canvas_size(&self.canvas);
+        if self.window.inner_size() != size {
+            let _ = self.window.request_inner_size(size);
+        }
+        if self.focused {
+            self.window.request_redraw();
+        }
+    }
+}

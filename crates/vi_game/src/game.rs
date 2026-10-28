@@ -583,6 +583,7 @@ impl Game {
 
     /// World part of a save: taken at once without a worker, otherwise the worker answers on
     /// the returned channel after its current tick.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn capture_world(&mut self) -> Result<std::result::Result<crate::save::WorldCapture, std::sync::mpsc::Receiver<crate::save::WorldCapture>>> {
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);

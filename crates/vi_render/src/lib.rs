@@ -19,3 +19,15 @@ pub use sample_budget::SamplesStats;
 pub use shader_cache::ShaderCache;
 pub use voxel_buffers::UploadStats;
 pub use wgpu;
+
+// Browser GPU handles stay on the main thread; native compilation keeps its workers.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_pipeline(name: &str, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new().name(name.into()).spawn(job).map(|_| ())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_pipeline(_name: &str, job: impl FnOnce() + 'static) -> std::io::Result<()> {
+    job();
+    Ok(())
+}

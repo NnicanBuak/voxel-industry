@@ -1,8 +1,10 @@
 //! One simulation tick in flight; rendering and player movement use the last complete snapshot.
 
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::Sender;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use web_time::Instant;
 
 use anyhow::{anyhow, Result};
 use glam::Vec3;
@@ -15,6 +17,7 @@ use vi_world::{Chunk, Flight, RayHit, World};
 use crate::game::SIM_HZ;
 use crate::meteors::MeteorSystem;
 use crate::moon_step::{ship_fraction, step_body};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::save::{capture_world, WorldCapture};
 use crate::tools::{ToolInput, Toolbelt};
 
@@ -61,6 +64,7 @@ pub struct TickRequest {
 enum Job {
     Tick(Box<TickRequest>),
     /// Capture the world part of a save between ticks; `eye` and `look` place the hand tool.
+    #[cfg(not(target_arch = "wasm32"))]
     Save { eye: Vec3, look: Vec3, reply: Sender<WorldCapture> },
 }
 
@@ -104,6 +108,7 @@ impl SimWorker {
                 while let Ok(job) = receiver.recv() {
                     let request = match job {
                         Job::Tick(request) => request,
+                        #[cfg(not(target_arch = "wasm32"))]
                         Job::Save { eye, look, reply } => {
                             // Settled grains and released tool matter reach the render
                             // world with the next tick's updates.
@@ -229,6 +234,7 @@ impl SimWorker {
 
     /// Asks for the world part of a save, captured after the tick in flight (if any).
     /// Blocks only while a submitted tick still waits to be picked up.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn request_save(&mut self, eye: Vec3, look: Vec3) -> Result<Receiver<WorldCapture>> {
         let (reply, receiver) = mpsc::channel();
         self.requests
