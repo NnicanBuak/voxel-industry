@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import package
+from distribution import distribution_dir
 
 spec = importlib.util.spec_from_file_location("build_all", Path(__file__).with_name("build-all.py"))
 build_all = importlib.util.module_from_spec(spec)
@@ -18,6 +19,72 @@ spec.loader.exec_module(build_all)
 
 
 class PackagingTests(unittest.TestCase):
+    def test_warning_is_silent_without_remote_or_changes(self):
+        for remote, status in (([], " M tracked"), (["macos-arm64"], "")):
+            with self.subTest(remote=remote), \
+                    patch.object(build_all, "capture", return_value=status), \
+                    patch("builtins.input") as prompt, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                build_all.warn_uncommitted_changes(remote)
+                self.assertEqual(output.getvalue(), "")
+                prompt.assert_not_called()
+
+    def test_dirty_tree_warns_without_confirmation(self):
+        for status in (" M tracked", "M  staged", "?? new-file"):
+            with self.subTest(status=status), \
+                    patch.object(build_all, "capture", return_value=status) as capture, \
+                    patch("builtins.input") as prompt, \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                build_all.warn_uncommitted_changes(["macos-arm64"])
+                capture.assert_called_once_with("git", "status", "--porcelain", "--untracked-files=normal")
+                self.assertIn("запушенный коммит", output.getvalue())
+                self.assertIn("результат будет отличаться", output.getvalue())
+                prompt.assert_not_called()
+
+    def test_web_build_is_local(self):
+        for install in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (self.versioned_output(root) / "web").mkdir(parents=True)
+                args = ["build-all.py", "--local", "--platforms", "web"]
+                if install:
+                    args.append("--install-tools")
+                with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", args), \
+                        patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                        patch.object(build_all, "capture", return_value=""), \
+                        patch.object(build_all, "wsl_root") as wsl, \
+                        patch.object(build_all, "dispatch_and_wait") as dispatch, \
+                        patch.object(build_all, "run") as run, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    build_all.main()
+                    expected = [sys.executable, str(root / "scripts/build-web.py")]
+                    if install:
+                        expected.append("--install-tools")
+                    run.assert_called_once_with(*expected)
+                    wsl.assert_not_called()
+                    dispatch.assert_not_called()
+
+    def test_manifest_version_selects_separate_output_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            previous = self.versioned_output(root, "1.2.3")
+            previous.mkdir(parents=True)
+            (previous / "keep").write_bytes(b"old release")
+            self.versioned_output(root, "1.2.4")
+            self.assertEqual(distribution_dir(root), root / "dist/v1.2.4")
+            self.assertEqual((previous / "keep").read_bytes(), b"old release")
+
+    def test_version_cannot_escape_distribution_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.versioned_output(root, "../../elsewhere")
+            with self.assertRaises(SystemExit):
+                distribution_dir(root)
+
+    def versioned_output(self, root, version="1.2.3"):
+        (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
+        return root / "dist" / f"v{version}"
+
     def make_package(self, root, name):
         folder = root / name
         (folder / "assets").mkdir(parents=True)
@@ -45,21 +112,25 @@ class PackagingTests(unittest.TestCase):
     def test_download_keeps_archive_checksum_and_extracted_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            output = self.versioned_output(root)
             download = root / "download"
             download.mkdir()
-            archive = self.make_package(download, "macos-arm64")
+            nested = download / "v1.2.3"
+            nested.mkdir()
+            archive = self.make_package(nested, "macos-arm64")
             with patch.object(build_all, "ROOT", root):
                 build_all.retain_download(download, "macos-arm64")
-            self.assertEqual((root / "dist" / archive.name).read_bytes(), archive.read_bytes())
-            self.assertTrue((root / "dist" / (archive.name + ".sha256")).is_file())
-            self.assertEqual((root / "dist/macos-arm64/voxel-industry").read_bytes(), b"test executable")
+            self.assertEqual((output / archive.name).read_bytes(), archive.read_bytes())
+            self.assertTrue((output / (archive.name + ".sha256")).is_file())
+            self.assertEqual((output / "macos-arm64/voxel-industry").read_bytes(), b"test executable")
 
     def test_bad_checksum_does_not_replace_existing_package(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            output = self.versioned_output(root)
             archive = self.make_package(root, "linux-x64")
             archive.write_bytes(b"corrupted archive")
-            existing = root / "dist/linux-x64"
+            existing = output / "linux-x64"
             existing.mkdir(parents=True)
             (existing / "keep").write_text("keep", encoding="ascii")
             with patch.object(build_all, "ROOT", root), self.assertRaises(SystemExit):
@@ -68,16 +139,20 @@ class PackagingTests(unittest.TestCase):
 
     def test_unpack_refuses_destination_outside_dist(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(build_all, "ROOT", Path(tmp)), self.assertRaises(SystemExit):
-                build_all.unpack(Path(tmp) / "not-opened.tar.gz", Path(tmp) / "linux-x64")
+            root = Path(tmp)
+            self.versioned_output(root)
+            with patch.object(build_all, "ROOT", root), self.assertRaises(SystemExit):
+                build_all.unpack(root / "not-opened.tar.gz", root / "linux-x64")
 
     def test_cross_linux_does_not_call_wsl_or_ci(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "dist/linux-x64").mkdir(parents=True)
+            output = self.versioned_output(root)
+            (output / "linux-x64").mkdir(parents=True)
             args = ["build-all.py", "--local", "--platforms", "linux-x64", "--linux-builder", "cross"]
             with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", args), \
                     patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
+                    patch.object(build_all, "capture", return_value=""), \
                     patch.object(build_all, "wsl_root") as wsl, patch.object(build_all, "run") as run, \
                     contextlib.redirect_stdout(io.StringIO()):
                 build_all.main()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build every platform with one command into dist/<platform>/.
+"""Build every platform with one command into dist/vX.Y.Z/<platform>/.
 
 Windows is built natively and Linux through Ubuntu WSL on Windows. Only macOS uses the
 "Release builds" GitHub Actions workflow. The workflow builds the pushed commit, so push
@@ -7,7 +7,7 @@ before running. Requires the GitHub CLI (`gh`) logged in for macOS downloads. Ar
 their verified SHA-256 files are kept in dist/ alongside the unpacked folders.
 
     python scripts/build-all.py             # local host + the other platforms from CI
-    python scripts/build-all.py --local     # local builds only (Windows + WSL Linux on Windows)
+    python scripts/build-all.py --local     # Windows + WSL Linux + Web on Windows
 """
 import argparse
 import calendar
@@ -23,10 +23,12 @@ import tempfile
 import time
 import zipfile
 
+from distribution import distribution_dir
+
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = "release.yml"
-PLATFORMS = ("windows-x64", "linux-x64", "macos-arm64")
+PLATFORMS = ("windows-x64", "linux-x64", "macos-arm64", "web")
 
 
 def run(*cmd, **kwargs):
@@ -41,6 +43,16 @@ def host_platform_name():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from package import host_platform
     return host_platform(platform.machine())[1]
+
+
+def warn_uncommitted_changes(remote):
+    if not remote or not capture("git", "status", "--porcelain", "--untracked-files=normal"):
+        return
+    print("Предупреждение: есть незакоммиченные изменения (включая новые файлы).")
+    print("Локальные сборки используют текущее содержимое рабочей папки.")
+    print("macOS через GitHub Actions использует только запушенный коммит; "
+          "локальные изменения в него не попадут, поэтому результат будет отличаться "
+          "от локальных сборок.")
 
 
 def dispatch_and_wait(branch, sha):
@@ -70,7 +82,7 @@ def dispatch_and_wait(branch, sha):
 
 def unpack(archive, dest):
     """Extracts a package archive (one top-level folder) into dest, replacing it."""
-    if dest.resolve().parent != (ROOT / "dist").resolve() or dest.name not in PLATFORMS:
+    if dest.resolve().parent != distribution_dir(ROOT).resolve() or dest.name not in PLATFORMS:
         raise SystemExit(f"Refusing to replace package outside dist/: {dest}")
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -89,13 +101,16 @@ def unpack(archive, dest):
 def retain_download(download, name):
     """Validates the downloaded checksum before retaining and unpacking the archive."""
     extension = ".zip" if name.startswith("windows-") else ".tar.gz"
-    archive = download / f"voxel-industry-{name}{extension}"
+    matches = list(download.rglob(f"voxel-industry-{name}{extension}"))
+    if len(matches) != 1:
+        raise SystemExit(f"Expected one archive for {name}, found {len(matches)}")
+    archive = matches[0]
     checksum = archive.with_name(archive.name + ".sha256")
     expected, filename = checksum.read_text(encoding="ascii").strip().split(maxsplit=1)
     if filename != archive.name or hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
         raise SystemExit(f"Archive SHA-256 mismatch: {archive}")
-    output = ROOT / "dist"
-    output.mkdir(exist_ok=True)
+    output = distribution_dir(ROOT)
+    output.mkdir(parents=True, exist_ok=True)
     for path in (archive, checksum):
         shutil.copy2(path, output / path.name)
     unpack(output / archive.name, output / name)
@@ -115,7 +130,8 @@ def wsl_root(distro):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--local", action="store_true", help="Build locally available platforms only; no CI.")
-    parser.add_argument("--platforms", help="Comma-separated platforms; on Windows defaults to all three.")
+    parser.add_argument("--platforms", help="Comma-separated platforms; on Windows defaults to all four.")
+    parser.add_argument("--install-tools", action="store_true", help="Install tools required by the Web build.")
     parser.add_argument("--wsl-distro", default="Ubuntu", help="WSL distribution for Linux builds on Windows.")
     parser.add_argument("--linux-builder", choices=("wsl", "cross"), default="wsl",
                         help="Linux on Windows: WSL Ubuntu (default) or a configured native cross-toolchain.")
@@ -123,7 +139,7 @@ def main():
     args = parser.parse_args()
 
     host = host_platform_name()
-    available = [host] + (["linux-x64"] if host == "windows-x64" else [])
+    available = [host, "web"] + (["linux-x64"] if host == "windows-x64" else [])
     defaults = available + (["macos-arm64"] if not args.local else [])
     requested = list(dict.fromkeys(args.platforms.split(",") if args.platforms else defaults))
     unknown = set(requested) - set(PLATFORMS)
@@ -132,6 +148,7 @@ def main():
     remote = [name for name in requested if name not in available]
     if any(name != "macos-arm64" for name in remote) or (remote and args.local):
         raise SystemExit(f"Cannot build {', '.join(remote)} locally on {host}; select --platforms explicitly.")
+    warn_uncommitted_changes(remote)
     linux_path = wsl_root(args.wsl_distro) if (
         host == "windows-x64" and "linux-x64" in requested and args.linux_builder == "wsl"
     ) else None
@@ -143,12 +160,15 @@ def main():
         if capture("git", "rev-parse", f"origin/{branch}") != sha:
             raise SystemExit(f"Push {branch} first: CI builds the pushed commit, and HEAD is not on origin. "
                              "Use --local to build this OS only.")
-        if capture("git", "status", "--porcelain", "--untracked-files=no"):
-            print("Warning: uncommitted changes are not part of the CI builds.")
     done = []
     for name in requested:
         if name == host:
             run(sys.executable, str(ROOT / "scripts" / "package.py"))
+        elif name == "web":
+            cmd = [sys.executable, str(ROOT / "scripts" / "build-web.py")]
+            if args.install_tools:
+                cmd.append("--install-tools")
+            run(*cmd)
         elif name == "linux-x64" and linux_path:
             run("wsl", "-d", args.wsl_distro, "--cd", linux_path, "--exec",
                 "python3", "scripts/package.py")
@@ -168,9 +188,10 @@ def main():
                 retain_download(Path(tmp), name)
             done.append(name)
 
-    print("\nBuilds in dist/:")
+    output = distribution_dir(ROOT)
+    print(f"\nBuilds in {output}:")
     for name in done:
-        print(f"  {name}/  {', '.join(sorted(p.name for p in (ROOT / 'dist' / name).iterdir()))}")
+        print(f"  {name}/  {', '.join(sorted(p.name for p in (output / name).iterdir()))}")
 
 
 if __name__ == "__main__":

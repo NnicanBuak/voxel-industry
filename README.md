@@ -36,33 +36,76 @@ For `cargo run` on Windows, copy them once: `python scripts/package.py --dxc-to 
 The same wgpu renderer and shaders serve the native backends; a forced backend
 reports failure rather than silently switching API.
 
+### Веб-сборка (WebGPU)
+
+```bash
+# Первый запуск: установить инструменты, собрать и запустить локальный сервер.
+python scripts/build-web.py --install-tools --serve
+# Следующие сборки:
+python scripts/build-web.py --serve
+```
+
+Откройте `http://localhost:8080`. Нужны Python 3.11+, Rust и браузер с WebGPU.
+Результат — статические файлы в `dist/v0.1.0/web/`: их можно разместить на HTTPS-хостинге,
+в том числе в подкаталоге. Открытие через `file://` не поддерживается.
+Каждая сборка также создаёт `dist/v0.1.0/voxel-industry-web.zip` и файл контрольной суммы
+`dist/v0.1.0/voxel-industry-web.zip.sha256`. В корне архива лежит `index.html`;
+для размещения на хостинге достаточно распаковать архив. CI сохраняет архив
+с контрольной суммой и прикладывает их к релизам с тегом `v*`.
+`--debug` выбирает сборку для разработки, `--port 8081` меняет порт сервера.
+`--skip-build` упаковывает уже собранный WASM выбранного профиля без пересборки.
+Проверка компиляции: `cargo check -p vi_game --target wasm32-unknown-unknown`.
+
+Браузер использует общие игровые механики и HUD. Щелчок захватывает курсор,
+Esc освобождает его. WASD, мышь, Space, Ctrl, Shift, ЛКМ/ПКМ, цифры и колесо
+управляют игроком и инструментами; Tab переключает инструменты и постройки,
+E открывает ракету, F удаляет постройки, R вращает постройку, P ставит игру
+на паузу, F3 показывает диагностику.
+
+Радиус луны — 256 вокселей (25,6 м), запас пространства — 256 вокселей;
+размер вокселя совпадает с настольной версией. Симуляция и подготовка рендера
+выполняются в потоке браузера, поэтому загрузка может временно задержать страницу.
+Файловые сохранения, генератор F2, меню графики и системная телеметрия пока доступны
+только в настольной версии; прогресс браузерной сессии при перезагрузке теряется.
+
 ### Сборка для распространения
 
-Одна команда собирает все платформы в `dist/<платформа>/` (`windows-x64`, `linux-x64`,
+Все упаковщики берут версию из `workspace.package.version` в `Cargo.toml` и сохраняют
+результаты в `dist/vX.Y.Z/` (сейчас `dist/v0.1.0/`). Разные версии хранятся отдельно;
+повторная сборка одной версии обновляет её пакет соответствующей платформы.
+
+Одна команда собирает настольные платформы в `dist/vX.Y.Z/<платформа>/` (`windows-x64`, `linux-x64`,
 `macos-arm64`); в каждой папке только исполняемый файл, `assets/` (стандартные ресурсы,
 они же встроены в бинарник) и на Windows `dxcompiler.dll`, `dxil.dll` и `licenses/`
 (лицензии DXC). Rust нужен только сборщику:
 
 ```bash
-python scripts/build-all.py          # Windows локально, Linux через WSL, macOS через Actions
-python scripts/build-all.py --local  # Windows + Linux через WSL, без Actions
+python scripts/build-all.py          # Windows + Web локально, Linux через WSL, macOS через Actions
+python scripts/build-all.py --local  # Windows + Linux через WSL + Web, без Actions
 python scripts/build-all.py --platforms windows-x64  # только Windows
-python scripts/build-all.py --local --linux-builder cross  # Windows + Linux без WSL, с кросс-тулчейном
+python scripts/build-all.py --local --linux-builder cross  # Windows + Linux + Web без WSL, с кросс-тулчейном
+python scripts/build-all.py --local --platforms web --install-tools  # только Web, с установкой инструментов
 ```
 
+Web также собирается локально в `dist/vX.Y.Z/web/`; нужны WASM target и соответствующая
+версия `wasm-bindgen-cli` (флаг `--install-tools` устанавливает их через `build-web.py`).
+При сборке через Actions с незакоммиченными изменениями, включая новые неигнорируемые
+файлы, скрипт предупреждает о различии результатов и продолжает без вопроса.
+Локальные сборки включают изменения рабочей папки, macOS из Actions — только запушенный коммит.
+
 На Windows сборка Windows идёт напрямую, Linux — в локальной Ubuntu WSL (нужны Rust,
-Python 3, C-компилятор и `strip`; другая дистрибуция задаётся через `--wsl-distro`).
+Python 3.11+, C-компилятор и `strip`; другая дистрибуция задаётся через `--wsl-distro`).
 WSL не обязателен: `--linux-builder cross` использует настроенный в Windows кросс-тулчейн
 для `x86_64-unknown-linux-gnu`. Одного `rustup target add` недостаточно: нужны Linux-линкер,
 целевые C-библиотеки и C-компилятор для нативных зависимостей. Линкер задаётся средствами Cargo,
 например `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER`; инструмент удаления отладочных символов —
 через `--linux-strip-tool` (по умолчанию `x86_64-linux-gnu-strip`).
 Совместимость Linux-пакета зависит от glibc выбранной дистрибуции; текущая Ubuntu использует
-glibc 2.39. На Linux локально собирается Linux, macOS загружается из Actions; Windows в этом
-случае нужно собирать отдельно на Windows. На macOS выполняется только нативная сборка.
+glibc 2.39. На Linux локально собираются Linux и Web, macOS загружается из Actions; Windows в этом
+случае нужно собирать отдельно на Windows. На macOS локально собираются macOS и Web.
 Workflow **Release builds** собирает и упаковывает только macOS ARM64, без запуска тестов.
 Для загрузки macOS на Windows/Linux нужен `gh` с авторизацией, а коммит должен быть отправлен
-в `origin`: CI собирает именно его. Скрипт сохраняет скачанный архив и SHA-256 в `dist/`,
+в `origin`: CI собирает именно его. Скрипт сохраняет скачанный архив и SHA-256 в `dist/vX.Y.Z/`,
 проверяет контрольную сумму и распаковывает пакет. `package.py` также кладёт рядом с папкой
 архив (`.zip` на Windows, `.tar.gz` на Linux и macOS, он сохраняет бит исполнения) и SHA-256.
 Упаковать уже существующую папку без пересборки: `python scripts/package.py --archive-only linux-x64`
@@ -73,9 +116,9 @@ DXC скачивается из
 ad-hoc, без Apple notarization.
 
 Публикация релиза: тег `v*` в `main` (`git tag v0.1.0 && git push origin v0.1.0`) запускает
-workflow, и после успешной сборки архив macOS с контрольной суммой появляется
+workflow, и после успешной сборки архивы macOS и веба с контрольными суммами появляются
 на странице Releases репозитория. Windows/Linux нужно собрать локально и добавить командой
-`gh release upload v0.1.0 dist/voxel-industry-windows-x64.zip dist/voxel-industry-windows-x64.zip.sha256 dist/voxel-industry-linux-x64.tar.gz dist/voxel-industry-linux-x64.tar.gz.sha256`.
+`gh release upload v0.1.0 dist/v0.1.0/voxel-industry-windows-x64.zip dist/v0.1.0/voxel-industry-windows-x64.zip.sha256 dist/v0.1.0/voxel-industry-linux-x64.tar.gz dist/v0.1.0/voxel-industry-linux-x64.tar.gz.sha256`.
 Без тега macOS доступна как артефакт запуска Actions
 (`gh run download <id>`), они хранятся ограниченное время.
 

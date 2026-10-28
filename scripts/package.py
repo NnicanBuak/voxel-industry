@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the release executable for the host OS and package it into dist/<platform>/.
+"""Build the host release and package it into dist/vX.Y.Z/<platform>/.
 
 The folder holds the executable, the default assets (also embedded in the executable, which
 restores missing ones at launch) and, on Windows, the DXC shader compiler DLLs: the DX12
@@ -19,6 +19,8 @@ import sys
 import tarfile
 import urllib.request
 import zipfile
+
+from distribution import distribution_dir
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -129,7 +131,7 @@ def main():
     args = parser.parse_args()
 
     if args.archive_only:
-        archive_package(ROOT / "dist" / args.archive_only, args.archive_only)
+        archive_package(distribution_dir(ROOT) / args.archive_only, args.archive_only)
         return
 
     native_target, name, suffix = host_platform(platform.machine())
@@ -166,8 +168,10 @@ def main():
     if not binary.is_file():
         raise SystemExit(f"Executable not found: {binary}")
 
-    output = ROOT / "dist"
+    output = distribution_dir(ROOT)
     package = output / name
+    if package.resolve().parent != output.resolve() or not output.resolve().is_relative_to((ROOT / "dist").resolve()):
+        raise SystemExit(f"Refusing to replace package outside versioned dist/: {package}")
     # Enumerate files explicitly so a previous launch's settings/logs cannot leak in.
     shutil.rmtree(package, ignore_errors=True)
     (package / "assets").mkdir(parents=True)

@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   build:
+    name: macOS ARM64
     # Windows is built natively; Linux is built in local Ubuntu WSL.
     runs-on: macos-14
     timeout-minutes: 45
@@ -27,12 +28,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: voxel-industry-macos-arm64
-          path: dist/voxel-industry-macos-arm64*
+          path: dist/v*/voxel-industry-macos-arm64*
           if-no-files-found: error
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build]
     runs-on: macos-14
     permissions:
       contents: write
@@ -44,4 +45,7 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          shopt -s nullglob
+          files=(dist/voxel-industry-* dist/v*/voxel-industry-*)
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
