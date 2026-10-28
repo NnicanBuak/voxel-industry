@@ -374,8 +374,8 @@ struct GpuFlight {
     duration: f32,
 }
 
-const MAX_DUST_PUFFS: usize = 2048;
-const DUST_LIFETIME: f32 = 1.2;
+const MAX_DUST_PUFFS: usize = 512;
+const DUST_LIFETIME: f32 = 0.75;
 
 /// Render-only dust; material accounting and voxel destinations are never modified.
 #[repr(C)]
@@ -390,7 +390,7 @@ struct GpuDust {
 
 fn emit_dust(puffs: &mut Vec<GpuDust>, flights: &[vi_world::Flight], materials: &MaterialRegistry, time: f32) {
     // Sparse emission, capped independently of flight count. Long flights emit only at launch.
-    let stride = flights.len().div_ceil(48).max(8);
+    let stride = flights.len().div_ceil(16).max(16);
     for (i, flight) in flights.iter().enumerate().step_by(stride) {
         if flight.age != 0 || !materials.is_granular(flight.material)
             || flight.from.distance_squared(flight.to) < 0.01 { continue; }

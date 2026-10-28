@@ -199,11 +199,11 @@ struct DustPuff {
     pad: vec2f,
 };
 @group(1) @binding(1) var<storage, read> dust_puffs: array<DustPuff>;
-const DUST_LIFETIME: f32 = 1.2;
+const DUST_LIFETIME: f32 = 0.75;
 
 // Gaussian radius of a puff, voxels; the drawn box reaches SMOKE_REACH radii.
-const SMOKE_RADIUS: f32 = 2.8;
-const SMOKE_REACH: f32 = 2.6;
+const SMOKE_RADIUS: f32 = 1.8;
+const SMOKE_REACH: f32 = 2.2;
 // Optical depth through the puff centre.
 const SMOKE_DENSITY: f32 = 0.055;
 
@@ -230,7 +230,7 @@ fn vs_smoke(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     let up = normalize(puff.center - frame.world.xyz);
     let drift = normalize(cross(up, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(up.x) > 0.9)));
     let center = puff.center + up * (age * 9.0) + drift * ((puff.seed - 0.5) * age * 4.0);
-    let radius = SMOKE_RADIUS * (1.0 + life * 1.8);
+    let radius = SMOKE_RADIUS * (1.0 + life * 1.4);
     // All six faces, counter-clockwise seen from outside; the pipeline keeps the back faces,
     // so every covered pixel is shaded once, also with the camera inside the box.
     let axis = vi / 12u;
