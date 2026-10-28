@@ -28,7 +28,7 @@ fn pressure_walk_load() {
     let mut processed = 0_u64;
     let mut deferred = 0_u64;
     let started = Instant::now();
-    println!("pressure walk: duration=120s warmup=3s voxel_m=0.05 radius_m=60 mass_kg=80 machines=0 lines=0 budget=none physics_hz=60 sim_hz=30 render=none UI=none vsync=none");
+    println!("pressure walk: duration=120s warmup=3s voxel_m={} radius_m={} mass_kg=80 machines=0 lines=0 budget=none physics_hz=60 sim_hz=30 render=none UI=none vsync=none", vi_core::units::WORLD_VOXEL_SIZE_M, 1200.0 * vi_core::units::WORLD_VOXEL_SIZE_M);
     for tick in 0..3600 {
         let physics_started = Instant::now();
         for _ in 0..2 {

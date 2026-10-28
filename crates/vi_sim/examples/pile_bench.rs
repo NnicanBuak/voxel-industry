@@ -2,7 +2,7 @@
 use std::time::Instant;
 
 use glam::{IVec3, Vec3};
-use vi_core::AIR;
+use vi_core::{units::WORLD_VOXEL_SIZE_M, AIR};
 use vi_sim::{GranularSim, SimBudget};
 use vi_world::{test_util::moon_world, CHUNK_SIZE};
 
@@ -50,7 +50,7 @@ fn main() {
     let mut sim = GranularSim::new(&world);
     let budget = (mode == "tower").then_some(SimBudget::default());
     if budget.is_some() {
-        sim.set_simulation_area(&world, base.as_vec3(), 24.0 / 0.05, &[]);
+        sim.set_simulation_area(&world, base.as_vec3(), 24.0 / WORLD_VOXEL_SIZE_M, &[]);
     }
     let mut total = Vec::new();
     let mut granular = Vec::new();
@@ -60,7 +60,7 @@ fn main() {
     let mut processed = 0;
     let mut deferred = 0;
     let started = Instant::now();
-    println!("mode={mode} side={side} height={height} grains={spawned} ticks={ticks} voxel_m=0.05 radius_m=60 budget={budget:?} threads={} warmup=0 render=none machines=0", rayon::current_num_threads());
+    println!("mode={mode} side={side} height={height} grains={spawned} ticks={ticks} voxel_m={WORLD_VOXEL_SIZE_M} radius_m={} budget={budget:?} threads={} warmup=0 render=none machines=0", 1200.0 * WORLD_VOXEL_SIZE_M, rayon::current_num_threads());
     for tick in 0..ticks {
         let t = Instant::now();
         world.advance_flights();

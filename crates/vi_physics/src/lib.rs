@@ -1024,8 +1024,9 @@ mod tests {
     fn the_same_jump_carries_much_higher_once_the_moon_has_lost_mass() {
         let mut world = moon_world(640);
         let normal = jump_apex(&mut world);
-        // 1.4 m at 5 cm per voxel is about 28 voxels.
-        assert!((20.0..36.0).contains(&normal), "normal jump apex {normal} voxels");
+        // Compare the jump in metres so this check follows the world voxel scale.
+        let normal_m = normal * vi_core::units::WORLD_VOXEL_SIZE_M;
+        assert!((1.0..1.8).contains(&normal_m), "normal jump apex {normal_m} m");
 
         let mass = world.body().intact_mass_kg();
         let center = world.center();

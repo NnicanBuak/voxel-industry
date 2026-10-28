@@ -187,7 +187,7 @@ its output straight into that elevator's buckets. Belts move at 0.75 m/s and car
 objects such as a burning dynamite stick along with the sand. All buildings are orange; belt
 and elevator shaft blocks are cages of eight edges (four posts, four top edges), and belts
 keep opaque orange side walls.
-A belt bed is one world voxel (5 cm) thick, with no pedestal. Its smooth orange base and
+A belt bed is one world voxel (10 cm) thick, with no pedestal. Its smooth orange base and
 moving treads stay inside the building slot at every angle: the underside is flush with
 the block's lower face, and the rubber lane and markings fit between the side walls.
 An invisible voxel hull provides conservative sand collisions at tilted seams.
@@ -259,14 +259,14 @@ under uneven mining is not.
 | `vi_machines` | mining, explosions, machines (drill rigs, hover rigs, belts, gravity generators) |
 | `vi_game` | window, HUD, tools, offscreen captures |
 
-User-facing terminology: 8³ voxels form a chunk (0.4 m); 32³ voxels form a region (1.6 m).
+User-facing terminology: 8³ voxels form a chunk (0.8 m); 32³ voxels form a region (3.2 m).
 Internal Rust types remain `Brick` and `Chunk`, respectively. Storage uses 32³ regions of 8³ chunks, each uniform or dense (`u8` material ids). Buried regions
-stay procedural until needed. The default moon is 256 m across, with
-0.05 m voxels (R = 2560) and 128 m of building airspace. World coordinates and GPU ray
+stay procedural until needed. The default moon is 204.8 m across, with
+0.1 m voxels (R = 1024) and 256 m of building airspace. World coordinates and GPU ray
 traversal use one voxel as one unit; physical settings in metres are converted at the boundary.
 Camera ray coefficients, LOD distances and Earth disk constants are prepared on the CPU.
 Voxel and building block sizes are engine constants in `vi_core::units`: all worlds use
-0.05 m world voxels and a separate 0.5 m building grid (10 voxels per block). World files
+0.1 m world voxels and a separate 0.5 m building grid (5 voxels per block). World files
 choose the planet radius and build margin. An uploaded cube-map height field supplies the
 coarse silhouette everywhere; the shader requests visible detail through asynchronous GPU
 feedback. A sparse macro grid avoids a planet-sized table of fine regions. Detail generation
