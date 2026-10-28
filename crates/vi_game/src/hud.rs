@@ -576,12 +576,10 @@ fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
         "Moon mass remaining: {:.4}%",
         moon.mass_fraction * 100.0
     ));
-    if moon.shipped_tonnes > 0.0 {
-        ui.label(format!(
-            "Mass shipped off-world: {:.0} t",
-            moon.shipped_tonnes
-        ));
-    }
+    ui.label(format!(
+        "Mass shipped off-world: {:.0} t",
+        moon.shipped_tonnes
+    ));
     let lock = if (moon.spin_ratio - 1.0).abs() < 1e-3 {
         "locked to Earth".to_string()
     } else {
@@ -591,20 +589,14 @@ fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
         "Spin period: {:.2} days per turn ({lock})",
         moon.spin_period_days
     ));
-    if moon.tilt_deg > 0.1 {
-        ui.label(format!("Gravity tilt: {:.1}°", moon.tilt_deg));
-    }
-    if moon.generators > 0 {
-        ui.label(format!("Gravity generators: {}", moon.generators));
-    }
-    if moon.grains > 0 {
-        ui.label(format!("Grains in flight: {}", moon.grains));
-    }
+    ui.label(format!("Gravity tilt: {:.1}°", moon.tilt_deg));
+    ui.label(format!("Gravity generators: {}", moon.generators));
+    ui.label(format!("Grains in flight: {}", moon.grains));
 }
 
 fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
     ui.label(RichText::new("Frame time history · 0–50 ms · 120 frames").strong());
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(280.0, 76.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(280.0), 76.0 * (ui.text_style_height(&egui::TextStyle::Body) / 15.0)), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, Color32::from_gray(24));
     let threshold_y = rect.bottom() - (16.67 / FRAMETIME_GRAPH_MS) * rect.height();
@@ -683,87 +675,97 @@ pub fn draw(
     let materials = game.materials.clone();
 
     if show_debug {
+        // Reserve two stable columns and scale typography to fit the viewport.
+        let available = ctx.screen_rect().size() - egui::vec2(32.0, 32.0);
+        let scale = (available.x / 1120.0).min(available.y / 820.0).min(1.0).max(0.1);
         egui::Window::new("debug [F3]")
             .title_bar(false)
             .resizable(false)
             .anchor(Align2::LEFT_TOP, [10.0, 10.0])
-            .default_width(300.0)
-            .max_height((ctx.screen_rect().height() - 20.0).max(100.0))
-            .vscroll(true)
+            .fixed_size(egui::vec2(1120.0 * scale, 800.0 * scale))
+            .scroll(false)
+            .frame(egui::Frame::window(&ctx.style()).fill(Color32::from_black_alpha(150)))
             .show(ctx, |ui| {
-                camera_debug(ui, game, grabbed);
-                ui.separator();
-                ui.label(RichText::new("Performance").strong());
-                ui.label(format!("Frame rate: {:.1} FPS", hud.fps));
-                ui.label(format!(
-                    "Frame time: {:.2} ms",
-                    frametimes_ms.back().copied().unwrap_or(0.0)
-                ));
-                ui.label(format!(
-                    "Simulation rate: {:.1} / {:.0} TPS",
-                    hud.tps,
-                    crate::game::SIM_HZ
-                ));
-                frametime_graph(ui, frametimes_ms);
-                ui.separator();
-                ui.label(RichText::new("Hardware · 1 s samples").strong());
-                let hardware = &hud.hardware;
-                let load = |value: Option<f32>| match value {
-                    Some(value) => format!("{value:.1}%"),
-                    None if !hardware.sampled => "sampling…".into(),
-                    None => "unavailable".into(),
-                };
-                ui.label(format!("CPU: {}", hardware.cpu_name));
-                ui.label(format!("Logical CPUs available: {}", hardware.logical_cpus));
-                ui.label(format!("CPU system load: {}", load(hardware.cpu_system)));
-                ui.label(format!("CPU game load: {}", load(hardware.cpu_game)))
-                    .on_hover_text("Share of total CPU capacity used by all game threads; 100% means all logical CPUs are busy.");
-                ui.label(format!("GPU: {}", hud.gpu_name));
-                ui.label(format!("GPU game load: {}", load(hardware.gpu_game)))
-                    .on_hover_text("Utilization of this game's busiest GPU engine (3D, compute or copy). Engines are not added together. Windows counter; unavailable when the driver does not expose it.");
-                ui.separator();
-                ui.label(RichText::new("Simulation").strong());
-                ui.label(format!(
-                    "Simulation tick time: {:.2} ms",
-                    game.sim.stats.tick_ms
-                ));
-                ui.label(format!(
-                    "Active simulation chunks: {}",
-                    game.sim.stats.active_bricks
-                ));
-                ui.label(format!(
-                    "Deferred simulation chunks: {}",
-                    game.sim.stats.deferred_bricks
-                ));
-                ui.separator();
-                ui.label(RichText::new("Rendering").strong());
-                ui.label(format!("VSync: {}", if game.graphics.vsync { "on" } else { "off" }));
-                if !game.graphics.vsync {
-                    ui.label(if game.graphics.fps_limit == 0 {
-                        "Frame limit: off".to_string()
-                    } else {
-                        format!("Frame limit: {} FPS", game.graphics.fps_limit)
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                for font in ui.style_mut().text_styles.values_mut() {
+                    font.size *= scale;
+                }
+                ui.spacing_mut().item_spacing *= scale;
+                ui.columns(2, |columns| {
+                    let (left, right) = columns.split_at_mut(1);
+                    let ui = &mut left[0];
+                    camera_debug(ui, game, grabbed);
+                    ui.separator();
+                    ui.label(RichText::new("Performance").strong());
+                    ui.label(format!("Frame rate: {:.1} FPS", hud.fps));
+                    ui.label(format!(
+                        "Frame time: {:.2} ms",
+                        frametimes_ms.back().copied().unwrap_or(0.0)
+                    ));
+                    ui.label(format!(
+                        "Simulation rate: {:.1} / {:.0} TPS",
+                        hud.tps,
+                        crate::game::SIM_HZ
+                    ));
+                    frametime_graph(ui, frametimes_ms);
+                    ui.separator();
+                    ui.label(RichText::new("Hardware · 1 s samples").strong());
+                    let hardware = &hud.hardware;
+                    let load = |value: Option<f32>| match value {
+                        Some(value) => format!("{value:.1}%"),
+                        None if !hardware.sampled => "sampling…".into(),
+                        None => "unavailable".into(),
+                    };
+                    ui.label(format!("CPU: {}", hardware.cpu_name));
+                    ui.label(format!("Logical CPUs available: {}", hardware.logical_cpus));
+                    ui.label(format!("CPU system load: {}", load(hardware.cpu_system)));
+                    ui.label(format!("CPU game load: {}", load(hardware.cpu_game)))
+                        .on_hover_text("Share of total CPU capacity used by all game threads; 100% means all logical CPUs are busy.");
+                    ui.label(format!("GPU: {}", hud.gpu_name));
+                    ui.label(format!("GPU game load: {}", load(hardware.gpu_game)))
+                        .on_hover_text("Utilization of this game's busiest GPU engine (3D, compute or copy). Engines are not added together. Windows counter; unavailable when the driver does not expose it.");
+                    ui.separator();
+                    ui.label(RichText::new("Simulation").strong());
+                    ui.label(format!(
+                        "Simulation tick time: {:.2} ms",
+                        game.sim.stats.tick_ms
+                    ));
+                    ui.label(format!(
+                        "Active simulation chunks: {}",
+                        game.sim.stats.active_bricks
+                    ));
+                    ui.label(format!(
+                        "Deferred simulation chunks: {}",
+                        game.sim.stats.deferred_bricks
+                    ));
+                    ui.separator();
+                    let ui = &mut right[0];
+                    ui.label(RichText::new("Rendering").strong());
+                    ui.label(format!("VSync: {}", if game.graphics.vsync { "on" } else { "off" }));
+                    {
+                        ui.label(if game.graphics.fps_limit == 0 {
+                            "Frame limit: off".to_string()
+                        } else {
+                            format!("Frame limit: {} FPS", game.graphics.fps_limit)
                     });
                 }
                 ui.label(format!("Render scale: {:.0}%", game.graphics.render_scale * 100.0));
                 ui.label(format!("Shadows: {}", crate::graphics::shadow_name(game.graphics.shadows)));
                 ui.label(format!("Render mode: {}",if game.graphics.progressive==1 {"Standard"} else {"Cached Progressive"}));
                 ui.label(format!("GI: {}",if game.graphics.gi {"On"} else {"Off"}));
-                if hud.cache.pixels>0 {
+                {
                     let c=hud.cache;
                     ui.label(format!("Primary rays: {} / {}; reused {}; max age {} frames",c.primary_rays,c.pixels,c.reused,c.max_age));
                     ui.label(format!("Geometry + caches: {:.2} ms / 8 ms; GI: {:.2} ms / 2 ms",c.geometry_ms,c.gi_ms));
                     ui.label(format!("Clipmap updated texels: {}; GI rays: {}; GI age {} frames",c.clipmap_texels,c.gi_rays,c.gi_age));
-                    if !c.timestamps {ui.label("GPU timers unavailable; fixed four-frame refresh");}
+                    ui.label(if c.timestamps { "GPU timers: available" } else { "GPU timers unavailable; fixed four-frame refresh" });
                 }
                 ui.label(format!(
                     "Ray cost view: {}",
                     if game.graphics.ray_cost { "on" } else { "off" }
                 ));
-                if game.graphics.ray_cost {
-                    ui.label("Green: exact voxels; blue: far field; red: missed");
-                    ui.label("Brighter pixels: more traversal steps");
-                }
+                ui.label("Green: exact voxels; blue: far field; red: missed");
+                ui.label("Brighter pixels: more traversal steps");
                 ui.label(format!(
                     "GPU regions in use: {} / {}",
                     upload.bricks_in_use, upload.brick_capacity
@@ -797,13 +799,15 @@ pub fn draw(
                 } else {
                     ui.label("Simulation state: Running");
                 }
-                if let Some(text) = generating {
+                {
+                    let text = generating.unwrap_or("complete");
                     ui.label(
                         RichText::new(format!("Loading: {text}"))
                             .color(Color32::from_rgb(150, 220, 150)),
                     );
                 }
                 moon_lines(ui, &game.moon_report());
+                });
             });
     }
 
