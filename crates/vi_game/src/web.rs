@@ -108,6 +108,7 @@ pub async fn run() -> Result<()> {
     );
     let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, render_format, None, 1, false);
     event_loop.spawn_app(WebApp {
+        audio: crate::audio::SuitAudio::new(),
         window,
         canvas,
         surface,
@@ -143,6 +144,7 @@ fn canvas_size(canvas: &web_sys::HtmlCanvasElement) -> PhysicalSize<u32> {
 }
 
 struct WebApp {
+    audio: Option<crate::audio::SuitAudio>,
     window: Window,
     canvas: web_sys::HtmlCanvasElement,
     surface: wgpu::Surface<'static>,
@@ -272,6 +274,11 @@ impl WebApp {
                 secondary: playing && self.secondary,
             },
         )?;
+        if let Some(audio) = &mut self.audio {
+            let moving = playing && !self.game.player.noclip
+                && (!self.game.player.grounded || self.game.player.walk_amount > 0.03);
+            audio.update(self.focused && !self.game.paused, moving, dt);
+        }
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -411,6 +418,7 @@ impl ApplicationHandler for WebApp {
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 if !focused {
+                    if let Some(audio) = &mut self.audio { audio.pause(); }
                     self.release_input();
                 }
                 self.last_frame = Instant::now();
@@ -534,6 +542,7 @@ impl ApplicationHandler for WebApp {
                     {
                         if self.window.set_cursor_grab(CursorGrabMode::Locked).is_ok() {
                             self.grabbed = true;
+                            if let Some(audio) = &mut self.audio { audio.unlock(); }
                             self.window.set_cursor_visible(false);
                         }
                     }

@@ -1,0 +1,27 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-14udli4ugxo0u\s-hnltv0pi46-0lpmsxu-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-3p70vpjopvbwr\s-hnmje2k0s3-1aaumvr-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-0nuqhlao4cdyk\s-hnmwj23bz1-19fwbuc-working`
+
+warning: `vi_world` (lib) generated 1 warning
+   Compiling vi_game v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_physics-3qhoxmray5so2\s-hnmwj2eg1k-0brtc5y-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_sim-3o36l1tuulcag\s-hnmwj2e01u-1gkdt0c-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-1bsd4y8r377o8\s-hnmwl31esw-06zzan6-working`
+
+warning: `vi_physics` (lib) generated 1 warning
+warning: `vi_sim` (lib) generated 1 warning
+warning: `vi_machines` (lib) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 14.27s
+     Running unittests src\main.rs (target\debug\deps\voxel_industry-fcdbc43e3645333f.exe)
+
+running 1 test
+test audio::tests::embedded_loops_decode_and_repeat_without_a_device ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.07s
+

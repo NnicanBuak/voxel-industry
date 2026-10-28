@@ -4,6 +4,11 @@
 mod app;
 mod args;
 #[cfg(not(target_arch = "wasm32"))]
+mod audio;
+#[cfg(target_arch = "wasm32")]
+#[path = "web_audio.rs"]
+mod audio;
+#[cfg(not(target_arch = "wasm32"))]
 mod background;
 mod build;
 #[cfg(not(target_arch = "wasm32"))]

@@ -144,6 +144,7 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
     let frame_interval = game.graphics.frame_interval();
     let debug_view = if game.graphics.ray_cost { DebugView::RayTraversal } else { DebugView::Normal };
     let mut app = App {
+        audio: crate::audio::SuitAudio::new(),
         game,
         gfx: None,
         keys: KeyboardState::new(),
@@ -225,6 +226,7 @@ struct Gfx {
 }
 
 struct App {
+    audio: Option<crate::audio::SuitAudio>,
     game: Game,
     gfx: Option<Gfx>,
     keys: KeyboardState,
@@ -770,6 +772,14 @@ impl App {
             return;
         }
 
+        if let Some(audio) = &mut self.audio {
+            let active = !self.game.paused && !self.stand_in && self.handover.is_none();
+            let moving = !self.graphics_menu_open && !self.worldgen.open && !menu_open
+                && !self.game.player.noclip
+                && (!self.game.player.grounded || self.game.player.walk_amount > 0.03);
+            audio.update(active, moving, dt);
+        }
+
         let Some(gfx) = &mut self.gfx else { return };
         let view = frame
             .texture
@@ -1017,6 +1027,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Resized(size) => gfx.resize(size.width, size.height),
             WindowEvent::Focused(false) => {
+                if let Some(audio) = &mut self.audio { audio.pause(); }
                 self.focused = false;
                 self.keys.clear();
                 self.game.cancel_remove();
