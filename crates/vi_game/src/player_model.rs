@@ -160,7 +160,7 @@ impl PlayerModel {
         // Hammer and shovel work in slow swings: no drill shake, the swing moves the hand instead.
         let swings = pose.held.is_some_and(|h| matches!(h.tool, Tool::Hammer | Tool::Shovel));
         let work = if swings { 0.0 } else { pose.work };
-        let hand = pose.held.and_then(|h| h.swing.map(|phase| swing_pose(h.tool, phase))).unwrap_or_default();
+        let hand = pose.held.and_then(|h| h.visual_swing.or_else(|| h.swing.map(|phase| swing_pose(h.tool, phase)))).unwrap_or_default();
         let shake = (pose.time * 52.0).sin() * 0.006 * work;
         let reach = 0.10 * work + hand.reach;
         let (sin, cos) = player.pitch.sin_cos();
@@ -376,7 +376,7 @@ mod tests {
                 time: 0.8,
                 work,
                 backpack: 1,
-                held: Some(HeldTool { tool: Tool::HandDrill, fill: 0.0, working: work > 0.5, time: 0.8, swing: None, level: 1, payload: None }),
+                held: Some(HeldTool { tool: Tool::HandDrill, fill: 0.0, working: work > 0.5, time: 0.8, swing: None, visual_swing: None, level: 1, payload: None }),
             };
             player.pitch = 0.0;
             let mut bare_arms = Vec::new();
@@ -438,7 +438,7 @@ mod tests {
             player.walk_phase = phase;
             player.walk_amount = walk;
             let mut parts = Vec::new();
-            let held = Some(HeldTool { tool: Tool::HOTBAR[(phase as usize) % Tool::HOTBAR.len()], fill: 1.0, working: work > 0.5, time: 3.0, swing: None, level: 4, payload: None });
+            let held = Some(HeldTool { tool: Tool::HOTBAR[(phase as usize) % Tool::HOTBAR.len()], fill: 1.0, working: work > 0.5, time: 3.0, swing: None, visual_swing: None, level: 4, payload: None });
             model.append(&mut parts, &player, &world, ModelPose { time: 3.0, work, held, backpack: 4 });
             assert!(parts.len() > 20, "suit is missing parts: {}", parts.len());
             let eye = player.eye(&world);

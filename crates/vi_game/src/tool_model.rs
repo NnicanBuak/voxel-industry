@@ -278,6 +278,8 @@ pub struct HeldTool {
     pub time: f32,
     /// Progress 0..1 of a hammer blow or a shovelful in progress.
     pub swing: Option<f32>,
+    /// Frame-smoothed presentation pose; simulation anchors use the authoritative phase.
+    pub visual_swing: Option<SwingPose>,
     /// Level I..IV of the tool, which sizes its model.
     pub level: u8,
     /// Material and fill (0..1) of the portion lying on the shovel blade.
@@ -293,6 +295,18 @@ pub struct SwingPose {
     pub reach: f32,
     /// Extra upward tilt of the tool, radians.
     pub pitch: f32,
+}
+
+impl SwingPose {
+    /// Exponential damping gives the same response at any frame rate and no overshoot.
+    pub fn approach(self, target: Self, dt: f32) -> Self {
+        let blend = 1.0 - (-30.0 * dt.max(0.0)).exp();
+        Self {
+            lift: self.lift + (target.lift - self.lift) * blend,
+            reach: self.reach + (target.reach - self.reach) * blend,
+            pitch: self.pitch + (target.pitch - self.pitch) * blend,
+        }
+    }
 }
 
 fn ease(t: f32) -> f32 {
@@ -420,7 +434,7 @@ impl ToolPalette {
 
     /// Appends the tool held in the right hand.
     pub fn append_held(&self, out: &mut Vec<ObjectInstance>, basis: Basis, held: HeldTool) {
-        let basis = held_basis(basis, held.tool, held.swing);
+        let basis = if let Some(pose) = held.visual_swing { basis.pitched(HELD_PITCH + pose.pitch) } else { held_basis(basis, held.tool, held.swing) };
         let spin = if held.working { held.time * BIT_RATE } else { 0.0 };
         let payload = held.payload.map_or(self.dark, |(material, _)| material);
         for p in held_parts(held) {
@@ -582,6 +596,23 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn hand_smoothing_is_frame_rate_independent_and_recovers_without_a_snap() {
+        let target = swing_pose(Tool::Hammer, 0.5);
+        let run = |fps: u32| {
+            let mut pose = SwingPose::default();
+            for _ in 0..fps { pose = pose.approach(target, 1.0 / fps as f32); }
+            for _ in 0..fps / 10 { pose = pose.approach(SwingPose::default(), 1.0 / fps as f32); }
+            pose
+        };
+        let (slow, fast) = (run(30), run(240));
+        assert!((slow.pitch - fast.pitch).abs() < 1e-5);
+        assert!((slow.lift - fast.lift).abs() < 1e-5);
+        let recovering = target.approach(SwingPose::default(), 1.0 / 240.0);
+        assert!(recovering.pitch.abs() > 0.0 && recovering.pitch.abs() < target.pitch.abs());
+        assert!((recovering.pitch - target.pitch).abs() < 0.15);
+    }
+
     fn palette() -> ToolPalette {
         let world = vi_world::test_util::small_world(64);
         ToolPalette::new(world.materials())
@@ -610,7 +641,7 @@ mod tests {
         let mut models: Vec<(String, Vec<Part>)> = Vec::new();
         for level in 1..=4 {
             for &tool in &Tool::HOTBAR {
-                let held = HeldTool { tool, fill: 1.0, working: true, time: 0.0, swing: None, level, payload: Some((0, 1.0)) };
+                let held = HeldTool { tool, fill: 1.0, working: true, time: 0.0, swing: None, visual_swing: None, level, payload: Some((0, 1.0)) };
                 models.push((format!("{tool:?} {level}"), held_parts(held)));
             }
             let mut thrown = thrown_parts(level);
@@ -635,7 +666,7 @@ mod tests {
         for level in 1..=4 {
             for tool in Tool::HOTBAR {
                 let mut out = Vec::new();
-                palette.append_held(&mut out, basis, HeldTool { tool, fill: 0.5, working: true, time: 1.0, swing: None, level, payload: None });
+                palette.append_held(&mut out, basis, HeldTool { tool, fill: 0.5, working: false, time: 1.0, swing: None, visual_swing: None, level, payload: None });
                 assert!(out.len() >= 4, "{tool:?} {level} has {} parts", out.len());
                 // Small enough to sit in a hand: within 1 m of the palm.
                 for o in &out {
@@ -648,7 +679,7 @@ mod tests {
     #[test]
     fn levels_grow_the_working_part_and_keep_the_palm_grip() {
         let size = |tool: Tool, level: u8| {
-            let parts = held_parts(HeldTool { tool, fill: 0.0, working: false, time: 0.0, swing: None, level, payload: None });
+            let parts = held_parts(HeldTool { tool, fill: 0.0, working: false, time: 0.0, swing: None, visual_swing: None, level, payload: None });
             parts.iter().map(|p| {
                 let d = Vec3::from_array(p.max) - Vec3::from_array(p.min);
                 d.x * d.y * d.z
@@ -661,7 +692,7 @@ mod tests {
         }
         // The handle stays in the palm: the part count never loses the first part.
         for level in 1..=4 {
-            assert_eq!(held_parts(HeldTool { tool: Tool::Shovel, fill: 0.0, working: false, time: 0.0, swing: None, level, payload: None })[0].min, GRIP.min);
+            assert_eq!(held_parts(HeldTool { tool: Tool::Shovel, fill: 0.0, working: false, time: 0.0, swing: None, visual_swing: None, level, payload: None })[0].min, GRIP.min);
         }
         assert!(working_point(Tool::Vacuum, 4).z > working_point(Tool::Vacuum, 1).z);
         assert!(working_point(Tool::Shovel, 4).z > working_point(Tool::Shovel, 1).z);
@@ -673,7 +704,7 @@ mod tests {
         let basis = Basis { origin: Vec3::ZERO, right: Vec3::X, up: Vec3::Y, forward: Vec3::Z };
         let bit = |time: f32| {
             let mut out = Vec::new();
-            palette.append_held(&mut out, basis, HeldTool { tool: Tool::HandDrill, fill: 0.0, working: true, time, swing: None, level: 1, payload: None });
+            palette.append_held(&mut out, basis, HeldTool { tool: Tool::HandDrill, fill: 0.0, working: true, time, swing: None, visual_swing: None, level: 1, payload: None });
             // The bit core is the first spinning part.
             let i = drill_parts(1).iter().position(|p| p.spins).unwrap();
             Vec3::from_array(out[i].center)

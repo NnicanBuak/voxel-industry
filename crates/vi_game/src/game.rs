@@ -254,6 +254,7 @@ pub struct Game {
     tool_palette: ToolPalette,
     /// 0..1 smoothed "tool in use" state that raises the first-person hands.
     arm_work: f32,
+    hand_swing: tool_model::SwingPose,
     pub tools: Toolbelt,
     /// Voxel under the crosshair.
     pub target: Option<RayHit>,
@@ -336,6 +337,7 @@ impl Game {
             player_model,
             tool_palette,
             arm_work: 0.0,
+            hand_swing: tool_model::SwingPose::default(),
             tools,
             target: None,
             paused: false,
@@ -423,8 +425,12 @@ impl Game {
         let active = self.active_sim_chunks().to_vec();
         self.world.protect_simulation(&active);
         self.time += dt;
-        let working = if input.primary || input.secondary { 1.0 } else { 0.0 };
-        self.arm_work += (working - self.arm_work) * (dt * 10.0).min(1.0);
+        let working = if (input.primary && self.tools.intake_available()) || input.secondary { 1.0 } else { 0.0 };
+        self.arm_work += (working - self.arm_work) * (1.0 - (-10.0 * dt).exp());
+        // Do not use sim_acc for the hand: the async worker resets it before publishing a pose.
+        let target = self.tools.swing_phase(0.0)
+            .map(|phase| tool_model::swing_pose(self.tools.tool, phase)).unwrap_or_default();
+        self.hand_swing = self.hand_swing.approach(target, dt);
 
         let physics_dt = 1.0 / PHYSICS_HZ;
         self.physics_acc += dt;
@@ -862,9 +868,10 @@ impl Game {
         HeldTool {
             tool,
             fill: self.tools.backpack_fill(),
-            working: self.arm_work > 0.5,
+            working: self.arm_work > 0.5 && self.tools.intake_available() && !self.tools.blowing(),
             time: self.time,
             swing,
+            visual_swing: None,
             level: self.tools.tool_level(tool),
             payload: self.tools.shovel_payload().map(|(material, fill)| (u32::from(material), fill)),
         }

@@ -267,7 +267,7 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
                     let origin = base + east * m(0.95 * (level - 1) as f32) + north * m(1.15 * row as f32);
                     let basis = Basis { origin, right: east, up, forward: north };
                     let payload = (tool == Tool::Shovel).then(|| (u32::from(regolith), 0.7));
-                    let held = HeldTool { tool, fill: 0.6, working: false, time: 0.0, swing: None, level, payload };
+                    let held = HeldTool { tool, fill: 0.6, working: false, time: 0.0, swing: None, visual_swing: None, level, payload };
                     game.showcase.push((basis, held));
                 }
             }
