@@ -22,7 +22,7 @@ struct Frame {
     preview_x: vec4f,      // unit box axis xyz, half extent w (voxels)
     preview_y: vec4f,
     preview_z: vec4f,
-    params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow softness (-1 off, 0 hard, 1 soft)
+    params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow mode (-1 off, 0 hard)
     lod_distances: vec4f, // xyz reserved, w shadow reach (world voxels)
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
@@ -89,13 +89,6 @@ fn ground_fill(m: u32) -> f32 {
 // Smooth occupancy window (smooth_volume.rs): texel edge in voxels and texels per axis.
 const SMOOTH_SPACING: i32 = 2;
 const SMOOTH_TEXELS: i32 = 128;
-// Shadow rays are spread over a cone of this half-angle (tangent) around the sun direction.
-// Far wider than the real sun: the penumbra grows with the distance to the occluder, so
-// one-voxel steps blur into a gradient while large shadows keep their shape.
-const SHADOW_CONE: f32 = 0.10;
-// Taps per pixel; far away voxel-scale detail is already averaged out, so fewer are enough.
-const SHADOW_TAPS_NEAR: i32 = 3;
-const SHADOW_TAPS_FAR: i32 = 1;
 const TERMINATOR_WRAP: f32 = 0.2;
 // Natural surfaces ignore occluders lower than this above the local ground (voxels): single
 // grains and the steps of a sliding slope would otherwise cast shadows that ripple every tick.
@@ -1307,50 +1300,17 @@ fn in_shadow(p: vec3f, t_base: f32) -> bool {
     return shadow_hit(p, frame.sun_dir.xyz, t_base);
 }
 
-// Fraction of the sun visible from `p`. Rays are spread over a cone far wider than the real
-// sun: the penumbra grows with the distance to the occluder, so one-voxel steps blur into a
-// gradient while large shadows keep their shape. Taps follow a spiral rotated per pixel
-// (interleaved gradient noise), leaving fine grain instead of bands. Far away voxel-scale
-// detail is averaged out already, so fewer taps are used.
-fn soft_shadow(p: vec3f, t_base: f32, frag: vec2f) -> f32 {
-    let sun = frame.sun_dir.xyz;
-    // The user selects shadow softness independently of resolution and progressive mode.
-    let softness = frame.params.w;
-    // Shadows off: no sun rays at all, the most expensive part of shading a pixel.
-    if (softness < 0.0) {
-        return 1.0;
-    }
-    let tx = normalize(cross(sun, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(sun.y) > 0.9)));
-    let ty = cross(sun, tx);
-    let accumulate = (frame.dims.y & ACCUMULATE_SAMPLES) != 0u;
-    let sample_index = select(0.0, frame.anim.z, accumulate);
-    // Golden-ratio steps rotate the spiral and shift its radii each frame, so the taps of
-    // successive frames interleave instead of repeating.
-    let rot = 6.2831853 * fract(52.9829189 * fract(dot(frag, vec2f(0.06711056, 0.00583715)))
-        + sample_index * 0.61803399);
-    let radial = select(0.5, fract(0.5 + sample_index * 0.75487767), accumulate);
-    // Hard shadows trace one ray along the sun itself, through the same single call site.
-    let taps = select(select(SHADOW_TAPS_NEAR, SHADOW_TAPS_FAR, t_base * pixel_angle() > 0.5), 1, softness == 0.0);
-    var lit = 0.0;
-    for (var i = 0; i < taps; i++) {
-        var d = sun;
-        if (softness != 0.0) {
-            // A single far tap follows the sun itself: a rotated cone offset would turn every
-            // distant penumbra into per-pixel dither.
-            let r = select(sqrt((f32(i) + radial) / f32(taps)), 0.0, taps == 1);
-            let a = rot + f32(i) * 2.3999632;
-            d = normalize(sun + (tx * cos(a) + ty * sin(a)) * (r * SHADOW_CONE * softness));
-        }
-        lit += select(1.0, 0.0, shadow_hit(p, d, t_base));
-    }
-    return lit / f32(taps);
+// Hard sun visibility: exactly one ray, or none when shadows are disabled.
+fn sun_shadow(p: vec3f, t_base: f32) -> f32 {
+    if (frame.params.w < 0.0) { return 1.0; }
+    return select(1.0, 0.0, in_shadow(p, t_base));
 }
 
 // Shadow ray start of a natural surface or grain. The first part of the ray is skipped so that
 // only occluders taller than SHADOW_MIN_HEIGHT above the ground cast shadows. The skip uses
 // the radial up vector, not the voxel face, so it is identical for neighbouring voxels.
 // Large rocks and buildings closer than the skip still shadow: the ray then starts inside them.
-// Callers pass the result to their single soft_shadow call.
+// Callers pass the result to their single sun_shadow call.
 fn natural_shadow_start(p: vec3f) -> vec3f {
     // Smoothed terrain no longer needs to skip cube-sized occluders near its surface.
     if ((frame.dims.y & SMOOTH_VOXELS) != 0u) { return p; }

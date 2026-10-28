@@ -227,7 +227,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
         if (natural) {
             start = natural_shadow_start(p + lift + ns * max(select(1.25, 0.15, ENABLE_SMOOTH_VOXELS && hit.smooth_surface), footprint * 1.5));
         }
-        shadow = soft_shadow(start, hit.t, pos);
+        shadow = sun_shadow(start, hit.t);
     }
     var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
     var emission = vec3f(0.0);

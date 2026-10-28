@@ -128,7 +128,7 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
         // The grain's own cell is hidden from shadow rays; start just off its face.
         var start = surface.world + surface.normal * 0.05 + up * 0.5;
         if (natural) { start = natural_shadow_start(start); }
-        shadow = soft_shadow(start, dist, pixel);
+        shadow = sun_shadow(start, dist);
     }
     var col = albedo * lighting(surface.world, ns, shadow * mix(1.0, ao, AO_DIRECT), ao);
     var emission = vec3f(0.0);

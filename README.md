@@ -155,6 +155,9 @@ Command-line flags override saved settings: `--no-vsync --fps-limit 120` sets a 
 limit without VSync; `--vsync` enables synchronization. Captures and benchmarks use
 defaults plus explicit flags, independently of saved window preferences.
 
+**Shadows** offers Hard (default) and Off; `--shadows hard|off` overrides it.
+Legacy saved Soft shadows load as Hard.
+
 **Smooth voxels** smooths the terrain and clipmap transitions and disables terrain AO.
 Flying particles always remain voxel cubes. **Dust** is a separate checkbox: sparse,
 transparent puffs rise and fade alongside moving grains with Smooth either on or off.

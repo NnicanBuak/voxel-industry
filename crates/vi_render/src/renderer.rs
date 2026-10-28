@@ -117,20 +117,18 @@ pub struct Camera {
 /// Sun shadows of the world, buildings and flying voxels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ShadowMode {
-    /// Several sun rays per pixel spread over a cone, dithered between pixels.
-    #[default]
-    Soft,
     /// One sun ray per pixel.
+    #[default]
+    #[serde(alias = "Soft")]
     Hard,
     /// No sun rays: every surface facing the sun is lit.
     Off,
 }
 
 impl ShadowMode {
-    /// `frame.params.w` in common.wgsl: 1 soft, 0 hard, -1 off.
-    fn softness(self) -> f32 {
+    /// `frame.params.w` in common.wgsl: 0 hard, -1 off.
+    fn shader_value(self) -> f32 {
         match self {
-            Self::Soft => 1.0,
             Self::Hard => 0.0,
             Self::Off => -1.0,
         }
@@ -340,7 +338,7 @@ struct FrameUniforms {
     preview_x: [f32; 4],
     preview_y: [f32; 4],
     preview_z: [f32; 4],
-    /// Near plane (voxels), internal/output resolution x and y, shadow softness (-1 off, 0 hard, 1 soft).
+    /// Near plane (voxels), internal/output resolution x and y, shadow mode (-1 off, 0 hard).
     params: [f32; 4],
     /// xyz reserved; w shadow reach in world voxels.
     lod_distances: [f32; 4],
@@ -1302,7 +1300,7 @@ impl VoxelRenderer {
             world_visible: true,
             render_scale: 1.0,
             progressive: 1,
-            shadows: ShadowMode::Soft,
+            shadows: ShadowMode::Hard,
             ray_cost: false,
             raster_near: 0.0,
             smooth_voxels: false,
@@ -2408,7 +2406,7 @@ impl VoxelRenderer {
                 NEAR,
                 internal.0 as f32 / size.0.max(1) as f32,
                 internal.1 as f32 / size.1.max(1) as f32,
-                self.shadows.softness(),
+                self.shadows.shader_value(),
             ],
             lod_distances: [raster_radius, 0.0, 0.0, 2.0 * self.radius],
             terrain: self.terrain,
@@ -3384,7 +3382,7 @@ mod tests {
             internal: (1920, 1080),
             block: 4,
             debug_flags: 0,
-            shadows: ShadowMode::Soft,
+            shadows: ShadowMode::Hard,
             lighting: Vec4::ZERO,
             world_revision: 0,
         }
@@ -3464,7 +3462,7 @@ mod tests {
                 4 => view.internal.0 -= 1,
                 5 => view.block = 2,
                 6 => view.debug_flags = 2,
-                _ => view.shadows = ShadowMode::Hard,
+                _ => view.shadows = ShadowMode::Off,
             }
             assert!(!reference.matches(&view), "change {change} must invalidate history");
         }
@@ -3532,7 +3530,7 @@ mod tests {
                 assert_eq!(renderer.progressive_stamp, stamp, "unexpected reset at frame {frame}");
                 assert_eq!(renderer.progressive_phase, frame % (block * block));
             }
-            renderer.shadows = if renderer.shadows == ShadowMode::Soft { ShadowMode::Hard } else { ShadowMode::Soft };
+            renderer.shadows = if renderer.shadows == ShadowMode::Hard { ShadowMode::Off } else { ShadowMode::Hard };
             draw(&mut renderer, &camera);
             assert_ne!(renderer.progressive_stamp, stamp, "changing shadows must reset history");
             assert_eq!(renderer.progressive_phase, 0);
@@ -4074,7 +4072,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU; checks that accumulated samples reduce shadow noise"]
+    #[ignore = "requires a native GPU; checks deterministic shadows and live updates without screen resets"]
     fn samples_accumulate_without_screen_resets_or_dither() {
         let gpu = pollster::block_on(crate::Gpu::new(
             crate::GraphicsBackend::Vulkan.instance(), None,
@@ -4143,9 +4141,9 @@ mod tests {
             renderer.smooth_voxels = smooth;
             // Settle detail streaming before measuring temporal stability.
             for _ in 0..64 { draw(&mut renderer, &mut world, &camera); }
-            renderer.shadows = ShadowMode::Hard;
+            renderer.shadows = ShadowMode::Off;
             draw(&mut renderer, &mut world, &camera);
-            renderer.shadows = ShadowMode::Soft;
+            renderer.shadows = ShadowMode::Hard;
             let mut previous = draw(&mut renderer, &mut world, &camera);
             let first = previous.clone();
             let mut early = 0.0;
@@ -4159,8 +4157,7 @@ mod tests {
                 previous = image;
             }
             println!("Samples Smooth={smooth} shadow noise: first frames {early:.4}, converged {late:.4}");
-            assert!(early > 0.005, "fixture must contain soft shadow noise");
-            assert!(late < early * 0.3, "illumination did not converge: {early} -> {late}");
+            assert!(early < 0.005 && late < 0.005, "hard shadows must be stable immediately: {early} -> {late}");
             let mut maximum_change = 0.0_f32;
             let mut sweeps = renderer.samples_stats().completed_sweeps;
             for frame in 0..48 {
@@ -4280,7 +4277,7 @@ mod tests {
             "const BUILDING_GRID_INV: f32 = 0.1;\n{}\n@fragment fn fs_probe(in: FullscreenOut) -> @location(0) vec4f {{\n\
              let base = vec3f({}.0, {}.0, {}.0);\n\
              let p = base + select(vec3f(0.5, -2.0, 0.5), vec3f(12.5, -2.0, 0.5), in.pos.x < 64.0);\n\
-             return vec4f(vec3f(soft_shadow(p, 1.0, in.pos.xy)), 1.0); }}",
+             return vec4f(vec3f(sun_shadow(p, 1.0)), 1.0); }}",
             include_str!("shaders/common.wgsl"), base.x, base.y, base.z,
         );
         let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -4497,7 +4494,7 @@ mod tests {
         };
         for smooth in [false, true] {
             for (label, progressive, split) in [("full", 1, false), ("2x2", 2, false), ("4x4", 4, false), ("split", PROGRESSIVE_SAMPLES, true)] {
-                for shadows in [ShadowMode::Soft, ShadowMode::Hard, ShadowMode::Off] {
+                for shadows in [ShadowMode::Hard, ShadowMode::Off] {
                     renderer.smooth_voxels = smooth;
                     renderer.progressive = progressive;
                     renderer.samples_split_lighting = split;
@@ -4508,7 +4505,7 @@ mod tests {
             }
             renderer.progressive = 1;
             renderer.samples_split_lighting = false;
-            renderer.shadows = ShadowMode::Soft;
+            renderer.shadows = ShadowMode::Hard;
             renderer.ray_cost = true;
             let image = draw(&mut renderer, &mut world, 4);
             compare(format!("raycost-smooth{}", smooth as u8), image);
@@ -4517,14 +4514,14 @@ mod tests {
         // Hybrid near raster: voxel mode only.
         renderer.smooth_voxels = false;
         renderer.raster_near = 128.0;
-        for shadows in [ShadowMode::Soft, ShadowMode::Hard] {
+        for shadows in [ShadowMode::Hard, ShadowMode::Off] {
             renderer.shadows = shadows;
             let image = draw(&mut renderer, &mut world, 20);
             compare(format!("hybrid-{shadows:?}"), image);
         }
         // Edited tiles of 2x2/4x4 history are traced at full resolution in the same frame.
         renderer.raster_near = 0.0;
-        renderer.shadows = ShadowMode::Soft;
+        renderer.shadows = ShadowMode::Hard;
         for smooth in [false, true] {
             for progressive in [2, 4] {
                 renderer.smooth_voxels = smooth;

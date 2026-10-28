@@ -50,7 +50,7 @@ impl Default for GraphicsSettings {
             fullscreen: false,
             render_scale: 1.0,
             progressive: 1,
-            shadows: ShadowMode::Soft,
+            shadows: ShadowMode::Hard,
             ray_cost: false,
             raster_near: 0,
             smooth_voxels: false,
@@ -207,7 +207,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                 egui::ComboBox::from_id_salt("shadow mode")
                     .selected_text(shadow_name(settings.shadows))
                     .show_ui(ui, |ui| {
-                        for mode in [ShadowMode::Soft, ShadowMode::Hard, ShadowMode::Off] {
+                        for mode in [ShadowMode::Hard, ShadowMode::Off] {
                             ui.selectable_value(&mut settings.shadows, mode, shadow_name(mode));
                         }
                     });
@@ -254,14 +254,12 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
             ui.colored_label(egui::Color32::YELLOW, "This graphics backend requires VSync.");
         }
         if settings.progressive == PROGRESSIVE_SAMPLES {
-            ui.small("Full-resolution surfaces and lighting every frame. Soft shadows refine over time; camera movement reprojects lighting, and moving voxels do not restart the whole image.");
-            ui.small("Soft Shades benefit most; Hard Shades and Off have no noise to average.");
+            ui.small("Full-resolution surfaces and lighting every frame. Camera movement reprojects lighting, and moving voxels do not restart the whole image.");
         } else if settings.progressive > 1 {
             ui.small(format!(
                 "A still view reaches full detail after {} frames. Moving views have coarser detail.",
                 settings.progressive * settings.progressive
             ));
-            ui.small("Recommended: Hard Shades to avoid stretched shadow dithering in progressive blocks.");
         }
         ui.add_space(8.0);
         ui.collapsing("Renderer diagnostics", |ui| {
@@ -293,8 +291,7 @@ pub fn raster_name(radius: u32) -> String {
 
 pub fn shadow_name(mode: ShadowMode) -> &'static str {
     match mode {
-        ShadowMode::Soft => "Soft Shades",
-        ShadowMode::Hard => "Hard Shades",
+        ShadowMode::Hard => "Hard Shadows",
         ShadowMode::Off => "Off",
     }
 }
@@ -332,7 +329,7 @@ mod tests {
     fn settings_saved_before_shadow_modes_still_load() {
         let old: GraphicsSettings = ron::from_str("(vsync: false, hard_shadows: true)").unwrap();
         assert!(!old.vsync);
-        assert_eq!(old.shadows, ShadowMode::Soft);
+        assert_eq!(old.shadows, ShadowMode::Hard);
         let text = ron::to_string(&GraphicsSettings { shadows: ShadowMode::Off, ..Default::default() }).unwrap();
         assert_eq!(ron::from_str::<GraphicsSettings>(&text).unwrap().shadows, ShadowMode::Off);
     }
