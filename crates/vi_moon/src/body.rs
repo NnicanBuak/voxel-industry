@@ -273,14 +273,15 @@ impl MoonBody {
         self.center
     }
 
-    /// Distance from the moon centre, voxels, beyond which free-moving bodies may not go: where
-    /// the intact moon's pull drops to [`BOUNDARY_GRAVITY_FRACTION`] of its surface gravity.
-    /// NOTE: derived from the intact mass, not the current one, so mining or generators never
-    /// move the limit and nothing can drift out of the gravity well.
+    /// Distance from the moon centre, voxels, where the current mass's monopole pull drops to
+    /// [`BOUNDARY_GRAVITY_FRACTION`] of the intact surface gravity. Shrinks as mass leaves;
+    /// artificial generators do not affect it. No mass means no confinement (infinite radius).
     pub fn boundary_radius(&self) -> f32 {
-        let gm = self.g_const * self.profile.total_kg();
+        if self.mass == 0.0 {
+            return f32::INFINITY;
+        }
         let g_min = self.config.surface_gravity as f64 * BOUNDARY_GRAVITY_FRACTION as f64;
-        ((gm / g_min).sqrt() / self.voxel_m as f64) as f32
+        ((self.gm() / g_min).sqrt() / self.voxel_m as f64) as f32
     }
 
     pub fn voxel_m(&self) -> f32 {
@@ -296,6 +297,11 @@ impl MoonBody {
     /// effect of mass that was removed or moved, plus the centrifugal push of the spin.
     /// m/s², pointing the way things fall.
     pub fn deviation_at(&self, p: Vec3) -> Vec3 {
+        // Cancel the intact radial table used by field consumers, including the simulation.
+        // Approximate negative block sources must not leave residual gravity in an empty world.
+        if self.mass == 0.0 {
+            return -self.sphere.at(self.center, p);
+        }
         let eps2 = self.softening_m * self.softening_m;
         let mut a = Vec3::ZERO;
         for s in &self.sources {
@@ -376,6 +382,9 @@ impl MoonBody {
 
     /// Moment of inertia about the current spin axis, kg·m².
     pub fn spin_inertia(&self) -> f64 {
+        if self.mass == 0.0 {
+            return 0.0;
+        }
         let w = self.spin.omega();
         if w.length_squared() == 0.0 {
             return self.profile.inertia();
@@ -402,14 +411,16 @@ impl MoonBody {
             second += DMat3::from_cols(x * x.x, x * x.y, x * x.z) * c.mass_kg;
         }
         let total = self.profile.total_kg() + mass;
-        self.mass = total;
-        self.com = first / total;
+        self.mass = total.max(0.0);
+        // An empty body has no centre of mass. Keep the geometric origin as a finite fallback,
+        // also handling a slightly negative total after cancellation of the intact mass.
+        self.com = if self.mass > 0.0 { first / self.mass } else { DVec3::ZERO };
         let trace = second.x_axis.x + second.y_axis.y + second.z_axis.z;
         let about_center = DMat3::from_diagonal(DVec3::splat(self.profile.inertia() + trace)) - second;
         // NOTE: the moon spins about its geometric centre. The motion of the centre of mass under
         // uneven mining is not simulated (the orbit around Earth is held fixed), which keeps
         // "mass leaves with the rotating ground" an exact no-op for the spin rate.
-        self.inertia = about_center;
+        self.inertia = if self.mass > 0.0 { about_center } else { DMat3::ZERO };
 
         if self.ledger.revision() != self.sources_revision || self.cargo_dirty {
             self.sources_revision = self.ledger.revision();

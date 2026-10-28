@@ -536,6 +536,7 @@ impl Player {
 
     /// Keeps the player inside the moon's gravity well: at the boundary radius the position is
     /// pulled back onto the sphere and the outward part of the velocity is dropped.
+    /// The boundary follows the current mass; an empty moon has no confinement.
     fn confine(&mut self, world: &World) {
         let centre = world.center();
         let offset = self.feet - centre;
@@ -950,6 +951,34 @@ mod tests {
         assert!((offset.length() - r0).abs() < r0 * 0.01, "altitude drifted to {}", offset.length());
         assert!((swept - ORBIT_RATE * 2.0).abs() < 0.05, "swept {swept} rad");
         assert!(offset.z > 0.0, "orbited away from the heading");
+    }
+
+    #[test]
+    fn confinement_tracks_mining_and_disappears_without_mass() {
+        let mut world = small_world(640);
+        let initial_limit = world.boundary_radius();
+        let center = world.center();
+        let mass = world.body().mass_kg();
+        world.body_mut().add_mass(center, -0.75 * mass);
+        world.body_mut().refresh();
+        let mut player = Player::new(center + Vec3::Y * initial_limit, Vec3::Z, PlayerConfig::default());
+        player.velocity = Vec3::Y * 10.0 + Vec3::X * 3.0;
+        player.confine(&world);
+        assert!(((player.feet - center).length() / initial_limit - 0.5).abs() < 1e-6);
+        assert_eq!(player.velocity, Vec3::X * 3.0);
+
+        world.body_mut().add_mass(center, -0.25 * mass);
+        world.body_mut().refresh();
+        player.feet = center + Vec3::Y * initial_limit * 2.0;
+        player.velocity = Vec3::Y * 10.0;
+        let start = player.feet;
+        player.confine(&world);
+        assert_eq!(player.feet, start);
+        assert_eq!(player.velocity, Vec3::Y * 10.0);
+        player.noclip = true;
+        player.update(&world, &PlayerInput { up: 1.0, ..Default::default() }, 1.0 / 60.0);
+        assert!(player.feet.is_finite() && player.velocity.is_finite());
+        assert!((player.feet - center).length() > initial_limit);
     }
 
     #[test]

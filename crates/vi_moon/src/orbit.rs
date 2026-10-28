@@ -9,11 +9,17 @@ use glam::DVec3;
 /// Speed of a circular orbit at radius `r` metres around a body with gravitational parameter
 /// `gm` (m³/s²).
 pub fn circular_speed(gm: f64, r: f64) -> f64 {
+    if gm <= 0.0 {
+        return 0.0;
+    }
     (gm / r).sqrt()
 }
 
 /// Speed needed at radius `r` to leave the body for good.
 pub fn escape_speed(gm: f64, r: f64) -> f64 {
+    if gm <= 0.0 {
+        return 0.0;
+    }
     (2.0 * gm / r).sqrt()
 }
 
@@ -29,6 +35,9 @@ pub enum Orbit {
 impl Orbit {
     /// Classifies a state vector (metres from the centre, metres per second).
     pub fn from_state(gm: f64, position: DVec3, velocity: DVec3) -> Self {
+        if gm <= 0.0 {
+            return Orbit::Escaping;
+        }
         let r = position.length();
         let energy = 0.5 * velocity.length_squared() - gm / r;
         if energy >= 0.0 {

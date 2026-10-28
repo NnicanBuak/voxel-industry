@@ -65,6 +65,57 @@ fn gravity_weakens_with_the_mass_that_is_left() {
 }
 
 #[test]
+fn movement_boundary_tracks_remaining_mass_including_cargo() {
+    let mut body = moon(&PhysicsConfig::default());
+    let initial_limit = body.boundary_radius();
+    let mass = body.intact_mass_kg();
+    body.add_mass(CENTER, -0.75 * mass);
+    body.refresh();
+    assert!((body.boundary_radius() / initial_limit - 0.5).abs() < 1e-6);
+
+    body.set_cargo(vec![Cargo { position: CENTER, mass_kg: 0.75 * mass }]);
+    body.refresh();
+    assert!((body.boundary_radius() / initial_limit - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn empty_moon_has_finite_state_no_natural_gravity_and_no_confinement() {
+    for removed_fraction in [1.0, 1.0 + 1e-12] {
+        let mut body = moon(&fast());
+        // Off-centre bookkeeping deliberately leaves nonzero first and second moments.
+        body.add_mass(CENTER + Vec3::X * 50.0, -body.intact_mass_kg() * removed_fraction);
+        for _ in 0..3 {
+            body.tick(1.0 / 60.0);
+        }
+        assert_eq!(body.mass_kg(), 0.0);
+        assert_eq!(body.gm(), 0.0);
+        assert_eq!(body.center_of_mass_m(), Vec3::ZERO);
+        assert_eq!(body.spin_inertia(), 0.0);
+        assert!(body.spin().omega().is_finite());
+        assert!(body.spin().orientation().is_finite());
+        assert_eq!(body.boundary_radius(), f32::INFINITY);
+        for p in [CENTER, CENTER + Vec3::Y * R, CENTER + Vec3::X * 1000.0] {
+            assert_eq!(body.gravity_at(p), Vec3::ZERO);
+            assert!(body.up_at(p).is_finite());
+            assert_eq!(body.escape_speed_at(p), 0.0);
+            assert_eq!(body.circular_speed_at(p), 0.0);
+            assert_eq!(body.orbit_of(p, Vec3::ZERO), Orbit::Escaping);
+        }
+        body.set_generators(vec![GravityGenerator {
+            center: CENTER, down: Vec3::NEG_Y, radius: 40.0, strength: 1.62,
+        }]);
+        assert!(body.gravity_at(CENTER + Vec3::X).y < -1.0);
+
+        // A later cargo delivery must restore a finite mass and boundary.
+        body.set_cargo(vec![Cargo { position: CENTER, mass_kg: body.intact_mass_kg() * 0.25 }]);
+        body.refresh();
+        assert!(body.mass_kg() > 0.0);
+        assert!(body.boundary_radius().is_finite());
+        assert!(body.center_of_mass_m().is_finite());
+    }
+}
+
+#[test]
 fn uneven_mining_tilts_gravity_towards_the_heavier_side() {
     let mut body = moon(&PhysicsConfig::default());
     // Hollow out the +X side.
