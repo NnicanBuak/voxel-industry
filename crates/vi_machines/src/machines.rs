@@ -1559,6 +1559,11 @@ impl MachineSystem {
         self.credits = self.credits.max(1.0e9);
     }
 
+    /// Debug helper: max all equipment upgrades and unlock every building.
+    pub fn grant_all_upgrades_and_buildings(&mut self) {
+        self.campaign.grant_all_upgrades_and_buildings();
+    }
+
     pub fn building_unlocked(&self, kind: MachineKind) -> bool {
         self.campaign.unlocked(kind)
     }

@@ -472,6 +472,16 @@ impl ApplicationHandler for WebApp {
                                     }
                                 }
                                 KeyCode::F3 => self.show_debug = !self.show_debug,
+                                KeyCode::F12
+                                    if (self.keys.contains_key(&KeyCode::ControlLeft)
+                                        || self.keys.contains_key(&KeyCode::ControlRight))
+                                        && (self.keys.contains_key(&KeyCode::AltLeft)
+                                            || self.keys.contains_key(&KeyCode::AltRight))
+                                        && (self.keys.contains_key(&KeyCode::ShiftLeft)
+                                            || self.keys.contains_key(&KeyCode::ShiftRight)) =>
+                                {
+                                    self.game.debug_grant_all_upgrades_and_buildings();
+                                }
                                 KeyCode::F1 => {
                                     self.game.graphics.player_model_visible =
                                         !self.game.graphics.player_model_visible

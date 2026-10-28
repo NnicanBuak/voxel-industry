@@ -733,6 +733,18 @@ impl Game {
         }
     }
 
+    /// Debug shortcut: grants every equipment upgrade at level IV and unlocks every building.
+    pub fn debug_grant_all_upgrades_and_buildings(&mut self) {
+        self.machines.grant_all_upgrades_and_buildings();
+        let progression = self.machines.progression().clone();
+        self.tools.sync_campaign(
+            self.machines.campaign().clone(), progression.tool_strength,
+            progression.backpack_capacity_voxels, progression.shovel_capacity_voxels,
+            progression.dynamite_energy,
+        );
+        self.tools.message = Some("Test: all upgrades granted and buildings unlocked".into());
+    }
+
     pub fn queue_reward_toggle(&mut self, index: usize) {
         self.reward_toggles_pending.push(index);
     }

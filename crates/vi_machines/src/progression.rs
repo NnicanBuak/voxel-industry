@@ -167,6 +167,18 @@ impl Default for CampaignProgress {
 }
 
 impl CampaignProgress {
+    /// Scenario and debug helper: max every equipment upgrade and unlock every building.
+    pub fn grant_all_upgrades_and_buildings(&mut self) {
+        self.shovel = 4;
+        self.hammer = 4;
+        self.vacuum = 4;
+        self.drill = 4;
+        self.backpack = 4;
+        self.dynamite = 4;
+        self.jetpack = 4;
+        self.buildings.extend(MachineKind::ALL);
+    }
+
     /// Cards that could be offered now: tool and backpack upgrades first; the next building in
     /// [`BUILDING_ORDER`] only when no upgrade is left.
     pub fn next_rewards(&self) -> Vec<Reward> {

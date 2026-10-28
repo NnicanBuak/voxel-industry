@@ -92,6 +92,18 @@ impl KeyboardState {
             || self.contains(&KeyCode::AltRight)
     }
 
+    fn control_pressed(&self) -> bool {
+        self.modifiers.control_key()
+            || self.contains(&KeyCode::ControlLeft)
+            || self.contains(&KeyCode::ControlRight)
+    }
+
+    fn shift_pressed(&self) -> bool {
+        self.modifiers.shift_key()
+            || self.contains(&KeyCode::ShiftLeft)
+            || self.contains(&KeyCode::ShiftRight)
+    }
+
     fn age(&self, code: KeyCode, now: Instant) -> f32 {
         self.held.get(&code).map_or(f32::INFINITY, |&since| now.duration_since(since).as_secs_f32())
     }
@@ -572,6 +584,8 @@ impl App {
                 self.game.tools.message =
                     Some("Test: shipped 5% of the moon's mass off-world".into());
             }
+            KeyCode::F12 if self.keys.control_pressed() && self.keys.alt_pressed()
+                && self.keys.shift_pressed() => self.game.debug_grant_all_upgrades_and_buildings(),
             _ => {}
         }
     }

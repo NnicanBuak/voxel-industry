@@ -207,6 +207,7 @@ terrain without filling empty space. Captures can override density with `--fog-d
 | M | test aid: ship 5 % of the moon's mass off-world without digging |
 | N | test aid: the rocket shuts its bays and launches now with whatever it holds |
 | P, F3 | pause simulation, toggle debug menu |
+| Ctrl+Alt+Shift+F12 | debug: grant all equipment upgrades at level IV and unlock all buildings |
 | Alt+F3 | cycle active sim chunks, triangle wireframe, ray traversal cost, normal view (independent of F3) |
 | F11 | toggle borderless fullscreen |
 
