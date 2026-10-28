@@ -1602,12 +1602,12 @@ fn surface_buffer(shade: SurfaceShade, material: u32, kind: u32, axis: u32, smoo
     return out;
 }
 
-// Triangle edges in screen pixels. Black interiors still write depth to hide rear edges.
+// Triangle edges in screen pixels. Alpha blending leaves the faces transparent.
 fn triangle_wire_color(bary: vec3f) -> vec4f {
     let width = max(fwidth(bary), vec3f(0.000001));
     let distance_px = bary / width;
     let edge = 1.0 - smoothstep(0.5, 1.3, min(distance_px.x, min(distance_px.y, distance_px.z)));
-    return vec4f(vec3f(edge), 1.0);
+    return vec4f(1.0, 1.0, 1.0, edge);
 }
 
 fn triangle_bary(vertex: u32) -> vec3f {

@@ -36,6 +36,13 @@ fn depth_state(compare: wgpu::CompareFunction) -> wgpu::DepthStencilState {
     }
 }
 
+fn wireframe_depth_state() -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        depth_write_enabled: false,
+        ..depth_state(wgpu::CompareFunction::GreaterEqual)
+    }
+}
+
 fn strip_shader_region(source: &str, start: &str, end: &str) -> String {
     let (before, remainder) = source
         .split_once(start)
@@ -68,8 +75,14 @@ fn make_object_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layo
     vertex: &'static str, fragment: &'static str, cull_mode: Option<wgpu::Face>, cache: Option<&wgpu::PipelineCache>) -> wgpu::RenderPipeline {
     let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Uint32, 4 => Float32x4];
     let geometry = fragment == "fs_object_geometry";
+    let wireframe = fragment == "fs_object_wire";
     let constants = [("EVALUATE_SHADOWS", if geometry { 0.0 } else { 1.0 })];
-    let targets = if geometry { sample_lighting::geometry_targets().to_vec() } else if fragment == "fs_object_samples" { VoxelRenderer::history_targets(None).to_vec() } else { VoxelRenderer::hdr_targets().to_vec() };
+    let mut targets = if geometry { sample_lighting::geometry_targets().to_vec() } else if fragment == "fs_object_samples" { VoxelRenderer::history_targets(None).to_vec() } else { VoxelRenderer::hdr_targets().to_vec() };
+    if wireframe {
+        targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+    }
+    let mut depth = depth_state(wgpu::CompareFunction::GreaterEqual);
+    depth.depth_write_enabled = !wireframe;
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fragment), layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -81,7 +94,7 @@ fn make_object_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layo
         fragment: Some(wgpu::FragmentState { module: shader, entry_point: Some(fragment),
             targets: &targets, compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() } }),
         primitive: wgpu::PrimitiveState { cull_mode, ..Default::default() },
-        depth_stencil: Some(depth_state(wgpu::CompareFunction::GreaterEqual)),
+        depth_stencil: Some(depth),
         multisample: Default::default(), multiview: None, cache,
     })
 }
@@ -90,8 +103,14 @@ fn make_particle_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, la
     fragment: &'static str, cache: Option<&wgpu::PipelineCache>) -> wgpu::RenderPipeline {
     let samples = fragment == "fs_particle_samples";
     let geometry = fragment == "fs_particle_geometry";
+    let wireframe = fragment == "fs_particle_wire";
     let constants = [("EVALUATE_SHADOWS", if geometry { 0.0 } else { 1.0 })];
-    let targets = if geometry { sample_lighting::geometry_targets().to_vec() } else if samples { VoxelRenderer::history_targets(None).to_vec() } else { VoxelRenderer::hdr_targets().to_vec() };
+    let mut targets = if geometry { sample_lighting::geometry_targets().to_vec() } else if samples { VoxelRenderer::history_targets(None).to_vec() } else { VoxelRenderer::hdr_targets().to_vec() };
+    if wireframe {
+        targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+    }
+    let mut depth = depth_state(wgpu::CompareFunction::GreaterEqual);
+    depth.depth_write_enabled = !wireframe;
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fragment), layout: Some(layout),
         vertex: wgpu::VertexState { module: shader, entry_point: Some(if samples { "vs_particle_samples" } else { "vs_particle" }), buffers: &[],
@@ -99,7 +118,7 @@ fn make_particle_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, la
         fragment: Some(wgpu::FragmentState { module: shader, entry_point: Some(fragment),
             targets: &targets, compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() } }),
         primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-        depth_stencil: Some(depth_state(wgpu::CompareFunction::GreaterEqual)),
+        depth_stencil: Some(depth),
         multisample: Default::default(), multiview: None, cache,
     })
 }
@@ -1360,7 +1379,11 @@ impl VoxelRenderer {
         self.wire_pipelines = Some(WireframePipelines {
             terrain: Self::make_world_mode_pipeline(device, &self.world_shader,
                 &self.raster_pipeline_layout, "triangle wireframe terrain", "vs_raster", "fs_raster_wire",
-                &Self::hdr_targets(), Some(depth_state(wgpu::CompareFunction::GreaterEqual)), false, cache),
+                &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })], Some(wireframe_depth_state()), false, cache),
             scene: ScenePipelines {
                 objects: make_object_pipeline(device, &self.object_shader, &self.scene_pipeline_layout,
                     "vs_object", "fs_object_wire", Some(wgpu::Face::Back), cache),
@@ -3333,7 +3356,7 @@ mod tests {
         let wire = draw(&mut renderer, &mut world);
         assert!(wire.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]), "wireframe contains material or sky colors");
         assert!(wire.chunks_exact(4).filter(|p| p[0] > 180).count() > 100, "no visible triangle edges");
-        assert!(wire.chunks_exact(4).filter(|p| p[0] < 10).count() > 1000, "triangle interiors must stay black");
+        assert!(wire.chunks_exact(4).filter(|p| p[0] < 10).count() > 1000, "triangle interiors must remain transparent");
         renderer.progressive = PROGRESSIVE_SAMPLES;
         renderer.smooth_voxels = true;
         renderer.fog_density = 1.0;

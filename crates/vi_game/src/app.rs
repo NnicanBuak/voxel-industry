@@ -533,7 +533,7 @@ impl App {
                 self.game.tools.message = Some(match self.debug_view {
                     DebugView::Normal => "Debug view: normal",
                     DebugView::ActiveChunks => "Debug view: active chunks",
-                    DebugView::Wireframe => "Debug view: wireframe (near voxel mesh)",
+                    DebugView::Wireframe => "Debug view: wireframe (transparent faces)",
                     DebugView::RayTraversal => "Debug view: ray traversal cost",
                 }.into());
             }
