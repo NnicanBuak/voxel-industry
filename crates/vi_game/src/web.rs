@@ -86,12 +86,10 @@ pub async fn run() -> Result<()> {
     let materials = Arc::new(MaterialRegistry::from_ron_str(include_str!(
         "../../../assets/materials.ron"
     ))?);
-    let mut world: WorldConfig = ron::from_str(include_str!("../../../assets/world.ron"))?;
-    // Bound startup work and memory on the single browser thread. Voxel size stays unchanged.
-    world.radius_voxels = 256;
-    world.margin_voxels = 256;
-    world.heightmap_resolution = Some(256);
+    // Use the same world and production balance as a new native game.
+    let world: WorldConfig = ron::from_str(include_str!("../../../assets/world.ron"))?;
     let mut game = Game::new(world, materials)?;
+    game.install_launch_site();
     game.graphics.render_scale = 0.75;
     game.graphics.dust = false;
     let mut renderer =
