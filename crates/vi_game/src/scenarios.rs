@@ -257,7 +257,7 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             let c = c.as_vec3();
             game.camera_override = Some(look_at(c + up * m(7.0) - north * m(8.0), c, up));
         }
-        "tools" => {
+        "tools" | "suction" => {
             // Every hand tool at levels I..IV in a grid: tools in rows, levels in columns.
             let regolith = game.materials.require("regolith")?;
             let tools = [Tool::Shovel, Tool::Hammer, Tool::Vacuum, Tool::HandDrill, Tool::Dynamite];
@@ -267,12 +267,32 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
                     let origin = base + east * m(0.95 * (level - 1) as f32) + north * m(1.15 * row as f32);
                     let basis = Basis { origin, right: east, up, forward: north };
                     let payload = (tool == Tool::Shovel).then(|| (u32::from(regolith), 0.7));
-                    let held = HeldTool { tool, fill: 0.6, working: false, time: 0.0, swing: None, visual_swing: None, level, payload };
+                    let held = HeldTool { tool, fill: 0.6, working: name == "suction" && tool == Tool::Vacuum, time: 0.2, swing: None, visual_swing: None, level, payload };
                     game.showcase.push((basis, held));
                 }
             }
+            if name == "suction" {
+                game.showcase.retain(|(_, held)| held.tool == Tool::Vacuum && held.level == 1);
+                let origin = game.showcase[0].0.origin;
+                game.camera_override = Some(look_at(origin + north * m(2.4) + east * m(1.4) + up * m(0.5), origin + north * m(1.2), up));
+                return Ok(());
+            }
             let middle = base + east * m(1.4) + north * m(2.3);
             game.camera_override = Some(look_at(middle - north * m(2.6) + up * m(3.2), middle, up));
+        }
+        "intake-funnel" => {
+            game.install_launch_site();
+            let (origin, rotation) = game.machines.rocket_placement().unwrap();
+            let v = vi_core::units::VOXELS_PER_METRE;
+            let hull = (origin + rotation * Vec3::Y * (1.5 * v)).floor().as_ivec3();
+            let source = origin + rotation * Vec3::new(0.0, 0.6, 2.5) * v;
+            let receiver = game.machines.rocket_receiver_at(hull, source).unwrap();
+            let material = game.materials.require("regolith")?;
+            for dx in [-3.0, 0.0, 3.0] {
+                game.world.fly_rocket_intake(source + rotation * Vec3::X * dx, receiver - Vec3::splat(0.5), material, 40);
+            }
+            game.camera_override = Some(look_at(origin + rotation * Vec3::new(2.6, 1.5, 3.2) * v,
+                origin + rotation * Vec3::new(0.0, 0.6, 1.4) * v, rotation * Vec3::Y));
         }
         "rewards" => {
             game.install_launch_site();

@@ -1,0 +1,6 @@
+# PowerShell from repository root
+$env:TEMP = Join-Path (Get-Location) 'target/tool-test-tmp'
+$env:TMP = $env:TEMP
+cargo test -p vi_game > suction-game-tests.log 2>&1
+cargo build > suction-build.log 2>&1
+.\target\debug\voxel-industry.exe --scenario suction --ticks 0 --radius 60 --screenshot suction-preview.png --size 1280x720 > suction-preview.log 2>&1

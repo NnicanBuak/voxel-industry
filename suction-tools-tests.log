@@ -1,0 +1,61 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-14udli4ugxo0u\s-hnltv0pi46-0lpmsxu-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-3p70vpjopvbwr\s-hnmje2k0s3-1aaumvr-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+   Compiling vi_world v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-1d6g886az00p7\s-hnmjwxpw11-0z0s6f7-working`
+
+warning: `vi_render` (build script) generated 1 warning
+   Compiling vi_game v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-0nuqhlao4cdyk\s-hnmvzmrd8g-1ln2wjq-working`
+
+   Compiling vi_machines v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_machines)
+   Compiling vi_sim v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_sim)
+   Compiling vi_render v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+   Compiling vi_physics v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_physics)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_physics-3qhoxmray5so2\s-hnmvzn2ecp-0ft5fk1-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_sim-3o36l1tuulcag\s-hnmvzn29fj-17313yk-working`
+
+warning: `vi_physics` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-2u2kv29d0yoc9\s-hnmvzn26fi-0rg9qy8-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-1bsd4y8r377o8\s-hnmvzn20k6-0gp3199-working`
+
+warning: `vi_sim` (lib) generated 1 warning
+warning: `vi_world` (lib) generated 1 warning
+warning: `vi_render` (lib) generated 1 warning
+warning: `vi_machines` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\voxel_industry-1bfilqohcjdqy\s-hnmvzpf5qf-0c435u1-working`
+
+warning: `vi_game` (bin "voxel-industry" test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 14.11s
+     Running unittests src\main.rs (target\debug\deps\voxel_industry-87ba9815b0ed185c.exe)
+
+running 21 tests
+test tools::tests::a_swing_runs_to_its_end_and_restarts_only_while_held ... ok
+test tools::tests::collection_levels_grow_capacity_faster_than_intake ... ok
+test tools::tests::collecting_tools_lock_the_first_resource_including_inflight_matter ... ok
+test tools::tests::hammer_chips_fly_like_footsteps_and_upgrades_only_grow_the_head ... ok
+test tools::tests::hammer_reach_is_fixed_and_only_the_vacuum_reach_grows ... ok
+test tools::tests::the_player_starts_with_shovel_hammer_and_one_block_only ... ok
+test tools::tests::hand_tools_kick_real_chips_and_hammer_only_hits_at_impact ... ok
+test tools::tests::vacuum_intake_load ... ignored
+test tools::tests::a_single_right_click_pours_one_ball ... ok
+test tools::tests::wheel_and_keys_stay_on_the_open_bar_and_tab_switches_bars ... ok
+test tools::tests::shovel_takes_one_portion_pours_it_and_drops_it_on_a_tool_change ... ok
+test tools::tests::a_belt_carries_a_resting_stick_like_sand ... ok
+test tools::tests::a_sparse_stream_stays_visible_and_arrives_after_its_flight ... ok
+test tools::tests::releasing_the_button_hands_unfinished_voxels_to_physics_without_loss ... ok
+test tools::tests::vacuum_limits_visual_particles_without_reducing_intake ... ok
+test tools::tests::blowing_moves_backpack_into_flying_grains_without_creating_matter ... ok
+test tools::tests::thrown_dynamite_lands_and_blows_up_after_its_fuse ... ok
+test tools::tests::a_short_shovel_click_finishes_the_scoop_and_keeps_flying_matter ... ok
+test tools::tests::backpack_limit_is_per_material_and_counts_reserved_space ... ok
+test tools::tests::a_stick_keeps_the_charge_of_the_level_it_was_thrown_at ... ok
+test tools::tests::a_swing_collects_the_requested_fraction_from_a_large_pile ... ok
+
+test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 66 filtered out; finished in 1.53s
+

@@ -440,7 +440,7 @@ fn quota_fill(rocket: &RocketStatus) -> f32 {
 
 /// Screen point (points) of a world point and its distance along the view, metres; `None`
 /// behind the camera.
-fn project(ctx: &egui::Context, camera: &vi_render::Camera, p: glam::Vec3) -> Option<(egui::Pos2, f32)> {
+pub(crate) fn project(ctx: &egui::Context, camera: &vi_render::Camera, p: glam::Vec3) -> Option<(egui::Pos2, f32)> {
     let screen = ctx.screen_rect();
     let forward = camera.forward.normalize();
     let right = forward.cross(camera.up).normalize();
@@ -708,6 +708,7 @@ pub fn draw(
     show_debug: bool,
     frametimes_ms: &VecDeque<f32>,
 ) -> HudActions {
+    crate::suction::draw(ctx, game);
     let mut actions = HudActions::default();
     let materials = game.materials.clone();
 

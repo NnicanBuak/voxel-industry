@@ -115,6 +115,25 @@ mod input_tests {
     use super::*;
     use vi_world::test_util::{load_config, load_materials};
 
+    #[test]
+    fn cargo_effect_groups_streams_by_receiver_and_ignores_unrelated_flights() {
+        let mut game = Game::new(load_config(640), load_materials()).unwrap();
+        game.install_launch_site();
+        let (origin, rotation) = game.machines.rocket_placement().unwrap();
+        let material = game.world.materials().require("regolith").unwrap();
+        let hull = (origin + rotation * Vec3::Y * 15.0).floor().as_ivec3();
+        let from = origin + rotation * Vec3::new(0.0, 6.0, 20.0);
+        let receiver = game.machines.rocket_receiver_at(hull, from).unwrap();
+        for dx in [-2.0, 0.0, 2.0] {
+            game.world.fly_rocket_intake(from + rotation * Vec3::X * dx, receiver - Vec3::splat(0.5), material, 10);
+        }
+        game.world.fly_to(from.floor().as_ivec3(), origin, material, 10);
+        assert_eq!(game.suction_funnels().len(), 1);
+        let funnel = game.suction_funnels()[0];
+        assert!((funnel.mouth - receiver).length() < 1e-5);
+        assert!(funnel.axis.dot(rotation * Vec3::Z) > 0.99);
+    }
+
     fn flying_game() -> Game {
         let mut game = Game::new(load_config(96), load_materials()).unwrap();
         game.player.noclip = true;
@@ -963,6 +982,46 @@ impl Game {
         }
         self.tool_palette.append_meteors(&mut objects, &self.meteors.active);
         objects
+    }
+
+    /// One sprite surface per receiver, attached to its physical mouth.
+    pub fn suction_funnels(&self) -> Vec<crate::suction::Funnel> {
+        use crate::suction::Funnel;
+        let mut funnels = Vec::new();
+        if self.camera_override.is_none() {
+            let mut held = self.held_tool(self.tools.swing_phase(0.0));
+            held.visual_swing = Some(self.hand_swing);
+            if held.tool == Tool::Vacuum && held.working {
+                let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held), backpack: self.tools.backpack_level() };
+                let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
+                let (mouth, axis) = tool_model::held_mouth(hand, held);
+                let mut funnel = Funnel::new(mouth, axis, 1.8, 12.0, 4.5);
+                for f in self.world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_INTAKE) {
+                    funnel.enclose(f.from + Vec3::splat(0.5));
+                }
+                funnels.push(funnel);
+            }
+        }
+        for &(basis, held) in &self.showcase {
+            if held.tool == Tool::Vacuum && held.working {
+                let (mouth, axis) = tool_model::held_mouth(basis, held);
+                funnels.push(Funnel::new(mouth, axis, 1.8, 12.0, 4.5));
+            }
+        }
+        if let Some((origin, rotation)) = self.machines.rocket_placement() {
+            for f in self.world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_ROCKET) {
+                let mouth = f.to + Vec3::splat(0.5);
+                let local = rotation.conjugate() * (mouth - origin);
+                let outward = if local.x.abs() > local.z.abs() { Vec3::X * local.x.signum() } else { Vec3::Z * local.z.signum() };
+                let index = funnels.iter().position(|existing: &Funnel| existing.mouth.distance_squared(mouth) < 0.25);
+                let index = index.unwrap_or_else(|| {
+                    funnels.push(Funnel::new(mouth, rotation * outward, 2.5, 8.0, 4.5));
+                    funnels.len() - 1
+                });
+                funnels[index].enclose(f.from + Vec3::splat(0.5));
+            }
+        }
+        funnels
     }
 
     /// Lays the launch pad with the cargo rocket just ahead of the spawn point and stands the

@@ -30,6 +30,7 @@ mod scene;
 mod sim_worker;
 mod tool_model;
 mod tools;
+mod suction;
 #[cfg(not(target_arch = "wasm32"))]
 mod worldgen;
 

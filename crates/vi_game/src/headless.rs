@@ -380,11 +380,7 @@ pub fn capture(
         &camera,
         &scene,
     );
-    let extra = if hud {
-        draw_hud(&gpu, game, &mut encoder, &view_tex, format, size, renderer.upload_stats())
-    } else {
-        Vec::new()
-    };
+    let extra = draw_hud(&gpu, game, &mut encoder, &view_tex, format, size, renderer.upload_stats(), hud);
     gpu.queue.submit(extra.into_iter().chain([encoder.finish()]));
     let pixels = vi_render::read_texture_rgba8(&gpu, &texture)?;
     log::info!(
@@ -457,6 +453,7 @@ fn draw_hud(
     format: wgpu::TextureFormat,
     size: (u32, u32),
     upload: vi_render::UploadStats,
+    hud: bool,
 ) -> Vec<wgpu::CommandBuffer> {
     let ctx = egui::Context::default();
     let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false);
@@ -466,9 +463,11 @@ fn draw_hud(
     // The first pass sizes the windows and builds the font atlas; the second is drawn.
     let mut deltas = Vec::new();
     let mut output = None;
-    for _ in 0..2 {
-        let out = ctx.run(egui::RawInput { screen_rect: Some(screen_rect), ..Default::default() }, |ctx| {
-            crate::hud::draw(ctx, game, &mut state, upload, true, None, false, &frametimes);
+    for pass in 0..2 {
+        // Let window fade-ins settle before checking captured UI readability.
+        let out = ctx.run(egui::RawInput { screen_rect: Some(screen_rect), time: Some(pass as f64), ..Default::default() }, |ctx| {
+            if hud { crate::hud::draw(ctx, game, &mut state, upload, true, None, false, &frametimes); }
+            else { crate::suction::draw(ctx, game); }
         });
         deltas.push(out.textures_delta.clone());
         output = Some(out);

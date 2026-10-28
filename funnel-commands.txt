@@ -1,0 +1,9 @@
+# PowerShell from repository root
+$env:TEMP = Join-Path (Get-Location) 'target/tool-test-tmp'
+$env:TMP = $env:TEMP
+cargo test -p vi_game -p vi_machines --offline > funnel-tests.log 2>&1
+cargo test -p vi_game suction::tests --offline > funnel-sprite-tests.log 2>&1
+cargo rustc -p vi_game --bin voxel-industry --offline -- -o target/funnel-v2.exe > funnel-build.log 2>&1
+.\target\funnel-v2.exe --scenario intake-funnel --ticks 0 --radius 60 --screenshot funnel-rocket.png --size 1280x720 > funnel-rocket.log 2>&1
+.\target\funnel-v2.exe --scenario suction --ticks 0 --radius 60 --screenshot funnel-vacuum.png --size 1280x720 > funnel-vacuum.log 2>&1
+Copy-Item -LiteralPath target/funnel-v2.exe -Destination target/debug/voxel-industry-funnels.exe -Force

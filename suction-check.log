@@ -1,0 +1,21 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-35viwunfke6ww\s-hnmjndce2e-1njlaoa-working`
+
+warning: `vi_core` (lib) generated 1 warning
+   Compiling vi_game v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-2bojldful3acb\s-hnmtidjkqv-0olvcyc-working`
+
+warning: `vi_machines` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-1l9cnvpr6bc1s\s-hnmtidjntl-0s8d3ka-working`
+
+warning: `vi_render` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\voxel_industry-381x3a1gnyql1\s-hnmvyu2kgq-1t7sa77-working`
+
+error[E0425]: cannot find value `FLIGHT_TAG_INTAKE` in crate `vi_world`
+   --> crates\vi_game\src\game.rs:927:56
+    |
+927 |             if !is_rocket && !(flight.tag == vi_world::FLIGHT_TAG_INTAKE && self.tools.tool == Tool::Vacuum) { continue; }
+    |                                                        ^^^^^^^^^^^^^^^^^ not found in `vi_world`
+
+For more information about this error, try `rustc --explain E0425`.
+warning: `vi_game` (bin "voxel-industry") generated 1 warning
+error: could not compile `vi_game` (bin "voxel-industry") due to 1 previous error; 1 warning emitted
