@@ -1,5 +1,5 @@
 // Final pass: tone maps the HDR scene and adds everything drawn in display space — the build
-// limit grid, the placement ghost, the sun disk and its glare.
+// limit grid, the placement ghost, the sun disk, its glare and the first-person helmet.
 
 @group(1) @binding(0) var hdr_tex: texture_2d<f32>;
 @group(1) @binding(1) var depth_tex: texture_depth_2d;
@@ -46,6 +46,32 @@ fn volumetric_fog(col: vec3f, ro: vec3f, rd: vec3f, scene_t: f32) -> vec3f {
     let light = max(frame.sun_dir.w, 0.0);
     let scattering = frame.fog_color.rgb * (0.08 + light * (0.35 + 0.65 * toward_sun));
     return col * transmission + scattering * (1.0 - transmission);
+}
+
+// An inside view of a broad spherical visor. Display-space coordinates keep the small
+// exposed shell steady during pitch, walking, FOV changes and temporal reconstruction.
+fn suit_helmet(scene: vec3f, ip: vec2f) -> vec3f {
+    if (frame.helmet.x < 0.5) { return scene; }
+    let p = ip * frame.resolution.xy - 1.0;
+    let q = (p - vec2f(0.0, -0.01)) / vec2f(2.6, 0.94);
+    let radius = length(q);
+    let aa = max(frame.resolution.y / 0.94, 0.0001);
+    let shell = smoothstep(1.0 - aa, 1.0 + aa, radius);
+    let seal = smoothstep(0.982 - aa, 0.982 + aa, radius);
+    let bevel = smoothstep(1.0, 1.055, radius);
+    let white = mix(vec3f(0.58, 0.63, 0.66), vec3f(0.90, 0.92, 0.91), bevel);
+
+    // High transmission, a faint cool tint and two soft reflections on curved glass.
+    let edge = pow(clamp(radius, 0.0, 1.0), 5.0);
+    let reflection = exp(-pow((p.x - 0.72 + p.y * 0.16) / 0.028, 2.0))
+        * exp(-pow((p.y + 0.37) / 0.25, 2.0));
+    let glint = exp(-pow((radius - 0.957) / 0.009, 2.0))
+        * exp(-pow((p.x + 0.48) / 0.38, 2.0));
+    var glass = scene * vec3f(0.985, 0.993, 0.997);
+    glass = mix(glass, vec3f(0.55, 0.72, 0.80), 0.012 * edge);
+    glass += vec3f(0.035, 0.045, 0.05) * reflection + vec3f(0.045) * glint;
+    let gasket = mix(glass, vec3f(0.065, 0.085, 0.095), seal);
+    return mix(gasket, white, shell);
 }
 
 @fragment
@@ -127,5 +153,5 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
     // Screen blend keeps the glare from clipping into flat white; the disk keeps its own color.
     let glare = clamp(sun_glare(rd, frame.resolution.w), vec3f(0.0), vec3f(1.0)) * (1.0 - disk.a * 0.6);
     ldr = 1.0 - (1.0 - ldr) * (1.0 - glare);
-    return vec4f(ldr, 1.0);
+    return vec4f(suit_helmet(ldr, ip), 1.0);
 }

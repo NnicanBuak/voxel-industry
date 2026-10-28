@@ -254,7 +254,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                             .on_hover_text("Light rising dust accompanies moving voxel particles. Works with Smooth on or off.");
                         ui.end_row();
 
-                        ui.label("Player body and arms");
+                        ui.label("Player body, arms and helmet");
                         ui.checkbox(&mut settings.player_model_visible, "Show");
                         ui.end_row();
 

@@ -16,6 +16,7 @@ fn main() {
         ("cached", cached.clone()),
         ("GI", format!("{cached}\n{}", read("cached_gi"))),
         ("clipmaps", format!("{common}\n{}", read("clipmaps"))),
+        ("composite", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("composite"))),
     ] {
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));

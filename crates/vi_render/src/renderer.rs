@@ -296,6 +296,8 @@ pub struct ObjectInstance {
 /// Per-frame scene inputs besides the camera.
 #[derive(Clone, Copy, Debug)]
 pub struct SceneParams {
+    /// Camera-attached suit helmet; hidden together with the first-person body.
+    pub helmet_visible: bool,
     /// Unit vector towards the sun.
     pub sun_dir: Vec3,
     pub sun_intensity: f32,
@@ -356,6 +358,8 @@ struct FrameUniforms {
     /// Fog start, extinction per voxel, outer radius, scale height (world voxels).
     fog: [f32; 4],
     fog_color: [f32; 4],
+    /// x = first-person helmet visibility; remaining lanes reserved.
+    helmet: [f32; 4],
 }
 
 /// One in-flight voxel as the particle shader reads it (48 bytes, matches `Flight` in WGSL).
@@ -2493,6 +2497,7 @@ impl VoxelRenderer {
                 (self.radius * 0.03).clamp(24.0, 128.0),
             ],
             fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], 0.0],
+            helmet: [scene.helmet_visible as u8 as f32, 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         self.clipmaps.encode(
@@ -3306,7 +3311,7 @@ mod tests {
         let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 8.0);
         let camera = Camera { position: aim + Vec3::new(10.0, 10.0, 20.0),
             forward: Vec3::new(-10.0, -10.0, -20.0).normalize(), up: Vec3::Y, fov_y: 70f32.to_radians() };
-        let scene = SceneParams { sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+        let scene = SceneParams { helmet_visible: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         renderer.set_objects(&gpu.device, &gpu.queue, &[ObjectInstance {
@@ -3394,6 +3399,7 @@ mod tests {
         let north = up.cross(Vec3::X).normalize();
         let camera = Camera { position: ground + up * 18.0, forward: (north - up * 0.3).normalize(), up, fov_y: 70f32.to_radians() };
         let scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z,
             earth_radius: 0.02, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5,
@@ -3468,6 +3474,7 @@ mod tests {
         let position = aim + Vec3::new(10.0, 6.0, 20.0);
         let camera = Camera { position, forward: (aim - position).normalize(), up: Vec3::Y, fov_y: 60f32.to_radians() };
         let mut scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z,
             earth_radius: 0.02, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5,
@@ -3644,6 +3651,7 @@ mod tests {
         );
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
         let scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::Y,
             sun_intensity: 1.0,
             sun_visibility: 0.0,
@@ -3720,6 +3728,7 @@ mod tests {
         );
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
         let scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::new(0.4, 1.0, 0.3).normalize(),
             sun_intensity: 1.0,
             sun_visibility: 0.0,
@@ -3823,6 +3832,7 @@ mod tests {
             fov_y: 70f32.to_radians(),
         };
         let scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::Y,
             sun_intensity: 1.0,
             sun_visibility: 0.0,
@@ -3967,6 +3977,7 @@ mod tests {
         );
         renderer.ray_cost = true;
         let scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::Y,
             sun_intensity: 1.0,
             sun_visibility: 0.0,
@@ -4266,6 +4277,7 @@ mod tests {
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
         renderer.progressive = PROGRESSIVE_SAMPLES;
         let scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::new(0.7, 0.45, 0.3).normalize(),
             sun_intensity: 1.0,
             sun_visibility: 0.0,
@@ -4392,6 +4404,7 @@ mod tests {
             forward: -Vec3::Y, up: Vec3::Z, fov_y: 55f32.to_radians(),
         };
         let scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5,
@@ -4512,6 +4525,7 @@ mod tests {
         let position = aim + Vec3::new(-18.0, 8.0, -22.0);
         let camera = Camera { position, forward: (aim - position).normalize(), up: Vec3::Y, fov_y: 55f32.to_radians() };
         let scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::new(-0.3, 1.0, -0.4).normalize(), sun_intensity: 1.0,
             sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02, highlight: None,
             preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 1.0,
@@ -4582,6 +4596,56 @@ mod tests {
 
     }
 
+    #[test]
+    #[ignore = "requires a native GPU; checks helmet compositing and visibility"]
+    fn helmet_preserves_the_view_and_disappears_when_disabled() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(32);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("helmet regression"),
+            size: wgpu::Extent3d { width: 320, height: 180, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, texture.format(), &world, gpu.pipeline_cache.clone());
+        renderer.progressive = 1;
+        renderer.world_visible = false;
+        renderer.fog_density = 0.0;
+        let camera = Camera { position: world.center() + Vec3::Y * 80.0, forward: Vec3::Z, up: Vec3::Y, fov_y: 70f32.to_radians() };
+        let mut scene = SceneParams {
+            helmet_visible: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0,
+            earth_dir: -Vec3::Z, earth_radius: 0.02, highlight: None, preview: None,
+            show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
+        };
+        let draw = |renderer: &mut VoxelRenderer, scene: &SceneParams| {
+            renderer.wait_for_active_pipelines(&gpu.device);
+            renderer.sync(&gpu.device, &gpu.queue, &mut world);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (320, 180), &camera, scene);
+            gpu.queue.submit([encoder.finish()]);
+            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            crate::read_texture_rgba8(&gpu, &texture).unwrap()
+        };
+        let mut draw = draw;
+        let clear = draw(&mut renderer, &scene);
+        scene.helmet_visible = true;
+        let helmet = draw(&mut renderer, &scene);
+        let pixel = |image: &[u8], x: usize, y: usize| image[(y * 320 + x) * 4..(y * 320 + x) * 4 + 3].to_vec();
+        for y in [0, 179] {
+            assert!(pixel(&helmet, 160, y).iter().all(|&c| c > 180), "white shell missing at y={y}");
+        }
+        assert!(pixel(&helmet, 160, 90).iter().zip(pixel(&clear, 160, 90)).all(|(&a, b)| a.abs_diff(b) < 12), "glass obscures the centre");
+        renderer.render_scale = 0.5;
+        let scaled = draw(&mut renderer, &scene);
+        for y in [0, 179] { assert_eq!(pixel(&helmet, 160, y), pixel(&scaled, 160, y)); }
+        renderer.render_scale = 1.0;
+        scene.helmet_visible = false;
+        assert_eq!(clear, draw(&mut renderer, &scene), "helmet left a trace after being hidden");
+    }
+
     /// Exact frames of every deterministic mode for shader refactors: run once with
     /// `VI_SHADER_REFERENCE_WRITE=1` before a change, then without it to compare byte for byte.
     /// Budgeted Samples is left out: its batch sizes follow GPU timing.
@@ -4618,6 +4682,7 @@ mod tests {
         let position = aim + Vec3::new(-18.0, 8.0, -22.0);
         let camera = Camera { position, forward: (aim - position).normalize(), up: Vec3::Y, fov_y: 55f32.to_radians() };
         let scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::new(-0.5, 0.7, 0.4).normalize(), sun_intensity: 1.0,
             sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02, highlight: None,
             preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5,
@@ -4720,6 +4785,7 @@ mod tests {
         let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world, gpu.pipeline_cache.clone());
         renderer.shadows = ShadowMode::Hard;
         let scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::new(-0.6, 0.45, 0.3).normalize(), sun_intensity: 1.0,
             sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02, highlight: None,
             preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 1.0,
@@ -4832,6 +4898,7 @@ mod tests {
         renderer.shadows = ShadowMode::Hard;
         renderer.set_objects(&gpu.device, &gpu.queue, &objects);
         let scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::new(-0.5, 0.7, 0.4).normalize(), sun_intensity: 1.0,
             sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02, highlight: None,
             preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 1.0,
@@ -4886,6 +4953,7 @@ mod tests {
         let position = aim + Vec3::new(-18.0, 8.0, -22.0);
         let camera = Camera { position, forward: (aim - position).normalize(), up: Vec3::Y, fov_y: 55f32.to_radians() };
         let scene = SceneParams {
+            helmet_visible: false,
             sun_dir: Vec3::new(-0.5, 0.7, 0.4).normalize(), sun_intensity: 1.0,
             sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02, highlight: None,
             preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5,

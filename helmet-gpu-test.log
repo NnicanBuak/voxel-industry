@@ -1,0 +1,25 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-0nqj3yhkd23ki\s-hnmh8ahf9u-0l1wxhu-working`
+
+warning: `vi_core` (lib) generated 1 warning
+   Compiling vi_render v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-1iganrth90qp4\s-hnmssazped-1n215in-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+   Compiling vi_world v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-3cgyxh91uy7s6\s-hnmwgqc0ht-09rg7dc-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-2ul4u2ofvfz38\s-hnmwgqc3do-1jomeup-working`
+
+warning: `vi_render` (build script) generated 1 warning
+warning: `vi_world` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-124qo3eiaow0a\s-hnmwgrof8d-0ufhnrr-working`
+
+warning: `vi_render` (lib test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 9.99s
+     Running unittests src\lib.rs (target\debug\deps\vi_render-1f1a7ae617ffb0b6.exe)
+
+running 1 test
+test renderer::tests::helmet_preserves_the_view_and_disappears_when_disabled ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 39 filtered out; finished in 12.49s
+

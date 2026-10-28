@@ -896,7 +896,8 @@ impl Game {
             .collect();
         // Scripted captures use their own camera, which is not inside the helmet.
         if self.camera_override.is_none() {
-            let held = self.held_tool(self.tools.swing_phase(self.tick_alpha()));
+            let mut held = self.held_tool(self.tools.swing_phase(0.0));
+            held.visual_swing = Some(self.hand_swing);
             let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held), backpack: self.tools.backpack_level() };
             if self.graphics.player_model_visible {
                 self.player_model.append(&mut objects, &self.player, &self.world, pose);
@@ -1005,6 +1006,7 @@ impl Game {
         let build = matches!(self.tools.tool, Tool::Build(_));
         let dig_area = self.tools.dig_radius(self.target.as_ref()).is_some();
         SceneParams {
+            helmet_visible: self.graphics.player_model_visible && self.camera_override.is_none(),
             sun_dir: sky.sun_dir,
             sun_intensity: 1.2,
             sun_visibility: self.sun_visibility(camera.position),

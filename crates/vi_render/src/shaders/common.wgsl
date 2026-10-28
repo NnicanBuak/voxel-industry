@@ -35,6 +35,7 @@ struct Frame {
     history_state: vec4u, // temporal motion/change, first still frame, reserved
     fog: vec4f, // start distance, extinction per voxel, outer sphere radius, scale height
     fog_color: vec4f, // linear RGB scattering tint
+    helmet: vec4f, // x: camera-attached suit helmet visible
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;

@@ -1,0 +1,8 @@
+# PowerShell from repository root
+cargo build *> helmet-build.log
+$env:TEMP = Join-Path $PWD 'target/helmet-test-tmp'
+$env:TMP = $env:TEMP
+New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+cargo test -j 1 *> helmet-tests.log
+cargo test -p vi_render helmet_preserves_the_view -- --ignored --nocapture *> helmet-gpu-test.log
+.\target\debug\voxel-industry.exe --radius 96 --screenshot helmet-preview.png --view surface --size 1280x720 --render-mode standard --shadows off *> helmet-preview.log

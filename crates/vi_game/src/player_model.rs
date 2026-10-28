@@ -1,6 +1,6 @@
 //! First-person view of the player's suit.
 //!
-//! The camera sits inside the helmet, so there is no helmet geometry: looking down shows the
+//! The camera sits inside the helmet, drawn by the final composite pass. Looking down shows the
 //! collar, chest, belt and boots, and two forearms with gloves hang in the lower corners of the
 //! view. Legs and boots are built on the collision boxes of [`Player`], so what the player sees is
 //! exactly what blocks sand. Everything is drawn by the object pass as oriented boxes.
