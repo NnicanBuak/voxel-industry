@@ -308,6 +308,10 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             game.camera_override = Some(look_at(origin + rotation * Vec3::new(0.0, 5.4, 8.0) * v,
                 origin + rotation * Vec3::new(0.0, 5.4, 0.0) * v, rotation * Vec3::Y));
         }
+        "hammer" => {
+            game.install_launch_site();
+            game.tools.tool = Tool::Hammer;
+        }
         "menu" => {
             // The rocket card menu over the launch site, with the first two cards picked.
             game.install_launch_site();
