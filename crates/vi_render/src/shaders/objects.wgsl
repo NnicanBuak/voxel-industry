@@ -20,6 +20,7 @@ struct ObjectOut {
     @location(3) @interpolate(flat) local_axis: u32,
     @location(4) @interpolate(flat) material: u32,
     @location(5) @interpolate(flat) block: f32,
+    @location(6) bary: vec3f,
 };
 
 fn object_vertex(face: u32, corner: u32, inst: Instance) -> ObjectOut {
@@ -50,6 +51,7 @@ fn object_vertex(face: u32, corner: u32, inst: Instance) -> ObjectOut {
     out.local_axis = axis;
     out.material = inst.material & 255u;
     out.block = inst.block;
+    out.bary = triangle_bary(corner);
     return out;
 }
 
@@ -168,4 +170,9 @@ fn fs_object_samples(in: ObjectOut) -> SceneSampleOut {
 @fragment
 fn fs_object_geometry(in: ObjectOut) -> GBufferOut {
     return surface_buffer(shade_object(in, in.pos.xy), in.material, 1u, in.local_axis, false, in.pos.z);
+}
+
+@fragment
+fn fs_object_wire(in: ObjectOut) -> @location(0) vec4f {
+    return triangle_wire_color(in.bary);
 }

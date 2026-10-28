@@ -156,7 +156,10 @@ limit without VSync; `--vsync` enables synchronization. Captures and benchmarks 
 defaults plus explicit flags, independently of saved window preferences.
 
 **Shadows** offers Hard (default) and Off; `--shadows hard|off` overrides it.
-Legacy saved Soft shadows load as Hard.
+Legacy saved Soft shadows load as Hard. **Near rasterization** offers Off or
+6.4/12.8/25.6 m and only runs in full-frame voxel mode, without Smooth or Samples.
+It clips geometry at the near radius and uses tracing beyond it. For the renderer
+comparison and optimization tradeoffs, see [GVOX comparison](RENDER_GVOX_COMPARISON.md).
 
 **Smooth voxels** smooths the terrain and clipmap transitions and disables terrain AO.
 Flying particles always remain voxel cubes. **Dust** is a separate checkbox: sparse,
@@ -191,7 +194,8 @@ terrain without filling empty space. Captures can override density with `--fog-d
 | Build tools | LMB click: one block; hold LMB and drag: a row; RMB: cancel the row, or open/close the aimed belt wall |
 | M | test aid: ship 5 % of the moon's mass off-world without digging |
 | N | test aid: the rocket shuts its bays and launches now with whatever it holds |
-| P, F3 | pause simulation, toggle debug menu and active sim chunks |
+| P, F3 | pause simulation, toggle debug menu |
+| Alt+F3 | cycle active sim chunks, triangle wireframe, ray traversal cost, normal view (independent of F3) |
 | F11 | toggle borderless fullscreen |
 
 ## Gameplay loop
@@ -400,5 +404,7 @@ current session only.
   drill rig 1000, hover rig 2500, gravity generator 2000); demolishing refunds what was paid.
 - **Meteors:** a separate simulation event system drops small, medium and large meteors at
   uniformly random points of the planet; they break and scatter existing matter only.
+
+Wireframe shows the near voxel mesh (at least 128 voxels around the camera), building boxes and flying voxel triangles as white edges on black, with hidden edges occluded. Ray-traced distant terrain and smooth implicit surfaces have no triangle mesh; this diagnostic uses the near voxel mesh even when smooth rendering is enabled.
 
 The F3 panel shows the CPU model, active GPU model/API, CPU system/game utilization and the game's busiest GPU engine utilization. Samples refresh once per second on a worker while F3 is open. CPU game load is normalized to total CPU capacity; GPU engines are not summed. Windows GPU counters may be unavailable on some drivers. No in-game help panel or H shortcut is shown.

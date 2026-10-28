@@ -60,6 +60,7 @@ const SHADOW_STEPS: i32 = 600;
 const DEBUG_ACTIVE_CHUNKS: u32 = 1u;
 // Shows the class and traversal cost of every primary ray instead of the shaded world.
 const DEBUG_RAY_COST: u32 = 2u;
+const DEBUG_WIREFRAME: u32 = 16u;
 // Frames are accumulated samples: shadow taps move to a new low-discrepancy position each frame
 // (`frame.anim.z` is the sample index) and the history averages them.
 const ACCUMULATE_SAMPLES: u32 = 4u;
@@ -1598,4 +1599,17 @@ fn surface_buffer(shade: SurfaceShade, material: u32, kind: u32, axis: u32, smoo
     out.emission = vec4f(shade.emission, 0.0);
     out.depth = depth;
     return out;
+}
+
+// Triangle edges in screen pixels. Black interiors still write depth to hide rear edges.
+fn triangle_wire_color(bary: vec3f) -> vec4f {
+    let width = max(fwidth(bary), vec3f(0.000001));
+    let distance_px = bary / width;
+    let edge = 1.0 - smoothstep(0.5, 1.3, min(distance_px.x, min(distance_px.y, distance_px.z)));
+    return vec4f(vec3f(edge), 1.0);
+}
+
+fn triangle_bary(vertex: u32) -> vec3f {
+    return vec3f(select(0.0, 1.0, vertex % 3u == 0u),
+        select(0.0, 1.0, vertex % 3u == 1u), select(0.0, 1.0, vertex % 3u == 2u));
 }

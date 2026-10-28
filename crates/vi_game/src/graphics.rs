@@ -218,7 +218,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                     egui::ComboBox::from_id_salt("near rasterization")
                         .selected_text(raster_name(settings.raster_near))
                         .show_ui(ui, |ui| {
-                            for radius in [0, 128, vi_render::DEFAULT_RASTER_RADIUS, 512] {
+                            for radius in [0, 64, vi_render::DEFAULT_RASTER_RADIUS, 256] {
                                 ui.selectable_value(&mut settings.raster_near, radius, raster_name(radius));
                             }
                         });
@@ -262,11 +262,6 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
             ));
         }
         ui.add_space(8.0);
-        ui.collapsing("Renderer diagnostics", |ui| {
-            ui.checkbox(&mut settings.ray_cost, "Show ray traversal cost");
-            ui.small("Green: exact voxels. Blue: far field. Red: missed.");
-            ui.small("Brighter pixels require more traversal steps.");
-        });
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button("Defaults").clicked() {

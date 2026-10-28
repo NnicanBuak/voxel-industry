@@ -43,6 +43,8 @@ fn raster_plane(f: RasterFace) -> i32 {
 struct RasterOut {
     @builtin(position) pos: vec4f,
     @location(0) @interpolate(flat) face: u32,
+    @location(1) bary: vec3f,
+    @location(2) relative: vec3f,
 };
 
 const RASTER_QUAD = array<vec2i, 6>(
@@ -54,8 +56,10 @@ const RASTER_QUAD = array<vec2i, 6>(
 fn vs_raster(@builtin(vertex_index) vi: u32) -> RasterOut {
     var out: RasterOut;
     out.face = vi / 6u;
+    out.bary = triangle_bary(vi);
     // Every vertex of a rejected face lands on one point; zero-area triangles are dropped.
     out.pos = vec4f(0.0, 0.0, -1.0, 1.0);
+    out.relative = vec3f(0.0);
     let slot = raster_pages[out.face / RASTER_PAGE];
     if (slot == PAGE_FREE) { return out; }
     let word = raster_faces[out.face];
@@ -63,6 +67,15 @@ fn vs_raster(@builtin(vertex_index) vi: u32) -> RasterOut {
     let f = raster_face(slot, word);
     let plane = raster_plane(f);
     let cam = frame.cam_pos.xyz;
+    // The mesh cache includes a travel margin and whole regions. Reject faces wholly
+    // outside the actual near sphere before rasterization, not just in raster_hit.
+    // Wireframe has its own diagnostic coverage, even with near rasterization off.
+    if ((frame.dims.y & DEBUG_WIREFRAME) == 0u) {
+        let lo = select(vec3f(f.cell), vec3f(f32(plane)), axis_mask(u32(f.axis)));
+        let hi = select(vec3f(f.cell) + 1.0, vec3f(f32(plane)), axis_mask(u32(f.axis)));
+        let nearest = clamp(cam, lo, hi) - cam;
+        if (dot(nearest, nearest) > frame.lod_distances.x * frame.lod_distances.x) { return out; }
+    }
     // Faces turned away from the camera are rejected here, so winding does not matter.
     let side = cam[f.axis] - f32(plane);
     if (select(side >= 0.0, side <= 0.0, f.positive)) { return out; }
@@ -74,11 +87,22 @@ fn vs_raster(@builtin(vertex_index) vi: u32) -> RasterOut {
     // Integer offset first: world coordinates reach thousands of voxels.
     let base = vec3i(floor(cam));
     let rel = vec3f(corner - base) - (cam - vec3f(base));
+    out.relative = rel;
     out.pos = frame.view_proj * vec4f(rel, 1.0);
     return out;
 }
 
 @fragment
 fn fs_raster(in: RasterOut) -> @location(0) u32 {
+    // A face may cross the sphere: keep its near part and trace the rest.
+    if (dot(in.relative, in.relative) > frame.lod_distances.x * frame.lod_distances.x) { discard; }
     return in.face + 1u;
+}
+
+@fragment
+fn fs_raster_wire(in: RasterOut) -> @location(0) vec4f {
+    let slot = raster_pages[in.face / RASTER_PAGE];
+    let f = raster_face(slot, raster_faces[in.face]);
+    request_detail(f.cell, distance(vec3f(f.cell), frame.cam_pos.xyz));
+    return triangle_wire_color(in.bary);
 }

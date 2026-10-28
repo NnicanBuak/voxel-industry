@@ -31,7 +31,7 @@ const ALLOC_STACK: u32 = 8;
 const PAGE_FREE: u32 = u32::MAX;
 const NEIGHBOURS: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
 /// Default near radius, world voxels (12.8 m).
-pub const DEFAULT_RASTER_RADIUS: u32 = 256;
+pub const DEFAULT_RASTER_RADIUS: u32 = 128;
 
 /// Readback of the face pool, for benchmarks.
 #[derive(Clone, Copy, Debug, Default)]

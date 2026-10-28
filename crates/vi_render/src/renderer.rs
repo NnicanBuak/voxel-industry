@@ -154,6 +154,7 @@ pub const PROGRESSIVE_SAMPLES: u32 = 0;
 const ACCUMULATE_FLAG: u32 = 4;
 /// Debug-flag bit for the experimental smooth voxel surfaces (common.wgsl SMOOTH_VOXELS).
 const SMOOTH_FLAG: u32 = 8;
+const WIREFRAME_FLAG: u32 = 16;
 /// Samples averaged equally before the history becomes an exponential moving average.
 /// Rgba16Float cannot hold much smaller blend weights.
 const SAMPLE_WINDOW: u32 = 128;
@@ -617,6 +618,11 @@ struct CachedTraces {
     geometry: Option<wgpu::RenderPipeline>,
 }
 
+struct WireframePipelines {
+    terrain: wgpu::RenderPipeline,
+    scene: ScenePipelines,
+}
+
 struct ScenePipelines {
     objects: wgpu::RenderPipeline,
     inside: wgpu::RenderPipeline,
@@ -667,6 +673,9 @@ pub struct VoxelRenderer {
     pending_mode_pipelines: Option<std::sync::mpsc::Receiver<PreparedModePipelines>>,
     near_raster: NearRaster,
     fill_layout: wgpu::BindGroupLayout,
+    wire_pipelines: Option<WireframePipelines>,
+    /// Triangle diagnostic, independent of normal render and lighting settings.
+    pub wireframe: bool,
     object_pipeline: wgpu::RenderPipeline,
     object_inside_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
@@ -1257,6 +1266,8 @@ impl VoxelRenderer {
             pending_mode_pipelines: None,
             near_raster,
             fill_layout,
+            wire_pipelines: None,
+            wireframe: false,
             object_pipeline,
             object_inside_pipeline,
             particle_pipeline,
@@ -1323,6 +1334,32 @@ impl VoxelRenderer {
             flight_version: 0,
             particle_count: 0,
         }
+    }
+
+    fn prepare_wireframe(&mut self, device: &wgpu::Device) {
+        if !self.wireframe || self.wire_pipelines.is_some() { return; }
+        let cache = self.pipeline_cache.as_ref().map(|c| &c.pipeline);
+        if !self.near_raster.pipeline_ready() {
+            let compute = |entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry), layout: Some(&self.near_raster.pipeline_layout),
+                module: &self.near_raster.module, entry_point: Some(entry),
+                compilation_options: Default::default(), cache,
+            });
+            self.near_raster.set_pipelines(compute("release_near"), compute("mesh_near"));
+        }
+        self.wire_pipelines = Some(WireframePipelines {
+            terrain: Self::make_world_mode_pipeline(device, &self.world_shader,
+                &self.raster_pipeline_layout, "triangle wireframe terrain", "vs_raster", "fs_raster_wire",
+                &Self::hdr_targets(), Some(depth_state(wgpu::CompareFunction::GreaterEqual)), false, cache),
+            scene: ScenePipelines {
+                objects: make_object_pipeline(device, &self.object_shader, &self.scene_pipeline_layout,
+                    "vs_object", "fs_object_wire", Some(wgpu::Face::Back), cache),
+                inside: make_object_pipeline(device, &self.object_shader, &self.scene_pipeline_layout,
+                    "vs_object_inside", "fs_object_wire", None, cache),
+                particles: make_particle_pipeline(device, &self.particle_shader, &self.scene_pipeline_layout,
+                    "fs_particle_wire", cache),
+            },
+        });
     }
 
     fn make_world_mode_pipeline(
@@ -2229,6 +2266,7 @@ impl VoxelRenderer {
             self.pending_scene_pipelines = None;
             log::info!("scene shadow pipelines ready");
         }
+        self.prepare_wireframe(device);
         self.prepare_active_pipelines(device);
         if let Some(timer) = &self.timer {
             self.sample_budget.poll(device, timer.period);
@@ -2291,7 +2329,7 @@ impl VoxelRenderer {
                 && self.progressive_pipeline_smooth == Some(self.smooth_voxels),
             _ => true,
         };
-        let progressive = if progressive_ready { self.progressive } else { 1 };
+        let progressive = if !self.wireframe && progressive_ready { self.progressive } else { 1 };
         let split = progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting;
         let smooth_active = self.smooth_voxels && match progressive {
             // Readiness above already required the matching surface variant.
@@ -2316,6 +2354,7 @@ impl VoxelRenderer {
         }
         let debug_flags = scene.show_flagged_chunks as u32
             | (self.ray_cost as u32) << 1
+            | if self.wireframe { WIREFRAME_FLAG } else { 0 }
             | if accumulate { ACCUMULATE_FLAG } else { 0 }
             | if smooth_active { SMOOTH_FLAG } else { 0 };
         if !self.gpu_world.changed_regions.is_empty()
@@ -2353,7 +2392,11 @@ impl VoxelRenderer {
         // The face set is built for the configured radius, so resolution changes do not
         // rebuild it; hits stop where a pixel spans a voxel, as traced rays do.
         let raster_ready = self.raster_pipeline.is_some() && self.world_hybrid_pipeline.is_some() && self.near_raster.pipeline_ready();
-        let raster = self.raster_near > 0.0
+        let raster = if self.wireframe {
+            let terrain = (self.terrain[0], self.terrain[1]);
+            self.world_visible && self.near_raster.prepare(queue, &self.gpu_world, camera.position,
+                self.raster_near.max(128.0), &changed, self.center, terrain)
+        } else { self.raster_near > 0.0
             && block == 1
             && !accumulate
             && !split
@@ -2362,8 +2405,8 @@ impl VoxelRenderer {
             && raster_ready
             && {
             let terrain = (self.terrain[0], self.terrain[1]);
-            self.near_raster.prepare(queue, &self.gpu_world, camera.position, self.raster_near, &changed, self.center, terrain)
-        };
+            self.near_raster.prepare(queue, &self.gpu_world, camera.position, self.raster_near.min(pixel_angle.recip()), &changed, self.center, terrain)
+        }};
         if !raster {
             self.near_raster.invalidate();
         }
@@ -2450,6 +2493,27 @@ impl VoxelRenderer {
         let targets = self.targets.as_ref().expect("targets created above");
 
         let timer = self.timer.as_ref();
+        if self.wireframe {
+            let pipelines = self.wire_pipelines.as_ref().expect("wireframe prepared");
+            let mut pass = scene_pass(encoder, targets, None, "triangle wireframe", true, 0);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            if raster {
+                pass.set_pipeline(&pipelines.terrain);
+                pass.set_bind_group(1, &self.near_raster.geometry_group, &[]);
+                pass.draw_indirect(&self.near_raster.alloc, 0);
+            }
+            if self.world_visible {
+                pass.set_pipeline(&pipelines.scene.particles);
+                pass.draw(0..18, 0..self.opaque_particles());
+                pass.set_pipeline(&pipelines.scene.objects);
+                pass.set_vertex_buffer(0, self.instances.slice(..));
+                pass.draw(0..18, 0..self.outside_count);
+                if self.outside_count < self.instance_count {
+                    pass.set_pipeline(&pipelines.scene.inside);
+                    pass.draw(0..36, self.outside_count..self.instance_count);
+                }
+            }
+        } else {
         if raster {
             // Its depth only orders faces; the world pass clears it again.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2733,6 +2797,7 @@ impl VoxelRenderer {
                 pass.set_bind_group(1, &targets.smoke_group, &[]);
                 pass.draw(0..36, 0..self.dust_puffs.len() as u32);
             }
+        }
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3198,6 +3263,61 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires a native GPU; validates wireframe triangles and mode transitions"]
+    fn wireframe_is_monochrome_and_independent_of_lighting_modes() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(32);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wireframe regression"),
+            size: wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, texture.format(), &world);
+        let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 8.0);
+        let camera = Camera { position: aim + Vec3::new(10.0, 10.0, 20.0),
+            forward: Vec3::new(-10.0, -10.0, -20.0).normalize(), up: Vec3::Y, fov_y: 70f32.to_radians() };
+        let scene = SceneParams { sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+            earth_dir: Vec3::Z, earth_radius: 0.02, highlight: None, preview: None,
+            show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
+        renderer.set_objects(&gpu.device, &gpu.queue, &[ObjectInstance {
+            center: aim.to_array(), block: 0.0, half_extents: [4.0; 3],
+            material: world.materials().require("regolith").unwrap() as u32,
+            rotation: Quat::IDENTITY.to_array(),
+        }]);
+        let draw = |renderer: &mut VoxelRenderer, world: &mut World| {
+            for _ in 0..4 {
+                renderer.sync(&gpu.device, &gpu.queue, world);
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (256, 256), &camera, &scene);
+                gpu.queue.submit([encoder.finish()]);
+                gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            }
+            crate::read_texture_rgba8(&gpu, &texture).unwrap()
+        };
+        renderer.wireframe = true;
+        let wire = draw(&mut renderer, &mut world);
+        assert!(wire.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]), "wireframe contains material or sky colors");
+        assert!(wire.chunks_exact(4).filter(|p| p[0] > 180).count() > 100, "no visible triangle edges");
+        assert!(wire.chunks_exact(4).filter(|p| p[0] < 10).count() > 1000, "triangle interiors must stay black");
+        renderer.progressive = PROGRESSIVE_SAMPLES;
+        renderer.smooth_voxels = true;
+        renderer.fog_density = 1.0;
+        let smooth_wire = draw(&mut renderer, &mut world);
+        assert!(smooth_wire.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
+        renderer.wireframe = false;
+        renderer.progressive = 1;
+        renderer.smooth_voxels = false;
+        let normal = draw(&mut renderer, &mut world);
+        assert_ne!(wire, normal, "normal view failed to resume");
+        renderer.wireframe = true;
+        let returned = draw(&mut renderer, &mut world);
+        assert!(returned.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
+        if let Ok(path) = std::env::var("VI_WIREFRAME_CAPTURE") { std::fs::write(path, returned).unwrap(); }
+    }
 
     #[test]
     fn height_map_levels_that_break_d3d12_copy_alignment_are_written_per_face() {
@@ -3591,6 +3711,7 @@ mod tests {
         camera.up = Vec3::Y;
         let frame = |renderer: &mut VoxelRenderer, world: &mut World, radius: f32| {
             renderer.raster_near = radius;
+            renderer.wait_for_active_pipelines(&gpu.device);
             renderer.sync(&gpu.device, &gpu.queue, world);
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (size, size), &camera, &scene);
@@ -3608,6 +3729,19 @@ mod tests {
         let full = renderer.near_raster_stats(&gpu.device, &gpu.queue).unwrap();
         assert!(full.faces > 0 && !full.overflow, "{full:?}");
         assert!(differing(&traced, &rasterized) < 0.005, "full build differs from tracing");
+
+        // Exercise a sphere cutting through visible terrain, then one entirely above it.
+        // Region/travel margins must not change the image or leak far raster hits.
+        for radius in [48.0, 8.0] {
+            let bounded = frame(&mut renderer, &mut world, radius);
+            assert!(differing(&traced, &bounded) < 0.005, "radius {radius} differs from tracing");
+        }
+        renderer.ray_cost = true;
+        let outside = frame(&mut renderer, &mut world, 8.0);
+        assert_eq!(outside.chunks_exact(4).filter(|p| p[0] < 20 && p[1] > 60 && p[2] > 80).count(), 0,
+            "terrain outside the near sphere must be traced");
+        renderer.ray_cost = false;
+        frame(&mut renderer, &mut world, 256.0);
 
         // A raised block and a pit, then an incremental update of the touched regions only.
         let basalt = world.materials().require("basalt").unwrap();

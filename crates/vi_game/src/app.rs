@@ -35,6 +35,27 @@ const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const FRAMETIME_HISTORY: usize = 120;
 
+/// Scene diagnostics are independent of the F3 statistics window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DebugView {
+    #[default]
+    Normal,
+    ActiveChunks,
+    Wireframe,
+    RayTraversal,
+}
+
+impl DebugView {
+    fn next(self) -> Self {
+        match self {
+            Self::Normal => Self::ActiveChunks,
+            Self::ActiveChunks => Self::Wireframe,
+            Self::Wireframe => Self::RayTraversal,
+            Self::RayTraversal => Self::Normal,
+        }
+    }
+}
+
 struct KeyboardState {
     held: HashMap<KeyCode, Instant>,
 }
@@ -113,6 +134,7 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let frame_interval = game.graphics.frame_interval();
+    let debug_view = if game.graphics.ray_cost { DebugView::RayTraversal } else { DebugView::Normal };
     let mut app = App {
         game,
         gfx: None,
@@ -124,6 +146,7 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         grabbed: false,
         show_debug: false,
         hardware_monitor: None,
+        debug_view,
         graphics_menu_open: false,
         graphics_close_requested: false,
         restart: false,
@@ -205,6 +228,7 @@ struct App {
     grabbed: bool,
     show_debug: bool,
     hardware_monitor: Option<crate::hardware::HardwareMonitor>,
+    debug_view: DebugView,
     graphics_menu_open: bool,
     graphics_close_requested: bool,
     /// Exit the loop and start a new process (graphics API changed).
@@ -492,6 +516,15 @@ impl App {
                     self.set_grab(false);
                 }
             }
+            KeyCode::F3 if self.keys.contains(&KeyCode::AltLeft) || self.keys.contains(&KeyCode::AltRight) => {
+                self.debug_view = self.debug_view.next();
+                self.game.tools.message = Some(match self.debug_view {
+                    DebugView::Normal => "Debug view: normal",
+                    DebugView::ActiveChunks => "Debug view: active chunks",
+                    DebugView::Wireframe => "Debug view: wireframe (near voxel mesh)",
+                    DebugView::RayTraversal => "Debug view: ray traversal cost",
+                }.into());
+            }
             KeyCode::F3 => {
                 self.show_debug = !self.show_debug;
                 self.hud.hardware = Default::default();
@@ -739,10 +772,11 @@ impl App {
                 label: Some("frame"),
             });
         let camera = self.game.camera();
-        let scene = self.game.scene_params(self.show_debug);
+        let scene = self.game.scene_params(self.debug_view == DebugView::ActiveChunks);
         if let Some(renderer) = gfx.renderer.as_mut() {
             renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
-            if self.show_debug {
+            renderer.wireframe = self.debug_view == DebugView::Wireframe;
+            if self.debug_view == DebugView::ActiveChunks {
                 renderer.set_flagged_chunks(
                     &gfx.gpu.queue,
                     self.game.active_sim_chunks().iter().copied(),
@@ -756,7 +790,7 @@ impl App {
             renderer.render_scale = self.game.graphics.render_scale;
             renderer.progressive = self.game.graphics.progressive;
             renderer.shadows = self.game.graphics.shadows;
-            renderer.ray_cost = self.game.graphics.ray_cost;
+            renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
             renderer.raster_near = self.game.graphics.raster_near as f32;
             renderer.smooth_voxels = self.game.graphics.smooth_voxels;
             renderer.dust = self.game.graphics.dust;

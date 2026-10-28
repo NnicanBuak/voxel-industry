@@ -22,6 +22,7 @@ struct ParticleOut {
     @location(3) @interpolate(flat) material: u32,
     // Cube centre, world voxels.
     @location(4) @interpolate(flat) center: vec3f,
+    @location(5) bary: vec3f,
 };
 
 const QUAD: array<u32, 6> = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
@@ -55,6 +56,7 @@ fn particle_vertex(vi: u32, ii: u32) -> ParticleOut {
     o.uv = vec2f(u, v);
     o.material = fl.material;
     o.center = origin + 0.5;
+    o.bary = triangle_bary(vi);
     return o;
 }
 
@@ -272,4 +274,9 @@ fn fs_smoke(in: SmokeOut) -> @location(0) vec4f {
     // Dust scatters light without a self-shadow ray; lit like ground facing up.
     let color = mat.rgb * lighting(in.center, up, 1.0, 1.0);
     return vec4f(color * alpha, alpha);
+}
+
+@fragment
+fn fs_particle_wire(in: ParticleOut) -> @location(0) vec4f {
+    return triangle_wire_color(in.bary);
 }
