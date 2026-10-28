@@ -33,6 +33,9 @@ const MOUSE_SENSITIVITY: f32 = 0.0022;
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// How often an unfocused window checks on a moon still being generated.
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Keep the simulation responsive while rendering only one background frame per second.
+const BACKGROUND_SIMULATION_INTERVAL: Duration = Duration::from_millis(16);
+const BACKGROUND_RENDER_INTERVAL: Duration = Duration::from_secs(1);
 const FRAMETIME_HISTORY: usize = 120;
 
 /// Scene diagnostics are independent of the F3 statistics window.
@@ -164,6 +167,7 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         last_frame: Instant::now(),
         frame_interval,
         next_frame: Instant::now(),
+        next_background_simulation: Instant::now(),
         focused: true,
         fps_timer: (Instant::now(), 0, 0),
         hud: HudState::new(),
@@ -250,7 +254,9 @@ struct App {
     frame_interval: Option<Duration>,
     /// Deadline of the next capped redraw.
     next_frame: Instant,
-    /// Unfocused windows keep their last image and are not redrawn.
+    /// Next simulation update while the window is unfocused.
+    next_background_simulation: Instant,
+    /// Unfocused windows continue rendering at one frame per second.
     focused: bool,
     /// FPS/TPS window: start time, frames and the game tick count at window start.
     fps_timer: (Instant, u32, u64),
@@ -708,9 +714,6 @@ impl App {
 
     fn frame(&mut self) {
         let Some(gfx) = &mut self.gfx else { return };
-        if !self.focused {
-            return;
-        }
         match gfx.frame_ready() {
             Ok(true) => {}
             Ok(false) => return,
@@ -768,13 +771,15 @@ impl App {
             primary: self.grabbed && !menu_open && self.primary && !self.stand_in,
             secondary: self.grabbed && !menu_open && self.secondary && !self.stand_in,
         };
-        if let Err(error) = self.game.update(dt, &input) {
-            self.error = Some(error);
-            return;
+        if self.focused {
+            if let Err(error) = self.game.update(dt, &input) {
+                self.error = Some(error);
+                return;
+            }
         }
 
         if let Some(audio) = &mut self.audio {
-            let active = !self.game.paused && !self.stand_in && self.handover.is_none();
+            let active = self.focused && !self.game.paused && !self.stand_in && self.handover.is_none();
             let moving = !self.graphics_menu_open && !self.worldgen.open && !menu_open
                 && !self.game.player.noclip
                 && (!self.game.player.grounded || self.game.player.walk_amount > 0.03);
@@ -1042,6 +1047,9 @@ impl ApplicationHandler for App {
                 self.game.cancel_remove();
                 self.mouse_delta = Vec2::ZERO;
                 self.set_grab(false);
+                let now = Instant::now();
+                self.next_background_simulation = now;
+                self.next_frame = now + BACKGROUND_RENDER_INTERVAL;
             }
             WindowEvent::Focused(true) => {
                 self.focused = true;
@@ -1049,6 +1057,7 @@ impl ApplicationHandler for App {
                 self.set_grab(true);
                 // Restart pacing, so the first frame neither waits nor sees the idle gap as dt.
                 self.next_frame = Instant::now();
+                self.next_background_simulation = self.next_frame;
                 self.last_frame = Instant::now();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -1135,20 +1144,42 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
-        let Some(gfx) = &self.gfx else { return };
-        // NOTE: the frame loop also submits simulation ticks, so the world is paused too
-        // while the window is in the background.
-        if !self.focused {
-            // A moon finished while in the background is still swapped in, so it is there on return.
-            self.poll_background();
-            let busy = self.worldgen.generating() || self.handover.is_some();
-            event_loop.set_control_flow(if busy {
-                ControlFlow::WaitUntil(Instant::now() + BACKGROUND_POLL_INTERVAL)
-            } else {
-                ControlFlow::Wait
-            });
+        if self.gfx.is_none() {
             return;
         }
+        if !self.focused {
+            self.poll_background();
+            self.update_autosave();
+            let now = Instant::now();
+            if now >= self.next_background_simulation {
+                if !self.stand_in && self.handover.is_none() {
+                    if let Err(error) = self.game.update(
+                        BACKGROUND_SIMULATION_INTERVAL.as_secs_f32(),
+                        &FrameInput::default(),
+                    ) {
+                        self.error = Some(error);
+                        event_loop.exit();
+                        return;
+                    }
+                }
+                self.next_background_simulation = now + BACKGROUND_SIMULATION_INTERVAL;
+            }
+            if now >= self.next_frame {
+                if let Some(gfx) = &self.gfx {
+                    if gfx.config.width > 0 && gfx.config.height > 0 {
+                        gfx.window.request_redraw();
+                    }
+                }
+                self.next_frame = now + BACKGROUND_RENDER_INTERVAL;
+            }
+            let busy = self.worldgen.generating() || self.handover.is_some();
+            let background_poll = if busy { BACKGROUND_POLL_INTERVAL } else { BACKGROUND_RENDER_INTERVAL };
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                self.next_background_simulation.min(self.next_frame).min(now + background_poll),
+            ));
+            return;
+        }
+        let Some(gfx) = &self.gfx else { return };
         match gfx.frame_ready() {
             Ok(true) => {}
             Ok(false) => {
