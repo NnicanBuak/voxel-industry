@@ -306,6 +306,8 @@ pub struct Game {
     debug_ship_pending: Option<f64>,
     /// The rocket is to launch on the next worker tick (debug key).
     debug_send_rocket: bool,
+    /// Grant all upgrades and unlock buildings on the next simulation tick (debug key).
+    debug_grant_progression_pending: bool,
     reward_toggles_pending: Vec<usize>,
     reward_pickups_pending: Vec<u64>,
     pub rocket_menu_open: bool,
@@ -378,6 +380,7 @@ impl Game {
             background_grains: 0,
             debug_ship_pending: None,
             debug_send_rocket: false,
+            debug_grant_progression_pending: false,
             reward_toggles_pending: Vec::new(),
             reward_pickups_pending: Vec::new(),
             rocket_menu_open: false,
@@ -524,6 +527,7 @@ impl Game {
                     paused: self.paused,
                     ship_fraction: self.debug_ship_pending.take(),
                     send_rocket: std::mem::take(&mut self.debug_send_rocket),
+                    grant_progression: std::mem::take(&mut self.debug_grant_progression_pending),
                     reward_toggles: std::mem::take(&mut self.reward_toggles_pending),
                     reward_pickups: std::mem::take(&mut self.reward_pickups_pending),
                     budget: self.sim_budget,
@@ -639,6 +643,10 @@ impl Game {
     /// itself (gravity sources, cargo mass, rotation).
     pub fn tick(&mut self, tool_input: ToolInput) {
         self.tick_count += 1;
+        if std::mem::take(&mut self.debug_grant_progression_pending) {
+            self.machines.grant_all_upgrades_and_buildings();
+            self.tools.message = Some("Test: all upgrades granted and buildings unlocked".into());
+        }
         for index in self.reward_toggles_pending.drain(..) { self.machines.toggle_reward(index); }
         for id in self.reward_pickups_pending.drain(..) { self.machines.collect_reward(id, self.player.eye(&self.world), self.player.view_dir(&self.world)); }
         let eye = self.player.eye(&self.world);
@@ -735,14 +743,7 @@ impl Game {
 
     /// Debug shortcut: grants every equipment upgrade at level IV and unlocks every building.
     pub fn debug_grant_all_upgrades_and_buildings(&mut self) {
-        self.machines.grant_all_upgrades_and_buildings();
-        let progression = self.machines.progression().clone();
-        self.tools.sync_campaign(
-            self.machines.campaign().clone(), progression.tool_strength,
-            progression.backpack_capacity_voxels, progression.shovel_capacity_voxels,
-            progression.dynamite_energy,
-        );
-        self.tools.message = Some("Test: all upgrades granted and buildings unlocked".into());
+        self.debug_grant_progression_pending = true;
     }
 
     pub fn queue_reward_toggle(&mut self, index: usize) {
@@ -994,6 +995,27 @@ impl Game {
             }
         }
         self.tool_palette.append_meteors(&mut objects, &self.meteors.active);
+        objects
+    }
+
+    /// Current first-person suit and held-tool geometry used to keep screen-space VFX behind them.
+    pub fn suction_occluders(&self) -> Vec<ObjectInstance> {
+        let mut objects = Vec::with_capacity(32);
+        if self.camera_override.is_none() {
+            let mut held = self.held_tool(self.tools.swing_phase(0.0));
+            held.visual_swing = Some(self.hand_swing);
+            let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held), backpack: self.tools.backpack_level() };
+            if self.graphics.player_model_visible {
+                self.player_model.append(&mut objects, &self.player, &self.world, pose);
+            } else {
+                let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
+                self.tool_palette.append_held(&mut objects, hand, held);
+            }
+        } else {
+            for &(basis, held) in &self.showcase {
+                self.tool_palette.append_held(&mut objects, basis, held);
+            }
+        }
         objects
     }
 

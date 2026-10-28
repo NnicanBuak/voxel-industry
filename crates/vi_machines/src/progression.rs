@@ -214,10 +214,13 @@ impl CampaignProgress {
         self.offers.clear();
         // A card may continue a branch drawn earlier in this offer, but never open a branch that
         // only an earlier card would unlock: each card must be usable when picked alone.
-        let open: Vec<u8> = self.next_rewards().iter().map(|reward| reward.branch()).collect();
+        // Keep the exact rewards available at the start of this offer. Branch IDs group
+        // sequential unlocks (shovel/vacuum and hammer/drill), so filtering by branch alone
+        // could put the next tool in the same offer as the previous tool's level IV card.
+        let open = self.next_rewards();
         for slot in 0..3 {
             let mut candidates: Vec<_> = preview.next_rewards().into_iter()
-                .filter(|reward| matches!(reward, Reward::Building(_)) || open.contains(&reward.branch()))
+                .filter(|reward| matches!(reward, Reward::Building(_)) || open.contains(reward))
                 // Two cards of one upgrade branch read as successive levels; buildings must stay
                 // in order, so one building card per offer.
                 .filter(|reward| branch_counts[reward.branch() as usize] < if matches!(reward, Reward::Building(_)) { 1 } else { 2 })

@@ -482,6 +482,13 @@ impl Toolbelt {
         self.selected.filter(|m| self.backpack.contains_key(m)).or_else(|| self.backpack.keys().next().copied())
     }
 
+    /// Selects a resource in the backpack interface for the next pour.
+    pub fn select_material(&mut self, material: MaterialId) {
+        if self.backpack.contains_key(&material) {
+            self.selected = Some(material);
+        }
+    }
+
     /// Alt + wheel: moves the pour selection by `steps` through the backpack's resources.
     pub fn cycle_resource(&mut self, steps: i32) {
         let n = self.backpack.len() as i32;

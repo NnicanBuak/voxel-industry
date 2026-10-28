@@ -988,6 +988,9 @@ impl App {
             if let Some(tool) = actions.select_tool {
                 self.game.tools.select(tool);
             }
+            if let Some(material) = actions.select_resource {
+                self.game.tools.select_material(material);
+            }
 
         }
         if close_graphics || self.graphics_close_requested {

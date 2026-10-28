@@ -38,6 +38,8 @@ pub struct HudState {
 #[derive(Default)]
 pub struct HudActions {
     pub select_tool: Option<Tool>,
+    /// Resource selected in the backpack panel for pouring.
+    pub select_resource: Option<MaterialId>,
     /// Reward card indices toggled by the player.
     pub reward_toggles: Vec<usize>,
     /// Close the contextual rocket menu.
@@ -96,6 +98,45 @@ fn cargo_list(
         });
     }
     total
+}
+
+fn backpack_panel(ctx: &egui::Context, game: &Game, materials: &MaterialRegistry, actions: &mut HudActions) {
+    if game.tools.backpack_level() == 0 && game.tools.backpack.is_empty() {
+        return;
+    }
+    egui::Window::new("backpack")
+        .title_bar(false)
+        .resizable(false)
+        .anchor(Align2::LEFT_TOP, [10.0, 10.0])
+        .default_width(280.0)
+        .show(ctx, |ui| {
+            let heading = if game.tools.backpack_level() == 0 {
+                "Vacuum cargo".to_string()
+            } else {
+                let level = game.tools.backpack_level() as usize - 1;
+                format!("Backpack {}", ["I", "II", "III", "IV"][level])
+            };
+            ui.label(RichText::new(heading).strong());
+            ui.label(RichText::new("Select a resource to pour · Alt+wheel also works").weak());
+            if game.tools.backpack.is_empty() {
+                ui.label(RichText::new("empty").weak());
+            }
+            for (&id, &amount) in &game.tools.backpack {
+                let material = materials.get(id);
+                let selected = game.tools.selected_material() == Some(id);
+                ui.horizontal(|ui| {
+                    swatch(ui, material.color);
+                    if ui.selectable_label(selected, format!("{} ×{amount}", material.display_name)).clicked() {
+                        actions.select_resource = Some(id);
+                    }
+                });
+                ui.add(
+                    egui::ProgressBar::new(amount as f32 / game.tools.backpack_capacity().max(1) as f32)
+                        .desired_width(240.0)
+                        .fill(egui::Rgba::from_rgb(material.color[0], material.color[1], material.color[2]).into()),
+                );
+            }
+        });
 }
 
 /// Gravity, mass and spin of the moon; gets loud as the moon dies.
@@ -937,6 +978,8 @@ pub fn draw(
             });
     }
 
+    backpack_panel(ctx, game, &materials, &mut actions);
+
     egui::Window::new("cargo")
         .title_bar(false)
         .resizable(false)
@@ -949,19 +992,6 @@ pub fn draw(
                     .size(18.0),
             );
             ui.separator();
-            if game.tools.backpack_level() > 0 {
-                ui.label(format!(
-                    "Backpack {} · up to {} units of each resource",
-                    ["I", "II", "III", "IV"][game.tools.backpack_level().clamp(1, 4) as usize - 1],
-                    game.tools.backpack_capacity()
-                ));
-            }
-            cargo_list(
-                ui,
-                &materials,
-                &game.tools.backpack,
-                if game.tools.pours() { game.tools.selected_material() } else { None },
-            );
             if let Some(rocket) = game.machines.rocket() {
                 ui.separator();
                 rocket_panel(ui, &rocket, &materials);

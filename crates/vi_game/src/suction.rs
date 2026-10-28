@@ -55,6 +55,14 @@ struct VisualState {
     last_time: Option<f64>,
 }
 
+#[derive(Clone, Copy)]
+struct ScreenOccluder {
+    center: Pos2,
+    depth_m: f32,
+    radius_m: f32,
+    radius_px: f32,
+}
+
 impl Funnel {
     pub fn new(mouth: Vec3, axis: Vec3, near_radius: f32, length: f32, far_radius: f32) -> Self {
         let mut settings = Settings::default();
@@ -127,6 +135,10 @@ impl Funnel {
 }
 
 fn alpha_byte(value: f32) -> u8 { (value.clamp(0.0, 1.0) * 255.0) as u8 }
+fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
+    let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
 /// Draws every intake ribbon as one translucent mesh. The three cross-ribbon samples provide
 /// feathered edges; the longitudinal profile fades both ends and varies smoothly per strand.
@@ -161,6 +173,15 @@ pub fn draw(ctx: &egui::Context, game: &crate::game::Game) {
     let camera = game.camera();
     let view = camera.forward.normalize_or(Vec3::Z);
     let screen = ctx.screen_rect();
+    let pixels_per_radian = screen.height() / (2.0 * (camera.fov_y * 0.5).tan());
+    let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
+    let occluders: Vec<_> = game.suction_occluders().into_iter().filter_map(|object| {
+        let center = Vec3::from_array(object.center);
+        let (center_screen, depth_m) = crate::hud::project(ctx, &camera, center)?;
+        let radius_m = Vec3::from_array(object.half_extents).length() * voxel_m;
+        Some(ScreenOccluder { center: center_screen, depth_m, radius_m,
+            radius_px: (radius_m / depth_m.max(0.05) * pixels_per_radian * 1.45 + 2.0).max(1.0) })
+    }).collect();
     let mut mesh = Mesh::default();
     for (funnel_index, funnel) in funnels.iter().enumerate() {
         let mut axis_visible = [true; AXIS_SAMPLES];
@@ -177,15 +198,20 @@ pub fn draw(ctx: &egui::Context, game: &crate::game::Game) {
         for strand in 0..count {
             let seed = (strand as f32 + funnel_index as f32 * 31.0) * 12.9898;
             let phase = (seed.sin() * 43_758.547).fract().abs() * std::f32::consts::TAU;
-            let start_phase = (game.time * funnel.settings.speed + phase * funnel.length)
-                .rem_euclid(funnel.length.max(1.0));
-            let start = (funnel.length * (0.46 + ((seed * 1.71).cos().abs() * 0.54)) - start_phase)
-                .rem_euclid(funnel.length.max(1.0));
+            let cycle = (game.time * funnel.settings.speed / funnel.length.max(1.0)
+                + phase / std::f32::consts::TAU).rem_euclid(1.0);
+            let travel = cycle * funnel.length;
+            let start = (funnel.length * (0.68 + (seed * 1.71).cos() * 0.16) - travel)
+                .clamp(0.1, funnel.length);
+            let life_fade = smoothstep(0.0, 0.12, cycle) * (1.0 - smoothstep(0.78, 1.0, cycle));
             let end_fraction = 0.05 + (seed * 2.31).sin().abs() * 0.28;
             let strand_len = start * (0.42 + (seed * 0.91).sin().abs() * 0.58);
             let base_width = 0.09 + (seed * 1.37).cos().abs() * 0.13;
-            let swirl = funnel.settings.swirl_strength * (0.18 + (seed * 0.73).sin().abs() * 0.95);
+            let mode = (game.time / 7.0 + strand as f32 * 0.19).rem_euclid(1.0);
+            let spiral_mix = smoothstep(0.08, 0.30, mode) * (1.0 - smoothstep(0.62, 0.88, mode));
+            let swirl = funnel.settings.swirl_strength * (0.18 + (seed * 0.73).sin().abs() * 0.95) * spiral_mix;
             let first = mesh.vertices.len() as u32;
+            let mut protected_samples = [false; 25];
             for segment in 0..=segments {
                 let u = segment as f32 / segments as f32;
                 let s = (start - strand_len * u).max(0.04).min(funnel.length);
@@ -194,7 +220,7 @@ pub fn draw(ctx: &egui::Context, game: &crate::game::Game) {
                 let tangent = funnel.tangent(s);
                 let mut right = tangent.cross(view).normalize_or(tangent.any_orthonormal_vector());
                 let up = tangent.cross(right).normalize_or(Vec3::Y);
-                let angle = phase + swirl * (1.0 - s / funnel.length) * 4.8
+                let angle = phase + swirl * (1.0 - s / funnel.length) * 7.0
                     + game.time * (0.18 + funnel.settings.speed * 0.025)
                     + (game.time * (1.1 + swirl) + phase).sin() * 0.22;
                 let radial = right * angle.cos() + up * angle.sin();
@@ -218,7 +244,7 @@ pub fn draw(ctx: &egui::Context, game: &crate::game::Game) {
                 center += (right * (angle + wobble).cos() + up * (angle + wobble).sin())
                     * radius * 0.08 * swirl;
                 let taper = (std::f32::consts::PI * u).sin().max(0.0).powf(0.7);
-                let opacity = taper * (0.42 + (seed * 0.61).sin().abs() * 0.38)
+                let opacity = taper * life_fade * (0.42 + (seed * 0.61).sin().abs() * 0.38)
                     * (0.82 + 0.18 * (u * 8.0 + phase).sin());
                 let width = base_width * taper * (1.0 + wobble * 0.18);
                 // Camera-facing ribbon cross section, with transparent feathered edges.
@@ -226,12 +252,20 @@ pub fn draw(ctx: &egui::Context, game: &crate::game::Game) {
                 let projected_center = crate::hud::project(ctx, &camera, center);
                 let projected_left = crate::hud::project(ctx, &camera, center - right * width);
                 let projected_right = crate::hud::project(ctx, &camera, center + right * width);
+                let center_depth = projected_center.map_or(f32::INFINITY, |(_, depth)| depth);
                 let middle = projected_center.map_or(Pos2::ZERO, |v| v.0);
                 let left = projected_left.map_or(middle, |v| v.0);
                 let right = projected_right.map_or(middle, |v| v.0);
                 let tint = (200.0 + (seed * 0.41).sin().abs() * 55.0) as u8;
+                let mut sample_covered = false;
                 for (point, edge) in [(left, 0.0), (middle, 1.0), (right, 0.0)] {
-                    let visible = axis_visible[axis_index] && projected_center.is_some() && point.x >= screen.left() - 4.0
+                    let covered_by_player_or_tool = occluders.iter().any(|obstacle| {
+                        let delta = point - obstacle.center;
+                        obstacle.depth_m - obstacle.radius_m < center_depth
+                            && delta.length_sq() <= obstacle.radius_px * obstacle.radius_px
+                    });
+                    sample_covered |= covered_by_player_or_tool;
+                    let visible = axis_visible[axis_index] && !covered_by_player_or_tool && projected_center.is_some() && point.x >= screen.left() - 4.0
                         && point.x <= screen.right() + 4.0 && point.y >= screen.top() - 4.0
                         && point.y <= screen.bottom() + 4.0;
                     mesh.vertices.push(egui::epaint::Vertex {
@@ -241,8 +275,10 @@ pub fn draw(ctx: &egui::Context, game: &crate::game::Game) {
                             alpha_byte(if visible { opacity * edge } else { 0.0 })),
                     });
                 }
+                protected_samples[segment] = sample_covered;
             }
             for segment in 0..segments as u32 {
+                if protected_samples[segment as usize] || protected_samples[segment as usize + 1] { continue; }
                 let a = first + segment * 3;
                 let b = a + 3;
                 mesh.add_triangle(a, a + 1, b + 1);

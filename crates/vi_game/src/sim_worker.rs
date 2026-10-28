@@ -55,6 +55,8 @@ pub struct TickRequest {
     pub ship_fraction: Option<f64>,
     /// Launch the rocket now (debug key).
     pub send_rocket: bool,
+    /// Grant every upgrade and unlock every building (debug key).
+    pub grant_progression: bool,
     /// Reward cards selected by the player since the previous simulation tick.
     pub reward_toggles: Vec<usize>,
     pub reward_pickups: Vec<u64>,
@@ -120,6 +122,10 @@ impl SimWorker {
                     let started = Instant::now();
                     tools.copy_controls_from(&request.controls);
                     tools.message = None;
+                    if request.grant_progression {
+                        machines.grant_all_upgrades_and_buildings();
+                        tools.message = Some("Test: all upgrades granted and buildings unlocked".into());
+                    }
                     for &index in &request.reward_toggles { machines.toggle_reward(index); }
                     for &id in &request.reward_pickups { machines.collect_reward(id, request.eye, request.look); }
                     let progression = machines.progression().clone();
@@ -311,6 +317,7 @@ mod tests {
             paused,
             ship_fraction: None,
             send_rocket: false,
+            grant_progression: false,
             reward_toggles: Vec::new(),
             reward_pickups: Vec::new(),
             budget: None,
