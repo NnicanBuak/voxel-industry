@@ -456,6 +456,9 @@ fn visible_objects(
 /// GPU time spent in each pass of the last measured frame, milliseconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassTimes {
+    pub cache: f32,
+    pub gi: f32,
+    pub smooth: f32,
     pub clipmaps: f32,
     pub world: f32,
     pub objects: f32,
@@ -633,6 +636,8 @@ struct ScenePipelines {
 /// buildings rasterized on top with depth testing, and a composite pass that tone maps and
 /// adds display-space effects into the output view.
 pub struct VoxelRenderer {
+    cached_renderer: Option<crate::cached::CachedRenderer>,
+    pub gi: bool,
     clipmaps: Clipmaps,
     /// Blurred occupancy near the camera for `smooth_voxels`; idle while that mode is off.
     smooth_volume: SmoothVolume,
@@ -1229,6 +1234,7 @@ impl VoxelRenderer {
             renderer_startup.elapsed().as_secs_f32()
         );
         Self {
+            cached_renderer: None, gi: false,
             clipmaps,
             smooth_volume,
             sky_pipeline,
@@ -1504,6 +1510,15 @@ impl VoxelRenderer {
     /// Builds pipelines for selected optional modes off the render thread. The base world
     /// pipeline remains active until the selected mode is ready.
     pub fn prepare_active_pipelines(&mut self, device: &wgpu::Device) {
+        // User-facing progressive modes now use the intersection cache. Keep legacy
+        // pipeline code isolated for old captures, never prepare it for live rendering.
+        let mode = self.progressive;
+        self.progressive = 1;
+        self.prepare_standard_pipelines(device);
+        self.progressive = mode;
+    }
+
+    fn prepare_standard_pipelines(&mut self, device: &wgpu::Device) {
         if !self.world_visible || self.pending_mode_pipelines.is_some() {
             return;
         }
@@ -2217,6 +2232,8 @@ impl VoxelRenderer {
         self.objects_dirty = false;
     }
 
+    pub fn cache_stats(&self) -> crate::CacheStats { self.cached_renderer.as_ref().map_or(crate::CacheStats::default(),|c|c.stats) }
+
     pub fn upload_stats(&self) -> UploadStats {
         let mut stats = self.gpu_world.stats;
         stats.gpu_bytes += (self.terrain[2] as u64).pow(2) * 6 * 4
@@ -2315,29 +2332,24 @@ impl VoxelRenderer {
             }
             None => ([0.0; 4], [[0.0; 4]; 3]),
         };
-        let progressive_ready = match self.progressive {
-            PROGRESSIVE_SAMPLES if self.samples_split_lighting => self.split_lighting_ready(),
-            PROGRESSIVE_SAMPLES => self.world_samples_pipeline.is_some()
-                && self.sample_scene.is_some()
-                && (!self.smooth_voxels || self.smooth_fast_pipeline.is_some())
-                && self.world_samples_merge_pipeline.is_some()
-                && self.world_fill_pipeline.is_some()
-                && self.samples_pipeline_smooth == Some(self.smooth_voxels),
-            2 | 4 => self.world_progressive_pipeline.is_some()
-                && self.world_merge_pipeline.is_some()
-                && self.world_fill_pipeline.is_some()
-                && self.progressive_pipeline_smooth == Some(self.smooth_voxels),
-            _ => true,
-        };
-        let progressive = if !self.wireframe && progressive_ready { self.progressive } else { 1 };
+        let wants_cache = (self.progressive != 1 || self.gi) && !self.wireframe && !self.ray_cost && self.world_visible;
+        if wants_cache && crate::cached::CachedRenderer::supported(device, internal) {
+            if self.cached_renderer.as_ref().is_none_or(|c| c.size()!=internal) {
+                self.cached_renderer=Some(crate::cached::CachedRenderer::new(device,internal,&self.layout,&self.near_raster.hybrid_layout,self.pipeline_cache.clone()));
+            }
+            if let Some(c)=&mut self.cached_renderer {c.poll(device,queue.get_timestamp_period());}
+        } else { self.cached_renderer=None; }
+        let cache_active=wants_cache && self.cached_renderer.as_ref().is_some_and(|c|c.ready())
+            && (!self.smooth_voxels || self.smooth_volume.pipeline_ready());
+        let progressive = 1;
         let split = progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting;
-        let smooth_active = self.smooth_voxels && match progressive {
+        let smooth_active = !self.wireframe && self.smooth_voxels && (cache_active || match progressive {
             // Readiness above already required the matching surface variant.
             PROGRESSIVE_SAMPLES if split => true,
             PROGRESSIVE_SAMPLES => self.samples_pipeline_smooth == Some(true),
             2 | 4 => self.progressive_pipeline_smooth == Some(true),
             _ => self.smooth_world_pipeline.is_some(),
-        };
+        });
         let accumulate = progressive == PROGRESSIVE_SAMPLES && !split;
         if (accumulate || split) && !self.ray_cost && (self.sample_object_reference.len() != self.objects.len()
             || self.sample_object_reference.iter().zip(&self.objects).any(|(a, b)| {
@@ -2389,8 +2401,16 @@ impl VoxelRenderer {
             Vec::new()
         };
         let changed = std::mem::take(&mut self.gpu_world.changed_regions);
-        // The face set is built for the configured radius, so resolution changes do not
-        // rebuild it; hits stop where a pixel spans a voxel, as traced rays do.
+        if cache_active {
+            let mut invalidations=edits.clone();
+            invalidations.extend(changed.iter().map(|&r|(r,u64::MAX)));
+            let rects=self::edit_rects(&invalidations,self.gpu_world.dims(),camera.position,view_proj,internal);
+            self.cached_renderer.as_mut().unwrap().prepare(device,queue,*camera,self.smooth_voxels,
+                self.progressive!=1,self.gi,&rects,self.world_revision,lighting.to_array(),self.timer.is_some());
+        }
+
+        // Build only the usable near radius: hits stop where a pixel spans a voxel,
+        // as traced rays do. Region/travel margins are clipped in the raster shader.
         let raster_ready = self.raster_pipeline.is_some() && self.world_hybrid_pipeline.is_some() && self.near_raster.pipeline_ready();
         let raster = if self.wireframe {
             let terrain = (self.terrain[0], self.terrain[1]);
@@ -2542,7 +2562,12 @@ impl VoxelRenderer {
             pass.set_bind_group(1, &self.near_raster.geometry_group, &[]);
             pass.draw_indirect(&self.near_raster.alloc, 0);
         }
-        if self.world_visible && split {
+        if cache_active {
+            self.cached_renderer.as_ref().unwrap().encode_prepare(encoder,&self.bind_group,&targets.hybrid_group,
+                timer.map(|t|t.compute_writes(6)));
+            let mut pass=scene_pass(encoder,targets,timer,"cached voxel geometry",true,0);
+            self.cached_renderer.as_ref().unwrap().draw(&mut pass,&self.bind_group,&targets.hybrid_group);
+        } else if self.world_visible && split {
             self.encode_split_lighting(encoder, targets, timer);
         } else if self.world_visible && accumulate {
             if seed_samples {
@@ -2759,6 +2784,10 @@ impl VoxelRenderer {
                 pass.draw(0..3, 0..1);
             }
         }
+        if cache_active && self.gi {
+            self.cached_renderer.as_ref().unwrap().draw_gi(encoder,&targets.hdr,&self.bind_group,&targets.hybrid_group,
+                timer.and_then(|t|t.writes(9)));
+        }
         // The ray cost view shows primary rays only; rasterized boxes would cover them.
         if self.world_visible && !self.ray_cost && !accumulate && !split {
             let mut pass = scene_pass(encoder, targets, timer, "objects", false, 1);
@@ -2836,6 +2865,11 @@ impl VoxelRenderer {
                 self.sample_budget.record(encoder, &t.resolve, sample_count, seed_samples);
             }
         }
+        if cache_active {
+            let c=self.cached_renderer.as_mut().unwrap();
+            c.stats.clipmap_texels=self.clipmaps.updated_texels();
+            c.finish(encoder,self.timer.as_ref().map(|t|&t.resolve));
+        }
         if split {
             if let Some(lighting) = &mut self.sample_lighting { lighting.finish(); }
             self.sample_budget.stats.rays = sample_count;
@@ -2855,6 +2889,7 @@ impl VoxelRenderer {
         self.particle_count
     }
 
+    #[cfg(test)]
     fn split_lighting_ready(&self) -> bool {
         self.cached_traces[self.smooth_voxels as usize].geometry.is_some()
             && self.geometry_scene.is_some()
@@ -2947,11 +2982,10 @@ impl VoxelRenderer {
         let ms = |i: usize| ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f32 * t.period / 1e6;
         Some(PassTimes {
             clipmaps: ms(3),
-            world: ms(0) + if self.progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting && self.split_lighting_ready() {
-                ms(6) + ms(9) + ms(7)
-            } else if self.progressive == PROGRESSIVE_SAMPLES && self.samples_pipeline_smooth == Some(self.smooth_voxels) {
-                ms(6) + ms(7) + if self.last_samples_seeded { ms(9) + ms(10) } else { 0.0 }
-            } else { 0.0 },
+            world: ms(0),
+            cache: ms(6),
+            gi: ms(9),
+            smooth: ms(8),
             objects: ms(1),
             composite: ms(2),
             raster: ms(4),
@@ -2965,18 +2999,10 @@ impl VoxelRenderer {
     }
 
     pub fn preparing(&self) -> bool {
-        self.pending_scene_pipelines.is_some() || (self.dust && self.smoke_pipeline.is_none()) || match self.progressive {
-            PROGRESSIVE_SAMPLES if self.samples_split_lighting => !self.split_lighting_ready(),
-            PROGRESSIVE_SAMPLES => self.samples_pipeline_smooth != Some(self.smooth_voxels)
-                || self.sample_scene.is_none()
-                || (self.smooth_voxels && self.smooth_fast_pipeline.is_none())
-                || self.world_samples_pipeline.is_none() || self.world_samples_merge_pipeline.is_none()
-                || self.world_fill_pipeline.is_none(),
-            2 | 4 => self.progressive_pipeline_smooth != Some(self.smooth_voxels)
-                || self.world_progressive_pipeline.is_none() || self.world_fill_pipeline.is_none(),
-            _ if self.smooth_voxels => self.smooth_world_pipeline.is_none(),
-            _ => self.full_world_pipeline.is_none(),
-        }
+        self.pending_scene_pipelines.is_some() || (self.dust && self.smoke_pipeline.is_none())
+            || self.pending_mode_pipelines.is_some()
+            || self.cached_renderer.as_ref().is_some_and(|c|c.preparing())
+            || if self.smooth_voxels {self.smooth_world_pipeline.is_none()} else {self.full_world_pipeline.is_none()}
     }
 
     /// Rebuilds the near faces on the next frame, e.g. to time the mesh build.

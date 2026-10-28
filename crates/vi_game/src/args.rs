@@ -63,6 +63,7 @@ pub struct Args {
     pub vsync: Option<bool>,
     /// Progressive world tracing block edge: 1 (off), 2 or 4.
     pub progressive: Option<u32>,
+    pub gi: Option<bool>,
     /// Render the ray cost debug view.
     pub ray_cost: bool,
     /// Sun shadow quality override.
@@ -76,7 +77,7 @@ pub struct Args {
     pub fog_density: Option<f32>,
 }
 
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--progressive 0|1|2|4] [--ray-cost] [--shadows hard|off] [--raster-near VOXELS (0 = off)] [--smooth] [--dust|--no-dust] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--shadows hard|off] [--raster-near VOXELS (0 = off)] [--smooth] [--dust|--no-dust] [--fog-density 0..1]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -113,6 +114,7 @@ impl Args {
             fps_limit: None,
             vsync: None,
             progressive: None,
+            gi: None,
             ray_cost: false,
             shadows: None,
             raster_near: None,
@@ -164,6 +166,12 @@ impl Args {
                 "--fps-limit" => args.fps_limit = Some(value()?.parse()?),
                 "--vsync" => args.vsync = Some(true),
                 "--no-vsync" => args.vsync = Some(false),
+                "--gi" => args.gi = Some(true),
+                "--no-gi" => args.gi = Some(false),
+                "--render-mode" => args.progressive = Some(match value()?.as_str() {
+                    "standard" => 1, "cached" => 2,
+                    other => bail!("unknown render mode '{other}': standard or cached"),
+                }),
                 "--progressive" => {
                     let block = value()?.parse()?;
                     if ![0, 1, 2, 4].contains(&block) {

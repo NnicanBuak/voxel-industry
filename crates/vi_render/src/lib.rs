@@ -2,6 +2,8 @@
 
 mod gpu;
 mod clipmaps;
+mod cached;
+pub use cached::CacheStats;
 mod near_raster;
 mod renderer;
 mod sample_budget;

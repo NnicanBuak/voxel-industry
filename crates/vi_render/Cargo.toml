@@ -16,3 +16,6 @@ anyhow.workspace = true
 log.workspace = true
 pollster.workspace = true
 rayon.workspace = true
+
+[build-dependencies]
+naga = { version = "25.0", features = ["wgsl-in"] }

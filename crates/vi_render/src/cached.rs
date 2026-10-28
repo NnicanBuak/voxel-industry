@@ -1,0 +1,634 @@
+//! Full-resolution intersection reuse. GPU coverage and four-frame deadlines override budgets.
+use crate::{wgpu, Camera, ShaderCache};
+use bytemuck::{Pod, Zeroable};
+use std::sync::mpsc::{self, Receiver};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CacheStats {
+    pub primary_rays: u32,
+    pub reused: u32,
+    pub pixels: u32,
+    pub coverage: u32,
+    pub max_age: u32,
+    pub geometry_ms: f32,
+    pub gi_ms: f32,
+    pub gi_rays: u32,
+    pub clipmap_texels: u32,
+    pub gi_age: u32,
+    pub timestamps: bool,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Params {
+    size: [u32; 4],
+    state: [u32; 4],
+    camera: [f32; 4],
+    budget: [f32; 4],
+}
+struct Pipelines {
+    compute: Vec<wgpu::ComputePipeline>,
+    render: wgpu::RenderPipeline,
+}
+struct Gi {
+    groups: [wgpu::BindGroup; 2],
+    pipeline: Option<wgpu::RenderPipeline>,
+    pending: Option<Receiver<wgpu::RenderPipeline>>,
+    empty: wgpu::BindGroup,
+}
+struct Readback {
+    buffer: wgpu::Buffer,
+    pending: Option<Receiver<Result<(), wgpu::BufferAsyncError>>>,
+    recorded: bool,
+}
+
+pub(crate) struct CachedRenderer {
+    size: (u32, u32),
+    groups: [wgpu::BindGroup; 2],
+    params: wgpu::Buffer,
+    dirty: wgpu::Buffer,
+    work: wgpu::Buffer,
+    _hits: [wgpu::Buffer; 2],
+    layout: wgpu::BindGroupLayout,
+    scene_layout: wgpu::BindGroupLayout,
+    source: String,
+    pipelines: Option<Pipelines>,
+    pending: Option<Receiver<Pipelines>>,
+    gi: Option<Gi>,
+    readbacks: Vec<Readback>,
+    previous: Option<Camera>,
+    smooth: bool,
+    frame: u32,
+    index: usize,
+    enabled: bool,
+    refresh: f32,
+    gi_fraction: f32,
+    old_light: Option<[f32; 4]>,
+    revision: u32,
+    pub stats: CacheStats,
+}
+
+impl CachedRenderer {
+    pub fn supported(device: &wgpu::Device, size: (u32, u32)) -> bool {
+        u64::from(size.0) * u64::from(size.1) * 48
+            <= device.limits().max_storage_buffer_binding_size as u64
+            && device.limits().max_storage_buffers_per_shader_stage >= 15
+    }
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+    pub fn new(
+        device: &wgpu::Device,
+        size: (u32, u32),
+        scene: &wgpu::BindGroupLayout,
+        hybrid: &wgpu::BindGroupLayout,
+        cache: Option<std::sync::Arc<ShaderCache>>,
+    ) -> Self {
+        let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cached intersections"),
+            entries: &[
+                storage(0, true),
+                storage(1, false),
+                storage(2, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                storage(4, true),
+            ],
+        });
+        let buffer = |label, size| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let pixels = u64::from(size.0) * u64::from(size.1);
+        let hits = std::array::from_fn(|_| buffer("persistent voxel hits", pixels * 48));
+        let work = buffer("cached depth arbitration and counters", 64 + pixels * 8);
+        let dirty = buffer(
+            "dirty screen tiles",
+            u64::from(size.0.div_ceil(8) * size.1.div_ceil(8)) * 4,
+        );
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cache frame parameters"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let groups = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("cache ping pong"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: hits[1 - i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: hits[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: work.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: dirty.as_entire_binding(),
+                    },
+                ],
+            })
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cached voxel pipeline"),
+            bind_group_layouts: &[scene, hybrid, &layout],
+            push_constant_ranges: &[],
+        });
+        let source = format!(
+            "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}\n{}\n{}",
+            vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
+            include_str!("shaders/common.wgsl"),
+            include_str!("shaders/raster.wgsl"),
+            include_str!("shaders/world.wgsl")
+                .replace("// @smooth-voxel-dispatch", "smoothed = smooth_voxels();"),
+            include_str!("shaders/cached.wgsl")
+        );
+        let (tx, rx) = mpsc::channel();
+        let d = device.clone();
+        let l = pipeline_layout.clone();
+        let s = source.clone();
+        let _ = crate::spawn_pipeline("cached-geometry-pipelines", move || {
+            let m = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("cached geometry"),
+                source: wgpu::ShaderSource::Wgsl(s.into()),
+            });
+            let compute = [
+                "cache_clear",
+                "cache_depth",
+                "cache_owner",
+                "cache_coverage",
+                "cache_classify",
+            ]
+            .map(|entry| {
+                d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&l),
+                    module: &m,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: cache.as_ref().map(|c| &c.pipeline),
+                })
+            })
+            .to_vec();
+            let render = render_pipeline(
+                &d,
+                &l,
+                &m,
+                "fs_cached",
+                false,
+                cache.as_ref().map(|c| &c.pipeline),
+            );
+            let _ = tx.send(Pipelines { compute, render });
+        });
+        let readbacks = (0..3)
+            .map(|_| Readback {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("cache asynchronous statistics"),
+                    size: 240,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+                pending: None,
+                recorded: false,
+            })
+            .collect();
+        Self {
+            size,
+            groups,
+            params,
+            dirty,
+            work,
+            _hits: hits,
+            layout,
+            scene_layout: scene.clone(),
+            source,
+            pipelines: None,
+            pending: Some(rx),
+            gi: None,
+            readbacks,
+            previous: None,
+            smooth: false,
+            frame: 0,
+            index: 0,
+            enabled: false,
+            refresh: 0.0,
+            gi_fraction: 1.0 / 16.0,
+            old_light: None,
+            revision: 0,
+            stats: CacheStats::default(),
+        }
+    }
+    pub fn poll(&mut self, device: &wgpu::Device, period: f32) {
+        if let Some(Ok(p)) = self.pending.as_ref().map(|r| r.try_recv()) {
+            self.pipelines = Some(p);
+            self.pending = None;
+        }
+        if let Some(gi) = &mut self.gi {
+            if let Some(Ok(p)) = gi.pending.as_ref().map(|r| r.try_recv()) {
+                gi.pipeline = Some(p);
+                gi.pending = None;
+            }
+        }
+        let _ = device.poll(wgpu::PollType::Poll);
+        for slot in &mut self.readbacks {
+            if slot.recorded {
+                let (tx, rx) = mpsc::channel();
+                slot.buffer
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |r| {
+                        let _ = tx.send(r);
+                    });
+                slot.pending = Some(rx);
+                slot.recorded = false;
+            }
+            if let Some(Ok(result)) = slot.pending.as_ref().map(|r| r.try_recv()) {
+                if result.is_ok() {
+                    let data = slot.buffer.slice(..).get_mapped_range();
+                    let count: &[u32] = bytemuck::cast_slice(&data[..64]);
+                    self.stats.primary_rays = count[1];
+                    self.stats.reused = count[2];
+                    self.stats.coverage = count[0];
+                    self.stats.max_age = count[5];
+                    self.stats.gi_rays = count[4];
+                    self.stats.gi_age = count[6];
+                    self.stats.pixels = self.size.0 * self.size.1;
+                    let ticks: &[u64] = bytemuck::cast_slice(&data[64..]);
+                    let ms = |i: usize| {
+                        ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f32 * period / 1e6
+                    };
+                    self.stats.geometry_ms = ms(0) + ms(6) + ms(3) + ms(8);
+                    self.stats.gi_ms = ms(9);
+                    if self.stats.timestamps && self.stats.geometry_ms > 0.0 {
+                        self.refresh = (self.refresh + 0.05 * (8.0 / self.stats.geometry_ms - 1.0))
+                            .clamp(0.0, 0.75);
+                    }
+                    if self.stats.timestamps && self.stats.gi_ms > 0.0 {
+                        self.gi_fraction = (self.gi_fraction
+                            * (2.0 / self.stats.gi_ms).clamp(0.5, 1.5))
+                        .clamp(1.0 / 256.0, 0.25);
+                    }
+                    drop(data);
+                    slot.buffer.unmap();
+                }
+                slot.pending = None;
+            }
+        }
+    }
+    pub fn ready(&self) -> bool {
+        self.pipelines.is_some()
+    }
+    pub fn preparing(&self) -> bool {
+        !self.ready() || self.gi.as_ref().is_some_and(|g| g.pipeline.is_none())
+    }
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: Camera,
+        smooth: bool,
+        enabled: bool,
+        gi: bool,
+        rects: &[[u32; 4]],
+        revision: u32,
+        light: [f32; 4],
+        timestamps: bool,
+    ) {
+        self.stats.timestamps = timestamps;
+        let moving = self.previous.is_some_and(|p| {
+            p.position.distance(camera.position) > 1e-4
+                || p.forward.distance(camera.forward) > 1e-5
+                || p.up.distance(camera.up) > 1e-5
+        });
+        let reset = self.previous.is_none_or(|p| {
+            p.position.distance(camera.position) > 64.0
+                || p.forward.dot(camera.forward) < 0.7
+                || p.fov_y != camera.fov_y
+        }) || self.smooth != smooth
+            || self.enabled != enabled
+            || self.frame >= 1 << 20;
+        if self.frame >= 1 << 20 {
+            self.frame = 0;
+        }
+        self.frame += 1;
+        let history = self
+            .old_light
+            .is_some_and(|old| old.iter().zip(light).all(|(a, b)| (*a - b).abs() < 0.001))
+            && !reset;
+        let changed = self.revision != revision;
+        let tiles_x = self.size.0.div_ceil(8);
+        let tiles_y = self.size.1.div_ceil(8);
+        let mut dirty = vec![0u32; (tiles_x * tiles_y) as usize];
+        for &[x, y, w, h] in rects {
+            for ty in y / 8..(y + h).div_ceil(8).min(tiles_y) {
+                for tx in x / 8..(x + w).div_ceil(8).min(tiles_x) {
+                    dirty[(ty * tiles_x + tx) as usize] = 1;
+                }
+            }
+        }
+        queue.write_buffer(&self.dirty, 0, bytemuck::cast_slice(&dirty));
+        let params = Params {
+            size: [self.size.0, self.size.1, tiles_x, tiles_y],
+            state: [
+                self.frame,
+                reset as u32,
+                moving as u32,
+                changed as u32 | ((!enabled as u32) << 1),
+            ],
+            camera: self
+                .previous
+                .map_or([0.; 4], |p| p.position.extend(0.).to_array()),
+            budget: [
+                if timestamps { self.refresh } else { 0.0 },
+                self.gi_fraction,
+                history as u32 as f32,
+                0.,
+            ],
+        };
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        self.previous = Some(camera);
+        self.smooth = smooth;
+        self.enabled = enabled;
+        self.revision = revision;
+        self.old_light = Some(light);
+        if !gi {
+            self.gi = None;
+        } else if self.gi.is_none() {
+            self.create_gi(device);
+        }
+    }
+    fn create_gi(&mut self, device: &wgpu::Device) {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("optional GI history"),
+            entries: &[0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage {
+                        read_only: binding == 0,
+                    },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }),
+        });
+        let buffers: [wgpu::Buffer; 2] = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("GI diffuse history"),
+                size: u64::from(self.size.0) * u64::from(self.size.1) * 16,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        });
+        let groups = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("GI ping pong"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffers[1 - i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: buffers[i].as_entire_binding(),
+                    },
+                ],
+            })
+        });
+        // Reuse the scene and hybrid layouts from the main pipeline, adding optional group 3.
+        let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unused GI raster group"),
+            entries: &[],
+        });
+        let empty = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("unused GI raster"),
+            layout: &empty_layout,
+            entries: &[],
+        });
+        let source = format!(
+            "{}\n{}",
+            self.source,
+            include_str!("shaders/cached_gi.wgsl")
+        );
+        let (tx, rx) = mpsc::channel();
+        let d = device.clone();
+        let scene = self.scene_layout.clone();
+        let hybrid = empty_layout;
+        let cache_layout = self.layout.clone();
+        let _ = crate::spawn_pipeline("optional-diffuse-GI", move || {
+            let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("diffuse GI"),
+                bind_group_layouts: &[&scene, &hybrid, &cache_layout, &layout],
+                push_constant_ranges: &[],
+            });
+            let m = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("single bounce diffuse GI"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            let p = render_pipeline(&d, &pl, &m, "fs_cached_gi", true, None);
+            let _ = tx.send(p);
+        });
+        self.gi = Some(Gi {
+            groups,
+            pipeline: None,
+            pending: Some(rx),
+            empty,
+        });
+    }
+    pub fn encode_prepare(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &wgpu::BindGroup,
+        hybrid: &wgpu::BindGroup,
+        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
+        let Some(p) = &self.pipelines else {
+            return;
+        };
+        for (i, pipeline) in p.compute.iter().enumerate() {
+            let writes = timestamps
+                .as_ref()
+                .map(|t| wgpu::ComputePassTimestampWrites {
+                    query_set: t.query_set,
+                    beginning_of_pass_write_index: if i == 0 {
+                        t.beginning_of_pass_write_index
+                    } else {
+                        None
+                    },
+                    end_of_pass_write_index: if i + 1 == p.compute.len() {
+                        t.end_of_pass_write_index
+                    } else {
+                        None
+                    },
+                });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("cache reprojection/classification"),
+                timestamp_writes: writes,
+            });
+            pass.set_bind_group(0, scene, &[]);
+            pass.set_bind_group(1, hybrid, &[]);
+            pass.set_bind_group(2, &self.groups[self.index], &[]);
+            pass.set_pipeline(pipeline);
+            let groups = (self.size.0 * self.size.1).div_ceil(64);
+            pass.dispatch_workgroups(groups.min(65535), groups.div_ceil(65535), 1);
+        }
+    }
+    pub fn draw<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        scene: &'a wgpu::BindGroup,
+        hybrid: &'a wgpu::BindGroup,
+    ) {
+        pass.set_pipeline(&self.pipelines.as_ref().unwrap().render);
+        pass.set_bind_group(0, scene, &[]);
+        pass.set_bind_group(1, hybrid, &[]);
+        pass.set_bind_group(2, &self.groups[self.index], &[]);
+        pass.draw(0..3, 0..1);
+    }
+    pub fn draw_gi(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        hdr: &wgpu::TextureView,
+        scene: &wgpu::BindGroup,
+        _hybrid: &wgpu::BindGroup,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        let Some(gi) = &self.gi else {
+            return;
+        };
+        let Some(p) = &gi.pipeline else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("single bounce GI"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: hdr,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: timestamps,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(p);
+        pass.set_bind_group(0, scene, &[]);
+        pass.set_bind_group(1, &gi.empty, &[]);
+        pass.set_bind_group(2, &self.groups[self.index], &[]);
+        pass.set_bind_group(3, &gi.groups[self.index], &[]);
+        pass.draw(0..3, 0..1);
+    }
+    pub fn finish(&mut self, encoder: &mut wgpu::CommandEncoder, timings: Option<&wgpu::Buffer>) {
+        if let Some(slot) = self
+            .readbacks
+            .iter_mut()
+            .find(|s| !s.recorded && s.pending.is_none())
+        {
+            encoder.copy_buffer_to_buffer(&self.work, 0, &slot.buffer, 0, 64);
+            if let Some(t) = timings {
+                encoder.copy_buffer_to_buffer(t, 0, &slot.buffer, 64, 176);
+            } else {
+                encoder.clear_buffer(&slot.buffer, 64, Some(176));
+            }
+            slot.recorded = true;
+        }
+        self.index = 1 - self.index;
+    }
+}
+
+fn render_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    fragment: &str,
+    gi: bool,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
+    let constants = [("ENABLE_SMOOTH_VOXELS", 1.0)];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(fragment),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_fullscreen"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fragment),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: if gi {
+                    Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::REPLACE,
+                    })
+                } else {
+                    None
+                },
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &constants,
+                ..Default::default()
+            },
+        }),
+        primitive: Default::default(),
+        depth_stencil: if gi {
+            None
+        } else {
+            Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: Default::default(),
+                bias: Default::default(),
+            })
+        },
+        multisample: Default::default(),
+        multiview: None,
+        cache,
+    })
+}

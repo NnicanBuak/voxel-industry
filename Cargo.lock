@@ -2861,6 +2861,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "log",
+ "naga",
  "pollster",
  "rayon",
  "serde",

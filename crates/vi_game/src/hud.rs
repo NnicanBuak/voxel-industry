@@ -28,6 +28,7 @@ pub struct HudState {
     pub hardware: crate::hardware::HardwareStats,
     /// The adapter actually selected by the renderer, including its native API.
     pub gpu_name: String,
+    pub cache: vi_render::CacheStats,
     message: Option<(String, f32)>,
     /// Rocket flights seen so far; a new one announces the payment.
     rocket_flights: Option<u32>,
@@ -50,6 +51,7 @@ impl HudState {
             tps: 0.0,
             hardware: Default::default(),
             gpu_name: String::new(),
+            cache: Default::default(),
             message: None,
             rocket_flights: None,
         }
@@ -745,18 +747,14 @@ pub fn draw(
                 }
                 ui.label(format!("Render scale: {:.0}%", game.graphics.render_scale * 100.0));
                 ui.label(format!("Shadows: {}", crate::graphics::shadow_name(game.graphics.shadows)));
-                let progressive = match game.graphics.progressive {
-                    vi_render::PROGRESSIVE_SAMPLES => "samples (full resolution, accumulated)",
-                    2 => "2x2 (one pixel per block per frame)",
-                    4 => "4x4 (one pixel per block per frame)",
-                    _ => "off (all pixels every frame)",
-                };
-                ui.label(format!("Progressive rendering: {progressive}"));
-                if game.graphics.progressive > 1 {
-                    ui.label(format!(
-                        "Still view converges in: {} frames",
-                        game.graphics.progressive * game.graphics.progressive
-                    ));
+                ui.label(format!("Render mode: {}",if game.graphics.progressive==1 {"Standard"} else {"Cached Progressive"}));
+                ui.label(format!("GI: {}",if game.graphics.gi {"On"} else {"Off"}));
+                if hud.cache.pixels>0 {
+                    let c=hud.cache;
+                    ui.label(format!("Primary rays: {} / {}; reused {}; max age {} frames",c.primary_rays,c.pixels,c.reused,c.max_age));
+                    ui.label(format!("Geometry + caches: {:.2} ms / 8 ms; GI: {:.2} ms / 2 ms",c.geometry_ms,c.gi_ms));
+                    ui.label(format!("Clipmap updated texels: {}; GI rays: {}; GI age {} frames",c.clipmap_texels,c.gi_rays,c.gi_age));
+                    if !c.timestamps {ui.label("GPU timers unavailable; fixed four-frame refresh");}
                 }
                 ui.label(format!(
                     "Ray cost view: {}",

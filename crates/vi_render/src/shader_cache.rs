@@ -10,8 +10,10 @@ use web_time::Instant;
 /// Cache files kept per adapter, newest first; other worktrees may run other shader versions.
 const KEPT_VERSIONS: usize = 4;
 
-const SHADER_SOURCES: [&str; 12] = [
+const SHADER_SOURCES: [&str; 14] = [
     include_str!("shaders/clipmaps.wgsl"),
+    include_str!("shaders/cached.wgsl"),
+    include_str!("shaders/cached_gi.wgsl"),
     include_str!("shaders/common.wgsl"),
     include_str!("shaders/composite.wgsl"),
     include_str!("shaders/history_seed.wgsl"),

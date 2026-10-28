@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use vi_render::{wgpu::PresentMode, GraphicsBackend, ShadowMode, MIN_RENDER_SCALE, PROGRESSIVE_SAMPLES};
+use vi_render::{wgpu::PresentMode, GraphicsBackend, ShadowMode, MIN_RENDER_SCALE};
 
 use crate::args::Args;
 
@@ -23,7 +23,9 @@ pub struct GraphicsSettings {
     pub fullscreen: bool,
     pub render_scale: f32,
     /// One traces every pixel; two/four update one pixel per block each frame.
+    #[serde(deserialize_with = "read_render_mode")]
     pub progressive: u32,
+    pub gi: bool,
     /// Sun shadow quality, independent of render resolution.
     pub shadows: ShadowMode,
     pub ray_cost: bool,
@@ -50,6 +52,7 @@ impl Default for GraphicsSettings {
             fullscreen: false,
             render_scale: 1.0,
             progressive: 1,
+            gi: false,
             shadows: ShadowMode::Hard,
             ray_cost: false,
             raster_near: 0,
@@ -71,8 +74,8 @@ impl GraphicsSettings {
         if !(MIN_RENDER_SCALE..=1.0).contains(&settings.render_scale) {
             bail!("render scale must be in {MIN_RENDER_SCALE}..1");
         }
-        if ![PROGRESSIVE_SAMPLES, 1, 2, 4].contains(&settings.progressive) {
-            bail!("progressive mode must be 0 (samples), 1, 2 or 4");
+        if ![1, 2].contains(&settings.progressive) {
+            bail!("render mode must be standard or cached");
         }
         if !settings.fog_density.is_finite() || !(0.0..=1.0).contains(&settings.fog_density)
             || settings.fog_color.iter().any(|c| !c.is_finite() || !(0.0..=1.0).contains(c)) {
@@ -106,8 +109,9 @@ impl GraphicsSettings {
             self.render_scale = scale;
         }
         if let Some(block) = args.progressive {
-            self.progressive = block;
+            self.progressive = if block==1 {1} else {2};
         }
+        if let Some(gi) = args.gi { self.gi = gi; }
         if let Some(shadows) = args.shadows {
             self.shadows = shadows;
         }
@@ -193,14 +197,19 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                     });
                 ui.end_row();
 
-                ui.label("Progressive rendering");
+                ui.label("Render mode");
                 egui::ComboBox::from_id_salt("progressive rendering")
                     .selected_text(progressive_name(settings.progressive))
                     .show_ui(ui, |ui| {
-                        for block in [1, 2, 4, PROGRESSIVE_SAMPLES] {
+                        for block in [1, 2] {
                             ui.selectable_value(&mut settings.progressive, block, progressive_name(block));
                         }
                     });
+                ui.end_row();
+
+                ui.label("Global illumination");
+                ui.checkbox(&mut settings.gi, "One diffuse bounce")
+                    .on_hover_text("Indirect diffuse lighting with a separate GPU budget. Off releases GI history buffers.");
                 ui.end_row();
 
                 ui.label("Shadows");
@@ -214,7 +223,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                 ui.end_row();
 
                 ui.label("Near rasterization");
-                ui.add_enabled_ui(settings.progressive == 1, |ui| {
+                ui.add_enabled_ui(!settings.smooth_voxels, |ui| {
                     egui::ComboBox::from_id_salt("near rasterization")
                         .selected_text(raster_name(settings.raster_near))
                         .show_ui(ui, |ui| {
@@ -253,13 +262,8 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
         if !settings.vsync && !can_disable_vsync {
             ui.colored_label(egui::Color32::YELLOW, "This graphics backend requires VSync.");
         }
-        if settings.progressive == PROGRESSIVE_SAMPLES {
-            ui.small("Full-resolution surfaces and lighting every frame. Camera movement reprojects lighting, and moving voxels do not restart the whole image.");
-        } else if settings.progressive > 1 {
-            ui.small(format!(
-                "A still view reaches full detail after {} frames. Moving views have coarser detail.",
-                settings.progressive * settings.progressive
-            ));
+        if settings.progressive != 1 {
+            ui.small("Full-resolution geometry reuse. Moving views refresh within four frames; scene edits update immediately.");
         }
         ui.add_space(8.0);
         ui.separator();
@@ -292,12 +296,12 @@ pub fn shadow_name(mode: ShadowMode) -> &'static str {
 }
 
 fn progressive_name(block: u32) -> &'static str {
-    match block {
-        PROGRESSIVE_SAMPLES => "Samples (full resolution)",
-        2 => "2 x 2 (4 frames)",
-        4 => "4 x 4 (16 frames)",
-        _ => "Off (full frame)",
-    }
+    if block==1 { "Standard" } else { "Cached Progressive" }
+}
+
+fn read_render_mode<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32,D::Error> {
+    let old=u32::deserialize(deserializer)?;
+    match old { 1=>Ok(1), 0|2|4=>Ok(2), _=>Err(serde::de::Error::custom("unknown render mode")) }
 }
 
 #[cfg(test)]
@@ -327,6 +331,11 @@ mod tests {
         assert_eq!(old.shadows, ShadowMode::Hard);
         let text = ron::to_string(&GraphicsSettings { shadows: ShadowMode::Off, ..Default::default() }).unwrap();
         assert_eq!(ron::from_str::<GraphicsSettings>(&text).unwrap().shadows, ShadowMode::Off);
+        let soft: GraphicsSettings = ron::from_str("(shadows: Soft)").unwrap();
+        assert_eq!(soft.shadows, ShadowMode::Hard);
+        let saved = ron::to_string(&soft).unwrap();
+        assert!(!saved.contains("Soft"));
+        assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), soft);
     }
 
     #[test]

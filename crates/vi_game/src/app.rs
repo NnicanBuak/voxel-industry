@@ -303,6 +303,7 @@ impl Gfx {
             let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
             renderer.set_world_visible(true);
             renderer.progressive = game.graphics.progressive;
+            renderer.gi = game.graphics.gi;
             renderer.raster_near = game.graphics.raster_near as f32;
             renderer.smooth_voxels = game.graphics.smooth_voxels;
             renderer.dust = game.graphics.dust;
@@ -601,6 +602,7 @@ impl App {
                 game.start_background_simulation()?;
                 let mut renderer = VoxelRenderer::new_cached(&device, &queue, format, &game.world, pipeline_cache);
                 renderer.progressive = graphics.progressive;
+                renderer.gi = graphics.gi;
                 renderer.raster_near = graphics.raster_near as f32;
                 renderer.smooth_voxels = graphics.smooth_voxels;
                 renderer.dust = graphics.dust;
@@ -789,6 +791,7 @@ impl App {
             );
             renderer.render_scale = self.game.graphics.render_scale;
             renderer.progressive = self.game.graphics.progressive;
+            renderer.gi = self.game.graphics.gi;
             renderer.shadows = self.game.graphics.shadows;
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
             renderer.raster_near = self.game.graphics.raster_near as f32;
@@ -834,6 +837,7 @@ impl App {
                 self.hud.hardware = sample;
             }
         }
+        self.hud.cache = gfx.renderer.as_ref().map(VoxelRenderer::cache_stats).unwrap_or_default();
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let upload = gfx.renderer.as_ref().map(VoxelRenderer::upload_stats).unwrap_or_default();
         let preparing_renderer = gfx.renderer.as_ref().is_some_and(VoxelRenderer::preparing);

@@ -22,6 +22,7 @@ pub fn benchmark_render(
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
     renderer.render_scale = game.graphics.render_scale;
     renderer.progressive = game.graphics.progressive;
+            renderer.gi = game.graphics.gi;
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
@@ -87,24 +88,17 @@ pub fn benchmark_render(
         }
     }
     let elapsed = started.elapsed().as_secs_f32();
-    if renderer.progressive == vi_render::PROGRESSIVE_SAMPLES {
-        let samples = renderer.samples_stats();
-        if renderer.samples_split_lighting {
-            log::info!("Samples: full-resolution lighting, {} pixels per frame, {} lighting frames; sparse 8 ms budget disabled (no simulation/UI/presentation)",
-                samples.pixels, samples.completed_sweeps);
-        } else {
-            log::info!("Samples: {} rays in the last batch / {} image pixels, {} completed accumulated sweeps; last asynchronous trace {:.2} ms, renderer passes {:.2} ms, target 8.00 ms (no simulation/UI/presentation)",
-            samples.rays, samples.pixels, samples.completed_sweeps, samples.trace_ms, samples.render_ms);
-        }
-    }
+    let cached=renderer.cache_stats();
+    log::info!("cache: primary rays {} / {}, reused {}, coverage {}, maximum age {} frames, updated clipmap texels {}, GI rays {} age {} frames",
+        cached.primary_rays,cached.pixels,cached.reused,cached.coverage,cached.max_age,cached.clipmap_texels,cached.gi_rays,cached.gi_age);
     times.sort_by(f32::total_cmp);
     let percentile = |p: f32| times[((times.len() - 1) as f32 * p).round() as usize];
     log::info!("frozen render: {}x{} at render scale {:.2}, {frames} frames after {warmup} warmup, {:.1} FPS | frame p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms | {} machines, {} resident regions, {} voxels in flight (no simulation, no streaming, no UI/vsync)",
         size.0, size.1, renderer.render_scale, frames as f32 / elapsed, percentile(0.5), percentile(0.99), times[times.len() - 1],
         game.machines.count(), game.world.resident_chunks().count(), game.world.flights().len());
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
-        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
-            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.composite);
+        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms; cache {:.2} ms, GI {:.2} ms, smooth volume {:.2} ms",
+            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.composite + t.cache + t.gi + t.smooth, t.cache, t.gi, t.smooth);
     }
     if renderer.raster_near > 0.0 {
         // The frozen frames reuse one face set; time a fresh build separately.
@@ -133,6 +127,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
     renderer.render_scale = game.graphics.render_scale;
     renderer.progressive = game.graphics.progressive;
+            renderer.gi = game.graphics.gi;
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
@@ -223,8 +218,8 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         log::info!("near raster: {:.1} regions meshed per frame", meshed as f64 / frames as f64);
     }
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
-        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms",
-            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.composite);
+        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms; cache {:.2} ms, GI {:.2} ms, smooth volume {:.2} ms",
+            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.composite + t.cache + t.gi + t.smooth, t.cache, t.gi, t.smooth);
     }
     Ok(())
 }
@@ -266,6 +261,7 @@ pub fn capture(
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
     renderer.render_scale = game.graphics.render_scale;
     renderer.progressive = game.graphics.progressive;
+            renderer.gi = game.graphics.gi;
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
