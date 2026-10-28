@@ -895,10 +895,15 @@ impl Game {
             })
             .collect();
         // Scripted captures use their own camera, which is not inside the helmet.
-        if self.graphics.player_model_visible && self.camera_override.is_none() {
+        if self.camera_override.is_none() {
             let held = self.held_tool(self.tools.swing_phase(self.tick_alpha()));
             let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held), backpack: self.tools.backpack_level() };
-            self.player_model.append(&mut objects, &self.player, &self.world, pose);
+            if self.graphics.player_model_visible {
+                self.player_model.append(&mut objects, &self.player, &self.world, pose);
+            } else {
+                let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
+                self.tool_palette.append_held(&mut objects, hand, held);
+            }
         }
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);
