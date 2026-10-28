@@ -1,0 +1,8 @@
+# PowerShell from repository root
+$env:TEMP = Join-Path (Get-Location) 'target/tool-test-tmp'
+$env:TMP = $env:TEMP
+cargo test -p vi_game --offline > hammer-levels-tests.log 2>&1
+cargo rustc -p vi_game --bin voxel-industry --offline -- -o target/hammer-levels.exe > hammer-levels-build.log 2>&1
+.\target\hammer-levels.exe --scenario hammer --ticks 0 --radius 60 --hud --screenshot hammer-player.png --size 1280x720 > hammer-player.log 2>&1
+.\target\hammer-levels.exe --scenario menu --ticks 0 --radius 60 --hud --screenshot rocket-levels.png --size 1280x720 > rocket-levels.log 2>&1
+Copy-Item -LiteralPath target/hammer-levels.exe -Destination target/debug/voxel-industry-hammer-levels.exe -Force

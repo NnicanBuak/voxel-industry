@@ -241,9 +241,14 @@ impl World {
         limit: usize,
         inside: impl Fn(Vec3) -> bool,
     ) -> Vec<(Vec3, MaterialId)> {
+        self.catch_grains_matching(limit, |position, _| inside(position))
+    }
+
+    /// Only accepted grains leave the world; permits per-resource intake limits.
+    pub fn catch_grains_matching(&mut self, limit: usize, mut accepts: impl FnMut(Vec3, MaterialId) -> bool) -> Vec<(Vec3, MaterialId)> {
         let mut caught = Vec::new();
         self.grains.retain(|g| {
-            let near = caught.len() < limit && inside(g.pos);
+            let near = caught.len() < limit && accepts(g.pos, g.material);
             if near {
                 caught.push((g.pos, g.material));
             }

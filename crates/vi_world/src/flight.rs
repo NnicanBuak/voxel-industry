@@ -35,6 +35,8 @@ pub struct Flight {
 
 /// Cosmetic cubes of matter being pulled into a hand tool.
 pub const FLIGHT_TAG_INTAKE: u8 = 1;
+/// Cosmetic cargo flight to a specific rocket receiver.
+pub const FLIGHT_TAG_ROCKET: u8 = 2;
 
 impl Flight {
     /// The grid cell the cube ends in.
@@ -129,6 +131,11 @@ impl World {
             tag: 0,
         });
         self.flights_version += 1;
+    }
+
+    pub fn fly_rocket_intake(&mut self, from: Vec3, to: Vec3, material: MaterialId, duration: u16) {
+        self.fly_intake(from, to, material, duration);
+        self.flights.last_mut().unwrap().tag = FLIGHT_TAG_ROCKET;
     }
 
     /// Ages every flight by one tick and drops the ones that arrived. Call once at the start of

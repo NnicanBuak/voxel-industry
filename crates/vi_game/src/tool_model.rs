@@ -130,26 +130,31 @@ fn vacuum_parts(level: u8) -> Vec<Part> {
 /// level; the handle stays in the palm.
 fn hammer_parts(level: u8) -> Vec<Part> {
     let k = tier(level) as f32;
-    let (hw, hz, top) = (1.5 + 0.4 * k, 3.0 + 0.6 * k, 15.5 + 0.9 * k);
+    let (hw, hz, top) = (1.5 + 0.4 * k, 3.0 + 0.6 * k, 8.5 + 0.9 * k);
     let mut parts = vec![
         part([-0.65, -3.0, -0.65], [0.65, 1.0, 0.65], Paint::Trim),
-        part([-0.5, 1.0, -0.5], [0.5, 11.0, 0.5], Paint::Trim),
+        part([-0.5, 1.0, -0.5], [0.5, 4.0, 0.5], Paint::Trim),
         part([-1.0, -3.5, -1.0], [1.0, -2.5, 1.0], Paint::Dark),
-        part([-hw, 11.0, -hz], [hw, top, hz], Paint::Metal),
-        part([-(hw - 0.5), 11.5, -hz - 0.3], [hw - 0.5, top - 0.5, -hz], Paint::Dark),
-        part([-(hw - 0.5), 11.5, hz], [hw - 0.5, top - 0.5, hz + 0.3], Paint::Dark),
+        part([-hw, 4.0, -hz], [hw, top, hz], Paint::Metal),
+        part([-(hw - 0.5), 4.5, -hz - 0.3], [hw - 0.5, top - 0.5, -hz], Paint::Dark),
+        part([-(hw - 0.5), 4.5, hz], [hw - 0.5, top - 0.5, hz + 0.3], Paint::Dark),
     ];
     if level >= 2 {
-        parts.push(part([-1.0, 9.4, -1.0], [1.0, 10.6, 1.0], Paint::Accent));
+        parts.push(part([-1.0, 2.4, -1.0], [1.0, 3.6, 1.0], Paint::Accent));
     }
     if level >= 3 {
         parts.push(part([-0.8, top, -0.8], [0.8, top + 1.5, 0.8], Paint::Metal));
-        parts.push(part([-hw - 0.25, 11.4, -hz + 0.6], [-hw, top - 0.4, hz - 0.6], Paint::Accent));
-        parts.push(part([hw, 11.4, -hz + 0.6], [hw + 0.25, top - 0.4, hz - 0.6], Paint::Accent));
+        parts.push(part([-hw - 0.25, 4.4, -hz + 0.6], [-hw, top - 0.4, hz - 0.6], Paint::Accent));
+        parts.push(part([hw, 4.4, -hz + 0.6], [hw + 0.25, top - 0.4, hz - 0.6], Paint::Accent));
     }
     if level >= 4 {
-        parts.push(part([-(hw - 1.0), 12.0, -hz - 0.55], [hw - 1.0, top - 1.5, -hz - 0.3], Paint::Glow));
-        parts.push(part([-(hw - 1.0), 12.0, hz + 0.3], [hw - 1.0, top - 1.5, hz + 0.55], Paint::Glow));
+        parts.push(part([-(hw - 1.0), 5.0, -hz - 0.55], [hw - 1.0, top - 1.5, -hz - 0.3], Paint::Glow));
+        parts.push(part([-(hw - 1.0), 5.0, hz + 0.3], [hw - 1.0, top - 1.5, hz + 0.55], Paint::Glow));
+    }
+    // The 10 cm world grid is too coarse as a one-to-one scale for hand-tool details.
+    // Scale around the palm so the grip stays attached to the hand at every level.
+    for p in &mut parts {
+        for axis in 0..3 { p.min[axis] *= 0.35; p.max[axis] *= 0.35; }
     }
     parts
 }

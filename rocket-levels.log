@@ -1,0 +1,9 @@
+[2026-10-28T15:23:54.915Z WARN  vi_render::gpu] [main] dxcompiler.dll and dxil.dll not found beside the executable; Auto uses Vulkan instead of DX12
+[2026-10-28T15:23:55.011Z WARN  wgpu_hal::vulkan::instance] [main] InstanceFlags::VALIDATION requested, but unable to find layer: VK_LAYER_KHRONOS_validation
+[2026-10-28T15:23:55.014Z WARN  wgpu_hal::vulkan::instance] [main] GENERAL [Loader Message (0x0)]
+	windows_read_data_files_in_registry: Registry lookup failed to get layer manifest files.
+[2026-10-28T15:23:55.014Z WARN  wgpu_hal::vulkan::instance] [main] 	objects: (type: INSTANCE, hndl: 0x276c733dfa0, name: ?)
+[2026-10-28T15:24:12.578Z WARN  vi_render::shader_cache] [optional-render-pipelines] could not save shader cache: Отказано в доступе. (os error 5)
+[2026-10-28T15:24:12.667Z WARN  vi_render::shader_cache] [optional-render-pipelines] could not save shader cache: Отказано в доступе. (os error 5)
+[2026-10-28T15:24:18.745Z WARN  vi_render::shader_cache] [scene-shadow-pipelines] could not save shader cache: Отказано в доступе. (os error 5)
+[2026-10-28T15:24:20.533Z WARN  egui_wgpu::renderer] [main] Detected a linear (sRGBA aware) framebuffer Rgba8UnormSrgb. egui prefers Rgba8Unorm or Bgra8Unorm

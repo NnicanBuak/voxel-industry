@@ -1,0 +1,82 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-0nqj3yhkd23ki\s-hnmh8ahf9u-0l1wxhu-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-1iganrth90qp4\s-hnmssazped-1n215in-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-2ul4u2ofvfz38\s-hnmssbc2ew-06mbb0h-working`
+
+warning: `vi_world` (lib) generated 1 warning
+   Compiling vi_sim v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_sim)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\pile_bench-16cvachz5hkhd\s-hnmth3t742-0cb98sv-working`
+
+warning: `vi_sim` (example "pile_bench") generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 1.05s
+     Running unittests src\lib.rs (target\debug\deps\vi_moon-3247e8963d331aae.exe)
+
+running 20 tests
+test orbit::tests::circular_orbit_and_escape ... ok
+test ledger::tests::running_sums_track_removed_mass ... ok
+test orbit::tests::suborbital_path_is_not_stable ... ok
+test profile::tests::uniform_sphere_matches_closed_forms ... ok
+test tests::gravity_weakens_with_the_mass_that_is_left ... ok
+test tests::ledger_ignores_writes_that_do_not_change_density ... ok
+test tests::empty_moon_has_finite_state_no_natural_gravity_and_no_confinement ... ok
+test tests::artificial_gravity_holds_where_the_moon_no_longer_does ... ok
+test tests::lifting_rock_out_of_a_deep_pit_slows_the_moon_down ... ok
+test tests::loose_matter_floats_and_ground_machinery_slips_in_weak_gravity ... ok
+test tests::intact_moon_pulls_radially_with_the_configured_surface_gravity ... ok
+test tests::mining_alone_leaves_the_spin_rate_alone ... ok
+test tests::mass_falling_towards_the_centre_spins_the_moon_up ... ok
+test tests::movement_boundary_tracks_remaining_mass_including_cargo ... ok
+test tests::off_axis_mass_makes_the_spin_precess_without_changing_its_magnitude_much ... ok
+test tests::rock_flung_against_the_spin_can_speed_the_moon_up ... ok
+test tests::uneven_mining_tilts_gravity_towards_the_heavier_side ... ok
+test tests::tidally_locked_moon_keeps_earth_still_while_the_sun_crosses_the_sky ... ok
+test tests::removed_mass_pulls_from_where_it_really_was_inside_its_block ... ok
+test tests::orbits_widen_as_the_moon_loses_mass_and_unbind_when_it_loses_it_fast ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\debug\deps\vi_physics-f215744773465038.exe)
+
+running 17 tests
+test tests::crouch_is_ignored_in_the_air ... ok
+test tests::far_flight_forward_orbits_the_moon_at_constant_altitude ... ok
+test tests::crouch_lowers_the_eye_on_the_ground_and_stands_up_on_release ... ok
+test tests::standing_camera_stays_within_a_tenth_of_a_voxel ... ok
+test tests::confinement_tracks_mining_and_disappears_without_mass ... ok
+test tests::stepping_uses_only_required_height_and_cannot_climb_a_tall_wall ... ok
+test tests::a_delayed_simulation_tick_keeps_one_foot_and_alternates_after_consumption ... ok
+test tests::walking_starts_and_stops_with_the_keys ... FAILED
+test tests::boot_contacts_do_not_swing_with_walk_animation ... ok
+test tests::flight_stops_where_gravity_falls_to_a_thousandth ... ok
+test tests::positive_mouse_x_turns_towards_screen_right ... ok
+test tests::landing_keeps_the_incoming_speed_and_clears_it_after_consumption ... ok
+test tests::small_voxel_stairs_keep_the_camera_smooth_and_feet_in_contact ... FAILED
+test tests::walks_without_sinking ... ok
+test tests::falls_onto_surface_and_stands ... ok
+test tests::the_jetpack_lifts_in_the_air_fills_a_gauge_and_cools_in_fifteen_seconds ... ok
+test tests::the_same_jump_carries_much_higher_once_the_moon_has_lost_mass ... ok
+
+failures:
+
+---- tests::walking_starts_and_stops_with_the_keys stdout ----
+
+thread 'tests::walking_starts_and_stops_with_the_keys' panicked at crates\vi_physics\src\lib.rs:1146:9:
+slow to start: 1.3049899
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::small_voxel_stairs_keep_the_camera_smooth_and_feet_in_contact stdout ----
+
+thread 'tests::small_voxel_stairs_keep_the_camera_smooth_and_feet_in_contact' panicked at crates\vi_physics\src\lib.rs:785:9:
+caught on small steps: Vec3(0.74316406, 2.0299072, 39.433105)
+
+
+failures:
+    tests::small_voxel_stairs_keep_the_camera_smooth_and_feet_in_contact
+    tests::walking_starts_and_stops_with_the_keys
+
+test result: FAILED. 15 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.39s
+
+error: test failed, to rerun pass `-p vi_physics --lib`

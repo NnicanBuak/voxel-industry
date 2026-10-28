@@ -2197,6 +2197,13 @@ impl MachineSystem {
             })
     }
 
+    pub fn rocket_receiver_at(&self, cell: IVec3, from: Vec3) -> Option<Vec3> {
+        let id = self.occupied.get(&cell)?;
+        let machine = self.machines.iter().find(|m| m.id == *id)?;
+        let Function::Rocket(layout) = machine.function.as_ref() else { return None };
+        Some(layout.receiver_near(from))
+    }
+
     /// Sets the first-quota size of every required resource, voxels; a test and debugging aid.
     pub fn set_quota_voxels(&mut self, voxels: u32) {
         for rule in &mut self.quota_materials {

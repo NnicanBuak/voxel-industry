@@ -489,6 +489,16 @@ impl Rocket {
     }
 }
 
+impl RocketLayout {
+    pub(super) fn receiver_near(&self, from: Vec3) -> Vec3 {
+        self.extractor.receivers[nearest_receiver(&self.extractor.receivers, from)]
+    }
+}
+
+fn nearest_receiver(receivers: &[Vec3; 4], source: Vec3) -> usize {
+    (0..4).min_by(|&a, &b| receivers[a].distance_squared(source).total_cmp(&receivers[b].distance_squared(source))).unwrap()
+}
+
 fn receiver_flight_ticks(from: Vec3, to: Vec3, voxel_m: f32) -> u16 {
     ((to - from).length() * voxel_m / EXTRACTION_SPEED_M_S * TICK_HZ)
         .ceil()

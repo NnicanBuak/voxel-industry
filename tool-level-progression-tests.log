@@ -1,0 +1,23 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-1ywla1hhzcbr6\s-hnmh915xan-1bghuaj-working`
+
+warning: `vi_core` (lib) generated 1 warning
+   Compiling vi_machines v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_machines)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-2tcl4s6g6vfui\s-hnmth1dbk4-0ajore2-working`
+
+warning: `vi_machines` (lib test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 3.72s
+     Running unittests src\lib.rs (target\debug\deps\vi_machines-02e10cc8cac2c723.exe)
+
+running 9 tests
+test progression::tests::a_nearly_finished_tree_offers_only_what_is_left ... ok
+test progression::tests::the_shovel_or_vacuum_stays_on_offer_until_the_vacuum_is_maxed ... ok
+test progression::tests::upgrades_come_before_buildings_and_buildings_open_in_order ... ok
+test progression::tests::the_start_has_shovel_hammer_and_a_block_only ... ok
+test progression::tests::the_unlock_order_follows_the_branches ... ok
+test progression::tests::cards_describe_their_level_from_the_config ... ok
+test progression::tests::offers_never_hold_three_of_a_branch_and_stay_put_for_a_quota ... ok
+test progression::tests::the_config_holds_every_level_table ... ok
+test progression::tests::offers_never_open_a_branch_another_card_unlocks_and_lead_with_tools ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 61 filtered out; finished in 0.00s
+

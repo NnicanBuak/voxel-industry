@@ -36,7 +36,7 @@ const SHOVEL_SCOOP_TICKS: std::ops::Range<u32> = 16..30;
 /// Suction beams: radius at the nozzle (m), growth per metre of range, reach (m), intake and
 /// outflow (m³/s), speed of blown grains (m/s) and edge of the blown ball (voxels).
 const VACUUM_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.25, spread: 0.1, reach_m: 3.0, m3_s: 0.3, eject_m_s: 4.0, ball: 6 };
-/// The shovel scoops and pours like the vacuum, only slower, shorter and in small lumps.
+/// The shovel scoops and pours loose matter in discrete swings.
 const SHOVEL_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.2, spread: 0.0, reach_m: 2.2, m3_s: 0.06, eject_m_s: 1.5, ball: 3 };
 /// Vacuum reach per level I..IV, metres; only the vacuum grows its reach with upgrades.
 const VACUUM_REACH_M: [f32; 4] = [3.0, 4.0, 5.0, 6.0];
@@ -318,7 +318,6 @@ pub struct Toolbelt {
     pub message: Option<String>,
     campaign: CampaignProgress,
     base_vacuum_rate: f32,
-    base_shovel_rate: f32,
     dynamite_energy_scale: f32,
     shovel_capacity: u32,
     /// Voxels pulled out of the world and still flying to a tool; they count on arrival only.
@@ -373,12 +372,19 @@ impl Toolbelt {
         if self.campaign.drill > 0 {
             self.hand_drill.power = (HAND_DRILL_POWER_M3 / self.voxel_m.powi(3)) * strength[tier(self.campaign.drill)];
         }
-        self.sizes.shovel.per_tick = self.base_shovel_rate * strength[tier(self.campaign.shovel)];
+        let shovel_tier = tier(self.campaign.shovel);
+        let portion = shovel_capacity[shovel_tier] / (1 << shovel_tier);
+        self.sizes.shovel.per_tick = portion as f32 / SHOVEL_CYCLE_TICKS as f32;
+        // Grow the capture area with the volume collected per swing.
+        self.sizes.shovel.nozzle = (0.4 / self.voxel_m) * (portion as f32 / shovel_capacity[0] as f32).sqrt();
         if self.campaign.vacuum > 0 {
-            self.sizes.vacuum.per_tick = self.base_vacuum_rate * strength[tier(self.campaign.vacuum)];
+            self.sizes.vacuum.per_tick = self.base_vacuum_rate * 0.25 * (1 << tier(self.campaign.vacuum)) as f32;
             self.sizes.vacuum.reach = VACUUM_REACH_M[tier(self.campaign.vacuum)] / self.voxel_m;
         }
-        self.sizes.backpack = backpack[tier(self.campaign.backpack.max(1))];
+        let vacuum_capacity = backpack[0].saturating_mul(4u32.pow(tier(self.campaign.vacuum) as u32));
+        self.sizes.backpack = if self.campaign.backpack > 0 {
+            (vacuum_capacity as u64 * backpack[tier(self.campaign.backpack)] as u64 / backpack[0].max(1) as u64).min(u32::MAX as u64) as u32
+        } else { vacuum_capacity };
         self.dynamite_energy_scale = if self.campaign.dynamite > 0 { explosive_energy[tier(self.campaign.dynamite)] } else { 0.0 };
         self.shovel_capacity = shovel_capacity[tier(self.campaign.shovel)];
         let hand = self.hand_tools();
@@ -452,7 +458,6 @@ impl Toolbelt {
             message: None,
             campaign: CampaignProgress::default(),
             base_vacuum_rate: vacuum.per_tick,
-            base_shovel_rate: shovel.per_tick,
             dynamite_energy_scale: 0.0,
             shovel_capacity: 216,
             pending: Vec::new(),
@@ -748,6 +753,13 @@ impl Toolbelt {
         if !matches!(self.tool, Tool::Hammer | Tool::Shovel) {
             self.swing = None;
         }
+        if !self.intake_available() && (input.primary || (!input.secondary && !input.secondary_pressed)) {
+            // Finish arrivals, but do not start another scoop or run a full vacuum.
+            self.swing = None;
+            self.blowing = false;
+            self.vacuum_carry = 0.0;
+            return;
+        }
         match self.tool {
             Tool::Vacuum => {
                 let beam = self.beam();
@@ -776,7 +788,11 @@ impl Toolbelt {
                 // A click commits the whole scoop, including grains still flying to the blade.
                 self.advance_swing(input.primary || input.primary_pressed, SHOVEL_CYCLE_TICKS);
                 if self.swing.is_some_and(|t| SHOVEL_SCOOP_TICKS.contains(&t)) {
-                    beam.per_tick *= SHOVEL_CYCLE_TICKS as f32 / SHOVEL_SCOOP_TICKS.len() as f32;
+                    let tick = self.swing.unwrap() - SHOVEL_SCOOP_TICKS.start;
+                    let ticks = SHOVEL_SCOOP_TICKS.len() as u32;
+                    let portion = self.shovel_capacity / (1 << (self.campaign.shovel.clamp(1, 4) - 1));
+                    beam.per_tick = ((tick + 1) * portion / ticks - tick * portion / ticks) as f32;
+                    self.vacuum_carry = 0.0;
                     self.collect(world, beam, true);
                 } else {
                     self.vacuum_carry = 0.0;
@@ -885,13 +901,30 @@ impl Toolbelt {
         Some((material, self.shovel_total() as f32 / self.shovel_capacity.max(1) as f32))
     }
 
+    /// Includes matter in flight, so a promised final voxel already stops the motor.
+    pub fn blowing(&self) -> bool { self.blowing }
+
+    pub fn intake_available(&self) -> bool {
+        match self.tool {
+            Tool::Shovel => self.shovel_total() + self.shovel_reserved < self.shovel_capacity,
+            Tool::Vacuum => {
+                let material = self.selected_material().or_else(|| self.reserved.keys().next().copied());
+                material.is_none_or(|m| self.has_room(m, false))
+            }
+            _ => true,
+        }
+    }
+
     /// Room left for one more voxel of `material` in the tool that is collecting.
     fn has_room(&self, material: MaterialId, to_shovel: bool) -> bool {
         if to_shovel {
-            self.shovel_total() + self.shovel_reserved < self.shovel_capacity
+            let locked = self.shovel_load.keys().next().copied().or_else(|| self.pending.iter().find(|p| p.to_shovel).map(|p| p.material));
+            locked.is_none_or(|m| m == material)
+                && self.shovel_total() + self.shovel_reserved < self.shovel_capacity
         } else {
             let held = self.backpack.get(&material).copied().unwrap_or(0) + self.reserved.get(&material).copied().unwrap_or(0);
-            held < self.sizes.backpack
+            let locked = self.backpack.keys().next().copied().or_else(|| self.reserved.keys().next().copied());
+            (self.campaign.backpack > 0 || locked.is_none_or(|m| m == material)) && held < self.sizes.backpack
         }
     }
 
@@ -1090,7 +1123,7 @@ impl Toolbelt {
             self.message = Some(if to_shovel {
                 "Shovel full: pour it out [RMB]".to_string()
             } else {
-                "Backpack full for this resource: blow it into a rocket bay [RMB]".to_string()
+                "Storage full or different resource: empty it [RMB] or upgrade the backpack".to_string()
             });
         }
         // Don't bank suction while nothing is in the beam.
@@ -1120,7 +1153,8 @@ impl Toolbelt {
         let per_tick = ((capacity.max(total) as f32 / (ROCKET_UNLOAD_S * SIM_HZ)).ceil() as u32).max(1);
         let accepted = machines.load_rocket_at(world.materials(), hit.cell, material, per_tick.min(available));
         if accepted == 0 {
-            return false;
+            // A full receiver must not turn direct unloading into spilling onto the deck.
+            return true;
         }
         let source = if from_shovel { &mut self.shovel_load } else { &mut self.backpack };
         if let Some(count) = source.get_mut(&material) {
@@ -1130,7 +1164,9 @@ impl Toolbelt {
             }
         }
         let (origin, _) = self.muzzle;
-        world.fly_intake(origin - Vec3::splat(0.5), hit.point - Vec3::splat(0.5), material, 8);
+        if let Some(receiver) = machines.rocket_receiver_at(hit.cell, origin) {
+            world.fly_rocket_intake(origin - Vec3::splat(0.5), receiver - Vec3::splat(0.5), material, 8);
+        }
         self.vacuum_carry = 0.0;
         true
     }
@@ -1279,7 +1315,7 @@ impl Toolbelt {
         for (cell, scale) in blasts {
             let energy_j = blast_energy_j(self.sizes.explosion_radius * voxel_m) * scale;
             let n = explode_energy(world, cell, energy_j, EXPLOSIVE_MAX_HARDNESS);
-            self.message = Some(format!("Dynamite shattered {n} voxels"));
+            self.message = Some(format!("Dynamite shattered {n} resources"));
         }
     }
 
@@ -1566,6 +1602,111 @@ mod tests {
         assert_eq!(carried + world.grain_count() as u32 + in_pile, total);
         let (_, kinetic, _) = world.debris_kinetics();
         assert!(kinetic.abs() < 1e-9, "released grains kept a directed speed");
+    }
+
+    #[test]
+    fn full_tools_do_not_start_but_can_still_empty() {
+        let mut world = moon_world(1200);
+        let material = world.materials().require("regolith").unwrap();
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let (eye, _) = stand(&world);
+        for tool in [Tool::Shovel, Tool::Vacuum] {
+            let mut tools = full_kit();
+            tools.tool = tool;
+            tools.prev_tool = tool;
+            if tool == Tool::Shovel { tools.shovel_load.insert(material, tools.shovel_capacity()); }
+            else { tools.backpack.insert(material, tools.backpack_capacity()); }
+            assert!(!tools.intake_available());
+            let before = tools.shovel_total() + tools.backpack_total();
+            for _ in 0..60 {
+                tools.apply(&mut world, &mut machines, None, eye, Vec3::X,
+                    ToolInput { primary: true, primary_pressed: true, ..Default::default() }, 1.0 / SIM_HZ);
+                assert!(tools.swing.is_none());
+                assert!(tools.pending.is_empty());
+            }
+            assert_eq!(tools.shovel_total() + tools.backpack_total(), before);
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::X,
+                ToolInput { secondary: true, secondary_pressed: true, ..Default::default() }, 1.0 / SIM_HZ);
+            assert!(tools.shovel_total() + tools.backpack_total() < before);
+            assert!(tools.intake_available());
+        }
+    }
+
+    #[test]
+    fn collecting_tools_lock_the_first_resource_including_inflight_matter() {
+        let mut tools = Toolbelt::new();
+        let a: MaterialId = 1;
+        let b: MaterialId = 2;
+        // An arriving grain must lock the tool before it lands.
+        tools.pending.push(Pending { from: Vec3::ZERO, to: Vec3::ZERO, material: a, age: 0, duration: 2, to_shovel: true });
+        tools.shovel_reserved = 1;
+        assert!(tools.has_room(a, true));
+        assert!(!tools.has_room(b, true));
+        tools.advance_pending();
+        tools.advance_pending();
+        assert!(!tools.has_room(b, true));
+        tools.shovel_load.clear();
+        assert!(tools.has_room(b, true));
+        assert!(tools.reserve(a, false));
+        assert!(!tools.has_room(b, false));
+        tools.campaign.backpack = 1;
+        assert!(tools.has_room(b, false));
+        tools.campaign.backpack = 0;
+        tools.reserved.clear();
+        assert!(tools.has_room(b, false));
+    }
+
+    #[test]
+    fn a_swing_collects_the_requested_fraction_from_a_large_pile() {
+        let cfg = ProgressionConfig::load_default().unwrap();
+        for tier in 0..4 {
+            let mut world = moon_world(1200);
+            let material = world.materials().require("regolith").unwrap();
+            let (eye, _) = stand(&world);
+            let mut tools = Toolbelt::new();
+            tools.sync_campaign(CampaignProgress { shovel: tier + 1, ..Default::default() }, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
+            tools.muzzle = (eye, Vec3::X);
+            let origin = eye.floor().as_ivec3();
+            for x in 3..22 { for y in -14..=14 { for z in -14..=14 {
+                world.set(origin + IVec3::new(x, y, z), material);
+            } } }
+            let initial = 19 * 29 * 29;
+            let portion = tools.shovel_capacity / (1 << tier);
+            let ticks = SHOVEL_SCOOP_TICKS.len() as u32;
+            for tick in 0..ticks {
+                let mut beam = tools.sizes.shovel;
+                beam.per_tick = ((tick + 1) * portion / ticks - tick * portion / ticks) as f32;
+                tools.vacuum_carry = 0.0;
+                tools.collect(&mut world, beam, true);
+                tools.advance_pending();
+            }
+            for _ in 0..24 { tools.advance_pending(); }
+            assert_eq!(tools.shovel_total(), portion, "level {}", tier + 1);
+            let mut remaining = 0;
+            for x in 3..22 { for y in -14..=14 { for z in -14..=14 {
+                remaining += u32::from(world.get(origin + IVec3::new(x, y, z)) == material);
+            } } }
+            assert_eq!(remaining + tools.shovel_total(), initial);
+        }
+    }
+
+    #[test]
+    fn collection_levels_grow_capacity_faster_than_intake() {
+        let cfg = ProgressionConfig::load_default().unwrap();
+        let mut tools = Toolbelt::new();
+        let mut previous_fill_ticks = 0.0;
+        for tier in 0..4 {
+            let campaign = CampaignProgress { shovel: tier + 1, vacuum: tier + 1, ..Default::default() };
+            tools.sync_campaign(campaign, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
+            let portion = tools.shovel_capacity / (1 << tier);
+            let ticks = SHOVEL_SCOOP_TICKS.len() as u32;
+            let collected: u32 = (0..ticks).map(|t| (t + 1) * portion / ticks - t * portion / ticks).sum();
+            assert_eq!(collected * (1 << tier), tools.shovel_capacity);
+            assert_eq!(collected, 216 * (1 << tier));
+            let fill_ticks = tools.backpack_capacity() as f32 / tools.sizes.vacuum.per_tick;
+            if tier > 0 { assert!((fill_ticks / previous_fill_ticks - 2.0).abs() < 0.001); }
+            previous_fill_ticks = fill_ticks;
+        }
     }
 
     #[test]
