@@ -1,0 +1,16 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-0nqj3yhkd23ki\s-hnmh8ahf9u-0l1wxhu-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-1iganrth90qp4\s-hnmh8avfig-00shbxu-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-306dnfou91o7r\s-hnmj9tzs2c-1iz64ve-working`
+
+warning: `vi_render` (lib test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.48s
+     Running unittests src\lib.rs (target\debug\deps\vi_render-ff0ba1ff1fee161c.exe)
+
+running 1 test
+test renderer::tests::vulkan_sparse_timer_queries_survive_pass_changes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 38 filtered out; finished in 0.24s

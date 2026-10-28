@@ -324,6 +324,13 @@ impl NearRaster {
     /// Records the release and mesh work scheduled by [`Self::prepare`], if any.
     pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder, source_group: &wgpu::BindGroup, timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>) {
         if !self.release_pending && self.mesh_pending == 0 {
+            // Supplied timers will be resolved even when no geometry needs rebuilding.
+            // Waiting on unwritten Vulkan queries can lose the GPU device.
+            if timestamps.is_some() {
+                let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("idle near meshing timers"), timestamp_writes: timestamps,
+                });
+            }
             return;
         }
         {

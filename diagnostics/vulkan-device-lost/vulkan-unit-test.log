@@ -1,0 +1,51 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-0nqj3yhkd23ki\s-hnmh8ahf9u-0l1wxhu-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-1iganrth90qp4\s-hnmh8avfig-00shbxu-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+   Compiling vi_world v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+   Compiling vi_render v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+    Finished `test` profile [optimized + debuginfo] target(s) in 11.88s
+     Running unittests src\lib.rs (target\debug\deps\vi_render-ff0ba1ff1fee161c.exe)
+
+running 37 tests
+test renderer::tests::clipmaps_incremental_motion_and_edits_match_a_full_rebuild ... ignored, requires a native GPU; verifies actual toroidal cache contents
+test renderer::tests::dust_complements_voxels_independently_of_smooth ... ignored, requires a native GPU; checks dust alongside cubes in every rendering mode
+test renderer::tests::fog_respects_start_distance_density_and_diagnostics ... ignored, requires a native GPU; checks fog start distance and extinction in the final image
+test renderer::tests::near_raster_matches_tracing_after_incremental_edits ... ignored, requires a native GPU; compares rasterized and traced primary hits
+test near_raster::tests::selection_keeps_surface_and_buried_regions_next_to_edits ... ok
+test near_raster::tests::selection_skips_regions_without_possible_faces ... ok
+test near_raster::tests::uniform_regions_need_a_different_neighbour ... ok
+test renderer::tests::edit_rects_cover_only_the_projected_chunk ... ok
+test renderer::tests::height_map_levels_that_break_d3d12_copy_alignment_are_written_per_face ... ok
+test renderer::tests::progressive_render_completes_phases_despite_camera_roundoff ... ignored, requires a native GPU; checks progressive convergence under idle camera jitter
+test renderer::tests::object_culling_keeps_intersections_and_skips_camera_inside ... ok
+test renderer::tests::object_culling_skips_rotated_containing_boxes_but_keeps_near_intersections ... ok
+test renderer::tests::object_face_selection_uses_rotated_local_camera_and_relative_coordinates ... ok
+test renderer::tests::progressive_view_accepts_idle_camera_roundoff ... ok
+test renderer::tests::moon_fog_distance_scales_with_planet_radius ... ok
+test renderer::tests::progressive_view_rejects_real_motion_and_setting_changes ... ok
+test renderer::tests::samples_accumulate_without_screen_resets_or_dither ... ignored, requires a native GPU; checks deterministic shadows and live updates without screen resets
+test renderer::tests::shader_reference_images ... ignored, requires a native GPU and VI_SHADER_REFERENCE=<directory>
+test renderer::tests::smooth_changes_geometry_in_every_mode_and_switches_back ... ignored, requires a native GPU; switches actual shader variants in every rendering mode
+test renderer::tests::smooth_join_capture ... ignored, requires a native GPU and VI_JOIN_CAPTURE=<directory>
+test renderer::tests::smooth_preserves_thin_structures_flights_and_matching_shadows ... ignored, requires a native GPU; checks thin surfaces, flight visibility and smooth shadows
+test renderer::tests::smooth_terrain_capture ... ignored, requires a native GPU and VI_TERRAIN_CAPTURE=<directory>
+test renderer::tests::split_lighting_surfaces_match_the_full_scene ... ignored, requires a native GPU; compares split-lighting surface buffers with the full renderer
+test renderer::tests::terrain_lod_depends_on_camera_not_residency ... ignored, requires a native GPU; checks near/far geometry independently of residency
+test renderer::tests::visibility_feedback_keeps_regions_with_equal_low_address_bits ... ignored, requires a native GPU; run explicitly after visibility feedback changes
+test renderer::tests::wireframe_is_monochrome_and_independent_of_lighting_modes ... ignored, requires a native GPU; validates wireframe triangles and mode transitions
+test voxel_buffers::tests::partial_update_after_coarse_proxy_rebuilds_every_chunk_entry ... ignored, requires a native GPU device for the mirrored buffers
+test renderer::tests::rock_and_loose_ground_share_surface_lighting_but_buildings_keep_flat_faces ... ok
+test sample_budget::tests::sample_work_falls_when_tracing_or_reconstruction_exceeds_budget ... ok
+test voxel_buffers::tests::upload_ranges_preserve_reused_page_updates_and_skip_gaps ... ok
+test sample_budget::tests::sample_work_grows_gradually_without_exceeding_a_sweep ... ok
+test smooth_volume::tests::entering_slabs_cover_exactly_the_new_voxels ... ok
+test voxel_buffers::tests::masked_chunks_hide_only_listed_voxels ... ok
+test voxel_buffers::tests::lod_masks_follow_half_fill_rule ... ok
+test renderer::tests::dust_emission_is_bounded_and_does_not_change_voxel_flights ... ok
+test voxel_buffers::tests::hidden_cells_group_by_region_chunk_and_voxel ... ok
+test clipmaps::tests::toroidal_slabs_cover_only_new_samples_without_gaps_or_duplicates ... ok
+
+test result: ok. 21 passed; 0 failed; 16 ignored; 0 measured; 0 filtered out; finished in 0.16s

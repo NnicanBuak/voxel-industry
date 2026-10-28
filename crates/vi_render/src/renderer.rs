@@ -470,13 +470,27 @@ pub struct PassTimes {
 /// Timestamp queries around the passes (two per pass).
 struct GpuTimer {
     queries: wgpu::QuerySet,
+    query_resolve: wgpu::Buffer,
     resolve: wgpu::Buffer,
     readback: wgpu::Buffer,
+    written: std::cell::Cell<u32>,
     /// Nanoseconds per timestamp tick.
     period: f32,
 }
 
 const TIMESTAMPS: u32 = 22;
+const TIMED_PASSES: u32 = TIMESTAMPS / 2;
+const TIMER_PAIR_BYTES: u64 = 2 * wgpu::QUERY_SIZE as u64;
+
+// Each resolve destination must be 256-byte aligned. Keep a separate packed copy for
+// readback and SampleBudget, whose timestamp indices must not change.
+fn timer_resolves(mask: u32) -> impl Iterator<Item = (std::ops::Range<u32>, u64, u64)> {
+    (0..TIMED_PASSES).filter(move |pass| mask & (1 << pass) != 0).map(|pass| {
+        (pass * 2..pass * 2 + 2,
+         pass as u64 * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT,
+         pass as u64 * TIMER_PAIR_BYTES)
+    })
+}
 
 impl GpuTimer {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
@@ -490,10 +504,16 @@ impl GpuTimer {
                 ty: wgpu::QueryType::Timestamp,
                 count: TIMESTAMPS,
             }),
-            resolve: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("timer resolve"),
-                size,
+            query_resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("aligned timer resolve"),
+                size: TIMED_PASSES as u64 * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("packed timer results"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }),
             readback: device.create_buffer(&wgpu::BufferDescriptor {
@@ -503,15 +523,44 @@ impl GpuTimer {
                 mapped_at_creation: false,
             }),
             period: queue.get_timestamp_period(),
+            written: std::cell::Cell::new(0),
         })
     }
 
     fn writes(&self, pass: u32) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        self.mark_written(pass);
         Some(wgpu::RenderPassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: Some(pass * 2),
             end_of_pass_write_index: Some(pass * 2 + 1),
         })
+    }
+
+    fn compute_writes(&self, pass: u32) -> wgpu::ComputePassTimestampWrites<'_> {
+        self.mark_written(pass);
+        wgpu::ComputePassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(pass * 2),
+            end_of_pass_write_index: Some(pass * 2 + 1),
+        }
+    }
+
+    fn mark_written(&self, pass: u32) {
+        assert!(pass < TIMED_PASSES);
+        self.written.set(self.written.get() | (1 << pass));
+    }
+
+    fn resolve_written(&self, encoder: &mut wgpu::CommandEncoder) {
+        // wgpu 25 does not track query initialization. Its Vulkan backend resolves with
+        // WAIT, so resolving an omitted pass can hang and lose the device depending on
+        // the driver. Resolve only timestamps recorded in this frame, including startup
+        // and debug modes. Clear skipped results to avoid stale timings after a mode switch.
+        encoder.clear_buffer(&self.resolve, 0, None);
+        for (queries, aligned, packed) in timer_resolves(self.written.replace(0)) {
+            encoder.resolve_query_set(&self.queries, queries, &self.query_resolve, aligned);
+            encoder.copy_buffer_to_buffer(&self.query_resolve, aligned, &self.resolve, packed, TIMER_PAIR_BYTES);
+        }
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback, 0, self.resolve.size());
     }
 }
 
@@ -2392,26 +2441,14 @@ impl VoxelRenderer {
             &self.source_group,
             self.timer
                 .as_ref()
-                .map(|timer| wgpu::ComputePassTimestampWrites {
-                    query_set: &timer.queries,
-                    beginning_of_pass_write_index: Some(6),
-                    end_of_pass_write_index: Some(7),
-                }),
+                .map(|timer| timer.compute_writes(3)),
         );
-        self.smooth_volume.encode(encoder, &self.source_group, self.timer.as_ref().map(|timer| wgpu::ComputePassTimestampWrites {
-            query_set: &timer.queries,
-            beginning_of_pass_write_index: Some(16),
-            end_of_pass_write_index: Some(17),
-        }));
+        self.smooth_volume.encode(encoder, &self.source_group, self.timer.as_ref().map(|timer| timer.compute_writes(8)));
         if raster {
             self.near_raster.encode(
                 encoder,
                 &self.source_group,
-                self.timer.as_ref().map(|timer| wgpu::ComputePassTimestampWrites {
-                    query_set: &timer.queries,
-                    beginning_of_pass_write_index: Some(10),
-                    end_of_pass_write_index: Some(11),
-                }),
+                self.timer.as_ref().map(|timer| timer.compute_writes(5)),
             );
         }
         let targets = self.targets.as_ref().expect("targets created above");
@@ -2733,8 +2770,7 @@ impl VoxelRenderer {
             self.feedback_pending = true;
         }
         if let Some(t) = timer {
-            encoder.resolve_query_set(&t.queries, 0..TIMESTAMPS, &t.resolve, 0);
-            encoder.copy_buffer_to_buffer(&t.resolve, 0, &t.readback, 0, t.resolve.size());
+            t.resolve_written(encoder);
             if accumulate {
                 self.sample_budget.record(encoder, &t.resolve, sample_count, seed_samples);
             }
@@ -3112,6 +3148,60 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn timer_resolve_excludes_unwritten_queries_and_aligns_destinations() {
+        assert_eq!(timer_resolves(0).count(), 0);
+        // Startup omits raster/mesh, progressive merge/fill and Samples passes.
+        let active = [0, 1, 2, 3, 8];
+        let mask = active.iter().fold(0, |mask, pass| mask | (1 << pass));
+        let plan: Vec<_> = timer_resolves(mask).collect();
+        assert_eq!(plan.len(), active.len());
+        for ((queries, aligned, packed), pass) in plan.into_iter().zip(active) {
+            assert_eq!(queries, pass * 2..pass * 2 + 2);
+            assert_eq!(aligned % wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT, 0);
+            assert_eq!(packed, pass as u64 * TIMER_PAIR_BYTES);
+            assert!(aligned + TIMER_PAIR_BYTES <= TIMED_PASSES as u64 * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT);
+            assert!(packed + TIMER_PAIR_BYTES <= TIMESTAMPS as u64 * wgpu::QUERY_SIZE as u64);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; validates sparse Vulkan queries and clears skipped timings"]
+    fn vulkan_sparse_timer_queries_survive_pass_changes() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let timer = GpuTimer::new(&gpu.device, &gpu.queue).expect("GPU must support timestamp queries");
+        for active in [&[3u32][..], &[0, 1, 2, 3, 8], &[0, 2, 10], &[]] {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            for &pass in active {
+                let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sparse timer regression"),
+                    timestamp_writes: Some(timer.compute_writes(pass)),
+                });
+            }
+            timer.resolve_written(&mut encoder);
+            assert_eq!(timer.written.get(), 0, "query mask must be per frame");
+            gpu.queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            timer.readback.slice(..).map_async(wgpu::MapMode::Read, move |result| { tx.send(result).unwrap(); });
+            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            rx.recv().unwrap().unwrap();
+            {
+                let bytes = timer.readback.slice(..).get_mapped_range();
+                let ticks: &[u64] = bytemuck::cast_slice(&bytes);
+                for pass in 0..TIMED_PASSES {
+                    let pair = &ticks[pass as usize * 2..pass as usize * 2 + 2];
+                    if active.contains(&pass) {
+                        assert!(pair[0] > 0 && pair[1] >= pair[0], "missing timestamps for {pass}: {pair:?}");
+                    } else {
+                        assert_eq!(pair, &[0, 0], "stale timestamps for skipped pass {pass}");
+                    }
+                }
+            }
+            timer.readback.unmap();
+        }
+    }
+
 
     #[test]
     fn height_map_levels_that_break_d3d12_copy_alignment_are_written_per_face() {
