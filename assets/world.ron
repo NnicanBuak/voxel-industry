@@ -1,13 +1,13 @@
 // Moon generation settings. "fraction" = relative to radius_voxels; "_m" = metres.
 (
     seed: 1969,
-    // 1024 voxels × 0.1 m = 102.4 m radius: a moon 204.8 m across.
+    // 500 voxels × 0.1 m = 50 m radius: a moon 100 m across.
     // World positions use voxels (one voxel = one unit); metres are for physical settings.
-    radius_voxels: 1024,
+    radius_voxels: 500,
     // Build limit: the world is a cube extending this far beyond the mean surface on every
     // side (2560 voxels = 256 m of airspace above the surface for structures).
     margin_voxels: 2560,
-    heightmap_resolution: Some(2048),
+    heightmap_resolution: Some(1000),
 
     terrain: (
         hills_amplitude: 0.004,
