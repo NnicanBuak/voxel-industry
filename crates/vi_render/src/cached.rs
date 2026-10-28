@@ -124,7 +124,9 @@ impl CachedRenderer {
         };
         let pixels = u64::from(size.0) * u64::from(size.1);
         let hits = std::array::from_fn(|_| buffer("persistent voxel hits", pixels * 48));
-        let work = buffer("cached depth arbitration and counters", 64 + pixels * 8);
+        // Header, one depth and owner per pixel, then one priority flag per tile.
+        let tile_count = u64::from(size.0.div_ceil(8) * size.1.div_ceil(8));
+        let work = buffer("cached depth arbitration and counters", 64 + pixels * 8 + tile_count * 4);
         let dirty = buffer(
             "dirty screen tiles",
             u64::from(size.0.div_ceil(8) * size.1.div_ceil(8)) * 4,
@@ -495,6 +497,12 @@ impl CachedRenderer {
                     } else {
                         None
                     },
+                })
+                // Interior passes have no boundary timestamps. wgpu rejects
+                // Some(writes) when both indices are None.
+                .filter(|t| {
+                    t.beginning_of_pass_write_index.is_some()
+                        || t.end_of_pass_write_index.is_some()
                 });
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("cache reprojection/classification"),

@@ -152,139 +152,147 @@ impl GraphicsSettings {
 pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vsync: bool) -> bool {
     let mut resume = false;
     egui::Modal::new(egui::Id::new("graphics settings")).show(ctx, |ui| {
-        ui.set_width(400.0);
-        ui.heading(if cfg!(target_arch = "wasm32") { "Graphics [Backspace]" } else { "Graphics" });
-        ui.label(if cfg!(target_arch = "wasm32") {
-            "Changes apply immediately for this session."
-        } else {
-            "Changes apply immediately. Resume to save them."
-        });
-        ui.separator();
-        egui::Grid::new("graphics options")
-            .num_columns(2)
-            .spacing([20.0, 12.0])
+        ui.set_width(400.0_f32.min((ctx.screen_rect().width() - 40.0).max(100.0)));
+        egui::ScrollArea::vertical()
+            .max_height((ctx.screen_rect().height() - 40.0).max(80.0))
             .show(ui, |ui| {
-                // Presentation and fullscreen belong to the browser or the hosting page.
-                if !cfg!(target_arch = "wasm32") {
-                ui.label("Graphics API");
-                egui::ComboBox::from_id_salt("graphics api")
-                    .selected_text(settings.backend.label())
-                    .show_ui(ui, |ui| {
-                        for backend in GraphicsBackend::selectable() {
-                            ui.selectable_value(&mut settings.backend, *backend, backend.label());
-                        }
-                    })
-                    .response
-                    .on_hover_text("Changing the API saves the settings and restarts the game at once; the current moon is not kept.");
-                ui.end_row();
-
-                ui.label("VSync");
-                ui.checkbox(&mut settings.vsync, "Synchronize with the display");
-                ui.end_row();
-
-                ui.label("Frame limit without VSync");
-                ui.add_enabled(
-                    !settings.vsync,
-                    egui::DragValue::new(&mut settings.fps_limit).range(0..=1000).suffix(" FPS"),
-                );
-                ui.end_row();
-
-                ui.label("Fullscreen");
-                ui.checkbox(&mut settings.fullscreen, "Borderless");
-                ui.end_row();
-                }
-
-                ui.label("Render resolution");
-                egui::ComboBox::from_id_salt("render resolution")
-                    .selected_text(format!("{:.0}%", settings.render_scale * 100.0))
-                    .show_ui(ui, |ui| {
-                        for scale in [1.0, 0.75, 0.5, 0.35, 0.25] {
-                            ui.selectable_value(&mut settings.render_scale, scale, format!("{:.0}%", scale * 100.0));
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Render mode");
-                egui::ComboBox::from_id_salt("progressive rendering")
-                    .selected_text(progressive_name(settings.progressive))
-                    .show_ui(ui, |ui| {
-                        for block in [1, 2] {
-                            ui.selectable_value(&mut settings.progressive, block, progressive_name(block));
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Global illumination");
-                ui.checkbox(&mut settings.gi, "One diffuse bounce")
-                    .on_hover_text("Indirect diffuse lighting with a separate GPU budget. Off releases GI history buffers.");
-                ui.end_row();
-
-                ui.label("Shadows");
-                egui::ComboBox::from_id_salt("shadow mode")
-                    .selected_text(shadow_name(settings.shadows))
-                    .show_ui(ui, |ui| {
-                        for mode in [ShadowMode::Hard, ShadowMode::Off] {
-                            ui.selectable_value(&mut settings.shadows, mode, shadow_name(mode));
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Near rasterization");
-                ui.add_enabled_ui(!settings.smooth_voxels, |ui| {
-                    egui::ComboBox::from_id_salt("near rasterization")
-                        .selected_text(raster_name(settings.raster_near))
-                        .show_ui(ui, |ui| {
-                            for radius in [0, 64, vi_render::DEFAULT_RASTER_RADIUS, 256] {
-                                ui.selectable_value(&mut settings.raster_near, radius, raster_name(radius));
-                            }
-                        });
+                ui.heading(if cfg!(target_arch = "wasm32") { "Graphics [Backspace]" } else { "Graphics" });
+                ui.label(if cfg!(target_arch = "wasm32") {
+                    "Changes apply immediately for this session."
+                } else {
+                    "Changes apply immediately. Resume to save them."
                 });
-                ui.end_row();
+                ui.separator();
+                egui::Grid::new("graphics options")
+                    .num_columns(2)
+                    .spacing([20.0, 12.0])
+                    .show(ui, |ui| {
+                        // Presentation and fullscreen belong to the browser or the hosting page.
+                        if !cfg!(target_arch = "wasm32") {
+                            ui.label("Graphics API");
+                            egui::ComboBox::from_id_salt("graphics api")
+                                .selected_text(settings.backend.label())
+                                .show_ui(ui, |ui| {
+                                    for backend in GraphicsBackend::selectable() {
+                                        ui.selectable_value(&mut settings.backend, *backend, backend.label());
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Changing the API saves the settings and restarts the game at once; the current moon is not kept.");
+                            ui.end_row();
 
-                ui.label("Smooth voxels (experimental)");
-                ui.checkbox(&mut settings.smooth_voxels, "Enable")
-                    .on_hover_text("Renders only the smoothed occupancy surface. Isolated voxels are hidden. Turns ambient occlusion (AO) and near rasterization off.");
-                ui.end_row();
+                            ui.label("VSync");
+                            ui.checkbox(&mut settings.vsync, "Synchronize with the display");
+                            ui.end_row();
 
-                ui.label("Dust");
-                ui.checkbox(&mut settings.dust, "Enable")
-                    .on_hover_text("Light rising dust accompanies moving voxel particles. Works with Smooth on or off.");
-                ui.end_row();
+                            ui.label("Frame limit without VSync");
+                            ui.add_enabled(
+                                !settings.vsync,
+                                egui::DragValue::new(&mut settings.fps_limit).range(0..=1000).suffix(" FPS"),
+                            );
+                            ui.end_row();
 
-                ui.label("Player body and arms");
-                ui.checkbox(&mut settings.player_model_visible, "Show");
-                ui.end_row();
+                            ui.label("Fullscreen");
+                            ui.checkbox(&mut settings.fullscreen, "Borderless");
+                            ui.end_row();
+                        }
 
-                ui.label("Fog density");
-                ui.add(egui::DragValue::new(&mut settings.fog_density).range(0.0..=1.0).speed(0.001).max_decimals(3).suffix(" / m"))
-                    .on_hover_text("Fog density per metre. Zero disables fog. Applies immediately in every rendering mode.");
-                ui.end_row();
-                ui.label("Fog color");
-                ui.color_edit_button_rgb(&mut settings.fog_color)
-                    .on_hover_text("Scattering color of the fog. Applies immediately and is saved with the graphics settings.");
-                ui.end_row();
+                        ui.label("Render resolution");
+                        egui::ComboBox::from_id_salt("render resolution")
+                            .selected_text(format!("{:.0}%", settings.render_scale * 100.0))
+                            .show_ui(ui, |ui| {
+                                for scale in [1.0, 0.75, 0.5, 0.35, 0.25] {
+                                    ui.selectable_value(&mut settings.render_scale, scale, format!("{:.0}%", scale * 100.0));
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Render mode");
+                        egui::ComboBox::from_id_salt("progressive rendering")
+                            .selected_text(progressive_name(settings.progressive))
+                            .show_ui(ui, |ui| {
+                                for block in [1, 2] {
+                                    ui.selectable_value(&mut settings.progressive, block, progressive_name(block));
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Global illumination");
+                        ui.checkbox(&mut settings.gi, "One diffuse bounce")
+                            .on_hover_text("Indirect diffuse lighting with a separate GPU budget. Off releases GI history buffers.");
+                        ui.end_row();
+
+                        ui.label("Shadows");
+                        egui::ComboBox::from_id_salt("shadow mode")
+                            .selected_text(shadow_name(settings.shadows))
+                            .show_ui(ui, |ui| {
+                                for mode in [ShadowMode::Hard, ShadowMode::Off] {
+                                    ui.selectable_value(&mut settings.shadows, mode, shadow_name(mode));
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Near rasterization");
+                        ui.add_enabled_ui(!settings.smooth_voxels, |ui| {
+                            egui::ComboBox::from_id_salt("near rasterization")
+                                .selected_text(raster_name(settings.raster_near))
+                                .show_ui(ui, |ui| {
+                                    for radius in [0, 64, vi_render::DEFAULT_RASTER_RADIUS, 256] {
+                                        ui.selectable_value(&mut settings.raster_near, radius, raster_name(radius));
+                                    }
+                                });
+                        });
+                        ui.end_row();
+
+                        ui.label("Smooth voxels (experimental)");
+                        ui.checkbox(&mut settings.smooth_voxels, "Enable")
+                            .on_hover_text("Renders only the smoothed occupancy surface. Isolated voxels are hidden. Turns ambient occlusion (AO) and near rasterization off.");
+                        ui.end_row();
+
+                        ui.label("Dust");
+                        ui.checkbox(&mut settings.dust, "Enable")
+                            .on_hover_text("Light rising dust accompanies moving voxel particles. Works with Smooth on or off.");
+                        ui.end_row();
+
+                        ui.label("Player body and arms");
+                        ui.checkbox(&mut settings.player_model_visible, "Show");
+                        ui.end_row();
+
+                        ui.label("Fog density");
+                        ui.add(egui::DragValue::new(&mut settings.fog_density).range(0.0..=1.0).speed(0.001).max_decimals(3).suffix(" / m"))
+                            .on_hover_text("Fog density per metre. Zero disables fog. Applies immediately in every rendering mode.");
+                        ui.end_row();
+                        ui.label("Fog color");
+                        ui.color_edit_button_rgb(&mut settings.fog_color)
+                            .on_hover_text("Scattering color of the fog. Applies immediately and is saved with the graphics settings.");
+                        ui.end_row();
+                    });
+                ui.add_space(8.0);
+                if !cfg!(target_arch = "wasm32") {
+                    ui.small("0 FPS removes the software limit. VSync follows the display refresh rate.");
+                    if !settings.vsync && !can_disable_vsync {
+                        ui.colored_label(egui::Color32::YELLOW, "This graphics backend requires VSync.");
+                    }
+                }
+                if settings.progressive != 1 {
+                    ui.small("Full-resolution geometry reuse. Moving views refresh within four frames; scene edits update immediately.");
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Defaults").clicked() {
+                        // The API is not a live option: resetting it would restart the game.
+                        *settings = GraphicsSettings { backend: settings.backend, ..GraphicsSettings::default() };
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        resume = ui.button(if cfg!(target_arch = "wasm32") {
+                            "Resume [Backspace]"
+                        } else {
+                            "Resume [Esc]"
+                        }).clicked();
+                    });
+                });
             });
-        ui.add_space(8.0);
-        if !cfg!(target_arch = "wasm32") {
-            ui.small("0 FPS removes the software limit. VSync follows the display refresh rate.");
-            if !settings.vsync && !can_disable_vsync {
-                ui.colored_label(egui::Color32::YELLOW, "This graphics backend requires VSync.");
-            }
-        }
-        if settings.progressive != 1 {
-            ui.small("Full-resolution geometry reuse. Moving views refresh within four frames; scene edits update immediately.");
-        }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("Defaults").clicked() {
-                // The API is not a live option: resetting it would restart the game.
-                *settings = GraphicsSettings { backend: settings.backend, ..GraphicsSettings::default() };
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                resume = ui.button("Resume [Esc]").clicked();
-            });
-        });
     });
     resume
 }

@@ -1,0 +1,217 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-0nqj3yhkd23ki\s-hnmh8ahf9u-0l1wxhu-working`
+
+warning: `vi_core` (lib) generated 1 warning
+   Compiling vi_moon v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_moon)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-1iganrth90qp4\s-hnmssazped-1n215in-working`
+
+   Compiling thiserror v2.0.21
+   Compiling vi_core v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_core)
+   Compiling naga v25.0.1
+   Compiling vi_world v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-0hydfktbezpp2\s-hnmssb6r2q-0ab8b5g-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-2ul4u2ofvfz38\s-hnmssbc2ew-06mbb0h-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+   Compiling vi_sim v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_sim)
+   Compiling vi_machines v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_machines)
+   Compiling vi_physics v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_physics)
+warning: `vi_core` (lib test) generated 1 warning
+warning: `vi_world` (lib) generated 1 warning
+   Compiling vi_render v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+    Finished `test` profile [optimized + debuginfo] target(s) in 47.69s
+     Running unittests src\lib.rs (target\debug\deps\vi_core-2d25931fa4baad06.exe)
+
+running 14 tests
+test material::tests::resolves_ids_and_fracture_products ... ok
+test shape::tests::capsule_has_rounded_caps_and_separates_voxel_edges ... ok
+test shape::tests::extended_down_only_grows_below ... ok
+test noise::tests::perlin_is_deterministic_and_bounded ... ok
+test shape::tests::rotated_box_uses_its_own_axes ... ok
+test noise::tests::ridged_in_unit_range ... ok
+test assets::tests::conflicting_directory_is_reported_without_replacing_it ... ok
+test pressure::tests::faster_and_heavier_landings_excavate_more_and_share_the_available_energy ... ok
+test shape::tests::separation_from_block_pushes_out_by_smallest_penetration ... ok
+test pressure::tests::impact_uses_mass_and_speed_in_si_units ... ok
+test assets::tests::explicit_override_is_initialized_instead_of_executable_directory ... ok
+test shape::tests::touching_faces_do_not_overlap_but_penetration_does ... ok
+test assets::tests::missing_default_is_restored_without_changing_existing_or_user_files ... ok
+test assets::tests::empty_install_extracts_loadable_defaults_next_to_executable ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src\lib.rs (target\debug\deps\vi_machines-8fc5b7a052f8ca04.exe)
+
+running 70 tests
+test placement::tests::default_rotation_follows_gravity_and_snaps_heading ... ok
+test placement::tests::local_rotations_compose ... ok
+test progression::tests::the_shovel_or_vacuum_stays_on_offer_until_the_vacuum_is_maxed ... ok
+test progression::tests::the_config_holds_every_level_table ... ok
+test progression::tests::a_nearly_finished_tree_offers_only_what_is_left ... ok
+test progression::tests::cards_describe_their_level_from_the_config ... ok
+test progression::tests::the_start_has_shovel_hammer_and_a_block_only ... ok
+test progression::tests::the_unlock_order_follows_the_branches ... ok
+test progression::tests::offers_never_hold_three_of_a_branch_and_stay_put_for_a_quota ... ok
+test progression::tests::offers_never_open_a_branch_another_card_unlocks_and_lead_with_tools ... ok
+test progression::tests::upgrades_come_before_buildings_and_buildings_open_in_order ... ok
+test tests::aiming_at_a_block_face_snaps_the_next_block_onto_it ... ok
+test tests::aimed_block_identifies_the_selected_elevator_level ... FAILED
+test tests::adjacent_grid_picking_follows_rotated_faces_and_elevator_levels ... ok
+test tests::belt_carries_the_whole_pile_resting_on_it ... FAILED
+test tests::belt_row_carries_voxels_into_a_rocket ... FAILED
+test tests::belts_keep_running_past_the_machine_budget ... FAILED
+test tests::belt_walls_open_where_belts_join_and_on_demand ... ok
+test tests::a_tilted_elevator_feeding_a_belt_from_behind_keeps_both_walls_closed ... ok
+test tests::belt_carries_a_gravity_aligned_pile_on_a_tilted_bed ... FAILED
+test tests::building_prices_follow_the_config_and_a_line_is_priced_before_it_is_built ... ok
+test tests::a_line_stops_when_money_runs_out_and_only_built_blocks_are_paid ... ok
+test tests::closed_buildings_cannot_be_built_and_the_first_block_costs_ten ... ok
+test tests::both_drill_rigs_kick_chips_before_the_auger_collects_them ... ok
+test tests::conveyor_bed_has_one_voxel_of_collision_and_a_flush_visible_base ... FAILED
+test tests::conveyor_is_a_cage_of_eight_edges_with_orange_side_walls ... ok
+test tests::demolishing_returns_what_was_paid_and_free_objects_return_nothing ... FAILED
+test tests::a_snag_at_the_top_does_not_stop_the_belt_underneath ... ok
+test tests::demolition_box_removes_only_buildings_it_touches ... ok
+test tests::drill_facing_an_elevator_feeds_its_buckets_directly ... ok
+test tests::a_settled_pile_rides_the_belt_whole_with_sand_physics_running ... FAILED
+test tests::elevator_buckets_scoop_at_the_foot_and_the_head_throws_out_its_front ... FAILED
+test mining::tests::tenfold_energy_increases_crater_and_obeys_the_ejecta_energy_budget ... ok
+test tests::elevators_are_at_least_three_blocks_tall ... ok
+test mining::tests::mining_kick_preserves_material_speed_and_direction ... ok
+test tests::elevator_chain_stops_while_its_head_outlet_is_covered ... ok
+test tests::drill_stops_digging_while_its_outlet_is_covered ... ok
+test tests::conveyor_base_and_treads_stay_inside_the_building_at_every_angle ... ok
+test tests::generator_pulls_along_its_down_axis_and_reports_changes ... ok
+test tests::cheese_is_accepted_without_limit_sold_and_never_counted_towards_the_quota ... ok
+test tests::launch_site_block_count ... ignored
+test tests::forty_eight_belt_lines_deliver_their_full_load_without_loss ... FAILED
+test tests::machine_budget_prioritizes_nearby_rockets_without_starving_distant_ones ... ok
+test tests::belts_tilted_against_the_lattice_never_let_sand_through_their_bed ... ok
+test tests::ground_rigs_lose_their_grip_as_gravity_fades_but_hover_rigs_and_generators_do_not ... ok
+test tests::miner_respects_hardness_limit ... ok
+test tests::mining_turns_rock_into_its_rubble ... ok
+test tests::machine_snapshots_keep_inventory_and_geometry_independent ... ok
+test tests::grid_picking_respects_reach_direction_and_occupied_slots ... ok
+test tests::right_angle_snap_picks_the_nearest_grid_pose ... ok
+test tests::drill_belt_elevator_rocket_chain_collects_material ... FAILED
+test tests::plain_blocks_drag_out_into_a_platform ... ok
+test tests::rocket_pulls_in_grains_flying_past_a_bay ... ok
+test tests::rotated_demolition_keeps_all_six_face_neighbours ... FAILED
+test tests::rotated_building_is_one_block_with_an_invisible_hull ... ok
+test tests::rows_turn_belts_along_the_drag_and_stack_elevators ... ok
+test tests::quotas_follow_the_schedule_and_grow_by_a_quarter_per_trip ... ok
+test mining::tests::blast_digs_a_crater_and_debris_conserves_matter ... ok
+test tests::tilted_drill_lays_its_output_through_its_front_face ... FAILED
+test tests::open_belt_end_spills_voxels ... FAILED
+test tests::ground_rig_is_helpless_without_weight_and_a_hover_rig_is_not ... ok
+test tests::launch_site_stands_in_a_level_crater_with_stairs_on_four_sides ... ok
+test tests::rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown ... ok
+test tests::launch_deck_is_made_of_blocks_on_pillars_down_to_the_crater_floor ... ok
+test tests::blast_debris_lands_nearby_on_the_intact_moon_and_escapes_from_a_hollow_one ... ok
+test tests::shallow_drills_render_while_lifting_their_first_material ... ok
+test tests::the_launch_site_gives_no_money_and_cannot_be_removed ... ok
+test mining::tests::a_huge_blast_throws_a_bounded_number_of_grains_and_keeps_the_rest ... ok
+test tests::several_trips_pay_and_grant_once_and_cards_stay_fixed_within_a_quota ... ok
+test tests::belts_off_the_lattice_keep_sand_inside_their_walls_and_deliver_it ... ok
+
+failures:
+
+---- tests::aimed_block_identifies_the_selected_elevator_level stdout ----
+
+thread 'tests::aimed_block_identifies_the_selected_elevator_level' panicked at crates\vi_machines\src\tests.rs:227:43:
+called `Result::unwrap()` on an `Err` value: OutOfWorld
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::belt_carries_the_whole_pile_resting_on_it stdout ----
+
+thread 'tests::belt_carries_the_whole_pile_resting_on_it' panicked at crates\vi_machines\src\tests.rs:1446:9:
+assertion `left == right` failed: layer 0 did not ride with the column
+  left: 0
+ right: 5
+
+---- tests::belt_row_carries_voxels_into_a_rocket stdout ----
+
+thread 'tests::belt_row_carries_voxels_into_a_rocket' panicked at crates\vi_machines\src\tests.rs:482:5:
+loaded 0
+
+---- tests::belts_keep_running_past_the_machine_budget stdout ----
+
+thread 'tests::belts_keep_running_past_the_machine_budget' panicked at crates\vi_machines\src\tests.rs:541:5:
+assertion `left == right` failed
+  left: None
+ right: Some(0)
+
+---- tests::belt_carries_a_gravity_aligned_pile_on_a_tilted_bed stdout ----
+
+thread 'tests::belt_carries_a_gravity_aligned_pile_on_a_tilted_bed' panicked at crates\vi_machines\src\tests.rs:1472:13:
+assertion `left == right` failed: gravity [0, 1, 0], layer 1: fixture intersects the cage
+  left: 22
+ right: 0
+
+---- tests::conveyor_bed_has_one_voxel_of_collision_and_a_flush_visible_base stdout ----
+
+thread 'tests::conveyor_bed_has_one_voxel_of_collision_and_a_flush_visible_base' panicked at crates\vi_machines\src\tests.rs:355:13:
+assertion `left == right` failed: the collision raster must be invisible
+  left: 0
+ right: 22
+
+---- tests::demolishing_returns_what_was_paid_and_free_objects_return_nothing stdout ----
+
+thread 'tests::demolishing_returns_what_was_paid_and_free_objects_return_nothing' panicked at crates\vi_machines\src\tests.rs:1790:5:
+assertion failed: machines.remove_at(&mut world, paid_cell.floor().as_ivec3())
+
+---- tests::a_settled_pile_rides_the_belt_whole_with_sand_physics_running stdout ----
+
+thread 'tests::a_settled_pile_rides_the_belt_whole_with_sand_physics_running' panicked at crates\vi_machines\src\tests.rs:1609:5:
+fixture: the settled heap must keep upper layers
+
+---- tests::elevator_buckets_scoop_at_the_foot_and_the_head_throws_out_its_front stdout ----
+
+thread 'tests::elevator_buckets_scoop_at_the_foot_and_the_head_throws_out_its_front' panicked at crates\vi_machines\src\tests.rs:733:5:
+buckets did not scoop the foot
+
+---- tests::forty_eight_belt_lines_deliver_their_full_load_without_loss stdout ----
+
+thread 'tests::forty_eight_belt_lines_deliver_their_full_load_without_loss' panicked at crates\vi_machines\src\tests.rs:509:5:
+assertion failed: loaded >= 48 * 16
+
+---- tests::drill_belt_elevator_rocket_chain_collects_material stdout ----
+
+thread 'tests::drill_belt_elevator_rocket_chain_collects_material' panicked at crates\vi_machines\src\tests.rs:769:5:
+rocket collected only 134
+
+---- tests::rotated_demolition_keeps_all_six_face_neighbours stdout ----
+
+thread 'tests::rotated_demolition_keeps_all_six_face_neighbours' panicked at crates\vi_machines\src\tests.rs:204:90:
+called `Result::unwrap()` on an `Err` value: OutOfWorld
+
+---- tests::tilted_drill_lays_its_output_through_its_front_face stdout ----
+
+thread 'tests::tilted_drill_lays_its_output_through_its_front_face' panicked at crates\vi_machines\src\tests.rs:699:5:
+tilted drill did not emit material
+
+---- tests::open_belt_end_spills_voxels stdout ----
+
+thread 'tests::open_belt_end_spills_voxels' panicked at crates\vi_machines\src\tests.rs:578:5:
+assertion failed: loaded > 0
+
+
+failures:
+    tests::a_settled_pile_rides_the_belt_whole_with_sand_physics_running
+    tests::aimed_block_identifies_the_selected_elevator_level
+    tests::belt_carries_a_gravity_aligned_pile_on_a_tilted_bed
+    tests::belt_carries_the_whole_pile_resting_on_it
+    tests::belt_row_carries_voxels_into_a_rocket
+    tests::belts_keep_running_past_the_machine_budget
+    tests::conveyor_bed_has_one_voxel_of_collision_and_a_flush_visible_base
+    tests::demolishing_returns_what_was_paid_and_free_objects_return_nothing
+    tests::drill_belt_elevator_rocket_chain_collects_material
+    tests::elevator_buckets_scoop_at_the_foot_and_the_head_throws_out_its_front
+    tests::forty_eight_belt_lines_deliver_their_full_load_without_loss
+    tests::open_belt_end_spills_voxels
+    tests::rotated_demolition_keeps_all_six_face_neighbours
+    tests::tilted_drill_lays_its_output_through_its_front_face
+
+test result: FAILED. 55 passed; 14 failed; 1 ignored; 0 measured; 0 filtered out; finished in 15.34s
+
+error: test failed, to rerun pass `-p vi_machines --lib`

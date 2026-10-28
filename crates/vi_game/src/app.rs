@@ -16,7 +16,7 @@ use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::background;
@@ -58,11 +58,12 @@ impl DebugView {
 
 struct KeyboardState {
     held: HashMap<KeyCode, Instant>,
+    modifiers: ModifiersState,
 }
 
 impl KeyboardState {
     fn new() -> Self {
-        Self { held: HashMap::new() }
+        Self { held: HashMap::new(), modifiers: ModifiersState::empty() }
     }
 
     fn contains(&self, code: &KeyCode) -> bool {
@@ -79,6 +80,13 @@ impl KeyboardState {
 
     fn clear(&mut self) {
         self.held.clear();
+        self.modifiers = ModifiersState::empty();
+    }
+
+    fn alt_pressed(&self) -> bool {
+        self.modifiers.alt_key()
+            || self.contains(&KeyCode::AltLeft)
+            || self.contains(&KeyCode::AltRight)
     }
 
     fn age(&self, code: KeyCode, now: Instant) -> f32 {
@@ -500,7 +508,7 @@ impl App {
         match code {
             KeyCode::KeyX => self.game.tools.tool = Tool::Empty,
             // Alt+Tab belongs to the window manager.
-            KeyCode::Tab if !self.keys.contains(&KeyCode::AltLeft) && !self.keys.contains(&KeyCode::AltRight) => {
+            KeyCode::Tab if !self.keys.alt_pressed() => {
                 self.game.tools.toggle_build_menu();
                 if !self.game.tools.build_menu {
                     self.game.cancel_remove();
@@ -517,7 +525,7 @@ impl App {
                     self.set_grab(false);
                 }
             }
-            KeyCode::F3 if self.keys.contains(&KeyCode::AltLeft) || self.keys.contains(&KeyCode::AltRight) => {
+            KeyCode::F3 if self.keys.alt_pressed() => {
                 self.debug_view = self.debug_view.next();
                 self.game.tools.message = Some(match self.debug_view {
                     DebugView::Normal => "Debug view: normal",
@@ -1023,11 +1031,19 @@ impl ApplicationHandler for App {
                 self.next_frame = Instant::now();
                 self.last_frame = Instant::now();
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.keys.modifiers = modifiers.state();
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                // Focus restoration synthesizes presses for keys still held (including Tab).
+                // They may restore movement state, but must never trigger one-shot actions.
+                if !self.focused {
+                    return;
+                }
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };
-                if code == KeyCode::Escape && event.state == ElementState::Pressed && !event.repeat {
+                if code == KeyCode::Escape && event.state == ElementState::Pressed && !event.repeat && !is_synthetic {
                     self.on_key_pressed(code);
                     return;
                 }
@@ -1038,7 +1054,7 @@ impl ApplicationHandler for App {
                 if code == KeyCode::KeyF && event.state == ElementState::Released {
                     self.game.release_remove();
                 }
-                if event.state == ElementState::Pressed && !event.repeat
+                if event.state == ElementState::Pressed && !event.repeat && !is_synthetic
                     && (self.grabbed || !egui_response.consumed)
                 {
                     self.on_key_pressed(code);
@@ -1145,6 +1161,22 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn alt_chord_uses_window_modifiers_and_both_physical_keys() {
+        let mut keys = KeyboardState::new();
+        assert!(!keys.alt_pressed());
+        keys.modifiers = ModifiersState::ALT;
+        assert!(keys.alt_pressed());
+        keys.clear();
+        assert!(!keys.alt_pressed());
+        for code in [KeyCode::AltLeft, KeyCode::AltRight] {
+            keys.set(code, true, Instant::now());
+            assert!(keys.alt_pressed());
+            keys.set(code, false, Instant::now());
+            assert!(!keys.alt_pressed());
+        }
+    }
 
     #[test]
     fn new_keys_are_not_held_for_the_preceding_frame() {
