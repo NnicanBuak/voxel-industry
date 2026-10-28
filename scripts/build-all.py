@@ -170,8 +170,16 @@ def main():
                 cmd.append("--install-tools")
             run(*cmd)
         elif name == "linux-x64" and linux_path:
-            run("wsl", "-d", args.wsl_distro, "--cd", linux_path, "--exec",
-                "python3", "scripts/package.py")
+            try:
+                run("wsl", "-d", args.wsl_distro, "--cd", linux_path, "--exec",
+                    "python3", "scripts/package.py")
+            except subprocess.CalledProcessError as error:
+                raise SystemExit(
+                    f"Linux package build failed in WSL (exit code {error.returncode}). "
+                    f"If ALSA development files are missing, run these in PowerShell, one at a time:\n"
+                    f"  wsl -d {args.wsl_distro} -- sudo apt-get update\n"
+                    f"  wsl -d {args.wsl_distro} -- sudo apt-get install -y pkg-config libasound2-dev"
+                ) from None
         elif name == "linux-x64" and host == "windows-x64" and args.linux_builder == "cross":
             cmd = [sys.executable, str(ROOT / "scripts" / "package.py"), "--target", "x86_64-unknown-linux-gnu"]
             if args.linux_strip_tool:
