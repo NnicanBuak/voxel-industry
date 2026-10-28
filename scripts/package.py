@@ -96,6 +96,18 @@ def archive_package(package, name):
     return archive
 
 
+def require_linux_audio_development_files():
+    """Fail early with install instructions when Linux's rodio/ALSA build dependency is absent."""
+    if not shutil.which("pkg-config") or subprocess.run(
+        ["pkg-config", "--exists", "alsa"], check=False
+    ).returncode != 0:
+        raise SystemExit(
+            "Linux builds require pkg-config and the ALSA development package. "
+            "On Ubuntu/WSL, install them with: sudo apt-get update && "
+            "sudo apt-get install pkg-config libasound2-dev"
+        )
+
+
 def fetch_dxc(arch):
     """Downloads (once) and returns the directory holding the DXC files for `arch` (x64 or arm64)."""
     cache = ROOT / "target" / "dxc"
@@ -156,6 +168,8 @@ def main():
     # Separate target dir keeps packaging independent of the caller's cargo config.
     target_dir = ROOT / "target" / "package"
     if not args.skip_build:
+        if system == "Linux":
+            require_linux_audio_development_files()
         if system == "Darwin":
             subprocess.run(["xcrun", "--find", "clang"], check=True)
         subprocess.run(["rustup", "target", "add", target], check=True)

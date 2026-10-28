@@ -1,5 +1,11 @@
 //! Voxel Industry: destructible voxel moon with granular simulation and mining machines.
 
+// The browser shares the simulation and graphics types with native builds, but does not use
+// several native-only entry points (CLI, save worker, hardware monitor, and debug controls).
+// Keep those paths available to native builds without flooding the WASM build with dead-code
+// warnings for intentionally dormant APIs.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 #[cfg(not(target_arch = "wasm32"))]
 mod app;
 mod args;
