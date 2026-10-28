@@ -57,6 +57,7 @@ pub struct TickRequest {
     pub send_rocket: bool,
     /// Reward cards selected by the player since the previous simulation tick.
     pub reward_toggles: Vec<usize>,
+    pub reward_pickups: Vec<u64>,
     pub budget: Option<SimBudget>,
 }
 
@@ -120,6 +121,7 @@ impl SimWorker {
                     tools.copy_controls_from(&request.controls);
                     tools.message = None;
                     for &index in &request.reward_toggles { machines.toggle_reward(index); }
+                    for &id in &request.reward_pickups { machines.collect_reward(id, request.eye, request.look); }
                     let progression = machines.progression().clone();
                     tools.sync_campaign(
                         machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
@@ -310,6 +312,7 @@ mod tests {
             ship_fraction: None,
             send_rocket: false,
             reward_toggles: Vec::new(),
+            reward_pickups: Vec::new(),
             budget: None,
         }
     }

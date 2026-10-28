@@ -7,7 +7,7 @@
 
 use glam::{Mat3, Quat, Vec3};
 use vi_core::MaterialRegistry;
-use vi_machines::MachineKind;
+use vi_machines::{MachineKind, Reward};
 use vi_render::ObjectInstance;
 
 use crate::meteors::Meteor;
@@ -429,6 +429,40 @@ impl ToolPalette {
             Paint::Paper => self.paper,
             Paint::Spark => self.spark,
             Paint::Payload => self.dark,
+        }
+    }
+
+    /// Small, recognisable equipment models placed on the launch deck.
+    pub fn append_reward(&self, out: &mut Vec<ObjectInstance>, reward: Reward, level: u8, position: Vec3, rotation: Quat) {
+        let tool = match reward {
+            Reward::Shovel => Some(Tool::Shovel), Reward::Hammer => Some(Tool::Hammer),
+            Reward::Vacuum => Some(Tool::Vacuum), Reward::Drill => Some(Tool::HandDrill),
+            Reward::Dynamite => Some(Tool::Dynamite), _ => None,
+        };
+        let parts = if let Some(tool) = tool {
+            held_parts(HeldTool { tool, fill: 0.0, working: false, time: 0.0, swing: None, visual_swing: None, level, payload: None })
+        } else if reward == Reward::Jetpack {
+            vec![part([-2.0, -2.0, -0.7], [2.0, 2.0, 0.7], Paint::Dark),
+                part([-2.5, -2.5, -1.0], [-0.8, 2.5, 1.0], Paint::Metal),
+                part([0.8, -2.5, -1.0], [2.5, 2.5, 1.0], Paint::Metal),
+                part([-2.3, -3.0, -0.8], [-1.0, -2.5, 0.8], Paint::Glow),
+                part([1.0, -3.0, -0.8], [2.3, -2.5, 0.8], Paint::Glow)]
+        } else {
+            vec![part([-2.0, -2.6, -0.8], [2.0, 2.6, 0.8], Paint::Dark),
+                part([-1.6, 2.6, -0.6], [1.6, 3.0, 0.6], Paint::Trim),
+                part([-2.6, -1.8, -0.7], [-2.0, 1.8, 0.7], Paint::Accent),
+                part([2.0, -1.8, -0.7], [2.6, 1.8, 0.7], Paint::Accent),
+                part([-1.0, -1.5, 0.8], [1.0, 1.5, 1.0], Paint::Glow)]
+        };
+        let min = parts.iter().fold(Vec3::splat(f32::INFINITY), |a, p| a.min(Vec3::from_array(p.min)));
+        let max = parts.iter().fold(Vec3::splat(f32::NEG_INFINITY), |a, p| a.max(Vec3::from_array(p.max)));
+        let center = (min + max) * 0.5;
+        let scale = 4.0 / (max - min).max_element().max(1.0);
+        for p in parts {
+            let lo = Vec3::from_array(p.min);
+            let hi = Vec3::from_array(p.max);
+            out.push(ObjectInstance { center: (position + rotation * ((lo + hi) * 0.5 - center) * scale).to_array(),
+                half_extents: ((hi - lo) * (scale * 0.5)).to_array(), rotation: rotation.to_array(), material: self.material(p.paint), block: 0.0 });
         }
     }
 

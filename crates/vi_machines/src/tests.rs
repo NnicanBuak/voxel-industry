@@ -1072,7 +1072,7 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     // Lift-off: the cargo leaves the moon and the hull leaves the grid; nothing is paid yet.
     let shipped = world.body().shipped_kg();
     tick_until(&mut machines, &mut world, RocketPhase::Countdown, 200);
-    assert_eq!(machines.rocket().unwrap().hologram, 0.0, "the hologram is off once the bays are shut");
+    assert_eq!(machines.rocket().unwrap().hologram, 1.0, "the hologram displays the launch countdown");
     tick_until(&mut machines, &mut world, RocketPhase::Flight, 200);
     assert!((world.body().shipped_kg() - shipped - loaded.loaded_kg).abs() < 1e-9);
     assert!(machines.cargo(world.materials()).is_empty());
@@ -1122,6 +1122,53 @@ fn quotas_follow_the_schedule_and_grow_by_a_quarter_per_trip() {
     for quota in 1..40 {
         assert!(!cfg.quota_for(quota, materials).contains_key(&id("cheese_crumbs")), "cheese in the quota");
     }
+}
+
+#[test]
+fn one_sided_cargo_uses_only_the_nearest_receiver() {
+    let mut world = moon_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO);
+    machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+    let material = world.materials().require("regolith").unwrap();
+    let bay = bay_cell(origin);
+    for dx in -2..=2 { for dz in 0..=2 { world.set(bay + IVec3::new(dx, 0, dz), material); } }
+    machines.tick(&mut world);
+    let mut targets: Vec<_> = world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_ROCKET).map(|f| f.to.to_array()).collect();
+    assert!(!targets.is_empty(), "no cargo flights drawn");
+    targets.dedup();
+    assert_eq!(targets.len(), 1, "one pile activated multiple receivers");
+}
+
+#[test]
+fn full_rocket_refuses_grid_grains_and_direct_unloading_without_losing_resources() {
+    let mut world = moon_world(640);
+    let material = world.materials().require("regolith").unwrap();
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO);
+    machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+    machines.set_quota_voxels(2);
+    let hull = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
+    assert_eq!(machines.load_rocket_at(world.materials(), hull, material, 100), 2);
+    assert_eq!(machines.load_rocket_at(world.materials(), hull, material, 100), 0);
+    let cell = bay_cell(origin);
+    world.set(cell, material);
+    let flying = origin + Vec3::new(0.0, vox(0.6), vox(0.95));
+    world.launch_grain(flying.floor().as_ivec3(), material, Vec3::ZERO);
+    let before = world.grain_count();
+    machines.tick(&mut world);
+    assert_eq!(world.get(cell), material);
+    assert_eq!(world.grain_count(), before);
+    let status = machines.rocket().unwrap();
+    assert_eq!(status.phase, RocketPhase::Loading, "wait for upgrade choice");
+    assert_eq!(status.requirements[0].loaded, 2);
+    assert!(machines.toggle_reward(0));
+    assert!(machines.toggle_reward(1));
+    machines.tick(&mut world);
+    assert_eq!(machines.rocket().unwrap().phase, RocketPhase::Closing);
+    tick_until(&mut machines, &mut world, RocketPhase::Countdown, 200);
+    assert!(machines.rocket().unwrap().seconds_left > 0.0);
+    assert_eq!(machines.rocket().unwrap().hologram, 1.0);
 }
 
 #[test]
@@ -1201,7 +1248,17 @@ fn several_trips_pay_and_grant_once_and_cards_stay_fixed_within_a_quota() {
         assert_eq!(machines.rocket().unwrap().flights, trip);
         assert_eq!(machines.campaign().quota, trip + 1);
         assert!(machines.credits > credits, "the cargo was not paid for");
-        // Each chosen reward is applied exactly once.
+        // Delivery is physical: no upgrade until pickup, and each is applied once.
+        assert_eq!(machines.campaign().shovel, before.shovel);
+        assert_eq!(machines.campaign().parcels.len(), chosen.len());
+        tick_until(&mut machines, &mut world, RocketPhase::Loading, 120);
+        let ids: Vec<_> = machines.campaign().parcels.iter().map(|p| p.id).collect();
+        for id in ids {
+            let position = machines.parcel_position(id, 0.0).expect("reward left the bay");
+            assert!(!machines.collect_reward(id, position + Vec3::Y * 100.0, -Vec3::Y));
+            assert!(machines.collect_reward(id, position + Vec3::Y * 10.0, -Vec3::Y));
+            assert!(!machines.collect_reward(id, position + Vec3::Y * 10.0, -Vec3::Y));
+        }
         let mut expected = before.clone();
         for reward in chosen {
             expected.grant(reward);

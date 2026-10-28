@@ -98,7 +98,7 @@ const THRUST_M_S2: f32 = 3.0;
 /// Hologram centre above the antenna tip, metres.
 const HOLOGRAM_ABOVE_M: f32 = 0.9;
 /// Hologram fades out over this part of the closing, seconds.
-const HOLOGRAM_FADE_S: f32 = 0.5;
+
 /// How far the lower receiver flaps fold down and out when open, radians.
 const DOOR_OPEN_RAD: f32 = 100.0 * PI / 180.0;
 
@@ -229,6 +229,11 @@ impl Rocket {
         self.since = tick;
     }
 
+    pub(crate) fn remaining(&self, material: MaterialId, requirements: &BTreeMap<MaterialId, u32>) -> u32 {
+        if requirements.iter().all(|(m, required)| self.contents.get(m).copied().unwrap_or(0) >= *required) { return 0; }
+        requirements.get(&material).map_or(u32::MAX, |required| required.saturating_sub(self.contents.get(&material).copied().unwrap_or(0)))
+    }
+
     fn load(
         &mut self,
         materials: &MaterialRegistry,
@@ -287,9 +292,9 @@ impl Rocket {
     fn hologram(&self, t: f32) -> f32 {
         match self.phase {
             RocketPhase::Loading => 1.0,
-            RocketPhase::Closing => 1.0 - (t / HOLOGRAM_FADE_S).min(1.0),
+            RocketPhase::Closing | RocketPhase::Countdown => 1.0,
             RocketPhase::Opening => (t / OPENING_S).min(1.0),
-            RocketPhase::Countdown | RocketPhase::Flight => 0.0,
+            RocketPhase::Flight => 0.0,
         }
     }
 
@@ -378,7 +383,7 @@ impl Rocket {
     ) -> f64 {
         let t = self.elapsed_s(tick, 0.0);
         if self.phase == RocketPhase::Loading {
-            self.extract(layout, world, voxel_m, scratch);
+            self.extract(layout, world, voxel_m, scratch, requirements);
         }
         let materials = world.materials().clone();
         let voxel_m3 = (voxel_m as f64).powi(3);
@@ -388,21 +393,31 @@ impl Rocket {
                 for &i in scratch.iter() {
                     let c = layout.intake.cells[i as usize];
                     let m = world.get(c);
-                    if materials.is_granular(m) {
+                    if materials.is_granular(m) && self.remaining(m, requirements) > 0 {
                         world.set(c, AIR);
-                        let compartment = self.next_compartment();
+                        let compartment = nearest_receiver(&layout.extractor.receivers, c.as_vec3());
                         self.load(&materials, voxel_m3, m, compartment);
                     }
                 }
                 // Flying grains are cargo already, outside the voxel ledger.
                 for (compartment, &mouth) in layout.mouths.iter().enumerate() {
                     let receiver = layout.extractor.receivers[compartment];
-                    for (position, m) in
-                        world.catch_grains_with_positions(mouth, CATCH_RADIUS_M / voxel_m)
+                    let mut accepted = BTreeMap::<MaterialId, u32>::new();
+                    let mut needed: u64 = requirements.iter().map(|(m, n)| n.saturating_sub(self.contents.get(m).copied().unwrap_or(0)) as u64).sum();
+                    let caught = world.catch_grains_matching(usize::MAX, |position, material| {
+                        if needed == 0 { return false; }
+                        if position.distance_squared(mouth) > (CATCH_RADIUS_M / voxel_m).powi(2) { return false; }
+                        let taken = accepted.entry(material).or_default();
+                        if *taken >= self.remaining(material, requirements) { return false; }
+                        *taken += 1;
+                        if requirements.contains_key(&material) { needed -= 1; }
+                        true
+                    });
+                    for (position, m) in caught
                     {
                         let start = position.floor().as_ivec3();
                         let duration = receiver_flight_ticks(position, receiver, voxel_m);
-                        world.fly_to(start, receiver - Vec3::splat(0.5), m, duration);
+                        world.fly_rocket_intake(start.as_vec3(), receiver - Vec3::splat(0.5), m, duration);
                         self.load(&materials, voxel_m3, m, compartment);
                     }
                 }
@@ -437,7 +452,7 @@ impl Rocket {
                     }
                     let m = world.get(c);
                     if materials.is_granular(m) {
-                        let compartment = self.next_compartment();
+                        let compartment = nearest_receiver(&layout.extractor.receivers, c.as_vec3());
                         self.load(&materials, voxel_m3, m, compartment);
                     }
                     if m != hull_material {
@@ -464,6 +479,7 @@ impl Rocket {
         world: &mut World,
         voxel_m: f32,
         scratch: &mut Vec<u32>,
+        requirements: &BTreeMap<MaterialId, u32>,
     ) {
         let materials = world.materials().clone();
         let voxel_m3 = (voxel_m as f64).powi(3);
@@ -475,14 +491,14 @@ impl Rocket {
             }
             let source = layout.extractor.pickup.cells[index as usize];
             let material = world.get(source);
-            if !world.set(source, AIR) {
+            if self.remaining(material, requirements) == 0 || !world.set(source, AIR) {
                 continue;
             }
-            let compartment = self.next_compartment();
+            let compartment = nearest_receiver(&layout.extractor.receivers, source.as_vec3());
             let destination = layout.extractor.receivers[compartment];
             let start = source.as_vec3() + Vec3::splat(0.5);
             let duration = receiver_flight_ticks(start, destination, voxel_m);
-            world.fly_to(source, destination - Vec3::splat(0.5), material, duration);
+            world.fly_rocket_intake(source.as_vec3(), destination - Vec3::splat(0.5), material, duration);
             self.load(&materials, voxel_m3, material, compartment);
             moved += 1;
         }

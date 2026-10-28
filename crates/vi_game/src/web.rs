@@ -453,7 +453,8 @@ impl ApplicationHandler for WebApp {
                                 KeyCode::KeyG => self.game.tools.reset_rotation(),
                                 KeyCode::F7 => self.game.player.noclip = !self.game.player.noclip,
                                 KeyCode::KeyE => {
-                                    if self.game.toggle_rocket_menu() {
+                                    if self.game.pickup_reward() {
+                                    } else if self.game.toggle_rocket_menu() {
                                         self.release_input();
                                     } else {
                                         let pitch = self.keys.contains_key(&KeyCode::ShiftLeft)

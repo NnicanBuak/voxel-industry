@@ -112,7 +112,7 @@ fn rocket_panel(ui: &mut egui::Ui, rocket: &RocketStatus, materials: &MaterialRe
     if matches!(rocket.phase, RocketPhase::Loading | RocketPhase::Closing) {
         for requirement in &rocket.requirements {
             let material = materials.get(requirement.material);
-            ui.label(format!("{} — {} / {} voxels", material.display_name, requirement.loaded, requirement.required));
+            ui.label(format!("{} — {} / {} resources", material.display_name, requirement.loaded, requirement.required));
         }
         ui.label(RichText::new(format!("Cargo mass: {:.1} kg · value: {:.0} cr", rocket.loaded_kg, rocket.value)).weak());
     }
@@ -307,7 +307,35 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     let cfg = game.machines.progression();
     ui.label(RichText::new(format!("CARGO ROCKET  ·  QUOTA {}", rocket.quota)).strong().size(22.0));
     ui.add_space(4.0);
-    ui.label(RichText::new("Load every resource below (voxels), then the rocket flies on its own.").weak());
+    ui.label(RichText::new("Current equipment").strong());
+    egui::Grid::new("current_equipment_levels").num_columns(4).spacing([18.0, 5.0]).show(ui, |ui| {
+        let equipment = [
+            ("Hammer", campaign.hammer), ("Shovel", campaign.shovel),
+            ("Hand drill", campaign.drill), ("Vacuum", campaign.vacuum),
+            ("Backpack", campaign.backpack), ("Jetpack", campaign.jetpack),
+            ("Dynamite", campaign.dynamite),
+        ];
+        for (index, (name, level)) in equipment.into_iter().enumerate() {
+            ui.label(name);
+            if level == 0 { ui.label(RichText::new("Not unlocked").weak()); }
+            else { ui.label(RichText::new(format!("{} / IV", ["I", "II", "III", "IV"][(level - 1).min(3) as usize])).strong().color(Color32::LIGHT_GREEN)); }
+            if index % 2 == 1 { ui.end_row(); }
+        }
+        ui.end_row();
+    });
+    ui.collapsing("Building unlocks", |ui| {
+        for kind in vi_machines::MachineKind::ALL {
+            if kind == vi_machines::MachineKind::Rocket { continue; }
+            ui.label(format!("{}: {}", kind.display_name(), if campaign.unlocked(kind) { "Unlocked" } else { "Locked" }));
+        }
+    });
+    if !campaign.parcels.is_empty() {
+        ui.collapsing(format!("Awaiting pickup: {} items [E]", campaign.parcels.len()), |ui| {
+            for parcel in &campaign.parcels { ui.label(parcel.label()); }
+        });
+    }
+    ui.separator();
+    ui.label(RichText::new("Load the required resources below and choose upgrades to launch.").weak());
     for requirement in &rocket.requirements {
         let material = materials.get(requirement.material);
         ui.horizontal(|ui| {
@@ -508,7 +536,7 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
     let points_per_m = screen.height() / (2.0 * (camera.fov_y * 0.5).tan() * distance_m);
     let width = (HOLOGRAM_WIDTH_M * points_per_m).clamp(HOLOGRAM_MIN_PT, HOLOGRAM_MAX_PT);
     let k = width / 260.0;
-    let rect = egui::Rect::from_center_size(center, egui::vec2(width, 112.0 * k));
+    let rect = egui::Rect::from_center_size(center, egui::vec2(width, (138.0 + rocket.requirements.len() as f32 * 20.0) * k));
     let a = rocket.hologram;
     let holo = |alpha: f32| Color32::from_rgba_unmultiplied(HOLO.0, HOLO.1, HOLO.2, (alpha * a * 255.0) as u8);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("rocket_hologram")));
@@ -535,14 +563,23 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
     text(egui::pos2(center.x, rect.top() + 16.0 * k), "CARGO QUOTA".into(), 13.0, 0.8);
     let required: u64 = rocket.requirements.iter().map(|line| line.required as u64).sum();
     let loaded: u64 = rocket.requirements.iter().map(|line| line.loaded.min(line.required) as u64).sum();
-    let label = if rocket.phase == RocketPhase::Opening {
-        format!("NEXT QUOTA {}", rocket.quota)
-    } else {
-        format!("{loaded} / {required} voxels")
+    let choices_needed = rocket.offers.len().min(2);
+    let label = match rocket.phase {
+        RocketPhase::Opening => format!("DELIVERY  -  QUOTA {}", rocket.quota),
+        RocketPhase::Closing => "PREPARING LAUNCH".into(),
+        RocketPhase::Countdown => format!("LIFT-OFF IN {}", rocket.seconds_left.ceil() as u32),
+        _ if loaded >= required && rocket.selected_offers.len() < choices_needed => "SELECT UPGRADES [E]".into(),
+        _ => format!("{loaded} / {required} resources"),
     };
-    text(egui::pos2(center.x, rect.top() + 42.0 * k), label, 24.0, 1.0);
+    text(egui::pos2(center.x, rect.top() + 42.0 * k), label, 20.0, 1.0);
+    for (index, requirement) in rocket.requirements.iter().enumerate() {
+        let material = game.world.materials().get(requirement.material);
+        text(egui::pos2(center.x, rect.top() + (68.0 + index as f32 * 20.0) * k),
+            format!("{}: {} / {}", material.display_name, requirement.loaded, requirement.required), 13.0, 0.95);
+    }
+    let rows_height = rocket.requirements.len() as f32 * 20.0;
     let bar = egui::Rect::from_min_size(
-        egui::pos2(rect.left() + 16.0 * k, rect.top() + 64.0 * k),
+        egui::pos2(rect.left() + 16.0 * k, rect.top() + (82.0 + rows_height) * k),
         egui::vec2(width - 32.0 * k, 12.0 * k),
     );
     let fill = quota_fill(rocket);
@@ -553,7 +590,7 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
         holo(0.55),
     );
     text(
-        egui::pos2(center.x, rect.top() + 94.0 * k),
+        egui::pos2(center.x, rect.top() + (114.0 + rows_height) * k),
         format!("worth {:.0} cr   ·   flight {}", rocket.value, rocket.flights + 1),
         12.0,
         0.75,
@@ -860,13 +897,16 @@ pub fn draw(
             ui.separator();
             if game.tools.backpack_level() > 0 {
                 ui.label(format!(
-                    "Backpack {} · up to {} voxels of each resource",
+                    "Backpack {} · up to {} units of each resource",
                     ["I", "II", "III", "IV"][game.tools.backpack_level().clamp(1, 4) as usize - 1],
                     game.tools.backpack_capacity()
                 ));
             }
+            if game.tools.backpack_level() == 0 && game.tools.tool == crate::tools::Tool::Vacuum {
+                ui.label(format!("Vacuum: {} / {} resources; one resource", game.tools.backpack_total(), game.tools.backpack_capacity()));
+            }
             if game.tools.shovel_total() > 0 {
-                ui.label(format!("Shovel: {} / {} voxels", game.tools.shovel_total(), game.tools.shovel_capacity()));
+                ui.label(format!("Shovel: {} / {} resources", game.tools.shovel_total(), game.tools.shovel_capacity()));
             }
             cargo_list(
                 ui,
@@ -886,6 +926,9 @@ pub fn draw(
     if game.rocket_menu_open {
         if let Some(rocket) = game.machines.rocket() {
             egui::Window::new("Cargo rocket")
+                .vscroll(true)
+                .max_height((ctx.screen_rect().height() - 40.0).max(200.0))
+                .default_height((ctx.screen_rect().height() - 80.0).max(200.0))
                 .title_bar(false)
                 .frame(egui::Frame::window(&ctx.style()).fill(Color32::from_rgb(15, 19, 27)).inner_margin(16.0))
                 .collapsible(false)
@@ -915,7 +958,7 @@ pub fn draw(
                 Tool::HandDrill => "LMB: drill rock and eject chips".to_string(),
                 Tool::Hammer => "Hold LMB: swing the hammer and knock chips out of rock".to_string(),
                 Tool::Shovel => format!(
-                    "Hold LMB: scoop one portion onto the blade   RMB: pour it out   changing the tool drops it   {} / {} voxels",
+                    "Hold LMB: scoop one portion onto the blade   RMB: pour it out   changing the tool drops it   {} / {} resources",
                     game.tools.shovel_total(),
                     game.tools.shovel_capacity()
                 ),
@@ -967,7 +1010,17 @@ pub fn draw(
         });
     });
 
-    if !game.rocket_menu_open && game.rocket_in_reach() {
+    if !game.rocket_menu_open && game.aimed_reward().is_some() {
+        egui::Area::new(egui::Id::new("reward_hint"))
+            .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
+            .show(ctx, |ui| {
+                if let Some((_, title)) = game.aimed_reward() {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(RichText::new(format!("[E] Pick up {title}")).strong().color(Color32::WHITE));
+                    });
+                }
+            });
+    } else if !game.rocket_menu_open && game.rocket_in_reach() {
         egui::Area::new(egui::Id::new("rocket_hint"))
             .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
             .show(ctx, |ui| {

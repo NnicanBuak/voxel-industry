@@ -18,15 +18,15 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use vi_core::config::WorldConfig;
 use vi_core::MaterialId;
-use vi_machines::{CampaignProgress, MachineKind, MachineSystem, MachinesSave, Reward};
+use vi_machines::{CampaignProgress, MachineKind, MachineSystem, MachinesSave, Reward, RewardParcel};
 use vi_moon::BodyState;
 use vi_world::World;
 
 use crate::game::Game;
 use crate::tools::{Tool, ToolInput, Toolbelt};
 
-/// Bumped on any change of [`SaveState`]; older files are set aside as `.bak`.
-pub const FORMAT_VERSION: u32 = 1;
+/// Version 2 appends delivered rewards; version 1 is migrated without losing progress.
+pub const FORMAT_VERSION: u32 = 2;
 /// Time between automatic saves.
 pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(300);
 /// Saves directory inside the assets folder, beside the user settings.
@@ -183,6 +183,8 @@ struct CampaignSave {
     offers: Vec<RewardSave>,
     selected_offers: Vec<usize>,
     quota: u32,
+    #[serde(skip)]
+    parcels: Vec<RewardParcel>,
 }
 
 impl From<&CampaignProgress> for CampaignSave {
@@ -201,6 +203,7 @@ impl From<&CampaignProgress> for CampaignSave {
             offers: c.offers.iter().map(|&r| r.into()).collect(),
             selected_offers: c.selected_offers.clone(),
             quota: c.quota,
+            parcels: c.parcels.clone(),
         }
     }
 }
@@ -219,6 +222,7 @@ impl From<CampaignSave> for CampaignProgress {
             offers: c.offers.into_iter().map(Reward::from).collect(),
             selected_offers: c.selected_offers,
             quota: c.quota,
+            parcels: c.parcels.clone(),
             ..CampaignProgress::default()
         }
     }
@@ -353,7 +357,8 @@ impl PendingSave {
 /// Writes a save atomically: the new file replaces the old one only once it is complete.
 pub fn write(dir: &Path, meta: &SaveMeta, state: &SaveState) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let bytes = bincode::serialize(&(meta.version, meta, state)).context("encoding the save")?;
+    let mut bytes = bincode::serialize(&(meta.version, meta, state)).context("encoding the save")?;
+    bytes.extend(bincode::serialize(&state.campaign.parcels).context("encoding delivered rewards")?);
     let packed = zstd::encode_all(&bytes[..], ZSTD_LEVEL).context("compressing the save")?;
     let path = dir.join(STATE_FILE);
     let tmp = dir.join(format!("{STATE_FILE}.tmp"));
@@ -410,10 +415,15 @@ fn read(path: &Path) -> Result<(SaveMeta, SaveState)> {
     let packed = std::fs::read(path)?;
     let bytes = zstd::decode_all(&packed[..]).context("decompressing")?;
     let version: u32 = bincode::deserialize(&bytes).context("reading the version")?;
-    if version != FORMAT_VERSION {
+    if version != 1 && version != FORMAT_VERSION {
         bail!("format version {version}, expected {FORMAT_VERSION}");
     }
-    let (_, meta, state): (u32, SaveMeta, SaveState) = bincode::deserialize(&bytes).context("decoding")?;
+    let mut cursor = std::io::Cursor::new(&bytes);
+    let (_, mut meta, mut state): (u32, SaveMeta, SaveState) = bincode::deserialize_from(&mut cursor).context("decoding")?;
+    if version >= 2 {
+        state.campaign.parcels = bincode::deserialize_from(&mut cursor).context("decoding delivered rewards")?;
+    }
+    meta.version = FORMAT_VERSION;
     Ok((meta, state))
 }
 
@@ -627,6 +637,30 @@ mod tests {
         let world: u64 = game.world.export_edits().iter().map(|(_, cells)| cells.iter().filter(|&&m| m == material).count() as u64).sum();
         let air = game.world.export_grains().iter().filter(|g| g.2 == material).count() as u64;
         world + air + game.tools.backpack.get(&material).copied().unwrap_or(0) as u64
+    }
+
+    #[test]
+    fn uncollected_rewards_survive_saving_and_v1_saves_still_load() {
+        let root = scratch("reward-parcels");
+        let mut game = fresh();
+        let mut campaign = game.machines.campaign().clone();
+        campaign.offers = vec![Reward::Jetpack];
+        campaign.selected_offers = vec![0];
+        campaign.deliver_selected(0);
+        game.machines.set_campaign(campaign);
+        let (state, loaded) = round_trip(&mut game, &root);
+        assert_eq!(loaded.machines.campaign().jetpack, 0);
+        assert_eq!(loaded.machines.campaign().parcels.len(), 1);
+        assert_eq!(loaded.machines.campaign().parcels[0].reward, Reward::Jetpack);
+        // Version 1 used exactly the existing prefix, without a parcel extension.
+        let meta = SaveMeta { version: 1, seed: game.config.seed, radius_voxels: game.config.radius_voxels,
+            voxel_m: vi_core::units::WORLD_VOXEL_SIZE_M, ticks: 0, time_s: 0.0 };
+        let bytes = bincode::serialize(&(1u32, &meta, &state)).unwrap();
+        let legacy = root.join("legacy.bin");
+        std::fs::write(&legacy, zstd::encode_all(&bytes[..], 3).unwrap()).unwrap();
+        let (_, restored) = read(&legacy).unwrap();
+        assert!(restored.campaign.parcels.is_empty());
+        assert_eq!(restored.campaign.jetpack, 0);
     }
 
     #[test]

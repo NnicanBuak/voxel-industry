@@ -287,6 +287,7 @@ pub struct Game {
     /// The rocket is to launch on the next worker tick (debug key).
     debug_send_rocket: bool,
     reward_toggles_pending: Vec<usize>,
+    reward_pickups_pending: Vec<u64>,
     pub rocket_menu_open: bool,
     /// Random meteor falls; advances with the simulation.
     pub meteors: MeteorSystem,
@@ -358,6 +359,7 @@ impl Game {
             debug_ship_pending: None,
             debug_send_rocket: false,
             reward_toggles_pending: Vec::new(),
+            reward_pickups_pending: Vec::new(),
             rocket_menu_open: false,
             meteors: MeteorSystem::new(progression.meteors, METEOR_SEED),
             background_tick_ms: 0.0,
@@ -503,6 +505,7 @@ impl Game {
                     ship_fraction: self.debug_ship_pending.take(),
                     send_rocket: std::mem::take(&mut self.debug_send_rocket),
                     reward_toggles: std::mem::take(&mut self.reward_toggles_pending),
+                    reward_pickups: std::mem::take(&mut self.reward_pickups_pending),
                     budget: self.sim_budget,
                 };
                 worker.submit(request)?;
@@ -617,6 +620,7 @@ impl Game {
     pub fn tick(&mut self, tool_input: ToolInput) {
         self.tick_count += 1;
         for index in self.reward_toggles_pending.drain(..) { self.machines.toggle_reward(index); }
+        for id in self.reward_pickups_pending.drain(..) { self.machines.collect_reward(id, self.player.eye(&self.world), self.player.view_dir(&self.world)); }
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);
         self.world.advance_flights();
@@ -718,6 +722,25 @@ impl Game {
         self.target.is_some_and(|hit| {
             self.machines.is_rocket_cell(hit.cell) && hit.distance * vi_core::units::WORLD_VOXEL_SIZE_M <= 3.0
         })
+    }
+
+    pub fn aimed_reward(&self) -> Option<(u64, String)> {
+        let camera = self.camera();
+        self.machines.campaign().parcels.iter().filter_map(|parcel| {
+            let position = self.machines.parcel_position(parcel.id, 0.0)?;
+            let delta = position - camera.position;
+            let distance = delta.length();
+            if distance * vi_core::units::WORLD_VOXEL_SIZE_M > 3.0 || delta.normalize_or_zero().dot(camera.forward) < 0.97 { return None; }
+            if let Some(hit) = &self.target { if hit.distance + 2.0 < distance { return None; } }
+            let title = parcel.label();
+            Some((distance, parcel.id, title))
+        }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, id, title)| (id, title))
+    }
+
+    pub fn pickup_reward(&mut self) -> bool {
+        let Some((id, _)) = self.aimed_reward() else { return false };
+        if !self.reward_pickups_pending.contains(&id) { self.reward_pickups_pending.push(id); }
+        true
     }
 
     /// Toggles the contextual rocket panel if the crosshair is on its hull within three metres.
@@ -921,6 +944,22 @@ impl Game {
         self.tool_palette.append_dynamite(&mut objects, &self.tools.dynamites);
         for &(basis, held) in &self.showcase {
             self.tool_palette.append_held(&mut objects, basis, held);
+        }
+        for parcel in &self.machines.campaign().parcels {
+            let Some(position) = self.machines.parcel_position(parcel.id, self.tick_alpha()) else { continue };
+            let rotation = self.machines.rocket_placement().map_or(glam::Quat::IDENTITY, |(_, r)| r)
+                * glam::Quat::from_rotation_y(parcel.id as f32 * 0.7);
+            if let vi_machines::Reward::Building(kind) = parcel.reward {
+                let parts = self.machines.reward_building_visuals(kind);
+                let lo = parts.iter().fold(Vec3::splat(f32::INFINITY), |a, v| a.min(v.obb.center - v.obb.half_extents));
+                let hi = parts.iter().fold(Vec3::splat(f32::NEG_INFINITY), |a, v| a.max(v.obb.center + v.obb.half_extents));
+                let center = (lo + hi) * 0.5;
+                let scale = 4.0 / (hi - lo).max_element().max(1.0);
+                for part in parts { objects.push(ObjectInstance { center: (position + rotation * (part.obb.center - center) * scale).to_array(),
+                    half_extents: (part.obb.half_extents * scale).to_array(), rotation: (rotation * part.obb.rotation).to_array(), material: part.material as u32, block: 0.0 }); }
+            } else {
+                self.tool_palette.append_reward(&mut objects, parcel.reward, parcel.level.unwrap_or(1), position, rotation);
+            }
         }
         self.tool_palette.append_meteors(&mut objects, &self.meteors.active);
         objects

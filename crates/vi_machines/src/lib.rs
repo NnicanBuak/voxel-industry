@@ -18,7 +18,7 @@ pub use machines::{
 };
 pub use mining::{blast_energy_j, explode, explode_energy, fracture, MineOutcome, Miner};
 pub use placement::{basis_rotation, dominant_axis, gravity_rotation, rotate_local, snap_right_angles, RotateAxis};
-pub use progression::{CampaignProgress, CardInfo, JetLevel, ProgressionConfig, Reward, BUILDING_ORDER};
+pub use progression::{CampaignProgress, CardInfo, JetLevel, ProgressionConfig, Reward, RewardParcel, BUILDING_ORDER};
 
 #[cfg(test)]
 mod tests;

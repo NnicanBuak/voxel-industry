@@ -1,0 +1,10 @@
+# PowerShell from repository root. TEMP inside workspace avoids sandbox rename failures.
+$env:TEMP = Join-Path (Get-Location) 'target/tool-test-tmp'
+$env:TMP = $env:TEMP
+cargo test -p vi_game -p vi_machines > quota-tests.log 2>&1
+# Separate executable because the interactive game may hold target/debug/voxel-industry.exe open.
+cargo rustc -p vi_game --bin voxel-industry --offline -- -o target/reward-preview.exe > quota-build.log 2>&1
+.\target\reward-preview.exe --scenario rewards --ticks 0 --radius 60 --screenshot reward-preview.png --size 1280x720 > reward-preview.log 2>&1
+.\target\reward-preview.exe --scenario quota-full --ticks 0 --radius 60 --hud --screenshot quota-full-preview.png --size 1280x720 > quota-full-preview.log 2>&1
+.\target\reward-preview.exe --scenario quota-countdown --ticks 0 --radius 60 --hud --screenshot quota-countdown-preview.png --size 1280x720 > quota-countdown-preview.log 2>&1
+Copy-Item -LiteralPath target/reward-preview.exe -Destination target/debug/voxel-industry-updated.exe -Force

@@ -419,3 +419,7 @@ current session only.
 Wireframe shows the near voxel mesh (at least 128 voxels around the camera), building boxes and flying voxel triangles as white edges on black, with hidden edges occluded. Ray-traced distant terrain and smooth implicit surfaces have no triangle mesh; this diagnostic uses the near voxel mesh even when smooth rendering is enabled.
 
 The F3 panel shows the CPU model, active GPU model/API, CPU system/game utilization and the game's busiest GPU engine utilization. Samples refresh once per second on a worker while F3 is open. CPU game load is normalized to total CPU capacity; GPU engines are not summed. Windows GPU counters may be unavailable on some drivers. No in-game help panel or H shortcut is shown.
+
+Chosen upgrades are delivered as physical items when the rocket returns and opens its cargo bays. Aim at an item within 3 m and press E to apply it. Uncollected items persist in saves. Building unlocks use miniature building models.
+
+Required resources are capped at the quota. The hologram lists every requirement, requests upgrade selection when full, and displays the countdown before lift-off.

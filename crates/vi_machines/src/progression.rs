@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use vi_core::{MaterialId, MaterialRegistry};
 
 use crate::machines::MachineKind;
@@ -74,6 +74,26 @@ impl ProgressionConfig {
     }
 }
 
+/// A delivered upgrade waiting on the launch platform.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RewardParcel {
+    pub id: u64,
+    pub reward: Reward,
+    pub level: Option<u8>,
+    pub delivered_tick: u64,
+}
+
+impl RewardParcel {
+    pub fn label(&self) -> String {
+        let name = match self.reward {
+            Reward::Shovel => "Shovel", Reward::Hammer => "Hammer", Reward::Vacuum => "Vacuum",
+            Reward::Drill => "Hand drill", Reward::Backpack => "Backpack", Reward::Dynamite => "Dynamite",
+            Reward::Jetpack => "Jetpack", Reward::Building(kind) => kind.display_name(),
+        };
+        self.level.map_or_else(|| name.to_string(), |level| format!("{name} {}", roman(level)))
+    }
+}
+
 /// Buildings are unlocked one at a time in this order, and only once every tool upgrade has been
 /// taken.
 pub const BUILDING_ORDER: [MachineKind; 5] = [
@@ -93,7 +113,7 @@ pub struct CardInfo {
     pub description: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Reward {
     Shovel,
     Hammer,
@@ -133,11 +153,13 @@ pub struct CampaignProgress {
     /// Indices of the selected cards in `offers` for the current quota.
     pub selected_offers: Vec<usize>,
     pub quota: u32,
+    pub parcels: Vec<RewardParcel>,
 }
 
 impl Default for CampaignProgress {
     fn default() -> Self {
         Self {
+            parcels: Vec::new(),
             shovel: 1, hammer: 1, vacuum: 0, drill: 0, backpack: 0, dynamite: 0, jetpack: 0,
             buildings: HashSet::from([MachineKind::Block]), offers: Vec::new(), selected_offers: Vec::new(), quota: 1,
         }
@@ -148,6 +170,7 @@ impl CampaignProgress {
     /// Cards that could be offered now: tool and backpack upgrades first; the next building in
     /// [`BUILDING_ORDER`] only when no upgrade is left.
     pub fn next_rewards(&self) -> Vec<Reward> {
+        if !self.parcels.is_empty() { return self.projected().next_rewards(); }
         let mut rewards = Vec::new();
         if self.shovel < 4 { rewards.push(Reward::Shovel); }
         if self.shovel == 4 && self.vacuum == 0 { rewards.push(Reward::Vacuum); }
@@ -172,7 +195,7 @@ impl CampaignProgress {
     pub fn refresh_offers(&mut self, quota: u32) {
         self.quota = quota.max(1);
         self.selected_offers.clear();
-        let mut preview = self.clone();
+        let mut preview = self.projected();
         preview.offers.clear();
         let mut branch_counts = [0u8; 6];
         let mut seed = (quota as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0xD1B5_4A32_D192_ED03);
@@ -228,6 +251,45 @@ impl CampaignProgress {
         self.selected_offers.len() == self.required_choices()
     }
 
+    /// Pending deliveries count for offers, but do not unlock equipment until collected.
+    fn projected(&self) -> Self {
+        let mut preview = self.clone();
+        let parcels = std::mem::take(&mut preview.parcels);
+        for parcel in parcels { preview.apply_parcel(&parcel); }
+        preview
+    }
+
+    fn apply_parcel(&mut self, parcel: &RewardParcel) {
+        if let Some(level) = parcel.level {
+            let current = match parcel.reward {
+                Reward::Shovel => &mut self.shovel, Reward::Hammer => &mut self.hammer,
+                Reward::Vacuum => &mut self.vacuum, Reward::Drill => &mut self.drill,
+                Reward::Backpack => &mut self.backpack, Reward::Dynamite => &mut self.dynamite,
+                Reward::Jetpack => &mut self.jetpack, Reward::Building(_) => return,
+            };
+            *current = (*current).max(level.min(4));
+        } else { self.grant(parcel.reward); }
+    }
+
+    pub fn deliver_selected(&mut self, tick: u64) {
+        let mut preview = self.projected();
+        for &index in &self.selected_offers {
+            if let Some(&reward) = self.offers.get(index) {
+                let level = preview.target_level(reward, &[]);
+                self.parcels.push(RewardParcel { id: self.quota as u64 * 16 + index as u64, reward, level, delivered_tick: tick });
+                preview.grant(reward);
+            }
+        }
+        self.selected_offers.clear();
+    }
+
+    pub fn collect_parcel(&mut self, id: u64) -> bool {
+        let Some(index) = self.parcels.iter().position(|p| p.id == id) else { return false };
+        let parcel = self.parcels.remove(index);
+        self.apply_parcel(&parcel);
+        true
+    }
+
     pub fn grant_selected(&mut self) {
         let selected: Vec<_> = self.selected_offers.iter().filter_map(|&index| self.offers.get(index).copied()).collect();
         for reward in selected { self.grant(reward); }
@@ -239,7 +301,7 @@ impl CampaignProgress {
 
     /// The card label's next tier, accounting for earlier selected cards from that branch.
     pub fn reward_label(&self, reward: Reward, earlier_selected: &[usize]) -> String {
-        let mut preview = self.clone();
+        let mut preview = self.projected();
         for &index in earlier_selected {
             if let Some(&previous) = self.offers.get(index) { preview.grant(previous); }
         }
@@ -257,7 +319,7 @@ impl CampaignProgress {
 
     /// Level a card brings its tool to, after the earlier selected cards.
     fn target_level(&self, reward: Reward, earlier_selected: &[usize]) -> Option<u8> {
-        let mut preview = self.clone();
+        let mut preview = self.projected();
         for &index in earlier_selected {
             if let Some(&previous) = self.offers.get(index) { preview.grant(previous); }
         }
@@ -281,13 +343,13 @@ impl CampaignProgress {
         let power = (cfg.tool_strength[tier] * 100.0).round();
         let first = level == Some(1);
         let description = match reward {
-            Reward::Shovel => format!("A bigger blade: scoops {} voxels in one portion, working at {power}% power.", cfg.shovel_capacity_voxels[tier]),
+            Reward::Shovel => format!("Holds {} units of one resource; collects up to {} per swing ({} swings to fill).", cfg.shovel_capacity_voxels[tier], cfg.shovel_capacity_voxels[tier] / (1 << tier), 1 << tier),
             Reward::Hammer => format!("A wider head and deeper strikes ({power}% digging power). The impact itself stays gentle."),
-            Reward::Vacuum if first => format!("New tool. Pulls loose matter into the backpack at {power}% power. Comes with Backpack I."),
-            Reward::Vacuum => format!("Stronger suction: pulls matter in at {power}% power."),
+            Reward::Vacuum if first => format!("New tool. Holds {} units of one resource. Empty it before collecting another; a backpack enables mixed storage.", cfg.backpack_capacity_voxels[0]),
+            Reward::Vacuum => format!("Suction x{}, capacity x{}; full storage takes {} times longer to fill than level I.", 1 << tier, 4u32.pow(tier as u32), 1 << tier),
             Reward::Drill if first => format!("New tool. Grinds rock continuously at {power}% power."),
             Reward::Drill => format!("Faster bit: grinds rock at {power}% power."),
-            Reward::Backpack => format!("Carries up to {} voxels of every resource.", cfg.backpack_capacity_voxels[tier]),
+            Reward::Backpack => format!("Stores different resources; Shift + wheel selects which to pour. Capacity per resource: {:.2}x the vacuum capacity.", cfg.backpack_capacity_voxels[tier] as f32 / cfg.backpack_capacity_voxels[0].max(1) as f32),
             Reward::Dynamite if first => format!("New tool. Throw a charge that shatters rock after its fuse."),
             Reward::Dynamite => format!("A bigger bundle: blast energy x{}.", cfg.dynamite_energy[tier]),
             Reward::Jetpack if first => format!("New gear. Hold Shift in the air to fly; {:.0} s of thrust before it overloads, then 15 s to cool.", cfg.jetpack[tier].fill_s),
@@ -319,7 +381,7 @@ impl CampaignProgress {
         match reward {
             Reward::Shovel => self.shovel = (self.shovel + 1).min(4),
             Reward::Hammer => self.hammer = (self.hammer + 1).min(4),
-            Reward::Vacuum => { self.vacuum = (self.vacuum + 1).min(4); self.backpack = self.backpack.max(1); }
+            Reward::Vacuum => self.vacuum = (self.vacuum + 1).min(4),
             Reward::Drill => self.drill = (self.drill + 1).min(4),
             Reward::Backpack => self.backpack = (self.backpack + 1).min(4),
             Reward::Dynamite => self.dynamite = (self.dynamite + 1).min(4),
@@ -363,7 +425,7 @@ mod tests {
         assert!(has(&p, Reward::Vacuum) && has(&p, Reward::Drill));
         assert!(!has(&p, Reward::Shovel) && !has(&p, Reward::Hammer));
         p.grant(Reward::Vacuum);
-        assert_eq!(p.backpack, 1, "the vacuum hands out backpack I");
+        assert_eq!(p.backpack, 0, "mixed storage is a separate upgrade");
         assert!(has(&p, Reward::Backpack));
         assert!(!has(&p, Reward::Dynamite), "dynamite opens with the drill");
         p.grant(Reward::Drill);
@@ -513,16 +575,48 @@ mod tests {
     }
 
     #[test]
+    fn deliveries_wait_for_pickup_and_never_downgrade_or_duplicate() {
+        let mut progress = CampaignProgress::default();
+        progress.offers = vec![Reward::Shovel, Reward::Shovel];
+        progress.selected_offers = vec![0, 1];
+        progress.deliver_selected(100);
+        assert_eq!(progress.shovel, 1);
+        assert_eq!(progress.parcels.len(), 2);
+        assert_eq!(progress.parcels[0].level, Some(2));
+        assert_eq!(progress.parcels[1].level, Some(3));
+        let ids: Vec<_> = progress.parcels.iter().map(|p| p.id).collect();
+        progress.deliver_selected(100);
+        assert_eq!(progress.parcels.len(), 2);
+        assert!(progress.collect_parcel(ids[1]));
+        assert_eq!(progress.shovel, 3);
+        assert!(progress.collect_parcel(ids[0]));
+        assert_eq!(progress.shovel, 3);
+        assert!(!progress.collect_parcel(ids[0]));
+    }
+
+    #[test]
+    fn future_offers_account_for_uncollected_deliveries() {
+        let mut progress = CampaignProgress::default();
+        progress.shovel = 3;
+        progress.offers = vec![Reward::Shovel];
+        progress.selected_offers = vec![0];
+        progress.deliver_selected(100);
+        assert_eq!(progress.shovel, 3);
+        assert!(progress.next_rewards().contains(&Reward::Vacuum));
+        assert!(!progress.next_rewards().contains(&Reward::Shovel));
+    }
+
+    #[test]
     fn cards_describe_their_level_from_the_config() {
         let cfg = ProgressionConfig::load_default().unwrap();
         let mut p = CampaignProgress::default();
         p.offers = vec![Reward::Shovel, Reward::Shovel];
         let first = p.card_info(Reward::Shovel, &[], &cfg);
         assert_eq!(first.title, "Shovel II");
-        assert!(first.description.contains("346"), "{}", first.description);
+        assert!(first.description.contains("864") && first.description.contains("432"), "{}", first.description);
         let second = p.card_info(Reward::Shovel, &[0], &cfg);
         assert_eq!(second.title, "Shovel III");
-        assert!(second.description.contains("544"));
+        assert!(second.description.contains("3456") && second.description.contains("864"));
         let building = p.card_info(Reward::Building(MachineKind::Conveyor), &[], &cfg);
         assert_eq!(building.level, None);
         assert!(building.description.contains("50"));
@@ -532,7 +626,7 @@ mod tests {
     fn the_config_holds_every_level_table() {
         let cfg = ProgressionConfig::load_default().unwrap();
         assert_eq!(cfg.tool_strength, [0.25, 0.40, 0.63, 1.0]);
-        assert_eq!(cfg.shovel_capacity_voxels, [216, 346, 544, 864]);
+        assert_eq!(cfg.shovel_capacity_voxels, [216, 864, 3456, 13824]);
         assert_eq!(cfg.backpack_capacity_voxels, [25_000, 40_000, 63_000, 100_000]);
         assert_eq!(cfg.dynamite_energy, [1.0, 2.0, 4.0, 8.0]);
         assert_eq!(cfg.jetpack.map(|l| l.fill_s), [2.0, 3.0, 4.5, 6.0]);

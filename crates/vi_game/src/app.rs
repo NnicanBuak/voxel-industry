@@ -462,6 +462,7 @@ impl App {
                 self.game.rocket_menu_open = false;
                 return;
             }
+            if self.game.pickup_reward() { return; }
             if self.game.toggle_rocket_menu() {
                 self.set_grab(false);
                 return;

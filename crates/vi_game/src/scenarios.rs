@@ -274,6 +274,40 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             let middle = base + east * m(1.4) + north * m(2.3);
             game.camera_override = Some(look_at(middle - north * m(2.6) + up * m(3.2), middle, up));
         }
+        "rewards" => {
+            game.install_launch_site();
+            let mut campaign = game.machines.campaign().clone();
+            campaign.offers = vec![vi_machines::Reward::Hammer, vi_machines::Reward::Backpack,
+                vi_machines::Reward::Jetpack, vi_machines::Reward::Building(MachineKind::Conveyor)];
+            campaign.selected_offers = vec![0, 1, 2, 3];
+            campaign.deliver_selected(0);
+            game.machines.set_campaign(campaign);
+            for _ in 0..45 { game.tick(ToolInput::default()); }
+            let (origin, rotation) = game.machines.rocket_placement().unwrap();
+            let v = vi_core::units::VOXELS_PER_METRE;
+            game.camera_override = Some(look_at(origin + rotation * Vec3::new(3.3, 2.2, 3.5) * v,
+                origin + rotation * Vec3::new(0.0, 0.4, 1.1) * v, rotation * Vec3::Y));
+        }
+        "quota-full" | "quota-countdown" => {
+            game.install_launch_site();
+            game.machines.set_quota_voxels(2);
+            let mut campaign = game.machines.campaign().clone();
+            campaign.refresh_offers(19);
+            game.machines.set_campaign(campaign);
+            let (origin, rotation) = game.machines.rocket_placement().unwrap();
+            let v = vi_core::units::VOXELS_PER_METRE;
+            let hull = (origin + rotation * Vec3::Y * (1.5 * v)).floor().as_ivec3();
+            for requirement in game.machines.rocket().unwrap().requirements {
+                game.machines.load_rocket_at(game.world.materials(), hull, requirement.material, requirement.required);
+            }
+            if name == "quota-countdown" {
+                game.machines.toggle_reward(0);
+                game.machines.toggle_reward(1);
+                for _ in 0..62 { game.tick(ToolInput::default()); }
+            }
+            game.camera_override = Some(look_at(origin + rotation * Vec3::new(0.0, 5.4, 8.0) * v,
+                origin + rotation * Vec3::new(0.0, 5.4, 0.0) * v, rotation * Vec3::Y));
+        }
         "menu" => {
             // The rocket card menu over the launch site, with the first two cards picked.
             game.install_launch_site();

@@ -1073,6 +1073,44 @@ impl MachineSystem {
         self.campaign = campaign;
     }
 
+    /// Position follows an ejection arc while the cargo doors open, then rests on the deck.
+    pub fn parcel_position(&self, id: u64, alpha: f32) -> Option<Vec3> {
+        let parcel = self.campaign.parcels.iter().find(|p| p.id == id)?;
+        let (origin, rotation) = self.rocket_placement()?;
+        let elapsed = (self.tick.saturating_sub(parcel.delivered_tick) as f32 + alpha) / TICK_HZ;
+        if elapsed < 0.4 { return None; }
+        let t = ((elapsed - 0.4) / 0.9).clamp(0.0, 1.0);
+        let slot = (id % 16) as f32;
+        let angle = (id / 16 % 4) as f32 * std::f32::consts::FRAC_PI_2;
+        let outward = Quat::from_rotation_y(angle);
+        let start = Vec3::new(0.0, 0.6, 0.85);
+        let end = Vec3::new((slot - 2.0) * 0.5, 0.22, 1.8 + (id / 64 % 3) as f32 * 0.5);
+        let local = outward * (start.lerp(end, t) + Vec3::Y * (1.4 * t * (1.0 - t)));
+        Some(origin + rotation * local / self.rates.voxel_m)
+    }
+
+    pub fn collect_reward(&mut self, id: u64, eye: Vec3, look: Vec3) -> bool {
+        let Some(position) = self.parcel_position(id, 0.0) else { return false };
+        let delta = position - eye;
+        if delta.length() * self.rates.voxel_m > 3.0 || delta.normalize_or_zero().dot(look.normalize_or_zero()) < 0.97 { return false; }
+        self.campaign.collect_parcel(id)
+    }
+
+    /// Miniatures use the same building parts as the full-sized structures.
+    pub fn reward_building_visuals(&self, kind: MachineKind) -> Vec<Visual> {
+        let placement = Placement { kind, origin: Vec3::ZERO, rotation: Quat::IDENTITY, length_m: kind.default_length_m() };
+        let x = Xform::new(&placement, self.rates.voxel_m);
+        let mut parts: Vec<_> = Self::parts(kind, column_blocks(&placement)).into_iter().map(|p| Visual {
+            obb: x.obb(p.min, p.max), material: self.palette.material(p.paint), block: 0.0,
+        }).collect();
+        if kind == MachineKind::Conveyor {
+            let half = BLOCK_M * 0.5;
+            parts.push(Visual { obb: x.obb(Vec3::new(-half, 0.0, -half), Vec3::new(half, BELT_HEIGHT_M, half)), material: self.palette.frame, block: 0.0 });
+            parts.push(Visual { obb: x.obb(Vec3::new(-half + 0.04, BELT_HEIGHT_M, -half), Vec3::new(half - 0.04, BELT_HEIGHT_M + 0.001, half)), material: self.palette.belt, block: 0.0 });
+        }
+        parts
+    }
+
     /// Origin and orientation of the first rocket, `None` before the launch site is built.
     pub fn rocket_placement(&self) -> Option<(Vec3, Quat)> {
         self.machines.iter().find(|m| m.placement.kind == MachineKind::Rocket).map(|m| (m.placement.origin, m.placement.rotation))
@@ -2188,11 +2226,12 @@ impl MachineSystem {
     /// returns how many it took (0 unless its bays are open for loading).
     pub fn load_rocket_at(&mut self, materials: &MaterialRegistry, cell: IVec3, material: MaterialId, count: u32) -> u32 {
         let Some(&id) = self.occupied.get(&cell) else { return 0 };
+        let requirements = self.current_quota_requirements();
         let voxel_m3 = (self.rates.voxel_m as f64).powi(3);
         self.machines.iter_mut()
             .find(|machine| machine.id == id)
             .map_or(0, |machine| match &mut machine.state {
-                State::Rocket(rocket) => rocket.load_from_hand(materials, voxel_m3, material, count),
+                State::Rocket(rocket) => rocket.load_from_hand(materials, voxel_m3, material, count.min(rocket.remaining(material, &requirements))),
                 _ => 0,
             })
     }
@@ -2661,7 +2700,7 @@ impl MachineSystem {
         self.credits += earned;
         if quota_returned {
             let next_quota = self.campaign.quota.saturating_add(1);
-            self.campaign.grant_selected();
+            self.campaign.deliver_selected(self.tick);
             self.campaign.refresh_offers(next_quota);
         }
         for (j, m) in deliveries {
