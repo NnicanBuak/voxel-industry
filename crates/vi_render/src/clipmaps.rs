@@ -5,8 +5,8 @@ use glam::{IVec3, Vec3};
 pub const CLIP_SIZE: i32 = 64;
 pub const CLIP_LEVELS: usize = 8;
 const BASE_STEP: i32 = 4;
-const UPDATE_STRIDE: usize = 256;
-const MAX_UPDATES: usize = CLIP_LEVELS * 7;
+const UPDATE_STRIDE: usize = 32;
+const MAX_UPDATES: usize = CLIP_LEVELS * 9 * 9 * 9;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -110,9 +110,9 @@ impl Clipmaps {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: std::num::NonZeroU64::new(32),
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
                     count: None,
                 },
@@ -131,7 +131,7 @@ impl Clipmaps {
         let updates = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("clipmap incremental slabs"),
             size: (UPDATE_STRIDE * MAX_UPDATES) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let update_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -143,7 +143,7 @@ impl Clipmaps {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &updates,
                         offset: 0,
-                        size: std::num::NonZeroU64::new(32),
+                        size: None,
                     }),
                 },
                 wgpu::BindGroupEntry {
@@ -191,6 +191,8 @@ impl Clipmaps {
         }
     }
 
+    pub fn updated_texels(&self) -> u32 { self.pending.iter().map(|u|u.samples()).sum() }
+
     pub fn bytes(&self) -> u64 {
         let extent = self.texture.size();
         extent.width as u64 * extent.height as u64 * extent.depth_or_array_layers as u64 * 8
@@ -199,16 +201,9 @@ impl Clipmaps {
 
     pub fn prepare(&mut self, queue: &wgpu::Queue, camera: Vec3, dirty: &[usize], dims: u32) {
         self.pending.clear();
-        // Bound dirty work to one AABB per level. Repeated changes coalesce before dispatch;
-        // a factory-wide edit never creates a separate compute dispatch per voxel/chunk.
-        let mut dirty_min = IVec3::splat(i32::MAX);
-        let mut dirty_max = IVec3::splat(i32::MIN);
         let n = dims as usize;
-        for &i in dirty {
-            let p = IVec3::new((i % n) as i32, (i / n % n) as i32, (i / (n * n)) as i32) * 32;
-            dirty_min = dirty_min.min(p);
-            dirty_max = dirty_max.max(p + IVec3::splat(32));
-        }
+        let dirty_regions: Vec<_> = dirty.iter().map(|&i| IVec3::new(
+            (i % n) as i32, (i / n % n) as i32, (i / (n*n)) as i32) * 32).collect();
         for level in 0..CLIP_LEVELS {
             let step = BASE_STEP << level;
             // Four-sample hysteresis limits slab dispatches during slow camera motion.
@@ -216,29 +211,33 @@ impl Clipmaps {
             let origin = center - IVec3::splat(CLIP_SIZE / 2);
             let old = IVec3::from_array(self.levels[level].origin_step[..3].try_into().unwrap());
             let hi = origin + IVec3::splat(CLIP_SIZE);
-            let start = self.pending.len();
-            if !self.initialized {
-                self.pending.extend(Update::new(origin, hi, level));
-            } else {
-                self.pending.extend(entering(old, origin, level));
-                if !dirty.is_empty() {
-                    // Density samples reach half a cell beyond their centres; include a
-                    // halo for the trilinear reconstruction and normal derivatives.
-                    let lo = dirty_min.div_euclid(IVec3::splat(step)) - IVec3::ONE;
-                    let end = dirty_max.div_euclid(IVec3::splat(step)) + IVec3::splat(2);
-                    self.pending
-                        .extend(Update::new(lo.max(origin), end.min(hi), level));
+            // World-space sample blocks deduplicate edits and entering slabs.
+            // Distant edits never fill the space between them.
+            let mut blocks = std::collections::HashSet::new();
+            let mut mark = |lo: IVec3, end: IVec3| {
+                let lo = lo.max(origin); let end = end.min(hi);
+                if end.cmple(lo).any() { return; }
+                let first = lo.div_euclid(IVec3::splat(8));
+                let last = (end - IVec3::ONE).div_euclid(IVec3::splat(8));
+                for z in first.z..=last.z { for y in first.y..=last.y { for x in first.x..=last.x {
+                    blocks.insert(IVec3::new(x,y,z));
+                }}}
+            };
+            if !self.initialized { mark(origin, hi); }
+            else {
+                for slab in entering(old, origin, level) {
+                    let lo = IVec3::from_array(slab.min_level[..3].try_into().unwrap());
+                    mark(lo, lo + IVec3::new(slab.extent[0] as i32, slab.extent[1] as i32, slab.extent[2] as i32));
+                }
+                for &p in &dirty_regions {
+                    mark(p.div_euclid(IVec3::splat(step)) - IVec3::ONE,
+                        (p + IVec3::splat(32)).div_euclid(IVec3::splat(step)) + IVec3::splat(2));
                 }
             }
-            // A full refill is cheaper than overlapping slabs plus a large dirty AABB.
-            if self.pending[start..]
-                .iter()
-                .map(|u| u.samples())
-                .sum::<u32>()
-                >= (CLIP_SIZE as u32).pow(3)
-            {
-                self.pending.truncate(start);
-                self.pending.extend(Update::new(origin, hi, level));
+            let mut blocks: Vec<_> = blocks.into_iter().collect();
+            blocks.sort_unstable_by_key(|b| (b.z,b.y,b.x));
+            for b in blocks {
+                self.pending.extend(Update::new((b*8).max(origin), (b*8+IVec3::splat(8)).min(hi), level));
             }
             self.levels[level].origin_step = origin.extend(step).to_array();
         }
@@ -266,9 +265,9 @@ impl Clipmaps {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, group, &[]);
-        for (i, update) in self.pending.iter().enumerate() {
-            pass.set_bind_group(1, &self.update_group, &[(i * UPDATE_STRIDE) as u32]);
-            pass.dispatch_workgroups(update.samples().div_ceil(64), 1, 1);
+        if !self.pending.is_empty() {
+            pass.set_bind_group(1, &self.update_group, &[]);
+            pass.dispatch_workgroups(8, self.pending.len() as u32, 1);
         }
     }
 }

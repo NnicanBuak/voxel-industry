@@ -1,11 +1,12 @@
 struct ClipUpdate { min_level: vec4i, extent: vec4u };
-@group(1) @binding(0) var<uniform> update: ClipUpdate;
+@group(1) @binding(0) var<storage, read> updates: array<ClipUpdate>;
 @group(1) @binding(1) var output: texture_storage_2d_array<rgba16float, write>;
 
 // Filtered signed density and source normals. The procedural surface contributes a
 // continuous signed radial field; explicit data contributes filtered volume occupancy.
 @compute @workgroup_size(64)
 fn update_clipmaps(@builtin(global_invocation_id) id: vec3u) {
+    let update = updates[id.y];
     let count = update.extent.x * update.extent.y * update.extent.z;
     if (id.x >= count) { return; }
     let level = u32(update.min_level.w);
