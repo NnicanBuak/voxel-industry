@@ -145,7 +145,7 @@ terrain without filling empty space. Captures can override density with `--fog-d
 | Build tools | LMB click: one block; hold LMB and drag: a row; RMB: cancel the row, or open/close the aimed belt wall |
 | M | test aid: ship 5 % of the moon's mass off-world without digging |
 | N | test aid: the rocket shuts its bays and launches now with whatever it holds |
-| P, F3, H | pause simulation, toggle debug menu and active sim chunks, toggle help |
+| P, F3 | pause simulation, toggle debug menu and active sim chunks |
 | F11 | toggle borderless fullscreen |
 
 ## Gameplay loop
@@ -355,4 +355,4 @@ current session only.
 - **Meteors:** a separate simulation event system drops small, medium and large meteors at
   uniformly random points of the planet; they break and scatter existing matter only.
 
-The F3 panel shows the CPU model, active GPU model/API, CPU system/game utilization and the game's busiest GPU engine utilization. Samples refresh once per second on a worker while F3 is open. CPU game load is normalized to total CPU capacity; GPU engines are not summed. Windows GPU counters may be unavailable on some drivers.
+The F3 panel shows the CPU model, active GPU model/API, CPU system/game utilization and the game's busiest GPU engine utilization. Samples refresh once per second on a worker while F3 is open. CPU game load is normalized to total CPU capacity; GPU engines are not summed. Windows GPU counters may be unavailable on some drivers. No in-game help panel or H shortcut is shown.

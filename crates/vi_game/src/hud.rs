@@ -25,7 +25,6 @@ pub struct HudState {
     pub fps: f32,
     /// Measured simulation ticks per second.
     pub tps: f32,
-    pub show_help: bool,
     pub hardware: crate::hardware::HardwareStats,
     /// The adapter actually selected by the renderer, including its native API.
     pub gpu_name: String,
@@ -38,8 +37,6 @@ pub struct HudState {
 #[derive(Default)]
 pub struct HudActions {
     pub select_tool: Option<Tool>,
-    /// Toggle the world generator panel.
-    pub world_generator: bool,
     /// Reward card indices toggled by the player.
     pub reward_toggles: Vec<usize>,
     /// Close the contextual rocket menu.
@@ -51,7 +48,6 @@ impl HudState {
         Self {
             fps: 0.0,
             tps: 0.0,
-            show_help: true,
             hardware: Default::default(),
             gpu_name: String::new(),
             message: None,
@@ -1060,39 +1056,6 @@ pub fn draw(
                     });
                 });
         }
-    }
-
-    if hud.show_help {
-        egui::Window::new("help")
-            .title_bar(false)
-            .resizable(false)
-            .anchor(Align2::LEFT_BOTTOM, [10.0, -10.0])
-            .show(ctx, |ui| {
-                ui.label(RichText::new("Controls").strong());
-                for line in [
-                    "Esc: graphics settings / resume   Click: recapture mouse",
-                    "WASD move, Space jump, Shift sprint",
-                    "Build menu (Tab): hold F to select blocks on the starting grid; release to remove   Shift in the air: jetpack once unlocked (overloads at 100%, cools for 15 s)   F7: fly (Space/Ctrl up/down; far out W/S/A/D orbit the moon)",
-                    "Tab: tools / build menu   Wheel or 1-9: switch slot   Ctrl+wheel: elevator height / roll",
-                    "Vacuum/Shovel: LMB collect, RMB eject   Hammer: LMB strike   Dynamite: LMB throw",
-                    "Build rotation: arrows, Q/E yaw, Shift+Q/E pitch, Ctrl+wheel roll (Shift+arrows: fine; 90° beside a grid), G reset",
-                    "Rocket: fill its bays by belt or by blowing sand in; it flies the quota off and pays on return   P: pause sim",
-                    "M: test, ship 5% of the moon's mass   N: test, launch the rocket now",
-                    "F3: toggle debug menu and active sim chunks   H: hide help",
-                    "Graphics settings: Esc   F1: show/hide body and arms   F11: fullscreen",
-                ] {
-                    ui.label(line);
-                }
-                if ui.button("World generator [F2]").clicked() {
-                    actions.world_generator = true;
-                }
-                ui.label(
-                    RichText::new(
-                        "Deeper rock is denser, harder and pricier.\nThe core is cheese.",
-                    )
-                    .weak(),
-                );
-            });
     }
 
     if generating.is_some() {

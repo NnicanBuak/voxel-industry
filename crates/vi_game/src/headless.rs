@@ -452,7 +452,7 @@ fn camera_with(game: &Game, view: View, yaw_deg: f32, height_m: f32, tilt: f32) 
 }
 
 /// Draws the in-game HUD over a captured frame as the window would at the same size, with the
-/// mouse captured and the help panel hidden. Returns command buffers to submit first.
+/// mouse captured. Returns command buffers to submit first.
 fn draw_hud(
     gpu: &Gpu,
     game: &Game,
@@ -465,7 +465,6 @@ fn draw_hud(
     let ctx = egui::Context::default();
     let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false);
     let mut state = crate::hud::HudState::new();
-    state.show_help = false;
     let frametimes = VecDeque::new();
     let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0 as f32, size.1 as f32));
     // The first pass sizes the windows and builds the font atlas; the second is drawn.

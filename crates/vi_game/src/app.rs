@@ -486,7 +486,6 @@ impl App {
             KeyCode::F7 => self.game.player.noclip = !self.game.player.noclip,
             KeyCode::KeyG => self.game.tools.reset_rotation(),
             KeyCode::KeyP => self.game.paused = !self.game.paused,
-            KeyCode::KeyH => self.hud.show_help = !self.hud.show_help,
             KeyCode::F2 => {
                 self.worldgen.open = !self.worldgen.open;
                 if self.worldgen.open {
@@ -907,9 +906,7 @@ impl App {
             if let Some(tool) = actions.select_tool {
                 self.game.tools.select(tool);
             }
-            if actions.world_generator {
-                self.worldgen.open = !self.worldgen.open;
-            }
+
         }
         if close_graphics || self.graphics_close_requested {
             self.toggle_graphics_menu();
