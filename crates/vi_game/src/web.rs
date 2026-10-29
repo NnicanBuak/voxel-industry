@@ -225,6 +225,13 @@ impl WebApp {
         self.window.set_cursor_visible(true);
     }
 
+    fn request_game_input(&mut self) {
+        if !self.graphics_menu_open && !self.game.rocket_menu_open {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::Locked);
+            if let Some(audio) = &mut self.audio { audio.unlock(); }
+        }
+    }
+
     fn key(&self, key: KeyCode) -> f32 {
         if self.keys.contains_key(&key) {
             1.0
@@ -246,9 +253,12 @@ impl WebApp {
         let locked = web_sys::window()
             .and_then(|w| w.document())
             .and_then(|d| d.pointer_lock_element())
-            .is_some();
+            .is_some_and(|element| wasm_bindgen::JsValue::from(element) == wasm_bindgen::JsValue::from(self.canvas.clone()));
         if self.grabbed && !locked {
             self.release_input();
+        } else if locked && !self.grabbed && !self.game.rocket_menu_open && !self.graphics_menu_open {
+            self.grabbed = true;
+            self.window.set_cursor_visible(false);
         }
         let playing = self.grabbed && !self.game.rocket_menu_open && !self.graphics_menu_open;
         let movement = if playing {
@@ -417,6 +427,7 @@ impl WebApp {
         }
         if actions.close_rocket_menu {
             self.game.rocket_menu_open = false;
+            self.request_game_input();
         }
         if let Some(tool) = actions.select_tool {
             self.game.tools.select(tool);
@@ -477,7 +488,10 @@ impl ApplicationHandler for WebApp {
                                 KeyCode::KeyG => self.game.tools.reset_rotation(),
                                 KeyCode::F7 => self.game.player.noclip = !self.game.player.noclip,
                                 KeyCode::KeyE => {
-                                    if self.game.pickup_reward() {
+                                    if self.game.rocket_menu_open {
+                                        self.game.rocket_menu_open = false;
+                                        self.request_game_input();
+                                    } else if self.game.pickup_reward() {
                                     } else if self.game.toggle_rocket_menu() {
                                         self.release_input();
                                     } else {
@@ -573,13 +587,10 @@ impl ApplicationHandler for WebApp {
                     if pressed
                         && button == MouseButton::Left
                         && !self.graphics_menu_open
+                        && !self.game.rocket_menu_open
                         && !self.egui_ctx.wants_pointer_input()
                     {
-                        if self.window.set_cursor_grab(CursorGrabMode::Locked).is_ok() {
-                            self.grabbed = true;
-                            if let Some(audio) = &mut self.audio { audio.unlock(); }
-                            self.window.set_cursor_visible(false);
-                        }
+                        self.request_game_input();
                     }
                 } else {
                     match button {

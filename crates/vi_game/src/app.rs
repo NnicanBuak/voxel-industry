@@ -458,6 +458,7 @@ impl App {
         if code == KeyCode::Escape {
             if self.game.rocket_menu_open {
                 self.game.rocket_menu_open = false;
+                self.set_grab(self.focused);
                 return;
             }
             if self.graphics_menu_open {
@@ -478,6 +479,7 @@ impl App {
         if code == KeyCode::KeyE {
             if self.game.rocket_menu_open {
                 self.game.rocket_menu_open = false;
+                self.set_grab(self.focused);
                 return;
             }
             if self.game.pickup_reward() { return; }
@@ -984,6 +986,7 @@ impl App {
             }
             if actions.close_rocket_menu {
                 self.game.rocket_menu_open = false;
+                self.set_grab(self.focused);
             }
             if let Some(tool) = actions.select_tool {
                 self.game.tools.select(tool);
