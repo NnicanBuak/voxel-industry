@@ -18,11 +18,11 @@ use vi_world::World;
 use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, BLOCK_M, TICK_HZ};
 use crate::progression::Reward;
 
-/// Half the rocket's footprint, metres: three building blocks across, so a belt beside it
-/// joins its grid with the middle block in front of a bay.
-pub const ROCKET_HALF_M: f32 = 1.5 * BLOCK_M;
-/// From the pad to the antenna tip, metres: about 2.5 times the player's height.
-pub const ROCKET_HEIGHT_M: f32 = 4.5;
+/// Half the rocket's footprint, metres: six building blocks across.
+pub const ROCKET_HALF_M: f32 = 3.0 * BLOCK_M;
+/// Height rounded to the nearest model voxel after enlarging the original 4.5 m rocket.
+pub const ROCKET_HEIGHT_M: f32 = 6.8;
+const MODEL_SCALE: Vec3 = Vec3::new(2.0, 1.5, 2.0);
 /// Blocks of the square deck on each side of the middle one: it is `2 * n + 1` blocks across.
 const DECK_HALF_BLOCKS: i32 = 8;
 /// Deck blocks whose grid offsets `|i| + |k|` exceed this are left out, cutting the corners.
@@ -35,7 +35,7 @@ pub const PLANET_PROJECTOR_LOCAL: Vec3 = Vec3::new(4.0 * BLOCK_M, 0.0, 4.0 * BLO
 pub const FLIGHT_S: f32 = 60.0;
 
 /// Radius of the circular material-collection zone, metres. A white ring on the deck marks it.
-const EXTRACTION_RADIUS_M: f32 = 1.25;
+const EXTRACTION_RADIUS_M: f32 = 2.25;
 /// Height above the deck searched for loose matter, metres.
 const EXTRACTION_HEIGHT_M: f32 = 5.5;
 /// Loose voxels moved into the rocket's receivers per machine tick.
@@ -68,9 +68,6 @@ const BODY_R: f32 = 0.70;
 /// Top of the cylindrical body and of the nose cone, metres.
 const BODY_TOP_M: f32 = 2.62;
 const NOSE_TOP_M: f32 = 3.75;
-/// Collision of the nose: an octagon of this apothem up to [`NOSE_HULL_TOP_M`], metres.
-const NOSE_HULL_R: f32 = 0.45;
-const NOSE_HULL_TOP_M: f32 = 3.5;
 /// Bay opening on each side: half width and bottom/top, metres. Low enough for a belt on the
 /// pad to dump into.
 const BAY_HALF_W: f32 = 0.22;
@@ -97,8 +94,6 @@ const OPENING_S: f32 = 2.0;
 const ASCENT_S: f32 = 8.0;
 const DESCENT_S: f32 = 8.0;
 const THRUST_M_S2: f32 = 3.0;
-/// Hologram centre above the antenna tip, metres.
-const HOLOGRAM_ABOVE_M: f32 = 0.9;
 /// Hologram fades out over this part of the closing, seconds.
 
 /// How far the lower receiver flaps fold down and out when open, radians.
@@ -131,10 +126,6 @@ pub struct RocketStatus {
     pub seconds_left: f32,
     /// Hologram opacity, 0..1.
     pub hologram: f32,
-    /// Hologram centre, world voxels.
-    pub hologram_at: Vec3,
-    /// The rocket's up.
-    pub up: Vec3,
     /// Flights completed.
     pub flights: u32,
     /// Credits paid on the last touchdown.
@@ -327,7 +318,6 @@ impl Rocket {
 
     pub fn status(
         &self,
-        x: Xform,
         tick: u64,
         quota: u32,
         requirements: &BTreeMap<MaterialId, u32>,
@@ -349,8 +339,6 @@ impl Rocket {
             value: self.value,
             seconds_left: (length - t).max(0.0),
             hologram: self.hologram(t),
-            hologram_at: x.to_world(Vec3::Y * (ROCKET_HEIGHT_M + HOLOGRAM_ABOVE_M)),
-            up: (x.rotation * Vec3::Y).normalize(),
             flights: self.flights,
             last_payment: self.last_payment,
             quota,
@@ -528,20 +516,16 @@ fn turned(x: Xform, center: Vec3, half: Vec3, turn: Quat) -> Obb {
     Obb { center: x.to_world(center), half_extents: half * x.scale, rotation: x.rotation * turn }
 }
 
-/// Collision of the body and the nose: octagons as four crossed slabs each.
-pub(super) fn hull_cells(x: Xform) -> Vec<IVec3> {
+/// Rasterize the same enlarged model used for rendering, including its nose and legs.
+/// Closed doors define the fixed hull; moving flaps and cargo do not reserve extra cells.
+pub(super) fn hull_cells(x: Xform, pal: &Palette) -> Vec<IVec3> {
+    let mut rocket = Rocket::new(0);
+    rocket.phase = RocketPhase::Opening;
+    let mut visuals = Vec::new();
+    rocket_visuals(x, &rocket, 0, 0.0, pal, &mut visuals);
     let mut cells = HashSet::new();
-    for (apothem, y0, y1) in [(BODY_R, 0.0, BODY_TOP_M), (NOSE_HULL_R, BODY_TOP_M, NOSE_HULL_TOP_M)] {
-        let w = apothem * (PI / 8.0).tan();
-        for k in 0..4 {
-            let obb = turned(
-                x,
-                Vec3::Y * ((y0 + y1) * 0.5),
-                Vec3::new(apothem, (y1 - y0) * 0.5, w),
-                Quat::from_rotation_y(k as f32 * PI / 4.0),
-            );
-            cells.extend(obb_cells(&obb));
-        }
+    for visual in visuals {
+        cells.extend(obb_cells(&visual.obb));
     }
     let mut cells: Vec<IVec3> = cells.into_iter().collect();
     cells.sort_by_key(|c| (c.y, c.z, c.x));
@@ -559,12 +543,12 @@ pub(super) fn layout(x: Xform, hull: &HashSet<IVec3>) -> RocketLayout {
     for k in 0..4 {
         let f = face(x, k);
         intake.extend(f.cells(
-            Vec3::new(-INTAKE_HALF_W, 0.0, BODY_R - 0.1),
-            Vec3::new(INTAKE_HALF_W, INTAKE_TOP_M, BODY_R + INTAKE_REACH_M),
+            Vec3::new(-INTAKE_HALF_W, 0.0, BODY_R * MODEL_SCALE.z - 0.1),
+            Vec3::new(INTAKE_HALF_W, INTAKE_TOP_M, BODY_R * MODEL_SCALE.z + INTAKE_REACH_M),
             &HashSet::new(),
             |l| l.y,
         ));
-        mouths.push(f.to_world(Vec3::new(0.0, (BAY_Y0 + BAY_Y1) * 0.5, BODY_R + 0.25)));
+        mouths.push(f.to_world(Vec3::new(0.0, (BAY_Y0 + BAY_Y1) * 0.5 * MODEL_SCALE.y, BODY_R * MODEL_SCALE.z + 0.25)));
     }
     let pickup = x
         .cells(
@@ -580,7 +564,7 @@ pub(super) fn layout(x: Xform, hull: &HashSet<IVec3>) -> RocketLayout {
         })
         .collect();
     let receivers = std::array::from_fn(|k| {
-        face(x, k).to_world(Vec3::new(0.0, (BAY_Y0 + BAY_Y1) * 0.5, BODY_R + 0.02))
+        face(x, k).to_world(Vec3::new(0.0, (BAY_Y0 + BAY_Y1) * 0.5 * MODEL_SCALE.y, BODY_R * MODEL_SCALE.z + 0.02))
     });
     let mut hull: Vec<IVec3> = hull.iter().copied().collect();
     hull.sort_by_key(|c| (c.y, c.z, c.x));
@@ -748,13 +732,56 @@ struct Painter<'a> {
     x: Xform,
     lift: Vec3,
     out: &'a mut Vec<Visual>,
+    cells: BTreeMap<(i32, i32, i32), MaterialId>,
+    model_scale: Vec3,
 }
 
 impl Painter<'_> {
     fn cuboid(&mut self, center: Vec3, half: Vec3, turn: Quat, material: MaterialId) {
-        let mut obb = turned(self.x, center, half, turn);
-        obb.center += self.lift;
-        self.out.push(Visual { obb, material, block: 0.0 });
+        let cell = vi_core::units::WORLD_VOXEL_SIZE_M;
+        let reach = (turn * Vec3::X * half.x).abs()
+            + (turn * Vec3::Y * half.y).abs()
+            + (turn * Vec3::Z * half.z).abs();
+        let lo = ((center - reach) * self.model_scale / cell).floor().as_ivec3();
+        let hi = ((center + reach) * self.model_scale / cell).floor().as_ivec3();
+        let inverse = turn.inverse();
+        // Include thin details and tilted shapes when they intersect a model cell.
+        let padding = ((inverse * Vec3::X).abs() / self.model_scale.x + (inverse * Vec3::Y).abs() / self.model_scale.y
+            + (inverse * Vec3::Z).abs() / self.model_scale.z) * (cell * 0.5 - 1e-5);
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                for z in lo.z..=hi.z {
+                    let point = (Vec3::new(x as f32, y as f32, z as f32) + Vec3::splat(0.5)) * cell;
+                    if (inverse * (point / self.model_scale - center)).abs().cmple(half + padding).all() {
+                        self.cells.insert((y, x, z), material);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Merge adjacent same-material cells into boxes on the model grid.
+    fn finish(self) {
+        let cell = vi_core::units::WORLD_VOXEL_SIZE_M;
+        let mut cells = self.cells;
+        while let Some((&(y, x, z), &material)) = cells.first_key_value() {
+            let mut end_z = z + 1;
+            while cells.get(&(y, x, end_z)) == Some(&material) { end_z += 1; }
+            let mut end_x = x + 1;
+            while (z..end_z).all(|nz| cells.get(&(y, end_x, nz)) == Some(&material)) { end_x += 1; }
+            let mut end_y = y + 1;
+            while (x..end_x).all(|nx| (z..end_z).all(|nz| cells.get(&(end_y, nx, nz)) == Some(&material))) { end_y += 1; }
+            for ny in y..end_y {
+                for nx in x..end_x {
+                    for nz in z..end_z { cells.remove(&(ny, nx, nz)); }
+                }
+            }
+            let min = Vec3::new(x as f32, y as f32, z as f32) * cell;
+            let max = Vec3::new(end_x as f32, end_y as f32, end_z as f32) * cell;
+            let mut obb = self.x.obb(min, max);
+            obb.center += self.lift;
+            self.out.push(Visual { obb, material, block: cell * self.x.scale });
+        }
     }
 
     /// Regular prism with `2 * slabs` sides around the local axis `axis * Y`: crossed slabs
@@ -767,9 +794,21 @@ impl Painter<'_> {
         }
     }
 
-    /// Upright twelve-sided drum between heights `y0` and `y1`.
+    /// Upright drum built from grid-aligned strips with a stepped circular outline.
     fn drum(&mut self, apothem: f32, y0: f32, y1: f32, material: MaterialId) {
-        self.prism(Vec3::Y * ((y0 + y1) * 0.5), Quat::IDENTITY, apothem, (y1 - y0) * 0.5, 6, material);
+        const CELL: f32 = 0.1;
+        let radius = (apothem / CELL).round().max(1.0) as i32;
+        for column in -radius..radius {
+            let cx = (column as f32 + 0.5) * CELL;
+            let depth = ((radius as f32 * radius as f32 - (column as f32 + 0.5).powi(2))
+                .sqrt().ceil() as i32).max(1);
+            self.cuboid(
+                Vec3::new(cx, (y0 + y1) * 0.5, 0.0),
+                Vec3::new(CELL * 0.5, (y1 - y0) * 0.5, depth as f32 * CELL),
+                Quat::IDENTITY,
+                material,
+            );
+        }
     }
 
     /// Bar from `a` to `b` with a square section of half side `r`.
@@ -780,16 +819,82 @@ impl Painter<'_> {
     }
 }
 
+#[cfg(test)]
+mod voxel_model_tests {
+    use super::*;
+
+    #[test]
+    fn enlarged_collision_covers_the_nose_and_landing_legs() {
+        let world = vi_world::test_util::small_world(32);
+        let machines = super::super::MachineSystem::new(world.materials()).unwrap();
+        for rotation in [Quat::IDENTITY, Quat::from_rotation_z(0.4)] {
+            let x = Xform { origin: Vec3::splat(100.5), rotation, scale: 10.0 };
+            let hull: HashSet<_> = hull_cells(x, &machines.palette).into_iter().collect();
+            // The previous approximation ended at 5.25 m and omitted the diagonal feet.
+            for point in [Vec3::new(0.0, 6.5, 0.0), Vec3::new(1.4, 0.05, 1.4), Vec3::new(1.3, 3.0, 0.0)] {
+                let cell = x.to_world(point).floor().as_ivec3();
+                assert!(hull.contains(&cell), "missing collision at {point:?}, rotation {rotation:?}");
+            }
+            assert!(!hull.contains(&x.to_world(Vec3::new(3.0, 3.0, 0.0)).floor().as_ivec3()));
+        }
+    }
+
+    #[test]
+    fn adjacent_cells_are_merged_without_crossing_materials() {
+        let x = Xform { origin: Vec3::ZERO, rotation: Quat::IDENTITY, scale: 10.0 };
+        let mut visuals = Vec::new();
+        let mut painter = Painter { x, lift: Vec3::ZERO, out: &mut visuals, cells: BTreeMap::new(), model_scale: Vec3::ONE };
+        for y in 0..2 { for x in 0..2 { for z in 0..2 { painter.cells.insert((y, x, z), 1); } } }
+        painter.cells.insert((0, 2, 0), 2);
+        painter.finish();
+        assert_eq!(visuals.len(), 2);
+        assert_eq!(visuals[0].obb.half_extents, Vec3::ONE);
+        assert_eq!(visuals[0].material, 1);
+        assert_eq!(visuals[1].material, 2);
+    }
+
+    #[test]
+    fn tilted_details_are_rasterized_to_one_model_grid() {
+        let rotation = Quat::from_rotation_z(0.37) * Quat::from_rotation_y(0.61);
+        let x = Xform { origin: Vec3::new(13.2, 7.4, -2.1), rotation, scale: 10.0 };
+        let lift = rotation * Vec3::Y * 3.7;
+        let mut visuals = Vec::new();
+        let mut painter = Painter { x, lift, out: &mut visuals, cells: BTreeMap::new(), model_scale: Vec3::ONE };
+        painter.cuboid(Vec3::new(0.15, 0.4, 0.2), Vec3::new(0.03, 0.35, 0.03), Quat::from_rotation_x(0.8), 1);
+        painter.cuboid(Vec3::new(0.15, 0.4, 0.2), Vec3::splat(0.06), Quat::IDENTITY, 2);
+        painter.finish();
+        assert!(!visuals.is_empty());
+        let mut occupied = HashSet::new();
+        for visual in visuals {
+            assert!(visual.obb.rotation.dot(rotation).abs() > 0.99999);
+            assert!((visual.block - 1.0).abs() < 1e-5);
+            let center = rotation.inverse() * (visual.obb.center - x.origin - lift);
+            let lo = center - visual.obb.half_extents;
+            let hi = center + visual.obb.half_extents;
+            for value in lo.to_array().into_iter().chain(hi.to_array()) {
+                assert!((value - value.round()).abs() < 1e-4, "off-grid boundary {value}");
+            }
+            for y in lo.y.round() as i32..hi.y.round() as i32 {
+                for x in lo.x.round() as i32..hi.x.round() as i32 {
+                    for z in lo.z.round() as i32..hi.z.round() as i32 {
+                        assert!(occupied.insert((x, y, z)));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The rocket itself, for the current tick plus `alpha` of the next.
 pub(super) fn rocket_visuals(x: Xform, rocket: &Rocket, tick: u64, alpha: f32, pal: &Palette, out: &mut Vec<Visual>) {
     let t = rocket.elapsed_s(tick, alpha);
     let Some(altitude) = rocket.altitude_m(t) else { return };
     let up = x.rotation * Vec3::Y;
-    let mut p = Painter { x, lift: up * (altitude * x.scale), out };
+    let mut p = Painter { x, lift: up * (altitude * x.scale), out, cells: BTreeMap::new(), model_scale: MODEL_SCALE };
     let doors = rocket.doors(t);
     let lit = rocket.hologram(t) > 0.5;
 
-    // Engine bell, skirt and the twelve-sided body with its blue band.
+    // Engine bell, skirt and stepped body with its blue band.
     p.drum(0.34, 0.0, 0.04, pal.dark);
     p.drum(0.28, 0.04, 0.22, pal.dark);
     p.drum(BODY_R + 0.02, 0.22, 0.30, pal.dark);
@@ -807,20 +912,37 @@ pub(super) fn rocket_visuals(x: Xform, rocket: &Rocket, tick: u64, alpha: f32, p
         p.drum(apothem, y0, y0 + h, if i == 2 { pal.blue } else { pal.white });
     }
     p.drum(0.16, NOSE_TOP_M, NOSE_TOP_M + 0.1, pal.dark);
-    let tip = ROCKET_HEIGHT_M - 0.07;
+    let tip = 4.5 - 0.07;
     p.cuboid(Vec3::Y * ((NOSE_TOP_M + 0.1 + tip) * 0.5), Vec3::new(0.015, (tip - NOSE_TOP_M - 0.1) * 0.5, 0.015), Quat::IDENTITY, pal.light);
     p.cuboid(Vec3::Y * (tip + 0.035), Vec3::splat(0.035), Quat::IDENTITY, if lit { pal.glow } else { pal.dark });
 
     // Porthole over the front bay, ladder beside it.
-    let along_z = Quat::from_rotation_x(PI * 0.5);
-    p.prism(Vec3::new(0.0, 1.9, BODY_R + 0.01), along_z, 0.25, 0.03, 6, pal.light);
-    p.prism(Vec3::new(0.0, 1.9, BODY_R + 0.03), along_z, 0.18, 0.025, 6, pal.glass);
-    let ladder = Quat::from_rotation_y(PI / 6.0);
+    p.cuboid(Vec3::new(0.0, 1.9, BODY_R + 0.01), Vec3::new(0.25, 0.25, 0.03), Quat::IDENTITY, pal.light);
+    p.cuboid(Vec3::new(0.0, 1.9, BODY_R + 0.04), Vec3::new(0.18, 0.18, 0.025), Quat::IDENTITY, pal.glass);
+    let ladder = Quat::IDENTITY;
     for side in [-0.09, 0.09] {
-        p.cuboid(ladder * Vec3::new(side, 1.35, BODY_R + 0.04), Vec3::new(0.012, 0.5, 0.012), ladder, pal.stripe);
+        p.cuboid(ladder * Vec3::new(side + 0.42, 1.35, BODY_R + 0.04), Vec3::new(0.012, 0.5, 0.012), ladder, pal.stripe);
     }
     for k in 0..6 {
-        p.cuboid(ladder * Vec3::new(0.0, 0.95 + k as f32 * 0.16, BODY_R + 0.04), Vec3::new(0.09, 0.01, 0.01), ladder, pal.stripe);
+        p.cuboid(ladder * Vec3::new(0.42, 0.95 + k as f32 * 0.16, BODY_R + 0.04), Vec3::new(0.09, 0.01, 0.01), ladder, pal.stripe);
+    }
+
+    // Service panels, vents and status lights on the four sides of the enlarged hull.
+    for k in 0..4 {
+        let turn = Quat::from_rotation_y(k as f32 * PI * 0.5);
+        let at = |v: Vec3| turn * v;
+        for side in [-1.0, 1.0] {
+            let x = side * 0.42;
+            p.cuboid(at(Vec3::new(x, 2.22, BODY_R + 0.025)), Vec3::new(0.10, 0.18, 0.025), turn, pal.dark);
+            for row in 0..3 {
+                p.cuboid(at(Vec3::new(x, 2.12 + row as f32 * 0.10, BODY_R + 0.055)), Vec3::new(0.07, 0.015, 0.015), turn, pal.light);
+            }
+            p.cuboid(at(Vec3::new(x, 1.48, BODY_R + 0.035)), Vec3::new(0.06, 0.06, 0.03), turn, pal.glow);
+        }
+        if k != 0 {
+            p.cuboid(at(Vec3::new(0.0, 1.88, BODY_R + 0.02)), Vec3::new(0.20, 0.23, 0.025), turn, pal.dark);
+            p.cuboid(at(Vec3::new(0.0, 1.88, BODY_R + 0.05)), Vec3::new(0.13, 0.15, 0.02), turn, pal.glass);
+        }
     }
 
     // Landing legs on the diagonals.
@@ -885,6 +1007,7 @@ pub(super) fn rocket_visuals(x: Xform, rocket: &Rocket, tick: u64, alpha: f32, p
             p.prism(Vec3::Y * (-flame * 0.3), Quat::IDENTITY, 0.11, flame * 0.3, 3, pal.glow);
         }
     }
+    p.finish();
 }
 
 /// A compact voxel pile for each closable receiver; its fill level follows that compartment's load.

@@ -68,7 +68,7 @@ pub struct PlayerInput {
     pub up: f32,
     pub jump: bool,
     pub sprint: bool,
-    /// Held crouch key; takes effect on the ground and ignored in noclip.
+    /// Held crouch key; crouches on the ground and descends with a jetpack in the air.
     pub crouch: bool,
     /// Mouse delta, radians.
     pub look: Vec2,
@@ -411,16 +411,21 @@ impl Player {
         };
         v_h += (wish - v_h) * (control * dt).min(1.0);
         let mut v_up = v_up - self.vox(local_g) * dt;
-        // Jetpack: Space held in the air thrusts upwards while the gauge fills; at 100% it cuts
-        // out and the gauge needs JET_COOL_S to fall back to zero.
+        // Jetpack: Space and Ctrl provide upward and downward thrust in the air. Both fill
+        // the gauge; at 100% it cuts out until the gauge cools back to zero.
         let jet = self.jetpack;
-        self.jetting = jet.is_some() && input.jump && !self.grounded && !self.jet_locked && !self.crouching;
+        self.jetting = jet.is_some() && (input.jump || input.crouch) && !self.grounded && !self.jet_locked && !self.crouching;
         if let (true, Some(jet)) = (self.jetting, jet) {
             self.jet_heat = (self.jet_heat + dt / jet.fill_s.max(0.1)).min(1.0);
             if self.jet_heat >= 1.0 {
                 self.jet_locked = true;
             }
-            if v_up < self.vox(jet.max_rise_m_s) {
+            if input.crouch {
+                let limit = -self.vox(jet.max_rise_m_s);
+                if v_up > limit {
+                    v_up = (v_up - self.vox(jet.lift_m_s2) * dt).max(limit);
+                }
+            } else if v_up < self.vox(jet.max_rise_m_s) {
                 v_up = (v_up + self.vox(local_g + jet.lift_m_s2) * dt).min(self.vox(jet.max_rise_m_s).max(v_up));
             }
         } else {
@@ -1126,6 +1131,25 @@ mod tests {
         let total = cooled + 10.0 - locked_at;
         assert!((14.5..=15.3).contains(&total), "cooled in {total} s");
         assert!(!player.jet_locked());
+    }
+
+    #[test]
+    fn jetpack_descends_with_crouch_and_heats_only_when_unlocked() {
+        let world = moon_world(640);
+        let mut player = grounded_player(&world);
+        let dt = 1.0 / 60.0;
+        player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+        let mut without_jet = player;
+        let mut with_jet = grounded_player(&world);
+        with_jet.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+        with_jet.jetpack = Some(Jetpack { fill_s: 3.5, lift_m_s2: 3.0, max_rise_m_s: 4.5 });
+        let down = PlayerInput { crouch: true, ..Default::default() };
+        without_jet.update(&world, &down, dt);
+        with_jet.update(&world, &down, dt);
+        let up = with_jet.up(&world);
+        assert!(with_jet.velocity.dot(up) < without_jet.velocity.dot(up));
+        assert!(with_jet.jetting() && with_jet.jet_heat() > 0.0);
+        assert!(!without_jet.jetting() && without_jet.jet_heat() == 0.0);
     }
 
     #[test]

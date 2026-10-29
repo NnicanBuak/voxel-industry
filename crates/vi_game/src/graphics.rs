@@ -164,7 +164,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
             .show(ui, |ui| {
                 ui.heading(if cfg!(target_arch = "wasm32") { "Settings [Backspace]" } else { "Settings" });
                 ui.label(if cfg!(target_arch = "wasm32") {
-                    "Changes apply immediately. Sound volume is saved in this browser."
+                    "Settings are saved in this browser. The world saves every minute and when you resume."
                 } else {
                     "Changes apply immediately. Resume to save them."
                 });
@@ -266,7 +266,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                             .on_hover_text("Light rising dust accompanies moving voxel particles. Works with Smooth on or off.");
                         ui.end_row();
 
-                        ui.label("Player body, arms and helmet");
+                        ui.label("Helmet");
                         ui.checkbox(&mut settings.player_model_visible, "Show");
                         ui.end_row();
 

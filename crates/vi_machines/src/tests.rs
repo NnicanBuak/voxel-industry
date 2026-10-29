@@ -28,6 +28,28 @@ fn vox(metres: f32) -> f32 {
     metres / voxel_m()
 }
 
+#[test]
+fn building_bounds_are_whole_voxels_in_the_local_grid() {
+    let world = small_world(32);
+    let machines = system(&world);
+    let block_voxels = vox(BLOCK_M);
+    assert!((block_voxels - block_voxels.round()).abs() < 1e-5);
+
+    for kind in MachineKind::ALL {
+        let mut placement = Placement::new(kind, Vec3::ZERO, Quat::IDENTITY);
+        for length in [kind.default_length_m(), 1.37, 3.21] {
+            placement.length_m = length;
+            let size = machines.bounds(&placement).half_extents * 2.0;
+            for dimension in size.to_array() {
+                assert!(
+                    (dimension - dimension.round()).abs() < 1e-4,
+                    "{kind:?} length {length}: bounds {size:?} are not whole voxels",
+                );
+            }
+        }
+    }
+}
+
 fn row(kind: MachineKind, origin: Vec3, rotation: Quat, step: IVec3, count: usize) -> LineSpec {
     LineSpec { kind, origin, rotation, step, count, across: IVec3::ZERO, rows: 1, height_m: kind.default_length_m() }
 }
@@ -67,12 +89,12 @@ fn load_belt(world: &mut World, origin: Vec3, material: vi_core::MaterialId) -> 
 /// Rocket whose bay takes what reaches the one-block slot `slot`: it stands one block further
 /// along local +z, its back bay facing the slot.
 fn rocket_after(slot: Vec3, rotation: Quat) -> Placement {
-    Placement::new(MachineKind::Rocket, slot + rotation * Vec3::Z * vox(BLOCK_M), rotation)
+    Placement::new(MachineKind::Rocket, slot + rotation * Vec3::Z * vox(ROCKET_HALF_M + BLOCK_M * 0.5), rotation)
 }
 
 /// A cell in the intake in front of the +z bay of an unrotated rocket at `origin`.
 fn bay_cell(origin: Vec3) -> IVec3 {
-    (origin + Vec3::new(0.0, vox(0.5), vox(0.95))).floor().as_ivec3()
+    (origin + Vec3::new(0.0, vox(0.5), vox(1.65))).floor().as_ivec3()
 }
 
 #[test]
@@ -1161,7 +1183,7 @@ fn full_rocket_refuses_grid_grains_and_direct_unloading_without_losing_resources
     assert_eq!(machines.load_rocket_at(world.materials(), hull, material, 100), 0);
     let cell = bay_cell(origin);
     world.set(cell, material);
-    let flying = origin + Vec3::new(0.0, vox(0.6), vox(0.95));
+    let flying = origin + Vec3::new(0.0, vox(0.6), vox(1.65));
     world.launch_grain(flying.floor().as_ivec3(), material, Vec3::ZERO);
     let before = world.grain_count();
     machines.tick(&mut world);

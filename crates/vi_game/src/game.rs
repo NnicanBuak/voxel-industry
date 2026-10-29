@@ -21,6 +21,9 @@ use crate::tools::{Tool, ToolInput, Toolbelt};
 /// Seed of the meteor sky; the same seed replays the same falls.
 const METEOR_SEED: u64 = 0x4D45_5445_4F52;
 
+/// Largest integer balance for which every credit remains exactly representable.
+pub(crate) const DEBUG_MAX_CREDITS: f64 = 9_007_199_254_740_991.0;
+
 /// Granular simulation and machine rate, ticks per second.
 pub const SIM_HZ: f32 = 30.0;
 /// Player physics rate, steps per second.
@@ -645,7 +648,8 @@ impl Game {
         self.tick_count += 1;
         if std::mem::take(&mut self.debug_grant_progression_pending) {
             self.machines.grant_all_upgrades_and_buildings();
-            self.tools.message = Some("Test: all upgrades granted and buildings unlocked".into());
+            self.machines.credits = DEBUG_MAX_CREDITS;
+            self.tools.message = Some("Test: upgrades, buildings and maximum credits granted".into());
         }
         for index in self.reward_toggles_pending.drain(..) { self.machines.toggle_reward(index); }
         for id in self.reward_pickups_pending.drain(..) { self.machines.collect_reward(id, self.player.eye(&self.world), self.player.view_dir(&self.world)); }
@@ -741,7 +745,7 @@ impl Game {
         }
     }
 
-    /// Debug shortcut: grants every equipment upgrade at level IV and unlocks every building.
+    /// Debug shortcut: grants every equipment upgrade, unlocks buildings and maximizes credits.
     pub fn debug_grant_all_upgrades_and_buildings(&mut self) {
         self.debug_grant_progression_pending = true;
     }
@@ -957,13 +961,12 @@ impl Game {
     /// uses for the tool's working point.
     fn tool_anchor(&self) -> Option<Basis> {
         let held = self.held_tool(self.tools.swing_phase(0.0));
-        let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held), backpack: self.tools.backpack_level() };
+        let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
         let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
         Some(tool_model::held_basis(hand, held.tool, held.swing))
     }
 
-    /// Boxes for the object pass: building blocks, belt marks, elevator buckets, the player's suit
-    /// and tool, and thrown dynamite.
+    /// Boxes for the object pass: building blocks, belt marks, elevator buckets, the player's tool, and thrown dynamite.
     pub fn object_instances(&self) -> Vec<ObjectInstance> {
         let mut objects: Vec<ObjectInstance> = self
             .machines
@@ -981,13 +984,9 @@ impl Game {
         if self.camera_override.is_none() {
             let mut held = self.held_tool(self.tools.swing_phase(0.0));
             held.visual_swing = Some(self.hand_swing);
-            let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held), backpack: self.tools.backpack_level() };
-            if self.graphics.player_model_visible {
-                self.player_model.append(&mut objects, &self.player, &self.world, pose);
-            } else {
-                let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
-                self.tool_palette.append_held(&mut objects, hand, held);
-            }
+            let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
+            let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
+            self.tool_palette.append_held(&mut objects, hand, held);
         }
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);
@@ -1018,19 +1017,15 @@ impl Game {
         objects
     }
 
-    /// Current first-person suit and held-tool geometry used to keep screen-space VFX behind them.
+    /// Current first-person held-tool geometry used to keep screen-space VFX behind them.
     pub fn suction_occluders(&self) -> Vec<ObjectInstance> {
         let mut objects = Vec::with_capacity(32);
         if self.camera_override.is_none() {
             let mut held = self.held_tool(self.tools.swing_phase(0.0));
             held.visual_swing = Some(self.hand_swing);
-            let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held), backpack: self.tools.backpack_level() };
-            if self.graphics.player_model_visible {
-                self.player_model.append(&mut objects, &self.player, &self.world, pose);
-            } else {
-                let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
-                self.tool_palette.append_held(&mut objects, hand, held);
-            }
+            let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
+            let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
+            self.tool_palette.append_held(&mut objects, hand, held);
         } else {
             for &(basis, held) in &self.showcase {
                 self.tool_palette.append_held(&mut objects, basis, held);
@@ -1047,7 +1042,7 @@ impl Game {
             let mut held = self.held_tool(self.tools.swing_phase(0.0));
             held.visual_swing = Some(self.hand_swing);
             if held.tool == Tool::Vacuum && held.working {
-                let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held), backpack: self.tools.backpack_level() };
+                let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
                 let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
                 let (mouth, axis) = tool_model::held_mouth(hand, held);
                 let mut funnel = Funnel::new(mouth, axis, 1.8, 12.0, 4.5);

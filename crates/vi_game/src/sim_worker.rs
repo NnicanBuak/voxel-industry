@@ -124,7 +124,8 @@ impl SimWorker {
                     tools.message = None;
                     if request.grant_progression {
                         machines.grant_all_upgrades_and_buildings();
-                        tools.message = Some("Test: all upgrades granted and buildings unlocked".into());
+                        machines.credits = crate::game::DEBUG_MAX_CREDITS;
+                        tools.message = Some("Test: upgrades, buildings and maximum credits granted".into());
                     }
                     for &index in &request.reward_toggles { machines.toggle_reward(index); }
                     for &id in &request.reward_pickups { machines.collect_reward(id, request.eye, request.look); }

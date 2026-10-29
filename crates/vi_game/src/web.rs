@@ -7,7 +7,7 @@ use glam::Vec2;
 use vi_core::{config::WorldConfig, MaterialRegistry};
 use vi_physics::PlayerInput;
 use vi_render::{wgpu, Gpu, VoxelRenderer};
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{prelude::*, JsCast};
 use web_time::Instant;
 use winit::{
     application::ApplicationHandler,
@@ -24,6 +24,52 @@ use crate::{
     graphics,
     hud::{self, HudState},
 };
+
+#[wasm_bindgen(inline_js = "
+let dbPromise;
+let writes = Promise.resolve();
+function database() {
+    if (!dbPromise) dbPromise = new Promise((resolve, reject) => {
+        const request = indexedDB.open('voxel-industry', 1);
+        request.onupgradeneeded = () => request.result.createObjectStore('saves');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+        request.onblocked = () => reject(new Error('Save database is blocked by another tab'));
+    });
+    return dbPromise;
+}
+export async function load_world() {
+    const db = await database();
+    return new Promise((resolve, reject) => {
+        const transaction = db.transaction('saves', 'readonly');
+        const request = transaction.objectStore('saves').get('world');
+        request.onsuccess = () => resolve(request.result ?? null);
+        request.onerror = () => reject(request.error);
+        transaction.onabort = () => reject(transaction.error);
+    });
+}
+export function save_world(bytes) {
+    const copy = bytes.slice();
+    const write = writes.catch(() => {}).then(async () => {
+        const db = await database();
+        return new Promise((resolve, reject) => {
+            const transaction = db.transaction('saves', 'readwrite');
+            transaction.objectStore('saves').put(copy, 'world');
+            transaction.oncomplete = () => resolve();
+            transaction.onerror = () => reject(transaction.error);
+            transaction.onabort = () => reject(transaction.error);
+        });
+    });
+    writes = write;
+    return write;
+}
+")]
+extern "C" {
+    #[wasm_bindgen(catch)]
+    async fn load_world() -> std::result::Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch)]
+    async fn save_world(bytes: &[u8]) -> std::result::Result<JsValue, JsValue>;
+}
 
 pub fn report_error(message: &str) {
     log::error!("{message}");
@@ -89,10 +135,23 @@ pub async fn run() -> Result<()> {
     // Use the same world and production balance as a new native game.
     let world: WorldConfig = ron::from_str(include_str!("../../../assets/world.ron"))?;
     let mut game = Game::new(world, materials)?;
-    game.install_launch_site();
-    if let Some(volume) = load_sound_volume() { game.graphics.sound_volume = volume; }
     game.graphics.render_scale = 0.75;
     game.graphics.dust = false;
+    if let Some(settings) = load_graphics() { game.graphics = settings; }
+    else if let Some(volume) = load_sound_volume() { game.graphics.sound_volume = volume; }
+    let mut save_error = None;
+    match load_world().await {
+        Ok(value) if value.is_null() || value.is_undefined() => game.install_launch_site(),
+        Ok(value) => {
+            let bytes = js_sys::Uint8Array::new(&value).to_vec();
+            match crate::save::decode(&bytes) {
+                Ok((meta, state)) if meta.matches(&game.config) => game.apply_save(state),
+                Ok(_) => { save_error = Some("Saved world does not match this game version".to_owned()); game.install_launch_site(); }
+                Err(error) => { save_error = Some(format!("Could not read saved world: {error:#}")); game.install_launch_site(); }
+            }
+        }
+        Err(error) => { save_error = Some(format!("Browser storage unavailable: {error:?}")); game.install_launch_site(); }
+    }
     let mut renderer =
         VoxelRenderer::new_cached(&gpu.device, &gpu.queue, render_format, &game.world, None);
     renderer.set_world_visible(true);
@@ -130,6 +189,8 @@ pub async fn run() -> Result<()> {
         show_debug: false,
         graphics_menu_open: false,
         page_ready: false,
+        save_error,
+        last_save: Instant::now(),
         last_frame: Instant::now(),
         frametimes: VecDeque::new(),
     });
@@ -137,19 +198,25 @@ pub async fn run() -> Result<()> {
 }
 
 const SOUND_VOLUME_KEY: &str = "voxel-industry.sound-volume";
+const GRAPHICS_KEY: &str = "voxel-industry.graphics";
+
+fn load_graphics() -> Option<graphics::GraphicsSettings> {
+    let value = web_sys::window()?.local_storage().ok()??.get_item(GRAPHICS_KEY).ok()??;
+    ron::from_str(&value).ok()
+}
+
+fn save_graphics(settings: &graphics::GraphicsSettings) -> Result<()> {
+    let text = ron::to_string(settings)?;
+    let storage = web_sys::window().context("browser window unavailable")?.local_storage()
+        .map_err(|error| anyhow::anyhow!("browser storage unavailable: {error:?}"))?
+        .context("browser storage unavailable")?;
+    storage.set_item(GRAPHICS_KEY, &text).map_err(|error| anyhow::anyhow!("saving settings: {error:?}"))
+}
 
 fn load_sound_volume() -> Option<f32> {
     let value = web_sys::window()?.local_storage().ok()??.get_item(SOUND_VOLUME_KEY).ok()??;
     let volume: f32 = value.parse().ok()?;
     (volume.is_finite() && (0.0..=1.0).contains(&volume)).then_some(volume)
-}
-
-fn save_sound_volume(volume: f32) {
-    if let Some(storage) = web_sys::window().and_then(|window| window.local_storage().ok().flatten()) {
-        if let Err(error) = storage.set_item(SOUND_VOLUME_KEY, &volume.to_string()) {
-            log::warn!("could not save sound volume: {error:?}");
-        }
-    }
 }
 
 fn canvas_size(canvas: &web_sys::HtmlCanvasElement) -> PhysicalSize<u32> {
@@ -182,15 +249,31 @@ struct WebApp {
     show_debug: bool,
     graphics_menu_open: bool,
     page_ready: bool,
+    save_error: Option<String>,
+    last_save: Instant,
     last_frame: Instant,
     frametimes: VecDeque<f32>,
 }
 
 impl WebApp {
+    fn save_game(&mut self) {
+        if self.save_error.is_some() { return; }
+        self.last_save = Instant::now();
+        match self.game.browser_save() {
+            Ok(bytes) => wasm_bindgen_futures::spawn_local(async move {
+                if let Err(error) = save_world(&bytes).await {
+                    report_error(&format!("Could not save world: {error:?}"));
+                }
+            }),
+            Err(error) => report_error(&format!("Could not save world: {error:#}")),
+        }
+    }
+
     fn toggle_graphics_menu(&mut self) {
         self.graphics_menu_open = !self.graphics_menu_open;
         self.game.rocket_menu_open = false;
         self.release_input();
+        if !self.graphics_menu_open { self.save_game(); }
         self.window.request_redraw();
     }
 
@@ -301,6 +384,7 @@ impl WebApp {
                 secondary: playing && self.secondary,
             },
         )?;
+        if self.last_save.elapsed().as_secs() >= 60 { self.save_game(); }
         if let Some(audio) = &mut self.audio {
             let moving = playing && !self.game.player.noclip
                 && (!self.game.player.grounded || self.game.player.walk_amount > 0.03);
@@ -360,10 +444,12 @@ impl WebApp {
                 &self.frametimes,
             );
             if self.graphics_menu_open {
-                let previous_volume = self.game.graphics.sound_volume;
+                let previous = self.game.graphics;
                 close_graphics = graphics::draw(ctx, &mut self.game.graphics, false);
-                if self.game.graphics.sound_volume != previous_volume {
-                    save_sound_volume(self.game.graphics.sound_volume);
+                if self.game.graphics != previous {
+                    if let Err(error) = save_graphics(&self.game.graphics) {
+                        report_error(&format!("Could not save settings: {error:#}"));
+                    }
                 }
             }
         });
@@ -418,6 +504,7 @@ impl WebApp {
                 status.set_text_content(None);
                 let _ = status.set_attribute("hidden", "");
             }
+            if let Some(error) = &self.save_error { report_error(error); }
         }
         for id in &output.textures_delta.free {
             self.egui_renderer.free_texture(id);
@@ -455,6 +542,7 @@ impl ApplicationHandler for WebApp {
                 if !focused {
                     if let Some(audio) = &mut self.audio { audio.pause(); }
                     self.release_input();
+                    self.save_game();
                 }
                 self.last_frame = Instant::now();
             }
@@ -522,7 +610,10 @@ impl ApplicationHandler for WebApp {
                                 }
                                 KeyCode::F1 => {
                                     self.game.graphics.player_model_visible =
-                                        !self.game.graphics.player_model_visible
+                                        !self.game.graphics.player_model_visible;
+                                    if let Err(error) = save_graphics(&self.game.graphics) {
+                                        report_error(&format!("Could not save settings: {error:#}"));
+                                    }
                                 }
                                 KeyCode::KeyR
                                 | KeyCode::KeyQ

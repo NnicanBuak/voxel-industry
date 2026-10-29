@@ -1249,12 +1249,13 @@ impl MachineSystem {
     /// Local box of a placement's block column, metres.
     fn column(p: &Placement) -> (Vec3, Vec3) {
         let h = footprint_half(p.kind);
-        (Vec3::new(-h, 0.0, -h), Vec3::new(h, column_blocks(p) as f32 * BLOCK_M, h))
+        let height = if p.kind == MachineKind::Rocket { ROCKET_HEIGHT_M } else { column_blocks(p) as f32 * BLOCK_M };
+        (Vec3::new(-h, 0.0, -h), Vec3::new(h, height, h))
     }
 
     fn hull_cells(&self, p: &Placement) -> Vec<IVec3> {
         if p.kind == MachineKind::Rocket {
-            return rocket::hull_cells(Xform::new(p, self.rates.voxel_m));
+            return rocket::hull_cells(Xform::new(p, self.rates.voxel_m), &self.palette);
         }
         let (mut lo, mut hi) = Self::column(p);
         if p.kind == MachineKind::Conveyor {
@@ -2152,7 +2153,7 @@ impl MachineSystem {
             }
             (State::Rocket(rocket), _) => {
                 let requirements = self.current_quota_requirements();
-                let status = rocket.status(Xform::new(&m.placement, v), self.tick, self.campaign.quota, &requirements, &self.campaign.offers, &self.campaign.selected_offers);
+                let status = rocket.status(self.tick, self.campaign.quota, &requirements, &self.campaign.offers, &self.campaign.selected_offers);
                 match status.phase {
                     RocketPhase::Loading => format!(
                         "{name}: loading {:.0} / {:.0} kg, worth {:.0} cr",
@@ -2204,7 +2205,7 @@ impl MachineSystem {
         self.machines.iter().find_map(|m| match &m.state {
             State::Rocket(rocket) => {
                 let mut status = rocket.status(
-                    Xform::new(&m.placement, self.rates.voxel_m), self.tick, self.campaign.quota, &requirements,
+                    self.tick, self.campaign.quota, &requirements,
                     &self.campaign.offers, &self.campaign.selected_offers,
                 );
                 status.offer_labels = self.campaign.offers.iter().map(|&reward| self.campaign.reward_label(reward, &[])).collect();

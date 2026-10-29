@@ -56,6 +56,11 @@ python scripts/build-web.py --serve
 `--skip-build` упаковывает уже собранный WASM выбранного профиля без пересборки.
 Проверка компиляции: `cargo check -p vi_game --target wasm32-unknown-unknown`.
 
+Веб-версия хранит настройки в localStorage, а мир в IndexedDB текущего сайта.
+Мир сохраняется каждую минуту, при потере фокуса и при выходе из настроек.
+При внезапном закрытии вкладки последние изменения могут не успеть сохраниться.
+Разные адреса и браузеры используют разные хранилища; очистка данных сайта удаляет сохранения.
+
 Браузер использует общие игровые механики и HUD. Щелчок захватывает курсор,
 Backspace открывает и закрывает настройки графики, освобождая курсор;
 Esc остаётся браузерной клавишей выхода из fullscreen и захвата мыши.
@@ -191,7 +196,7 @@ terrain without filling empty space. Captures can override density with `--fog-d
 |---|---|
 | Window focus / Click | capture / recapture mouse |
 | Esc | open graphics settings / save and resume |
-| WASD, Space, Shift | walk, jump, sprint; once the jetpack card is taken (levels I-IV), Space held in the air fires it: the overload gauge fills with thrust, at 100% it cuts out and takes 15 s to fall back to 0 |
+| WASD, Space, Shift | walk, jump, sprint; once the jetpack card is taken (levels I-IV), Space held in the air thrusts up and Ctrl thrusts down: the overload gauge fills with thrust, at 100% it cuts out and takes 15 s to fall back to 0 |
 | F (hold, build menu only) | mark a red zone from the aimed block or ground to the crosshair; releasing removes every building in it, keeping the selected building |
 | F7 | fly (Space / Ctrl up and down). Far from the moon W/S/A/D orbit it and Space/Ctrl zoom |
 | F1 | show/hide the player's body and first-person arms |
@@ -207,13 +212,13 @@ terrain without filling empty space. Captures can override density with `--fog-d
 | M | test aid: ship 5 % of the moon's mass off-world without digging |
 | N | test aid: the rocket shuts its bays and launches now with whatever it holds |
 | P, F3 | pause simulation, toggle debug menu |
-| Ctrl+Alt+Shift+F12 | debug: grant all equipment upgrades at level IV and unlock all buildings |
+| Ctrl+Alt+Shift+F12 | debug: grant all equipment upgrades at level IV, unlock all buildings, and maximize credits |
 | Alt+F3 | cycle active sim chunks, triangle wireframe, ray traversal cost, normal view (independent of F3) |
 | F11 | toggle borderless fullscreen |
 
 ## Gameplay loop
 
-The player starts on the launch deck beside a cargo rocket about 2.5 times their height.
+The player starts on the launch deck beside a cargo rocket 6.8 m tall.
 The deck is built from ordinary orange building blocks on the rocket's grid: 17 blocks
 (8.5 m) across with cut corners, a girder under its rim and across its middle, and pillars
 down to the floor of a level crater 3 m below: a core under the rocket, a pier behind each
@@ -224,8 +229,9 @@ crater floor to the deck; a white ring marks the collection zone, from which the
 loose matter into its bays. The rocket is the only buyer: its four bays at the foot stay
 open while it loads, and loose matter is taken aboard when it lands within about half a
 metre in front of a bay (the end of a belt pointing at it, an elevator's spout) or flies past
-a bay mouth (blown by the vacuum or poured from the bucket). A hologram over the rocket shows
-the quota in kg. Once the quota is aboard the bays shut, the hologram goes out, the engines
+a bay mouth (blown by the vacuum or poured from the bucket). A hologram follows the player's
+direction around the rocket at fixed standing eye height above the deck and shows the quota
+within 20 m. Once the quota is aboard the bays shut, the hologram goes out, the engines
 light and the rocket leaves; it lands 60 s after lift-off, pays the cargo's price in credits
 and opens with a quota 1.5 times larger. The cargo leaves the moon's mass at lift-off. The
 rocket cannot be demolished, and nothing can be built where it lands while it is away.

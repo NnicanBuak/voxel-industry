@@ -3089,6 +3089,7 @@ dependencies = [
  "env_logger",
  "glam",
  "image",
+ "js-sys",
  "log",
  "pollster",
  "rayon",

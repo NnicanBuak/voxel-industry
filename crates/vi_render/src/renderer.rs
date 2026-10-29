@@ -324,7 +324,7 @@ pub struct ObjectInstance {
 /// Per-frame scene inputs besides the camera.
 #[derive(Clone, Copy, Debug)]
 pub struct SceneParams {
-    /// Camera-attached suit helmet; hidden together with the first-person body.
+    /// Camera-attached suit helmet.
     pub helmet_visible: bool,
     /// Unit vector towards the sun.
     pub sun_dir: Vec3,

@@ -51,8 +51,8 @@ impl FootPressure {
         let depth_voxels = (1.0 + penetration).floor().clamp(1.0, 24.0) as u32;
         Some(SoilResponse {
             depth_voxels,
-            ejecta_energy_j: force * voxel_m * 0.12 + impact.energy_j() * 0.12,
-            ejecta_impulse_ns: force * 0.12 + impact.impulse_ns() * 0.20,
+            ejecta_energy_j: force * voxel_m * 0.48 + impact.energy_j() * 0.48,
+            ejecta_impulse_ns: force * 0.24 + impact.impulse_ns() * 0.40,
         })
     }
 }

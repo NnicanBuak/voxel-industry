@@ -10,14 +10,13 @@ use crate::tools::Tool;
 
 const MESSAGE_SECONDS: f32 = 3.5;
 const FRAMETIME_GRAPH_MS: f32 = 50.0;
-/// Hologram over the rocket: width in metres, and limits of its on-screen width in points.
+/// Hologram width in metres, and limits of its on-screen width in points.
 const HOLOGRAM_WIDTH_M: f32 = 2.2;
 const HOLOGRAM_MIN_PT: f32 = 150.0;
 const HOLOGRAM_MAX_PT: f32 = 520.0;
 /// Beyond this distance the hologram is not drawn, metres.
-const HOLOGRAM_RANGE_M: f32 = 150.0;
-/// Its emitter is the antenna tip, this far under the hologram's centre, metres.
-const HOLOGRAM_EMITTER_BELOW_M: f32 = 0.9;
+const HOLOGRAM_RANGE_M: f32 = 20.0;
+const HOLOGRAM_ORBIT_M: f32 = vi_machines::ROCKET_HALF_M + 0.35;
 const HOLO: (u8, u8, u8) = (90, 230, 255);
 
 /// Three significant digits, using familiar English suffixes for large values.
@@ -745,18 +744,52 @@ fn planet_hologram(ctx: &egui::Context, game: &Game) {
 
 }
 
-/// Billboard over the rocket with the quota, always facing the camera. It fades out when the
+fn rocket_hologram_position(origin: glam::Vec3, rotation: glam::Quat, eye: glam::Vec3, standing_eye_height_m: f32) -> Option<glam::Vec3> {
+    let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
+    if origin.distance(eye) * voxel_m > HOLOGRAM_RANGE_M { return None; }
+    let up = rotation * glam::Vec3::Y;
+    let offset = eye - origin;
+    let horizontal = offset - up * offset.dot(up);
+    let radial = horizontal.try_normalize().unwrap_or(rotation * glam::Vec3::Z);
+    Some(origin + up * (standing_eye_height_m / voxel_m) + radial * (HOLOGRAM_ORBIT_M / voxel_m))
+}
+
+#[cfg(test)]
+mod rocket_hologram_tests {
+    use super::*;
+
+    #[test]
+    fn follows_the_nearest_side_at_fixed_platform_eye_height() {
+        let rotation = glam::Quat::from_rotation_z(0.4);
+        let origin = glam::Vec3::new(100.0, 40.0, 25.0);
+        for angle in [0.0_f32, 0.7, 1.8, 3.5, 5.2] {
+            let radial = glam::Vec3::new(angle.sin(), 0.0, angle.cos());
+            for eye_y in [8.0, 17.4, 50.0] {
+                let eye = origin + rotation * (radial * 40.0 + glam::Vec3::Y * eye_y);
+                let position = rocket_hologram_position(origin, rotation, eye, 1.74).unwrap();
+                let local = rotation.inverse() * (position - origin);
+                let expected = radial * (HOLOGRAM_ORBIT_M / vi_core::units::WORLD_VOXEL_SIZE_M) + glam::Vec3::Y * 17.4;
+                assert!((local - expected).length() < 1e-4);
+            }
+        }
+        assert!(rocket_hologram_position(origin, rotation, origin + rotation * glam::Vec3::X * 201.0, 1.74).is_none());
+        assert!(rocket_hologram_position(origin, rotation, origin + rotation * glam::Vec3::X * 199.0, 1.74).is_some());
+        assert!(rocket_hologram_position(origin, rotation, origin, 1.74).unwrap().is_finite());
+    }
+}
+
+/// Billboard on the nearest side of the rocket at standing eye height above the pad.
+/// It always faces the camera. It fades out when the
 /// bays shut and is hidden behind terrain.
 fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
     if rocket.hologram <= 0.01 {
         return;
     }
     let camera = game.camera();
-    let Some((center, distance_m)) = project(ctx, &camera, rocket.hologram_at) else { return };
-    if distance_m > HOLOGRAM_RANGE_M {
-        return;
-    }
-    let to = rocket.hologram_at - camera.position;
+    let Some((origin, rotation)) = game.machines.rocket_placement() else { return };
+    let Some(position) = rocket_hologram_position(origin, rotation, camera.position, game.player.config.eye_height) else { return };
+    let Some((center, distance_m)) = project(ctx, &camera, position) else { return };
+    let to = position - camera.position;
     if let Some(hit) = vi_world::raycast(&game.world, camera.position, to.normalize(), to.length()) {
         if hit.distance < to.length() - 4.0 {
             return;
@@ -771,15 +804,6 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
     let holo = |alpha: f32| Color32::from_rgba_unmultiplied(HOLO.0, HOLO.1, HOLO.2, (alpha * a * 255.0) as u8);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("rocket_hologram")));
 
-    // Projection cone from the antenna tip.
-    let emitter = rocket.hologram_at - rocket.up * (HOLOGRAM_EMITTER_BELOW_M / vi_core::units::WORLD_VOXEL_SIZE_M);
-    if let Some((tip, _)) = project(ctx, &camera, emitter) {
-        painter.add(egui::Shape::convex_polygon(
-            vec![tip, rect.right_bottom(), rect.left_bottom()],
-            holo(0.08),
-            egui::Stroke::NONE,
-        ));
-    }
     painter.rect(rect, 6.0 * k, holo(0.16), egui::Stroke::new(1.5 * k.max(0.7), holo(0.85)), egui::StrokeKind::Inside);
     // Scan lines.
     let mut y = rect.top() + 3.0 * k;

@@ -28,7 +28,6 @@ mod hud;
 mod meteors;
 mod moon_step;
 mod player_model;
-#[cfg(not(target_arch = "wasm32"))]
 mod save;
 #[cfg(not(target_arch = "wasm32"))]
 mod scenarios;
