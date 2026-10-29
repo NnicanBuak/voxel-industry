@@ -33,6 +33,7 @@ pub fn benchmark_render(
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
+    renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
     let upload = renderer.upload_stats();
     log::info!(
         "initial voxel upload: {} writes, {:.2} MiB transferred, {} MiB GPU buffers",
@@ -171,6 +172,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         let updated = Instant::now();
         renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
         renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
+    renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
         let uploaded = Instant::now();
         let camera = camera_for(game, view);
         let scene = game.scene_params_for_camera(false, &camera);
@@ -272,6 +274,7 @@ pub fn capture(
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
+    renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
     let stats = renderer.upload_stats();
     log::info!(
         "GPU upload {:.2}s: {} chunks, {} MiB",

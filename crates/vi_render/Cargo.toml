@@ -16,6 +16,8 @@ anyhow.workspace = true
 log.workspace = true
 pollster.workspace = true
 rayon.workspace = true
+gltf = { version = "1.4.1", features = ["KHR_materials_unlit", "KHR_materials_emissive_strength"] }
+image.workspace = true
 
 [build-dependencies]
 naga = { version = "25.0", features = ["wgsl-in"] }

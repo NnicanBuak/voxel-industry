@@ -286,6 +286,8 @@ pub struct Game {
     pub camera_override: Option<Camera>,
     /// Tool models drawn free-standing for captures: frame and what is held.
     pub showcase: Vec<(Basis, HeldTool)>,
+    /// Imported polygon models. Their independent animation clocks advance with game time.
+    pub imported_models: Vec<vi_render::ModelInstance>,
     /// Seconds since start.
     pub time: f32,
     /// Simulation ticks executed since start; the HUD derives TPS from its growth.
@@ -369,6 +371,7 @@ impl Game {
             paused: false,
             camera_override: None,
             showcase: Vec::new(),
+            imported_models: Vec::new(),
             time: 0.0,
             tick_count: 0,
             physics_acc: 0.0,
@@ -391,6 +394,10 @@ impl Game {
             background_tick_ms: 0.0,
             background_ticks: 0,
         })
+    }
+
+    pub fn model_instances(&self) -> Vec<vi_render::ModelInstance> {
+        self.imported_models.iter().cloned().map(|mut m| { m.time += self.time; m }).collect()
     }
 
     /// Registers a primary click so it reaches the next simulation tick even if none runs

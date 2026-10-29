@@ -1,0 +1,628 @@
+//! glTF 2.0 assets. Geometry stays polygonal; distances in the asset are metres.
+use anyhow::{bail, ensure, Context, Result};
+use glam::{Mat4, Quat, Vec3, Vec4};
+use gltf::animation::{util::ReadOutputs, Interpolation, Property};
+use std::{path::Path, sync::Arc};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct Vertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv0: [f32; 2],
+    pub uv1: [f32; 2],
+    pub color: [f32; 4],
+    pub tangent: [f32; 4],
+}
+pub(crate) struct Primitive {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub material: usize,
+    pub joints: Vec<[u16; 4]>,
+    pub weights: Vec<[f32; 4]>,
+}
+pub(crate) struct Node {
+    pub children: Vec<usize>,
+    pub mesh: Option<usize>,
+    pub skin: Option<usize>,
+    pub matrix: Mat4,
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+pub(crate) struct Skin {
+    pub joints: Vec<usize>,
+    pub inverse_bind: Vec<Mat4>,
+}
+pub(crate) struct Track {
+    pub node: usize,
+    pub property: Property,
+    pub interpolation: Interpolation,
+    pub times: Vec<f32>,
+    pub values: Vec<Vec4>,
+}
+pub struct AnimationClip {
+    pub name: String,
+    pub duration: f32,
+    tracks: Vec<Track>,
+}
+
+/// CPU asset shared by independently animated instances. Supports glTF JSON and binary GLB.
+pub struct ModelAsset {
+    pub(crate) meshes: Vec<Vec<Primitive>>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) roots: Vec<usize>,
+    pub(crate) skins: Vec<Skin>,
+    // Materials borrow the document, so we instead retain it and access materials by index.
+    pub(crate) document: gltf::Document,
+    pub(crate) images: Vec<gltf::image::Data>,
+    pub animations: Vec<AnimationClip>,
+}
+
+impl ModelAsset {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let (document, buffers, images) =
+            gltf::import(path).with_context(|| format!("loading glTF {}", path.display()))?;
+        Self::decode(document, buffers, images)
+    }
+
+    /// Embedded GLB or self-contained glTF; external resources need `load` with a base path.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let gltf::Gltf { document, blob } = gltf::Gltf::from_slice(bytes)?;
+        // gltf 1.4's import_slice rejects image data URIs as well as external paths.
+        // Validate that everything is embedded, then enable its data-URI image decoder.
+        for b in document.buffers() {
+            if let gltf::buffer::Source::Uri(uri) = b.source() {
+                ensure!(
+                    uri.starts_with("data:"),
+                    "external buffer requires ModelAsset::load with a file path"
+                );
+            }
+        }
+        for image in document.images() {
+            if let gltf::image::Source::Uri { uri, .. } = image.source() {
+                ensure!(
+                    uri.starts_with("data:"),
+                    "external image requires ModelAsset::load with a file path"
+                );
+            }
+        }
+        let buffers = gltf::import_buffers(&document, None, blob)?;
+        let images = gltf::import_images(&document, Some(Path::new(".")), &buffers)?;
+        Self::decode(document, buffers, images)
+    }
+
+    fn decode(
+        document: gltf::Document,
+        buffers: Vec<gltf::buffer::Data>,
+        images: Vec<gltf::image::Data>,
+    ) -> Result<Self> {
+        for extension in document.extensions_required() {
+            ensure!(
+                matches!(
+                    extension,
+                    "KHR_materials_unlit" | "KHR_materials_emissive_strength"
+                ),
+                "unsupported required glTF extension: {extension}"
+            );
+        }
+        for extension in document.extensions_used() {
+            if !matches!(
+                extension,
+                "KHR_materials_unlit" | "KHR_materials_emissive_strength"
+            ) {
+                log::warn!("optional glTF extension {extension} is not supported; using core material/geometry fallback");
+            }
+        }
+        let data = |b: gltf::Buffer<'_>| Some(buffers[b.index()].0.as_slice());
+        let mut meshes = Vec::new();
+        for mesh in document.meshes() {
+            let mut primitives = Vec::new();
+            for p in mesh.primitives() {
+                ensure!(
+                    p.mode() == gltf::mesh::Mode::Triangles,
+                    "only triangle primitives are supported"
+                );
+                ensure!(
+                    p.morph_targets().len() == 0,
+                    "morph targets are not supported; export rigid nodes or a skin"
+                );
+                let r = p.reader(data);
+                let positions: Vec<_> = r
+                    .read_positions()
+                    .context("mesh has no POSITION")?
+                    .collect();
+                ensure!(!positions.is_empty(), "empty glTF primitive");
+                let indices: Vec<_> = r
+                    .read_indices()
+                    .map(|v| v.into_u32().collect())
+                    .unwrap_or_else(|| (0..positions.len() as u32).collect());
+                ensure!(
+                    indices.len() % 3 == 0
+                        && indices.iter().all(|&i| (i as usize) < positions.len()),
+                    "invalid triangle indices"
+                );
+                let normals: Vec<_> = if let Some(n) = r.read_normals() {
+                    n.collect()
+                } else {
+                    let mut n = vec![Vec3::ZERO; positions.len()];
+                    for t in indices.chunks_exact(3) {
+                        let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
+                        let face = (Vec3::from(positions[b]) - Vec3::from(positions[a]))
+                            .cross(Vec3::from(positions[c]) - Vec3::from(positions[a]));
+                        for i in [a, b, c] {
+                            n[i] += face;
+                        }
+                    }
+                    n.into_iter()
+                        .map(|n| n.normalize_or(Vec3::Y).to_array())
+                        .collect()
+                };
+                let uv = |set| {
+                    r.read_tex_coords(set)
+                        .map(|v| v.into_f32().collect::<Vec<_>>())
+                        .unwrap_or_else(|| vec![[0.0; 2]; positions.len()])
+                };
+                let (uv0, uv1) = (uv(0), uv(1));
+                let colors = r
+                    .read_colors(0)
+                    .map(|v| v.into_rgba_f32().collect::<Vec<_>>())
+                    .unwrap_or_else(|| vec![[1.0; 4]; positions.len()]);
+                let tangents = r
+                    .read_tangents()
+                    .map(|v| v.collect::<Vec<_>>())
+                    .unwrap_or_else(|| vec![[0.0; 4]; positions.len()]);
+                ensure!(
+                    [
+                        normals.len(),
+                        uv0.len(),
+                        uv1.len(),
+                        colors.len(),
+                        tangents.len()
+                    ]
+                    .iter()
+                    .all(|&n| n == positions.len()),
+                    "mismatched vertex attribute counts"
+                );
+                let vertices = positions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &position)| Vertex {
+                        position,
+                        normal: normals[i],
+                        uv0: uv0[i],
+                        uv1: uv1[i],
+                        color: colors[i],
+                        tangent: tangents[i],
+                    })
+                    .collect();
+                let joints = r
+                    .read_joints(0)
+                    .map(|v| v.into_u16().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let weights = r
+                    .read_weights(0)
+                    .map(|v| v.into_f32().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                ensure!(
+                    joints.len() == weights.len()
+                        && (joints.is_empty() || joints.len() == positions.len()),
+                    "invalid skin attributes"
+                );
+                ensure!(
+                    r.read_joints(1).is_none(),
+                    "more than four skin influences per vertex are not supported"
+                );
+                primitives.push(Primitive {
+                    vertices,
+                    indices,
+                    joints,
+                    weights,
+                    material: p.material().index().unwrap_or(document.materials().len()),
+                });
+            }
+            meshes.push(primitives);
+        }
+        let roots = document
+            .default_scene()
+            .or_else(|| document.scenes().next())
+            .context("glTF has no scene")?
+            .nodes()
+            .map(|n| n.index())
+            .collect();
+        let nodes: Vec<_> = document
+            .nodes()
+            .map(|n| {
+                let (t, r, s) = n.transform().decomposed();
+                Node {
+                    children: n.children().map(|c| c.index()).collect(),
+                    mesh: n.mesh().map(|m| m.index()),
+                    skin: n.skin().map(|s| s.index()),
+                    matrix: Mat4::from_cols_array_2d(&n.transform().matrix()),
+                    translation: t.into(),
+                    rotation: Quat::from_array(r),
+                    scale: s.into(),
+                }
+            })
+            .collect();
+        // Validate trees before pose traversal; malformed cycles must never recurse forever.
+        fn visit(i: usize, nodes: &[Node], state: &mut [u8]) -> Result<()> {
+            ensure!(
+                state[i] == 0,
+                "glTF node hierarchy contains a cycle or multiple parents"
+            );
+            state[i] = 1;
+            for &c in &nodes[i].children {
+                visit(c, nodes, state)?;
+            }
+            state[i] = 2;
+            Ok(())
+        }
+        let mut parents = vec![0; nodes.len()];
+        for n in &nodes {
+            for &c in &n.children {
+                parents[c] += 1;
+                ensure!(parents[c] == 1, "glTF node has multiple parents");
+            }
+        }
+        let mut state = vec![0; nodes.len()];
+        for i in 0..nodes.len() {
+            if parents[i] == 0 {
+                visit(i, &nodes, &mut state)?;
+            }
+        }
+        ensure!(
+            state.iter().all(|&s| s == 2),
+            "glTF node hierarchy contains a cycle"
+        );
+        let mut skins = Vec::new();
+        for s in document.skins() {
+            let joints: Vec<_> = s.joints().map(|n| n.index()).collect();
+            let inverse_bind = s
+                .reader(data)
+                .read_inverse_bind_matrices()
+                .map(|m| m.map(|v| Mat4::from_cols_array_2d(&v)).collect::<Vec<_>>())
+                .unwrap_or_else(|| vec![Mat4::IDENTITY; joints.len()]);
+            ensure!(
+                joints.len() == inverse_bind.len(),
+                "invalid inverse bind matrix count"
+            );
+            skins.push(Skin {
+                joints,
+                inverse_bind,
+            });
+        }
+        for n in &nodes {
+            if let (Some(mesh), Some(skin)) = (n.mesh, n.skin) {
+                for p in &meshes[mesh] {
+                    ensure!(
+                        !p.joints.is_empty(),
+                        "skinned primitive has no joint weights"
+                    );
+                    ensure!(
+                        p.joints
+                            .iter()
+                            .flatten()
+                            .all(|&j| (j as usize) < skins[skin].joints.len()),
+                        "joint index outside skin"
+                    );
+                }
+            }
+        }
+        let mut animations = Vec::new();
+        for a in document.animations() {
+            let mut tracks = Vec::new();
+            let mut duration: f32 = 0.0;
+            for c in a.channels() {
+                let r = c.reader(data);
+                let times: Vec<_> = r
+                    .read_inputs()
+                    .context("animation has no key times")?
+                    .collect();
+                ensure!(
+                    !times.is_empty()
+                        && times.iter().all(|t| t.is_finite() && *t >= 0.0)
+                        && times.windows(2).all(|w| w[0] < w[1]),
+                    "invalid animation key times"
+                );
+                let values: Vec<Vec4> = match r.read_outputs().context("animation has no values")? {
+                    ReadOutputs::Translations(v) | ReadOutputs::Scales(v) => {
+                        v.map(|v| Vec3::from(v).extend(0.0)).collect()
+                    }
+                    ReadOutputs::Rotations(v) => v.into_f32().map(Vec4::from).collect(),
+                    ReadOutputs::MorphTargetWeights(_) => {
+                        bail!("morph animations are not supported")
+                    }
+                };
+                let interpolation = c.sampler().interpolation();
+                let count = if interpolation == Interpolation::CubicSpline {
+                    3
+                } else {
+                    1
+                };
+                ensure!(
+                    values.len() == times.len() * count && values.iter().all(|v| v.is_finite()),
+                    "invalid animation values"
+                );
+                duration = duration.max(*times.last().unwrap());
+                tracks.push(Track {
+                    node: c.target().node().index(),
+                    property: c.target().property(),
+                    interpolation,
+                    times,
+                    values,
+                });
+            }
+            animations.push(AnimationClip {
+                name: a
+                    .name()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("animation_{}", a.index())),
+                duration,
+                tracks,
+            });
+        }
+        Ok(Self {
+            meshes,
+            nodes,
+            roots,
+            skins,
+            document,
+            images,
+            animations,
+        })
+    }
+
+    /// Bounds of the selected scene in its bind pose, in metres.
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        let pose = self.pose(None, 0.0, false);
+        fn visit(i: usize, asset: &ModelAsset, pose: &[Mat4], min: &mut Vec3, max: &mut Vec3) {
+            if let Some(mesh) = asset.nodes[i].mesh {
+                for p in &asset.meshes[mesh] {
+                    for v in &p.vertices {
+                        let point = pose[i].transform_point3(v.position.into());
+                        *min = min.min(point);
+                        *max = max.max(point);
+                    }
+                }
+            }
+            for &child in &asset.nodes[i].children {
+                visit(child, asset, pose, min, max);
+            }
+        }
+        let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for &root in &self.roots {
+            visit(root, self, &pose, &mut min, &mut max);
+        }
+        (min.is_finite() && max.is_finite()).then_some((min, max))
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.meshes
+            .iter()
+            .flatten()
+            .map(|p| p.indices.len() / 3)
+            .sum()
+    }
+
+    pub fn animation_index(&self, name: &str) -> Option<usize> {
+        self.animations.iter().position(|a| a.name == name)
+    }
+
+    pub fn pose(&self, animation: Option<usize>, time: f32, looping: bool) -> Vec<Mat4> {
+        let mut local: Vec<_> = self.nodes.iter().map(|n| n.matrix).collect();
+        if let Some(clip) = animation.and_then(|i| self.animations.get(i)) {
+            let time = if !time.is_finite() {
+                0.0
+            } else if looping && clip.duration > 0.0 {
+                time.rem_euclid(clip.duration)
+            } else {
+                time.clamp(0.0, clip.duration)
+            };
+            let mut trs: Vec<_> = self
+                .nodes
+                .iter()
+                .map(|n| (n.translation, n.rotation, n.scale, false))
+                .collect();
+            for track in &clip.tracks {
+                let v = track.sample(time);
+                let (t, r, s, changed) = &mut trs[track.node];
+                match track.property {
+                    Property::Translation => *t = v.truncate(),
+                    Property::Rotation => *r = Quat::from_array(v.to_array()).normalize(),
+                    Property::Scale => *s = v.truncate(),
+                    _ => {}
+                }
+                *changed = true;
+            }
+            for (i, (t, r, s, changed)) in trs.into_iter().enumerate() {
+                if changed {
+                    local[i] = Mat4::from_scale_rotation_translation(s, r, t);
+                }
+            }
+        }
+        fn walk(i: usize, parent: Mat4, nodes: &[Node], local: &[Mat4], world: &mut [Mat4]) {
+            world[i] = parent * local[i];
+            for &c in &nodes[i].children {
+                walk(c, world[i], nodes, local, world);
+            }
+        }
+        let mut world = vec![Mat4::IDENTITY; self.nodes.len()];
+        let mut children = vec![false; self.nodes.len()];
+        for n in &self.nodes {
+            for &c in &n.children {
+                children[c] = true;
+            }
+        }
+        for (i, child) in children.into_iter().enumerate() {
+            if !child {
+                walk(i, Mat4::IDENTITY, &self.nodes, &local, &mut world);
+            }
+        }
+        world
+    }
+}
+
+impl Track {
+    fn sample(&self, time: f32) -> Vec4 {
+        let cubic = self.interpolation == Interpolation::CubicSpline;
+        let value = |i| self.values[if cubic { i * 3 + 1 } else { i }];
+        let hi = self.times.partition_point(|&t| t <= time);
+        if hi == 0 {
+            return value(0);
+        }
+        if hi == self.times.len() {
+            return value(hi - 1);
+        }
+        let lo = hi - 1;
+        let dt = self.times[hi] - self.times[lo];
+        let t = (time - self.times[lo]) / dt;
+        let (a, b) = (value(lo), value(hi));
+        match self.interpolation {
+            Interpolation::Step => a,
+            Interpolation::Linear if self.property == Property::Rotation => Vec4::from(
+                Quat::from_array(a.to_array())
+                    .slerp(Quat::from_array(b.to_array()), t)
+                    .to_array(),
+            ),
+            Interpolation::Linear => a.lerp(b, t),
+            Interpolation::CubicSpline => {
+                let (t2, t3) = (t * t, t * t * t);
+                a * (2.0 * t3 - 3.0 * t2 + 1.0)
+                    + self.values[lo * 3 + 2] * dt * (t3 - 2.0 * t2 + t)
+                    + b * (-2.0 * t3 + 3.0 * t2)
+                    + self.values[hi * 3] * dt * (t3 - t2)
+            }
+        }
+    }
+}
+
+/// Runtime controls for inspecting glTF PBR without rewriting an asset's materials.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelPbrSettings {
+    pub metallic_override: Option<f32>,
+    pub roughness_override: Option<f32>,
+    pub normal_scale: f32,
+    pub emission_strength: f32,
+    pub ambient: f32,
+    pub exposure: f32,
+    /// Base color, metallic/roughness, normal, occlusion, emissive textures.
+    pub maps: [bool; 5],
+    /// 0 PBR, 1 albedo, 2 normals, 3 metallic, 4 roughness, 5 emission.
+    pub debug_view: u32,
+}
+impl Default for ModelPbrSettings {
+    fn default() -> Self {
+        Self {
+            metallic_override: None,
+            roughness_override: None,
+            normal_scale: 1.0,
+            emission_strength: 1.0,
+            ambient: 0.025,
+            exposure: 1.0,
+            maps: [true; 5],
+            debug_view: 0,
+        }
+    }
+}
+
+/// Transform maps model metres to world voxels; animation time is in seconds.
+#[derive(Clone)]
+pub struct ModelInstance {
+    pub asset: Arc<ModelAsset>,
+    pub transform: Mat4,
+    pub animation: Option<usize>,
+    pub time: f32,
+    pub looping: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const FIXTURE: &[u8] = include_bytes!("../../../assets/models/animated_cube.gltf");
+
+    #[test]
+    fn json_and_glb_preserve_geometry_textures_and_named_animation() {
+        for bytes in [
+            FIXTURE,
+            include_bytes!("../../../assets/models/animated_cube.glb").as_slice(),
+        ] {
+            let asset = ModelAsset::from_slice(bytes).unwrap();
+            assert_eq!(asset.meshes[0][0].indices.len(), 36);
+            assert_eq!(asset.images.len(), 5);
+            assert_eq!(asset.animation_index("demo"), Some(0));
+            let pose = asset.pose(Some(0), 0.5, false);
+            assert!(pose[1]
+                .transform_point3(Vec3::ZERO)
+                .abs_diff_eq(Vec3::new(0.75, 0.0, 0.0), 1e-5));
+            assert!((pose[1].transform_vector3(Vec3::Y).length() - 1.25).abs() < 1e-5);
+            assert!(pose[1]
+                .transform_vector3(Vec3::Z)
+                .normalize()
+                .abs_diff_eq(Vec3::new(0.5f32.sqrt(), 0.0, 0.5f32.sqrt()), 1e-5));
+            assert!(asset.pose(Some(0), 2.5, true)[1].abs_diff_eq(pose[1], 1e-5));
+            assert!(asset.pose(Some(0), 100.0, false)[1]
+                .abs_diff_eq(asset.pose(Some(0), 2.0, false)[1], 1e-5));
+        }
+    }
+
+    #[test]
+    fn step_cubic_and_shortest_quaternion_path() {
+        let mut t = Track {
+            node: 0,
+            property: Property::Translation,
+            interpolation: Interpolation::Step,
+            times: vec![0.0, 2.0],
+            values: vec![Vec4::ZERO, Vec4::ONE],
+        };
+        assert_eq!(t.sample(1.9), Vec4::ZERO);
+        assert_eq!(t.sample(2.0), Vec4::ONE);
+        t.interpolation = Interpolation::CubicSpline;
+        // Tangents are derivatives per second, so a two-second segment must scale them.
+        t.values = vec![
+            Vec4::ZERO,
+            Vec4::ZERO,
+            Vec4::ONE,
+            Vec4::ZERO,
+            Vec4::ONE,
+            Vec4::ZERO,
+        ];
+        assert!(t.sample(1.0).abs_diff_eq(Vec4::splat(0.75), 1e-6));
+        t.property = Property::Rotation;
+        t.interpolation = Interpolation::Linear;
+        t.values = vec![Vec4::W, -Vec4::W];
+        assert!(t.sample(1.0).abs_diff_eq(Vec4::W, 1e-6));
+    }
+
+    #[test]
+    fn skin_inverse_bind_and_animation_are_in_the_same_space() {
+        let asset =
+            ModelAsset::from_slice(include_bytes!("../../../assets/models/skinned_cube.gltf"))
+                .unwrap();
+        let skin = &asset.skins[0];
+        let bind_pose = asset.pose(None, 0.0, false);
+        for (&joint, &inverse_bind) in skin.joints.iter().zip(&skin.inverse_bind) {
+            assert!((bind_pose[1].inverse() * bind_pose[joint] * inverse_bind)
+                .abs_diff_eq(Mat4::IDENTITY, 1e-6));
+        }
+        let animated = asset.pose(Some(0), 1.0, false);
+        let top = Vec3::new(0.0, 1.0, 0.0);
+        let deformed =
+            (animated[1].inverse() * animated[3] * skin.inverse_bind[1]).transform_point3(top);
+        assert!(deformed.abs_diff_eq(
+            Vec3::new(0.3 - 0.5 * 0.5f32.sqrt(), 0.7 + 0.5 * 0.5f32.sqrt(), 0.0),
+            1e-5
+        ));
+    }
+
+    #[test]
+    fn in_memory_loader_requires_embedded_resources() {
+        let text = br#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[]}],"buffers":[{"byteLength":4,"uri":"external.bin"}]}"#;
+        assert!(ModelAsset::from_slice(text)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("external buffer"));
+    }
+}

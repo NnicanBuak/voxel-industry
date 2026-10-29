@@ -744,6 +744,8 @@ pub struct VoxelRenderer {
     instance_count: u32,
     outside_count: u32,
     objects: Vec<ObjectInstance>,
+    models: Option<crate::model_gpu::ModelRenderer>,
+    pub model_pbr: crate::ModelPbrSettings,
     objects_dirty: bool,
     object_view: Option<[f32; 19]>,
     feedback_frame: u32,
@@ -1335,6 +1337,8 @@ impl VoxelRenderer {
             instance_count: 0,
             outside_count: 0,
             objects: Vec::new(),
+            models: None,
+            model_pbr: Default::default(),
             objects_dirty: true,
             object_view: None,
             feedback_frame: 0,
@@ -2234,6 +2238,18 @@ impl VoxelRenderer {
         }
     }
 
+    /// Uploads glTF instances, reusing meshes/textures when only the animation pose changes.
+    pub fn set_models(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[crate::ModelInstance]) -> anyhow::Result<()> {
+        if self.models.is_none() && !instances.is_empty() {
+            self.models = Some(crate::model_gpu::ModelRenderer::new(device, &self.layout));
+        }
+        if let Some(models) = &mut self.models {
+            models.set_settings(queue, self.model_pbr);
+            models.set_instances(device, queue, instances)?;
+        }
+        Ok(())
+    }
+
     /// Shows or hides the terrain and world objects while keeping the sky pass active.
     pub fn set_world_visible(&mut self, visible: bool) {
         if self.world_visible != visible {
@@ -2845,6 +2861,13 @@ impl VoxelRenderer {
                     pass.set_pipeline(self.full_scene_pipelines.as_ref().map_or(&self.object_inside_pipeline, |p| &p.inside));
                     pass.draw(0..36, self.outside_count..self.instance_count);
                 }
+            }
+        }
+        if !self.ray_cost {
+            if let Some(models) = &self.models {
+                let mut pass = scene_pass(encoder, targets, None, "glTF PBR models", false, 1);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                models.draw(&mut pass, camera.position);
             }
         }
         if self.world_visible && !self.ray_cost && self.dust && !self.dust_puffs.is_empty() {

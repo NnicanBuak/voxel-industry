@@ -1,0 +1,17 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-2nls1h9i8sns4\s-hno3qgt98h-0f75jsq-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-2vvaj2xbxx1ec\s-hno3qh7ucj-10eh9fr-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-3lsrpulzcie7g\s-hno3qhdt2v-1hjd9ip-working`
+
+warning: `vi_world` (lib) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.67s
+     Running unittests src\lib.rs (target\debug\deps\vi_render-c198369f59f4c0b7.exe)
+
+running 1 test
+test model_tests::gltf_pbr_gpu_regression ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 45 filtered out; finished in 20.26s
+

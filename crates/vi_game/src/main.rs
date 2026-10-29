@@ -46,7 +46,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
-use anyhow::Result;
+use anyhow::{Context, Result};
 #[cfg(not(target_arch = "wasm32"))]
 use vi_core::config::WorldConfig;
 #[cfg(not(target_arch = "wasm32"))]
@@ -118,6 +118,32 @@ fn run() -> Result<()> {
     }
     if args.pitch.is_some() || args.walk > 0.0 {
         headless::pose_player(&mut game, args.pitch, args.walk)?;
+    }
+    if let Some(path) = &args.model {
+        let asset = Arc::new(vi_render::ModelAsset::load(path)?);
+        let animation = if let Some(name) = &args.model_animation {
+            Some(asset.animation_index(name).with_context(|| {
+                let names = asset.animations.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+                format!("animation '{name}' not found; available: {names}")
+            })?)
+        } else {
+            (!asset.animations.is_empty()).then_some(0)
+        };
+        log::info!("glTF {}: {} animation clips", path.display(), asset.animations.len());
+        let up = game.player.up(&game.world);
+        let forward = (game.player.heading - up * game.player.heading.dot(up)).normalize();
+        let rotation = glam::Quat::from_mat3(&glam::Mat3::from_cols(forward.cross(up), up, -forward));
+        let vpm = vi_core::units::VOXELS_PER_METRE;
+        game.imported_models.push(vi_render::ModelInstance {
+            asset,
+            animation,
+            time: args.model_time - game.time,
+            looping: args.opens_window(),
+            transform: glam::Mat4::from_scale_rotation_translation(
+                glam::Vec3::splat(vpm * args.model_scale), rotation,
+                game.player.feet + forward * (3.0 * vpm),
+            ),
+        });
     }
     if args.bench_render > 0 {
         return headless::benchmark_render(&mut game, args.view, args.size, args.bench_render, args.screenshot.as_deref());

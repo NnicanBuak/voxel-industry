@@ -1,0 +1,190 @@
+use crate::{
+    wgpu, Camera, GraphicsBackend, ModelAsset, ModelInstance, SceneParams, ShadowMode,
+    VoxelRenderer,
+};
+use glam::{Mat4, Vec3};
+use std::sync::Arc;
+
+#[test]
+#[ignore = "requires a native GPU; glTF textures, PBR, animation and world depth"]
+fn gltf_pbr_gpu_regression() {
+    let gpu =
+        pollster::block_on(crate::Gpu::new(GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let mut world = vi_world::test_util::small_world(32);
+    let mut renderer = VoxelRenderer::new(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &world,
+    );
+    renderer.fog_density = 0.0;
+    renderer.shadows = ShadowMode::Off;
+    renderer.wait_for_active_pipelines(&gpu.device);
+    let size = 192;
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("glTF regression"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target = texture.create_view(&Default::default());
+    let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 12.0);
+    let camera = Camera {
+        position: aim + Vec3::new(5.0, 5.0, 15.0),
+        forward: Vec3::new(-5.0, -5.0, -15.0).normalize(),
+        up: Vec3::Y,
+        fov_y: 55f32.to_radians(),
+    };
+    let scene = SceneParams {
+        helmet_visible: false,
+        sun_dir: Vec3::new(0.2, 0.5, 1.0).normalize(),
+        sun_intensity: 3.0,
+        sun_visibility: 0.0,
+        earth_dir: Vec3::Z,
+        earth_radius: 0.01,
+        highlight: None,
+        preview: None,
+        show_flagged_chunks: false,
+        time: 0.0,
+        tick_alpha: 0.0,
+    };
+    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World| {
+        for _ in 0..4 {
+            renderer.sync(&gpu.device, &gpu.queue, world);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.render(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &target,
+                (size, size),
+                &camera,
+                &scene,
+            );
+            gpu.queue.submit([encoder.finish()]);
+            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+        }
+        crate::read_texture_rgba8(&gpu, &texture).unwrap()
+    };
+    let baseline = draw(&mut renderer, &mut world);
+    let asset = Arc::new(
+        ModelAsset::from_slice(include_bytes!("../../../assets/models/animated_cube.glb")).unwrap(),
+    );
+    let transform =
+        Mat4::from_translation(aim - Vec3::Y * 3.0) * Mat4::from_scale(Vec3::splat(6.0));
+    let mut instance = ModelInstance {
+        asset,
+        transform,
+        animation: Some(0),
+        time: 0.0,
+        looping: false,
+    };
+    renderer
+        .set_models(&gpu.device, &gpu.queue, &[instance.clone()])
+        .unwrap();
+    let start = draw(&mut renderer, &mut world);
+    let difference = |a: &[u8], b: &[u8]| {
+        a.chunks_exact(4)
+            .zip(b.chunks_exact(4))
+            .filter(|(a, b)| a[..3].iter().zip(&b[..3]).any(|(&a, &b)| a.abs_diff(b) > 8))
+            .count()
+    };
+    assert!(difference(&start, &baseline) > 500, "model not visible");
+    assert!(
+        start
+            .chunks_exact(4)
+            .any(|p| p[2] > p[0].saturating_add(20)),
+        "blue texture texels missing"
+    );
+    assert!(
+        start
+            .chunks_exact(4)
+            .any(|p| p[0] > p[2].saturating_add(20)),
+        "red texture texels missing"
+    );
+    instance.time = 0.5;
+    renderer
+        .set_models(&gpu.device, &gpu.queue, &[instance.clone()])
+        .unwrap();
+    let animated = draw(&mut renderer, &mut world);
+    assert!(
+        difference(&start, &animated) > 500,
+        "animation did not move geometry"
+    );
+    instance.time = 0.0;
+    let text = include_str!("../../../assets/models/animated_cube.gltf");
+    for (label, modified) in [
+        (
+            "metallic",
+            text.replace("\"metallicFactor\": 0.8", "\"metallicFactor\": 0.0"),
+        ),
+        (
+            "roughness",
+            text.replace("\"roughnessFactor\": 0.7", "\"roughnessFactor\": 0.1"),
+        ),
+        ("normal", text.replace("\"scale\": 0.5", "\"scale\": 0.0")),
+    ] {
+        assert_ne!(text, modified);
+        instance.asset = Arc::new(ModelAsset::from_slice(modified.as_bytes()).unwrap());
+        renderer
+            .set_models(&gpu.device, &gpu.queue, &[instance.clone()])
+            .unwrap();
+        let image = draw(&mut renderer, &mut world);
+        assert!(
+            difference(&start, &image) > 10,
+            "{label} has no visible effect"
+        );
+    }
+    // Mirrored nodes must preserve the same visible surface instead of being culled away.
+    instance.asset = Arc::new(ModelAsset::from_slice(text.as_bytes()).unwrap());
+    instance.transform = transform * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+    renderer
+        .set_models(&gpu.device, &gpu.queue, &[instance.clone()])
+        .unwrap();
+    let mirrored = draw(&mut renderer, &mut world);
+    assert!(
+        difference(&baseline, &mirrored) > 500,
+        "mirrored model disappeared"
+    );
+    // Place it inside the opaque moon: world depth must hide every model fragment.
+    renderer.set_models(&gpu.device, &gpu.queue, &[]).unwrap();
+    let depth_reference = draw(&mut renderer, &mut world);
+    instance.transform =
+        Mat4::from_translation(world.center()) * Mat4::from_scale(Vec3::splat(0.1));
+    renderer
+        .set_models(&gpu.device, &gpu.queue, &[instance])
+        .unwrap();
+    let buried = draw(&mut renderer, &mut world);
+    assert_eq!(
+        difference(&depth_reference, &buried),
+        0,
+        "model drawn through terrain"
+    );
+    // Save the actually rendered image for visual inspection.
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../diagnostics/gltf");
+    std::fs::create_dir_all(&folder).unwrap();
+    image::save_buffer(
+        folder.join("pbr.png"),
+        &start,
+        size,
+        size,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+    image::save_buffer(
+        folder.join("animated.png"),
+        &animated,
+        size,
+        size,
+        image::ColorType::Rgba8,
+    )
+    .unwrap();
+}

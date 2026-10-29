@@ -20,6 +20,11 @@ pub enum View {
 /// Command-line options.
 #[derive(Clone, Debug)]
 pub struct Args {
+    /// Polygon model to place in front of the player (glTF/GLB, metres).
+    pub model: Option<PathBuf>,
+    pub model_animation: Option<String>,
+    pub model_time: f32,
+    pub model_scale: f32,
     /// Render one frame offscreen to this PNG and exit.
     pub screenshot: Option<PathBuf>,
     /// Draw the in-game HUD (panels, rocket hologram) over the capture.
@@ -87,11 +92,15 @@ impl Args {
 
     /// Whether the window can open before the moon exists: no scripted setup needs the world.
     pub fn opens_before_world(&self) -> bool {
-        self.opens_window() && self.scenario.is_none() && self.pitch.is_none() && self.walk <= 0.0
+        self.opens_window() && self.scenario.is_none() && self.pitch.is_none() && self.walk <= 0.0 && self.model.is_none()
     }
 
     pub fn parse() -> Result<Self> {
         let mut args = Self {
+            model: None,
+            model_animation: None,
+            model_time: 0.0,
+            model_scale: 1.0,
             screenshot: None,
             hud: false,
             view: View::Surface,
@@ -126,6 +135,10 @@ impl Args {
         while let Some(arg) = it.next() {
             let mut value = || it.next().with_context(|| format!("{arg} needs a value\n{USAGE}"));
             match arg.as_str() {
+                "--model" => args.model = Some(PathBuf::from(value()?)),
+                "--model-animation" => args.model_animation = Some(value()?),
+                "--model-time" => args.model_time = value()?.parse()?,
+                "--model-scale" => args.model_scale = value()?.parse()?,
                 "--screenshot" => args.screenshot = Some(PathBuf::from(value()?)),
                 "--view" => {
                     args.view = match value()?.as_str() {
@@ -198,12 +211,15 @@ impl Args {
                 }
                 "--scale" => args.scale = value()?.parse::<u32>()?.max(1),
                 "-h" | "--help" => {
-                    println!("{USAGE}");
+                    println!("{USAGE}\nModels: --model PATH.gltf|PATH.glb [--model-animation NAME] [--model-time SECONDS] [--model-scale FACTOR]");
                     std::process::exit(0);
                 }
                 other => bail!("unknown argument '{other}'\n{USAGE}"),
             }
         }
+        if !args.model_time.is_finite() || args.model_time < 0.0 { bail!("--model-time must be finite and non-negative"); }
+        if !args.model_scale.is_finite() || args.model_scale <= 0.0 { bail!("--model-scale must be finite and positive"); }
+        if args.model.is_none() && (args.model_animation.is_some() || args.model_time != 0.0 || args.model_scale != 1.0) { bail!("model options require --model PATH"); }
         Ok(args)
     }
 }

@@ -5,6 +5,8 @@ mining machines. Custom engine in Rust + wgpu; the world is rendered by GPU raym
 
 ## Run
 
+Поддержка полигональных glTF/GLB, анимаций и PBR: [экспорт, запуск и ограничения](assets/models/README.md).
+
 ```bash
 cargo run --release -p vi_game
 ```

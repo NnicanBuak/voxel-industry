@@ -1,6 +1,11 @@
 //! GPU voxel raymarcher.
 
 mod gpu;
+mod model;
+mod model_gpu;
+pub use model::{ModelAsset, ModelInstance, ModelPbrSettings, AnimationClip};
+#[cfg(test)]
+mod model_tests;
 mod clipmaps;
 mod cached;
 pub use cached::CacheStats;

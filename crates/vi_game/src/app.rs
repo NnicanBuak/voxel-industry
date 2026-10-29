@@ -827,6 +827,10 @@ impl App {
                 &gfx.gpu.queue,
                 &self.game.object_instances(),
             );
+            if let Err(error) = renderer.set_models(&gfx.gpu.device, &gfx.gpu.queue, &self.game.model_instances()) {
+                log::error!("glTF rendering: {error:#}");
+                self.game.imported_models.clear();
+            }
             renderer.render_scale = self.game.graphics.render_scale;
             renderer.progressive = self.game.graphics.progressive;
             renderer.gi = self.game.graphics.gi;
