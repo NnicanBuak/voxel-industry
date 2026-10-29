@@ -1001,6 +1001,23 @@ impl MachineSystem {
         })
     }
 
+    /// Nearby operating machines, attenuated by distance in metres.
+    pub fn vibration_levels(&self, listener: Vec3, voxel_m: f32) -> (f32, f32) {
+        let mut drill = 0.0_f32;
+        let mut conveyor = 0.0_f32;
+        for machine in &self.machines {
+            let distance = machine.placement.origin.distance(listener) * voxel_m;
+            let gain = 1.0 / (1.0 + (distance / 8.0).powi(2));
+            match &machine.state {
+                State::Drill { turning: true, .. } => drill += gain,
+                State::Conveyor { .. } => conveyor += gain,
+                State::Elevator { stalled: false, .. } => conveyor += gain,
+                _ => {}
+            }
+        }
+        (drill.min(1.0), conveyor.min(1.0))
+    }
+
     pub fn count(&self) -> usize {
         self.machines.len()
     }

@@ -316,6 +316,8 @@ pub struct Toolbelt {
     vacuum_carry: f32,
     /// Sticks thrown and not yet blown up.
     pub dynamites: Vec<Dynamite>,
+    pub blast_count: u64,
+    pub last_blast: Option<(Vec3, f32)>,
     cooldown: u32,
     voxel_size_m: f32,
     /// Latest notable event for the HUD.
@@ -450,6 +452,8 @@ impl Toolbelt {
             voxel_m: voxel_size_m,
             vacuum_carry: 0.0,
             dynamites: Vec::new(),
+            blast_count: 0,
+            last_blast: None,
                 cooldown: 0,
             voxel_size_m,
             message: None,
@@ -1309,6 +1313,8 @@ impl Toolbelt {
         for (cell, scale) in blasts {
             let energy_j = blast_energy_j(self.sizes.explosion_radius * voxel_m) * scale;
             let n = explode_energy(world, cell, energy_j, EXPLOSIVE_MAX_HARDNESS);
+            self.blast_count += 1;
+            self.last_blast = Some((cell.as_vec3(), energy_j));
             self.message = Some(format!("Dynamite shattered {n} resources"));
         }
     }

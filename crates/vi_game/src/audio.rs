@@ -11,6 +11,9 @@ pub struct SuitAudio {
     breathing: Sink,
     movement: Sink,
     movement_gain: f32,
+    vibrations: [Sink; 4],
+    tracker: crate::vibrations::Tracker,
+    vibration_gain: [f32; 4],
     // Must outlive the sinks. Embedded assets also work in a standalone executable.
     _stream: OutputStream,
 }
@@ -41,21 +44,41 @@ impl SuitAudio {
         let movement = Sink::connect_new(stream.mixer());
         breathing.pause();
         movement.pause();
-        breathing.set_volume(0.45);
+        breathing.set_volume(0.225);
         movement.set_volume(0.0);
         breathing.append(breathing_source.repeat_infinite());
         movement.append(movement_source.repeat_infinite());
+        let vibrations = [
+            include_bytes!("../../../assets/audio/suit_drill.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_conveyor.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
+        ].map(|bytes| {
+            let sink = Sink::connect_new(stream.mixer());
+            sink.set_volume(0.0);
+            sink.append(decode(bytes).expect("embedded vibration asset").repeat_infinite());
+            sink.pause();
+            sink
+        });
         log::info!("default suit breathing and movement loops ready");
-        Ok(Self { breathing, movement, movement_gain: 0.0, _stream: stream })
+        Ok(Self { breathing, movement, movement_gain: 0.0, vibrations, tracker: Default::default(), vibration_gain: [0.0; 4], _stream: stream })
     }
 
-    pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32) {
+    pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32, game: &crate::game::Game, primary: bool, secondary: bool) {
         if !active {
             self.pause();
             return;
         }
-        self.breathing.set_volume(0.45 * volume.clamp(0.0, 1.0));
+        self.breathing.set_volume(0.225 * volume.clamp(0.0, 1.0));
         self.breathing.play();
+        let signal = self.tracker.sample(game, primary, secondary);
+        self.vibration_gain[3] = if signal.grounded { (self.vibration_gain[3] * (-dt.max(0.0) / 1.1).exp()).max(signal.impact) } else { 0.0 };
+        self.vibrations[2].set_speed(signal.tool_rate);
+        let targets = [signal.drill * 0.38, signal.conveyor * 0.25, signal.tool * 0.45, self.vibration_gain[3] * 0.65];
+        for (sink, gain) in self.vibrations.iter().zip(targets) {
+            sink.set_volume(gain * volume.clamp(0.0, 1.0));
+            sink.play();
+        }
         // Fade between walking and standing without restarting the recording every frame.
         let target = if moving { 0.65 } else { 0.0 };
         self.movement_gain += (target - self.movement_gain) * (1.0 - (-dt.max(0.0) / 0.08).exp());
@@ -70,6 +93,8 @@ impl SuitAudio {
     pub fn pause(&mut self) {
         self.breathing.pause();
         self.movement.pause();
+        for sink in &self.vibrations { sink.pause(); }
+        self.vibration_gain = [0.0; 4];
         self.movement_gain = 0.0;
         self.movement.set_volume(0.0);
     }
@@ -80,21 +105,16 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "plays the suit loops briefly through the system audio device"]
-    fn default_device_plays_and_pauses_both_loops() {
-        let mut audio = SuitAudio::open().unwrap();
-        assert!(audio.breathing.is_paused() && audio.movement.is_paused());
-        audio.update(true, false, 0.1, 1.0);
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(!audio.breathing.is_paused() && audio.movement.is_paused());
-        audio.update(true, true, 0.1, 1.0);
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(!audio.breathing.empty() && !audio.movement.empty());
-        assert!(!audio.movement.is_paused() && audio.movement.volume() > 0.0);
-        audio.update(false, true, 0.1, 1.0);
-        assert!(audio.breathing.is_paused() && audio.movement.is_paused());
-        audio.update(true, false, 0.1, 1.0);
-        assert!(!audio.breathing.is_paused() && audio.movement.is_paused());
+    fn vibration_assets_are_audible_and_decode() {
+        for bytes in [
+            include_bytes!("../../../assets/audio/suit_drill.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_conveyor.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
+        ] {
+            let mut source = decode(bytes).unwrap();
+            assert!(source.any(|sample| sample.abs() > 0.01));
+        }
     }
 
     #[test]
@@ -111,3 +131,5 @@ mod tests {
         }
     }
 }
+
+

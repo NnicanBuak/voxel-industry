@@ -80,11 +80,12 @@ pub struct MeteorSystem {
     pub active: Vec<Meteor>,
     /// Impacts so far.
     pub impacts: u64,
+    pub last_impact: Option<(Vec3, f32)>,
 }
 
 impl MeteorSystem {
     pub fn new(config: MeteorConfig, seed: u64) -> Self {
-        Self { config, rng: SplitMix(seed), active: Vec::new(), impacts: 0 }
+        Self { config, rng: SplitMix(seed), active: Vec::new(), impacts: 0, last_impact: None }
     }
 
     /// A sky with no falls; for tests of other systems.
@@ -118,6 +119,7 @@ impl MeteorSystem {
                 self.active.swap_remove(index);
                 let broken = explode_energy(world, cell, energy_j, IMPACT_MAX_HARDNESS);
                 self.impacts += 1;
+                self.last_impact = Some((cell.as_vec3(), energy_j));
                 strikes.push(Strike { class, energy_j, broken });
                 continue;
             }

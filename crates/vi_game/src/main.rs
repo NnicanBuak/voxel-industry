@@ -9,6 +9,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod app;
 mod args;
+mod vibrations;
 #[cfg(not(target_arch = "wasm32"))]
 mod audio;
 #[cfg(target_arch = "wasm32")]
