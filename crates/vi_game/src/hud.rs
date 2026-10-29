@@ -20,6 +20,51 @@ const HOLOGRAM_RANGE_M: f32 = 150.0;
 const HOLOGRAM_EMITTER_BELOW_M: f32 = 0.9;
 const HOLO: (u8, u8, u8) = (90, 230, 255);
 
+/// Three significant digits, using familiar English suffixes for large values.
+fn compact_number(value: f64) -> String {
+    if !value.is_finite() { return value.to_string(); }
+    if value == 0.0 { return "0".into(); }
+    const SUFFIXES: [&str; 7] = ["", "K", "M", "B", "T", "P", "E"];
+    let mut scaled = value;
+    let mut suffix = 0;
+    while scaled.abs() >= 1000.0 && suffix + 1 < SUFFIXES.len() {
+        scaled /= 1000.0;
+        suffix += 1;
+    }
+    let precision = (2 - scaled.abs().log10().floor() as i32).clamp(0, 15) as usize;
+    let mut text = format!("{scaled:.precision$}");
+    if text.contains('.') { text = text.trim_end_matches('0').trim_end_matches('.').to_owned(); }
+    if text.parse::<f64>().is_ok_and(|n| n.abs() >= 1000.0) && suffix + 1 < SUFFIXES.len() {
+        return format!("{}{}", if value < 0.0 { "-1" } else { "1" }, SUFFIXES[suffix + 1]);
+    }
+    format!("{text}{}", SUFFIXES[suffix])
+}
+
+/// Shorten numeric values embedded in messages supplied by gameplay systems.
+fn compact_text(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if !ch.is_ascii_digit() {
+            result.push(ch);
+            continue;
+        }
+        let mut number = String::from(ch);
+        while chars.peek().is_some_and(|c| c.is_ascii_digit()) { number.push(chars.next().unwrap()); }
+        if chars.peek() == Some(&'.') {
+            let mut lookahead = chars.clone();
+            lookahead.next();
+            if lookahead.peek().is_some_and(|c| c.is_ascii_digit()) {
+                number.push(chars.next().unwrap());
+                while chars.peek().is_some_and(|c| c.is_ascii_digit()) { number.push(chars.next().unwrap()); }
+            }
+        }
+        if let Ok(value) = number.parse::<f64>() { result.push_str(&compact_number(value)); }
+        else { result.push_str(&number); }
+    }
+    result
+}
+
 /// UI-only state.
 pub struct HudState {
     pub fps: f32,
@@ -86,76 +131,37 @@ fn cargo_list(
         total += value;
         ui.horizontal(|ui| {
             swatch(ui, mat.color);
-            let text = format!("{} ×{n}", mat.display_name);
+            let text = format!("{} ×{}", mat.display_name, compact_number(n as f64));
             if selected == Some(m) {
                 ui.label(RichText::new(format!("▶ {text}")).strong().color(Color32::from_rgb(255, 214, 64)));
             } else {
                 ui.label(text);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{value:.0} cr")).weak());
+                ui.label(RichText::new(format!("{} cr", compact_number(value))).weak());
             });
         });
     }
     total
 }
 
-fn backpack_panel(ctx: &egui::Context, game: &Game, materials: &MaterialRegistry, actions: &mut HudActions) {
-    if game.tools.backpack_level() == 0 && game.tools.backpack.is_empty() {
-        return;
-    }
-    egui::Window::new("backpack")
-        .title_bar(false)
-        .resizable(false)
-        .anchor(Align2::LEFT_TOP, [10.0, 10.0])
-        .default_width(280.0)
-        .show(ctx, |ui| {
-            let heading = if game.tools.backpack_level() == 0 {
-                "Vacuum cargo".to_string()
-            } else {
-                let level = game.tools.backpack_level() as usize - 1;
-                format!("Backpack {}", ["I", "II", "III", "IV"][level])
-            };
-            ui.label(RichText::new(heading).strong());
-            ui.label(RichText::new("Select a resource to pour · Alt+wheel also works").weak());
-            if game.tools.backpack.is_empty() {
-                ui.label(RichText::new("empty").weak());
-            }
-            for (&id, &amount) in &game.tools.backpack {
-                let material = materials.get(id);
-                let selected = game.tools.selected_material() == Some(id);
-                ui.horizontal(|ui| {
-                    swatch(ui, material.color);
-                    if ui.selectable_label(selected, format!("{} ×{amount}", material.display_name)).clicked() {
-                        actions.select_resource = Some(id);
-                    }
-                });
-                ui.add(
-                    egui::ProgressBar::new(amount as f32 / game.tools.backpack_capacity().max(1) as f32)
-                        .desired_width(240.0)
-                        .fill(egui::Rgba::from_rgb(material.color[0], material.color[1], material.color[2]).into()),
-                );
-            }
-        });
-}
-
 /// Gravity, mass and spin of the moon; gets loud as the moon dies.
 /// Rocket line of the cargo panel.
 fn rocket_panel(ui: &mut egui::Ui, rocket: &RocketStatus, materials: &MaterialRegistry) {
     let text = match rocket.phase {
-        RocketPhase::Loading => format!("Rocket · quota {}", rocket.quota),
+        RocketPhase::Loading => format!("Rocket · quota {}", compact_number(rocket.quota as f64)),
         RocketPhase::Closing => "Rocket: quota loaded, closing bays".to_string(),
-        RocketPhase::Countdown => format!("Rocket: lift-off in {:.0} s", rocket.seconds_left.ceil()),
-        RocketPhase::Flight => format!("Rocket away: back in {:.0} s", rocket.seconds_left.ceil()),
+        RocketPhase::Countdown => format!("Rocket: lift-off in {} s", compact_number(rocket.seconds_left.ceil() as f64)),
+        RocketPhase::Flight => format!("Rocket away: back in {} s", compact_number(rocket.seconds_left.ceil() as f64)),
         RocketPhase::Opening => "Rocket: landed, opening bays".to_string(),
     };
     ui.label(RichText::new(text).strong());
     if matches!(rocket.phase, RocketPhase::Loading | RocketPhase::Closing) {
         for requirement in &rocket.requirements {
             let material = materials.get(requirement.material);
-            ui.label(format!("{} — {} / {} resources", material.display_name, requirement.loaded, requirement.required));
+            ui.label(format!("{} — {} / {} resources", material.display_name, compact_number(requirement.loaded as f64), compact_number(requirement.required as f64)));
         }
-        ui.label(RichText::new(format!("Cargo mass: {:.1} kg · value: {:.0} cr", rocket.loaded_kg, rocket.value)).weak());
+        ui.label(RichText::new(format!("Cargo mass: {} kg · value: {} cr", compact_number(rocket.loaded_kg as f64), compact_number(rocket.value as f64))).weak());
     }
 }
 
@@ -324,7 +330,7 @@ fn reward_card(
             );
         }
     }
-    let galley = p.layout(info.description.clone(), egui::FontId::proportional(15.0), Color32::from_gray(205).gamma_multiply(dim), size.x - 32.0);
+    let galley = p.layout(compact_text(&info.description), egui::FontId::proportional(15.0), Color32::from_gray(205).gamma_multiply(dim), size.x - 32.0);
     p.galley(egui::pos2(rect.left() + 16.0, rect.top() + 208.0), galley, Color32::WHITE);
     let (badge, badge_color) = if selected {
         ("SELECTED", accent)
@@ -346,7 +352,7 @@ fn reward_card(
 fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, actions: &mut HudActions) {
     let campaign = game.machines.campaign();
     let cfg = game.machines.progression();
-    ui.label(RichText::new(format!("CARGO ROCKET  ·  QUOTA {}", rocket.quota)).strong().size(22.0));
+    ui.label(RichText::new(format!("CARGO ROCKET  ·  QUOTA {}", compact_number(rocket.quota as f64))).strong().size(22.0));
     ui.add_space(4.0);
     ui.label(RichText::new("Current equipment").strong());
     egui::Grid::new("current_equipment_levels").num_columns(4).spacing([18.0, 5.0]).show(ui, |ui| {
@@ -371,7 +377,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
         }
     });
     if !campaign.parcels.is_empty() {
-        ui.collapsing(format!("Awaiting pickup: {} items [E]", campaign.parcels.len()), |ui| {
+        ui.collapsing(format!("Awaiting pickup: {} items [E]", compact_number(campaign.parcels.len() as f64)), |ui| {
             for parcel in &campaign.parcels { ui.label(parcel.label()); }
         });
     }
@@ -385,7 +391,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
             ui.add(
                 egui::ProgressBar::new(fill)
                     .desired_width(520.0)
-                    .text(format!("{} — {} / {}", material.display_name, requirement.loaded, requirement.required)),
+                    .text(format!("{} — {} / {}", material.display_name, compact_number(requirement.loaded as f64), compact_number(requirement.required as f64))),
             );
         });
     }
@@ -426,7 +432,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     }
     ui.separator();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("Cargo: {:.1} kg · sale value {:.0} cr", rocket.loaded_kg, rocket.value)).weak());
+        ui.label(RichText::new(format!("Cargo: {} kg · sale value {} cr", compact_number(rocket.loaded_kg as f64), compact_number(rocket.value as f64))).weak());
         if ui.button("Close [E]").clicked() {
             actions.close_rocket_menu = true;
         }
@@ -473,7 +479,7 @@ fn jetpack_gauge(ctx: &egui::Context, game: &Game) {
 
 /// Fill of the selected collecting tool, bottom left. The count below the bar replaces the
 /// old text readout in the toolbar and cargo panel.
-fn tool_fill_gauge(ctx: &egui::Context, game: &Game) {
+fn tool_fill_gauge(ctx: &egui::Context, game: &Game, actions: &mut HudActions) {
     let tool_fill = match game.tools.tool {
         Tool::Shovel => (
             game.tools.shovel_total() as f32 / game.tools.shovel_capacity().max(1) as f32,
@@ -482,7 +488,7 @@ fn tool_fill_gauge(ctx: &egui::Context, game: &Game) {
         Tool::Vacuum => Some((game.tools.backpack_fill(), game.tools.backpack_total())),
         _ => None,
     };
-    if tool_fill.is_none() && (game.tools.backpack_level() == 0 || game.tools.backpack.is_empty()) {
+    if tool_fill.is_none() && game.tools.backpack_level() == 0 && game.tools.backpack.is_empty() {
         return;
     }
     egui::Area::new(egui::Id::new("tool_fill"))
@@ -502,20 +508,31 @@ fn tool_fill_gauge(ctx: &egui::Context, game: &Game) {
                             );
                             p.rect_filled(fill, 4.0, Color32::from_rgb(100, 190, 225));
                             p.rect_stroke(rect, 4.0, egui::Stroke::new(1.5_f32, Color32::from_gray(120)), egui::StrokeKind::Inside);
-                            ui.label(RichText::new(count.to_string()).size(13.0));
+                            ui.label(RichText::new(compact_number(count as f64)).size(13.0).color(Color32::WHITE));
                         });
                     }
-                    if game.tools.backpack_level() > 0 {
+                    if game.tools.backpack_level() > 0 || !game.tools.backpack.is_empty() {
                         ui.vertical(|ui| {
-                            for (&material, &amount) in &game.tools.backpack {
-                                let material = game.materials.get(material);
+                            if game.tools.backpack.is_empty() {
+                                ui.label(RichText::new("Backpack: empty").weak());
+                            }
+                            for (&id, &amount) in &game.tools.backpack {
+                                let material = game.materials.get(id);
                                 let color: Color32 = egui::Rgba::from_rgb(material.color[0], material.color[1], material.color[2]).into();
-                                ui.add(
-                                    egui::ProgressBar::new(amount as f32 / game.tools.backpack_capacity().max(1) as f32)
-                                        .desired_width(180.0)
-                                        .fill(color)
-                                        .text(format!("{} · {amount}", material.display_name)),
-                                );
+                                let selected = game.tools.selected_material() == Some(id);
+                                let text = format!("{}{} · {}", if selected { "▶ " } else { "" }, material.display_name, compact_number(amount as f64));
+                                let (rect, response) = ui.allocate_exact_size(egui::vec2(190.0, 27.0), egui::Sense::click());
+                                let painter = ui.painter_at(rect);
+                                painter.rect_filled(rect, 3.0, Color32::from_rgb(12, 16, 22));
+                                let track = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 5.0), rect.max);
+                                painter.rect_filled(track, 2.0, Color32::from_gray(45));
+                                let fill = (amount as f32 / game.tools.backpack_capacity().max(1) as f32).clamp(0.0, 1.0);
+                                painter.rect_filled(egui::Rect::from_min_size(track.min, egui::vec2(track.width() * fill, track.height())), 2.0, color);
+                                painter.text(rect.left_top() + egui::vec2(5.0, 2.0), Align2::LEFT_TOP, text,
+                                    egui::FontId::proportional(13.0), if selected { Color32::from_rgb(255, 220, 110) } else { Color32::WHITE });
+                                if response.on_hover_text("Select resource to pour · Alt+wheel also works").clicked() {
+                                    actions.select_resource = Some(id);
+                                }
                             }
                         });
                     }
@@ -606,7 +623,126 @@ fn rocket_beacon(ctx: &egui::Context, game: &Game) {
         painter.line_segment([tip - dir * 6.0 - side * 5.0, tip], egui::Stroke::new(2.0, color));
     }
     painter.text(center + egui::vec2(0.0, 23.0), Align2::CENTER_TOP,
-        format!("ROCKET · {distance_m:.0} m"), egui::FontId::proportional(13.0), Color32::WHITE);
+        format!("ROCKET · {} m", compact_number(distance_m as f64)), egui::FontId::proportional(13.0), Color32::WHITE);
+}
+
+/// A coarse three-dimensional sample of the actual world, anchored to the projector.
+fn planet_hologram(ctx: &egui::Context, game: &Game) {
+    let Some((origin, rotation)) = game.machines.rocket_placement() else { return };
+    let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
+    let base = origin + rotation * vi_machines::PLANET_PROJECTOR_LOCAL / voxel_m;
+    let center = base + rotation * glam::Vec3::Y * (1.65 / voxel_m);
+    let camera = game.camera();
+    let Some((screen_center, distance_m)) = project(ctx, &camera, center) else { return };
+    if distance_m > HOLOGRAM_RANGE_M || !ctx.screen_rect().expand(100.0).contains(screen_center) { return; }
+    let to = center - camera.position;
+    if vi_world::raycast(&game.world, camera.position, to.normalize(), to.length())
+        .is_some_and(|hit| hit.distance < to.length() - 4.0) { return; }
+    let points_per_m = ctx.screen_rect().height() / (2.0 * (camera.fov_y * 0.5).tan() * distance_m);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("planet_hologram")));
+    if let Some((tip, _)) = project(ctx, &camera, base + rotation * glam::Vec3::Y * (vi_machines::BLOCK_M / voxel_m)) {
+        let w = 0.65 * points_per_m;
+        painter.add(egui::Shape::convex_polygon(vec![tip, screen_center + egui::vec2(-w, w), screen_center + egui::vec2(w, w)],
+            Color32::from_rgba_unmultiplied(HOLO.0, HOLO.1, HOLO.2, 15), egui::Stroke::NONE));
+    }
+    // Cache a volume, rather than a sphere of decorative dots: exposed faces and the
+    // view-aligned cut below both come from the same current material samples.
+    const N: i32 = 13;
+    const SIDE: i32 = 29;
+    const HALF: i32 = SIDE / 2;
+    let index = |x: i32, y: i32, z: i32| -> Option<usize> {
+        if x.abs() > HALF || y.abs() > HALF || z.abs() > HALF { return None; }
+        Some(((z + HALF) * SIDE * SIDE + (y + HALF) * SIDE + x + HALF) as usize)
+    };
+    let cache_id = egui::Id::new("planet_hologram_volume");
+    let radius = game.world.radius();
+    let world_center = game.world.center();
+    let cached = ctx.data(|data| data.get_temp::<(f32, f32, glam::Vec3, Vec<u8>)>(cache_id));
+    let volume = if let Some((_, _, _, volume)) = cached.filter(|(time, r, c, _)|
+        game.time >= *time && game.time - *time < 1.0 && *r == radius && *c == world_center) {
+        volume
+    } else {
+        let mut volume = vec![vi_core::AIR; (SIDE * SIDE * SIDE) as usize];
+        for z in -HALF..=HALF { for y in -HALF..=HALF { for x in -HALF..=HALF {
+            let p = glam::Vec3::new(x as f32, y as f32, z as f32) / N as f32;
+            if p.length_squared() > 1.17 { continue; }
+            let material = game.world.get((world_center + p * radius).floor().as_ivec3());
+            if !game.world.materials().is_machine(material) {
+                volume[index(x, y, z).unwrap()] = material;
+            }
+        } } }
+        ctx.data_mut(|data| data.insert_temp(cache_id, (game.time, radius, world_center, volume.clone())));
+        volume
+    };
+    let get = |x: i32, y: i32, z: i32| index(x, y, z).map_or(vi_core::AIR, |i| volume[i]);
+    let holo_radius = 0.65 / voxel_m;
+    let eye_dir = (camera.position - center).normalize_or_zero();
+    let right = camera.forward.normalize().cross(camera.up).normalize_or_zero();
+    let up = right.cross(camera.forward.normalize()).normalize_or_zero();
+    let color = |material: u8, alpha: u8, surface: bool| {
+        let rgb = game.world.materials().get(material).color;
+        let tint = if surface { 0.35 } else { 0.68 };
+        Color32::from_rgba_unmultiplied(
+            (rgb[0].clamp(0.0, 1.0) * 155.0 * tint + 35.0) as u8,
+            (rgb[1].clamp(0.0, 1.0) * 150.0 * tint + 100.0) as u8,
+            (rgb[2].clamp(0.0, 1.0) * 130.0 * tint + 145.0) as u8, alpha)
+    };
+    // Project a world-space quadrilateral; perspective preserves the sphere as the player moves.
+    let quad = |corners: [glam::Vec3; 4], fill: Color32| {
+        let points: Option<Vec<_>> = corners.into_iter().map(|p| project(ctx, &camera, center + p * holo_radius).map(|v| v.0)).collect();
+        if let Some(points) = points {
+            painter.add(egui::Shape::convex_polygon(points, fill, egui::Stroke::NONE));
+        }
+    };
+    let step = 1.0 / N as f32;
+    let axes = [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z];
+    let mut faces = Vec::new();
+    for z in -HALF..=HALF { for y in -HALF..=HALF { for x in -HALF..=HALF {
+        let material = get(x, y, z);
+        if material == vi_core::AIR { continue; }
+        let p = glam::Vec3::new(x as f32, y as f32, z as f32) * step;
+        for axis in 0..3 {
+            for sign in [-1, 1] {
+                let mut neighbor = [x, y, z];
+                neighbor[axis] += sign;
+                if get(neighbor[0], neighbor[1], neighbor[2]) != vi_core::AIR { continue; }
+                let normal = axes[axis] * sign as f32;
+                if normal.dot(eye_dir) <= 0.0 { continue; }
+                let a = axes[(axis + 1) % 3] * (step * 0.5);
+                let b = axes[(axis + 2) % 3] * (step * 0.5);
+                let face = p + normal * (step * 0.5);
+                faces.push((face.dot(eye_dir), [face - a - b, face + a - b, face + a + b, face - a + b], material));
+            }
+        }
+    } } }
+    faces.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    // The far shell is behind the cut; the near shell is translucent so that the
+    // real materials and cavities on the central cut remain visible through it.
+    for (_, corners, material) in faces.iter().filter(|(depth, _, _)| *depth <= 0.0) {
+        quad(*corners, color(*material, 90, true));
+    }
+    for y in -N..=N { for x in -N..=N {
+        let u = x as f32 * step;
+        let v = y as f32 * step;
+        if u * u + v * v > 1.12 { continue; }
+        let p = right * u + up * v;
+        let q = (p * N as f32).round().as_ivec3();
+        let material = get(q.x, q.y, q.z);
+        if material == vi_core::AIR { continue; }
+        let a = right * (step * 0.51);
+        let b = up * (step * 0.51);
+        quad([p - a - b, p + a - b, p + a + b, p - a + b], color(material, 185, false));
+    } }
+    for (_, corners, material) in faces.iter().filter(|(depth, _, _)| *depth > 0.0) {
+        quad(*corners, color(*material, 48, true));
+    }
+    // Fine reticle and emitter halo make the cut readable as a projected instrument.
+    let screen_radius = 0.65 * points_per_m;
+    painter.circle_stroke(screen_center, screen_radius, egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(HOLO.0, HOLO.1, HOLO.2, 70)));
+    if let Some((tip, _)) = project(ctx, &camera, base + rotation * glam::Vec3::Y * (vi_machines::BLOCK_M / voxel_m)) {
+        painter.circle_filled(tip, (points_per_m * 0.08).max(1.0), Color32::from_rgba_unmultiplied(100, 235, 255, 100));
+    }
+
 }
 
 /// Billboard over the rocket with the quota, always facing the camera. It fades out when the
@@ -659,17 +795,17 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
     let loaded: u64 = rocket.requirements.iter().map(|line| line.loaded.min(line.required) as u64).sum();
     let choices_needed = rocket.offers.len().min(2);
     let label = match rocket.phase {
-        RocketPhase::Opening => format!("DELIVERY  -  QUOTA {}", rocket.quota),
+        RocketPhase::Opening => format!("DELIVERY  -  QUOTA {}", compact_number(rocket.quota as f64)),
         RocketPhase::Closing => "PREPARING LAUNCH".into(),
-        RocketPhase::Countdown => format!("LIFT-OFF IN {}", rocket.seconds_left.ceil() as u32),
+        RocketPhase::Countdown => format!("LIFT-OFF IN {}", compact_number(rocket.seconds_left.ceil() as f64)),
         _ if loaded >= required && rocket.selected_offers.len() < choices_needed => "SELECT UPGRADES [E]".into(),
-        _ => format!("{loaded} / {required} resources"),
+        _ => format!("{} / {} resources", compact_number(loaded as f64), compact_number(required as f64)),
     };
     text(egui::pos2(center.x, rect.top() + 42.0 * k), label, 20.0, 1.0);
     for (index, requirement) in rocket.requirements.iter().enumerate() {
         let material = game.world.materials().get(requirement.material);
         text(egui::pos2(center.x, rect.top() + (68.0 + index as f32 * 20.0) * k),
-            format!("{}: {} / {}", material.display_name, requirement.loaded, requirement.required), 13.0, 0.95);
+            format!("{}: {} / {}", material.display_name, compact_number(requirement.loaded as f64), compact_number(requirement.required as f64)), 13.0, 0.95);
     }
     let rows_height = rocket.requirements.len() as f32 * 20.0;
     let bar = egui::Rect::from_min_size(
@@ -685,7 +821,7 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
     );
     text(
         egui::pos2(center.x, rect.top() + (114.0 + rows_height) * k),
-        format!("worth {:.0} cr   ·   flight {}", rocket.value, rocket.flights + 1),
+        format!("worth {} cr   ·   flight {}", compact_number(rocket.value as f64), compact_number((rocket.flights + 1) as f64)),
         12.0,
         0.75,
     );
@@ -694,9 +830,9 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
 fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
     let weak = moon.gravity_fraction < 0.5;
     let gravity = format!(
-        "Gravity: {:.2} m/s² ({:.0}% of surface gravity)",
-        moon.gravity,
-        moon.gravity_fraction * 100.0
+        "Gravity: {} m/s² ({}% of surface gravity)",
+        compact_number(moon.gravity as f64),
+        compact_number((moon.gravity_fraction * 100.0) as f64)
     );
     ui.label(if weak {
         RichText::new(gravity).color(Color32::from_rgb(255, 190, 90))
@@ -704,25 +840,25 @@ fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
         RichText::new(gravity)
     });
     ui.label(format!(
-        "Moon mass remaining: {:.4}%",
-        moon.mass_fraction * 100.0
+        "Moon mass remaining: {}%",
+        compact_number((moon.mass_fraction * 100.0) as f64)
     ));
     ui.label(format!(
-        "Mass shipped off-world: {:.0} t",
-        moon.shipped_tonnes
+        "Mass shipped off-world: {} t",
+        compact_number(moon.shipped_tonnes as f64)
     ));
     let lock = if (moon.spin_ratio - 1.0).abs() < 1e-3 {
         "locked to Earth".to_string()
     } else {
-        format!("{:.3}× orbital rate", moon.spin_ratio)
+        format!("{}× orbital rate", compact_number(moon.spin_ratio as f64))
     };
     ui.label(format!(
-        "Spin period: {:.2} days per turn ({lock})",
-        moon.spin_period_days
+        "Spin period: {} days per turn ({lock})",
+        compact_number(moon.spin_period_days as f64)
     ));
-    ui.label(format!("Gravity tilt: {:.1}°", moon.tilt_deg));
-    ui.label(format!("Gravity generators: {}", moon.generators));
-    ui.label(format!("Grains in flight: {}", moon.grains));
+    ui.label(format!("Gravity tilt: {}°", compact_number(moon.tilt_deg as f64)));
+    ui.label(format!("Gravity generators: {}", compact_number(moon.generators as f64)));
+    ui.label(format!("Grains in flight: {}", compact_number(moon.grains as f64)));
 }
 
 fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
@@ -773,12 +909,12 @@ fn camera_debug(ui: &mut egui::Ui, game: &Game, grabbed: bool) {
     ui.label(RichText::new("Camera").strong());
     ui.label("Position (world voxels)");
     ui.monospace(format!(
-        "X: {:.6}\nY: {:.6}\nZ: {:.6}",
-        camera.position.x, camera.position.y, camera.position.z,
+        "X: {}\nY: {}\nZ: {}",
+        compact_number(camera.position.x as f64), compact_number(camera.position.y as f64), compact_number(camera.position.z as f64),
     ));
-    ui.monospace(format!("Yaw: {yaw:.6}°\nPitch: {pitch:.6}°"))
+    ui.monospace(format!("Yaw: {}°\nPitch: {}°", compact_number(yaw as f64), compact_number(pitch as f64)))
         .on_hover_text("Angles in the local tangent frame. Positive pitch looks up; positive yaw turns east.");
-    ui.monospace(format!("FOV: {:.6}°", camera.fov_y.to_degrees()));
+    ui.monospace(format!("FOV: {}°", compact_number(camera.fov_y.to_degrees() as f64)));
     let copy_shortcut = grabbed && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F6));
     if ui.button("Copy camera pose [F6]").on_hover_text("Copy exact camera vectors and render settings. F6 also works while the mouse is captured.").clicked() || copy_shortcut {
         // Debug formatting preserves the f32 values needed to reproduce roundoff bugs.
@@ -829,27 +965,27 @@ pub fn draw(
                     camera_debug(ui, game, grabbed);
                     ui.separator();
                     ui.label(RichText::new("Performance").strong());
-                    ui.label(format!("Frame rate: {:.1} FPS", hud.fps));
+                    ui.label(format!("Frame rate: {} FPS", compact_number(hud.fps as f64)));
                     ui.label(format!(
-                        "Frame time: {:.2} ms",
-                        frametimes_ms.back().copied().unwrap_or(0.0)
+                        "Frame time: {} ms",
+                        compact_number(frametimes_ms.back().copied().unwrap_or(0.0) as f64)
                     ));
                     ui.label(format!(
-                        "Simulation rate: {:.1} / {:.0} TPS",
-                        hud.tps,
-                        crate::game::SIM_HZ
+                        "Simulation rate: {} / {} TPS",
+                        compact_number(hud.tps as f64),
+                        compact_number(crate::game::SIM_HZ as f64)
                     ));
                     frametime_graph(ui, frametimes_ms);
                     ui.separator();
                     ui.label(RichText::new("Hardware · 1 s samples").strong());
                     let hardware = &hud.hardware;
                     let load = |value: Option<f32>| match value {
-                        Some(value) => format!("{value:.1}%"),
+                        Some(value) => format!("{}%", compact_number(value as f64)),
                         None if !hardware.sampled => "sampling…".into(),
                         None => "unavailable".into(),
                     };
                     ui.label(format!("CPU: {}", hardware.cpu_name));
-                    ui.label(format!("Logical CPUs available: {}", hardware.logical_cpus));
+                    ui.label(format!("Logical CPUs available: {}", compact_number(hardware.logical_cpus as f64)));
                     ui.label(format!("CPU system load: {}", load(hardware.cpu_system)));
                     ui.label(format!("CPU game load: {}", load(hardware.cpu_game)))
                         .on_hover_text("Share of total CPU capacity used by all game threads; 100% means all logical CPUs are busy.");
@@ -859,16 +995,16 @@ pub fn draw(
                     ui.separator();
                     ui.label(RichText::new("Simulation").strong());
                     ui.label(format!(
-                        "Simulation tick time: {:.2} ms",
-                        game.sim.stats.tick_ms
+                        "Simulation tick time: {} ms",
+                        compact_number(game.sim.stats.tick_ms as f64)
                     ));
                     ui.label(format!(
                         "Active simulation chunks: {}",
-                        game.sim.stats.active_bricks
+                        compact_number(game.sim.stats.active_bricks as f64)
                     ));
                     ui.label(format!(
                         "Deferred simulation chunks: {}",
-                        game.sim.stats.deferred_bricks
+                        compact_number(game.sim.stats.deferred_bricks as f64)
                     ));
                     ui.separator();
                     let ui = &mut right[0];
@@ -878,7 +1014,7 @@ pub fn draw(
                         ui.label(if game.graphics.fps_limit == 0 {
                             "Frame limit: off".to_string()
                         } else {
-                            format!("Frame limit: {} FPS", game.graphics.fps_limit)
+                            format!("Frame limit: {} FPS", compact_number(game.graphics.fps_limit as f64))
                     });
                 }
                 ui.label(format!("Render scale: {:.0}%", game.graphics.render_scale * 100.0));
@@ -887,9 +1023,9 @@ pub fn draw(
                 ui.label(format!("GI: {}",if game.graphics.gi {"On"} else {"Off"}));
                 {
                     let c=hud.cache;
-                    ui.label(format!("Primary rays: {} / {}; reused {}; max age {} frames",c.primary_rays,c.pixels,c.reused,c.max_age));
-                    ui.label(format!("Geometry + caches: {:.2} ms / 8 ms; GI: {:.2} ms / 2 ms",c.geometry_ms,c.gi_ms));
-                    ui.label(format!("Clipmap updated texels: {}; GI rays: {}; GI age {} frames",c.clipmap_texels,c.gi_rays,c.gi_age));
+                    ui.label(format!("Primary rays: {} / {}; reused {}; max age {} frames",compact_number(c.primary_rays as f64),compact_number(c.pixels as f64),compact_number(c.reused as f64),compact_number(c.max_age as f64)));
+                    ui.label(format!("Geometry + caches: {} ms / 8 ms; GI: {} ms / 2 ms",compact_number(c.geometry_ms as f64),compact_number(c.gi_ms as f64)));
+                    ui.label(format!("Clipmap updated texels: {}; GI rays: {}; GI age {} frames",compact_number(c.clipmap_texels as f64),compact_number(c.gi_rays as f64),compact_number(c.gi_age as f64)));
                     ui.label(if c.timestamps { "GPU timers: available" } else { "GPU timers unavailable; fixed four-frame refresh" });
                 }
                 ui.label(format!(
@@ -900,10 +1036,10 @@ pub fn draw(
                 ui.label("Brighter pixels: more traversal steps");
                 ui.label(format!(
                     "GPU regions in use: {} / {}",
-                    upload.bricks_in_use, upload.brick_capacity
+                    compact_number(upload.bricks_in_use as f64), compact_number(upload.brick_capacity as f64)
                 ));
-                ui.label(format!("Chunk uploads this frame: {}", upload.chunks));
-                ui.label(format!("Region uploads this frame: {}", upload.bricks));
+                ui.label(format!("Chunk uploads this frame: {}", compact_number(upload.chunks as f64)));
+                ui.label(format!("Region uploads this frame: {}", compact_number(upload.bricks as f64)));
                 ui.separator();
                 ui.label(RichText::new("Player and moon").strong());
                 let depth = game.depth_m(game.player.feet);
@@ -916,14 +1052,14 @@ pub fn draw(
                 };
                 ui.label(format!("Movement mode: {mode}"));
                 if depth > 0.5 {
-                    ui.label(format!("Depth below surface: {depth:.1} m"));
+                    ui.label(format!("Depth below surface: {} m", compact_number(depth as f64)));
                 } else {
                     let limit_m = (game.world.boundary_radius() - game.world.radius())
                         * vi_core::units::WORLD_VOXEL_SIZE_M;
                     if -depth > limit_m * 0.5 {
-                        ui.label(format!("Altitude: {:.1} m / {limit_m:.0} m max", -depth));
+                        ui.label(format!("Altitude: {} m / {} m max", compact_number(-depth as f64), compact_number(limit_m as f64)));
                     } else {
-                        ui.label(format!("Altitude: {:.1} m", -depth));
+                        ui.label(format!("Altitude: {} m", compact_number(-depth as f64)));
                     }
                 }
                 if game.paused {
@@ -956,7 +1092,7 @@ pub fn draw(
                         ui.label(RichText::new(&mat.display_name).strong());
                     });
                     if let Some(desc) = game.machines.describe(&game.world, hit.cell) {
-                        ui.label(desc);
+                        ui.label(compact_text(&desc));
                     } else {
                         let tier = if mat.hardness > crate::tools::HAND_DRILL_MAX_HARDNESS
                             && mat.state == vi_core::MaterialState::Solid
@@ -966,19 +1102,17 @@ pub fn draw(
                             ""
                         };
                         ui.label(format!(
-                            "{:?}  density {:.1}  hardness {:.1}{tier}  price {:.0} cr",
-                            mat.state, mat.density, mat.hardness, mat.price
+                            "{:?}  density {}  hardness {}{tier}  price {} cr",
+                            mat.state, compact_number(mat.density as f64), compact_number(mat.hardness as f64), compact_number(mat.price as f64)
                         ));
                         ui.label(format!(
-                            "{:.1} m below surface",
-                            game.depth_m(hit.cell.as_vec3() + glam::Vec3::splat(0.5))
+                            "{} m below surface",
+                            compact_number(game.depth_m(hit.cell.as_vec3() + glam::Vec3::splat(0.5)) as f64)
                         ));
                     }
                 });
             });
     }
-
-    backpack_panel(ctx, game, &materials, &mut actions);
 
     egui::Window::new("cargo")
         .title_bar(false)
@@ -987,7 +1121,7 @@ pub fn draw(
         .default_width(260.0)
         .show(ctx, |ui| {
             ui.label(
-                RichText::new(format!("Credits: {:.0}", game.machines.credits))
+                RichText::new(format!("Credits: {}", compact_number(game.machines.credits as f64)))
                     .strong()
                     .size(18.0),
             );
@@ -1004,20 +1138,22 @@ pub fn draw(
     if game.rocket_menu_open {
         if let Some(rocket) = game.machines.rocket() {
             egui::Window::new("Cargo rocket")
-                .vscroll(true)
-                .max_height((ctx.screen_rect().height() - 40.0).max(200.0))
-                .default_height((ctx.screen_rect().height() - 80.0).max(200.0))
+                .auto_sized()
                 .title_bar(false)
                 .frame(egui::Frame::window(&ctx.style()).fill(Color32::from_rgb(15, 19, 27)).inner_margin(16.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| rocket_menu(ui, game, &rocket, &materials, &mut actions));
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.screen_rect().height() - 52.0).max(0.0))
+                        .show(ui, |ui| rocket_menu(ui, game, &rocket, &materials, &mut actions));
+                });
         }
     }
 
     jetpack_gauge(ctx, game);
-    tool_fill_gauge(ctx, game);
+    tool_fill_gauge(ctx, game, &mut actions);
 
     egui::Area::new(egui::Id::new("toolbar")).anchor(Align2::CENTER_BOTTOM, [0.0, -12.0]).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -1141,7 +1277,7 @@ pub fn draw(
                         } else {
                             ""
                         };
-                        ui.label(RichText::new(format!("Cost: {cost:.0} cr{note}")).color(colour));
+                        ui.label(RichText::new(format!("Cost: {} cr{note}", compact_number(cost as f64))).color(colour));
                         if grid_aligned {
                             ui.label(RichText::new("Grid aligned").color(Color32::LIGHT_GREEN));
                         } else {
@@ -1156,14 +1292,15 @@ pub fn draw(
         if hud.rocket_flights.is_some_and(|seen| rocket.flights > seen) {
             hud.notify(
                 format!(
-                    "Rocket is back: +{:.0} cr for the cargo. Quota {} is ready",
-                    rocket.last_payment, rocket.quota
+                    "Rocket is back: +{} cr for the cargo. Quota {} is ready",
+                    compact_number(rocket.last_payment as f64), compact_number(rocket.quota as f64)
                 ),
                 game.time,
             );
         }
         hud.rocket_flights = Some(rocket.flights);
         if !game.rocket_menu_open {
+            planet_hologram(ctx, game);
             rocket_hologram(ctx, game, &rocket);
             rocket_beacon(ctx, game);
         }
@@ -1179,7 +1316,7 @@ pub fn draw(
                 .anchor(Align2::CENTER_BOTTOM, [0.0, -90.0])
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.label(RichText::new(text).color(Color32::from_rgb(255, 220, 120)));
+                        ui.label(RichText::new(compact_text(text)).color(Color32::from_rgb(255, 220, 120)));
                     });
                 });
         }
@@ -1214,4 +1351,23 @@ pub fn draw(
     }
 
     actions
+}
+
+#[cfg(test)]
+mod compact_number_tests {
+    use super::{compact_number, compact_text};
+
+    #[test]
+    fn formats_three_significant_digits_and_promotes_rounded_values() {
+        for (value, expected) in [(0.0, "0"), (12.0, "12"), (999.0, "999"), (999.9, "1K"),
+            (102400.0, "102K"), (12478.0, "12.5K"), (999500.0, "1M"),
+            (1234567.0, "1.23M"), (-1234567890.0, "-1.23B"), (0.012345, "0.0123")] {
+            assert_eq!(compact_number(value), expected);
+        }
+    }
+
+    #[test]
+    fn formats_gameplay_messages_without_losing_punctuation() {
+        assert_eq!(compact_text("Stored 12478 units; cost 1250000 cr."), "Stored 12.5K units; cost 1.25M cr.");
+    }
 }

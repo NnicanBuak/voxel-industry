@@ -191,7 +191,7 @@ terrain without filling empty space. Captures can override density with `--fog-d
 |---|---|
 | Window focus / Click | capture / recapture mouse |
 | Esc | open graphics settings / save and resume |
-| WASD, Space, Shift | walk, jump, sprint; once the jetpack card is taken (levels I-IV), Shift held in the air fires it: the overload gauge fills with thrust, at 100% it cuts out and takes 15 s to fall back to 0 |
+| WASD, Space, Shift | walk, jump, sprint; once the jetpack card is taken (levels I-IV), Space held in the air fires it: the overload gauge fills with thrust, at 100% it cuts out and takes 15 s to fall back to 0 |
 | F (hold, build menu only) | mark a red zone from the aimed block or ground to the crosshair; releasing removes every building in it, keeping the selected building |
 | F7 | fly (Space / Ctrl up and down). Far from the moon W/S/A/D orbit it and Space/Ctrl zoom |
 | F1 | show/hide the player's body and first-person arms |

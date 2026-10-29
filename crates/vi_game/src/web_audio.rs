@@ -45,7 +45,7 @@ impl SuitAudio {
         self.active = true;
     }
 
-    pub fn update(&mut self, active: bool, moving: bool, dt: f32) {
+    pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32) {
         if !active { self.pause(); return; }
         if !self.unlocked { return; }
         if !self.active {
@@ -55,8 +55,8 @@ impl SuitAudio {
         }
         let target = if moving { 0.65 } else { 0.0 };
         self.movement_gain += (target - self.movement_gain) * (1.0 - (-f64::from(dt.max(0.0)) / 0.08).exp());
-        self.breathing.set_volume(0.45);
-        self.movement.set_volume(self.movement_gain.clamp(0.0, 1.0));
+        self.breathing.set_volume(0.45 * f64::from(volume.clamp(0.0, 1.0)));
+        self.movement.set_volume(self.movement_gain.clamp(0.0, 1.0) * f64::from(volume.clamp(0.0, 1.0)));
     }
 
     pub fn pause(&mut self) {

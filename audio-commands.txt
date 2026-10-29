@@ -1,9 +1,0 @@
-# PowerShell from repository root
-cargo check -p vi_game
-cargo check -p vi_game --target wasm32-unknown-unknown --offline *> audio-web-check.log
-cargo build --offline *> audio-build.log
-$env:TEMP = Join-Path $PWD 'target/audio-test-tmp'
-$env:TMP = $env:TEMP
-New-Item -ItemType Directory -Force $env:TEMP | Out-Null
-cargo test -j 1 --offline *> audio-tests.log
-cargo test -p vi_game audio::tests::default_device_plays_and_pauses_both_loops --offline -- --ignored --nocapture *> audio-playback-test.log

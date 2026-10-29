@@ -1,6 +1,0 @@
-
-running 1 test
-test audio::tests::default_device_plays_and_pauses_both_loops ... ok
-
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 92 filtered out; finished in 0.48s
-

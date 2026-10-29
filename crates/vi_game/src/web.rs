@@ -90,6 +90,7 @@ pub async fn run() -> Result<()> {
     let world: WorldConfig = ron::from_str(include_str!("../../../assets/world.ron"))?;
     let mut game = Game::new(world, materials)?;
     game.install_launch_site();
+    if let Some(volume) = load_sound_volume() { game.graphics.sound_volume = volume; }
     game.graphics.render_scale = 0.75;
     game.graphics.dust = false;
     let mut renderer =
@@ -133,6 +134,22 @@ pub async fn run() -> Result<()> {
         frametimes: VecDeque::new(),
     });
     Ok(())
+}
+
+const SOUND_VOLUME_KEY: &str = "voxel-industry.sound-volume";
+
+fn load_sound_volume() -> Option<f32> {
+    let value = web_sys::window()?.local_storage().ok()??.get_item(SOUND_VOLUME_KEY).ok()??;
+    let volume: f32 = value.parse().ok()?;
+    (volume.is_finite() && (0.0..=1.0).contains(&volume)).then_some(volume)
+}
+
+fn save_sound_volume(volume: f32) {
+    if let Some(storage) = web_sys::window().and_then(|window| window.local_storage().ok().flatten()) {
+        if let Err(error) = storage.set_item(SOUND_VOLUME_KEY, &volume.to_string()) {
+            log::warn!("could not save sound volume: {error:?}");
+        }
+    }
 }
 
 fn canvas_size(canvas: &web_sys::HtmlCanvasElement) -> PhysicalSize<u32> {
@@ -277,7 +294,7 @@ impl WebApp {
         if let Some(audio) = &mut self.audio {
             let moving = playing && !self.game.player.noclip
                 && (!self.game.player.grounded || self.game.player.walk_amount > 0.03);
-            audio.update(self.focused && !self.game.paused, moving, dt);
+            audio.update(self.focused && !self.game.paused, moving, dt, self.game.graphics.sound_volume);
         }
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
@@ -333,7 +350,11 @@ impl WebApp {
                 &self.frametimes,
             );
             if self.graphics_menu_open {
+                let previous_volume = self.game.graphics.sound_volume;
                 close_graphics = graphics::draw(ctx, &mut self.game.graphics, false);
+                if self.game.graphics.sound_volume != previous_volume {
+                    save_sound_volume(self.game.graphics.sound_volume);
+                }
             }
         });
         self.egui_state

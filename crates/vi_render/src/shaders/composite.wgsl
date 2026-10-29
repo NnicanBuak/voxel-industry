@@ -20,6 +20,17 @@ fn hdr_bilinear(ip: vec2f) -> vec3f {
     return mix(mix(a, b, f.x), mix(d, e, f.x), f.y);
 }
 
+// Blend each part independently so features on the far side remain visible through the ghost.
+fn ghost_part(col: vec3f, ro: vec3f, rd: vec3f, lo: vec3f, hi: vec3f, scene_t: f32, tint: vec3f, opacity: f32) -> vec3f {
+    let hit = box_hit(ro, 1.0 / safe_dir(rd), lo, hi);
+    if (hit.x >= hit.y || hit.y <= 0.0 || hit.x >= scene_t) { return col; }
+    let point = ro + rd * max(hit.x, 0.0);
+    let edge_dist = min(point - lo, hi - point);
+    let second_edge = max(max(min(edge_dist.x, edge_dist.y), min(edge_dist.y, edge_dist.z)), min(edge_dist.x, edge_dist.z));
+    let edge = 1.0 - smoothstep(0.05, 0.5, second_edge);
+    return mix(col, tint, min(opacity + edge * 0.4, 0.72));
+}
+
 // Integrate a shallow, world-space fog volume around the moon, ending at scene depth.
 // Deterministic samples keep the volume steady while Samples refines its lighting.
 fn volumetric_fog(col: vec3f, ro: vec3f, rd: vec3f, scene_t: f32) -> vec3f {
@@ -122,25 +133,81 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
         }
     }
 
-    // Translucent oriented placement ghost: the ray is moved into the box's local frame.
+    // Placement parts are defined in the building's local voxel frame.
     if (frame.preview_center.w > 0.5) {
+        let encoded = u32(frame.preview_center.w - 1.0);
+        let kind = encoded / 2u;
+        let tint = select(vec3f(0.08, 0.48, 1.0), vec3f(1.0, 0.2, 0.15), encoded % 2u == 1u);
         let ax = frame.preview_x.xyz;
         let ay = frame.preview_y.xyz;
         let az = frame.preview_z.xyz;
-        let h = vec3f(frame.preview_x.w, frame.preview_y.w, frame.preview_z.w);
+        let overall_h = vec3f(frame.preview_x.w, frame.preview_y.w, frame.preview_z.w);
         let o = ro - frame.preview_center.xyz;
-        let lo = vec3f(dot(o, ax), dot(o, ay), dot(o, az));
+        let origin = vec3f(dot(o, ax), dot(o, ay), dot(o, az));
         let ld = vec3f(dot(rd, ax), dot(rd, ay), dot(rd, az));
-        let b = box_hit(lo, 1.0 / safe_dir(ld), -h, h);
-        if (b.x < b.y && b.y > 0.0 && b.x < scene_t) {
-            let tint = select(vec3f(1.0, 0.2, 0.15), vec3f(0.2, 1.0, 0.45), frame.preview_center.w < 1.5);
-            // Block grid in the building's own axes, plus the box edges.
-            let pe = lo + ld * max(b.x, 0.0) + h;
-            let g = abs(fract(pe * BUILDING_GRID_INV) - 0.5);
-            let grid_line = 1.0 - smoothstep(0.42, 0.48, max(max(min(g.x, g.y), min(g.y, g.z)), min(g.x, g.z)));
-            let e = min(pe, 2.0 * h - pe);
-            let edge = 1.0 - smoothstep(0.05, 0.1333333, max(max(min(e.x, e.y), min(e.y, e.z)), min(e.x, e.z)) * BUILDING_GRID_INV);
-            col = mix(col, tint, clamp(0.2 + 0.2 * grid_line + 0.5 * edge, 0.0, 0.85));
+        let b = 1.0 / BUILDING_GRID_INV;
+        if (kind == 0u) {
+            let hit = box_hit(origin, 1.0 / safe_dir(ld), -overall_h, overall_h);
+            if (hit.x < hit.y && hit.y > 0.0 && hit.x < scene_t) {
+                let point = origin + ld * max(hit.x, 0.0) + overall_h;
+                let g = abs(fract(point * BUILDING_GRID_INV) - 0.5);
+                let grid = 1.0 - smoothstep(0.42, 0.48, max(max(min(g.x, g.y), min(g.y, g.z)), min(g.x, g.z)));
+                col = ghost_part(col, origin, ld, -overall_h, overall_h, scene_t, tint, 0.2 + 0.2 * grid);
+            }
+        } else {
+          for (var i = 0u; i < 64u; i++) {
+            let item = frame.preview_parts[i];
+            if (item.w <= 0.0) { break; }
+            let lo = origin - item.xyz;
+            let h = vec3f(b * 0.5, item.w, b * 0.5);
+            let broad = box_hit(lo, 1.0 / safe_dir(ld), -h - vec3f(b), h + vec3f(b));
+            if (broad.x >= broad.y || broad.y <= 0.0 || broad.x >= scene_t) { continue; }
+        let x = min(h.x, b * 0.5);
+        let z = min(h.z, b * 0.5);
+        let bottom = -h.y;
+        if (kind == 1u) {
+            // Thin bed, one-voxel side walls and a raised forward arrow.
+            let t = b * 0.2;
+            col = ghost_part(col, lo, ld, vec3f(-h.x, bottom, -h.z), vec3f(h.x, bottom+t, h.z), scene_t, tint, 0.23);
+            col = ghost_part(col, lo, ld, vec3f(-h.x, bottom+t, -h.z), vec3f(-h.x+t, h.y, h.z), scene_t, tint, 0.16);
+            col = ghost_part(col, lo, ld, vec3f(h.x-t, bottom+t, -h.z), vec3f(h.x, h.y, h.z), scene_t, tint, 0.16);
+            col = ghost_part(col, lo, ld, vec3f(-x*0.12, bottom+t, -z*0.65), vec3f(x*0.12, bottom+t*1.12, z*0.05), scene_t, tint, 0.5);
+            col = ghost_part(col, lo, ld, vec3f(-x*0.55, bottom+t, z*0.05), vec3f(x*0.55, bottom+t*1.12, z*0.25), scene_t, tint, 0.5);
+            col = ghost_part(col, lo, ld, vec3f(-x*0.36, bottom+t, z*0.25), vec3f(x*0.36, bottom+t*1.12, z*0.45), scene_t, tint, 0.5);
+            col = ghost_part(col, lo, ld, vec3f(-x*0.17, bottom+t, z*0.45), vec3f(x*0.17, bottom+t*1.12, z*0.65), scene_t, tint, 0.5);
+        } else if (kind == 2u || kind == 3u) {
+            // Housing, downward shaft and forward outlet. Hover rigs have four top thrusters.
+            col = ghost_part(col, lo, ld, -h, h, scene_t, tint, 0.14);
+            col = ghost_part(col, lo, ld, vec3f(-x*0.25, bottom-b*0.75, -z*0.25), vec3f(x*0.25, bottom, z*0.25), scene_t, tint, 0.42);
+            col = ghost_part(col, lo, ld, vec3f(-x*0.55, bottom+b*0.08, h.z), vec3f(x*0.55, bottom+b*0.38, h.z+b*0.32), scene_t, tint, 0.48);
+            if (kind == 3u) {
+                for (var ix = -1; ix <= 1; ix += 2) {
+                    for (var iz = -1; iz <= 1; iz += 2) {
+                        let c = vec3f(f32(ix)*x*0.65, h.y, f32(iz)*z*0.65);
+                        col = ghost_part(col, lo, ld, c-vec3f(x*0.25, 0.0, z*0.25), c+vec3f(x*0.25, b*0.12, z*0.25), scene_t, tint, 0.42);
+                    }
+                }
+            }
+        } else if (kind == 4u) {
+            // The vertical chain and head outlet distinguish the elevator from a solid column.
+            let t = b * 0.1;
+            col = ghost_part(col, lo, ld, vec3f(-h.x, bottom, -h.z), vec3f(h.x, bottom+t, h.z), scene_t, tint, 0.2);
+            col = ghost_part(col, lo, ld, vec3f(-h.x, h.y-b, -h.z), h, scene_t, tint, 0.18);
+            col = ghost_part(col, lo, ld, vec3f(-t, bottom, -t), vec3f(t, h.y, t), scene_t, tint, 0.45);
+            col = ghost_part(col, lo, ld, vec3f(-x*0.55, h.y-b*0.9, h.z), vec3f(x*0.55, h.y-b*0.55, h.z+b*0.3), scene_t, tint, 0.5);
+            for (var ix = -1; ix <= 1; ix += 2) {
+                for (var iz = -1; iz <= 1; iz += 2) {
+                    let c = vec2f(f32(ix)*(h.x-t), f32(iz)*(h.z-t));
+                    col = ghost_part(col, lo, ld, vec3f(c.x-t, bottom, c.y-t), vec3f(c.x+t, h.y, c.y+t), scene_t, tint, 0.25);
+                }
+            }
+        } else {
+            // Generator body, central stripe and top emitter.
+            col = ghost_part(col, lo, ld, -h, h, scene_t, tint, 0.14);
+            col = ghost_part(col, lo, ld, vec3f(-h.x-b*0.02, bottom+b*0.4, -h.z-b*0.02), vec3f(h.x+b*0.02, bottom+b*0.56, h.z+b*0.02), scene_t, tint, 0.4);
+            col = ghost_part(col, lo, ld, vec3f(-x*0.5, h.y, -z*0.5), vec3f(x*0.5, h.y+b*0.18, z*0.5), scene_t, tint, 0.45);
+        }
+          }
         }
     }
 

@@ -18,10 +18,11 @@ struct Frame {
     world: vec4f,        // moon centre xyz, w = radius (voxels)
     resolution: vec4f,   // 2/width, 2/height, time (s), sun visibility 0..1
     highlight: vec4i,    // cell xyz, w = 1 when shown
-    preview_center: vec4f, // oriented ghost box centre, w = 0 hidden / 1 valid / 2 blocked
+    preview_center: vec4f, // oriented ghost box centre, w = 0 hidden; otherwise 1 + 2 * kind + blocked
     preview_x: vec4f,      // unit box axis xyz, half extent w (voxels)
     preview_y: vec4f,
     preview_z: vec4f,
+    preview_parts: array<vec4f, 64>,
     params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow mode (-1 off, 0 hard)
     lod_distances: vec4f, // xyz reserved, w shadow reach (world voxels)
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material

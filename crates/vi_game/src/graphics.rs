@@ -41,6 +41,8 @@ pub struct GraphicsSettings {
     /// Linear RGB scattering tint, edited with egui's linear RGB picker.
     pub fog_color: [f32; 3],
     pub player_model_visible: bool,
+    /// Master gain for all game sounds, from silence to the original level.
+    pub sound_volume: f32,
 }
 
 impl Default for GraphicsSettings {
@@ -61,6 +63,7 @@ impl Default for GraphicsSettings {
             fog_density: 0.020,
             fog_color: [0.564712, 0.715694, 0.822786],
             player_model_visible: true,
+            sound_volume: 1.0,
         }
     }
 }
@@ -80,6 +83,9 @@ impl GraphicsSettings {
         if !settings.fog_density.is_finite() || !(0.0..=1.0).contains(&settings.fog_density)
             || settings.fog_color.iter().any(|c| !c.is_finite() || !(0.0..=1.0).contains(c)) {
             bail!("fog density and RGB channels must be in 0..1");
+        }
+        if !settings.sound_volume.is_finite() || !(0.0..=1.0).contains(&settings.sound_volume) {
+            bail!("sound volume must be in 0..1");
         }
         Ok(settings)
     }
@@ -156,9 +162,9 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
         egui::ScrollArea::vertical()
             .max_height((ctx.screen_rect().height() - 40.0).max(80.0))
             .show(ui, |ui| {
-                ui.heading(if cfg!(target_arch = "wasm32") { "Graphics [Backspace]" } else { "Graphics" });
+                ui.heading(if cfg!(target_arch = "wasm32") { "Settings [Backspace]" } else { "Settings" });
                 ui.label(if cfg!(target_arch = "wasm32") {
-                    "Changes apply immediately for this session."
+                    "Changes apply immediately. Sound volume is saved in this browser."
                 } else {
                     "Changes apply immediately. Resume to save them."
                 });
@@ -167,6 +173,12 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                     .num_columns(2)
                     .spacing([20.0, 12.0])
                     .show(ui, |ui| {
+                        ui.label("Sound volume");
+                        ui.add(egui::Slider::new(&mut settings.sound_volume, 0.0..=1.0)
+                            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
+                            .custom_parser(|text| text.trim_end_matches('%').trim().parse::<f64>().ok().map(|value| value / 100.0)));
+                        ui.end_row();
+
                         // Presentation and fullscreen belong to the browser or the hosting page.
                         if !cfg!(target_arch = "wasm32") {
                             ui.label("Graphics API");
@@ -324,6 +336,17 @@ fn read_render_mode<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_volume_defaults_and_round_trips() {
+        let old: GraphicsSettings = ron::from_str("(vsync: false)").unwrap();
+        assert_eq!(old.sound_volume, 1.0);
+        for volume in [0.0, 0.35, 1.0] {
+            let settings = GraphicsSettings { sound_volume: volume, ..Default::default() };
+            let saved = ron::to_string(&settings).unwrap();
+            assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().sound_volume, volume);
+        }
+    }
 
     #[test]
     fn legacy_fog_distance_is_ignored_and_not_saved() {

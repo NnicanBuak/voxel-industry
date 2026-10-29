@@ -27,8 +27,8 @@ const HAMMER_RADIUS_SCALE: [f32; 4] = [0.55, 0.7, 0.85, 1.0];
 const HAND_DRILL_CHIP_SPEED_M_S: f32 = 2.0;
 /// One hammer blow: raise, strike, recover. The rock breaks at the impact tick, with the work
 /// of the whole cycle, so the average rate stays `HAMMER_POWER_M3`.
-const HAMMER_CYCLE_TICKS: u32 = 36;
-const HAMMER_IMPACT_TICK: u32 = 18;
+const HAMMER_CYCLE_TICKS: u32 = 54;
+const HAMMER_IMPACT_TICK: u32 = 27;
 /// One shovelful: thrust into the pile, scoop, lift. Matter is taken only during the scoop
 /// ticks (a fraction of the cycle) at a boosted rate, so the average stays the shovel's intake.
 const SHOVEL_CYCLE_TICKS: u32 = 54;
@@ -40,6 +40,8 @@ const VACUUM_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.25, spread: 0.1, reach_m: 3
 const SHOVEL_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.2, spread: 0.0, reach_m: 2.2, m3_s: 0.06, eject_m_s: 1.5, ball: 3 };
 /// Vacuum reach per level I..IV, metres; only the vacuum grows its reach with upgrades.
 const VACUUM_REACH_M: [f32; 4] = [3.0, 4.0, 5.0, 6.0];
+const VACUUM_RADIUS_M: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
+const SHOVEL_RADIUS_M: [f32; 4] = [0.2, 0.3, 0.4, 1.5];
 /// Pouring into an open rocket empties a full backpack in about this long, seconds.
 const ROCKET_UNLOAD_S: f32 = 3.0;
 /// Fixed reach of the hammer and the hand drill, metres, close to the vacuum's base reach.
@@ -319,7 +321,6 @@ pub struct Toolbelt {
     /// Latest notable event for the HUD.
     pub message: Option<String>,
     campaign: CampaignProgress,
-    base_vacuum_rate: f32,
     dynamite_energy_scale: f32,
     shovel_capacity: u32,
     /// Voxels pulled out of the world and still flying to a tool; they count on arrival only.
@@ -358,25 +359,26 @@ impl Toolbelt {
     }
 
     /// Progression is copied from the authoritative machine simulation, never from UI actions.
-    pub fn sync_campaign(&mut self, campaign: CampaignProgress, strength: [f32; 4], backpack: [u32; 4], shovel_capacity: [u32; 4], explosive_energy: [f32; 4]) {
+    pub fn sync_campaign(&mut self, campaign: CampaignProgress, _strength: [f32; 4], backpack: [u32; 4], shovel_capacity: [u32; 4], explosive_energy: [f32; 4]) {
         self.campaign = campaign;
         let tier = |level: u8| (level.clamp(1, 4) - 1) as usize;
         // Levels widen the head and drive it deeper (more work per blow); the impact stays the same.
-        self.hammer.power = (HAMMER_POWER_M3 / self.voxel_m.powi(3)) * strength[tier(self.campaign.hammer)];
+        self.hammer.power = vi_machines::progression::SHOVEL_PORTIONS[tier(self.campaign.hammer)] as f32 * 0.001 / self.voxel_m.powi(3) * SIM_HZ / HAMMER_CYCLE_TICKS as f32;
         self.sizes.hammer_radius = (HAMMER_RADIUS_M * HAMMER_RADIUS_SCALE[tier(self.campaign.hammer)] / self.voxel_m).round().max(1.0) as i32;
         if self.campaign.drill > 0 {
-            self.hand_drill.power = (HAND_DRILL_POWER_M3 / self.voxel_m.powi(3)) * strength[tier(self.campaign.drill)];
+            self.hand_drill.power = vi_machines::progression::VACUUM_RATES[tier(self.campaign.drill)] as f32 * 0.001 / self.voxel_m.powi(3);
         }
         let shovel_tier = tier(self.campaign.shovel);
-        let portion = shovel_capacity[shovel_tier] / (1 << shovel_tier);
+        let portion = vi_machines::progression::SHOVEL_PORTIONS[shovel_tier];
         self.sizes.shovel.per_tick = portion as f32 / SHOVEL_CYCLE_TICKS as f32;
-        // Grow the capture area with the volume collected per swing.
-        self.sizes.shovel.nozzle = (0.4 / self.voxel_m) * (portion as f32 / shovel_capacity[0] as f32).sqrt();
+        self.sizes.shovel.nozzle = SHOVEL_RADIUS_M[shovel_tier] / self.voxel_m;
         if self.campaign.vacuum > 0 {
-            self.sizes.vacuum.per_tick = self.base_vacuum_rate * 0.5 * (1 << tier(self.campaign.vacuum)) as f32;
-            self.sizes.vacuum.reach = VACUUM_REACH_M[tier(self.campaign.vacuum)] / self.voxel_m;
+            let vacuum_tier = tier(self.campaign.vacuum);
+            self.sizes.vacuum.per_tick = vi_machines::progression::VACUUM_RATES[vacuum_tier] as f32 * 0.001 / self.voxel_m.powi(3) / SIM_HZ;
+            self.sizes.vacuum.reach = VACUUM_REACH_M[vacuum_tier] / self.voxel_m;
+            self.sizes.vacuum.nozzle = VACUUM_RADIUS_M[vacuum_tier] / self.voxel_m;
         }
-        let vacuum_capacity = backpack[0].saturating_mul(4u32.pow(tier(self.campaign.vacuum) as u32));
+        let vacuum_capacity = vi_machines::progression::VACUUM_CAPACITIES[tier(self.campaign.vacuum)];
         self.sizes.backpack = if self.campaign.backpack > 0 {
             (vacuum_capacity as u64 * backpack[tier(self.campaign.backpack)] as u64 / backpack[0].max(1) as u64).min(u32::MAX as u64) as u32
         } else { vacuum_capacity };
@@ -452,9 +454,8 @@ impl Toolbelt {
             voxel_size_m,
             message: None,
             campaign: CampaignProgress::default(),
-            base_vacuum_rate: vacuum.per_tick,
             dynamite_energy_scale: 0.0,
-            shovel_capacity: 216,
+            shovel_capacity: 100,
             pending: Vec::new(),
             reserved: BTreeMap::new(),
             shovel_reserved: 0,
@@ -733,7 +734,7 @@ impl Toolbelt {
         {
             self.release_pending(world);
         }
-        self.update_muzzle(world, hit.as_ref(), eye, look, input.anchor);
+        self.update_muzzle(world, hit.as_ref(), eye, look, input.anchor, !input.primary && (input.secondary || input.secondary_pressed));
         if let Some(bounds) = input.remove {
             self.line_start = None;
             match machines.remove_in_obb(world, bounds) {
@@ -789,7 +790,7 @@ impl Toolbelt {
                 if self.swing.is_some_and(|t| SHOVEL_SCOOP_TICKS.contains(&t)) {
                     let tick = self.swing.unwrap() - SHOVEL_SCOOP_TICKS.start;
                     let ticks = SHOVEL_SCOOP_TICKS.len() as u32;
-                    let portion = self.shovel_capacity / (1 << (self.campaign.shovel.clamp(1, 4) - 1));
+                    let portion = vi_machines::progression::SHOVEL_PORTIONS[(self.campaign.shovel.clamp(1, 4) - 1) as usize];
                     beam.per_tick = ((tick + 1) * portion / ticks - tick * portion / ticks) as f32;
                     self.vacuum_carry = 0.0;
                     self.collect(world, beam, true);
@@ -803,7 +804,7 @@ impl Toolbelt {
                 if self.swing == Some(HAMMER_IMPACT_TICK) {
                     if let Some(hit) = hit.as_ref().filter(|hit| self.in_hammer_reach(hit)) {
                         let velocity = chip_velocity(world, hit, look, HAMMER_CHIP_SPEED_M_S);
-                        let out = self.hammer.mine(world, hit.cell, self.sizes.hammer_radius, HAMMER_CYCLE_TICKS as f32 * dt, velocity);
+                        let out = self.hammer.strike(world, hit.cell, hit.normal, self.sizes.hammer_radius, HAMMER_CYCLE_TICKS as f32 * dt, velocity);
                         if out.too_hard && out.broken == 0 {
                             self.message = Some("Too hard for the hammer: build a Drill rig".into());
                         }
@@ -842,7 +843,7 @@ impl Toolbelt {
     /// Working end of the held tool this tick: its position (voxels) and the direction to the
     /// aim point. The position follows the tool model, swing included; without a model frame
     /// (scripted ticks) the tool is taken to sit just ahead of the eye.
-    fn update_muzzle(&mut self, world: &World, hit: Option<&RayHit>, eye: Vec3, look: Vec3, anchor: Option<Basis>) {
+    fn update_muzzle(&mut self, world: &World, hit: Option<&RayHit>, eye: Vec3, look: Vec3, anchor: Option<Basis>, pouring: bool) {
         let look = look.normalize_or(Vec3::Z);
         let ahead = eye + look * self.sizes.vacuum_eject_offset;
         let position = match anchor {
@@ -851,9 +852,10 @@ impl Toolbelt {
         };
         // Crouching can sink the tool model into the ground; a mouth inside rock would stop the
         // beam at its first slice, so the tool then works from just ahead of the eye.
-        let position = if open_path(world, eye, position) {
+        let usable = |p: Vec3| open_path(world, eye, p) && (!pouring || world.get(p.floor().as_ivec3()) == AIR);
+        let position = if usable(position) {
             position
-        } else if open_path(world, eye, ahead) {
+        } else if usable(ahead) {
             ahead
         } else {
             eye
@@ -1129,7 +1131,7 @@ impl Toolbelt {
     /// inside rock are skipped and their grains stay in the tool.
     /// Aimed at an open rocket within reach, the tool pours straight into its cargo instead of
     /// blowing grains: a full load goes aboard in [`ROCKET_UNLOAD_S`]. Only what the rocket
-    /// accepts leaves the tool. Returns false when the rocket is not the target or is shut.
+    /// accepts leaves the tool. A rejected vacuum load falls back to the normal blow action.
     fn unload_into_rocket(&mut self, world: &mut World, machines: &mut MachineSystem, hit: Option<&RayHit>, beam: Beam, from_shovel: bool) -> bool {
         let Some(hit) = hit.filter(|hit| hit.distance <= beam.reach) else { return false };
         if !machines.is_rocket_cell(hit.cell) {
@@ -1144,8 +1146,11 @@ impl Toolbelt {
         let per_tick = ((capacity.max(total) as f32 / (ROCKET_UNLOAD_S * SIM_HZ)).ceil() as u32).max(1);
         let accepted = machines.load_rocket_at(world.materials(), hit.cell, material, per_tick.min(available));
         if accepted == 0 {
-            // A full receiver must not turn direct unloading into spilling onto the deck.
-            return true;
+            if from_shovel {
+                self.message = Some("Rocket cannot accept this resource now".into());
+                return true;
+            }
+            return false;
         }
         let source = if from_shovel { &mut self.shovel_load } else { &mut self.backpack };
         if let Some(count) = source.get_mut(&material) {
@@ -1453,6 +1458,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vacuum_pours_when_model_mouth_is_inside_a_pile() {
+        let mut world = moon_world(1200);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let material = world.materials().require("regolith").unwrap();
+        assert!(world.materials().is_granular(material));
+        let (eye, _) = stand(&world);
+        let mouth = (eye + Vec3::X * 12.0).floor().as_ivec3();
+        world.set(mouth, material);
+        let anchor = Basis { origin: mouth.as_vec3() + Vec3::splat(0.5), right: Vec3::ZERO, up: Vec3::ZERO, forward: Vec3::ZERO };
+        let mut tools = full_kit();
+        tools.tool = Tool::Vacuum;
+        tools.prev_tool = Tool::Vacuum;
+        tools.backpack.insert(material, 1000);
+        tools.apply(&mut world, &mut machines, None, eye, Vec3::X,
+            ToolInput { secondary_pressed: true, anchor: Some(anchor), ..Default::default() }, 1.0 / SIM_HZ);
+        let emitted = 1000 - tools.backpack_total();
+        assert!(emitted > 0, "a mouth inside loose material must fall back to open space");
+        assert_eq!(world.grain_count() as u32, emitted);
+        assert_eq!(world.get(mouth), material);
+    }
+
+    #[test]
+    fn vacuum_aimed_at_full_rocket_blows_unaccepted_resource() {
+        let mut world = moon_world(640);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let origin = world.center() + Vec3::Y * world.generator().surface_radius(Vec3::Y);
+        machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+        machines.set_quota_voxels(2);
+        let material = world.materials().require("regolith").unwrap();
+        let eye = origin + Vec3::new(0.0, 15.0, 25.0);
+        let hit = vi_world::raycast(&world, eye, -Vec3::Z, 60.0).expect("rocket must be under the crosshair");
+        assert!(machines.is_rocket_cell(hit.cell));
+        let mut tools = full_kit();
+        tools.tool = Tool::Vacuum;
+        tools.prev_tool = Tool::Vacuum;
+        tools.backpack.insert(material, 10);
+        let input = ToolInput { secondary: true, secondary_pressed: true, ..Default::default() };
+        tools.apply(&mut world, &mut machines, Some(hit), eye, -Vec3::Z, input, 1.0 / SIM_HZ);
+        assert_eq!(tools.backpack_total(), 8);
+        assert_eq!(machines.rocket().unwrap().requirements[0].loaded, 2);
+        assert_eq!(world.grain_count(), 0);
+        tools.apply(&mut world, &mut machines, Some(hit), eye, -Vec3::Z, input, 1.0 / SIM_HZ);
+        let remaining = tools.backpack_total();
+        let emitted = 8 - remaining;
+        assert!(emitted > 0, "a full rocket must let the vacuum blow the resource out");
+        assert_eq!(machines.rocket().unwrap().requirements[0].loaded, 2);
+        assert_eq!(world.grain_count() as u32, emitted, "the rejected resource must be conserved");
+    }
+
     /// Fills the cube of cells ahead of the player with `material`.
     fn pile(world: &mut World, origin: IVec3, material: MaterialId) -> Vec<IVec3> {
         let mut cells = Vec::new();
@@ -1656,11 +1711,14 @@ mod tests {
             tools.sync_campaign(CampaignProgress { shovel: tier + 1, ..Default::default() }, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
             tools.muzzle = (eye, Vec3::X);
             let origin = eye.floor().as_ivec3();
+            for x in 0..=22 { for y in -20..=20 { for z in -20..=20 {
+                world.set(origin + IVec3::new(x, y, z), AIR);
+            } } }
             for x in 3..22 { for y in -14..=14 { for z in -14..=14 {
                 world.set(origin + IVec3::new(x, y, z), material);
             } } }
             let initial = 19 * 29 * 29;
-            let portion = tools.shovel_capacity / (1 << tier);
+            let portion = vi_machines::progression::SHOVEL_PORTIONS[tier as usize];
             let ticks = SHOVEL_SCOOP_TICKS.len() as u32;
             for tick in 0..ticks {
                 let mut beam = tools.sizes.shovel;
@@ -1680,22 +1738,38 @@ mod tests {
     }
 
     #[test]
-    fn collection_levels_grow_capacity_faster_than_intake() {
+    fn collection_levels_match_requested_progression() {
         let cfg = ProgressionConfig::load_default().unwrap();
         let mut tools = Toolbelt::new();
-        let mut previous_fill_ticks = 0.0;
         for tier in 0..4 {
             let campaign = CampaignProgress { shovel: tier + 1, vacuum: tier + 1, ..Default::default() };
             tools.sync_campaign(campaign, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
-            let portion = tools.shovel_capacity / (1 << tier);
+            let portion = vi_machines::progression::SHOVEL_PORTIONS[tier as usize];
             let ticks = SHOVEL_SCOOP_TICKS.len() as u32;
             let collected: u32 = (0..ticks).map(|t| (t + 1) * portion / ticks - t * portion / ticks).sum();
-            assert_eq!(collected * (1 << tier), tools.shovel_capacity);
-            assert_eq!(collected, 216 * (1 << tier));
-            let fill_ticks = tools.backpack_capacity() as f32 / tools.sizes.vacuum.per_tick;
-            if tier > 0 { assert!((fill_ticks / previous_fill_ticks - 2.0).abs() < 0.001); }
-            previous_fill_ticks = fill_ticks;
+            assert_eq!(collected, [100, 200, 400, 800][tier as usize]);
+            assert_eq!(tools.backpack_capacity(), [3200, 6400, 12800, 25600][tier as usize]);
+            assert!((tools.sizes.vacuum.per_tick * SIM_HZ - [400.0, 800.0, 1200.0, 2400.0][tier as usize]).abs() < 0.01);
+            assert!((tools.sizes.shovel.nozzle * tools.voxel_m - SHOVEL_RADIUS_M[tier as usize]).abs() < 0.001);
+            assert!((tools.sizes.vacuum.nozzle * tools.voxel_m - VACUUM_RADIUS_M[tier as usize]).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn hammer_impact_penetrates_deeper_than_its_head_radius() {
+        let mut world = vi_world::test_util::small_world(96);
+        let cell = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
+        let rock = world.materials().require("anorthosite").unwrap();
+        for depth in 0..20 { for x in -3..=3 { for z in -3..=3 {
+            if x * x + z * z <= 9 { world.set(cell + IVec3::new(x, -depth, z), rock); }
+        } } }
+        let mut tools = Toolbelt::new();
+        let cfg = ProgressionConfig::load_default().unwrap();
+        tools.sync_campaign(CampaignProgress { hammer: 4, ..Default::default() }, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
+        let result = tools.hammer.strike(&mut world, cell, IVec3::Y, tools.sizes.hammer_radius, HAMMER_CYCLE_TICKS as f32 / SIM_HZ, Vec3::Y);
+        assert!(result.broken > 29 * 3, "the strike must extend beyond the head radius");
+        assert_eq!(world.get(cell - IVec3::Y * 3), AIR);
+        assert_eq!(world.grain_count() as u32, result.broken);
     }
 
     #[test]
@@ -1786,7 +1860,7 @@ mod tests {
         let mut tools = Toolbelt::new();
         assert_eq!(tools.tool, Tool::Shovel);
         let capacity = tools.shovel_capacity();
-        assert_eq!(capacity, 216);
+        assert_eq!(capacity, 100);
         // Hold LMB through several shovelfuls: the blade never takes more than one portion.
         for _ in 0..SHOVEL_CYCLE_TICKS * 3 {
             tools.apply(&mut world, &mut machines, None, eye, level, blow(true, false), 1.0 / SIM_HZ);

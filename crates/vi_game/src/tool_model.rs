@@ -568,7 +568,7 @@ impl ToolPalette {
         let mut rotation = basis.rotation();
         if p.spins && spin != 0.0 {
             let (s, cs) = spin.sin_cos();
-            let (ax, ay) = (BIT_AXIS[0], BIT_AXIS[1]);
+            let (ax, ay) = (BIT_AXIS[0] * COMPACT_TOOL_SCALE, BIT_AXIS[1] * COMPACT_TOOL_SCALE);
             let (dx, dy) = (c.x - ax, c.y - ay);
             c.x = ax + dx * cs - dy * s;
             c.y = ay + dx * s + dy * cs;
@@ -632,7 +632,7 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
             parts
         }
     };
-    if matches!(held.tool, Tool::Vacuum | Tool::HandDrill) {
+    if matches!(held.tool, Tool::Vacuum | Tool::HandDrill | Tool::Dynamite | Tool::Build(_)) {
         for part in &mut parts {
             for axis in 0..3 {
                 part.min[axis] *= COMPACT_TOOL_SCALE;
@@ -747,6 +747,20 @@ mod tests {
         }
         assert!(working_point(Tool::Vacuum, 4).z > working_point(Tool::Vacuum, 1).z);
         assert!(working_point(Tool::Shovel, 4).z > working_point(Tool::Shovel, 1).z);
+    }
+
+    #[test]
+    fn drill_bit_orientation_matches_its_rotation_about_the_shaft() {
+        let palette = palette();
+        let basis = Basis { origin: Vec3::ZERO, right: Vec3::X, up: Vec3::Y, forward: Vec3::NEG_Z };
+        let mut out = Vec::new();
+        let angle = std::f32::consts::FRAC_PI_2;
+        palette.append_held(&mut out, basis, HeldTool { tool: Tool::HandDrill, fill: 0.0, working: true, time: angle / BIT_RATE, swing: None, visual_swing: None, level: 1, payload: None });
+        let i = drill_parts(1).iter().position(|p| p.spins).unwrap();
+        let rotation = Quat::from_array(out[i].rotation);
+        let tilted = basis.pitched(HELD_PITCH);
+        assert!((rotation * Vec3::X - tilted.up).length() < 1e-4);
+        assert!((rotation * Vec3::Z + tilted.forward).length() < 1e-4);
     }
 
     #[test]

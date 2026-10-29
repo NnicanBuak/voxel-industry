@@ -15,7 +15,7 @@ use crate::progression::{CampaignProgress, ProgressionConfig};
 
 mod rocket;
 
-pub use rocket::{QuotaRequirement, RocketPhase, RocketStatus, FLIGHT_S, PAD_RADIUS_M, ROCKET_HALF_M, ROCKET_HEIGHT_M};
+pub use rocket::{QuotaRequirement, RocketPhase, RocketStatus, FLIGHT_S, PAD_RADIUS_M, PLANET_PROJECTOR_LOCAL, ROCKET_HALF_M, ROCKET_HEIGHT_M};
 
 /// Edge of one building block, metres. Every building is one such block (an elevator is a
 /// column of them) in its own grid, independent of the planet's voxel grid.
@@ -49,8 +49,7 @@ const DRILL_LAYERS_PER_TICK: usize = 16;
 const AUGER_LIFT_SPEED: f32 = 3.0;
 /// Auger turns per second while it lifts.
 const AUGER_TURNS_PER_S: f32 = 1.5;
-/// Casing wall band at the edge of the bore, voxels. Tilted off the lattice, a one-voxel wall
-/// leaks sand diagonally (see [`BELT_WALL_VOXELS`]).
+/// Casing wall band at the edge of the bore, voxels.
 const CASING_WALL_VOXELS: f32 = 1.5;
 /// Spacing of the drawn auger blades and casing rings, metres.
 const AUGER_BLADE_PITCH_M: f32 = 0.125;
@@ -78,10 +77,8 @@ const BUCKET_M3: f32 = 0.05;
 const CAGE_EDGE_M: f32 = 0.03;
 /// Side walls end at the top of the reserved building block; the bed is at its bottom.
 const BELT_WALL_HEIGHT_M: f32 = BLOCK_M - BELT_HEIGHT_M;
-/// Wall thickness, voxels. Belts stand at any angle to the voxel lattice, and a slab rasterized
-/// by voxel centres blocks every lattice step (up to √3 voxels across the slab) only from two
-/// voxels up; one voxel thick, tilted walls leak sand diagonally.
-const BELT_WALL_VOXELS: f32 = 2.0;
+/// Physical side-wall thickness, in voxels.
+const BELT_WALL_VOXELS: f32 = 1.0;
 /// Simulation rate the machines are ticked at, Hz.
 const TICK_HZ: f32 = 30.0;
 /// How far outside a block face a voxel centre may lie and still count as the block's, voxels.
@@ -1109,7 +1106,7 @@ impl MachineSystem {
         if kind == MachineKind::Conveyor {
             let half = BLOCK_M * 0.5;
             parts.push(Visual { obb: x.obb(Vec3::new(-half, 0.0, -half), Vec3::new(half, BELT_HEIGHT_M, half)), material: self.palette.frame, block: 0.0 });
-            parts.push(Visual { obb: x.obb(Vec3::new(-half + 0.04, BELT_HEIGHT_M, -half), Vec3::new(half - 0.04, BELT_HEIGHT_M + 0.001, half)), material: self.palette.belt, block: 0.0 });
+            parts.push(Visual { obb: x.obb(Vec3::new(-half + self.rates.voxel_m, BELT_HEIGHT_M, -half), Vec3::new(half - self.rates.voxel_m, BELT_HEIGHT_M + 0.001, half)), material: self.palette.belt, block: 0.0 });
         }
         parts
     }
@@ -2283,7 +2280,18 @@ impl MachineSystem {
             // NOTE: a block that overlaps an earlier building is simply left out.
             let _ = self.place_as(world, Placement::new(MachineKind::Block, at, rotation), true);
         }
+        self.place_as(world, Placement::new(MachineKind::Block, x.to_world(rocket::PLANET_PROJECTOR_LOCAL), rotation), true)?;
         self.place(world, placement)
+    }
+
+    /// Adds the projector to an older launch-site save if its position is still free.
+    pub fn ensure_planet_projector(&mut self, world: &mut World) {
+        let Some((origin, rotation)) = self.rocket_placement() else { return };
+        let at = origin + rotation * rocket::PLANET_PROJECTOR_LOCAL / self.rates.voxel_m;
+        let cell = (at + rotation * Vec3::Y * (BLOCK_M * 0.5 / self.rates.voxel_m)).floor().as_ivec3();
+        if self.describe(world, cell).is_none() {
+            let _ = self.place_as(world, Placement::new(MachineKind::Block, at, rotation), true);
+        }
     }
 
     /// Mass held inside machines (drill buffers, elevator buckets, rockets on the pad), one
@@ -2547,7 +2555,11 @@ impl MachineSystem {
                             };
                             // Where the bottom grain itself can go: an empty cell, or one its own
                             // column is about to leave.
-                            let open = |cell: IVec3| world.get(cell) == AIR || layer_of(cell).is_some();
+                            let clear_step = |from, to| vi_world::clear_diagonal_step(from, to, |cell| {
+                                let material = world.get(cell);
+                                material != AIR && !granular(material)
+                            });
+                            let open = |cell: IVec3| (world.get(cell) == AIR || layer_of(cell).is_some()) && clear_step(base, cell);
                             let step = moves[i as usize];
                             let mut target = None;
                             let mut walled = false;
@@ -2575,7 +2587,7 @@ impl MachineSystem {
                             let mut riding = column.len();
                             while let Some(k) = (0..riding).find(|&k| {
                                 let to = column[k].0 + shift;
-                                world.get(to) != AIR && !layer_of(to).is_some_and(|j| j < riding)
+                                (world.get(to) != AIR && !layer_of(to).is_some_and(|j| j < riding)) || !clear_step(column[k].0, to)
                             }) {
                                 riding = k;
                             }

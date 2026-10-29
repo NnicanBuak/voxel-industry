@@ -5,6 +5,9 @@ use vi_core::{MaterialId, MaterialRegistry};
 
 use crate::machines::MachineKind;
 
+pub const SHOVEL_PORTIONS: [u32; 4] = [100, 200, 400, 800];
+pub const VACUUM_CAPACITIES: [u32; 4] = [3200, 6400, 12800, 25600];
+pub const VACUUM_RATES: [u32; 4] = [400, 800, 1200, 2400];
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ProgressionConfig {
@@ -355,19 +358,18 @@ impl CampaignProgress {
     pub fn card_info(&self, reward: Reward, earlier_selected: &[usize], cfg: &ProgressionConfig) -> CardInfo {
         let level = self.target_level(reward, earlier_selected);
         let tier = level.map_or(0, |l| (l.clamp(1, 4) - 1) as usize);
-        let power = (cfg.tool_strength[tier] * 100.0).round();
         let first = level == Some(1);
         let description = match reward {
-            Reward::Shovel => format!("Holds {} units of one resource; collects up to {} per swing ({} swings to fill).", cfg.shovel_capacity_voxels[tier], cfg.shovel_capacity_voxels[tier] / (1 << tier), 1 << tier),
-            Reward::Hammer => format!("A wider head and deeper strikes ({power}% digging power). The impact itself stays gentle."),
-            Reward::Vacuum if first => format!("New tool. Holds {} units of one resource. Empty it before collecting another; a backpack enables mixed storage.", cfg.backpack_capacity_voxels[0]),
-            Reward::Vacuum => format!("Suction x{}, capacity x{}; full storage takes {} times longer to fill than level I.", 1 << tier, 4u32.pow(tier as u32), 1 << tier),
-            Reward::Drill if first => format!("New tool. Grinds rock continuously at {power}% power."),
-            Reward::Drill => format!("Faster bit: grinds rock at {power}% power."),
+            Reward::Shovel => format!("Holds {} units; collects up to {} per swing, or {:.0} voxels per second without unloading.", cfg.shovel_capacity_voxels[tier], SHOVEL_PORTIONS[tier], SHOVEL_PORTIONS[tier] as f32 / 1.8),
+            Reward::Hammer => format!("A wider head and deeper strikes: up to {} voxels per blow, or {:.0} per second at hardness 1.", SHOVEL_PORTIONS[tier], SHOVEL_PORTIONS[tier] as f32 / 1.8),
+            Reward::Vacuum if first => format!("New tool. Collects up to {} voxels per second and holds {} units of one resource; a backpack enables mixed storage.", VACUUM_RATES[0], VACUUM_CAPACITIES[0]),
+            Reward::Vacuum => format!("Collects up to {} voxels per second; holds {} units per resource before backpack upgrades.", VACUUM_RATES[tier], VACUUM_CAPACITIES[tier]),
+            Reward::Drill if first => format!("New tool. Grinds up to {} voxels per second at hardness 1.", VACUUM_RATES[tier]),
+            Reward::Drill => format!("Faster bit: grinds up to {} voxels per second at hardness 1.", VACUUM_RATES[tier]),
             Reward::Backpack => format!("Stores different resources; Alt + wheel selects which to pour. Capacity per resource: {:.2}x the vacuum capacity.", cfg.backpack_capacity_voxels[tier] as f32 / cfg.backpack_capacity_voxels[0].max(1) as f32),
             Reward::Dynamite if first => format!("New tool. Throw a charge that shatters rock after its fuse."),
             Reward::Dynamite => format!("A bigger bundle: blast energy x{}.", cfg.dynamite_energy[tier]),
-            Reward::Jetpack if first => format!("New gear. Hold Shift in the air to fly; {:.0} s of thrust before it overloads, then 15 s to cool.", cfg.jetpack[tier].fill_s),
+            Reward::Jetpack if first => format!("New gear. Hold Space in the air to fly; {:.0} s of thrust before it overloads, then 15 s to cool.", cfg.jetpack[tier].fill_s),
             Reward::Jetpack => format!("{:.1} s of thrust before overload, stronger lift (15 s to cool).", cfg.jetpack[tier].fill_s),
             Reward::Building(kind) => {
                 let price = cfg.building_price(kind).unwrap_or(0.0);
@@ -628,10 +630,10 @@ mod tests {
         p.offers = vec![Reward::Shovel, Reward::Shovel];
         let first = p.card_info(Reward::Shovel, &[], &cfg);
         assert_eq!(first.title, "Shovel II");
-        assert!(first.description.contains("864") && first.description.contains("432"), "{}", first.description);
+        assert!(first.description.contains("400") && first.description.contains("200"), "{}", first.description);
         let second = p.card_info(Reward::Shovel, &[0], &cfg);
         assert_eq!(second.title, "Shovel III");
-        assert!(second.description.contains("3456") && second.description.contains("864"));
+        assert!(second.description.contains("800") && second.description.contains("400"));
         let building = p.card_info(Reward::Building(MachineKind::Conveyor), &[], &cfg);
         assert_eq!(building.level, None);
         assert!(building.description.contains("50"));
@@ -641,7 +643,7 @@ mod tests {
     fn the_config_holds_every_level_table() {
         let cfg = ProgressionConfig::load_default().unwrap();
         assert_eq!(cfg.tool_strength, [0.25, 0.40, 0.63, 1.0]);
-        assert_eq!(cfg.shovel_capacity_voxels, [216, 864, 3456, 13824]);
+        assert_eq!(cfg.shovel_capacity_voxels, [100, 400, 800, 1600]);
         assert_eq!(cfg.backpack_capacity_voxels, [25_000, 40_000, 63_000, 100_000]);
         assert_eq!(cfg.dynamite_energy, [1.0, 2.0, 4.0, 8.0]);
         assert_eq!(cfg.jetpack.map(|l| l.fill_s), [2.0, 3.0, 4.5, 6.0]);

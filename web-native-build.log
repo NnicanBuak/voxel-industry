@@ -1,6 +1,0 @@
-    Blocking waiting for file lock on build directory
-warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-14udli4ugxo0u\s-hnltv0pi46-0lpmsxu-working`
-
-warning: `vi_core` (lib) generated 1 warning
-   Compiling vi_game v0.1.0 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
-    Finished `dev` profile [optimized + debuginfo] target(s) in 22.77s

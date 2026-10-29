@@ -4,3 +4,8 @@
 /assets/graphics.user.ron
 __pycache__/
 /assets/saves/
+
+# Локальные результаты проверок в корне проекта
+/*.log
+/*.png
+/*-commands.txt

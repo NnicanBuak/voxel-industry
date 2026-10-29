@@ -1,5 +1,0 @@
-# PowerShell from repository root
-$env:TEMP = Join-Path (Get-Location) 'target/tool-test-tmp'
-$env:TMP = $env:TEMP
-cargo test -p vi_game > smooth-hands-tests.log 2>&1
-cargo build > smooth-hands-build.log 2>&1

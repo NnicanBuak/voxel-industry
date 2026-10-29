@@ -49,16 +49,17 @@ impl SuitAudio {
         Ok(Self { breathing, movement, movement_gain: 0.0, _stream: stream })
     }
 
-    pub fn update(&mut self, active: bool, moving: bool, dt: f32) {
+    pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32) {
         if !active {
             self.pause();
             return;
         }
+        self.breathing.set_volume(0.45 * volume.clamp(0.0, 1.0));
         self.breathing.play();
         // Fade between walking and standing without restarting the recording every frame.
         let target = if moving { 0.65 } else { 0.0 };
         self.movement_gain += (target - self.movement_gain) * (1.0 - (-dt.max(0.0) / 0.08).exp());
-        self.movement.set_volume(self.movement_gain);
+        self.movement.set_volume(self.movement_gain * volume.clamp(0.0, 1.0));
         if moving || self.movement_gain > 0.001 {
             self.movement.play();
         } else {
@@ -83,16 +84,16 @@ mod tests {
     fn default_device_plays_and_pauses_both_loops() {
         let mut audio = SuitAudio::open().unwrap();
         assert!(audio.breathing.is_paused() && audio.movement.is_paused());
-        audio.update(true, false, 0.1);
+        audio.update(true, false, 0.1, 1.0);
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!audio.breathing.is_paused() && audio.movement.is_paused());
-        audio.update(true, true, 0.1);
+        audio.update(true, true, 0.1, 1.0);
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!audio.breathing.empty() && !audio.movement.empty());
         assert!(!audio.movement.is_paused() && audio.movement.volume() > 0.0);
-        audio.update(false, true, 0.1);
+        audio.update(false, true, 0.1, 1.0);
         assert!(audio.breathing.is_paused() && audio.movement.is_paused());
-        audio.update(true, false, 0.1);
+        audio.update(true, false, 0.1, 1.0);
         assert!(!audio.breathing.is_paused() && audio.movement.is_paused());
     }
 

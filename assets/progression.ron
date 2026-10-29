@@ -1,6 +1,6 @@
 (
     tool_strength: (0.25, 0.40, 0.63, 1.0),
-    shovel_capacity_voxels: (216, 864, 3456, 13824),
+    shovel_capacity_voxels: (100, 400, 800, 1600),
     backpack_capacity_voxels: (25000, 40000, 63000, 100000),
     dynamite_energy: (1.0, 2.0, 4.0, 8.0),
     // Jetpack levels I-IV: seconds of thrust before the overload gauge fills, lift (m/s^2) and

@@ -6,7 +6,7 @@ use vi_core::config::WorldConfig;
 use vi_core::{FootPressure, MaterialRegistry};
 use vi_machines::{basis_rotation, MachineBudget, MachineSystem};
 use vi_physics::{Jetpack, Player, PlayerConfig, PlayerInput};
-use vi_render::{Camera, GraphicsBackend, ObjectInstance, PreviewBox, SceneParams};
+use vi_render::{Camera, GraphicsBackend, ObjectInstance, PreviewBox, PreviewKind, SceneParams};
 use vi_sim::{GranularSim, SimBudget};
 use vi_world::{raycast, raycast_where, RayHit, World};
 
@@ -882,6 +882,8 @@ impl Game {
                 half_extents: bounds.half_extents,
                 rotation: bounds.rotation,
                 valid: false,
+                kind: PreviewKind::Block,
+                parts: [[0.0; 4]; 64],
             });
         }
         let spec = self.tools.build_line(
@@ -892,11 +894,29 @@ impl Game {
             self.player.view_dir(&self.world),
         )?;
         let obb = self.machines.line_bounds(&spec);
+        let placements = self.machines.line_placements(&spec);
+        let rotation = if spec.kind == vi_machines::MachineKind::Block { obb.rotation } else { placements.first().map_or(obb.rotation, |p| p.rotation) };
+        let mut parts = [[0.0; 4]; 64];
+        if spec.kind != vi_machines::MachineKind::Block {
+            for (slot, placement) in parts.iter_mut().zip(&placements) {
+                let bounds = self.machines.bounds(placement);
+                *slot = (rotation.inverse() * (bounds.center - obb.center)).extend(bounds.half_extents.y).to_array();
+            }
+        }
         Some(PreviewBox {
             center: obb.center,
             half_extents: obb.half_extents,
-            rotation: obb.rotation,
+            rotation,
+            parts,
             valid: self.machines.check_line_quick(&self.world, &spec).is_ok(),
+            kind: match spec.kind {
+                vi_machines::MachineKind::Block | vi_machines::MachineKind::Rocket => PreviewKind::Block,
+                vi_machines::MachineKind::Conveyor => PreviewKind::Conveyor,
+                vi_machines::MachineKind::Drill => PreviewKind::Drill,
+                vi_machines::MachineKind::FlyingDrill => PreviewKind::HoverDrill,
+                vi_machines::MachineKind::Elevator => PreviewKind::Elevator,
+                vi_machines::MachineKind::GravityGenerator => PreviewKind::Generator,
+            },
         })
     }
 

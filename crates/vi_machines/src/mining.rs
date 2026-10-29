@@ -72,6 +72,46 @@ impl Miner {
         Self { power, max_hardness, work: 0.0 }
     }
 
+    /// Strike along the hit normal, widening only with the head and penetrating deeper with work.
+    pub fn strike(&mut self, world: &mut World, target: IVec3, normal: IVec3, radius: i32, dt: f32, velocity_m_s: Vec3) -> MineOutcome {
+        let mut outcome = MineOutcome::default();
+        let axis = if normal.x != 0 { 0 } else if normal.y != 0 { 1 } else { 2 };
+        let direction = if normal[axis] == 0 { 1 } else { -normal[axis].signum() };
+        let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+        let mut disk = Vec::new();
+        for x in -radius..=radius { for y in -radius..=radius {
+            if x * x + y * y <= radius * radius { disk.push((x * x + y * y, x, y)); }
+        } }
+        disk.sort_by_key(|p| p.0);
+        let mut blocked = vec![false; disk.len()];
+        self.work += self.power * dt;
+        let depth = ((self.work / disk.len().max(1) as f32).ceil() as i32 + 1).clamp(1, 1000);
+        let mut found = false;
+        for layer in 0..depth {
+            for (index, &(_, x, y)) in disk.iter().enumerate() {
+                if blocked[index] { continue; }
+                let mut offset = IVec3::ZERO;
+                offset[axis] = direction * layer;
+                offset[a] = x;
+                offset[b] = y;
+                let p = target + offset;
+                let material = world.materials().get(world.get(p));
+                if material.state != MaterialState::Solid { continue; }
+                if material.hardness > self.max_hardness { outcome.too_hard = true; blocked[index] = true; continue; }
+                found = true;
+                let hardness = material.hardness.max(0.05);
+                if self.work < hardness { blocked[index] = true; continue; }
+                if fracture_with_impulse(world, p, velocity_m_s) {
+                    self.work -= hardness;
+                    outcome.broken += 1;
+                }
+            }
+        }
+        if !found { self.work = 0.0; }
+        self.work = self.work.min(self.power.max(self.max_hardness));
+        outcome
+    }
+
     /// Spends `dt` seconds of work on solid voxels within `radius` of `target`, nearest first.
     /// Every broken voxel becomes physical debris with the supplied chip velocity in m/s.
     pub fn mine(&mut self, world: &mut World, target: IVec3, radius: i32, dt: f32, velocity_m_s: Vec3) -> MineOutcome {

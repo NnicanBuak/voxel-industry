@@ -393,7 +393,7 @@ fn conveyor_base_and_treads_stay_inside_the_building_at_every_angle() {
                     assert!(lo.y >= -epsilon && hi.y <= BLOCK_M + epsilon, "part below or above the block: {lo}..{hi}");
                     assert!(lo.z >= -half - epsilon && hi.z <= half + epsilon, "end overhang: {lo}..{hi}");
                     if visual.material == belt || visual.material == panel {
-                        let inner = half - 2.0 * voxel_m();
+                        let inner = half - voxel_m();
                         assert!(lo.x >= -inner - epsilon && hi.x <= inner + epsilon, "tread outside the walls");
                     }
                 }
@@ -434,7 +434,7 @@ fn conveyor_is_a_cage_of_eight_edges_with_orange_side_walls() {
         let size = v.obb.half_extents * 2.0 * voxel_m();
         match size.to_array().iter().filter(|&&e| e < 0.05).count() {
             2 | 3 => edges += 1,
-            _ if size.x <= 2.0 * voxel_m() + 1e-3 => walls += 1,
+            _ if size.x <= voxel_m() + 1e-3 => walls += 1,
             _ => panic!("unexpected part over the belt: {:?}", v.obb),
         }
     }
@@ -1027,6 +1027,14 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     let origin = ground_point(&world, IVec3::ZERO);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
 
+    let projector = (origin + PLANET_PROJECTOR_LOCAL / vi_core::units::WORLD_VOXEL_SIZE_M
+        + Vec3::Y * vox(BLOCK_M * 0.5)).floor().as_ivec3();
+    assert_eq!(world.get(projector), hull);
+    assert!(!machines.remove_at(&mut world, projector), "the projector must be indestructible");
+    let count = machines.count();
+    machines.ensure_planet_projector(&mut world);
+    assert_eq!(machines.count(), count, "restoring a save must not duplicate the projector");
+
     // The deck of building blocks survives a blast and cannot be demolished, nor can the rocket.
     let pad_cell = (origin + Vec3::new(vox(3.95), -vox(0.1), 0.0)).floor().as_ivec3();
     assert_eq!(world.get(pad_cell), hull);
@@ -1335,7 +1343,7 @@ struct BeltRun {
 /// Belts on the sphere stand tilted and turned against the voxel lattice. Lays a heap of
 /// `layers` voxel layers over the first two blocks of a six-block belt row into a rocket, runs
 /// belts and sand for `ticks` and counts where the sand ended up.
-fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32) -> BeltRun {
+fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32, wall: f32) -> BeltRun {
     let mut world = small_world(640);
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let mut machines = system(&world);
@@ -1350,7 +1358,7 @@ fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32) -
 
     let to_world = |local_m: Vec3| surface + rotation * (local_m / voxel_m());
     let to_local = |world: Vec3| rotation.inverse() * (world - surface) * voxel_m();
-    let (half, wall) = (BLOCK_M * 0.5, 2.0 * voxel_m());
+    let half = BLOCK_M * 0.5;
     // A loading stop closes only the rear. Otherwise startup settling can spill a
     // waiting pile through that open end, which is unrelated to side-wall leakage.
     let frame = world.materials().require("machine_frame").unwrap();
@@ -1419,7 +1427,7 @@ fn belts_off_the_lattice_keep_sand_inside_their_walls_and_deliver_it() {
     for direction in [Vec3::new(0.30, 1.0, 0.17), Vec3::new(-0.45, 1.0, 0.25)] {
         for yaw in [0.0, 15.0, 30.0, 45.0, 60.0, 120.0, 200.0] {
             for layers in [4] {
-                let run = tilted_belt_run(layers, 900, direction, yaw);
+                let run = tilted_belt_run(layers, 900, direction, yaw, 2.0 * voxel_m());
                 if run.on_belt != 0 || run.elsewhere != 0 || run.in_rocket as usize != run.loaded {
                     failures.push(format!(
                         "tilt {direction}, yaw {yaw}, {layers} layers: loaded {}, on belt {}, elsewhere {}, rocket {}",
@@ -1432,6 +1440,15 @@ fn belts_off_the_lattice_keep_sand_inside_their_walls_and_deliver_it() {
     assert!(failures.is_empty(), "belts that lost or held back sand:
 {}", failures.join("
 "));
+}
+
+#[test]
+fn full_width_tilted_belt_keeps_material_inside() {
+    for yaw in [0.0, 30.0, 45.0, 120.0] {
+        let run = tilted_belt_run(4, 900, Vec3::new(0.30, 1.0, 0.17), yaw, voxel_m());
+        assert_eq!(run.elsewhere, 0, "material escaped the belt at {yaw} degrees");
+        assert_eq!(run.loaded, run.on_belt + run.in_rocket as usize, "material was lost at {yaw} degrees");
+    }
 }
 
 #[test]

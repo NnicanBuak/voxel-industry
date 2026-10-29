@@ -795,7 +795,7 @@ impl App {
             let moving = !self.graphics_menu_open && !self.worldgen.open && !menu_open
                 && !self.game.player.noclip
                 && (!self.game.player.grounded || self.game.player.walk_amount > 0.03);
-            audio.update(active, moving, dt);
+            audio.update(active, moving, dt, self.game.graphics.sound_volume);
         }
 
         let Some(gfx) = &mut self.gfx else { return };

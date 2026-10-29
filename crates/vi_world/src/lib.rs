@@ -16,6 +16,47 @@ pub use generator::Generator;
 pub use raycast::{raycast, raycast_where, RayHit};
 pub use world::{BrickView, GenStats, World, FACE_NEIGHBORS};
 
+/// Whether a neighbour step has a face-connected route around solid cells.
+/// Granular cells can be traversed geometrically; occupancy of the destination is checked separately.
+pub fn clear_diagonal_step(from: glam::IVec3, to: glam::IVec3, mut solid: impl FnMut(glam::IVec3) -> bool) -> bool {
+    let delta = to - from;
+    let axes = [glam::IVec3::new(delta.x, 0, 0), glam::IVec3::new(0, delta.y, 0), glam::IVec3::new(0, 0, delta.z)];
+    let count = axes.iter().filter(|v| **v != glam::IVec3::ZERO).count();
+    if count <= 1 { return true; }
+    for &first in &axes {
+        if first == glam::IVec3::ZERO || solid(from + first) { continue; }
+        if count == 2 { return true; }
+        for &second in &axes {
+            if second != glam::IVec3::ZERO && second != first && !solid(from + first + second) { return true; }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod diagonal_step_tests {
+    use super::clear_diagonal_step;
+    use glam::IVec3;
+
+    #[test]
+    fn diagonal_corner_blocks_grains_but_a_clear_side_allows_them() {
+        let from = IVec3::ZERO;
+        let to = IVec3::new(1, -1, 0);
+        let solids = [IVec3::X, IVec3::NEG_Y];
+        assert!(!clear_diagonal_step(from, to, |cell| solids.contains(&cell)));
+        assert!(clear_diagonal_step(from, to, |cell| cell == IVec3::NEG_Y));
+        assert!(clear_diagonal_step(from, IVec3::NEG_Y, |_| true));
+    }
+
+    #[test]
+    fn three_axis_step_requires_a_complete_face_connected_route() {
+        let to = IVec3::ONE;
+        let solids = [IVec3::X + IVec3::Y, IVec3::Y + IVec3::Z, IVec3::Z + IVec3::X];
+        assert!(!clear_diagonal_step(IVec3::ZERO, to, |cell| solids.contains(&cell)));
+        assert!(clear_diagonal_step(IVec3::ZERO, to, |cell| cell == solids[0]));
+    }
+}
+
 /// Helpers for tests in this and downstream crates.
 pub mod test_util {
     use std::path::PathBuf;

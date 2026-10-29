@@ -889,7 +889,7 @@ impl ChunkCtx<'_> {
         let below = self.read(chunk, down);
         // NOTE: no density swapping between granular materials. Grains don't stratify like
         // fluids, and swapping made mined rubble sink through the regolith blanket.
-        if below == AIR {
+        if below == AIR && self.clear_step(chunk, p, down) {
             if self.may_move(p, flow) {
                 self.apply(chunk, p, down, m, AIR);
             }
@@ -914,13 +914,20 @@ impl ChunkCtx<'_> {
                 continue;
             }
             let target = p + offset;
-            if self.read(chunk, target) == AIR {
+            if self.read(chunk, target) == AIR && self.clear_step(chunk, p, target) {
                 if self.may_move(p, flow) {
                     self.apply(chunk, p, target, m, AIR);
                 }
                 return;
             }
         }
+    }
+
+    fn clear_step(&self, chunk: &Chunk, from: IVec3, to: IVec3) -> bool {
+        vi_world::clear_diagonal_step(from, to, |cell| {
+            let m = self.read(chunk, cell);
+            m != AIR && !self.sim.props.granular[m as usize]
+        })
     }
 
     /// In weak gravity a grain that could move only does so with probability `flow`; its brick

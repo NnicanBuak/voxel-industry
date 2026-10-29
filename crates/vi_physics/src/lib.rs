@@ -411,10 +411,10 @@ impl Player {
         };
         v_h += (wish - v_h) * (control * dt).min(1.0);
         let mut v_up = v_up - self.vox(local_g) * dt;
-        // Jetpack: Shift held in the air thrusts upwards while the gauge fills; at 100% it cuts
+        // Jetpack: Space held in the air thrusts upwards while the gauge fills; at 100% it cuts
         // out and the gauge needs JET_COOL_S to fall back to zero.
         let jet = self.jetpack;
-        self.jetting = jet.is_some() && input.sprint && !self.grounded && !self.jet_locked && !self.crouching;
+        self.jetting = jet.is_some() && input.jump && !self.grounded && !self.jet_locked && !self.crouching;
         if let (true, Some(jet)) = (self.jetting, jet) {
             self.jet_heat = (self.jet_heat + dt / jet.fill_s.max(0.1)).min(1.0);
             if self.jet_heat >= 1.0 {
@@ -1084,10 +1084,10 @@ mod tests {
     fn the_jetpack_lifts_in_the_air_fills_a_gauge_and_cools_in_fifteen_seconds() {
         let world = moon_world(640);
         let mut player = grounded_player(&world);
-        // Without a jetpack Shift in the air does nothing.
+        // Without a jetpack Space in the air does nothing.
         player.update(&world, &PlayerInput { jump: true, ..Default::default() }, 1.0 / 60.0);
         for _ in 0..30 {
-            player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, 1.0 / 60.0);
+            player.update(&world, &PlayerInput { jump: true, ..Default::default() }, 1.0 / 60.0);
             assert!(!player.jetting() && player.jet_heat() == 0.0, "thrust without a jetpack");
         }
         let mut player = grounded_player(&world);
@@ -1098,12 +1098,14 @@ mod tests {
         // On the ground Shift only sprints: no thrust and no heat.
         player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
         assert!(!player.jetting() && player.jet_heat() == 0.0);
-        // Jump, then hold Shift in the air.
+        // Jump, then hold Space in the air.
         player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+        player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
+        assert!(!player.jetting() && player.jet_heat() == 0.0, "Shift must not activate the jetpack in the air");
         let mut peak = 0.0f32;
         let mut locked_at = None;
         for tick in 0..(10.0 / dt) as usize {
-            player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
+            player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
             peak = peak.max((player.feet - stand).dot(up) / vi_core::units::VOXELS_PER_METRE);
             if locked_at.is_none() && player.jet_locked() {
                 locked_at = Some(tick as f32 * dt);
@@ -1116,7 +1118,7 @@ mod tests {
         assert!(player.jet_locked() || player.grounded);
         let mut cooled = 0.0;
         while player.jet_heat() > 0.0 && cooled < 20.0 {
-            player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
+            player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
             assert!(!player.jetting(), "thrust while overloaded");
             cooled += dt;
         }

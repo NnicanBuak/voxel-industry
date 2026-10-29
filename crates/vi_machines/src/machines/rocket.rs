@@ -29,6 +29,8 @@ const DECK_HALF_BLOCKS: i32 = 8;
 const DECK_CHAMFER_BLOCKS: i32 = 14;
 /// Half the side of the launch deck, metres: from the rocket's axis to the deck edge.
 pub const PAD_RADIUS_M: f32 = (DECK_HALF_BLOCKS as f32 + 0.5) * BLOCK_M;
+/// Position of the planet display's fixed projector in the rocket frame, metres.
+pub const PLANET_PROJECTOR_LOCAL: Vec3 = Vec3::new(4.0 * BLOCK_M, 0.0, 4.0 * BLOCK_M);
 /// Lift-off to touchdown, seconds.
 pub const FLIGHT_S: f32 = 60.0;
 
@@ -664,6 +666,7 @@ pub(super) fn pad_markings(x: Xform, pal: &Palette, out: &mut Vec<Visual>) {
         let center = turn * Vec3::new(0.0, 0.007, r);
         out.push(Visual { obb: turned(x, center, Vec3::new(half_len, 0.005, RING_WIDTH_M * 0.5), turn), material: pal.light, block: 0.0 });
     }
+    out.push(Visual { obb: x.obb(PLANET_PROJECTOR_LOCAL + Vec3::new(-0.18, BLOCK_M, -0.18), PLANET_PROJECTOR_LOCAL + Vec3::new(0.18, BLOCK_M + 0.02, 0.18)), material: pal.glow, block: 0.0 });
 }
 
 /// Level crater around the pad, in world voxels. Distances along the floor are arcs on the
