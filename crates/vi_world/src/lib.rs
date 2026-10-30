@@ -200,9 +200,9 @@ mod tests {
 
     #[test]
     fn empty_space_skipping_keeps_remote_buildings_pickable() {
-        let mut world = small_world(96);
+        let mut world = small_world(384);
         let hull = world.materials().require("machine_hull").unwrap();
-        let p = world.center().as_ivec3() + IVec3::Y * 280;
+        let p = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
         world.set(p, hull);
         let origin = p.as_vec3() + Vec3::splat(0.5) + Vec3::Y * 400.0;
         let hit = raycast(&world, origin, Vec3::NEG_Y, 500.0).expect("remote voxel");
