@@ -21,7 +21,7 @@ pub use rocket::{QuotaRequirement, RocketPhase, RocketStatus, FLIGHT_S, PAD_RADI
 /// column of them) in its own grid, independent of the planet's voxel grid.
 pub const BLOCK_M: f32 = vi_core::units::BUILDING_BLOCK_SIZE_M;
 /// Default elevator lift height, metres.
-pub const ELEVATOR_HEIGHT_M: f32 = 4.0;
+pub const ELEVATOR_HEIGHT_M: f32 = ELEVATOR_MIN_BLOCKS as f32 * BLOCK_M;
 /// Most blocks one dragged line builds.
 pub const MAX_LINE_BLOCKS: usize = 64;
 /// Most blocks along either side of a dragged platform of [`MachineKind::Block`].
@@ -62,9 +62,6 @@ const ELEVATOR_SPEED: f32 = 0.3;
 const OUTPUT_LAYER_M: f32 = 0.15;
 /// Height above a belt block's top over which the belt still carries a resting pile, metres.
 const BELT_CARRY_M: f32 = BLOCK_M;
-/// Voxel layers over the bed searched for grains resting on it; covers belts tilted against
-/// gravity, whose bed is a staircase in the lattice.
-const BELT_BASE_VOXELS: f32 = 3.0;
 /// Thickness of the skirt along an elevator's sides its buckets scoop from, metres.
 const ELEVATOR_SKIRT_M: f32 = 0.1;
 /// Fewest blocks in an elevator: boot, shaft and head.
@@ -870,7 +867,7 @@ struct Rates {
     bucket_capacity: u32,
     /// Chain travel per tick, metres.
     chain_step_m: f32,
-    /// Tallest column a belt carries, voxels: the block over the bed and the pile above it.
+    /// Maximum free-standing pile carried above the belt, in voxels.
     belt_column: usize,
 }
 
@@ -1018,6 +1015,26 @@ impl MachineSystem {
         (drill.min(1.0), conveyor.min(1.0))
     }
 
+    /// Closest audible source of each machine family, for directional sound captions.
+    pub fn vibration_origins(&self, listener: Vec3) -> [Option<Vec3>; 2] {
+        let mut origins = [None; 2];
+        let mut distances = [f32::INFINITY; 2];
+        for machine in &self.machines {
+            let family = match machine.state {
+                State::Drill { turning: true, .. } => 0,
+                State::Conveyor { .. } | State::Elevator { stalled: false, .. } => 1,
+                _ => continue,
+            };
+            let origin = machine.placement.origin;
+            let distance = origin.distance_squared(listener);
+            if distance < distances[family] {
+                distances[family] = distance;
+                origins[family] = Some(origin);
+            }
+        }
+        origins
+    }
+
     pub fn count(&self) -> usize {
         self.machines.len()
     }
@@ -1046,10 +1063,14 @@ impl MachineSystem {
         }
     }
 
-    /// Replaces every machine with a saved [`Self::save_state`]. The world is not written:
-    /// its saved voxels already hold the hulls. The generator revision moves forward, so the
-    /// moon picks up the restored gravity generators.
-    pub fn restore_state(&mut self, save: MachinesSave) {
+    /// Replaces saved machines and their transport volumes. Saved world voxels already
+    /// hold the hulls. Advance the generator revision to refresh gravity sources.
+    pub fn restore_state(&mut self, world: &mut World, save: MachinesSave) {
+        for machine in &self.machines {
+            if let Function::Conveyor { zone, .. } = machine.function.as_ref() {
+                world.remove_transport_cells(&zone.cells);
+            }
+        }
         self.machines = save.machines.into_iter().map(|m| {
             let layout = self.layout(&m.placement);
             Machine {
@@ -1064,6 +1085,11 @@ impl MachineSystem {
                 paid_cost: m.paid_cost,
             }
         }).collect();
+        for machine in &self.machines {
+            if let Function::Conveyor { zone, .. } = machine.function.as_ref() {
+                world.add_transport_cells(&zone.cells);
+            }
+        }
         let mut occupied = Occupancy::default();
         for (brick, owners) in save.occupancy {
             let owners = match owners {
@@ -1331,9 +1357,9 @@ impl MachineSystem {
                 (Function::Drill { bore, port: CellSet::new(port.clone()), front: slot_centre(0.0) }, port)
             }
             MachineKind::Conveyor => {
-                // Only cells just over the bed: the grain resting on the bed carries the column of
-                // matter stacked on it along gravity (see `advance`).
-                let zone = x.cells(Vec3::new(-h, BELT_HEIGHT_M, -h), Vec3::new(h, BELT_HEIGHT_M + BELT_BASE_VOXELS * v, h), &hull, |l| -l.z);
+                // Every layer rides along local +Z, independently of contact with the bed
+                // or the direction of gravity. Process the front first to free the next cells.
+                let zone = x.cells(Vec3::new(-h, BELT_HEIGHT_M, -h), Vec3::new(h, BLOCK_M + BELT_CARRY_M, h), &hull, |l| -l.z);
                 let forward = (p.rotation * Vec3::Z).normalize();
                 let right = p.rotation * Vec3::X;
                 let up = p.rotation * Vec3::Y;
@@ -1657,6 +1683,9 @@ impl MachineSystem {
         if placement.kind == MachineKind::GravityGenerator {
             self.generator_revision += 1;
         }
+        if let Function::Conveyor { zone, .. } = &layout.function {
+            world.add_transport_cells(&zone.cells);
+        }
         self.machines.push(Machine {
             id,
             placement,
@@ -1861,6 +1890,9 @@ impl MachineSystem {
             return false;
         }
         let machine = self.machines.remove(index);
+        if let Function::Conveyor { zone, .. } = machine.function.as_ref() {
+            world.remove_transport_cells(&zone.cells);
+        }
         self.credits += machine.paid_cost;
         if machine.placement.kind == MachineKind::GravityGenerator {
             self.generator_revision += 1;
@@ -2401,6 +2433,7 @@ impl MachineSystem {
         let mut scratch = Vec::new();
         let mut column: Vec<(IVec3, MaterialId)> = Vec::new();
         let mut belt_moves = BeltMoves::default();
+        let mut moved_belt_cells = HashSet::new();
         let materials = world.materials().clone();
         let granular = |m: MaterialId| materials.is_granular(m);
         // Elevators facing a rig or another elevator's head take its output straight into
@@ -2544,21 +2577,25 @@ impl MachineSystem {
                     let down = Course::new(-gravity_up);
                     let tall = (rates.belt_column as f32 * gravity_up[up.major].abs()).ceil() as usize;
                     while *progress >= 1.0 {
+                        moved_belt_cells.clear();
                         *progress -= 1.0;
                         zone.matching(world, granular, &mut scratch);
                         for &i in &scratch {
                             let base = zone.cells[i as usize];
-                            // The belt grips the bottom grain of each column; grains above it ride
-                            // along with it. On a staircase bed that grain may rest on a
-                            // diagonal step rather than straight on the bed.
-                            if !granular(world.get(base)) || granular(world.get(base + down.step(base))) {
+                            // Grip every column that starts in the carried volume, including
+                            // suspended cargo. Keep connected piles moving together. A column
+                            // already carried this step must not advance a second time.
+                            let below = base + down.step(base);
+                            if moved_belt_cells.contains(&base) || !granular(world.get(base))
+                                || (granular(world.get(below)) && world.is_transport_cell(below))
+                            {
                                 continue;
                             }
                             column.clear();
                             let mut c = base;
-                            while column.len() < tall {
+                            while column.len() < tall || world.is_transport_cell(c) {
                                 let material = world.get(c);
-                                if !granular(material) {
+                                if moved_belt_cells.contains(&c) || !granular(material) {
                                     break;
                                 }
                                 column.push((c, material));
@@ -2609,20 +2646,19 @@ impl MachineSystem {
                             }) {
                                 riding = k;
                             }
-                            // The pile rides rigidly with the belt, so the simulation is left
-                            // asleep: woken, a resting heap would slump at every step though
-                            // nothing changed under it. Only grains that really lost support
-                            // are woken.
+                            // Quiet writes preserve piles beyond the volume; inside it, the
+                            // granular simulation explicitly yields cargo to the conveyor.
                             for &(c, _) in &column[..riding] {
                                 world.set_quiet(c, AIR);
                             }
                             for &(c, m) in &column[..riding] {
                                 world.set_quiet(c + shift, m);
                                 belt_moves.record(c, c + shift, m);
-                            }
-                            // Carried off the belt's end or edge onto nothing.
-                            if riding > 0 && world.get(target + down.step(target)) == AIR {
-                                world.wake_around(target);
+                                moved_belt_cells.insert(c + shift);
+                                // Every discharged layer resumes falling, including tall piles.
+                                if !world.is_transport_cell(c + shift) {
+                                    world.wake_around(c + shift);
+                                }
                             }
                             // Left behind without the layers under it: a snagged top, or the
                             // part of a pile taller than the belt carries.

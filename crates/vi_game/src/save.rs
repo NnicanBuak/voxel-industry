@@ -514,7 +514,7 @@ impl Game {
         self.world.import_edits(state.edits);
         self.world.import_grains(&state.grains);
         self.world.body_mut().restore_state(&state.body);
-        self.machines.restore_state(state.machines);
+        self.machines.restore_state(&mut self.world, state.machines);
         self.machines.ensure_planet_projector(&mut self.world);
         self.machines.set_campaign(state.campaign.into());
         let progression = self.machines.progression().clone();

@@ -72,7 +72,7 @@ fn count_in_box(world: &World, lo: IVec3, hi: IVec3, pred: impl Fn(vi_core::Mate
 /// footprint; returns how many voxels were placed.
 fn load_belt(world: &mut World, origin: Vec3, material: vi_core::MaterialId) -> usize {
     let mut placed = 0;
-    let r = vox(BLOCK_M * 0.5) as i32 - 2;
+    let r = (vox(BLOCK_M * 0.5) as i32 - 1).max(1);
     let y = (origin.y + vox(BELT_HEIGHT_M) + 0.5).floor() as i32;
     for z in -r..r {
         for x in -r..r {
@@ -220,7 +220,7 @@ fn rotated_demolition_keeps_all_six_face_neighbours() {
     for rotation in [Quat::IDENTITY, Quat::from_rotation_y(0.43) * Quat::from_rotation_z(0.2)] {
         let mut world = small_world(96);
         let mut machines = system(&world);
-        let origin = world.center() + Vec3::new(100.37, 230.23, -80.91);
+        let origin = world.center() + Vec3::new(40.37, 130.23, -40.91);
         let block = vox(BLOCK_M);
         let neighbours = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
         machines.place(&mut world, Placement::new(MachineKind::Block, origin, rotation)).unwrap();
@@ -242,7 +242,7 @@ fn rotated_demolition_keeps_all_six_face_neighbours() {
 fn aimed_block_identifies_the_selected_elevator_level() {
     let mut world = small_world(96);
     let mut machines = system(&world);
-    let origin = world.center() + Vec3::Y * 200.0;
+    let origin = world.center() + Vec3::Y * 140.0;
     let rotation = Quat::from_rotation_y(0.43) * Quat::from_rotation_z(0.2);
     let mut placement = Placement::new(MachineKind::Elevator, origin, rotation);
     placement.length_m = BLOCK_M * 5.0;
@@ -371,8 +371,8 @@ fn conveyor_bed_has_one_voxel_of_collision_and_a_flush_visible_base() {
     machines.place(&mut world, placement).unwrap();
     let hull = world.materials().require("machine_hull").unwrap();
     let c = origin.as_ivec3();
-    for z in -4..4 {
-        for x in -2..2 {
+    for z in -2..2 {
+        for x in -1..1 {
             let bed = c + IVec3::new(x, 0, z);
             assert_eq!(world.get(bed), hull, "the collision raster must be invisible");
             assert_eq!(world.get(bed - IVec3::Y), AIR, "unexpected pedestal");
@@ -473,7 +473,7 @@ fn belt_walls_open_where_belts_join_and_on_demand() {
     machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 2));
     let corner = origin + Vec3::Z * 2.0 * b;
     machines.place_line(&mut world, &row(MachineKind::Conveyor, corner, Quat::IDENTITY, IVec3::X, 2));
-    let wall_cell = |at: Vec3, x: f32| (at + Vec3::new(x * (b * 0.5 - 1.0), vox(BELT_HEIGHT_M) + 3.0, 0.0)).floor().as_ivec3();
+    let wall_cell = |at: Vec3, x: f32| (at + Vec3::new(x * (b * 0.5 - 0.5), vox(BELT_HEIGHT_M) + 2.0, 0.0)).floor().as_ivec3();
     let corner_center = (corner + Vec3::Y * vox(BELT_HEIGHT_M) * 0.5).floor().as_ivec3();
     let status = machines.describe(&world, corner_center).unwrap();
     assert!(status.contains("open") && status.contains("wall"), "corner walls: {status}");
@@ -501,11 +501,10 @@ fn belt_row_carries_voxels_into_a_rocket() {
     machines.place(&mut world, rocket_after(origin + Vec3::Z * vox(6.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
 
     let loaded = load_belt(&mut world, origin, regolith);
-    assert!(loaded >= 16, "loaded {loaded}");
-    // A belt steps a cell every other tick; each step glides over both.
-    machines.tick(&mut world);
-    machines.tick(&mut world);
-    assert!(world.flights().iter().any(|f| f.duration == 2), "belt moves are animated over the step interval");
+    assert_eq!(loaded, 4, "loaded {loaded}");
+    // At 0.75 m/s, a 0.1 m voxel travels one cell every four ticks.
+    for _ in 0..4 { machines.tick(&mut world); }
+    assert!(world.flights().iter().any(|f| f.duration == 4), "belt moves are animated over the step interval");
     for _ in 0..240 {
         machines.tick(&mut world);
     }
@@ -528,7 +527,7 @@ fn forty_eight_belt_lines_deliver_their_full_load_without_loss() {
         loaded += load_belt(&mut world, origin, sand);
     }
     assert_eq!(machines.count(), 48 * 7);
-    assert!(loaded >= 48 * 16);
+    assert_eq!(loaded, 48 * 4);
     // Four seconds at the unchanged belt speed suffice for all six-block rows.
     for _ in 0..120 {
         machines.tick(&mut world);
@@ -1531,8 +1530,8 @@ fn belt_carries_the_whole_pile_resting_on_it() {
     for y in 0..tall {
         world.set(base + IVec3::Y * y, sand);
     }
-    // The belt steps a cell every other tick: two steps.
-    for _ in 0..4 {
+    // At 0.75 m/s, each voxel takes four ticks to travel 0.1 m.
+    for _ in 0..8 {
         machines.tick(&mut world);
     }
     // Every layer rode along by the same two cells: the column moved whole, nothing dropped.
@@ -1561,6 +1560,8 @@ fn belt_carries_a_gravity_aligned_pile_on_a_tilted_bed() {
         while world.get(base) != AIR {
             base += up;
         }
+        let reach = IVec3::splat(20);
+        let background = count_in_box(&world, base - reach, base + reach, |m| m == sand || m == rubble);
         let tall = 6;
         let material = |layer| if layer % 2 == 0 { sand } else { rubble };
         for layer in 0..tall {
@@ -1569,7 +1570,7 @@ fn belt_carries_a_gravity_aligned_pile_on_a_tilted_bed() {
             assert_eq!(world.get(cell + IVec3::Z), AIR, "gravity {up}, layer {layer}: fixture destination intersects the cage");
             world.set(cell, material(layer));
         }
-        for _ in 0..2 {
+        for _ in 0..4 {
             machines.tick(&mut world);
         }
         for layer in 0..tall {
@@ -1577,8 +1578,7 @@ fn belt_carries_a_gravity_aligned_pile_on_a_tilted_bed() {
             assert_eq!(world.get(cell), AIR, "gravity {up}, layer {layer} stayed behind");
             assert_eq!(world.get(cell + IVec3::Z), material(layer), "gravity {up}, layer {layer} separated from the pile");
         }
-        let reach = IVec3::splat(20);
-        assert_eq!(count_in_box(&world, base - reach, base + reach, |m| m == sand || m == rubble), tall as usize);
+        assert_eq!(count_in_box(&world, base - reach, base + reach, |m| m == sand || m == rubble), background + tall as usize);
     }
 }
 
@@ -1623,6 +1623,7 @@ fn a_snag_at_the_top_does_not_stop_the_belt_underneath() {
 
 #[test]
 fn elevators_are_at_least_three_blocks_tall() {
+    assert_eq!(MachineKind::Elevator.default_length_m(), ELEVATOR_MIN_BLOCKS as f32 * BLOCK_M);
     let world = small_world(640);
     let machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO);
@@ -1679,7 +1680,8 @@ fn a_settled_pile_rides_the_belt_whole_with_sand_physics_running() {
     let layers = 6;
     for y in 0..layers {
         for z in 10..18 {
-            for x in -3..=3 {
+            // Keep the fixture inside the current 0.5 m belt footprint.
+            for x in -1..=1 {
                 world.set(base + IVec3::new(x, y, z), sand);
             }
         }
@@ -1880,7 +1882,7 @@ fn demolishing_returns_what_was_paid_and_free_objects_return_nothing() {
     let mut world = small_world(640);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
-    let paid_cell = origin + Vec3::new(vox(0.25), vox(0.25), vox(0.25));
+    let paid_cell = origin + Vec3::Y * vox(BLOCK_M * 0.5);
     machines.place_paid(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).unwrap();
     assert_eq!(machines.credits, 90.0);
     assert!(machines.remove_at(&mut world, paid_cell.floor().as_ivec3()));
@@ -1889,7 +1891,7 @@ fn demolishing_returns_what_was_paid_and_free_objects_return_nothing() {
     let free_origin = origin + Vec3::X * vox(5.0);
     machines.place(&mut world, Placement::new(MachineKind::Block, free_origin, Quat::IDENTITY)).unwrap();
     assert_eq!(machines.credits, 100.0);
-    assert!(machines.remove_at(&mut world, (free_origin + Vec3::splat(vox(0.25))).floor().as_ivec3()));
+    assert!(machines.remove_at(&mut world, (free_origin + Vec3::Y * vox(BLOCK_M * 0.5)).floor().as_ivec3()));
     assert_eq!(machines.credits, 100.0, "a free object paid out on removal");
 }
 
@@ -1902,4 +1904,72 @@ fn the_launch_site_gives_no_money_and_cannot_be_removed() {
     let pad_cell = (origin + Vec3::new(vox(3.95), -vox(0.1), 0.0)).floor().as_ivec3();
     assert!(!machines.remove_at(&mut world, pad_cell));
     assert_eq!(machines.credits, 100.0);
+}
+
+#[test]
+fn conveyor_full_volume_rides_at_every_inclination_with_gravity_running() {
+    for (pitch, roll) in [(0.0_f32, 0.0_f32), (45.0, 0.0), (-45.0, 0.0), (90.0, 0.0), (-90.0, 0.0), (0.0, 90.0), (0.0, 180.0), (37.0, 53.0)] {
+        let mut world = small_world(640);
+        let sand = world.materials().require("anorthosite_sand").unwrap();
+        let mut machines = system(&world);
+        let origin = ground_point(&world, IVec3::ZERO).floor() + Vec3::new(0.5, 40.5, 0.5);
+        let rotation = Quat::from_rotation_x(pitch.to_radians()) * Quat::from_rotation_z(roll.to_radians());
+        machines.place(&mut world, Placement::new(MachineKind::Conveyor, origin, rotation)).unwrap();
+        let forward = rotation * Vec3::Z;
+        let local = |cell: IVec3| rotation.inverse() * (cell.as_vec3() + Vec3::splat(0.5) - origin) * voxel_m();
+        let center = origin.floor().as_ivec3();
+        let mut sources = Vec::new();
+        for z in -12..=12 {
+            for y in -12..=12 {
+                for x in -12..=12 {
+                    let cell = center + IVec3::new(x, y, z);
+                    let l = local(cell);
+                    if l.x.abs() < 0.14 && l.z.abs() < 0.06 && l.y > 0.16 && l.y < 0.85
+                        && world.get(cell) == AIR && world.is_transport_cell(cell) {
+                        sources.push(cell);
+                    }
+                }
+            }
+        }
+        assert!(sources.len() >= 6, "pitch {pitch}, roll {roll}: insufficient cargo");
+        for &cell in &sources { world.set(cell, sand); }
+        // Loading a save must rebuild the volume and avoid duplicate registrations.
+        let saved = machines.save_state();
+        machines.restore_state(&mut world, saved);
+        let mut sim = vi_sim::GranularSim::new(&world);
+        // Unsupported upper cargo must stay in the volume between belt steps.
+        for _ in 0..8 { sim.step(&mut world); }
+        for &cell in &sources {
+            assert_eq!(world.get(cell), sand, "pitch {pitch}, roll {roll}: cargo fell at {cell}");
+        }
+        let before: f32 = sources.iter().map(|c| c.as_vec3().dot(forward)).sum::<f32>() / sources.len() as f32;
+        for _ in 0..4 {
+            machines.tick(&mut world);
+            sim.step(&mut world);
+        }
+        let mut count = 0;
+        let mut sum = 0.0;
+        let mut cargo = Vec::new();
+        for z in -15..=15 {
+            for y in -15..=15 {
+                for x in -15..=15 {
+                    let cell = center + IVec3::new(x, y, z);
+                    if world.get(cell) == sand {
+                        count += 1;
+                        cargo.push(cell);
+                        sum += cell.as_vec3().dot(forward);
+                        assert!(world.is_transport_cell(cell), "cargo escaped the volume");
+                    }
+                }
+            }
+        }
+        assert_eq!(count, sources.len(), "pitch {pitch}, roll {roll}: material lost or duplicated");
+        assert!(sum / count as f32 - before > 0.6, "pitch {pitch}, roll {roll}: upper cargo did not advance");
+        assert!(world.simulation_snapshot().is_transport_cell(sources[0]));
+        let owned = (origin + rotation * Vec3::Y * 0.5).floor().as_ivec3();
+        assert!(machines.remove_at(&mut world, owned));
+        assert!(!world.is_transport_cell(sources[0]), "removed conveyor still holds cargo");
+        for _ in 0..30 { sim.step(&mut world); }
+        assert!(cargo.iter().any(|&cell| world.get(cell) != sand), "released cargo never resumed falling");
+    }
 }
