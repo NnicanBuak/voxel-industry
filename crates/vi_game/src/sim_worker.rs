@@ -50,6 +50,7 @@ pub struct TickRequest {
     pub foot_shapes: [OrientedBox; 2],
     pub foot_pressure: FootPressure,
     pub paused: bool,
+    pub day_night_cycle: bool,
     /// Fraction of the moon's mass to ship off (debug key).
     pub ship_fraction: Option<f64>,
     /// Launch the rocket now (debug key).
@@ -197,6 +198,7 @@ impl SimWorker {
                             request.focus,
                             &mut generator_revision,
                             1.0 / SIM_HZ,
+                            request.day_night_cycle,
                         );
                     }
                     let progression = machines.progression().clone();
@@ -325,6 +327,7 @@ mod tests {
             ],
             foot_pressure: FootPressure::default(),
             paused,
+            day_night_cycle: true,
             ship_fraction: None,
             send_rocket: false,
             grant_progression: false,
@@ -346,6 +349,30 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn celestial_cycle_freezes_and_resumes_on_the_worker() {
+        let world = small_world(96);
+        let focus = world.center();
+        let sim = GranularSim::new(&world);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let mut worker = SimWorker::new(world.simulation_snapshot(), sim, machines,
+            Toolbelt::new(), MeteorSystem::quiet(), 0).unwrap();
+        worker.submit(request(focus, false)).unwrap();
+        let moving = finish(&mut worker).body;
+        assert!(moving.spin().time() > 0.0);
+        let mut frozen = request(focus, false);
+        frozen.day_night_cycle = false;
+        worker.submit(frozen).unwrap();
+        let stopped = finish(&mut worker).body;
+        assert_eq!(stopped.spin().time(), moving.spin().time());
+        assert_eq!(stopped.spin().orientation(), moving.spin().orientation());
+        assert_eq!(stopped.sky_directions(), moving.sky_directions());
+        worker.submit(request(focus, false)).unwrap();
+        let resumed = finish(&mut worker).body;
+        assert!(resumed.spin().time() > stopped.spin().time());
+        assert_ne!(resumed.spin().orientation(), stopped.spin().orientation());
     }
 
     #[test]

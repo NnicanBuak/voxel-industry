@@ -18,6 +18,7 @@ pub(crate) fn step_body(
     position: Vec3,
     generator_revision: &mut u64,
     dt: f32,
+    day_night_cycle: bool,
 ) {
     if *generator_revision != machines.generator_revision() {
         *generator_revision = machines.generator_revision();
@@ -30,7 +31,11 @@ pub(crate) fn step_body(
         world.body_mut().set_generators(new);
     }
     refresh_cargo(world, machines, tools, position);
-    world.body_mut().tick(dt);
+    if day_night_cycle {
+        world.body_mut().tick(dt);
+    } else {
+        world.body_mut().refresh();
+    }
 }
 
 /// Mass held outside the voxel grid still belongs to the moon: machine buffers, a rocket on

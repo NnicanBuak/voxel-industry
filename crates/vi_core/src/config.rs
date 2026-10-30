@@ -54,7 +54,7 @@ impl Default for PhysicsConfig {
         Self {
             surface_gravity: 1.62,
             orbit_period_s: 2_360_591.0,
-            time_scale: 1.0,
+            time_scale: 1000.0,
             flow_gravity_fraction: 0.3,
             float_gravity_fraction: 0.01,
         }

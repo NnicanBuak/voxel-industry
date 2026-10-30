@@ -1397,8 +1397,10 @@ fn earth_color(rd: vec3f, sun: vec3f) -> vec4f {
     }
     let z = sqrt(1.0 - r2);
     let n = normalize(x * ex + y * ey - z * e);
-    // Fixed tilt so continents don't line up with world axes.
-    let q = vec3f(n.x * 0.8 + n.z * 0.6, n.y, n.z * 0.8 - n.x * 0.6);
+    // Earth rotates independently while the celestial clock runs.
+    let cs = frame.earth_x.w;
+    let sn = frame.earth_y.w;
+    let q = vec3f(n.x * cs + n.z * sn, n.y, n.z * cs - n.x * sn);
     let land_n = fbm3(q * 2.2 + vec3f(3.1, 1.7, 8.4), 5);
     let cloud_n = fbm3(q * 4.5 + vec3f(11.0, 5.0, 2.0), 5);
     var col = vec3f(0.02, 0.09, 0.32);

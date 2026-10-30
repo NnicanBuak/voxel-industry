@@ -559,6 +559,7 @@ impl Game {
                         self.player.pending_foot_pressure()
                     },
                     paused: self.paused,
+                    day_night_cycle: self.graphics.day_night_cycle,
                     ship_fraction: self.debug_ship_pending.take(),
                     send_rocket: std::mem::take(&mut self.debug_send_rocket),
                     grant_progression: std::mem::take(&mut self.debug_grant_progression_pending),
@@ -756,6 +757,7 @@ impl Game {
                 self.player.feet,
                 &mut self.generator_revision,
                 dt,
+                self.graphics.day_night_cycle,
             );
         }
         let progression = self.machines.progression().clone();
@@ -1231,6 +1233,7 @@ impl Game {
             sun_visibility: self.sun_visibility(camera.position),
             earth_dir: sky.earth_dir,
             earth_radius: sky.earth_radius,
+            earth_rotation: (self.world.body().spin().time() * std::f64::consts::TAU / 86_400.0).rem_euclid(std::f64::consts::TAU) as f32,
             highlight: if build || dig_area || self.remove_zone.is_some() {
                 None
             } else {

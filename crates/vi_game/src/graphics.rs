@@ -40,6 +40,8 @@ pub struct GraphicsSettings {
     pub fog_density: f32,
     /// Linear RGB scattering tint, edited with egui's linear RGB picker.
     pub fog_color: [f32; 3],
+    /// Advance the lunar orbit, lunar spin and Earth rotation.
+    pub day_night_cycle: bool,
     pub player_model_visible: bool,
     /// Master gain for all game sounds, from silence to the original level.
     pub sound_volume: f32,
@@ -62,6 +64,7 @@ impl Default for GraphicsSettings {
             dust: true,
             fog_density: 0.020,
             fog_color: [0.564712, 0.715694, 0.822786],
+            day_night_cycle: true,
             player_model_visible: true,
             sound_volume: 1.0,
         }
@@ -169,6 +172,11 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                     .num_columns(2)
                     .spacing([20.0, 12.0])
                     .show(ui, |ui| {
+                        ui.label("Day / night cycle");
+                        ui.checkbox(&mut settings.day_night_cycle, "Enable")
+                            .on_hover_text("Pause or resume the Moon and Earth at their current positions.");
+                        ui.end_row();
+
                         ui.label("Sound volume");
                         ui.add(egui::Slider::new(&mut settings.sound_volume, 0.0..=1.0)
                             .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
@@ -367,6 +375,15 @@ mod tests {
         let saved = ron::to_string(&soft).unwrap();
         assert!(!saved.contains("Soft"));
         assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), soft);
+    }
+
+    #[test]
+    fn celestial_cycle_defaults_on_and_is_saved() {
+        let old: GraphicsSettings = ron::from_str("(vsync: false)").unwrap();
+        assert!(old.day_night_cycle);
+        let settings = GraphicsSettings { day_night_cycle: false, ..Default::default() };
+        let saved = ron::to_string(&settings).unwrap();
+        assert!(!ron::from_str::<GraphicsSettings>(&saved).unwrap().day_night_cycle);
     }
 
     #[test]

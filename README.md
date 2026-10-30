@@ -200,6 +200,8 @@ terrain without filling empty space. Captures can override density with `--fog-d
 | Alt+F3 | cycle active sim chunks, triangle wireframe, ray traversal cost, normal view (independent of F3) |
 | F11 | toggle borderless fullscreen |
 
+The Settings menu has a **Day / night cycle** switch, enabled by default. Turning it off freezes the Moon’s orbit and rotation, the Sun’s apparent movement, and Earth’s rotation at their current positions; turning it on resumes them. The default celestial clock runs at 1000× real time (configurable in the world generator). Existing world settings retain their chosen clock speed.
+
 ## Gameplay loop
 
 The player starts on the launch deck beside a cargo rocket 6.8 m tall.

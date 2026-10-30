@@ -60,7 +60,7 @@
         // Tidally locked at the start: one spin per orbit (27.3 days).
         orbit_period_s: 2360591.0,
         // 1 = real time. Raise it to watch Earth and the sun drift when the spin changes.
-        time_scale: 1.0,
+        time_scale: 1000.0,
         // Rubble settles at full speed above this fraction of the original gravity, slower
         // below it, and hangs in place under the float fraction.
         flow_gravity_fraction: 0.3,
