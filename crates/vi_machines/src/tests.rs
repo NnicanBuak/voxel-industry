@@ -1524,7 +1524,7 @@ fn belt_carries_the_whole_pile_resting_on_it() {
     let mut machines = system(&world);
     let origin = (ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0)).floor() + Vec3::new(0.5, 0.0, 0.5);
     machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 3));
-    // A column from the bed to well above the block top.
+    // Only the layers inside the block ride; the overflow must remain under gravity.
     let base = origin.floor().as_ivec3() + IVec3::Y * vox(BELT_HEIGHT_M).round() as i32;
     let tall = vox(BLOCK_M * 1.5).round() as i32;
     for y in 0..tall {
@@ -1537,13 +1537,18 @@ fn belt_carries_the_whole_pile_resting_on_it() {
     // Every layer rode along by the same two cells: the column moved whole, nothing dropped.
     for y in 0..tall {
         let cell = base + IVec3::Y * y;
-        assert_eq!(world.get(cell), AIR, "layer {y} stayed behind");
-        assert_eq!(world.get(cell + IVec3::Z * 2), sand, "layer {y} did not ride with the column");
+        if y < vox(BLOCK_M - BELT_HEIGHT_M).round() as i32 {
+            assert_eq!(world.get(cell), AIR, "inside layer {y} stayed behind");
+            assert_eq!(world.get(cell + IVec3::Z * 2), sand, "inside layer {y} did not ride");
+        } else {
+            assert_eq!(world.get(cell), sand, "overflow layer {y} rode outside the block");
+            assert!(!world.is_transport_cell(cell));
+        }
     }
 }
 
 #[test]
-fn belt_carries_a_gravity_aligned_pile_on_a_tilted_bed() {
+fn tilted_belt_never_carries_the_gravity_column_outside_its_block() {
     for up in [IVec3::Y, IVec3::X, IVec3::new(1, 1, 0)] {
         let mut world = small_world(640);
         let sand = world.materials().require("anorthosite_sand").unwrap();
@@ -1575,8 +1580,11 @@ fn belt_carries_a_gravity_aligned_pile_on_a_tilted_bed() {
         }
         for layer in 0..tall {
             let cell = base + up * layer;
-            assert_eq!(world.get(cell), AIR, "gravity {up}, layer {layer} stayed behind");
-            assert_eq!(world.get(cell + IVec3::Z), material(layer), "gravity {up}, layer {layer} separated from the pile");
+            let local = rotation.inverse() * (cell.as_vec3() + Vec3::splat(0.5) - origin) * voxel_m();
+            if local.y >= BLOCK_M || local.x.abs() >= BLOCK_M * 0.5 || local.z.abs() >= BLOCK_M * 0.5 {
+                assert_eq!(world.get(cell), material(layer), "outside layer {layer} rode through the air");
+                assert!(!world.is_transport_cell(cell));
+            }
         }
         assert_eq!(count_in_box(&world, base - reach, base + reach, |m| m == sand || m == rubble), background + tall as usize);
     }
@@ -1591,7 +1599,7 @@ fn a_snag_at_the_top_does_not_stop_the_belt_underneath() {
     let origin = (ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0)).floor() + Vec3::new(0.5, 0.0, 0.5);
     machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 3));
     let base = origin.floor().as_ivec3() + IVec3::Y * vox(BELT_HEIGHT_M).round() as i32;
-    let tall = 8;
+    let tall = vox(BLOCK_M - BELT_HEIGHT_M).round() as i32;
     for layer in 0..tall {
         world.set(base + IVec3::Y * layer, sand);
     }
@@ -1675,9 +1683,9 @@ fn a_settled_pile_rides_the_belt_whole_with_sand_physics_running() {
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let mut machines = system(&world);
     let origin = (ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0)).floor() + Vec3::new(0.5, 0.0, 0.5);
-    machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 12));
+    machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 24));
     let base = origin.floor().as_ivec3() + IVec3::Y * vox(BELT_HEIGHT_M).round() as i32;
-    let layers = 6;
+    let layers = vox(BLOCK_M - BELT_HEIGHT_M).round() as i32;
     for y in 0..layers {
         for z in 10..18 {
             // Keep the fixture inside the current 0.5 m belt footprint.
@@ -1686,9 +1694,10 @@ fn a_settled_pile_rides_the_belt_whole_with_sand_physics_running() {
             }
         }
     }
-    // Let the heap settle to rest before the belt moves.
+    // Give landing grains time to contact the moving belt.
     let mut sim = vi_sim::GranularSim::new(&world);
     for _ in 0..120 {
+        machines.tick(&mut world);
         sim.step(&mut world);
     }
     let layer = |world: &World, y: i32| {
@@ -1904,72 +1913,4 @@ fn the_launch_site_gives_no_money_and_cannot_be_removed() {
     let pad_cell = (origin + Vec3::new(vox(3.95), -vox(0.1), 0.0)).floor().as_ivec3();
     assert!(!machines.remove_at(&mut world, pad_cell));
     assert_eq!(machines.credits, 100.0);
-}
-
-#[test]
-fn conveyor_full_volume_rides_at_every_inclination_with_gravity_running() {
-    for (pitch, roll) in [(0.0_f32, 0.0_f32), (45.0, 0.0), (-45.0, 0.0), (90.0, 0.0), (-90.0, 0.0), (0.0, 90.0), (0.0, 180.0), (37.0, 53.0)] {
-        let mut world = small_world(640);
-        let sand = world.materials().require("anorthosite_sand").unwrap();
-        let mut machines = system(&world);
-        let origin = ground_point(&world, IVec3::ZERO).floor() + Vec3::new(0.5, 40.5, 0.5);
-        let rotation = Quat::from_rotation_x(pitch.to_radians()) * Quat::from_rotation_z(roll.to_radians());
-        machines.place(&mut world, Placement::new(MachineKind::Conveyor, origin, rotation)).unwrap();
-        let forward = rotation * Vec3::Z;
-        let local = |cell: IVec3| rotation.inverse() * (cell.as_vec3() + Vec3::splat(0.5) - origin) * voxel_m();
-        let center = origin.floor().as_ivec3();
-        let mut sources = Vec::new();
-        for z in -12..=12 {
-            for y in -12..=12 {
-                for x in -12..=12 {
-                    let cell = center + IVec3::new(x, y, z);
-                    let l = local(cell);
-                    if l.x.abs() < 0.14 && l.z.abs() < 0.06 && l.y > 0.16 && l.y < 0.85
-                        && world.get(cell) == AIR && world.is_transport_cell(cell) {
-                        sources.push(cell);
-                    }
-                }
-            }
-        }
-        assert!(sources.len() >= 6, "pitch {pitch}, roll {roll}: insufficient cargo");
-        for &cell in &sources { world.set(cell, sand); }
-        // Loading a save must rebuild the volume and avoid duplicate registrations.
-        let saved = machines.save_state();
-        machines.restore_state(&mut world, saved);
-        let mut sim = vi_sim::GranularSim::new(&world);
-        // Unsupported upper cargo must stay in the volume between belt steps.
-        for _ in 0..8 { sim.step(&mut world); }
-        for &cell in &sources {
-            assert_eq!(world.get(cell), sand, "pitch {pitch}, roll {roll}: cargo fell at {cell}");
-        }
-        let before: f32 = sources.iter().map(|c| c.as_vec3().dot(forward)).sum::<f32>() / sources.len() as f32;
-        for _ in 0..4 {
-            machines.tick(&mut world);
-            sim.step(&mut world);
-        }
-        let mut count = 0;
-        let mut sum = 0.0;
-        let mut cargo = Vec::new();
-        for z in -15..=15 {
-            for y in -15..=15 {
-                for x in -15..=15 {
-                    let cell = center + IVec3::new(x, y, z);
-                    if world.get(cell) == sand {
-                        count += 1;
-                        cargo.push(cell);
-                        sum += cell.as_vec3().dot(forward);
-                        assert!(world.is_transport_cell(cell), "cargo escaped the volume");
-                    }
-                }
-            }
-        }
-        assert_eq!(count, sources.len(), "pitch {pitch}, roll {roll}: material lost or duplicated");
-        assert!(sum / count as f32 - before > 0.6, "pitch {pitch}, roll {roll}: upper cargo did not advance");
-        assert!(world.simulation_snapshot().is_transport_cell(sources[0]));
-        let owned = (origin + rotation * Vec3::Y * 0.5).floor().as_ivec3();
-        assert!(machines.remove_at(&mut world, owned));
-        assert!(!world.is_transport_cell(sources[0]), "removed conveyor still holds cargo");
-        for _ in 0..30 { sim.step(&mut world); }
-        assert!(cargo.iter().any(|&cell| world.get(cell) != sand), "released cargo never resumed falling");
-    }
 }

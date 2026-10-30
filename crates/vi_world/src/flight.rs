@@ -28,8 +28,7 @@ pub struct Flight {
     /// The grid already holds the voxel at `to` (a plain move): that cell is hidden while the
     /// cube is drawn.
     pub hides_destination: bool,
-    /// Who drew it: [`FLIGHT_TAG_INTAKE`] marks cubes streaming into a hand tool, which are
-    /// dropped when the suction is released.
+    /// Who drew it: [`FLIGHT_TAG_INTAKE`] marks cubes streaming into a hand tool.
     pub tag: u8,
 }
 
@@ -37,6 +36,8 @@ pub struct Flight {
 pub const FLIGHT_TAG_INTAKE: u8 = 1;
 /// Cosmetic cargo flight to a specific rocket receiver.
 pub const FLIGHT_TAG_ROCKET: u8 = 2;
+/// World backing cells drawn instead as aligned conveyor cargo by the object pass.
+pub const FLIGHT_TAG_TRANSPORT_PROXY: u8 = 3;
 
 impl Flight {
     /// The grid cell the cube ends in.
@@ -46,6 +47,16 @@ impl Flight {
 }
 
 impl World {
+    /// Hide backing cells while the machine pass draws their local-lattice cubes.
+    pub fn set_transport_proxies(&mut self, cells: impl Iterator<Item = (IVec3, MaterialId)>) {
+        self.flights.retain(|f| f.tag != FLIGHT_TAG_TRANSPORT_PROXY);
+        self.flights.extend(cells.map(|(cell, material)| Flight {
+            from: cell.as_vec3(), to: cell.as_vec3(), material, age: 0,
+            duration: 4, hides_destination: true, tag: FLIGHT_TAG_TRANSPORT_PROXY,
+        }));
+        self.flights_version += 1;
+    }
+
     /// Flights currently animating.
     pub fn flights(&self) -> &[Flight] {
         &self.flights
@@ -93,15 +104,6 @@ impl World {
             tag: FLIGHT_TAG_INTAKE,
         });
         self.flights_version += 1;
-    }
-
-    /// Stops drawing the cubes streaming into a hand tool (the suction was released).
-    pub fn cancel_intake_flights(&mut self) {
-        let before = self.flights.len();
-        self.flights.retain(|f| f.tag != FLIGHT_TAG_INTAKE);
-        if self.flights.len() != before {
-            self.flights_version += 1;
-        }
     }
 
     /// Like [`Self::fly`], but the grid already holds the voxel at `to`: that cell is hidden
