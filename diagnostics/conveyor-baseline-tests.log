@@ -1,0 +1,64 @@
+    Blocking waiting for file lock on build directory
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-0o55td66u4r2n\s-hnoqlwd2rt-0dwusrs-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-10ujfn5fvyqjz\s-hnoqlwkirj-1ju68yi-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-1m1xrrs6zhe4j\s-hnos8jnk8j-0mm13cd-working`
+
+warning: `vi_world` (lib) generated 1 warning
+   Compiling vi_sim v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_sim)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_sim-3rp0npo0dgydi\s-hnosamzvt8-1wmsx5x-working`
+
+warning: `vi_sim` (lib) generated 1 warning
+   Compiling vi_machines v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_machines)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-27a5111n3hzy0\s-hnosao30le-15myqtx-working`
+
+warning: `vi_machines` (lib test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 29.13s
+     Running unittests src\lib.rs (target\debug\deps\vi_machines-123c86e8bc38b37a.exe)
+
+running 15 tests
+
+thread 'tests::forty_eight_belt_lines_deliver_their_full_load_without_loss' panicked at crates\vi_machines\src\tests.rs:526:105:
+called `Result::unwrap()` on an `Err` value: Overlap
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test tests::forty_eight_belt_lines_deliver_their_full_load_without_loss ... FAILED
+
+thread 'tests::belt_carries_a_gravity_aligned_pile_on_a_tilted_bed' panicked at crates\vi_machines\src\tests.rs:1580:9:
+assertion `left == right` failed
+  left: 10
+ right: 6
+test tests::belt_carries_a_gravity_aligned_pile_on_a_tilted_bed ... FAILED
+test tests::belt_row_carries_voxels_into_a_rocket ... ok
+test tests::rows_turn_belts_along_the_drag_and_stack_elevators ... ok
+test tests::open_belt_end_spills_voxels ... ok
+test tests::a_snag_at_the_top_does_not_stop_the_belt_underneath ... ok
+test tests::belt_walls_open_where_belts_join_and_on_demand ... ok
+test tests::belt_carries_the_whole_pile_resting_on_it ... ok
+
+thread 'tests::a_settled_pile_rides_the_belt_whole_with_sand_physics_running' panicked at crates\vi_machines\src\tests.rs:1705:5:
+fixture: the settled heap must keep upper layers
+test tests::a_settled_pile_rides_the_belt_whole_with_sand_physics_running ... FAILED
+test tests::belts_keep_running_past_the_machine_budget ... ok
+
+thread 'tests::drill_belt_elevator_rocket_chain_collects_material' panicked at crates\vi_machines\src\tests.rs:790:5:
+rocket collected only 260
+test tests::drill_belt_elevator_rocket_chain_collects_material ... FAILED
+test tests::a_tilted_elevator_feeding_a_belt_from_behind_keeps_both_walls_closed ... ok
+test tests::full_width_tilted_belt_keeps_material_inside ... ok
+test tests::belts_tilted_against_the_lattice_never_let_sand_through_their_bed ... ok
+test tests::belts_off_the_lattice_keep_sand_inside_their_walls_and_deliver_it ... ok
+
+failures:
+
+failures:
+    tests::a_settled_pile_rides_the_belt_whole_with_sand_physics_running
+    tests::belt_carries_a_gravity_aligned_pile_on_a_tilted_bed
+    tests::drill_belt_elevator_rocket_chain_collects_material
+    tests::forty_eight_belt_lines_deliver_their_full_load_without_loss
+
+test result: FAILED. 11 passed; 4 failed; 0 ignored; 0 measured; 64 filtered out; finished in 7.84s
+
+error: test failed, to rerun pass `-p vi_machines --lib`
