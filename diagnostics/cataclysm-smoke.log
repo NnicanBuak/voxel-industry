@@ -1,0 +1,12 @@
+[2026-10-30T07:58:14.614Z INFO  voxel_industry::diagnostics] [main] diagnostic log: C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\release\logs\game-1793347094613-28088.log
+[2026-10-30T07:58:14.614Z INFO  voxel_industry::diagnostics] [main] Voxel Industry 0.1.1 | commit=e3e8728b4663+dirty sha256=c910d9e6139211101cd6a816148875ecebce88be3b5283363d62ecff39354435 | windows-x86_64 | debug=false | PID=28088
+[2026-10-30T07:58:14.623Z INFO  voxel_industry::diagnostics] [main] executable: Ok("C:\\Users\\Nnican\\Desktop\\vibe-projects\\voxel-industry\\target\\release\\voxel-cataclysm.exe"); arguments: ["--scenario", "cataclysm", "--ticks", "540", "--bench-sim"]
+[2026-10-30T07:58:14.623Z INFO  voxel_industry::diagnostics] [main] logical CPUs available: 12
+[2026-10-30T07:58:14.623Z INFO  voxel_industry::diagnostics::windows] [main] OS: Windows; edition=Professional; version=25H2; build=26200.9711; architecture=x86_64
+[2026-10-30T07:58:14.623Z INFO  voxel_industry::diagnostics::windows] [main] CPU: AMD Ryzen 5 7600 6-Core Processor
+[2026-10-30T07:58:14.623Z INFO  voxel_industry::diagnostics::windows] [main] RAM: total=31849 MiB; available=15733 MiB; load=50%; available virtual=134213503 MiB
+[2026-10-30T07:58:14.624Z INFO  voxel_industry] [main] world settings from C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\release\assets\world.ron
+[2026-10-30T07:58:15.344Z INFO  voxel_industry::game] [main] moon R=500 generated in 0.72s: 0 surface / 7077888 procedural / 0 uniform regions, 25 MiB
+[2026-10-30T07:58:15.387Z INFO  voxel_industry::scenarios] [main] cataclysm: impact at 6 s, 15 rigid fragments; orbit: mouse/WASD, zoom: wheel/Space/Ctrl, P: pause, R: replay
+[2026-10-30T07:58:15.387Z INFO  voxel_industry::scenarios] [main] cataclysm: cinematic time 18.00 s; granular simulation disabled
+[2026-10-30T07:58:15.390Z INFO  voxel_industry] [main] normal shutdown
