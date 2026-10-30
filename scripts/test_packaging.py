@@ -41,29 +41,6 @@ class PackagingTests(unittest.TestCase):
                 self.assertIn("результат будет отличаться", output.getvalue())
                 prompt.assert_not_called()
 
-    def test_web_build_is_local(self):
-        for install in (False, True):
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                (self.versioned_output(root) / "web").mkdir(parents=True)
-                args = ["build-all.py", "--local", "--platforms", "web"]
-                if install:
-                    args.append("--install-tools")
-                with patch.object(build_all, "ROOT", root), patch.object(sys, "argv", args), \
-                        patch.object(build_all, "host_platform_name", return_value="windows-x64"), \
-                        patch.object(build_all, "capture", return_value=""), \
-                        patch.object(build_all, "wsl_root") as wsl, \
-                        patch.object(build_all, "dispatch_and_wait") as dispatch, \
-                        patch.object(build_all, "run") as run, \
-                        contextlib.redirect_stdout(io.StringIO()):
-                    build_all.main()
-                    expected = [sys.executable, str(root / "scripts/build-web.py")]
-                    if install:
-                        expected.append("--install-tools")
-                    run.assert_called_once_with(*expected)
-                    wsl.assert_not_called()
-                    dispatch.assert_not_called()
-
     def test_manifest_version_selects_separate_output_folders(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

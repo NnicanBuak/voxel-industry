@@ -5,7 +5,7 @@
 //! starts a new file instead of growing the old one with entries no build will ask for again.
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use web_time::Instant;
+use std::time::Instant;
 
 /// Cache files kept per adapter, newest first; other worktrees may run other shader versions.
 const KEPT_VERSIONS: usize = 4;

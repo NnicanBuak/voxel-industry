@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{mpsc, Arc, Mutex};
-use web_time::Instant;
+use std::time::Instant;
 
 use anyhow::{ensure, Result};
 use glam::{IVec3, Vec3};
@@ -507,10 +507,7 @@ impl World {
             let generate = move || {
                 let _ = tx.send((i, generator.generate_chunk(coord)));
             };
-            #[cfg(not(target_arch = "wasm32"))]
             rayon::spawn(generate);
-            #[cfg(target_arch = "wasm32")]
-            generate();
         }
         let mut cold: Vec<_> = self
             .chunks

@@ -1,4 +1,4 @@
-"""Shared output location for native and browser packages."""
+"""Shared output location for native packages."""
 import re
 import tomllib
 

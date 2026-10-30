@@ -17,7 +17,7 @@ mod footprint;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use web_time::Instant;
+use std::time::Instant;
 
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;

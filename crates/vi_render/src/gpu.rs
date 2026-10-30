@@ -41,9 +41,7 @@ impl std::str::FromStr for GraphicsBackend {
 impl GraphicsBackend {
     /// APIs worth offering in a menu on this platform, `Auto` first.
     pub fn selectable() -> &'static [Self] {
-        if cfg!(target_arch = "wasm32") {
-            &[Self::Auto]
-        } else if cfg!(target_os = "windows") {
+        if cfg!(target_os = "windows") {
             &[Self::Auto, Self::Dx12, Self::Vulkan]
         } else if cfg!(target_os = "macos") {
             &[Self::Auto, Self::Metal]
@@ -63,9 +61,7 @@ impl GraphicsBackend {
 
     /// Backends requested by `Auto`.
     fn platform_default() -> wgpu::Backends {
-        if cfg!(target_arch = "wasm32") {
-            wgpu::Backends::BROWSER_WEBGPU
-        } else if cfg!(target_os = "windows") {
+        if cfg!(target_os = "windows") {
             if dxc_beside_exe() {
                 wgpu::Backends::DX12
             } else {

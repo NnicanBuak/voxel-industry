@@ -16,12 +16,11 @@ vi_render = { path = "crates/vi_render" }
 vi_physics = { path = "crates/vi_physics" }
 vi_machines = { path = "crates/vi_machines" }
 
-wgpu = { version = "25.0", features = ["webgpu"] }
-web-time = "1.1"
+wgpu = { version = "25.0", default-features = false, features = ["dx12", "metal", "gles", "vulkan", "wgsl"] }
 sha2 = "0.10"
 winit = "0.30.12"
 egui = "0.32.3"
-egui-wgpu = { version = "0.32.3", features = ["winit"] }
+egui-wgpu = { version = "0.32.3", default-features = false, features = ["winit"] }
 egui-winit = { version = "0.32.3", default-features = false }
 glam = { version = "0.30", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1.23", features = ["derive"] }

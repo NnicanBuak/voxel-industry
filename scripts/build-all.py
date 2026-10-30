@@ -7,7 +7,7 @@ before running. Requires the GitHub CLI (`gh`) logged in for macOS downloads. Ar
 their verified SHA-256 files are kept in dist/ alongside the unpacked folders.
 
     python scripts/build-all.py             # local host + the other platforms from CI
-    python scripts/build-all.py --local     # Windows + WSL Linux + Web on Windows
+    python scripts/build-all.py --local     # Windows + WSL Linux on Windows
 """
 import argparse
 import calendar
@@ -28,7 +28,7 @@ from distribution import distribution_dir
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = "release.yml"
-PLATFORMS = ("windows-x64", "linux-x64", "macos-arm64", "web")
+PLATFORMS = ("windows-x64", "linux-x64", "macos-arm64")
 
 
 def run(*cmd, **kwargs):
@@ -130,8 +130,7 @@ def wsl_root(distro):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--local", action="store_true", help="Build locally available platforms only; no CI.")
-    parser.add_argument("--platforms", help="Comma-separated platforms; on Windows defaults to all four.")
-    parser.add_argument("--install-tools", action="store_true", help="Install tools required by the Web build.")
+    parser.add_argument("--platforms", help="Comma-separated platforms; on Windows defaults to all three.")
     parser.add_argument("--wsl-distro", default="Ubuntu", help="WSL distribution for Linux builds on Windows.")
     parser.add_argument("--linux-builder", choices=("wsl", "cross"), default="wsl",
                         help="Linux on Windows: WSL Ubuntu (default) or a configured native cross-toolchain.")
@@ -139,7 +138,7 @@ def main():
     args = parser.parse_args()
 
     host = host_platform_name()
-    available = [host, "web"] + (["linux-x64"] if host == "windows-x64" else [])
+    available = [host] + (["linux-x64"] if host == "windows-x64" else [])
     defaults = available + (["macos-arm64"] if not args.local else [])
     requested = list(dict.fromkeys(args.platforms.split(",") if args.platforms else defaults))
     unknown = set(requested) - set(PLATFORMS)
@@ -164,11 +163,6 @@ def main():
     for name in requested:
         if name == host:
             run(sys.executable, str(ROOT / "scripts" / "package.py"))
-        elif name == "web":
-            cmd = [sys.executable, str(ROOT / "scripts" / "build-web.py")]
-            if args.install_tools:
-                cmd.append("--install-tools")
-            run(*cmd)
         elif name == "linux-x64" and linux_path:
             try:
                 run("wsl", "-d", args.wsl_distro, "--cd", linux_path, "--exec",

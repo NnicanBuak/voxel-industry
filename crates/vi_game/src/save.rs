@@ -10,10 +10,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
-#[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
 use std::time::Duration;
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -358,7 +356,6 @@ impl PendingSave {
 }
 
 /// Writes a save atomically: the new file replaces the old one only once it is complete.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn write(dir: &Path, meta: &SaveMeta, state: &SaveState) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let bytes = encode(meta, state)?;
@@ -391,7 +388,6 @@ pub fn dir_for(root: &Path, config: &WorldConfig) -> PathBuf {
 /// Reads the save for `config`. `None` without a save, for another moon of the same seed, or
 /// when the file cannot be used; an unreadable or outdated file is renamed to `.bak` so it is
 /// neither lost nor overwritten.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn load(dir: &Path, config: &WorldConfig) -> Option<(SaveMeta, SaveState)> {
     let path = dir.join(STATE_FILE);
     if !path.is_file() {
@@ -415,7 +411,6 @@ pub fn load(dir: &Path, config: &WorldConfig) -> Option<(SaveMeta, SaveState)> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn read(path: &Path) -> Result<(SaveMeta, SaveState)> {
     let packed = std::fs::read(path)?;
     let bytes = zstd::decode_all(&packed[..]).context("decompressing")?;
@@ -444,7 +439,6 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(SaveMeta, SaveState)> {
 
 /// New game for `config`: restored from its save under `root` when one fits, otherwise a fresh
 /// moon with the launch site.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn new_or_loaded(config: WorldConfig, materials: std::sync::Arc<vi_core::MaterialRegistry>, root: Option<&Path>) -> Result<Game> {
     let mut game = Game::new(config.clone(), materials)?;
     let loaded = root.and_then(|root| load(&dir_for(root, &config), &config));
@@ -459,22 +453,8 @@ pub fn new_or_loaded(config: WorldConfig, materials: std::sync::Arc<vi_core::Mat
 }
 
 impl Game {
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn browser_save(&mut self) -> Result<Vec<u8>> {
-        let meta = SaveMeta {
-            version: FORMAT_VERSION, seed: self.config.seed, radius_voxels: self.config.radius_voxels,
-            voxel_m: vi_core::units::WORLD_VOXEL_SIZE_M, ticks: self.completed_ticks(), time_s: self.time,
-        };
-        let eye = self.player.eye(&self.world);
-        let look = self.player.view_dir(&self.world);
-        let capture = capture_world(&mut self.world, &mut self.machines, &mut self.tools, eye, look);
-        let pending = PendingSave::new(PathBuf::new(), meta, Ok(capture), self.player_save(), &self.tools, self.time);
-        let (_, meta, state) = pending.try_finish()?.map_err(|_| anyhow!("browser save was not ready"))?;
-        encode(&meta, &state)
-    }
     /// Starts a save of the current state into `root`; the world part comes from the
     /// simulation thread, see [`PendingSave::try_finish`].
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn begin_save(&mut self, root: &Path) -> Result<PendingSave> {
         let meta = SaveMeta {
             version: FORMAT_VERSION,
@@ -553,7 +533,6 @@ impl Game {
 }
 
 /// Periodic saves in the background plus a final blocking one.
-#[cfg(not(target_arch = "wasm32"))]
 pub struct AutoSaver {
     root: PathBuf,
     next: Instant,
@@ -561,7 +540,6 @@ pub struct AutoSaver {
     writer: Option<JoinHandle<Result<()>>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl AutoSaver {
     pub fn new(root: PathBuf) -> Self {
         Self { root, next: Instant::now() + AUTOSAVE_INTERVAL, pending: None, writer: None }
@@ -630,7 +608,6 @@ impl AutoSaver {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn join(handle: JoinHandle<Result<()>>) -> Result<()> {
     handle.join().map_err(|_| anyhow!("save writer panicked"))?
 }

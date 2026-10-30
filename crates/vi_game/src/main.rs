@@ -1,68 +1,43 @@
 //! Voxel Industry: destructible voxel moon with granular simulation and mining machines.
 
-// The browser shares the simulation and graphics types with native builds, but does not use
-// several native-only entry points (CLI, save worker, hardware monitor, and debug controls).
-// Keep those paths available to native builds without flooding the WASM build with dead-code
-// warnings for intentionally dormant APIs.
-#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
-
-#[cfg(not(target_arch = "wasm32"))]
 mod app;
 mod args;
 mod cataclysm;
 mod vibrations;
 mod blast;
 mod sound_captions;
-#[cfg(not(target_arch = "wasm32"))]
 mod audio;
-#[cfg(target_arch = "wasm32")]
-#[path = "web_audio.rs"]
-mod audio;
-#[cfg(not(target_arch = "wasm32"))]
 mod background;
 mod build;
-#[cfg(not(target_arch = "wasm32"))]
 mod diagnostics;
 mod game;
 mod graphics;
 mod hardware;
-#[cfg(not(target_arch = "wasm32"))]
 mod headless;
 mod hud;
 mod meteors;
 mod moon_step;
 mod player_model;
 mod save;
-#[cfg(not(target_arch = "wasm32"))]
 mod scenarios;
 mod scene;
 mod sim_worker;
 mod tool_model;
 mod tools;
 mod suction;
-#[cfg(not(target_arch = "wasm32"))]
 mod worldgen;
 
-#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-#[cfg(not(target_arch = "wasm32"))]
 use anyhow::{Context, Result};
-#[cfg(not(target_arch = "wasm32"))]
 use vi_core::config::WorldConfig;
-#[cfg(not(target_arch = "wasm32"))]
 use vi_core::MaterialRegistry;
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::args::Args;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::game::Game;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::graphics::GraphicsSettings;
 
-#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<()> {
     diagnostics::init();
     let result = run();
@@ -74,7 +49,6 @@ fn main() -> Result<()> {
     result
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn run() -> Result<()> {
     let args = Args::parse()?;
 
@@ -171,12 +145,10 @@ fn run() -> Result<()> {
 }
 
 /// Radius of the stand-in moon shown while the real one is generated, voxels.
-#[cfg(not(target_arch = "wasm32"))]
 const STAND_IN_RADIUS_VOXELS: u32 = 128;
 
 /// Opens the window on a tiny stand-in moon and renders at once; the configured moon is
 /// generated and uploaded in the background and replaces the stand-in when ready.
-#[cfg(not(target_arch = "wasm32"))]
 fn open_window_first(
     args: &Args,
     files: worldgen::WorldFiles,
@@ -198,19 +170,4 @@ fn open_window_first(
     }
     let worldgen = worldgen::WorldGenPanel::new(files, materials, config, saves.clone());
     app::run(game, worldgen, graphics_path, true, saves)
-}
-
-#[cfg(target_arch = "wasm32")]
-mod web;
-
-#[cfg(target_arch = "wasm32")]
-fn main() {
-    std::panic::set_hook(Box::new(|info| {
-        console_error_panic_hook::hook(info);
-        web::report_error(&format!("Ошибка игры: {info}"));
-    }));
-    let _ = console_log::init_with_level(log::Level::Info);
-    wasm_bindgen_futures::spawn_local(async {
-        if let Err(error) = web::run().await { web::report_error(&format!("{error:#}")); }
-    });
 }

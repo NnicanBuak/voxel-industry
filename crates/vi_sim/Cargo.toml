@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-web-time.workspace = true
 vi_core.workspace = true
 vi_moon.workspace = true
 vi_world.workspace = true

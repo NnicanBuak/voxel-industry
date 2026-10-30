@@ -65,48 +65,6 @@ cargo run --release -p vi_game -- --scenario cataclysm --ticks 90 --screenshot d
 cargo run --release -p vi_game -- --scenario cataclysm --ticks 540 --screenshot diagnostics/cataclysm-after.png --hud
 ```
 
-### Веб-сборка (WebGPU)
-
-```bash
-# Первый запуск: установить инструменты, собрать и запустить локальный сервер.
-python scripts/build-web.py --install-tools --serve
-# Следующие сборки:
-python scripts/build-web.py --serve
-```
-
-Откройте `http://localhost:8080`. Нужны Python 3.11+, Rust и браузер с WebGPU.
-Результат — статические файлы в `dist/v0.1.0/web/`: их можно разместить на HTTPS-хостинге,
-в том числе в подкаталоге. Открытие через `file://` не поддерживается.
-Каждая сборка также создаёт `dist/v0.1.0/voxel-industry-web.zip` и файл контрольной суммы
-`dist/v0.1.0/voxel-industry-web.zip.sha256`. В корне архива лежит `index.html`;
-для размещения на хостинге достаточно распаковать архив. CI сохраняет архив
-с контрольной суммой и прикладывает их к релизам с тегом `v*`.
-`--debug` выбирает сборку для разработки, `--port 8081` меняет порт сервера.
-`--skip-build` упаковывает уже собранный WASM выбранного профиля без пересборки.
-Проверка компиляции: `cargo check -p vi_game --target wasm32-unknown-unknown`.
-
-Веб-версия хранит настройки в localStorage, а мир в IndexedDB текущего сайта.
-Мир сохраняется каждую минуту, при потере фокуса и при выходе из настроек.
-При внезапном закрытии вкладки последние изменения могут не успеть сохраниться.
-Разные адреса и браузеры используют разные хранилища; очистка данных сайта удаляет сохранения.
-
-Браузер использует общие игровые механики и HUD. Щелчок захватывает курсор,
-Backspace открывает и закрывает настройки графики, освобождая курсор;
-Esc остаётся браузерной клавишей выхода из fullscreen и захвата мыши.
-WASD, мышь, Space, Ctrl, Shift, ЛКМ/ПКМ, цифры и колесо
-управляют игроком и инструментами; Tab переключает инструменты и постройки,
-E открывает ракету, F удаляет постройки, R вращает постройку, P ставит игру
-на паузу, F3 показывает диагностику.
-
-Размеры и настройки нового мира берутся из общего `assets/world.ron` без браузерных
-переопределений. Размер вокселя, стартовая платформа с ракетой и баланс производств
-совпадают с настольной версией. Симуляция и подготовка рендера
-выполняются в потоке браузера, поэтому загрузка может временно задержать страницу.
-Canvas автоматически заполняет размер встроенного окна и fullscreen без нижней полосы;
-сообщение загрузки исчезает после первого кадра. Настройки графики действуют до перезагрузки.
-Файловые сохранения, генератор F2 и системная телеметрия пока доступны
-только в настольной версии; прогресс браузерной сессии при перезагрузке теряется.
-
 ### Сборка для распространения
 
 Все упаковщики берут версию из `workspace.package.version` в `Cargo.toml` и сохраняют
@@ -119,15 +77,12 @@ Canvas автоматически заполняет размер встроен
 (лицензии DXC). Rust нужен только сборщику:
 
 ```bash
-python scripts/build-all.py          # Windows + Web локально, Linux через WSL, macOS через Actions
-python scripts/build-all.py --local  # Windows + Linux через WSL + Web, без Actions
+python scripts/build-all.py          # Windows локально, Linux через WSL, macOS через Actions
+python scripts/build-all.py --local  # Windows + Linux через WSL, без Actions
 python scripts/build-all.py --platforms windows-x64  # только Windows
-python scripts/build-all.py --local --linux-builder cross  # Windows + Linux + Web без WSL, с кросс-тулчейном
-python scripts/build-all.py --local --platforms web --install-tools  # только Web, с установкой инструментов
+python scripts/build-all.py --local --linux-builder cross  # Windows + Linux без WSL, с кросс-тулчейном
 ```
 
-Web также собирается локально в `dist/vX.Y.Z/web/`; нужны WASM target и соответствующая
-версия `wasm-bindgen-cli` (флаг `--install-tools` устанавливает их через `build-web.py`).
 При сборке через Actions с незакоммиченными изменениями, включая новые неигнорируемые
 файлы, скрипт предупреждает о различии результатов и продолжает без вопроса.
 Локальные сборки включают изменения рабочей папки, macOS из Actions — только запушенный коммит.
@@ -140,8 +95,8 @@ WSL не обязателен: `--linux-builder cross` использует на
 например `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER`; инструмент удаления отладочных символов —
 через `--linux-strip-tool` (по умолчанию `x86_64-linux-gnu-strip`).
 Совместимость Linux-пакета зависит от glibc выбранной дистрибуции; текущая Ubuntu использует
-glibc 2.39. На Linux локально собираются Linux и Web, macOS загружается из Actions; Windows в этом
-случае нужно собирать отдельно на Windows. На macOS локально собираются macOS и Web.
+glibc 2.39. На Linux локально собираются Linux, macOS загружается из Actions; Windows в этом
+случае нужно собирать отдельно на Windows. На macOS локально собираются macOS.
 Workflow **Release builds** собирает и упаковывает только macOS ARM64, без запуска тестов.
 Для загрузки macOS на Windows/Linux нужен `gh` с авторизацией, а коммит должен быть отправлен
 в `origin`: CI собирает именно его. Скрипт сохраняет скачанный архив и SHA-256 в `dist/vX.Y.Z/`,
@@ -155,7 +110,7 @@ DXC скачивается из
 ad-hoc, без Apple notarization.
 
 Публикация релиза: тег `v*` в `main` (`git tag v0.1.0 && git push origin v0.1.0`) запускает
-workflow, и после успешной сборки архивы macOS и веба с контрольными суммами появляются
+workflow, и после успешной сборки архив macOS с контрольной суммой появляется
 на странице Releases репозитория. Windows/Linux нужно собрать локально и добавить командой
 `gh release upload v0.1.0 dist/v0.1.0/voxel-industry-windows-x64.zip dist/v0.1.0/voxel-industry-windows-x64.zip.sha256 dist/v0.1.0/voxel-industry-linux-x64.tar.gz dist/v0.1.0/voxel-industry-linux-x64.tar.gz.sha256`.
 Без тега macOS доступна как артефакт запуска Actions

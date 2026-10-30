@@ -162,12 +162,8 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
         egui::ScrollArea::vertical()
             .max_height((ctx.screen_rect().height() - 40.0).max(80.0))
             .show(ui, |ui| {
-                ui.heading(if cfg!(target_arch = "wasm32") { "Settings [Backspace]" } else { "Settings" });
-                ui.label(if cfg!(target_arch = "wasm32") {
-                    "Settings are saved in this browser. The world saves every minute and when you resume."
-                } else {
-                    "Changes apply immediately. Resume to save them."
-                });
+                ui.heading("Settings");
+                ui.label("Changes apply immediately. Resume to save them.");
                 ui.separator();
                 egui::Grid::new("graphics options")
                     .num_columns(2)
@@ -179,8 +175,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                             .custom_parser(|text| text.trim_end_matches('%').trim().parse::<f64>().ok().map(|value| value / 100.0)));
                         ui.end_row();
 
-                        // Presentation and fullscreen belong to the browser or the hosting page.
-                        if !cfg!(target_arch = "wasm32") {
+                        {
                             ui.label("Graphics API");
                             egui::ComboBox::from_id_salt("graphics api")
                                 .selected_text(settings.backend.label())
@@ -280,7 +275,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                         ui.end_row();
                     });
                 ui.add_space(8.0);
-                if !cfg!(target_arch = "wasm32") {
+                {
                     ui.small("0 FPS removes the software limit. VSync follows the display refresh rate.");
                     if !settings.vsync && !can_disable_vsync {
                         ui.colored_label(egui::Color32::YELLOW, "This graphics backend requires VSync.");
@@ -297,11 +292,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                         *settings = GraphicsSettings { backend: settings.backend, ..GraphicsSettings::default() };
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        resume = ui.button(if cfg!(target_arch = "wasm32") {
-                            "Resume [Backspace]"
-                        } else {
-                            "Resume [Esc]"
-                        }).clicked();
+                        resume = ui.button("Resume [Esc]").clicked();
                     });
                 });
             });
