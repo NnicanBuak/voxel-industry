@@ -8,6 +8,7 @@
 
 use glam::{IVec3, Vec3};
 use vi_machines::{explode_energy, progression::MeteorConfig};
+use vi_machines::mining::blast_energy_j;
 use vi_world::World;
 
 /// Rock harder than any material in the game: a meteor breaks everything it hits.
@@ -157,15 +158,29 @@ impl MeteorSystem {
             return;
         }
         let class = class.min(2);
+        // Divide the generator's enabled crater populations into small, medium and large
+        // groups. The generator samples crater radii uniformly within 25–50% of a cell.
+        let mut octaves: Vec<_> = world.generator().crater_octaves().iter()
+            .filter(|o| o.cell.is_finite() && o.cell > 0.0 && o.probability > 0.0 && o.depth_ratio > 0.0)
+            .collect();
+        octaves.sort_by(|a, b| a.cell.total_cmp(&b.cell));
+        if octaves.is_empty() { return; }
+        let start = class * octaves.len() / 3;
+        let end = (((class + 1) * octaves.len() / 3).max(start + 1)).min(octaves.len());
+        let octave = octaves[start + ((self.rng.unit() * (end - start) as f32) as usize).min(end - start - 1)];
+        let crater_radius_m = world.radius() * world.body().voxel_m() * octave.cell
+            * (0.25 + 0.25 * self.rng.unit());
+        // A crater is wider than its impactor. The blast model uses its own calibrated
+        // energy-to-radius relationship; actual terrain resistance affects the final crater.
+        let meteor_radius_m = crater_radius_m / 3.0;
         let speed = self.config.speed_m_s;
-        let energy_j = self.config.energy_kj[class] * 1000.0;
+        let energy_j = blast_energy_j(crater_radius_m);
         // The configured energy and speed fix the mass.
         let mass_kg = 2.0 * energy_j / (speed * speed);
-        let _ = world;
         self.active.push(Meteor {
             position,
             velocity_m_s: direction.normalize_or_zero() * speed,
-            radius_m: self.config.radii_m[class],
+            radius_m: meteor_radius_m,
             mass_kg,
             remaining_s: self.config.lifetime_s,
             class: class as u8,
@@ -247,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn classes_carry_the_configured_energy_and_replay_from_a_seed() {
+    fn classes_follow_generated_craters_and_replay_from_a_seed() {
         let world = small_world(96);
         let cfg = config();
         let mut a = MeteorSystem::new(cfg, 42);
@@ -256,11 +271,38 @@ mod tests {
             a.spawn_random(&world, class);
             b.spawn_random(&world, class);
             let meteor = a.active.last().unwrap();
-            assert!((meteor.energy_j() / (cfg.energy_kj[class] * 1000.0) - 1.0).abs() < 1e-4);
-            assert!((meteor.radius_m - cfg.radii_m[class]).abs() < 1e-6);
+            assert!((meteor.energy_j() / blast_energy_j(meteor.radius_m * 3.0) - 1.0).abs() < 1e-4);
+            assert!(meteor.radius_m > 0.0);
         }
         let positions = |s: &MeteorSystem| s.active.iter().map(|m| m.position).collect::<Vec<_>>();
         assert_eq!(positions(&a), positions(&b));
+    }
+
+    #[test]
+    fn generator_controls_meteor_sizes_and_can_disable_falls() {
+        use vi_world::test_util::{load_config, load_materials};
+        let mut cfg = load_config(96);
+        cfg.terrain.craters.truncate(1);
+        cfg.terrain.craters[0].cell = 0.2;
+        cfg.terrain.craters[0].probability = 1.0;
+        cfg.terrain.craters[0].depth_ratio = 0.3;
+        let world = World::generate(&cfg, load_materials()).unwrap().0;
+        let mut a = MeteorSystem::new(config(), 42);
+        a.spawn_towards(0, world.center(), Vec3::Y, &world);
+        let first = a.active[0];
+        let radius_m = world.radius() * world.body().voxel_m();
+        assert!((radius_m * 0.2 * 0.25 / 3.0..=radius_m * 0.2 * 0.5 / 3.0).contains(&first.radius_m));
+        cfg.terrain.craters[0].cell = 0.4;
+        let larger = World::generate(&cfg, load_materials()).unwrap().0;
+        let mut b = MeteorSystem::new(config(), 42);
+        b.spawn_towards(0, larger.center(), Vec3::Y, &larger);
+        assert!((b.active[0].radius_m / first.radius_m - 2.0).abs() < 1e-5);
+        assert!((b.active[0].energy_j() / first.energy_j() - 8.0).abs() < 1e-4);
+        cfg.terrain.craters[0].probability = 0.0;
+        let empty = World::generate(&cfg, load_materials()).unwrap().0;
+        let mut disabled = MeteorSystem::new(config(), 42);
+        disabled.spawn_towards(0, empty.center(), Vec3::Y, &empty);
+        assert!(disabled.active.is_empty());
     }
 
     #[test]

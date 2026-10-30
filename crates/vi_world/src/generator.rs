@@ -27,6 +27,7 @@ pub enum ChunkClass {
 /// and must give the same answer as a materialized chunk would.
 pub struct Generator {
     seed: u32,
+    crater_octaves: Vec<CraterOctave>,
     radius: f32,
     center: Vec3,
     dims_chunks: u32,
@@ -78,6 +79,7 @@ impl Generator {
 
         Ok(Self {
             seed,
+            crater_octaves: cfg.terrain.craters.clone(),
             radius,
             center,
             dims_chunks,
@@ -105,6 +107,11 @@ impl Generator {
     /// Moon centre in world voxel coordinates.
     pub fn center(&self) -> Vec3 {
         self.center
+    }
+
+    /// Crater populations used to generate this world.
+    pub fn crater_octaves(&self) -> &[CraterOctave] {
+        &self.crater_octaves
     }
 
     /// Mean surface radius, voxels.

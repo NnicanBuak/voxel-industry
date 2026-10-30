@@ -48,9 +48,6 @@ pub struct BuildingPrice {
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct MeteorConfig {
-    pub radii_m: [f32; 3],
-    /// Impact energy of each class, kJ.
-    pub energy_kj: [f32; 3],
     /// Mean time between falls of each class over the whole planet, simulated seconds.
     pub mean_interval_s: [f32; 3],
     pub speed_m_s: f32,
@@ -648,8 +645,6 @@ mod tests {
         assert_eq!(cfg.dynamite_energy, [1.0, 2.0, 4.0, 8.0]);
         assert_eq!(cfg.jetpack.map(|l| l.fill_s), [2.0, 3.0, 4.5, 6.0]);
         assert!(cfg.jetpack.windows(2).all(|w| w[1].lift_m_s2 > w[0].lift_m_s2 && w[1].max_rise_m_s > w[0].max_rise_m_s));
-        assert_eq!(cfg.meteors.radii_m, [0.15, 0.3, 0.6]);
-        assert_eq!(cfg.meteors.energy_kj, [12.5, 100.0, 800.0]);
         assert_eq!(cfg.meteors.mean_interval_s, [120.0, 600.0, 2400.0]);
     }
 }

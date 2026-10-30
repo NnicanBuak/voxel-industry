@@ -2,6 +2,7 @@
 
 mod app;
 mod args;
+#[cfg(any(debug_assertions, test))]
 mod cataclysm;
 mod vibrations;
 mod blast;
@@ -13,12 +14,14 @@ mod diagnostics;
 mod game;
 mod graphics;
 mod hardware;
+#[cfg(any(debug_assertions, test))]
 mod headless;
 mod hud;
 mod meteors;
 mod moon_step;
 mod player_model;
 mod save;
+#[cfg(any(debug_assertions, test))]
 mod scenarios;
 mod scene;
 mod sim_worker;
@@ -67,10 +70,12 @@ fn run() -> Result<()> {
     let materials = Arc::new(MaterialRegistry::load(&assets.join("materials.ron"))?);
     let files = worldgen::WorldFiles::new(&assets);
     // Only interactive play reads and writes saves; captures and scenarios stay reproducible.
-    let saves = (args.opens_window() && args.scenario.is_none()).then(|| assets.join(save::SAVES_DIR));
+    let saves = (args.opens_window() && !args.has_scenario()).then(|| assets.join(save::SAVES_DIR));
     let (mut config, source): (WorldConfig, _) = files.load()?;
     log::info!("world settings from {}", source.display());
-    let radius = args.radius.or_else(|| {
+    let radius = args.radius;
+    #[cfg(any(debug_assertions, test))]
+    let radius = radius.or_else(|| {
         (args.scenario.as_deref() == Some("cataclysm")).then_some(cataclysm::DEFAULT_RADIUS)
     });
     if let Some(radius) = radius {
@@ -82,22 +87,26 @@ fn run() -> Result<()> {
     }
 
     // Scenarios measure their own layouts; play starts from the save or at the launch site.
-    let mut game = if args.scenario.is_none() {
+    let mut game = if !args.has_scenario() {
         save::new_or_loaded(config.clone(), materials.clone(), saves.as_deref())?
     } else {
         Game::new(config.clone(), materials.clone())?
     };
     game.graphics_backend = graphics.backend;
     game.graphics = graphics;
+    #[cfg(any(debug_assertions, test))]
     if args.sim_unlimited {
         game.sim_budget = None;
     }
 
-    if let Some(name) = &args.scenario {
-        scenarios::run(&mut game, name, args.ticks, args.scale)?;
-    }
-    if args.pitch.is_some() || args.walk > 0.0 {
-        headless::pose_player(&mut game, args.pitch, args.walk)?;
+    #[cfg(any(debug_assertions, test))]
+    {
+        if let Some(name) = &args.scenario {
+            scenarios::run(&mut game, name, args.ticks, args.scale)?;
+        }
+        if args.pitch.is_some() || args.walk > 0.0 {
+            headless::pose_player(&mut game, args.pitch, args.walk)?;
+        }
     }
     if let Some(path) = &args.model {
         let asset = Arc::new(vi_render::ModelAsset::load(path)?);
@@ -125,17 +134,20 @@ fn run() -> Result<()> {
             ),
         });
     }
-    if args.bench_render > 0 {
-        return headless::benchmark_render(&mut game, args.view, args.size, args.bench_render, args.screenshot.as_deref());
-    }
-    if args.bench_frames > 0 {
-        headless::benchmark_frames(&mut game, args.view, args.size, args.bench_frames)?;
-    }
-    if let Some(path) = &args.screenshot {
-        return headless::capture(&mut game, args.view, args.yaw, args.height, args.tilt, args.size, args.hud, path);
-    }
-    if args.bench_sim || args.bench_frames > 0 {
-        return Ok(());
+    #[cfg(any(debug_assertions, test))]
+    {
+        if args.bench_render > 0 {
+            return headless::benchmark_render(&mut game, args.view, args.size, args.bench_render, args.screenshot.as_deref());
+        }
+        if args.bench_frames > 0 {
+            headless::benchmark_frames(&mut game, args.view, args.size, args.bench_frames)?;
+        }
+        if let Some(path) = &args.screenshot {
+            return headless::capture(&mut game, args.view, args.yaw, args.height, args.tilt, args.size, args.hud, path);
+        }
+        if args.bench_sim || args.bench_frames > 0 {
+            return Ok(());
+        }
     }
     // Scenarios may provide a fixed composition for captures. Interactive play should
     // always use the player camera so movement and mouse look remain visible.
@@ -150,7 +162,7 @@ const STAND_IN_RADIUS_VOXELS: u32 = 128;
 /// Opens the window on a tiny stand-in moon and renders at once; the configured moon is
 /// generated and uploaded in the background and replaces the stand-in when ready.
 fn open_window_first(
-    args: &Args,
+    _args: &Args,
     files: worldgen::WorldFiles,
     materials: Arc<MaterialRegistry>,
     config: WorldConfig,
@@ -165,9 +177,13 @@ fn open_window_first(
     let mut game = Game::new(small, materials.clone())?;
     game.graphics_backend = graphics.backend;
     game.graphics = graphics;
-    if args.sim_unlimited {
+    #[cfg(any(debug_assertions, test))]
+    if _args.sim_unlimited {
         game.sim_budget = None;
     }
-    let worldgen = worldgen::WorldGenPanel::new(files, materials, config, saves.clone());
+    #[allow(unused_mut)]
+    let mut worldgen = worldgen::WorldGenPanel::new(files, materials, config, saves.clone());
+    #[cfg(any(debug_assertions, test))]
+    if _args.has_scenario() { worldgen.set_startup_scenario(_args.clone()); }
     app::run(game, worldgen, graphics_path, true, saves)
 }

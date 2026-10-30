@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 
 /// Camera preset for offscreen captures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(debug_assertions, test))]
 pub enum View {
     /// Standing on the surface at spawn.
     Surface,
@@ -26,39 +27,55 @@ pub struct Args {
     pub model_time: f32,
     pub model_scale: f32,
     /// Render one frame offscreen to this PNG and exit.
+    #[cfg(any(debug_assertions, test))]
     pub screenshot: Option<PathBuf>,
     /// Draw the in-game HUD (panels, rocket hologram) over the capture.
+    #[cfg(any(debug_assertions, test))]
     pub hud: bool,
+    #[cfg(any(debug_assertions, test))]
     pub view: View,
+    #[cfg(any(debug_assertions, test))]
     pub size: (u32, u32),
     /// Heading for `--view ground`, degrees clockwise from north.
+    #[cfg(any(debug_assertions, test))]
     pub yaw: f32,
     /// Camera height for `--view ground`, metres above the surface.
+    #[cfg(any(debug_assertions, test))]
     pub height: f32,
     /// Downward tilt for `--view ground`, 0 = horizon, 1 = straight down.
+    #[cfg(any(debug_assertions, test))]
     pub tilt: f32,
     /// Look pitch for captures, degrees (negative looks down).
+    #[cfg(any(debug_assertions, test))]
     pub pitch: Option<f32>,
     /// Seconds of scripted forward walking before a capture (after settling on the ground).
+    #[cfg(any(debug_assertions, test))]
     pub walk: f32,
     /// Override `radius_voxels` from world.ron.
     pub radius: Option<u32>,
     /// Simulation ticks to run before a capture.
+    #[cfg(any(debug_assertions, test))]
     pub ticks: u32,
     /// Scripted setup before a capture: `explode`, `dig`, `chain`, `pit`, `factory`, `visual`, `dismantle`,
     /// `rocket`, `launch`, `cataclysm`.
+    #[cfg(any(debug_assertions, test))]
     pub scenario: Option<String>,
     /// Print simulation timings for the scenario and exit.
+    #[cfg(any(debug_assertions, test))]
     pub bench_sim: bool,
     /// Measure the offscreen frame loop with asynchronous simulation after 60 warm-up frames.
+    #[cfg(any(debug_assertions, test))]
     pub bench_frames: u32,
     /// Measure a frozen render snapshot; no simulation or detail streaming during measurement.
+    #[cfg(any(debug_assertions, test))]
     pub bench_render: u32,
     /// Overrides the saved graphics API for this launch.
     pub backend: Option<vi_render::GraphicsBackend>,
     /// Run all active simulation bricks, ignoring the interactive tick budget.
+    #[cfg(any(debug_assertions, test))]
     pub sim_unlimited: bool,
     /// Size multiplier for stress scenarios (`factory`: production lines x N).
+    #[cfg(any(debug_assertions, test))]
     pub scale: u32,
     /// World render resolution relative to the output, 0.25..1. Default: 1.
     pub render_scale: Option<f32>,
@@ -82,42 +99,79 @@ pub struct Args {
     pub fog_density: Option<f32>,
 }
 
+#[cfg(any(debug_assertions, test))]
 const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--shadows hard|off] [--raster-near VOXELS (0 = off)] [--smooth] [--dust|--no-dust] [--fog-density 0..1]";
+
+#[cfg(not(any(debug_assertions, test)))]
+const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal|dx12] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached] [--gi|--no-gi] [--shadows hard|off] [--smooth] [--dust|--no-dust] [--fog-density 0..1]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
     pub fn opens_window(&self) -> bool {
-        self.screenshot.is_none() && !self.bench_sim && self.bench_frames == 0 && self.bench_render == 0
+        #[cfg(any(debug_assertions, test))]
+        { self.screenshot.is_none() && !self.bench_sim && self.bench_frames == 0 && self.bench_render == 0 }
+        #[cfg(not(any(debug_assertions, test)))]
+        { true }
     }
 
-    /// Whether the window can open before the moon exists: no scripted setup needs the world.
+    /// Opens the window first for interactive play, including background-prepared scenarios.
     pub fn opens_before_world(&self) -> bool {
-        self.opens_window() && self.scenario.is_none() && self.pitch.is_none() && self.walk <= 0.0 && self.model.is_none()
+        #[cfg(any(debug_assertions, test))]
+        { self.opens_window() && self.pitch.is_none() && self.walk <= 0.0 && self.model.is_none() }
+        #[cfg(not(any(debug_assertions, test)))]
+        { self.model.is_none() }
+    }
+
+    pub fn has_scenario(&self) -> bool {
+        #[cfg(any(debug_assertions, test))]
+        { self.scenario.is_some() }
+        #[cfg(not(any(debug_assertions, test)))]
+        { false }
     }
 
     pub fn parse() -> Result<Self> {
+        Self::parse_from(std::env::args().skip(1))
+    }
+
+    fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Self> {
         let mut args = Self {
             model: None,
             model_animation: None,
             model_time: 0.0,
             model_scale: 1.0,
+            #[cfg(any(debug_assertions, test))]
             screenshot: None,
+            #[cfg(any(debug_assertions, test))]
             hud: false,
+            #[cfg(any(debug_assertions, test))]
             view: View::Surface,
+            #[cfg(any(debug_assertions, test))]
             size: (1600, 900),
+            #[cfg(any(debug_assertions, test))]
             yaw: 0.0,
+            #[cfg(any(debug_assertions, test))]
             height: 3.0,
+            #[cfg(any(debug_assertions, test))]
             tilt: 0.1,
+            #[cfg(any(debug_assertions, test))]
             pitch: None,
+            #[cfg(any(debug_assertions, test))]
             walk: 0.0,
             radius: None,
+            #[cfg(any(debug_assertions, test))]
             ticks: 0,
+            #[cfg(any(debug_assertions, test))]
             scenario: None,
+            #[cfg(any(debug_assertions, test))]
             bench_sim: false,
+            #[cfg(any(debug_assertions, test))]
             bench_frames: 0,
+            #[cfg(any(debug_assertions, test))]
             bench_render: 0,
             backend: None,
+            #[cfg(any(debug_assertions, test))]
             sim_unlimited: false,
+            #[cfg(any(debug_assertions, test))]
             scale: 1,
             render_scale: None,
             fps_limit: None,
@@ -131,7 +185,6 @@ impl Args {
             dust: None,
             fog_density: None,
         };
-        let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
             let mut value = || it.next().with_context(|| format!("{arg} needs a value\n{USAGE}"));
             match arg.as_str() {
@@ -139,7 +192,9 @@ impl Args {
                 "--model-animation" => args.model_animation = Some(value()?),
                 "--model-time" => args.model_time = value()?.parse()?,
                 "--model-scale" => args.model_scale = value()?.parse()?,
+                #[cfg(any(debug_assertions, test))]
                 "--screenshot" => args.screenshot = Some(PathBuf::from(value()?)),
+                #[cfg(any(debug_assertions, test))]
                 "--view" => {
                     args.view = match value()?.as_str() {
                         "surface" => View::Surface,
@@ -150,24 +205,37 @@ impl Args {
                         other => bail!("unknown view '{other}'\n{USAGE}"),
                     }
                 }
+                #[cfg(any(debug_assertions, test))]
                 "--size" => {
                     let v = value()?;
                     let (w, h) = v.split_once('x').with_context(|| format!("bad size '{v}'"))?;
                     args.size = (w.parse()?, h.parse()?);
                 }
+                #[cfg(any(debug_assertions, test))]
                 "--tilt" => args.tilt = value()?.parse()?,
+                #[cfg(any(debug_assertions, test))]
                 "--height" => args.height = value()?.parse()?,
+                #[cfg(any(debug_assertions, test))]
                 "--yaw" => args.yaw = value()?.parse()?,
+                #[cfg(any(debug_assertions, test))]
                 "--pitch" => args.pitch = Some(value()?.parse()?),
+                #[cfg(any(debug_assertions, test))]
                 "--walk" => args.walk = value()?.parse()?,
                 "--radius" => args.radius = Some(value()?.parse()?),
+                #[cfg(any(debug_assertions, test))]
                 "--ticks" => args.ticks = value()?.parse()?,
+                #[cfg(any(debug_assertions, test))]
                 "--scenario" => args.scenario = Some(value()?),
+                #[cfg(any(debug_assertions, test))]
                 "--bench-sim" => args.bench_sim = true,
+                #[cfg(any(debug_assertions, test))]
                 "--hud" => args.hud = true,
+                #[cfg(any(debug_assertions, test))]
                 "--bench-frames" => args.bench_frames = value()?.parse()?,
+                #[cfg(any(debug_assertions, test))]
                 "--bench-render" => args.bench_render = value()?.parse()?,
                 "--backend" => args.backend = Some(value()?.parse()?),
+                #[cfg(any(debug_assertions, test))]
                 "--sim-unlimited" => args.sim_unlimited = true,
                 "--render-scale" => {
                     let v: f32 = value()?.parse()?;
@@ -209,6 +277,7 @@ impl Args {
                     if !density.is_finite() || !(0.0..=1.0).contains(&density) { bail!("--fog-density must be in 0..1 per metre"); }
                     args.fog_density = Some(density);
                 }
+                #[cfg(any(debug_assertions, test))]
                 "--scale" => args.scale = value()?.parse::<u32>()?.max(1),
                 "-h" | "--help" => {
                     println!("{USAGE}\nModels: --model PATH.gltf|PATH.glb [--model-animation NAME] [--model-time SECONDS] [--model-scale FACTOR]");
@@ -221,5 +290,36 @@ impl Args {
         if !args.model_scale.is_finite() || args.model_scale <= 0.0 { bail!("--model-scale must be finite and positive"); }
         if args.model.is_none() && (args.model_animation.is_some() || args.model_time != 0.0 || args.model_scale != 1.0) { bail!("model options require --model PATH"); }
         Ok(args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Args {
+        Args::parse_from(args.iter().map(|s| s.to_string())).unwrap()
+    }
+
+    #[test]
+    fn interactive_scenario_opens_its_window_before_precomputation() {
+        let args = parse(&["--scenario", "cataclysm"]);
+        assert!(args.has_scenario() && args.opens_window() && args.opens_before_world());
+    }
+
+    #[test]
+    fn captures_and_benchmarks_remain_headless() {
+        for extra in [vec!["--screenshot", "frame.png"], vec!["--bench-sim"], vec!["--bench-frames", "3"]] {
+            let mut args = vec!["--scenario", "cataclysm"];
+            args.extend(extra);
+            let args = parse(&args);
+            assert!(!args.opens_window() && !args.opens_before_world());
+        }
+    }
+
+    #[test]
+    fn ordinary_play_still_opens_the_window_first() {
+        let args = parse(&[]);
+        assert!(!args.has_scenario() && args.opens_before_world());
     }
 }

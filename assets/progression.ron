@@ -30,8 +30,6 @@
         (kind: GravityGenerator, credits: 2000.0),
     ],
     meteors: (
-        radii_m: (0.15, 0.3, 0.6),
-        energy_kj: (12.5, 100.0, 800.0),
         mean_interval_s: (120.0, 600.0, 2400.0),
         speed_m_s: 14.142136,
         lifetime_s: 120.0,

@@ -35,6 +35,7 @@ pub fn benchmark_render(
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
     renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
+    renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
     let upload = renderer.upload_stats();
     log::info!(
         "initial voxel upload: {} writes, {:.2} MiB transferred, {} MiB GPU buffers",
@@ -99,8 +100,8 @@ pub fn benchmark_render(
         size.0, size.1, renderer.render_scale, frames as f32 / elapsed, percentile(0.5), percentile(0.99), times[times.len() - 1],
         game.machines.count(), game.world.resident_chunks().count(), game.world.flights().len());
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
-        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms; cache {:.2} ms, GI {:.2} ms, smooth volume {:.2} ms",
-            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.composite + t.cache + t.gi + t.smooth, t.cache, t.gi, t.smooth);
+        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, vortex {:.2} ms, composite {:.2} ms, total {:.2} ms; cache {:.2} ms, GI {:.2} ms, smooth volume {:.2} ms",
+            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.vortex, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.vortex + t.composite + t.cache + t.gi + t.smooth, t.cache, t.gi, t.smooth);
     }
     if renderer.raster_near > 0.0 {
         // The frozen frames reuse one face set; time a fresh build separately.
@@ -174,7 +175,8 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         let updated = Instant::now();
         renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
         renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
-    renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
+        renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
+        renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
         let uploaded = Instant::now();
         let camera = camera_for(game, view);
         let scene = game.scene_params_for_camera(false, &camera);
@@ -222,8 +224,8 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         log::info!("near raster: {:.1} regions meshed per frame", meshed as f64 / frames as f64);
     }
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
-        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, composite {:.2} ms, total {:.2} ms; cache {:.2} ms, GI {:.2} ms, smooth volume {:.2} ms",
-            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.composite + t.cache + t.gi + t.smooth, t.cache, t.gi, t.smooth);
+        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, vortex {:.2} ms, composite {:.2} ms, total {:.2} ms; cache {:.2} ms, GI {:.2} ms, smooth volume {:.2} ms",
+            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.vortex, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.vortex + t.composite + t.cache + t.gi + t.smooth, t.cache, t.gi, t.smooth);
     }
     Ok(())
 }
@@ -278,6 +280,7 @@ pub fn capture(
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
     renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
+    renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
     let stats = renderer.upload_stats();
     log::info!(
         "GPU upload {:.2}s: {} chunks, {} MiB",
@@ -360,14 +363,15 @@ pub fn capture(
     );
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
         log::info!(
-            "GPU passes: clipmaps {:.2} ms, near raster {:.2} ms, world {:.2} ms, objects {:.2} ms ({} boxes), composite {:.2} ms, total {:.2} ms",
+            "GPU passes: clipmaps {:.2} ms, near raster {:.2} ms, world {:.2} ms, objects {:.2} ms ({} boxes), vortex {:.2} ms, composite {:.2} ms, total {:.2} ms",
             t.clipmaps,
             t.raster,
             t.world,
             t.objects,
             game.object_instances().len(),
+            t.vortex,
             t.composite,
-            t.clipmaps + t.raster + t.world + t.objects + t.composite
+            t.clipmaps + t.raster + t.world + t.objects + t.vortex + t.composite
         );
     }
 
@@ -474,7 +478,6 @@ fn draw_hud(
         // Let window fade-ins settle before checking captured UI readability.
         let out = ctx.run(egui::RawInput { screen_rect: Some(screen_rect), time: Some(pass as f64), ..Default::default() }, |ctx| {
             if hud { crate::hud::draw(ctx, game, &mut state, upload, true, None, false, &frametimes); }
-            else { crate::suction::draw(ctx, game); }
         });
         deltas.push(out.textures_delta.clone());
         output = Some(out);

@@ -90,6 +90,10 @@ pub struct WorldGenPanel {
     preview_job: Option<Receiver<PreviewImage>>,
     changed_at: Option<Instant>,
     generation: Option<(Receiver<Result<Game>>, Instant, WorldConfig)>,
+    #[cfg(any(debug_assertions, test))]
+    startup_scenario: Option<crate::args::Args>,
+    #[cfg(any(debug_assertions, test))]
+    scenario_progress: Arc<std::sync::atomic::AtomicU32>,
     /// Save root, `None` where saves are off.
     saves: Option<PathBuf>,
 }
@@ -208,12 +212,20 @@ impl WorldGenPanel {
             preview_job: None,
             changed_at: Some(Instant::now()),
             generation: None,
+            #[cfg(any(debug_assertions, test))]
+            startup_scenario: None,
+            #[cfg(any(debug_assertions, test))]
+            scenario_progress: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             saves,
         }
     }
 
     pub fn generating(&self) -> bool {
         self.generation.is_some()
+    }
+
+    pub fn generation_error(&self) -> Option<&str> {
+        self.status.as_ref().filter(|s| s.error).map(|s| s.text.as_str())
     }
 
     /// A finished moon, ready to replace the one being played.
@@ -234,6 +246,7 @@ impl WorldGenPanel {
                 Some(game)
             }
             Err(e) => {
+                log::error!("world preparation failed: {e:#}");
                 self.status = Some(Status { text: format!("Generation failed: {e:#}"), error: true });
                 None
             }
@@ -244,7 +257,58 @@ impl WorldGenPanel {
     /// panel; used at start-up while a stand-in moon is on screen.
     pub fn generate_now(&mut self) {
         self.draft = self.current.clone();
+        #[cfg(any(debug_assertions, test))]
+        if let Some(args) = self.startup_scenario.clone() {
+            self.start_scenario_generation(args);
+            return;
+        }
         self.start_generation(true);
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub fn set_startup_scenario(&mut self, args: crate::args::Args) {
+        self.startup_scenario = Some(args);
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub fn scenario_loading_status(&self) -> Option<String> {
+        self.startup_scenario.as_ref()?;
+        if let Some(status) = &self.status {
+            if status.error { return Some(status.text.clone()); }
+        }
+        let stage = self.scenario_progress.load(std::sync::atomic::Ordering::Relaxed);
+        let label = match stage {
+            0..=9 => "Создаём планету",
+            10..=24 => "Читаем исходные породы",
+            25..=34 => "Рассчитываем разломы",
+            35..=54 => "Готовим фрагменты и песок",
+            _ => "Рассчитываем движение",
+        };
+        let seconds = self.generation.as_ref().map_or(0.0, |(_, t, _)| t.elapsed().as_secs_f32());
+        Some(format!("{label}… {stage}% · {seconds:.0} с"))
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn start_scenario_generation(&mut self, args: crate::args::Args) {
+        let config = self.draft.clone();
+        let materials = self.materials.clone();
+        let progress = self.scenario_progress.clone();
+        let (sender, receiver) = mpsc::channel();
+        let job = config.clone();
+        let spawned = std::thread::Builder::new().name("scenario-preparation".into()).spawn(move || {
+            let result = crate::background::run(|| -> Result<Game> {
+                let mut game = Game::new(job, materials)?;
+                let name = args.scenario.as_deref().context("missing startup scenario")?;
+                crate::scenarios::run_with_progress(&mut game, name, args.ticks, args.scale, &progress)?;
+                game.camera_override = None;
+                Ok(game)
+            });
+            let _ = sender.send(result);
+        });
+        match spawned {
+            Ok(_) => self.generation = Some((receiver, Instant::now(), config)),
+            Err(e) => self.status = Some(Status { text: format!("Не удалось начать расчёт: {e}"), error: true }),
+        }
     }
 
     /// `resume` loads the moon's save if one fits; a moon generated from the panel is new.

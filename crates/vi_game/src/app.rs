@@ -476,6 +476,7 @@ impl App {
         if self.graphics_menu_open {
             return;
         }
+        #[cfg(any(debug_assertions, test))]
         if self.game.cataclysm.is_some() && !matches!(code, KeyCode::F3) {
             match code {
                 KeyCode::KeyP => self.game.paused = !self.game.paused,
@@ -483,6 +484,8 @@ impl App {
                     self.game.cataclysm.as_mut().unwrap().restart();
                     self.game.time = 0.0;
                     self.game.tick_count = 0;
+                    self.game.paused = false;
+                    self.fps_timer = (Instant::now(), 0, 0);
                 }
                 _ => {}
             }
@@ -607,6 +610,7 @@ impl App {
     /// Wheel up selects the previous tool, Alt + wheel selects cargo to pour, and Ctrl + wheel
     /// tunes the build ghost instead (elevator height or roll).
     fn on_wheel(&mut self, steps: i32) {
+        #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &mut self.game.cataclysm {
             scene.zoom(steps as f32);
             return;
@@ -655,6 +659,11 @@ impl App {
                 renderer.dust = graphics.dust;
                 renderer.fog_density = graphics.fog_density;
                 renderer.fog_color = graphics.fog_color;
+                #[cfg(any(debug_assertions, test))]
+                if game.cataclysm.is_some() {
+                    game.configure_scenario_renderer(&mut renderer);
+                    renderer.set_models(&device, &queue, &game.model_instances())?;
+                }
                 renderer.prepare_active_pipelines(&device);
                 Ok((game, renderer))
             });
@@ -774,7 +783,7 @@ impl App {
         let elapsed = (now - self.fps_timer.0).as_secs_f32();
         if elapsed > 0.5 {
             self.hud.fps = self.fps_timer.1 as f32 / elapsed;
-            self.hud.tps = (self.game.completed_ticks() - self.fps_timer.2) as f32 / elapsed;
+            self.hud.tps = self.game.completed_ticks().saturating_sub(self.fps_timer.2) as f32 / elapsed;
             self.fps_timer = (now, 0, self.game.completed_ticks());
             log::debug!("{:.1} FPS", self.hud.fps);
         }
@@ -848,6 +857,7 @@ impl App {
                 log::error!("glTF rendering: {error:#}");
                 self.game.imported_models.clear();
             }
+            renderer.set_vortices(self.game.suction_funnels(), crate::suction::settings());
             renderer.render_scale = self.game.graphics.render_scale;
             renderer.progressive = self.game.graphics.progressive;
             renderer.gi = self.game.graphics.gi;
@@ -858,6 +868,7 @@ impl App {
             renderer.dust = self.game.graphics.dust;
             renderer.fog_density = self.game.graphics.fog_density;
             renderer.fog_color = self.game.graphics.fog_color;
+            #[cfg(any(debug_assertions, test))]
             self.game.configure_scenario_renderer(renderer);
             renderer.render(
                 &gfx.gpu.device,
@@ -919,11 +930,15 @@ impl App {
                 preparing_renderer.then(|| "Preparing renderer".to_string())
             }
         } else if let Some(handover) = &self.handover {
-            Some(format!("Preparing renderer… {:.0} s", handover.started.elapsed().as_secs_f32()))
+            Some(format!("Готовим графику… {:.0} с", handover.started.elapsed().as_secs_f32()))
         } else if worldgen.generating() {
-            Some(format!("Generating the moon… {:.0} s", self.started.elapsed().as_secs_f32()))
+            #[cfg(any(debug_assertions, test))]
+            let scenario = worldgen.scenario_loading_status();
+            #[cfg(not(any(debug_assertions, test)))]
+            let scenario: Option<String> = None;
+            Some(scenario.unwrap_or_else(|| format!("Создаём планету… {:.0} с", self.started.elapsed().as_secs_f32())))
         } else {
-            Some("Moon generation failed, see the generator [F2]".to_string())
+            Some(worldgen.generation_error().unwrap_or("Не удалось подготовить планету. Подробности — в генераторе [F2]").to_owned())
         };
         let output = gfx.egui_ctx.run(raw_input, |ctx| {
             actions = hud::draw(

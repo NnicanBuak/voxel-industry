@@ -224,6 +224,14 @@ impl Timings {
 
 /// Builds the named scenario and runs `ticks` simulation ticks.
 pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
+    run_impl(game, name, ticks, scale, None)
+}
+
+pub fn run_with_progress(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: &std::sync::atomic::AtomicU32) -> Result<()> {
+    run_impl(game, name, ticks, scale, Some(progress))
+}
+
+fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Option<&std::sync::atomic::AtomicU32>) -> Result<()> {
     let v = vi_core::units::WORLD_VOXEL_SIZE_M;
     // Metres to voxels.
     let m = |metres: f32| metres / v;
@@ -239,12 +247,14 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
 
     match name {
         "cataclysm" => {
-            game.cataclysm = Some(crate::cataclysm::Cataclysm::new(&game.world)?);
+            game.cataclysm = Some(crate::cataclysm::Cataclysm::new_with_progress(&game.world, progress)?);
             log::info!("cataclysm: original generator, radius {}, {} original voxels in fragments",
                 game.world.radius(), game.cataclysm.as_ref().unwrap().voxel_count());
             // Space/Ctrl are camera zoom controls, not player jumps.
             game.player.noclip = true;
-            log::info!("cataclysm: impact at 6 s, 15 rigid fragments; orbit: mouse/WASD, zoom: wheel/Space/Ctrl, P: pause, R: replay");
+            log::info!("cataclysm: impact at 6 s, {} physical bodies, {} protected cheese voxels, {} granular voxels; orbit: mouse/WASD, zoom: wheel/Space/Ctrl, P: pause, R: replay",
+                game.cataclysm.as_ref().unwrap().fragment_count(), game.cataclysm.as_ref().unwrap().cheese_voxels,
+                game.cataclysm.as_ref().unwrap().sand_voxels);
         }
         "visual" => {
             // A long row under grazing sunlight. The elevated view exposes the bed's sides,
@@ -265,7 +275,7 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
             let c = c.as_vec3();
             game.camera_override = Some(look_at(c + up * m(7.0) - north * m(8.0), c, up));
         }
-        "tools" | "suction" => {
+        "tools" | "suction" | "suction-one" | "suction-many" | "suction-occlusion" => {
             // Every hand tool at levels I..IV in a grid: tools in rows, levels in columns.
             let regolith = game.materials.require("regolith")?;
             let tools = [Tool::Shovel, Tool::Hammer, Tool::Vacuum, Tool::HandDrill, Tool::Dynamite];
@@ -275,13 +285,33 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
                     let origin = base + east * m(0.95 * (level - 1) as f32) + north * m(1.15 * row as f32);
                     let basis = Basis { origin, right: east, up, forward: north };
                     let payload = (tool == Tool::Shovel).then(|| (u32::from(regolith), 0.7));
-                    let held = HeldTool { tool, fill: 0.6, working: name == "suction" && tool == Tool::Vacuum, time: 0.2, swing: None, visual_swing: None, level, payload };
+                    let held = HeldTool { tool, fill: 0.6, working: name.starts_with("suction") && tool == Tool::Vacuum, time: 0.2, swing: None, visual_swing: None, level, payload };
                     game.showcase.push((basis, held));
                 }
             }
-            if name == "suction" {
+            if name.starts_with("suction") {
                 game.showcase.retain(|(_, held)| held.tool == Tool::Vacuum && held.level == 1);
-                let origin = game.showcase[0].0.origin;
+                let (basis, held) = game.showcase[0];
+                let origin = basis.origin;
+                let (mouth, axis) = crate::tool_model::held_mouth(basis, held);
+                let sand = game.materials.require("anorthosite_sand")?;
+                if name == "suction-one" || name == "suction-many" {
+                    let count = if name == "suction-one" { 1 } else { 7 };
+                    for i in 0..count {
+                        let angle = i as f32 * 2.4;
+                        let from = mouth + axis * (8.0 + i as f32 * 0.7)
+                            + east * (4.0 * angle.cos()) + up * (3.0 * angle.sin());
+                        game.world.fly_intake(from - Vec3::splat(0.5), mouth - Vec3::splat(0.5), sand, 40);
+                    }
+                }
+                if name == "suction-occlusion" {
+                    let center = (mouth + axis * 8.0).floor().as_ivec3();
+                    for z in -2..=2 { for y in -2..=2 { for x in -2..=2 {
+                        game.world.set(center + IVec3::new(x,y,z), sand);
+                    } } }
+                }
+                // Capture different animation phases without advancing the fixed fixture.
+                game.time = ticks as f32 / 60.0;
                 game.camera_override = Some(look_at(origin + north * m(2.4) + east * m(1.4) + up * m(0.5), origin + north * m(1.2), up));
                 return Ok(());
             }
