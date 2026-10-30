@@ -528,6 +528,7 @@ impl Game {
                     look: self.player.view_dir(&self.world),
                     focus: self.player.feet,
                     collision_shapes,
+                    player_mass_kg: self.player.config.mass_kg,
                     foot_shapes,
                     foot_pressure: if self.paused {
                         FootPressure::default()
@@ -610,6 +611,7 @@ impl Game {
             self.world.apply_simulation_updates(result.updates);
             self.world.set_flights(result.flights);
             self.world.set_body(result.body);
+            self.player.apply_impulse_m_s(result.player_impulse_m_s);
             self.background_grains = result.grains;
             self.machines = result.machines;
             let controls = self.tools.clone();
@@ -673,6 +675,11 @@ impl Game {
             1.0 / SIM_HZ,
         );
         if !self.paused {
+            let impulse = crate::blast::player_impulse(
+                &self.tools.blast_events, self.player.collision_shapes(&self.world)[0].center(),
+                self.player.up(&self.world), self.world.body().voxel_m(), self.player.config.mass_kg,
+            );
+            self.player.apply_impulse_m_s(impulse);
             let dt = 1.0 / SIM_HZ;
             let collision_shapes = self.player.collision_shapes(&self.world);
             let foot_shapes = self.player.foot_colliders(&self.world);
@@ -708,7 +715,11 @@ impl Game {
             if let Some(strike) = self.meteors.step(&mut self.world, dt).last() {
                 self.tools.message = Some(crate::meteors::strike_message(strike));
             }
-            self.world.step_debris(dt);
+            let hit_energy = self.world.step_debris_with_obstacles(dt, &collision_shapes);
+            if hit_energy > 0.0 {
+                self.tools.suit_hit_count += 1;
+                self.tools.suit_hit_energy = hit_energy;
+            }
             step_body(
                 &mut self.world,
                 &self.machines,
@@ -990,7 +1001,10 @@ impl Game {
         // Scripted captures use their own camera, which is not inside the helmet.
         if self.camera_override.is_none() {
             let mut held = self.held_tool(self.tools.swing_phase(0.0));
-            held.visual_swing = Some(self.hand_swing);
+            // Contact sounds and the visible strike share the authoritative simulation phase.
+            if !matches!(held.tool, Tool::Hammer | Tool::Shovel) {
+                held.visual_swing = Some(self.hand_swing);
+            }
             let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
             let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
             self.tool_palette.append_held(&mut objects, hand, held);
@@ -1029,7 +1043,10 @@ impl Game {
         let mut objects = Vec::with_capacity(32);
         if self.camera_override.is_none() {
             let mut held = self.held_tool(self.tools.swing_phase(0.0));
-            held.visual_swing = Some(self.hand_swing);
+            // Contact sounds and the visible strike share the authoritative simulation phase.
+            if !matches!(held.tool, Tool::Hammer | Tool::Shovel) {
+                held.visual_swing = Some(self.hand_swing);
+            }
             let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
             let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
             self.tool_palette.append_held(&mut objects, hand, held);
@@ -1047,7 +1064,10 @@ impl Game {
         let mut funnels = Vec::new();
         if self.camera_override.is_none() {
             let mut held = self.held_tool(self.tools.swing_phase(0.0));
-            held.visual_swing = Some(self.hand_swing);
+            // Contact sounds and the visible strike share the authoritative simulation phase.
+            if !matches!(held.tool, Tool::Hammer | Tool::Shovel) {
+                held.visual_swing = Some(self.hand_swing);
+            }
             if held.tool == Tool::Vacuum && held.working {
                 let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
                 let hand = self.player_model.hand_basis(&self.player, &self.world, pose);

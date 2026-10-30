@@ -67,6 +67,7 @@ fn compact_text(text: &str) -> String {
 /// UI-only state.
 pub struct HudState {
     pub fps: f32,
+    pub sound_captions: crate::sound_captions::Captions,
     /// Measured simulation ticks per second.
     pub tps: f32,
     pub hardware: crate::hardware::HardwareStats,
@@ -94,6 +95,7 @@ impl HudState {
     pub fn new() -> Self {
         Self {
             fps: 0.0,
+            sound_captions: Default::default(),
             tps: 0.0,
             hardware: Default::default(),
             gpu_name: String::new(),
@@ -962,6 +964,9 @@ pub fn draw(
     show_debug: bool,
     frametimes_ms: &VecDeque<f32>,
 ) -> HudActions {
+    if !game.paused && generating.is_none() {
+        hud.sound_captions.draw(ctx, game);
+    }
     crate::suction::draw(ctx, game);
     let mut actions = HudActions::default();
     let materials = game.materials.clone();
@@ -1186,7 +1191,11 @@ pub fn draw(
                 ui.label(RichText::new(menu).strong());
                 for (i, tool) in game.tools.tool_bar().into_iter().enumerate() {
                     let key = (i + 1) % 10;
-                    let text = format!("{key} {}", tool.label());
+                    let text = match tool {
+                        Tool::Shovel | Tool::Hammer | Tool::Vacuum | Tool::HandDrill | Tool::Dynamite =>
+                            format!("{key} {} {}", tool.label(), game.tools.tool_level(tool)),
+                        _ => format!("{key} {}", tool.label()),
+                    };
                     if ui.add(egui::Button::new(text).selected(game.tools.tool == tool)).clicked() {
                         actions.select_tool = Some(tool);
                     }

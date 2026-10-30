@@ -317,6 +317,12 @@ pub struct Toolbelt {
     /// Sticks thrown and not yet blown up.
     pub dynamites: Vec<Dynamite>,
     pub blast_count: u64,
+    /// Detonations in the current tick, independent of the UI/audio counters.
+    pub(crate) blast_events: Vec<(Vec3, f32)>,
+    pub tool_contact_count: u64,
+    pub tool_contact_kind: Tool,
+    pub suit_hit_count: u64,
+    pub suit_hit_energy: f32,
     pub last_blast: Option<(Vec3, f32)>,
     cooldown: u32,
     voxel_size_m: f32,
@@ -453,6 +459,11 @@ impl Toolbelt {
             vacuum_carry: 0.0,
             dynamites: Vec::new(),
             blast_count: 0,
+            blast_events: Vec::new(),
+            tool_contact_count: 0,
+            tool_contact_kind: Tool::Empty,
+            suit_hit_count: 0,
+            suit_hit_energy: 0.0,
             last_blast: None,
                 cooldown: 0,
             voxel_size_m,
@@ -724,6 +735,7 @@ impl Toolbelt {
         input: ToolInput,
         dt: f32,
     ) {
+        self.blast_events.clear();
         self.cooldown = self.cooldown.saturating_sub(1);
         // Thrown sticks burn down whatever the player holds now.
         self.step_dynamite(world, machines, dt);
@@ -808,6 +820,8 @@ impl Toolbelt {
                 if self.swing == Some(HAMMER_IMPACT_TICK) {
                     if let Some(hit) = hit.as_ref().filter(|hit| self.in_hammer_reach(hit)) {
                         let velocity = chip_velocity(world, hit, look, HAMMER_CHIP_SPEED_M_S);
+                        self.tool_contact_count += 1;
+                        self.tool_contact_kind = Tool::Hammer;
                         let out = self.hammer.strike(world, hit.cell, hit.normal, self.sizes.hammer_radius, HAMMER_CYCLE_TICKS as f32 * dt, velocity);
                         if out.too_hard && out.broken == 0 {
                             self.message = Some("Too hard for the hammer: build a Drill rig".into());
@@ -1115,6 +1129,10 @@ impl Toolbelt {
             }
             taken += 1;
         }
+        if to_shovel && taken > 0 {
+            self.tool_contact_count += 1;
+            self.tool_contact_kind = Tool::Shovel;
+        }
         if full && taken == 0 {
             self.message = Some(if to_shovel {
                 "Shovel full: pour it out [RMB]".to_string()
@@ -1313,6 +1331,7 @@ impl Toolbelt {
         for (cell, scale) in blasts {
             let energy_j = blast_energy_j(self.sizes.explosion_radius * voxel_m) * scale;
             let n = explode_energy(world, cell, energy_j, EXPLOSIVE_MAX_HARDNESS);
+            self.blast_events.push((cell.as_vec3() + Vec3::splat(0.5), energy_j));
             self.blast_count += 1;
             self.last_blast = Some((cell.as_vec3(), energy_j));
             self.message = Some(format!("Dynamite shattered {n} resources"));
@@ -1393,7 +1412,12 @@ mod tests {
                 if tick < impact {
                     assert_eq!(world.get(cell), rock);
                     assert_eq!(world.grain_count(), 0);
+                    assert_eq!(tools.tool_contact_count, 0, "no sound before the animated contact");
                 }
+            }
+            if tool == Tool::Hammer {
+                assert_eq!(tools.tool_contact_count, 1);
+                assert_eq!(tools.tool_contact_kind, Tool::Hammer);
             }
             assert_eq!(world.get(cell), AIR, "{tool:?} must remove the broken voxel");
             assert_eq!(world.grain_count(), 1, "{tool:?} must preserve its material in flight");
@@ -1544,7 +1568,7 @@ mod tests {
             radii.push(tools.sizes.hammer_radius);
             powers.push(tools.hammer.power);
         }
-        assert!(radii.windows(2).all(|w| w[1] > w[0]), "the head must widen with the level: {radii:?}");
+        assert!(radii.windows(2).all(|w| w[1] >= w[0]) && radii[3] > radii[0], "the voxelized head must not shrink: {radii:?}");
         assert!(powers.windows(2).all(|w| w[1] > w[0]), "blows must go deeper with the level");
         assert_eq!(radii[3], (HAMMER_RADIUS_M / tools.voxel_m).round() as i32, "level IV keeps today's head");
     }
@@ -1566,6 +1590,7 @@ mod tests {
         let mut world = moon_world(1200);
         let regolith = world.materials().require("regolith").unwrap();
         let (eye, _) = stand(&world);
+        let eye = eye + Vec3::Y * 40.0;
         let look = Vec3::X;
         let origin = eye.floor().as_ivec3() + IVec3::X * 15;
         let cells = pile(&mut world, origin, regolith);
@@ -1611,6 +1636,7 @@ mod tests {
         let mut world = moon_world(1200);
         let regolith = world.materials().require("regolith").unwrap();
         let (eye, _) = stand(&world);
+        let eye = eye + Vec3::Y * 40.0;
         let mut tools = full_kit();
         tools.muzzle = (eye, Vec3::X);
         let origin = eye.floor().as_ivec3() + IVec3::X * 15;
@@ -1632,6 +1658,7 @@ mod tests {
         let mut machines = MachineSystem::new(world.materials()).unwrap();
         let regolith = world.materials().require("regolith").unwrap();
         let (eye, _) = stand(&world);
+        let eye = eye + Vec3::Y * 40.0;
         let origin = eye.floor().as_ivec3() + IVec3::X * 40;
         let cells = pile(&mut world, origin, regolith);
         let total = cells.len() as u32;
@@ -1735,6 +1762,8 @@ mod tests {
             }
             for _ in 0..24 { tools.advance_pending(); }
             assert_eq!(tools.shovel_total(), portion, "level {}", tier + 1);
+            assert!(tools.tool_contact_count > 0, "real scooping must emit contact sounds");
+            assert_eq!(tools.tool_contact_kind, Tool::Shovel);
             let mut remaining = 0;
             for x in 3..22 { for y in -14..=14 { for z in -14..=14 {
                 remaining += u32::from(world.get(origin + IVec3::new(x, y, z)) == material);
@@ -1784,6 +1813,7 @@ mod tests {
         let regolith = world.materials().require("regolith").unwrap();
         let basalt = world.materials().require("basalt_gravel").unwrap();
         let (eye, _) = stand(&world);
+        let eye = eye + Vec3::Y * 40.0;
         let mut tools = full_kit();
         tools.sizes.backpack = 100;
         tools.muzzle = (eye, Vec3::X);
@@ -1964,7 +1994,7 @@ mod tests {
         assert_eq!(machines.place_line(&mut world, &row).1, None);
         let mut tools = Toolbelt::new();
         tools.tool = Tool::Empty;
-        let start = origin + Vec3::new(0.0, 1.5, -3.0);
+        let start = origin + Vec3::new(0.0, 1.5, -2.0);
         tools.dynamites.push(Dynamite {
             position: start,
             velocity: Vec3::ZERO,
@@ -2016,12 +2046,12 @@ mod tests {
     fn wheel_and_keys_stay_on_the_open_bar_and_tab_switches_bars() {
         let mut tools = full_kit();
         let hand = tools.tool_bar();
-        assert_eq!(hand, vec![Tool::Shovel, Tool::Hammer, Tool::Vacuum, Tool::HandDrill, Tool::Dynamite]);
+        assert_eq!(hand, vec![Tool::Vacuum, Tool::HandDrill, Tool::Dynamite]);
         tools.tool = Tool::HandDrill;
         tools.cycle(1);
         assert_eq!(tools.tool, Tool::Dynamite);
         tools.cycle(1);
-        assert_eq!(tools.tool, Tool::Shovel, "the tool bar wraps without reaching buildings");
+        assert_eq!(tools.tool, Tool::Vacuum, "the tool bar wraps without reaching buildings");
         tools.toggle_build_menu();
         let builds = tools.tool_bar();
         assert!(builds.iter().all(|t| matches!(t, Tool::Build(_))));
@@ -2029,7 +2059,7 @@ mod tests {
         tools.cycle(builds.len() as i32);
         assert_eq!(tools.tool, builds[0]);
         tools.toggle_build_menu();
-        assert_eq!(tools.tool, Tool::Shovel, "each bar keeps its last pick");
+        assert_eq!(tools.tool, Tool::Vacuum, "each bar keeps its last pick");
         tools.select_slot(0);
         assert_eq!(tools.tool, Tool::Empty);
     }

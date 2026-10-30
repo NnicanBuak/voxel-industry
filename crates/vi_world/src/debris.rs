@@ -199,6 +199,7 @@ pub struct DebrisStats {
 /// What happened to a grain during one step.
 enum Fate {
     Flying,
+    SuitHit(f32),
     /// Hit something at `pos`; settle into the pile there.
     Land,
     /// Left the world box.
@@ -299,8 +300,14 @@ impl World {
     /// Advances every grain by `dt` seconds and records each one's motion as a one-tick flight
     /// for the renderer.
     pub fn step_debris(&mut self, dt: f32) {
+        self.step_debris_with_obstacles(dt, &[]);
+    }
+
+    /// Bounce debris off suit colliders; return the strongest audible hit in joules.
+    /// Grains remain in flight and keep their material and mass.
+    pub fn step_debris_with_obstacles(&mut self, dt: f32, obstacles: &[vi_core::CollisionShape]) -> f32 {
         if self.grains.is_empty() {
-            return;
+            return 0.0;
         }
         let voxel_m = self.body.voxel_m();
         let mut grains = std::mem::take(&mut self.grains);
@@ -338,6 +345,17 @@ impl World {
                     if !world.in_bounds(cell) {
                         return (*grain, Fate::Escape);
                     }
+                    if obstacles.iter().any(|shape| shape.overlaps_cell(cell)
+                        && !shape.overlaps_cell(grain.pos.floor().as_ivec3())) {
+                        let mass = world.materials().get(grain.material).density * 1000.0 * voxel_m.powi(3);
+                        let speed_squared = (grain.vel * voxel_m).length_squared();
+                        // Slow soil from footsteps and digging is a rustle, not a suit strike.
+                        let energy = if speed_squared >= 4.0 {
+                            0.5 * mass * speed_squared * (1.0 - 0.25_f32.powi(2))
+                        } else { 0.0 };
+                        grain.vel *= -0.25;
+                        return (*grain, Fate::SuitHit(energy));
+                    }
                     if blocks(world, cell) {
                         return (*grain, Fate::Land);
                     }
@@ -347,6 +365,7 @@ impl World {
             })
             .collect();
 
+        let mut impact_energy = 0.0_f32;
         let mut stats = self.debris_stats;
         let mut flying = Vec::with_capacity(results.len());
         let mut trail = Vec::with_capacity(results.len());
@@ -354,6 +373,12 @@ impl World {
         let mut space = SettleSpace::default();
         for ((grain, fate), before) in results.into_iter().zip(before) {
             match fate {
+                Fate::SuitHit(energy) => {
+                    // A shower of tiny grains must not become one explosion-sized sound.
+                    impact_energy = impact_energy.max(energy);
+                    trail.push((before, grain.pos, grain.material));
+                    flying.push(grain);
+                }
                 Fate::Flying => {
                     trail.push((before, grain.pos, grain.material));
                     flying.push(grain);
@@ -391,6 +416,7 @@ impl World {
         self.grains = flying;
         // A grain's position is its centre; the cube is drawn from its corner.
         self.record_flights(trail.into_iter().map(|(from, to, m)| (from - Vec3::splat(0.5), to - Vec3::splat(0.5), m)));
+        impact_energy
     }
 
     /// Grains in flight as (centre, velocity voxels/s, material), for a save file.
@@ -590,6 +616,76 @@ mod tests {
         assert_eq!(remaining.len(), 3);
         assert!(remaining.iter().any(|(pos, _)| pos.x > cell.x as f32 + 4.0));
         assert_eq!(world.grain_count(), 0);
+    }
+
+    #[test]
+    fn suit_collision_bounces_debris_without_losing_material() {
+        let mut world = moon_world(96);
+        let start = launch_cell(&world);
+        let material = world.materials().require("regolith").unwrap();
+        let collider = vi_core::CollisionShape::Box(vi_core::OrientedBox {
+            center: start.as_vec3() + Vec3::new(3.5, 0.5, 0.5),
+            axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::ONE,
+        });
+        world.launch_grain(start, material, Vec3::X * 12.0);
+        let energy = world.step_debris_with_obstacles(1.0 / 30.0, &[collider]);
+        assert!(energy > 0.0);
+        let grains = world.export_grains();
+        assert_eq!(grains.len(), 1);
+        assert_eq!(grains[0].2, material);
+        assert!(grains[0].1.x < 0.0, "grain should rebound from the suit");
+    }
+
+    #[test]
+    fn slow_soil_collision_is_not_a_loud_suit_strike() {
+        let mut world = moon_world(96);
+        let start = launch_cell(&world);
+        let material = world.materials().require("regolith").unwrap();
+        let collider = vi_core::CollisionShape::Box(vi_core::OrientedBox {
+            center: start.as_vec3() + Vec3::new(2.0, 0.5, 0.5),
+            axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::splat(0.5),
+        });
+        world.launch_grain(start, material, Vec3::X * 0.7);
+        let mut energy = 0.0;
+        for _ in 0..6 { energy += world.step_debris_with_obstacles(1.0 / 30.0, &[collider]); }
+        assert_eq!(energy, 0.0, "walking and hammer soil should not trigger sharp strikes");
+        assert_eq!(world.grain_count(), 1);
+    }
+
+    #[test]
+    fn debris_shower_uses_strongest_hit_instead_of_summing_particle_count() {
+        let sample = |count| {
+            let mut world = moon_world(96);
+            let start = launch_cell(&world);
+            let material = world.materials().require("regolith").unwrap();
+            let collider = vi_core::CollisionShape::Box(vi_core::OrientedBox {
+                center: start.as_vec3() + Vec3::new(3.5, 0.5, 0.5),
+                axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::ONE,
+            });
+            for _ in 0..count { world.launch_grain(start, material, Vec3::X * 12.0); }
+            let energy = world.step_debris_with_obstacles(1.0 / 30.0, &[collider]);
+            assert_eq!(world.grain_count(), count);
+            energy
+        };
+        let single = sample(1);
+        assert!(single > 0.0);
+        assert!((sample(64) - single).abs() < 0.001);
+    }
+
+    #[test]
+    fn distant_falling_debris_cannot_trigger_suit_audio() {
+        let mut world = moon_world(96);
+        let start = launch_cell(&world);
+        let material = world.materials().require("regolith").unwrap();
+        let collider = vi_core::CollisionShape::Box(vi_core::OrientedBox {
+            center: start.as_vec3(), axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::ONE,
+        });
+        for i in 0..64 {
+            world.launch_grain(start + IVec3::new(i % 8, 20, 40 + i / 8), material, -Vec3::Y * 6.0);
+        }
+        for _ in 0..60 {
+            assert_eq!(world.step_debris_with_obstacles(1.0 / 30.0, &[collider]), 0.0);
+        }
     }
 
     /// Free cell a few voxels above the surface along +Y.

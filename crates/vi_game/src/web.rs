@@ -388,7 +388,9 @@ impl WebApp {
         if let Some(audio) = &mut self.audio {
             let moving = playing && !self.game.player.noclip
                 && (!self.game.player.grounded || self.game.player.walk_amount > 0.03);
-            audio.update(self.focused && !self.game.paused, moving, dt, self.game.graphics.sound_volume, &self.game, playing && self.primary, playing && self.secondary);
+            let active = self.focused && !self.game.paused;
+            let signal = audio.update(active, moving, dt, self.game.graphics.sound_volume, &self.game, playing && self.primary, playing && self.secondary);
+            self.hud.sound_captions.update(&self.game, &signal, moving, active, dt);
         }
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,

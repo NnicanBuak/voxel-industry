@@ -83,6 +83,10 @@ pub struct Player {
     /// Radians, positive looks up.
     pub pitch: f32,
     pub grounded: bool,
+    /// Monotonic contact events, retained across physics substeps for suit audio.
+    pub jump_count: u64,
+    pub landing_count: u64,
+    pub last_landing_speed_m_s: f32,
     pub noclip: bool,
     pub config: PlayerConfig,
     /// Radians around the walk cycle.
@@ -157,6 +161,9 @@ impl Player {
             heading,
             pitch: -0.1,
             grounded: false,
+            jump_count: 0,
+            landing_count: 0,
+            last_landing_speed_m_s: 0.0,
             noclip: false,
             config,
             walk_phase: 0.0,
@@ -174,6 +181,16 @@ impl Player {
             jet_locked: false,
             jetting: false,
         }
+    }
+
+    /// External impulse expressed as a velocity change in metres per second.
+    pub fn apply_impulse_m_s(&mut self, delta: Vec3) {
+        if self.noclip || !delta.is_finite() || delta.length_squared() < 1e-10 { return; }
+        self.velocity += delta * vi_core::units::VOXELS_PER_METRE;
+        self.grounded = false;
+        self.landing_pressure_g = 0.0;
+        self.landing_speed_m_s = 0.0;
+        self.foot_contact_mask = 0;
     }
 
     /// Jetpack overload gauge, 0..1.
@@ -434,8 +451,9 @@ impl Player {
                 self.jet_locked = false;
             }
         }
-        if input.jump && self.grounded && !self.crouching {
+        if input.jump && self.grounded && !self.crouching && dt > 0.0 {
             v_up = (2.0 * self.vox(self.config.gravity) * self.vox(self.config.jump_height)).sqrt();
+            self.jump_count += 1;
         }
         self.velocity = v_h + up * v_up;
 
@@ -511,6 +529,10 @@ impl Player {
             }
             let delta = self.feet - frame_start;
             if !was_grounded {
+                if incoming_fall_speed > 0.3 && dt > 0.0 {
+                    self.landing_count += 1;
+                    self.last_landing_speed_m_s = incoming_fall_speed;
+                }
                 self.landing_speed_m_s = self.landing_speed_m_s.max(incoming_fall_speed);
                 self.landing_pressure_g = self.landing_pressure_g.max(1.0);
                 self.foot_contact_mask = 3;
@@ -730,6 +752,22 @@ mod tests {
     }
 
     #[test]
+    fn blast_impulse_detaches_player_and_is_ignored_by_noclip() {
+        let (world, start) = stair_world();
+        let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+        player.grounded = true;
+        player.apply_impulse_m_s(Vec3::Y * 5.0);
+        assert!(!player.grounded);
+        assert_eq!(player.velocity, Vec3::Y * 50.0);
+        player.update(&world, &PlayerInput::default(), 1.0 / 60.0);
+        assert!(player.feet.y > start.y);
+        player.noclip = true;
+        let before = player.velocity;
+        player.apply_impulse_m_s(Vec3::Y * 5.0);
+        assert_eq!(player.velocity, before);
+    }
+
+    #[test]
     fn crouch_lowers_the_eye_on_the_ground_and_stands_up_on_release() {
         let (world, start) = stair_world();
         let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
@@ -906,6 +944,8 @@ mod tests {
             assert_eq!(pressure.feet, 3);
             assert!(pressure.impact_speed_m_s >= speed * 0.98);
             assert_eq!(player.pending_foot_pressure().impact_speed_m_s, 0.0);
+            assert_eq!(player.landing_count, 1, "audio event must survive consumption of soil pressure");
+            assert!(player.last_landing_speed_m_s >= speed * 0.98);
             pressure.impact_speed_m_s
         };
         let slow = fall(4.0, 1.0 / 60.0);
@@ -1038,6 +1078,7 @@ mod tests {
         }
         assert!(player.grounded, "never landed");
         let (stand, up) = (player.feet, player.up(world));
+        assert_eq!(player.jump_count, 0);
         player.update(
             world,
             &PlayerInput {
@@ -1046,6 +1087,7 @@ mod tests {
             },
             1.0 / 60.0,
         );
+        assert_eq!(player.jump_count, 1, "the real takeoff must emit one jump event");
         let mut apex = 0.0f32;
         for _ in 0..1800 {
             player.update(world, &PlayerInput::default(), 1.0 / 60.0);

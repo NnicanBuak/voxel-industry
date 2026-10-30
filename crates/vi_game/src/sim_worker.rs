@@ -48,6 +48,7 @@ pub struct TickRequest {
     pub look: Vec3,
     pub focus: Vec3,
     pub collision_shapes: [CollisionShape; 5],
+    pub player_mass_kg: f32,
     pub foot_shapes: [OrientedBox; 2],
     pub foot_pressure: FootPressure,
     pub paused: bool,
@@ -85,6 +86,7 @@ pub struct TickResult {
     /// Grains of debris in flight.
     pub grains: usize,
     pub tick_ms: f32,
+    pub player_impulse_m_s: Vec3,
 }
 
 pub struct SimWorker {
@@ -144,6 +146,12 @@ impl SimWorker {
                         request.input,
                         1.0 / SIM_HZ,
                     );
+                    let player_impulse_m_s = if request.paused { Vec3::ZERO } else {
+                        crate::blast::player_impulse(
+                            &tools.blast_events, request.collision_shapes[0].center(),
+                            world.up_at(request.focus), world.body().voxel_m(), request.player_mass_kg,
+                        )
+                    };
                     if let Some(fraction) = request.ship_fraction {
                         ship_fraction(&mut world, fraction);
                     }
@@ -181,7 +189,11 @@ impl SimWorker {
                         if let Some(strike) = meteors.step(&mut world, 1.0 / SIM_HZ).last() {
                             tools.message = Some(crate::meteors::strike_message(strike));
                         }
-                        world.step_debris(1.0 / SIM_HZ);
+                        let hit_energy = world.step_debris_with_obstacles(1.0 / SIM_HZ, &request.collision_shapes);
+                        if hit_energy > 0.0 {
+                            tools.suit_hit_count += 1;
+                            tools.suit_hit_energy = hit_energy;
+                        }
                         step_body(
                             &mut world,
                             &machines,
@@ -200,6 +212,7 @@ impl SimWorker {
                     world.stream_visible(&[], request.focus);
                     let updates = world.drain_simulation_updates();
                     let result = TickResult {
+                        player_impulse_m_s,
                         updates,
                         machines: machines.clone(),
                         tools: tools.clone(),
@@ -291,6 +304,7 @@ mod tests {
 
     fn request(focus: Vec3, paused: bool) -> TickRequest {
         TickRequest {
+            player_mass_kg: 100.0,
             controls: Toolbelt::new(),
             input: ToolInput::default(),
             target: None,
@@ -337,6 +351,35 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn dynamite_worker_returns_one_impulse_per_detonation() {
+        let mut world = small_world(96);
+        let charge = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor() + Vec3::splat(0.5);
+        let center = charge + Vec3::Y * 10.0;
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let mut tools = Toolbelt::new();
+        tools.tool = crate::tools::Tool::Dynamite;
+        tools.apply(&mut world, &mut machines, None, charge, Vec3::X,
+            ToolInput { primary_pressed: true, ..Default::default() }, 1.0 / SIM_HZ);
+        assert_eq!(tools.dynamites.len(), 1);
+        tools.dynamites[0].position = charge;
+        tools.dynamites[0].fuse = 1;
+        let sim = GranularSim::new(&world);
+        let mut worker = SimWorker::new(world.simulation_snapshot(), sim, machines, tools.clone(), MeteorSystem::quiet(), 0).unwrap();
+        let mut tick = request(center, false);
+        tick.controls = tools;
+        tick.collision_shapes = [CollisionShape::Box(OrientedBox {
+            center, axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::ONE,
+        }); 5];
+        worker.submit(tick).unwrap();
+        let result = finish(&mut worker);
+        let expected = crate::blast::player_impulse(&[(charge, 100_000.0)], center, Vec3::Y, 0.1, 100.0);
+        assert!((result.player_impulse_m_s - expected).length() < 0.001);
+        assert!(result.player_impulse_m_s.y > 4.0);
+        worker.submit(request(center, false)).unwrap();
+        assert_eq!(finish(&mut worker).player_impulse_m_s, Vec3::ZERO);
     }
 
     #[test]
@@ -407,7 +450,11 @@ mod tests {
 
     #[test]
     fn remote_production_keeps_deep_shafts_and_elevated_spills_active() {
-        let mut world = small_world(640);
+        let mut cfg = vi_world::test_util::load_config(640);
+        cfg.margin_voxels = 200;
+        cfg.physics.flow_gravity_fraction = 0.0;
+        cfg.physics.float_gravity_fraction = 0.0;
+        let mut world = World::generate(&cfg, vi_world::test_util::load_materials()).unwrap().0;
         let mut machines = MachineSystem::new(world.materials()).unwrap();
         let sand = world.materials().require("anorthosite_sand").unwrap();
         let base = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 100.0);

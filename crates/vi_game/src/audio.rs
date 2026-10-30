@@ -11,9 +11,9 @@ pub struct SuitAudio {
     breathing: Sink,
     movement: Sink,
     movement_gain: f32,
-    vibrations: [Sink; 4],
+    vibrations: [Sink; 8],
     tracker: crate::vibrations::Tracker,
-    vibration_gain: [f32; 4],
+    mix: crate::vibrations::Mix,
     // Must outlive the sinks. Embedded assets also work in a standalone executable.
     _stream: OutputStream,
 }
@@ -44,7 +44,7 @@ impl SuitAudio {
         let movement = Sink::connect_new(stream.mixer());
         breathing.pause();
         movement.pause();
-        breathing.set_volume(0.225);
+        breathing.set_volume(0.05625);
         movement.set_volume(0.0);
         breathing.append(breathing_source.repeat_infinite());
         movement.append(movement_source.repeat_infinite());
@@ -53,6 +53,10 @@ impl SuitAudio {
             include_bytes!("../../../assets/audio/suit_conveyor.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_jetpack.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_collision.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_jump.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_landing.ogg").as_slice(),
         ].map(|bytes| {
             let sink = Sink::connect_new(stream.mixer());
             sink.set_volume(0.0);
@@ -61,26 +65,25 @@ impl SuitAudio {
             sink
         });
         log::info!("default suit breathing and movement loops ready");
-        Ok(Self { breathing, movement, movement_gain: 0.0, vibrations, tracker: Default::default(), vibration_gain: [0.0; 4], _stream: stream })
+        Ok(Self { breathing, movement, movement_gain: 0.0, vibrations, tracker: Default::default(), mix: Default::default(), _stream: stream })
     }
 
-    pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32, game: &crate::game::Game, primary: bool, secondary: bool) {
+    pub fn update(&mut self, active: bool, moving: bool, dt: f32, volume: f32, game: &crate::game::Game, primary: bool, secondary: bool) -> crate::vibrations::Vibrations {
         if !active {
             self.pause();
-            return;
+            return Default::default();
         }
-        self.breathing.set_volume(0.225 * volume.clamp(0.0, 1.0));
+        self.breathing.set_volume(0.05625 * volume.clamp(0.0, 1.0));
         self.breathing.play();
-        let signal = self.tracker.sample(game, primary, secondary);
-        self.vibration_gain[3] = if signal.grounded { (self.vibration_gain[3] * (-dt.max(0.0) / 1.1).exp()).max(signal.impact) } else { 0.0 };
-        self.vibrations[2].set_speed(signal.tool_rate);
-        let targets = [signal.drill * 0.38, signal.conveyor * 0.25, signal.tool * 0.45, self.vibration_gain[3] * 0.65];
+        let signal = self.tracker.sample(game, primary, secondary, dt);
+        let targets = self.mix.update(&signal, dt);
+        self.vibrations[2].set_speed(self.mix.tool_rate);
         for (sink, gain) in self.vibrations.iter().zip(targets) {
             sink.set_volume(gain * volume.clamp(0.0, 1.0));
             sink.play();
         }
         // Fade between walking and standing without restarting the recording every frame.
-        let target = if moving { 0.65 } else { 0.0 };
+        let target = if moving { 0.30 } else { 0.0 };
         self.movement_gain += (target - self.movement_gain) * (1.0 - (-dt.max(0.0) / 0.08).exp());
         self.movement.set_volume(self.movement_gain * volume.clamp(0.0, 1.0));
         if moving || self.movement_gain > 0.001 {
@@ -88,13 +91,15 @@ impl SuitAudio {
         } else {
             self.movement.pause();
         }
+        signal
     }
 
     pub fn pause(&mut self) {
         self.breathing.pause();
         self.movement.pause();
         for sink in &self.vibrations { sink.pause(); }
-        self.vibration_gain = [0.0; 4];
+        self.mix = Default::default();
+        for sink in &self.vibrations { sink.set_volume(0.0); }
         self.movement_gain = 0.0;
         self.movement.set_volume(0.0);
     }
@@ -111,6 +116,10 @@ mod tests {
             include_bytes!("../../../assets/audio/suit_conveyor.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_jetpack.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_collision.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_jump.ogg").as_slice(),
+            include_bytes!("../../../assets/audio/suit_landing.ogg").as_slice(),
         ] {
             let mut source = decode(bytes).unwrap();
             assert!(source.any(|sample| sample.abs() > 0.01));
