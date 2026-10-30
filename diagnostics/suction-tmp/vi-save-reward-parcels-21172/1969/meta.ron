@@ -1,0 +1,8 @@
+(
+    version: 2,
+    seed: 1969,
+    radius_voxels: 640,
+    voxel_m: 0.1,
+    ticks: 0,
+    time_s: 0.0,
+)

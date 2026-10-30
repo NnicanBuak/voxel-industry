@@ -1,0 +1,10 @@
+   Compiling vi_world v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+   Compiling vi_game v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+   Compiling vi_physics v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_physics)
+   Compiling vi_render v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+   Compiling vi_sim v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_sim)
+   Compiling vi_machines v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_machines)
+error: failed to remove file `C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\release\voxel-industry.exe`
+
+Caused by:
+  Отказано в доступе. (os error 5)

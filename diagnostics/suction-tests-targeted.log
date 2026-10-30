@@ -1,0 +1,39 @@
+    Blocking waiting for file lock on build directory
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-114qgp2v3vcdy\s-hnoqh1povi-0vjzi3h-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-1zs70bnnzfefw\s-hnoqh2herc-08k9cvf-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-1to441rx5o31v\s-hnosjkavk2-11ujp1x-working`
+
+warning: `vi_world` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-293270s7q7dbg\s-hno3ubfol7-13s66m1-working`
+
+warning: `vi_render` (build script) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_physics-0k2l78uxubajh\s-hnosjkne0n-00rmaie-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-1efv3dx9xsisb\s-hnosjknio9-1u4v663-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_sim-0k9vakg7tqos3\s-hnosjknuzq-0vkl9rs-working`
+
+warning: `vi_physics` (lib) generated 1 warning
+warning: `vi_machines` (lib) generated 1 warning
+warning: `vi_sim` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-3vipolnp5gt35\s-hnosjknngp-1wndow0-working`
+
+warning: `vi_render` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\voxel_industry-0y83e4opw25o4\s-hnosni3qzj-0tcyr34-working`
+
+warning: `vi_game` (bin "voxel-industry" test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 9.18s
+     Running unittests src\main.rs (target\debug\deps\voxel_industry-ef81e78fa5965369.exe)
+
+running 4 tests
+test suction::tests::no_influences_keep_the_axis_straight ... ok
+test suction::tests::centerline_returns_to_the_mouth_and_bends_toward_a_side_flight ... ok
+test suction::tests::tool_mask_matches_the_rotated_box_instead_of_its_bounding_sphere ... ok
+test suction::tests::terrain_mask_keeps_air_in_front_of_sand_and_hides_embedded_strands ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 115 filtered out; finished in 0.04s
+

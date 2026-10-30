@@ -1,0 +1,58 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-0o55td66u4r2n\s-hnoqlwd2rt-0dwusrs-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-10ujfn5fvyqjz\s-hnoqlwkirj-1ju68yi-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+   Compiling vi_world v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-2q3fft1xfhbxw\s-hnosk3z3vg-1j2wrv8-working`
+
+warning: `vi_world` (lib test) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-1m1xrrs6zhe4j\s-hnosnnsavk-0sit3gu-working`
+
+warning: `vi_world` (lib) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 8.03s
+     Running unittests src\lib.rs (target\debug\deps\vi_world-80d19eaa5c282949.exe)
+
+running 32 tests
+test cubemap::tests::face_mapping_round_trips ... ok
+test archive::tests::edits_survive_cold_storage_including_the_last_cell ... ok
+test chunk::tests::uniform_splits_and_compacts_back ... ok
+test chunk::tests::indices_cover_chunk_once ... ok
+test cubemap::tests::samples_smooth_field ... ok
+test diagonal_step_tests::diagonal_corner_blocks_grains_but_a_clear_side_allows_them ... ok
+test diagonal_step_tests::three_axis_step_requires_a_complete_face_connected_route ... ok
+test tests::active_simulation_prevents_detail_eviction ... ok
+test raycast::tests::filtered_ray_sees_through_rejected_voxels ... ok
+test tests::carving_one_side_weakens_gravity_and_tilts_it ... ok
+test debris::tests::suit_collision_bounces_debris_without_losing_material ... ok
+test tests::coarse_proxy_keeps_half_filled_chunks_solid ... ok
+test tests::intact_moon_pulls_radially_with_configured_surface_gravity ... ok
+test tests::empty_space_skipping_keeps_remote_buildings_pickable ... ok
+test tests::layers_get_denser_and_pricier_towards_cheese_core ... ok
+test tests::moving_rubble_around_conserves_mass ... ok
+test debris::tests::grain_thrown_up_falls_back_and_settles ... ok
+test tests::raycast_hits_surface_from_space ... ok
+test tests::set_materializes_and_tracks_changes ... ok
+test world::cache_tests::cache_pressure_does_not_evict_visible_regions ... ok
+test tests::startup_is_sparse_and_cold_edits_restore_exactly ... ok
+test tests::generation_is_deterministic_and_matches_procedural ... ok
+test tests::simulation_update_over_coarse_proxy_uploads_every_chunk ... ok
+test debris::tests::sparse_vacancy_search_matches_exhaustive_search_under_tilted_gravity ... ok
+test world::cache_tests::overlapping_transport_volumes_release_cargo_only_after_both_are_removed ... ok
+test debris::tests::slow_soil_collision_is_not_a_loud_suit_strike ... ok
+test debris::tests::grain_thrown_past_escape_speed_leaves_the_moon ... ok
+test debris::tests::same_throw_flies_much_higher_once_the_moon_has_lost_mass ... ok
+test debris::tests::bounded_intake_keeps_excess_and_outside_grains_in_flight ... ok
+test debris::tests::settlement_uses_the_current_gravity_direction_each_tick ... ok
+test debris::tests::congested_grains_keep_their_material_until_room_opens ... ok
+test debris::tests::airborne_grains_carry_their_mass_and_move_as_one_tick_flights ... ok
+
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.65s
+
+   Doc-tests vi_world
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,0 +1,158 @@
+    Blocking waiting for file lock on build directory
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-2nls1h9i8sns4\s-hnoqhs0nka-1trvvm1-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-2vvaj2xbxx1ec\s-hnoqhsgl3i-0m0xdbw-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+   Compiling vi_world v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-3lsrpulzcie7g\s-hnosmei5hq-0rl71so-working`
+
+   Compiling vi_moon v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_moon)
+   Compiling vi_sim v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_sim)
+   Compiling vi_render v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-0t4gpcvuun6t5\s-hnosmf0kd2-0eo7v75-working`
+
+warning: `vi_world` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-3vnv4ogarde2m\s-hnosmjm5o6-07y0cag-working`
+
+warning: `vi_render` (lib) generated 1 warning
+warning: `vi_render` (lib test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 27.46s
+     Running unittests src\lib.rs (target\debug\deps\vi_moon-61bf02758699f94f.exe)
+
+running 20 tests
+test orbit::tests::circular_orbit_and_escape ... ok
+test ledger::tests::running_sums_track_removed_mass ... ok
+test orbit::tests::suborbital_path_is_not_stable ... ok
+test profile::tests::uniform_sphere_matches_closed_forms ... ok
+test tests::artificial_gravity_holds_where_the_moon_no_longer_does ... ok
+test tests::empty_moon_has_finite_state_no_natural_gravity_and_no_confinement ... ok
+test tests::intact_moon_pulls_radially_with_the_configured_surface_gravity ... ok
+test tests::ledger_ignores_writes_that_do_not_change_density ... ok
+test tests::loose_matter_floats_and_ground_machinery_slips_in_weak_gravity ... ok
+test tests::lifting_rock_out_of_a_deep_pit_slows_the_moon_down ... ok
+test tests::mass_falling_towards_the_centre_spins_the_moon_up ... ok
+test tests::gravity_weakens_with_the_mass_that_is_left ... ok
+test tests::mining_alone_leaves_the_spin_rate_alone ... ok
+test tests::movement_boundary_tracks_remaining_mass_including_cargo ... ok
+test tests::removed_mass_pulls_from_where_it_really_was_inside_its_block ... ok
+test tests::rock_flung_against_the_spin_can_speed_the_moon_up ... ok
+test tests::tidally_locked_moon_keeps_earth_still_while_the_sun_crosses_the_sky ... ok
+test tests::off_axis_mass_makes_the_spin_precess_without_changing_its_magnitude_much ... ok
+test tests::uneven_mining_tilts_gravity_towards_the_heavier_side ... ok
+test tests::orbits_widen_as_the_moon_loses_mass_and_unbind_when_it_loses_it_fast ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\debug\deps\vi_render-c198369f59f4c0b7.exe)
+
+running 46 tests
+test model_tests::gltf_pbr_gpu_regression ... ignored, requires a native GPU; glTF textures, PBR, animation and world depth
+test renderer::tests::clipmaps_incremental_motion_and_edits_match_a_full_rebuild ... ignored, requires a native GPU; verifies actual toroidal cache contents
+test renderer::tests::dust_complements_voxels_independently_of_smooth ... ignored, requires a native GPU; checks dust alongside cubes in every rendering mode
+test renderer::tests::fog_respects_start_distance_density_and_diagnostics ... ignored, requires a native GPU; checks fog start distance and extinction in the final image
+test model::tests::step_cubic_and_shortest_quaternion_path ... ok
+test renderer::tests::helmet_preserves_the_view_and_disappears_when_disabled ... ignored, requires a native GPU; checks helmet compositing and visibility
+test near_raster::tests::selection_keeps_surface_and_buried_regions_next_to_edits ... ok
+test near_raster::tests::selection_skips_regions_without_possible_faces ... ok
+test model::tests::in_memory_loader_requires_embedded_resources ... ok
+test near_raster::tests::uniform_regions_need_a_different_neighbour ... ok
+test renderer::tests::edit_rects_cover_only_the_projected_chunk ... ok
+test renderer::tests::height_map_levels_that_break_d3d12_copy_alignment_are_written_per_face ... ok
+test renderer::tests::near_raster_matches_tracing_after_incremental_edits ... ignored, requires a native GPU; compares rasterized and traced primary hits
+test renderer::tests::moon_fog_distance_scales_with_planet_radius ... ok
+test renderer::tests::object_culling_keeps_intersections_and_skips_camera_inside ... ok
+test renderer::tests::placement_ghosts_render_distinct_orange_shapes ... ignored, requires a native GPU; renders placement ghost shapes
+test renderer::tests::progressive_render_completes_phases_despite_camera_roundoff ... ignored, requires a native GPU; checks progressive convergence under idle camera jitter
+test renderer::tests::object_culling_skips_rotated_containing_boxes_but_keeps_near_intersections ... ok
+test renderer::tests::object_face_selection_uses_rotated_local_camera_and_relative_coordinates ... ok
+test renderer::tests::progressive_view_accepts_idle_camera_roundoff ... ok
+test renderer::tests::samples_accumulate_without_screen_resets_or_dither ... ignored, requires a native GPU; checks deterministic shadows and live updates without screen resets
+test renderer::tests::shader_reference_images ... ignored, requires a native GPU and VI_SHADER_REFERENCE=<directory>
+test renderer::tests::smooth_changes_geometry_in_every_mode_and_switches_back ... ignored, requires a native GPU; switches actual shader variants in every rendering mode
+test renderer::tests::progressive_view_rejects_real_motion_and_setting_changes ... ok
+test renderer::tests::smooth_join_capture ... ignored, requires a native GPU and VI_JOIN_CAPTURE=<directory>
+test renderer::tests::smooth_preserves_thin_structures_flights_and_matching_shadows ... ignored, requires a native GPU; checks thin surfaces, flight visibility and smooth shadows
+test renderer::tests::smooth_terrain_capture ... ignored, requires a native GPU and VI_TERRAIN_CAPTURE=<directory>
+test renderer::tests::split_lighting_surfaces_match_the_full_scene ... ignored, requires a native GPU; compares split-lighting surface buffers with the full renderer
+test renderer::tests::terrain_lod_depends_on_camera_not_residency ... ignored, requires a native GPU; checks near/far geometry independently of residency
+test model::tests::skin_inverse_bind_and_animation_are_in_the_same_space ... ok
+test renderer::tests::visibility_feedback_keeps_regions_with_equal_low_address_bits ... ignored, requires a native GPU; run explicitly after visibility feedback changes
+test renderer::tests::vulkan_sparse_timer_queries_survive_pass_changes ... ignored, requires a native GPU; validates sparse Vulkan queries and clears skipped timings
+test renderer::tests::wireframe_is_monochrome_and_independent_of_lighting_modes ... ignored, requires a native GPU; validates wireframe triangles and mode transitions
+test renderer::tests::timer_resolve_excludes_unwritten_queries_and_aligns_destinations ... ok
+test model::tests::json_and_glb_preserve_geometry_textures_and_named_animation ... ok
+test sample_budget::tests::sample_work_falls_when_tracing_or_reconstruction_exceeds_budget ... ok
+test sample_budget::tests::sample_work_grows_gradually_without_exceeding_a_sweep ... ok
+test renderer::tests::rock_and_loose_ground_share_surface_lighting_but_buildings_keep_flat_faces ... ok
+test smooth_volume::tests::entering_slabs_cover_exactly_the_new_voxels ... ok
+test voxel_buffers::tests::partial_update_after_coarse_proxy_rebuilds_every_chunk_entry ... ignored, requires a native GPU device for the mirrored buffers
+test voxel_buffers::tests::masked_chunks_hide_only_listed_voxels ... ok
+test voxel_buffers::tests::lod_masks_follow_half_fill_rule ... ok
+test voxel_buffers::tests::upload_ranges_preserve_reused_page_updates_and_skip_gaps ... ok
+test voxel_buffers::tests::hidden_cells_group_by_region_chunk_and_voxel ... ok
+test renderer::tests::dust_emission_is_bounded_and_does_not_change_voxel_flights ... ok
+test clipmaps::tests::toroidal_slabs_cover_only_new_samples_without_gaps_or_duplicates ... ok
+
+test result: ok. 26 passed; 0 failed; 20 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running unittests src\lib.rs (target\debug\deps\vi_sim-6f06627d561c8aa6.exe)
+
+running 30 tests
+test footprint::tests::repeated_landings_conserve_sand_under_load ... ignored
+test gravity::tests::axis_gravity_falls_straight_and_slides_diagonally ... ok
+test gravity::tests::diagonal_gravity_uses_diagonal_down ... ok
+test footprint::tests::displaced_sand_flies_only_a_few_voxels_and_settles_quickly ... ok
+test tests::deferred_bricks_keep_their_sleep_timers ... ok
+test tests::a_budget_prioritizes_nearby_work_and_eventually_serves_distant_work ... ok
+test footprint::tests::only_the_selected_sole_applies_pressure_and_rock_stays_intact ... ok
+test tests::grains_fall_parallel_to_gravity_between_lattice_directions ... ok
+test tests::frozen_work_survives_detail_eviction_and_resumes_one_step ... ok
+test tests::falling_across_an_area_boundary_does_not_spread_simulation_beyond_it ... FAILED
+test tests::artificial_gravity_redirects_falling_rubble ... ok
+test tests::a_voxel_edit_wakes_only_touching_bricks ... ok
+test tests::pile_falls_asleep ... ok
+test footprint::tests::boot_heading_rotates_the_tread ... ok
+test tests::moves_are_recorded_as_one_tick_flights ... ok
+test tests::budgeted_results_match_across_worker_counts ... ok
+test tests::player_shape_is_a_solid_target_for_grains ... ok
+test tests::falling_blob_conserves_mass_and_settles_lower ... ok
+test tests::selecting_partial_bricks_rotates_without_starvation ... ok
+test tests::simulation_area_filters_individual_activity_cells_and_keeps_their_timers ... ok
+test tests::a_partial_budget_conserves_every_material ... ok
+test tests::removing_support_wakes_a_sleeping_grain_across_a_chunk_boundary ... FAILED
+test tests::hard_landing_pressure_launches_grains_from_the_loaded_foot ... ok
+test footprint::tests::tread_matches_the_4_by_4_stripes_and_preserves_all_material ... ok
+test tests::undisturbed_world_stays_asleep ... ok
+test tests::production_areas_can_be_added_and_removed_without_losing_saved_work ... ok
+test footprint::tests::contact_is_required_and_buildings_are_protected ... ok
+test tests::parallel_result_matches_single_thread ... ok
+test footprint::tests::landing_speed_controls_sand_volume_without_creating_energy ... ok
+test tests::rubble_settles_slower_when_the_moon_has_lost_its_pull ... ok
+
+failures:
+
+---- tests::falling_across_an_area_boundary_does_not_spread_simulation_beyond_it stdout ----
+
+thread 'tests::falling_across_an_area_boundary_does_not_spread_simulation_beyond_it' panicked at crates\vi_sim\src\tests.rs:337:5:
+assertion `left == right` failed
+  left: 0
+ right: 5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::removing_support_wakes_a_sleeping_grain_across_a_chunk_boundary stdout ----
+
+thread 'tests::removing_support_wakes_a_sleeping_grain_across_a_chunk_boundary' panicked at crates\vi_sim\src\tests.rs:425:5:
+assertion `left == right` failed
+  left: 5
+ right: 0
+
+
+failures:
+    tests::falling_across_an_area_boundary_does_not_spread_simulation_beyond_it
+    tests::removing_support_wakes_a_sleeping_grain_across_a_chunk_boundary
+
+test result: FAILED. 27 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.96s
+
+error: test failed, to rerun pass `-p vi_sim --lib`
