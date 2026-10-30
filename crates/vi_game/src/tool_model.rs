@@ -498,7 +498,7 @@ impl ToolPalette {
             let rotation = Quat::from_mat3(&Mat3::from_cols(tangent, up, radial));
             out.push(ObjectInstance {
                 center: (origin + radial * at).to_array(),
-                block: 0.0,
+                block: -1.0, // Dedicated overlay, excluded from normal object passes.
                 half_extents: half.to_array(),
                 material: self.marker,
                 rotation: rotation.to_array(),
@@ -511,7 +511,10 @@ impl ToolPalette {
             flat(radius, direction(angle), Vec3::new(half_chord, 0.05, 0.22));
         }
         // Dots on concentric rings, each ring turned half a step from the last.
-        for (ring, (scale, count)) in [(0.38, 7usize), (0.72, 14)].into_iter().enumerate() {
+        for (ring, (scale, max_count)) in [(0.38, 5usize), (0.72, 10)].into_iter().enumerate() {
+            // Keep dots separated on small areas instead of overlapping into wedges.
+            let count = ((std::f32::consts::TAU * radius * scale / 2.5) as usize).min(max_count);
+            if count < 3 { continue; }
             for i in 0..count {
                 let angle = std::f32::consts::TAU * (i as f32 + 0.5 * ring as f32) / count as f32;
                 flat(radius * scale, direction(angle), Vec3::new(0.35, 0.05, 0.35));

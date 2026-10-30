@@ -76,13 +76,14 @@ fn make_object_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layo
     let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Uint32, 4 => Float32x4];
     let geometry = fragment == "fs_object_geometry";
     let wireframe = fragment == "fs_object_wire";
+    let marker = fragment.starts_with("fs_marker_");
     let constants = [("EVALUATE_SHADOWS", if geometry { 0.0 } else { 1.0 })];
     let mut targets = if geometry { sample_lighting::geometry_targets().to_vec() } else if fragment == "fs_object_samples" { VoxelRenderer::history_targets(None).to_vec() } else { VoxelRenderer::hdr_targets().to_vec() };
     if wireframe {
         targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState::ALPHA_BLENDING);
     }
-    let mut depth = depth_state(wgpu::CompareFunction::GreaterEqual);
-    depth.depth_write_enabled = !wireframe;
+    let mut depth = depth_state(if fragment == "fs_marker_occluded" { wgpu::CompareFunction::Less } else { wgpu::CompareFunction::GreaterEqual });
+    depth.depth_write_enabled = !wireframe && !marker;
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fragment), layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -716,6 +717,8 @@ pub struct VoxelRenderer {
     pub wireframe: bool,
     object_pipeline: wgpu::RenderPipeline,
     object_inside_pipeline: wgpu::RenderPipeline,
+    marker_visible_pipeline: wgpu::RenderPipeline,
+    marker_occluded_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
     full_scene_pipelines: Option<ScenePipelines>,
     pending_scene_pipelines: Option<std::sync::mpsc::Receiver<ScenePipelines>>,
@@ -743,6 +746,7 @@ pub struct VoxelRenderer {
     instances: wgpu::Buffer,
     instance_count: u32,
     outside_count: u32,
+    marker_count: u32,
     objects: Vec<ObjectInstance>,
     models: Option<crate::model_gpu::ModelRenderer>,
     pub model_pbr: crate::ModelPbrSettings,
@@ -1183,6 +1187,8 @@ impl VoxelRenderer {
             "vs_object_inside", "fs_object_fast", None, cache_ref);
         let object_pipeline = make_object_pipeline(device, &object_shader, &scene_layout,
             "vs_object", "fs_object_fast", Some(wgpu::Face::Back), cache_ref);
+        let marker_visible_pipeline = make_object_pipeline(device, &object_shader, &scene_layout, "vs_object_inside", "fs_marker_visible", None, cache_ref);
+        let marker_occluded_pipeline = make_object_pipeline(device, &object_shader, &scene_layout, "vs_object_inside", "fs_marker_occluded", None, cache_ref);
         let particle_pipeline = make_particle_pipeline(device, &particle_shader, &scene_layout, "fs_particle_fast", cache_ref);
         let scene_object_shader = object_shader.clone();
         let scene_particle_shader = particle_shader.clone();
@@ -1311,6 +1317,8 @@ impl VoxelRenderer {
             wireframe: false,
             object_pipeline,
             object_inside_pipeline,
+            marker_visible_pipeline,
+            marker_occluded_pipeline,
             particle_pipeline,
             full_scene_pipelines: None,
             pending_scene_pipelines,
@@ -1336,6 +1344,7 @@ impl VoxelRenderer {
             instances,
             instance_count: 0,
             outside_count: 0,
+            marker_count: 0,
             objects: Vec::new(),
             models: None,
             model_pbr: Default::default(),
@@ -2271,7 +2280,13 @@ impl VoxelRenderer {
         if !self.objects_dirty && self.object_view == Some(key) {
             return;
         }
-        let (visible, outside) = visible_objects(&self.objects, position, view_proj);
+        let ordinary: Vec<_> = self.objects.iter().copied().filter(|o| o.block >= 0.0).collect();
+        let markers: Vec<_> = self.objects.iter().copied().filter(|o| o.block < 0.0).collect();
+        let (mut visible, outside) = visible_objects(&ordinary, position, view_proj);
+        self.instance_count = visible.len() as u32;
+        let (marker_visible, _) = visible_objects(&markers, position, view_proj);
+        self.marker_count = marker_visible.len() as u32;
+        visible.extend(marker_visible);
         let needed = std::mem::size_of_val(visible.as_slice()) as u64;
         if needed > self.instances.size() {
             self.instances = create_instance_buffer(device, visible.len().next_power_of_two());
@@ -2279,7 +2294,6 @@ impl VoxelRenderer {
         if !visible.is_empty() {
             queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&visible));
         }
-        self.instance_count = visible.len() as u32;
         self.outside_count = outside;
         self.object_view = Some(key);
         self.objects_dirty = false;
@@ -2890,6 +2904,18 @@ impl VoxelRenderer {
             }
         }
         }
+        // Draw the marker after all 3D geometry. Reversed depth selects a muted tint
+        // where another surface is closer, without modifying the scene depth.
+        if self.world_visible && !self.ray_cost && self.marker_count > 0 {
+            let mut pass = scene_pass(encoder, targets, None, "dig marker overlay", false, 1);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_vertex_buffer(0, self.instances.slice(..));
+            let range = self.instance_count..self.instance_count + self.marker_count;
+            pass.set_pipeline(&self.marker_occluded_pipeline);
+            pass.draw(0..36, range.clone());
+            pass.set_pipeline(&self.marker_visible_pipeline);
+            pass.draw(0..36, range);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite"),
@@ -3353,7 +3379,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a native GPU; renders placement ghost shapes"]
-    fn placement_ghosts_render_distinct_blue_shapes() {
+    fn placement_ghosts_render_distinct_orange_shapes() {
         let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
         let mut world = vi_world::test_util::small_world(32);
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -3386,7 +3412,7 @@ mod tests {
                 gpu.device.poll(wgpu::PollType::Wait).unwrap();
             }
             let image = crate::read_texture_rgba8(&gpu, &texture).unwrap();
-            assert!(image.chunks_exact(4).any(|p| p[2] > p[0].saturating_add(30) && p[2] > p[1].saturating_add(10)), "ghost should be blue: {kind:?}");
+            assert!(image.chunks_exact(4).any(|p| p[0] > p[2].saturating_add(30) && p[0] > p[1].saturating_add(10)), "ghost should be orange: {kind:?}");
             assert!(images.iter().all(|previous| previous != &image), "ghost should differ: {kind:?}");
             images.push(image);
         }

@@ -137,7 +137,7 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
     if (frame.preview_center.w > 0.5) {
         let encoded = u32(frame.preview_center.w - 1.0);
         let kind = encoded / 2u;
-        let tint = select(vec3f(0.08, 0.48, 1.0), vec3f(1.0, 0.2, 0.15), encoded % 2u == 1u);
+        let tint = select(vec3f(1.0, 0.48, 0.04), vec3f(1.0, 0.2, 0.15), encoded % 2u == 1u);
         let ax = frame.preview_x.xyz;
         let ay = frame.preview_y.xyz;
         let az = frame.preview_z.xyz;

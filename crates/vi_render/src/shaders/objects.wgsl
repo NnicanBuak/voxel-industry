@@ -176,3 +176,10 @@ fn fs_object_geometry(in: ObjectOut) -> GBufferOut {
 fn fs_object_wire(in: ObjectOut) -> @location(0) vec4f {
     return triangle_wire_color(in.bary);
 }
+
+// The marker is unlit and drawn after the 3D scene, with a distinct occluded tint.
+@fragment
+fn fs_marker_visible() -> @location(0) vec4f { return vec4f(1.0, 0.8, 0.06, 1.0); }
+
+@fragment
+fn fs_marker_occluded() -> @location(0) vec4f { return vec4f(0.65, 0.19, 0.01, 1.0); }

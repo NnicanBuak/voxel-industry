@@ -108,7 +108,7 @@
      density: 5.0, color: (0.035, 0.033, 0.032)),
     // Dig-area marker of the hand tools; emissive like "glow".
     (name: "tool_marker", display_name: "Tool marker", state: Machine,
-     density: 5.0, color: (0.15, 0.95, 0.30)),
+     density: 5.0, color: (1.0, 0.8, 0.06)),
 
     // --- Launch site -----------------------------------------------------
     // Orange voxel frame of the extraction platform; durable like the other machine materials.
