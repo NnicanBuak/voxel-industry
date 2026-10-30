@@ -12,7 +12,7 @@ use crate::game::FrameInput;
 
 pub const IMPACT_S: f32 = 6.0;
 const PIECES: usize = 15;
-pub const DEFAULT_RADIUS: u32 = 96;
+pub const DEFAULT_RADIUS: u32 = 256;
 
 struct Fragment {
     mesh: Arc<ModelAsset>,
@@ -100,7 +100,7 @@ impl Cataclysm {
                 (1.0 - y * y).sqrt() * angle.sin()) * radius * 0.64
         }).collect();
         let index = |p: IVec3| (p.x + grid * (p.y + grid * p.z)) as usize;
-        let mut cells = vec![(AIR, 0usize); grid.pow(3) as usize];
+        let mut cells = vec![(AIR, 0u8); grid.pow(3) as usize];
         let mut pivots = [Vec3::ZERO; PIECES];
         let mut counts = [0usize; PIECES];
         for z in 0..grid { for y in 0..grid { for x in 0..grid {
@@ -110,7 +110,7 @@ impl Cataclysm {
             if material == AIR { continue; }
             let shard = (0..PIECES).min_by(|&a, &b|
                 pos.distance_squared(seeds[a]).total_cmp(&pos.distance_squared(seeds[b]))).unwrap();
-            cells[index(p)] = (material, shard);
+            cells[index(p)] = (material, shard as u8);
             pivots[shard] += pos;
             counts[shard] += 1;
         } } }
@@ -119,13 +119,14 @@ impl Cataclysm {
         for z in 0..grid { for y in 0..grid { for x in 0..grid {
             let p = IVec3::new(x, y, z);
             let (material, shard) = cells[index(p)];
+            let shard = shard as usize;
             if material == AIR { continue; }
             for n in vi_world::FACE_NEIGHBORS {
                 let q = p + n;
                 let neighbor = if q.cmpge(IVec3::ZERO).all() && q.cmplt(IVec3::splat(grid)).all() {
                     cells[index(q)]
                 } else { (AIR, 0) };
-                if neighbor.0 != AIR && neighbor.1 == shard { continue; }
+                if neighbor.0 != AIR && neighbor.1 as usize == shard { continue; }
                 let color = world.materials().get(material).color;
                 meshes[shard].face(local(p) - pivots[shard] + n.as_vec3() * 0.5,
                     0.5, n.as_vec3(), color);
@@ -203,6 +204,30 @@ impl Cataclysm {
 mod tests {
     use super::*;
     use vi_world::test_util::{load_config, load_materials};
+
+    #[test]
+    fn fragments_keep_small_voxel_features_without_resampling() {
+        let (mut world, _) = World::generate(&load_config(32), load_materials()).unwrap();
+        // A known 2 x 3 x 4 shape, including a one-voxel notch and a detached voxel.
+        // The old coarse sample grid could omit these individual cells entirely.
+        let bound = world.generator().outer_bound().ceil() as i32 + 2;
+        let center = world.center().as_ivec3();
+        let lo = (center - IVec3::splat(bound)).div_euclid(IVec3::splat(32));
+        let hi = (center + IVec3::splat(bound)).div_euclid(IVec3::splat(32));
+        for z in lo.z..=hi.z { for y in lo.y..=hi.y { for x in lo.x..=hi.x {
+            if let Some(index) = world.chunk_index(IVec3::new(x, y, z)) {
+                world.put_chunk(index, vi_world::Chunk::Uniform(AIR));
+            }
+        } } }
+        let material = world.materials().require("basalt").unwrap();
+        for z in 0..4 { for y in 0..3 { for x in 0..2 {
+            world.set_quiet(center + IVec3::new(x, y, z), material);
+        } } }
+        world.set_quiet(center, AIR);
+        world.set_quiet(center + IVec3::new(5, 2, 1), material);
+        let scene = Cataclysm::new(&world).unwrap();
+        assert_eq!(scene.voxel_count(), 24);
+    }
 
     #[test]
     fn impact_separates_pieces_and_restart_restores_them() {
