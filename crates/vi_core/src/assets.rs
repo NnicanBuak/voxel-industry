@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 
-const DEFAULT_ASSETS: [(&str, &[u8]); 2] = [
+const DEFAULT_ASSETS: [(&str, &[u8]); 3] = [
     (
         "materials.ron",
         include_bytes!("../../../assets/materials.ron"),
     ),
     ("world.ron", include_bytes!("../../../assets/world.ron")),
+    ("vacuum_vortex.ron", include_bytes!("../../../assets/vacuum_vortex.ron")),
 ];
 
 /// Prepares assets beside the executable, or in the explicit `VI_ASSETS` directory.

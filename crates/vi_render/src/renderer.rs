@@ -499,6 +499,7 @@ pub struct PassTimes {
     pub world: f32,
     pub objects: f32,
     pub composite: f32,
+    pub vortex: f32,
     /// Near raster pass (0 when disabled).
     pub raster: f32,
     /// Near mesh build of the last frame that rebuilt it.
@@ -516,7 +517,7 @@ struct GpuTimer {
     period: f32,
 }
 
-const TIMESTAMPS: u32 = 22;
+const TIMESTAMPS: u32 = 24;
 const TIMED_PASSES: u32 = TIMESTAMPS / 2;
 const TIMER_PAIR_BYTES: u64 = 2 * wgpu::QUERY_SIZE as u64;
 
@@ -751,6 +752,9 @@ pub struct VoxelRenderer {
     marker_count: u32,
     objects: Vec<ObjectInstance>,
     models: Option<crate::model_gpu::ModelRenderer>,
+    vortices: Option<crate::vortex::VortexRenderer>,
+    vortex_inputs: Vec<crate::VacuumVortex>,
+    vortex_settings: crate::VortexSettings,
     pub model_pbr: crate::ModelPbrSettings,
     objects_dirty: bool,
     object_view: Option<[f32; 19]>,
@@ -1349,6 +1353,9 @@ impl VoxelRenderer {
             marker_count: 0,
             objects: Vec::new(),
             models: None,
+            vortices: None,
+            vortex_inputs: Vec::new(),
+            vortex_settings: Default::default(),
             model_pbr: Default::default(),
             objects_dirty: true,
             object_view: None,
@@ -2208,7 +2215,9 @@ impl VoxelRenderer {
             return;
         }
         self.flight_version = world.flights_version();
-        let flights = &world.flights()[..world.flights().len().min(MAX_PARTICLES)];
+        let flights: Vec<_> = world.flights().iter()
+            .filter(|f| f.tag != vi_world::FLIGHT_TAG_TRANSPORT_PROXY)
+            .take(MAX_PARTICLES).copied().collect();
 
         let instances: Vec<GpuFlight> = flights
             .iter()
@@ -2228,10 +2237,11 @@ impl VoxelRenderer {
 
         // Moves beyond the drawn flights are not animated and stay visible in the grid.
         self.gpu_world.set_hidden(
-            flights.iter().filter(|f| f.hides_destination).map(|f| f.destination()),
+            flights.iter().filter(|f| f.hides_destination).map(|f| f.destination())
+                .chain(world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_TRANSPORT_PROXY).map(|f| f.destination())),
         );
         if self.dust {
-            emit_dust(&mut self.dust_puffs, flights, world.materials(), -1.0);
+            emit_dust(&mut self.dust_puffs, &flights, world.materials(), -1.0);
         }
     }
 
@@ -2259,6 +2269,13 @@ impl VoxelRenderer {
             models.set_instances(device, queue, instances)?;
         }
         Ok(())
+    }
+
+    /// Supplies receiver curves and binned grain trajectories; the shared ribbon topology
+    /// stays on the GPU. Call with an empty list when suction stops.
+    pub fn set_vortices(&mut self, inputs: Vec<crate::VacuumVortex>, settings: crate::VortexSettings) {
+        self.vortex_inputs = inputs;
+        self.vortex_settings = settings.validated();
     }
 
     /// Shows or hides the terrain and world objects while keeping the sky pass active.
@@ -2581,6 +2598,13 @@ impl VoxelRenderer {
                 self.timer.as_ref().map(|timer| timer.compute_writes(5)),
             );
         }
+        if self.vortices.is_none() && !self.vortex_inputs.is_empty() {
+            self.vortices = Some(crate::vortex::VortexRenderer::new(device));
+        }
+        if let Some(vortices) = &mut self.vortices {
+            vortices.prepare(device, queue, &self.vortex_inputs, self.vortex_settings, camera,
+                view_proj, scene.time, NEAR, internal, &self.targets.as_ref().unwrap().depth);
+        }
         let targets = self.targets.as_ref().expect("targets created above");
 
         let timer = self.timer.as_ref();
@@ -2860,7 +2884,7 @@ impl VoxelRenderer {
                 timer.and_then(|t|t.writes(9)));
         }
         // The ray cost view shows primary rays only; rasterized boxes would cover them.
-        if self.world_visible && !self.ray_cost && !accumulate && !split {
+        if (self.world_visible || self.instance_count > 0) && !self.ray_cost && !accumulate && !split {
             let mut pass = scene_pass(encoder, targets, timer, "objects", false, 1);
             if self.opaque_particles() > 0 {
                 pass.set_bind_group(0, &self.bind_group, &[]);
@@ -2905,6 +2929,23 @@ impl VoxelRenderer {
                 pass.draw(0..36, 0..self.dust_puffs.len() as u32);
             }
         }
+        }
+        if !self.ray_cost && !self.wireframe && !self.vortex_inputs.is_empty() {
+            if let Some(vortices) = &self.vortices {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("vacuum vortex"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.hdr, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    // A read-only depth attachment may also be sampled for soft intersections.
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth, depth_ops: None, stencil_ops: None,
+                    }),
+                    timestamp_writes: timer.and_then(|t| t.writes(11)), occlusion_query_set: None,
+                });
+                vortices.draw(&mut pass);
+            }
         }
         // Draw the marker after all 3D geometry. Reversed depth selects a muted tint
         // where another surface is closer, without modifying the scene depth.
@@ -3078,6 +3119,7 @@ impl VoxelRenderer {
             smooth: ms(8),
             objects: ms(1),
             composite: ms(2),
+            vortex: ms(11),
             raster: ms(4),
             mesh: ms(5),
         })
@@ -3330,7 +3372,7 @@ mod tests {
     fn timer_resolve_excludes_unwritten_queries_and_aligns_destinations() {
         assert_eq!(timer_resolves(0).count(), 0);
         // Startup omits raster/mesh, progressive merge/fill and Samples passes.
-        let active = [0, 1, 2, 3, 8];
+        let active = [0, 1, 2, 3, 8, 11];
         let mask = active.iter().fold(0, |mask, pass| mask | (1 << pass));
         let plan: Vec<_> = timer_resolves(mask).collect();
         assert_eq!(plan.len(), active.len());
@@ -3348,7 +3390,7 @@ mod tests {
     fn vulkan_sparse_timer_queries_survive_pass_changes() {
         let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
         let timer = GpuTimer::new(&gpu.device, &gpu.queue).expect("GPU must support timestamp queries");
-        for active in [&[3u32][..], &[0, 1, 2, 3, 8], &[0, 2, 10], &[]] {
+        for active in [&[3u32][..], &[0, 1, 2, 3, 8], &[0, 2, 10, 11], &[]] {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             for &pass in active {
                 let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

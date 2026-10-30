@@ -41,29 +41,74 @@ reports failure rather than silently switching API.
 ### Метеорит раскалывает планету
 
 ```powershell
-cargo run --release -p vi_game -- --scenario cataclysm
+cargo run -p vi_game -- --scenario cataclysm
 ```
 
-Планета создаётся обычным игровым генератором с тем же seed, рельефом и материалами,
-но радиус по умолчанию уменьшен до **256 вокселей (25,6 м)**. `--radius N` задаёт другой размер.
-Камера охватывает всю планету. Через **6 секунд** метеорит ударяет в поверхность:
-вспышка, раскрывающиеся разломы и **15 вращающихся фрагментов** с видимыми внутренними слоями.
-Мышь / WASD вращают камеру вокруг центра, колесо / Space / Ctrl меняют расстояние.
-**P** ставит событие на паузу (камера остаётся управляемой), **R** повторяет столкновение.
-После удара камера постепенно отдаляется, удерживая разлёт в кадре; ручное приближение доступно всегда.
-Щелчок по сцене захватывает мышь, Esc освобождает её и открывает настройки.
+Сценарии и проверочные режимы доступны в сборке для разработки и исключены из
+`cargo build --release`. Окно открывается до расчёта: показывает текущий этап,
+прогресс и время ожидания. Подготовка планеты, траекторий и GPU-моделей идёт в фоне.
+После завершения начинается шестисекундный подлёт метеорита.
 
-До удара планета отрисовывается обычным игровым рендером. При расколе фрагменты сохраняют
-исходные воксели, кратеры, валуны, полости и цвета материалов без укрупнения сетки.
-Это отдельный постановочный сценарий: фрагменты движутся как жёсткие тела по заданным
-траекториям. Энергия разрушения, взаимные столкновения фрагментов и их гравитация не рассчитываются.
-Сценарий не читает и не перезаписывает игровые сохранения.
-Для воспроизводимых кадров до и после удара:
+Радиус по умолчанию — **512 вокселей (51,2 м)**; `--radius N` задаёт другой размер.
+Используется обычный генератор мира. Сырная порода отделяется одним целым телом,
+каменные части разлетаются, поверхностный песок выбрасывается отдельно.
+Мышь / WASD вращают камеру, колесо / Space / Ctrl меняют расстояние.
+**P** — пауза, **R** — повтор. Esc освобождает мышь и открывает настройки.
+
+Масса песка учитывается пакетами. На экране каждый пакет представлен до 32
+нерегулярных частиц размером 0,07–0,13 м. Их рассеивание включено в энергетический
+бюджет удара; фиксированной решётки и метровых кубов нет.
+Это приближённая физическая модель с оценочными свойствами пород и контактами
+по объёмным образцам. [Устройство модели и проверки](diagnostics/cataclysm-physics.md).
+Сценарий не изменяет сохранения игры.
+
+Проверочный кадр без окна:
 
 ```powershell
-cargo run --release -p vi_game -- --scenario cataclysm --ticks 90 --screenshot diagnostics/cataclysm-before.png --hud
-cargo run --release -p vi_game -- --scenario cataclysm --ticks 540 --screenshot diagnostics/cataclysm-after.png --hud
+cargo run -p vi_game -- --scenario cataclysm --ticks 1800 --size 1280x720 --screenshot diagnostics/cataclysm-sand-fixed.png --hud
 ```
+
+### Веб-сборка (WebGPU)
+
+```bash
+# Первый запуск: установить инструменты, собрать и запустить локальный сервер.
+python scripts/build-web.py --install-tools --serve
+# Следующие сборки:
+python scripts/build-web.py --serve
+```
+
+Откройте `http://localhost:8080`. Нужны Python 3.11+, Rust и браузер с WebGPU.
+Результат — статические файлы в `dist/v0.1.0/web/`: их можно разместить на HTTPS-хостинге,
+в том числе в подкаталоге. Открытие через `file://` не поддерживается.
+Каждая сборка также создаёт `dist/v0.1.0/voxel-industry-web.zip` и файл контрольной суммы
+`dist/v0.1.0/voxel-industry-web.zip.sha256`. В корне архива лежит `index.html`;
+для размещения на хостинге достаточно распаковать архив. CI сохраняет архив
+с контрольной суммой и прикладывает их к релизам с тегом `v*`.
+`--debug` выбирает сборку для разработки, `--port 8081` меняет порт сервера.
+`--skip-build` упаковывает уже собранный WASM выбранного профиля без пересборки.
+Проверка компиляции: `cargo check -p vi_game --target wasm32-unknown-unknown`.
+
+Веб-версия хранит настройки в localStorage, а мир в IndexedDB текущего сайта.
+Мир сохраняется каждую минуту, при потере фокуса и при выходе из настроек.
+При внезапном закрытии вкладки последние изменения могут не успеть сохраниться.
+Разные адреса и браузеры используют разные хранилища; очистка данных сайта удаляет сохранения.
+
+Браузер использует общие игровые механики и HUD. Щелчок захватывает курсор,
+Backspace открывает и закрывает настройки графики, освобождая курсор;
+Esc остаётся браузерной клавишей выхода из fullscreen и захвата мыши.
+WASD, мышь, Space, Ctrl, Shift, ЛКМ/ПКМ, цифры и колесо
+управляют игроком и инструментами; Tab переключает инструменты и постройки,
+E открывает ракету, F удаляет постройки, R вращает постройку, P ставит игру
+на паузу, F3 показывает диагностику.
+
+Размеры и настройки нового мира берутся из общего `assets/world.ron` без браузерных
+переопределений. Размер вокселя, стартовая платформа с ракетой и баланс производств
+совпадают с настольной версией. Симуляция и подготовка рендера
+выполняются в потоке браузера, поэтому загрузка может временно задержать страницу.
+Canvas автоматически заполняет размер встроенного окна и fullscreen без нижней полосы;
+сообщение загрузки исчезает после первого кадра. Настройки графики действуют до перезагрузки.
+Файловые сохранения, генератор F2 и системная телеметрия пока доступны
+только в настольной версии; прогресс браузерной сессии при перезагрузке теряется.
 
 ### Сборка для распространения
 
@@ -77,12 +122,15 @@ cargo run --release -p vi_game -- --scenario cataclysm --ticks 540 --screenshot 
 (лицензии DXC). Rust нужен только сборщику:
 
 ```bash
-python scripts/build-all.py          # Windows локально, Linux через WSL, macOS через Actions
-python scripts/build-all.py --local  # Windows + Linux через WSL, без Actions
+python scripts/build-all.py          # Windows + Web локально, Linux через WSL, macOS через Actions
+python scripts/build-all.py --local  # Windows + Linux через WSL + Web, без Actions
 python scripts/build-all.py --platforms windows-x64  # только Windows
-python scripts/build-all.py --local --linux-builder cross  # Windows + Linux без WSL, с кросс-тулчейном
+python scripts/build-all.py --local --linux-builder cross  # Windows + Linux + Web без WSL, с кросс-тулчейном
+python scripts/build-all.py --local --platforms web --install-tools  # только Web, с установкой инструментов
 ```
 
+Web также собирается локально в `dist/vX.Y.Z/web/`; нужны WASM target и соответствующая
+версия `wasm-bindgen-cli` (флаг `--install-tools` устанавливает их через `build-web.py`).
 При сборке через Actions с незакоммиченными изменениями, включая новые неигнорируемые
 файлы, скрипт предупреждает о различии результатов и продолжает без вопроса.
 Локальные сборки включают изменения рабочей папки, macOS из Actions — только запушенный коммит.
@@ -95,8 +143,8 @@ WSL не обязателен: `--linux-builder cross` использует на
 например `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER`; инструмент удаления отладочных символов —
 через `--linux-strip-tool` (по умолчанию `x86_64-linux-gnu-strip`).
 Совместимость Linux-пакета зависит от glibc выбранной дистрибуции; текущая Ubuntu использует
-glibc 2.39. На Linux локально собираются Linux, macOS загружается из Actions; Windows в этом
-случае нужно собирать отдельно на Windows. На macOS локально собираются macOS.
+glibc 2.39. На Linux локально собираются Linux и Web, macOS загружается из Actions; Windows в этом
+случае нужно собирать отдельно на Windows. На macOS локально собираются macOS и Web.
 Workflow **Release builds** собирает и упаковывает только macOS ARM64, без запуска тестов.
 Для загрузки macOS на Windows/Linux нужен `gh` с авторизацией, а коммит должен быть отправлен
 в `origin`: CI собирает именно его. Скрипт сохраняет скачанный архив и SHA-256 в `dist/vX.Y.Z/`,
@@ -110,7 +158,7 @@ DXC скачивается из
 ad-hoc, без Apple notarization.
 
 Публикация релиза: тег `v*` в `main` (`git tag v0.1.0 && git push origin v0.1.0`) запускает
-workflow, и после успешной сборки архив macOS с контрольной суммой появляется
+workflow, и после успешной сборки архивы macOS и веба с контрольными суммами появляются
 на странице Releases репозитория. Windows/Linux нужно собрать локально и добавить командой
 `gh release upload v0.1.0 dist/v0.1.0/voxel-industry-windows-x64.zip dist/v0.1.0/voxel-industry-windows-x64.zip.sha256 dist/v0.1.0/voxel-industry-linux-x64.tar.gz dist/v0.1.0/voxel-industry-linux-x64.tar.gz.sha256`.
 Без тега macOS доступна как артефакт запуска Actions
@@ -189,7 +237,7 @@ terrain without filling empty space. Captures can override density with `--fog-d
 | Mouse wheel, 1–6 | switch slot on the open bar. Tools (as they are unlocked): Shovel, Hammer, Vacuum, Hand drill, Dynamite. Build (as they are unlocked): Block, Conveyor belt, Elevator, Drill rig, Hover drill rig, Gravity generator |
 | Alt + mouse wheel | choose the backpack resource to pour |
 | E at the rocket (within 3 m) | open the quota and upgrade-card menu; the cursor is freed and movement and tools are off, the simulation keeps running. Elsewhere E still turns the build ghost |
-| LMB / RMB | use tool (hammer / hand drill: break rock; shovel: LMB scoops one portion onto the blade, RMB pours it out, changing tool drops it; vacuum: hold LMB to pull loose matter from the nozzle towards the aim point into the backpack, releasing drops whatever is still flying, RMB blows the selected resource out; dynamite: LMB throws a charge of the current level that blows after 2.5 s) |
+| LMB / RMB | use tool (hammer / hand drill: break rock; shovel: LMB scoops one portion onto the blade, RMB pours it out, changing tool drops it; vacuum: hold LMB to pull loose matter from the nozzle towards the aim point into the backpack, releasing lets the remaining material finish flying into the backpack, RMB blows the selected resource out; dynamite: LMB throws a charge of the current level that blows after 2.5 s) |
 | ←/→, ↑/↓, Q/E | rotate the build ghost: yaw (←/→, Q/E), pitch (↑/↓) by 15° (5° with Alt); Alt+Q/E selects pitch; beside a building's grid every turn is 90° and lines up with it; R = yaw, G = reset |
 | Ctrl + wheel | elevator height, or roll of other build ghosts (wheel up tips them away from you) |
 | Build tools | LMB click: one block; hold LMB and drag: a row; RMB: cancel the row, or open/close the aimed belt wall |
@@ -342,7 +390,7 @@ cargo test --release --workspace
 Offscreen capture and scripted scenarios (no window):
 
 ```bash
-cargo run --release -p vi_game -- --scenario pit --ticks 900 --screenshot shots/pit.png
+cargo run -p vi_game -- --scenario pit --ticks 900 --screenshot shots/pit.png
 ```
 
 Views: `--view surface|high|space`. Scenarios: `explode`, `dig`, `chain` (drill rig →
@@ -371,14 +419,14 @@ chunks keep shared per-voxel ids. Removing a building walks its occupied chunks.
 
 ```bash
 # Tick timings: p50/p99/max, active chunks and deferred work.
-cargo run --release -p vi_game -- --scenario factory --scale 10 --ticks 900 --bench-sim
+cargo run -p vi_game -- --scenario factory --scale 10 --ticks 900 --bench-sim
 # Compare complete simulation work with budgets disabled.
-cargo run --release -p vi_game -- --scenario factory --scale 1 --ticks 90 --bench-sim --sim-unlimited
+cargo run -p vi_game -- --scenario factory --scale 1 --ticks 90 --bench-sim --sim-unlimited
 # CPU + GPU frame loop with background simulation, after 60 warm-up frames.
-cargo run --release -p vi_game -- --scenario factory --scale 1 --ticks 90 --bench-frames 180 --size 1600x900
+cargo run -p vi_game -- --scenario factory --scale 1 --ticks 90 --bench-frames 180 --size 1600x900
 # Frozen render snapshot: 30 warm-up frames, no simulation or streaming during measurement.
 # Repeat with dx12 to compare APIs on the same adapter and scene.
-cargo run --release -p vi_game -- --backend vulkan --scenario factory --scale 1 --ticks 0 --bench-render 120 --size 1600x900
+cargo run -p vi_game -- --backend vulkan --scenario factory --scale 1 --ticks 0 --bench-render 120 --size 1600x900
 ```
 
 The frame benchmark has one GPU frame in flight and reports actual elapsed frames/second,
@@ -408,7 +456,9 @@ current session only.
 - **Economy:** buildings cost credits (block 10, belt 50, elevator 100 per block of height,
   drill rig 1000, hover rig 2500, gravity generator 2000); demolishing refunds what was paid.
 - **Meteors:** a separate simulation event system drops small, medium and large meteors at
-  uniformly random points of the planet; they break and scatter existing matter only.
+  uniformly random points of the planet. Their sizes follow the enabled crater sizes in the world
+  generator; impact energy scales with the target crater volume. Terrain resistance affects the
+  resulting crater. Impacts break and scatter existing matter only.
 
 Wireframe shows the near voxel mesh (at least 128 voxels around the camera), building boxes and flying voxel triangles as white edges on black, with hidden edges occluded. Ray-traced distant terrain and smooth implicit surfaces have no triangle mesh; this diagnostic uses the near voxel mesh even when smooth rendering is enabled.
 

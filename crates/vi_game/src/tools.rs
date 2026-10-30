@@ -35,9 +35,9 @@ const SHOVEL_CYCLE_TICKS: u32 = 54;
 const SHOVEL_SCOOP_TICKS: std::ops::Range<u32> = 16..30;
 /// Suction beams: radius at the nozzle (m), growth per metre of range, reach (m), intake and
 /// outflow (m³/s), speed of blown grains (m/s) and edge of the blown ball (voxels).
-const VACUUM_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.25, spread: 0.1, reach_m: 3.0, m3_s: 0.3, eject_m_s: 4.0, ball: 6 };
+const VACUUM_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.25, spread: 0.1, reach_m: 3.0, m3_s: 0.3, eject_m_s: 4.0, ball: 12 };
 /// The shovel scoops and pours loose matter in discrete swings.
-const SHOVEL_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.2, spread: 0.0, reach_m: 2.2, m3_s: 0.06, eject_m_s: 1.5, ball: 3 };
+const SHOVEL_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.2, spread: 0.0, reach_m: 2.2, m3_s: 0.06, eject_m_s: 1.5, ball: 8 };
 /// Vacuum reach per level I..IV, metres; only the vacuum grows its reach with upgrades.
 const VACUUM_REACH_M: [f32; 4] = [3.0, 4.0, 5.0, 6.0];
 const VACUUM_RADIUS_M: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
@@ -319,6 +319,8 @@ pub struct Toolbelt {
     pub blast_count: u64,
     /// Detonations in the current tick, independent of the UI/audio counters.
     pub(crate) blast_events: Vec<(Vec3, f32)>,
+    /// Velocity change from material actually ejected this tick, metres per second.
+    pub(crate) recoil_m_s: Vec3,
     pub tool_contact_count: u64,
     pub tool_contact_kind: Tool,
     pub suit_hit_count: u64,
@@ -340,7 +342,6 @@ pub struct Toolbelt {
     pub shovel_load: BTreeMap<MaterialId, u32>,
     /// Voxels let go of by a tool that wait for a free cell to fall from.
     loose: Vec<(Vec3, MaterialId)>,
-    prev_tool: Tool,
     /// Working end of the held tool and the direction to the aim point, world voxels.
     muzzle: (Vec3, Vec3),
 }
@@ -348,8 +349,6 @@ pub struct Toolbelt {
 /// A voxel flying from the world to a hand tool.
 #[derive(Clone, Copy, Debug)]
 struct Pending {
-    from: Vec3,
-    to: Vec3,
     material: MaterialId,
     age: u16,
     duration: u16,
@@ -460,6 +459,7 @@ impl Toolbelt {
             dynamites: Vec::new(),
             blast_count: 0,
             blast_events: Vec::new(),
+            recoil_m_s: Vec3::ZERO,
             tool_contact_count: 0,
             tool_contact_kind: Tool::Empty,
             suit_hit_count: 0,
@@ -476,7 +476,6 @@ impl Toolbelt {
             shovel_reserved: 0,
             shovel_load: BTreeMap::new(),
             loose: Vec::new(),
-            prev_tool: Tool::Shovel,
             muzzle: (Vec3::ZERO, Vec3::Z),
         };
         belt.sync_default();
@@ -736,20 +735,12 @@ impl Toolbelt {
         dt: f32,
     ) {
         self.blast_events.clear();
+        self.recoil_m_s = Vec3::ZERO;
         self.cooldown = self.cooldown.saturating_sub(1);
         // Thrown sticks burn down whatever the player holds now.
         self.step_dynamite(world, machines, dt);
         self.advance_pending();
         self.retry_loose(world);
-        if self.prev_tool != self.tool {
-            self.release_pending(world);
-            self.prev_tool = self.tool;
-        }
-        if (self.tool == Tool::Vacuum && !input.primary)
-            || !matches!(self.tool, Tool::Vacuum | Tool::Shovel)
-        {
-            self.release_pending(world);
-        }
         self.update_muzzle(world, hit.as_ref(), eye, look, input.anchor, !input.primary && (input.secondary || input.secondary_pressed));
         if let Some(bounds) = input.remove {
             self.line_start = None;
@@ -987,21 +978,6 @@ impl Toolbelt {
         });
     }
 
-    /// The suction stopped: everything still flying to the tool loses its pull and falls as
-    /// ordinary debris from where it is. Nothing is credited and nothing is deleted.
-    fn release_pending(&mut self, world: &mut World) {
-        if self.pending.is_empty() {
-            return;
-        }
-        world.cancel_intake_flights();
-        for p in self.pending.drain(..) {
-            let t = p.age as f32 / p.duration.max(1) as f32;
-            self.loose.push((p.from.lerp(p.to, t), p.material));
-        }
-        self.reserved.clear();
-        self.shovel_reserved = 0;
-    }
-
     /// Releases up to a bounded batch of queued voxels; occupied spawn cells stay queued.
     fn retry_loose(&mut self, world: &mut World) {
         if self.loose.is_empty() {
@@ -1123,7 +1099,7 @@ impl Toolbelt {
             world.set(cell, AIR);
             let from = cell.as_vec3() + Vec3::splat(0.5);
             let duration = ((origin - from).length() / self.sizes.vacuum_grain_speed).ceil().clamp(2.0, 24.0) as u16;
-            self.pending.push(Pending { from, to: origin, material: m, age: 0, duration, to_shovel });
+            self.pending.push(Pending { material: m, age: 0, duration, to_shovel });
             if i % flight_stride == 0 {
                 world.fly_intake(from - Vec3::splat(0.5), origin - Vec3::splat(0.5), m, duration);
             }
@@ -1144,16 +1120,8 @@ impl Toolbelt {
         self.vacuum_carry = (self.vacuum_carry - taken as f32).min(1.0);
     }
 
-    /// Manually blows the selected resource (or shovel portion) as a ball of grains ahead of the mouth.
-    /// Blows the selected resource (or the shovel's portion) out of the tool as balls of
-    /// independent grains, at the intake rate. A ball is a voxelised sphere ahead of the mouth
-    /// whose grains share one velocity; from then on every grain flies and lands on its own, so a
-    /// ball that hits a wall splits. With less of the resource left than a ball holds, the ball
-    /// is filled with what remains. Nothing is created: every grain leaves the tool. Ball cells
-    /// inside rock are skipped and their grains stay in the tool.
-    /// Aimed at an open rocket within reach, the tool pours straight into its cargo instead of
-    /// blowing grains: a full load goes aboard in [`ROCKET_UNLOAD_S`]. Only what the rocket
-    /// accepts leaves the tool. A rejected vacuum load falls back to the normal blow action.
+    /// Aimed at an open rocket, unload the full capacity in about three seconds,
+    /// independent of the normal ejection rate. Only accepted material leaves the tool.
     fn unload_into_rocket(&mut self, world: &mut World, machines: &mut MachineSystem, hit: Option<&RayHit>, beam: Beam, from_shovel: bool) -> bool {
         let Some(hit) = hit.filter(|hit| hit.distance <= beam.reach) else { return false };
         if !machines.is_rocket_cell(hit.cell) {
@@ -1189,7 +1157,7 @@ impl Toolbelt {
         true
     }
 
-    /// A short click releases one ball at once, preserving the hand tool's direct blow behavior.
+    /// A short click emits one tick of the stream.
     fn blow(&mut self, world: &mut World, beam: Beam, from_shovel: bool, pressed: bool) {
         let (origin, look) = self.muzzle;
         let look = look.normalize_or_zero();
@@ -1220,34 +1188,23 @@ impl Toolbelt {
         offsets.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| (a.1.x, a.1.y, a.1.z).cmp(&(b.1.x, b.1.y, b.1.z))));
         let source = if from_shovel { &self.shovel_load } else { &self.backpack };
         let available = source.get(&material).copied().unwrap_or(0) as usize;
-        let need = offsets.len().min(available);
         self.vacuum_carry += beam.per_tick;
-        if pressed {
-            self.vacuum_carry = self.vacuum_carry.max(need as f32);
-        }
-        if need == 0 || self.vacuum_carry < need as f32 {
-            self.vacuum_carry = self.vacuum_carry.min(need as f32);
-            return;
-        }
-        // The ball sits one radius ahead of the mouth so it starts in front of it.
+        // A click shorter than a tick still emits one tick's worth of material.
+        if pressed { self.vacuum_carry = self.vacuum_carry.max(beam.per_tick.max(1.0)); }
+        let need = (self.vacuum_carry as usize).min(available);
+        if need == 0 { return; }
         let center = nozzle.as_vec3() + Vec3::splat(0.5) + look * (edge * 0.5);
         let base = (center - Vec3::splat(edge * 0.5)).round().as_ivec3();
-        let launches = offsets.into_iter().take(need).filter_map(|(_, o)| {
-            let cell = base + o;
-            if world.get(cell) != AIR {
-                return None;
-            }
-            Some((cell, material, look * beam.eject_m_s))
-        }).collect::<Vec<_>>();
-        let blown = world.launch_grains(launches).into_iter().filter(|&launched| launched).count() as u32;
+        let launches = offsets.into_iter().map(|(_, o)| (base + o, material, look * beam.eject_m_s));
+        let blown = world.launch_grains_up_to(launches, need) as u32;
         let source = if from_shovel { &mut self.shovel_load } else { &mut self.backpack };
         if let Some(count) = source.get_mut(&material) {
             *count -= blown;
-            if *count == 0 {
-                source.remove(&material);
-            }
+            if *count == 0 { source.remove(&material); }
         }
-        self.vacuum_carry -= need as f32;
+        // Do not accumulate a burst while blocked; resume at the normal rate.
+        self.vacuum_carry = (self.vacuum_carry - blown as f32).clamp(0.0, 1.0);
+        self.recoil_m_s = -look * (0.15 / SIM_HZ) * (blown as f32 / beam.per_tick.max(1.0)).min(1.0);
     }
 
     /// Throws a stick from the hand along `look`. Facing a wall at point-blank range drops it at
@@ -1352,6 +1309,7 @@ impl Toolbelt {
 }
 
 /// Fills empty cells in a ball with `material`.
+#[cfg(any(debug_assertions, test))]
 pub fn spawn_blob(world: &mut World, center: IVec3, radius: i32, material: MaterialId) {
     for z in -radius..=radius {
         for y in -radius..=radius {
@@ -1472,7 +1430,7 @@ mod tests {
             let (eye, _) = stand(&world);
             let mut tools = full_kit();
             tools.tool = tool;
-            tools.prev_tool = tool;
+
             if tool == Tool::Shovel {
                 tools.shovel_load.insert(regolith, 100);
             } else {
@@ -1500,7 +1458,7 @@ mod tests {
         let anchor = Basis { origin: mouth.as_vec3() + Vec3::splat(0.5), right: Vec3::ZERO, up: Vec3::ZERO, forward: Vec3::ZERO };
         let mut tools = full_kit();
         tools.tool = Tool::Vacuum;
-        tools.prev_tool = Tool::Vacuum;
+
         tools.backpack.insert(material, 1000);
         tools.apply(&mut world, &mut machines, None, eye, Vec3::X,
             ToolInput { secondary_pressed: true, anchor: Some(anchor), ..Default::default() }, 1.0 / SIM_HZ);
@@ -1508,6 +1466,33 @@ mod tests {
         assert!(emitted > 0, "a mouth inside loose material must fall back to open space");
         assert_eq!(world.grain_count() as u32, emitted);
         assert_eq!(world.get(mouth), material);
+    }
+
+    #[test]
+    fn rocket_unloading_full_tools_takes_three_seconds() {
+        for tool in [Tool::Vacuum, Tool::Shovel] {
+            let mut world = moon_world(640);
+            let mut machines = MachineSystem::new(world.materials()).unwrap();
+            let origin = world.center() + Vec3::Y * world.generator().surface_radius(Vec3::Y);
+            machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+            machines.set_quota_voxels(1_000_000);
+            let material = world.materials().require("regolith").unwrap();
+            let eye = origin + Vec3::new(0.0, 15.0, 25.0);
+            let mut hit = vi_world::raycast(&world, eye, -Vec3::Z, 60.0).unwrap();
+            hit.distance = 1.0;
+            let mut tools = full_kit();
+            tools.tool = tool;
+            let capacity = if tool == Tool::Vacuum { tools.backpack_capacity() } else { tools.shovel_capacity() };
+            if tool == Tool::Vacuum { tools.backpack.insert(material, capacity); }
+            else { tools.shovel_load.insert(material, capacity); }
+            for _ in 0..(ROCKET_UNLOAD_S * SIM_HZ) as u32 {
+                tools.apply(&mut world, &mut machines, Some(hit), eye, -Vec3::Z, blow(false, true), 1.0 / SIM_HZ);
+                assert_eq!(tools.recoil_m_s, Vec3::ZERO, "{tool:?} remaining {} loaded {:?}", tools.backpack_total() + tools.shovel_total(), machines.rocket().unwrap().requirements);
+            }
+            assert_eq!(tools.backpack_total() + tools.shovel_total(), 0, "{tool:?} did not unload in three seconds");
+            assert_eq!(machines.rocket().unwrap().requirements[0].loaded, capacity);
+            assert_eq!(world.grain_count(), 0);
+        }
     }
 
     #[test]
@@ -1523,7 +1508,7 @@ mod tests {
         assert!(machines.is_rocket_cell(hit.cell));
         let mut tools = full_kit();
         tools.tool = Tool::Vacuum;
-        tools.prev_tool = Tool::Vacuum;
+
         tools.backpack.insert(material, 10);
         let input = ToolInput { secondary: true, secondary_pressed: true, ..Default::default() };
         tools.apply(&mut world, &mut machines, Some(hit), eye, -Vec3::Z, input, 1.0 / SIM_HZ);
@@ -1653,32 +1638,38 @@ mod tests {
     }
 
     #[test]
-    fn releasing_the_button_hands_unfinished_voxels_to_physics_without_loss() {
-        let mut world = moon_world(1200);
-        let mut machines = MachineSystem::new(world.materials()).unwrap();
-        let regolith = world.materials().require("regolith").unwrap();
-        let (eye, _) = stand(&world);
-        let eye = eye + Vec3::Y * 40.0;
-        let origin = eye.floor().as_ivec3() + IVec3::X * 40;
-        let cells = pile(&mut world, origin, regolith);
-        let total = cells.len() as u32;
-        let mut tools = full_kit();
-        tools.tool = Tool::Vacuum;
-        for _ in 0..3 {
-            tools.apply(&mut world, &mut machines, None, eye, Vec3::X, blow(true, false), 1.0 / SIM_HZ);
+    fn released_vacuum_flights_arrive_even_after_switching_tools() {
+        for switch_tool in [false, true] {
+            let mut world = moon_world(1200);
+            let mut machines = MachineSystem::new(world.materials()).unwrap();
+            let regolith = world.materials().require("regolith").unwrap();
+            let (eye, _) = stand(&world);
+            let eye = eye + Vec3::Y * 40.0;
+            let cells = pile(&mut world, eye.floor().as_ivec3() + IVec3::X * 40, regolith);
+            let total = cells.len() as u32;
+            let mut tools = full_kit();
+            tools.tool = Tool::Vacuum;
+            for _ in 0..3 {
+                world.advance_flights();
+                tools.apply(&mut world, &mut machines, None, eye, Vec3::X, blow(true, false), 1.0 / SIM_HZ);
+            }
+            let remaining = cells.iter().filter(|&&c| world.get(c) == regolith).count() as u32;
+            let flying = tools.pending.len() as u32;
+            assert!(flying > 0);
+            assert_eq!(tools.backpack_total() + flying + remaining, total);
+            if switch_tool { tools.tool = Tool::Hammer; }
+            world.advance_flights();
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), 1.0 / SIM_HZ);
+            assert!(!tools.pending.is_empty(), "flight ended prematurely");
+            assert!(world.flights().iter().any(|f| f.tag == vi_world::FLIGHT_TAG_INTAKE));
+            for _ in 0..30 {
+                world.advance_flights();
+                tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), 1.0 / SIM_HZ);
+                assert_eq!(world.grain_count(), 0, "in-flight matter spawned as debris");
+            }
+            assert!(tools.pending.is_empty() && tools.reserved.is_empty());
+            assert_eq!(tools.backpack_total() + remaining, total);
         }
-        let in_pile = cells.iter().filter(|&&c| world.get(c) == regolith).count() as u32;
-        let flying = tools.pending.len() as u32;
-        assert!(flying > 0, "nothing was in transit");
-        assert_eq!(tools.backpack_total() + flying + in_pile, total);
-        tools.apply(&mut world, &mut machines, None, eye, Vec3::X, blow(false, false), 1.0 / SIM_HZ);
-        assert!(tools.pending.is_empty() && tools.reserved.is_empty());
-        assert!(world.flights().iter().all(|f| f.tag == 0), "intake cubes outlived the suction");
-        let carried = tools.backpack_total();
-        assert_eq!(tools.loose.len() as u32, flying, "released voxels should queue for gradual spawning");
-        assert_eq!(carried + tools.loose.len() as u32 + in_pile, total);
-        let (_, kinetic, _) = world.debris_kinetics();
-        assert!(kinetic.abs() < 1e-9, "released grains kept a directed speed");
     }
 
     #[test]
@@ -1690,7 +1681,7 @@ mod tests {
         for tool in [Tool::Shovel, Tool::Vacuum] {
             let mut tools = full_kit();
             tools.tool = tool;
-            tools.prev_tool = tool;
+
             if tool == Tool::Shovel { tools.shovel_load.insert(material, tools.shovel_capacity()); }
             else { tools.backpack.insert(material, tools.backpack_capacity()); }
             assert!(!tools.intake_available());
@@ -1715,7 +1706,7 @@ mod tests {
         let a: MaterialId = 1;
         let b: MaterialId = 2;
         // An arriving grain must lock the tool before it lands.
-        tools.pending.push(Pending { from: Vec3::ZERO, to: Vec3::ZERO, material: a, age: 0, duration: 2, to_shovel: true });
+        tools.pending.push(Pending { material: a, age: 0, duration: 2, to_shovel: true });
         tools.shovel_reserved = 1;
         assert!(tools.has_room(a, true));
         assert!(!tools.has_room(b, true));
@@ -1831,6 +1822,34 @@ mod tests {
         tools.collect(&mut world, tools.sizes.vacuum, false);
         let promised = tools.backpack.get(&basalt).copied().unwrap_or(0) + tools.reserved.get(&basalt).copied().unwrap_or(0);
         assert!(promised <= 100, "{promised} voxels promised into a 100 voxel limit");
+    }
+
+    #[test]
+    fn sustained_ejection_matches_intake_rate_and_recoils() {
+        for tool in [Tool::Vacuum, Tool::Shovel] {
+            let mut world = moon_world(1200);
+            let mut machines = MachineSystem::new(world.materials()).unwrap();
+            let material = world.materials().require("regolith").unwrap();
+            let (eye, _) = stand(&world);
+            let eye = eye + Vec3::Y * 100.0;
+            let mut tools = full_kit();
+            tools.tool = tool;
+            let initial = 20_000;
+            if tool == Tool::Vacuum { tools.backpack.insert(material, initial); }
+            else { tools.shovel_load.insert(material, initial); }
+            let rate = tools.beam().per_tick;
+            for _ in 0..60 {
+                tools.apply(&mut world, &mut machines, None, eye, Vec3::X, blow(false, true), 1.0 / SIM_HZ);
+                assert!(tools.recoil_m_s.x < 0.0 && tools.recoil_m_s.length() <= 0.15 / SIM_HZ + 1e-6);
+                world.step_debris(1.0 / SIM_HZ);
+            }
+            let remaining = tools.backpack_total() + tools.shovel_total();
+            let emitted = initial - remaining;
+            assert!((emitted as f32 - rate * 60.0).abs() <= 1.0, "{tool:?}: emitted {emitted}, expected {}", rate * 60.0);
+            assert_eq!(world.grain_count() as u32, emitted);
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), 1.0 / SIM_HZ);
+            assert_eq!(tools.recoil_m_s, Vec3::ZERO);
+        }
     }
 
     #[test]

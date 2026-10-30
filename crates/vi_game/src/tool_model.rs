@@ -370,6 +370,11 @@ pub fn held_basis(hand: Basis, tool: Tool, swing: Option<f32>) -> Basis {
     hand.pitched(HELD_PITCH + swing)
 }
 
+/// Radius of the visible vacuum opening, in world voxels, at the actual model scale.
+pub fn vacuum_mouth_radius(level: u8) -> f32 {
+    VACUUM_MOUTH_HALF[tier(level)] * COMPACT_TOOL_SCALE
+}
+
 pub fn held_mouth(hand: Basis, held: HeldTool) -> (Vec3, Vec3) {
     let basis = held.visual_swing.map_or_else(|| held_basis(hand, held.tool, held.swing), |p| hand.pitched(HELD_PITCH + p.pitch));
     (basis.point(working_point(held.tool, held.level)), basis.forward)

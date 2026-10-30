@@ -967,6 +967,7 @@ pub fn draw(
     if !game.paused && generating.is_none() {
         hud.sound_captions.draw(ctx, game);
     }
+    #[cfg(any(debug_assertions, test))]
     if let Some(scene) = &game.cataclysm {
         egui::Area::new("cataclysm_controls".into())
             .anchor(Align2::LEFT_TOP, [18.0, 18.0])
@@ -977,6 +978,8 @@ pub fn draw(
                         ui.label(format!("До столкновения: {:.1} с", crate::cataclysm::IMPACT_S - scene.elapsed));
                     } else {
                         ui.label("Планета раскололась — фрагменты разлетаются");
+                        ui.label("Песок выброшен с поверхности, сырное ядро остаётся целым");
+                        ui.label(format!("Физическое время после удара: {:.2} с · замедленное воспроизведение", scene.physical_age()));
                     }
                     ui.label("Мышь / WASD — вращать камеру");
                     ui.label("Колесо / Space / Ctrl — приближение");
@@ -987,7 +990,6 @@ pub fn draw(
             });
         return HudActions::default();
     }
-    crate::suction::draw(ctx, game);
     let mut actions = HudActions::default();
     let materials = game.materials.clone();
 
@@ -1375,7 +1377,11 @@ pub fn draw(
         }
     }
 
-    if generating.is_some() {
+    if let Some(status) = generating {
+        egui::Area::new("loading_status".into()).order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, [0.0, 40.0]).show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new(status).strong().size(18.0)); });
+            });
         // A small dotted spinner replaces the crosshair while a world is loading.
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,

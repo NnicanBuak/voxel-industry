@@ -284,6 +284,7 @@ pub struct Game {
     pub paused: bool,
     /// Fixed camera for scripted captures; `None` follows the player.
     pub camera_override: Option<Camera>,
+    #[cfg(any(debug_assertions, test))]
     pub cataclysm: Option<crate::cataclysm::Cataclysm>,
     /// Tool models drawn free-standing for captures: frame and what is held.
     pub showcase: Vec<(Basis, HeldTool)>,
@@ -371,6 +372,7 @@ impl Game {
             target: None,
             paused: false,
             camera_override: None,
+            #[cfg(any(debug_assertions, test))]
             cataclysm: None,
             showcase: Vec::new(),
             imported_models: Vec::new(),
@@ -399,11 +401,13 @@ impl Game {
     }
 
     pub fn model_instances(&self) -> Vec<vi_render::ModelInstance> {
+        #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &self.cataclysm { return scene.models(); }
         self.imported_models.iter().cloned().map(|mut m| { m.time += self.time; m }).collect()
     }
 
     /// Cinematic lighting affects this scene, without changing saved graphics preferences.
+    #[cfg(any(debug_assertions, test))]
     pub fn configure_scenario_renderer(&self, renderer: &mut vi_render::VoxelRenderer) {
         renderer.set_world_visible(self.cataclysm.as_ref().is_none_or(|scene| scene.intact()));
         if self.cataclysm.is_some() {
@@ -414,6 +418,13 @@ impl Game {
             }
             renderer.fog_density = 0.0;
         }
+    }
+
+    fn scenario_camera_active(&self) -> bool {
+        #[cfg(any(debug_assertions, test))]
+        { self.cataclysm.is_some() }
+        #[cfg(not(any(debug_assertions, test)))]
+        { false }
     }
 
     /// Registers a primary click so it reaches the next simulation tick even if none runs
@@ -460,6 +471,7 @@ impl Game {
 
     /// Advances physics and simulation by a frame of `dt` seconds.
     pub fn update(&mut self, dt: f32, input: &FrameInput) -> Result<()> {
+        #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &mut self.cataclysm {
             let dt = dt.clamp(0.0, 0.1);
             scene.update(dt, input, self.paused);
@@ -605,6 +617,7 @@ impl Game {
     }
 
     pub fn start_background_simulation(&mut self) -> Result<()> {
+        #[cfg(any(debug_assertions, test))]
         if self.cataclysm.is_some() { return Ok(()); }
         if self.worker.is_none() {
             self.background_active = self.sim.active_chunks().to_vec();
@@ -678,6 +691,7 @@ impl Game {
     /// One simulation tick: tools, flying debris, granular automaton, machines, then the moon
     /// itself (gravity sources, cargo mass, rotation).
     pub fn tick(&mut self, tool_input: ToolInput) {
+        #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &mut self.cataclysm {
             scene.update(1.0 / SIM_HZ, &FrameInput::default(), self.paused);
             self.time = scene.elapsed;
@@ -709,7 +723,7 @@ impl Game {
                 &self.tools.blast_events, self.player.collision_shapes(&self.world)[0].center(),
                 self.player.up(&self.world), self.world.body().voxel_m(), self.player.config.mass_kg,
             );
-            self.player.apply_impulse_m_s(impulse);
+            self.player.apply_impulse_m_s(impulse + self.tools.recoil_m_s);
             let dt = 1.0 / SIM_HZ;
             let collision_shapes = self.player.collision_shapes(&self.world);
             let foot_shapes = self.player.foot_colliders(&self.world);
@@ -915,6 +929,7 @@ impl Game {
     }
 
     pub fn camera(&self) -> Camera {
+        #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &self.cataclysm { return scene.camera(); }
         if let Some(camera) = self.camera_override {
             return camera;
@@ -1018,7 +1033,8 @@ impl Game {
 
     /// Boxes for the object pass: building blocks, belt marks, elevator buckets, the player's tool, and thrown dynamite.
     pub fn object_instances(&self) -> Vec<ObjectInstance> {
-        if self.cataclysm.is_some() { return Vec::new(); }
+        #[cfg(any(debug_assertions, test))]
+        if let Some(scene) = &self.cataclysm { return scene.sand_instances(); }
         let mut objects: Vec<ObjectInstance> = self
             .machines
             .visuals(self.tick_alpha())
@@ -1071,29 +1087,10 @@ impl Game {
         objects
     }
 
-    /// Current first-person held-tool geometry used to keep screen-space VFX behind them.
-    pub fn suction_occluders(&self) -> Vec<ObjectInstance> {
-        let mut objects = Vec::with_capacity(32);
-        if self.camera_override.is_none() {
-            let mut held = self.held_tool(self.tools.swing_phase(0.0));
-            // Contact sounds and the visible strike share the authoritative simulation phase.
-            if !matches!(held.tool, Tool::Hammer | Tool::Shovel) {
-                held.visual_swing = Some(self.hand_swing);
-            }
-            let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
-            let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
-            self.tool_palette.append_held(&mut objects, hand, held);
-        } else {
-            for &(basis, held) in &self.showcase {
-                self.tool_palette.append_held(&mut objects, basis, held);
-            }
-        }
-        objects
-    }
-
-    /// One sprite surface per receiver, attached to its physical mouth.
+    /// One world-space vortex per receiver, attached to its physical mouth.
     pub fn suction_funnels(&self) -> Vec<crate::suction::Funnel> {
         use crate::suction::Funnel;
+        let settings = crate::suction::settings();
         let mut funnels = Vec::new();
         if self.camera_override.is_none() {
             let mut held = self.held_tool(self.tools.swing_phase(0.0));
@@ -1105,7 +1102,8 @@ impl Game {
                 let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
                 let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
                 let (mouth, axis) = tool_model::held_mouth(hand, held);
-                let mut funnel = Funnel::new(mouth, axis, 1.8, 12.0, 4.5);
+                let mut funnel = Funnel::new(mouth, axis, tool_model::vacuum_mouth_radius(held.level), settings.length, settings.far_radius);
+                funnel.id = 1;
                 for f in self.world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_INTAKE) {
                     let t = ((f.age as f32 + self.tick_alpha()) / f.duration.max(1) as f32).clamp(0.0, 1.0);
                     let position = f.from.lerp(f.to, t) + Vec3::splat(0.5);
@@ -1118,7 +1116,15 @@ impl Game {
         for &(basis, held) in &self.showcase {
             if held.tool == Tool::Vacuum && held.working {
                 let (mouth, axis) = tool_model::held_mouth(basis, held);
-                funnels.push(Funnel::new(mouth, axis, 1.8, 12.0, 4.5));
+                let mut funnel = Funnel::new(mouth, axis, tool_model::vacuum_mouth_radius(held.level), settings.length, settings.far_radius);
+                funnel.id = 100 + funnels.len() as u64;
+                for f in self.world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_INTAKE
+                    && (f.to + Vec3::splat(0.5)).distance_squared(mouth) < 4.0) {
+                    let t = ((f.age as f32 + self.tick_alpha()) / f.duration.max(1) as f32).clamp(0.0, 1.0);
+                    funnel.add_influence(f.from.lerp(f.to, t) + Vec3::splat(0.5),
+                        (f.to - f.from) / f.duration.max(1) as f32 * SIM_HZ);
+                }
+                funnels.push(funnel);
             }
         }
         if let Some((origin, rotation)) = self.machines.rocket_placement() {
@@ -1128,7 +1134,12 @@ impl Game {
                 let outward = if local.x.abs() > local.z.abs() { Vec3::X * local.x.signum() } else { Vec3::Z * local.z.signum() };
                 let index = funnels.iter().position(|existing: &Funnel| existing.mouth.distance_squared(mouth) < 0.25);
                 let index = index.unwrap_or_else(|| {
-                    funnels.push(Funnel::new(mouth, rotation * outward, 2.5, 8.0, 4.5));
+                    let mut funnel = Funnel::new(mouth, rotation * outward, 2.5, settings.length * (2.0 / 3.0), settings.far_radius);
+                    let cell = local.round().as_ivec3();
+                    funnel.id = 1000 + (cell.x as u32 as u64).wrapping_mul(73856093)
+                        ^ (cell.y as u32 as u64).wrapping_mul(19349663)
+                        ^ (cell.z as u32 as u64).wrapping_mul(83492791);
+                    funnels.push(funnel);
                     funnels.len() - 1
                 });
                 let t = ((f.age as f32 + self.tick_alpha()) / f.duration.max(1) as f32).clamp(0.0, 1.0);
@@ -1227,7 +1238,7 @@ impl Game {
         let build = matches!(self.tools.tool, Tool::Build(_));
         let dig_area = self.tools.dig_radius(self.target.as_ref()).is_some();
         SceneParams {
-            helmet_visible: self.graphics.player_model_visible && self.camera_override.is_none() && self.cataclysm.is_none(),
+            helmet_visible: self.graphics.player_model_visible && self.camera_override.is_none() && !self.scenario_camera_active(),
             sun_dir: sky.sun_dir,
             sun_intensity: 1.2,
             sun_visibility: self.sun_visibility(camera.position),

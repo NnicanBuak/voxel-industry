@@ -233,6 +233,21 @@ impl World {
         launched
     }
 
+    /// Launches up to `limit` grains, trying later cells when earlier ones are occupied.
+    pub fn launch_grains_up_to(&mut self, grains: impl IntoIterator<Item = (IVec3, MaterialId, Vec3)>, limit: usize) -> usize {
+        let mut occupied: HashSet<IVec3> = self.grains.iter().map(|grain| grain.pos.floor().as_ivec3()).collect();
+        let voxel_m = self.body.voxel_m();
+        let mut launched = 0;
+        for (cell, material, velocity) in grains {
+            if launched == limit { break; }
+            if !self.in_bounds(cell) || self.get(cell) != AIR || !occupied.insert(cell) { continue; }
+            self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0 });
+            launched += 1;
+        }
+        self.debris_stats.flying = self.grains.len();
+        launched
+    }
+
     /// Takes the grains in flight within `radius` voxels of `center` out of the air and returns
     /// their materials. Their mass stays cargo: the caller holds it now.
     pub fn catch_grains(&mut self, center: Vec3, radius: f32) -> Vec<MaterialId> {

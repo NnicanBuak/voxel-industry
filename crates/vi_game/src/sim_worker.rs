@@ -147,7 +147,7 @@ impl SimWorker {
                         crate::blast::player_impulse(
                             &tools.blast_events, request.collision_shapes[0].center(),
                             world.up_at(request.focus), world.body().voxel_m(), request.player_mass_kg,
-                        )
+                        ) + tools.recoil_m_s
                     };
                     if let Some(fraction) = request.ship_fraction {
                         ship_fraction(&mut world, fraction);

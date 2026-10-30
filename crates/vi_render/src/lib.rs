@@ -3,6 +3,8 @@
 mod gpu;
 mod model;
 mod model_gpu;
+mod vortex;
+pub use vortex::{VacuumVortex, VortexSettings};
 pub use model::{ModelAsset, ModelInstance, ModelPbrSettings, AnimationClip};
 #[cfg(test)]
 mod model_tests;
