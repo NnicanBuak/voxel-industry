@@ -1,0 +1,26 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-293270s7q7dbg\s-hnoykd7kqu-0mitqfw-working`
+
+warning: `vi_render` (build script) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-36zv3la05k6e8\s-hnoyjrbut5-0fvtq0h-working`
+
+warning: `vi_game` (build script) generated 1 warning
+   Compiling vi_game v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-20nxmepawfbd1\s-hnoyszmfqk-13glael-working`
+
+warning: `vi_render` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\voxel_industry-0puheplavzxgd\s-hnoz2uiqij-0p84w8c-working`
+
+warning: `vi_game` (bin "voxel-industry" test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 15.63s
+     Running unittests src\main.rs (target\debug\deps\voxel_industry-d129b2d895419ca7.exe)
+
+running 6 tests
+test cataclysm::physics::tests::box_moments_include_internal_inertia ... ok
+test cataclysm::physics::tests::contact_impulses_preserve_linear_and_angular_momentum_and_dissipate_energy ... ok
+test cataclysm::physics::tests::fracture_depends_on_available_energy_and_material_strength ... ok
+test cataclysm::sand::tests::grains_are_small_irregular_reproducible_and_preserve_packet_momenta_and_energy ... ok
+test cataclysm::geometry::tests::exact_voxels_and_protected_cheese_are_not_lost_to_meshing_or_partition ... ok
+test cataclysm::tests::impact_is_precomputed_conservative_and_replayable_with_a_separate_intact_core ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 123 filtered out; finished in 5.47s
+

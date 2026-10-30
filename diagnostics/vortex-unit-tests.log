@@ -1,0 +1,32 @@
+   Compiling vi_core v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_core)
+   Compiling vi_render v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-2nls1h9i8sns4\s-hnozsa4kpe-1pcmsni-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-00i4y4eunj3tg\s-hnozsa4ncr-1hphude-working`
+
+   Compiling vi_moon v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_moon)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-2vvaj2xbxx1ec\s-hnozsadcyd-0wep4b2-working`
+
+   Compiling vi_world v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-0atqj6f3gactb\s-hnozsairfd-0fa8arz-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: `vi_render` (build script) generated 1 warning
+warning: `vi_world` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-2lglx16wwr93y\s-hnozsd0ap9-1jimwu7-working`
+
+warning: `vi_render` (lib test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 15.12s
+     Running unittests src\lib.rs (target\debug\deps\vi_render-e8c8fe9510467b66.exe)
+
+running 6 tests
+test vortex::tests::gpu_depth_hides_only_occluded_ribbons_and_preserves_side_and_front_flow ... ignored, requires a native GPU; real per-pixel vortex/opaque depth regression
+test vortex::tests::edited_settings_are_bounded_and_finite ... ok
+test vortex::tests::nozzle_turn_transports_the_frame_without_an_axis_flip ... ok
+test vortex::tests::disappearing_grains_fade_without_moving_their_influence_to_the_origin ... ok
+test vortex::tests::thousands_of_grains_use_only_the_fixed_influence_bins ... ok
+test vortex::tests::weighted_flow_bends_locally_and_stays_attached_to_the_nozzle ... ok
+
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 46 filtered out; finished in 0.00s
+

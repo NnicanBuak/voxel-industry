@@ -1,0 +1,56 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-0o55td66u4r2n\s-hnozqbwfof-1jvpr79-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-10ujfn5fvyqjz\s-hnozqc2zpx-08epqro-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-0xyx14slnh3ns\s-hnozqc6svl-0bvzy3j-working`
+
+warning: `vi_world` (lib) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.24s
+     Running unittests src\lib.rs (target\debug\deps\vi_world-35b1bf7c0787dea3.exe)
+
+running 34 tests
+test chunk::tests::uniform_splits_and_compacts_back ... ok
+test chunk::tests::indices_cover_chunk_once ... ok
+test cubemap::tests::face_mapping_round_trips ... ok
+test cubemap::tests::samples_smooth_field ... ok
+test archive::tests::edits_survive_cold_storage_including_the_last_cell ... ok
+test debris::tests::suit_collision_bounces_debris_without_losing_material ... ok
+test diagonal_step_tests::diagonal_corner_blocks_grains_but_a_clear_side_allows_them ... ok
+test diagonal_step_tests::three_axis_step_requires_a_complete_face_connected_route ... ok
+test debris::tests::slow_soil_collision_is_not_a_loud_suit_strike ... ok
+test debris::tests::grain_thrown_past_escape_speed_leaves_the_moon ... ok
+test raycast::tests::filtered_ray_sees_through_rejected_voxels ... ok
+test tests::coarse_proxy_keeps_half_filled_chunks_solid ... ok
+test tests::empty_space_skipping_keeps_remote_buildings_pickable ... ok
+test tests::carving_one_side_weakens_gravity_and_tilts_it ... ok
+test tests::intact_moon_pulls_radially_with_configured_surface_gravity ... ok
+test debris::tests::settlement_uses_the_current_gravity_direction_each_tick ... ok
+test debris::tests::sparse_vacancy_search_matches_exhaustive_search_under_tilted_gravity ... ok
+test tests::raycast_hits_surface_from_space ... ok
+test tests::layers_get_denser_and_pricier_towards_cheese_core ... ok
+test tests::moving_rubble_around_conserves_mass ... ok
+test tests::generation_is_deterministic_and_matches_procedural ... ok
+test tests::set_materializes_and_tracks_changes ... ok
+test tests::active_simulation_prevents_detail_eviction ... ok
+test debris::tests::same_throw_flies_much_higher_once_the_moon_has_lost_mass ... ok
+test debris::tests::bounded_intake_keeps_excess_and_outside_grains_in_flight ... ok
+test world::cache_tests::overlapping_transport_volumes_release_cargo_only_after_both_are_removed ... ok
+test tests::simulation_update_over_coarse_proxy_uploads_every_chunk ... ok
+test tests::startup_is_sparse_and_cold_edits_restore_exactly ... ok
+test world::cache_tests::cache_pressure_does_not_evict_visible_regions ... ok
+test debris::tests::grain_thrown_up_falls_back_and_settles ... ok
+test debris::tests::debris_shower_uses_strongest_hit_instead_of_summing_particle_count ... ok
+test debris::tests::distant_falling_debris_cannot_trigger_suit_audio ... ok
+test debris::tests::airborne_grains_carry_their_mass_and_move_as_one_tick_flights ... ok
+test debris::tests::congested_grains_keep_their_material_until_room_opens ... ok
+
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+   Doc-tests vi_world
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

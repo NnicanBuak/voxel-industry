@@ -1,0 +1,9 @@
+    Checking vi_core v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_core)
+   Compiling vi_game v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+    Checking vi_moon v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_moon)
+    Checking vi_world v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+    Checking vi_sim v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_sim)
+    Checking vi_machines v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_machines)
+    Checking vi_render v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+    Checking vi_physics v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_physics)
+    Finished `release` profile [optimized + debuginfo] target(s) in 6.34s

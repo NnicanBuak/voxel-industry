@@ -1,0 +1,33 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-23nl8owapf0jo\s-hnozpyn9q1-1aff3ab-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-271mcka2td4r9\s-hnozpyu9eu-0j7nswj-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-0ic7hhmf9hr6o\s-hnozq8a8tg-1hmjvoy-working`
+
+warning: `vi_world` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-1j1kvnpfm03fy\s-hnozpyoai1-1abokr5-working`
+
+warning: `vi_render` (build script) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-36zv3la05k6e8\s-hnoyjrbut5-0fvtq0h-working`
+
+warning: `vi_game` (build script) generated 1 warning
+   Compiling vi_game v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+    Checking vi_render v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-08dygnk0jw0a2\s-hnozqul3k3-0ua7puc-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_sim-0mb9y47zuq9ma\s-hnozqju0ge-0fszx30-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_physics-38521nhj54upg\s-hnozqjqztt-0c0ay9f-working`
+
+warning: `vi_machines` (lib) generated 1 warning
+warning: `vi_sim` (lib) generated 1 warning
+warning: `vi_physics` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-21vlahqmznuuv\s-hnozt3855b-18flz3p-working`
+
+warning: `vi_render` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\voxel_industry-1pmebvrxjlmb6\s-hnozt3p820-0ylujdy-working`
+
+warning: `vi_game` (bin "voxel-industry") generated 1 warning
+    Finished `dev` profile [optimized + debuginfo] target(s) in 4.41s

@@ -1,0 +1,15 @@
+   Compiling wgpu-hal v25.0.2
+    Checking vi_core v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_core)
+    Checking wgpu-types v25.0.0
+   Compiling wgpu-core v25.0.2
+   Compiling wgpu v25.0.2
+   Compiling vi_render v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+   Compiling vi_game v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+    Checking vi_moon v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_moon)
+    Checking vi_world v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+    Checking vi_sim v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_sim)
+    Checking vi_physics v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_physics)
+    Checking vi_machines v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_machines)
+    Checking wgpu-core-deps-windows-linux-android v25.0.0
+    Checking egui-wgpu v0.32.3
+    Finished `release` profile [optimized + debuginfo] target(s) in 29.48s

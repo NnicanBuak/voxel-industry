@@ -1,0 +1,57 @@
+Command: cargo test -p vi_machines --lib belt -- --nocapture
+   Compiling vi_core v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_core)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-0o55td66u4r2n\s-hnozqbwfof-1jvpr79-working`
+
+   Compiling vi_moon v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_moon)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-10ujfn5fvyqjz\s-hnozqc2zpx-08epqro-working`
+
+   Compiling vi_world v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-0xyx14slnh3ns\s-hnozqc6svl-0bvzy3j-working`
+
+warning: `vi_core` (lib) generated 1 warning
+   Compiling vi_sim v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_sim)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_sim-2nbbjvy7az4kn\s-hnozqcntm9-0efeata-working`
+
+warning: `vi_sim` (lib) generated 1 warning
+warning: `vi_world` (lib) generated 1 warning
+   Compiling vi_machines v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_machines)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-2j2uugtrugrss\s-hnozqewgd3-060hby5-working`
+
+warning: `vi_machines` (lib test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 12.67s
+     Running unittests src\lib.rs (target\debug\deps\vi_machines-844ab03c79939298.exe)
+
+running 19 tests
+test tests::belt_walls_open_where_belts_join_and_on_demand ... ok
+test tests::belt_row_carries_voxels_into_a_rocket ... ok
+test tests::belt_carries_the_whole_pile_resting_on_it ... ok
+test tests::a_tilted_elevator_feeding_a_belt_from_behind_keeps_both_walls_closed ... ok
+test tests::belts_keep_running_past_the_machine_budget ... ok
+
+thread 'tests::forty_eight_belt_lines_deliver_their_full_load_without_loss' panicked at crates\vi_machines\src\tests.rs:526:105:
+called `Result::unwrap()` on an `Err` value: Overlap
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test tests::forty_eight_belt_lines_deliver_their_full_load_without_loss ... FAILED
+test tests::rows_turn_belts_along_the_drag_and_stack_elevators ... ok
+test tests::a_snag_at_the_top_does_not_stop_the_belt_underneath ... ok
+test tests::open_belt_end_spills_voxels ... ok
+test tests::tilted_belt_never_carries_the_gravity_column_outside_its_block ... ok
+test machines::belt::tests::only_supported_layers_inside_the_block_ride_the_local_lattice ... ok
+test machines::belt::tests::falling_sand_joins_carried_sand_only_after_landing ... ok
+test machines::belt::tests::airborne_sand_inside_and_above_the_block_keeps_falling_without_capture ... ok
+test tests::a_settled_pile_rides_the_belt_whole_with_sand_physics_running ... ok
+test tests::full_width_tilted_belt_keeps_material_inside ... ok
+test tests::belts_tilted_against_the_lattice_never_let_sand_through_their_bed ... ok
+test machines::belt::tests::rotated_cargo_centres_and_faces_follow_the_conveyor_grid_and_survive_saving ... ok
+test tests::drill_belt_elevator_rocket_chain_collects_material ... ok
+test tests::belts_off_the_lattice_keep_sand_inside_their_walls_and_deliver_it ... ok
+
+failures:
+
+failures:
+    tests::forty_eight_belt_lines_deliver_their_full_load_without_loss
+
+test result: FAILED. 18 passed; 1 failed; 0 ignored; 0 measured; 64 filtered out; finished in 7.25s
+
+error: test failed, to rerun pass `-p vi_machines --lib`

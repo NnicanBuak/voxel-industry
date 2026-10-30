@@ -1,0 +1,66 @@
+[2026-10-30T12:07:52.725Z INFO  voxel_industry::diagnostics] [main] diagnostic log: C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\logs\game-1793362072725-21620.log
+[2026-10-30T12:07:52.725Z INFO  voxel_industry::diagnostics] [main] Voxel Industry 0.1.1 | commit=962d6b1e0a15+dirty sha256=3cd515adc6c88767c2862c5a5ca73e0e7a610996c4703aa1fdcee4987ced180a | windows-x86_64 | debug=true | PID=21620
+[2026-10-30T12:07:52.725Z INFO  voxel_industry::diagnostics] [main] executable: Ok("C:\\Users\\Nnican\\Desktop\\vibe-projects\\voxel-industry\\target\\debug\\voxel-industry.exe"); arguments: ["--scenario", "cataclysm"]
+[2026-10-30T12:07:52.726Z INFO  voxel_industry::diagnostics] [main] logical CPUs available: 12
+[2026-10-30T12:07:52.726Z INFO  voxel_industry::diagnostics::windows] [main] OS: Windows; edition=Professional; version=25H2; build=26200.9711; architecture=x86_64
+[2026-10-30T12:07:52.726Z INFO  voxel_industry::diagnostics::windows] [main] CPU: AMD Ryzen 5 7600 6-Core Processor
+[2026-10-30T12:07:52.726Z INFO  voxel_industry::diagnostics::windows] [main] RAM: total=31849 MiB; available=12851 MiB; load=59%; available virtual=134213497 MiB
+[2026-10-30T12:07:52.727Z INFO  voxel_industry] [main] world settings from C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\assets\world.ron
+[2026-10-30T12:07:52.762Z INFO  voxel_industry::game] [main] moon R=128 generated in 0.03s: 0 surface / 4096 procedural / 0 uniform regions, 0 MiB
+[2026-10-30T12:07:52.855Z INFO  symphonia_format_ogg::demuxer] [main] starting new physical stream
+[2026-10-30T12:07:52.856Z INFO  symphonia_format_ogg::demuxer] [main] selected vorbis mapper for stream with serial=0x52e9b6d6
+[2026-10-30T12:07:52.896Z INFO  symphonia_format_ogg::demuxer] [main] starting new physical stream
+[2026-10-30T12:07:52.896Z INFO  symphonia_format_ogg::demuxer] [main] selected vorbis mapper for stream with serial=0x9a0e43c6
+[2026-10-30T12:07:52.973Z INFO  symphonia_format_ogg::demuxer] [main] starting new physical stream
+[2026-10-30T12:07:52.973Z INFO  symphonia_format_ogg::demuxer] [main] selected vorbis mapper for stream with serial=0x2b5889b0
+[2026-10-30T12:07:52.980Z INFO  symphonia_format_ogg::demuxer] [main] starting new physical stream
+[2026-10-30T12:07:52.980Z INFO  symphonia_format_ogg::demuxer] [main] selected vorbis mapper for stream with serial=0x32a3d7b9
+[2026-10-30T12:07:52.986Z INFO  symphonia_format_ogg::demuxer] [main] starting new physical stream
+[2026-10-30T12:07:52.986Z INFO  symphonia_format_ogg::demuxer] [main] selected vorbis mapper for stream with serial=0x8e174298
+[2026-10-30T12:07:52.992Z INFO  symphonia_format_ogg::demuxer] [main] starting new physical stream
+[2026-10-30T12:07:52.992Z INFO  symphonia_format_ogg::demuxer] [main] selected vorbis mapper for stream with serial=0xc410c539
+[2026-10-30T12:07:52.998Z INFO  symphonia_format_ogg::demuxer] [main] starting new physical stream
+[2026-10-30T12:07:52.998Z INFO  symphonia_format_ogg::demuxer] [main] selected vorbis mapper for stream with serial=0x46767162
+[2026-10-30T12:07:53.004Z INFO  symphonia_format_ogg::demuxer] [main] starting new physical stream
+[2026-10-30T12:07:53.004Z INFO  symphonia_format_ogg::demuxer] [main] selected vorbis mapper for stream with serial=0xe013c2ac
+[2026-10-30T12:07:53.011Z INFO  symphonia_format_ogg::demuxer] [main] starting new physical stream
+[2026-10-30T12:07:53.011Z INFO  symphonia_format_ogg::demuxer] [main] selected vorbis mapper for stream with serial=0xe3b2757e
+[2026-10-30T12:07:53.028Z INFO  symphonia_format_ogg::demuxer] [main] starting new physical stream
+[2026-10-30T12:07:53.028Z INFO  symphonia_format_ogg::demuxer] [main] selected vorbis mapper for stream with serial=0x5abd90d2
+[2026-10-30T12:07:53.036Z INFO  voxel_industry::audio] [main] default suit breathing and movement loops ready
+[2026-10-30T12:07:53.090Z WARN  vi_render::gpu] [main] dxcompiler.dll and dxil.dll not found beside the executable; Auto uses Vulkan instead of DX12
+[2026-10-30T12:07:53.090Z INFO  vi_render::gpu] [main] graphics API request: Auto; validation flags: InstanceFlags(DEBUG | VALIDATION | VALIDATION_INDIRECT_CALL); DX12 compiler: Fxc
+[2026-10-30T12:07:53.138Z WARN  wgpu_hal::vulkan::instance] [main] InstanceFlags::VALIDATION requested, but unable to find layer: VK_LAYER_KHRONOS_validation
+[2026-10-30T12:07:53.140Z WARN  wgpu_hal::vulkan::instance] [main] GENERAL [Loader Message (0x0)]
+	windows_read_data_files_in_registry: Registry lookup failed to get layer manifest files.
+[2026-10-30T12:07:53.140Z WARN  wgpu_hal::vulkan::instance] [main] 	objects: (type: INSTANCE, hndl: 0x1d792d51840, name: ?)
+[2026-10-30T12:07:55.524Z INFO  vi_render::gpu] [main] GPU: Intel(R) Arc(TM) B580 Graphics (Vulkan)
+[2026-10-30T12:07:55.524Z INFO  vi_render::gpu] [main] GPU details: type=DiscreteGpu; vendor=0x8086; device=0xe20b; driver="Intel Corporation"; driver_info="101.8864"
+[2026-10-30T12:07:55.524Z INFO  vi_render::gpu] [main] GPU features: Features { features_wgpu: FeaturesWGPU(SHADER_FLOAT32_ATOMIC | TEXTURE_FORMAT_16BIT_NORM | TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | PIPELINE_STATISTICS_QUERY | TIMESTAMP_QUERY_INSIDE_ENCODERS | TIMESTAMP_QUERY_INSIDE_PASSES | MAPPABLE_PRIMARY_BUFFERS | TEXTURE_BINDING_ARRAY | BUFFER_BINDING_ARRAY | STORAGE_RESOURCE_BINDING_ARRAY | SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING | STORAGE_TEXTURE_ARRAY_NON_UNIFORM_INDEXING | PARTIALLY_BOUND_BINDING_ARRAY | MULTI_DRAW_INDIRECT | MULTI_DRAW_INDIRECT_COUNT | PUSH_CONSTANTS | ADDRESS_MODE_CLAMP_TO_ZERO | ADDRESS_MODE_CLAMP_TO_BORDER | POLYGON_MODE_LINE | POLYGON_MODE_POINT | CONSERVATIVE_RASTERIZATION | VERTEX_WRITABLE_STORAGE | CLEAR_TEXTURE | SPIRV_SHADER_PASSTHROUGH | MULTIVIEW | TEXTURE_ATOMIC | TEXTURE_FORMAT_NV12 | EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE | EXPERIMENTAL_RAY_QUERY | SHADER_F64 | SHADER_I16 | SHADER_PRIMITIVE_INDEX | SHADER_INT64 | SUBGROUP | SUBGROUP_VERTEX | SUBGROUP_BARRIER | PIPELINE_CACHE | VULKAN_EXTERNAL_MEMORY_WIN32 | TEXTURE_INT64_ATOMIC | EXPERIMENTAL_MESH_SHADER | EXPERIMENTAL_RAY_HIT_VERTEX_RETURN | EXPERIMENTAL_MESH_SHADER_MULTIVIEW), features_webgpu: FeaturesWebGPU(DEPTH_CLIP_CONTROL | DEPTH32FLOAT_STENCIL8 | TEXTURE_COMPRESSION_BC | TEXTURE_COMPRESSION_BC_SLICED_3D | TEXTURE_COMPRESSION_ETC2 | TIMESTAMP_QUERY | INDIRECT_FIRST_INSTANCE | SHADER_F16 | RG11B10UFLOAT_RENDERABLE | BGRA8UNORM_STORAGE | FLOAT32_FILTERABLE | DUAL_SOURCE_BLENDING) }; limits: Limits { max_texture_dimension_1d: 16384, max_texture_dimension_2d: 16384, max_texture_dimension_3d: 2048, max_texture_array_layers: 2048, max_bind_groups: 8, max_bindings_per_bind_group: 1000, max_dynamic_uniform_buffers_per_pipeline_layout: 16, max_dynamic_storage_buffers_per_pipeline_layout: 16, max_sampled_textures_per_shader_stage: 33554432, max_samplers_per_shader_stage: 33554432, max_storage_buffers_per_shader_stage: 33554432, max_storage_textures_per_shader_stage: 33554432, max_uniform_buffers_per_shader_stage: 33554432, max_binding_array_elements_per_shader_stage: 33554432, max_binding_array_sampler_elements_per_shader_stage: 33554432, max_uniform_buffer_binding_size: 134217724, max_storage_buffer_binding_size: 1073741820, max_vertex_buffers: 16, max_buffer_size: 18446744073709551615, max_vertex_attributes: 32, max_vertex_buffer_array_stride: 4095, min_uniform_buffer_offset_alignment: 64, min_storage_buffer_offset_alignment: 64, max_inter_stage_shader_components: 128, max_color_attachments: 8, max_color_attachment_bytes_per_sample: 128, max_compute_workgroup_storage_size: 49152, max_compute_invocations_per_workgroup: 1024, max_compute_workgroup_size_x: 1024, max_compute_workgroup_size_y: 1024, max_compute_workgroup_size_z: 64, max_compute_workgroups_per_dimension: 65536, min_subgroup_size: 16, max_subgroup_size: 32, max_push_constant_size: 256, max_non_sampler_bindings: 4294967295 }; downlevel: DownlevelCapabilities { flags: DownlevelFlags(COMPUTE_SHADERS | FRAGMENT_WRITABLE_STORAGE | INDIRECT_EXECUTION | BASE_VERTEX | READ_ONLY_DEPTH_STENCIL | NON_POWER_OF_TWO_MIPMAPPED_TEXTURES | CUBE_ARRAY_TEXTURES | COMPARISON_SAMPLERS | INDEPENDENT_BLEND | VERTEX_STORAGE | ANISOTROPIC_FILTERING | FRAGMENT_STORAGE | MULTISAMPLED_SHADING | DEPTH_TEXTURE_AND_BUFFER_COPIES | WEBGPU_TEXTURE_FORMAT_SUPPORT | BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED | UNRESTRICTED_INDEX_BUFFER | FULL_DRAW_INDEX_UINT32 | DEPTH_BIAS_CLAMP | VIEW_FORMATS | UNRESTRICTED_EXTERNAL_TEXTURE_COPIES | SURFACE_VIEW_FORMATS | NONBLOCKING_QUERY_RESOLVE | VERTEX_AND_INSTANCE_INDEX_RESPECTS_RESPECTIVE_FIRST_VALUE_IN_INDIRECT_DRAW), limits: DownlevelLimits, shader_model: Sm5 }
+[2026-10-30T12:07:55.615Z INFO  vi_render::shader_cache] [main] shader cache: loaded C:\Users\Nnican\AppData\Local\voxel-industry\gpu-cache\wgpu_pipeline_cache_vulkan_32902_57867-012ef3220eedd4f2
+[2026-10-30T12:07:55.616Z INFO  voxel_industry::app] [main] window 54 ms, graphics instance 2428 ms, device 98 ms
+[2026-10-30T12:07:55.851Z INFO  voxel_industry::app] [main] presentation mode: Fifo, render resolution: 100%
+[2026-10-30T12:07:55.853Z INFO  voxel_industry::app] [main] deferring hidden stand-in renderer until the generated moon is ready
+[2026-10-30T12:07:55.916Z WARN  egui_wgpu::renderer] [main] Detected a linear (sRGBA aware) framebuffer Bgra8UnormSrgb. egui prefers Rgba8Unorm or Bgra8Unorm
+[2026-10-30T12:07:56.018Z INFO  voxel_industry::app] [main] first frame presented 2982 ms after the window loop started
+[2026-10-30T12:07:59.955Z INFO  voxel_industry::game] [vi-background-0] moon R=512 generated in 7.17s: 0 surface / 7077888 procedural / 0 uniform regions, 108 MiB
+[2026-10-30T12:07:59.965Z INFO  voxel_industry::cataclysm] [vi-background-0] cataclysm: caching original terrain regions, R=512
+[2026-10-30T12:08:05.527Z INFO  voxel_industry::cataclysm] [vi-background-0] cataclysm: fracture energy 8.118440e7 J of impact 7.176646e11 J; 17 candidate solid bodies; meteor 9.836e6 kg at 381.99 m/s
+[2026-10-30T12:08:14.082Z INFO  voxel_industry::cataclysm] [vi-background-0] cataclysm: exact interface separation work 1.319738430e8 J (rock, cheese boundary, granular cohesion)
+[2026-10-30T12:08:15.351Z INFO  voxel_industry::cataclysm] [vi-background-0] cataclysm: 563896859 original voxels, 17 solid bodies (cheese 2092863 voxels, one body), sand 78535369 voxels / 6935 parcels; geometry ready in 15.39s
+[2026-10-30T12:08:36.855Z INFO  voxel_industry::cataclysm] [vi-background-0] cataclysm precomputed: 8.00s physical time, dt 0.00833333s, display rate 0.05629, 961 frames, 36.89s preparation | mass 1.812268677e9 kg (includes meteor) | K 4.663500342e11 J, fracture 1.319738430e8 J, heat 2.511826197e11 J, contact heat 4.059476496e6 J | maximum relative drift P 1.369e-14, L 9.071e-14, energy 5.974e-7
+[2026-10-30T12:08:36.856Z INFO  voxel_industry::scenarios] [vi-background-0] cataclysm: original generator, radius 512, 563896859 original voxels in fragments
+[2026-10-30T12:08:36.856Z INFO  voxel_industry::scenarios] [vi-background-0] cataclysm: impact at 6 s, 17 physical bodies, 2092863 protected cheese voxels, 78535369 granular voxels; orbit: mouse/WASD, zoom: wheel/Space/Ctrl, P: pause, R: replay
+[2026-10-30T12:08:36.856Z INFO  voxel_industry::scenarios] [vi-background-0] cataclysm: cinematic time 0.00 s; granular simulation disabled
+[2026-10-30T12:08:36.870Z INFO  vi_render::renderer] [vi-background-0] renderer startup: voxel GPU buffers ready in 0.00s
+[2026-10-30T12:08:37.126Z INFO  vi_render::renderer] [vi-background-0] renderer startup: clipmap resources ready in 0.02s
+[2026-10-30T12:08:37.133Z INFO  vi_render::renderer] [vi-background-0] renderer startup: smooth-volume resources ready in 0.01s
+[2026-10-30T12:08:37.166Z INFO  vi_render::renderer] [vi-background-0] renderer startup: base shader modules ready in 0.03s
+[2026-10-30T12:08:37.210Z INFO  vi_render::renderer] [vi-background-0] renderer startup: base world pipeline ready in 0.03s
+[2026-10-30T12:08:37.385Z INFO  vi_render::renderer] [vi-background-0] renderer startup: renderer construction took 0.52s
+[2026-10-30T12:08:37.461Z INFO  vi_render::shader_cache] [scene-shadow-pipelines] render pipelines: shadowed buildings and flights compiled in 0.12s
+[2026-10-30T12:08:39.522Z INFO  voxel_industry::app] [main] moon on screen 46486 ms after the window loop started (renderer and upload took 2.66 s in the background)
+[2026-10-30T12:08:39.551Z INFO  vi_render::shader_cache] [optional-render-pipelines] render pipelines: full world compiled in 0.04s
+[2026-10-30T12:08:39.585Z INFO  vi_render::shader_cache] [optional-render-pipelines] render pipelines: smoke compiled in 0.03s
+[2026-10-30T12:08:40.440Z INFO  vi_render::renderer] [main] optional render pipelines ready
+[2026-10-30T12:08:40.440Z INFO  vi_render::renderer] [main] scene shadow pipelines ready

@@ -1,0 +1,23 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-2nls1h9i8sns4\s-hnozsa4kpe-1pcmsni-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-00i4y4eunj3tg\s-hnozsa4ncr-1hphude-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-2vvaj2xbxx1ec\s-hnozsadcyd-0wep4b2-working`
+
+warning: `vi_render` (build script) generated 1 warning
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-0atqj6f3gactb\s-hnozsairfd-0fa8arz-working`
+
+warning: `vi_world` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-2lglx16wwr93y\s-hnp022wc77-1tfvewb-working`
+
+warning: `vi_render` (lib test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.62s
+     Running unittests src\lib.rs (target\debug\deps\vi_render-e8c8fe9510467b66.exe)
+
+running 1 test
+test renderer::tests::vulkan_sparse_timer_queries_survive_pass_changes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 0.18s
+

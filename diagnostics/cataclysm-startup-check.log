@@ -1,0 +1,43 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-23nl8owapf0jo\s-hnoys8x851-03jwv2j-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-271mcka2td4r9\s-hnoys953za-1ofv5as-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-0ic7hhmf9hr6o\s-hnoysu4bk5-1bd4n6o-working`
+
+warning: `vi_world` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-1j1kvnpfm03fy\s-hnoyjrbp7s-14y64se-working`
+
+warning: `vi_render` (build script) generated 1 warning
+   Compiling vi_render v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-36zv3la05k6e8\s-hnoyjrbut5-0fvtq0h-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_physics-38521nhj54upg\s-hnoysuskpz-07rhf2k-working`
+
+warning: `vi_game` (build script) generated 1 warning
+warning: `vi_physics` (lib) generated 1 warning
+   Compiling vi_game v0.1.1 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-08dygnk0jw0a2\s-hnoysuuc55-1s5yyb4-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_sim-0mb9y47zuq9ma\s-hnoysut5uz-09tfekc-working`
+
+warning: `vi_machines` (lib) generated 1 warning
+warning: `vi_sim` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-21vlahqmznuuv\s-hnoyy6a8ox-0sgdbcx-working`
+
+warning: `vi_render` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\voxel_industry-1pmebvrxjlmb6\s-hnoyy7joua-1f9kbmx-working`
+
+warning: associated function `new` is never used
+  --> crates\vi_game\src\cataclysm.rs:90:12
+   |
+89 | impl Cataclysm {
+   | -------------- associated function in this implementation
+90 |     pub fn new(world: &World) -> Result<Self> {
+   |            ^^^
+   |
+   = note: `#[warn(dead_code)]` on by default
+
+warning: `vi_game` (bin "voxel-industry") generated 2 warnings
+    Finished `dev` profile [optimized + debuginfo] target(s) in 7.50s

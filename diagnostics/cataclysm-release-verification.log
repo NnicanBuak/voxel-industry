@@ -1,0 +1,8 @@
+usage: voxel-industry [--radius N] [--backend auto|vulkan|metal|dx12] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached] [--gi|--no-gi] [--shadows hard|off] [--smooth] [--dust|--no-dust] [--fog-density 0..1]
+Models: --model PATH.gltf|PATH.glb [--model-animation NAME] [--model-time SECONDS] [--model-scale FACTOR]
+
+--scenario : exit=1
+--bench-sim : exit=1
+--screenshot : exit=1
+Binary size: 19573760 bytes
+Development markers present: []
