@@ -60,6 +60,37 @@ pub struct ModelAsset {
 }
 
 impl ModelAsset {
+    /// Builds a rigid, vertex-colored triangle mesh in caller-defined local units.
+    pub fn colored_triangles(positions: &[[f32; 3]], colors: &[[f32; 4]], emissive: bool) -> Result<Self> {
+        ensure!(!positions.is_empty() && positions.len() % 3 == 0 && positions.len() == colors.len(),
+            "colored mesh needs complete triangles and one color per vertex");
+        ensure!(positions.iter().flatten().chain(colors.iter().flatten()).all(|v| v.is_finite()),
+            "colored mesh contains non-finite values");
+        let json = if emissive {
+            br#"{"asset":{"version":"2.0"},"materials":[{"pbrMetallicRoughness":{"metallicFactor":0,"roughnessFactor":1},"emissiveFactor":[1,0.3,0.04]}]}"#.as_slice()
+        } else {
+            br#"{"asset":{"version":"2.0"},"materials":[{"pbrMetallicRoughness":{"metallicFactor":0,"roughnessFactor":1}}]}"#.as_slice()
+        };
+        let document = gltf::Gltf::from_slice(json)?.document;
+        let mut vertices = Vec::with_capacity(positions.len());
+        for (triangle, color) in positions.chunks_exact(3).zip(colors.chunks_exact(3)) {
+            let a = Vec3::from_array(triangle[0]);
+            let normal = (Vec3::from_array(triangle[1]) - a)
+                .cross(Vec3::from_array(triangle[2]) - a).normalize_or(Vec3::Y).to_array();
+            for i in 0..3 {
+                vertices.push(Vertex { position: triangle[i], normal, color: color[i],
+                    uv0: [0.0; 2], uv1: [0.0; 2], tangent: [0.0; 4] });
+            }
+        }
+        Ok(Self {
+            meshes: vec![vec![Primitive { vertices, indices: (0..positions.len() as u32).collect(),
+                material: 0, joints: Vec::new(), weights: Vec::new() }]],
+            nodes: vec![Node { children: Vec::new(), mesh: Some(0), skin: None, matrix: Mat4::IDENTITY,
+                translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE }],
+            roots: vec![0], skins: Vec::new(), document, images: Vec::new(), animations: Vec::new(),
+        })
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let (document, buffers, images) =

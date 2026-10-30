@@ -9,6 +9,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod app;
 mod args;
+mod cataclysm;
 mod vibrations;
 mod blast;
 mod sound_captions;
@@ -95,7 +96,10 @@ fn run() -> Result<()> {
     let saves = (args.opens_window() && args.scenario.is_none()).then(|| assets.join(save::SAVES_DIR));
     let (mut config, source): (WorldConfig, _) = files.load()?;
     log::info!("world settings from {}", source.display());
-    if let Some(radius) = args.radius {
+    let radius = args.radius.or_else(|| {
+        (args.scenario.as_deref() == Some("cataclysm")).then_some(cataclysm::DEFAULT_RADIUS)
+    });
+    if let Some(radius) = radius {
         config.radius_voxels = radius;
     }
 

@@ -30,6 +30,7 @@ pub fn benchmark_render(
     renderer.dust = game.graphics.dust;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
+    game.configure_scenario_renderer(&mut renderer);
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
@@ -136,6 +137,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     renderer.dust = game.graphics.dust;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
+    game.configure_scenario_renderer(&mut renderer);
     renderer.wait_for_active_pipelines(&gpu.device);
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("frame benchmark"),
@@ -271,6 +273,7 @@ pub fn capture(
     renderer.dust = game.graphics.dust;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
+    game.configure_scenario_renderer(&mut renderer);
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
@@ -403,6 +406,7 @@ fn camera_for(game: &Game, view: View) -> Camera {
 }
 
 fn camera_with(game: &Game, view: View, yaw_deg: f32, height_m: f32, tilt: f32) -> Camera {
+    if game.cataclysm.is_some() { return game.camera(); }
     let frame = game.spawn.frame;
     let center = game.world.center();
     match view {

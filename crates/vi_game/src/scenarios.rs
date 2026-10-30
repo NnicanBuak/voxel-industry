@@ -238,6 +238,14 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
     let mut churn: Option<(u32, u32, Vec<Vec3>)> = None;
 
     match name {
+        "cataclysm" => {
+            game.cataclysm = Some(crate::cataclysm::Cataclysm::new(&game.world)?);
+            log::info!("cataclysm: original generator, radius {}, {} original voxels in fragments",
+                game.world.radius(), game.cataclysm.as_ref().unwrap().voxel_count());
+            // Space/Ctrl are camera zoom controls, not player jumps.
+            game.player.noclip = true;
+            log::info!("cataclysm: impact at 6 s, 15 rigid fragments; orbit: mouse/WASD, zoom: wheel/Space/Ctrl, P: pause, R: replay");
+        }
         "visual" => {
             // A long row under grazing sunlight. The elevated view exposes the bed's sides,
             // moving treads and wall joins without hiding them behind the nearer wall.
@@ -451,9 +459,14 @@ pub fn run(game: &mut Game, name: &str, ticks: u32, scale: u32) -> Result<()> {
                 game.debug_send_rocket();
             }
         }
-        other => bail!("unknown scenario '{other}' (explode, dig, chain, pit, factory, visual, dismantle, rocket, launch)"),
+        other => bail!("unknown scenario '{other}' (cataclysm, explode, dig, chain, pit, factory, visual, dismantle, rocket, launch)"),
     }
 
+    if game.cataclysm.is_some() {
+        for _ in 0..ticks { game.tick(ToolInput::default()); }
+        log::info!("cataclysm: cinematic time {:.2} s; granular simulation disabled", game.time);
+        return Ok(());
+    }
     let sand = game.materials.require("regolith")?;
     let mut timings = Timings::default();
     for tick in 0..ticks {

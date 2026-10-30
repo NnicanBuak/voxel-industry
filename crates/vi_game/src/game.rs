@@ -284,6 +284,7 @@ pub struct Game {
     pub paused: bool,
     /// Fixed camera for scripted captures; `None` follows the player.
     pub camera_override: Option<Camera>,
+    pub cataclysm: Option<crate::cataclysm::Cataclysm>,
     /// Tool models drawn free-standing for captures: frame and what is held.
     pub showcase: Vec<(Basis, HeldTool)>,
     /// Imported polygon models. Their independent animation clocks advance with game time.
@@ -370,6 +371,7 @@ impl Game {
             target: None,
             paused: false,
             camera_override: None,
+            cataclysm: None,
             showcase: Vec::new(),
             imported_models: Vec::new(),
             time: 0.0,
@@ -397,7 +399,21 @@ impl Game {
     }
 
     pub fn model_instances(&self) -> Vec<vi_render::ModelInstance> {
+        if let Some(scene) = &self.cataclysm { return scene.models(); }
         self.imported_models.iter().cloned().map(|mut m| { m.time += self.time; m }).collect()
+    }
+
+    /// Cinematic lighting affects this scene, without changing saved graphics preferences.
+    pub fn configure_scenario_renderer(&self, renderer: &mut vi_render::VoxelRenderer) {
+        renderer.set_world_visible(self.cataclysm.as_ref().is_none_or(|scene| scene.intact()));
+        if self.cataclysm.is_some() {
+            renderer.model_pbr.ambient = 0.18;
+            // After impact the original terrain must not shadow the moving fragments.
+            if !self.cataclysm.as_ref().unwrap().intact() {
+                renderer.shadows = vi_render::ShadowMode::Off;
+            }
+            renderer.fog_density = 0.0;
+        }
     }
 
     /// Registers a primary click so it reaches the next simulation tick even if none runs
@@ -444,6 +460,13 @@ impl Game {
 
     /// Advances physics and simulation by a frame of `dt` seconds.
     pub fn update(&mut self, dt: f32, input: &FrameInput) -> Result<()> {
+        if let Some(scene) = &mut self.cataclysm {
+            let dt = dt.clamp(0.0, 0.1);
+            scene.update(dt, input, self.paused);
+            self.time = scene.elapsed;
+            self.tick_count = (self.time * SIM_HZ) as u64;
+            return Ok(());
+        }
         self.poll_simulation()?;
         self.player.jetpack = self.jetpack();
         let dt = dt.min(0.1);
@@ -581,6 +604,7 @@ impl Game {
     }
 
     pub fn start_background_simulation(&mut self) -> Result<()> {
+        if self.cataclysm.is_some() { return Ok(()); }
         if self.worker.is_none() {
             self.background_active = self.sim.active_chunks().to_vec();
             let stats = self.sim.stats;
@@ -654,6 +678,12 @@ impl Game {
     /// One simulation tick: tools, flying debris, granular automaton, machines, then the moon
     /// itself (gravity sources, cargo mass, rotation).
     pub fn tick(&mut self, tool_input: ToolInput) {
+        if let Some(scene) = &mut self.cataclysm {
+            scene.update(1.0 / SIM_HZ, &FrameInput::default(), self.paused);
+            self.time = scene.elapsed;
+            self.tick_count = (self.time * SIM_HZ) as u64;
+            return;
+        }
         self.tick_count += 1;
         if std::mem::take(&mut self.debug_grant_progression_pending) {
             self.machines.grant_all_upgrades_and_buildings();
@@ -884,6 +914,7 @@ impl Game {
     }
 
     pub fn camera(&self) -> Camera {
+        if let Some(scene) = &self.cataclysm { return scene.camera(); }
         if let Some(camera) = self.camera_override {
             return camera;
         }
@@ -986,6 +1017,7 @@ impl Game {
 
     /// Boxes for the object pass: building blocks, belt marks, elevator buckets, the player's tool, and thrown dynamite.
     pub fn object_instances(&self) -> Vec<ObjectInstance> {
+        if self.cataclysm.is_some() { return Vec::new(); }
         let mut objects: Vec<ObjectInstance> = self
             .machines
             .visuals(self.tick_alpha())
@@ -1194,7 +1226,7 @@ impl Game {
         let build = matches!(self.tools.tool, Tool::Build(_));
         let dig_area = self.tools.dig_radius(self.target.as_ref()).is_some();
         SceneParams {
-            helmet_visible: self.graphics.player_model_visible && self.camera_override.is_none(),
+            helmet_visible: self.graphics.player_model_visible && self.camera_override.is_none() && self.cataclysm.is_none(),
             sun_dir: sky.sun_dir,
             sun_intensity: 1.2,
             sun_visibility: self.sun_visibility(camera.position),

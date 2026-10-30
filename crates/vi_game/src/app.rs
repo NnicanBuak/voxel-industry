@@ -476,6 +476,18 @@ impl App {
         if self.graphics_menu_open {
             return;
         }
+        if self.game.cataclysm.is_some() && !matches!(code, KeyCode::F3) {
+            match code {
+                KeyCode::KeyP => self.game.paused = !self.game.paused,
+                KeyCode::KeyR => {
+                    self.game.cataclysm.as_mut().unwrap().restart();
+                    self.game.time = 0.0;
+                    self.game.tick_count = 0;
+                }
+                _ => {}
+            }
+            return;
+        }
         if code == KeyCode::KeyE {
             if self.game.rocket_menu_open {
                 self.game.rocket_menu_open = false;
@@ -595,6 +607,10 @@ impl App {
     /// Wheel up selects the previous tool, Alt + wheel selects cargo to pour, and Ctrl + wheel
     /// tunes the build ghost instead (elevator height or roll).
     fn on_wheel(&mut self, steps: i32) {
+        if let Some(scene) = &mut self.game.cataclysm {
+            scene.zoom(steps as f32);
+            return;
+        }
         if self.game.rocket_menu_open { return; }
         let ctrl = self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
         if ctrl && matches!(self.game.tools.tool, Tool::Build(_)) {
@@ -842,6 +858,7 @@ impl App {
             renderer.dust = self.game.graphics.dust;
             renderer.fog_density = self.game.graphics.fog_density;
             renderer.fog_color = self.game.graphics.fog_color;
+            self.game.configure_scenario_renderer(renderer);
             renderer.render(
                 &gfx.gpu.device,
                 &gfx.gpu.queue,

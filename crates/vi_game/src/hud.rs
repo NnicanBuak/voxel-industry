@@ -967,6 +967,26 @@ pub fn draw(
     if !game.paused && generating.is_none() {
         hud.sound_captions.draw(ctx, game);
     }
+    if let Some(scene) = &game.cataclysm {
+        egui::Area::new("cataclysm_controls".into())
+            .anchor(Align2::LEFT_TOP, [18.0, 18.0])
+            .show(ctx, |ui| {
+                egui::Frame::window(ui.style()).fill(Color32::from_black_alpha(175)).show(ui, |ui| {
+                    ui.label(RichText::new("Раскол планеты").strong().size(22.0));
+                    if scene.elapsed < crate::cataclysm::IMPACT_S {
+                        ui.label(format!("До столкновения: {:.1} с", crate::cataclysm::IMPACT_S - scene.elapsed));
+                    } else {
+                        ui.label("Планета раскололась — фрагменты разлетаются");
+                    }
+                    ui.label("Мышь / WASD — вращать камеру");
+                    ui.label("Колесо / Space / Ctrl — приближение");
+                    ui.label("P — пауза   R — повторить   Esc — курсор / настройки");
+                    if !grabbed { ui.label("Щёлкните по сцене для управления камерой"); }
+                    if game.paused { ui.label(RichText::new("Пауза").color(Color32::YELLOW)); }
+                });
+            });
+        return HudActions::default();
+    }
     crate::suction::draw(ctx, game);
     let mut actions = HudActions::default();
     let materials = game.materials.clone();
