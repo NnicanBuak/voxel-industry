@@ -22,7 +22,7 @@ const SHADER_SOURCES: [&str; 14] = [
     include_str!("shaders/particles.wgsl"),
     include_str!("shaders/raster.wgsl"),
     include_str!("shaders/sample_lighting.wgsl"),
-    include_str!("shaders/smooth_volume.wgsl"),
+    include_str!("shaders/raster_cull.wgsl"),
     include_str!("shaders/startup_preview.wgsl"),
     include_str!("shaders/world.wgsl"),
 ];

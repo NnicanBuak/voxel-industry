@@ -92,18 +92,18 @@ pub struct Args {
     pub shadows: Option<vi_render::ShadowMode>,
     /// Near rasterization radius in world voxels, 0 = off.
     pub raster_near: Option<u32>,
-    /// Experimental smooth voxel surfaces.
-    pub smooth_voxels: bool,
-    /// Dust accompanying voxel flights, independently of Smooth.
+    /// Experimental greedy meshing of nearby voxel faces.
+    pub greedy_meshing: bool,
+    /// Dust accompanying voxel flights.
     pub dust: Option<bool>,
     pub fog_density: Option<f32>,
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--shadows hard|off] [--raster-near VOXELS (0 = off)] [--smooth] [--dust|--no-dust] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--shadows hard|off] [--raster-near VOXELS (0 = off)] [--greedy-meshing] [--dust|--no-dust] [--fog-density 0..1]";
 
 #[cfg(not(any(debug_assertions, test)))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal|dx12] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached] [--gi|--no-gi] [--shadows hard|off] [--smooth] [--dust|--no-dust] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal|dx12] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached] [--gi|--no-gi] [--shadows hard|off] [--greedy-meshing] [--dust|--no-dust] [--fog-density 0..1]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -181,7 +181,7 @@ impl Args {
             ray_cost: false,
             shadows: None,
             raster_near: None,
-            smooth_voxels: false,
+            greedy_meshing: false,
             dust: None,
             fog_density: None,
         };
@@ -269,7 +269,7 @@ impl Args {
                     });
                 }
                 "--raster-near" => args.raster_near = Some(value()?.parse()?),
-                "--smooth" => args.smooth_voxels = true,
+                "--greedy-meshing" => args.greedy_meshing = true,
                 "--dust" => args.dust = Some(true),
                 "--no-dust" => args.dust = Some(false),
                 "--fog-density" => {
@@ -299,6 +299,12 @@ mod tests {
 
     fn parse(args: &[&str]) -> Args {
         Args::parse_from(args.iter().map(|s| s.to_string())).unwrap()
+    }
+
+    #[test]
+    fn greedy_meshing_replaces_the_removed_smooth_mode() {
+        assert!(parse(&["--greedy-meshing"]).greedy_meshing);
+        assert!(Args::parse_from(["--smooth".to_owned()].into_iter()).is_err());
     }
 
     #[test]

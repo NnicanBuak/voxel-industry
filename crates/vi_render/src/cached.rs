@@ -56,7 +56,6 @@ pub(crate) struct CachedRenderer {
     gi: Option<Gi>,
     readbacks: Vec<Readback>,
     previous: Option<Camera>,
-    smooth: bool,
     frame: u32,
     index: usize,
     enabled: bool,
@@ -175,8 +174,7 @@ impl CachedRenderer {
             vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
             include_str!("shaders/common.wgsl"),
             include_str!("shaders/raster.wgsl"),
-            include_str!("shaders/world.wgsl")
-                .replace("// @smooth-voxel-dispatch", "smoothed = smooth_voxels();"),
+            include_str!("shaders/world.wgsl"),
             include_str!("shaders/cached.wgsl")
         );
         let (tx, rx) = mpsc::channel();
@@ -243,7 +241,6 @@ impl CachedRenderer {
             gi: None,
             readbacks,
             previous: None,
-            smooth: false,
             frame: 0,
             index: 0,
             enabled: false,
@@ -321,7 +318,6 @@ impl CachedRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         camera: Camera,
-        smooth: bool,
         enabled: bool,
         gi: bool,
         rects: &[[u32; 4]],
@@ -339,7 +335,7 @@ impl CachedRenderer {
             p.position.distance(camera.position) > 64.0
                 || p.forward.dot(camera.forward) < 0.7
                 || p.fov_y != camera.fov_y
-        }) || self.smooth != smooth
+        })
             || self.enabled != enabled
             || self.frame >= 1 << 20;
         if self.frame >= 1 << 20 {
@@ -382,7 +378,6 @@ impl CachedRenderer {
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         self.previous = Some(camera);
-        self.smooth = smooth;
         self.enabled = enabled;
         self.revision = revision;
         self.old_light = Some(light);
@@ -589,7 +584,7 @@ fn render_pipeline(
     gi: bool,
     cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
-    let constants = [("ENABLE_SMOOTH_VOXELS", 1.0)];
+    let constants = [];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fragment),
         layout: Some(layout),

@@ -204,16 +204,22 @@ with local edits and a four-frame refresh deadline during motion. Legacy Samples
 2×2 and 4×4 preferences migrate to Cached Progressive. Standard remains the default.
 **GI** is an independent, optional diffuse bounce, disabled by default.
 Use `--render-mode standard|cached` and `--gi|--no-gi`.
-**Near rasterization** offers Off or 6.4/12.8/25.6 m, works with either render mode
-without Smooth, and clips geometry at the near radius. Beyond it, rays are traced.
-See [cached rendering](CACHED_RENDERING.md) for diagnostics and current limitations. For the renderer
-comparison and optimization tradeoffs, see [GVOX comparison](RENDER_GVOX_COMPARISON.md).
+**Near rasterization** offers Off or 6.4/12.8/25.6 m and works with Standard
+and Cached Progressive. Faces are selected before the indirect draw: backfaces,
+offscreen faces and quads below 2 internal pixels² use tracing instead. Wireframe
+respects the selected radius; Off retains a 12.8 m diagnostic mesh.
+**Greedy Meshing (experimental)** merges coplanar faces of the same material into
+rectangles within each 32³ region. Destruction rebuilds affected regions and their
+boundary neighbours. The checkbox enables a 12.8 m near radius when it was Off.
+Use `--greedy-meshing --raster-near 128` to reproduce it. Fewer quads do not by
+themselves establish a speedup; meshing cost and complete frame time also matter.
+The Smooth voxels mode and `--smooth` have been removed. Old saved fields are ignored.
+See [cached rendering](CACHED_RENDERING.md) for diagnostics and current limitations,
+and [GVOX comparison](RENDER_GVOX_COMPARISON.md) for renderer tradeoffs.
 
-**Smooth voxels** smooths the terrain and clipmap transitions and disables terrain AO.
-Flying particles always remain voxel cubes. **Dust** is a separate checkbox: sparse,
-transparent puffs rise and fade alongside moving grains with Smooth either on or off.
-Use `--dust` or `--no-dust` to override it for captures and runs. Dust is visual only;
-it does not replace grains or change their destinations, simulation or material totals.
+**Dust** adds sparse transparent puffs alongside moving voxel grains.
+Use `--dust` or `--no-dust` for captures and runs. Dust is visual only; it does not
+replace grains or change their destinations, simulation or material totals.
 
 **Volumetric Fog** start distance follows the planet's radius: **25 m** for the
 Moon's default radius of **1024 voxels**, scaling proportionally for other sizes.

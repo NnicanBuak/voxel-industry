@@ -54,7 +54,7 @@ fn irradiance_ratio(px: vec2i) -> vec3f {
                 start += n * max(footprint * 1.5, select(0.0, 0.5, smoothed));
             }
         }
-        if (natural && (frame.dims.y & SMOOTH_VOXELS) == 0u) {
+        if (natural && true) {
             let up = normalize(start - frame.world.xyz);
             start += frame.sun_dir.xyz * min(SHADOW_MIN_HEIGHT / max(dot(up, frame.sun_dir.xyz), 0.05), SHADOW_MAX_SKIP);
         }

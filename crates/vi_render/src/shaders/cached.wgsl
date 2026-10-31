@@ -105,7 +105,6 @@ fn unpack_cached(r: CachedHit, pixel: vec2f) -> Hit {
     h.axis = i32((tags >> 8u) & 3u);
     if (h.axis==3) { h.axis = -1; }
     h.lod = i32((tags >> 10u) & 63u);
-    h.smooth_surface = (tags & 0x10000u) != 0u;
     h.cell = r.cell_tags.xyz;
     let rd = pixel_ray(pixel);
     let n = r.normal_lod.xyz;
@@ -115,9 +114,9 @@ fn unpack_cached(r: CachedHit, pixel: vec2f) -> Hit {
     let p = frame.cam_pos.xyz + rd*h.t;
     // Do not extrapolate a cached face beyond its voxel or through a silhouette.
     let error = length(p-r.point_age.xyz);
-    let reach = select(1.5, max(1.5,h.t*pixel_angle()*1.5), h.lod >= 16 || h.smooth_surface);
+    let reach = select(1.5, max(1.5,h.t*pixel_angle()*1.5), h.lod >= 16);
     if (h.t < 0.0 || error > reach) { h.hit = false; }
-    if (h.lod < 16 && !h.smooth_surface) {
+    if (h.lod < 16) {
         let lo = vec3f(h.cell); let hi = lo + 1.0;
         for (var a=0; a<3; a++) {
             if (a != h.axis && (p[a] < lo[a]-0.001 || p[a] > hi[a]+0.001)) { h.hit=false; }
@@ -154,11 +153,10 @@ fn fs_cached(in: FullscreenOut) -> WorldOut {
             if (h.axis >= 0) { normal=vec3f(axis_vec(h.axis))*select(1.0,-1.0,pixel_ray(in.pos.xy)[h.axis]>0.0); }
             else { normal=normalize(frame.cam_pos.xyz+pixel_ray(in.pos.xy)*h.t-frame.world.xyz); }
         }
-        if (h.hit && h.smooth_surface) { normal=smooth_voxel_normal(frame.cam_pos.xyz+pixel_ray(in.pos.xy)*h.t,normal); }
         record.point_age = vec4f(select(pixel_ray(in.pos.xy),frame.cam_pos.xyz+pixel_ray(in.pos.xy)*h.t,h.hit),f32(cache.state.x));
         record.normal_lod = vec4f(normal,f32(h.lod));
         let tags = h.mat | (select(u32(max(h.axis,0)),3u,h.axis<0)<<8u) | (u32(max(h.lod,1))<<10u)
-            | select(0u,0x10000u,h.smooth_surface) | 0x1000000u | select(0u,0x2000000u,h.hit);
+            | 0u | 0x1000000u | select(0u,0x2000000u,h.hit);
         record.cell_tags = vec4i(h.cell,bitcast<i32>(tags));
     } else {
         atomicAdd(&cache_work[2],1u);

@@ -333,7 +333,7 @@ impl Gfx {
             renderer.progressive = game.graphics.progressive;
             renderer.gi = game.graphics.gi;
             renderer.raster_near = game.graphics.raster_near as f32;
-            renderer.smooth_voxels = game.graphics.smooth_voxels;
+            renderer.greedy_meshing = game.graphics.greedy_meshing;
             renderer.dust = game.graphics.dust;
             renderer.fog_density = game.graphics.fog_density;
             renderer.fog_color = game.graphics.fog_color;
@@ -648,7 +648,7 @@ impl App {
                 renderer.progressive = graphics.progressive;
                 renderer.gi = graphics.gi;
                 renderer.raster_near = graphics.raster_near as f32;
-                renderer.smooth_voxels = graphics.smooth_voxels;
+                renderer.greedy_meshing = graphics.greedy_meshing;
                 renderer.dust = graphics.dust;
                 renderer.fog_density = graphics.fog_density;
                 renderer.fog_color = graphics.fog_color;
@@ -867,7 +867,7 @@ impl App {
             renderer.shadows = self.game.graphics.shadows;
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
             renderer.raster_near = self.game.graphics.raster_near as f32;
-            renderer.smooth_voxels = self.game.graphics.smooth_voxels;
+            renderer.greedy_meshing = self.game.graphics.greedy_meshing;
             renderer.dust = self.game.graphics.dust;
             renderer.fog_density = self.game.graphics.fog_density;
             renderer.fog_color = self.game.graphics.fog_color;

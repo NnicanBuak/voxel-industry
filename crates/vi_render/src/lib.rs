@@ -16,7 +16,6 @@ mod renderer;
 mod sample_budget;
 mod sample_lighting;
 mod shader_cache;
-mod smooth_volume;
 mod startup_preview;
 mod voxel_buffers;
 

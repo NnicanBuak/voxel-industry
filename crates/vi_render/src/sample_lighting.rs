@@ -70,7 +70,6 @@ struct PreviousView {
     revision: u32,
     light: Vec4,
     shadows: ShadowMode,
-    smooth: bool,
 }
 
 pub(crate) struct LightFrame {
@@ -124,7 +123,7 @@ impl SampleLighting {
         Self { size, geometry, light, geometry_group, history_group, compose_group, index: 0, previous: None, sample_index: 0 }
     }
 
-    pub fn begin(&mut self, camera: Camera, view_proj: Mat4, revision: u32, light: Vec4, shadows: ShadowMode, smooth: bool) -> LightFrame {
+    pub fn begin(&mut self, camera: Camera, view_proj: Mat4, revision: u32, light: Vec4, shadows: ShadowMode) -> LightFrame {
         let old = self.previous;
         let moving = old.is_some_and(|old| !camera.position.abs_diff_eq(old.camera.position, 0.1)
             || !camera.forward.abs_diff_eq(old.camera.forward, 0.00174533)
@@ -133,8 +132,8 @@ impl SampleLighting {
         let world_changed = old.is_some_and(|old| old.revision != revision);
         let light_changed = old.is_some_and(|old| !old.light.abs_diff_eq(light, 0.001));
         let temporal = moving || light_changed;
-        let compatible = old.is_some_and(|old| old.shadows == shadows && old.smooth == smooth);
-        self.previous = Some(PreviousView { camera, view_proj, revision, light, shadows, smooth });
+        let compatible = old.is_some_and(|old| old.shadows == shadows);
+        self.previous = Some(PreviousView { camera, view_proj, revision, light, shadows });
         LightFrame {
             previous_view_proj: old.map_or(Mat4::IDENTITY, |old| old.view_proj).to_cols_array_2d(),
             previous_camera: old.map_or(Vec4::ZERO, |old| old.camera.position.extend(compatible as u32 as f32)).to_array(),
