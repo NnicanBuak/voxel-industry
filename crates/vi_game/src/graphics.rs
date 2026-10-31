@@ -30,11 +30,11 @@ pub struct GraphicsSettings {
     pub shadows: ShadowMode,
     pub ray_cost: bool,
     /// Rasterize primary hits within this many world voxels, 0 = trace every pixel.
-    /// Applies only without progressive rendering.
+    /// Used by Standard and Cached Progressive rendering.
     pub raster_near: u32,
-    /// Experimental smoothed occupancy surface; flights remain voxel cubes.
-    pub smooth_voxels: bool,
-    /// Light dust accompanying moving voxels, independently of Smooth.
+    /// Experimental greedy meshing of coplanar near-raster faces.
+    pub greedy_meshing: bool,
+    /// Light dust accompanying moving voxels.
     pub dust: bool,
     /// Extinction per metre; zero disables fog.
     pub fog_density: f32,
@@ -60,7 +60,7 @@ impl Default for GraphicsSettings {
             shadows: ShadowMode::Hard,
             ray_cost: false,
             raster_near: 0,
-            smooth_voxels: false,
+            greedy_meshing: false,
             dust: true,
             fog_density: 0.020,
             fog_color: [0.564712, 0.715694, 0.822786],
@@ -130,8 +130,11 @@ impl GraphicsSettings {
         if let Some(radius) = args.raster_near {
             self.raster_near = radius;
         }
-        if args.smooth_voxels {
-            self.smooth_voxels = true;
+        if args.greedy_meshing {
+            self.greedy_meshing = true;
+            if self.raster_near == 0 && args.raster_near.is_none() {
+                self.raster_near = vi_render::DEFAULT_RASTER_RADIUS;
+            }
         }
         if let Some(dust) = args.dust {
             self.dust = dust;
@@ -247,8 +250,10 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                             });
                         ui.end_row();
 
-                        ui.label("Near rasterization");
-                        ui.add_enabled_ui(!settings.smooth_voxels, |ui| {
+                        ui.label("Near rasterization").on_hover_text(
+                            "Rasterizes nearby voxel faces with a projected area of at least 2 internal pixels squared. Smaller faces use rays. Works with Standard and Cached Progressive. Wireframe shows the selected radius; Off keeps a 12.8 m diagnostic mesh."
+                        );
+                        {
                             egui::ComboBox::from_id_salt("near rasterization")
                                 .selected_text(raster_name(settings.raster_near))
                                 .show_ui(ui, |ui| {
@@ -256,17 +261,20 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                                         ui.selectable_value(&mut settings.raster_near, radius, raster_name(radius));
                                     }
                                 });
-                        });
+                        }
                         ui.end_row();
 
-                        ui.label("Smooth voxels (experimental)");
-                        ui.checkbox(&mut settings.smooth_voxels, "Enable")
-                            .on_hover_text("Renders only the smoothed occupancy surface. Isolated voxels are hidden. Turns ambient occlusion (AO) and near rasterization off.");
+                        ui.label("Greedy Meshing (experimental)");
+                        if ui.checkbox(&mut settings.greedy_meshing, "Enable")
+                            .on_hover_text("Merges coplanar voxel faces of the same material. Destruction rebuilds affected regions. Enables a 12.8 m near radius if it was Off. Also visible in wireframe. Performance is experimental.")
+                            .changed() && settings.greedy_meshing && settings.raster_near == 0 {
+                            settings.raster_near = vi_render::DEFAULT_RASTER_RADIUS;
+                        }
                         ui.end_row();
 
                         ui.label("Dust");
                         ui.checkbox(&mut settings.dust, "Enable")
-                            .on_hover_text("Light rising dust accompanies moving voxel particles. Works with Smooth on or off.");
+                            .on_hover_text("Light rising dust accompanies moving voxel particles. Independent of terrain meshing.");
                         ui.end_row();
 
                         ui.label("Helmet");
@@ -387,18 +395,19 @@ mod tests {
     }
 
     #[test]
-    fn dust_is_independent_of_smooth_and_legacy_particle_settings() {
+    fn dust_and_greedy_meshing_preserve_legacy_settings() {
         for legacy in ["Voxels", "Spheres", "Smoke"] {
-            let old: GraphicsSettings = ron::from_str(&format!("(smooth_voxels: false, particles: {legacy})")).unwrap();
-            assert!(!old.smooth_voxels);
+            let old: GraphicsSettings = ron::from_str(&format!("(smooth_voxels: true, particles: {legacy})")).unwrap();
+            assert!(!old.greedy_meshing);
             assert!(old.dust);
         }
-        for smooth in [false, true] {
+        for greedy in [false, true] {
             for dust in [false, true] {
-                let settings = GraphicsSettings { smooth_voxels: smooth, dust,
+                let settings = GraphicsSettings { greedy_meshing: greedy, dust,
                     fog_density: 0.010, fog_color: [0.1, 0.4, 0.9], ..Default::default() };
                 let saved = ron::to_string(&settings).unwrap();
                 assert!(!saved.contains("particles:"));
+                assert!(!saved.contains("smooth_voxels:"));
                 assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), settings);
                 let _ = egui::Context::default().run(Default::default(), |ctx| { draw(ctx, &mut settings.clone(), true); });
             }

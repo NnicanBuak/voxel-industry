@@ -26,7 +26,7 @@ pub fn benchmark_render(
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
-    renderer.smooth_voxels = game.graphics.smooth_voxels;
+    renderer.greedy_meshing = game.graphics.greedy_meshing;
     renderer.dust = game.graphics.dust;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
@@ -100,8 +100,8 @@ pub fn benchmark_render(
         size.0, size.1, renderer.render_scale, frames as f32 / elapsed, percentile(0.5), percentile(0.99), times[times.len() - 1],
         game.machines.count(), game.world.resident_chunks().count(), game.world.flights().len());
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
-        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, vortex {:.2} ms, composite {:.2} ms, total {:.2} ms; cache {:.2} ms, GI {:.2} ms, smooth volume {:.2} ms",
-            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.vortex, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.vortex + t.composite + t.cache + t.gi + t.smooth, t.cache, t.gi, t.smooth);
+        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, vortex {:.2} ms, composite {:.2} ms, total {:.2} ms; cache {:.2} ms, GI {:.2} ms",
+            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.vortex, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.vortex + t.composite + t.cache + t.gi, t.cache, t.gi);
     }
     if renderer.raster_near > 0.0 {
         // The frozen frames reuse one face set; time a fresh build separately.
@@ -111,8 +111,8 @@ pub fn benchmark_render(
         gpu.queue.submit([encoder.finish()]);
         let mesh = renderer.read_pass_times(&gpu.device).map_or(0.0, |t| t.mesh);
         if let Some(s) = renderer.near_raster_stats(&gpu.device, &gpu.queue) {
-            log::info!("near raster: radius {} voxels, {} regions, {} faces in {} pages ({:.1} MiB, {} drawn){}, full mesh build {:.2} ms",
-                renderer.raster_near, s.regions, s.faces, s.pages, s.pages as f64 * 128.0 / (1024.0 * 1024.0), s.drawn_pages,
+            log::info!("near raster: radius {} voxels, {} regions, {} faces in {} pages ({:.1} MiB, {} scanned pages, {} submitted quads){}, full mesh build {:.2} ms",
+                renderer.raster_near, s.regions, s.faces, s.pages, s.pages as f64 * 256.0 / (1024.0 * 1024.0), s.drawn_pages, s.visible_faces,
                 if s.overflow { ", POOL OVERFLOW: traced instead" } else { "" }, mesh);
         }
     }
@@ -134,7 +134,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
-    renderer.smooth_voxels = game.graphics.smooth_voxels;
+    renderer.greedy_meshing = game.graphics.greedy_meshing;
     renderer.dust = game.graphics.dust;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
@@ -224,8 +224,8 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         log::info!("near raster: {:.1} regions meshed per frame", meshed as f64 / frames as f64);
     }
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
-        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, vortex {:.2} ms, composite {:.2} ms, total {:.2} ms; cache {:.2} ms, GI {:.2} ms, smooth volume {:.2} ms",
-            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.vortex, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.vortex + t.composite + t.cache + t.gi + t.smooth, t.cache, t.gi, t.smooth);
+        log::info!("GPU passes: clipmaps {:.2} ms, near mesh {:.2} ms (last update), near raster {:.2} ms, world {:.2} ms, objects {:.2} ms, vortex {:.2} ms, composite {:.2} ms, total {:.2} ms; cache {:.2} ms, GI {:.2} ms",
+            t.clipmaps, t.mesh, t.raster, t.world, t.objects, t.vortex, t.composite, t.clipmaps + t.raster + t.world + t.objects + t.vortex + t.composite + t.cache + t.gi, t.cache, t.gi);
     }
     Ok(())
 }
@@ -271,7 +271,7 @@ pub fn capture(
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.raster_near = game.graphics.raster_near as f32;
-    renderer.smooth_voxels = game.graphics.smooth_voxels;
+    renderer.greedy_meshing = game.graphics.greedy_meshing;
     renderer.dust = game.graphics.dust;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;

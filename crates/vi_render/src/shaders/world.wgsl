@@ -59,9 +59,7 @@ fn ray_cost_color(hit: Hit) -> vec3f {
 }
 
 fn world_hit(pos: vec2f) -> Hit {
-    var smoothed = false;
-    // @smooth-voxel-dispatch
-    return trace_surface(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true, smoothed);
+    return trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true);
 }
 
 fn shade_world(pos: vec2f) -> WorldShade {
@@ -114,21 +112,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     // clipmap hits have no voxels to show and are shaded entirely from the density field.
     var smooth_w = select(smoothstep(0.15, 0.65, footprint), 1.0, natural && hit.lod >= 16);
     if (natural) { smooth_w = max(smooth_w, NATURAL_SMOOTH_NORMAL); }
-    // @smooth-voxel-normal-start
-    if (ENABLE_SMOOTH_VOXELS && hit.smooth_surface) {
-        // The smooth surface has its own continuous normal; voxel-face blending would bring
-        // the cubes back into the shading.
-        ns = smooth_voxel_normal(p, n);
-        if (natural) {
-            // Untouched terrain follows the continuous height field. Quantized chunk fills
-            // must not paint regular bands across it; excavations and protruding rocks keep
-            // the normals of their actual occupancy surface.
-            let agreement = 1.0 - smoothstep(1.5, 4.0, abs(analytic_density(p)));
-            if (agreement > 0.0) { ns = normalize(mix(ns, procedural_normal(p, footprint), agreement)); }
-        }
-        smooth_w = 0.0;
-    }
-    // @smooth-voxel-normal-end
+
     if (smooth_w > 0.0) {
         var sn = vec3f(0.0);
         var mass = 1.0;
@@ -178,12 +162,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     // Two-scale ambient occlusion replaces per-voxel random tints: corner AO gives every
     // face a gradient towards its occluded edges, the density cache darkens larger hollows.
     var near_ao = 0.85;
-    // @smooth-voxel-ao-start
-    if (ENABLE_SMOOTH_VOXELS && (frame.dims.y & SMOOTH_VOXELS) != 0u) {
-        // Disable AO for the entire Smooth mode, independently of the hit's surface tag.
-        near_ao = 1.0;
-    } else
-    // @smooth-voxel-ao-end
+
     if (fine > 0.0) {
         let front = hit.cell + n_i;
         let s_u0 = solid_at(front - u_v);
@@ -200,11 +179,11 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
         near_ao = mix(0.85, select(0.4 + 0.6 * ao, 0.5 + 0.5 * ao, natural), fine);
     }
     var ao_term = near_ao;
-    if (!(ENABLE_SMOOTH_VOXELS && (frame.dims.y & SMOOTH_VOXELS) != 0u)) { ao_term *= wide_ao(p, ns, footprint); }
+    ao_term *= wide_ao(p, ns, footprint);
 
     // Low-frequency patches only, as on real regolith; no per-voxel noise that would
     // sparkle when grains move.
-    let edge = select(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), 0.5, ENABLE_SMOOTH_VOXELS && hit.smooth_surface);
+    let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
     var albedo = mat.rgb;
     if (natural) {
         albedo *= natural_blotch(hit.cell, footprint);
@@ -222,10 +201,10 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
         // Exclude voxel-scale self-shadow acne while retaining larger occluders and
         // cast shadows. This changes shading only, never geometry or simulation.
         // A smooth hit can lie below the cube face; start from the shading normal only.
-        let lift = select(n * 0.05, ns * 0.3, ENABLE_SMOOTH_VOXELS && hit.smooth_surface);
-        var start = p + lift + ns * max(footprint * 1.5, select(0.0, 0.5, ENABLE_SMOOTH_VOXELS && hit.smooth_surface));
+        let lift = n * 0.05;
+        var start = p + lift + ns * max(footprint * 1.5, 0.0);
         if (natural) {
-            start = natural_shadow_start(p + lift + ns * max(select(1.25, 0.15, ENABLE_SMOOTH_VOXELS && hit.smooth_surface), footprint * 1.5));
+            start = natural_shadow_start(p + lift + ns * max(1.25, footprint * 1.5));
         }
         shadow = sun_shadow(start, hit.t);
     }
@@ -291,10 +270,8 @@ fn fs_world_fast(in: FullscreenOut) -> WorldOut {
     if (mat.w >= -0.5 && hit.axis >= 0) {
         n = vec3f(axis_vec(hit.axis)) * select(1.0, -1.0, rd[hit.axis] > 0.0);
     }
-    // @smooth-voxel-fast-normal-start
-    if (ENABLE_SMOOTH_VOXELS && hit.smooth_surface) { n = smooth_voxel_normal(p, n); }
-    // @smooth-voxel-fast-normal-end
-    let ao = select(0.85, 1.0, ENABLE_SMOOTH_VOXELS && (frame.dims.y & SMOOTH_VOXELS) != 0u);
+
+    let ao = 0.85;
     out.color = vec4f(mat.rgb * lighting(p, n, 1.0, ao), 1.0);
     out.depth = depth_of(hit.t, rd);
     return out;
@@ -325,7 +302,10 @@ fn raster_hit(pos: vec2f) -> Hit {
     hit.hit = true;
     hit.t = t;
     hit.mat = f.mat;
-    hit.cell = f.cell;
+    // A greedy rectangle spans many voxels: recover the actual hit cell for AO,
+    // highlighting and material detail instead of shading its anchor everywhere.
+    hit.cell = vec3i(floor(ro + rd * t));
+    hit.cell[f.axis] = f.cell[f.axis];
     hit.axis = f.axis;
     hit.lod = select(1, 8, f.coarse);
     return hit;
@@ -498,5 +478,5 @@ fn fs_world_geometry(in: FullscreenOut) -> GBufferOut {
     surface.normal = shade.normal;
     surface.ao = shade.ao;
     surface.emission = shade.emission;
-    return surface_buffer(surface, hit.mat, 0u, u32(max(hit.axis, 0)), hit.smooth_surface, shade.depth);
+    return surface_buffer(surface, hit.mat, 0u, u32(max(hit.axis, 0)), false, shade.depth);
 }

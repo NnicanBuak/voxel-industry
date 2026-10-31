@@ -90,7 +90,7 @@ fn fs_particle_fast(in: ParticleOut) -> ParticleColor {
     let surface = particle_surface(in);
     let mat = materials[in.material];
     var out: ParticleColor;
-    let ao = select(0.85, 1.0, (frame.dims.y & SMOOTH_VOXELS) != 0u);
+    let ao = 0.85;
     out.color = vec4f(mat.rgb * lighting(surface.world, surface.normal, 1.0, ao), 1.0);
     out.depth = surface.depth;
     return out;
@@ -113,7 +113,7 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
     let up = normalize(in.center - frame.world.xyz);
     // Smooth mode has no ambient occlusion, like the smoothed ground the grains land on.
     var ao = 1.0;
-    if ((frame.dims.y & SMOOTH_VOXELS) == 0u) { ao = 0.85 * wide_ao(in.center, up, footprint); }
+    if (true) { ao = 0.85 * wide_ao(in.center, up, footprint); }
     // Grains take the smooth normal of the ground around them, like static natural voxels;
     // away from solid mass that is the radial up vector.
     var ns = surface.normal;
