@@ -6,7 +6,7 @@ fn main() {
         std::fs::read_to_string(path).unwrap()
     };
     let common = read("common");
-    let world = read("world").replace("// @smooth-voxel-dispatch", "smoothed = smooth_voxels();");
+    let world = read("world");
     let cached = format!(
         "const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}\n{world}\n{}",
         read("raster"),
@@ -18,6 +18,10 @@ fn main() {
         ("cached", cached.clone()),
         ("GI", format!("{cached}\n{}", read("cached_gi"))),
         ("clipmaps", format!("{common}\n{}", read("clipmaps"))),
+        ("near mesh", format!("{common}\n{}", read("mesh"))),
+        ("near visibility", format!("{common}\n{}\n{}",
+            read("raster").replace("var<storage, read> visible_faces", "var<storage, read_write> visible_faces"),
+            read("raster_cull"))),
         ("composite", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("composite"))),
     ] {
         let module = naga::front::wgsl::parse_str(&source)

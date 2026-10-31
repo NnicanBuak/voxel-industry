@@ -122,6 +122,8 @@ cargo test --release -p vi_render --lib
 за пределами процесса песочницы: отдельная игра из `target/debug` занимала GPU и искажала
 время полного кадра. Полученные при этом FPS нельзя выдавать за производительность исправления.
 
+Исторические команды ниже относятся к удалённому режиму Smooth и больше не поддерживаются.
+
 ```powershell
 cargo build --release -p vi_game
 & target/release/voxel-industry.exe --radius 1024 --bench-render 300 --size 1920x1080 --progressive 0 --smooth --shadows hard

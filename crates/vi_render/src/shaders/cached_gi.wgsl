@@ -27,8 +27,8 @@ fn fs_cached_gi(in: FullscreenOut) -> @location(0) vec4f {
         let radius=sqrt(gi_random(seed+1u)); let angle=6.2831853*gi_random(seed+2u);
         let direction=normalize(x*(radius*cos(angle))+y*(radius*sin(angle))+n*sqrt(1.0-radius*radius));
         let origin=r.point_age.xyz+n*0.35;
-        let hit=trace_surface(origin,direction, min(frame.lod_distances.w,320.0),SHADOW_STEPS,
-            distance(origin,frame.cam_pos.xyz),false,(frame.dims.y & SMOOTH_VOXELS)!=0u);
+        let hit=trace(origin,direction, min(frame.lod_distances.w,320.0),SHADOW_STEPS,
+            distance(origin,frame.cam_pos.xyz),false);
         var incoming=sky(direction)*0.12;
         if (hit.hit) {
             let q=origin+direction*hit.t;

@@ -169,7 +169,10 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         wheel: 0.0,
         grabbed: false,
         show_debug: false,
-        hardware_monitor: None,
+        hardware_monitor: crate::hardware::HardwareMonitor::start().map_err(|error| {
+            log::warn!("hardware telemetry unavailable: {error}");
+            error
+        }).ok(),
         debug_view,
         graphics_menu_open: false,
         graphics_close_requested: false,
@@ -333,7 +336,7 @@ impl Gfx {
             renderer.progressive = game.graphics.progressive;
             renderer.gi = game.graphics.gi;
             renderer.raster_near = game.graphics.raster_near as f32;
-            renderer.smooth_voxels = game.graphics.smooth_voxels;
+            renderer.greedy_meshing = game.graphics.greedy_meshing;
             renderer.dust = game.graphics.dust;
             renderer.fog_density = game.graphics.fog_density;
             renderer.fog_color = game.graphics.fog_color;
@@ -568,18 +571,6 @@ impl App {
             }
             KeyCode::F3 => {
                 self.show_debug = !self.show_debug;
-                self.hud.hardware = Default::default();
-                self.hardware_monitor = if self.show_debug {
-                    match crate::hardware::HardwareMonitor::start() {
-                        Ok(monitor) => Some(monitor),
-                        Err(error) => {
-                            log::warn!("hardware telemetry unavailable: {error}");
-                            self.hud.hardware.cpu_name = "Unavailable".into();
-                            self.hud.hardware.sampled = true;
-                            None
-                        }
-                    }
-                } else { None };
             }
             KeyCode::F1 => {
                 self.game.graphics.player_model_visible = !self.game.graphics.player_model_visible;
@@ -648,7 +639,7 @@ impl App {
                 renderer.progressive = graphics.progressive;
                 renderer.gi = graphics.gi;
                 renderer.raster_near = graphics.raster_near as f32;
-                renderer.smooth_voxels = graphics.smooth_voxels;
+                renderer.greedy_meshing = graphics.greedy_meshing;
                 renderer.dust = graphics.dust;
                 renderer.fog_density = graphics.fog_density;
                 renderer.fog_color = graphics.fog_color;
@@ -867,7 +858,7 @@ impl App {
             renderer.shadows = self.game.graphics.shadows;
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
             renderer.raster_near = self.game.graphics.raster_near as f32;
-            renderer.smooth_voxels = self.game.graphics.smooth_voxels;
+            renderer.greedy_meshing = self.game.graphics.greedy_meshing;
             renderer.dust = self.game.graphics.dust;
             renderer.fog_density = self.game.graphics.fog_density;
             renderer.fog_color = self.game.graphics.fog_color;
@@ -902,13 +893,13 @@ impl App {
         }
 
         // UI pass.
+        if let Some(sample) = self.hardware_monitor.as_ref().and_then(|monitor| monitor.poll()) {
+            self.hud.hardware = sample;
+        }
         if self.show_debug {
             if self.hud.gpu_name.is_empty() {
                 let info = gfx.gpu.adapter.get_info();
                 self.hud.gpu_name = format!("{} ({:?})", info.name, info.backend);
-            }
-            if let Some(sample) = self.hardware_monitor.as_ref().and_then(|monitor| monitor.poll()) {
-                self.hud.hardware = sample;
             }
         }
         self.hud.cache = gfx.renderer.as_ref().map(VoxelRenderer::cache_stats).unwrap_or_default();

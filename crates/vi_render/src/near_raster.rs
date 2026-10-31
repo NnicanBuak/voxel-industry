@@ -1,10 +1,10 @@
 //! Near-zone rasterization (prototype, after Vercidium's voxel engine): every exposed voxel side
-//! within a radius of the camera becomes one 32-bit face, built on the GPU from the GPU copy of
+//! within a radius of the camera becomes one packed rectangle, built on the GPU from the GPU copy of
 //! the world and drawn by vertex pulling with one indirect draw. The raster pass only finds the
 //! primary hit; lighting, AO and shadows of those pixels still use rays.
 //!
-//! Faces are per voxel, not greedy-merged: the word has no room for a rectangle size, and
-//! unmerged quads share exact integer corners, so the surface has no T-junction cracks.
+//! Faces store a packed voxel side and rectangle extents. Experimental greedy meshing
+//! merges coplanar sides of the same material inside each region slice.
 //! Each region owns pages of the face pool; only regions that entered the near set, changed,
 //! or border a change are meshed again.
 use std::collections::{HashMap, HashSet};
@@ -17,7 +17,7 @@ use crate::voxel_buffers::{GpuWorld, PROCEDURAL_FLAG, UNIFORM_FLAG};
 
 /// Faces per page; a page stores its region slot. Mirrors `RASTER_PAGE` in the shaders.
 const PAGE: u32 = 32;
-/// Face pool, 4 bytes each. On overflow the world pass traces every pixel until a rebuild.
+/// Face pool, 8 bytes each. On overflow the world pass traces every pixel until a rebuild.
 const MAX_FACES: u32 = 1 << 22;
 const PAGES: u32 = MAX_FACES / PAGE;
 /// Region slots; 4 workgroup layers per meshed region stay under the 65535 dispatch limit.
@@ -40,8 +40,10 @@ pub struct RasterStats {
     pub faces: u32,
     /// Pages in use, `PAGE` faces each, including empty page tails.
     pub pages: u32,
-    /// Pages the indirect draw covers (high-water mark).
+    /// Cached page high-water mark scanned by the visibility pass, before compaction.
     pub drawn_pages: u32,
+    /// Faces submitted after screen-area, facing and frustum culling this frame.
+    pub visible_faces: u32,
     pub overflow: bool,
     /// Regions meshed by the most recent update.
     pub meshed: u32,
@@ -50,18 +52,27 @@ pub struct RasterStats {
 pub struct NearRaster {
     release: Option<wgpu::ComputePipeline>,
     mesh: Option<wgpu::ComputePipeline>,
+    greedy_mesh: Option<wgpu::ComputePipeline>,
+    greedy: bool,
     pub(crate) module: wgpu::ShaderModule,
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
     mesh_group: wgpu::BindGroup,
+    cull: wgpu::ComputePipeline,
+    cull_group: wgpu::BindGroup,
+    prepare_cull: wgpu::ComputePipeline,
+    prepare_cull_group: wgpu::BindGroup,
+    cull_dispatch: wgpu::Buffer,
+    pub draw: wgpu::Buffer,
     /// Faces, pages and regions for the raster pass (group 1).
     pub geometry_layout: wgpu::BindGroupLayout,
     pub geometry_group: wgpu::BindGroup,
     /// Geometry plus the per-pixel face ids and the allocator, for the hybrid world pass.
     pub hybrid_layout: wgpu::BindGroupLayout,
     faces: wgpu::Buffer,
+    visible: wgpu::Buffer,
     pages: wgpu::Buffer,
     regions: wgpu::Buffer,
-    /// Indirect draw arguments, free page stack and faces per slot (see mesh.wgsl).
+    /// Cached vertex high-water mark, free page stack and faces per slot (see mesh.wgsl).
     pub alloc: wgpu::Buffer,
     work: wgpu::Buffer,
     readback: wgpu::Buffer,
@@ -85,7 +96,10 @@ impl NearRaster {
             device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: words as u64 * 4, usage, mapped_at_creation: false })
         };
         let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        let faces = buffer("near faces", MAX_FACES, storage);
+        let faces = buffer("near faces", MAX_FACES * 2, storage);
+        let visible = buffer("near visible faces", MAX_FACES, storage);
+        let draw_args = buffer("near visible draw", 4, storage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_SRC);
+        let cull_dispatch = buffer("near visibility dispatch", 3, storage | wgpu::BufferUsages::INDIRECT);
         let pages = buffer("near face pages", PAGES, storage);
         let regions = buffer("near regions", SLOTS * 4, storage);
         let alloc = buffer(
@@ -117,7 +131,7 @@ impl NearRaster {
             ],
         });
         let draw = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
-        let geometry_entries = [entry(2, draw, true), entry(3, draw, true), entry(4, draw, true)];
+        let geometry_entries = [entry(2, draw, true), entry(3, draw, true), entry(4, draw, true), entry(7, wgpu::ShaderStages::VERTEX, true)];
         let geometry_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("near geometry"),
             entries: &geometry_entries,
@@ -146,7 +160,38 @@ impl NearRaster {
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("near raster"), layout, entries: &entries })
         };
         let mesh_group = group(&mesh_layout, &[(0, &faces), (1, &pages), (2, &regions), (3, &alloc), (4, &work)]);
-        let geometry_group = group(&geometry_layout, &[(2, &faces), (3, &pages), (4, &regions)]);
+        let geometry_group = group(&geometry_layout, &[(2, &faces), (3, &pages), (4, &regions), (7, &visible)]);
+        let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("near visibility"),
+            entries: &[entry(2, compute, true), entry(3, compute, true), entry(4, compute, true),
+                entry(6, compute, true), entry(7, compute, false), entry(8, compute, false)],
+        });
+        let cull_group = group(&cull_layout, &[(2, &faces), (3, &pages), (4, &regions), (6, &alloc), (7, &visible), (8, &draw_args)]);
+        let cull_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("near visibility"),
+            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}\n{}", include_str!("shaders/common.wgsl"),
+                include_str!("shaders/raster.wgsl").replace("var<storage, read> visible_faces", "var<storage, read_write> visible_faces"),
+                include_str!("shaders/raster_cull.wgsl")).into()),
+        });
+        let cull_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("near visibility"), bind_group_layouts: &[source_layout, &cull_layout], push_constant_ranges: &[],
+        });
+        let cull = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("near visibility"), layout: Some(&cull_pipeline_layout), module: &cull_module,
+            entry_point: Some("cull_raster"), compilation_options: Default::default(), cache: None,
+        });
+        let prepare_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("near visibility setup"),
+            entries: &[entry(6, compute, true), entry(8, compute, false), entry(9, compute, false)],
+        });
+        let prepare_cull_group = group(&prepare_layout, &[(6, &alloc), (8, &draw_args), (9, &cull_dispatch)]);
+        let prepare_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("near visibility setup"), bind_group_layouts: &[source_layout, &prepare_layout], push_constant_ranges: &[],
+        });
+        let prepare_cull = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("near visibility setup"), layout: Some(&prepare_pipeline_layout), module: &cull_module,
+            entry_point: Some("prepare_cull"), compilation_options: Default::default(), cache: None,
+        });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("near meshing"),
             source: wgpu::ShaderSource::Wgsl(
@@ -166,10 +211,14 @@ impl NearRaster {
         Self {
             release: None,
             mesh: None,
+            greedy_mesh: None,
+            greedy: false,
             module,
             pipeline_layout,
             mesh_group, geometry_layout, geometry_group, hybrid_layout,
-            faces, pages, regions, alloc, work, readback, readback_map: None, readback_recorded: false, stops,
+            cull, cull_group, draw: draw_args,
+            prepare_cull, prepare_cull_group, cull_dispatch,
+            faces, visible, pages, regions, alloc, work, readback, readback_map: None, readback_recorded: false, stops,
             slots: HashMap::new(), free_slots: Vec::new(), built: None,
             release_pending: false, mesh_pending: 0, meshed: 0,
         }
@@ -188,15 +237,24 @@ impl NearRaster {
                 buffer(4, &self.regions),
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ids) },
                 buffer(6, &self.alloc),
+                buffer(7, &self.visible),
             ],
         })
     }
 
     pub(crate) fn pipeline_ready(&self) -> bool { self.mesh.is_some() }
 
-    pub(crate) fn set_pipelines(&mut self, release: wgpu::ComputePipeline, mesh: wgpu::ComputePipeline) {
+    pub(crate) fn set_pipelines(&mut self, release: wgpu::ComputePipeline, mesh: wgpu::ComputePipeline, greedy: wgpu::ComputePipeline) {
         self.release = Some(release);
         self.mesh = Some(mesh);
+        self.greedy_mesh = Some(greedy);
+    }
+
+    pub fn set_greedy(&mut self, enabled: bool) {
+        if self.greedy != enabled {
+            self.greedy = enabled;
+            self.invalidate();
+        }
     }
 
     /// Drops every face; the next [`Self::prepare`] meshes the whole near set again.
@@ -342,8 +400,13 @@ impl NearRaster {
                 pass.dispatch_workgroups(PAGES.max(SLOTS).div_ceil(64), 1, 1);
             }
             if self.mesh_pending > 0 {
-                pass.set_pipeline(self.mesh.as_ref().expect("near pipelines prepared"));
-                pass.dispatch_workgroups(4, 4, self.mesh_pending * GROUPS_Z);
+                if self.greedy {
+                    pass.set_pipeline(self.greedy_mesh.as_ref().expect("near pipelines prepared"));
+                    pass.dispatch_workgroups(6, 32, self.mesh_pending);
+                } else {
+                    pass.set_pipeline(self.mesh.as_ref().expect("near pipelines prepared"));
+                    pass.dispatch_workgroups(4, 4, self.mesh_pending * GROUPS_Z);
+                }
             }
         }
         self.release_pending = false;
@@ -359,17 +422,38 @@ impl NearRaster {
         self.meshed
     }
 
+    /// Cull and compact every frame, including camera rotation without remeshing.
+    pub fn encode_visibility(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::BindGroup, setup_timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>, cull_timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>) {
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("near visibility setup"), timestamp_writes: setup_timestamps,
+            });
+            pass.set_pipeline(&self.prepare_cull);
+            pass.set_bind_group(0, source, &[]);
+            pass.set_bind_group(1, &self.prepare_cull_group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("near visibility"), timestamp_writes: cull_timestamps,
+        });
+        pass.set_pipeline(&self.cull);
+        pass.set_bind_group(0, source, &[]);
+        pass.set_bind_group(1, &self.cull_group, &[]);
+        pass.dispatch_workgroups_indirect(&self.cull_dispatch, 0);
+    }
+
     /// Blocking readback of the face pool. Benchmarks only.
     pub fn stats(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<RasterStats> {
         let size = self.alloc.size();
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("near allocator stats"),
-            size,
+            size: size + 16,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("near raster stats") });
         encoder.copy_buffer_to_buffer(&self.alloc, 0, &readback, 0, size);
+        encoder.copy_buffer_to_buffer(&self.draw, 0, &readback, size, 16);
         queue.submit([encoder.finish()]);
         let (tx, rx) = std::sync::mpsc::channel();
         readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
@@ -381,9 +465,10 @@ impl NearRaster {
         let words: &[u32] = bytemuck::cast_slice(&data);
         Some(RasterStats {
             regions: self.slots.len() as u32,
-            faces: words[(ALLOC_STACK + PAGES) as usize..].iter().sum(),
+            faces: words[(ALLOC_STACK + PAGES) as usize..size as usize / 4].iter().sum(),
             pages: PAGES - words[4],
             drawn_pages: words[0] / (PAGE * 6),
+            visible_faces: words[size as usize / 4] / 6,
             overflow: words[5] != 0,
             meshed: self.meshed,
         })
