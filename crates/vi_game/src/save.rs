@@ -186,6 +186,8 @@ struct CampaignSave {
     quota: u32,
     #[serde(skip)]
     parcels: Vec<RewardParcel>,
+    #[serde(skip)]
+    building_levels: std::collections::HashMap<MachineKind, u8>,
 }
 
 impl From<&CampaignProgress> for CampaignSave {
@@ -205,6 +207,7 @@ impl From<&CampaignProgress> for CampaignSave {
             selected_offers: c.selected_offers.clone(),
             quota: c.quota,
             parcels: c.parcels.clone(),
+            building_levels: c.building_levels.clone(),
         }
     }
 }
@@ -224,6 +227,7 @@ impl From<CampaignSave> for CampaignProgress {
             selected_offers: c.selected_offers,
             quota: c.quota,
             parcels: c.parcels.clone(),
+            building_levels: c.building_levels.clone(),
             ..CampaignProgress::default()
         }
     }
@@ -420,6 +424,7 @@ fn read(path: &Path) -> Result<(SaveMeta, SaveState)> {
 pub(crate) fn encode(meta: &SaveMeta, state: &SaveState) -> Result<Vec<u8>> {
     let mut bytes = bincode::serialize(&(meta.version, meta, state)).context("encoding the save")?;
     bytes.extend(bincode::serialize(&state.campaign.parcels).context("encoding delivered rewards")?);
+    bytes.extend(bincode::serialize(&state.campaign.building_levels)?);
     Ok(bytes)
 }
 
@@ -432,6 +437,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(SaveMeta, SaveState)> {
     let (_, mut meta, mut state): (u32, SaveMeta, SaveState) = bincode::deserialize_from(&mut cursor).context("decoding")?;
     if version >= 2 {
         state.campaign.parcels = bincode::deserialize_from(&mut cursor).context("decoding delivered rewards")?;
+    }
+    if (cursor.position() as usize) < bytes.len() {
+        state.campaign.building_levels = bincode::deserialize_from(&mut cursor).context("decoding building levels")?;
     }
     meta.version = FORMAT_VERSION;
     Ok((meta, state))
@@ -679,9 +687,12 @@ mod tests {
         campaign.offers = vec![Reward::Jetpack];
         campaign.selected_offers = vec![0];
         campaign.deliver_selected(0);
+        campaign.grant(Reward::Building(MachineKind::Conveyor));
+        campaign.grant(Reward::Building(MachineKind::Conveyor));
         game.machines.set_campaign(campaign);
         let (state, loaded) = round_trip(&mut game, &root);
         assert_eq!(loaded.machines.campaign().jetpack, 0);
+        assert_eq!(loaded.machines.campaign().building_level(MachineKind::Conveyor), 2);
         assert_eq!(loaded.machines.campaign().parcels.len(), 1);
         assert_eq!(loaded.machines.campaign().parcels[0].reward, Reward::Jetpack);
         // Version 1 used exactly the existing prefix, without a parcel extension.

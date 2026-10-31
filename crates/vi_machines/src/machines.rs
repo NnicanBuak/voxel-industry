@@ -1032,31 +1032,23 @@ impl MachineSystem {
     }
 
     /// Replaces the campaign progress (loading a save).
-    pub fn set_campaign(&mut self, campaign: CampaignProgress) {
+    pub fn set_campaign(&mut self, mut campaign: CampaignProgress) {
+        campaign.selected_offers.truncate(1);
         self.campaign = campaign;
     }
 
     /// Position follows an ejection arc while the cargo doors open, then rests on the deck.
     pub fn parcel_position(&self, id: u64, alpha: f32) -> Option<Vec3> {
-        let parcel = self.campaign.parcels.iter().find(|p| p.id == id)?;
-        let (origin, rotation) = self.rocket_placement()?;
-        let elapsed = (self.tick.saturating_sub(parcel.delivered_tick) as f32 + alpha) / TICK_HZ;
-        if elapsed < 0.4 { return None; }
-        let t = ((elapsed - 0.4) / 0.9).clamp(0.0, 1.0);
-        let slot = (id % 16) as f32;
-        let angle = (id / 16 % 4) as f32 * std::f32::consts::FRAC_PI_2;
-        let outward = Quat::from_rotation_y(angle);
-        let start = Vec3::new(0.0, 0.6, 0.85);
-        let end = Vec3::new((slot - 2.0) * 0.5, 0.22, 1.8 + (id / 64 % 3) as f32 * 0.5);
-        let local = outward * (start.lerp(end, t) + Vec3::Y * (1.4 * t * (1.0 - t)));
-        Some(origin + rotation * local / self.rates.voxel_m)
+        let _ = (id, alpha);
+        None
     }
 
-    pub fn collect_reward(&mut self, id: u64, eye: Vec3, look: Vec3) -> bool {
-        let Some(position) = self.parcel_position(id, 0.0) else { return false };
-        let delta = position - eye;
-        if delta.length() * self.rates.voxel_m > 3.0 || delta.normalize_or_zero().dot(look.normalize_or_zero()) < 0.97 { return false; }
-        self.campaign.collect_parcel(id)
+    pub fn collect_reward(&mut self, id: u64, eye: Vec3, _look: Vec3) -> bool {
+        let Some((origin, _)) = self.rocket_placement() else { return false; };
+        if origin.distance(eye) * self.rates.voxel_m > 12.0 { return false; }
+        let collected = self.campaign.collect_parcel(id);
+        if collected { self.generator_revision += 1; }
+        collected
     }
 
     /// Miniatures use the same building parts as the full-sized structures.
@@ -1092,7 +1084,7 @@ impl MachineSystem {
             }
             if p.kind == MachineKind::GravityGenerator {
                 let center = xform.to_world(Vec3::Y * (BLOCK_M * 0.5));
-                let reach = Vec3::splat(GENERATOR_RADIUS_M / self.rates.voxel_m);
+                let reach = Vec3::splat(GENERATOR_RADIUS_M * (1u32 << self.campaign.building_level(MachineKind::GravityGenerator).max(1).saturating_sub(1)) as f32 / self.rates.voxel_m);
                 regions.push((center - reach, center + reach));
                 continue;
             }
@@ -2130,8 +2122,8 @@ impl MachineSystem {
 
     fn current_quota_requirements(&self) -> BTreeMap<MaterialId, u32> {
         self.quota_materials.iter().filter(|(starts_at, _, _)| self.campaign.quota >= *starts_at).map(|&(starts_at, material, initial)| {
-            let exponent = self.campaign.quota.saturating_sub(starts_at).min(i32::MAX as u32) as i32;
-            let voxels = (initial as f64 * self.progression.quota_growth.powi(exponent)).ceil().clamp(0.0, u32::MAX as f64) as u32;
+            let trip = self.campaign.quota.saturating_sub(starts_at) as f64 + 1.0;
+            let voxels = (initial as f64 * trip * trip).min(u32::MAX as f64) as u32;
             (material, voxels)
         }).collect()
     }
@@ -2281,7 +2273,7 @@ impl MachineSystem {
                 GravityGenerator {
                     center: x.to_world(Vec3::new(0.0, BLOCK_M * 0.5, 0.0)),
                     down: (m.placement.rotation * Vec3::NEG_Y).normalize(),
-                    radius: GENERATOR_RADIUS_M / self.rates.voxel_m,
+                    radius: GENERATOR_RADIUS_M * (1u32 << self.campaign.building_level(MachineKind::GravityGenerator).max(1).saturating_sub(1)) as f32 / self.rates.voxel_m,
                     strength: GENERATOR_STRENGTH,
                 }
             })
@@ -2316,7 +2308,11 @@ impl MachineSystem {
         let started = Instant::now();
         self.tick += 1;
         let tick = self.tick;
-        let rates = &self.rates;
+        let mut upgraded_rates = self.rates.clone();
+        let factor = |kind| (1u32 << self.campaign.building_level(kind).max(1).saturating_sub(1)) as f32;
+        upgraded_rates.belt_steps *= factor(MachineKind::Conveyor);
+        upgraded_rates.chain_step_m *= factor(MachineKind::Elevator);
+        let rates = &upgraded_rates;
         let mut order: Vec<usize> = (0..self.machines.len()).filter(|&i| !self.machines[i].placement.kind.is_passive()).collect();
         let active = order.len();
         if let Some((focus, _)) = budget {
@@ -2421,7 +2417,7 @@ impl MachineSystem {
                     if room == 0 {
                         *status = DrillStatus::Backed;
                     } else {
-                        let gain = rates.drill_work_per_tick * drill_efficiency(world, machine.placement.kind, machine.placement.origin);
+                        let gain = rates.drill_work_per_tick * factor(machine.placement.kind) * drill_efficiency(world, machine.placement.kind, machine.placement.origin);
                         let (mut dug, mut casing) = (Vec::new(), Vec::new());
                         // Catch last tick's chips inside this shaft only. New chips get a
                         // physical flight step before they can enter the auger on a later tick.

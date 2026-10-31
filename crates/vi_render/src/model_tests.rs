@@ -44,7 +44,7 @@ fn gltf_pbr_gpu_regression() {
         fov_y: 55f32.to_radians(),
     };
     let scene = SceneParams {
-        helmet_visible: false,
+        helmet_visible: false, flashlight: false,
         sun_dir: Vec3::new(0.2, 0.5, 1.0).normalize(),
         sun_intensity: 3.0,
         sun_visibility: 0.0,

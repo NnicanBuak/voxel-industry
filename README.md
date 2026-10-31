@@ -248,7 +248,7 @@ terrain without filling empty space. Captures can override density with `--fog-d
 | Alt+F3 | cycle active sim chunks, triangle wireframe, ray traversal cost, normal view (independent of F3) |
 | F11 | toggle borderless fullscreen |
 
-The Settings menu has a **Day / night cycle** switch, enabled by default. Turning it off freezes the Moon’s orbit and rotation, the Sun’s apparent movement, and Earth’s rotation at their current positions; turning it on resumes them. The default celestial clock runs at 1000× real time (configurable in the world generator). Existing world settings retain their chosen clock speed.
+The Settings menu has a **Day / night cycle** switch, enabled by default. Turning it off freezes the Moon’s orbit and rotation, the Sun’s apparent movement, and Earth’s rotation at their current positions; turning it on resumes them. The default celestial clock runs at about 1967× real time (approximately 20 minutes per rotation) (configurable in the world generator). Existing world settings retain their chosen clock speed.
 
 ## Gameplay loop
 
@@ -266,8 +266,8 @@ metre in front of a bay (the end of a belt pointing at it, an elevator's spout) 
 a bay mouth (blown by the vacuum or poured from the bucket). A hologram follows the player's
 direction around the rocket at fixed standing eye height above the deck and shows the quota
 within 20 m. Once the quota is aboard the bays shut, the hologram goes out, the engines
-light and the rocket leaves; it lands 60 s after lift-off, pays the cargo's price in credits
-and opens with a quota 1.5 times larger. The cargo leaves the moon's mass at lift-off. The
+light and the rocket leaves; it lands 30 s after lift-off, pays the cargo's price in credits
+and opens with the next quota. The cargo leaves the moon's mass at lift-off. The
 rocket cannot be demolished, and nothing can be built where it lands while it is away.
 Scenario runs (`--scenario`) have no launch site.
 
@@ -441,18 +441,17 @@ The campaign state lives in the simulation and is tuned in `assets/progression.r
 current session only.
 
 - **Start:** shovel I, hammer I, the plain block and 100 credits.
-- **Quotas:** each trip needs a list of voxels per resource (regolith 1000; breccia from quota 4,
-  anorthosite 7, basalt 10, ilmenite 13, olivine 16, iron-nickel 19, 250 each), growing x1.25
-  per quota after a resource appears. Cheese never counts towards a quota, is accepted
+- **Quotas:** each trip needs a list of voxels per resource (regolith from quota 1; breccia 4,
+  anorthosite 7, basalt 10, ilmenite 13, olivine 16, iron-nickel 19). Each starts at 100
+  and grows as 100 × n², where n is the number of trips since that resource appeared. Cheese never counts towards a quota, is accepted
   without limit and is sold with the cargo.
-- **Cards:** three random cards per quota (fixed until the quota ends), two to choose, shown as
-  large cards with icon, name and description. Upgrades come first and a shovel or vacuum card is
-  always on offer until the vacuum is maxed; buildings open one at a time (conveyor, elevator,
-  drill rig, hover rig, gravity generator) only after all upgrades are taken. Upgrades are
-  tool levels I-IV (shovel, hammer, vacuum after shovel IV, hand drill after hammer IV,
-  dynamite after the drill, backpack with the vacuum, jetpack I-IV) and building unlocks. The rocket leaves
-  when the quota is aboard and the two cards are chosen; upgrades and money arrive once on its
-  return.
+- **Cards:** choose one of three distinct upgrades per quota. Odd quotas offer equipment,
+  even quotas offer buildings; a completed category gives way to the remaining category.
+  The offer stays fixed for the quota. Equipment follows shovel I-IV -> vacuum I-IV,
+  hammer I-IV -> hand drill I-IV -> dynamite I-IV, backpack I-IV after the vacuum,
+  and jetpack I-IV. Conveyor, elevator, ground drill, hover drill and gravity generator
+  each have levels I-IV. Machine speed/work or generator range scales x1/x2/x4/x8.
+  F toggles a camera flashlight in tool mode; it has no upgrade levels.
 - **Economy:** buildings cost credits (block 10, belt 50, elevator 100 per block of height,
   drill rig 1000, hover rig 2500, gravity generator 2000); demolishing refunds what was paid.
 - **Meteors:** a separate simulation event system drops small, medium and large meteors at
@@ -464,6 +463,6 @@ Wireframe shows the near voxel mesh (at least 128 voxels around the camera), bui
 
 The F3 panel shows the CPU model, active GPU model/API, CPU system/game utilization and the game's busiest GPU engine utilization. Samples refresh once per second on a worker while F3 is open. CPU game load is normalized to total CPU capacity; GPU engines are not summed. Windows GPU counters may be unavailable on some drivers. No in-game help panel or H shortcut is shown.
 
-Chosen upgrades are delivered as physical items when the rocket returns and opens its cargo bays. Aim at an item within 3 m and press E to apply it. Uncollected items persist in saves. Building unlocks use miniature building models.
+Chosen upgrades wait for the player to open the rocket interface after its return. Opening it grants the waiting upgrades once and plays a full-screen reveal for each in order. Pending upgrades and building levels persist in saves.
 
 Required resources are capped at the quota. The hologram lists every requirement, requests upgrade selection when full, and displays the countdown before lift-off.

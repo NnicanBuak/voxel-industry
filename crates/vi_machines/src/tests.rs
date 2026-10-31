@@ -766,6 +766,7 @@ fn drill_belt_elevator_rocket_chain_collects_material() {
     let mut world = small_world(640);
     let mut sim = vi_sim::GranularSim::new(&world);
     let mut machines = system(&world);
+    machines.set_quota_voxels(1000);
     let rot = Quat::IDENTITY;
     let b = vox(BLOCK_M);
 
@@ -1085,7 +1086,8 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     assert_eq!(machines.rocket().unwrap().requirements[0].loaded, 9);
     assert_eq!(machines.campaign().offers.len(), 3);
     assert!(machines.toggle_reward(0) && machines.toggle_reward(1));
-    assert!(!machines.toggle_reward(2), "a third card must not be selectable");
+    assert!(machines.toggle_reward(2));
+    assert_eq!(machines.campaign().selected_offers, vec![2]);
     machines.tick(&mut world);
     let loaded = machines.rocket().unwrap();
     assert_eq!(loaded.phase, RocketPhase::Closing, "quota aboard and order placed: the bays shut");
@@ -1130,21 +1132,21 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
 }
 
 #[test]
-fn quotas_follow_the_schedule_and_grow_by_a_quarter_per_trip() {
+fn quotas_follow_the_schedule_and_grow_quadratically() {
     let world = small_world(96);
     let materials = world.materials();
     let cfg = crate::ProgressionConfig::load_default().unwrap();
     let id = |name: &str| materials.id(name).unwrap();
     let q1 = cfg.quota_for(1, materials);
     assert_eq!(q1.len(), 1);
-    assert_eq!(q1[&id("regolith")], 1000);
-    assert_eq!(cfg.quota_for(2, materials)[&id("regolith")], 1250);
-    assert_eq!(cfg.quota_for(3, materials)[&id("regolith")], 1563, "round up");
-    assert_eq!(cfg.quota_for(4, materials)[&id("breccia_rubble")], 250);
-    assert_eq!(cfg.quota_for(5, materials)[&id("breccia_rubble")], 313);
+    assert_eq!(q1[&id("regolith")], 100);
+    assert_eq!(cfg.quota_for(2, materials)[&id("regolith")], 400);
+    assert_eq!(cfg.quota_for(3, materials)[&id("regolith")], 900, "quadratic growth");
+    assert_eq!(cfg.quota_for(4, materials)[&id("breccia_rubble")], 100);
+    assert_eq!(cfg.quota_for(5, materials)[&id("breccia_rubble")], 400);
     for (quota, name) in [(7, "anorthosite_sand"), (10, "basalt_gravel"), (13, "ilmenite_sand"), (16, "olivine_sand"), (19, "iron_grit")] {
         assert!(!cfg.quota_for(quota - 1, materials).contains_key(&id(name)), "{name} appears early");
-        assert_eq!(cfg.quota_for(quota, materials)[&id(name)], 250, "{name}");
+        assert_eq!(cfg.quota_for(quota, materials)[&id(name)], 100, "{name}");
         assert!(cfg.quota_for(quota + 9, materials).contains_key(&id(name)), "earlier resources stay");
     }
     assert_eq!(cfg.quota_for(19, materials).len(), 7);
@@ -1257,7 +1259,7 @@ fn several_trips_pay_and_grant_once_and_cards_stay_fixed_within_a_quota() {
         }
         let before = machines.campaign().clone();
         machines.toggle_reward(0);
-        machines.toggle_reward(1.min(offers.len() - 1));
+
         let chosen: Vec<_> = machines.campaign().selected_offers.iter().map(|&i| offers[i]).collect();
         for _ in 0..40 {
             for dz in -1..=1 {
@@ -1283,8 +1285,9 @@ fn several_trips_pay_and_grant_once_and_cards_stay_fixed_within_a_quota() {
         tick_until(&mut machines, &mut world, RocketPhase::Loading, 120);
         let ids: Vec<_> = machines.campaign().parcels.iter().map(|p| p.id).collect();
         for id in ids {
-            let position = machines.parcel_position(id, 0.0).expect("reward left the bay");
-            assert!(!machines.collect_reward(id, position + Vec3::Y * 100.0, -Vec3::Y));
+            assert!(machines.parcel_position(id, 0.0).is_none());
+            let position = origin;
+            assert!(!machines.collect_reward(id, position + Vec3::Y * 1000.0, -Vec3::Y));
             assert!(machines.collect_reward(id, position + Vec3::Y * 10.0, -Vec3::Y));
             assert!(!machines.collect_reward(id, position + Vec3::Y * 10.0, -Vec3::Y));
         }

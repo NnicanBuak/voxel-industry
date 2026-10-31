@@ -374,11 +374,11 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     ui.collapsing("Building unlocks", |ui| {
         for kind in vi_machines::MachineKind::ALL {
             if kind == vi_machines::MachineKind::Rocket { continue; }
-            ui.label(format!("{}: {}", kind.display_name(), if campaign.unlocked(kind) { "Unlocked" } else { "Locked" }));
+            ui.label(format!("{}: {} / IV", kind.display_name(), campaign.building_level(kind)));
         }
     });
     if !campaign.parcels.is_empty() {
-        ui.collapsing(format!("Awaiting pickup: {} items [E]", compact_number(campaign.parcels.len() as f64)), |ui| {
+        ui.collapsing(format!("Pending delivery: {} upgrades", compact_number(campaign.parcels.len() as f64)), |ui| {
             for parcel in &campaign.parcels { ui.label(parcel.label()); }
         });
     }
@@ -398,7 +398,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     }
     ui.add_space(8.0);
     ui.separator();
-    let needed = rocket.offers.len().min(2);
+    let needed = rocket.offers.len().min(1);
     if rocket.offers.is_empty() {
         ui.label("Every upgrade is unlocked. The rocket leaves as soon as the quota is aboard.");
     } else {
@@ -408,7 +408,6 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
                 .size(17.0),
         );
         ui.add_space(6.0);
-        let full = rocket.selected_offers.len() >= needed;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             for (index, &reward) in rocket.offers.iter().enumerate() {
@@ -416,7 +415,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
                 // A card shows the level it brings after the selected cards before it.
                 let earlier: Vec<usize> = rocket.selected_offers.iter().copied().filter(|&i| i < index).collect();
                 let info = campaign.card_info(reward, &earlier, cfg);
-                if reward_card(ui, &info, reward, selected, !full) {
+                if reward_card(ui, &info, reward, selected, true) {
                     actions.reward_toggles.push(index);
                 }
             }
@@ -820,7 +819,7 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
     text(egui::pos2(center.x, rect.top() + 16.0 * k), "CARGO QUOTA".into(), 13.0, 0.8);
     let required: u64 = rocket.requirements.iter().map(|line| line.required as u64).sum();
     let loaded: u64 = rocket.requirements.iter().map(|line| line.loaded.min(line.required) as u64).sum();
-    let choices_needed = rocket.offers.len().min(2);
+    let choices_needed = rocket.offers.len().min(1);
     let label = match rocket.phase {
         RocketPhase::Opening => format!("DELIVERY  -  QUOTA {}", compact_number(rocket.quota as f64)),
         RocketPhase::Closing => "PREPARING LAUNCH".into(),
@@ -1187,7 +1186,19 @@ pub fn draw(
             }
         });
 
-    if game.rocket_menu_open {
+    let reveal_time = game.reward_reveal_started.elapsed().as_secs_f32();
+    let reveal_index = (reveal_time / 2.5) as usize;
+    if game.rocket_menu_open && reveal_index < game.reward_reveal.len() {
+        egui::Area::new(egui::Id::new("reward_reveal")).order(egui::Order::Foreground).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
+            let rect = ctx.screen_rect();
+            ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(245));
+            let phase = (reveal_time % 2.5 / 0.4).min(1.0);
+            ui.painter().text(rect.center() - egui::vec2(0.0, 65.0), Align2::CENTER_CENTER, "UPGRADE RECEIVED", egui::FontId::proportional(24.0), Color32::LIGHT_GREEN);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, &game.reward_reveal[reveal_index], egui::FontId::proportional(32.0 + phase * 16.0), Color32::WHITE);
+            ctx.request_repaint();
+        });
+    } else if game.rocket_menu_open {
         if let Some(rocket) = game.machines.rocket() {
             egui::Window::new("Cargo rocket")
                 .auto_sized()

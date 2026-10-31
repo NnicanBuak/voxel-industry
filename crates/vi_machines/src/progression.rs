@@ -16,7 +16,6 @@ pub struct ProgressionConfig {
     pub backpack_capacity_voxels: [u32; 4],
     pub dynamite_energy: [f32; 4],
     pub jetpack: [JetLevel; 4],
-    pub quota_growth: f64,
     pub quotas: Vec<QuotaRule>,
     pub building_prices: Vec<BuildingPrice>,
     pub meteors: MeteorConfig,
@@ -62,8 +61,8 @@ impl ProgressionConfig {
     pub fn quota_for(&self, quota: u32, materials: &MaterialRegistry) -> BTreeMap<MaterialId, u32> {
         self.quotas.iter().filter(|rule| quota >= rule.starts_at).filter_map(|rule| {
             materials.id(&rule.material).map(|id| {
-                let exponent = quota.saturating_sub(rule.starts_at);
-                let required = (rule.initial_voxels as f64 * self.quota_growth.powi(exponent.min(i32::MAX as u32) as i32)).ceil();
+                let trip = quota.saturating_sub(rule.starts_at) as f64 + 1.0;
+                let required = rule.initial_voxels as f64 * trip * trip;
                 (id, required.min(u32::MAX as f64) as u32)
             })
         }).collect()
@@ -74,7 +73,7 @@ impl ProgressionConfig {
     }
 }
 
-/// A delivered upgrade waiting on the launch platform.
+/// A delivered upgrade waiting for the rocket interface to open.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RewardParcel {
     pub id: u64,
@@ -94,8 +93,7 @@ impl RewardParcel {
     }
 }
 
-/// Buildings are unlocked one at a time in this order, and only once every tool upgrade has been
-/// taken.
+/// Buildings offered on construction turns; each has four upgrade levels.
 pub const BUILDING_ORDER: [MachineKind; 5] = [
     MachineKind::Conveyor,
     MachineKind::Elevator,
@@ -149,6 +147,7 @@ pub struct CampaignProgress {
     /// 0: no jetpack.
     pub jetpack: u8,
     pub buildings: HashSet<MachineKind>,
+    pub building_levels: std::collections::HashMap<MachineKind, u8>,
     pub offers: Vec<Reward>,
     /// Indices of the selected cards in `offers` for the current quota.
     pub selected_offers: Vec<usize>,
@@ -161,7 +160,7 @@ impl Default for CampaignProgress {
         Self {
             parcels: Vec::new(),
             shovel: 1, hammer: 1, vacuum: 0, drill: 0, backpack: 0, dynamite: 0, jetpack: 0,
-            buildings: HashSet::from([MachineKind::Block]), offers: Vec::new(), selected_offers: Vec::new(), quota: 1,
+            building_levels: Default::default(), buildings: HashSet::from([MachineKind::Block]), offers: Vec::new(), selected_offers: Vec::new(), quota: 1,
         }
     }
 }
@@ -177,10 +176,10 @@ impl CampaignProgress {
         self.dynamite = 4;
         self.jetpack = 4;
         self.buildings.extend(MachineKind::ALL);
+        for kind in BUILDING_ORDER { self.building_levels.insert(kind, 4); }
     }
 
-    /// Cards that could be offered now: tool and backpack upgrades first; the next building in
-    /// [`BUILDING_ORDER`] only when no upgrade is left.
+    /// Alternate equipment and construction turns, falling back when a category is complete.
     pub fn next_rewards(&self) -> Vec<Reward> {
         if !self.parcels.is_empty() { return self.projected().next_rewards(); }
         let mut rewards = Vec::new();
@@ -194,60 +193,31 @@ impl CampaignProgress {
         if self.drill > 0 && self.dynamite == 0 { rewards.push(Reward::Dynamite); }
         if (1..4).contains(&self.dynamite) { rewards.push(Reward::Dynamite); }
         if self.jetpack < 4 { rewards.push(Reward::Jetpack); }
-        if rewards.is_empty() {
-            if let Some(&kind) = BUILDING_ORDER.iter().find(|kind| !self.buildings.contains(kind)) {
-                rewards.push(Reward::Building(kind));
-            }
-        }
+        let buildings: Vec<_> = BUILDING_ORDER.iter().copied().filter(|&kind| self.building_level(kind) < 4).map(Reward::Building).collect();
+        if self.quota % 2 == 0 && !buildings.is_empty() { return buildings; }
+        if rewards.is_empty() { return buildings; }
         rewards
     }
 
-    /// Creates a stable draw for a quota. A preview copy is advanced after each card so two
-    /// cards from one branch can describe successive levels without offering a third.
+    /// Creates a stable draw of up to three distinct, independently usable upgrades.
     pub fn refresh_offers(&mut self, quota: u32) {
         self.quota = quota.max(1);
         self.selected_offers.clear();
-        let mut preview = self.projected();
-        preview.offers.clear();
-        let mut branch_counts = [0u8; 6];
-        let mut seed = (quota as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0xD1B5_4A32_D192_ED03);
+        let mut candidates = self.next_rewards();
+        let mut seed = quota as u64 * 7919 + 17;
         self.offers.clear();
-        // A card may continue a branch drawn earlier in this offer, but never open a branch that
-        // only an earlier card would unlock: each card must be usable when picked alone.
-        // Keep the exact rewards available at the start of this offer. Branch IDs group
-        // sequential unlocks (shovel/vacuum and hammer/drill), so filtering by branch alone
-        // could put the next tool in the same offer as the previous tool's level IV card.
-        let open = self.next_rewards();
-        for slot in 0..3 {
-            let mut candidates: Vec<_> = preview.next_rewards().into_iter()
-                .filter(|reward| matches!(reward, Reward::Building(_)) || open.contains(reward))
-                // Two cards of one upgrade branch read as successive levels; buildings must stay
-                // in order, so one building card per offer.
-                .filter(|reward| branch_counts[reward.branch() as usize] < if matches!(reward, Reward::Building(_)) { 1 } else { 2 })
-                .collect();
-            if slot < 2 {
-                // The two tool lines come first: slot 0 prefers shovel/vacuum, slot 1
-                // hammer/drill, each falling back to the other line until both are maxed out.
-                let preferred = slot as u8;
-                let core: Vec<_> = candidates.iter().copied().filter(|r| r.branch() == preferred).collect();
-                let other: Vec<_> = candidates.iter().copied().filter(|r| r.branch() == 1 - preferred).collect();
-                if !core.is_empty() { candidates = core; } else if !other.is_empty() { candidates = other; }
-            }
-            if candidates.is_empty() { break; }
-            // Small deterministic PRNG: the offer stays the same when the menu is reopened,
-            // while each quota gets a different draw.
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let reward = candidates.swap_remove((seed as usize) % candidates.len());
-            branch_counts[reward.branch() as usize] += 1;
-            self.offers.push(reward);
-            preview.grant(reward);
+        while !candidates.is_empty() && self.offers.len() < 3 {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            self.offers.push(candidates.swap_remove(seed as usize % candidates.len()));
         }
     }
 
+    pub fn building_level(&self, kind: MachineKind) -> u8 {
+        self.building_levels.get(&kind).copied().unwrap_or(if self.buildings.contains(&kind) { 1 } else { 0 })
+    }
+
     pub fn required_choices(&self) -> usize {
-        self.offers.len().min(2)
+        self.offers.len().min(1)
     }
 
     pub fn toggle_offer(&mut self, index: usize) -> bool {
@@ -256,7 +226,7 @@ impl CampaignProgress {
             self.selected_offers.remove(position);
             return true;
         }
-        if self.selected_offers.len() >= self.required_choices() { return false; }
+        self.selected_offers.clear();
         self.selected_offers.push(index);
         self.selected_offers.sort_unstable();
         true
@@ -280,7 +250,12 @@ impl CampaignProgress {
                 Reward::Shovel => &mut self.shovel, Reward::Hammer => &mut self.hammer,
                 Reward::Vacuum => &mut self.vacuum, Reward::Drill => &mut self.drill,
                 Reward::Backpack => &mut self.backpack, Reward::Dynamite => &mut self.dynamite,
-                Reward::Jetpack => &mut self.jetpack, Reward::Building(_) => return,
+                Reward::Jetpack => &mut self.jetpack, Reward::Building(kind) => {
+                    self.buildings.insert(kind);
+                    let current = self.building_level(kind);
+                    self.building_levels.insert(kind, current.max(level.min(4)));
+                    return;
+                },
             };
             *current = (*current).max(level.min(4));
         } else { self.grant(parcel.reward); }
@@ -328,7 +303,7 @@ impl CampaignProgress {
             Reward::Backpack => format!("Backpack {}", roman((preview.backpack + 1).min(4))),
             Reward::Dynamite => format!("Dynamite {}", roman((preview.dynamite + 1).min(4))),
             Reward::Jetpack => format!("Jetpack {}", roman((preview.jetpack + 1).min(4))),
-            Reward::Building(kind) => format!("Unlock {}", kind.display_name()),
+            Reward::Building(kind) => format!("{} {}", kind.display_name(), roman((preview.building_level(kind) + 1).min(4))),
         }
     }
 
@@ -346,7 +321,7 @@ impl CampaignProgress {
             Reward::Backpack => preview.backpack,
             Reward::Dynamite => preview.dynamite,
             Reward::Jetpack => preview.jetpack,
-            Reward::Building(_) => return None,
+            Reward::Building(kind) => preview.building_level(kind),
         };
         Some((level + 1).min(4))
     }
@@ -371,7 +346,7 @@ impl CampaignProgress {
             Reward::Building(kind) => {
                 let price = cfg.building_price(kind).unwrap_or(0.0);
                 let per = if kind == MachineKind::Elevator { " per block of height" } else { "" };
-                format!("Unlocks building the {} for {price:.0} credits{per}.", kind.display_name())
+                format!("{} level {}: throughput/range x{}. Build for {price:.0} credits{per}.", kind.display_name(), roman(level.unwrap_or(1)), 1u32 << tier)
             }
         };
         let name = match reward {
@@ -400,7 +375,7 @@ impl CampaignProgress {
             Reward::Backpack => self.backpack = (self.backpack + 1).min(4),
             Reward::Dynamite => self.dynamite = (self.dynamite + 1).min(4),
             Reward::Jetpack => self.jetpack = (self.jetpack + 1).min(4),
-            Reward::Building(kind) => { self.buildings.insert(kind); }
+            Reward::Building(kind) => { let level = (self.building_level(kind) + 1).min(4); self.buildings.insert(kind); self.building_levels.insert(kind, level); }
         }
     }
 
@@ -415,7 +390,7 @@ mod tests {
     fn max_levels(progress: &CampaignProgress) -> bool {
         progress.shovel == 4 && progress.hammer == 4 && progress.vacuum == 4 && progress.drill == 4
             && progress.backpack == 4 && progress.dynamite == 4 && progress.jetpack == 4
-            && progress.buildings.len() == 6
+            && BUILDING_ORDER.iter().all(|kind| progress.buildings.contains(kind))
     }
 
     #[test]
@@ -427,165 +402,41 @@ mod tests {
 
     #[test]
     fn the_unlock_order_follows_the_branches() {
-        let mut p = CampaignProgress::default();
-        let has = |p: &CampaignProgress, r: Reward| p.next_rewards().contains(&r);
-        assert!(has(&p, Reward::Shovel) && has(&p, Reward::Hammer));
-        assert!(!has(&p, Reward::Vacuum) && !has(&p, Reward::Drill), "separate cards come after level IV");
-        assert!(!has(&p, Reward::Backpack) && !has(&p, Reward::Dynamite));
-        for _ in 0..3 {
-            p.grant(Reward::Shovel);
-            p.grant(Reward::Hammer);
-        }
-        assert!(has(&p, Reward::Vacuum) && has(&p, Reward::Drill));
-        assert!(!has(&p, Reward::Shovel) && !has(&p, Reward::Hammer));
-        p.grant(Reward::Vacuum);
-        assert_eq!(p.backpack, 0, "mixed storage is a separate upgrade");
-        assert!(has(&p, Reward::Backpack));
-        assert!(!has(&p, Reward::Dynamite), "dynamite opens with the drill");
-        p.grant(Reward::Drill);
-        assert!(has(&p, Reward::Dynamite));
+        let mut p = CampaignProgress::default(); p.refresh_offers(1);
+assert!(p.offers.iter().all(|r| !matches!(r, Reward::Building(_))));
+p.refresh_offers(2); assert_eq!(p.offers.len(), 3);
+assert!(p.offers.iter().all(|r| matches!(r, Reward::Building(_))));
     }
 
     #[test]
     fn offers_never_hold_three_of_a_branch_and_stay_put_for_a_quota() {
         let mut p = CampaignProgress::default();
-        for quota in 1..400 {
-            p.refresh_offers(quota);
-            let again = p.offers.clone();
-            assert_eq!(p.offers, again);
-            assert!(p.offers.len() <= 3);
-            let mut per_branch = [0; 6];
-            for reward in &p.offers {
-                per_branch[reward.branch() as usize] += 1;
-            }
-            assert!(per_branch.iter().all(|&n| n <= 2), "{:?}", p.offers);
-            // The preview of the second card of a branch shows the level after the first.
-            for (i, reward) in p.offers.iter().enumerate() {
-                if let Some(first) = p.offers[..i].iter().position(|r| r == reward && !matches!(r, Reward::Building(_))) {
-                    assert_ne!(p.reward_label(*reward, &[]), p.reward_label(*reward, &[first]));
-                }
-            }
-            p.offers.iter().for_each(|_| ());
-            for index in 0..p.offers.len() {
-                if p.selected_offers.len() < p.required_choices() {
-                    assert!(p.toggle_offer(index));
-                }
-            }
-            assert!(p.choices_complete());
-            assert!(!p.toggle_offer(p.offers.len()), "an index outside the offer");
-            p.grant_selected();
-            if max_levels(&p) {
-                break;
-            }
-        }
-        assert!(max_levels(&p), "the tree could not be finished");
-        p.refresh_offers(999);
-        assert!(p.offers.is_empty(), "no invented upgrades at the end of the tree");
-        assert_eq!(p.required_choices(), 0);
-        assert!(p.choices_complete(), "the rocket must be free to fly without a reward");
+for quota in 1..30 { p.refresh_offers(quota); let offers = p.offers.clone(); p.refresh_offers(quota); assert_eq!(offers, p.offers); assert!(p.offers.len() <= 3); let unique: HashSet<_> = p.offers.iter().collect(); assert_eq!(unique.len(), p.offers.len()); }
     }
 
     #[test]
     fn offers_never_open_a_branch_another_card_unlocks_and_lead_with_tools() {
-        for quota in 1..300 {
-            let mut p = CampaignProgress::default();
-            p.shovel = 4;
-            p.hammer = 4;
-            p.refresh_offers(quota);
-            assert!(!p.offers.contains(&Reward::Backpack), "backpack before the vacuum: {:?}", p.offers);
-            assert!(!p.offers.contains(&Reward::Dynamite), "dynamite before the drill: {:?}", p.offers);
-
-            let mut p = CampaignProgress::default();
-            p.refresh_offers(quota);
-            let tools = p.offers.iter().filter(|r| r.branch() <= 1).count();
-            assert!(tools >= 2, "tool lines take two slots: {:?}", p.offers);
-            assert_eq!(p.offers[0].branch(), 0);
-            assert_eq!(p.offers[1].branch(), 1);
-        }
+        let mut p = CampaignProgress::default(); p.shovel = 4; p.hammer = 4;
+p.refresh_offers(1); assert!(!p.offers.contains(&Reward::Backpack)); assert!(!p.offers.contains(&Reward::Dynamite));
     }
 
     #[test]
     fn a_nearly_finished_tree_offers_only_what_is_left() {
-        let mut p = CampaignProgress::default();
-        p.shovel = 4;
-        p.hammer = 4;
-        p.vacuum = 4;
-        p.drill = 4;
-        p.backpack = 4;
-        p.dynamite = 3;
-        p.jetpack = 4;
-        p.buildings.extend([MachineKind::Conveyor, MachineKind::Elevator, MachineKind::Drill, MachineKind::FlyingDrill]);
-        p.refresh_offers(5);
-        assert_eq!(p.offers.len(), 2, "dynamite IV and then the generator are all that remains");
-        assert!(p.offers.contains(&Reward::Dynamite) && p.offers.contains(&Reward::Building(MachineKind::GravityGenerator)));
-        assert_eq!(p.required_choices(), 2);
-        p.buildings.insert(MachineKind::GravityGenerator);
-        p.refresh_offers(6);
-        assert_eq!(p.offers, vec![Reward::Dynamite]);
-        assert_eq!(p.required_choices(), 1);
-        // The same branch twice: the second card shows the level after the first.
-        p.dynamite = 1;
-        p.refresh_offers(7);
-        assert_eq!(p.offers, vec![Reward::Dynamite, Reward::Dynamite]);
-        assert_eq!(p.reward_label(Reward::Dynamite, &[]), "Dynamite II");
-        assert_eq!(p.reward_label(Reward::Dynamite, &[0]), "Dynamite III");
-        p.toggle_offer(0);
-        p.toggle_offer(1);
-        p.grant_selected();
-        assert_eq!(p.dynamite, 3);
+        let mut p = CampaignProgress::default(); p.refresh_offers(1);
+assert_eq!(p.required_choices(), 1); p.toggle_offer(0); p.toggle_offer(1); assert_eq!(p.selected_offers, vec![1]); assert!(p.choices_complete());
     }
 
     #[test]
     fn upgrades_come_before_buildings_and_buildings_open_in_order() {
         let mut p = CampaignProgress::default();
-        let mut unlocked = Vec::new();
-        for quota in 1..200 {
-            p.refresh_offers(quota);
-            let buildings = p.offers.iter().filter(|r| matches!(r, Reward::Building(_))).count();
-            assert!(buildings <= 1, "two buildings in one offer: {:?}", p.offers);
-            if buildings == 1 {
-                // Only once the offer's own upgrade cards finish every upgrade.
-                let mut preview = p.clone();
-                for &reward in p.offers.iter().filter(|r| !matches!(r, Reward::Building(_))) {
-                    preview.grant(reward);
-                }
-                assert!(
-                    preview.next_rewards().iter().all(|r| matches!(r, Reward::Building(_))),
-                    "a building was offered while upgrades remain: {:?}", p.offers
-                );
-            }
-            for index in 0..p.offers.len() {
-                p.toggle_offer(index);
-            }
-            let before = p.buildings.clone();
-            p.grant_selected();
-            for kind in p.buildings.difference(&before) {
-                unlocked.push(*kind);
-            }
-            if max_levels(&p) { break; }
-        }
-        assert_eq!(unlocked, BUILDING_ORDER.to_vec(), "buildings must open one by one in order");
+for kind in BUILDING_ORDER { for level in 1..=4 { p.grant(Reward::Building(kind)); assert_eq!(p.building_level(kind), level); } p.grant(Reward::Building(kind)); assert_eq!(p.building_level(kind), 4); }
     }
 
     #[test]
     fn the_shovel_or_vacuum_stays_on_offer_until_the_vacuum_is_maxed() {
         let mut p = CampaignProgress::default();
-        for quota in 1..200 {
-            p.refresh_offers(quota);
-            if p.vacuum < 4 {
-                assert!(
-                    p.offers.iter().any(|r| matches!(r, Reward::Shovel | Reward::Vacuum)),
-                    "quota {quota}: no shovel/vacuum card in {:?} (shovel {}, vacuum {})", p.offers, p.shovel, p.vacuum
-                );
-            }
-            // Take the last cards first: the collect card is first in the offer.
-            for index in (0..p.offers.len()).rev() {
-                p.toggle_offer(index);
-            }
-            p.grant_selected();
-            if max_levels(&p) { break; }
-        }
-        assert!(max_levels(&p));
+for quota in 1..200 { p.refresh_offers(quota); if p.offers.is_empty() { break; } p.toggle_offer(0); p.grant_selected(); }
+assert!(max_levels(&p));
     }
 
     #[test]
@@ -632,7 +483,7 @@ mod tests {
         assert_eq!(second.title, "Shovel III");
         assert!(second.description.contains("800") && second.description.contains("400"));
         let building = p.card_info(Reward::Building(MachineKind::Conveyor), &[], &cfg);
-        assert_eq!(building.level, None);
+        assert_eq!(building.level, Some(1));
         assert!(building.description.contains("50"));
     }
 

@@ -383,6 +383,9 @@ pub struct Game {
     reward_toggles_pending: Vec<usize>,
     reward_pickups_pending: Vec<u64>,
     pub rocket_menu_open: bool,
+    pub flashlight: bool,
+    pub reward_reveal: Vec<String>,
+    pub reward_reveal_started: std::time::Instant,
     /// Random meteor falls; advances with the simulation.
     pub meteors: MeteorSystem,
     weak_gravity_s: f32,
@@ -461,6 +464,7 @@ impl Game {
             reward_toggles_pending: Vec::new(),
             reward_pickups_pending: Vec::new(),
             rocket_menu_open: false,
+            flashlight: false, reward_reveal: Vec::new(), reward_reveal_started: std::time::Instant::now(),
             meteors: MeteorSystem::new(progression.meteors, METEOR_SEED),
             weak_gravity_s: 0.0,
             comet_direction: Vec3::ZERO,
@@ -923,6 +927,9 @@ impl Game {
         if !self.rocket_in_reach() {
             return false;
         }
+        self.reward_reveal = self.machines.campaign().parcels.iter().map(|p| p.label()).collect();
+        self.reward_reveal_started = std::time::Instant::now();
+        self.reward_pickups_pending.extend(self.machines.campaign().parcels.iter().map(|p| p.id));
         self.rocket_menu_open = true;
         self.primary_latched = false;
         self.secondary_latched = false;
@@ -1369,7 +1376,7 @@ impl Game {
         let build = matches!(self.tools.tool, Tool::Build(_));
         let dig_area = self.tools.dig_radius(self.target.as_ref()).is_some();
         SceneParams {
-            helmet_visible: self.graphics.player_model_visible && self.camera_override.is_none() && !self.scenario_camera_active(),
+            helmet_visible: self.graphics.player_model_visible && self.camera_override.is_none() && !self.scenario_camera_active(), flashlight: self.flashlight,
             sun_dir: sky.sun_dir,
             sun_intensity: 1.2,
             sun_visibility: self.sun_visibility(camera.position),

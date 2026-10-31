@@ -553,6 +553,7 @@ impl App {
             }
             // Demolition belongs to the build menu; with hand tools out F does nothing.
             KeyCode::KeyF if self.grabbed && self.game.tools.build_menu => self.game.press_remove(),
+            KeyCode::KeyF if self.grabbed => self.game.flashlight = !self.game.flashlight,
             KeyCode::F7 => self.game.player.noclip = !self.game.player.noclip,
             KeyCode::KeyG => self.game.tools.reset_rotation(),
             KeyCode::KeyP => self.game.paused = !self.game.paused,

@@ -32,7 +32,7 @@ pub const PAD_RADIUS_M: f32 = (DECK_HALF_BLOCKS as f32 + 0.5) * BLOCK_M;
 /// Position of the planet display's fixed projector in the rocket frame, metres.
 pub const PLANET_PROJECTOR_LOCAL: Vec3 = Vec3::new(4.0 * BLOCK_M, 0.0, 4.0 * BLOCK_M);
 /// Lift-off to touchdown, seconds.
-pub const FLIGHT_S: f32 = 60.0;
+pub const FLIGHT_S: f32 = 30.0;
 
 /// Radius of the circular material-collection zone, metres. A white ring on the deck marks it.
 const EXTRACTION_RADIUS_M: f32 = 2.25;
@@ -412,7 +412,7 @@ impl Rocket {
                     }
                 }
                 let quota_met = requirements.iter().all(|(material, required)| self.contents.get(material).copied().unwrap_or(0) >= *required);
-                let choices_needed = offers.len().min(2);
+                let choices_needed = offers.len().min(1);
                 let choices_done = selected_offers.len() >= choices_needed;
                 if quota_met && choices_done {
                     self.enter(RocketPhase::Closing, tick);

@@ -1539,7 +1539,11 @@ fn lighting(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
     let hemi = 0.55 + 0.45 * dot(n, up);
     let ambient = vec3f(0.24, 0.25, 0.27) * hemi * day + vec3f(0.02, 0.03, 0.05);
     let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
-    return sun_col * ndl * shadow + ambient * ao;
+    let delta = frame.cam_pos.xyz - p;
+    let distance_m = length(delta) * 0.1;
+    let cone = smoothstep(0.88, 0.97, dot(normalize(-delta), frame.cam_fwd.xyz));
+    let torch = frame.cam_fwd.w * cone * max(dot(n, normalize(delta)), 0.0) / (1.0 + distance_m * distance_m * 0.04);
+    return sun_col * ndl * shadow + ambient * ao + vec3f(2.5, 2.35, 2.0) * torch;
 }
 
 // Bayer-ordered screen samples, shared by primary rays and rasterized scene geometry.
