@@ -175,19 +175,11 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
             col = ghost_part(col, lo, ld, vec3f(-x*0.55, bottom+t, z*0.05), vec3f(x*0.55, bottom+t*1.12, z*0.25), scene_t, tint, 0.5);
             col = ghost_part(col, lo, ld, vec3f(-x*0.36, bottom+t, z*0.25), vec3f(x*0.36, bottom+t*1.12, z*0.45), scene_t, tint, 0.5);
             col = ghost_part(col, lo, ld, vec3f(-x*0.17, bottom+t, z*0.45), vec3f(x*0.17, bottom+t*1.12, z*0.65), scene_t, tint, 0.5);
-        } else if (kind == 2u || kind == 3u) {
-            // Housing, downward shaft and forward outlet. Hover rigs have four top thrusters.
+        } else if (kind == 2u) {
+            // Housing, downward shaft and forward outlet.
             col = ghost_part(col, lo, ld, -h, h, scene_t, tint, 0.14);
             col = ghost_part(col, lo, ld, vec3f(-x*0.25, bottom-b*0.75, -z*0.25), vec3f(x*0.25, bottom, z*0.25), scene_t, tint, 0.42);
             col = ghost_part(col, lo, ld, vec3f(-x*0.55, bottom+b*0.08, h.z), vec3f(x*0.55, bottom+b*0.38, h.z+b*0.32), scene_t, tint, 0.48);
-            if (kind == 3u) {
-                for (var ix = -1; ix <= 1; ix += 2) {
-                    for (var iz = -1; iz <= 1; iz += 2) {
-                        let c = vec3f(f32(ix)*x*0.65, h.y, f32(iz)*z*0.65);
-                        col = ghost_part(col, lo, ld, c-vec3f(x*0.25, 0.0, z*0.25), c+vec3f(x*0.25, b*0.12, z*0.25), scene_t, tint, 0.42);
-                    }
-                }
-            }
         } else if (kind == 4u) {
             // The vertical chain and head outlet distinguish the elevator from a solid column.
             let t = b * 0.1;
@@ -201,11 +193,6 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
                     col = ghost_part(col, lo, ld, vec3f(c.x-t, bottom, c.y-t), vec3f(c.x+t, h.y, c.y+t), scene_t, tint, 0.25);
                 }
             }
-        } else {
-            // Generator body, central stripe and top emitter.
-            col = ghost_part(col, lo, ld, -h, h, scene_t, tint, 0.14);
-            col = ghost_part(col, lo, ld, vec3f(-h.x-b*0.02, bottom+b*0.4, -h.z-b*0.02), vec3f(h.x+b*0.02, bottom+b*0.56, h.z+b*0.02), scene_t, tint, 0.4);
-            col = ghost_part(col, lo, ld, vec3f(-x*0.5, h.y, -z*0.5), vec3f(x*0.5, h.y+b*0.18, z*0.5), scene_t, tint, 0.45);
         }
           }
         }
