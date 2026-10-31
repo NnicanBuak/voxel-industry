@@ -498,8 +498,7 @@ fn tool_fill_gauge(ctx: &egui::Context, game: &Game, actions: &mut HudActions) {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some((fill, count)) = tool_fill {
-                        ui.vertical_centered(|ui| {
-                            ui.set_width(44.0);
+                        ui.allocate_ui_with_layout(egui::vec2(44.0, 0.0), egui::Layout::top_down(egui::Align::Center), |ui| {
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 140.0), egui::Sense::hover());
                             let p = ui.painter_at(rect);
                             p.rect_filled(rect, 4.0, Color32::from_rgb(20, 24, 32));
