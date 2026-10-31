@@ -498,8 +498,8 @@ fn tool_fill_gauge(ctx: &egui::Context, game: &Game, actions: &mut HudActions) {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some((fill, count)) = tool_fill {
-                        ui.set_width(44.0);
                         ui.vertical_centered(|ui| {
+                            ui.set_width(44.0);
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 140.0), egui::Sense::hover());
                             let p = ui.painter_at(rect);
                             p.rect_filled(rect, 4.0, Color32::from_rgb(20, 24, 32));
@@ -514,8 +514,10 @@ fn tool_fill_gauge(ctx: &egui::Context, game: &Game, actions: &mut HudActions) {
                     }
                     if game.tools.backpack_level() > 0 || !game.tools.backpack.is_empty() {
                         ui.vertical(|ui| {
+                            ui.set_min_width(190.0);
+                            ui.label(RichText::new("Alt + колесо: выбрать ресурс").color(Color32::LIGHT_GRAY));
                             if game.tools.backpack.is_empty() {
-                                ui.label(RichText::new("Backpack: empty").weak());
+                                ui.label("Рюкзак пуст");
                             }
                             for (&id, &amount) in &game.tools.backpack {
                                 let material = game.materials.get(id);
@@ -531,7 +533,7 @@ fn tool_fill_gauge(ctx: &egui::Context, game: &Game, actions: &mut HudActions) {
                                 painter.rect_filled(egui::Rect::from_min_size(track.min, egui::vec2(track.width() * fill, track.height())), 2.0, color);
                                 painter.text(rect.left_top() + egui::vec2(5.0, 2.0), Align2::LEFT_TOP, text,
                                     egui::FontId::proportional(13.0), if selected { Color32::from_rgb(255, 220, 110) } else { Color32::WHITE });
-                                if response.on_hover_text("Select resource to pour · Alt+wheel also works").clicked() {
+                                if response.on_hover_text("Выбрать ресурс · также можно использовать Alt + колесо").clicked() {
                                     actions.select_resource = Some(id);
                                 }
                             }
