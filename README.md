@@ -78,10 +78,10 @@ python scripts/build-web.py --serve
 ```
 
 Откройте `http://localhost:8080`. Нужны Python 3.11+, Rust и браузер с WebGPU.
-Результат — статические файлы в `dist/v0.1.0/web/`: их можно разместить на HTTPS-хостинге,
+Результат — статические файлы в `dist/v0.1.2/web/`: их можно разместить на HTTPS-хостинге,
 в том числе в подкаталоге. Открытие через `file://` не поддерживается.
-Каждая сборка также создаёт `dist/v0.1.0/voxel-industry-web.zip` и файл контрольной суммы
-`dist/v0.1.0/voxel-industry-web.zip.sha256`. В корне архива лежит `index.html`;
+Каждая сборка также создаёт `dist/v0.1.2/voxel-industry-web.zip` и файл контрольной суммы
+`dist/v0.1.2/voxel-industry-web.zip.sha256`. В корне архива лежит `index.html`;
 для размещения на хостинге достаточно распаковать архив. CI сохраняет архив
 с контрольной суммой и прикладывает их к релизам с тегом `v*`.
 `--debug` выбирает сборку для разработки, `--port 8081` меняет порт сервера.
@@ -113,7 +113,7 @@ Canvas автоматически заполняет размер встроен
 ### Сборка для распространения
 
 Все упаковщики берут версию из `workspace.package.version` в `Cargo.toml` и сохраняют
-результаты в `dist/vX.Y.Z/` (сейчас `dist/v0.1.0/`). Разные версии хранятся отдельно;
+результаты в `dist/vX.Y.Z/` (сейчас `dist/v0.1.2/`). Разные версии хранятся отдельно;
 повторная сборка одной версии обновляет её пакет соответствующей платформы.
 
 Одна команда собирает настольные платформы в `dist/vX.Y.Z/<платформа>/` (`windows-x64`, `linux-x64`,
@@ -157,10 +157,10 @@ DXC скачивается из
 На macOS нужны Xcode Command Line Tools (`xcode-select --install`), бинарник подписывается
 ad-hoc, без Apple notarization.
 
-Публикация релиза: тег `v*` в `main` (`git tag v0.1.0 && git push origin v0.1.0`) запускает
+Публикация релиза: тег `v*` в `main` (`git tag v0.1.2 && git push origin v0.1.2`) запускает
 workflow, и после успешной сборки архивы macOS и веба с контрольными суммами появляются
 на странице Releases репозитория. Windows/Linux нужно собрать локально и добавить командой
-`gh release upload v0.1.0 dist/v0.1.0/voxel-industry-windows-x64.zip dist/v0.1.0/voxel-industry-windows-x64.zip.sha256 dist/v0.1.0/voxel-industry-linux-x64.tar.gz dist/v0.1.0/voxel-industry-linux-x64.tar.gz.sha256`.
+`gh release upload v0.1.2 dist/v0.1.2/voxel-industry-windows-x64.zip dist/v0.1.2/voxel-industry-windows-x64.zip.sha256 dist/v0.1.2/voxel-industry-linux-x64.tar.gz dist/v0.1.2/voxel-industry-linux-x64.tar.gz.sha256`.
 Без тега macOS доступна как артефакт запуска Actions
 (`gh run download <id>`), они хранятся ограниченное время.
 
@@ -238,8 +238,8 @@ terrain without filling empty space. Captures can override density with `--fog-d
 | Alt + mouse wheel | choose the backpack resource to pour |
 | E at the rocket (within 3 m) | open the quota and upgrade-card menu; the cursor is freed and movement and tools are off, the simulation keeps running. Elsewhere E still turns the build ghost |
 | LMB / RMB | use tool (hammer / hand drill: break rock; shovel: LMB scoops one portion onto the blade, RMB pours it out, changing tool drops it; vacuum: hold LMB to pull loose matter from the nozzle towards the aim point into the backpack, releasing lets the remaining material finish flying into the backpack, RMB blows the selected resource out; dynamite: LMB throws a charge of the current level that blows after 2.5 s) |
-| ←/→, ↑/↓, Q/E | rotate the build ghost: yaw (←/→, Q/E), pitch (↑/↓) by 15° (5° with Alt); Alt+Q/E selects pitch; beside a building's grid every turn is 90° and lines up with it; R = yaw, G = reset |
-| Ctrl + wheel | elevator height, or roll of other build ghosts (wheel up tips them away from you) |
+| ←/→, Q/E, R | rotate the build ghost around local gravity by 15° (5° with Alt); G = reset |
+| Ctrl + wheel | adjust elevator height |
 | Build tools | LMB click: one block; hold LMB and drag: a row; RMB: cancel the row, or open/close the aimed belt wall |
 | M | test aid: ship 5 % of the moon's mass off-world without digging |
 | N | test aid: the rocket shuts its bays and launches now with whatever it holds |
@@ -256,8 +256,8 @@ The player starts on the launch deck beside a cargo rocket 6.8 m tall.
 The deck is built from ordinary orange building blocks on the rocket's grid: 17 blocks
 (8.5 m) across with cut corners, a girder under its rim and across its middle, and pillars
 down to the floor of a level crater 3 m below: a core under the rocket, a pier behind each
-flight of stairs, one in each corner and four between them. Player buildings join that grid,
-but the launch site's blocks cannot be removed or blasted. On the four bay sides a flight of
+flight of stairs, one in each corner and four between them. Buildings can be placed freely;
+the launch site's blocks cannot be removed or blasted. On the four bay sides a flight of
 stairs, three blocks wide with one-block (0.5 m) steps the player walks up, leads from the
 crater floor to the deck; a white ring marks the collection zone, from which the rocket pulls
 loose matter into its bays. The rocket is the only buyer: its four bays at the foot stay
@@ -274,10 +274,11 @@ Scenario runs (`--scenario`) have no launch site.
 Rock never disappears when mined: it turns into loose rubble of its own layer, which falls,
 slides and piles up. Deeper layers are denser, harder (slower to break) and worth more; the
 core is cheese. The hand drill stops at hardness 7, so iron-nickel and cheese need a drill rig.
-Buildings use a 0.5 m placement grid (an elevator is a column of blocks): block (a plain
+Buildings have dimensions set by type; most use a 0.5 m module, while the ground drill occupies
+1.8 × 2.6 × 2.7 m including its collision hull (width × height × depth). An elevator is a column of blocks: block (a plain
 orange block that does nothing; hold LMB and drag over the ground to lay a platform of up to
 16 × 16 blocks, drag upwards for a column), drill rig (bores a
-shaft of its footprint and lays the rubble out through its front face as a 15 cm layer onto
+shaft below its centre and lays the rubble out through its front face as a 15 cm layer onto
 the belt in front), conveyor (carries forward the loose matter resting on it, including a pile
 up to 0.5 m above its walls; always running), elevator (at least 3 blocks: the boot and every
 shaft block take rubble pressed against their sides, excavator-style buckets lift it, and the
@@ -287,8 +288,8 @@ walls, so they never mine or lift more than the belt in front carries away; when
 front is full or covered by another building, a rig stops completely and so does an elevator,
 until there is room again. A rig or elevator head facing an elevator is not blocked: it hands
 its output straight into that elevator's buckets. Belts move at 0.75 m/s and carry resting
-objects such as a burning dynamite stick along with the sand. All buildings are orange; belt
-and elevator shaft blocks are cages of eight edges (four posts, four top edges), and belts
+objects such as a burning dynamite stick along with the sand. Belt
+and elevator shaft blocks are orange cages of eight edges (four posts, four top edges), and belts
 keep opaque orange side walls.
 A belt bed is one world voxel (10 cm) thick, with no pedestal. Its smooth orange base and
 moving treads stay inside the building slot at every angle: the underside is flush with
@@ -304,16 +305,12 @@ however the belt is turned against the voxel lattice, and carry matter along the
 direction at any heading; a wall opens by itself where a belt or machine feeds in from
 that side, and RMB on a belt side opens or closes it by hand. Hold LMB and drag to build a row:
 belts turn to run the way you drag, an elevator dragged up gets that tall (3 blocks or more). Blocks stand along
-local gravity where aimed, freely on the ground or 3 m ahead in the air. Aiming at a building
-or into an empty cell against one of its faces joins that building's grid and rotation, even
-when the view ray misses the building itself. Terrain blocks this grid selection; away from
-adjacent cells placement stays free. Smooth boxes render full buildings; invisible world
-hulls provide their collisions and shadows, including those of belt beds.
-
-A row can start freely and join an existing grid during the drag: hold LMB, aim its end into
-an empty cell beside the existing blocks, then release. The whole row shifts and rotates to
-that grid, with its end attached to the aimed cell. The crosshair readout shows **Grid aligned**
-or **Free placement**; aiming away restores the original free start until the row is built.
+local gravity where aimed, freely on the ground or 3 m ahead in the air. Buildings do not
+snap to neighbouring buildings. A dragged row uses the selected building's dimensions for
+its spacing. Player construction permits only shallow ground contact at the base, up to 10% of
+the hull and at most 0.1 m³; terrain inside the body must be cleared first. The placement preview
+shows the obstruction before building. Invisible world hulls provide collisions and shadows; the ground drill uses an
+animated glTF model. Existing small drills in older saves retain their original hull and output.
 
 Grains fall straight along local gravity, not along the nearest of the 26 lattice directions:
 each step advances the dominant axis and steps sideways where the gravity line crosses a cell
@@ -369,7 +366,7 @@ stay procedural until needed. The default moon is 204.8 m across, with
 traversal use one voxel as one unit; physical settings in metres are converted at the boundary.
 Camera ray coefficients, LOD distances and Earth disk constants are prepared on the CPU.
 Voxel and building block sizes are engine constants in `vi_core::units`: all worlds use
-0.1 m world voxels and a separate 0.5 m building grid (5 voxels per block). World files
+0.1 m world voxels and a 0.5 m building module (5 voxels per block). World files
 choose the planet radius and build margin. An uploaded cube-map height field supplies the
 coarse silhouette everywhere; the shader requests visible detail through asynchronous GPU
 feedback. A sparse macro grid avoids a planet-sized table of fine regions. Detail generation

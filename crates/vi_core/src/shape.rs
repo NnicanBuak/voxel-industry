@@ -250,8 +250,26 @@ impl OrientedCapsule {
     pub fn separation_from_block(&self, min: IVec3, size: i32) -> Option<Vec3> {
         let lo = min.as_vec3();
         let hi = lo + Vec3::splat(size as f32);
+        self.separation_from_aabb(lo, hi)
+    }
+
+    /// Separation from an oriented building collider, in world voxel coordinates.
+    pub fn separation_from_box(&self, obstacle: &OrientedBox) -> Option<Vec3> {
+        let to_local = |v: Vec3| Vec3::new(v.dot(obstacle.axes[0]), v.dot(obstacle.axes[1]), v.dot(obstacle.axes[2]));
+        let local = Self {
+            center: to_local(self.center - obstacle.center),
+            axis: to_local(self.axis),
+            radius: self.radius,
+            half_segment: self.half_segment,
+        };
+        local.separation_from_aabb(-obstacle.half, obstacle.half).map(|v| {
+            obstacle.axes[0] * v.x + obstacle.axes[1] * v.y + obstacle.axes[2] * v.z
+        })
+    }
+
+    fn separation_from_aabb(&self, lo: Vec3, hi: Vec3) -> Option<Vec3> {
         if (self.center - (lo + hi) * 0.5).abs()
-            .cmpge(self.aabb_half() + Vec3::splat(size as f32 * 0.5)).any()
+            .cmpge(self.aabb_half() + (hi - lo) * 0.5).any()
         {
             return None;
         }
@@ -301,10 +319,16 @@ impl OrientedCapsule {
         }
         // If the segment itself crosses the block, separate their projected intervals.
         let delta = self.center - (lo + hi) * 0.5;
+        let half = (hi - lo) * 0.5;
         let mut correction = Vec3::splat(f32::INFINITY);
         for axis in [Vec3::X, Vec3::Y, Vec3::Z, self.axis] {
+            let box_radius = if half.x == half.y && half.y == half.z {
+                half.x * axis.abs().element_sum()
+            } else {
+                half.dot(axis.abs())
+            };
             let radius = self.radius + self.half_segment * self.axis.dot(axis).abs()
-                + size as f32 * 0.5 * axis.abs().element_sum();
+                + box_radius;
             let signed = delta.dot(axis);
             let candidate = axis * (radius - signed.abs()) * if signed >= 0.0 { 1.0 } else { -1.0 };
             if candidate.length_squared() < correction.length_squared() {
@@ -482,6 +506,28 @@ fn disk_polygon_separation(hull: &[Vec2], radius: f32) -> Option<Vec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capsule_separates_from_rotated_building_box() {
+        let rotation = glam::Quat::from_rotation_y(0.7);
+        let obstacle = OrientedBox {
+            center: Vec3::new(4.0, 2.0, -3.0),
+            axes: [rotation * Vec3::X, Vec3::Y, rotation * Vec3::Z],
+            half: Vec3::new(2.0, 1.0, 0.5),
+        };
+        let mut capsule = OrientedCapsule {
+            center: obstacle.center + obstacle.axes[2] * 0.7,
+            axis: Vec3::Y,
+            radius: 0.4,
+            half_segment: 0.8,
+        };
+        let correction = capsule.separation_from_box(&obstacle).expect("overlap");
+        assert!((correction.length() - 0.2).abs() < 1e-5);
+        capsule.center += correction * 1.001;
+        assert!(capsule.separation_from_box(&obstacle).is_none());
+        capsule.center = obstacle.center + obstacle.axes[0] * 5.0;
+        assert!(capsule.separation_from_box(&obstacle).is_none());
+    }
 
     fn upright(center: Vec3, half: Vec3) -> OrientedBox {
         OrientedBox {

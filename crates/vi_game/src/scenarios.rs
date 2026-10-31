@@ -256,6 +256,17 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
                 game.cataclysm.as_ref().unwrap().fragment_count(), game.cataclysm.as_ref().unwrap().cheese_voxels,
                 game.cataclysm.as_ref().unwrap().sand_voxels);
         }
+        "transport" => {
+            let start=ground_point(game,site)+up*m(0.7)-east*m(1.5);
+            row(game,MachineKind::Conveyor,start,rot,IVec3::Z,6)?;
+            let foot=block_from(start,rot,Vec3::Z,6.0);
+            let mut lift=Placement::new(MachineKind::Elevator,foot,rot);
+            lift.length_m=3.0;
+            let id=place(game,lift)?;
+            belts_from(game,id,4)?;
+            let focus=foot+up*m(1.3);
+            game.camera_override=Some(look_at(focus+east*m(4.0)-north*m(5.0)+up*m(2.0),focus,up));
+        }
         "visual" => {
             // A long row under grazing sunlight. The elevated view exposes the bed's sides,
             // moving treads and wall joins without hiding them behind the nearer wall.
@@ -403,7 +414,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             row(game, MachineKind::Conveyor, corner, rot, IVec3::X, 6)?;
             let end = block_from(corner, rot, Vec3::X, 6.0);
             let mid = (drill_at + end) * 0.5;
-            game.camera_override = Some(look_at(mid + up * m(3.0) - east * m(3.5) - north * m(1.5), mid, up));
+            game.camera_override = Some(look_at(mid + up * m(8.0) - east * m(9.0) - north * m(6.0), mid + up * m(1.5), up));
         }
         "pit" => {
             // Sandustry-style quarry: rubble at the bottom is lifted out by an elevator, then a

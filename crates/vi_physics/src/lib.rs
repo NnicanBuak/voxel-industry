@@ -45,9 +45,9 @@ impl Default for PlayerConfig {
             walk_speed: 2.2,
             sprint_multiplier: 1.8,
             jump_height: 1.4,
-            height: 1.8,
+            height: 2.0,
             radius: 0.35,
-            eye_height: 1.74,
+            eye_height: 1.94,
             crouch_height: 1.2,
             crouch_eye_height: 1.14,
             crouch_speed_multiplier: 0.45,
@@ -113,6 +113,7 @@ pub struct Player {
     jet_locked: bool,
     /// The jetpack burned this update.
     jetting: bool,
+    building_colliders: Vec<OrientedBox>,
 }
 
 /// Seconds the overload gauge takes to fall from full to zero.
@@ -180,7 +181,13 @@ impl Player {
             jet_heat: 0.0,
             jet_locked: false,
             jetting: false,
+            building_colliders: Vec::new(),
         }
+    }
+
+    /// Replace the nearby oriented building colliders used by movement and headroom checks.
+    pub fn set_building_colliders(&mut self, colliders: Vec<OrientedBox>) {
+        self.building_colliders = colliders;
     }
 
     /// External impulse expressed as a velocity change in metres per second.
@@ -678,6 +685,11 @@ impl Player {
                     }
                 }
             }
+            if correction_found.is_none() {
+                let capsule = self.collider_at(self.feet, up);
+                correction_found = self.building_colliders.iter()
+                    .find_map(|building| capsule.separation_from_box(building));
+            }
             let Some(correction) = correction_found else {
                 break;
             };
@@ -702,6 +714,10 @@ impl Player {
     }
 
     fn overlaps_height(&self, world: &World, feet: Vec3, up: Vec3, height_m: f32) -> bool {
+        let capsule = self.collider_with_height(feet, up, height_m);
+        if self.building_colliders.iter().any(|building| capsule.separation_from_box(building).is_some()) {
+            return true;
+        }
         for collider in [CollisionShape::Capsule(self.collider_with_height(feet, up, height_m))] {
             let bounds = collider.aabb_half();
             let center = collider.center();
@@ -743,6 +759,25 @@ mod tests {
     use super::*;
     use vi_world::test_util::{moon_world, small_world};
 
+    #[test]
+    fn building_box_blocks_and_supports_player_without_voxels() {
+        let world = small_world(32);
+        let feet = world.center() + Vec3::Y * 100.0;
+        let mut player = Player::new(feet, Vec3::Z, PlayerConfig::default());
+        let building = OrientedBox {
+            center: feet - Vec3::Y,
+            axes: [Vec3::X, Vec3::Y, Vec3::Z],
+            half: Vec3::new(10.0, 1.0, 10.0),
+        };
+        player.set_building_colliders(vec![building]);
+        assert!(!player.overlaps(&world, feet + Vec3::Y * 0.1, Vec3::Y));
+        assert!(player.overlaps(&world, feet - Vec3::Y * 0.2, Vec3::Y));
+        player.feet = feet - Vec3::Y * 0.2;
+        player.resolve(&world, Vec3::Y);
+        assert!(player.grounded);
+        assert!(!player.overlaps(&world, player.feet, Vec3::Y));
+    }
+
     fn stair_world() -> (World, Vec3) {
         let mut world = small_world(640);
         let rock = world.materials().require("anorthosite").unwrap();
@@ -770,6 +805,23 @@ mod tests {
         let before = player.velocity;
         player.apply_impulse_m_s(Vec3::Y * 5.0);
         assert_eq!(player.velocity, before);
+    }
+
+    #[test]
+    fn standing_player_is_two_metres_tall_and_cannot_stand_under_a_low_ceiling() {
+        let mut world = small_world(640);
+        let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 20.0)).floor();
+        let feet = base + Vec3::new(0.5, 0.0, 0.5);
+        let player = Player::new(feet, Vec3::Z, PlayerConfig::default());
+        let up = player.up(&world);
+        let capsule = player.collider_with_height(feet, up, player.config.height);
+        assert!(((capsule.half_segment + capsule.radius) * 2.0 - player.vox(2.0)).abs() < 1e-4);
+        let expected_eye = player.vox(1.94) + Vec3::Z.dot(up) * player.vox(player.config.eye_forward);
+        assert!(((player.eye(&world) - feet).dot(up) - expected_eye).abs() < 1e-3);
+        let ceiling = (feet + up * player.vox(1.9)).floor().as_ivec3();
+        world.set(ceiling, world.materials().require("anorthosite").unwrap());
+        assert!(player.overlaps_height(&world, feet, up, player.config.height));
+        assert!(!player.overlaps_height(&world, feet, up, player.config.crouch_height));
     }
 
     #[test]

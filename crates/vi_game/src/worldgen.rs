@@ -160,8 +160,8 @@ fn render_preview(config: WorldConfig, color: [f32; 3]) -> PreviewImage {
     }
 }
 
-/// Seed from the clock, for the dice button.
-fn random_seed() -> u32 {
+/// Seed from the clock, for new default worlds and the dice button.
+pub fn random_seed() -> u32 {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     vi_core::noise::hash3(glam::IVec3::new(nanos as i32, (nanos >> 32) as i32, 0x5eed), 0x9e37_79b9)
 }
@@ -195,6 +195,9 @@ fn log_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::
 }
 
 impl WorldGenPanel {
+    pub fn has_saved_settings(&self) -> bool {
+        self.files.user.is_file()
+    }
     /// Persist the world that actually reached the screen, including its generator settings.
     pub fn persist_generated(&mut self, game: &mut Game, saver: &mut crate::save::AutoSaver) -> Result<()> {
         saver.save_now(game).context("saving the generated moon")?;
@@ -616,7 +619,8 @@ impl WorldGenPanel {
             }
             if ui.button("Defaults").on_hover_text("Load world.ron (saved settings stay until you save again)").clicked() {
                 match self.files.load_defaults() {
-                    Ok(defaults) => {
+                    Ok(mut defaults) => {
+                        defaults.seed = random_seed();
                         self.draft = defaults;
                         self.changed_at = Some(Instant::now());
                     }

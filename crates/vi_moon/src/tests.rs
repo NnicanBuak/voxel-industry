@@ -161,7 +161,7 @@ fn tidally_locked_moon_keeps_earth_still_while_the_sun_crosses_the_sky() {
     let (earth0, sun0) = body.sky_directions();
     assert!((earth0 - Vec3::X).length() < 1e-6 && (sun0 - Vec3::Y).length() < 1e-6);
     for _ in 0..250 {
-        body.tick(1.0);
+        body.tick(1.0 / fast().time_scale);
     }
     let (earth, sun) = body.sky_directions();
     assert!((earth - earth0).length() < 1e-4, "Earth drifted to {earth:?}");

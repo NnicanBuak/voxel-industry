@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 use glam::{IVec3, Quat, Vec3};
 use vi_core::{MaterialId, AIR};
 use vi_machines::{
-    blast_energy_j, explode_energy, rotate_local, snap_right_angles, CampaignProgress, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, ProgressionConfig, RotateAxis, BLOCK_M,
+    blast_energy_j, explode_energy, basis_rotation, rotate_local, CampaignProgress, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, ProgressionConfig, RotateAxis, BLOCK_M,
     ELEVATOR_MIN_BLOCKS,
 };
 use vi_world::{RayHit, World};
 
 use crate::tool_model::{self, Basis};
-use crate::build::{aim_block, area_to, line_aligned_to, line_to, BuildPlan, LineStart};
+use crate::build::{aim_building, area_to, line_aligned_to, line_to, yaw_only, BuildPlan, LineStart};
 
 /// Hand drill power: cubic metres of hardness-1 rock per second.
 const HAND_DRILL_POWER_M3: f32 = 1.25;
@@ -220,7 +220,7 @@ pub struct Dynamite {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ToolInput {
     /// Oriented whole-block volume selected with F, independent of the selected tool.
-    pub remove: Option<vi_machines::Obb>,
+    pub remove: Option<u32>,
     pub primary: bool,
     pub secondary: bool,
     /// Primary went down since the last tick.
@@ -608,16 +608,14 @@ impl Toolbelt {
         self.tool = if self.tool_bar().contains(&candidate) { candidate } else { self.tool_bar().first().copied().unwrap_or(Tool::Empty) };
     }
 
-    /// Ctrl + wheel while building: elevator height in half-metre steps, otherwise a roll
-    /// about the Q/E axis. `tilt_sign` (+1/-1) makes wheel-up tip the block away from the player.
-    pub fn adjust_build(&mut self, delta: i32, fine: bool, tilt_sign: f32, on_grid: bool) {
+    /// Ctrl + wheel changes elevator height in half-metre steps.
+    pub fn adjust_build(&mut self, delta: i32) {
         match self.tool {
             Tool::Build(MachineKind::Elevator) => {
                 let d = delta as f32 * 0.5;
                 let lowest = ELEVATOR_MIN_BLOCKS as f32 * BLOCK_M;
                 self.elevator_height_m = (self.elevator_height_m + d).clamp(lowest, 32.0);
             }
-            Tool::Build(_) => self.rotate(RotateAxis::Roll, delta as f32 * tilt_sign, fine, on_grid),
             _ => {}
         }
     }
@@ -627,17 +625,12 @@ impl Toolbelt {
         self.backpack.values().copied().max().unwrap_or(0) as f32 / self.sizes.backpack.max(1) as f32
     }
 
-    /// Rotates the build ghost about one of its own axes by one step. Aimed at a building's
-    /// grid (`on_grid`), the step is a right angle from the nearest right-angle pose, so the
-    /// block keeps lining up with its neighbours.
+    /// Rotate around local gravity only; old saved pitch and roll are discarded.
     pub fn rotate(&mut self, axis: RotateAxis, direction: f32, fine: bool, on_grid: bool) {
-        if on_grid {
-            let turned = rotate_local(snap_right_angles(self.adjust), axis, direction * 90f32.to_radians());
-            self.adjust = snap_right_angles(turned);
-            return;
-        }
-        let step = if fine { ROTATE_FINE_STEP_DEG } else { ROTATE_STEP_DEG };
-        self.adjust = rotate_local(self.adjust, axis, direction * step.to_radians());
+        self.adjust = yaw_only(self.adjust);
+        if axis != RotateAxis::Yaw { return; }
+        let step = if on_grid { 90.0 } else if fine { ROTATE_FINE_STEP_DEG } else { ROTATE_STEP_DEG };
+        self.adjust = rotate_local(self.adjust, RotateAxis::Yaw, direction * step.to_radians());
     }
 
     /// Back to the gravity-aligned default orientation.
@@ -647,7 +640,7 @@ impl Toolbelt {
 
     /// Player rotation as (yaw, pitch, roll) degrees, for the HUD.
     pub fn adjust_degrees(&self) -> Vec3 {
-        let (yaw, pitch, roll) = self.adjust.to_euler(glam::EulerRot::YXZ);
+        let (yaw, pitch, roll) = yaw_only(self.adjust).to_euler(glam::EulerRot::YXZ);
         Vec3::new(yaw, pitch, roll) * (180.0 / std::f32::consts::PI)
     }
 
@@ -661,8 +654,22 @@ impl Toolbelt {
     /// This is a preview calculation: the original free anchor remains available on aim-away.
     pub fn build_plan(&self, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<BuildPlan> {
         let Tool::Build(kind) = self.tool else { return None };
-        let aim = aim_block(world, machines, hit, eye, look, self.adjust);
-        let line = match self.line_start.filter(|start| start.kind == kind) {
+        let mut aim = aim_building(world, kind, self.elevator_height_m, hit, eye, look, self.adjust);
+        if matches!(kind, MachineKind::Conveyor | MachineKind::Elevator) {
+            if let Some((origin, rotation, neighbour_origin)) = hit.and_then(|h| {
+                let (origin, rotation) = machines.snap_to_building(h.cell, h.point, h.normal)?;
+                let (neighbour_origin, _) = machines.aimed_block(h.cell, h.point, h.normal)?;
+                Some((origin, rotation, neighbour_origin))
+            }) {
+                let up = world.up_at(origin);
+                let forward = rotation * Vec3::Z;
+                if (rotation * Vec3::Y).dot(world.up_at(neighbour_origin)) > 0.9999 && (forward - up * forward.dot(up)).length_squared() > 1e-8 {
+                    let rotation = basis_rotation(up, forward) * yaw_only(self.adjust);
+                    aim = crate::build::BlockAim { origin, rotation, grid_aligned: true };
+                }
+            }
+        }
+        let line = match self.line_start.filter(|start| start.kind == kind && matches!(kind, MachineKind::Conveyor | MachineKind::Elevator)) {
             Some(start) if aim.grid_aligned => line_aligned_to(start, self.elevator_height_m, aim),
             Some(start) => area_to(start, self.elevator_height_m, eye, look).unwrap_or_else(|| line_to(start, self.elevator_height_m, eye, look)),
             None => LineSpec {
@@ -697,9 +704,21 @@ impl Toolbelt {
             }
             return;
         }
+        if !matches!(kind, MachineKind::Conveyor | MachineKind::Elevator) {
+            if !input.primary_pressed { return; }
+            let Some(spec) = self.build_line(world, machines, hit, eye, look) else { return };
+            let (built, refused) = machines.place_line_paid(world, &spec);
+            self.message = Some(if built.is_empty() {
+                match refused {
+                    Some(PlaceError::TooMuchTerrain) => "Cannot build here: too much terrain".to_string(),
+                    _ => format!("Cannot build here: {:?}", refused),
+                }
+            } else { format!("Built {}", kind.display_name()) });
+            return;
+        }
         if input.primary_pressed && self.line_start.is_none() {
-            let aim = aim_block(world, machines, hit, eye, look, self.adjust);
-            self.line_start = Some(LineStart { kind, origin: aim.origin, rotation: aim.rotation });
+            let Some(plan) = self.build_plan(world, machines, hit, eye, look) else { return };
+            self.line_start = Some(LineStart { kind, origin: plan.line.origin, rotation: plan.line.rotation });
         }
         if input.primary || self.line_start.is_none() {
             return;
@@ -710,6 +729,7 @@ impl Toolbelt {
         let why = |e: PlaceError| match e {
             PlaceError::OutOfWorld => "outside the build limit",
             PlaceError::Overlap => "overlaps a building",
+            PlaceError::TooMuchTerrain => "too much terrain",
             PlaceError::Locked => "building is locked: choose its unlock card at the rocket",
             PlaceError::InsufficientCredits => "not enough credits",
         };
@@ -742,12 +762,10 @@ impl Toolbelt {
         self.advance_pending();
         self.retry_loose(world);
         self.update_muzzle(world, hit.as_ref(), eye, look, input.anchor, !input.primary && (input.secondary || input.secondary_pressed));
-        if let Some(bounds) = input.remove {
+        if let Some(id) = input.remove {
             self.line_start = None;
-            match machines.remove_in_obb(world, bounds) {
-                0 => {}
-                1 => self.message = Some("Machine removed".into()),
-                n => self.message = Some(format!("Removed {n} machines")),
+            if machines.remove_by_id(world, id) {
+                self.message = Some("Machine removed".into());
             }
             return;
         }

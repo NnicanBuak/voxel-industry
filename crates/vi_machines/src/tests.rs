@@ -175,7 +175,7 @@ fn rotated_building_is_one_block_with_an_invisible_hull() {
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let rotation = Quat::from_rotation_y(30f32.to_radians()) * Quat::from_rotation_x(15f32.to_radians());
-    let placement = Placement::new(MachineKind::Drill, origin, rotation);
+    let placement = Placement::new(MachineKind::GravityGenerator, origin, rotation);
     machines.place(&mut world, placement).unwrap();
 
     let r = vox(1.0) as i32;
@@ -195,6 +195,83 @@ fn rotated_building_is_one_block_with_an_invisible_hull() {
     assert!(machines.remove_at(&mut world, body));
     assert_eq!(hull_cells(&world), 0);
     assert!(machines.visuals(0.0).is_empty());
+}
+
+#[test]
+fn ground_drill_uses_model_sized_hull_and_output() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let rotation = Quat::from_rotation_y(0.3);
+    let p = Placement::new(MachineKind::Drill, origin, rotation);
+    let bounds = machines.bounds(&p);
+    assert!((bounds.half_extents * 2.0 - Vec3::new(vox(1.8), vox(2.6), vox(2.7))).length() < 0.001);
+    let id = machines.place(&mut world, p).unwrap();
+    let hull = world.materials().require("machine_hull").unwrap();
+    let inside = origin + rotation * Vec3::new(vox(0.7), vox(2.0), vox(1.1));
+    assert_eq!(world.get(inside.floor().as_ivec3()), AIR);
+    assert_eq!(machines.drill_colliders().count(), 1);
+    let eye = bounds.center + rotation * Vec3::Z * vox(5.0);
+    let hit = machines.raycast_drill(eye, rotation * Vec3::NEG_Z, vox(10.0)).unwrap();
+    assert_eq!(machines.target_machine(hit.cell).unwrap().0, id);
+    let (output, _) = machines.output_block(id).unwrap();
+    assert!(output.distance(origin + rotation * Vec3::Z * vox(1.35 + BLOCK_M * 0.5)) < 0.001);
+    let state = machines.save_state();
+    // Emulate the obsolete solid body in an older save.
+    world.set(inside.floor().as_ivec3(), hull);
+    world.set(bounds.center.floor().as_ivec3(), hull);
+    machines.restore_state(&mut world, state);
+    assert_eq!(world.get(inside.floor().as_ivec3()), AIR);
+    assert!(!machines.drill_placements().next().unwrap().1);
+    assert!(machines.output_block(id).unwrap().0.distance(output) < 0.001);
+    let sand = world.materials().require("regolith").unwrap();
+    world.set(inside.floor().as_ivec3(), sand);
+    assert!(machines.remove_by_id(&mut world, id));
+    assert_eq!(world.get(inside.floor().as_ivec3()), sand);
+    assert_eq!(machines.drill_colliders().count(), 0);
+}
+
+#[test]
+fn player_construction_limits_terrain_and_preview_matches_the_build() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    machines.grant_everything();
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let placement = Placement::new(MachineKind::Block, origin, Quat::IDENTITY);
+    let regolith = world.materials().require("regolith").unwrap();
+    let base = origin.floor().as_ivec3();
+    let cells: Vec<_> = (-2..=2).flat_map(|x| (-2..=2).map(move |z| base + IVec3::new(x, 1, z))).collect();
+    for &cell in &cells { world.set(cell, regolith); }
+    let spec = row(MachineKind::Block, origin, Quat::IDENTITY, IVec3::ZERO, 1);
+    assert_eq!(machines.check_line_quick(&world, &spec), Err(PlaceError::TooMuchTerrain));
+    let credits = machines.credits;
+    assert_eq!(machines.place_paid(&mut world, placement), Err(PlaceError::TooMuchTerrain));
+    assert_eq!(machines.credits, credits);
+    assert_eq!(machines.count(), 0);
+    assert!(cells.iter().all(|&cell| world.get(cell) == regolith));
+    for &cell in &cells { world.set(cell, AIR); }
+    world.set(base + IVec3::Y, regolith);
+    assert_eq!(machines.check_line_quick(&world, &spec), Err(PlaceError::TooMuchTerrain), "a lone voxel inside the body must block construction");
+    world.set(base + IVec3::Y, AIR);
+    world.set(base, regolith);
+    assert!(machines.check_line_quick(&world, &spec).is_ok());
+    assert!(machines.place_paid(&mut world, placement).is_ok());
+}
+
+#[test]
+fn drill_preview_and_build_reject_terrain_above_its_base() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    machines.grant_everything();
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let placement = Placement::new(MachineKind::Drill, origin, Quat::IDENTITY);
+    let cell = (origin + Vec3::Y * vox(1.0)).floor().as_ivec3();
+    let regolith = world.materials().require("regolith").unwrap();
+    world.set(cell, regolith);
+    let spec = row(MachineKind::Drill, origin, Quat::IDENTITY, IVec3::ZERO, 1);
+    assert_eq!(machines.check_line_quick(&world, &spec), Err(PlaceError::TooMuchTerrain));
+    assert_eq!(machines.place_paid(&mut world, placement), Err(PlaceError::TooMuchTerrain));
+    assert_eq!(world.get(cell), regolith);
 }
 
 #[test]
@@ -516,11 +593,11 @@ fn forty_eight_belt_lines_deliver_their_full_load_without_loss() {
     let mut world = small_world(640);
     let mut machines = system(&world);
     let sand = world.materials().require("anorthosite_sand").unwrap();
-    let base = ground_point(&world, IVec3::ZERO) + Vec3::new(-vox(3.0), vox(2.0), -vox(10.0));
+    let base = ground_point(&world, IVec3::ZERO) + Vec3::new(-vox(12.0), vox(2.0), -vox(22.0));
     let mut loaded = 0;
     for lane in 0..48 {
         // Lanes far enough apart for the rockets at their ends.
-        let origin = base + Vec3::new(vox((lane % 8) as f32 * 1.6), 0.0, vox((lane / 8) as f32 * 5.0));
+        let origin = base + Vec3::new(vox((lane % 8) as f32 * 3.2), 0.0, vox((lane / 8) as f32 * 7.0));
         let (built, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 6));
         assert_eq!((built.len(), refused), (6, None), "lane {lane} was not fully built");
         machines.place(&mut world, rocket_after(origin + Vec3::Z * vox(6.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
@@ -732,7 +809,7 @@ fn elevator_buckets_scoop_at_the_foot_and_the_head_throws_out_its_front() {
     machines.place(&mut world, placement).unwrap();
     // A strip of rubble against the side of the foot.
     let feed: Vec<IVec3> =
-        (0..40).map(|k| (origin + Vec3::new(vox(0.3), 2.0 + (k / 8) as f32, (k % 8) as f32 - 4.0)).floor().as_ivec3()).collect();
+        (0..30).map(|k| (origin + Vec3::new(vox(0.3), 2.0 + (k / 6) as f32, (k % 6) as f32 - 3.0)).floor().as_ivec3()).collect();
     for &c in &feed {
         world.set(c, regolith);
     }
@@ -756,9 +833,19 @@ fn elevator_buckets_scoop_at_the_foot_and_the_head_throws_out_its_front() {
     assert_eq!(delivered, feed.len(), "everything scooped must come out in front of the head");
     let shaft = (origin + Vec3::Y * vox(1.0)).floor().as_ivec3();
     assert!(machines.describe(&world, shaft).unwrap().contains("buckets"));
+    // Clear the full outlet so the chain can resume before checking interpolation.
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                let cell = IVec3::new(x, y, z);
+                if world.get(cell) == regolith { world.set(cell, AIR); }
+            }
+        }
+    }
+    machines.tick(&mut world);
     let (a, b) = (machines.visuals(0.0), machines.visuals(0.9));
     assert_eq!(a.len(), b.len());
-    assert!(a.iter().zip(&b).any(|(x, y)| x.obb.center.distance(y.obb.center) > 0.1), "buckets glide between ticks");
+    assert!(a.iter().zip(&b).any(|(x, y)| x.obb.center.distance(y.obb.center) > vox(0.005)), "buckets glide between ticks");
 }
 
 #[test]

@@ -516,7 +516,7 @@ mod tests {
         let mut world = small_world(640);
         let sand = world.materials().require("anorthosite_sand").unwrap();
         let mut machines = MachineSystem::new(world.materials()).unwrap();
-        let base = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 100.0);
+        let base = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0);
         let rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
         machines.place(&mut world, Placement::new(MachineKind::Drill, base, rotation)).unwrap();
         let unrelated = (base + Vec3::new(500.0, -40.0, 0.0)).floor().as_ivec3();

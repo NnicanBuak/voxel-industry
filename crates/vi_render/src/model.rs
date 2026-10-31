@@ -34,12 +34,14 @@ pub(crate) struct Skin {
     pub joints: Vec<usize>,
     pub inverse_bind: Vec<Mat4>,
 }
+#[derive(Clone)]
 pub(crate) struct Track {
     pub node: usize,
     pub property: Property,
     pub interpolation: Interpolation,
     pub times: Vec<f32>,
     pub values: Vec<Vec4>,
+    loop_duration: Option<f32>,
 }
 pub struct AnimationClip {
     pub name: String,
@@ -383,6 +385,7 @@ impl ModelAsset {
                     interpolation,
                     times,
                     values,
+                    loop_duration: None,
                 });
             }
             animations.push(AnimationClip {
@@ -441,6 +444,39 @@ impl ModelAsset {
         self.animations.iter().position(|a| a.name == name)
     }
 
+    /// Limit the rendered scene to named root nodes while retaining the shared node hierarchy.
+    pub fn select_roots(&mut self, names: &[&str]) -> Result<()> {
+        let mut roots = Vec::with_capacity(names.len());
+        for name in names {
+            let index = self.document.nodes().find(|node| node.name() == Some(*name))
+                .with_context(|| format!("model node '{name}' not found"))?.index();
+            ensure!(self.roots.contains(&index), "model node '{name}' is not a scene root");
+            roots.push(index);
+        }
+        self.roots = roots;
+        Ok(())
+    }
+
+    /// Combine independent clips into one, retaining the loop period of each source clip.
+    pub fn combine_animations(&mut self, name: &str) -> Result<usize> {
+        let mut tracks = Vec::new();
+        let mut duration = 0.0_f32;
+        for clip in &self.animations {
+            duration = duration.max(clip.duration);
+            for track in &clip.tracks {
+                ensure!(!tracks.iter().any(|other: &Track| other.node == track.node && other.property == track.property),
+                    "animation clips contain conflicting tracks");
+                let mut track = track.clone();
+                track.loop_duration = (clip.duration > 0.0).then_some(clip.duration);
+                tracks.push(track);
+            }
+        }
+        ensure!(!tracks.is_empty(), "model has no animation tracks");
+        let index = self.animations.len();
+        self.animations.push(AnimationClip { name: name.to_owned(), duration, tracks });
+        Ok(index)
+    }
+
     pub fn pose(&self, animation: Option<usize>, time: f32, looping: bool) -> Vec<Mat4> {
         let mut local: Vec<_> = self.nodes.iter().map(|n| n.matrix).collect();
         if let Some(clip) = animation.and_then(|i| self.animations.get(i)) {
@@ -457,7 +493,8 @@ impl ModelAsset {
                 .map(|n| (n.translation, n.rotation, n.scale, false))
                 .collect();
             for track in &clip.tracks {
-                let v = track.sample(time);
+                let sample_time = track.loop_duration.map_or(time, |duration| time.rem_euclid(duration));
+                let v = track.sample(sample_time);
                 let (t, r, s, changed) = &mut trs[track.node];
                 match track.property {
                     Property::Translation => *t = v.truncate(),
@@ -574,6 +611,41 @@ mod tests {
     const FIXTURE: &[u8] = include_bytes!("../../../assets/models/animated_cube.gltf");
 
     #[test]
+    fn drill_and_platform_use_their_embedded_pbr_maps() {
+        let asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb")).unwrap();
+        let drill = asset.document.materials().find(|m| m.name() == Some("M_Drill")).unwrap();
+        let platform = asset.document.materials().find(|m| m.name() == Some("M_Platform")).unwrap();
+        for material in [&drill, &platform] {
+            let pbr = material.pbr_metallic_roughness();
+            assert!(pbr.base_color_texture().is_some());
+            assert!(pbr.metallic_roughness_texture().is_some());
+            assert!(pbr.roughness_factor() > 0.0);
+        }
+        assert!(drill.pbr_metallic_roughness().metallic_factor() > 0.0);
+        assert!(drill.emissive_texture().is_some());
+        assert!(drill.emissive_factor().iter().all(|&factor| factor > 0.0));
+        assert_eq!(platform.pbr_metallic_roughness().metallic_factor(), 0.0);
+    }
+
+    #[test]
+    fn drill_clips_play_together_and_repeat() {
+        let mut asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb")).unwrap();
+        assert_eq!(asset.animations.len(), 5);
+        let combined = asset.combine_animations("drill_loop").unwrap();
+        let first = asset.pose(Some(combined), 0.1, true);
+        let later = asset.pose(Some(combined), 0.2, true);
+        let repeated = asset.pose(Some(combined), asset.animations[combined].duration + 0.1, true);
+        assert!(first.iter().zip(&later).filter(|(a, b)| !a.abs_diff_eq(**b, 1e-4)).count() >= 2);
+        assert!(first.iter().zip(&repeated).all(|(a, b)| a.abs_diff_eq(*b, 1e-4)));
+        let mut body = ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb")).unwrap();
+        body.select_roots(&["Drill_Top", "Drill_Own", "Drill_Middle", "Drill_Platform"]).unwrap();
+        asset.select_roots(&["Drill_Segment"]).unwrap();
+        let (lo, hi) = asset.bounds().unwrap();
+        assert!(hi.y - lo.y < 0.4 && hi.y - lo.y > 0.3);
+        assert!(asset.select_roots(&["Drill_Down"]).is_err());
+    }
+
+    #[test]
     fn json_and_glb_preserve_geometry_textures_and_named_animation() {
         for bytes in [
             FIXTURE,
@@ -606,6 +678,7 @@ mod tests {
             interpolation: Interpolation::Step,
             times: vec![0.0, 2.0],
             values: vec![Vec4::ZERO, Vec4::ONE],
+            loop_duration: None,
         };
         assert_eq!(t.sample(1.9), Vec4::ZERO);
         assert_eq!(t.sample(2.0), Vec4::ONE);

@@ -211,6 +211,32 @@ mod input_tests {
     }
 
     #[test]
+    fn ground_drill_renders_animated_body_segment_and_tip() {
+        let mut game = flying_game();
+        let placement = vi_machines::Placement::new(vi_machines::MachineKind::Drill, game.world.center(), glam::Quat::IDENTITY);
+        game.machines.place(&mut game.world, placement).unwrap();
+        let models = game.model_instances();
+        assert_eq!(models.len(), 3);
+        assert!(models.iter().all(|model| model.looping && model.animation.is_some()));
+        let expected_scale = vi_machines::DRILL_MODEL_SCALE * vi_core::units::VOXELS_PER_METRE;
+        assert!(models.iter().all(|model| (model.transform.x_axis.truncate().length() - expected_scale).abs() < 1e-4));
+        assert!(game.machines.visuals_with_drill_models(0.0).is_empty());
+    }
+
+    #[test]
+    fn drill_preview_is_invalid_when_terrain_is_inside_the_body() {
+        let mut game = flying_game();
+        game.tools.tool = Tool::Build(vi_machines::MachineKind::Drill);
+        let point = game.world.center() + Vec3::Y * (game.world.generator().surface_radius(Vec3::Y) + 10.0);
+        game.target = Some(RayHit { cell: point.floor().as_ivec3(), normal: glam::IVec3::Y, point, distance: 10.0, material: vi_core::AIR });
+        assert!(game.preview().unwrap().valid);
+        let cell = (point + Vec3::Y * vi_core::units::VOXELS_PER_METRE).floor().as_ivec3();
+        let ground = game.materials.require("regolith").unwrap();
+        game.world.set(cell, ground);
+        assert!(!game.preview().unwrap().valid);
+    }
+
+    #[test]
     fn a_new_press_does_not_move_through_the_preceding_stall() {
         for frame_dt in [0.025, 0.05, 0.1, 0.5] {
             let mut game = flying_game();
@@ -355,6 +381,10 @@ pub struct Game {
     pub showcase: Vec<(Basis, HeldTool)>,
     /// Imported polygon models. Their independent animation clocks advance with game time.
     pub imported_models: Vec<vi_render::ModelInstance>,
+    transport_models: crate::transport_model::TransportModels,
+    drill_model: Arc<vi_render::ModelAsset>,
+    drill_segment_model: Arc<vi_render::ModelAsset>,
+    drill_down_model: Arc<vi_render::ModelAsset>,
     /// Seconds since start.
     pub time: f32,
     /// Simulation ticks executed since start; the HUD derives TPS from its growth.
@@ -367,9 +397,9 @@ pub struct Game {
     primary_latched: bool,
     secondary_latched: bool,
     /// Released selection, retained until a simulation tick accepts it.
-    remove_latched: Option<vi_machines::Obb>,
+    remove_latched: Option<u32>,
     /// Whole blocks on the grid captured when F was pressed.
-    remove_zone: Option<crate::build::RemoveZone>,
+    remove_zone: Option<(u32, vi_machines::Obb, f32)>,
     worker: Option<SimWorker>,
     background_active: Vec<u32>,
     /// Grains in flight in the simulated world, as of the last finished worker tick.
@@ -446,6 +476,25 @@ impl Game {
             cataclysm: None,
             showcase: Vec::new(),
             imported_models: Vec::new(),
+            transport_models: crate::transport_model::TransportModels::new()?,
+            drill_model: {
+                let mut model = vi_render::ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb"))?;
+                model.combine_animations("drill_loop")?;
+                model.select_roots(&["Drill_Top", "Drill_Own", "Drill_Middle", "Drill_Platform"])?;
+                Arc::new(model)
+            },
+            drill_segment_model: {
+                let mut model = vi_render::ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb"))?;
+                model.combine_animations("drill_loop")?;
+                model.select_roots(&["Drill_Segment"])?;
+                Arc::new(model)
+            },
+            drill_down_model: {
+                let mut model = vi_render::ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb"))?;
+                model.combine_animations("drill_loop")?;
+                model.select_roots(&["Drill_Down"])?;
+                Arc::new(model)
+            },
             time: 0.0,
             tick_count: 0,
             physics_acc: 0.0,
@@ -476,7 +525,44 @@ impl Game {
     pub fn model_instances(&self) -> Vec<vi_render::ModelInstance> {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &self.cataclysm { return scene.models(); }
-        self.imported_models.iter().cloned().map(|mut m| { m.time += self.time; m }).collect()
+        let mut models: Vec<_> = self.imported_models.iter().cloned().map(|mut m| { m.time += self.time; m }).collect();
+        models.extend(self.transport_models.instances(self.machines.transport_placements()));
+        // The source model is in metres and is off-centre in X/Z.
+        for (p, legacy, depth, model_scale) in self.machines.drill_placements() {
+            let scale = if legacy { vi_machines::BLOCK_M / 5.014_142 } else { model_scale };
+            let model_offset = Vec3::new(0.359_363, -0.000_8, 0.333_954) * scale;
+            let voxels_per_metre = vi_core::units::VOXELS_PER_METRE;
+            models.push(vi_render::ModelInstance {
+                asset: self.drill_model.clone(),
+                transform: glam::Mat4::from_scale_rotation_translation(
+                    Vec3::splat(scale * voxels_per_metre), p.rotation,
+                    p.origin + p.rotation * model_offset * voxels_per_metre,
+                ),
+                animation: self.drill_model.animation_index("drill_loop"),
+                time: self.time,
+                looping: true,
+            });
+            let position = p.origin + p.rotation * model_offset * voxels_per_metre;
+            let instance = |asset: &Arc<vi_render::ModelAsset>, offset_m: f32| vi_render::ModelInstance {
+                asset: asset.clone(),
+                transform: glam::Mat4::from_scale_rotation_translation(
+                    Vec3::splat(scale * voxels_per_metre), p.rotation,
+                    position - p.rotation * Vec3::Y * (offset_m * voxels_per_metre),
+                ),
+                animation: asset.animation_index("drill_loop"),
+                time: self.time,
+                looping: true,
+            };
+            let depth = if legacy { 0.0 } else { depth };
+            models.push(instance(&self.drill_down_model, depth));
+            // The central shaft ends slightly inside the helical rim; overlap it at each seam.
+            let pitch_m = 0.33 * scale;
+            let segments = (depth / pitch_m).ceil() as usize;
+            for i in 0..=segments {
+                models.push(instance(&self.drill_segment_model, i as f32 * pitch_m));
+            }
+        }
+        models
     }
 
     /// Cinematic lighting affects this scene, without changing saved graphics preferences.
@@ -510,36 +596,17 @@ impl Game {
         self.secondary_latched = true;
     }
 
-    /// F went down: capture the aimed block's grid and select that entire block.
+    /// Start removing the building under the crosshair.
     pub fn press_remove(&mut self) {
-        self.remove_zone = self.structure_hit().map(|hit| {
-            crate::build::RemoveZone::start(&self.world, &self.machines, &hit, self.camera().forward)
-        });
+        self.remove_zone = self.structure_hit().and_then(|hit| self.machines.target_machine(hit.cell))
+            .map(|(id, bounds)| (id, bounds, 0.0));
     }
 
-    /// F went up: every building touching the zone is queued for removal.
-    pub fn release_remove(&mut self) {
-        if let Some(zone) = self.remove_zone.take() {
-            self.remove_latched = Some(zone.bounds());
-        }
-    }
+    pub fn release_remove(&mut self) { self.remove_zone = None; }
+    pub fn cancel_remove(&mut self) { self.remove_zone = None; }
 
-    /// Abandons a zone in progress (focus lost, cursor released).
-    pub fn cancel_remove(&mut self) {
-        self.remove_zone = None;
-    }
-
-    /// Sign for Ctrl + wheel roll so that wheel-up tips the block's top away from the player.
-    /// Falls back to +1 when the roll axis points along the view and the tilt is sideways.
-    pub fn tilt_sign(&self) -> f32 {
-        let Some(plan) = self.build_plan() else { return 1.0 };
-        let rotation = plan.line.rotation;
-        let up = self.player.up(&self.world);
-        let view = self.player.view_dir(&self.world);
-        let away = (view - up * view.dot(up)).normalize_or_zero();
-        let tilt = (rotation * Vec3::Z).cross(rotation * Vec3::Y);
-        let along = tilt.dot(away);
-        if along.abs() < 0.2 { 1.0 } else { along.signum() }
+    pub fn removal_progress(&self) -> Option<f32> {
+        self.remove_zone.map(|(_, _, elapsed)| (elapsed / 1.0).clamp(0.0, 1.0))
     }
 
     /// Advances physics and simulation by a frame of `dt` seconds.
@@ -555,10 +622,22 @@ impl Game {
         self.poll_simulation()?;
         self.player.jetpack = self.jetpack();
         let dt = dt.min(0.1);
+        if let Some((id, bounds, elapsed)) = self.remove_zone {
+            let aimed = self.structure_hit().and_then(|hit| self.machines.target_machine(hit.cell)).map(|(id, _)| id);
+            if aimed != Some(id) {
+                self.remove_zone = None;
+            } else if elapsed + dt >= 1.0 {
+                self.remove_latched = Some(id);
+                self.remove_zone = None;
+            } else {
+                self.remove_zone = Some((id, bounds, elapsed + dt));
+            }
+        }
+
         if !self.player.noclip {
             let pad = Vec3::splat(vi_core::units::VOXELS_PER_METRE * 0.7);
             let top = self.player.feet
-                + self.player.up(&self.world) * (1.8 * vi_core::units::VOXELS_PER_METRE);
+                + self.player.up(&self.world) * (self.player.config.height * vi_core::units::VOXELS_PER_METRE);
             let sweep = self.player.velocity * dt;
             self.world.prepare_region(
                 self.player.feet.min(top).min(self.player.feet + sweep) - pad,
@@ -575,6 +654,11 @@ impl Game {
             .map(|phase| tool_model::swing_pose(self.tools.tool, phase)).unwrap_or_default();
         self.hand_swing = self.hand_swing.approach(target, dt);
 
+        self.player.set_building_colliders(self.machines.drill_colliders().map(|bounds| vi_core::shape::OrientedBox {
+            center: bounds.center,
+            axes: [bounds.rotation * Vec3::X, bounds.rotation * Vec3::Y, bounds.rotation * Vec3::Z],
+            half: bounds.half_extents,
+        }).collect());
         let physics_dt = 1.0 / PHYSICS_HZ;
         self.physics_acc += dt;
         let mut movement = input.movement;
@@ -974,8 +1058,8 @@ impl Game {
         } else {
             raycast(&self.world, camera.position, camera.forward, REACH_M * vi_core::units::VOXELS_PER_METRE)
         };
-        if let (Some(zone), Some(hit)) = (&mut self.remove_zone, self.target) {
-            zone.update(&hit);
+        if let Some(hit) = self.machines.raycast_drill(camera.position, camera.forward, REACH_M * vi_core::units::VOXELS_PER_METRE) {
+            if self.target.is_none_or(|terrain| hit.distance < terrain.distance) { self.target = Some(hit); }
         }
     }
 
@@ -987,13 +1071,18 @@ impl Game {
         let materials = &self.materials;
         // Built only once the ray meets loose matter; a frame holds up to tens of thousands of flights.
         let mut moving: Option<std::collections::HashSet<glam::IVec3>> = None;
-        raycast_where(&self.world, camera.position, camera.forward, REACH_M * vi_core::units::VOXELS_PER_METRE, |cell, m| {
+        let terrain = raycast_where(&self.world, camera.position, camera.forward, REACH_M * vi_core::units::VOXELS_PER_METRE, |cell, m| {
             if !materials.is_granular(m) {
                 return true;
             }
             let moving = moving.get_or_insert_with(|| self.world.flights().iter().map(|f| f.destination()).collect());
             !moving.contains(&cell)
-        })
+        });
+        let drill = self.machines.raycast_drill(camera.position, camera.forward, REACH_M * vi_core::units::VOXELS_PER_METRE);
+        match (terrain, drill) {
+            (Some(a), Some(b)) => Some(if a.distance <= b.distance { a } else { b }),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Fraction of the current simulation tick that has elapsed, for animating moves between
@@ -1036,8 +1125,7 @@ impl Game {
 
     /// Placement ghost for the current build tool.
     pub fn preview(&self) -> Option<PreviewBox> {
-        if let Some(zone) = self.remove_zone {
-            let bounds = zone.bounds();
+        if let Some((_, bounds, _)) = self.remove_zone {
             return Some(PreviewBox {
                 center: bounds.center,
                 half_extents: bounds.half_extents,
@@ -1071,7 +1159,7 @@ impl Game {
             parts,
             valid: self.machines.check_line_quick(&self.world, &spec).is_ok(),
             kind: match spec.kind {
-                vi_machines::MachineKind::Block | vi_machines::MachineKind::Rocket => PreviewKind::Block,
+                vi_machines::MachineKind::Block | vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Container => PreviewKind::Block,
                 vi_machines::MachineKind::Conveyor => PreviewKind::Conveyor,
                 vi_machines::MachineKind::Drill => PreviewKind::Drill,
                 vi_machines::MachineKind::FlyingDrill => PreviewKind::HoverDrill,
@@ -1129,7 +1217,7 @@ impl Game {
         if let Some(scene) = &self.cataclysm { return scene.sand_instances(); }
         let mut objects: Vec<ObjectInstance> = self
             .machines
-            .visuals(self.tick_alpha())
+            .visuals_with_drill_models(self.tick_alpha())
             .into_iter()
             .map(|v| ObjectInstance {
                 center: v.obb.center.to_array(),

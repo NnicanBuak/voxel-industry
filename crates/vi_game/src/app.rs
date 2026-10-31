@@ -521,19 +521,13 @@ impl App {
             return;
         }
         let fine = self.keys.alt_pressed();
-        // Q/E: yaw about the gravity axis; Alt + Q/E: pitch about the right axis. Alt + arrows
-        // also select the fine step.
-        let mut fine = fine;
+        // Rotation is always about local gravity; Alt selects the fine step.
         let rotation = match code {
             KeyCode::ArrowLeft => Some((RotateAxis::Yaw, 1.0)),
             KeyCode::ArrowRight | KeyCode::KeyR => Some((RotateAxis::Yaw, -1.0)),
-            KeyCode::ArrowUp => Some((RotateAxis::Pitch, -1.0)),
-            KeyCode::ArrowDown => Some((RotateAxis::Pitch, 1.0)),
             KeyCode::KeyQ | KeyCode::KeyE => {
                 let sign = if code == KeyCode::KeyQ { -1.0 } else { 1.0 };
-                let axis = if fine { RotateAxis::Pitch } else { RotateAxis::Yaw };
-                fine = false;
-                Some((axis, sign))
+                Some((RotateAxis::Yaw, sign))
             }
             _ => None,
         };
@@ -609,7 +603,7 @@ impl App {
     }
 
     /// Wheel up selects the previous tool, Alt + wheel selects cargo to pour, and Ctrl + wheel
-    /// tunes the build ghost instead (elevator height or roll).
+    /// adjusts elevator height.
     fn on_wheel(&mut self, steps: i32) {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &mut self.game.cataclysm {
@@ -619,9 +613,7 @@ impl App {
         if self.game.rocket_menu_open { return; }
         let ctrl = self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
         if ctrl && matches!(self.game.tools.tool, Tool::Build(_)) {
-            let sign = self.game.tilt_sign();
-            let on_grid = self.game.build_plan().is_some_and(|plan| plan.grid_aligned);
-            self.game.tools.adjust_build(steps, false, sign, on_grid);
+            self.game.tools.adjust_build(steps);
         } else if self.game.tools.pours() && self.keys.alt_pressed() {
             self.game.tools.cycle_resource(-steps);
         } else {
@@ -704,7 +696,7 @@ impl App {
                 self.loading_preview = None;
                 // A generated moon must replace any save with the same seed before its
                 // settings become the defaults for the next launch.
-                if !self.stand_in {
+                if !self.stand_in || !self.worldgen.has_saved_settings() {
                     if let Some(autosave) = &mut self.autosave {
                         if let Err(error) = self.worldgen.persist_generated(&mut game, autosave) {
                             log::error!("could not save generated moon: {error:#}");

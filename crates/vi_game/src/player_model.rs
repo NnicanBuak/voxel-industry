@@ -53,20 +53,22 @@ impl PlayerModel {
         let swing = stride * side * 0.05;
         // The arm frame is not squashed: its points are squashed with the body here instead.
         let squash = f.squash;
-        let shoulder = Vec3::new(side * 0.33, 1.34 * squash, 0.04);
+        let height_offset = player.config.height - 1.8;
+        let shoulder_y = 1.34 + height_offset;
+        let shoulder = Vec3::new(side * 0.33, shoulder_y * squash, 0.04);
         // Keep the shoulder fixed while rotating the entire arm and held tool.
         let arm_frame = Frame {
-            origin: f.point(Vec3::new(side * 0.33, 1.34, 0.04))
+            origin: f.point(Vec3::new(side * 0.33, shoulder_y, 0.04))
                 - (f.right * shoulder.x + up * shoulder.y + forward * shoulder.z) * VPM,
             right: f.right,
             up,
             forward,
             squash: 1.0,
         };
-        let elbow = Vec3::new(side * 0.31, 1.05 * squash + breathe + bob * 0.006, 0.24 - swing * 0.4 + reach * 0.3);
+        let elbow = Vec3::new(side * 0.31, (1.05 + height_offset) * squash + breathe + bob * 0.006, 0.24 - swing * 0.4 + reach * 0.3);
         let wrist = Vec3::new(
             side * 0.25,
-            1.24 * squash + breathe + bob * 0.012 + 0.04 * work + shake + hand.lift,
+            (1.24 + height_offset) * squash + breathe + bob * 0.012 + 0.04 * work + shake + hand.lift,
             0.60 + swing + reach,
         );
         let hand = wrist + (wrist - elbow).normalize() * 0.075;

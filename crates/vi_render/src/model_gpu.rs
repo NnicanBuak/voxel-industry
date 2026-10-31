@@ -41,7 +41,7 @@ struct Draw {
 }
 struct Instance {
     asset: std::sync::Arc<ModelAsset>,
-    materials: Vec<Material>,
+    materials: std::sync::Arc<Vec<Option<Material>>>,
     draws: Vec<Draw>,
 }
 pub(crate) struct ModelRenderer {
@@ -50,6 +50,7 @@ pub(crate) struct ModelRenderer {
     material_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
     instances: Vec<Instance>,
+    materials: Vec<(std::sync::Arc<ModelAsset>, std::sync::Arc<Vec<Option<Material>>>)>,
     settings: crate::ModelPbrSettings,
 }
 
@@ -159,6 +160,7 @@ impl ModelRenderer {
             material_layout,
             draw_layout,
             instances: Vec::new(),
+            materials: Vec::new(),
             settings: Default::default(),
         }
     }
@@ -168,10 +170,11 @@ impl ModelRenderer {
             return;
         }
         self.settings = settings;
-        for instance in &mut self.instances {
-            for m in &mut instance.materials {
-                apply_settings(&mut m.uniform, settings);
-                queue.write_buffer(&m.buffer, 0, bytemuck::bytes_of(&m.uniform));
+        for (_, materials) in &self.materials {
+            for m in materials.iter().flatten() {
+                let mut uniform = m.uniform;
+                apply_settings(&mut uniform, settings);
+                queue.write_buffer(&m.buffer, 0, bytemuck::bytes_of(&uniform));
             }
         }
     }
@@ -182,6 +185,7 @@ impl ModelRenderer {
         queue: &wgpu::Queue,
         instances: &[ModelInstance],
     ) -> Result<()> {
+        self.materials.retain(|(asset, _)| std::sync::Arc::strong_count(asset) > 1);
         for instance in instances {
             ensure!(
                 instance.transform.is_finite() && instance.time.is_finite(),
@@ -202,9 +206,14 @@ impl ModelRenderer {
                 .zip(instances)
                 .any(|(a, b)| !std::sync::Arc::ptr_eq(&a.asset, &b.asset))
         {
+            let mut old = std::mem::take(&mut self.instances);
             let mut uploaded = Vec::new();
             for instance in instances {
-                uploaded.push(self.upload(device, queue, &instance.asset)?);
+                if let Some(index) = old.iter().position(|gpu| std::sync::Arc::ptr_eq(&gpu.asset, &instance.asset)) {
+                    uploaded.push(old.swap_remove(index));
+                } else {
+                    uploaded.push(self.upload(device, queue, &instance.asset)?);
+                }
             }
             self.instances = uploaded;
         }
@@ -279,21 +288,11 @@ impl ModelRenderer {
     }
 
     fn upload(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         asset: &std::sync::Arc<ModelAsset>,
     ) -> Result<Instance> {
-        let mut materials = Vec::new();
-        let default = asset
-            .document
-            .meshes()
-            .flat_map(|m| m.primitives())
-            .find(|p| p.material().index().is_none())
-            .map(|p| p.material());
-        for m in asset.document.materials().chain(default) {
-            materials.push(self.material(device, queue, asset, m)?);
-        }
         let mut draws = Vec::new();
         fn visible(i: usize, asset: &ModelAsset, out: &mut Vec<usize>) {
             out.push(i);
@@ -305,6 +304,21 @@ impl ModelRenderer {
         for &root in &asset.roots {
             visible(root, asset, &mut nodes);
         }
+        let cached = self.materials.iter().find(|(a, _)| std::sync::Arc::ptr_eq(a, asset)).map(|(_, m)| m.clone());
+        let materials = if let Some(materials) = cached {
+            materials
+        } else {
+            let used: std::collections::HashSet<_> = nodes.iter().filter_map(|&i| asset.nodes[i].mesh)
+                .flat_map(|mesh| asset.meshes[mesh].iter().map(|p| p.material)).collect();
+            let default = asset.document.meshes().flat_map(|m| m.primitives())
+                .find(|p| p.material().index().is_none()).map(|p| p.material());
+            let materials = asset.document.materials().chain(default).enumerate()
+                .map(|(i, m)| if used.contains(&i) { self.material(device, queue, asset, m).map(Some) } else { Ok(None) })
+                .collect::<Result<Vec<_>>>()?;
+            let materials = std::sync::Arc::new(materials);
+            self.materials.push((asset.clone(), materials.clone()));
+            materials
+        };
         for i in nodes {
             if let Some(mesh) = asset.nodes[i].mesh {
                 for (j, p) in asset.meshes[mesh].iter().enumerate() {
@@ -549,7 +563,7 @@ impl ModelRenderer {
         let mut blended = Vec::new();
         for i in &self.instances {
             for d in &i.draws {
-                let m = &i.materials[d.material];
+                let m = i.materials[d.material].as_ref().expect("visible material uploaded");
                 if m.blend {
                     blended.push((d, m));
                 } else {

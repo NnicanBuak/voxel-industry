@@ -159,7 +159,7 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
             let item = frame.preview_parts[i];
             if (item.w <= 0.0) { break; }
             let lo = origin - item.xyz;
-            let h = vec3f(b * 0.5, item.w, b * 0.5);
+            let h = select(vec3f(b * 0.5, item.w, b * 0.5), vec3f(b * 1.8, item.w, b * 2.7), kind == 2u);
             let broad = box_hit(lo, 1.0 / safe_dir(ld), -h - vec3f(b), h + vec3f(b));
             if (broad.x >= broad.y || broad.y <= 0.0 || broad.x >= scene_t) { continue; }
         let x = min(h.x, b * 0.5);

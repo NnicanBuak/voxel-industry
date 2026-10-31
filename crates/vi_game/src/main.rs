@@ -26,6 +26,7 @@ mod scenarios;
 mod scene;
 mod sim_worker;
 mod tool_model;
+mod transport_model;
 mod tools;
 mod suction;
 mod worldgen;
@@ -73,6 +74,10 @@ fn run() -> Result<()> {
     let saves = (args.opens_window() && !args.has_scenario()).then(|| assets.join(save::SAVES_DIR));
     let (mut config, source): (WorldConfig, _) = files.load()?;
     log::info!("world settings from {}", source.display());
+    if saves.is_some() && source == files.defaults {
+        config.seed = worldgen::random_seed();
+        log::info!("new moon seed: {}", config.seed);
+    }
     let radius = args.radius;
     #[cfg(any(debug_assertions, test))]
     let radius = radius.or_else(|| {

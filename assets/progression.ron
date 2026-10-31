@@ -21,6 +21,7 @@
         (material: "iron_grit", starts_at: 19, initial_voxels: 100),
     ],
     building_prices: [
+        (kind: Container, credits: 100.0),
         (kind: Block, credits: 10.0),
         (kind: Conveyor, credits: 50.0),
         (kind: Elevator, credits: 100.0),

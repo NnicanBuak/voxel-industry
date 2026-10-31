@@ -1247,7 +1247,7 @@ pub fn draw(
                     game.tools.dynamites.len()
                 ),
                 Tool::Build(vi_machines::MachineKind::Block) => {
-                    "LMB: a block   hold and drag over the ground: a platform   drag upwards: a column".to_string()
+                    "LMB: build one block".to_string()
                 }
                 Tool::Build(vi_machines::MachineKind::Conveyor) => {
                     "Hold LMB and drag: a row of belts running the way you drag   RMB on a belt side: open/close its wall".to_string()
@@ -1265,19 +1265,21 @@ pub fn draw(
                     vi_machines::GENERATOR_STRENGTH,
                     vi_machines::GENERATOR_RADIUS_M
                 ),
-                Tool::Build(_) => "LMB: build   hold and drag: a row".to_string(),
+                Tool::Build(_) => "LMB: build one object".to_string(),
             };
             ui.label(RichText::new(hint).weak());
             if game.tools.build_menu {
-                ui.label(RichText::new("Hold F: select whole blocks on the starting block's grid; release to remove").weak());
+                ui.label(RichText::new("Hold F for 1 second: remove the targeted object").weak());
+            }
+            if let Some(progress) = game.removal_progress() {
+                ui.add(egui::ProgressBar::new(progress).text("Removing"));
             }
             if matches!(game.tools.tool, Tool::Build(_)) {
-                ui.label(RichText::new("Start freely; drag beside a block to align the whole row to its grid").weak());
                 let r = game.tools.adjust_degrees();
                 ui.label(
                     RichText::new(format!(
-                        "Rotate: Q/E or Left/Right yaw {:.0}°   Alt+Q/E or Up/Down pitch {:.0}°   Ctrl+wheel roll {:.0}°   Alt+arrows: 5° steps (90° beside a grid)   G: reset",
-                        r.x, r.y, r.z
+                        "Rotate: Q/E or Left/Right {:.0}°   Alt: 5° steps (90° beside a grid)   G: reset",
+                        r.x
                     ))
                     .weak(),
                 );
@@ -1327,9 +1329,10 @@ pub fn draw(
                 _ => kind.display_name().to_string(),
             };
             let cost = game.machines.line_cost(&line);
-            (text, plan.grid_aligned, cost)
+            let terrain_blocked = game.machines.check_line_quick(&game.world, &line) == Err(vi_machines::PlaceError::TooMuchTerrain);
+            (text, plan.grid_aligned, cost, terrain_blocked)
         });
-        if let Some((text, grid_aligned, cost)) = readout {
+        if let Some((text, grid_aligned, cost, terrain_blocked)) = readout {
             egui::Area::new(egui::Id::new("build_size"))
                 .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
                 .show(ctx, |ui| {
@@ -1345,6 +1348,9 @@ pub fn draw(
                             ""
                         };
                         ui.label(RichText::new(format!("Cost: {} cr{note}", compact_number(cost as f64))).color(colour));
+                        if terrain_blocked {
+                            ui.label(RichText::new("Too much terrain: clear the area first").color(Color32::LIGHT_RED));
+                        }
                         if grid_aligned {
                             ui.label(RichText::new("Grid aligned").color(Color32::LIGHT_GREEN));
                         } else {
