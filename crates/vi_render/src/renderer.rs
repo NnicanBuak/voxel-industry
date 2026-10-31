@@ -307,7 +307,7 @@ pub struct PreviewBox {
 /// Building types represented in the placement shader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum PreviewKind { Block = 0, Conveyor = 1, Drill = 2, HoverDrill = 3, Elevator = 4, Generator = 5 }
+pub enum PreviewKind { Block = 0, Conveyor = 1, Drill = 2, Elevator = 4 }
 
 /// One oriented box drawn by the object pass (building block, belt segment, belt item).
 #[repr(C)]
@@ -3447,7 +3447,7 @@ mod tests {
                 valid: true, kind: PreviewKind::Block, parts }),
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let mut images = Vec::new();
-        for kind in [PreviewKind::Block, PreviewKind::Conveyor, PreviewKind::Drill, PreviewKind::HoverDrill, PreviewKind::Elevator, PreviewKind::Generator] {
+        for kind in [PreviewKind::Block, PreviewKind::Conveyor, PreviewKind::Drill, PreviewKind::Elevator] {
             scene.preview.as_mut().unwrap().kind = kind;
             for _ in 0..4 {
                 renderer.sync(&gpu.device, &gpu.queue, &mut world);

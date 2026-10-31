@@ -103,7 +103,7 @@ pub enum Tool {
 impl Tool {
     /// Every selectable tool: [`Self::TOOLS`] then [`Self::BUILDINGS`]; tests sweep it.
     #[cfg(test)]
-    pub const HOTBAR: [Tool; 11] = [
+    pub const HOTBAR: [Tool; 9] = [
         Tool::Hammer,
         Tool::HandDrill,
         Tool::Shovel,
@@ -113,8 +113,6 @@ impl Tool {
         Tool::Build(MachineKind::Drill),
         Tool::Build(MachineKind::Conveyor),
         Tool::Build(MachineKind::Elevator),
-        Tool::Build(MachineKind::FlyingDrill),
-        Tool::Build(MachineKind::GravityGenerator),
     ];
 
     pub fn label(self) -> &'static str {

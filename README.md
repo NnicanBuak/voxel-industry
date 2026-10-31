@@ -234,7 +234,7 @@ terrain without filling empty space. Captures can override density with `--fog-d
 | F1 | show/hide the player's body and first-person arms |
 | F2 | world generator: sliders, live preview, generate a new moon, save settings |
 | Tab | switch the hotbar between hand tools and the build menu; each bar remembers its last pick |
-| Mouse wheel, 1–6 | switch slot on the open bar. Tools (as they are unlocked): Shovel, Hammer, Vacuum, Hand drill, Dynamite. Build (as they are unlocked): Block, Conveyor belt, Elevator, Drill rig, Hover drill rig, Gravity generator |
+| Mouse wheel, 1–6 | switch slot on the open bar. Tools (as they are unlocked): Shovel, Hammer, Vacuum, Hand drill, Dynamite. Build (as they are unlocked): Block, Conveyor belt, Elevator, Drill rig |
 | Alt + mouse wheel | choose the backpack resource to pour |
 | E at the rocket (within 3 m) | open the quota and upgrade-card menu; the cursor is freed and movement and tools are off, the simulation keeps running. Elsewhere E still turns the build ghost |
 | LMB / RMB | use tool (hammer / hand drill: break rock; shovel: LMB scoops one portion onto the blade, RMB pours it out, changing tool drops it; vacuum: hold LMB to pull loose matter from the nozzle towards the aim point into the backpack, releasing lets the remaining material finish flying into the backpack, RMB blows the selected resource out; dynamite: LMB throws a charge of the current level that blows after 2.5 s) |
@@ -338,8 +338,7 @@ taking the whole moon apart forces the industry to be rebuilt for near-weightles
 | Spin changes | A free rigid body: angular momentum is conserved and only leaves with shipped cargo, which takes the momentum of the rotating ground it was sold from. Rock mined deep and lifted to the surface slows the moon, mass sinking inwards spins it up, off-axis holes make it precess. Earth and the sun in the sky follow the spin; a tidally locked moon keeps Earth still. |
 | Orbit stays | The orbit around Earth does not depend on the moon's mass, and rocket impulses are ignored, so the sky keeps its schedule. |
 | Flyers lose orbits | Blast ejecta are real grains in free flight (`vi_world::debris`) in the live gravity field. With less mass the same blast throws rock farther, orbits widen and fast grains leave the world box for good (counted as shipped mass). `vi_moon::Orbit` classifies a state as stable, suborbital or escaping. |
-| Ground machinery slips | A drill rig works at `local gravity / original gravity` of its power. The **Hover drill rig** runs at a fixed 55 %, so it overtakes the ground rig once gravity falls below about half. The player's steering grip fades too, and jumps carry higher. |
-| Artificial gravity | **Gravity generators** add a 1.62 m/s² field (24 m reach) pulling towards their base. Below 30 % of normal gravity loose matter settles slowly and below 1 % it hangs in place, so rubble only reaches belts, rocket bays and elevators inside a generator's field; ground rigs regain their grip there. |
+| Ground machinery slips | A drill rig works at `local gravity / original gravity` of its power. The player's steering grip fades too, and jumps carry higher. |
 
 The HUD shows local gravity, remaining mass, spin and the lean of gravity. Spin is exact but
 slow at real-time rates (a 27-day orbit); raise `time_scale` in the `physics` block to watch
@@ -351,12 +350,12 @@ under uneven mining is not.
 | Crate | Role |
 |---|---|
 | `vi_core` | materials (`assets/materials.ron`), world config (`assets/world.ron`), noise |
-| `vi_moon` | the moon as a body: mass ledger, gravity field, artificial gravity, rotation and sky, orbit classification |
+| `vi_moon` | the moon as a body: mass ledger, gravity field, rotation and sky, orbit classification |
 | `vi_world` | region/chunk storage, moon generator, procedural (unmaterialized) regions, ray picking, flying debris |
 | `vi_sim` | granular cellular automaton: live gravity field, parallel region batches, chunk activity and sleep |
 | `vi_render` | sparse GPU voxel buffers and the raymarching shader |
 | `vi_physics` | first-person controller under local gravity |
-| `vi_machines` | mining, explosions, machines (drill rigs, hover rigs, belts, gravity generators) |
+| `vi_machines` | mining, explosions, machines (drill rigs, belts, elevators, rockets) |
 | `vi_game` | window, HUD, tools, offscreen captures |
 
 User-facing terminology: 8³ voxels form a chunk (0.8 m); 32³ voxels form a region (3.2 m).
@@ -446,11 +445,11 @@ current session only.
   even quotas offer buildings; a completed category gives way to the remaining category.
   The offer stays fixed for the quota. Equipment follows shovel I-IV -> vacuum I-IV,
   hammer I-IV -> hand drill I-IV -> dynamite I-IV, backpack I-IV after the vacuum,
-  and jetpack I-IV. Conveyor, elevator, ground drill, hover drill and gravity generator
-  each have levels I-IV. Machine speed/work or generator range scales x1/x2/x4/x8.
+  and jetpack I-IV. Conveyor, elevator and ground drill each have levels I-IV. Machine speed/work
+  scales x1/x2/x4/x8.
   F toggles a camera flashlight in tool mode; it has no upgrade levels.
 - **Economy:** buildings cost credits (block 10, belt 50, elevator 100 per block of height,
-  drill rig 1000, hover rig 2500, gravity generator 2000); demolishing refunds what was paid.
+  drill rig 1000); demolishing refunds what was paid.
 - **Meteors:** a separate simulation event system drops small, medium and large meteors at
   uniformly random points of the planet. Their sizes follow the enabled crater sizes in the world
   generator; impact energy scales with the target crater volume. Terrain resistance affects the

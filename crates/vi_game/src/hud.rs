@@ -257,13 +257,6 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, s: f32, reward: Reward, accent: 
                 p.line_segment([pt(-0.3, -0.2), pt(0.3, -0.2)], line(2.5));
                 p.add(egui::Shape::convex_polygon(vec![pt(-0.3, 0.3), pt(0.3, 0.3), pt(0.0, 0.95)], steel, egui::Stroke::NONE));
             }
-            vi_machines::MachineKind::FlyingDrill => {
-                p.rect_filled(rect(-0.75, -0.55, 0.75, 0.05), 6.0, steel);
-                p.rect_filled(rect(-0.35, -0.85, 0.35, -0.55), 4.0, accent);
-                for x in [-0.5f32, 0.0, 0.5] {
-                    p.add(egui::Shape::convex_polygon(vec![pt(x - 0.18, 0.12), pt(x + 0.18, 0.12), pt(x, 0.7 + 0.15 * x.abs())], accent, egui::Stroke::NONE));
-                }
-            }
             _ => {
                 p.circle_filled(pt(0.0, 0.0), s * 0.3, accent);
                 p.circle_stroke(pt(0.0, 0.0), s * 0.6, line(3.0));
@@ -883,7 +876,6 @@ fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
         compact_number(moon.spin_period_days as f64)
     ));
     ui.label(format!("Gravity tilt: {}°", compact_number(moon.tilt_deg as f64)));
-    ui.label(format!("Gravity generators: {}", compact_number(moon.generators as f64)));
     ui.label(format!("Grains in flight: {}", compact_number(moon.grains as f64)));
 }
 
@@ -1255,15 +1247,6 @@ pub fn draw(
                 Tool::Build(vi_machines::MachineKind::Elevator) => format!(
                     "Drag up: an elevator that tall (3 blocks or more)   click: {:.1} m (Ctrl+wheel)   feed any block's side, the head throws out its front",
                     game.tools.elevator_height_m
-                ),
-                Tool::Build(vi_machines::MachineKind::FlyingDrill) => format!(
-                    "LMB: build   thruster-held: {:.0}% of a grounded rig at full gravity, but never loses grip",
-                    vi_machines::HOVER_DRILL_EFFICIENCY * 100.0
-                ),
-                Tool::Build(vi_machines::MachineKind::GravityGenerator) => format!(
-                    "LMB: build   {:.2} m/s² towards its base within {:.0} m: holds rubble, machines and cargo",
-                    vi_machines::GENERATOR_STRENGTH,
-                    vi_machines::GENERATOR_RADIUS_M
                 ),
                 Tool::Build(_) => "LMB: build one object".to_string(),
             };

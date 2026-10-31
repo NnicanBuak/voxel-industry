@@ -66,7 +66,6 @@ pub struct MoonReport {
     pub spin_period_days: f64,
     /// Spin rate relative to the orbital rate; 1 = tidally locked (Earth stands still).
     pub spin_ratio: f64,
-    pub generators: usize,
     /// Grains of debris in flight.
     pub grains: usize,
 }
@@ -1046,7 +1045,6 @@ impl Game {
             tilt_deg: up.dot(radial).clamp(-1.0, 1.0).acos().to_degrees(),
             spin_period_days: spin.period() / 86_400.0,
             spin_ratio: spin.omega().length() / body.sky().orbit_rate,
-            generators: body.generators().len(),
             grains: self.grain_count(),
         }
     }
@@ -1162,9 +1160,7 @@ impl Game {
                 vi_machines::MachineKind::Block | vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Container => PreviewKind::Block,
                 vi_machines::MachineKind::Conveyor => PreviewKind::Conveyor,
                 vi_machines::MachineKind::Drill => PreviewKind::Drill,
-                vi_machines::MachineKind::FlyingDrill => PreviewKind::HoverDrill,
                 vi_machines::MachineKind::Elevator => PreviewKind::Elevator,
-                vi_machines::MachineKind::GravityGenerator => PreviewKind::Generator,
             },
         })
     }

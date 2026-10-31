@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn nearby_building_does_not_snap_position_or_rotation() {
         let (mut world, mut machines, origin) = scene();
-        machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, Quat::IDENTITY)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).unwrap();
         let point = origin + Vec3::new(vox(BLOCK_M) + 0.37, 0.0, 0.19);
         let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: vox(2.0), material: vi_core::AIR };
         let adjust = Quat::from_rotation_y(0.23);
@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn drill_aim_uses_its_full_size_and_does_not_snap() {
         let (mut world, mut machines, origin) = scene();
-        machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, Quat::IDENTITY)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).unwrap();
         let point = origin + Vec3::new(vox(3.0) + 0.37, 0.0, 0.19);
         let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: vox(2.0), material: vi_core::AIR };
         let aim = aim_building(&world, MachineKind::Drill, BLOCK_M, Some(&hit), point + Vec3::Y * vox(2.0), Vec3::NEG_Y, Quat::IDENTITY);
@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn foreground_surface_hides_grid_and_out_of_reach_blocks_stay_free() {
         let (mut world, mut machines, origin) = scene();
-        machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, Quat::IDENTITY)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).unwrap();
         let center = origin + Vec3::new(vox(BLOCK_M), vox(BLOCK_M * 0.5), 0.0);
         let eye = center - Vec3::Z * vox(6.0);
         let point = eye + Vec3::Z * vox(2.0);
@@ -363,12 +363,12 @@ mod tests {
     fn preview_and_click_place_the_same_snapped_block() {
         let (mut world, mut machines, origin) = scene();
         let rotation = Quat::from_rotation_y(0.37) * Quat::from_rotation_z(0.2);
-        machines.place(&mut world, Placement::new(MachineKind::GravityGenerator, origin, rotation)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::Block, origin, rotation)).unwrap();
         let center = origin + rotation * Vec3::new(vox(BLOCK_M), vox(BLOCK_M * 0.5), 0.0);
         let look = rotation * Vec3::Z;
         let eye = center - look * vox(6.0);
         let mut tools = Toolbelt::new();
-        tools.tool = Tool::Build(MachineKind::GravityGenerator);
+        tools.tool = Tool::Build(MachineKind::Block);
         let preview = tools.build_line(&world, &machines, None, eye, look).unwrap();
         let expected = machines.line_bounds(&preview);
         assert_eq!(preview.count, 1);
