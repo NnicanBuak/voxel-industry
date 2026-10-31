@@ -2351,11 +2351,11 @@ impl VoxelRenderer {
         // Build only the usable near radius: hits stop where a pixel spans a voxel,
         // as traced rays do. Region/travel margins are clipped in the raster shader.
         let raster_ready = self.raster_pipeline.is_some() && self.world_hybrid_pipeline.is_some() && self.near_raster.pipeline_ready();
-        self.near_raster.set_greedy(self.greedy_meshing);
+        self.near_raster.set_greedy(self.greedy_meshing && self.raster_near > 0.0);
         let raster = if self.wireframe {
             let terrain = (self.terrain[0], self.terrain[1]);
-            self.world_visible && self.near_raster.prepare(queue, &self.gpu_world, camera.position,
-                if self.raster_near > 0.0 { self.raster_near } else { 128.0 }, &changed, self.center, terrain)
+            self.raster_near > 0.0 && self.world_visible && self.near_raster.prepare(queue, &self.gpu_world, camera.position,
+                self.raster_near, &changed, self.center, terrain)
         } else { self.raster_near > 0.0
             && block == 1
             && !accumulate
@@ -2369,9 +2369,7 @@ impl VoxelRenderer {
         if !raster {
             self.near_raster.invalidate();
         }
-        let raster_radius = if raster {
-            if self.wireframe && self.raster_near <= 0.0 { 128.0 } else { self.raster_near.min(pixel_angle.recip()) }
-        } else { 0.0 };
+        let raster_radius = if raster { self.raster_near.min(pixel_angle.recip()) } else { 0.0 };
         self.clipmaps.prepare(queue, camera.position, &changed, self.gpu_world.dims());
         let uniforms = FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
@@ -3348,6 +3346,19 @@ mod tests {
             crate::read_texture_rgba8(&gpu, &texture).unwrap()
         };
         renderer.wireframe = true;
+        // With no separate scene objects, Off must not rasterize terrain even in wireframe.
+        renderer.set_objects(&gpu.device, &gpu.queue, &[]);
+        renderer.greedy_meshing = true;
+        let off = draw(&mut renderer, &mut world);
+        assert_eq!(off.chunks_exact(4).filter(|p| p[0] > 180).count(), 0,
+            "Off must not draw terrain triangles even when greedy meshing is selected");
+        renderer.greedy_meshing = false;
+        renderer.set_objects(&gpu.device, &gpu.queue, &[ObjectInstance {
+            center: aim.to_array(), block: 0.0, half_extents: [4.0; 3],
+            material: world.materials().require("regolith").unwrap() as u32,
+            rotation: Quat::IDENTITY.to_array(),
+        }]);
+        renderer.raster_near = 128.0;
         let wire = draw(&mut renderer, &mut world);
         assert!(wire.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]), "wireframe contains material or sky colors");
         assert!(wire.chunks_exact(4).filter(|p| p[0] > 180).count() > 100, "no visible triangle edges");
@@ -3369,6 +3380,8 @@ mod tests {
         renderer.fog_density = 1.0;
         let smooth_wire = draw(&mut renderer, &mut world);
         assert!(smooth_wire.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
+        assert!(smooth_wire.chunks_exact(4).filter(|p| p[0] > 180).count() > 100,
+            "Off must retain wireframe for separate scene objects");
         renderer.wireframe = false;
         renderer.progressive = 1;
         let normal = draw(&mut renderer, &mut world);

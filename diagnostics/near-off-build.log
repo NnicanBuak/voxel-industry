@@ -1,0 +1,30 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-3eaa2g7t3wzwr\s-hnqa5r95tu-1gs1ufy-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-0fzjrkzgyue6p\s-hnqa5rpb3p-1jmpnr8-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-2u10a0mjwv0ca\s-hnqa5s404x-0ntnxp6-working`
+
+warning: `vi_world` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-0kn7brsbidtax\s-hnqa5ras54-04ducpu-working`
+
+warning: `vi_render` (build script) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-1uu69w2oxg7he\s-hnqa5tmksv-1ee9sfw-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_sim-1z5zmuwr5eh23\s-hnqa5tlt1n-01z2t5g-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_physics-2wjttpf5zf3jy\s-hnqa5tlu1s-12ap0wz-working`
+
+warning: `vi_machines` (lib) generated 1 warning
+warning: `vi_sim` (lib) generated 1 warning
+warning: `vi_physics` (lib) generated 1 warning
+   Compiling vi_render v0.1.2 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+   Compiling vi_game v0.1.2 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_game)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-3muuhix0sb5b1\s-hnqb9yboon-07eolce-working`
+
+warning: `vi_render` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\voxel_industry-3vmmlu8xa4bz4\s-hnqba1y5ij-0glkilq-working`
+
+warning: `vi_game` (bin "voxel-industry") generated 1 warning
+    Finished `dev` profile [optimized + debuginfo] target(s) in 17.98s

@@ -207,10 +207,11 @@ Use `--render-mode standard|cached` and `--gi|--no-gi`.
 **Near rasterization** offers Off or 6.4/12.8/25.6 m and works with Standard
 and Cached Progressive. Faces are selected before the indirect draw: backfaces,
 offscreen faces and quads below 2 internal pixels² use tracing instead. Wireframe
-respects the selected radius; Off retains a 12.8 m diagnostic mesh.
+respects the selected radius; Off hides terrain triangles in wireframe.
 **Greedy Meshing (experimental)** merges coplanar faces of the same material into
 rectangles within each 32³ region. Destruction rebuilds affected regions and their
-boundary neighbours. The checkbox enables a 12.8 m near radius when it was Off.
+boundary neighbours. It is a sub-option of Near rasterization and is inactive while Off;
+its selected value is preserved when Near rasterization is switched back on.
 Use `--greedy-meshing --raster-near 128` to reproduce it. Fewer quads do not by
 themselves establish a speedup; meshing cost and complete frame time also matter.
 The Smooth voxels mode and `--smooth` have been removed. Old saved fields are ignored.

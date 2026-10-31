@@ -132,9 +132,6 @@ impl GraphicsSettings {
         }
         if args.greedy_meshing {
             self.greedy_meshing = true;
-            if self.raster_near == 0 && args.raster_near.is_none() {
-                self.raster_near = vi_render::DEFAULT_RASTER_RADIUS;
-            }
         }
         if let Some(dust) = args.dust {
             self.dust = dust;
@@ -251,7 +248,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                         ui.end_row();
 
                         ui.label("Near rasterization").on_hover_text(
-                            "Rasterizes nearby voxel faces with a projected area of at least 2 internal pixels squared. Smaller faces use rays. Works with Standard and Cached Progressive. Wireframe shows the selected radius; Off keeps a 12.8 m diagnostic mesh."
+                            "Rasterizes nearby voxel faces with a projected area of at least 2 internal pixels squared. Smaller faces use rays. Works with Standard and Cached Progressive. Off also hides terrain triangles in wireframe."
                         );
                         {
                             egui::ComboBox::from_id_salt("near rasterization")
@@ -264,12 +261,9 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                         }
                         ui.end_row();
 
-                        ui.label("Greedy Meshing (experimental)");
-                        if ui.checkbox(&mut settings.greedy_meshing, "Enable")
-                            .on_hover_text("Merges coplanar voxel faces of the same material. Destruction rebuilds affected regions. Enables a 12.8 m near radius if it was Off. Also visible in wireframe. Performance is experimental.")
-                            .changed() && settings.greedy_meshing && settings.raster_near == 0 {
-                            settings.raster_near = vi_render::DEFAULT_RASTER_RADIUS;
-                        }
+                        ui.add_enabled(settings.raster_near > 0, egui::Label::new("↳ Greedy Meshing (experimental)"));
+                        ui.add_enabled(settings.raster_near > 0, egui::Checkbox::new(&mut settings.greedy_meshing, "Enable"))
+                            .on_hover_text("Merges coplanar voxel faces of the same material while near rasterization is enabled. Destruction rebuilds affected regions. Performance is experimental.");
                         ui.end_row();
 
                         ui.label("Dust");
