@@ -701,6 +701,16 @@ impl App {
                     gfx.renderer = Some(renderer);
                 }
                 self.loading_preview = None;
+                // A generated moon must replace any save with the same seed before its
+                // settings become the defaults for the next launch.
+                if !self.stand_in {
+                    if let Some(autosave) = &mut self.autosave {
+                        if let Err(error) = self.worldgen.persist_generated(&mut game, autosave) {
+                            log::error!("could not save generated moon: {error:#}");
+                            self.hud.notify(format!("Could not save generated moon: {error:#}"), game.time);
+                        }
+                    }
+                }
                 // Dropping a game joins its simulation worker; keep that wait off the frame.
                 let old = std::mem::replace(&mut self.game, game);
                 std::thread::spawn(move || drop(old));

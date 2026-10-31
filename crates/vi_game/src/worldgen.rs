@@ -195,6 +195,14 @@ fn log_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::
 }
 
 impl WorldGenPanel {
+    /// Persist the world that actually reached the screen, including its generator settings.
+    pub fn persist_generated(&mut self, game: &mut Game, saver: &mut crate::save::AutoSaver) -> Result<()> {
+        saver.save_now(game).context("saving the generated moon")?;
+        self.files.save(&game.config).context("saving the generated moon's settings")?;
+        self.saved = game.config.clone();
+        Ok(())
+    }
+
     /// `saves` is the save root; the first moon is loaded from there when its save fits.
     pub fn new(files: WorldFiles, materials: Arc<MaterialRegistry>, current: WorldConfig, saves: Option<PathBuf>) -> Self {
         let saved = files.load().map(|(c, _)| c).unwrap_or_else(|_| current.clone());
@@ -655,6 +663,35 @@ mod tests {
         assert_eq!(source, files.user.as_path());
         assert_eq!(loaded, config);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn generated_moon_replaces_old_save_and_is_selected_on_restart() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target").join(format!("vi-generated-moon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(assets().join(DEFAULT_WORLD_FILE), dir.join(DEFAULT_WORLD_FILE)).unwrap();
+        let files = WorldFiles::new(&dir);
+        let materials = vi_world::test_util::load_materials();
+        let mut old_config = vi_world::test_util::load_config(640);
+        old_config.seed = 4242;
+        let mut old = Game::new(old_config.clone(), materials.clone()).unwrap();
+        old.time = 12.0;
+        let mut saver = crate::save::AutoSaver::new(dir.join("saves"));
+        saver.save_now(&mut old).unwrap();
+
+        let mut config = old_config.clone();
+        config.terrain.craters.pop();
+        let mut generated = Game::new(config.clone(), materials.clone()).unwrap();
+        generated.time = 42.0;
+        let mut panel = WorldGenPanel::new(files, materials.clone(), old_config, Some(dir.join("saves")));
+        panel.persist_generated(&mut generated, &mut saver).unwrap();
+
+        let (selected, _) = panel.files.load().unwrap();
+        assert_eq!(selected, config);
+        let restored = crate::save::new_or_loaded(selected, materials, Some(&dir.join("saves"))).unwrap();
+        assert_eq!(restored.time, 42.0, "the old save with the same seed must not return");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
