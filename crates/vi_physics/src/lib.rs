@@ -389,8 +389,6 @@ impl Player {
             self.foot_contact_mask = 0;
             self.footprint_distance_m = 0.0;
             self.jetting = false;
-            self.jet_heat = 0.0;
-            self.jet_locked = false;
             return;
         }
 
@@ -445,7 +443,7 @@ impl Player {
             } else if v_up < self.vox(jet.max_rise_m_s) {
                 v_up = (v_up + self.vox(local_g + jet.lift_m_s2) * dt).min(self.vox(jet.max_rise_m_s).max(v_up));
             }
-        } else {
+        } else if self.grounded && !(input.jump && !self.crouching && dt > 0.0) {
             self.jet_heat = (self.jet_heat - dt / JET_COOL_S).max(0.0);
             if self.jet_heat == 0.0 {
                 self.jet_locked = false;
@@ -1161,18 +1159,43 @@ mod tests {
         let locked_at = locked_at.expect("the gauge never overloaded");
         assert!((3.0..3.7).contains(&locked_at), "overloaded after {locked_at} s");
         assert!(peak > 4.0, "the jetpack only reached {peak} m (a plain jump is 1.4 m)");
-        // Once overloaded, Shift does nothing until the gauge is back at zero.
+        // Once overloaded, thrust stays disabled until the gauge is back at zero.
         assert!(player.jet_locked() || player.grounded);
+        while !player.grounded {
+            let heat = player.jet_heat();
+            player.update(&world, &PlayerInput::default(), dt);
+            assert_eq!(player.jet_heat(), heat, "cooled in the air");
+        }
+        let heat_on_landing = player.jet_heat();
         let mut cooled = 0.0;
         while player.jet_heat() > 0.0 && cooled < 20.0 {
-            player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+            player.update(&world, &PlayerInput::default(), dt);
             assert!(!player.jetting(), "thrust while overloaded");
             cooled += dt;
         }
-        // The gauge started falling the moment it overloaded, 10 s into the loop.
-        let total = cooled + 10.0 - locked_at;
-        assert!((14.5..=15.3).contains(&total), "cooled in {total} s");
+        let expected = heat_on_landing * JET_COOL_S;
+        assert!((cooled - expected).abs() < 0.1, "cooled in {cooled} s, expected {expected} s");
         assert!(!player.jet_locked());
+    }
+
+    #[test]
+    fn jetpack_heat_is_preserved_in_air_and_noclip() {
+        let world = moon_world(640);
+        let mut player = grounded_player(&world);
+        let dt = 1.0 / 60.0;
+        player.jet_heat = 0.5;
+        player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+        assert_eq!(player.jet_heat(), 0.5, "cooled while jumping");
+        for _ in 0..30 {
+            player.update(&world, &PlayerInput::default(), dt);
+            assert!(!player.grounded);
+            assert_eq!(player.jet_heat(), 0.5, "cooled without thrust in the air");
+        }
+        player.jet_locked = true;
+        player.noclip = true;
+        player.update(&world, &PlayerInput::default(), dt);
+        assert_eq!(player.jet_heat(), 0.5);
+        assert!(player.jet_locked());
     }
 
     #[test]
