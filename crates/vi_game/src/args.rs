@@ -308,6 +308,17 @@ mod tests {
     }
 
     #[test]
+    fn greedy_option_does_not_enable_near_rasterization() {
+        let mut settings = crate::graphics::GraphicsSettings::default();
+        settings.apply_args(&parse(&["--greedy-meshing"]));
+        assert!(settings.greedy_meshing);
+        assert_eq!(settings.raster_near, 0);
+        settings.apply_args(&parse(&["--raster-near", "128"]));
+        assert!(settings.greedy_meshing);
+        assert_eq!(settings.raster_near, 128);
+    }
+
+    #[test]
     fn interactive_scenario_opens_its_window_before_precomputation() {
         let args = parse(&["--scenario", "cataclysm"]);
         assert!(args.has_scenario() && args.opens_window() && args.opens_before_world());

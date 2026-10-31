@@ -1,0 +1,36 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-1wfzmdfovq5p0\s-hnqa6vhrz9-1jxw6gb-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-22mcka2sx44xn\s-hnqa6vhpxu-15h57aw-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-02f9ur4n6po54\s-hnqa6vzy75-090nzdd-working`
+
+warning: `vi_render` (build script) generated 1 warning
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-1w45magi07ffm\s-hnqa6wp501-1023kia-working`
+
+warning: `vi_world` (lib) generated 1 warning
+   Compiling vi_render v0.1.2 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_render)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-2upmaamoaj77m\s-hnqb97z7yo-13j7fwx-working`
+
+warning: `vi_render` (lib test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 6.28s
+     Running unittests src\lib.rs (target\debug\deps\vi_render-a1652cb293704b2e.exe)
+
+running 1 test
+
+thread 'renderer::tests::wireframe_is_monochrome_and_independent_of_lighting_modes' panicked at crates\vi_render\src\renderer.rs:3415:9:
+assertion `left == right` failed: Off must not draw terrain triangles in wireframe
+  left: 20394
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test renderer::tests::wireframe_is_monochrome_and_independent_of_lighting_modes ... FAILED
+
+failures:
+
+failures:
+    renderer::tests::wireframe_is_monochrome_and_independent_of_lighting_modes
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 49 filtered out; finished in 2.73s
+
+error: test failed, to rerun pass `-p vi_render --lib`
