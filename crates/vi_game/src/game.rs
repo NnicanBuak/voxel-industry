@@ -512,7 +512,7 @@ impl Game {
             reward_toggles_pending: Vec::new(),
             reward_pickups_pending: Vec::new(),
             rocket_menu_open: false,
-            flashlight: false, reward_reveal: Vec::new(), reward_reveal_started: std::time::Instant::now(),
+            flashlight: true, reward_reveal: Vec::new(), reward_reveal_started: std::time::Instant::now(),
             meteors: MeteorSystem::new(progression.meteors, METEOR_SEED),
             weak_gravity_s: 0.0,
             comet_direction: Vec3::ZERO,

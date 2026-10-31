@@ -24,7 +24,8 @@ pub const BLOCK_M: f32 = vi_core::units::BUILDING_BLOCK_SIZE_M;
 /// Scale of newly built ground-drill models relative to the source glTF.
 pub const DRILL_MODEL_SCALE: f32 = 0.5;
 const PREVIOUS_DRILL_MODEL_SCALE: f32 = 1.0 / 1.5;
-const DRILL_SOURCE_SIZE: Vec3 = Vec3::new(3.5, 5.2, 5.1);
+// Includes the wide model platform (the visual supports extend far beyond the drill body).
+const DRILL_SOURCE_SIZE: Vec3 = Vec3::new(8.0, 5.2, 8.0);
 
 /// Round collision bounds outward to world voxels, retaining a centred conveyor outlet.
 fn drill_size(scale: f32) -> Vec3 {
@@ -1461,6 +1462,48 @@ impl MachineSystem {
         frame.obb(lo, hi)
     }
 
+    /// Lift a player-built line until every building's full footprint clears the highest
+    /// terrain voxel beneath it. The voxel corners are projected into each building's local
+    /// frame, so tilted voxel-grid steps are included even when their centres sit below the base.
+    pub fn line_above_terrain(&self, world: &World, spec: &LineSpec) -> LineSpec {
+        let mut adjusted = *spec;
+        let lift = self.line_placements(spec).into_iter()
+            .map(|placement| self.terrain_clearance(world, &placement))
+            .fold(0.0f32, f32::max);
+        adjusted.origin += adjusted.rotation * Vec3::Y * (lift / self.rates.voxel_m);
+        adjusted
+    }
+
+    fn terrain_clearance(&self, world: &World, p: &Placement) -> f32 {
+        let x = Xform::new(p, self.rates.voxel_m);
+        let (lo, hi) = Self::column(p);
+        let search_lo = Vec3::new(lo.x, -self.rates.voxel_m * 2.0, lo.z);
+        let search_hi = Vec3::new(hi.x, self.rates.voxel_m, hi.z);
+        let search = x.obb(search_lo, search_hi);
+        let mut highest = 0.0f32;
+        let voxel_half = self.rates.voxel_m * 0.5;
+        let local_x = p.rotation * Vec3::X;
+        let local_y = p.rotation * Vec3::Y;
+        let local_z = p.rotation * Vec3::Z;
+        let support = Vec3::new(local_x.abs().element_sum(), local_y.abs().element_sum(), local_z.abs().element_sum()) * voxel_half;
+        for cell in obb_cells(&search) {
+            if !world.in_bounds(cell) || self.occupied.contains_key(&cell) || world.get(cell) == AIR {
+                continue;
+            }
+            let centre = cell.as_vec3() + Vec3::splat(0.5);
+            let local = x.to_local(centre);
+            if local.x < lo.x - support.x || local.x > hi.x + support.x
+                || local.z < lo.z - support.z || local.z > hi.z + support.z
+                || local.y > self.rates.voxel_m * 0.5 + support.y {
+                continue;
+            }
+            // A world voxel is axis-aligned. Its highest corner in local building-up gives the
+            // actual clearance needed when that voxel leans into the platform footprint.
+            highest = highest.max(local.y + support.y);
+        }
+        highest
+    }
+
     /// Fast approximate check for previews: probes a few points of every block.
     pub fn check_quick(&self, world: &World, p: &Placement) -> Result<(), PlaceError> {
         if matches!(p.kind, MachineKind::Conveyor | MachineKind::Drill) {
@@ -1489,7 +1532,8 @@ impl MachineSystem {
 
     /// [`Self::check_quick`] for every building of a row.
     pub fn check_line_quick(&self, world: &World, spec: &LineSpec) -> Result<(), PlaceError> {
-        self.line_placements(spec).iter().try_for_each(|p| self.check_player_placement(world, p))
+        let spec = self.line_above_terrain(world, spec);
+        self.line_placements(&spec).iter().try_for_each(|p| self.check_player_placement(world, p))
     }
 
     /// Player construction may replace only a small amount of terrain, including the cleared outlet.
@@ -1814,7 +1858,8 @@ impl MachineSystem {
     pub fn place_line_paid(&mut self, world: &mut World, spec: &LineSpec) -> (Vec<u32>, Option<PlaceError>) {
         let mut built = Vec::new();
         let mut refused = None;
-        for placement in self.line_placements(spec) {
+        let spec = self.line_above_terrain(world, spec);
+        for placement in self.line_placements(&spec) {
             match self.place_paid(world, placement) {
                 Ok(id) => built.push(id),
                 Err(error) => {

@@ -168,7 +168,7 @@ fn ground_drill_uses_model_sized_hull_and_output() {
     let rotation = Quat::from_rotation_y(0.3);
     let p = Placement::new(MachineKind::Drill, origin, rotation);
     let bounds = machines.bounds(&p);
-    assert!((bounds.half_extents * 2.0 - Vec3::new(vox(1.8), vox(2.6), vox(2.7))).length() < 0.001);
+    assert!((bounds.half_extents * 2.0 - Vec3::new(vox(4.0), vox(2.6), vox(4.1))).length() < 0.001);
     let id = machines.place(&mut world, p).unwrap();
     let hull = world.materials().require("machine_hull").unwrap();
     let inside = origin + rotation * Vec3::new(vox(0.7), vox(2.0), vox(1.1));
