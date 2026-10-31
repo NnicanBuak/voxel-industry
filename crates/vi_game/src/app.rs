@@ -837,8 +837,8 @@ impl App {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
-        let camera = self.game.camera();
-        let scene = self.game.scene_params(self.debug_view == DebugView::ActiveChunks);
+        let camera = self.game.render_camera();
+        let scene = self.game.scene_params_for_camera(self.debug_view == DebugView::ActiveChunks, &camera);
         if let Some(renderer) = gfx.renderer.as_mut() {
             renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
             renderer.wireframe = self.debug_view == DebugView::Wireframe;

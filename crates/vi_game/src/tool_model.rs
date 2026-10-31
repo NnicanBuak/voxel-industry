@@ -551,21 +551,25 @@ impl ToolPalette {
     /// Jagged rock blocks for the meteors in flight.
     pub fn append_meteors(&self, out: &mut Vec<ObjectInstance>, meteors: &[Meteor]) {
         for meteor in meteors {
-            let r = meteor.radius_m * vi_core::units::VOXELS_PER_METRE;
-            for (offset, half, material) in [
-                (Vec3::ZERO, Vec3::new(0.8, 0.7, 0.8), self.rock),
-                (Vec3::new(0.2, 0.0, 0.0), Vec3::new(0.8, 0.45, 0.5), self.crust),
-                (Vec3::new(-0.1, 0.2, 0.1), Vec3::new(0.5, 0.8, 0.55), self.crust),
-                (Vec3::new(0.35, 0.3, -0.3), Vec3::new(0.3, 0.3, 0.3), self.rock),
-            ] {
-                out.push(ObjectInstance {
-                    center: (meteor.position + offset * r).to_array(),
-                    half_extents: (half * r).to_array(),
-                    material,
-                    block: 0.0,
-                    rotation: Quat::IDENTITY.to_array(),
-                });
-            }
+            self.append_comet(out, meteor.position, meteor.radius_m);
+        }
+    }
+
+    pub fn append_comet(&self, out: &mut Vec<ObjectInstance>, position: Vec3, radius_m: f32) {
+        let r = radius_m * vi_core::units::VOXELS_PER_METRE;
+        for (offset, half, material) in [
+            (Vec3::ZERO, Vec3::new(0.8, 0.7, 0.8), self.rock),
+            (Vec3::new(0.2, 0.0, 0.0), Vec3::new(0.8, 0.45, 0.5), self.crust),
+            (Vec3::new(-0.1, 0.2, 0.1), Vec3::new(0.5, 0.8, 0.55), self.crust),
+            (Vec3::new(0.35, 0.3, -0.3), Vec3::new(0.3, 0.3, 0.3), self.rock),
+        ] {
+            out.push(ObjectInstance {
+                center: (position + offset * r).to_array(),
+                half_extents: (half * r).to_array(),
+                material,
+                block: 0.0,
+                rotation: Quat::IDENTITY.to_array(),
+            });
         }
     }
 

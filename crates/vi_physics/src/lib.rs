@@ -223,6 +223,13 @@ impl Player {
         world.up_at(self.feet)
     }
 
+    /// Whether a standing player fits at this position and has ground beneath them.
+    pub fn can_stand_at(&self, world: &World, feet: Vec3) -> bool {
+        let up = world.up_at(feet);
+        !self.overlaps_height(world, feet, up, self.config.height)
+            && self.overlaps_height(world, feet - up * self.vox(0.35), up, self.config.height)
+    }
+
     pub fn eye(&self, world: &World) -> Vec3 {
         let forward = self.heading.normalize_or_zero();
         let eye_height = self.config.eye_height + (self.config.crouch_eye_height - self.config.eye_height) * self.crouch_amount;
