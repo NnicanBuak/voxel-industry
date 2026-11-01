@@ -1,6 +1,7 @@
 use crate::model::{ModelAsset, ModelInstance, Vertex};
 use anyhow::{ensure, Result};
 use glam::{Mat4, Vec3};
+use std::{collections::HashMap, hash::{Hash, Hasher}, sync::{Arc, Weak}};
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -22,8 +23,17 @@ struct DrawUniform {
     normal: [[f32; 4]; 4],
 }
 
+struct CachedTexture {
+    view: wgpu::TextureView,
+    pixels: Vec<u8>,
+}
+
+type TextureKey = (u32, u32, wgpu::TextureFormat, u64);
+
 struct Material {
     group: wgpu::BindGroup,
+    // Keep cache entries alive while the bind group uses their textures.
+    _textures: Vec<Arc<CachedTexture>>,
     blend: bool,
     uniform: MaterialUniform,
     buffer: wgpu::Buffer,
@@ -58,6 +68,7 @@ pub(crate) struct ModelRenderer {
     draw_layout: wgpu::BindGroupLayout,
     instances: Vec<Instance>,
     materials: Vec<(std::sync::Arc<ModelAsset>, std::sync::Arc<Vec<Option<Material>>>)>,
+    textures: HashMap<TextureKey, Vec<Weak<CachedTexture>>>,
     settings: crate::ModelPbrSettings,
 }
 
@@ -170,6 +181,7 @@ impl ModelRenderer {
             draw_layout,
             instances: Vec::new(),
             materials: Vec::new(),
+            textures: HashMap::new(),
             settings: Default::default(),
         }
     }
@@ -195,6 +207,10 @@ impl ModelRenderer {
         instances: &[ModelInstance],
     ) -> Result<()> {
         self.materials.retain(|(asset, _)| std::sync::Arc::strong_count(asset) > 1);
+        self.textures.retain(|_, entries| {
+            entries.retain(|entry| entry.strong_count() > 0);
+            !entries.is_empty()
+        });
         for instance in instances {
             ensure!(
                 instance.transform.is_finite() && instance.time.is_finite(),
@@ -405,7 +421,7 @@ impl ModelRenderer {
     }
 
     fn material(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         asset: &ModelAsset,
@@ -497,37 +513,7 @@ impl ModelRenderer {
             } else {
                 wgpu::TextureFormat::Rgba8Unorm
             };
-            let size = wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            };
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("glTF texture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                size,
-            );
-            views.push(tex.create_view(&Default::default()));
+            views.push(self.texture(device, queue, width, height, format, pixels));
             let wrap = |m| match m {
                 gltf::texture::WrappingMode::ClampToEdge => wgpu::AddressMode::ClampToEdge,
                 gltf::texture::WrappingMode::MirroredRepeat => wgpu::AddressMode::MirrorRepeat,
@@ -576,7 +562,7 @@ impl ModelRenderer {
         for i in 0..5 {
             entries.push(wgpu::BindGroupEntry {
                 binding: 1 + i as u32 * 2,
-                resource: wgpu::BindingResource::TextureView(&views[i]),
+                resource: wgpu::BindingResource::TextureView(&views[i].view),
             });
             entries.push(wgpu::BindGroupEntry {
                 binding: 2 + i as u32 * 2,
@@ -590,10 +576,64 @@ impl ModelRenderer {
         });
         Ok(Material {
             group,
+            _textures: views,
             blend: alpha == 2.0,
             uniform,
             buffer,
         })
+    }
+
+    fn texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        pixels: Vec<u8>,
+    ) -> Arc<CachedTexture> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        pixels.hash(&mut hasher);
+        let key = (width, height, format, hasher.finish());
+        let entries = self.textures.entry(key).or_default();
+        for cached in entries.iter().filter_map(Weak::upgrade) {
+            // Hash collisions must never cause a different image to be displayed.
+            if cached.pixels == pixels {
+                return cached;
+            }
+        }
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("glTF texture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            size,
+        );
+        let cached = Arc::new(CachedTexture {
+            view: texture.create_view(&Default::default()),
+            pixels,
+        });
+        entries.push(Arc::downgrade(&cached));
+        cached
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool) {

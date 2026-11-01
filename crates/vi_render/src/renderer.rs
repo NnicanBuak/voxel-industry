@@ -284,8 +284,10 @@ pub struct PreviewBox {
     pub center: Vec3,
     pub half_extents: Vec3,
     pub rotation: Quat,
-    /// Placement allowed (blue) or blocked (red).
+    /// Placement allowed or blocked (red).
     pub valid: bool,
+    /// Allowed, but crossing another building (yellow); ignored when `valid` is false.
+    pub warning: bool,
     /// Shape of the building represented by the ghost.
     pub kind: PreviewKind,
     /// Placement centres in the ghost's local frame, with each half-height in w.
@@ -295,7 +297,7 @@ pub struct PreviewBox {
 /// Building types represented in the placement shader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum PreviewKind { Block = 0, Conveyor = 1, Drill = 2, Elevator = 4 }
+pub enum PreviewKind { Block = 0, Conveyor = 1, Drill = 2, Platform = 3, Elevator = 4 }
 
 /// One oriented box drawn by the object pass (building block, belt segment, belt item).
 #[repr(C)]
@@ -2278,7 +2280,9 @@ impl VoxelRenderer {
         self.prepare_objects(device, queue, camera.position, view_proj);
         let (preview_center, preview_axes) = match scene.preview {
             Some(b) => {
-                let flag = 1.0 + 2.0 * b.kind as u32 as f32 + if b.valid { 0.0 } else { 1.0 };
+                // Three tint states per kind: 0 allowed, 1 blocked, 2 allowed with a warning.
+                let state = if !b.valid { 1.0 } else if b.warning { 2.0 } else { 0.0 };
+                let flag = 1.0 + 3.0 * b.kind as u32 as f32 + state;
                 let axis = |v: Vec3, h: f32| (b.rotation * v).extend(h).to_array();
                 (
                     b.center.extend(flag).to_array(),
@@ -3305,7 +3309,7 @@ mod tests {
         let mut scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, highlight: None,
             preview: Some(PreviewBox { center: aim, half_extents: Vec3::splat(2.5), rotation: Quat::IDENTITY,
-                valid: true, kind: PreviewKind::Block, parts }),
+                valid: true, warning: false, kind: PreviewKind::Block, parts }),
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let mut images = Vec::new();
         for kind in [PreviewKind::Block, PreviewKind::Conveyor, PreviewKind::Drill, PreviewKind::Elevator] {

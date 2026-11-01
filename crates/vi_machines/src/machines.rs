@@ -10,6 +10,7 @@ use vi_moon::{Cargo, MassProfile};
 use vi_world::{voxel_index, BrickView, World};
 
 use crate::mining::fracture_with_impulse;
+use crate::route;
 use crate::placement::{dominant_axis, ray_box_entry};
 use crate::progression::{CampaignProgress, ProgressionConfig};
 
@@ -18,9 +19,21 @@ mod belt;
 
 pub use rocket::{QuotaRequirement, RocketPhase, RocketStatus, FLIGHT_S, PAD_RADIUS_M, PLANET_PROJECTOR_LOCAL, ROCKET_HALF_M, ROCKET_HEIGHT_M};
 
-/// Edge of one building block, metres. Every building is one such block (an elevator is a
-/// column of them) in its own grid, independent of the planet's voxel grid.
-pub const BLOCK_M: f32 = vi_core::units::BUILDING_BLOCK_SIZE_M;
+/// Edge of one belt or lift cell, metres: every belt is one such cell and an elevator is a
+/// column of them, in their own grid, independent of the planet's voxel grid.
+// NOTE: rails and lifts are to become 2 x 2 building blocks of
+// `vi_core::units::BUILDING_BLOCK_SIZE_M`; the belt lattice, its tests and saves are still sized for 0.5 m.
+pub const BLOCK_M: f32 = LEGACY_BLOCK_M;
+/// Edge of the retired plain block, which saves and the launch pad still contain, metres.
+pub const LEGACY_BLOCK_M: f32 = 0.5;
+/// Clearance left above the highest terrain voxel when a building is lifted over it, metres.
+pub const AUTOLIFT_MARGIN_M: f32 = 0.01;
+/// Most passes of the autolift search; each climbs one band of terrain.
+const AUTOLIFT_MAX_PASSES: usize = 64;
+/// Foundation module footprint and deck thickness, metres.
+pub const PLATFORM_M: f32 = 4.0;
+const PLATFORM_HEIGHT_M: f32 = 0.5;
+const PLATFORM_POST_M: f32 = 0.2;
 /// Scale of newly built ground-drill models relative to the source glTF.
 pub const DRILL_MODEL_SCALE: f32 = 0.5;
 const PREVIOUS_DRILL_MODEL_SCALE: f32 = 1.0 / 1.5;
@@ -120,6 +133,10 @@ pub enum MachineKind {
     /// over the ground it lays a whole platform. The launch pad is built from them.
     Block,
     Container,
+    /// Compresses three loose voxels into one dense voxel.
+    Compressor,
+    /// A foundation with four independently sized legs.
+    Platform,
 }
 
 impl MachineKind {
@@ -127,19 +144,24 @@ impl MachineKind {
     pub fn size_m(self, height_m: f32) -> Vec3 {
         match self {
             Self::Drill => drill_size(DRILL_MODEL_SCALE),
+            Self::Platform => Vec3::new(PLATFORM_M, PLATFORM_HEIGHT_M, PLATFORM_M),
             Self::Container => Vec3::new(2.0, 2.0, 5.0),
+            Self::Compressor => Vec3::new(2.6, 3.4, 3.9),
             Self::Rocket => Vec3::new(2.0 * ROCKET_HALF_M, ROCKET_HEIGHT_M, 2.0 * ROCKET_HALF_M),
             Self::Elevator => Vec3::new(BLOCK_M, elevator_blocks(height_m) as f32 * BLOCK_M, BLOCK_M),
+            Self::Block => Vec3::splat(LEGACY_BLOCK_M),
             _ => Vec3::splat(BLOCK_M),
         }
     }
-    pub const ALL: [MachineKind; 6] = [
+    pub const ALL: [MachineKind; 8] = [
+        MachineKind::Platform,
         MachineKind::Block,
         MachineKind::Drill,
         MachineKind::Conveyor,
         MachineKind::Elevator,
         MachineKind::Rocket,
         MachineKind::Container,
+        MachineKind::Compressor,
     ];
 
     /// Whether this kind bores down like a drill rig.
@@ -154,12 +176,20 @@ impl MachineKind {
 
     /// Never ticked and never counted against the machine budget.
     pub fn is_passive(self) -> bool {
-        self == MachineKind::Block
+        matches!(self, MachineKind::Block | MachineKind::Platform)
     }
 
     /// Dragging over the ground lays a rectangle of these instead of a row.
+    /// Foundations and belts are structural and may cross other buildings.
+    pub fn clearance(self) -> Clearance {
+        match self {
+            Self::Platform | Self::Conveyor => Clearance::Soft,
+            _ => Clearance::Hard,
+        }
+    }
+
     pub fn builds_platforms(self) -> bool {
-        self == MachineKind::Block
+        matches!(self, MachineKind::Block | MachineKind::Platform)
     }
 
     pub fn display_name(self) -> &'static str {
@@ -169,7 +199,9 @@ impl MachineKind {
             MachineKind::Elevator => "Elevator",
             MachineKind::Rocket => "Cargo rocket",
             MachineKind::Block => "Block",
+            MachineKind::Platform => "Foundation",
             MachineKind::Container => "Container",
+            MachineKind::Compressor => "Compressor",
         }
     }
 
@@ -204,6 +236,21 @@ impl Placement {
     pub fn new(kind: MachineKind, origin: Vec3, rotation: Quat) -> Self {
         Self { kind, origin, rotation, length_m: kind.default_length_m() }
     }
+}
+
+/// Dynamic rig state used by the shared machine-model renderer.
+#[derive(Clone, Copy, Debug)]
+pub struct DrillModelPose {
+    pub legacy: bool,
+    pub depth_m: f32,
+    pub scale: f32,
+}
+
+/// A machine placement with optional animated rig state.
+#[derive(Clone, Copy, Debug)]
+pub struct MachineModelPlacement {
+    pub placement: Placement,
+    pub drill: Option<DrillModelPose>,
 }
 
 /// A straight row of buildings dragged out from one block.
@@ -624,6 +671,8 @@ enum State {
     /// Local lattice cargo; appended to preserve the old serialized variant indices.
     ConveyorGrid { progress: f32, walls: [BeltWall; 2], slots: BTreeMap<[i32; 3], belt::Grain> },
     Storage(BTreeMap<MaterialId, u32>),
+    Compressor { input: BTreeMap<MaterialId, u32>, output: BTreeMap<MaterialId, u32>, progress: u32 },
+    Platform { supports: [f32; 4] },
 }
 
 /// One side wall of a belt. It closes by itself unless something feeds the belt from that
@@ -803,6 +852,42 @@ impl DrillBore {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct MachineInventory {
+    pub id: u32,
+    pub kind: MachineKind,
+    pub input: BTreeMap<MaterialId, u32>,
+    pub output: BTreeMap<MaterialId, u32>,
+    pub capacity: u32,
+    pub read_only: bool,
+}
+
+/// What a belt connection does with the building it belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortKind {
+    /// A belt cell here carries away what the building produces.
+    Output,
+    /// A belt cell here delivers into the building.
+    Input,
+}
+
+/// A place where a belt connects to a building: the belt cell's pose, running with the flow.
+#[derive(Clone, Copy, Debug)]
+pub struct Port {
+    pub machine: u32,
+    pub kind: PortKind,
+    pub pose: route::Pose,
+}
+
+/// How a building treats the volumes of other buildings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clearance {
+    /// May intersect other buildings; the ghost only warns.
+    Soft,
+    /// Functional building: its voxels may not intersect other hard volumes.
+    Hard,
+}
+
 /// Why a placement was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaceError {
@@ -811,6 +896,7 @@ pub enum PlaceError {
     TooMuchTerrain,
     Locked,
     InsufficientCredits,
+    NoFoundation,
 }
 
 /// Per-voxel rates derived from the metric constants and the voxel size.
@@ -843,6 +929,7 @@ pub struct MachineSystem {
     progression: ProgressionConfig,
     campaign: CampaignProgress,
     quota_materials: Vec<(u32, MaterialId, u32)>,
+    compressed_for: [MaterialId; 256],
     pub stats: MachineStats,
 }
 
@@ -870,7 +957,7 @@ fn elevator_blocks(length_m: f32) -> i32 {
 fn column_blocks(p: &Placement) -> i32 {
     match p.kind {
         MachineKind::Elevator => elevator_blocks(p.length_m),
-        MachineKind::Rocket => (ROCKET_HEIGHT_M / BLOCK_M).round() as i32,
+        MachineKind::Rocket => (ROCKET_HEIGHT_M / LEGACY_BLOCK_M).round() as i32,
         _ => 1,
     }
 }
@@ -879,6 +966,10 @@ fn column_blocks(p: &Placement) -> i32 {
 fn footprint_half(kind: MachineKind) -> f32 {
     if kind == MachineKind::Rocket {
         ROCKET_HALF_M
+    } else if kind == MachineKind::Platform {
+        PLATFORM_M * 0.5
+    } else if kind == MachineKind::Block {
+        LEGACY_BLOCK_M * 0.5
     } else {
         BLOCK_M * 0.5
     }
@@ -926,6 +1017,7 @@ impl MachineSystem {
             progression,
             campaign,
             quota_materials,
+            compressed_for: std::array::from_fn(|id| materials.compressed(id as u8).unwrap_or(AIR)),
             stats: MachineStats::default(),
         })
     }
@@ -1016,7 +1108,10 @@ impl MachineSystem {
                 [DRILL_MODEL_SCALE, PREVIOUS_DRILL_MODEL_SCALE, 1.0]
                     .into_iter().min_by_key(|&scale| mismatch(scale)).unwrap()
             } else { DRILL_MODEL_SCALE };
-            let layout = self.layout_with_legacy(&m.placement, legacy_drill, drill_scale);
+            let mut layout = self.layout_with_legacy(&m.placement, legacy_drill, drill_scale);
+            if let State::Platform { supports } = &m.state {
+                self.add_platform_supports(world, &m.placement, *supports, &mut layout);
+            }
             Machine {
                 id: m.id,
                 placement: m.placement,
@@ -1052,7 +1147,7 @@ impl MachineSystem {
         // Old saves stored solid terrain voxels for the drill body. Keep ownership for
         // placement/demolition, but remove that obsolete shadow and collision geometry.
         for machine in self.machines.iter().filter(|m| m.placement.kind == MachineKind::Drill) {
-            let height = if machine.legacy_drill { BLOCK_M } else { drill_size(machine.drill_scale).y };
+            let height = if machine.legacy_drill { LEGACY_BLOCK_M } else { drill_size(machine.drill_scale).y };
             let center = Xform::new(&machine.placement, self.rates.voxel_m).to_world(Vec3::Y * (height * 0.5));
             if world.get(center.floor().as_ivec3()) != self.palette.hull { continue; }
             for &brick in machine.bricks.iter() {
@@ -1122,6 +1217,19 @@ impl MachineSystem {
         })
     }
 
+    /// All machine placements for lookup in the shared model registry.
+    pub fn model_placements(&self) -> impl Iterator<Item = MachineModelPlacement> + '_ {
+        self.machines.iter().map(|m| MachineModelPlacement {
+            placement: m.placement,
+            drill: match &m.state {
+                State::Drill { front, .. } => Some(DrillModelPose {
+                    legacy: m.legacy_drill, depth_m: *front as f32 * self.rates.voxel_m, scale: m.drill_scale,
+                }),
+                _ => None,
+            },
+        })
+    }
+
     /// Placements of ground drills, including those restored from a save or worker snapshot.
     pub fn drill_placements(&self) -> impl Iterator<Item = (Placement, bool, f32, f32)> + '_ {
         self.machines.iter().filter(|m| m.placement.kind == MachineKind::Drill).map(|m| {
@@ -1133,7 +1241,7 @@ impl MachineSystem {
     /// Ground drill bodies use one oriented collider, independent of terrain voxels.
     pub fn drill_colliders(&self) -> impl Iterator<Item = Obb> + '_ {
         self.machines.iter().filter(|m| m.placement.kind == MachineKind::Drill).map(|m| {
-            let size = if m.legacy_drill { Vec3::splat(BLOCK_M) } else { drill_size(m.drill_scale) };
+            let size = if m.legacy_drill { Vec3::splat(LEGACY_BLOCK_M) } else { drill_size(m.drill_scale) };
             Xform::new(&m.placement, self.rates.voxel_m).obb(
                 Vec3::new(-size.x * 0.5, 0.0, -size.z * 0.5),
                 Vec3::new(size.x * 0.5, size.y, size.z * 0.5))
@@ -1231,8 +1339,7 @@ impl MachineSystem {
     /// Fixed boxes of a building in local metres.
     fn parts(kind: MachineKind, blocks: i32) -> Vec<Part> {
         use Paint::*;
-        let h = BLOCK_M * 0.5;
-        let b = BLOCK_M;
+        let (b, h) = if matches!(kind, MachineKind::Drill | MachineKind::Block) { (LEGACY_BLOCK_M, LEGACY_BLOCK_M * 0.5) } else { (BLOCK_M, BLOCK_M * 0.5) };
         // Faces that sit on a block face poke out by this much so they do not z-fight.
         let e = 0.004;
         match kind {
@@ -1271,8 +1378,14 @@ impl MachineSystem {
             }
             // The pad and the rocket are drawn by `rocket`; the body moves in flight.
             MachineKind::Rocket => Vec::new(),
+            // Rendered by the GLB model; the separate hull still handles occupancy and collision.
+            MachineKind::Compressor => Vec::new(),
             MachineKind::Container => vec![part([-1.0, 0.0, -2.5], [1.0, 2.0, 2.5], Frame)],
             MachineKind::Block => vec![block_part([-h, 0.0, -h], [h, b, h], Frame)],
+            MachineKind::Platform => vec![
+                part([-PLATFORM_M * 0.5, 0.0, -PLATFORM_M * 0.5], [PLATFORM_M * 0.5, PLATFORM_HEIGHT_M - 0.08, PLATFORM_M * 0.5], Dark),
+                part([-PLATFORM_M * 0.5, PLATFORM_HEIGHT_M - 0.08, -PLATFORM_M * 0.5], [PLATFORM_M * 0.5, PLATFORM_HEIGHT_M, PLATFORM_M * 0.5], Frame),
+            ],
         }
     }
 
@@ -1313,8 +1426,8 @@ impl MachineSystem {
         let x = Xform::new(p, self.rates.voxel_m);
         let blocks = column_blocks(p);
         let hull_cells = if legacy_drill {
-            let h = BLOCK_M * 0.5;
-            obb_cells(&x.obb(Vec3::new(-h, 0.0, -h), Vec3::new(h, BLOCK_M, h)))
+            let h = LEGACY_BLOCK_M * 0.5;
+            obb_cells(&x.obb(Vec3::new(-h, 0.0, -h), Vec3::new(h, LEGACY_BLOCK_M, h)))
         } else if p.kind == MachineKind::Drill {
             let size = drill_size(drill_scale);
             obb_cells(&x.obb(Vec3::new(-size.x * 0.5, 0.0, -size.z * 0.5), Vec3::new(size.x * 0.5, size.y, size.z * 0.5)))
@@ -1391,7 +1504,7 @@ impl MachineSystem {
                 (function, port)
             }
             MachineKind::Rocket => (Function::Rocket(rocket::layout(x, &hull)), Vec::new()),
-            MachineKind::Block | MachineKind::Container => (Function::Passive, Vec::new()),
+            MachineKind::Block | MachineKind::Container | MachineKind::Compressor | MachineKind::Platform => (Function::Passive, Vec::new()),
         };
         Layout { hull: hull_cells, clear, visuals, function }
     }
@@ -1408,7 +1521,7 @@ impl MachineSystem {
     pub fn line_placements(&self, spec: &LineSpec) -> Vec<Placement> {
         let rows = spec.rows.clamp(1, MAX_PLATFORM_BLOCKS);
         if rows > 1 && spec.across != IVec3::ZERO {
-            let s = BLOCK_M / self.rates.voxel_m;
+            let s = spec.kind.size_m(spec.height_m).x / self.rates.voxel_m;
             let count = spec.count.clamp(1, MAX_PLATFORM_BLOCKS);
             let (step, across) = (spec.step.as_vec3(), spec.across.as_vec3());
             return (0..rows)
@@ -1451,11 +1564,15 @@ impl MachineSystem {
     /// One box around a whole row, in the first block's frame.
     pub fn line_bounds(&self, spec: &LineSpec) -> Obb {
         let frame = Xform { origin: spec.origin, rotation: spec.rotation, scale: 1.0 / self.rates.voxel_m };
+        self.placements_bounds(&frame, &self.line_placements(spec))
+    }
+
+    fn placements_bounds(&self, frame: &Xform, placements: &[Placement]) -> Obb {
         let mut lo = Vec3::splat(f32::MAX);
         let mut hi = Vec3::splat(f32::MIN);
-        for p in self.line_placements(spec) {
+        for p in placements {
             let base = frame.to_local(p.origin);
-            let (a, b) = Self::column(&p);
+            let (a, b) = Self::column(p);
             lo = lo.min(base + a);
             hi = hi.max(base + b);
         }
@@ -1467,25 +1584,47 @@ impl MachineSystem {
     /// frame, so tilted voxel-grid steps are included even when their centres sit below the base.
     pub fn line_above_terrain(&self, world: &World, spec: &LineSpec) -> LineSpec {
         let mut adjusted = *spec;
-        let lift = self.line_placements(spec).into_iter()
-            .map(|placement| self.terrain_clearance(world, &placement))
-            .fold(0.0f32, f32::max);
-        adjusted.origin += adjusted.rotation * Vec3::Y * (lift / self.rates.voxel_m);
+        adjusted.origin += adjusted.rotation * Vec3::Y * (self.line_lift_m(world, spec) / self.rates.voxel_m);
         adjusted
+    }
+
+    /// Height in metres along the row's local up that clears the highest terrain voxel under
+    /// every building of the row, plus [`AUTOLIFT_MARGIN_M`]. Terrain anywhere in the lower
+    /// half of a building's volume counts, so a pillar is climbed rather than clipped. Zero
+    /// when the row already clears the terrain, so lifting twice changes nothing.
+    pub fn line_lift_m(&self, world: &World, spec: &LineSpec) -> f32 {
+        self.placements_lift_m(world, &self.line_placements(spec))
+    }
+
+    fn placements_lift_m(&self, world: &World, placements: &[Placement]) -> f32 {
+        let mut total = 0.0f32;
+        // Each pass lifts to the highest voxel it saw; terrain above the old reach is then
+        // inside the new one, until the building rests on top of the whole obstacle.
+        for _ in 0..AUTOLIFT_MAX_PASSES {
+            let lift = placements.iter()
+                .map(|placement| {
+                    let mut raised = *placement;
+                    raised.origin += raised.rotation * Vec3::Y * (total / self.rates.voxel_m);
+                    self.terrain_clearance(world, &raised)
+                })
+                .fold(0.0f32, f32::max);
+            if lift <= 0.0 { break; }
+            total += lift;
+        }
+        if total > 0.0 { total + AUTOLIFT_MARGIN_M } else { 0.0 }
     }
 
     fn terrain_clearance(&self, world: &World, p: &Placement) -> f32 {
         let x = Xform::new(p, self.rates.voxel_m);
         let (lo, hi) = Self::column(p);
-        let search_lo = Vec3::new(lo.x, -self.rates.voxel_m * 2.0, lo.z);
-        let search_hi = Vec3::new(hi.x, self.rates.voxel_m, hi.z);
-        let search = x.obb(search_lo, search_hi);
-        let mut highest = 0.0f32;
         let voxel_half = self.rates.voxel_m * 0.5;
         let local_x = p.rotation * Vec3::X;
         let local_y = p.rotation * Vec3::Y;
         let local_z = p.rotation * Vec3::Z;
         let support = Vec3::new(local_x.abs().element_sum(), local_y.abs().element_sum(), local_z.abs().element_sum()) * voxel_half;
+        let reach = ((hi.y - lo.y) * 0.5).max(voxel_half + support.y);
+        let search = x.obb(Vec3::new(lo.x, -self.rates.voxel_m * 2.0, lo.z), Vec3::new(hi.x, reach + self.rates.voxel_m, hi.z));
+        let mut highest = 0.0f32;
         for cell in obb_cells(&search) {
             if !world.in_bounds(cell) || self.occupied.contains_key(&cell) || world.get(cell) == AIR {
                 continue;
@@ -1494,7 +1633,7 @@ impl MachineSystem {
             let local = x.to_local(centre);
             if local.x < lo.x - support.x || local.x > hi.x + support.x
                 || local.z < lo.z - support.z || local.z > hi.z + support.z
-                || local.y > self.rates.voxel_m * 0.5 + support.y {
+                || local.y > reach {
                 continue;
             }
             // A world voxel is axis-aligned. Its highest corner in local building-up gives the
@@ -1502,6 +1641,135 @@ impl MachineSystem {
             highest = highest.max(local.y + support.y);
         }
         highest
+    }
+
+    /// Find solid natural rock beneath each corner, ignoring loose material and structures.
+    fn platform_supports(&self, world: &World, p: &Placement) -> Result<[f32; 4], PlaceError> {
+        let x = Xform::new(p, self.rates.voxel_m);
+        let corner = (PLATFORM_M - 3.0 * PLATFORM_POST_M) * 0.5;
+        let mut lengths = [0.0; 4];
+        for (i, (sx, sz)) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].into_iter().enumerate() {
+            let origin = x.to_world(Vec3::new(sx * corner, 0.0, sz * corner));
+            let hit = vi_world::raycast_where(world, origin, -(p.rotation * Vec3::Y), f32::MAX,
+                |cell, material| !self.occupied.contains_key(&cell) && world.materials().get(material).state == MaterialState::Solid)
+                .ok_or(PlaceError::NoFoundation)?;
+            let mut depth = hit.distance * self.rates.voxel_m;
+            // A wide post can meet rock at its side before its centre ray does. Stop at
+            // the first contact across its entire voxel footprint, keeping rock intact and
+            // leaving the remaining post fully owned if the rock is later excavated.
+            let half = PLATFORM_POST_M * 0.5;
+            let (cx, cz) = (sx * corner, sz * corner);
+            let slices = (depth / 2.0).ceil().max(1.0) as usize;
+            let voxel_projection = (p.rotation * Vec3::Y).abs().element_sum() * self.rates.voxel_m * 0.5;
+            let mut contact = depth;
+            for slice in 0..slices {
+                let y0 = -depth + depth * slice as f32 / slices as f32;
+                let y1 = -depth + depth * (slice + 1) as f32 / slices as f32;
+                for cell in obb_cells(&x.obb(Vec3::new(cx - half, y0, cz - half), Vec3::new(cx + half, y1, cz + half))) {
+                    let material = world.get(cell);
+                    if material != AIR && !self.occupied.contains_key(&cell) && world.materials().get(material).state == MaterialState::Solid {
+                        let top = x.to_local(cell.as_vec3() + Vec3::splat(0.5)).y + voxel_projection;
+                        contact = contact.min((-top).max(0.0));
+                    }
+                }
+            }
+            depth = contact;
+            lengths[i] = depth;
+        }
+        let mut layout = Layout { hull: Vec::new(), clear: Vec::new(), visuals: Vec::new(), function: Function::Passive };
+        self.add_platform_supports(world, p, lengths, &mut layout);
+        if layout.hull.iter().any(|cell| !world.in_bounds(*cell)) { return Err(PlaceError::OutOfWorld); }
+        // Foundations have soft clearance: legs may pass through other buildings.
+        Ok(lengths)
+    }
+
+    /// Support lengths for the foundation ghost, in metres.
+    pub fn platform_preview_supports(&self, world: &World, p: &Placement) -> Option<[f32; 4]> {
+        self.platform_supports(world, p).ok()
+    }
+
+    /// Support lengths are saved in the platform state. Slice long,
+    /// tilted posts to avoid rasterizing a large mostly-empty axis-aligned box.
+    fn add_platform_supports(&self, world: &World, p: &Placement, lengths: [f32; 4], layout: &mut Layout) {
+        let x = Xform::new(p, self.rates.voxel_m);
+        let corner = (PLATFORM_M - 3.0 * PLATFORM_POST_M) * 0.5;
+        let half = PLATFORM_POST_M * 0.5;
+        let mut cells: HashSet<IVec3> = layout.hull.iter().copied().collect();
+        for (i, (sx, sz)) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].into_iter().enumerate() {
+            let depth = lengths[i];
+            let (cx, cz) = (sx * corner, sz * corner);
+            // A small housing remains visible even when the deck touches the ground.
+            layout.visuals.push(Visual {
+                obb: x.obb(Vec3::new(cx - half, -0.08, cz - half), Vec3::new(cx + half, 0.12, cz + half)),
+                material: self.palette.frame, block: 0.0,
+            });
+            if depth <= 0.0 { continue; }
+            let lo = Vec3::new(cx - half, -depth, cz - half);
+            let hi = Vec3::new(cx + half, 0.0, cz + half);
+            layout.visuals.push(Visual { obb: x.obb(lo, hi), material: self.palette.frame, block: 0.0 });
+            let slices = (depth / 2.0).ceil().max(1.0) as usize;
+            for slice in 0..slices {
+                let y0 = -depth + depth * slice as f32 / slices as f32;
+                let y1 = -depth + depth * (slice + 1) as f32 / slices as f32;
+                for cell in obb_cells(&x.obb(Vec3::new(lo.x, y0, lo.z), Vec3::new(hi.x, y1, hi.z))) {
+                    // Never replace natural material: empty cells become part of the post
+                    // as the ground is excavated or loose material moves out of the way.
+                    let m = world.get(cell);
+                    if m != AIR && !self.occupied.contains_key(&cell) { continue; }
+                    if cells.insert(cell) { layout.hull.push(cell); }
+                }
+            }
+        }
+    }
+
+    /// Recheck a staggered subset of foundations each tick. When their rock moves, update
+    /// the saved lengths, visible supports and owned collision cells together.
+    fn refresh_platform_supports(&mut self, world: &mut World, tick: u64) {
+        let due: Vec<_> = self.machines.iter().enumerate().filter_map(|(index, m)| match m.state {
+            State::Platform { supports } if m.id as u64 % 30 == tick % 30 => Some((index, m.id, m.placement, supports)),
+            _ => None,
+        }).collect();
+        for (index, id, placement, old_lengths) in due {
+            let Ok(lengths) = self.platform_supports(world, &placement) else { continue };
+            let mut layout = self.layout(&placement);
+            self.add_platform_supports(world, &placement, lengths, &mut layout);
+            let new_cells: HashSet<_> = layout.hull.iter().copied()
+                .filter(|cell| self.occupied.get(cell).is_none_or(|owner| *owner == id))
+                .collect();
+            let old_bricks = self.machines[index].bricks.clone();
+            let old_cells: HashSet<_> = old_bricks.iter().flat_map(|&brick| {
+                (0..8).flat_map(move |z| (0..8).flat_map(move |y| (0..8).map(move |x| brick * 8 + IVec3::new(x, y, z))))
+            }).filter(|cell| self.occupied.get(cell) == Some(&id)).collect();
+            if new_cells == old_cells && lengths == old_lengths { continue; }
+            let mut dirty = HashSet::new();
+            for &brick in old_bricks.iter() {
+                for z in 0..8 { for y in 0..8 { for x in 0..8 {
+                    let cell = brick * 8 + IVec3::new(x, y, z);
+                    if self.occupied.get(&cell) == Some(&id) && !new_cells.contains(&cell) {
+                        Arc::make_mut(&mut self.occupied).remove(&cell);
+                        if world.get(cell) == self.palette.hull { world.set(cell, AIR); }
+                        dirty.insert(brick);
+                    }
+                } } }
+            }
+            let mut bricks = HashSet::new();
+            for cell in new_cells {
+                if self.occupied.get(&cell).is_none() {
+                    world.set(cell, self.palette.hull);
+                    Arc::make_mut(&mut self.occupied).insert(cell, id);
+                }
+                if self.occupied.get(&cell) == Some(&id) {
+                    let brick = Occupancy::address(cell).0;
+                    bricks.insert(brick);
+                    dirty.insert(brick);
+                }
+            }
+            for brick in dirty { Arc::make_mut(&mut self.occupied).compact(brick); }
+            let m = &mut self.machines[index];
+            m.bricks = Arc::from(bricks.into_iter().collect::<Vec<_>>());
+            m.visuals = Arc::from(layout.visuals);
+            m.state = State::Platform { supports: lengths };
+        }
     }
 
     /// Fast approximate check for previews: probes a few points of every block.
@@ -1532,14 +1800,24 @@ impl MachineSystem {
 
     /// [`Self::check_quick`] for every building of a row.
     pub fn check_line_quick(&self, world: &World, spec: &LineSpec) -> Result<(), PlaceError> {
-        let spec = self.line_above_terrain(world, spec);
-        self.line_placements(&spec).iter().try_for_each(|p| self.check_player_placement(world, p))
+        let spec = if spec.kind == MachineKind::Platform { *spec } else { self.line_above_terrain(world, spec) };
+        self.check_line_exact(world, &spec)
+    }
+
+    /// [`Self::check_line_quick`] for a row whose height is final, e.g. already lifted or held by hand.
+    pub fn check_line_exact(&self, world: &World, spec: &LineSpec) -> Result<(), PlaceError> {
+        self.line_placements(spec).iter().try_for_each(|p| self.check_player_placement(world, p))
     }
 
     /// Player construction may replace only a small amount of terrain, including the cleared outlet.
     pub fn check_player_placement(&self, world: &World, p: &Placement) -> Result<(), PlaceError> {
         let layout = self.layout(p);
         self.check_cells(world, p, &layout.hull)?;
+        if p.kind == MachineKind::Platform {
+            self.platform_supports(world, p)?;
+            // A foundation may sink into terrain; autolift keeps it out unless the player opts out.
+            return Ok(());
+        }
         // At most 10% of the hull and 0.1 m³, allowing small surface irregularities.
         let cap = ((0.1 / self.rates.voxel_m.powi(3)).floor() as usize).max(1);
         let limit = (layout.hull.len() / 10).max(1).min(cap);
@@ -1573,6 +1851,23 @@ impl MachineSystem {
     /// can touch neighbours on all sides; belts and rockets may share up to one voxel layer of
     /// the column's largest face (doubled for float noise).
     fn check_cells(&self, world: &World, p: &Placement, hull: &[IVec3]) -> Result<(), PlaceError> {
+        self.check_cells_with(world, p, hull, p.kind.clearance() == Clearance::Soft)
+    }
+
+    /// Whether `p` would intersect another building beyond a seam. Only buildings with
+    /// [`Clearance::Soft`] may be built regardless; the ghost shows this as a warning.
+    pub fn soft_overlap(&self, world: &World, p: &Placement) -> bool {
+        p.kind.clearance() == Clearance::Soft
+            && self.check_cells_with(world, p, &self.hull_cells(p), false) == Err(PlaceError::Overlap)
+    }
+
+    /// [`Self::soft_overlap`] for every building of a row.
+    pub fn line_soft_overlap(&self, world: &World, spec: &LineSpec) -> bool {
+        self.line_placements(spec).iter().any(|p| self.soft_overlap(world, p))
+    }
+
+    /// `soft_clearance` skips the overlap refusal; the shared cells then stay with their owner.
+    fn check_cells_with(&self, world: &World, p: &Placement, hull: &[IVec3], soft_clearance: bool) -> Result<(), PlaceError> {
         let block = (BLOCK_M / self.rates.voxel_m).round() + 1.0;
         let column = column_blocks(p) as f32 * (block - 1.0) + 1.0;
         let width = (2.0 * footprint_half(p.kind) / self.rates.voxel_m).round() + 1.0;
@@ -1596,13 +1891,13 @@ impl MachineSystem {
             }
             if boxed {
                 let depth = (half - (x.to_local(c.as_vec3() + Vec3::splat(0.5)) - middle).abs()).min_element();
-                if depth > seam {
+                if depth > seam && !soft_clearance {
                     return Err(PlaceError::Overlap);
                 }
                 continue;
             }
             shared += 1;
-            if shared > allowed {
+            if shared > allowed && !soft_clearance {
                 return Err(PlaceError::Overlap);
             }
         }
@@ -1630,7 +1925,8 @@ impl MachineSystem {
     }
 
     fn placement_price(&self, placement: &Placement) -> f64 {
-        let Some(price) = self.progression.building_price(placement.kind) else { return f64::INFINITY };
+        let price_kind = if placement.kind == MachineKind::Platform { MachineKind::Block } else { placement.kind };
+        let Some(price) = self.progression.building_price(price_kind) else { return f64::INFINITY };
         if placement.kind == MachineKind::Elevator { price * column_blocks(placement) as f64 } else { price }
     }
 
@@ -1677,11 +1973,16 @@ impl MachineSystem {
 
     /// [`Self::place`]; a `fixed` building cannot be removed.
     fn place_as(&mut self, world: &mut World, placement: Placement, fixed: bool) -> Result<u32, PlaceError> {
-        let layout = self.layout(&placement);
-        self.place_layout(world, placement, fixed, layout)
+        let mut layout = self.layout(&placement);
+        let supports = if placement.kind == MachineKind::Platform {
+            let supports = self.platform_supports(world, &placement)?;
+            self.add_platform_supports(world, &placement, supports, &mut layout);
+            Some(supports)
+        } else { None };
+        self.place_layout(world, placement, fixed, layout, supports)
     }
 
-    fn place_layout(&mut self, world: &mut World, placement: Placement, fixed: bool, layout: Layout) -> Result<u32, PlaceError> {
+    fn place_layout(&mut self, world: &mut World, placement: Placement, fixed: bool, layout: Layout, supports: Option<[f32; 4]>) -> Result<u32, PlaceError> {
         self.check_cells(world, &placement, &layout.hull)?;
         let id = self.next_id;
         self.next_id += 1;
@@ -1726,6 +2027,8 @@ impl MachineSystem {
             Function::Conveyor { .. } => State::ConveyorGrid { progress: (id as f32 * 0.618_034).fract(), walls: [BeltWall::default(); 2], slots: BTreeMap::new() },
             Function::Elevator { buckets, .. } => State::Elevator { phase: 0.0, buckets: vec![Bucket::default(); *buckets], stalled: false, feed: VecDeque::new() },
             Function::Rocket(_) => State::Rocket(rocket::Rocket::new(self.tick)),
+            Function::Passive if placement.kind == MachineKind::Platform => State::Platform { supports: supports.unwrap_or([0.0; 4]) },
+            Function::Passive if placement.kind == MachineKind::Compressor => State::Compressor { input: BTreeMap::new(), output: BTreeMap::new(), progress: 0 },
             Function::Passive if placement.kind == MachineKind::Container => State::Storage(BTreeMap::new()),
             Function::Passive => State::Passive,
         };
@@ -1856,10 +2159,15 @@ impl MachineSystem {
     /// Player building route: locked kinds are rejected and each successful block is charged.
     /// A line stops when the next valid placement cannot be paid for.
     pub fn place_line_paid(&mut self, world: &mut World, spec: &LineSpec) -> (Vec<u32>, Option<PlaceError>) {
+        let spec = if spec.kind == MachineKind::Platform { *spec } else { self.line_above_terrain(world, spec) };
+        self.place_line_exact(world, &spec)
+    }
+
+    /// [`Self::place_line_paid`] at the row's own height, without lifting it over terrain.
+    pub fn place_line_exact(&mut self, world: &mut World, spec: &LineSpec) -> (Vec<u32>, Option<PlaceError>) {
         let mut built = Vec::new();
         let mut refused = None;
-        let spec = self.line_above_terrain(world, spec);
-        for placement in self.line_placements(&spec) {
+        for placement in self.line_placements(spec) {
             match self.place_paid(world, placement) {
                 Ok(id) => built.push(id),
                 Err(error) => {
@@ -1949,6 +2257,8 @@ impl MachineSystem {
             return false;
         }
         if matches!(&self.machines[index].state, State::Storage(items) if items.values().any(|&count| count > 0)) { return false; }
+        if matches!(&self.machines[index].state, State::Drill { buffer, lift, .. } if !buffer.is_empty() || !lift.is_empty()) { return false; }
+        if matches!(&self.machines[index].state, State::Compressor { input, output, .. } if !input.is_empty() || !output.is_empty()) { return false; }
         let machine = self.machines.remove(index);
         belt::register(world, &machine.state, false);
         self.credits += machine.paid_cost;
@@ -1980,6 +2290,16 @@ impl MachineSystem {
         let (origin, rotation) = self.aimed_block(cell, point, normal)?;
         let face = dominant_axis(rotation.inverse() * normal.as_vec3());
         Some((origin + rotation * face.as_vec3() * (BLOCK_M / self.rates.voxel_m), rotation))
+    }
+
+    /// Adjacent foundation slot on an existing foundation's own grid.
+    pub fn snap_platform(&self, cell: IVec3, normal: IVec3) -> Option<(Vec3, Quat)> {
+        let id = *self.occupied.get(&cell)?;
+        let machine = self.machines.iter().find(|m| m.id == id && m.placement.kind == MachineKind::Platform)?;
+        let p = machine.placement;
+        let face = dominant_axis(p.rotation.inverse() * normal.as_vec3()).as_vec3();
+        let step = Vec3::new(face.x * PLATFORM_M, face.y * PLATFORM_HEIGHT_M, face.z * PLATFORM_M) / self.rates.voxel_m;
+        Some((p.origin + p.rotation * step, p.rotation))
     }
 
     /// Bottom centre and rotation of the aimed building block, including column levels.
@@ -2088,6 +2408,107 @@ impl MachineSystem {
         })
     }
 
+    /// Every belt connection of every building: where a belt cell stands to take a building's
+    /// output, or to deliver into its input.
+    pub fn ports(&self) -> Vec<Port> {
+        let block = BLOCK_M / self.rates.voxel_m;
+        let mut ports = Vec::new();
+        for m in &self.machines {
+            let x = Xform::new(&m.placement, self.rates.voxel_m);
+            match m.placement.kind {
+                MachineKind::Drill | MachineKind::Elevator => {
+                    if let Some((origin, rotation)) = self.output_block(m.id) {
+                        ports.push(Port { machine: m.id, kind: PortKind::Output, pose: route::Pose { origin, rotation } });
+                    }
+                    if m.placement.kind == MachineKind::Elevator {
+                        // The foot takes grains from every side, so a belt may arrive on each.
+                        for side in 0..4 {
+                            let toward = m.placement.rotation * Quat::from_rotation_y(side as f32 * std::f32::consts::FRAC_PI_2);
+                            ports.push(Port {
+                                machine: m.id,
+                                kind: PortKind::Input,
+                                pose: route::Pose {
+                                    origin: m.placement.origin + toward * Vec3::Z * block,
+                                    rotation: toward * Quat::from_rotation_y(std::f32::consts::PI),
+                                },
+                            });
+                        }
+                    }
+                }
+                MachineKind::Rocket => {
+                    for (origin, rotation) in rocket::belt_inputs(x) {
+                        ports.push(Port { machine: m.id, kind: PortKind::Input, pose: route::Pose { origin, rotation } });
+                    }
+                }
+                _ => {}
+            }
+        }
+        ports
+    }
+
+    /// The free port of `kind` closest to `point` within `radius` voxels.
+    pub fn nearest_port(&self, world: &World, point: Vec3, radius: f32, kind: PortKind) -> Option<Port> {
+        self.ports().into_iter()
+            .filter(|port| port.kind == kind && port.pose.origin.distance(point) <= radius)
+            .filter(|port| self.belt_cell_free(world, port.pose))
+            .min_by(|a, b| a.pose.origin.distance(point).total_cmp(&b.pose.origin.distance(point)))
+    }
+
+    /// Whether a belt cell may stand at `pose` without crossing another building's volume.
+    pub fn belt_cell_free(&self, world: &World, pose: route::Pose) -> bool {
+        let placement = Placement::new(MachineKind::Conveyor, pose.origin, pose.rotation);
+        self.check_cells_with(world, &placement, &self.hull_cells(&placement), false).is_ok()
+    }
+
+    /// Belt cells from `start` to `end` (see [`route::plan`]), none standing in another building.
+    pub fn plan_route(&self, world: &World, start: route::Pose, end: route::Pose, start_fixed: bool, end_fixed: bool) -> Result<Vec<Placement>, route::RouteError> {
+        let cells = route::plan(start, end, start_fixed, end_fixed, BLOCK_M / self.rates.voxel_m, &mut |pose| !self.belt_cell_free(world, pose))?;
+        Ok(cells.into_iter().map(|pose| Placement::new(MachineKind::Conveyor, pose.origin, pose.rotation)).collect())
+    }
+
+    /// Total configured cost of a proposed route.
+    pub fn path_cost(&self, path: &[Placement]) -> f64 {
+        path.iter().map(|placement| self.placement_price(placement)).sum()
+    }
+
+    /// Lift in metres along local up that puts every cell of `path` above the terrain.
+    pub fn path_lift_m(&self, world: &World, path: &[Placement]) -> f32 {
+        self.placements_lift_m(world, path)
+    }
+
+    /// [`Self::check_player_placement`] for each cell of a route.
+    pub fn check_path_exact(&self, world: &World, path: &[Placement]) -> Result<(), PlaceError> {
+        path.iter().try_for_each(|p| self.check_player_placement(world, p))
+    }
+
+    /// Whether any belt of the route crosses another building.
+    pub fn path_soft_overlap(&self, world: &World, path: &[Placement]) -> bool {
+        path.iter().any(|p| self.soft_overlap(world, p))
+    }
+
+    /// One box around a route, in the frame of its first cell.
+    pub fn path_bounds(&self, path: &[Placement]) -> Obb {
+        let first = path.first().copied().unwrap_or_else(|| Placement::new(MachineKind::Conveyor, Vec3::ZERO, Quat::IDENTITY));
+        let frame = Xform { origin: first.origin, rotation: first.rotation, scale: 1.0 / self.rates.voxel_m };
+        self.placements_bounds(&frame, path)
+    }
+
+    /// Builds each cell of a route that can be paid for, at its own height.
+    pub fn place_path_exact(&mut self, world: &mut World, path: &[Placement]) -> (Vec<u32>, Option<PlaceError>) {
+        let mut built = Vec::new();
+        let mut refused = None;
+        for placement in path {
+            match self.place_paid(world, *placement) {
+                Ok(id) => built.push(id),
+                Err(error) => {
+                    refused.get_or_insert(error);
+                    if error == PlaceError::InsufficientCredits || error == PlaceError::Locked { break; }
+                }
+            }
+        }
+        (built, refused)
+    }
+
     /// Origin and rotation of the building slot receiving the output, in front of a
     /// drill or elevator head. The thin belt rests at the bottom of this slot.
     pub fn output_block(&self, id: u32) -> Option<(Vec3, Quat)> {
@@ -2118,7 +2539,7 @@ impl MachineSystem {
         let h = BLOCK_M * 0.5;
         let travel = ((self.tick as f32 + alpha) * BELT_SPEED / TICK_HZ).rem_euclid(BLOCK_M * 0.5);
         for m in &self.machines {
-            if !drill_models || !matches!(m.placement.kind, MachineKind::Drill | MachineKind::Conveyor | MachineKind::Elevator) {
+            if !drill_models || !matches!(m.placement.kind, MachineKind::Drill | MachineKind::Conveyor | MachineKind::Elevator | MachineKind::Compressor) {
                 out.extend(m.visuals.iter().copied());
             }
             let x = Xform::new(&m.placement, self.rates.voxel_m);
@@ -2279,7 +2700,7 @@ impl MachineSystem {
             }
             (State::Rocket(rocket), _) => {
                 let requirements = self.current_quota_requirements();
-                let status = rocket.status(self.tick, self.campaign.quota, &requirements, &self.campaign.offers, &self.campaign.selected_offers);
+                let status = rocket.status(self.tick, self.campaign.quota, &requirements, &self.compressed_for, &self.campaign.offers, &self.campaign.selected_offers);
                 match status.phase {
                     RocketPhase::Loading => format!(
                         "{name}: loading {:.0} / {:.0} kg, worth {:.0} cr",
@@ -2331,7 +2752,7 @@ impl MachineSystem {
         self.machines.iter().find_map(|m| match &m.state {
             State::Rocket(rocket) => {
                 let mut status = rocket.status(
-                    self.tick, self.campaign.quota, &requirements,
+                    self.tick, self.campaign.quota, &requirements, &self.compressed_for,
                     &self.campaign.offers, &self.campaign.selected_offers,
                 );
                 status.offer_labels = self.campaign.offers.iter().map(|&reward| self.campaign.reward_label(reward, &[])).collect();
@@ -2346,6 +2767,74 @@ impl MachineSystem {
             }
             _ => None,
         })
+    }
+
+    /// Public snapshots and bounded operations for machine inventory panels.
+    pub fn inventory_at(&self, cell: IVec3) -> Option<MachineInventory> {
+        let id = *self.occupied.get(&cell)?;
+        let machine = self.machines.iter().find(|m| m.id == id)?;
+        let (input, output, capacity, read_only) = match &machine.state {
+            State::Drill { buffer, .. } => {
+                let mut output = BTreeMap::new();
+                for &material in buffer { *output.entry(material).or_default() += 1; }
+                (BTreeMap::new(), output, self.rates.drill_buffer as u32, false)
+            }
+            State::Compressor { input, output, .. } => (input.clone(), output.clone(), 500, false),
+            State::Storage(items) => (items.clone(), BTreeMap::new(), 20_000, false),
+            State::Elevator { buckets, feed, .. } => {
+                let mut cargo = BTreeMap::new();
+                for bucket in buckets { for &(material, n) in &bucket.load { *cargo.entry(material).or_default() += n; } }
+                for &material in feed { *cargo.entry(material).or_default() += 1; }
+                (cargo, BTreeMap::new(), (buckets.len() as u32 + 2) * self.rates.bucket_capacity, true)
+            }
+            State::ConveyorGrid { slots, .. } => {
+                let mut cargo = BTreeMap::new();
+                for grain in slots.values() { *cargo.entry(grain.material).or_default() += 1; }
+                let capacity = match machine.function.as_ref() { Function::Conveyor { zone, .. } => zone.len() as u32, _ => 1 };
+                (cargo, BTreeMap::new(), capacity.max(1), true)
+            }
+            State::Conveyor { .. } => (BTreeMap::new(), BTreeMap::new(), 1, true),
+            _ => return None,
+        };
+        Some(MachineInventory { id, kind: machine.placement.kind, input, output, capacity, read_only })
+    }
+
+    pub fn inventory_add(&mut self, id: u32, material: MaterialId, count: u32, materials: &MaterialRegistry) -> u32 {
+        let Some(machine) = self.machines.iter_mut().find(|m| m.id == id) else { return 0 };
+        match &mut machine.state {
+            State::Drill { buffer, .. } if materials.is_granular(material) => {
+                let accepted = count.min((self.rates.drill_buffer as u32).saturating_sub(buffer.len() as u32));
+                buffer.extend(std::iter::repeat_n(material, accepted as usize)); accepted
+            }
+            State::Storage(items) if material != AIR && !materials.is_machine(material) => {
+                let accepted = count.min(20_000u32.saturating_sub(items.values().sum::<u32>()));
+                if accepted > 0 { *items.entry(material).or_default() += accepted; } accepted
+            }
+            State::Compressor { input, .. } if materials.compressed(material).is_some() => {
+                let accepted = count.min(500u32.saturating_sub(input.values().sum::<u32>()));
+                if accepted > 0 { *input.entry(material).or_default() += accepted; } accepted
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn inventory_take(&mut self, id: u32, material: MaterialId, count: u32) -> u32 {
+        let Some(machine) = self.machines.iter_mut().find(|m| m.id == id) else { return 0 };
+        match &mut machine.state {
+            State::Drill { buffer, .. } => {
+                let mut taken = 0; buffer.retain(|&m| { if m == material && taken < count { taken += 1; false } else { true } }); taken
+            }
+            State::Storage(items) => {
+                let Some(n) = items.get_mut(&material) else { return 0 }; let taken = (*n).min(count); *n -= taken;
+                if *n == 0 { items.remove(&material); } taken
+            }
+            State::Compressor { input, output, .. } => {
+                let items = if output.contains_key(&material) { output } else { input };
+                let Some(n) = items.get_mut(&material) else { return 0 }; let taken = (*n).min(count); *n -= taken;
+                if *n == 0 { items.remove(&material); } taken
+            }
+            _ => 0,
+        }
     }
 
     /// Whether the voxel under the crosshair belongs to the rocket hull.
@@ -2363,7 +2852,7 @@ impl MachineSystem {
         self.machines.iter_mut()
             .find(|machine| machine.id == id)
             .map_or(0, |machine| match &mut machine.state {
-                State::Rocket(rocket) => rocket.load_from_hand(materials, voxel_m3, material, count.min(rocket.remaining(material, &requirements))),
+                State::Rocket(rocket) => rocket.load_from_hand(materials, voxel_m3, material, count.min(rocket.remaining(material, &requirements, &self.compressed_for))),
                 _ => 0,
             })
     }
@@ -2439,8 +2928,9 @@ impl MachineSystem {
                         + feed.iter().map(|&mat| kg(mat, 1.0)).sum::<f64>()
                 }
                 State::Storage(items) => items.iter().map(|(&m, &n)| kg(m,n as f64)).sum(),
+                State::Compressor { input, output, .. } => input.iter().chain(output.iter()).map(|(&m, &n)| kg(m,n as f64)).sum(),
                 State::Rocket(rocket) => rocket.mass_kg,
-                State::Conveyor { .. } | State::ConveyorGrid { .. } | State::Passive => 0.0,
+                State::Conveyor { .. } | State::ConveyorGrid { .. } | State::Passive | State::Platform { .. } => 0.0,
             };
             if mass > 0.0 {
                 out.push(Cargo { position: m.placement.origin + Vec3::splat(0.5), mass_kg: mass });
@@ -2493,6 +2983,7 @@ impl MachineSystem {
         let started = Instant::now();
         self.tick += 1;
         let tick = self.tick;
+        self.refresh_platform_supports(world, tick);
         let mut upgraded_rates = self.rates.clone();
         let factor = |kind| (1u32 << self.campaign.building_level(kind).max(1).saturating_sub(1)) as f32;
         upgraded_rates.belt_steps *= factor(MachineKind::Conveyor);
@@ -2732,6 +3223,25 @@ impl MachineSystem {
                         }
                     }
                 }
+                (State::Compressor { input, output, progress }, _) => {
+                    *progress = progress.saturating_add(factor(MachineKind::Compressor) as u32);
+                    while *progress >= 3 {
+                        *progress -= 3;
+                        let next = input.iter().find_map(|(&source, &n)| {
+                            let product = world.materials().compressed(source)?;
+                            (n >= 3 && output.values().sum::<u32>() < 500).then_some((source, product))
+                        });
+                        if let Some((source, product)) = next {
+                            let n = input.get_mut(&source).unwrap(); *n -= 3;
+                            if *n == 0 { input.remove(&source); }
+                            *output.entry(product).or_default() += 1;
+                        } else {
+                            // An idle or blocked compressor cannot bank extra future work.
+                            *progress %= 3;
+                            break;
+                        }
+                    }
+                }
                 (State::Rocket(rocket), Function::Rocket(layout)) => {
                     let id = machine.id;
                     let flights_before = rocket.flights;
@@ -2743,6 +3253,7 @@ impl MachineSystem {
                         hull_material,
                         machine.placement.origin,
                         &quota_requirements,
+                        &self.compressed_for,
                         &self.campaign.offers,
                         &self.campaign.selected_offers,
                         |c| occupied.get(&c) == Some(&id),
@@ -2824,6 +3335,15 @@ fn drill_dig(
     let mut layers = 0;
     let mut blocked = None;
     'layers: while *front < bore.layers && layers < DRILL_LAYERS_PER_TICK {
+        let origin = bore.transform.to_world(Vec3::new(0.0, -(*front as f32) * rates.voxel_m, 0.0));
+        let direction = -(bore.transform.rotation * Vec3::Y);
+        let remaining = (bore.layers - *front) as f32;
+        let margin = BLOCK_M * std::f32::consts::FRAC_1_SQRT_2 / rates.voxel_m + 2.0;
+        if world.path_world_interval(origin, direction, remaining, margin).is_none() {
+            *front = bore.layers;
+            layer.clear();
+            break;
+        }
         if layer.is_empty() {
             *layer = bore.layer(*front, rates.voxel_m);
         }

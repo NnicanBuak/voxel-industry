@@ -17,7 +17,7 @@ use crate::game::SIM_HZ;
 use crate::meteors::MeteorSystem;
 use crate::moon_step::{ship_fraction, step_body};
 use crate::save::{capture_world, WorldCapture};
-use crate::tools::{ToolInput, Toolbelt};
+use crate::tools::{InventoryAction, ToolInput, Toolbelt};
 
 /// Covers the 20 m tool reach and the player's height, with a small activity-grid fringe.
 const PLAYER_SIM_RADIUS_M: f32 = 24.0;
@@ -60,6 +60,7 @@ pub struct TickRequest {
     /// Reward cards selected by the player since the previous simulation tick.
     pub reward_toggles: Vec<usize>,
     pub reward_pickups: Vec<u64>,
+    pub(crate) inventory_actions: Vec<InventoryAction>,
     pub budget: Option<SimBudget>,
 }
 
@@ -133,6 +134,7 @@ impl SimWorker {
                         machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
                         progression.shovel_capacity_voxels, progression.dynamite_energy,
                     );
+                    for &action in &request.inventory_actions { tools.transfer_inventory(action, &mut machines, world.materials()); }
                     world.advance_flights();
                     tools.apply(
                         &mut world,
@@ -333,6 +335,7 @@ mod tests {
             grant_progression: false,
             reward_toggles: Vec::new(),
             reward_pickups: Vec::new(),
+            inventory_actions: Vec::new(),
             budget: None,
         }
     }

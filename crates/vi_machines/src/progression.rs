@@ -94,11 +94,12 @@ impl RewardParcel {
 }
 
 /// Buildings offered on construction turns; each has four upgrade levels.
-pub const BUILDING_ORDER: [MachineKind; 4] = [
+pub const BUILDING_ORDER: [MachineKind; 5] = [
     MachineKind::Conveyor,
     MachineKind::Container,
     MachineKind::Elevator,
     MachineKind::Drill,
+    MachineKind::Compressor,
 ];
 
 /// What a reward card shows.
@@ -285,7 +286,7 @@ impl CampaignProgress {
     }
 
     pub fn unlocked(&self, kind: MachineKind) -> bool {
-        self.buildings.contains(&kind)
+        kind == MachineKind::Platform || self.buildings.contains(&kind)
     }
 
     /// The card label's next tier, accounting for earlier selected cards from that branch.

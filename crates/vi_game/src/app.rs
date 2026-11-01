@@ -460,8 +460,9 @@ impl App {
 
     fn on_key_pressed(&mut self, code: KeyCode) {
         if code == KeyCode::Escape {
-            if self.game.rocket_menu_open {
+            if self.game.menu_open() {
                 self.game.rocket_menu_open = false;
+                self.game.machine_menu_cell = None;
                 self.set_grab(self.focused);
                 return;
             }
@@ -496,18 +497,19 @@ impl App {
             return;
         }
         if code == KeyCode::KeyE {
-            if self.game.rocket_menu_open {
+            if self.game.menu_open() {
                 self.game.rocket_menu_open = false;
+                self.game.machine_menu_cell = None;
                 self.set_grab(self.focused);
                 return;
             }
             if self.game.pickup_reward() { return; }
-            if self.game.toggle_rocket_menu() {
+            if self.game.toggle_rocket_menu() || self.game.toggle_machine_menu() {
                 self.set_grab(false);
                 return;
             }
         }
-        if self.game.rocket_menu_open { return; }
+        if self.game.menu_open() { return; }
         let digits = [
             KeyCode::Digit1,
             KeyCode::Digit2,
@@ -523,6 +525,29 @@ impl App {
         if let Some(i) = digits.iter().position(|&d| d == code) {
             self.game.tools.select_slot(i);
             return;
+        }
+        if matches!(self.game.tools.tool, Tool::Build(_)) {
+            let held = self.game.tools.pose.is_held();
+            let camera = self.game.camera();
+            let flat = (camera.forward - camera.up * camera.forward.dot(camera.up)).normalize_or_zero();
+            let right = flat.cross(camera.up).normalize_or_zero();
+            match code {
+                KeyCode::KeyH => {
+                    let plan = self.game.build_plan();
+                    self.game.tools.toggle_hold(plan.as_ref());
+                    return;
+                }
+                KeyCode::PageUp | KeyCode::PageDown => {
+                    let direction = if code == KeyCode::PageUp { 1.0 } else { -1.0 };
+                    self.game.tools.nudge_height(direction, self.keys.control_pressed());
+                    return;
+                }
+                KeyCode::ArrowUp if held => { self.game.tools.nudge_held(flat); return; }
+                KeyCode::ArrowDown if held => { self.game.tools.nudge_held(-flat); return; }
+                KeyCode::ArrowRight if held => { self.game.tools.nudge_held(right); return; }
+                KeyCode::ArrowLeft if held => { self.game.tools.nudge_held(-right); return; }
+                _ => {}
+            }
         }
         let fine = self.keys.alt_pressed();
         // Rotation is always about local gravity; Alt selects the fine step.
@@ -595,17 +620,24 @@ impl App {
     }
 
     /// Wheel up selects the previous tool, Alt + wheel selects cargo to pour, and Ctrl + wheel
-    /// adjusts elevator height.
+    /// adjusts elevator height. While building, the wheel turns the building instead.
     fn on_wheel(&mut self, steps: i32) {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &mut self.game.cataclysm {
             scene.zoom(steps as f32);
             return;
         }
-        if self.game.rocket_menu_open { return; }
+        if self.game.menu_open() { return; }
         let ctrl = self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
         if ctrl && matches!(self.game.tools.tool, Tool::Build(_)) {
             self.game.tools.adjust_build(steps);
+        } else if matches!(self.game.tools.tool, Tool::Build(_)) {
+            // The wheel turns the building about local gravity; Alt selects the fine step.
+            let on_grid = self.game.build_plan().is_some_and(|plan| plan.grid_aligned);
+            let fine = self.keys.alt_pressed();
+            for _ in 0..steps.unsigned_abs() {
+                self.game.tools.rotate(RotateAxis::Yaw, steps.signum() as f32, fine, on_grid);
+            }
         } else if self.game.tools.pours() && self.keys.alt_pressed() {
             self.game.tools.cycle_resource(-steps);
         } else {
@@ -785,7 +817,7 @@ impl App {
         }
 
         let fly = self.game.player.noclip;
-        let menu_open = self.game.rocket_menu_open;
+        let menu_open = self.game.menu_open();
         let movement = PlayerInput {
             forward: if menu_open { 0.0 } else { self.key(KeyCode::KeyW) - self.key(KeyCode::KeyS) },
             right: if menu_open { 0.0 } else { self.key(KeyCode::KeyD) - self.key(KeyCode::KeyA) },
@@ -800,6 +832,7 @@ impl App {
             look: if menu_open { Vec2::ZERO } else { self.mouse_delta * MOUSE_SENSITIVITY },
         };
         self.mouse_delta = Vec2::ZERO;
+        self.game.tools.grid_align = !menu_open && self.keys.control_pressed();
         let input = FrameInput {
             movement,
             movement_timing: Some(self.keys.movement_timing(now)),
@@ -1020,8 +1053,10 @@ impl App {
             }
             if actions.close_rocket_menu {
                 self.game.rocket_menu_open = false;
+                self.game.machine_menu_cell = None;
                 self.set_grab(self.focused);
             }
+            for action in actions.inventory_actions.drain(..) { self.game.queue_inventory_action(action); }
             if let Some(tool) = actions.select_tool {
                 self.game.tools.select(tool);
             }

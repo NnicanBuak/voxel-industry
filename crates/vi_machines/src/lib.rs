@@ -11,9 +11,10 @@ pub mod machines;
 pub mod mining;
 pub mod placement;
 pub mod progression;
+pub mod route;
 
 pub use machines::{
-    DrillStatus, LineSpec, MachineBudget, MachineKind, MachineStats, MachineSystem, MachinesSave, Obb, PlaceError, Placement, QuotaRequirement, RocketPhase, RocketStatus, Visual,
+    Clearance, Port, PortKind, AUTOLIFT_MARGIN_M, LEGACY_BLOCK_M, PLATFORM_M, MachineInventory, MachineModelPlacement, DrillModelPose, DrillStatus, LineSpec, MachineBudget, MachineKind, MachineStats, MachineSystem, MachinesSave, Obb, PlaceError, Placement, QuotaRequirement, RocketPhase, RocketStatus, Visual,
     BELT_HEIGHT_M, BELT_SPEED, BLOCK_M, DRILL_MODEL_SCALE, ELEVATOR_MIN_BLOCKS, FLIGHT_S, PAD_RADIUS_M, PLANET_PROJECTOR_LOCAL, ROCKET_HALF_M, ROCKET_HEIGHT_M, MAX_LINE_BLOCKS, MAX_PLATFORM_BLOCKS,
 };
 pub use mining::{blast_energy_j, explode, explode_energy, fracture, MineOutcome, Miner};

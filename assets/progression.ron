@@ -26,6 +26,7 @@
         (kind: Conveyor, credits: 50.0),
         (kind: Elevator, credits: 100.0),
         (kind: Drill, credits: 1000.0),
+        (kind: Compressor, credits: 500.0),
     ],
     meteors: (
         mean_interval_s: (120.0, 600.0, 2400.0),

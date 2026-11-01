@@ -32,6 +32,8 @@ pub fn raycast_where(
     if dir == Vec3::ZERO {
         return None;
     }
+    let (_, exit) = world.path_world_interval(origin, dir, max_distance, 0.0)?;
+    let max_distance = max_distance.min(exit);
     let mut cell = origin.floor().as_ivec3();
     let step = IVec3::new(sign(dir.x), sign(dir.y), sign(dir.z));
     let inv = Vec3::new(safe_inv(dir.x), safe_inv(dir.y), safe_inv(dir.z));

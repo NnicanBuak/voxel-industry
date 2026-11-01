@@ -611,6 +611,22 @@ mod tests {
     const FIXTURE: &[u8] = include_bytes!("../../../assets/models/animated_cube.gltf");
 
     #[test]
+    fn compressor_glb_keeps_body_and_mechanism_but_contains_no_platform() {
+        let asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/compressor.glb")).unwrap();
+        let names: Vec<_> = asset.document.nodes().map(|node| node.name().unwrap_or("").to_string()).collect();
+        assert_eq!(names, ["Compressor_Osnova", "Compressor_Dolbit"]);
+        assert_eq!(asset.meshes.len(), 2);
+        assert_eq!(asset.meshes[0][0].vertices.len(), 16_993);
+        assert_eq!(asset.meshes[1][0].vertices.len(), 1_323);
+        assert_eq!(asset.triangle_count(), (34_392 + 2_976) / 3);
+        assert_eq!(asset.images.len(), 1);
+        assert!(!asset.images[0].pixels.is_empty());
+        assert!(asset.document.materials().next().unwrap().pbr_metallic_roughness().base_color_texture().is_some());
+        let (min, max) = asset.bounds().unwrap();
+        assert!(min.y > -0.01 && max.y > 2.9, "remaining body bounds: {min:?} .. {max:?}");
+    }
+
+    #[test]
     fn drill_uses_its_embedded_base_color_texture() {
         let asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb")).unwrap();
         let drill = asset.document.materials().find(|m| m.name() == Some("M_Drill")).unwrap();

@@ -51,26 +51,23 @@ pub struct TransportModels { belt: Vec<Arc<ModelAsset>>, head: Arc<ModelAsset>, 
 impl TransportModels {
     pub fn new() -> Result<Self> {
         let h=BLOCK_M*0.5;
-        let mut belt=Mesh::default();
-        belt.housing(Vec3::Y*(BELT_HEIGHT_M*0.55),Vec3::new(h*0.78,BELT_HEIGHT_M*0.45,h),0.012,DARK);
-        for z in [-h+0.04,h-0.04] { belt.roller(Vec3::new(0.0,BELT_HEIGHT_M*0.5,z),BELT_HEIGHT_M*0.48,h*0.85); }
+        // NOTE: placeholder monorail segment until the final rail model arrives: pedestal, column,
+        // an I-beam along the segment and the carriage hanger. Every wall mask shares it.
+        let mut rail=Mesh::default();
+        // Dimensions below were drawn for a 0.5 m cell; `k` carries them to the current one.
+        let k=BLOCK_M/0.5;
+        rail.housing(Vec3::new(0.0,0.03*k,0.0),Vec3::new(h*0.45,0.03*k,h*0.45),0.02*k,STEEL);
+        rail.housing(Vec3::new(0.0,0.15*k,0.0),Vec3::new(0.04*k,0.09*k,0.04*k),0.01*k,STEEL);
+        rail.housing(Vec3::new(0.0,0.255*k,0.0),Vec3::new(h*0.3,0.03*k,h*0.3),0.015*k,YELLOW);
+        rail.housing(Vec3::new(0.0,0.376*k,0.0),Vec3::new(h*0.36,0.012*k,h),0.004*k,STEEL);
+        rail.housing(Vec3::new(0.0,0.422*k,0.0),Vec3::new(0.012*k,0.034*k,h),0.004*k,STEEL);
+        rail.housing(Vec3::new(0.0,0.466*k,0.0),Vec3::new(h*0.36,0.012*k,h),0.004*k,STEEL);
         for side in [-1.0,1.0] {
-            belt.housing(Vec3::new(side*(h-0.025),BELT_HEIGHT_M*0.6,0.0),Vec3::new(0.025,BELT_HEIGHT_M*0.6,h),0.012,YELLOW);
-            belt.housing(Vec3::new(side*(h-0.018),BELT_HEIGHT_M+0.025,0.0),Vec3::new(0.018,0.025,h),0.008,STEEL);
+            rail.housing(Vec3::new(side*h*0.44,0.39*k,0.0),Vec3::new(0.01*k,0.075*k,0.03*k),0.004*k,YELLOW);
         }
+        rail.housing(Vec3::new(0.0,0.31*k,0.0),Vec3::new(h*0.44,0.012*k,0.03*k),0.004*k,YELLOW);
         let mut belts=Vec::new();
-        for mask in 0..4 {
-            let mut mesh=belt.clone();
-            for (index, side) in [-1.0,1.0].into_iter().enumerate() {
-                if mask & (1 << index) != 0 {
-                    let t=vi_core::units::WORLD_VOXEL_SIZE_M;
-                    mesh.housing(Vec3::new(side*(h-t*0.5),(BLOCK_M+BELT_HEIGHT_M)*0.5,0.0),
-                        Vec3::new(t*0.5,(BLOCK_M-BELT_HEIGHT_M)*0.5,h),0.018,YELLOW);
-                    mesh.housing(Vec3::new(side*(h-t*0.5),BLOCK_M-0.018,0.0),Vec3::new(t*0.5,0.018,h),0.008,STEEL);
-                }
-            }
-            belts.push(mesh.finish()?);
-        }
+        for _ in 0..4 { belts.push(rail.clone().finish()?); }
         let mut head=Mesh::default();
         head.housing(Vec3::new(0.0,BLOCK_M*0.5,0.0),Vec3::new(h,BLOCK_M*0.5,h*0.82),0.07,YELLOW);
         // Recessed belt socket and its metal lip, facing the transport direction.

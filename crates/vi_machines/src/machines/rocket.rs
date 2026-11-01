@@ -15,7 +15,8 @@ use vi_core::{MaterialId, MaterialRegistry, AIR};
 use vi_moon::{Cargo, MassProfile};
 use vi_world::World;
 
-use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, BLOCK_M, TICK_HZ};
+// The rocket and its pad keep their own 0.5 m lattice, independent of the rail cell size.
+use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, LEGACY_BLOCK_M as BLOCK_M, TICK_HZ};
 use crate::progression::Reward;
 
 /// Half the rocket's footprint, metres: six building blocks across.
@@ -222,9 +223,19 @@ impl Rocket {
         self.since = tick;
     }
 
-    pub(crate) fn remaining(&self, material: MaterialId, requirements: &BTreeMap<MaterialId, u32>) -> u32 {
-        if requirements.iter().all(|(m, required)| self.contents.get(m).copied().unwrap_or(0) >= *required) { return 0; }
-        requirements.get(&material).map_or(u32::MAX, |required| required.saturating_sub(self.contents.get(&material).copied().unwrap_or(0)))
+    fn loaded_equivalent(&self, source: MaterialId, compressed: &[MaterialId; 256]) -> u32 {
+        let loose = self.contents.get(&source).copied().unwrap_or(0);
+        let dense = compressed[source as usize];
+        loose.saturating_add(if dense == AIR { 0 } else { self.contents.get(&dense).copied().unwrap_or(0).saturating_mul(3) })
+    }
+
+    pub(crate) fn remaining(&self, material: MaterialId, requirements: &BTreeMap<MaterialId, u32>, compressed: &[MaterialId; 256]) -> u32 {
+        if requirements.iter().all(|(&m, &n)| self.loaded_equivalent(m, compressed) >= n) { return 0; }
+        let source = compressed.iter().position(|&id| id != AIR && id == material).map(|i| i as MaterialId).unwrap_or(material);
+        requirements.get(&source).map_or(u32::MAX, |&required| {
+            let remaining = required.saturating_sub(self.loaded_equivalent(source, compressed));
+            if source != material { remaining.div_ceil(3) } else { remaining }
+        })
     }
 
     fn load(
@@ -321,6 +332,7 @@ impl Rocket {
         tick: u64,
         quota: u32,
         requirements: &BTreeMap<MaterialId, u32>,
+        compressed: &[MaterialId; 256],
         offers: &[Reward],
         selected_offers: &[usize],
     ) -> RocketStatus {
@@ -343,8 +355,8 @@ impl Rocket {
             last_payment: self.last_payment,
             quota,
             requirements: requirements.iter().map(|(&material, &required)| QuotaRequirement {
-                material,
-                loaded: self.contents.get(&material).copied().unwrap_or(0),
+                material: if compressed[material as usize] == AIR { material } else { compressed[material as usize] },
+                loaded: self.loaded_equivalent(material, compressed),
                 required,
             }).collect(),
             offers: offers.to_vec(),
@@ -366,6 +378,7 @@ impl Rocket {
         hull_material: MaterialId,
         origin: Vec3,
         requirements: &BTreeMap<MaterialId, u32>,
+        compressed: &[MaterialId; 256],
         offers: &[Reward],
         selected_offers: &[usize],
         owns: impl Fn(IVec3) -> bool,
@@ -373,7 +386,7 @@ impl Rocket {
     ) -> f64 {
         let t = self.elapsed_s(tick, 0.0);
         if self.phase == RocketPhase::Loading {
-            self.extract(layout, world, voxel_m, scratch, requirements);
+            self.extract(layout, world, voxel_m, scratch, requirements, compressed);
         }
         let materials = world.materials().clone();
         let voxel_m3 = (voxel_m as f64).powi(3);
@@ -383,7 +396,7 @@ impl Rocket {
                 for &i in scratch.iter() {
                     let c = layout.intake.cells[i as usize];
                     let m = world.get(c);
-                    if materials.is_granular(m) && self.remaining(m, requirements) > 0 {
+                    if materials.is_granular(m) && self.remaining(m, requirements, compressed) > 0 {
                         world.set(c, AIR);
                         let compartment = nearest_receiver(&layout.extractor.receivers, c.as_vec3());
                         self.load(&materials, voxel_m3, m, compartment);
@@ -393,12 +406,12 @@ impl Rocket {
                 for (compartment, &mouth) in layout.mouths.iter().enumerate() {
                     let receiver = layout.extractor.receivers[compartment];
                     let mut accepted = BTreeMap::<MaterialId, u32>::new();
-                    let mut needed: u64 = requirements.iter().map(|(m, n)| n.saturating_sub(self.contents.get(m).copied().unwrap_or(0)) as u64).sum();
+                    let mut needed: u64 = requirements.iter().map(|(m, n)| n.saturating_sub(self.loaded_equivalent(*m, compressed)) as u64).sum();
                     let caught = world.catch_grains_matching(usize::MAX, |position, material| {
                         if needed == 0 { return false; }
                         if position.distance_squared(mouth) > (CATCH_RADIUS_M / voxel_m).powi(2) { return false; }
                         let taken = accepted.entry(material).or_default();
-                        if *taken >= self.remaining(material, requirements) { return false; }
+                        if *taken >= self.remaining(material, requirements, compressed) { return false; }
                         *taken += 1;
                         if requirements.contains_key(&material) { needed -= 1; }
                         true
@@ -411,7 +424,7 @@ impl Rocket {
                         self.load(&materials, voxel_m3, m, compartment);
                     }
                 }
-                let quota_met = requirements.iter().all(|(material, required)| self.contents.get(material).copied().unwrap_or(0) >= *required);
+                let quota_met = requirements.iter().all(|(material, required)| self.loaded_equivalent(*material, compressed) >= *required);
                 let choices_needed = offers.len().min(1);
                 let choices_done = selected_offers.len() >= choices_needed;
                 if quota_met && choices_done {
@@ -470,6 +483,7 @@ impl Rocket {
         voxel_m: f32,
         scratch: &mut Vec<u32>,
         requirements: &BTreeMap<MaterialId, u32>,
+        compressed: &[MaterialId; 256],
     ) {
         let materials = world.materials().clone();
         let voxel_m3 = (voxel_m as f64).powi(3);
@@ -481,7 +495,7 @@ impl Rocket {
             }
             let source = layout.extractor.pickup.cells[index as usize];
             let material = world.get(source);
-            if self.remaining(material, requirements) == 0 || !world.set(source, AIR) {
+            if self.remaining(material, requirements, compressed) == 0 || !world.set(source, AIR) {
                 continue;
             }
             let compartment = nearest_receiver(&layout.extractor.receivers, source.as_vec3());
@@ -535,6 +549,15 @@ pub(super) fn hull_cells(x: Xform, pal: &Palette) -> Vec<IVec3> {
 /// Frame of the bay facing local direction `k` × 90° about up.
 fn face(x: Xform, k: usize) -> Xform {
     Xform { rotation: x.rotation * Quat::from_rotation_y(k as f32 * PI * 0.5), ..x }
+}
+
+/// Where a belt cell has to stand to feed bay `k`, and the way that belt runs: its front edge
+/// meets the body wall, inside the bay's intake.
+pub(super) fn belt_inputs(x: Xform) -> [(Vec3, Quat); 4] {
+    std::array::from_fn(|k| {
+        let f = face(x, k);
+        (f.to_world(Vec3::new(0.0, 0.0, BODY_R * MODEL_SCALE.z + 0.25)), f.rotation * Quat::from_rotation_y(PI))
+    })
 }
 
 pub(super) fn layout(x: Xform, hull: &HashSet<IVec3>) -> RocketLayout {

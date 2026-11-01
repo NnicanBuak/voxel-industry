@@ -16,7 +16,8 @@ const DEFAULT_ASSETS: [(&str, &[u8]); 3] = [
 ];
 
 /// Prepares assets beside the executable, or in the explicit `VI_ASSETS` directory.
-/// Missing defaults are extracted from the binary; existing files are never overwritten.
+/// Missing defaults are extracted from the binary; existing files are never overwritten here.
+/// Loading an older materials list may subsequently append missing compression entries.
 pub fn find_assets_dir() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("locating executable for assets")?;
     let override_dir = std::env::var_os("VI_ASSETS").filter(|path| !path.is_empty());

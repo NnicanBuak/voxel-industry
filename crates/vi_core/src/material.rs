@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Index into the material table. `0` is always air.
 pub type MaterialId = u8;
@@ -11,7 +11,7 @@ pub type MaterialId = u8;
 pub const AIR: MaterialId = 0;
 
 /// Physical behaviour class of a material.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum MaterialState {
     /// Empty space.
     Empty,
@@ -24,7 +24,7 @@ pub enum MaterialState {
 }
 
 /// Material entry as written in `materials.ron`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct MaterialDesc {
     name: String,
     display_name: String,
@@ -45,6 +45,9 @@ struct MaterialDesc {
     /// Solid only: granular material produced when this voxel is mined.
     #[serde(default)]
     fracture_product: Option<String>,
+    /// Loose resource represented by one compressed voxel (three loose voxels).
+    #[serde(default)]
+    compressed_from: Option<String>,
     /// Sale price per voxel, credits.
     #[serde(default)]
     price: f32,
@@ -52,6 +55,76 @@ struct MaterialDesc {
     /// whose visible shape is drawn separately).
     #[serde(default)]
     invisible: bool,
+}
+
+/// Add only missing built-in compression recipes, retaining every existing ID and user entry.
+fn add_compression_materials(descs: &mut Vec<MaterialDesc>) -> Result<Vec<MaterialDesc>> {
+    if descs.len() > 255 { bail!("too many materials: {} (max 255)", descs.len()); }
+    let defaults: Vec<MaterialDesc> = ron::from_str(include_str!("../../../assets/materials.ron"))?;
+    let mut added = Vec::new();
+    for mut dense in defaults.into_iter().filter(|d| d.compressed_from.is_some()) {
+        let source_name = dense.compressed_from.as_deref().unwrap();
+        if descs.iter().any(|d| d.compressed_from.as_deref() == Some(source_name)) { continue; }
+        let Some(source) = descs.iter().find(|d| d.name == source_name) else { continue };
+        if source.state != MaterialState::Granular { continue; }
+        if descs.iter().any(|d| d.name == dense.name) {
+            log::warn!("custom material '{}' prevents adding the built-in compression recipe for '{}'", dense.name, source_name);
+            continue;
+        }
+        if descs.len() == 255 {
+            log::warn!("no free material IDs for the remaining compression recipes");
+            break;
+        }
+        // Respect custom source densities and prices so compression conserves mass and value.
+        dense.density = source.density * 3.0;
+        dense.price = source.price * 3.0;
+        descs.push(dense.clone());
+        added.push(dense);
+    }
+    Ok(added)
+}
+
+/// Insert migrated entries without rewriting user entries or their comments.
+fn append_migrated_entries(text: &str, added: &[MaterialDesc]) -> Result<String> {
+    let close = text.rfind(']').context("materials list has no closing bracket")?;
+    let entries = added.iter().map(ron::ser::to_string).collect::<std::result::Result<Vec<_>, _>>()?.join(",\n");
+    for prefix in ["\n", ",\n"] {
+        let candidate = format!("{}{prefix}{entries},\n{}", &text[..close], &text[close..]);
+        if let Ok(parsed) = ron::from_str::<Vec<MaterialDesc>>(&candidate) {
+            if parsed.len() >= added.len() && parsed[parsed.len() - added.len()..].iter().zip(added).all(|(a, b)| a.name == b.name) {
+                return Ok(candidate);
+            }
+        }
+    }
+    bail!("cannot safely append compression materials to the existing materials list")
+}
+
+/// Persist appended IDs atomically when possible; a failure leaves the existing file intact.
+fn write_migrated_materials(path: &Path, text: &str, original: &str) -> Result<()> {
+    use std::io::Write;
+    let name = path.file_name().context("materials path has no filename")?.to_string_lossy();
+    let parent = path.parent().context("materials path has no parent")?;
+    let mut attempt = 0u32;
+    loop {
+        let temp = parent.join(format!(".{name}.migration-{}-{attempt}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(mut file) => {
+                let result = (|| -> std::io::Result<()> {
+                    file.write_all(text.as_bytes())?;
+                    file.sync_all()?;
+                    drop(file);
+                    if std::fs::read(path)? != original.as_bytes() {
+                        return Err(std::io::Error::other("materials file changed during migration"));
+                    }
+                    std::fs::rename(&temp, path)
+                })();
+                if let Err(error) = result { let _ = std::fs::remove_file(&temp); return Err(error).context("persisting migrated materials IDs"); }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => attempt += 1,
+            Err(error) => return Err(error).context("creating temporary materials migration file"),
+        }
+    }
 }
 
 /// Resolved material definition.
@@ -78,19 +151,40 @@ pub struct MaterialRegistry {
     materials: Vec<Material>,
     by_name: HashMap<String, MaterialId>,
     granular: [bool; 256],
+    compressed: [MaterialId; 256],
+    compressed_from: [MaterialId; 256],
 }
 
 impl MaterialRegistry {
-    /// Loads `materials.ron`. Air is inserted implicitly as id 0.
+    /// Loads `materials.ron`. Appends missing built-in compression entries when possible,
+    /// preserving the original entries and IDs. Air is inserted implicitly as id 0.
     pub fn load(path: &Path) -> Result<Self> {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::load_with_writer(path, write_migrated_materials)
+    }
+
+    fn load_with_writer(path: &Path, write: impl FnOnce(&Path, &str, &str) -> Result<()>) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut descs: Vec<MaterialDesc> = ron::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let added = add_compression_materials(&mut descs)?;
+        if !added.is_empty() {
+            let registry = Self::from_ron_str(&text)?;
+            let result = append_migrated_entries(&text, &added).and_then(|migrated| {
+                // Verify the complete registry before replacing the user's file.
+                Self::from_ron_str(&migrated)?;
+                write(path, &migrated, &text)
+            });
+            if let Err(error) = result {
+                log::warn!("could not persist compression materials in {}: {error:#}; using in-memory IDs. Changing the original material list may invalidate these IDs in saves", path.display());
+            }
+            return Ok(registry);
+        }
         Self::from_ron_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
-    /// Parses a RON list of materials.
+    /// Parses a RON list, supplementing any missing built-in compression entries in memory.
     pub fn from_ron_str(text: &str) -> Result<Self> {
-        let descs: Vec<MaterialDesc> = ron::from_str(text)?;
+        let mut descs: Vec<MaterialDesc> = ron::from_str(text)?;
+        add_compression_materials(&mut descs)?;
         if descs.len() > 255 {
             bail!("too many materials: {} (max 255)", descs.len());
         }
@@ -121,6 +215,8 @@ impl MaterialRegistry {
             invisible: true,
         }];
         let mut granular = [false; 256];
+        let mut compressed = [AIR; 256];
+        let mut compressed_from = [AIR; 256];
 
         for (i, desc) in descs.into_iter().enumerate() {
             let id = (i + 1) as MaterialId;
@@ -134,6 +230,12 @@ impl MaterialRegistry {
                 (None, MaterialState::Granular) => id,
                 (None, _) => AIR,
             };
+            if let Some(ref source) = desc.compressed_from {
+                let source_id = *by_name.get(source).with_context(|| format!("unknown compressed source {source}"))?;
+                if source_id == AIR || compressed[source_id as usize] != AIR { bail!("invalid or duplicate compressed source {source}"); }
+                compressed[source_id as usize] = id;
+                compressed_from[id as usize] = source_id;
+            }
             granular[id as usize] = desc.state == MaterialState::Granular;
             materials.push(Material {
                 id,
@@ -155,6 +257,8 @@ impl MaterialRegistry {
             materials,
             by_name,
             granular,
+            compressed,
+            compressed_from,
         })
     }
 
@@ -187,6 +291,16 @@ impl MaterialRegistry {
         self.get(id).state == MaterialState::Machine
     }
 
+    /// Compressed form of loose material, if defined.
+    pub fn compressed(&self, id: MaterialId) -> Option<MaterialId> {
+        (self.compressed[id as usize] != AIR).then_some(self.compressed[id as usize])
+    }
+
+    /// Loose material contained in a compressed voxel, if defined.
+    pub fn compressed_from(&self, id: MaterialId) -> Option<MaterialId> {
+        (self.compressed_from[id as usize] != AIR).then_some(self.compressed_from[id as usize])
+    }
+
     /// Number of materials including air.
     pub fn len(&self) -> usize {
         self.materials.len()
@@ -210,6 +324,72 @@ mod tests {
         (name: "rock", display_name: "Rock", state: Solid, density: 2.5, hardness: 2.0, color: (0.5, 0.5, 0.5), fracture_product: Some("sand")),
         (name: "hull", display_name: "Hull", state: Machine, density: 1.0, color: (0.0, 0.0, 0.0), invisible: true),
     ]"#;
+
+    fn legacy_materials() -> String {
+        let before_compression = include_str!("../../../assets/materials.ron").split("    // Appended to preserve IDs").next().unwrap();
+        format!("{before_compression}    // custom material remains exactly as written\n    (name: \"custom_dust\", display_name: \"Custom dust\", state: Granular, density: 2.0, color: (0.1, 0.2, 0.3)),\n]\n")
+    }
+
+    fn temp_materials_path(tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        // Sandbox temp directories can forbid atomic replacement. Keep test files inside the
+        // writable workspace so this exercises successful on-disk migration independently of TEMP.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-temp/vi-core-materials");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(format!("vi-materials-{tag}-{}-{stamp}.ron", std::process::id()))
+    }
+
+    #[test]
+    fn legacy_file_migrates_without_changing_old_ids_and_keeps_new_ids_after_edits() {
+        let path = temp_materials_path("legacy");
+        let original = legacy_materials().replacen("density: 1.5, hardness: 0.5", "density: 2.0, hardness: 0.5", 1)
+            .replacen("color: (0.33, 0.28, 0.21), price: 1.0", "color: (0.33, 0.28, 0.21), price: 2.0", 1);
+        let old: Vec<MaterialDesc> = ron::from_str(&original).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let first = MaterialRegistry::load(&path).unwrap();
+        for (i, entry) in old.iter().enumerate() { assert_eq!(first.require(&entry.name).unwrap() as usize, i + 1, "{}", entry.name); }
+        let source = first.require("regolith").unwrap();
+        let dense = first.compressed(source).unwrap();
+        assert_eq!(first.compressed_from(dense), Some(source));
+        assert_eq!(first.get(dense).density, first.get(source).density * 3.0);
+        assert_eq!(first.get(dense).price, first.get(source).price * 3.0);
+        let migrated = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(migrated, original, "migration did not persist the new IDs");
+        assert!(migrated.contains("// custom material remains exactly as written"));
+        assert!(migrated.contains("name: \"custom_dust\""));
+        assert_eq!(MaterialRegistry::load(&path).unwrap().compressed(source), Some(dense));
+        let close = migrated.rfind(']').unwrap();
+        let extended = format!("{}\n(name: \"later_dust\", display_name: \"Later dust\", state: Granular, density: 1.0, color: (0.0, 0.0, 0.0)),\n{}", &migrated[..close], &migrated[close..]);
+        std::fs::write(&path, extended).unwrap();
+        let later = MaterialRegistry::load(&path).unwrap();
+        assert_eq!(later.compressed(source), Some(dense));
+        assert!(later.require("later_dust").unwrap() > dense);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn migration_does_not_overwrite_a_concurrent_edit() {
+        let path = temp_materials_path("concurrent");
+        let original = legacy_materials();
+        let changed = format!("{original}\n// externally edited\n");
+        std::fs::write(&path, &changed).unwrap();
+        assert!(write_migrated_materials(&path, "replacement", &original).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unwritable_legacy_file_loads_in_memory_without_changing_user_content() {
+        let path = temp_materials_path("readonly");
+        let original = legacy_materials();
+        std::fs::write(&path, &original).unwrap();
+        let registry = MaterialRegistry::load_with_writer(&path, |_, _, _| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())).unwrap();
+        let source = registry.require("regolith").unwrap();
+        assert_eq!(registry.compressed_from(registry.compressed(source).unwrap()), Some(source));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn resolves_ids_and_fracture_products() {

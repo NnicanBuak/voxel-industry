@@ -77,6 +77,9 @@ pub struct HudState {
     message: Option<(String, f32)>,
     /// Rocket flights seen so far; a new one announces the payment.
     rocket_flights: Option<u32>,
+    transfer_step: u32,
+    sort_player_by_count: bool,
+    sort_object_by_count: bool,
 }
 
 /// Actions requested by clicking HUD widgets.
@@ -89,6 +92,7 @@ pub struct HudActions {
     pub reward_toggles: Vec<usize>,
     /// Close the contextual rocket menu.
     pub close_rocket_menu: bool,
+    pub(crate) inventory_actions: Vec<crate::tools::InventoryAction>,
 }
 
 impl HudState {
@@ -102,6 +106,9 @@ impl HudState {
             cache: Default::default(),
             message: None,
             rocket_flights: None,
+            transfer_step: 100,
+            sort_player_by_count: false,
+            sort_object_by_count: false,
         }
     }
 
@@ -343,7 +350,83 @@ fn reward_card(
     response.clicked()
 }
 
-fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, actions: &mut HudActions) {
+fn transfer_step_selector(ui: &mut egui::Ui, step: &mut u32) {
+    ui.horizontal(|ui| { ui.label("Transfer amount:"); for n in [1, 100, 1000] { ui.selectable_value(step, n, n.to_string()); } });
+}
+
+fn sorted_inventory(items: &BTreeMap<MaterialId, u32>, materials: &MaterialRegistry, by_count: bool) -> Vec<(MaterialId, u32)> {
+    let mut rows: Vec<_> = items.iter().map(|(&id, &count)| (id, count)).collect();
+    rows.sort_by(|a, b| {
+        let name = || materials.get(a.0).display_name.cmp(&materials.get(b.0).display_name);
+        if by_count { b.1.cmp(&a.1).then_with(name) } else { name() }
+    });
+    rows
+}
+
+fn inventory_column_header(ui: &mut egui::Ui, title: &str, by_count: &mut bool) {
+    ui.horizontal(|ui| { ui.strong(title); ui.label("Sort:"); ui.selectable_value(by_count, false, "Name"); ui.selectable_value(by_count, true, "Amount"); });
+}
+
+fn inventory_row(ui: &mut egui::Ui, material: &vi_core::Material, count: u32, capacity: u32, label: &str, arrow: &str, enabled: bool) -> Option<bool> {
+    let color = Color32::from_rgb((material.color[0].clamp(0.0, 1.0) * 255.0) as u8, (material.color[1].clamp(0.0, 1.0) * 255.0) as u8, (material.color[2].clamp(0.0, 1.0) * 255.0) as u8);
+    let mut transfer = None;
+    ui.horizontal(|ui| {
+        swatch(ui, material.color);
+        ui.add(egui::ProgressBar::new(count as f32 / capacity.max(1) as f32).fill(color).desired_width(210.0).text(format!("{}{}  {}", material.display_name, label, count)));
+        if ui.add_enabled(enabled, egui::Button::new(arrow)).clicked() { transfer = Some(ui.input(|i| i.modifiers.shift)); }
+    });
+    transfer
+}
+
+fn machine_accepts(kind: vi_machines::MachineKind, id: MaterialId, materials: &MaterialRegistry) -> bool {
+    match kind {
+        vi_machines::MachineKind::Compressor => materials.compressed(id).is_some(),
+        vi_machines::MachineKind::Drill => materials.is_granular(id),
+        vi_machines::MachineKind::Container => !materials.is_machine(id) && id != vi_core::AIR,
+        _ => false,
+    }
+}
+
+fn machine_menu(ui: &mut egui::Ui, game: &Game, inventory: &vi_machines::MachineInventory, materials: &MaterialRegistry, step: &mut u32, player_sort: &mut bool, object_sort: &mut bool, actions: &mut HudActions) {
+    ui.heading(inventory.kind.display_name());
+    if inventory.kind == vi_machines::MachineKind::Compressor { ui.label("3 loose resources -> 1 compressed resource"); }
+    if inventory.read_only { ui.label("Transport cargo in motion (view only)"); }
+    transfer_step_selector(ui, step);
+    ui.label("Shift + click an arrow to transfer all of that resource.");
+    ui.columns(2, |columns| {
+        let ui = &mut columns[0];
+        inventory_column_header(ui, "Backpack", player_sort);
+        for (id, amount) in sorted_inventory(&game.tools.backpack, materials, *player_sort) {
+            let enabled = !inventory.read_only && machine_accepts(inventory.kind, id, materials);
+            if let Some(all) = inventory_row(ui, materials.get(id), amount, game.tools.backpack_capacity(), "", ">", enabled) {
+                actions.inventory_actions.push(crate::tools::InventoryAction::Machine { id: inventory.id, material: id, count: if all { u32::MAX } else { *step }, to_machine: true });
+            }
+        }
+        let ui = &mut columns[1];
+        inventory_column_header(ui, "Machine", object_sort);
+        let mut items = inventory.input.clone();
+        for (&id, &n) in &inventory.output { *items.entry(id).or_default() += n; }
+        for (id, amount) in sorted_inventory(&items, materials, *object_sort) {
+            let label = if inventory.kind == vi_machines::MachineKind::Compressor { if inventory.input.contains_key(&id) { " (in)" } else { " (out)" } } else { "" };
+            if let Some(all) = inventory_row(ui, materials.get(id), amount, inventory.capacity, label, "<", !inventory.read_only) {
+                actions.inventory_actions.push(crate::tools::InventoryAction::Machine { id: inventory.id, material: id, count: if all { u32::MAX } else { *step }, to_machine: false });
+            }
+        }
+    });
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui.add_enabled(!inventory.read_only, egui::Button::new("Put all ->").min_size(egui::vec2(210.0, 32.0))).clicked() {
+            for (&material, &n) in &game.tools.backpack { if n > 0 && machine_accepts(inventory.kind, material, materials) { actions.inventory_actions.push(crate::tools::InventoryAction::Machine { id: inventory.id, material, count: u32::MAX, to_machine: true }); } }
+        }
+        if ui.add_enabled(!inventory.read_only, egui::Button::new("<- Take all").min_size(egui::vec2(210.0, 32.0))).clicked() {
+            let ids: std::collections::BTreeSet<_> = inventory.input.keys().chain(inventory.output.keys()).copied().collect();
+            for material in ids { actions.inventory_actions.push(crate::tools::InventoryAction::Machine { id: inventory.id, material, count: u32::MAX, to_machine: false }); }
+        }
+    });
+    if ui.button("Close [E]").clicked() { actions.close_rocket_menu = true; }
+}
+
+fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, step: &mut u32, player_sort: &mut bool, object_sort: &mut bool, actions: &mut HudActions) {
     let campaign = game.machines.campaign();
     let cfg = game.machines.progression();
     ui.label(RichText::new(format!("CARGO ROCKET  ·  QUOTA {}", compact_number(rocket.quota as f64))).strong().size(22.0));
@@ -366,7 +449,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     });
     ui.collapsing("Building unlocks", |ui| {
         for kind in vi_machines::MachineKind::ALL {
-            if kind == vi_machines::MachineKind::Rocket { continue; }
+            if matches!(kind, vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Block) { continue; }
             ui.label(format!("{}: {} / IV", kind.display_name(), campaign.building_level(kind)));
         }
     });
@@ -389,6 +472,35 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
             );
         });
     }
+    ui.label("Quota amounts are loose-resource equivalents; one compressed unit counts as 3.");
+    ui.separator();
+    transfer_step_selector(ui, step);
+    ui.label("Shift + click an arrow to transfer all of that resource.");
+    let cargo = game.machines.rocket_contents();
+    ui.columns(2, |columns| {
+        let ui = &mut columns[0];
+        inventory_column_header(ui, "Backpack", player_sort);
+        for (id, held) in sorted_inventory(&game.tools.backpack, materials, *player_sort) {
+            let enabled = materials.compressed_from(id).is_some() && rocket.phase == RocketPhase::Loading;
+            if let Some(all) = inventory_row(ui, materials.get(id), held, game.tools.backpack_capacity(), "", ">", enabled) {
+                if let Some(hit) = game.target { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material: id, count: if all { u32::MAX } else { *step } }); }
+            }
+        }
+        let ui = &mut columns[1];
+        inventory_column_header(ui, "Rocket cargo", object_sort);
+        for (id, held) in sorted_inventory(&cargo, materials, *object_sort) {
+            let capacity = rocket.requirements.iter().find(|r| r.material == id).map_or(held.max(1), |r| r.required.div_ceil(3).max(1));
+            inventory_row(ui, materials.get(id), held, capacity, "", "<", false);
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui.add_enabled(rocket.phase == RocketPhase::Loading, egui::Button::new("Put all ->").min_size(egui::vec2(210.0, 32.0))).clicked() {
+            if let Some(hit) = game.target {
+                for &material in game.tools.backpack.keys() { if materials.compressed_from(material).is_some() { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material, count: u32::MAX }); } }
+            }
+        }
+        ui.add_enabled(false, egui::Button::new("<- Take all").min_size(egui::vec2(210.0, 32.0)));
+    });
     ui.add_space(8.0);
     ui.separator();
     let needed = rocket.offers.len().min(1);
@@ -1223,9 +1335,17 @@ pub fn draw(
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height((ctx.screen_rect().height() - 52.0).max(0.0))
-                        .show(ui, |ui| rocket_menu(ui, game, &rocket, &materials, &mut actions));
+                        .show(ui, |ui| rocket_menu(ui, game, &rocket, &materials, &mut hud.transfer_step, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions));
                 });
         }
+    }
+
+    if let Some(cell) = game.machine_menu_cell {
+        if let Some(inventory) = game.machines.inventory_at(cell) {
+            egui::Window::new("Machine inventory").auto_sized().collapsible(false).resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| { egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - 80.0).max(0.0)).show(ui, |ui| machine_menu(ui, game, &inventory, &materials, &mut hud.transfer_step, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions)); });
+        } else { actions.close_rocket_menu = true; }
     }
 
     jetpack_gauge(ctx, game);
@@ -1259,8 +1379,8 @@ pub fn draw(
                     game.tools.tool_level(Tool::Dynamite),
                     game.tools.dynamites.len()
                 ),
-                Tool::Build(vi_machines::MachineKind::Block) => {
-                    "LMB: build one block".to_string()
+                Tool::Build(vi_machines::MachineKind::Platform) => {
+                    "Hold LMB and drag: build foundations   Ctrl: align to grid".to_string()
                 }
                 Tool::Build(vi_machines::MachineKind::Conveyor) => {
                     "Hold LMB and drag: a row of belts running the way you drag   RMB on a belt side: open/close its wall".to_string()
@@ -1291,7 +1411,7 @@ pub fn draw(
         });
     });
 
-    if !game.rocket_menu_open && game.aimed_reward().is_some() {
+    if !game.menu_open() && game.aimed_reward().is_some() {
         egui::Area::new(egui::Id::new("reward_hint"))
             .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
             .show(ctx, |ui| {
@@ -1301,7 +1421,7 @@ pub fn draw(
                     });
                 }
             });
-    } else if !game.rocket_menu_open && game.rocket_in_reach() {
+    } else if !game.menu_open() && game.rocket_in_reach() {
         egui::Area::new(egui::Id::new("rocket_hint"))
             .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
             .show(ctx, |ui| {
@@ -1311,12 +1431,26 @@ pub fn draw(
             });
     }
 
+    else if !game.menu_open() {
+        if let Some(inventory) = game.machine_in_reach() {
+            egui::Area::new(egui::Id::new("machine_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new(format!("[E] {} storage", inventory.kind.display_name())).strong().color(Color32::WHITE)); });
+            });
+        }
+    }
+
     // Row readout under the crosshair while building.
     if let Tool::Build(kind) = game.tools.tool {
         let readout = game.build_plan().map(|plan| {
             let line = plan.line;
             let blocks = line.count;
             let text = match kind {
+                vi_machines::MachineKind::Conveyor => match (&plan.path, game.tools.route_start) {
+                    (_, None) => "Belt: click a building's output or a free spot to start".to_string(),
+                    (Some(path), _) if path.is_empty() => format!("Belt: {}", plan.note.unwrap_or("no route to this point")),
+                    (Some(path), _) => format!("Belt x {}   (click to build, RMB cancels)", path.len()),
+                    (None, _) => "Belt".to_string(),
+                },
                 vi_machines::MachineKind::Elevator if line.step.y != 0 && blocks > 1 => {
                     format!("Elevator {:.1} m", blocks as f32 * vi_machines::BLOCK_M)
                 }
@@ -1327,16 +1461,35 @@ pub fn draw(
                     format!("{} x {blocks}   (release to build)", kind.display_name())
                 }
                 vi_machines::MachineKind::Elevator => format!(
-                    "Elevator {:.1} m   (Ctrl + wheel ±0.5 m)",
-                    game.tools.elevator_height_m
+                    "Elevator {:.1} m   (Ctrl + wheel ±{:.0} m)",
+                    game.tools.elevator_height_m, vi_machines::BLOCK_M
                 ),
                 _ => kind.display_name().to_string(),
             };
-            let cost = game.machines.line_cost(&line);
-            let terrain_blocked = game.machines.check_line_quick(&game.world, &line) == Err(vi_machines::PlaceError::TooMuchTerrain);
-            (text, plan.grid_aligned, cost, terrain_blocked)
+            let (cost, terrain_blocked, verdict) = match plan.path.as_deref() {
+                Some(path) => (
+                    game.machines.path_cost(path),
+                    game.machines.check_path_exact(&game.world, path) == Err(vi_machines::PlaceError::TooMuchTerrain),
+                    game.path_verdict(path),
+                ),
+                None => (
+                    game.machines.line_cost(&line),
+                    game.machines.check_line_exact(&game.world, &line) == Err(vi_machines::PlaceError::TooMuchTerrain),
+                    game.build_verdict(&line),
+                ),
+            };
+            let pose = if plan.held {
+                "Held   [H] release  [Arrows] move  [PgUp/PgDn] height  (Ctrl: 0.5 m)".to_string()
+            } else if plan.snapped_to_building {
+                "Snapped to a building".to_string()
+            } else if plan.lift_m > 0.0 {
+                format!("Autolift +{:.2} m", plan.lift_m)
+            } else {
+                "[H] hold   [Wheel] rotate   [Ctrl] grid".to_string()
+            };
+            (text, plan.grid_aligned, cost, terrain_blocked, verdict, pose)
         });
-        if let Some((text, grid_aligned, cost, terrain_blocked)) = readout {
+        if let Some((text, grid_aligned, cost, terrain_blocked, verdict, pose)) = readout {
             egui::Area::new(egui::Id::new("build_size"))
                 .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
                 .show(ctx, |ui| {
@@ -1355,11 +1508,21 @@ pub fn draw(
                         if terrain_blocked {
                             ui.label(RichText::new("Too much terrain: clear the area first").color(Color32::LIGHT_RED));
                         }
+                        match verdict {
+                            crate::build_pose::BuildVerdict::Warning => {
+                                ui.label(RichText::new("Crosses another building").color(Color32::YELLOW));
+                            }
+                            crate::build_pose::BuildVerdict::Forbidden if !terrain_blocked => {
+                                ui.label(RichText::new("Cannot build here").color(Color32::LIGHT_RED));
+                            }
+                            _ => {}
+                        }
                         if grid_aligned {
                             ui.label(RichText::new("Grid aligned").color(Color32::LIGHT_GREEN));
                         } else {
                             ui.label(RichText::new("Free placement").weak());
                         }
+                        ui.label(RichText::new(pose).weak());
                     });
                 });
         }

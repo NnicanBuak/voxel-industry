@@ -10,6 +10,7 @@ use vi_render::{Camera, GraphicsBackend, ObjectInstance, PreviewBox, PreviewKind
 use vi_sim::{GranularSim, SimBudget};
 use vi_world::{raycast, raycast_where, RayHit, World};
 
+use crate::build_pose::{glide, BuildVerdict, BUILD_REACH_M};
 use crate::meteors::MeteorSystem;
 use crate::moon_step::{ship_fraction, step_body};
 use crate::player_model::{ModelPose, PlayerModel};
@@ -223,13 +224,30 @@ mod input_tests {
     }
 
     #[test]
+    fn compressor_uses_only_its_glb_while_keeping_an_invisible_collision_hull() {
+        let mut game = flying_game();
+        let before = game.object_instances().len();
+        let placement = vi_machines::Placement::new(vi_machines::MachineKind::Compressor, game.world.center(), glam::Quat::IDENTITY);
+        game.machines.place(&mut game.world, placement).unwrap();
+        assert!(game.machines.visuals(0.0).is_empty(), "compressor has procedural visuals");
+        assert!(game.machines.visuals_with_drill_models(0.0).is_empty());
+        assert_eq!(game.object_instances().len(), before, "compressor adds an object box");
+        assert_eq!(game.model_instances().len(), 1, "compressor GLB is missing");
+        let inside = (placement.origin + Vec3::Y * vi_core::units::VOXELS_PER_METRE).floor().as_ivec3();
+        let hull = game.materials.require("machine_hull").unwrap();
+        assert_eq!(game.world.get(inside), hull);
+        assert!(game.materials.get(hull).invisible);
+    }
+
+    #[test]
     fn drill_preview_is_invalid_when_terrain_is_inside_the_body() {
         let mut game = flying_game();
         game.tools.tool = Tool::Build(vi_machines::MachineKind::Drill);
         let point = game.world.center() + Vec3::Y * (game.world.generator().surface_radius(Vec3::Y) + 10.0);
         game.target = Some(RayHit { cell: point.floor().as_ivec3(), normal: glam::IVec3::Y, point, distance: 10.0, material: vi_core::AIR });
         assert!(game.preview().unwrap().valid);
-        let cell = (point + Vec3::Y * vi_core::units::VOXELS_PER_METRE).floor().as_ivec3();
+        // Terrain in the lower half of the body is climbed by autolift; in the upper half it blocks.
+        let cell = (point + Vec3::Y * 2.2 * vi_core::units::VOXELS_PER_METRE).floor().as_ivec3();
         let ground = game.materials.require("regolith").unwrap();
         game.world.set(cell, ground);
         assert!(!game.preview().unwrap().valid);
@@ -381,9 +399,7 @@ pub struct Game {
     /// Imported polygon models. Their independent animation clocks advance with game time.
     pub imported_models: Vec<vi_render::ModelInstance>,
     transport_models: crate::transport_model::TransportModels,
-    drill_model: Arc<vi_render::ModelAsset>,
-    drill_segment_model: Arc<vi_render::ModelAsset>,
-    drill_down_model: Arc<vi_render::ModelAsset>,
+    machine_models: crate::machine_models::MachineModels,
     /// Seconds since start.
     pub time: f32,
     /// Simulation ticks executed since start; the HUD derives TPS from its growth.
@@ -412,12 +428,16 @@ pub struct Game {
     reward_toggles_pending: Vec<usize>,
     reward_pickups_pending: Vec<u64>,
     pub rocket_menu_open: bool,
+    pub machine_menu_cell: Option<glam::IVec3>,
+    inventory_actions_pending: Vec<crate::tools::InventoryAction>,
     pub flashlight: bool,
     pub reward_reveal: Vec<String>,
     pub reward_reveal_started: std::time::Instant,
     /// Random meteor falls; advances with the simulation.
     pub meteors: MeteorSystem,
     weak_gravity_s: f32,
+    /// Autolift height the ghost currently shows (metres) and the time it was drawn (seconds).
+    ghost_lift: std::cell::Cell<(f32, f32)>,
     comet_direction: Vec3,
     pub background_tick_ms: f32,
     pub background_ticks: u64,
@@ -476,24 +496,7 @@ impl Game {
             showcase: Vec::new(),
             imported_models: Vec::new(),
             transport_models: crate::transport_model::TransportModels::new()?,
-            drill_model: {
-                let mut model = vi_render::ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb"))?;
-                model.combine_animations("drill_loop")?;
-                model.select_roots(&["Drill_Top", "Drill_Own", "Drill_Middle", "Куб.003", "Куб.004", "Куб.005"])?;
-                Arc::new(model)
-            },
-            drill_segment_model: {
-                let mut model = vi_render::ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb"))?;
-                model.combine_animations("drill_loop")?;
-                model.select_roots(&["Drill_Segment"])?;
-                Arc::new(model)
-            },
-            drill_down_model: {
-                let mut model = vi_render::ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb"))?;
-                model.combine_animations("drill_loop")?;
-                model.select_roots(&["Drill_Down"])?;
-                Arc::new(model)
-            },
+            machine_models: crate::machine_models::MachineModels::new()?,
             time: 0.0,
             tick_count: 0,
             physics_acc: 0.0,
@@ -512,9 +515,12 @@ impl Game {
             reward_toggles_pending: Vec::new(),
             reward_pickups_pending: Vec::new(),
             rocket_menu_open: false,
+            machine_menu_cell: None,
+            inventory_actions_pending: Vec::new(),
             flashlight: true, reward_reveal: Vec::new(), reward_reveal_started: std::time::Instant::now(),
             meteors: MeteorSystem::new(progression.meteors, METEOR_SEED),
             weak_gravity_s: 0.0,
+            ghost_lift: std::cell::Cell::new((0.0, 0.0)),
             comet_direction: Vec3::ZERO,
             background_tick_ms: 0.0,
             background_ticks: 0,
@@ -526,41 +532,7 @@ impl Game {
         if let Some(scene) = &self.cataclysm { return scene.models(); }
         let mut models: Vec<_> = self.imported_models.iter().cloned().map(|mut m| { m.time += self.time; m }).collect();
         models.extend(self.transport_models.instances(self.machines.transport_placements()));
-        // The source model is in metres and is off-centre in X/Z.
-        for (p, legacy, depth, model_scale) in self.machines.drill_placements() {
-            let scale = if legacy { vi_machines::BLOCK_M / 5.014_142 } else { model_scale };
-            let model_offset = Vec3::new(0.359_363, -0.000_8, 0.333_954) * scale;
-            let voxels_per_metre = vi_core::units::VOXELS_PER_METRE;
-            models.push(vi_render::ModelInstance {
-                asset: self.drill_model.clone(),
-                transform: glam::Mat4::from_scale_rotation_translation(
-                    Vec3::splat(scale * voxels_per_metre), p.rotation,
-                    p.origin + p.rotation * model_offset * voxels_per_metre,
-                ),
-                animation: self.drill_model.animation_index("drill_loop"),
-                time: self.time,
-                looping: true,
-            });
-            let position = p.origin + p.rotation * model_offset * voxels_per_metre;
-            let instance = |asset: &Arc<vi_render::ModelAsset>, offset_m: f32| vi_render::ModelInstance {
-                asset: asset.clone(),
-                transform: glam::Mat4::from_scale_rotation_translation(
-                    Vec3::splat(scale * voxels_per_metre), p.rotation,
-                    position - p.rotation * Vec3::Y * (offset_m * voxels_per_metre),
-                ),
-                animation: asset.animation_index("drill_loop"),
-                time: self.time,
-                looping: true,
-            };
-            let depth = if legacy { 0.0 } else { depth };
-            models.push(instance(&self.drill_down_model, depth));
-            // The central shaft ends slightly inside the helical rim; overlap it at each seam.
-            let pitch_m = 0.33 * scale;
-            let segments = (depth / pitch_m).ceil() as usize;
-            for i in 0..=segments {
-                models.push(instance(&self.drill_segment_model, i as f32 * pitch_m));
-            }
-        }
+        models.extend(self.machine_models.instances(self.machines.model_placements(), self.time));
         models
     }
 
@@ -735,6 +707,7 @@ impl Game {
                     grant_progression: std::mem::take(&mut self.debug_grant_progression_pending),
                     reward_toggles: std::mem::take(&mut self.reward_toggles_pending),
                     reward_pickups: std::mem::take(&mut self.reward_pickups_pending),
+                    inventory_actions: std::mem::take(&mut self.inventory_actions_pending),
                     budget: self.sim_budget,
                 };
                 worker.submit(request)?;
@@ -866,6 +839,7 @@ impl Game {
         for id in self.reward_pickups_pending.drain(..) { self.machines.collect_reward(id, self.player.eye(&self.world), self.player.view_dir(&self.world)); }
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);
+        for action in self.inventory_actions_pending.drain(..) { self.tools.transfer_inventory(action, &mut self.machines, self.world.materials()); }
         self.world.advance_flights();
         self.tools.apply(
             &mut self.world,
@@ -975,6 +949,26 @@ impl Game {
         self.reward_toggles_pending.push(index);
     }
 
+    pub(crate) fn queue_inventory_action(&mut self, action: crate::tools::InventoryAction) { self.inventory_actions_pending.push(action); }
+
+    pub fn menu_open(&self) -> bool { self.rocket_menu_open || self.machine_menu_cell.is_some() }
+
+    pub fn machine_in_reach(&self) -> Option<vi_machines::MachineInventory> {
+        let hit = self.target?;
+        if hit.distance * vi_core::units::WORLD_VOXEL_SIZE_M > 3.0 { return None; }
+        self.machines.inventory_at(hit.cell)
+    }
+
+    pub fn toggle_machine_menu(&mut self) -> bool {
+        if self.machine_menu_cell.take().is_some() { return true; }
+        if self.machine_in_reach().is_none() { return false; }
+        self.machine_menu_cell = self.target.map(|hit| hit.cell);
+        self.primary_latched = false;
+        self.secondary_latched = false;
+        self.remove_latched = None;
+        true
+    }
+
     /// The crosshair is on the rocket hull within three metres, close enough to open its panel.
     pub fn rocket_in_reach(&self) -> bool {
         self.target.is_some_and(|hit| {
@@ -1049,14 +1043,20 @@ impl Game {
         }
     }
 
+    /// Reach of the crosshair ray: construction goes much farther than hand tools.
+    fn aim_reach_m(&self) -> f32 {
+        if matches!(self.tools.tool, Tool::Build(_)) { BUILD_REACH_M } else { REACH_M }
+    }
+
     pub fn refresh_target(&mut self) {
         let camera = self.camera();
+        let reach = self.aim_reach_m() * vi_core::units::VOXELS_PER_METRE;
         self.target = if matches!(self.tools.tool, Tool::Build(_)) || self.remove_zone.is_some() {
             self.structure_hit()
         } else {
-            raycast(&self.world, camera.position, camera.forward, REACH_M * vi_core::units::VOXELS_PER_METRE)
+            raycast(&self.world, camera.position, camera.forward, reach)
         };
-        if let Some(hit) = self.machines.raycast_drill(camera.position, camera.forward, REACH_M * vi_core::units::VOXELS_PER_METRE) {
+        if let Some(hit) = self.machines.raycast_drill(camera.position, camera.forward, reach) {
             if self.target.is_none_or(|terrain| hit.distance < terrain.distance) { self.target = Some(hit); }
         }
     }
@@ -1069,14 +1069,15 @@ impl Game {
         let materials = &self.materials;
         // Built only once the ray meets loose matter; a frame holds up to tens of thousands of flights.
         let mut moving: Option<std::collections::HashSet<glam::IVec3>> = None;
-        let terrain = raycast_where(&self.world, camera.position, camera.forward, REACH_M * vi_core::units::VOXELS_PER_METRE, |cell, m| {
+        let reach = self.aim_reach_m() * vi_core::units::VOXELS_PER_METRE;
+        let terrain = raycast_where(&self.world, camera.position, camera.forward, reach, |cell, m| {
             if !materials.is_granular(m) {
                 return true;
             }
             let moving = moving.get_or_insert_with(|| self.world.flights().iter().map(|f| f.destination()).collect());
             !moving.contains(&cell)
         });
-        let drill = self.machines.raycast_drill(camera.position, camera.forward, REACH_M * vi_core::units::VOXELS_PER_METRE);
+        let drill = self.machines.raycast_drill(camera.position, camera.forward, reach);
         match (terrain, drill) {
             (Some(a), Some(b)) => Some(if a.distance <= b.distance { a } else { b }),
             (a, b) => a.or(b),
@@ -1129,22 +1130,57 @@ impl Game {
                 half_extents: bounds.half_extents,
                 rotation: bounds.rotation,
                 valid: false,
+                warning: false,
                 kind: PreviewKind::Block,
                 parts: [[0.0; 4]; 64],
             });
         }
-        let spec = self.tools.build_line(
-            &self.world,
-            &self.machines,
-            self.target.as_ref(),
-            self.player.eye(&self.world),
-            self.player.view_dir(&self.world),
-        )?;
-        let obb = self.machines.line_bounds(&spec);
+        let plan = self.build_plan()?;
+        if let Some(path) = plan.path.as_deref().filter(|path| !path.is_empty()) {
+            // A belt route is drawn cell by cell in the frame of its first cell.
+            let obb = self.machines.path_bounds(path);
+            let rotation = path[0].rotation;
+            let mut parts = [[0.0; 4]; 64];
+            for (slot, placement) in parts.iter_mut().zip(path) {
+                let bounds = self.machines.bounds(placement);
+                *slot = (rotation.inverse() * (bounds.center - obb.center)).extend(bounds.half_extents.y).to_array();
+            }
+            let verdict = self.path_verdict(path);
+            return Some(PreviewBox {
+                center: obb.center,
+                half_extents: obb.half_extents,
+                rotation,
+                parts,
+                valid: verdict != BuildVerdict::Forbidden,
+                warning: verdict == BuildVerdict::Warning,
+                kind: PreviewKind::Conveyor,
+            });
+        }
+        let spec = plan.line;
+        let mut obb = self.machines.line_bounds(&spec);
+        // Autolift is exact for the build, but the ghost glides to a new height.
+        let shown_lift = if plan.autolift {
+            let (shown, at) = self.ghost_lift.get();
+            let shown = glide(shown, plan.lift_m, self.time - at);
+            self.ghost_lift.set((shown, self.time));
+            shown
+        } else {
+            self.ghost_lift.set((plan.lift_m, self.time));
+            plan.lift_m
+        };
+        obb.center -= spec.rotation * Vec3::Y * ((plan.lift_m - shown_lift) * vi_core::units::VOXELS_PER_METRE);
+        let verdict = self.build_verdict(&spec);
         let placements = self.machines.line_placements(&spec);
-        let rotation = if spec.kind == vi_machines::MachineKind::Block { obb.rotation } else { placements.first().map_or(obb.rotation, |p| p.rotation) };
+        let rotation = if matches!(spec.kind, vi_machines::MachineKind::Block | vi_machines::MachineKind::Platform) { obb.rotation } else { placements.first().map_or(obb.rotation, |p| p.rotation) };
         let mut parts = [[0.0; 4]; 64];
-        if spec.kind != vi_machines::MachineKind::Block {
+        if spec.kind == vi_machines::MachineKind::Platform {
+            for (pair, placement) in parts.chunks_exact_mut(2).zip(&placements) {
+                let bounds = self.machines.bounds(placement);
+                pair[0] = (rotation.inverse() * (bounds.center - obb.center)).extend(bounds.half_extents.y).to_array();
+                pair[1] = self.machines.platform_preview_supports(&self.world, placement).unwrap_or([0.0; 4])
+                    .map(|depth| depth * vi_core::units::VOXELS_PER_METRE);
+            }
+        } else if spec.kind != vi_machines::MachineKind::Block {
             for (slot, placement) in parts.iter_mut().zip(&placements) {
                 let bounds = self.machines.bounds(placement);
                 *slot = (rotation.inverse() * (bounds.center - obb.center)).extend(bounds.half_extents.y).to_array();
@@ -1155,14 +1191,30 @@ impl Game {
             half_extents: obb.half_extents,
             rotation,
             parts,
-            valid: self.machines.check_line_quick(&self.world, &spec).is_ok(),
+            valid: verdict != BuildVerdict::Forbidden,
+            warning: verdict == BuildVerdict::Warning,
             kind: match spec.kind {
-                vi_machines::MachineKind::Block | vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Container => PreviewKind::Block,
+                vi_machines::MachineKind::Block | vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Container | vi_machines::MachineKind::Compressor => PreviewKind::Block,
+                vi_machines::MachineKind::Platform => PreviewKind::Platform,
                 vi_machines::MachineKind::Conveyor => PreviewKind::Conveyor,
                 vi_machines::MachineKind::Drill => PreviewKind::Drill,
                 vi_machines::MachineKind::Elevator => PreviewKind::Elevator,
             },
         })
+    }
+
+    /// Whether the pose may be built, built with a warning, or not at all. Foundations and
+    /// belts (soft clearance) cross other buildings with a warning; the rest may not.
+    pub fn build_verdict(&self, line: &vi_machines::LineSpec) -> BuildVerdict {
+        BuildVerdict::from_checks(self.machines.check_line_exact(&self.world, line), self.machines.line_soft_overlap(&self.world, line))
+    }
+
+    /// [`Self::build_verdict`] for a belt route; an empty route is never buildable.
+    pub fn path_verdict(&self, path: &[vi_machines::Placement]) -> BuildVerdict {
+        if path.is_empty() {
+            return BuildVerdict::Forbidden;
+        }
+        BuildVerdict::from_checks(self.machines.check_path_exact(&self.world, path), self.machines.path_soft_overlap(&self.world, path))
     }
 
     /// Row and grid alignment state under the crosshair, for the HUD.

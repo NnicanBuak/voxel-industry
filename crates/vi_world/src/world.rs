@@ -362,6 +362,31 @@ impl World {
         p.x >= 0 && p.y >= 0 && p.z >= 0 && p.x < s && p.y < s && p.z < s
     }
 
+    /// Interval of a directed, bounded path that can intersect world voxels. `margin`
+    /// expands the cube for a swept volume such as a drill shaft. This conservative
+    /// world bound also includes player edits outside the generated moon.
+    pub fn path_world_interval(&self, origin: Vec3, direction: Vec3, max_distance: f32, margin: f32) -> Option<(f32, f32)> {
+        if !origin.is_finite() || !direction.is_finite() || !max_distance.is_finite() || max_distance < 0.0 || !margin.is_finite() || margin < 0.0 { return None; }
+        let direction = direction.normalize_or_zero();
+        if direction == Vec3::ZERO { return None; }
+        let (mut enter, mut exit) = (0.0_f32, max_distance);
+        let max = self.size_voxels() as f32 + margin;
+        for axis in 0..3 {
+            let o = origin[axis];
+            let d = direction[axis];
+            if d == 0.0 {
+                if o < -margin || o > max { return None; }
+                continue;
+            }
+            let a = (-margin - o) / d;
+            let b = (max - o) / d;
+            enter = enter.max(a.min(b));
+            exit = exit.min(a.max(b));
+            if enter > exit { return None; }
+        }
+        Some((enter, exit))
+    }
+
     pub fn chunk(&self, index: usize) -> &Chunk {
         static PROCEDURAL: Chunk = Chunk::Procedural;
         self.chunks.get(&index).unwrap_or(&PROCEDURAL)

@@ -136,8 +136,11 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
     // Placement parts are defined in the building's local voxel frame.
     if (frame.preview_center.w > 0.5) {
         let encoded = u32(frame.preview_center.w - 1.0);
-        let kind = encoded / 2u;
-        let tint = select(vec3f(1.0, 0.48, 0.04), vec3f(1.0, 0.2, 0.15), encoded % 2u == 1u);
+        let kind = encoded / 3u;
+        let state = encoded % 3u;
+        var tint = vec3f(1.0, 0.48, 0.04);
+        if (state == 1u) { tint = vec3f(1.0, 0.2, 0.15); }
+        if (state == 2u) { tint = vec3f(1.0, 0.9, 0.12); }
         let ax = frame.preview_x.xyz;
         let ay = frame.preview_y.xyz;
         let az = frame.preview_z.xyz;
@@ -145,7 +148,8 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
         let o = ro - frame.preview_center.xyz;
         let origin = vec3f(dot(o, ax), dot(o, ay), dot(o, az));
         let ld = vec3f(dot(rd, ax), dot(rd, ay), dot(rd, az));
-        let b = 1.0 / BUILDING_GRID_INV;
+        // The ghost parts below are drawn for the 0.5 m belt cell (5 voxels), not the 1 m building block.
+        let b = 5.0;
         if (kind == 0u) {
             let hit = box_hit(origin, 1.0 / safe_dir(ld), -overall_h, overall_h);
             if (hit.x < hit.y && hit.y > 0.0 && hit.x < scene_t) {
@@ -153,6 +157,25 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
                 let g = abs(fract(point * BUILDING_GRID_INV) - 0.5);
                 let grid = 1.0 - smoothstep(0.42, 0.48, max(max(min(g.x, g.y), min(g.y, g.z)), min(g.x, g.z)));
                 col = ghost_part(col, origin, ld, -overall_h, overall_h, scene_t, tint, 0.2 + 0.2 * grid);
+            }
+        } else if (kind == 3u) {
+            // A continuous deck and individually sized corner legs for each module.
+            col = ghost_part(col, origin, ld, -overall_h, overall_h, scene_t, tint, 0.18);
+            for (var i = 0u; i < 64u; i += 2u) {
+                let item = frame.preview_parts[i];
+                if (item.w <= 0.0) { break; }
+                let depths = frame.preview_parts[i + 1u];
+                let lo = origin - item.xyz;
+                let bottom = -item.w;
+                for (var corner = 0u; corner < 4u; corner++) {
+                    let sx = select(-1.0, 1.0, corner >= 2u);
+                    let sz = select(-1.0, 1.0, corner % 2u == 1u);
+                    let cx = sx * b * 3.4;
+                    let cz = sz * b * 3.4;
+                    let half = b * 0.2;
+                    let depth = max(depths[corner], b * 0.16);
+                    col = ghost_part(col, lo, ld, vec3f(cx-half, bottom-depth, cz-half), vec3f(cx+half, bottom, cz+half), scene_t, tint, 0.4);
+                }
             }
         } else {
           for (var i = 0u; i < 64u; i++) {

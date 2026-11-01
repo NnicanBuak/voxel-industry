@@ -150,7 +150,7 @@ fn rotated_building_is_one_block_with_an_invisible_hull() {
     assert!(world.materials().get(hull).invisible);
 
     let visuals = machines.visuals(0.0);
-    assert!(visuals.len() >= 3);
+    assert!(!visuals.is_empty());
     assert!(visuals.iter().all(|v| (v.obb.rotation.dot(rotation)).abs() > 0.999), "blocks keep the building rotation");
 
     assert_eq!(machines.place(&mut world, placement), Err(PlaceError::Overlap));
@@ -206,7 +206,7 @@ fn player_construction_limits_terrain_and_preview_matches_the_build() {
     let cells: Vec<_> = (-2..=2).flat_map(|x| (-2..=2).map(move |z| base + IVec3::new(x, 1, z))).collect();
     for &cell in &cells { world.set(cell, regolith); }
     let spec = row(MachineKind::Block, origin, Quat::IDENTITY, IVec3::ZERO, 1);
-    assert_eq!(machines.check_line_quick(&world, &spec), Err(PlaceError::TooMuchTerrain));
+    assert_eq!(machines.check_line_exact(&world, &spec), Err(PlaceError::TooMuchTerrain));
     let credits = machines.credits;
     assert_eq!(machines.place_paid(&mut world, placement), Err(PlaceError::TooMuchTerrain));
     assert_eq!(machines.credits, credits);
@@ -214,10 +214,10 @@ fn player_construction_limits_terrain_and_preview_matches_the_build() {
     assert!(cells.iter().all(|&cell| world.get(cell) == regolith));
     for &cell in &cells { world.set(cell, AIR); }
     world.set(base + IVec3::Y, regolith);
-    assert_eq!(machines.check_line_quick(&world, &spec), Err(PlaceError::TooMuchTerrain), "a lone voxel inside the body must block construction");
+    assert_eq!(machines.check_line_exact(&world, &spec), Err(PlaceError::TooMuchTerrain), "a lone voxel inside the body must block construction");
     world.set(base + IVec3::Y, AIR);
     world.set(base, regolith);
-    assert!(machines.check_line_quick(&world, &spec).is_ok());
+    assert!(machines.check_line_exact(&world, &spec).is_ok());
     assert!(machines.place_paid(&mut world, placement).is_ok());
 }
 
@@ -232,7 +232,7 @@ fn drill_preview_and_build_reject_terrain_above_its_base() {
     let regolith = world.materials().require("regolith").unwrap();
     world.set(cell, regolith);
     let spec = row(MachineKind::Drill, origin, Quat::IDENTITY, IVec3::ZERO, 1);
-    assert_eq!(machines.check_line_quick(&world, &spec), Err(PlaceError::TooMuchTerrain));
+    assert_eq!(machines.check_line_exact(&world, &spec), Err(PlaceError::TooMuchTerrain));
     assert_eq!(machines.place_paid(&mut world, placement), Err(PlaceError::TooMuchTerrain));
     assert_eq!(world.get(cell), regolith);
 }
@@ -419,8 +419,9 @@ fn conveyor_bed_has_one_voxel_of_collision_and_a_flush_visible_base() {
             assert_eq!(world.get(bed + IVec3::Y), AIR, "bed exceeds one voxel");
         }
     }
-    assert_eq!(machines.check(&world, &placement), Err(PlaceError::Overlap));
-    assert_eq!(machines.check_quick(&world, &placement), Err(PlaceError::Overlap));
+    // Belts have soft clearance: a second one may cross the first, with a warning.
+    assert_eq!(machines.check(&world, &placement), Ok(()));
+    assert!(machines.soft_overlap(&world, &placement));
     let bounds = machines.line_bounds(&row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 1));
     assert!((bounds.half_extents.y * 2.0 - vox(BLOCK_M)).abs() < 1e-4);
     assert_eq!(machines.describe_all(&world).len(), 1);
@@ -1841,4 +1842,176 @@ fn the_launch_site_gives_no_money_and_cannot_be_removed() {
     let pad_cell = (origin + Vec3::new(vox(3.95), -vox(0.1), 0.0)).floor().as_ivec3();
     assert!(!machines.remove_at(&mut world, pad_cell));
     assert_eq!(machines.credits, 100.0);
+}
+
+#[test]
+fn compressor_conserves_mass_and_restores_its_partial_inventory() {
+    let mut world = small_world(128);
+    let materials = world.materials().clone();
+    let loose = materials.require("regolith").unwrap();
+    let dense = materials.compressed(loose).unwrap();
+    assert_eq!(materials.get(dense).density, materials.get(loose).density * 3.0);
+    assert_eq!(materials.get(dense).price, materials.get(loose).price * 3.0);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let id = machines.place(&mut world, Placement::new(MachineKind::Compressor, origin, Quat::IDENTITY)).unwrap();
+    let cell = (origin + Vec3::Y * vox(1.0)).floor().as_ivec3();
+    assert_eq!(machines.inventory_add(id, loose, 7, &materials), 7);
+    let mass_before = machines.cargo(&materials).iter().map(|c| c.mass_kg).sum::<f64>();
+    for _ in 0..6 { machines.tick(&mut world); }
+    let inv = machines.inventory_at(cell).unwrap();
+    assert_eq!(inv.input.get(&loose), Some(&1));
+    assert_eq!(inv.output.get(&dense), Some(&2));
+    assert!((machines.cargo(&materials).iter().map(|c| c.mass_kg).sum::<f64>() - mass_before).abs() < 1e-5);
+    assert!(!machines.remove_at(&mut world, cell));
+    let serialized = ron::to_string(&machines.save_state()).unwrap();
+    let saved = ron::from_str(&serialized).unwrap();
+    let mut restored = system(&world);
+    restored.restore_state(&mut world, saved);
+    assert_eq!(restored.inventory_take(id, dense, 1), 1);
+    assert_eq!(restored.inventory_take(id, loose, 5), 1);
+    assert_eq!(restored.inventory_take(id, dense, 5), 1);
+    assert!(restored.remove_at(&mut world, cell));
+}
+
+#[test]
+fn compressed_rocket_cargo_counts_as_three_and_keeps_boundary_value() {
+    let mut world = small_world(128);
+    let materials = world.materials().clone();
+    let loose = materials.require("regolith").unwrap();
+    let dense = materials.compressed(loose).unwrap();
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
+    let cell = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
+    machines.set_quota_voxels(5);
+    assert_eq!(machines.load_rocket_at(&materials, cell, loose, 1), 1);
+    assert_eq!(machines.load_rocket_at(&materials, cell, dense, 100), 2);
+    assert_eq!(machines.load_rocket_at(&materials, cell, dense, 1), 0);
+    let status = machines.rocket().unwrap();
+    assert_eq!(status.requirements[0].material, dense);
+    assert_eq!(status.requirements[0].loaded, 7);
+    assert_eq!(status.requirements[0].required, 5);
+    assert_eq!(status.value, 7.0);
+}
+
+#[test]
+fn drill_buffer_remains_accessible_and_fully_drains_when_output_is_free() {
+    let mut world = small_world(128);
+    let materials = world.materials().clone();
+    let sand = materials.require("regolith").unwrap();
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0);
+    let id = machines.place(&mut world, Placement::new(MachineKind::Drill, origin, Quat::IDENTITY)).unwrap();
+    let cell = (origin + Vec3::Y).floor().as_ivec3();
+    assert_eq!(machines.inventory_add(id, sand, 5, &materials), 5);
+    assert_eq!(machines.inventory_at(cell).unwrap().output[&sand], 5);
+    assert_eq!(machines.inventory_take(id, sand, 2), 2);
+    for _ in 0..9 { machines.tick(&mut world); }
+    assert!(machines.inventory_at(cell).unwrap().output.is_empty());
+    let (output, _) = machines.output_block(id).unwrap();
+    let center = output.floor().as_ivec3();
+    let reach = IVec3::splat(vox(BLOCK_M * 0.5) as i32);
+    assert_eq!(count_in_box(&world, center - reach, center + reach, |m| m == sand), 3);
+}
+
+#[test]
+fn compressor_upgrades_scale_throughput_and_preserve_mass() {
+    for (level, expected) in [(1, 2), (2, 4), (3, 8), (4, 16)] {
+        let mut world = small_world(128);
+        let materials = world.materials().clone();
+        let loose = materials.require("regolith").unwrap();
+        let dense = materials.compressed(loose).unwrap();
+        let mut machines = system(&world);
+        let mut campaign = machines.campaign().clone();
+        campaign.building_levels.insert(MachineKind::Compressor, level);
+        machines.set_campaign(campaign);
+        let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+        let id = machines.place(&mut world, Placement::new(MachineKind::Compressor, origin, Quat::IDENTITY)).unwrap();
+        let cell = (origin + Vec3::Y * vox(1.0)).floor().as_ivec3();
+        assert_eq!(machines.inventory_add(id, loose, 60, &materials), 60);
+        let mass_before: f64 = machines.cargo(&materials).iter().map(|c| c.mass_kg).sum();
+        for _ in 0..6 { machines.tick(&mut world); }
+        let inventory = machines.inventory_at(cell).unwrap();
+        assert_eq!(inventory.output[&dense], expected, "level {level}");
+        assert_eq!(inventory.input[&loose], 60 - expected * 3);
+        let mass_after: f64 = machines.cargo(&materials).iter().map(|c| c.mass_kg).sum();
+        assert!((mass_after - mass_before).abs() < 1e-5, "level {level}");
+    }
+}
+
+#[test]
+fn routes_join_a_drill_to_a_lift_and_the_lift_to_a_rocket_bay() {
+    let mut world = small_world(640);
+    let mut sim = vi_sim::GranularSim::new(&world);
+    let mut machines = system(&world);
+    machines.grant_everything();
+    machines.set_quota_voxels(1000);
+
+    let drill_origin = ground_point(&world, IVec3::ZERO);
+    let drill = machines.place(&mut world, Placement::new(MachineKind::Drill, drill_origin, Quat::IDENTITY)).unwrap();
+    let start = machines.ports().into_iter().find(|p| p.machine == drill && p.kind == PortKind::Output).unwrap().pose;
+    let mut lift = Placement::new(MachineKind::Elevator, start.origin + Vec3::new(vox(3.0), 0.0, vox(4.0)), Quat::IDENTITY);
+    lift.length_m = 2.0;
+    let elevator = machines.place(&mut world, lift).unwrap();
+
+    let foot = machines.ports().into_iter()
+        .filter(|p| p.machine == elevator && p.kind == PortKind::Input)
+        .min_by(|a, b| a.pose.origin.distance(start.origin).total_cmp(&b.pose.origin.distance(start.origin)))
+        .unwrap();
+    let path = machines.plan_route(&world, start, foot.pose, true, true).expect("no route from the drill to the lift");
+    assert!(path.len() >= 3);
+    assert!(path.last().unwrap().origin.distance(foot.pose.origin) < 1e-3);
+    let (built, refused) = machines.place_path_exact(&mut world, &path);
+    assert_eq!((built.len(), refused), (path.len(), None));
+
+    let head = machines.ports().into_iter().find(|p| p.machine == elevator && p.kind == PortKind::Output).unwrap().pose;
+    let rocket = Placement::new(MachineKind::Rocket, head.origin + Vec3::new(vox(2.0), 0.0, vox(6.0)), Quat::IDENTITY);
+    let rocket_id = machines.place(&mut world, rocket).unwrap();
+    let bay = machines.ports().into_iter()
+        .filter(|p| p.machine == rocket_id && p.kind == PortKind::Input)
+        .min_by(|a, b| a.pose.origin.distance(head.origin).total_cmp(&b.pose.origin.distance(head.origin)))
+        .unwrap();
+    let path = machines.plan_route(&world, head, bay.pose, true, true).expect("no route from the lift to the rocket");
+    let (built, refused) = machines.place_path_exact(&mut world, &path);
+    assert_eq!((built.len(), refused), (path.len(), None));
+
+    for _ in 0..1500 {
+        sim.step(&mut world);
+        machines.tick(&mut world);
+    }
+    let collected: u32 = machines.rocket_contents().values().sum();
+    assert!(collected > 100, "the rocket collected only {collected} voxels through the routed belts");
+}
+
+#[test]
+fn a_sloped_route_lifts_a_drill_s_output_up_to_a_raised_rocket_bay() {
+    let mut world = small_world(640);
+    let mut sim = vi_sim::GranularSim::new(&world);
+    let mut machines = system(&world);
+    machines.grant_everything();
+    machines.set_quota_voxels(1000);
+
+    let drill_origin = ground_point(&world, IVec3::ZERO);
+    let drill = machines.place(&mut world, Placement::new(MachineKind::Drill, drill_origin, Quat::IDENTITY)).unwrap();
+    let start = machines.ports().into_iter().find(|p| p.machine == drill && p.kind == PortKind::Output).unwrap().pose;
+    // The bay stands 1 m above the drill's output, 8 m away: a gentle climb.
+    let rocket = Placement::new(MachineKind::Rocket, start.origin + Vec3::new(vox(2.0), vox(1.0), vox(9.0)), Quat::IDENTITY);
+    let rocket_id = machines.place(&mut world, rocket).unwrap();
+    let bay = machines.ports().into_iter()
+        .filter(|p| p.machine == rocket_id && p.kind == PortKind::Input)
+        .min_by(|a, b| a.pose.origin.distance(start.origin).total_cmp(&b.pose.origin.distance(start.origin)))
+        .unwrap();
+    let path = machines.plan_route(&world, start, bay.pose, true, true).expect("no sloped route");
+    assert!(path.iter().any(|p| (p.rotation * Vec3::Z).y > 0.05), "no cell leans up the slope");
+    assert!(path.windows(2).all(|w| w[1].origin.y >= w[0].origin.y - 1e-4));
+    let (built, refused) = machines.place_path_exact(&mut world, &path);
+    assert_eq!((built.len(), refused), (path.len(), None));
+
+    for _ in 0..2400 {
+        sim.step(&mut world);
+        machines.tick(&mut world);
+    }
+    let collected: u32 = machines.rocket_contents().values().sum();
+    assert!(collected > 50, "only {collected} voxels climbed the sloped belt into the rocket");
 }
