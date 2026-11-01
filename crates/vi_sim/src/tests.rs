@@ -612,3 +612,37 @@ fn grains_fall_parallel_to_gravity_between_lattice_directions() {
         assert_eq!(line.step(start), line.step(start + sideways));
     }
 }
+
+/// Grain moves over `ticks` of a freshly generated moon with every chunk awake.
+fn moves_after_generation(cfg: &vi_core::config::WorldConfig, ticks: u32) -> u64 {
+    let mut world = World::generate(cfg, vi_world::test_util::load_materials()).expect("generate").0;
+    let mut sim = GranularSim::new(&world);
+    let reach = cfg.radius_voxels as f32 * 1.6;
+    world.wake_ball(world.center(), reach);
+    let mut moves = 0;
+    for _ in 0..ticks {
+        sim.step(&mut world);
+        moves += sim.stats.moves;
+    }
+    moves
+}
+
+#[test]
+fn mountainous_terrain_does_not_shed_after_generation() {
+    let mut cfg = vi_world::test_util::load_config(320);
+    cfg.physics.flow_gravity_fraction = 0.0;
+    cfg.physics.float_gravity_fraction = 0.0;
+    cfg.terrain.mountain_height = 0.08;
+    cfg.terrain.mountain_scale = 0.18;
+    cfg.terrain.mountain_coverage = 0.8;
+    cfg.terrain.mountain_erosion = 40;
+    cfg.terrain.mountain_uplift = 0.85;
+
+    cfg.terrain.max_slope = 0.0;
+    let unlimited = moves_after_generation(&cfg, 20);
+    cfg.terrain.max_slope = 0.35;
+    let limited = moves_after_generation(&cfg, 20);
+    eprintln!("moves unlimited={unlimited} limited={limited}");
+    assert!(unlimited > 1000, "control terrain should shed, got {unlimited}");
+    assert_eq!(limited, 0, "a slope-limited moon must already be at rest");
+}

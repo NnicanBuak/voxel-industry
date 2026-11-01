@@ -90,6 +90,134 @@ impl CubeMap {
         a + (b - a) * fy
     }
 
+    /// Weathers the field like loose rock on a slope: material moves from texels steeper than
+    /// `talus` (rise over run, `radius` converts texel spacing to voxels) to their lower
+    /// neighbours, and a faint creep rounds the crests. Mass is conserved except across seams.
+    pub fn erode(&mut self, radius: f32, talus: f32, iterations: u32) {
+        const FLOW: f32 = 0.1;
+        const CREEP: f32 = 0.004;
+        let res = self.res as usize;
+        let face_len = res * res;
+        let step = 2.0 / res as f32;
+        // Mean distance between neighbouring texel centres at each texel, voxels.
+        let spacing: Vec<f32> = (0..6 * face_len)
+            .into_par_iter()
+            .map(|i| {
+                let (face, x, y) = (i / face_len, (i % face_len) % res, (i % face_len) / res);
+                let u = (x as f32 + 0.5) * step - 1.0;
+                let v = (y as f32 + 0.5) * step - 1.0;
+                let here = face_uv_to_dir(face, u, v).normalize();
+                let du = face_uv_to_dir(face, u + step, v).normalize();
+                let dv = face_uv_to_dir(face, u, v + step).normalize();
+                radius * ((du - here).length() + (dv - here).length()) * 0.5
+            })
+            .collect();
+        const OFFSETS: [(i32, i32); 8] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
+        let neighbour = |i: usize, dx: i32, dy: i32| -> usize {
+            let (face, x, y) = (i / face_len, ((i % face_len) % res) as i32, ((i % face_len) / res) as i32);
+            let (nx, ny) = (x + dx, y + dy);
+            if (0..res as i32).contains(&nx) && (0..res as i32).contains(&ny) {
+                return i - (i % face_len) + ny as usize * res + nx as usize;
+            }
+            let u = (x as f32 + 0.5) * step - 1.0 + dx as f32 * step;
+            let v = (y as f32 + 0.5) * step - 1.0 + dy as f32 * step;
+            let (f, fu, fv) = dir_to_face_uv(face_uv_to_dir(face, u, v));
+            let tx = (((fu * 0.5 + 0.5) * res as f32) as usize).min(res - 1);
+            let ty = (((fv * 0.5 + 0.5) * res as f32) as usize).min(res - 1);
+            f * face_len + ty * res + tx
+        };
+        let mut next = self.data.clone();
+        for _ in 0..iterations {
+            let data = &self.data;
+            next.par_iter_mut().enumerate().for_each(|(i, out)| {
+                let h = data[i];
+                let mut net = 0.0;
+                for (dx, dy) in OFFSETS {
+                    let j = neighbour(i, dx, dy);
+                    let diagonal = if dx != 0 && dy != 0 { std::f32::consts::SQRT_2 } else { 1.0 };
+                    let distance = (spacing[i] + spacing[j]) * 0.5 * diagonal;
+                    let drop = data[j] - h;
+                    let allowed = talus * distance;
+                    net += FLOW * ((drop - allowed).max(0.0) - (-drop - allowed).max(0.0)) + CREEP * drop;
+                }
+                *out = h + net;
+            });
+            std::mem::swap(&mut self.data, &mut next);
+        }
+    }
+
+    /// Adds `f(direction)` to every texel.
+    pub fn add_with(&mut self, f: impl Fn(Vec3) -> f32 + Sync) {
+        let res = self.res as usize;
+        self.data.par_chunks_mut(res).enumerate().for_each(|(row_index, row)| {
+            let face = row_index / res;
+            let v = ((row_index % res) as f32 + 0.5) / res as f32 * 2.0 - 1.0;
+            for (x, out) in row.iter_mut().enumerate() {
+                let u = (x as f32 + 0.5) / res as f32 * 2.0 - 1.0;
+                *out += f(face_uv_to_dir(face, u, v).normalize());
+            }
+        });
+    }
+
+    /// Lowers the field until no two neighbouring texels differ by more than `max_slope` times
+    /// their distance on a sphere of `radius`. Peaks are shaved; valleys keep their depth.
+    ///
+    /// Each face is relaxed by forward and backward distance-transform sweeps; seams are then
+    /// relaxed through bilinear lookups across the edge, and the two steps repeat until stable.
+    pub fn limit_slope(&mut self, radius: f32, max_slope: f32) {
+        let res = self.res as usize;
+        for _ in 0..48 {
+            let mut change = self
+                .data
+                .par_chunks_mut(res * res)
+                .enumerate()
+                .map(|(face, texels)| sweep_face(texels, face, res, radius, max_slope))
+                .reduce(|| 0.0, f32::max);
+            change = change.max(self.relax_seams(radius, max_slope));
+            if change < 0.05 {
+                break;
+            }
+        }
+    }
+
+    /// One Jacobi pass over border texels against the neighbours that lie on adjacent faces.
+    fn relax_seams(&mut self, radius: f32, max_slope: f32) -> f32 {
+        let res = self.res as usize;
+        let step = 2.0 / res as f32;
+        let mut updates = Vec::new();
+        for face in 0..6 {
+            for y in 0..res {
+                for x in 0..res {
+                    if x != 0 && y != 0 && x != res - 1 && y != res - 1 {
+                        continue;
+                    }
+                    let u = (x as f32 + 0.5) * step - 1.0;
+                    let v = (y as f32 + 0.5) * step - 1.0;
+                    let here = face_uv_to_dir(face, u, v).normalize();
+                    let index = face * res * res + y * res + x;
+                    let mut best = self.data[index];
+                    for (dx, dy) in [(-1i32, -1i32), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                        let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                        if (0..res as i32).contains(&nx) && (0..res as i32).contains(&ny) {
+                            continue;
+                        }
+                        let there = face_uv_to_dir(face, u + dx as f32 * step, v + dy as f32 * step).normalize();
+                        best = best.min(self.sample(there) + max_slope * radius * (there - here).length());
+                    }
+                    if best < self.data[index] {
+                        updates.push((index, best));
+                    }
+                }
+            }
+        }
+        let mut change = 0.0f32;
+        for (index, value) in updates {
+            change = change.max(self.data[index] - value);
+            self.data[index] = value;
+        }
+        change
+    }
+
     pub fn min_max(&self) -> (f32, f32) {
         self.data
             .iter()
@@ -99,6 +227,48 @@ impl CubeMap {
     pub fn heap_bytes(&self) -> usize {
         self.data.len() * std::mem::size_of::<f32>()
     }
+}
+
+/// Forward then backward chamfer sweep over one face; returns the largest height drop.
+fn sweep_face(texels: &mut [f32], face: usize, res: usize, radius: f32, max_slope: f32) -> f32 {
+    let step = 2.0 / res as f32;
+    let dirs: Vec<Vec3> = (0..res * res)
+        .map(|i| {
+            let u = ((i % res) as f32 + 0.5) * step - 1.0;
+            let v = ((i / res) as f32 + 0.5) * step - 1.0;
+            face_uv_to_dir(face, u, v).normalize()
+        })
+        .collect();
+    let rise = max_slope * radius;
+    let mut change = 0.0f32;
+    let mut relax = |texels: &mut [f32], x: i32, y: i32, dx: i32, dy: i32| {
+        let (nx, ny) = (x + dx, y + dy);
+        if nx < 0 || ny < 0 || nx >= res as i32 || ny >= res as i32 {
+            return;
+        }
+        let i = y as usize * res + x as usize;
+        let j = ny as usize * res + nx as usize;
+        let limit = texels[j] + rise * (dirs[i] - dirs[j]).length();
+        if limit < texels[i] {
+            change = change.max(texels[i] - limit);
+            texels[i] = limit;
+        }
+    };
+    for y in 0..res as i32 {
+        for x in 0..res as i32 {
+            for (dx, dy) in [(-1, 0), (-1, -1), (0, -1), (1, -1)] {
+                relax(texels, x, y, dx, dy);
+            }
+        }
+    }
+    for y in (0..res as i32).rev() {
+        for x in (0..res as i32).rev() {
+            for (dx, dy) in [(1, 0), (1, 1), (0, 1), (-1, 1)] {
+                relax(texels, x, y, dx, dy);
+            }
+        }
+    }
+    change
 }
 
 #[cfg(test)]
@@ -115,6 +285,21 @@ mod tests {
                 assert!((u - u2).abs() < 1e-5 && (v - v2).abs() < 1e-5);
             }
         }
+    }
+
+
+    #[test]
+    fn erosion_lowers_a_spike_and_keeps_most_of_its_mass() {
+        let spike = Vec3::new(0.3, 0.5, -0.8).normalize();
+        let radius = 1000.0;
+        let mut map = CubeMap::build(96, |d| if d.dot(spike) > 0.995 { 300.0 } else { 0.0 });
+        let sum = |m: &CubeMap| m.data().1.iter().sum::<f32>();
+        let before = sum(&map);
+        map.erode(radius, 0.7, 200);
+        let (lo, hi) = map.min_max();
+        assert!(hi < 250.0, "spike must be worn down, got {hi}");
+        assert!(lo > -1.0, "no pit may appear, got {lo}");
+        assert!((sum(&map) - before).abs() < before * 0.05, "mass drifted: {before} -> {}", sum(&map));
     }
 
     #[test]
