@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use vi_render::{wgpu, Camera, Gpu, VoxelRenderer};
@@ -62,6 +62,37 @@ pub fn benchmark_render(
     let mut scene = game.scene_params_for_camera(false, &camera);
     scene.highlight = None;
     scene.preview = None;
+    // Cached pipelines are created lazily on the first render, after
+    // wait_for_active_pipelines. Confirm that the selected cache has actually
+    // produced a statistics readback before starting the measured warmup.
+    let world_visible = game.cataclysm.as_ref().is_none_or(|scene| scene.intact());
+    let cache_required = (renderer.progressive != 1 || renderer.gi)
+        && !renderer.ray_cost
+        && world_visible;
+    let readiness_started = Instant::now();
+    let readiness_timeout = Duration::from_secs(120);
+    loop {
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("frozen render readiness"),
+        });
+        renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, size, &camera, &scene);
+        gpu.queue.submit([encoder.finish()]);
+        gpu.device.poll(wgpu::PollType::Wait)?;
+        // A destroyed world intentionally has no full-world pipeline, which
+        // `preparing()` otherwise continues to wait for.
+        if (!world_visible || !renderer.preparing())
+            && (!cache_required || renderer.cache_stats().pixels > 0)
+        {
+            break;
+        }
+        if readiness_started.elapsed() >= readiness_timeout {
+            anyhow::bail!("render mode was not ready within {} seconds (cached mode requested: {}, cache readback pixels: {}); benchmark aborted",
+                readiness_timeout.as_secs(), cache_required, renderer.cache_stats().pixels);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    log::info!("render mode ready after {:.2}s; cached mode required: {}",
+        readiness_started.elapsed().as_secs_f32(), cache_required);
     let warmup = 30;
     let mut times = Vec::with_capacity(frames as usize);
     let mut started = Instant::now();

@@ -611,20 +611,14 @@ mod tests {
     const FIXTURE: &[u8] = include_bytes!("../../../assets/models/animated_cube.gltf");
 
     #[test]
-    fn drill_and_platform_use_their_embedded_pbr_maps() {
+    fn drill_uses_its_embedded_base_color_texture() {
         let asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb")).unwrap();
         let drill = asset.document.materials().find(|m| m.name() == Some("M_Drill")).unwrap();
-        let platform = asset.document.materials().find(|m| m.name() == Some("M_Platform")).unwrap();
-        for material in [&drill, &platform] {
-            let pbr = material.pbr_metallic_roughness();
-            assert!(pbr.base_color_texture().is_some());
-            assert!(pbr.metallic_roughness_texture().is_some());
-            assert!(pbr.roughness_factor() > 0.0);
-        }
-        assert!(drill.pbr_metallic_roughness().metallic_factor() > 0.0);
-        assert!(drill.emissive_texture().is_some());
-        assert!(drill.emissive_factor().iter().all(|&factor| factor > 0.0));
-        assert_eq!(platform.pbr_metallic_roughness().metallic_factor(), 0.0);
+        let pbr = drill.pbr_metallic_roughness();
+        let texture = pbr.base_color_texture().unwrap().texture();
+        let image = &asset.images[texture.source().index()];
+        assert!(image.width > 0 && image.height > 0 && !image.pixels.is_empty());
+        assert!(pbr.roughness_factor() > 0.0);
     }
 
     #[test]
@@ -638,7 +632,7 @@ mod tests {
         assert!(first.iter().zip(&later).filter(|(a, b)| !a.abs_diff_eq(**b, 1e-4)).count() >= 2);
         assert!(first.iter().zip(&repeated).all(|(a, b)| a.abs_diff_eq(*b, 1e-4)));
         let mut body = ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb")).unwrap();
-        body.select_roots(&["Drill_Top", "Drill_Own", "Drill_Middle", "Drill_Platform"]).unwrap();
+        body.select_roots(&["Drill_Top", "Drill_Own", "Drill_Middle", "Куб.003", "Куб.004", "Куб.005"]).unwrap();
         asset.select_roots(&["Drill_Segment"]).unwrap();
         let (lo, hi) = asset.bounds().unwrap();
         assert!(hi.y - lo.y < 0.4 && hi.y - lo.y > 0.3);

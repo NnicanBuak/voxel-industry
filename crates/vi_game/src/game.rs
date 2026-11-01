@@ -479,7 +479,7 @@ impl Game {
             drill_model: {
                 let mut model = vi_render::ModelAsset::from_slice(include_bytes!("../../../assets/models/drill.glb"))?;
                 model.combine_animations("drill_loop")?;
-                model.select_roots(&["Drill_Top", "Drill_Own", "Drill_Middle", "Drill_Platform"])?;
+                model.select_roots(&["Drill_Top", "Drill_Own", "Drill_Middle", "Куб.003", "Куб.004", "Куб.005"])?;
                 Arc::new(model)
             },
             drill_segment_model: {
