@@ -9,3 +9,10 @@ __pycache__/
 /*.log
 /*.png
 /*-commands.txt
+
+# Временные артефакты проверок не должны попадать в репозиторий
+/*.patch
+/*.diff
+/*.txt
+/.claude/worktrees/
+/tmp/

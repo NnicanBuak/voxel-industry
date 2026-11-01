@@ -215,8 +215,8 @@ its selected value is preserved when Near rasterization is switched back on.
 Use `--greedy-meshing --raster-near 128` to reproduce it. Fewer quads do not by
 themselves establish a speedup; meshing cost and complete frame time also matter.
 The Smooth voxels mode and `--smooth` have been removed. Old saved fields are ignored.
-See [cached rendering](CACHED_RENDERING.md) for diagnostics and current limitations,
-and [GVOX comparison](RENDER_GVOX_COMPARISON.md) for renderer tradeoffs.
+See [cached rendering](docs/CACHED_RENDERING.md) for diagnostics and current limitations,
+and [GVOX comparison](docs/RENDER_GVOX_COMPARISON.md) for renderer tradeoffs.
 
 **Dust** adds sparse transparent puffs alongside moving voxel grains.
 Use `--dust` or `--no-dust` for captures and runs. Dust is visual only; it does not
@@ -405,7 +405,7 @@ the moment of the flight (lift-off at 150, touchdown at 1950). `--hud` draws the
 including the rocket's hologram, over the capture:
 `--scenario launch --ticks 1965 --view surface --hud --screenshot shots/landed.png`.
 `visual` builds one idle belt viewed from its lit side to check planar shadows after the
-detail cache has aged. Set `VI_CAPTURE_WARMUP=360` for that check. See [RENDERING.md](RENDERING.md).
+detail cache has aged. Set `VI_CAPTURE_WARMUP=360` for that check. See [RENDERING.md](docs/RENDERING.md).
 
 The interactive game runs simulation on a worker thread with one tick in flight. Player
 physics and rendering read complete snapshots; input clicks remain pending until accepted.
