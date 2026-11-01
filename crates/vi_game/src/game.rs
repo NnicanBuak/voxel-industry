@@ -1177,8 +1177,8 @@ impl Game {
             for (pair, placement) in parts.chunks_exact_mut(2).zip(&placements) {
                 let bounds = self.machines.bounds(placement);
                 pair[0] = (rotation.inverse() * (bounds.center - obb.center)).extend(bounds.half_extents.y).to_array();
-                pair[1] = self.machines.platform_preview_supports(&self.world, placement).unwrap_or([0.0; 4])
-                    .map(|depth| depth * vi_core::units::VOXELS_PER_METRE);
+                // NOTE: support posts are not previewed; probing terrain for every deck each frame lagged large drags.
+                pair[1] = [0.0; 4];
             }
         } else if spec.kind != vi_machines::MachineKind::Block {
             for (slot, placement) in parts.iter_mut().zip(&placements) {

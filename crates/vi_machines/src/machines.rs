@@ -1683,11 +1683,6 @@ impl MachineSystem {
         Ok(lengths)
     }
 
-    /// Support lengths for the foundation ghost, in metres.
-    pub fn platform_preview_supports(&self, world: &World, p: &Placement) -> Option<[f32; 4]> {
-        self.platform_supports(world, p).ok()
-    }
-
     /// Support lengths are saved in the platform state. Slice long,
     /// tilted posts to avoid rasterizing a large mostly-empty axis-aligned box.
     fn add_platform_supports(&self, world: &World, p: &Placement, lengths: [f32; 4], layout: &mut Layout) {
