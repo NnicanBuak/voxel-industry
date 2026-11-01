@@ -453,7 +453,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     });
     ui.collapsing("Building unlocks", |ui| {
         for kind in vi_machines::MachineKind::ALL {
-            if matches!(kind, vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Block) { continue; }
+            if matches!(kind, vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Step) { continue; }
             ui.label(format!("{}: {} / IV", kind.display_name(), campaign.building_level(kind)));
         }
     });
@@ -1385,7 +1385,7 @@ pub fn draw(
                     game.tools.dynamites.len()
                 ),
                 Tool::Build(vi_machines::MachineKind::Platform) => {
-                    "Hold LMB and drag: build foundations   Ctrl: align to grid".to_string()
+                    "Aim at a foundation: its middle stacks on top, its border adds a neighbour   LMB: fix the position, move the cursor for the height (1 m steps), LMB again to build   drag: a row   RMB: cancel".to_string()
                 }
                 Tool::Build(vi_machines::MachineKind::Conveyor) => {
                     "Hold LMB and drag: a row of belts running the way you drag   RMB on a belt side: open/close its wall".to_string()
@@ -1456,9 +1456,6 @@ pub fn draw(
                 },
                 vi_machines::MachineKind::Elevator if line.step.y != 0 && blocks > 1 => {
                     format!("Elevator {:.1} m", blocks as f32 * vi_machines::BLOCK_M)
-                }
-                _ if line.rows > 1 => {
-                    format!("{} {blocks} x {}   (release to build)", kind.display_name(), line.rows)
                 }
                 _ if blocks > 1 => {
                     format!("{} x {blocks}   (release to build)", kind.display_name())

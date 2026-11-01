@@ -9,7 +9,7 @@ use vi_machines::{
 use vi_world::{RayHit, World};
 
 use crate::tool_model::{self, Basis};
-use crate::build::{aim_building, area_to, line_aligned_to, line_to, yaw_only, BlockAim, BuildPlan, LineStart, RouteStart};
+use crate::build::{aim_building, line_aligned_to, line_to, yaw_only, BlockAim, BuildPlan, LineStart, PlatformStage, RouteStart, PLATFORM_STAGE_MAX_RISE_M};
 use crate::build_pose::{PORT_SNAP_M, grid_steps_m, lift_on_grid, snap_to_grid, HeldPose, ManualPose, FOUNDATION_ROTATE_STEP_DEG};
 
 /// Hand drill power: cubic metres of hardness-1 rock per second.
@@ -110,7 +110,7 @@ impl Tool {
         Tool::Shovel,
         Tool::Vacuum,
         Tool::Dynamite,
-        Tool::Build(MachineKind::Block),
+        Tool::Build(MachineKind::Platform),
         Tool::Build(MachineKind::Drill),
         Tool::Build(MachineKind::Conveyor),
         Tool::Build(MachineKind::Elevator),
@@ -305,6 +305,8 @@ pub struct Toolbelt {
     pub line_start: Option<LineStart>,
     /// Where the belt route being laid out begins; set by the first click.
     pub route_start: Option<RouteStart>,
+    /// Foundation whose position the first click has fixed; the cursor now picks its height.
+    pub platform_stage: Option<PlatformStage>,
     pub elevator_height_m: f32,
     /// Hotbar shows buildings instead of hand tools (Tab).
     pub build_menu: bool,
@@ -453,7 +455,7 @@ impl Toolbelt {
 
     pub fn tool_bar(&self) -> Vec<Tool> {
         if self.build_menu {
-            MachineKind::ALL.into_iter().filter(|&kind| !matches!(kind, MachineKind::Rocket | MachineKind::Block) && self.campaign.unlocked(kind)).map(Tool::Build).collect()
+            MachineKind::ALL.into_iter().filter(|&kind| !matches!(kind, MachineKind::Rocket | MachineKind::Step) && self.campaign.unlocked(kind)).map(Tool::Build).collect()
         } else {
             self.hand_tools()
         }
@@ -475,6 +477,7 @@ impl Toolbelt {
             pose: ManualPose::default(),
             line_start: None,
             route_start: None,
+            platform_stage: None,
             elevator_height_m: MachineKind::Elevator.default_length_m(),
             build_menu: false,
             last_tool: Tool::Shovel,
@@ -721,9 +724,12 @@ impl Toolbelt {
             aim.grid_aligned = true;
         }
         if kind == MachineKind::Platform {
-            if let Some((origin, rotation)) = hit.and_then(|h| machines.snap_platform(h.cell, h.normal)) {
-                aim.origin = origin;
-                aim.rotation = rotation;
+            if let Some(stage) = self.platform_stage {
+                return Some(self.staged_platform_plan(stage, eye, look));
+            }
+            if let Some(slot) = hit.and_then(|h| machines.platform_aim(world, h.cell, h.point, h.normal)) {
+                aim.origin = slot.origin;
+                aim.rotation = slot.rotation;
                 aim.grid_aligned = true;
                 snapped_to_building = true;
             }
@@ -731,7 +737,7 @@ impl Toolbelt {
         if kind == MachineKind::Conveyor {
             return Some(self.conveyor_plan(world, machines, hit, aim));
         }
-        if matches!(kind, MachineKind::Elevator | MachineKind::Block) {
+        if kind == MachineKind::Elevator {
             if let Some((origin, rotation, neighbour_origin)) = hit.and_then(|h| {
                 let (origin, rotation) = machines.snap_to_building(h.cell, h.point, h.normal)?;
                 let (neighbour_origin, _) = machines.aimed_block(h.cell, h.point, h.normal)?;
@@ -748,15 +754,13 @@ impl Toolbelt {
         }
         let line = match self.line_start.filter(|start| start.kind == kind && matches!(kind, MachineKind::Conveyor | MachineKind::Elevator | MachineKind::Platform)) {
             Some(start) if aim.grid_aligned => line_aligned_to(start, self.elevator_height_m, aim),
-            Some(start) => area_to(start, self.elevator_height_m, eye, look).unwrap_or_else(|| line_to(start, self.elevator_height_m, eye, look)),
+            Some(start) => line_to(start, self.elevator_height_m, eye, look),
             None => LineSpec {
                 kind,
                 origin: aim.origin,
                 rotation: aim.rotation,
                 step: IVec3::ZERO,
                 count: 1,
-                across: IVec3::ZERO,
-                rows: 1,
                 height_m: self.elevator_height_m,
             },
         };
@@ -782,6 +786,32 @@ impl Toolbelt {
         Some(BuildPlan { line, grid_aligned: aim.grid_aligned, snapped_to_building, lift_m, autolift, held: held.is_some(), path: None, note: None })
     }
 
+    /// A foundation whose slot and heading are fixed: the cursor only picks its height, in whole
+    /// foundation thicknesses above that slot, by where the view ray passes the slot's vertical axis.
+    fn staged_platform_plan(&self, stage: PlatformStage, eye: Vec3, look: Vec3) -> BuildPlan {
+        let up = stage.rotation * Vec3::Y;
+        let look = look.normalize_or_zero();
+        let along = look.dot(up);
+        let denom = 1.0 - along * along;
+        let rise_m = if denom < 1e-4 {
+            0.0
+        } else {
+            let w = eye - stage.origin;
+            (up.dot(w) - along * look.dot(w)) / denom * self.voxel_m
+        };
+        let step = vi_machines::PLATFORM_HEIGHT_M;
+        let height_m = ((rise_m / step).round() * step).clamp(0.0, PLATFORM_STAGE_MAX_RISE_M);
+        let line = LineSpec {
+            kind: MachineKind::Platform,
+            origin: stage.origin + up * (height_m / self.voxel_m),
+            rotation: stage.rotation,
+            step: IVec3::ZERO,
+            count: 1,
+            height_m: self.elevator_height_m,
+        };
+        BuildPlan { line, grid_aligned: true, snapped_to_building: true, lift_m: 0.0, autolift: false, held: false, path: None, note: None }
+    }
+
     /// Belts are laid from point to point: the first click picks where the belt starts (a
     /// building's output or a free spot), the plan then follows the crosshair to a building's
     /// input or a free spot and shows the whole route.
@@ -792,8 +822,6 @@ impl Toolbelt {
             rotation,
             step: IVec3::ZERO,
             count,
-            across: IVec3::ZERO,
-            rows: 1,
             height_m: self.elevator_height_m,
         };
         let probe = hit.map_or(aim.origin, |h| h.point);
@@ -899,6 +927,19 @@ impl Toolbelt {
         if self.line_start.is_some_and(|start| start.kind != kind) {
             self.line_start = None;
         }
+        if kind == MachineKind::Platform && self.platform_stage.is_some() {
+            if input.secondary_pressed {
+                self.platform_stage = None;
+                self.message = Some("Foundation cancelled".into());
+            } else if input.primary_pressed {
+                if let Some(spec) = self.build_line(world, machines, hit, eye, look) {
+                    self.platform_stage = None;
+                    let (built, refused) = machines.place_line_exact(world, &spec);
+                    self.report_build(kind, built.len(), refused);
+                }
+            }
+            return;
+        }
         if input.secondary_pressed && self.line_start.take().is_some() {
             self.message = Some("Row cancelled".into());
             return;
@@ -939,17 +980,26 @@ impl Toolbelt {
         }
         let Some(spec) = self.build_line(world, machines, hit, eye, look) else { return };
         self.line_start = None;
+        if kind == MachineKind::Platform && spec.count == 1 {
+            self.platform_stage = Some(PlatformStage { origin: spec.origin, rotation: spec.rotation });
+            self.message = Some("Position set: move the cursor along the vertical to pick the height, click to build. RMB cancels".into());
+            return;
+        }
         let (built, refused) = machines.place_line_exact(world, &spec);
+        self.report_build(kind, built.len(), refused);
+    }
+
+    fn report_build(&mut self, kind: MachineKind, built: usize, refused: Option<PlaceError>) {
         let why = |e: PlaceError| match e {
             PlaceError::OutOfWorld => "outside the build limit",
             PlaceError::Overlap => "overlaps a building",
             PlaceError::TooMuchTerrain => "too much terrain",
             PlaceError::Locked => "building is locked: choose its unlock card at the rocket",
             PlaceError::InsufficientCredits => "not enough credits",
-            PlaceError::NoFoundation => "no solid rock beneath the foundation",
+            PlaceError::NoFoundation => "no solid rock or foundation beneath the foundation",
         };
         let name = kind.display_name();
-        self.message = Some(match (built.len(), refused) {
+        self.message = Some(match (built, refused) {
             (0, Some(e)) => format!("Cannot build here: {}", why(e)),
             (1, None) => format!("Built {name}"),
             (n, None) => format!("Built {n} x {name}"),
@@ -989,10 +1039,13 @@ impl Toolbelt {
         if !matches!(self.tool, Tool::Build(_)) {
             self.line_start = None;
         }
+        if self.tool != Tool::Build(MachineKind::Platform) {
+            self.platform_stage = None;
+        }
         if self.tool != Tool::Build(MachineKind::Conveyor) {
             self.route_start = None;
         }
-        if self.pose.kind.is_some() && self.tool != Tool::Build(self.pose.kind.unwrap_or(MachineKind::Block)) {
+        if self.pose.kind.is_some() && self.tool != Tool::Build(self.pose.kind.unwrap_or(MachineKind::Platform)) {
             self.pose.reset();
         }
         if !self.pours() {
@@ -2279,7 +2332,7 @@ mod tests {
             y -= 1;
         }
         let origin = Vec3::new(column.x as f32 + 0.5, (y + 1) as f32, column.z as f32 + 0.5) + Vec3::Y * 20.0;
-        let row = LineSpec { kind: MachineKind::Conveyor, origin, rotation: Quat::IDENTITY, step: IVec3::Z, count: 4, across: IVec3::ZERO, rows: 1, height_m: BLOCK_M };
+        let row = LineSpec { kind: MachineKind::Conveyor, origin, rotation: Quat::IDENTITY, step: IVec3::Z, count: 4, height_m: BLOCK_M };
         assert_eq!(machines.place_line(&mut world, &row).1, None);
         let mut tools = Toolbelt::new();
         tools.tool = Tool::Empty;

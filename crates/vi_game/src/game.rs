@@ -1171,7 +1171,7 @@ impl Game {
         obb.center -= spec.rotation * Vec3::Y * ((plan.lift_m - shown_lift) * vi_core::units::VOXELS_PER_METRE);
         let verdict = self.build_verdict(&spec);
         let placements = self.machines.line_placements(&spec);
-        let rotation = if matches!(spec.kind, vi_machines::MachineKind::Block | vi_machines::MachineKind::Platform) { obb.rotation } else { placements.first().map_or(obb.rotation, |p| p.rotation) };
+        let rotation = if spec.kind == vi_machines::MachineKind::Platform { obb.rotation } else { placements.first().map_or(obb.rotation, |p| p.rotation) };
         let mut parts = [[0.0; 4]; 64];
         if spec.kind == vi_machines::MachineKind::Platform {
             for (pair, placement) in parts.chunks_exact_mut(2).zip(&placements) {
@@ -1180,7 +1180,7 @@ impl Game {
                 // NOTE: support posts are not previewed; probing terrain for every deck each frame lagged large drags.
                 pair[1] = [0.0; 4];
             }
-        } else if spec.kind != vi_machines::MachineKind::Block {
+        } else {
             for (slot, placement) in parts.iter_mut().zip(&placements) {
                 let bounds = self.machines.bounds(placement);
                 *slot = (rotation.inverse() * (bounds.center - obb.center)).extend(bounds.half_extents.y).to_array();
@@ -1194,7 +1194,7 @@ impl Game {
             valid: verdict != BuildVerdict::Forbidden,
             warning: verdict == BuildVerdict::Warning,
             kind: match spec.kind {
-                vi_machines::MachineKind::Block | vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Container | vi_machines::MachineKind::Compressor => PreviewKind::Block,
+                vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Container | vi_machines::MachineKind::Compressor | vi_machines::MachineKind::Step => PreviewKind::Block,
                 vi_machines::MachineKind::Platform => PreviewKind::Platform,
                 vi_machines::MachineKind::Conveyor => PreviewKind::Conveyor,
                 vi_machines::MachineKind::Drill => PreviewKind::Drill,
@@ -1288,6 +1288,18 @@ impl Game {
         }
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);
+        if self.tools.tool == Tool::Build(vi_machines::MachineKind::Platform) && self.tools.platform_stage.is_none() {
+            let slot = self.target.as_ref().and_then(|h| self.machines.platform_aim(&self.world, h.cell, h.point, h.normal));
+            for v in slot.iter().flat_map(|slot| self.machines.platform_zones(slot)) {
+                objects.push(ObjectInstance {
+                    center: v.obb.center.to_array(),
+                    block: v.block,
+                    half_extents: v.obb.half_extents.to_array(),
+                    material: v.material as u32,
+                    rotation: v.obb.rotation.to_array(),
+                });
+            }
+        }
         if let Some((center, normal, radius)) = self.tools.dig_marker(&self.world, self.target.as_ref(), eye, look) {
             self.tool_palette.append_dig_marker(&mut objects, center, normal, radius);
         }

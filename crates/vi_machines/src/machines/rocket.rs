@@ -16,7 +16,7 @@ use vi_moon::{Cargo, MassProfile};
 use vi_world::World;
 
 // The rocket and its pad keep their own 0.5 m lattice, independent of the rail cell size.
-use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, LEGACY_BLOCK_M as BLOCK_M, TICK_HZ};
+use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, LEGACY_BLOCK_M as BLOCK_M, PLATFORM_HEIGHT_M, PLATFORM_M, STEP_M, TICK_HZ};
 use crate::progression::Reward;
 
 /// Half the rocket's footprint, metres: six building blocks across.
@@ -24,14 +24,11 @@ pub const ROCKET_HALF_M: f32 = 3.0 * BLOCK_M;
 /// Height rounded to the nearest model voxel after enlarging the original 4.5 m rocket.
 pub const ROCKET_HEIGHT_M: f32 = 6.8;
 const MODEL_SCALE: Vec3 = Vec3::new(2.0, 1.5, 2.0);
-/// Blocks of the square deck on each side of the middle one: it is `2 * n + 1` blocks across.
-const DECK_HALF_BLOCKS: i32 = 8;
-/// Deck blocks whose grid offsets `|i| + |k|` exceed this are left out, cutting the corners.
-const DECK_CHAMFER_BLOCKS: i32 = 14;
-/// Half the side of the launch deck, metres: from the rocket's axis to the deck edge.
-pub const PAD_RADIUS_M: f32 = (DECK_HALF_BLOCKS as f32 + 0.5) * BLOCK_M;
+/// Half the side of the launch site, metres: from the rocket's axis to the outer edge of the
+/// ring of steps around the deck.
+pub const PAD_RADIUS_M: f32 = PLATFORM_M * 0.5 + STEP_M;
 /// Position of the planet display's fixed projector in the rocket frame, metres.
-pub const PLANET_PROJECTOR_LOCAL: Vec3 = Vec3::new(4.0 * BLOCK_M, 0.0, 4.0 * BLOCK_M);
+pub const PLANET_PROJECTOR_LOCAL: Vec3 = Vec3::new(2.0, 0.0, 2.0);
 /// Lift-off to touchdown, seconds.
 pub const FLIGHT_S: f32 = 30.0;
 
@@ -46,23 +43,18 @@ const EXTRACTION_SPEED_M_S: f32 = 2.5;
 /// Segments and width of the ring marking the collection zone, metres.
 const RING_SEGMENTS: usize = 48;
 const RING_WIDTH_M: f32 = 0.06;
-/// Deepest pillar under the deck, in blocks: footings on a sharply curved small moon.
-const MAX_PILLAR_BLOCKS: i32 = 12;
-/// Crater floor depth below the deck, metres: the pillars stand on it. The floor is a
+/// Crater floor depth below the deck, metres: one deck thickness, so the deck and the steps
+/// stand on the floor. The floor is a
 /// sphere about the moon's centre, so it is level for gravity everywhere instead of a plane
 /// that would climb the curvature away from the pad.
-const CRATER_DEPTH_M: f32 = 3.0;
-/// Arc radius of the level crater floor, metres; it leaves room past the foot of the stairs.
-const CRATER_FLOOR_RADIUS_M: f32 = 10.0;
+const CRATER_DEPTH_M: f32 = PLATFORM_HEIGHT_M;
+/// Arc radius of the level crater floor, metres; it leaves room around the deck.
+const CRATER_FLOOR_RADIUS_M: f32 = 16.0;
 /// Rise of the crater wall per metre outward. Gentler than one voxel up per voxel across,
 /// so no exposed wall grain has a free cell diagonally below it and the slope does not slide.
 const CRATER_WALL_SLOPE: f32 = 0.4;
 /// Relief above the deck level that the wall still cuts through at its outer edge, metres.
 const CRATER_RELIEF_M: f32 = 2.0;
-/// Blocks across each flight of stairs on either side of its middle.
-const STAIR_HALF_BLOCKS: i32 = 1;
-/// A flight ends once the floor is at most this far below its last tread, metres.
-const STAIR_LANDING_M: f32 = 0.25;
 
 /// Apothem of the twelve-sided body, metres.
 const BODY_R: f32 = 0.70;
@@ -599,68 +591,22 @@ pub(super) fn layout(x: Xform, hull: &HashSet<IVec3>) -> RocketLayout {
     }
 }
 
-/// Bottom-centre origins (world voxels) of the launch site's blocks on the rocket's grid: a
-/// square deck with cut corners one block under the rocket's foot, a girder under its rim and
-/// across its middle, pillars from there down to the crater floor (a core under the rocket, a
-/// pier behind each flight of stairs, one in each corner and four between them), and on the
-/// four bay sides a flight of one-block steps from the deck edge down to the floor.
-pub(super) fn pad_blocks(x: Xform, crater: &Crater) -> Vec<Vec3> {
-    let n = DECK_HALF_BLOCKS;
-    let on_deck = |i: i32, k: i32| i.abs() <= n && k.abs() <= n && i.abs() + k.abs() <= DECK_CHAMFER_BLOCKS;
-    let pillar = |i: i32, k: i32| {
-        let (a, b) = (i.abs().max(k.abs()), i.abs().min(k.abs()));
-        let core = a <= 1;
-        let pier = a >= n - 1 && b <= 1;
-        let corner = (n - 2..n).contains(&a) && (n - 2..n).contains(&b);
-        let middle = (3..=4).contains(&a) && (3..=4).contains(&b);
-        core || pier || corner || middle
-    };
-    let at = |i: i32, level: i32, k: i32| x.to_world(Vec3::new(i as f32, level as f32, k as f32) * BLOCK_M);
-    // Blocks from level `top` down until the foot is in the floor, which sinks away from the
-    // axis on the curved moon.
-    let column = |i: i32, k: i32, top: i32, out: &mut Vec<Vec3>| {
-        for level in (top - MAX_PILLAR_BLOCKS..=top).rev() {
-            out.push(at(i, level, k));
-            if crater.height_m(at(i, level, k), x.scale) <= 0.025 {
-                break;
-            }
-        }
-    };
-    let mut out = Vec::new();
-    for k in -n..=n {
-        for i in -n..=n {
-            if !on_deck(i, k) {
-                continue;
-            }
-            out.push(at(i, -1, k));
-            let rim = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(di, dk)| !on_deck(i + di, k + dk));
-            if pillar(i, k) {
-                column(i, k, -2, &mut out);
-            } else if rim || i == 0 || k == 0 {
-                out.push(at(i, -2, k));
-            }
-        }
-    }
-    // Step `s` tops out `s` blocks below the deck; the flight ends near the floor.
-    for face in 0..4 {
-        let turn = |along: i32, across: i32| match face {
-            0 => (across, along),
-            1 => (along, -across),
-            2 => (-across, -along),
-            _ => (-along, across),
-        };
-        for step in 1..=MAX_PILLAR_BLOCKS {
-            let (i, k) = turn(n + step, 0);
-            if crater.height_m(at(i, -step, k), x.scale) <= STAIR_LANDING_M {
-                break;
-            }
-            for across in -STAIR_HALF_BLOCKS..=STAIR_HALF_BLOCKS {
-                let (i, k) = turn(n + step, across);
-                column(i, k, -step - 1, &mut out);
-            }
-        }
-    }
-    out
+/// Bottom-centre origin (world voxels) of the launch deck: one 10 m foundation under the
+/// rocket with its top plane at the rocket's foot, set into the crater floor.
+pub(super) fn pad_foundations(x: Xform) -> Vec<Vec3> {
+    vec![x.to_world(Vec3::new(0.0, -PLATFORM_HEIGHT_M, 0.0))]
+}
+
+/// Bottom-centre origins (world voxels) of the ring of 5 m steps around the deck. Their tops
+/// are half the deck's height lower, so the crater floor, the steps and the deck climb in
+/// two equal steps.
+pub(super) fn pad_steps(x: Xform) -> Vec<Vec3> {
+    let ring = [-1.5, -0.5, 0.5, 1.5];
+    ring.iter()
+        .flat_map(|&k| ring.iter().map(move |&i| (i, k)))
+        .filter(|&(i, k): &(f32, f32)| i.abs().max(k.abs()) > 1.0)
+        .map(|(i, k)| x.to_world(Vec3::new(i * STEP_M, -PLATFORM_HEIGHT_M, k * STEP_M)))
+        .collect()
 }
 
 /// White ring on the deck around the collection zone, drawn with the rocket's machine.
@@ -673,6 +619,7 @@ pub(super) fn pad_markings(x: Xform, pal: &Palette, out: &mut Vec<Visual>) {
         let center = turn * Vec3::new(0.0, 0.007, r);
         out.push(Visual { obb: turned(x, center, Vec3::new(half_len, 0.005, RING_WIDTH_M * 0.5), turn), material: pal.light, block: 0.0 });
     }
+    out.push(Visual { obb: x.obb(PLANET_PROJECTOR_LOCAL + Vec3::new(-0.25, 0.0, -0.25), PLANET_PROJECTOR_LOCAL + Vec3::new(0.25, BLOCK_M, 0.25)), material: pal.frame, block: 0.0 });
     out.push(Visual { obb: x.obb(PLANET_PROJECTOR_LOCAL + Vec3::new(-0.18, BLOCK_M, -0.18), PLANET_PROJECTOR_LOCAL + Vec3::new(0.18, BLOCK_M + 0.02, 0.18)), material: pal.glow, block: 0.0 });
 }
 
@@ -709,11 +656,6 @@ impl Crater {
     /// Radius of the carved surface at arc distance `s`: the floor, then the rising wall.
     fn surface_r(&self, s: f32) -> f32 {
         self.floor_r + (s - self.floor_arc).max(0.0) * CRATER_WALL_SLOPE
-    }
-
-    /// Height of `p` (world voxels) over the floor, metres.
-    fn height_m(&self, p: Vec3, scale: f32) -> f32 {
-        ((p - self.center).length() - self.floor_r) / scale
     }
 }
 

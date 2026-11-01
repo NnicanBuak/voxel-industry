@@ -9,7 +9,7 @@ fn removal_targets_one_machine_and_release_cancels() {
     let block = BLOCK_M * vi_core::units::VOXELS_PER_METRE;
     let origin = game.world.center() + Vec3::Y * 200.0;
     for x in 0..2 {
-        game.machines.place(&mut game.world, Placement::new(MachineKind::Block,
+        game.machines.place(&mut game.world, Placement::new(MachineKind::Platform,
             origin + Vec3::X * x as f32 * block, Quat::IDENTITY)).unwrap();
     }
     game.camera_override = Some(Camera { position: origin + Vec3::Y * (block * 3.0), forward: -Vec3::Y, up: Vec3::Z, fov_y: 1.0 });

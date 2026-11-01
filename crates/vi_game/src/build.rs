@@ -1,13 +1,13 @@
 //! Where the build tool puts a block, and rows of blocks dragged out from it.
 //!
 //! A press picks the first block, the drag follows the crosshair along one of its axes, and
-//! release builds the row. Plain blocks dragged over the ground lay a rectangular platform.
+//! release builds the row.
 //! The first placement follows the aimed point and local gravity without snapping to neighbours.
 
 use glam::{IVec3, Quat, Vec3};
 use vi_machines::route::Pose;
 use vi_machines::Placement;
-use vi_machines::{dominant_axis, gravity_rotation, LineSpec, MachineKind, BLOCK_M, MAX_LINE_BLOCKS, MAX_PLATFORM_BLOCKS};
+use vi_machines::{dominant_axis, gravity_rotation, LineSpec, MachineKind, BLOCK_M, MAX_LINE_BLOCKS};
 #[cfg(test)]
 use vi_machines::MachineSystem;
 use vi_world::{RayHit, World};
@@ -26,6 +26,16 @@ pub struct LineStart {
     pub origin: Vec3,
     pub rotation: Quat,
 }
+
+/// Foundation whose slot and heading are fixed by the first click; only its height is still open.
+#[derive(Clone, Copy, Debug)]
+pub struct PlatformStage {
+    pub origin: Vec3,
+    pub rotation: Quat,
+}
+
+/// Highest a staged foundation may be raised above its slot, metres.
+pub const PLATFORM_STAGE_MAX_RISE_M: f32 = 40.0;
 
 /// First cell of the belt route being laid out; the route ends where the player clicks next.
 #[derive(Clone, Copy, Debug)]
@@ -122,10 +132,6 @@ pub fn line_aligned_to(start: LineStart, height_m: f32, target: BlockAim) -> Lin
     let target_center = target.origin + target.rotation * Vec3::Y * half_height;
     let delta = target.rotation.inverse() * (target_center - first_center) / block;
     let axis = dominant_axis(delta);
-    if start.kind.builds_platforms() && axis.y == 0 {
-        // Laid out from the aimed slot, so that corner stays attached; the start rounds onto its grid.
-        return platform(start.kind, target.origin, target.rotation, -delta.x, -delta.z, height_m);
-    }
     let steps = delta.dot(axis.as_vec3()).round().clamp(0.0, (line_limit(start.kind) - 1) as f32) as usize;
     let step = if steps == 0 { IVec3::ZERO } else { axis };
     LineSpec {
@@ -134,53 +140,13 @@ pub fn line_aligned_to(start: LineStart, height_m: f32, target: BlockAim) -> Lin
         rotation: target.rotation,
         step,
         count: steps + 1,
-        across: IVec3::ZERO,
-        rows: 1,
         height_m,
     }
-}
-
-/// Platform of plain blocks from `start` to where the view ray meets the ground plane of the
-/// first block. `None` when the ray does not come down to that plane, so a drag aimed upwards
-/// still raises a column.
-pub fn area_to(start: LineStart, height_m: f32, eye: Vec3, look: Vec3) -> Option<LineSpec> {
-    if !start.kind.builds_platforms() {
-        return None;
-    }
-    let block = start.kind.size_m(height_m).x / vi_core::units::WORLD_VOXEL_SIZE_M;
-    let up = start.rotation * Vec3::Y;
-    let look = look.normalize_or_zero();
-    let down = -look.dot(up);
-    if down < 1e-3 {
-        return None;
-    }
-    let t = (eye - start.origin).dot(up) / down;
-    if t < 0.0 {
-        return None;
-    }
-    let local = start.rotation.inverse() * (eye + look * t - start.origin) / block;
-    Some(platform(start.kind, start.origin, start.rotation, local.x, local.z, height_m))
 }
 
 /// Most buildings of `kind` in one dragged row. Zoop lays at most [`ZOOP_MAX`] foundations.
 fn line_limit(kind: MachineKind) -> usize {
     if kind == MachineKind::Platform { ZOOP_MAX } else { MAX_LINE_BLOCKS }
-}
-
-/// Rows along local x and z from the block at `origin` to the one `dx`, `dz` blocks away.
-fn platform(kind: MachineKind, origin: Vec3, rotation: Quat, dx: f32, dz: f32, height_m: f32) -> LineSpec {
-    let reach = (if kind == MachineKind::Platform { ZOOP_MAX } else { MAX_PLATFORM_BLOCKS } - 1) as f32;
-    let (dx, dz) = (dx.round().clamp(-reach, reach) as i32, dz.round().clamp(-reach, reach) as i32);
-    LineSpec {
-        kind,
-        origin,
-        rotation,
-        step: IVec3::X * dx.signum(),
-        count: dx.unsigned_abs() as usize + 1,
-        across: IVec3::Z * dz.signum(),
-        rows: dz.unsigned_abs() as usize + 1,
-        height_m,
-    }
 }
 
 /// Row from `start` towards the crosshair: along whichever axis of the first block the view
@@ -213,7 +179,7 @@ pub fn line_to(start: LineStart, height_m: f32, eye: Vec3, look: Vec3) -> LineSp
     }
     let (_, axis, blocks) = best;
     let (step, count) = if blocks == 0.0 { (IVec3::ZERO, 1) } else { (axis * blocks.signum() as i32, blocks.abs() as usize + 1) };
-    LineSpec { kind: start.kind, origin: start.origin, rotation: start.rotation, step, count, across: IVec3::ZERO, rows: 1, height_m }
+    LineSpec { kind: start.kind, origin: start.origin, rotation: start.rotation, step, count, height_m }
 }
 
 #[cfg(test)]
@@ -261,7 +227,7 @@ mod tests {
     #[test]
     fn nearby_building_does_not_snap_position_or_rotation() {
         let (mut world, mut machines, origin) = scene();
-        machines.place(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::Platform, origin, Quat::IDENTITY)).unwrap();
         let point = origin + Vec3::new(vox(BLOCK_M) + 0.37, 0.0, 0.19);
         let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: vox(2.0), material: vi_core::AIR };
         let adjust = Quat::from_rotation_y(0.23);
@@ -276,7 +242,7 @@ mod tests {
     #[test]
     fn drill_aim_uses_its_full_size_and_does_not_snap() {
         let (mut world, mut machines, origin) = scene();
-        machines.place(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::Platform, origin, Quat::IDENTITY)).unwrap();
         let point = origin + Vec3::new(vox(3.0) + 0.37, 0.0, 0.19);
         let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: vox(2.0), material: vi_core::AIR };
         let aim = aim_building(&world, MachineKind::Drill, BLOCK_M, Some(&hit), point + Vec3::Y * vox(2.0), Vec3::NEG_Y, Quat::IDENTITY);
@@ -305,7 +271,7 @@ mod tests {
         let eye = origin + Vec3::Y * vox(3.0);
         let look = Vec3::Z;
         let mut tools = Toolbelt::new();
-        tools.tool = Tool::Build(MachineKind::Block);
+        tools.tool = Tool::Build(MachineKind::Platform);
         tools.adjust = Quat::from_rotation_y(0.4) * Quat::from_rotation_x(0.6) * Quat::from_rotation_z(0.3);
         let plan = tools.build_plan(&world, &machines, None, eye, look).unwrap();
         let target = eye + look * vox(AIR_BUILD_M);
@@ -328,7 +294,7 @@ mod tests {
     fn lift_does_not_inherit_a_tilted_neighbours_rotation() {
         let (mut world, mut machines, origin) = scene();
         let rotation = Quat::from_rotation_z(0.35);
-        machines.place(&mut world, Placement::new(MachineKind::Block, origin, rotation)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::Elevator, origin, rotation)).unwrap();
         let center = origin + rotation * Vec3::Y * vox(BLOCK_M * 0.5);
         let hit = RayHit { cell: center.floor().as_ivec3(), normal: IVec3::X, point: center + Vec3::X * vox(BLOCK_M * 0.5), distance: vox(2.0), material: vi_core::AIR };
         assert!(machines.snap_to_building(hit.cell, hit.point, hit.normal).is_some());
@@ -343,7 +309,7 @@ mod tests {
     fn lift_snaps_to_an_upright_neighbour_and_still_turns_about_gravity() {
         let (mut world, mut machines, origin) = scene();
         let rotation = gravity_rotation(world.up_at(origin), Vec3::Z, YAW_STEP_DEG.to_radians());
-        machines.place(&mut world, Placement::new(MachineKind::Block, origin, rotation)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::Platform, origin, rotation)).unwrap();
         let center = origin + rotation * Vec3::Y * vox(BLOCK_M * 0.5);
         let hit = RayHit { cell: center.floor().as_ivec3(), normal: IVec3::X, point: center + Vec3::X * vox(BLOCK_M * 0.5), distance: vox(2.0), material: vi_core::AIR };
         let mut tools = Toolbelt::new();
@@ -374,7 +340,7 @@ mod tests {
     #[test]
     fn foreground_surface_hides_grid_and_out_of_reach_blocks_stay_free() {
         let (mut world, mut machines, origin) = scene();
-        machines.place(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::Platform, origin, Quat::IDENTITY)).unwrap();
         let center = origin + Vec3::new(vox(BLOCK_M), vox(BLOCK_M * 0.5), 0.0);
         let eye = center - Vec3::Z * vox(6.0);
         let point = eye + Vec3::Z * vox(2.0);
@@ -394,39 +360,19 @@ mod tests {
     fn preview_and_click_place_the_same_snapped_block() {
         let (mut world, mut machines, origin) = scene();
         let rotation = Quat::from_rotation_y(0.37) * Quat::from_rotation_z(0.2);
-        machines.place(&mut world, Placement::new(MachineKind::Block, origin, rotation)).unwrap();
+        machines.place(&mut world, Placement::new(MachineKind::Elevator, origin, rotation)).unwrap();
         let center = origin + rotation * Vec3::new(vox(BLOCK_M), vox(BLOCK_M * 0.5), 0.0);
         let look = rotation * Vec3::Z;
         let eye = center - look * vox(6.0);
         let mut tools = Toolbelt::new();
-        tools.tool = Tool::Build(MachineKind::Block);
+        tools.tool = Tool::Build(MachineKind::Elevator);
         let preview = tools.build_line(&world, &machines, None, eye, look).unwrap();
-        let expected = machines.line_bounds(&preview);
         assert_eq!(preview.count, 1);
         assert!(machines.check_line_quick(&world, &preview).is_ok());
         let press = ToolInput { primary: true, primary_pressed: true, ..Default::default() };
         tools.apply(&mut world, &mut machines, None, eye, look, press, 1.0 / 30.0);
         tools.apply(&mut world, &mut machines, None, eye, look, ToolInput::default(), 1.0 / 30.0);
         assert_eq!(machines.count(), 2, "the previewed block was not built: {:?}", tools.message);
-        assert!(tools.line_start.is_none());
-        assert!(machines.visuals(1.0).iter().any(|v| {
-            v.obb.center.distance(expected.center) < 1e-3
-                && v.obb.half_extents.distance(expected.half_extents) < 1e-3
-                && v.obb.rotation.dot(expected.rotation).abs() > 0.9999
-        }), "the built block differs from the preview");
-    }
-
-    #[test]
-    fn holding_and_dragging_builds_only_one_plain_block() {
-        let (mut world, mut machines, origin) = scene();
-        let eye = origin + Vec3::Y * vox(2.0);
-        let mut tools = Toolbelt::new();
-        tools.tool = Tool::Build(MachineKind::Block);
-        let press = ToolInput { primary: true, primary_pressed: true, ..Default::default() };
-        tools.apply(&mut world, &mut machines, None, eye, Vec3::Z, press, 1.0 / 30.0);
-        tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput { primary: true, ..Default::default() }, 1.0 / 30.0);
-        tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), 1.0 / 30.0);
-        assert_eq!(machines.count(), 1);
         assert!(tools.line_start.is_none());
     }
 
@@ -441,7 +387,7 @@ mod tests {
         // A 0.4 m pillar poking up under the far corner of a 0.5 m block.
         let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: vox(2.0), material: vi_core::AIR };
         // The block's heading comes from the view, so find its corner in the block's own frame.
-        let free = aim_building(&world, MachineKind::Block, BLOCK_M, Some(&hit), point + Vec3::Y * vox(2.0), Vec3::NEG_Y, Quat::IDENTITY);
+        let free = aim_building(&world, MachineKind::Platform, BLOCK_M, Some(&hit), point + Vec3::Y * vox(2.0), Vec3::NEG_Y, Quat::IDENTITY);
         let corner = free.origin + free.rotation * Vec3::new(vox(0.2), 0.0, vox(0.2));
         for step in 0..4 {
             world.set((corner + Vec3::Y * step as f32).floor().as_ivec3(), rock);
@@ -450,7 +396,7 @@ mod tests {
     }
 
     fn block_plan(tools: &mut Toolbelt, world: &World, machines: &MachineSystem, hit: &RayHit) -> BuildPlan {
-        tools.tool = Tool::Build(MachineKind::Block);
+        tools.tool = Tool::Build(MachineKind::Platform);
         tools.build_plan(world, machines, Some(hit), hit.point + Vec3::Y * vox(2.0), Vec3::NEG_Y).unwrap()
     }
 
@@ -462,7 +408,7 @@ mod tests {
         assert!(plan.autolift);
         assert!(plan.lift_m > 0.0, "the pillar was ignored");
         let up = world.up_at(hit.point);
-        let free = aim_building(&world, MachineKind::Block, BLOCK_M, Some(&hit), hit.point + Vec3::Y * vox(2.0), Vec3::NEG_Y, Quat::IDENTITY);
+        let free = aim_building(&world, MachineKind::Platform, BLOCK_M, Some(&hit), hit.point + Vec3::Y * vox(2.0), Vec3::NEG_Y, Quat::IDENTITY);
         let moved = plan.line.origin - free.origin;
         assert!((moved.dot(up) - vox(plan.lift_m)).abs() < 1e-3);
         assert!((moved - up * moved.dot(up)).length() < 1e-3, "autolift moved the building sideways");
@@ -520,16 +466,15 @@ mod tests {
     }
 
     #[test]
-    fn foundations_turn_in_45_degree_steps_and_zoop_is_limited() {
+    fn foundations_turn_in_45_degree_steps_and_only_lay_rows() {
         let mut tools = Toolbelt::new();
         tools.tool = Tool::Build(MachineKind::Platform);
         tools.rotate(vi_machines::RotateAxis::Yaw, 1.0, false, false);
         let (yaw, _, _) = yaw_only(tools.adjust).to_euler(glam::EulerRot::YXZ);
         assert!((yaw.to_degrees().abs() - 45.0).abs() < 1e-3);
         let start = LineStart { kind: MachineKind::Platform, origin: Vec3::ZERO, rotation: Quat::IDENTITY };
-        let area = area_to(start, 2.5, Vec3::new(1000.0, 5.0, 1000.0), Vec3::new(0.0, -0.01, 0.0) - Vec3::new(1.0, 0.0, 1.0).normalize());
-        let line = area.unwrap_or_else(|| line_to(start, 2.5, Vec3::new(0.0, 5.0, -500.0), Vec3::Z));
-        assert!(line.count <= ZOOP_MAX && line.rows <= ZOOP_MAX);
+        let line = line_to(start, 2.5, Vec3::new(0.0, 5.0, -500.0), Vec3::Z);
+        assert!(line.count <= ZOOP_MAX);
     }
 
     #[test]
@@ -539,7 +484,7 @@ mod tests {
         let inside = origin + Vec3::new(0.0, vox(3.5), 0.0);
         let platform = LineSpec {
             kind: MachineKind::Platform, origin: inside, rotation: Quat::IDENTITY, step: IVec3::ZERO, count: 1,
-            across: IVec3::ZERO, rows: 1, height_m: BLOCK_M,
+            height_m: BLOCK_M,
         };
         assert!(machines.line_soft_overlap(&world, &platform));
         let hard = LineSpec { kind: MachineKind::Compressor, ..platform };

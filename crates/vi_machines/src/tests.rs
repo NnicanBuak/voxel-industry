@@ -51,7 +51,7 @@ fn building_bounds_are_whole_voxels_in_the_local_grid() {
 }
 
 fn row(kind: MachineKind, origin: Vec3, rotation: Quat, step: IVec3, count: usize) -> LineSpec {
-    LineSpec { kind, origin, rotation, step, count, across: IVec3::ZERO, rows: 1, height_m: kind.default_length_m() }
+    LineSpec { kind, origin, rotation, step, count, height_m: kind.default_length_m() }
 }
 
 fn count_in_box(world: &World, lo: IVec3, hi: IVec3, pred: impl Fn(vi_core::MaterialId) -> bool) -> usize {
@@ -138,13 +138,13 @@ fn rotated_building_is_one_block_with_an_invisible_hull() {
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let rotation = Quat::from_rotation_y(30f32.to_radians()) * Quat::from_rotation_x(15f32.to_radians());
-    let placement = Placement::new(MachineKind::Block, origin, rotation);
+    let placement = Placement::new(MachineKind::Container, origin, rotation);
     machines.place(&mut world, placement).unwrap();
 
-    let r = vox(1.0) as i32;
+    let r = vox(5.0) as i32;
     let c = origin.as_ivec3();
     let hull_cells = |w: &World| count_in_box(w, c - IVec3::splat(r), c + IVec3::splat(r), |m| m == hull);
-    let block = vox(BLOCK_M).powi(3);
+    let block = vox(2.0) * vox(2.0) * vox(5.0);
     let n = hull_cells(&world) as f32;
     assert!(n > block * 0.8 && n < block * 1.05, "hull is not one block: {n} of {block}");
     assert!(world.materials().get(hull).invisible);
@@ -211,12 +211,12 @@ fn player_construction_limits_terrain_and_preview_matches_the_build() {
     let mut machines = system(&world);
     machines.grant_everything();
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
-    let placement = Placement::new(MachineKind::Block, origin, Quat::IDENTITY);
+    let placement = Placement::new(MachineKind::Elevator, origin, Quat::IDENTITY);
     let regolith = world.materials().require("regolith").unwrap();
     let base = origin.floor().as_ivec3();
     let cells: Vec<_> = (-2..=2).flat_map(|x| (-2..=2).map(move |z| base + IVec3::new(x, 1, z))).collect();
     for &cell in &cells { world.set(cell, regolith); }
-    let spec = row(MachineKind::Block, origin, Quat::IDENTITY, IVec3::ZERO, 1);
+    let spec = row(MachineKind::Elevator, origin, Quat::IDENTITY, IVec3::ZERO, 1);
     assert_eq!(machines.check_line_exact(&world, &spec), Err(PlaceError::TooMuchTerrain));
     let credits = machines.credits;
     assert_eq!(machines.place_paid(&mut world, placement), Err(PlaceError::TooMuchTerrain));
@@ -254,8 +254,8 @@ fn demolition_box_removes_only_buildings_it_touches() {
     let mut machines = system(&world);
     let near = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let far = near + Vec3::X * vox(6.0);
-    machines.place(&mut world, Placement::new(MachineKind::Block, near, Quat::IDENTITY)).unwrap();
-    machines.place(&mut world, Placement::new(MachineKind::Block, far, Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Conveyor, near, Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Conveyor, far, Quat::IDENTITY)).unwrap();
 
     let c = near.as_ivec3();
     let reach = IVec3::splat(vox(1.0) as i32);
@@ -264,29 +264,6 @@ fn demolition_box_removes_only_buildings_it_touches() {
     let f = far.as_ivec3();
     assert_eq!(machines.remove_in_box(&mut world, f - reach, f + reach), 1);
     assert!(machines.visuals(0.0).is_empty());
-}
-
-#[test]
-fn rotated_demolition_keeps_all_six_face_neighbours() {
-    for rotation in [Quat::IDENTITY, Quat::from_rotation_y(0.43) * Quat::from_rotation_z(0.2)] {
-        let mut world = small_world(96);
-        let mut machines = system(&world);
-        let origin = world.center() + Vec3::new(40.37, 130.23, -40.91);
-        let block = vox(BLOCK_M);
-        let neighbours = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
-        machines.place(&mut world, Placement::new(MachineKind::Block, origin, rotation)).unwrap();
-        for axis in neighbours {
-            machines.place(&mut world, Placement::new(MachineKind::Block, origin + rotation * axis * block, rotation)).unwrap();
-        }
-        let bounds = Obb { center: origin + rotation * Vec3::Y * (block * 0.5), half_extents: Vec3::splat(block * 0.5), rotation };
-        assert_eq!(machines.remove_in_obb(&mut world, bounds), 1);
-        assert_eq!(machines.remove_in_obb(&mut world, bounds), 0);
-        assert_eq!(machines.count(), 6);
-        for axis in neighbours {
-            let cell = (origin + rotation * (axis + Vec3::Y * 0.5) * block).floor().as_ivec3();
-            assert!(machines.remove_at(&mut world, cell), "lost neighbour {axis} with rotation {rotation}");
-        }
-    }
 }
 
 #[test]
@@ -314,7 +291,7 @@ fn aiming_at_a_block_face_snaps_the_next_block_onto_it() {
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let rotation = Quat::from_rotation_y(20f32.to_radians());
-    machines.place(&mut world, Placement::new(MachineKind::Block, origin, rotation)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Platform, origin, rotation)).unwrap();
     let local_of = |p: Vec3| rotation.inverse() * (p - origin) * voxel_m();
 
     // Top face, off centre: the new block stands on top.
@@ -378,7 +355,7 @@ fn grid_picking_respects_reach_direction_and_occupied_slots() {
     let mut world = small_world(96);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
-    machines.place(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Elevator, origin, Quat::IDENTITY)).unwrap();
     let next = origin + Vec3::X * vox(BLOCK_M);
     let center = next + Vec3::Y * vox(BLOCK_M * 0.5);
     let eye = center - Vec3::Z * vox(6.0);
@@ -388,7 +365,7 @@ fn grid_picking_respects_reach_direction_and_occupied_slots() {
     assert!(machines.snap_along_ray(eye, Vec3::NEG_Z, vox(10.0)).is_none());
     assert!(machines.snap_along_ray(eye, Vec3::ZERO, vox(10.0)).is_none());
     assert!(machines.snap_along_ray(eye + Vec3::X * vox(1.0), Vec3::Z, vox(10.0)).is_none());
-    machines.place(&mut world, Placement::new(MachineKind::Block, next, Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Elevator, next, Quat::IDENTITY)).unwrap();
     assert!(machines.snap_near(center, vox(0.2)).is_none(), "an occupied slot must not attract the ghost to a different cell");
 }
 
@@ -409,7 +386,7 @@ fn rows_turn_belts_along_the_drag_and_stack_elevators() {
     assert!((up[0].length_m - 6.0 * BLOCK_M).abs() < 1e-4);
     let down = machines.line_placements(&row(MachineKind::Elevator, origin, Quat::IDENTITY, IVec3::NEG_Y, 6));
     assert!((down[0].origin - (origin - Vec3::Y * vox(5.0 * BLOCK_M))).length() < 1e-2, "dragged down: foot at the low end");
-    let bounds = machines.line_bounds(&row(MachineKind::Block, origin, Quat::IDENTITY, IVec3::Z, 3));
+    let bounds = machines.line_bounds(&row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 3));
     assert!((bounds.half_extents * 2.0 * voxel_m() - Vec3::new(BLOCK_M, BLOCK_M, 3.0 * BLOCK_M)).length() < 1e-3);
 }
 
@@ -694,7 +671,7 @@ fn machine_snapshots_keep_inventory_and_geometry_independent() {
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
     let block = origin + Vec3::X * vox(3.0);
-    machines.place(&mut world, Placement::new(MachineKind::Block, block, Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Platform, block, Quat::IDENTITY)).unwrap();
     world.set(bay_cell(origin), sand);
     machines.tick(&mut world);
     let mut snapshot = machines.clone();
@@ -874,7 +851,7 @@ fn tick_until(machines: &mut MachineSystem, world: &mut World, phase: RocketPhas
 }
 
 #[test]
-fn launch_site_stands_in_a_level_crater_with_stairs_on_four_sides() {
+fn launch_site_stands_in_a_level_crater() {
     let mut world = moon_world(640);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO);
@@ -882,7 +859,7 @@ fn launch_site_stands_in_a_level_crater_with_stairs_on_four_sides() {
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
     eprintln!("launch site built in {:.2} s", started.elapsed().as_secs_f32());
     let center = world.center();
-    let floor_r = (origin - center).length() - vox(3.0);
+    let floor_r = (origin - center).length() - vox(1.0);
     // Highest solid radius along a ray from the moon centre, scanning down from above the deck.
     let top = |dir: Vec3| {
         let mut r = floor_r + vox(6.0);
@@ -891,9 +868,9 @@ fn launch_site_stands_in_a_level_crater_with_stairs_on_four_sides() {
         }
         r
     };
-    // The floor is level for gravity: the same radius beside the deck, between the stairs and
-    // near the wall, although the moon curves away from the deck plane by over a metre there.
-    for (angle, arc_m) in [(0.8, 6.5), (2.4, 6.0), (3.9, 9.5), (5.5, 9.0)] {
+    // The floor is level for gravity: the same radius beyond the steps, near the wall, although
+    // the moon curves away from the deck plane by over a metre there.
+    for (angle, arc_m) in [(0.8, 15.0), (2.4, 15.0), (3.9, 15.0), (5.5, 15.0)] {
         let t = Vec3::new((angle as f32).cos(), 0.0, (angle as f32).sin());
         let a = vox(arc_m) / floor_r;
         let dir = Vec3::Y * a.cos() + t * a.sin();
@@ -901,82 +878,34 @@ fn launch_site_stands_in_a_level_crater_with_stairs_on_four_sides() {
         assert!((r - floor_r).abs() < 1.5, "floor at {arc_m} m, angle {angle}: {:.1} voxels off", r - floor_r);
     }
     // The wall rises outward and meets the original surface.
-    let wall = top((Vec3::Y + Vec3::X * (vox(13.0) / floor_r).tan()).normalize());
-    assert!(wall > floor_r + vox(0.8) && wall < floor_r + vox(1.6), "wall {:.1} m over the floor", (wall - floor_r) * voxel_m());
-
-    // Each flight climbs from the floor to the deck in one-block steps.
-    for dir in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z] {
-        let height = |d: f32| {
-            let column = origin + dir * vox(d);
-            let mut y = origin.y + 4.0;
-            while world.get(Vec3::new(column.x, y, column.z).floor().as_ivec3()) == AIR {
-                y -= 1.0;
-            }
-            (y + 1.0 - origin.y) * voxel_m()
-        };
-        let mut last = height(PAD_RADIUS_M - 0.2);
-        assert!(last.abs() < 0.1, "deck edge at {last} m");
-        let mut d = PAD_RADIUS_M;
-        while d < 10.0 {
-            let h = height(d);
-            assert!(h <= last + 0.06 && last - h <= BLOCK_M + 0.06, "stair {dir:?} at {d:.2} m: {last:.2} -> {h:.2} m");
-            last = h;
-            d += 0.05;
-        }
-        assert!(last < -2.9, "the stairs end on the crater floor, not at {last:.2} m");
-    }
+    let wall = top((Vec3::Y + Vec3::X * (vox(19.0) / floor_r).tan()).normalize());
+    assert!(wall > floor_r + vox(0.5) && wall < floor_r + vox(2.2), "wall {:.1} m over the floor", (wall - floor_r) * voxel_m());
 }
 
 #[test]
-fn launch_deck_is_made_of_blocks_on_pillars_down_to_the_crater_floor() {
+fn launch_deck_is_one_foundation_with_a_ring_of_steps() {
     let mut world = moon_world(640);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
     let hull = world.materials().require("machine_hull").unwrap();
-    let blocks = machines.count() - 1;
-    assert!(blocks > 400, "only {blocks} deck blocks");
-    // Plain blocks are never ticked and never take a budgeted machine slot from the rocket.
+    assert_eq!(machines.count() - 1, 1 + 12, "one deck foundation and twelve steps");
+    // Foundations are never ticked and never take a budgeted machine slot from the rocket.
     machines.tick_budgeted(&mut world, origin, MachineBudget { max_machines: 1, max_ms: f32::INFINITY });
     assert_eq!((machines.stats.processed, machines.stats.deferred), (1, 0));
-    assert!(machines.simulation_regions(&world).len() < 64, "every block keeps sand awake");
+    assert!(machines.simulation_regions(&world).len() < 64, "every foundation keeps sand awake");
     // The deck is solid under the collection ring, so poured matter waits there for the rocket.
     for x in [-1.0, -0.4, 0.4, 1.0] {
         let below = (origin + Vec3::new(vox(x), -vox(0.25), vox(1.0))).floor().as_ivec3();
         assert_eq!(world.get(below), hull, "hole in the deck at {x} m");
     }
-    let center = world.center();
-    let floor_r = (origin - center).length() - vox(3.0);
-    // Corner pillar: solid from the deck down into the floor, open beside it.
-    for (dx, dz, solid) in [(3.25, 3.25, true), (-3.0, 3.0, true), (0.0, 2.0, false), (2.0, 0.6, false)] {
-        let column = origin + Vec3::new(vox(dx), 0.0, vox(dz));
-        let mut y = column.y - vox(0.6);
-        let mut gap = 0;
-        while (Vec3::new(column.x, y, column.z) - center).length() > floor_r + 1.0 {
-            if world.get(Vec3::new(column.x, y, column.z).floor().as_ivec3()) == AIR {
-                gap += 1;
-            }
-            y -= 1.0;
-        }
-        assert_eq!(gap == 0, solid, "column at ({dx}, {dz}) m: {gap} air voxels under the girders");
-    }
-}
-
-#[test]
-fn plain_blocks_drag_out_into_a_platform() {
-    let mut world = small_world(640);
-    let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
-    let mut spec = row(MachineKind::Block, origin, Quat::IDENTITY, IVec3::X, 4);
-    spec.across = IVec3::NEG_Z;
-    spec.rows = 3;
-    let (built, refused) = machines.place_line(&mut world, &spec);
-    assert_eq!((built.len(), refused), (12, None));
-    let far = origin + Vec3::new(vox(3.0 * BLOCK_M), vox(0.25), -vox(2.0 * BLOCK_M));
-    assert!(machines.describe(&world, far.floor().as_ivec3()).is_some_and(|d| d == "Block"));
-    let bounds = machines.line_bounds(&spec);
-    assert!((bounds.half_extents - Vec3::new(vox(1.0), vox(0.25), vox(0.75))).length() < 1e-3);
-    assert!(machines.remove_at(&mut world, far.floor().as_ivec3()), "a player's block stays removable");
+    // The deck and the steps stand on the crater floor: the deck is solid to its edge, a step beside
+    // it is half as tall, and the floor is open beyond the ring.
+    let at = |dx: f32, dy: f32| (origin + Vec3::new(vox(dx), vox(dy), 0.0)).floor().as_ivec3();
+    assert_eq!(world.get(at(4.8, -0.25)), hull, "the deck edge is hollow");
+    assert_eq!(world.get(at(5.5, -0.25)), AIR, "a step is as tall as the deck");
+    assert_eq!(world.get(at(5.5, -0.75)), hull, "hole in the step");
+    assert_eq!(world.get(at(PAD_RADIUS_M + 0.3, -0.75)), AIR, "the steps reach past the ring");
 }
 
 #[test]
@@ -988,24 +917,13 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     let origin = ground_point(&world, IVec3::ZERO);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
 
-    let projector = (origin + PLANET_PROJECTOR_LOCAL / vi_core::units::WORLD_VOXEL_SIZE_M
-        + Vec3::Y * vox(BLOCK_M * 0.5)).floor().as_ivec3();
-    assert_eq!(world.get(projector), hull);
-    assert!(!machines.remove_at(&mut world, projector), "the projector must be indestructible");
-    let count = machines.count();
-    machines.ensure_planet_projector(&mut world);
-    assert_eq!(machines.count(), count, "restoring a save must not duplicate the projector");
-
-    // The deck of building blocks survives a blast and cannot be demolished, nor can the rocket.
+    // The deck of foundations survives a blast and cannot be demolished, nor can the rocket.
     let pad_cell = (origin + Vec3::new(vox(3.95), -vox(0.1), 0.0)).floor().as_ivec3();
     assert_eq!(world.get(pad_cell), hull);
     assert!(machines.describe(&world, pad_cell).is_some_and(|d| d.starts_with("Launch pad")));
     explode(&mut world, pad_cell + IVec3::Y * 4, vox(1.0), 20.0);
     assert_eq!(world.get(pad_cell), hull, "a blast broke the launch pad");
     assert!(!machines.remove_at(&mut world, pad_cell), "the launch pad was demolished");
-    let stair = (origin + Vec3::new(vox(PAD_RADIUS_M + 0.25), -vox(0.75), 0.0)).floor().as_ivec3();
-    assert_eq!(world.get(stair), hull, "the stairs are blocks too");
-    assert!(!machines.remove_at(&mut world, stair), "a stair was demolished");
     let body = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
     assert_eq!(world.get(body), hull);
     assert!(!machines.remove_at(&mut world, body));
@@ -1055,7 +973,7 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     }
     assert_eq!(machines.campaign().shovel, before.shovel, "upgrades are not granted in flight");
     assert!(machines.visuals(0.0).len() < on_pad, "the rocket is out of sight mid-flight");
-    assert!(machines.place(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).is_err(), "built over the landing spot");
+    assert!(machines.place(&mut world, Placement::new(MachineKind::Container, origin, Quat::IDENTITY)).is_err(), "built over the landing spot");
 
     // Sand that slid onto the empty spot goes aboard on touchdown.
     world.set(body, regolith);
@@ -1421,7 +1339,7 @@ fn drill_stops_digging_while_its_outlet_is_covered() {
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(0.25);
     let drill = machines.place(&mut world, Placement::new(MachineKind::Drill, origin, Quat::IDENTITY)).unwrap();
     let (front, rotation) = machines.output_block(drill).unwrap();
-    machines.place(&mut world, Placement::new(MachineKind::Block, front, rotation)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Platform, front, rotation)).unwrap();
     let body = (origin + Vec3::Y * vox(BLOCK_M * 0.5)).floor().as_ivec3();
     for _ in 0..600 {
         machines.tick(&mut world);
@@ -1444,7 +1362,7 @@ fn elevator_chain_stops_while_its_head_outlet_is_covered() {
     placement.length_m = 3.0 * BLOCK_M;
     let elevator = machines.place(&mut world, placement).unwrap();
     let (front, rotation) = machines.output_block(elevator).unwrap();
-    machines.place(&mut world, Placement::new(MachineKind::Block, front, rotation)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Platform, front, rotation)).unwrap();
     for k in 0..200 {
         let c = (origin + Vec3::new(vox(0.3), 2.0 + (k / 20) as f32, (k % 20) as f32 - 10.0)).floor().as_ivec3();
         world.set(c, regolith);
@@ -1776,7 +1694,7 @@ fn closed_buildings_cannot_be_built_and_the_first_block_costs_ten() {
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     assert_eq!(machines.credits, 100.0);
-    assert!(machines.building_unlocked(MachineKind::Block));
+    assert!(machines.building_unlocked(MachineKind::Platform));
     for kind in [MachineKind::Conveyor, MachineKind::Elevator, MachineKind::Drill] {
         assert!(!machines.building_unlocked(kind), "{kind:?} should start closed");
         let result = machines.place_paid(&mut world, Placement::new(kind, origin, Quat::IDENTITY));
@@ -1784,7 +1702,7 @@ fn closed_buildings_cannot_be_built_and_the_first_block_costs_ten() {
     }
     assert_eq!(machines.credits, 100.0, "a refused building must not cost anything");
     assert_eq!(machines.count(), 0);
-    machines.place_paid(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).unwrap();
+    machines.place_paid(&mut world, Placement::new(MachineKind::Platform, origin, Quat::IDENTITY)).unwrap();
     assert_eq!(machines.credits, 90.0);
 }
 
@@ -1795,7 +1713,7 @@ fn building_prices_follow_the_config_and_a_line_is_priced_before_it_is_built() {
     machines.grant_everything();
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let price = |kind: MachineKind| machines.line_cost(&row(kind, origin, Quat::IDENTITY, IVec3::X, 1));
-    assert_eq!(price(MachineKind::Block), 10.0);
+    assert_eq!(price(MachineKind::Platform), 10.0);
     assert_eq!(price(MachineKind::Conveyor), 50.0);
     assert_eq!(price(MachineKind::Drill), 1000.0);
     assert_eq!(machines.line_cost(&row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::X, 7)), 350.0);
@@ -1809,20 +1727,21 @@ fn a_line_stops_when_money_runs_out_and_only_built_blocks_are_paid() {
     let mut world = small_world(640);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
-    let spec = row(MachineKind::Block, origin, Quat::IDENTITY, IVec3::X, 14);
-    assert_eq!(machines.line_cost(&spec), 140.0);
+    let spec = row(MachineKind::Platform, origin, Quat::IDENTITY, IVec3::X, 4);
+    assert_eq!(machines.line_cost(&spec), 40.0);
+    machines.credits = 30.0;
     let (built, refused) = machines.place_line_paid(&mut world, &spec);
-    assert_eq!(built.len(), 10, "100 credits buy ten blocks");
+    assert_eq!(built.len(), 3, "30 credits buy three foundations");
     assert_eq!(refused, Some(PlaceError::InsufficientCredits));
     assert_eq!(machines.credits, 0.0);
     // Overlapping blocks are not paid for either.
     let mut again = system(&world);
     again.grant_everything();
-    again.credits = 100.0;
-    let first = again.place_paid(&mut world, Placement::new(MachineKind::Block, origin + Vec3::Z * vox(5.0), Quat::IDENTITY)).unwrap();
-    let overlapping = again.place_paid(&mut world, Placement::new(MachineKind::Block, origin + Vec3::Z * vox(5.0), Quat::IDENTITY));
+    again.credits = 2000.0;
+    let first = again.place_paid(&mut world, Placement::new(MachineKind::Drill, origin + Vec3::Z * vox(40.0), Quat::IDENTITY)).unwrap();
+    let overlapping = again.place_paid(&mut world, Placement::new(MachineKind::Drill, origin + Vec3::Z * vox(40.0), Quat::IDENTITY));
     assert_eq!(overlapping, Err(PlaceError::Overlap));
-    assert_eq!(again.credits, 90.0, "a refused placement was charged");
+    assert_eq!(again.credits, 1000.0, "a refused placement was charged");
     let _ = first;
 }
 
@@ -1832,13 +1751,13 @@ fn demolishing_returns_what_was_paid_and_free_objects_return_nothing() {
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let paid_cell = origin + Vec3::Y * vox(BLOCK_M * 0.5);
-    machines.place_paid(&mut world, Placement::new(MachineKind::Block, origin, Quat::IDENTITY)).unwrap();
+    machines.place_paid(&mut world, Placement::new(MachineKind::Platform, origin, Quat::IDENTITY)).unwrap();
     assert_eq!(machines.credits, 90.0);
     assert!(machines.remove_at(&mut world, paid_cell.floor().as_ivec3()));
     assert_eq!(machines.credits, 100.0, "the full price comes back");
     // A scenario block is free and gives nothing back; no money can be farmed from it.
     let free_origin = origin + Vec3::X * vox(5.0);
-    machines.place(&mut world, Placement::new(MachineKind::Block, free_origin, Quat::IDENTITY)).unwrap();
+    machines.place(&mut world, Placement::new(MachineKind::Platform, free_origin, Quat::IDENTITY)).unwrap();
     assert_eq!(machines.credits, 100.0);
     assert!(machines.remove_at(&mut world, (free_origin + Vec3::Y * vox(BLOCK_M * 0.5)).floor().as_ivec3()));
     assert_eq!(machines.credits, 100.0, "a free object paid out on removal");
@@ -2025,4 +1944,27 @@ fn a_sloped_route_lifts_a_drill_s_output_up_to_a_raised_rocket_bay() {
     }
     let collected: u32 = machines.rocket_contents().values().sum();
     assert!(collected > 50, "only {collected} voxels climbed the sloped belt into the rocket");
+}
+
+#[test]
+fn foundation_aim_stacks_on_the_middle_and_continues_beside_the_border() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    machines.place(&mut world, Placement::new(MachineKind::Platform, origin, Quat::IDENTITY)).unwrap();
+    let top = |dx: f32, dz: f32| origin + Vec3::new(vox(dx), vox(PLATFORM_HEIGHT_M), vox(dz));
+    let cell = |p: Vec3| (p - Vec3::Y * 0.5).floor().as_ivec3();
+    let aim = |p: Vec3, normal: IVec3| machines.platform_aim(&world, cell(p), p, normal).unwrap();
+
+    let middle = aim(top(1.0, -1.0), IVec3::Y);
+    assert!(middle.stacked);
+    assert!((middle.origin - (origin + Vec3::Y * vox(PLATFORM_HEIGHT_M))).length() < 1e-3);
+
+    let border = aim(top(4.5, 0.5), IVec3::Y);
+    assert!(!border.stacked);
+    assert!((border.origin - (origin + Vec3::X * vox(PLATFORM_M))).length() < 1e-3);
+
+    let side = aim(origin + Vec3::new(vox(-PLATFORM_M * 0.5), vox(0.5), 0.0), IVec3::NEG_X);
+    assert!(!side.stacked);
+    assert!((side.origin - (origin - Vec3::X * vox(PLATFORM_M))).length() < 1e-3);
 }

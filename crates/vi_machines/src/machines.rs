@@ -24,15 +24,23 @@ pub use rocket::{QuotaRequirement, RocketPhase, RocketStatus, FLIGHT_S, PAD_RADI
 // NOTE: rails and lifts are to become 2 x 2 building blocks of
 // `vi_core::units::BUILDING_BLOCK_SIZE_M`; the belt lattice, its tests and saves are still sized for 0.5 m.
 pub const BLOCK_M: f32 = LEGACY_BLOCK_M;
-/// Edge of the retired plain block, which saves and the launch pad still contain, metres.
+/// Edge of a drill's building cell, metres.
 pub const LEGACY_BLOCK_M: f32 = 0.5;
 /// Clearance left above the highest terrain voxel when a building is lifted over it, metres.
 pub const AUTOLIFT_MARGIN_M: f32 = 0.01;
 /// Most passes of the autolift search; each climbs one band of terrain.
 const AUTOLIFT_MAX_PASSES: usize = 64;
 /// Foundation module footprint and deck thickness, metres.
-pub const PLATFORM_M: f32 = 4.0;
-const PLATFORM_HEIGHT_M: f32 = 0.5;
+pub const PLATFORM_M: f32 = 10.0;
+pub const PLATFORM_HEIGHT_M: f32 = 1.0;
+/// Edge and thickness of a launch-deck step, metres.
+const STEP_M: f32 = 5.0;
+const STEP_HEIGHT_M: f32 = 0.5;
+/// Edge of the square texture repeated over a foundation, metres.
+const PLATFORM_GRID_M: f32 = 1.0;
+/// Width of the border of a foundation's top face that aims at the neighbouring slot; the
+/// square inside it aims at the slot on top, metres.
+pub const PLATFORM_EDGE_M: f32 = 2.0;
 const PLATFORM_POST_M: f32 = 0.2;
 /// Scale of newly built ground-drill models relative to the source glTF.
 pub const DRILL_MODEL_SCALE: f32 = 0.5;
@@ -51,8 +59,6 @@ fn drill_size(scale: f32) -> Vec3 {
 pub const ELEVATOR_HEIGHT_M: f32 = ELEVATOR_MIN_BLOCKS as f32 * BLOCK_M;
 /// Most blocks one dragged line builds.
 pub const MAX_LINE_BLOCKS: usize = 64;
-/// Most blocks along either side of a dragged platform of [`MachineKind::Block`].
-pub const MAX_PLATFORM_BLOCKS: usize = 16;
 /// Belt surface speed, m/s.
 pub const BELT_SPEED: f32 = 0.75;
 /// Physical belt bed thickness, one world voxel; independent of the building footprint.
@@ -129,14 +135,13 @@ pub enum MachineKind {
     /// it off for sale once the quota is aboard. Built with the world, not by the player, and
     /// cannot be removed.
     Rocket,
-    /// Plain orange block: does nothing, but stands and stacks on the building grid. Dragged
-    /// over the ground it lays a whole platform. The launch pad is built from them.
-    Block,
     Container,
     /// Compresses three loose voxels into one dense voxel.
     Compressor,
     /// A foundation with four independently sized legs.
     Platform,
+    /// Low square step around the launch deck. Built with the world, never by the player.
+    Step,
 }
 
 impl MachineKind {
@@ -145,17 +150,17 @@ impl MachineKind {
         match self {
             Self::Drill => drill_size(DRILL_MODEL_SCALE),
             Self::Platform => Vec3::new(PLATFORM_M, PLATFORM_HEIGHT_M, PLATFORM_M),
+            Self::Step => Vec3::new(STEP_M, STEP_HEIGHT_M, STEP_M),
             Self::Container => Vec3::new(2.0, 2.0, 5.0),
             Self::Compressor => Vec3::new(2.6, 3.4, 3.9),
             Self::Rocket => Vec3::new(2.0 * ROCKET_HALF_M, ROCKET_HEIGHT_M, 2.0 * ROCKET_HALF_M),
             Self::Elevator => Vec3::new(BLOCK_M, elevator_blocks(height_m) as f32 * BLOCK_M, BLOCK_M),
-            Self::Block => Vec3::splat(LEGACY_BLOCK_M),
             _ => Vec3::splat(BLOCK_M),
         }
     }
     pub const ALL: [MachineKind; 8] = [
         MachineKind::Platform,
-        MachineKind::Block,
+        MachineKind::Step,
         MachineKind::Drill,
         MachineKind::Conveyor,
         MachineKind::Elevator,
@@ -176,7 +181,7 @@ impl MachineKind {
 
     /// Never ticked and never counted against the machine budget.
     pub fn is_passive(self) -> bool {
-        matches!(self, MachineKind::Block | MachineKind::Platform)
+        matches!(self, MachineKind::Platform | MachineKind::Step)
     }
 
     /// Dragging over the ground lays a rectangle of these instead of a row.
@@ -188,18 +193,14 @@ impl MachineKind {
         }
     }
 
-    pub fn builds_platforms(self) -> bool {
-        matches!(self, MachineKind::Block | MachineKind::Platform)
-    }
-
     pub fn display_name(self) -> &'static str {
         match self {
             MachineKind::Drill => "Drill rig",
             MachineKind::Conveyor => "Conveyor",
             MachineKind::Elevator => "Elevator",
             MachineKind::Rocket => "Cargo rocket",
-            MachineKind::Block => "Block",
             MachineKind::Platform => "Foundation",
+            MachineKind::Step => "Launch step",
             MachineKind::Container => "Container",
             MachineKind::Compressor => "Compressor",
         }
@@ -264,10 +265,6 @@ pub struct LineSpec {
     pub step: IVec3,
     /// Blocks in the row, at least 1.
     pub count: usize,
-    /// Unit step between parallel rows of a platform, along another local axis; zero for one row.
-    pub across: IVec3,
-    /// Rows of a platform, at least 1.
-    pub rows: usize,
     /// Elevator height when the row does not run vertically, metres.
     pub height_m: f32,
 }
@@ -278,6 +275,20 @@ pub struct Obb {
     pub center: Vec3,
     pub half_extents: Vec3,
     pub rotation: Quat,
+}
+
+/// Slot for a new foundation chosen by [`MachineSystem::platform_aim`].
+#[derive(Clone, Copy, Debug)]
+pub struct PlatformAim {
+    /// Bottom centre of the new foundation, world voxels.
+    pub origin: Vec3,
+    pub rotation: Quat,
+    /// Bottom centre of the aimed foundation.
+    pub anchor: Vec3,
+    /// The new foundation stands on the aimed one rather than beside it.
+    pub stacked: bool,
+    /// Local unit direction of the aimed edge.
+    pub edge: Vec3,
 }
 
 /// A box to draw: building blocks and their moving parts.
@@ -968,8 +979,8 @@ fn footprint_half(kind: MachineKind) -> f32 {
         ROCKET_HALF_M
     } else if kind == MachineKind::Platform {
         PLATFORM_M * 0.5
-    } else if kind == MachineKind::Block {
-        LEGACY_BLOCK_M * 0.5
+    } else if kind == MachineKind::Step {
+        STEP_M * 0.5
     } else {
         BLOCK_M * 0.5
     }
@@ -1339,7 +1350,7 @@ impl MachineSystem {
     /// Fixed boxes of a building in local metres.
     fn parts(kind: MachineKind, blocks: i32) -> Vec<Part> {
         use Paint::*;
-        let (b, h) = if matches!(kind, MachineKind::Drill | MachineKind::Block) { (LEGACY_BLOCK_M, LEGACY_BLOCK_M * 0.5) } else { (BLOCK_M, BLOCK_M * 0.5) };
+        let (b, h) = if kind == MachineKind::Drill { (LEGACY_BLOCK_M, LEGACY_BLOCK_M * 0.5) } else { (BLOCK_M, BLOCK_M * 0.5) };
         // Faces that sit on a block face poke out by this much so they do not z-fight.
         let e = 0.004;
         match kind {
@@ -1381,10 +1392,11 @@ impl MachineSystem {
             // Rendered by the GLB model; the separate hull still handles occupancy and collision.
             MachineKind::Compressor => Vec::new(),
             MachineKind::Container => vec![part([-1.0, 0.0, -2.5], [1.0, 2.0, 2.5], Frame)],
-            MachineKind::Block => vec![block_part([-h, 0.0, -h], [h, b, h], Frame)],
+            MachineKind::Step => vec![block_part([-STEP_M * 0.5, 0.0, -STEP_M * 0.5], [STEP_M * 0.5, STEP_HEIGHT_M, STEP_M * 0.5], Frame)],
+            // Drawn with a repeating one-metre grid, see `PLATFORM_GRID_M`.
             MachineKind::Platform => vec![
-                part([-PLATFORM_M * 0.5, 0.0, -PLATFORM_M * 0.5], [PLATFORM_M * 0.5, PLATFORM_HEIGHT_M - 0.08, PLATFORM_M * 0.5], Dark),
-                part([-PLATFORM_M * 0.5, PLATFORM_HEIGHT_M - 0.08, -PLATFORM_M * 0.5], [PLATFORM_M * 0.5, PLATFORM_HEIGHT_M, PLATFORM_M * 0.5], Frame),
+                block_part([-PLATFORM_M * 0.5, 0.0, -PLATFORM_M * 0.5], [PLATFORM_M * 0.5, PLATFORM_HEIGHT_M - 0.08, PLATFORM_M * 0.5], Dark),
+                block_part([-PLATFORM_M * 0.5, PLATFORM_HEIGHT_M - 0.08, -PLATFORM_M * 0.5], [PLATFORM_M * 0.5, PLATFORM_HEIGHT_M, PLATFORM_M * 0.5], Frame),
             ],
         }
     }
@@ -1438,7 +1450,7 @@ impl MachineSystem {
             .map(|part| Visual {
                 obb: x.obb(part.min, part.max),
                 material: self.palette.material(part.paint),
-                block: if part.grid { BLOCK_M * x.scale } else { 0.0 },
+                block: if part.grid { (if matches!(p.kind, MachineKind::Platform | MachineKind::Step) { PLATFORM_GRID_M } else { BLOCK_M }) * x.scale } else { 0.0 },
             })
             .collect();
         if p.kind == MachineKind::Rocket {
@@ -1504,7 +1516,7 @@ impl MachineSystem {
                 (function, port)
             }
             MachineKind::Rocket => (Function::Rocket(rocket::layout(x, &hull)), Vec::new()),
-            MachineKind::Block | MachineKind::Container | MachineKind::Compressor | MachineKind::Platform => (Function::Passive, Vec::new()),
+            MachineKind::Container | MachineKind::Compressor | MachineKind::Platform | MachineKind::Step => (Function::Passive, Vec::new()),
         };
         Layout { hull: hull_cells, clear, visuals, function }
     }
@@ -1517,21 +1529,8 @@ impl MachineSystem {
 
     /// Buildings a dragged row makes. A conveyor row turns every belt to run along the row; an
     /// elevator row dragged up or down becomes one elevator that tall, at least
-    /// [`ELEVATOR_MIN_BLOCKS`] blocks. Several rows make a platform, row after row.
+    /// [`ELEVATOR_MIN_BLOCKS`] blocks.
     pub fn line_placements(&self, spec: &LineSpec) -> Vec<Placement> {
-        let rows = spec.rows.clamp(1, MAX_PLATFORM_BLOCKS);
-        if rows > 1 && spec.across != IVec3::ZERO {
-            let s = spec.kind.size_m(spec.height_m).x / self.rates.voxel_m;
-            let count = spec.count.clamp(1, MAX_PLATFORM_BLOCKS);
-            let (step, across) = (spec.step.as_vec3(), spec.across.as_vec3());
-            return (0..rows)
-                .flat_map(|r| (0..count).map(move |i| (r, i)))
-                .map(|(r, i)| {
-                    let at = spec.origin + spec.rotation * ((step * i as f32 + across * r as f32) * s);
-                    Placement::new(spec.kind, at, spec.rotation)
-                })
-                .collect();
-        }
         let count = spec.count.clamp(1, MAX_LINE_BLOCKS);
         let step = spec.step.as_vec3();
         let mut size = spec.kind.size_m(spec.height_m) / self.rates.voxel_m;
@@ -1643,7 +1642,16 @@ impl MachineSystem {
         highest
     }
 
-    /// Find solid natural rock beneath each corner, ignoring loose material and structures.
+    /// A foundation leg rests on solid natural rock or on another foundation, never on loose
+    /// material or other structures.
+    fn supports_leg(&self, world: &World, cell: IVec3, material: MaterialId) -> bool {
+        match self.occupied.get(&cell) {
+            Some(&id) => self.machines.iter().any(|m| m.id == id && m.placement.kind == MachineKind::Platform),
+            None => world.materials().get(material).state == MaterialState::Solid,
+        }
+    }
+
+    /// Find solid natural rock or a lower foundation beneath each corner.
     fn platform_supports(&self, world: &World, p: &Placement) -> Result<[f32; 4], PlaceError> {
         let x = Xform::new(p, self.rates.voxel_m);
         let corner = (PLATFORM_M - 3.0 * PLATFORM_POST_M) * 0.5;
@@ -1651,7 +1659,7 @@ impl MachineSystem {
         for (i, (sx, sz)) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].into_iter().enumerate() {
             let origin = x.to_world(Vec3::new(sx * corner, 0.0, sz * corner));
             let hit = vi_world::raycast_where(world, origin, -(p.rotation * Vec3::Y), f32::MAX,
-                |cell, material| !self.occupied.contains_key(&cell) && world.materials().get(material).state == MaterialState::Solid)
+                |cell, material| self.supports_leg(world, cell, material))
                 .ok_or(PlaceError::NoFoundation)?;
             let mut depth = hit.distance * self.rates.voxel_m;
             // A wide post can meet rock at its side before its centre ray does. Stop at
@@ -1667,7 +1675,7 @@ impl MachineSystem {
                 let y1 = -depth + depth * (slice + 1) as f32 / slices as f32;
                 for cell in obb_cells(&x.obb(Vec3::new(cx - half, y0, cz - half), Vec3::new(cx + half, y1, cz + half))) {
                     let material = world.get(cell);
-                    if material != AIR && !self.occupied.contains_key(&cell) && world.materials().get(material).state == MaterialState::Solid {
+                    if material != AIR && self.supports_leg(world, cell, material) {
                         let top = x.to_local(cell.as_vec3() + Vec3::splat(0.5)).y + voxel_projection;
                         contact = contact.min((-top).max(0.0));
                     }
@@ -1920,8 +1928,7 @@ impl MachineSystem {
     }
 
     fn placement_price(&self, placement: &Placement) -> f64 {
-        let price_kind = if placement.kind == MachineKind::Platform { MachineKind::Block } else { placement.kind };
-        let Some(price) = self.progression.building_price(price_kind) else { return f64::INFINITY };
+        let Some(price) = self.progression.building_price(placement.kind) else { return f64::INFINITY };
         if placement.kind == MachineKind::Elevator { price * column_blocks(placement) as f64 } else { price }
     }
 
@@ -2286,14 +2293,50 @@ impl MachineSystem {
         Some((origin + rotation * face.as_vec3() * (BLOCK_M / self.rates.voxel_m), rotation))
     }
 
-    /// Adjacent foundation slot on an existing foundation's own grid.
-    pub fn snap_platform(&self, cell: IVec3, normal: IVec3) -> Option<(Vec3, Quat)> {
+    /// Where a new foundation goes relative to the foundation under the crosshair: on top of it
+    /// when its inner square is aimed, otherwise in the neighbouring slot beside the aimed edge
+    /// or side face. A stack that does not fit falls back to the neighbour.
+    pub fn platform_aim(&self, world: &World, cell: IVec3, point: Vec3, normal: IVec3) -> Option<PlatformAim> {
         let id = *self.occupied.get(&cell)?;
         let machine = self.machines.iter().find(|m| m.id == id && m.placement.kind == MachineKind::Platform)?;
         let p = machine.placement;
-        let face = dominant_axis(p.rotation.inverse() * normal.as_vec3()).as_vec3();
-        let step = Vec3::new(face.x * PLATFORM_M, face.y * PLATFORM_HEIGHT_M, face.z * PLATFORM_M) / self.rates.voxel_m;
-        Some((p.origin + p.rotation * step, p.rotation))
+        let local = Xform::new(&p, self.rates.voxel_m).to_local(point);
+        let face = dominant_axis(p.rotation.inverse() * normal.as_vec3());
+        let nearest_edge = if local.x.abs() >= local.z.abs() { Vec3::X * local.x.signum() } else { Vec3::Z * local.z.signum() };
+        let inner = PLATFORM_M * 0.5 - PLATFORM_EDGE_M;
+        let on_top = face.y > 0 && local.x.abs() <= inner && local.z.abs() <= inner;
+        let edge = if face.y != 0 { nearest_edge } else { face.as_vec3() };
+        let beside = p.origin + p.rotation * edge * (PLATFORM_M / self.rates.voxel_m);
+        let above = p.origin + p.rotation * Vec3::Y * (PLATFORM_HEIGHT_M / self.rates.voxel_m);
+        let stacked = on_top && self.check(world, &Placement::new(MachineKind::Platform, above, p.rotation)).is_ok();
+        Some(PlatformAim { origin: if stacked { above } else { beside }, rotation: p.rotation, anchor: p.origin, stacked, edge })
+    }
+
+    /// Thin highlight boxes on the aimed foundation's top face: the inner square for stacking and
+    /// a strip along each edge for the neighbours; the zone that `aim` picked is lit.
+    pub fn platform_zones(&self, aim: &PlatformAim) -> Vec<Visual> {
+        let x = Xform::new(&Placement::new(MachineKind::Platform, aim.anchor, aim.rotation), self.rates.voxel_m);
+        let (half, inner) = (PLATFORM_M * 0.5, PLATFORM_M * 0.5 - PLATFORM_EDGE_M);
+        let (y0, y1) = (PLATFORM_HEIGHT_M + 0.01, PLATFORM_HEIGHT_M + 0.04);
+        let zone = |lo: (f32, f32), hi: (f32, f32), lit: bool| Visual {
+            obb: x.obb(Vec3::new(lo.0, y0, lo.1), Vec3::new(hi.0, y1, hi.1)),
+            material: if lit { self.palette.glow } else { self.palette.dark },
+            block: 0.0,
+        };
+        let strip = |dir: Vec3| {
+            let lit = !aim.stacked && aim.edge == dir;
+            if dir.x != 0.0 {
+                let (a, b) = if dir.x > 0.0 { (inner, half) } else { (-half, -inner) };
+                zone((a, -inner), (b, inner), lit)
+            } else {
+                let (a, b) = if dir.z > 0.0 { (inner, half) } else { (-half, -inner) };
+                zone((-inner, a), (inner, b), lit)
+            }
+        };
+        vec![
+            zone((-inner, -inner), (inner, inner), aim.stacked),
+            strip(Vec3::X), strip(-Vec3::X), strip(Vec3::Z), strip(-Vec3::Z),
+        ]
     }
 
     /// Bottom centre and rotation of the aimed building block, including column levels.
@@ -2884,24 +2927,16 @@ impl MachineSystem {
         let x = Xform::new(&placement, self.rates.voxel_m);
         let crater = rocket::Crater::new(x, world);
         rocket::carve_crater(&crater, world);
-        // The deck, its girders, pillars and stairs are ordinary building blocks on the rocket's grid,
-        // so player buildings join that grid; only the player cannot take them down.
-        for at in rocket::pad_blocks(x, &crater) {
-            // NOTE: a block that overlaps an earlier building is simply left out.
-            let _ = self.place_as(world, Placement::new(MachineKind::Block, at, rotation), true);
+        // The deck is a grid of ordinary foundations, so player buildings join that grid; only
+        // the player cannot take them down.
+        for at in rocket::pad_foundations(x) {
+            // NOTE: a foundation that overlaps an earlier building is simply left out.
+            let _ = self.place_as(world, Placement::new(MachineKind::Platform, at, rotation), true);
         }
-        self.place_as(world, Placement::new(MachineKind::Block, x.to_world(rocket::PLANET_PROJECTOR_LOCAL), rotation), true)?;
+        for at in rocket::pad_steps(x) {
+            let _ = self.place_as(world, Placement::new(MachineKind::Step, at, rotation), true);
+        }
         self.place(world, placement)
-    }
-
-    /// Adds the projector to an older launch-site save if its position is still free.
-    pub fn ensure_planet_projector(&mut self, world: &mut World) {
-        let Some((origin, rotation)) = self.rocket_placement() else { return };
-        let at = origin + rotation * rocket::PLANET_PROJECTOR_LOCAL / self.rates.voxel_m;
-        let cell = (at + rotation * Vec3::Y * (BLOCK_M * 0.5 / self.rates.voxel_m)).floor().as_ivec3();
-        if self.describe(world, cell).is_none() {
-            let _ = self.place_as(world, Placement::new(MachineKind::Block, at, rotation), true);
-        }
     }
 
     /// Mass held inside machines (drill buffers, elevator buckets, rockets on the pad), one

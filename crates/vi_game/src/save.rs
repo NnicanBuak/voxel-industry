@@ -26,8 +26,8 @@ use vi_world::World;
 use crate::game::Game;
 use crate::tools::{Tool, ToolInput, Toolbelt};
 
-/// Version 2 appends delivered rewards; version 1 is migrated without losing progress.
-pub const FORMAT_VERSION: u32 = 2;
+/// Version 3 drops the plain block building, which shifts building tags: older saves are refused.
+pub const FORMAT_VERSION: u32 = 3;
 /// Time between automatic saves.
 pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(300);
 /// Saves directory inside the assets folder, beside the user settings.
@@ -430,14 +430,12 @@ pub(crate) fn encode(meta: &SaveMeta, state: &SaveState) -> Result<Vec<u8>> {
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<(SaveMeta, SaveState)> {
     let version: u32 = bincode::deserialize(&bytes).context("reading the version")?;
-    if version != 1 && version != FORMAT_VERSION {
+    if version != FORMAT_VERSION {
         bail!("format version {version}, expected {FORMAT_VERSION}");
     }
     let mut cursor = std::io::Cursor::new(&bytes);
     let (_, mut meta, mut state): (u32, SaveMeta, SaveState) = bincode::deserialize_from(&mut cursor).context("decoding")?;
-    if version >= 2 {
-        state.campaign.parcels = bincode::deserialize_from(&mut cursor).context("decoding delivered rewards")?;
-    }
+    state.campaign.parcels = bincode::deserialize_from(&mut cursor).context("decoding delivered rewards")?;
     if (cursor.position() as usize) < bytes.len() {
         state.campaign.building_levels = bincode::deserialize_from(&mut cursor).context("decoding building levels")?;
     }
@@ -503,7 +501,6 @@ impl Game {
         self.world.import_grains(&state.grains);
         self.world.body_mut().restore_state(&state.body);
         self.machines.restore_state(&mut self.world, state.machines);
-        self.machines.ensure_planet_projector(&mut self.world);
         self.machines.set_campaign(state.campaign.into());
         let progression = self.machines.progression().clone();
         self.tools.sync_campaign(
@@ -680,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn uncollected_rewards_survive_saving_and_v1_saves_still_load() {
+    fn uncollected_rewards_survive_saving_and_old_saves_are_refused() {
         let root = scratch("reward-parcels");
         let mut game = fresh();
         let mut campaign = game.machines.campaign().clone();
@@ -695,15 +692,13 @@ mod tests {
         assert_eq!(loaded.machines.campaign().building_level(MachineKind::Conveyor), 2);
         assert_eq!(loaded.machines.campaign().parcels.len(), 1);
         assert_eq!(loaded.machines.campaign().parcels[0].reward, Reward::Jetpack);
-        // Version 1 used exactly the existing prefix, without a parcel extension.
+        // The building tags changed in version 3, so a version 1 file is refused rather than misread.
         let meta = SaveMeta { version: 1, seed: game.config.seed, radius_voxels: game.config.radius_voxels,
             voxel_m: vi_core::units::WORLD_VOXEL_SIZE_M, ticks: 0, time_s: 0.0 };
         let bytes = bincode::serialize(&(1u32, &meta, &state)).unwrap();
         let legacy = root.join("legacy.bin");
         std::fs::write(&legacy, zstd::encode_all(&bytes[..], 3).unwrap()).unwrap();
-        let (_, restored) = read(&legacy).unwrap();
-        assert!(restored.campaign.parcels.is_empty());
-        assert_eq!(restored.campaign.jetpack, 0);
+        assert!(read(&legacy).is_err());
     }
 
     #[test]
@@ -729,7 +724,7 @@ mod tests {
         }
         game.world.launch_grain(base + IVec3::new(3, 4, 3), sand, Vec3::ZERO);
         let block = surface + (surface - center).normalize() * 120.0 + east * 60.0;
-        game.machines.place(&mut game.world, Placement::new(MachineKind::Block, block, Quat::from_rotation_y(0.4))).unwrap();
+        game.machines.place(&mut game.world, Placement::new(MachineKind::Platform, block, Quat::from_rotation_y(0.4))).unwrap();
         game.tools.backpack.insert(sand, 1234);
         game.machines.credits = 777.5;
         game.player.feet = surface + (surface - center).normalize() * 4.0;

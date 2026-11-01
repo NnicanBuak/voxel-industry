@@ -160,7 +160,7 @@ impl Default for CampaignProgress {
         Self {
             parcels: Vec::new(),
             shovel: 1, hammer: 1, vacuum: 0, drill: 0, backpack: 0, dynamite: 0, jetpack: 0,
-            building_levels: Default::default(), buildings: HashSet::from([MachineKind::Block]), offers: Vec::new(), selected_offers: Vec::new(), quota: 1,
+            building_levels: Default::default(), buildings: HashSet::new(), offers: Vec::new(), selected_offers: Vec::new(), quota: 1,
         }
     }
 }
@@ -397,7 +397,7 @@ mod tests {
     fn the_start_has_shovel_hammer_and_a_block_only() {
         let start = CampaignProgress::default();
         assert_eq!((start.shovel, start.hammer, start.vacuum, start.drill, start.backpack, start.dynamite, start.jetpack), (1, 1, 0, 0, 0, 0, 0));
-        assert_eq!(start.buildings, HashSet::from([MachineKind::Block]));
+        assert!(start.buildings.is_empty());
     }
 
     #[test]
