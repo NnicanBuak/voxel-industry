@@ -2252,7 +2252,6 @@ impl MachineSystem {
             return false;
         }
         if matches!(&self.machines[index].state, State::Storage(items) if items.values().any(|&count| count > 0)) { return false; }
-        if matches!(&self.machines[index].state, State::Drill { buffer, lift, .. } if !buffer.is_empty() || !lift.is_empty()) { return false; }
         if matches!(&self.machines[index].state, State::Compressor { input, output, .. } if !input.is_empty() || !output.is_empty()) { return false; }
         let machine = self.machines.remove(index);
         belt::register(world, &machine.state, false);

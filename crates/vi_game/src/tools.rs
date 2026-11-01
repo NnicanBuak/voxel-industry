@@ -981,6 +981,8 @@ impl Toolbelt {
             self.line_start = None;
             if machines.remove_by_id(world, id) {
                 self.message = Some("Machine removed".into());
+            } else {
+                self.message = Some("Cannot remove: building is fixed or still holds items".into());
             }
             return;
         }
