@@ -195,6 +195,17 @@ fn ground_drill_uses_model_sized_hull_and_output() {
 }
 
 #[test]
+fn working_drill_with_buffered_matter_can_be_removed() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let id = machines.place(&mut world, Placement::new(MachineKind::Drill, origin, Quat::IDENTITY)).unwrap();
+    // Nothing takes the output, so the casing and auger fill with matter.
+    for _ in 0..600 { machines.tick(&mut world); }
+    assert!(machines.remove_by_id(&mut world, id), "a drill holding matter must stay removable");
+}
+
+#[test]
 fn player_construction_limits_terrain_and_preview_matches_the_build() {
     let mut world = small_world(640);
     let mut machines = system(&world);
