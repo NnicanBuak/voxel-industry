@@ -455,7 +455,7 @@ impl Toolbelt {
 
     pub fn tool_bar(&self) -> Vec<Tool> {
         if self.build_menu {
-            MachineKind::ALL.into_iter().filter(|&kind| !matches!(kind, MachineKind::Rocket | MachineKind::Step) && self.campaign.unlocked(kind)).map(Tool::Build).collect()
+            MachineKind::ALL.into_iter().filter(|&kind| kind != MachineKind::Rocket && self.campaign.unlocked(kind)).map(Tool::Build).collect()
         } else {
             self.hand_tools()
         }
@@ -997,6 +997,7 @@ impl Toolbelt {
             PlaceError::Locked => "building is locked: choose its unlock card at the rocket",
             PlaceError::InsufficientCredits => "not enough credits",
             PlaceError::NoFoundation => "no solid rock or foundation beneath the foundation",
+            PlaceError::OnFoundation => "drills stand on the moon's surface, not on a foundation",
         };
         let name = kind.display_name();
         self.message = Some(match (built, refused) {
@@ -2375,13 +2376,13 @@ mod tests {
     }
 
     #[test]
-    fn the_player_starts_with_shovel_hammer_and_one_block_only() {
+    fn the_player_starts_with_shovel_hammer_and_no_buildings() {
         let tools = Toolbelt::new();
         assert_eq!(tools.tool_bar(), vec![Tool::Shovel, Tool::Hammer]);
         let mut tools = tools;
         tools.toggle_build_menu();
-        assert_eq!(tools.tool_bar(), vec![Tool::Build(MachineKind::Platform)]);
-        assert_eq!(tools.tool, Tool::Build(MachineKind::Platform));
+        assert!(tools.tool_bar().is_empty(), "no building is available before an unlock card");
+        assert_eq!(tools.tool, Tool::Empty);
     }
 
     #[test]

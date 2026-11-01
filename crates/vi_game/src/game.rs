@@ -1194,7 +1194,7 @@ impl Game {
             valid: verdict != BuildVerdict::Forbidden,
             warning: verdict == BuildVerdict::Warning,
             kind: match spec.kind {
-                vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Container | vi_machines::MachineKind::Compressor | vi_machines::MachineKind::Step => PreviewKind::Block,
+                vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Container | vi_machines::MachineKind::Compressor => PreviewKind::Block,
                 vi_machines::MachineKind::Platform => PreviewKind::Platform,
                 vi_machines::MachineKind::Conveyor => PreviewKind::Conveyor,
                 vi_machines::MachineKind::Drill => PreviewKind::Drill,

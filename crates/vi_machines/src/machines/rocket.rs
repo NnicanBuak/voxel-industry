@@ -16,7 +16,7 @@ use vi_moon::{Cargo, MassProfile};
 use vi_world::World;
 
 // The rocket and its pad keep their own 0.5 m lattice, independent of the rail cell size.
-use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, LEGACY_BLOCK_M as BLOCK_M, PLATFORM_HEIGHT_M, PLATFORM_M, STEP_M, TICK_HZ};
+use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, LEGACY_BLOCK_M as BLOCK_M, PLATFORM_HEIGHT_M, PLATFORM_M, TICK_HZ};
 use crate::progression::Reward;
 
 /// Half the rocket's footprint, metres: six building blocks across.
@@ -24,9 +24,8 @@ pub const ROCKET_HALF_M: f32 = 3.0 * BLOCK_M;
 /// Height rounded to the nearest model voxel after enlarging the original 4.5 m rocket.
 pub const ROCKET_HEIGHT_M: f32 = 6.8;
 const MODEL_SCALE: Vec3 = Vec3::new(2.0, 1.5, 2.0);
-/// Half the side of the launch site, metres: from the rocket's axis to the outer edge of the
-/// ring of steps around the deck.
-pub const PAD_RADIUS_M: f32 = PLATFORM_M * 0.5 + STEP_M;
+/// Half the side of the launch deck, metres: from the rocket's axis to the deck edge.
+pub const PAD_RADIUS_M: f32 = PLATFORM_M * 0.5;
 /// Position of the planet display's fixed projector in the rocket frame, metres.
 pub const PLANET_PROJECTOR_LOCAL: Vec3 = Vec3::new(2.0, 0.0, 2.0);
 /// Lift-off to touchdown, seconds.
@@ -43,13 +42,12 @@ const EXTRACTION_SPEED_M_S: f32 = 2.5;
 /// Segments and width of the ring marking the collection zone, metres.
 const RING_SEGMENTS: usize = 48;
 const RING_WIDTH_M: f32 = 0.06;
-/// Crater floor depth below the deck, metres: one deck thickness, so the deck and the steps
-/// stand on the floor. The floor is a
+/// Crater floor depth below the deck, metres: the deck's legs stand on it. The floor is a
 /// sphere about the moon's centre, so it is level for gravity everywhere instead of a plane
 /// that would climb the curvature away from the pad.
-const CRATER_DEPTH_M: f32 = PLATFORM_HEIGHT_M;
+const CRATER_DEPTH_M: f32 = 3.0;
 /// Arc radius of the level crater floor, metres; it leaves room around the deck.
-const CRATER_FLOOR_RADIUS_M: f32 = 16.0;
+const CRATER_FLOOR_RADIUS_M: f32 = 10.0;
 /// Rise of the crater wall per metre outward. Gentler than one voxel up per voxel across,
 /// so no exposed wall grain has a free cell diagonally below it and the slope does not slide.
 const CRATER_WALL_SLOPE: f32 = 0.4;
@@ -592,21 +590,9 @@ pub(super) fn layout(x: Xform, hull: &HashSet<IVec3>) -> RocketLayout {
 }
 
 /// Bottom-centre origin (world voxels) of the launch deck: one 10 m foundation under the
-/// rocket with its top plane at the rocket's foot, set into the crater floor.
+/// rocket with its top plane at the rocket's foot. Its legs reach down to the crater floor.
 pub(super) fn pad_foundations(x: Xform) -> Vec<Vec3> {
     vec![x.to_world(Vec3::new(0.0, -PLATFORM_HEIGHT_M, 0.0))]
-}
-
-/// Bottom-centre origins (world voxels) of the ring of 5 m steps around the deck. Their tops
-/// are half the deck's height lower, so the crater floor, the steps and the deck climb in
-/// two equal steps.
-pub(super) fn pad_steps(x: Xform) -> Vec<Vec3> {
-    let ring = [-1.5, -0.5, 0.5, 1.5];
-    ring.iter()
-        .flat_map(|&k| ring.iter().map(move |&i| (i, k)))
-        .filter(|&(i, k): &(f32, f32)| i.abs().max(k.abs()) > 1.0)
-        .map(|(i, k)| x.to_world(Vec3::new(i * STEP_M, -PLATFORM_HEIGHT_M, k * STEP_M)))
-        .collect()
 }
 
 /// White ring on the deck around the collection zone, drawn with the rocket's machine.

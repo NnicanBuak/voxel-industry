@@ -33,9 +33,6 @@ const AUTOLIFT_MAX_PASSES: usize = 64;
 /// Foundation module footprint and deck thickness, metres.
 pub const PLATFORM_M: f32 = 10.0;
 pub const PLATFORM_HEIGHT_M: f32 = 1.0;
-/// Edge and thickness of a launch-deck step, metres.
-const STEP_M: f32 = 5.0;
-const STEP_HEIGHT_M: f32 = 0.5;
 /// Edge of the square texture repeated over a foundation, metres.
 const PLATFORM_GRID_M: f32 = 1.0;
 /// Width of the border of a foundation's top face that aims at the neighbouring slot; the
@@ -140,8 +137,6 @@ pub enum MachineKind {
     Compressor,
     /// A foundation with four independently sized legs.
     Platform,
-    /// Low square step around the launch deck. Built with the world, never by the player.
-    Step,
 }
 
 impl MachineKind {
@@ -150,7 +145,6 @@ impl MachineKind {
         match self {
             Self::Drill => drill_size(DRILL_MODEL_SCALE),
             Self::Platform => Vec3::new(PLATFORM_M, PLATFORM_HEIGHT_M, PLATFORM_M),
-            Self::Step => Vec3::new(STEP_M, STEP_HEIGHT_M, STEP_M),
             Self::Container => Vec3::new(2.0, 2.0, 5.0),
             Self::Compressor => Vec3::new(2.6, 3.4, 3.9),
             Self::Rocket => Vec3::new(2.0 * ROCKET_HALF_M, ROCKET_HEIGHT_M, 2.0 * ROCKET_HALF_M),
@@ -158,9 +152,8 @@ impl MachineKind {
             _ => Vec3::splat(BLOCK_M),
         }
     }
-    pub const ALL: [MachineKind; 8] = [
+    pub const ALL: [MachineKind; 7] = [
         MachineKind::Platform,
-        MachineKind::Step,
         MachineKind::Drill,
         MachineKind::Conveyor,
         MachineKind::Elevator,
@@ -181,7 +174,7 @@ impl MachineKind {
 
     /// Never ticked and never counted against the machine budget.
     pub fn is_passive(self) -> bool {
-        matches!(self, MachineKind::Platform | MachineKind::Step)
+        self == MachineKind::Platform
     }
 
     /// Dragging over the ground lays a rectangle of these instead of a row.
@@ -200,7 +193,6 @@ impl MachineKind {
             MachineKind::Elevator => "Elevator",
             MachineKind::Rocket => "Cargo rocket",
             MachineKind::Platform => "Foundation",
-            MachineKind::Step => "Launch step",
             MachineKind::Container => "Container",
             MachineKind::Compressor => "Compressor",
         }
@@ -908,6 +900,8 @@ pub enum PlaceError {
     Locked,
     InsufficientCredits,
     NoFoundation,
+    /// A drill needs the moon's surface under it, not a foundation.
+    OnFoundation,
 }
 
 /// Per-voxel rates derived from the metric constants and the voxel size.
@@ -979,8 +973,6 @@ fn footprint_half(kind: MachineKind) -> f32 {
         ROCKET_HALF_M
     } else if kind == MachineKind::Platform {
         PLATFORM_M * 0.5
-    } else if kind == MachineKind::Step {
-        STEP_M * 0.5
     } else {
         BLOCK_M * 0.5
     }
@@ -1392,7 +1384,6 @@ impl MachineSystem {
             // Rendered by the GLB model; the separate hull still handles occupancy and collision.
             MachineKind::Compressor => Vec::new(),
             MachineKind::Container => vec![part([-1.0, 0.0, -2.5], [1.0, 2.0, 2.5], Frame)],
-            MachineKind::Step => vec![block_part([-STEP_M * 0.5, 0.0, -STEP_M * 0.5], [STEP_M * 0.5, STEP_HEIGHT_M, STEP_M * 0.5], Frame)],
             // Drawn with a repeating one-metre grid, see `PLATFORM_GRID_M`.
             MachineKind::Platform => vec![
                 block_part([-PLATFORM_M * 0.5, 0.0, -PLATFORM_M * 0.5], [PLATFORM_M * 0.5, PLATFORM_HEIGHT_M - 0.08, PLATFORM_M * 0.5], Dark),
@@ -1450,7 +1441,7 @@ impl MachineSystem {
             .map(|part| Visual {
                 obb: x.obb(part.min, part.max),
                 material: self.palette.material(part.paint),
-                block: if part.grid { (if matches!(p.kind, MachineKind::Platform | MachineKind::Step) { PLATFORM_GRID_M } else { BLOCK_M }) * x.scale } else { 0.0 },
+                block: if part.grid { (if p.kind == MachineKind::Platform { PLATFORM_GRID_M } else { BLOCK_M }) * x.scale } else { 0.0 },
             })
             .collect();
         if p.kind == MachineKind::Rocket {
@@ -1516,7 +1507,7 @@ impl MachineSystem {
                 (function, port)
             }
             MachineKind::Rocket => (Function::Rocket(rocket::layout(x, &hull)), Vec::new()),
-            MachineKind::Container | MachineKind::Compressor | MachineKind::Platform | MachineKind::Step => (Function::Passive, Vec::new()),
+            MachineKind::Container | MachineKind::Compressor | MachineKind::Platform => (Function::Passive, Vec::new()),
         };
         Layout { hull: hull_cells, clear, visuals, function }
     }
@@ -1644,9 +1635,13 @@ impl MachineSystem {
 
     /// A foundation leg rests on solid natural rock or on another foundation, never on loose
     /// material or other structures.
-    fn supports_leg(&self, world: &World, cell: IVec3, material: MaterialId) -> bool {
+    fn supports_leg(&self, world: &World, own: &Placement, cell: IVec3, material: MaterialId) -> bool {
         match self.occupied.get(&cell) {
-            Some(&id) => self.machines.iter().any(|m| m.id == id && m.placement.kind == MachineKind::Platform),
+            // The foundation's own legs and deck never hold it up.
+            Some(&id) => self.machines.iter().any(|m| {
+                m.id == id && m.placement.kind == MachineKind::Platform
+                    && !(m.placement.origin == own.origin && m.placement.rotation == own.rotation)
+            }),
             None => world.materials().get(material).state == MaterialState::Solid,
         }
     }
@@ -1659,7 +1654,7 @@ impl MachineSystem {
         for (i, (sx, sz)) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].into_iter().enumerate() {
             let origin = x.to_world(Vec3::new(sx * corner, 0.0, sz * corner));
             let hit = vi_world::raycast_where(world, origin, -(p.rotation * Vec3::Y), f32::MAX,
-                |cell, material| self.supports_leg(world, cell, material))
+                |cell, material| self.supports_leg(world, p, cell, material))
                 .ok_or(PlaceError::NoFoundation)?;
             let mut depth = hit.distance * self.rates.voxel_m;
             // A wide post can meet rock at its side before its centre ray does. Stop at
@@ -1675,7 +1670,7 @@ impl MachineSystem {
                 let y1 = -depth + depth * (slice + 1) as f32 / slices as f32;
                 for cell in obb_cells(&x.obb(Vec3::new(cx - half, y0, cz - half), Vec3::new(cx + half, y1, cz + half))) {
                     let material = world.get(cell);
-                    if material != AIR && self.supports_leg(world, cell, material) {
+                    if material != AIR && self.supports_leg(world, p, cell, material) {
                         let top = x.to_local(cell.as_vec3() + Vec3::splat(0.5)).y + voxel_projection;
                         contact = contact.min((-top).max(0.0));
                     }
@@ -1884,6 +1879,14 @@ impl MachineSystem {
         let (lo, hi) = Self::column(p);
         let (middle, half) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
         let seam = SEAM_LAYERS * self.rates.voxel_m;
+        if p.kind == MachineKind::Drill {
+            let below = obb_cells(&x.obb(Vec3::new(lo.x, -2.0 * self.rates.voxel_m, lo.z), Vec3::new(hi.x, 0.0, hi.z)));
+            let on_platform = below.iter().chain(hull).filter_map(|c| self.occupied.get(c))
+                .any(|&id| self.machines.iter().any(|m| m.id == id && m.placement.kind == MachineKind::Platform));
+            if on_platform {
+                return Err(PlaceError::OnFoundation);
+            }
+        }
         let mut shared = 0;
         for c in hull {
             if !world.in_bounds(*c) {
@@ -2932,9 +2935,6 @@ impl MachineSystem {
         for at in rocket::pad_foundations(x) {
             // NOTE: a foundation that overlaps an earlier building is simply left out.
             let _ = self.place_as(world, Placement::new(MachineKind::Platform, at, rotation), true);
-        }
-        for at in rocket::pad_steps(x) {
-            let _ = self.place_as(world, Placement::new(MachineKind::Step, at, rotation), true);
         }
         self.place(world, placement)
     }

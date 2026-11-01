@@ -453,7 +453,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     });
     ui.collapsing("Building unlocks", |ui| {
         for kind in vi_machines::MachineKind::ALL {
-            if matches!(kind, vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Step) { continue; }
+            if kind == vi_machines::MachineKind::Rocket { continue; }
             ui.label(format!("{}: {} / IV", kind.display_name(), campaign.building_level(kind)));
         }
     });

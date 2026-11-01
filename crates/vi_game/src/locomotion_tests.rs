@@ -66,35 +66,3 @@ fn pressure_walk_load() {
     assert_eq!(deferred, 0);
     assert_eq!(game.world.debris_stats().lost, 0);
 }
-
-#[test]
-fn the_player_walks_onto_the_launch_deck_from_every_side() {
-    let mut game = Game::new(load_config(1200), load_materials()).unwrap();
-    game.install_launch_site();
-    let center = game.world.center();
-    let height_m = |feet: Vec3| (feet - center).length() * vi_core::units::WORLD_VOXEL_SIZE_M;
-    for _ in 0..60 {
-        game.player.update(&game.world, &PlayerInput::default(), 1.0 / PHYSICS_HZ);
-    }
-    let deck = height_m(game.player.feet);
-    let north = game.spawn.frame.north;
-    let walk = |game: &mut Game, heading: Vec3, seconds: f32| {
-        game.player = Player::new(game.player.feet, heading, game.player.config);
-        let input = PlayerInput { forward: 1.0, ..Default::default() };
-        for _ in 0..(seconds * PHYSICS_HZ) as usize {
-            game.player.update(&game.world, &input, 1.0 / PHYSICS_HZ);
-        }
-    };
-    // The floor, the ring of steps and the deck climb in two half-height steps.
-    let v = vi_core::units::WORLD_VOXEL_SIZE_M;
-    let frame = game.spawn.frame;
-    let rocket = game.spawn.feet + north * (1.5 / v);
-    for side in [north, -north, frame.east, -frame.east] {
-        let start = rocket + side * (13.0 / v) + frame.up * (1.0 / v);
-        game.player = Player::new(start, -side, game.player.config);
-        // Walked in short legs: each one restarts the player at rest against the step ahead.
-        for _ in 0..6 { walk(&mut game, -side, 1.0); }
-        let top = height_m(game.player.feet);
-        assert!((top - deck).abs() < 0.1, "side {side}: {:.2} m below the deck", deck - top);
-    }
-}

@@ -13,6 +13,13 @@ fn system(world: &World) -> MachineSystem {
     MachineSystem::new(world.materials()).unwrap()
 }
 
+/// Opens foundations the way the game does, with a reward card.
+fn unlock_foundation(machines: &mut MachineSystem) {
+    let mut campaign = machines.campaign().clone();
+    campaign.grant(Reward::Building(MachineKind::Platform));
+    machines.set_campaign(campaign);
+}
+
 /// Ground point (top face centre of the highest solid voxel) straight up from the centre.
 fn ground_point(world: &World, offset_xz: IVec3) -> Vec3 {
     let column = world.center().as_ivec3() + offset_xz;
@@ -859,7 +866,7 @@ fn launch_site_stands_in_a_level_crater() {
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
     eprintln!("launch site built in {:.2} s", started.elapsed().as_secs_f32());
     let center = world.center();
-    let floor_r = (origin - center).length() - vox(1.0);
+    let floor_r = (origin - center).length() - vox(3.0);
     // Highest solid radius along a ray from the moon centre, scanning down from above the deck.
     let top = |dir: Vec3| {
         let mut r = floor_r + vox(6.0);
@@ -868,9 +875,9 @@ fn launch_site_stands_in_a_level_crater() {
         }
         r
     };
-    // The floor is level for gravity: the same radius beyond the steps, near the wall, although
-    // the moon curves away from the deck plane by over a metre there.
-    for (angle, arc_m) in [(0.8, 15.0), (2.4, 15.0), (3.9, 15.0), (5.5, 15.0)] {
+    // The floor is level for gravity: the same radius beside the deck and near the wall,
+    // although the moon curves away from the deck plane by over a metre there.
+    for (angle, arc_m) in [(0.8, 8.5), (2.4, 8.5), (3.9, 9.5), (5.5, 9.0)] {
         let t = Vec3::new((angle as f32).cos(), 0.0, (angle as f32).sin());
         let a = vox(arc_m) / floor_r;
         let dir = Vec3::Y * a.cos() + t * a.sin();
@@ -878,18 +885,18 @@ fn launch_site_stands_in_a_level_crater() {
         assert!((r - floor_r).abs() < 1.5, "floor at {arc_m} m, angle {angle}: {:.1} voxels off", r - floor_r);
     }
     // The wall rises outward and meets the original surface.
-    let wall = top((Vec3::Y + Vec3::X * (vox(19.0) / floor_r).tan()).normalize());
-    assert!(wall > floor_r + vox(0.5) && wall < floor_r + vox(2.2), "wall {:.1} m over the floor", (wall - floor_r) * voxel_m());
+    let wall = top((Vec3::Y + Vec3::X * (vox(13.0) / floor_r).tan()).normalize());
+    assert!(wall > floor_r + vox(0.8) && wall < floor_r + vox(1.6), "wall {:.1} m over the floor", (wall - floor_r) * voxel_m());
 }
 
 #[test]
-fn launch_deck_is_one_foundation_with_a_ring_of_steps() {
+fn launch_deck_is_one_foundation_on_legs_down_to_the_crater_floor() {
     let mut world = moon_world(640);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
     let hull = world.materials().require("machine_hull").unwrap();
-    assert_eq!(machines.count() - 1, 1 + 12, "one deck foundation and twelve steps");
+    assert_eq!(machines.count() - 1, 1, "the deck is one foundation");
     // Foundations are never ticked and never take a budgeted machine slot from the rocket.
     machines.tick_budgeted(&mut world, origin, MachineBudget { max_machines: 1, max_ms: f32::INFINITY });
     assert_eq!((machines.stats.processed, machines.stats.deferred), (1, 0));
@@ -899,13 +906,14 @@ fn launch_deck_is_one_foundation_with_a_ring_of_steps() {
         let below = (origin + Vec3::new(vox(x), -vox(0.25), vox(1.0))).floor().as_ivec3();
         assert_eq!(world.get(below), hull, "hole in the deck at {x} m");
     }
-    // The deck and the steps stand on the crater floor: the deck is solid to its edge, a step beside
-    // it is half as tall, and the floor is open beyond the ring.
-    let at = |dx: f32, dy: f32| (origin + Vec3::new(vox(dx), vox(dy), 0.0)).floor().as_ivec3();
-    assert_eq!(world.get(at(4.8, -0.25)), hull, "the deck edge is hollow");
-    assert_eq!(world.get(at(5.5, -0.25)), AIR, "a step is as tall as the deck");
-    assert_eq!(world.get(at(5.5, -0.75)), hull, "hole in the step");
-    assert_eq!(world.get(at(PAD_RADIUS_M + 0.3, -0.75)), AIR, "the steps reach past the ring");
+    // Legs reach from the deck down to the crater floor; beneath the middle the deck is open.
+    for (dx, dz, solid) in [(4.7, 4.7, true), (-4.7, 4.7, true), (0.0, 2.0, false)] {
+        let column = origin + Vec3::new(vox(dx), 0.0, vox(dz));
+        let air = (12..=30)
+            .filter(|&i| world.get((column - Vec3::Y * vox(0.1 * i as f32)).floor().as_ivec3()) == AIR)
+            .count();
+        assert_eq!(air == 0, solid, "column at ({dx}, {dz}) m: {air} air samples under the deck");
+    }
 }
 
 #[test]
@@ -1694,14 +1702,15 @@ fn closed_buildings_cannot_be_built_and_the_first_block_costs_ten() {
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     assert_eq!(machines.credits, 100.0);
-    assert!(machines.building_unlocked(MachineKind::Platform));
-    for kind in [MachineKind::Conveyor, MachineKind::Elevator, MachineKind::Drill] {
+    for kind in [MachineKind::Platform, MachineKind::Conveyor, MachineKind::Elevator, MachineKind::Drill] {
         assert!(!machines.building_unlocked(kind), "{kind:?} should start closed");
         let result = machines.place_paid(&mut world, Placement::new(kind, origin, Quat::IDENTITY));
         assert_eq!(result, Err(PlaceError::Locked), "{kind:?} was built while closed");
     }
     assert_eq!(machines.credits, 100.0, "a refused building must not cost anything");
     assert_eq!(machines.count(), 0);
+    unlock_foundation(&mut machines);
+    assert!(machines.building_unlocked(MachineKind::Platform));
     machines.place_paid(&mut world, Placement::new(MachineKind::Platform, origin, Quat::IDENTITY)).unwrap();
     assert_eq!(machines.credits, 90.0);
 }
@@ -1726,6 +1735,7 @@ fn building_prices_follow_the_config_and_a_line_is_priced_before_it_is_built() {
 fn a_line_stops_when_money_runs_out_and_only_built_blocks_are_paid() {
     let mut world = small_world(640);
     let mut machines = system(&world);
+    unlock_foundation(&mut machines);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let spec = row(MachineKind::Platform, origin, Quat::IDENTITY, IVec3::X, 4);
     assert_eq!(machines.line_cost(&spec), 40.0);
@@ -1749,6 +1759,7 @@ fn a_line_stops_when_money_runs_out_and_only_built_blocks_are_paid() {
 fn demolishing_returns_what_was_paid_and_free_objects_return_nothing() {
     let mut world = small_world(640);
     let mut machines = system(&world);
+    unlock_foundation(&mut machines);
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
     let paid_cell = origin + Vec3::Y * vox(BLOCK_M * 0.5);
     machines.place_paid(&mut world, Placement::new(MachineKind::Platform, origin, Quat::IDENTITY)).unwrap();
@@ -1967,4 +1978,16 @@ fn foundation_aim_stacks_on_the_middle_and_continues_beside_the_border() {
     let side = aim(origin + Vec3::new(vox(-PLATFORM_M * 0.5), vox(0.5), 0.0), IVec3::NEG_X);
     assert!(!side.stacked);
     assert!((side.origin - (origin - Vec3::X * vox(PLATFORM_M))).length() < 1e-3);
+}
+
+#[test]
+fn drills_stand_on_the_moon_and_not_on_a_foundation() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    machines.place(&mut world, Placement::new(MachineKind::Platform, origin, Quat::IDENTITY)).unwrap();
+    let on_deck = origin + Vec3::Y * vox(PLATFORM_HEIGHT_M);
+    assert_eq!(machines.place(&mut world, Placement::new(MachineKind::Drill, on_deck, Quat::IDENTITY)), Err(PlaceError::OnFoundation));
+    let beside = origin + Vec3::X * vox(PLATFORM_M * 2.0);
+    assert!(machines.place(&mut world, Placement::new(MachineKind::Drill, beside, Quat::IDENTITY)).is_ok());
 }
