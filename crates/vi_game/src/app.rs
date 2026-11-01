@@ -169,7 +169,10 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         wheel: 0.0,
         grabbed: false,
         show_debug: false,
-        hardware_monitor: None,
+        hardware_monitor: crate::hardware::HardwareMonitor::start().map_err(|error| {
+            log::warn!("hardware telemetry unavailable: {error}");
+            error
+        }).ok(),
         debug_view,
         graphics_menu_open: false,
         graphics_close_requested: false,
@@ -569,18 +572,6 @@ impl App {
             }
             KeyCode::F3 => {
                 self.show_debug = !self.show_debug;
-                self.hud.hardware = Default::default();
-                self.hardware_monitor = if self.show_debug {
-                    match crate::hardware::HardwareMonitor::start() {
-                        Ok(monitor) => Some(monitor),
-                        Err(error) => {
-                            log::warn!("hardware telemetry unavailable: {error}");
-                            self.hud.hardware.cpu_name = "Unavailable".into();
-                            self.hud.hardware.sampled = true;
-                            None
-                        }
-                    }
-                } else { None };
             }
             KeyCode::F1 => {
                 self.game.graphics.player_model_visible = !self.game.graphics.player_model_visible;
@@ -905,13 +896,13 @@ impl App {
         }
 
         // UI pass.
+        if let Some(sample) = self.hardware_monitor.as_ref().and_then(|monitor| monitor.poll()) {
+            self.hud.hardware = sample;
+        }
         if self.show_debug {
             if self.hud.gpu_name.is_empty() {
                 let info = gfx.gpu.adapter.get_info();
                 self.hud.gpu_name = format!("{} ({:?})", info.name, info.backend);
-            }
-            if let Some(sample) = self.hardware_monitor.as_ref().and_then(|monitor| monitor.poll()) {
-                self.hud.hardware = sample;
             }
         }
         self.hud.cache = gfx.renderer.as_ref().map(VoxelRenderer::cache_stats).unwrap_or_default();

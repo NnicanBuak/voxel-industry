@@ -1,0 +1,23 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-1wfzmdfovq5p0\s-hnqa6vhrz9-1jxw6gb-working`
+
+warning: `vi_core` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-02f9ur4n6po54\s-hnqa6vzy75-090nzdd-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\build_script_build-22mcka2sx44xn\s-hnqa6vhpxu-15h57aw-working`
+
+warning: `vi_moon` (lib) generated 1 warning
+warning: `vi_render` (build script) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-1w45magi07ffm\s-hnqa6wp501-1023kia-working`
+
+warning: `vi_world` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_render-2upmaamoaj77m\s-hnqvqiirb3-1qb3ulr-working`
+
+warning: `vi_render` (lib test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.64s
+     Running unittests src\lib.rs (target\debug\deps\vi_render-a1652cb293704b2e.exe)
+
+running 1 test
+test renderer::tests::wireframe_is_monochrome_and_independent_of_lighting_modes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 3.85s
+

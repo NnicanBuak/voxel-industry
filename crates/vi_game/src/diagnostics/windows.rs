@@ -117,6 +117,7 @@ unsafe extern "system" fn unhandled_exception(exception: *const EXCEPTION_POINTE
                     GetCurrentThreadId()
                 );
             }
+            let _ = writeln!(report, "{}", crate::hardware::crash_memory_report());
             let _ = report.flush();
             let dump_path = path.with_extension("dmp");
             if let Ok(dump) = File::create(&dump_path) {

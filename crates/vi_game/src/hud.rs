@@ -1030,11 +1030,32 @@ pub fn draw(
                     ui.label(format!("CPU: {}", hardware.cpu_name));
                     ui.label(format!("Logical CPUs available: {}", compact_number(hardware.logical_cpus as f64)));
                     ui.label(format!("CPU system load: {}", load(hardware.cpu_system)));
+                    let ram = match hardware.process_memory_bytes {
+                        Some(bytes) => format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
+                        None if !hardware.sampled => "sampling...".into(),
+                        None => "unavailable".into(),
+                    };
+                    ui.label(format!("RAM game usage: {ram}"))
+                        .on_hover_text("Physical RAM currently resident for the game process (working set).");
                     ui.label(format!("CPU game load: {}", load(hardware.cpu_game)))
                         .on_hover_text("Share of total CPU capacity used by all game threads; 100% means all logical CPUs are busy.");
                     ui.label(format!("GPU: {}", hud.gpu_name));
                     ui.label(format!("GPU game load: {}", load(hardware.gpu_game)))
                         .on_hover_text("Utilization of this game's busiest GPU engine (3D, compute or copy). Engines are not added together. Windows counter; unavailable when the driver does not expose it.");
+                    let memory = match hardware.gpu_memory_bytes {
+                        Some(bytes) => format!("{:.2} GiB", bytes as f64 / 1024.0_f64.powi(3)),
+                        None if !hardware.sampled => "sampling...".into(),
+                        None => "unavailable".into(),
+                    };
+                    ui.label(format!("GPU game memory: {memory}"))
+                        .on_hover_text("Dedicated GPU memory attributed to the game across all adapters, as reported by Windows. Unavailable when the counter is not exposed.");
+                    let shared_memory = match hardware.gpu_shared_memory_bytes {
+                        Some(bytes) => format!("{:.2} GiB", bytes as f64 / 1024.0_f64.powi(3)),
+                        None if !hardware.sampled => "sampling...".into(),
+                        None => "unavailable".into(),
+                    };
+                    ui.label(format!("GPU game shared memory: {shared_memory}"))
+                        .on_hover_text("System memory used by the GPU and attributed to the game across all adapters, as reported by Windows.");
                     ui.separator();
                     ui.label(RichText::new("Simulation").strong());
                     ui.label(format!(

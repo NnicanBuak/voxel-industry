@@ -210,10 +210,11 @@ fn install_panic_hook() {
         if let Some(path) = LOG_PATH.get() {
             let thread = std::thread::current();
             let report = format!(
-                "\n=== RUST PANIC | {} | thread={} | time={:?} ===\n{info}\nstack backtrace:\n{}\n",
+                "\n=== RUST PANIC | {} | thread={} | time={:?} ===\n{info}\n{}\nstack backtrace:\n{}\n",
                 build_id(),
                 thread.name().unwrap_or("unnamed"),
                 SystemTime::now(),
+                crate::hardware::crash_memory_report(),
                 Backtrace::force_capture()
             );
             // Do not enter the logger here: the panic may have occurred while it held a lock.
@@ -296,6 +297,10 @@ mod tests {
             report.contains("RUST PANIC | commit=")
                 && report.contains("shader-worker")
                 && report.contains("panic sentinel")
+                && report.contains("memory snapshot (last sample age")
+                && report.contains("GPU dedicated=9.00 MiB")
+                && report.contains("GPU shared=10.00 MiB")
+                && report.contains("RAM working set=8.00 MiB")
                 && report.contains("stack backtrace:")
         );
         std::fs::remove_dir_all(directory).unwrap();
@@ -319,6 +324,7 @@ mod tests {
     fn native_exception_saves_code_and_minidump() {
         let (directory, report) = child_report("native");
         assert!(report.contains("NATIVE EXCEPTION | commit=") && report.contains("0xe0425649"));
+        assert!(report.contains("memory snapshot (last sample age") && report.contains("GPU dedicated=9.00 MiB"));
         let dump = std::fs::read_dir(&directory)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -335,6 +341,7 @@ mod tests {
             return;
         };
         init();
+        crate::hardware::set_test_memory_snapshot();
         match mode.as_str() {
             "error" => log::error!("shader error sentinel X3500"),
             "panic" => {

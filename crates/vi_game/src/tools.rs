@@ -681,6 +681,7 @@ impl Toolbelt {
                 height_m: self.elevator_height_m,
             },
         };
+        let line = machines.line_above_terrain(world, &line);
         Some(BuildPlan { line, grid_aligned: aim.grid_aligned })
     }
 

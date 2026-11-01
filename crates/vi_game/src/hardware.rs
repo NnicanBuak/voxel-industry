@@ -1,6 +1,7 @@
 //! Low-frequency OS telemetry. No counter collection or waiting on the window thread.
 
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -15,6 +16,12 @@ pub struct HardwareStats {
     pub cpu_game: Option<f32>,
     /// Busiest engine used by this process, not whole-device utilization.
     pub gpu_game: Option<f32>,
+    /// Resident physical RAM used by the game process (working set).
+    pub process_memory_bytes: Option<u64>,
+    /// Dedicated GPU memory attributed to this process across adapters.
+    pub gpu_memory_bytes: Option<u64>,
+    /// System memory used by the GPU and attributed to this process.
+    pub gpu_shared_memory_bytes: Option<u64>,
     pub sampled: bool,
 }
 
@@ -28,9 +35,43 @@ impl Default for HardwareStats {
             cpu_system: None,
             cpu_game: None,
             gpu_game: None,
+            process_memory_bytes: None,
+            gpu_memory_bytes: None,
+            gpu_shared_memory_bytes: None,
             sampled: false,
         }
     }
+}
+
+// Zero means unavailable; values are encoded as bytes + 1. Independent atomics allow
+// the crash handler to read the latest sample without taking a potentially poisoned lock.
+static CRASH_RAM: AtomicU64 = AtomicU64::new(0);
+static CRASH_GPU_DEDICATED: AtomicU64 = AtomicU64::new(0);
+static CRASH_GPU_SHARED: AtomicU64 = AtomicU64::new(0);
+static CRASH_SAMPLE_TIME: AtomicU64 = AtomicU64::new(0);
+
+fn store_memory(target: &AtomicU64, value: Option<u64>) {
+    target.store(value.and_then(|n| n.checked_add(1)).unwrap_or(0), Ordering::Relaxed);
+}
+
+pub(crate) fn crash_memory_report() -> String {
+    let value = |counter: &AtomicU64| match counter.load(Ordering::Relaxed).checked_sub(1) {
+        Some(bytes) => format!("{:.2} MiB", bytes as f64 / 1_048_576.0),
+        None => "unavailable".to_owned(),
+    };
+    let timestamp = CRASH_SAMPLE_TIME.load(Ordering::Relaxed);
+    let age = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .ok().and_then(|now| (timestamp != 0).then(|| now.as_secs().saturating_sub(timestamp)))
+        .map_or_else(|| "unavailable".to_owned(), |seconds| format!("{seconds} s"));
+    format!("memory snapshot (last sample age {age}; process, all GPUs): RAM working set={}; GPU dedicated={}; GPU shared={}",
+        value(&CRASH_RAM), value(&CRASH_GPU_DEDICATED), value(&CRASH_GPU_SHARED))
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_memory_snapshot() {
+    store_memory(&CRASH_RAM, Some(8 * 1_048_576));
+    store_memory(&CRASH_GPU_DEDICATED, Some(9 * 1_048_576));
+    store_memory(&CRASH_GPU_SHARED, Some(10 * 1_048_576));
 }
 
 pub struct HardwareMonitor {
@@ -52,11 +93,17 @@ impl HardwareMonitor {
                 let _ = send.try_send(stats.clone());
                 let mut previous = cpu_times();
                 #[cfg(windows)]
-                let mut gpu = windows::GpuCounter::new();
+                let mut gpu = windows::GpuCounter::load();
+                #[cfg(windows)]
+                let mut gpu_memory = windows::GpuCounter::memory();
+                #[cfg(windows)]
+                let mut gpu_shared_memory = windows::GpuCounter::shared_memory();
+                let mut log_after = std::time::Instant::now();
                 while matches!(
                     shutdown.recv_timeout(Duration::from_secs(1)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
+                    stats.process_memory_bytes = process_memory();
                     let current = cpu_times();
                     (stats.cpu_system, stats.cpu_game) = match (previous, current) {
                         (Some(before), Some(after)) => cpu_load(before, after),
@@ -65,7 +112,19 @@ impl HardwareMonitor {
                     previous = current;
                     #[cfg(windows)]
                     {
-                        stats.gpu_game = gpu.as_mut().and_then(windows::GpuCounter::sample);
+                        stats.gpu_game = gpu.as_mut().and_then(windows::GpuCounter::sample_load);
+                        stats.gpu_memory_bytes = gpu_memory.as_mut().and_then(windows::GpuCounter::sample_memory);
+                        stats.gpu_shared_memory_bytes = gpu_shared_memory.as_mut().and_then(windows::GpuCounter::sample_memory);
+                    }
+                    store_memory(&CRASH_RAM, stats.process_memory_bytes);
+                    store_memory(&CRASH_GPU_DEDICATED, stats.gpu_memory_bytes);
+                    store_memory(&CRASH_GPU_SHARED, stats.gpu_shared_memory_bytes);
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |time| time.as_secs());
+                    CRASH_SAMPLE_TIME.store(now, Ordering::Relaxed);
+                    if log_after.elapsed() >= Duration::from_secs(10) {
+                        log::info!("{}", crash_memory_report());
+                        log_after = std::time::Instant::now();
                     }
                     stats.sampled = true;
                     if let Err(mpsc::TrySendError::Disconnected(_)) = send.try_send(stats.clone()) {
@@ -122,6 +181,19 @@ fn cpu_name() -> String {
 fn cpu_times() -> Option<CpuTimes> {
     windows::cpu_times()
 }
+
+#[cfg(windows)]
+fn process_memory() -> Option<u64> { windows::process_memory() }
+
+#[cfg(target_os = "linux")]
+fn process_memory() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status").ok()?.lines()
+        .find_map(|line| line.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse::<u64>().ok())?
+        .checked_mul(1024)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_memory() -> Option<u64> { None }
 
 #[cfg(target_os = "linux")]
 fn cpu_name() -> String {
@@ -185,6 +257,12 @@ fn cpu_times() -> Option<CpuTimes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn process_working_set_is_available() {
+        assert!(process_memory().is_some_and(|bytes| bytes > 0));
+    }
 
     #[test]
     fn cpu_load_uses_deltas_and_normalizes_the_process_to_total_capacity() {

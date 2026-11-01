@@ -1,8 +1,13 @@
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Performance::*;
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 
 use super::{percentage, CpuTimes};
+
+// PDH format flags from pdh.h, absent from windows-sys.
+const PDH_FMT_NOSCALE: u32 = 0x0000_1000;
+const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
 
 fn ticks(time: FILETIME) -> u64 {
     (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
@@ -42,6 +47,15 @@ pub(super) fn cpu_times() -> Option<CpuTimes> {
     })
 }
 
+pub(super) fn process_memory() -> Option<u64> {
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    counters.cb = size;
+    // SAFETY: the pseudo handle is valid and counters points to a correctly sized output.
+    (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } != 0)
+        .then_some(counters.WorkingSetSize as u64)
+}
+
 /// A query belongs only to the telemetry worker. Closing it also releases its counters.
 pub(super) struct GpuCounter {
     query: PDH_HQUERY,
@@ -49,7 +63,19 @@ pub(super) struct GpuCounter {
 }
 
 impl GpuCounter {
-    pub fn new() -> Option<Self> {
+    pub fn load() -> Option<Self> {
+        Self::new(&format!(r"\GPU Engine(pid_{}_*)\Utilization Percentage", std::process::id()))
+    }
+
+    pub fn memory() -> Option<Self> {
+        Self::new(&format!(r"\GPU Process Memory(pid_{}_*)\Dedicated Usage", std::process::id()))
+    }
+
+    pub fn shared_memory() -> Option<Self> {
+        Self::new(&format!(r"\GPU Process Memory(pid_{}_*)\Shared Usage", std::process::id()))
+    }
+
+    fn new(counter_path: &str) -> Option<Self> {
         let mut query = std::ptr::null_mut();
         // SAFETY: a null data source means live counters; query is a writable handle.
         let status = unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) };
@@ -61,13 +87,7 @@ impl GpuCounter {
             query,
             counter: std::ptr::null_mut(),
         };
-        let path: Vec<u16> = format!(
-            r"\GPU Engine(pid_{}_*)\Utilization Percentage",
-            std::process::id()
-        )
-        .encode_utf16()
-        .chain([0])
-        .collect();
+        let path: Vec<u16> = counter_path.encode_utf16().chain([0]).collect();
         // English names work on localized Windows too. The wildcard follows new GPU engines.
         // SAFETY: the UTF-16 path is terminated and the query lives until Drop.
         let status = unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut result.counter) };
@@ -82,7 +102,16 @@ impl GpuCounter {
         Some(result)
     }
 
-    pub fn sample(&mut self) -> Option<f32> {
+    pub fn sample_load(&mut self) -> Option<f32> {
+        busiest_engine(self.sample()?.into_iter())
+    }
+
+    pub fn sample_memory(&mut self) -> Option<u64> {
+        let values = self.sample()?;
+        sum_memory(values.into_iter())
+    }
+
+    fn sample(&mut self) -> Option<Vec<f64>> {
         // SAFETY: the query and counter are owned by this thread and remain open.
         let status = unsafe { PdhCollectQueryData(self.query) };
         if status != 0 {
@@ -93,7 +122,7 @@ impl GpuCounter {
         let status = unsafe {
             PdhGetFormattedCounterArrayW(
                 self.counter,
-                PDH_FMT_DOUBLE,
+                PDH_FMT_DOUBLE | PDH_FMT_NOCAP100 | PDH_FMT_NOSCALE,
                 &mut bytes,
                 &mut count,
                 std::ptr::null_mut(),
@@ -112,7 +141,7 @@ impl GpuCounter {
             let status = unsafe {
                 PdhGetFormattedCounterArrayW(
                     self.counter,
-                    PDH_FMT_DOUBLE,
+                    PDH_FMT_DOUBLE | PDH_FMT_NOCAP100 | PDH_FMT_NOSCALE,
                     &mut bytes,
                     &mut count,
                     items,
@@ -129,13 +158,13 @@ impl GpuCounter {
             // SAFETY: PDH succeeded, count fits the aligned allocation, and the allocation
             // remains alive while the array is read. PDH_FMT_DOUBLE selects doubleValue.
             let values = unsafe { std::slice::from_raw_parts(items, count as usize) };
-            return busiest_engine(values.iter().filter_map(|item| {
+            return Some(values.iter().filter_map(|item| {
                 matches!(
                     item.FmtValue.CStatus,
                     PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
                 )
                 .then(|| unsafe { item.FmtValue.Anonymous.doubleValue })
-            }));
+            }).collect());
         }
         None
     }
@@ -144,6 +173,19 @@ impl GpuCounter {
 fn busiest_engine(values: impl Iterator<Item = f64>) -> Option<f32> {
     // Parallel engines must not be added: their summed percentage can exceed 100%.
     values.filter_map(percentage).reduce(f32::max)
+}
+
+fn sum_memory(values: impl Iterator<Item = f64>) -> Option<u64> {
+    let mut total = 0u64;
+    let mut found = false;
+    for value in values {
+        if !value.is_finite() || value < 0.0 || value >= u64::MAX as f64 {
+            return None;
+        }
+        total = total.checked_add(value as u64)?;
+        found = true;
+    }
+    found.then_some(total)
 }
 
 impl Drop for GpuCounter {
@@ -158,6 +200,14 @@ impl Drop for GpuCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_memory_sums_process_instances_and_preserves_missing_data() {
+        assert_eq!(sum_memory([1024.0, 2048.0].into_iter()), Some(3072));
+        assert_eq!(sum_memory([0.0].into_iter()), Some(0));
+        assert_eq!(sum_memory(std::iter::empty()), None);
+        assert_eq!(sum_memory([f64::NAN].into_iter()), None);
+    }
 
     #[test]
     fn gpu_load_uses_the_busiest_engine_and_preserves_missing_data() {
