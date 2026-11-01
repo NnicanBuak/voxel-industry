@@ -224,7 +224,7 @@ mod input_tests {
     }
 
     #[test]
-    fn compressor_uses_only_its_glb_while_keeping_an_invisible_collision_hull() {
+    fn compressor_uses_only_its_glb_and_an_oriented_collider() {
         let mut game = flying_game();
         let before = game.object_instances().len();
         let placement = vi_machines::Placement::new(vi_machines::MachineKind::Compressor, game.world.center(), glam::Quat::IDENTITY);
@@ -234,9 +234,8 @@ mod input_tests {
         assert_eq!(game.object_instances().len(), before, "compressor adds an object box");
         assert_eq!(game.model_instances().len(), 1, "compressor GLB is missing");
         let inside = (placement.origin + Vec3::Y * vi_core::units::VOXELS_PER_METRE).floor().as_ivec3();
-        let hull = game.materials.require("machine_hull").unwrap();
-        assert_eq!(game.world.get(inside), hull);
-        assert!(game.materials.get(hull).invisible);
+        assert_eq!(game.world.get(inside), vi_core::AIR);
+        assert_eq!(game.machines.model_colliders().count(), 1);
     }
 
     #[test]
@@ -625,7 +624,7 @@ impl Game {
             .map(|phase| tool_model::swing_pose(self.tools.tool, phase)).unwrap_or_default();
         self.hand_swing = self.hand_swing.approach(target, dt);
 
-        self.player.set_building_colliders(self.machines.drill_colliders().map(|bounds| vi_core::shape::OrientedBox {
+        self.player.set_building_colliders(self.machines.model_colliders().map(|bounds| vi_core::shape::OrientedBox {
             center: bounds.center,
             axes: [bounds.rotation * Vec3::X, bounds.rotation * Vec3::Y, bounds.rotation * Vec3::Z],
             half: bounds.half_extents,
@@ -1056,7 +1055,7 @@ impl Game {
         } else {
             raycast(&self.world, camera.position, camera.forward, reach)
         };
-        if let Some(hit) = self.machines.raycast_drill(camera.position, camera.forward, reach) {
+        if let Some(hit) = self.machines.raycast_model(camera.position, camera.forward, reach) {
             if self.target.is_none_or(|terrain| hit.distance < terrain.distance) { self.target = Some(hit); }
         }
     }
@@ -1077,8 +1076,8 @@ impl Game {
             let moving = moving.get_or_insert_with(|| self.world.flights().iter().map(|f| f.destination()).collect());
             !moving.contains(&cell)
         });
-        let drill = self.machines.raycast_drill(camera.position, camera.forward, reach);
-        match (terrain, drill) {
+        let model = self.machines.raycast_model(camera.position, camera.forward, reach);
+        match (terrain, model) {
             (Some(a), Some(b)) => Some(if a.distance <= b.distance { a } else { b }),
             (a, b) => a.or(b),
         }

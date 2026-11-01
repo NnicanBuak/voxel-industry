@@ -180,9 +180,9 @@ fn ground_drill_uses_model_sized_hull_and_output() {
     let hull = world.materials().require("machine_hull").unwrap();
     let inside = origin + rotation * Vec3::new(vox(0.7), vox(2.0), vox(1.1));
     assert_eq!(world.get(inside.floor().as_ivec3()), AIR);
-    assert_eq!(machines.drill_colliders().count(), 1);
+    assert_eq!(machines.model_colliders().count(), 1);
     let eye = bounds.center + rotation * Vec3::Z * vox(5.0);
-    let hit = machines.raycast_drill(eye, rotation * Vec3::NEG_Z, vox(10.0)).unwrap();
+    let hit = machines.raycast_model(eye, rotation * Vec3::NEG_Z, vox(10.0)).unwrap();
     assert_eq!(machines.target_machine(hit.cell).unwrap().0, id);
     let (output, _) = machines.output_block(id).unwrap();
     assert!(output.distance(origin + rotation * Vec3::Z * vox(2.05 + BLOCK_M * 0.5)) < 0.001);
@@ -198,7 +198,7 @@ fn ground_drill_uses_model_sized_hull_and_output() {
     world.set(inside.floor().as_ivec3(), sand);
     assert!(machines.remove_by_id(&mut world, id));
     assert_eq!(world.get(inside.floor().as_ivec3()), sand);
-    assert_eq!(machines.drill_colliders().count(), 0);
+    assert_eq!(machines.model_colliders().count(), 0);
 }
 
 #[test]
@@ -1783,6 +1783,39 @@ fn the_launch_site_gives_no_money_and_cannot_be_removed() {
     let pad_cell = (origin + Vec3::new(vox(3.95), -vox(0.1), 0.0)).floor().as_ivec3();
     assert!(!machines.remove_at(&mut world, pad_cell));
     assert_eq!(machines.credits, 100.0);
+}
+
+#[test]
+fn compressor_model_has_no_voxel_hull_and_old_saves_are_migrated() {
+    let mut world = small_world(128);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let rotation = Quat::from_rotation_y(0.3);
+    let placement = Placement::new(MachineKind::Compressor, origin, rotation);
+    let bounds = machines.bounds(&placement);
+    let id = machines.place(&mut world, placement).unwrap();
+    let inside = bounds.center.floor().as_ivec3();
+    let other = (bounds.center + rotation * Vec3::X * vox(0.5)).floor().as_ivec3();
+    assert_eq!(world.get(inside), AIR);
+    assert_eq!(machines.model_colliders().count(), 1);
+    let hit = machines.raycast_model(bounds.center + rotation * Vec3::Z * vox(5.0), rotation * Vec3::NEG_Z, vox(10.0)).unwrap();
+    assert_eq!(machines.target_machine(hit.cell).unwrap().0, id);
+    assert!(machines.inventory_at(hit.cell).is_some());
+    assert_eq!(machines.place(&mut world, placement), Err(PlaceError::Overlap));
+
+    let saved = machines.save_state();
+    let hull = world.materials().require("machine_hull").unwrap();
+    let sand = world.materials().require("regolith").unwrap();
+    // A partially cleared old hull must migrate even if its centre is already empty.
+    world.set(other, hull);
+    machines.restore_state(&mut world, saved);
+    assert_eq!(world.get(other), AIR);
+    assert_eq!(machines.target_machine(hit.cell).unwrap().0, id);
+    assert!(machines.inventory_at(hit.cell).is_some());
+    world.set(inside, sand);
+    assert!(machines.remove_at(&mut world, hit.cell));
+    assert_eq!(world.get(inside), sand);
+    assert_eq!(machines.model_colliders().count(), 0);
 }
 
 #[test]

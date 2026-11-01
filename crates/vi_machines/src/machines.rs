@@ -1147,12 +1147,14 @@ impl MachineSystem {
             occupied.bricks.insert(brick, owners);
         }
         self.occupied = Arc::new(occupied);
-        // Old saves stored solid terrain voxels for the drill body. Keep ownership for
-        // placement/demolition, but remove that obsolete shadow and collision geometry.
-        for machine in self.machines.iter().filter(|m| m.placement.kind == MachineKind::Drill) {
-            let height = if machine.legacy_drill { LEGACY_BLOCK_M } else { drill_size(machine.drill_scale).y };
-            let center = Xform::new(&machine.placement, self.rates.voxel_m).to_world(Vec3::Y * (height * 0.5));
-            if world.get(center.floor().as_ivec3()) != self.palette.hull { continue; }
+        // Old saves stored voxel collision geometry for these models. Keep ownership for
+        // placement and interaction while removing the obsolete world geometry.
+        for machine in self.machines.iter().filter(|m| matches!(m.placement.kind, MachineKind::Drill | MachineKind::Compressor)) {
+            if machine.placement.kind == MachineKind::Drill {
+                let height = if machine.legacy_drill { LEGACY_BLOCK_M } else { drill_size(machine.drill_scale).y };
+                let center = Xform::new(&machine.placement, self.rates.voxel_m).to_world(Vec3::Y * (height * 0.5));
+                if world.get(center.floor().as_ivec3()) != self.palette.hull { continue; }
+            }
             for &brick in machine.bricks.iter() {
                 for z in 0..8 { for y in 0..8 { for x in 0..8 {
                     let cell = brick * 8 + IVec3::new(x, y, z);
@@ -1241,20 +1243,22 @@ impl MachineSystem {
         })
     }
 
-    /// Ground drill bodies use one oriented collider, independent of terrain voxels.
-    pub fn drill_colliders(&self) -> impl Iterator<Item = Obb> + '_ {
-        self.machines.iter().filter(|m| m.placement.kind == MachineKind::Drill).map(|m| {
-            let size = if m.legacy_drill { Vec3::splat(LEGACY_BLOCK_M) } else { drill_size(m.drill_scale) };
+    /// Modelled machine bodies use oriented colliders, independent of terrain voxels.
+    pub fn model_colliders(&self) -> impl Iterator<Item = Obb> + '_ {
+        self.machines.iter().filter(|m| matches!(m.placement.kind, MachineKind::Drill | MachineKind::Compressor)).map(|m| {
+            let size = if m.placement.kind == MachineKind::Compressor {
+                m.placement.kind.size_m(m.placement.length_m)
+            } else if m.legacy_drill { Vec3::splat(LEGACY_BLOCK_M) } else { drill_size(m.drill_scale) };
             Xform::new(&m.placement, self.rates.voxel_m).obb(
                 Vec3::new(-size.x * 0.5, 0.0, -size.z * 0.5),
                 Vec3::new(size.x * 0.5, size.y, size.z * 0.5))
         })
     }
 
-    pub fn raycast_drill(&self, origin: Vec3, direction: Vec3, reach: f32) -> Option<vi_world::RayHit> {
+    pub fn raycast_model(&self, origin: Vec3, direction: Vec3, reach: f32) -> Option<vi_world::RayHit> {
         let direction = direction.normalize_or_zero();
         if direction == Vec3::ZERO { return None; }
-        self.drill_colliders().filter_map(|bounds| {
+        self.model_colliders().filter_map(|bounds| {
             let inverse = bounds.rotation.inverse();
             let o = inverse * (origin - bounds.center);
             let d = inverse * direction;
@@ -1381,7 +1385,7 @@ impl MachineSystem {
             }
             // The pad and the rocket are drawn by `rocket`; the body moves in flight.
             MachineKind::Rocket => Vec::new(),
-            // Rendered by the GLB model; the separate hull still handles occupancy and collision.
+            // Rendered by the GLB model; occupancy and collision are handled separately.
             MachineKind::Compressor => Vec::new(),
             MachineKind::Container => vec![part([-1.0, 0.0, -2.5], [1.0, 2.0, 2.5], Frame)],
             // Drawn with a repeating one-metre grid, see `PLATFORM_GRID_M`.
@@ -2002,9 +2006,8 @@ impl MachineSystem {
             if self.occupied.contains_key(&c) {
                 continue;
             }
-            // Conservative voxel collisions may cross a rotated block's exact faces. Draw
-            // the bed as oriented geometry instead, keeping those excess cells invisible.
-            world.set(c, if placement.kind == MachineKind::Drill { AIR } else { self.palette.hull });
+            // Modelled bodies retain ownership without writing voxel collision geometry.
+            world.set(c, if matches!(placement.kind, MachineKind::Drill | MachineKind::Compressor) { AIR } else { self.palette.hull });
             Arc::make_mut(&mut self.occupied).insert(c, id);
             bricks.insert(Occupancy::address(c).0);
         }
@@ -2274,7 +2277,7 @@ impl MachineSystem {
                         let p = origin + IVec3::new(x, y, z);
                         if self.occupied.get(&p) == Some(&id) {
                             Arc::make_mut(&mut self.occupied).remove(&p);
-                            if machine.placement.kind != MachineKind::Drill || world.get(p) == self.palette.hull {
+                            if !matches!(machine.placement.kind, MachineKind::Drill | MachineKind::Compressor) || world.get(p) == self.palette.hull {
                                 world.set(p, AIR);
                             }
                         }
