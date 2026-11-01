@@ -454,7 +454,7 @@ current session only.
   hammer I-IV -> hand drill I-IV -> dynamite I-IV, backpack I-IV after the vacuum,
   and jetpack I-IV. Conveyor, elevator and ground drill each have levels I-IV. Machine speed/work
   scales x1/x2/x4/x8.
-  F toggles a camera flashlight in tool mode; it has no upgrade levels.
+  B toggles a camera flashlight; it has no upgrade levels.
 - **Economy:** buildings cost credits (block 10, belt 50, elevator 100 per block of height,
   drill rig 1000); demolishing refunds what was paid.
 - **Meteors:** a separate simulation event system drops small, medium and large meteors at

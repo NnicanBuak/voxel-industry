@@ -1397,9 +1397,7 @@ pub fn draw(
                 Tool::Build(_) => "LMB: build one object".to_string(),
             };
             ui.label(RichText::new(hint).weak());
-            if game.tools.build_menu {
-                ui.label(RichText::new("Hold F for 1 second: remove the targeted object").weak());
-            }
+            ui.label(RichText::new("Hold F for 1 second: remove the targeted object   B: flashlight").weak());
             if let Some(progress) = game.removal_progress() {
                 ui.add(egui::ProgressBar::new(progress).text("Removing"));
             }
