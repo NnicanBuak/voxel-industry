@@ -72,14 +72,32 @@ pub struct TerrainConfig {
     /// Plateau feature size, fraction.
     pub mesa_scale: f32,
     pub craters: Vec<CraterOctave>,
-    /// Chance (0..1) that a boulder scatter cell holds a boulder.
-    pub boulder_density: f32,
-    /// Boulder scatter cell edge along the surface.
-    pub boulder_cell_m: f32,
-    /// Smallest and largest boulder radius.
-    pub boulder_radius_m: (f32, f32),
-    /// Material boulders are made of.
-    pub boulder_material: String,
+    /// Peak height of mountain ranges, fraction of the radius. 0 disables mountains.
+    #[serde(default)]
+    pub mountain_height: f32,
+    /// Size of one mountain massif, fraction of the radius.
+    #[serde(default)]
+    pub mountain_scale: f32,
+    /// Share of the surface covered by mountain ranges, 0..1.
+    #[serde(default)]
+    pub mountain_coverage: f32,
+    /// Steps of slope-driven weathering applied to the mountain relief. 0 keeps the raw noise.
+    #[serde(default)]
+    pub mountain_erosion: u32,
+    /// How much of a mountain's height the rock layers beneath it rise, 0..1.
+    #[serde(default)]
+    pub mountain_uplift: f32,
+    /// Radius of the crater generated exactly at the spawn point, fraction of the moon radius.
+    /// 0 disables it.
+    #[serde(default)]
+    pub spawn_crater_radius: f32,
+    /// Depth of the spawn crater floor below the surrounding ground, metres.
+    #[serde(default)]
+    pub spawn_crater_depth_m: f32,
+    /// Steepest slope (rise over run) loose regolith can cover; it thins out from half of this
+    /// value and leaves bare rock above it. 0 covers every slope.
+    #[serde(default)]
+    pub max_slope: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

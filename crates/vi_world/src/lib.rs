@@ -88,9 +88,6 @@ pub mod test_util {
         let scale = vi_core::units::WORLD_VOXEL_SIZE_M * 6.0;
         cfg.regolith.thickness_m *= scale;
         cfg.regolith.thickness_variation_m *= scale;
-        cfg.terrain.boulder_cell_m *= scale;
-        cfg.terrain.boulder_radius_m.0 *= scale;
-        cfg.terrain.boulder_radius_m.1 *= scale;
         cfg.core.hole_cell_m *= scale;
         cfg
     }

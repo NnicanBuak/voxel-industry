@@ -485,6 +485,19 @@ impl WorldGenPanel {
             changed |= log_slider(ui, "hills size", &mut t.hills_scale, 0.02..=1.0, "Rolling hills feature size, fraction of the radius");
             changed |= slider(ui, "plateau height", &mut t.mesa_height, 0.0..=0.03, "Flat-topped plateaus, fraction of the radius");
             changed |= log_slider(ui, "plateau size", &mut t.mesa_scale, 0.02..=0.5, "Plateau feature size, fraction of the radius");
+            ui.label(RichText::new("Mountains").strong());
+            changed |= slider(ui, "height", &mut t.mountain_height, 0.0..=0.15, "Peak height, fraction of the radius");
+            changed |= log_slider(ui, "size", &mut t.mountain_scale, 0.05..=0.6, "Massif size, fraction of the radius");
+            changed |= slider(ui, "coverage", &mut t.mountain_coverage, 0.0..=1.0, "Share of the surface covered by mountain belts");
+            let mut steps = t.mountain_erosion as f32;
+            if slider(ui, "weathering", &mut steps, 0.0..=200.0, "Steps of slope-driven weathering applied to the mountain noise") {
+                t.mountain_erosion = steps as u32;
+                changed = true;
+            }
+            changed |= slider(ui, "spawn crater size", &mut t.spawn_crater_radius, 0.0..=0.3, "Radius of the crater cut exactly at the spawn point, fraction of the moon radius; 0 = none");
+            changed |= slider(ui, "spawn crater depth, m", &mut t.spawn_crater_depth_m, 0.0..=20.0, "Depth of the spawn crater floor below the surrounding ground");
+            changed |= slider(ui, "layer uplift", &mut t.mountain_uplift, 0.0..=1.0, "How much of a mountain's height the rock layers beneath it rise");
+            changed |= slider(ui, "regolith max slope", &mut t.max_slope, 0.0..=1.5, "Steepest slope (rise/run) regolith covers; it thins from half of this and leaves bare rock above, so loose grains do not slide after generation. 0 = every slope");
             ui.label(RichText::new("Craters, largest first").strong());
             let mut remove = None;
             for (i, octave) in t.craters.iter_mut().enumerate() {
@@ -509,18 +522,6 @@ impl WorldGenPanel {
                 t.craters.push(CraterOctave { cell, depth_ratio: 0.3, probability: 0.5 });
                 changed = true;
             }
-            ui.label(RichText::new("Boulders").strong());
-            changed |= slider(ui, "density", &mut t.boulder_density, 0.0..=1.0, "Chance that a scatter cell holds a boulder");
-            changed |= slider(ui, "cell, m", &mut t.boulder_cell_m, 1.0..=20.0, "Scatter cell edge along the surface");
-            changed |= slider(ui, "smallest, m", &mut t.boulder_radius_m.0, 0.1..=5.0, "Smallest boulder radius");
-            changed |= slider(ui, "largest, m", &mut t.boulder_radius_m.1, 0.1..=5.0, "Largest boulder radius");
-            if t.boulder_radius_m.1 < t.boulder_radius_m.0 {
-                t.boulder_radius_m.1 = t.boulder_radius_m.0;
-            }
-            ui.horizontal(|ui| {
-                ui.label("material");
-                changed |= material_combo(ui, "boulder", &materials, &mut t.boulder_material, false);
-            });
         });
 
         egui::CollapsingHeader::new("Regolith and layers").default_open(false).show(ui, |ui| {
@@ -669,6 +670,23 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+
+    #[test]
+    fn default_moon_starts_on_the_pad_inside_the_spawn_crater() {
+        let materials = vi_world::test_util::load_materials();
+        let config = WorldFiles::new(&assets()).load_defaults().unwrap();
+        let mut game = Game::new(config.clone(), materials).unwrap();
+        game.install_launch_site();
+        let (origin, _) = game.machines.rocket_placement().expect("the launch pad must fit in the crater");
+        let center = game.world.center();
+        let ground = |p: Vec3| game.world.generator().surface_radius(p - center);
+        let pad = (origin - center).length();
+        let floor = ground(game.spawn.feet);
+        let rim = game.world.generator().radius();
+        assert!((pad - floor).abs() < 8.0, "pad at {pad}, crater floor at {floor}");
+        let depth_m = (rim - floor) * vi_core::units::WORLD_VOXEL_SIZE_M;
+        assert!((depth_m - 3.0).abs() < 0.5, "crater floor {depth_m} m below the mean surface");
+    }
     #[test]
     fn generated_moon_replaces_old_save_and_is_selected_on_restart() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
