@@ -19,6 +19,10 @@ const HOLOGRAM_RANGE_M: f32 = 20.0;
 const HOLOGRAM_ORBIT_M: f32 = vi_machines::ROCKET_HALF_M + 0.35;
 const HOLO: (u8, u8, u8) = (90, 230, 255);
 
+/// Fixed inner widths (egui points) of the rocket and machine inventory windows.
+const ROCKET_MENU_WIDTH: f32 = 760.0;
+const MACHINE_MENU_WIDTH: f32 = 620.0;
+
 /// Three significant digits, using familiar English suffixes for large values.
 fn compact_number(value: f64) -> String {
     if !value.is_finite() { return value.to_string(); }
@@ -1333,6 +1337,7 @@ pub fn draw(
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
+                    ui.set_width(ROCKET_MENU_WIDTH);
                     egui::ScrollArea::vertical()
                         .max_height((ctx.screen_rect().height() - 52.0).max(0.0))
                         .show(ui, |ui| rocket_menu(ui, game, &rocket, &materials, &mut hud.transfer_step, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions));
@@ -1344,7 +1349,7 @@ pub fn draw(
         if let Some(inventory) = game.machines.inventory_at(cell) {
             egui::Window::new("Machine inventory").auto_sized().collapsible(false).resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| { egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - 80.0).max(0.0)).show(ui, |ui| machine_menu(ui, game, &inventory, &materials, &mut hud.transfer_step, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions)); });
+                .show(ctx, |ui| { ui.set_width(MACHINE_MENU_WIDTH); egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - 80.0).max(0.0)).show(ui, |ui| machine_menu(ui, game, &inventory, &materials, &mut hud.transfer_step, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions)); });
         } else { actions.close_rocket_menu = true; }
     }
 
@@ -1392,9 +1397,7 @@ pub fn draw(
                 Tool::Build(_) => "LMB: build one object".to_string(),
             };
             ui.label(RichText::new(hint).weak());
-            if game.tools.build_menu {
-                ui.label(RichText::new("Hold F for 1 second: remove the targeted object").weak());
-            }
+            ui.label(RichText::new("Hold F for 1 second: remove the targeted object   B: flashlight").weak());
             if let Some(progress) = game.removal_progress() {
                 ui.add(egui::ProgressBar::new(progress).text("Removing"));
             }
