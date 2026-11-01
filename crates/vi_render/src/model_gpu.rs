@@ -33,6 +33,10 @@ struct Draw {
     primitive: usize,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
+    edges: wgpu::Buffer,
+    edge_count: u32,
+    local_min: Vec3,
+    local_max: Vec3,
     count: u32,
     material: usize,
     uniform: wgpu::Buffer,
@@ -43,10 +47,13 @@ struct Instance {
     asset: std::sync::Arc<ModelAsset>,
     materials: std::sync::Arc<Vec<Option<Material>>>,
     draws: Vec<Draw>,
+    center: Vec3,
+    radius: f32,
 }
 pub(crate) struct ModelRenderer {
     opaque: wgpu::RenderPipeline,
     blended: wgpu::RenderPipeline,
+    wire: wgpu::RenderPipeline,
     material_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
     instances: Vec<Instance>,
@@ -109,7 +116,7 @@ impl ModelRenderer {
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x2,4=>Float32x4,5=>Float32x4];
-        let pipeline = |blend| {
+        let pipeline = |blend, wire| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("glTF PBR"),
                 layout: Some(&layout),
@@ -125,7 +132,7 @@ impl ModelRenderer {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_model"),
+                    entry_point: Some(if wire { "fs_model_wire" } else { "fs_model" }),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::Rgba16Float,
@@ -139,12 +146,13 @@ impl ModelRenderer {
                 }),
                 // Shader culling accounts for mirrored node transforms and double-sided materials.
                 primitive: wgpu::PrimitiveState {
+                    topology: if wire { wgpu::PrimitiveTopology::LineList } else { wgpu::PrimitiveTopology::TriangleList },
                     cull_mode: None,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: !blend,
+                    depth_write_enabled: !blend && !wire,
                     depth_compare: wgpu::CompareFunction::GreaterEqual,
                     stencil: Default::default(),
                     bias: Default::default(),
@@ -155,8 +163,9 @@ impl ModelRenderer {
             })
         };
         Self {
-            opaque: pipeline(false),
-            blended: pipeline(true),
+            opaque: pipeline(false, false),
+            blended: pipeline(true, false),
+            wire: pipeline(true, true),
             material_layout,
             draw_layout,
             instances: Vec::new(),
@@ -221,11 +230,14 @@ impl ModelRenderer {
             let pose = instance
                 .asset
                 .pose(instance.animation, instance.time, instance.looping);
+            let mut bounds_min = Vec3::splat(f32::INFINITY);
+            let mut bounds_max = Vec3::splat(f32::NEG_INFINITY);
             for draw in &mut gpu.draws {
                 let node = &gpu.asset.nodes[draw.node];
                 let p = &gpu.asset.meshes[node.mesh.unwrap()][draw.primitive];
                 let world = instance.transform * pose[draw.node];
-                draw.center = world.transform_point3(Vec3::ZERO);
+                let mut local_min = draw.local_min;
+                let mut local_max = draw.local_max;
                 if let Some(skin) = node
                     .skin
                     .filter(|_| pose[draw.node].determinant().abs() > 1e-12)
@@ -266,8 +278,17 @@ impl ModelRenderer {
                             .extend(tangent.w)
                             .to_array();
                     }
+                    (local_min, local_max) = vertex_bounds(&vertices);
                     queue.write_buffer(&draw.vertices, 0, bytemuck::cast_slice(&vertices));
                 }
+                let center = world.transform_point3((local_min + local_max) * 0.5);
+                let half = (local_max - local_min) * 0.5;
+                let world_half = world.x_axis.truncate().abs() * half.x
+                    + world.y_axis.truncate().abs() * half.y
+                    + world.z_axis.truncate().abs() * half.z;
+                draw.center = center;
+                bounds_min = bounds_min.min(center - world_half);
+                bounds_max = bounds_max.max(center + world_half);
                 // Zero-scale animation keys are valid; hide degenerate geometry without NaNs.
                 let normal = if world.determinant().abs() > 1e-12 {
                     world.inverse().transpose()
@@ -283,6 +304,8 @@ impl ModelRenderer {
                     }),
                 );
             }
+            gpu.center = (bounds_min + bounds_max) * 0.5;
+            gpu.radius = (bounds_max - bounds_min).length() * 0.5;
         }
         Ok(())
     }
@@ -346,7 +369,19 @@ impl ModelRenderer {
                             resource: uniform.as_entire_binding(),
                         }],
                     });
+                    let edge_indices: Vec<u32> = p.indices.chunks_exact(3)
+                        .flat_map(|t| [t[0], t[1], t[1], t[2], t[2], t[0]]).collect();
+                    let edges = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("glTF triangle edges"),
+                        contents: bytemuck::cast_slice(&edge_indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+                    let (local_min, local_max) = vertex_bounds(&p.vertices);
                     draws.push(Draw {
+                        edges,
+                        edge_count: edge_indices.len() as u32,
+                        local_min,
+                        local_max,
                         node: i,
                         primitive: j,
                         vertices,
@@ -364,6 +399,8 @@ impl ModelRenderer {
             asset: asset.clone(),
             materials,
             draws,
+            center: Vec3::ZERO,
+            radius: 0.0,
         })
     }
 
@@ -559,15 +596,16 @@ impl ModelRenderer {
         })
     }
 
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3) {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool) {
         let mut blended = Vec::new();
         for i in &self.instances {
+            if !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) { continue; }
             for d in &i.draws {
                 let m = i.materials[d.material].as_ref().expect("visible material uploaded");
                 if m.blend {
                     blended.push((d, m));
                 } else {
-                    self.draw_one(pass, d, m);
+                    self.draw_one(pass, d, m, wire);
                 }
             }
         }
@@ -577,16 +615,16 @@ impl ModelRenderer {
                 .total_cmp(&a.center.distance_squared(camera))
         });
         for (d, m) in blended {
-            self.draw_one(pass, d, m);
+            self.draw_one(pass, d, m, wire);
         }
     }
-    fn draw_one(&self, pass: &mut wgpu::RenderPass<'_>, d: &Draw, m: &Material) {
-        pass.set_pipeline(if m.blend { &self.blended } else { &self.opaque });
+    fn draw_one(&self, pass: &mut wgpu::RenderPass<'_>, d: &Draw, m: &Material, wire: bool) {
+        pass.set_pipeline(if wire { &self.wire } else if m.blend { &self.blended } else { &self.opaque });
         pass.set_bind_group(1, &m.group, &[]);
         pass.set_bind_group(2, &d.group, &[]);
         pass.set_vertex_buffer(0, d.vertices.slice(..));
-        pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..d.count, 0, 0..1);
+        pass.set_index_buffer(if wire { d.edges.slice(..) } else { d.indices.slice(..) }, wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..if wire { d.edge_count } else { d.count }, 0, 0..1);
     }
 }
 
@@ -646,4 +684,11 @@ fn rgba8(image: &gltf::image::Data) -> Result<(u32, u32, Vec<u8>)> {
         rgba.extend_from_slice(&c);
     }
     Ok((image.width, image.height, rgba))
+}
+
+fn vertex_bounds(vertices: &[Vertex]) -> (Vec3, Vec3) {
+    vertices.iter().fold((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)), |(min, max), v| {
+        let p = Vec3::from_array(v.position);
+        (min.min(p), max.max(p))
+    })
 }

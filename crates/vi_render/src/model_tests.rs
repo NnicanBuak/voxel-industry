@@ -111,6 +111,23 @@ fn gltf_pbr_gpu_regression() {
             .any(|p| p[0] > p[2].saturating_add(20)),
         "red texture texels missing"
     );
+    let draw_radius = renderer.object_draw_radius;
+    renderer.object_draw_radius = 0.0;
+    assert_eq!(draw(&mut renderer, &mut world), baseline, "distant glTF must be culled");
+    renderer.object_draw_radius = draw_radius;
+    assert_eq!(draw(&mut renderer, &mut world), start, "changing radius must restore PBR");
+
+    renderer.wireframe = true;
+    renderer.raster_near = 0.0;
+    renderer.object_draw_radius = 0.0;
+    let empty_wire = draw(&mut renderer, &mut world);
+    renderer.object_draw_radius = draw_radius;
+    let model_wire = draw(&mut renderer, &mut world);
+    assert!(difference(&model_wire, &empty_wire) > 100, "glTF triangle edges missing in wireframe");
+    assert!(model_wire.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]), "wireframe must be monochrome");
+    renderer.wireframe = false;
+    assert_eq!(draw(&mut renderer, &mut world), start, "wireframe must preserve PBR state");
+
     instance.time = 0.5;
     renderer
         .set_models(&gpu.device, &gpu.queue, &[instance.clone()])

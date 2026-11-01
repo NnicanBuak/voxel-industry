@@ -432,6 +432,7 @@ fn visible_objects(
     objects: &[ObjectInstance],
     position: Vec3,
     view_proj: Mat4,
+    draw_radius: f32,
 ) -> (Vec<ObjectInstance>, u32) {
     let rows = view_proj.transpose();
     // Infinite reversed-Z projection has no finite far plane.
@@ -449,6 +450,7 @@ fn visible_objects(
         let center = Vec3::from_array(object.center) - position;
         let half = Vec3::from_array(object.half_extents);
         let radius = half.length();
+        if !within_object_radius(center, radius, draw_radius) { continue; }
         if planes
             .iter()
             .any(|p| p.dot(center.extend(1.0)) < -radius - NEAR)
@@ -476,6 +478,11 @@ fn visible_objects(
     let mut visible: Vec<_> = outside.into_iter().map(|(_, object)| object).collect();
     visible.extend(inside);
     (visible, count)
+}
+
+/// Cull whole bounds, rather than individual faces or a screen-space pixel threshold.
+pub(crate) fn within_object_radius(relative_center: Vec3, bounds_radius: f32, draw_radius: f32) -> bool {
+    relative_center.length_squared() <= (draw_radius.max(0.0) + bounds_radius).powi(2)
 }
 
 /// GPU time spent in each pass of the last measured frame, milliseconds.
@@ -732,9 +739,11 @@ pub struct VoxelRenderer {
     vortices: Option<crate::vortex::VortexRenderer>,
     vortex_inputs: Vec<crate::VacuumVortex>,
     vortex_settings: crate::VortexSettings,
+    /// Maximum distance to object bounds, in world voxels.
+    pub object_draw_radius: f32,
     pub model_pbr: crate::ModelPbrSettings,
     objects_dirty: bool,
-    object_view: Option<[f32; 19]>,
+    object_view: Option<[f32; 20]>,
     feedback_frame: u32,
     targets: Option<Targets>,
     timer: Option<GpuTimer>,
@@ -1295,6 +1304,7 @@ impl VoxelRenderer {
             vortex_inputs: Vec::new(),
             vortex_settings: Default::default(),
             model_pbr: Default::default(),
+            object_draw_radius: 64.0 * vi_core::units::VOXELS_PER_METRE,
             objects_dirty: true,
             object_view: None,
             feedback_frame: 0,
@@ -2156,17 +2166,18 @@ impl VoxelRenderer {
         position: Vec3,
         view_proj: Mat4,
     ) {
-        let mut key = [0.0; 19];
+        let mut key = [0.0; 20];
         key[..16].copy_from_slice(&view_proj.to_cols_array());
-        key[16..].copy_from_slice(&position.to_array());
+        key[16..19].copy_from_slice(&position.to_array());
+        key[19] = self.object_draw_radius;
         if !self.objects_dirty && self.object_view == Some(key) {
             return;
         }
         let ordinary: Vec<_> = self.objects.iter().copied().filter(|o| o.block >= 0.0).collect();
         let markers: Vec<_> = self.objects.iter().copied().filter(|o| o.block < 0.0).collect();
-        let (mut visible, outside) = visible_objects(&ordinary, position, view_proj);
+        let (mut visible, outside) = visible_objects(&ordinary, position, view_proj, self.object_draw_radius);
         self.instance_count = visible.len() as u32;
-        let (marker_visible, _) = visible_objects(&markers, position, view_proj);
+        let (marker_visible, _) = visible_objects(&markers, position, view_proj, self.object_draw_radius);
         self.marker_count = marker_visible.len() as u32;
         visible.extend(marker_visible);
         let needed = std::mem::size_of_val(visible.as_slice()) as u64;
@@ -2481,6 +2492,9 @@ impl VoxelRenderer {
                     pass.draw(0..36, self.outside_count..self.instance_count);
                 }
             }
+            if let Some(models) = &self.models {
+                models.draw(&mut pass, camera.position, self.object_draw_radius, true);
+            }
         } else {
         if raster {
             // Its depth only orders faces; the world pass clears it again.
@@ -2756,7 +2770,7 @@ impl VoxelRenderer {
             if let Some(models) = &self.models {
                 let mut pass = scene_pass(encoder, targets, None, "glTF PBR models", false, 1);
                 pass.set_bind_group(0, &self.bind_group, &[]);
-                models.draw(&mut pass, camera.position);
+                models.draw(&mut pass, camera.position, self.object_draw_radius, false);
             }
         }
         if self.world_visible && !self.ray_cost && self.dust && !self.dust_puffs.is_empty() {
@@ -3382,6 +3396,13 @@ mod tests {
         assert!(smooth_wire.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
         assert!(smooth_wire.chunks_exact(4).filter(|p| p[0] > 180).count() > 100,
             "Off must retain wireframe for separate scene objects");
+        let draw_radius = renderer.object_draw_radius;
+        renderer.object_draw_radius = 0.0;
+        let culled_wire = draw(&mut renderer, &mut world);
+        assert_eq!(renderer.instance_count, 0, "changing radius must invalidate the stationary object view");
+        assert_ne!(culled_wire, smooth_wire, "distant building edges must disappear");
+        renderer.object_draw_radius = draw_radius;
+        assert_eq!(draw(&mut renderer, &mut world), smooth_wire, "increasing radius must restore buildings");
         renderer.wireframe = false;
         renderer.progressive = 1;
         let normal = draw(&mut renderer, &mut world);
@@ -4153,6 +4174,20 @@ mod tests {
     }
 
     #[test]
+    fn object_draw_radius_culls_distant_bounds_and_keeps_intersections() {
+        let projection = Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1.0, NEAR);
+        let objects = [
+            box_at(Vec3::new(0.0, 0.0, -8.0), Vec3::ONE),
+            box_at(Vec3::new(0.0, 0.0, -11.0), Vec3::ONE),
+            box_at(Vec3::new(0.0, 0.0, -14.0), Vec3::ONE),
+        ];
+        let (visible, _) = visible_objects(&objects, Vec3::ZERO, projection, 10.0);
+        assert_eq!(visible.len(), 2, "keep bounds intersecting the draw radius");
+        let (visible, _) = visible_objects(&objects, Vec3::ZERO, projection, 5.0);
+        assert!(visible.is_empty(), "radius changes must cull without moving the camera");
+    }
+
+    #[test]
     fn object_culling_keeps_intersections_and_skips_camera_inside() {
         let projection = Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1.0, NEAR);
         let objects = [
@@ -4162,7 +4197,7 @@ mod tests {
             box_at(Vec3::new(6.0, 0.0, -5.0), Vec3::splat(2.0)),
             box_at(Vec3::ZERO, Vec3::ONE),
         ];
-        let (visible, outside) = visible_objects(&objects, Vec3::ZERO, projection);
+        let (visible, outside) = visible_objects(&objects, Vec3::ZERO, projection, f32::INFINITY);
         assert_eq!(outside, 2, "keep the box crossing the side plane");
         assert_eq!(visible.len(), 2);
         assert_eq!(visible[0].center, objects[0].center, "nearer boxes first");
@@ -4175,10 +4210,10 @@ mod tests {
         let projection = Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1.0, NEAR);
         let mut enclosing = box_at(Vec3::ZERO, Vec3::new(2.0, 1.0, 0.5));
         enclosing.rotation = Quat::from_rotation_y(0.7).to_array();
-        let (visible, _) = visible_objects(&[enclosing], Vec3::new(0.1, 0.0, 0.0), projection);
+        let (visible, _) = visible_objects(&[enclosing], Vec3::new(0.1, 0.0, 0.0), projection, f32::INFINITY);
         assert!(visible.is_empty());
         let near = box_at(Vec3::new(0.0, 0.0, -1.0 - NEAR * 0.5), Vec3::ONE);
-        let (visible, outside) = visible_objects(&[near], Vec3::ZERO, projection);
+        let (visible, outside) = visible_objects(&[near], Vec3::ZERO, projection, f32::INFINITY);
         assert_eq!(visible.len(), 1, "an outside camera must still see the box");
         assert_eq!(outside, 0, "near-plane intersection uses the full-box fallback");
     }
@@ -4189,7 +4224,7 @@ mod tests {
         let mut object = box_at(position + Vec3::new(0.0, 0.0, -10.0), Vec3::splat(0.5));
         object.rotation = Quat::from_rotation_y(90f32.to_radians()).to_array();
         let projection = Mat4::perspective_infinite_reverse_rh(90f32.to_radians(), 1.0, NEAR);
-        let (visible, outside) = visible_objects(&[object], position, projection);
+        let (visible, outside) = visible_objects(&[object], position, projection, f32::INFINITY);
         assert_eq!(outside, 1);
         assert_eq!(visible[0].material & 255, 7);
         assert_eq!(

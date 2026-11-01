@@ -333,6 +333,7 @@ impl Gfx {
             renderer.progressive = game.graphics.progressive;
             renderer.gi = game.graphics.gi;
             renderer.raster_near = game.graphics.raster_near as f32;
+            renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.greedy_meshing = game.graphics.greedy_meshing;
             renderer.dust = game.graphics.dust;
             renderer.fog_density = game.graphics.fog_density;
@@ -648,6 +649,7 @@ impl App {
                 renderer.progressive = graphics.progressive;
                 renderer.gi = graphics.gi;
                 renderer.raster_near = graphics.raster_near as f32;
+                renderer.object_draw_radius = graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
                 renderer.greedy_meshing = graphics.greedy_meshing;
                 renderer.dust = graphics.dust;
                 renderer.fog_density = graphics.fog_density;
@@ -867,6 +869,7 @@ impl App {
             renderer.shadows = self.game.graphics.shadows;
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
             renderer.raster_near = self.game.graphics.raster_near as f32;
+            renderer.object_draw_radius = self.game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.greedy_meshing = self.game.graphics.greedy_meshing;
             renderer.dust = self.game.graphics.dust;
             renderer.fog_density = self.game.graphics.fog_density;

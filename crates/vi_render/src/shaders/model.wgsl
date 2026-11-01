@@ -115,3 +115,8 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
     let ambient = base.rgb * (1.0-metallic) * material.lighting.x * mix(1.0,occlusion,material.factors.w);
     return vec4f((direct + ambient + emission)*material.lighting.y, alpha);
 }
+
+// Edges use the same posed vertices as PBR, including skinning and node animation.
+@fragment fn fs_model_wire() -> @location(0) vec4f {
+    return vec4f(1.0);
+}

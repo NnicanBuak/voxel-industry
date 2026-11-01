@@ -1,0 +1,41 @@
+   Compiling vi_core v0.1.2 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_core)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_core-024oppeobztvz\s-hnqchd83n1-15ap4st-working`
+
+   Compiling vi_moon v0.1.2 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_moon)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_moon-2rql3ktmgcrwz\s-hnqchdfhi2-1hljbzx-working`
+
+   Compiling vi_world v0.1.2 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_world)
+warning: `vi_moon` (lib) generated 1 warning
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_world-1hhifx6nodvyp\s-hnqchdiqva-0avr103-working`
+
+warning: `vi_core` (lib) generated 1 warning
+   Compiling vi_sim v0.1.2 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_sim)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_sim-05niphzetqocd\s-hnqchdui3y-11f74vc-working`
+
+warning: `vi_sim` (lib) generated 1 warning
+warning: `vi_world` (lib) generated 1 warning
+   Compiling vi_machines v0.1.2 (C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\crates\vi_machines)
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\C:\Users\Nnican\Desktop\vibe-projects\voxel-industry\target\debug\incremental\vi_machines-2u0lsrqerwelx\s-hnqchele6y-0f3g6xr-working`
+
+warning: `vi_machines` (lib test) generated 1 warning
+    Finished `test` profile [optimized + debuginfo] target(s) in 10.66s
+     Running unittests src\lib.rs (target\debug\deps\vi_machines-aa68a65cca9c467b.exe)
+
+running 1 test
+test tests::rotated_building_is_one_block_with_an_invisible_hull ... FAILED
+
+failures:
+
+---- tests::rotated_building_is_one_block_with_an_invisible_hull stdout ----
+
+thread 'tests::rotated_building_is_one_block_with_an_invisible_hull' panicked at crates\vi_machines\src\tests.rs:153:5:
+assertion failed: visuals.len() >= 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::rotated_building_is_one_block_with_an_invisible_hull
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 82 filtered out; finished in 0.06s
+
+error: test failed, to rerun pass `-p vi_machines --lib`

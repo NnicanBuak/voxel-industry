@@ -32,6 +32,8 @@ pub struct GraphicsSettings {
     /// Rasterize primary hits within this many world voxels, 0 = trace every pixel.
     /// Used by Standard and Cached Progressive rendering.
     pub raster_near: u32,
+    /// Radius for separate scene objects, in metres.
+    pub object_draw_radius_m: u32,
     /// Experimental greedy meshing of coplanar near-raster faces.
     pub greedy_meshing: bool,
     /// Light dust accompanying moving voxels.
@@ -60,6 +62,7 @@ impl Default for GraphicsSettings {
             shadows: ShadowMode::Hard,
             ray_cost: false,
             raster_near: 0,
+            object_draw_radius_m: 64,
             greedy_meshing: false,
             dust: true,
             fog_density: 0.020,
@@ -245,6 +248,10 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                                     ui.selectable_value(&mut settings.shadows, mode, shadow_name(mode));
                                 }
                             });
+                        ui.end_row();
+
+                        ui.label("Object draw radius").on_hover_text("Hides building blocks and glTF models beyond this distance from their bounds.");
+                        ui.add(egui::Slider::new(&mut settings.object_draw_radius_m, 16..=256).suffix(" m"));
                         ui.end_row();
 
                         ui.label("Near rasterization").on_hover_text(
