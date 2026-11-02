@@ -43,6 +43,7 @@ impl ModelPart {
             animation: self.animation,
             time,
             looping: self.animation.is_some(),
+            shadow_only: false,
         }
     }
 }

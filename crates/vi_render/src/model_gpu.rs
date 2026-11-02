@@ -120,6 +120,8 @@ struct Instance {
     center: Vec3,
     radius: f32,
     state: Option<InstanceState>,
+    /// Skipped by `draw`; `draw_shadows` still renders it.
+    shadow_only: bool,
 }
 pub(crate) struct ModelRenderer {
     opaque: wgpu::RenderPipeline,
@@ -340,6 +342,7 @@ impl ModelRenderer {
             self.instances = uploaded;
         }
         for (gpu, instance) in self.instances.iter_mut().zip(instances) {
+            gpu.shadow_only = instance.shadow_only;
             let state = InstanceState::new(instance);
             if gpu.state == Some(state) {
                 continue;
@@ -521,6 +524,7 @@ impl ModelRenderer {
             center: Vec3::ZERO,
             radius: 0.0,
             state: None,
+            shadow_only: false,
         })
     }
 
@@ -804,7 +808,7 @@ impl ModelRenderer {
         let mut blended = Vec::new();
         let mut stats = ModelDrawStats::default();
         let mut bound = Bound::default();
-        for i in &self.instances {
+        for i in self.instances.iter().filter(|i| !i.shadow_only) {
             if !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
                 stats.culled += 1;
                 continue;
@@ -936,6 +940,7 @@ mod tests {
             animation: None,
             time: 0.0,
             looping: false,
+            shadow_only: false,
         }
     }
 

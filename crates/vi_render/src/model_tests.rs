@@ -87,6 +87,7 @@ fn gltf_pbr_gpu_regression() {
         animation: Some(0),
         time: 0.0,
         looping: false,
+        shadow_only: false,
     };
     renderer
         .set_models(&gpu.device, &gpu.queue, &[instance.clone()])

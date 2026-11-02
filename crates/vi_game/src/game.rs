@@ -4,6 +4,7 @@ use std::time::Instant;
 use anyhow::Result;
 use glam::{Vec2, Vec3};
 use vi_core::config::WorldConfig;
+use vi_core::units::VOXELS_PER_METRE as VPM;
 use vi_core::{FootPressure, MaterialRegistry};
 use vi_machines::{basis_rotation, MachineBudget, MachineSystem};
 use vi_physics::{Jetpack, Player, PlayerConfig, PlayerInput};
@@ -45,6 +46,14 @@ const SIM_TIMING_LOG_CAP: usize = 64;
 const MAX_PHYSICS_STEPS_PER_FRAME: u32 = 6;
 const COMET_DELAY_S: f32 = 10.0;
 const COMET_GRAVITY_FRACTION: f32 = 0.10;
+/// Third-person camera: behind the eyes and to the right of the head, metres. The crosshair
+/// stays on the aim ray, which is shifted sideways with the camera and keeps its direction.
+const THIRD_PERSON_BACK_M: f32 = 3.0;
+const THIRD_PERSON_SIDE_M: f32 = 0.5;
+/// Gap kept between the third-person camera and terrain, metres.
+const THIRD_PERSON_CLEARANCE_M: f32 = 0.2;
+/// Closer than this the camera is inside the head and the body is left undrawn, metres.
+const THIRD_PERSON_MIN_BACK_M: f32 = 0.8;
 
 #[cfg(test)]
 #[path = "locomotion_tests.rs"]
@@ -184,6 +193,30 @@ mod input_tests {
         game.weak_gravity_s = 7.5;
         game.camera_override = Some(camera);
         assert_eq!(game.render_camera().position, camera.position);
+    }
+
+    #[test]
+    fn third_person_pulls_the_view_back_and_keeps_the_aim_ray_parallel() {
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        let eye = game.camera();
+        let body = |game: &Game| game.model_instances().into_iter().find(|m| m.animation.is_some() && m.looping).unwrap();
+        // First person: the body only casts its shadow.
+        assert!(body(&game).shadow_only);
+        assert_eq!(game.view_camera().position, eye.position);
+        game.toggle_third_person();
+        let aim = game.camera();
+        let view = game.view_camera();
+        assert_eq!(aim.forward, eye.forward);
+        assert_eq!(view.forward, eye.forward);
+        // The aim origin moves sideways only; the view sits behind it along the same direction.
+        assert!((aim.position - eye.position).dot(eye.forward).abs() < 1e-3);
+        assert!(((aim.position - view.position).normalize() - eye.forward).length() < 1e-3);
+        assert!(aim.position.distance(view.position) <= THIRD_PERSON_BACK_M * VPM + 1e-3);
+        assert!(!body(&game).shadow_only || aim.position.distance(view.position) < THIRD_PERSON_MIN_BACK_M * VPM);
+        // Scripted cameras never use the rig.
+        game.camera_override = Some(eye);
+        assert_eq!(game.view_camera().position, eye.position);
+        assert!(body(&game).shadow_only);
     }
 
     #[test]
@@ -398,6 +431,8 @@ pub struct Game {
     pub sim_budget: Option<SimBudget>,
     pub machines: MachineSystem,
     pub player: Player,
+    /// F5 view: the camera floats behind the player and their body is drawn.
+    pub third_person: bool,
     player_model: PlayerModel,
     tool_palette: ToolPalette,
     box_models: vi_render::BoxModels,
@@ -495,7 +530,7 @@ impl Game {
             machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
             progression.shovel_capacity_voxels, progression.dynamite_energy,
         );
-        let player_model = PlayerModel::new(&materials);
+        let player_model = PlayerModel::new(&materials)?;
         let tool_palette = ToolPalette::new(&materials);
         let box_models = vi_render::BoxModels::new(&materials)?;
         Ok(Self {
@@ -509,6 +544,7 @@ impl Game {
             sim_budget: Some(SimBudget::default()),
             machines,
             player,
+            third_person: false,
             player_model,
             tool_palette,
             box_models,
@@ -563,6 +599,9 @@ impl Game {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &self.cataclysm { return scene.models(); }
         let mut models = self.authored_model_instances();
+        // Always present so the body's shadow exists in first person, where it is not drawn.
+        let body_visible = self.third_person_rig().is_some_and(|(_, back)| back >= THIRD_PERSON_MIN_BACK_M * VPM);
+        models.push(self.player_model.body_instance(&self.player, &self.world, self.time, !body_visible));
         models.extend(self.box_models.instances(self.object_instances().into_iter().filter(|o| o.block >= 0.0)));
         models
     }
@@ -580,6 +619,7 @@ impl Game {
         renderer.set_world_visible(self.cataclysm.as_ref().is_none_or(|scene| scene.intact()));
         if self.cataclysm.is_some() {
             renderer.model_pbr.ambient = 0.18;
+            renderer.model_shadows = false;
             // After impact the original terrain must not shadow the moving fragments.
             if !self.cataclysm.as_ref().unwrap().intact() {
                 renderer.shadows = vi_render::ShadowMode::Off;
@@ -1165,16 +1205,51 @@ impl Game {
             return camera;
         }
         Camera {
-            position: self.player.eye(&self.world),
+            // Aiming starts at the eyes, or at the shoulder line in third person.
+            position: self.third_person_rig().map_or_else(|| self.player.eye(&self.world), |(aim, _)| aim),
             forward: self.player.view_dir(&self.world),
             up: self.player.up(&self.world),
             fov_y: 75f32.to_radians(),
         }
     }
 
+    pub fn toggle_third_person(&mut self) {
+        self.third_person = !self.third_person;
+    }
+
+    /// Free distance along `dir` from `from`, at most `wanted` voxels, short of terrain.
+    fn clear_distance(&self, from: Vec3, dir: Vec3, wanted: f32) -> f32 {
+        let clearance = THIRD_PERSON_CLEARANCE_M * VPM;
+        raycast(&self.world, from, dir, wanted + clearance)
+            .map_or(wanted, |hit| (hit.distance - clearance).clamp(0.0, wanted))
+    }
+
+    /// Third-person rig as `(aim origin, distance behind it)` in voxels; `None` in first person
+    /// and whenever a scripted camera is in charge.
+    fn third_person_rig(&self) -> Option<(Vec3, f32)> {
+        if !self.third_person || self.camera_override.is_some() || self.scenario_camera_active() {
+            return None;
+        }
+        let eye = self.player.eye(&self.world);
+        let forward = self.player.view_dir(&self.world);
+        let right = forward.cross(self.player.up(&self.world)).normalize_or_zero();
+        let aim = eye + right * self.clear_distance(eye, right, THIRD_PERSON_SIDE_M * VPM);
+        Some((aim, self.clear_distance(aim, -forward, THIRD_PERSON_BACK_M * VPM)))
+    }
+
+    /// The view the player sees, which is `camera()` pulled back in third person. Anything that
+    /// projects world points onto the screen uses this; aiming uses `camera()`.
+    pub fn view_camera(&self) -> Camera {
+        let mut camera = self.camera();
+        if let Some((_, back)) = self.third_person_rig() {
+            camera.position -= camera.forward * back;
+        }
+        camera
+    }
+
     /// A visual-only shake: aiming and player physics use the unmodified camera.
     pub fn render_camera(&self) -> Camera {
-        let mut camera = self.camera();
+        let mut camera = self.view_camera();
         if self.weak_gravity_s <= 0.0 || self.camera_override.is_some() || self.scenario_camera_active() {
             return camera;
         }
@@ -1580,7 +1655,8 @@ impl Game {
         let build = matches!(self.tools.tool, Tool::Build(_));
         let dig_area = self.tools.dig_radius(self.target.as_ref()).is_some();
         SceneParams {
-            helmet_visible: self.graphics.player_model_visible && self.camera_override.is_none() && !self.scenario_camera_active(), flashlight: self.flashlight,
+            helmet_visible: self.graphics.player_model_visible && self.camera_override.is_none() && !self.scenario_camera_active()
+                && !self.third_person, flashlight: self.flashlight,
             sun_dir: sky.sun_dir,
             sun_intensity: 1.2,
             sun_visibility: self.sun_visibility(camera.position),

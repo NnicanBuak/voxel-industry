@@ -42,7 +42,7 @@ use sand::SandVisual;
 
 fn instance(asset: Arc<ModelAsset>, position: Vec3, rotation: Quat, scale: f32) -> ModelInstance {
     ModelInstance { asset, transform: Mat4::from_scale_rotation_translation(Vec3::splat(scale), rotation, position),
-        animation: None, time: 0.0, looping: false }
+        animation: None, time: 0.0, looping: false, shadow_only: false }
 }
 
 #[derive(Default)]

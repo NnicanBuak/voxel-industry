@@ -32,6 +32,9 @@ pub struct Args {
     /// Draw the in-game HUD (panels, rocket hologram) over the capture.
     #[cfg(any(debug_assertions, test))]
     pub hud: bool,
+    /// Capture from the F5 third-person camera.
+    #[cfg(any(debug_assertions, test))]
+    pub third_person: bool,
     #[cfg(any(debug_assertions, test))]
     pub view: View,
     #[cfg(any(debug_assertions, test))]
@@ -108,7 +111,7 @@ pub struct Args {
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--shadows hard|off] [--raster-near VOXELS (0 = off)] [--dust|--no-dust] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--shadows hard|off] [--raster-near VOXELS (0 = off)] [--dust|--no-dust] [--fog-density 0..1]";
 
 #[cfg(not(any(debug_assertions, test)))]
 const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal|dx12] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached] [--gi|--no-gi] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1]";
@@ -151,6 +154,8 @@ impl Args {
             screenshot: None,
             #[cfg(any(debug_assertions, test))]
             hud: false,
+            #[cfg(any(debug_assertions, test))]
+            third_person: false,
             #[cfg(any(debug_assertions, test))]
             view: View::Surface,
             #[cfg(any(debug_assertions, test))]
@@ -243,6 +248,8 @@ impl Args {
                 "--bench-sim" => args.bench_sim = true,
                 #[cfg(any(debug_assertions, test))]
                 "--hud" => args.hud = true,
+                #[cfg(any(debug_assertions, test))]
+                "--third-person" => args.third_person = true,
                 #[cfg(any(debug_assertions, test))]
                 "--bench-frames" => args.bench_frames = value()?.parse()?,
                 #[cfg(any(debug_assertions, test))]
