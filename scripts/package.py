@@ -2,9 +2,9 @@
 """Build the host release and package it into dist/vX.Y.Z/<platform>/.
 
 The folder holds the executable, the default assets (also embedded in the executable, which
-restores missing ones at launch) and, on Windows, the DXC shader compiler DLLs: the DX12
-backend cannot compile the render shaders without them (the game falls back to Vulkan if they
-are missing). An archive of the folder is written next to it for transfer and CI artifacts.
+restores missing ones at launch). Windows builds render through Vulkan only; DirectX 12 is not
+supported, so no shader compiler DLLs ship. An archive of the folder is written next to it for
+transfer and CI artifacts.
 Build natively or with a configured cross-toolchain; macOS packaging requires macOS.
 Use scripts/build-all.py to combine local builds and macOS artifacts from CI.
 """
@@ -17,7 +17,6 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import urllib.request
 import zipfile
 
 from distribution import distribution_dir
@@ -27,12 +26,6 @@ ROOT = Path(__file__).resolve().parent.parent
 BIN = "voxel-industry"
 # Assets the executable embeds and extracts beside itself (see vi_core::assets).
 ASSETS = ("materials.ron",)
-
-# Official Microsoft release, pinned. The hash guards against a replaced download.
-DXC_URL = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip"
-DXC_SHA256 = "ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1"
-DXC_DLLS = ("dxcompiler.dll", "dxil.dll")
-DXC_LICENSES = ("LICENSE-MS.txt", "LICENSE-LLVM.txt")
 
 
 def host_platform(machine):
@@ -108,29 +101,6 @@ def require_linux_audio_development_files():
         )
 
 
-def fetch_dxc(arch):
-    """Downloads (once) and returns the directory holding the DXC files for `arch` (x64 or arm64)."""
-    cache = ROOT / "target" / "dxc"
-    out = cache / arch
-    if all((out / name).is_file() for name in DXC_DLLS + DXC_LICENSES):
-        return out
-    cache.mkdir(parents=True, exist_ok=True)
-    archive = cache / "dxc.zip"
-    if not archive.is_file() or sha256_file(archive) != DXC_SHA256:
-        print(f"Downloading {DXC_URL}")
-        urllib.request.urlretrieve(DXC_URL, archive)
-    if sha256_file(archive) != DXC_SHA256:
-        archive.unlink()
-        raise SystemExit("DXC archive hash mismatch; refusing to use it")
-    out.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive) as zf:
-        for name in DXC_DLLS:
-            (out / name).write_bytes(zf.read(f"bin/{arch}/{name}"))
-        for name in DXC_LICENSES:
-            (out / name).write_bytes(zf.read(name))
-    return out
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--target", help="Rust target triple; defaults to the host's native target.")
@@ -138,8 +108,6 @@ def main():
     parser.add_argument("--skip-build", action="store_true", help="Package the existing build output.")
     parser.add_argument("--archive-only", choices=("windows-x64", "linux-x64", "macos-arm64"),
                         help="Archive an existing dist folder without rebuilding or changing its contents.")
-    parser.add_argument("--dxc-to", metavar="DIR",
-                        help="Windows only: copy the DXC DLLs into DIR (e.g. target/release for dev runs) and exit.")
     args = parser.parse_args()
 
     if args.archive_only:
@@ -153,17 +121,6 @@ def main():
     system = "Windows" if name.startswith("windows-") else "Darwin" if name.startswith("macos-") else "Linux"
     if system == "Darwin" and host_system != "Darwin":
         raise SystemExit("macOS packaging requires Apple's SDK and signing tools; use the macOS workflow.")
-    dxc_arch = "arm64" if target.startswith("aarch64") else "x64"
-
-    if args.dxc_to:
-        if system != "Windows":
-            raise SystemExit("DXC is only used on Windows")
-        dest = Path(args.dxc_to)
-        dest.mkdir(parents=True, exist_ok=True)
-        for dll in DXC_DLLS:
-            shutil.copy2(fetch_dxc(dxc_arch) / dll, dest / dll)
-        print(f"DXC DLLs copied to {dest}")
-        return
 
     # Separate target dir keeps packaging independent of the caller's cargo config.
     target_dir = ROOT / "target" / "package"
@@ -211,13 +168,6 @@ def main():
         if not shutil.which(strip):
             raise SystemExit(f"Linux strip tool not found: {strip}; configure --strip-tool or build in WSL.")
         subprocess.run([strip, "--strip-debug", str(executable)], check=True)
-    elif system == "Windows":
-        dxc = fetch_dxc(dxc_arch)
-        for dll in DXC_DLLS:
-            shutil.copy2(dxc / dll, package / dll)
-        (package / "licenses").mkdir()
-        for notice in DXC_LICENSES:
-            shutil.copy2(dxc / notice, package / "licenses" / notice)
 
     archive_package(package, name)
 

@@ -249,7 +249,7 @@ def main():
     bench.add_argument("--radius", type=int, default=1024)
     bench.add_argument("--scale", type=int, default=1)
     bench.add_argument("--size", default="1280x720")
-    bench.add_argument("--backend", choices=("vulkan", "dx12"), default="vulkan")
+    bench.add_argument("--backend", choices=("vulkan", "metal"), default="vulkan")
     bench.add_argument("--render-mode", choices=("standard", "cached"), default="standard")
     bench.add_argument("--profiling", choices=("off", "benchmark"), default="benchmark")
     bench.add_argument("--timeout", type=int, default=300)

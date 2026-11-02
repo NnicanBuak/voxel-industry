@@ -16,7 +16,7 @@ vi_render = { path = "crates/vi_render" }
 vi_physics = { path = "crates/vi_physics" }
 vi_machines = { path = "crates/vi_machines" }
 
-wgpu = { version = "30.0.1", default-features = false, features = ["dx12", "metal", "gles", "vulkan", "wgsl"] }
+wgpu = { version = "30.0.1", default-features = false, features = ["metal", "gles", "vulkan", "wgsl"] }
 sha2 = "0.10"
 winit = "0.30.12"
 egui = "0.36.2"

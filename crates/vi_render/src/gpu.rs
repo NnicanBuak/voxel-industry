@@ -1,25 +1,16 @@
 use anyhow::{Context, Result};
 
-/// DLLs of the DXC shader compiler. The DX12 backend needs them beside the executable.
-const DXC_DLLS: [&str; 2] = ["dxcompiler.dll", "dxil.dll"];
-
-fn dxc_beside_exe() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| DXC_DLLS.iter().all(|name| dir.join(name).is_file())))
-        .unwrap_or(false)
-}
-
-/// Explicit native API choice. Automatic mode picks the platform default: DX12 on Windows
-/// (Vulkan if the DXC DLLs are missing), Vulkan elsewhere.
+/// Explicit native API choice. Only Vulkan (hardware ray tracing through Vulkan ray query) and,
+/// later, Metal are supported; DirectX 12 is not. `Auto` picks the platform default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GraphicsBackend {
+    // NOTE: "dx12" stays readable so settings saved by older builds still load.
     #[default]
+    #[serde(alias = "dx12")]
     Auto,
     Vulkan,
     Metal,
-    Dx12,
 }
 
 impl std::str::FromStr for GraphicsBackend {
@@ -30,10 +21,10 @@ impl std::str::FromStr for GraphicsBackend {
             "auto" => Ok(Self::Auto),
             "vulkan" => Ok(Self::Vulkan),
             "metal" => Ok(Self::Metal),
-            "dx12" => Ok(Self::Dx12),
+            "dx12" | "directx12" => anyhow::bail!("DirectX 12 is not supported (auto, vulkan, metal)"),
             // NOTE: naga's GLSL output cannot read depth textures, which the render passes need.
-            "gl" | "opengl" => anyhow::bail!("the OpenGL backend is not supported (auto, vulkan, metal, dx12)"),
-            _ => anyhow::bail!("unknown graphics backend '{value}' (auto, vulkan, metal, dx12)"),
+            "gl" | "opengl" => anyhow::bail!("the OpenGL backend is not supported (auto, vulkan, metal)"),
+            _ => anyhow::bail!("unknown graphics backend '{value}' (auto, vulkan, metal)"),
         }
     }
 }
@@ -42,7 +33,7 @@ impl GraphicsBackend {
     /// APIs worth offering in a menu on this platform, `Auto` first.
     pub fn selectable() -> &'static [Self] {
         if cfg!(target_os = "windows") {
-            &[Self::Auto, Self::Dx12, Self::Vulkan]
+            &[Self::Auto, Self::Vulkan]
         } else if cfg!(target_os = "macos") {
             &[Self::Auto, Self::Metal]
         } else {
@@ -55,21 +46,13 @@ impl GraphicsBackend {
             Self::Auto => "Auto (platform default)",
             Self::Vulkan => "Vulkan",
             Self::Metal => "Metal",
-            Self::Dx12 => "DirectX 12",
         }
     }
 
     /// Backends requested by `Auto`.
     fn platform_default() -> wgpu::Backends {
         if cfg!(target_os = "windows") {
-            if dxc_beside_exe() {
-                wgpu::Backends::DX12
-            } else {
-                // NOTE: FXC, the DX12 fallback compiler, rejects the render shaders.
-                log::warn!("{} not found beside the executable; Auto uses Vulkan instead of DX12",
-                    DXC_DLLS.join(" and "));
-                wgpu::Backends::VULKAN
-            }
+            wgpu::Backends::VULKAN
         } else if cfg!(target_os = "macos") {
             // NOTE: wgpu builds its Vulkan backend on macOS only with `vulkan-portability`
             // (plus MoltenVK installed); without it Metal is the only adapter that exists.
@@ -84,18 +67,12 @@ impl GraphicsBackend {
             Self::Auto => Self::platform_default(),
             Self::Vulkan => wgpu::Backends::VULKAN,
             Self::Metal => wgpu::Backends::METAL,
-            Self::Dx12 => wgpu::Backends::DX12,
         };
         let mut descriptor = wgpu::InstanceDescriptor {
             backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         };
-        if dxc_beside_exe() {
-            // WGPU_DX12_COMPILER still overrides this.
-            descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::default_dynamic_dxc().with_env();
-        }
-        log::info!("graphics API request: {self:?}; validation flags: {:?}; DX12 compiler: {:?}",
-            descriptor.flags, descriptor.backend_options.dx12.shader_compiler);
+        log::info!("graphics API request: {self:?}; validation flags: {:?}", descriptor.flags);
         wgpu::Instance::new(descriptor)
     }
 }

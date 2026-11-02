@@ -344,7 +344,8 @@ mod tests {
     #[test]
     fn graphics_api_choice_is_saved_and_defaults_to_auto() {
         assert_eq!(ron::from_str::<GraphicsSettings>("(vsync: false)").unwrap().backend, GraphicsBackend::Auto);
-        for backend in [GraphicsBackend::Auto, GraphicsBackend::Vulkan, GraphicsBackend::Dx12] {
+        assert_eq!(ron::from_str::<GraphicsSettings>("(backend: dx12)").unwrap().backend, GraphicsBackend::Auto);
+        for backend in [GraphicsBackend::Auto, GraphicsBackend::Vulkan, GraphicsBackend::Metal] {
             let text = ron::to_string(&GraphicsSettings { backend, ..Default::default() }).unwrap();
             assert_eq!(ron::from_str::<GraphicsSettings>(&text).unwrap().backend, backend);
         }
