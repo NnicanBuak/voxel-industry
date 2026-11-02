@@ -15,6 +15,7 @@ use vi_world::{Chunk, Flight, RayHit, World};
 
 use crate::game::SIM_HZ;
 use crate::meteors::MeteorSystem;
+use crate::profiling::SimTimings;
 use crate::moon_step::{ship_fraction, step_body};
 use crate::save::{capture_world, WorldCapture};
 use crate::tools::{InventoryAction, ToolInput, Toolbelt};
@@ -85,6 +86,8 @@ pub struct TickResult {
     /// Grains of debris in flight.
     pub grains: usize,
     pub tick_ms: f32,
+    /// Where the tick spent its time and how long the worker idled before it.
+    pub timings: SimTimings,
     pub player_impulse_m_s: Vec3,
 }
 
@@ -109,17 +112,21 @@ impl SimWorker {
         let thread = thread::Builder::new()
             .name("voxel-simulation".into())
             .spawn(move || {
+                let mut idle_since = Instant::now();
                 while let Ok(job) = receiver.recv() {
+                    let waited = idle_since.elapsed();
                     let request = match job {
                         Job::Tick(request) => request,
                         Job::Save { eye, look, reply } => {
                             // Settled grains and released tool matter reach the render
                             // world with the next tick's updates.
                             let _ = reply.send(capture_world(&mut world, &mut machines, &mut tools, eye, look));
+                            idle_since = Instant::now();
                             continue;
                         }
                     };
                     let started = Instant::now();
+                    let mut timings = SimTimings { wait_ms: waited.as_secs_f32() * 1000.0, ..Default::default() };
                     tools.copy_controls_from(&request.controls);
                     tools.message = None;
                     if request.grant_progression {
@@ -157,6 +164,7 @@ impl SimWorker {
                     if request.send_rocket {
                         machines.send_rockets_off();
                     }
+                    timings.tools_ms = started.elapsed().as_secs_f32() * 1000.0;
                     if !request.paused {
                         if request.foot_pressure.feet != 0 {
                             sim.apply_foot_pressure(
@@ -166,6 +174,7 @@ impl SimWorker {
                             );
                         }
                         configure_simulation_area(&mut sim, &world, &machines, request.focus);
+                        let granular_started = Instant::now();
                         if let Some(budget) = request.budget {
                             sim.step_budgeted_with_obstacles(
                                 &mut world,
@@ -173,6 +182,8 @@ impl SimWorker {
                                 budget,
                                 &request.collision_shapes,
                             );
+                            timings.granular_ms = granular_started.elapsed().as_secs_f32() * 1000.0;
+                            let machines_started = Instant::now();
                             machines.tick_budgeted(
                                 &mut world,
                                 request.focus,
@@ -181,14 +192,20 @@ impl SimWorker {
                                     max_ms: (1000.0 / SIM_HZ - sim.stats.tick_ms - 4.0).max(0.5),
                                 },
                             );
+                            timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
                         } else {
                             sim.step_with_obstacles(&mut world, &request.collision_shapes);
+                            timings.granular_ms = granular_started.elapsed().as_secs_f32() * 1000.0;
+                            let machines_started = Instant::now();
                             machines.tick(&mut world);
+                            timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
                         }
                         if let Some(strike) = meteors.step(&mut world, 1.0 / SIM_HZ).last() {
                             tools.message = Some(crate::meteors::strike_message(strike));
                         }
+                        let debris_started = Instant::now();
                         let hit_energy = world.step_debris_with_obstacles(1.0 / SIM_HZ, &request.collision_shapes);
+                        timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
                         if hit_energy > 0.0 {
                             tools.suit_hit_count += 1;
                             tools.suit_hit_energy = hit_energy;
@@ -208,10 +225,13 @@ impl SimWorker {
                         machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
                         progression.shovel_capacity_voxels, progression.dynamite_energy,
                     );
+                    let world_started = Instant::now();
                     world.protect_simulation(sim.active_chunks());
                     world.stream_visible(&[], request.focus);
                     let updates = world.drain_simulation_updates();
-                    let result = TickResult {
+                    timings.world_updates_ms = world_started.elapsed().as_secs_f32() * 1000.0;
+                    let snapshot_started = Instant::now();
+                    let mut result = TickResult {
                         player_impulse_m_s,
                         updates,
                         machines: machines.clone(),
@@ -222,11 +242,16 @@ impl SimWorker {
                         flights: world.flights().to_vec(),
                         body: world.body_query_copy(),
                         grains: world.grain_count(),
-                        tick_ms: started.elapsed().as_secs_f32() * 1000.0,
+                        tick_ms: 0.0,
+                        timings,
                     };
+                    result.timings.snapshot_ms = snapshot_started.elapsed().as_secs_f32() * 1000.0;
+                    result.timings.tick_ms = started.elapsed().as_secs_f32() * 1000.0;
+                    result.tick_ms = result.timings.tick_ms;
                     if sender.send(result).is_err() {
                         break;
                     }
+                    idle_since = Instant::now();
                 }
             })?;
         Ok(Self {

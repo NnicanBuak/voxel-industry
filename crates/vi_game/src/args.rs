@@ -69,6 +69,16 @@ pub struct Args {
     /// Measure a frozen render snapshot; no simulation or detail streaming during measurement.
     #[cfg(any(debug_assertions, test))]
     pub bench_render: u32,
+    /// Load preset for the benchmarks: static-world, factory, many-models, voxel-flow, smoke,
+    /// full-simulation. Overrides `--scenario` when that is not given.
+    #[cfg(any(debug_assertions, test))]
+    pub bench_scenario: Option<String>,
+    /// Write the benchmark record to this file: `.csv` as CSV, anything else as JSON.
+    #[cfg(any(debug_assertions, test))]
+    pub bench_out: Option<PathBuf>,
+    /// Instrumentation during a benchmark: off, f3 or benchmark (default).
+    #[cfg(any(debug_assertions, test))]
+    pub profiling: crate::profiling::ProfilingMode,
     /// Overrides the saved graphics API for this launch.
     pub backend: Option<vi_render::GraphicsBackend>,
     /// Run all active simulation bricks, ignoring the interactive tick budget.
@@ -92,18 +102,16 @@ pub struct Args {
     pub shadows: Option<vi_render::ShadowMode>,
     /// Near rasterization radius in world voxels, 0 = off.
     pub raster_near: Option<u32>,
-    /// Experimental greedy meshing of nearby voxel faces.
-    pub greedy_meshing: bool,
     /// Dust accompanying voxel flights.
     pub dust: Option<bool>,
     pub fog_density: Option<f32>,
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--shadows hard|off] [--raster-near VOXELS (0 = off)] [--greedy-meshing] [--dust|--no-dust] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--shadows hard|off] [--raster-near VOXELS (0 = off)] [--dust|--no-dust] [--fog-density 0..1]";
 
 #[cfg(not(any(debug_assertions, test)))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal|dx12] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached] [--gi|--no-gi] [--shadows hard|off] [--greedy-meshing] [--dust|--no-dust] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal|dx12] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached] [--gi|--no-gi] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -168,6 +176,12 @@ impl Args {
             bench_frames: 0,
             #[cfg(any(debug_assertions, test))]
             bench_render: 0,
+            #[cfg(any(debug_assertions, test))]
+            bench_scenario: None,
+            #[cfg(any(debug_assertions, test))]
+            bench_out: None,
+            #[cfg(any(debug_assertions, test))]
+            profiling: crate::profiling::ProfilingMode::Benchmark,
             backend: None,
             #[cfg(any(debug_assertions, test))]
             sim_unlimited: false,
@@ -181,7 +195,6 @@ impl Args {
             ray_cost: false,
             shadows: None,
             raster_near: None,
-            greedy_meshing: false,
             dust: None,
             fog_density: None,
         };
@@ -234,6 +247,21 @@ impl Args {
                 "--bench-frames" => args.bench_frames = value()?.parse()?,
                 #[cfg(any(debug_assertions, test))]
                 "--bench-render" => args.bench_render = value()?.parse()?,
+                #[cfg(any(debug_assertions, test))]
+                "--bench-scenario" => {
+                    let name = value()?;
+                    crate::headless::bench_preset(&name)?;
+                    args.bench_scenario = Some(name);
+                }
+                #[cfg(any(debug_assertions, test))]
+                "--bench-out" => args.bench_out = Some(PathBuf::from(value()?)),
+                #[cfg(any(debug_assertions, test))]
+                "--profiling" => args.profiling = match value()?.as_str() {
+                    "off" => crate::profiling::ProfilingMode::Off,
+                    "f3" => crate::profiling::ProfilingMode::F3,
+                    "benchmark" => crate::profiling::ProfilingMode::Benchmark,
+                    other => bail!("--profiling must be off, f3 or benchmark, not '{other}'"),
+                },
                 "--backend" => args.backend = Some(value()?.parse()?),
                 #[cfg(any(debug_assertions, test))]
                 "--sim-unlimited" => args.sim_unlimited = true,
@@ -269,7 +297,6 @@ impl Args {
                     });
                 }
                 "--raster-near" => args.raster_near = Some(value()?.parse()?),
-                "--greedy-meshing" => args.greedy_meshing = true,
                 "--dust" => args.dust = Some(true),
                 "--no-dust" => args.dust = Some(false),
                 "--fog-density" => {
@@ -302,19 +329,15 @@ mod tests {
     }
 
     #[test]
-    fn greedy_meshing_replaces_the_removed_smooth_mode() {
-        assert!(parse(&["--greedy-meshing"]).greedy_meshing);
+    fn removed_modes_are_rejected() {
         assert!(Args::parse_from(["--smooth".to_owned()].into_iter()).is_err());
+        assert!(Args::parse_from(["--greedy-meshing".to_owned()].into_iter()).is_err());
     }
 
     #[test]
-    fn greedy_option_does_not_enable_near_rasterization() {
+    fn raster_near_option_sets_the_radius() {
         let mut settings = crate::graphics::GraphicsSettings::default();
-        settings.apply_args(&parse(&["--greedy-meshing"]));
-        assert!(settings.greedy_meshing);
-        assert_eq!(settings.raster_near, 0);
         settings.apply_args(&parse(&["--raster-near", "128"]));
-        assert!(settings.greedy_meshing);
         assert_eq!(settings.raster_near, 128);
     }
 

@@ -302,8 +302,7 @@ fn raster_hit(pos: vec2f) -> Hit {
     hit.hit = true;
     hit.t = t;
     hit.mat = f.mat;
-    // A greedy rectangle spans many voxels: recover the actual hit cell for AO,
-    // highlighting and material detail instead of shading its anchor everywhere.
+    // Recover the actual hit cell along the face plane for AO, highlighting and material detail.
     hit.cell = vec3i(floor(ro + rd * t));
     hit.cell[f.axis] = f.cell[f.axis];
     hit.axis = f.axis;

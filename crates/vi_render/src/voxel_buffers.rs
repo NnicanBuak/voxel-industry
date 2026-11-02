@@ -290,6 +290,7 @@ impl GpuWorld {
     }
 
     fn flush_uploads(&mut self, queue: &wgpu::Queue) {
+        let uploaded_before = self.stats.upload_bytes;
         for range in merged_ranges(std::mem::take(&mut self.grid_writes)) {
             let data = bytemuck::cast_slice(&self.grid[range.clone()]);
             queue.write_buffer(&self.grid_buf, range.start as u64 * 4, data);
@@ -334,6 +335,7 @@ impl GpuWorld {
             self.stats.upload_bytes += data.len() as u64 + (lod.len() as u64 * LOD_STRIDE);
         }
         self.brick_writes.clear();
+        crate::renderer::note_upload((self.stats.upload_bytes - uploaded_before) as usize);
     }
 
     fn grid_address(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> usize {

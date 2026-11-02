@@ -23,6 +23,7 @@ use crate::background;
 use crate::game::{FrameInput, Game, MovementTiming};
 use crate::graphics::{self, GraphicsSettings};
 use crate::hud::{self, HudState};
+use crate::profiling::{FrameCpu, PerfCollector, PerfSnapshot, ProfilingMode};
 use crate::save::AutoSaver;
 use crate::tools::Tool;
 use crate::worldgen::WorldGenPanel;
@@ -168,11 +169,10 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         secondary: false,
         wheel: 0.0,
         grabbed: false,
-        show_debug: false,
-        hardware_monitor: crate::hardware::HardwareMonitor::start().map_err(|error| {
-            log::warn!("hardware telemetry unavailable: {error}");
-            error
-        }).ok(),
+        profiling: ProfilingMode::Off,
+        perf: PerfCollector::default(),
+        publish_perf: false,
+        hardware_monitor: None,
         debug_view,
         graphics_menu_open: false,
         graphics_close_requested: false,
@@ -213,6 +213,10 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
 
 /// Starts a fresh copy of the game with the same arguments, minus `--backend`: the API
 /// comes from the settings file that was just saved.
+fn elapsed_ms(since: Instant) -> f32 {
+    since.elapsed().as_secs_f32() * 1000.0
+}
+
 fn relaunch() -> Result<()> {
     let exe = std::env::current_exe().context("locating executable to restart")?;
     let mut args = std::env::args_os().skip(1);
@@ -255,7 +259,12 @@ struct App {
     /// Wheel travel not yet turned into whole steps (touchpads scroll in fractions).
     wheel: f32,
     grabbed: bool,
-    show_debug: bool,
+    /// F3 toggles `Off` and `F3`; everything diagnostic follows this one switch.
+    profiling: ProfilingMode,
+    perf: PerfCollector,
+    /// The FPS window closed this frame: publish a fresh snapshot to the F3 screen.
+    publish_perf: bool,
+    /// Runs only while the F3 screen is open.
     hardware_monitor: Option<crate::hardware::HardwareMonitor>,
     debug_view: DebugView,
     graphics_menu_open: bool,
@@ -337,7 +346,6 @@ impl Gfx {
             renderer.gi = game.graphics.gi;
             renderer.raster_near = game.graphics.raster_near as f32;
             renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
-            renderer.greedy_meshing = game.graphics.greedy_meshing;
             renderer.dust = game.graphics.dust;
             renderer.fog_density = game.graphics.fog_density;
             renderer.fog_color = game.graphics.fog_color;
@@ -402,6 +410,28 @@ impl Gfx {
 }
 
 impl App {
+    /// Single switch for diagnostics: Off stops GPU timestamp work, the hardware monitor and
+    /// CPU timers at once. Rendering and simulation parameters never depend on it.
+    fn set_profiling(&mut self, mode: ProfilingMode) {
+        if self.profiling == mode {
+            return;
+        }
+        self.profiling = mode;
+        self.perf.clear();
+        self.publish_perf = false;
+        self.hud.perf = PerfSnapshot::default();
+        if mode.hardware_monitor() {
+            if self.hardware_monitor.is_none() {
+                self.hardware_monitor = crate::hardware::HardwareMonitor::start().map_err(|error| {
+                    log::warn!("hardware telemetry unavailable: {error}");
+                    error
+                }).ok();
+            }
+        } else {
+            self.hardware_monitor = None;
+            self.hud.hardware = Default::default();
+        }
+    }
     fn set_grab(&mut self, grab: bool) {
         let grab = grab && !self.graphics_menu_open && !self.worldgen.open;
         let Some(gfx) = &self.gfx else { return };
@@ -596,7 +626,7 @@ impl App {
                 }.into());
             }
             KeyCode::F3 => {
-                self.show_debug = !self.show_debug;
+                self.set_profiling(self.profiling.toggled_f3());
             }
             KeyCode::F1 => {
                 self.game.graphics.player_model_visible = !self.game.graphics.player_model_visible;
@@ -673,7 +703,6 @@ impl App {
                 renderer.gi = graphics.gi;
                 renderer.raster_near = graphics.raster_near as f32;
                 renderer.object_draw_radius = graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
-                renderer.greedy_meshing = graphics.greedy_meshing;
                 renderer.dust = graphics.dust;
                 renderer.fog_density = graphics.fog_density;
                 renderer.fog_color = graphics.fog_color;
@@ -810,6 +839,7 @@ impl App {
         self.fps_timer.1 += 1;
         let elapsed = (now - self.fps_timer.0).as_secs_f32();
         if elapsed > 0.5 {
+            self.publish_perf = true;
             self.hud.fps = self.fps_timer.1 as f32 / elapsed;
             self.hud.tps = self.game.completed_ticks().saturating_sub(self.fps_timer.2) as f32 / elapsed;
             self.fps_timer = (now, 0, self.game.completed_ticks());
@@ -839,10 +869,21 @@ impl App {
             primary: self.grabbed && !menu_open && self.primary && !self.stand_in,
             secondary: self.grabbed && !menu_open && self.secondary && !self.stand_in,
         };
+        let timing = self.profiling.gpu_timers();
+        let mut frame_cpu = FrameCpu::default();
+        let started = timing.then(Instant::now);
         if self.focused {
             if let Err(error) = self.game.update(dt, &input) {
                 self.error = Some(error);
                 return;
+            }
+        }
+        let sim_log = std::mem::take(&mut self.game.sim_timing_log);
+        frame_cpu.world_apply_ms = std::mem::take(&mut self.game.world_apply_ms);
+        if let Some(started) = started {
+            frame_cpu.game_update_ms = (elapsed_ms(started) - frame_cpu.world_apply_ms).max(0.0);
+            for tick in sim_log {
+                self.perf.sim_tick(tick);
             }
         }
 
@@ -869,7 +910,12 @@ impl App {
         let camera = self.game.render_camera();
         let scene = self.game.scene_params_for_camera(self.debug_view == DebugView::ActiveChunks, &camera);
         if let Some(renderer) = gfx.renderer.as_mut() {
+            renderer.set_profiling(timing);
+            let lap = timing.then(Instant::now);
             renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
+            if let Some(lap) = lap {
+                frame_cpu.gpu_upload_prep_ms = elapsed_ms(lap);
+            }
             renderer.wireframe = self.debug_view == DebugView::Wireframe;
             if self.debug_view == DebugView::ActiveChunks {
                 renderer.set_flagged_chunks(
@@ -882,9 +928,13 @@ impl App {
                 &gfx.gpu.queue,
                 &self.game.overlay_instances(),
             );
+            let lap = timing.then(Instant::now);
             if let Err(error) = renderer.set_models(&gfx.gpu.device, &gfx.gpu.queue, &self.game.model_instances()) {
                 log::error!("glTF rendering: {error:#}");
                 self.game.imported_models.clear();
+            }
+            if let Some(lap) = lap {
+                frame_cpu.model_prepare_ms = elapsed_ms(lap);
             }
             renderer.set_vortices(self.game.suction_funnels(), crate::suction::settings());
             renderer.render_scale = self.game.graphics.render_scale;
@@ -894,12 +944,12 @@ impl App {
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
             renderer.raster_near = self.game.graphics.raster_near as f32;
             renderer.object_draw_radius = self.game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
-            renderer.greedy_meshing = self.game.graphics.greedy_meshing;
             renderer.dust = self.game.graphics.dust;
             renderer.fog_density = self.game.graphics.fog_density;
             renderer.fog_color = self.game.graphics.fog_color;
             #[cfg(any(debug_assertions, test))]
             self.game.configure_scenario_renderer(renderer);
+            let lap = timing.then(Instant::now);
             renderer.render(
                 &gfx.gpu.device,
                 &gfx.gpu.queue,
@@ -909,6 +959,9 @@ impl App {
                 &camera,
                 &scene,
             );
+            if let Some(lap) = lap {
+                frame_cpu.render_encode_ms = elapsed_ms(lap);
+            }
         } else {
             let preview = self.loading_preview.unwrap_or(LoadingPreview {
                 camera,
@@ -932,7 +985,7 @@ impl App {
         if let Some(sample) = self.hardware_monitor.as_ref().and_then(|monitor| monitor.poll()) {
             self.hud.hardware = sample;
         }
-        if self.show_debug {
+        if self.profiling == ProfilingMode::F3 {
             if self.hud.gpu_name.is_empty() {
                 let info = gfx.gpu.adapter.get_info();
                 self.hud.gpu_name = format!("{} ({:?})", info.name, info.backend);
@@ -947,7 +1000,7 @@ impl App {
         let hud_state = &mut self.hud;
         let worldgen = &mut self.worldgen;
         let grabbed = self.grabbed;
-        let show_debug = self.show_debug;
+        let show_debug = self.profiling == ProfilingMode::F3;
         let frametimes_ms = &self.frametimes_ms;
         let show_graphics = self.graphics_menu_open;
         let can_disable_vsync = [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox]
@@ -970,6 +1023,7 @@ impl App {
         } else {
             Some(worldgen.generation_error().unwrap_or("Не удалось подготовить планету. Подробности — в генераторе [F2]").to_owned())
         };
+        let ui_lap = timing.then(Instant::now);
         let output = gfx.egui_ctx.run(raw_input, |ctx| {
             actions = hud::draw(
                 ctx,
@@ -986,6 +1040,20 @@ impl App {
                 close_graphics = graphics::draw(ctx, &mut game.graphics, can_disable_vsync);
             }
         });
+        if timing {
+            if let Some(lap) = ui_lap {
+                frame_cpu.ui_ms = elapsed_ms(lap);
+            }
+            let render_stats = gfx.renderer.as_ref().map(VoxelRenderer::frame_stats).unwrap_or_default();
+            self.perf.frame(dt * 1000.0, frame_cpu, render_stats);
+            if std::mem::take(&mut self.publish_perf) {
+                let gpu = gfx.renderer.as_ref().map(VoxelRenderer::gpu_timings).unwrap_or_default();
+                self.perf.publish(gpu, render_stats);
+                self.hud.perf = self.perf.snapshot.clone();
+            }
+        } else {
+            self.publish_perf = false;
+        }
         gfx.egui_state
             .handle_platform_output(&gfx.window, output.platform_output);
         let mut primitives = gfx

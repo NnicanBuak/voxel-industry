@@ -78,6 +78,10 @@ pub struct HudState {
     /// The adapter actually selected by the renderer, including its native API.
     pub gpu_name: String,
     pub cache: vi_render::CacheStats,
+    /// Averages published a few times per second while F3 is open.
+    pub perf: crate::profiling::PerfSnapshot,
+    /// Camera, rendering and moon details next to the performance window.
+    pub show_details: bool,
     message: Option<(String, f32)>,
     /// Rocket flights seen so far; a new one announces the payment.
     rocket_flights: Option<u32>,
@@ -108,6 +112,8 @@ impl HudState {
             hardware: Default::default(),
             gpu_name: String::new(),
             cache: Default::default(),
+            perf: Default::default(),
+            show_details: false,
             message: None,
             rocket_flights: None,
             transfer_step: 100,
@@ -995,7 +1001,7 @@ fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
 }
 
 fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
-    ui.label(RichText::new("Frame time history · 0–50 ms · 120 frames").strong());
+    ui.label(RichText::new("Frame time history · 0–50 ms · 120 frames").strong().heading());
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(280.0), 76.0 * (ui.text_style_height(&egui::TextStyle::Body) / 15.0)), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, Color32::from_gray(24));
@@ -1032,6 +1038,185 @@ fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
     ));
 }
 
+const PERF_WINDOW_WIDTH: f32 = 520.0;
+
+/// Milliseconds with one decimal below 100 ms, none above.
+fn ms_label(value: f32) -> String {
+    if value >= 100.0 { format!("{value:.0} ms") } else { format!("{value:.1} ms") }
+}
+
+fn perf_card(ui: &mut egui::Ui, width: f32, name: &str, value: String, unit: &str) {
+    egui::Frame::new()
+        .fill(Color32::from_white_alpha(14))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(width - 24.0);
+            ui.label(RichText::new(name).size(14.0));
+            ui.label(RichText::new(value).size(28.0).strong());
+            ui.label(RichText::new(if unit.is_empty() { " " } else { unit }).size(12.0));
+        });
+}
+
+/// One GPU row: label, bar scaled to the slowest category, value on the right.
+fn gpu_row(ui: &mut egui::Ui, name: &str, value: Option<f32>, scale_ms: f32) {
+    ui.horizontal(|ui| {
+        ui.add_sized([120.0, 18.0], egui::Label::new(RichText::new(name).size(14.0)));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2((ui.available_width() - 80.0).max(40.0), 10.0), egui::Sense::hover());
+        let rect = rect.translate(egui::vec2(0.0, 4.0));
+        ui.painter().rect_filled(rect, 5.0, Color32::from_white_alpha(18));
+        if let Some(ms) = value {
+            let fraction = (ms / scale_ms.max(0.001)).clamp(0.0, 1.0);
+            let mut fill = rect;
+            fill.set_width((rect.width() * fraction).max(if ms > 0.0 { 3.0 } else { 0.0 }));
+            ui.painter().rect_filled(fill, 5.0, Color32::from_rgb(88, 160, 220));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(value.map_or("N/A".to_owned(), ms_label)).size(14.0).monospace());
+        });
+    });
+}
+
+fn cpu_cell(ui: &mut egui::Ui, name: &str, value: f32) {
+    ui.label(RichText::new(name).size(14.0));
+    ui.label(RichText::new(ms_label(value)).size(14.0).monospace());
+}
+
+/// Compact performance window for F3: cards, GPU bars and CPU timings.
+/// Values come from the published snapshot, refreshed only a few times per second.
+fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
+    let perf = hud.perf.clone();
+    egui::Window::new("performance [F3]")
+        .title_bar(false)
+        .resizable(false)
+        .collapsible(false)
+        .anchor(Align2::LEFT_TOP, [10.0, 10.0])
+        .auto_sized()
+        .frame(egui::Frame::window(&ctx.style())
+            .fill(Color32::from_rgba_unmultiplied(16, 17, 20, 214))
+            .corner_radius(12.0)
+            .inner_margin(egui::Margin::same(16)))
+        .show(ctx, |ui| {
+            ui.visuals_mut().override_text_color = Some(Color32::WHITE);
+            ui.set_width(PERF_WINDOW_WIDTH);
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                let p = |x: f32, y: f32| rect.min + egui::vec2(x, y) * 18.0;
+                let accent = Color32::from_rgb(88, 190, 160);
+                ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.5_f32, accent), egui::StrokeKind::Inside);
+                ui.painter().add(egui::Shape::line(
+                    vec![p(0.1, 0.55), p(0.3, 0.55), p(0.42, 0.2), p(0.58, 0.85), p(0.7, 0.5), p(0.9, 0.5)],
+                    egui::Stroke::new(1.5_f32, accent),
+                ));
+                ui.label(RichText::new("Voxel Industry · Performance").heading().strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    ui.label(RichText::new("F3").size(11.0));
+                });
+            });
+            ui.add_space(8.0);
+            let gap = ui.spacing().item_spacing.x;
+            let card_width = (ui.available_width() - gap * 2.0) / 3.0;
+            ui.horizontal(|ui| {
+                perf_card(ui, card_width, "FPS", format!("{:.0}", hud.fps), "");
+                perf_card(ui, card_width, "Frame p99", if perf.valid { format!("{:.1}", perf.frame_ms.p99) } else { "…".into() }, "ms");
+                perf_card(ui, card_width, "TPS", format!("{:.0}", hud.tps), "");
+            });
+            if perf.valid {
+                ui.label(RichText::new(format!(
+                    "Frame time p50 {} · p95 {} · p99 {} · max {}",
+                    ms_label(perf.frame_ms.p50), ms_label(perf.frame_ms.p95), ms_label(perf.frame_ms.p99), ms_label(perf.frame_ms.max),
+                )).size(12.0));
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("GPU timings").heading().strong());
+            let gpu = perf.gpu;
+            match (gpu.supported, gpu.latest) {
+                (true, Some(t)) => {
+                    let world = t.world + t.cache;
+                    let other = t.boxes + t.clipmaps + t.raster + t.mesh + t.gi + t.vortex + t.composite;
+                    let rows = [
+                        ("Voxel World", world), ("glTF Models", t.models), ("Voxel Particles", t.particles),
+                        ("Smoke Particles", t.smoke), ("Other GPU", other),
+                    ];
+                    let scale = rows.iter().map(|r| r.1).fold(0.0_f32, f32::max);
+                    for (name, ms) in rows {
+                        gpu_row(ui, name, Some(ms), scale);
+                    }
+                    ui.label(RichText::new(format!(
+                        "Other: Legacy Boxes {} · Clipmaps {} · Near Raster {} · GI {} · Vortex {} · Composite {}",
+                        ms_label(t.boxes), ms_label(t.clipmaps), ms_label(t.raster + t.mesh), ms_label(t.gi), ms_label(t.vortex), ms_label(t.composite),
+                    )).size(12.0));
+                    ui.label(RichText::new(format!(
+                        "Sum of passes {} (profiling splits the object pass, so it is slightly above the game cost)",
+                        ms_label(world + t.models + t.particles + t.smoke + other),
+                    )).size(12.0));
+                }
+                (true, None) => {
+                    ui.label("Waiting for the first GPU measurement…");
+                }
+                (false, _) => {
+                    for name in ["Voxel World", "glTF Models", "Voxel Particles", "Smoke Particles", "Other GPU"] {
+                        gpu_row(ui, name, None, 1.0);
+                    }
+                    ui.label(RichText::new("GPU timestamp queries are not supported by this adapter.").size(12.0));
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("CPU timings").heading().strong());
+            if perf.valid {
+                egui::Grid::new("cpu_timings").num_columns(4).spacing([18.0, 4.0]).min_col_width(100.0).show(ui, |ui| {
+                    let (sim, cpu) = (&perf.sim, &perf.cpu);
+                    cpu_cell(ui, "Granular Sim", sim.granular_ms);
+                    cpu_cell(ui, "Machines", sim.machines_ms);
+                    ui.end_row();
+                    cpu_cell(ui, "Debris Physics", sim.debris_ms);
+                    cpu_cell(ui, "World Updates", sim.world_updates_ms);
+                    ui.end_row();
+                    cpu_cell(ui, "Model Prepare", cpu.model_prepare_ms);
+                    cpu_cell(ui, "GPU Upload Prep", cpu.gpu_upload_prep_ms);
+                    ui.end_row();
+                    cpu_cell(ui, "Render Encoding", cpu.render_encode_ms);
+                    cpu_cell(ui, "Game Update", cpu.game_update_ms);
+                    ui.end_row();
+                    cpu_cell(ui, "World Apply", cpu.world_apply_ms);
+                    cpu_cell(ui, "UI", cpu.ui_ms);
+                    ui.end_row();
+                });
+                ui.label(RichText::new(format!(
+                    "Simulation worker thread: tick {} (tools {} · snapshot {}), idle {} · {} ticks sampled",
+                    ms_label(perf.sim.tick_ms), ms_label(perf.sim.tools_ms), ms_label(perf.sim.snapshot_ms),
+                    ms_label(perf.sim.wait_ms), perf.sim_ticks,
+                )).size(12.0));
+            } else {
+                ui.label("Collecting…");
+            }
+            ui.add_space(6.0);
+            if perf.valid {
+                let r = &perf.render;
+                ui.label(RichText::new(format!(
+                    "Draw calls {} · glTF drawn {} / culled {} ({} calls) · flying voxels {} · smoke {} · legacy boxes {} · GPU upload {:.1} KiB/frame",
+                    r.draw_calls, r.models_drawn, r.models_culled, r.model_draw_calls,
+                    compact_number(r.flying_voxels as f64), compact_number(r.smoke_puffs as f64),
+                    r.legacy_boxes, perf.upload_bytes / 1024.0,
+                )).size(12.0));
+                if gpu.supported {
+                    ui.label(RichText::new(format!("GPU timer readbacks {} · skipped {}", gpu.measured, gpu.skipped)).size(12.0));
+                }
+            }
+            let hardware = &hud.hardware;
+            let load = |value: Option<f32>| value.map_or("—".to_owned(), |v| format!("{v:.0}%"));
+            ui.label(RichText::new(format!(
+                "CPU game {} · GPU game {} · RAM {} · {}",
+                load(hardware.cpu_game), load(hardware.gpu_game),
+                hardware.process_memory_bytes.map_or("—".to_owned(), |b| format!("{:.0} MiB", b as f64 / 1_048_576.0)),
+                if hud.gpu_name.is_empty() { "GPU …" } else { hud.gpu_name.as_str() },
+            )).size(12.0));
+            if ui.small_button(if hud.show_details { "Hide camera and world details" } else { "Camera and world details" }).clicked() {
+                hud.show_details = !hud.show_details;
+            }
+        });
+}
+
 fn camera_debug(ui: &mut egui::Ui, game: &Game, grabbed: bool) {
     let camera = game.camera();
     let frame = crate::scene::SurfaceFrame::at(camera.up);
@@ -1039,7 +1224,7 @@ fn camera_debug(ui: &mut egui::Ui, game: &Game, grabbed: bool) {
     let yaw = forward.dot(frame.east).atan2(forward.dot(frame.north))
         .to_degrees().rem_euclid(360.0);
     let pitch = forward.dot(frame.up).clamp(-1.0, 1.0).asin().to_degrees();
-    ui.label(RichText::new("Camera").strong());
+    ui.label(RichText::new("Camera").strong().heading());
     ui.label("Position (world voxels)");
     ui.monospace(format!(
         "X: {}\nY: {}\nZ: {}",
@@ -1101,18 +1286,22 @@ pub fn draw(
     let materials = game.materials.clone();
 
     if show_debug {
+        perf_window(ctx, hud);
+    }
+    if show_debug && hud.show_details {
         // Reserve two stable columns and scale typography to fit the viewport.
         let available = ctx.screen_rect().size() - egui::vec2(32.0, 32.0);
         let scale = (available.x / 1120.0).min(available.y / 820.0).min(1.0).max(0.1);
         egui::Window::new("debug [F3]")
             .title_bar(false)
             .resizable(false)
-            .anchor(Align2::LEFT_TOP, [10.0, 10.0])
+            .anchor(Align2::RIGHT_TOP, [-10.0, 10.0])
             .fixed_size(egui::vec2(1120.0 * scale, 800.0 * scale))
             .scroll(false)
             .frame(egui::Frame::window(&ctx.style()).fill(Color32::from_black_alpha(150)))
             .show(ctx, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ui.visuals_mut().override_text_color = Some(Color32::WHITE);
                 for font in ui.style_mut().text_styles.values_mut() {
                     font.size *= scale;
                 }
@@ -1122,7 +1311,7 @@ pub fn draw(
                     let ui = &mut left[0];
                     camera_debug(ui, game, grabbed);
                     ui.separator();
-                    ui.label(RichText::new("Performance").strong());
+                    ui.label(RichText::new("Performance").strong().heading());
                     ui.label(format!("Frame rate: {} FPS", compact_number(hud.fps as f64)));
                     ui.label(format!(
                         "Frame time: {} ms",
@@ -1135,7 +1324,7 @@ pub fn draw(
                     ));
                     frametime_graph(ui, frametimes_ms);
                     ui.separator();
-                    ui.label(RichText::new("Hardware · 1 s samples").strong());
+                    ui.label(RichText::new("Hardware · 1 s samples").strong().heading());
                     let hardware = &hud.hardware;
                     let load = |value: Option<f32>| match value {
                         Some(value) => format!("{}%", compact_number(value as f64)),
@@ -1172,7 +1361,7 @@ pub fn draw(
                     ui.label(format!("GPU game shared memory: {shared_memory}"))
                         .on_hover_text("System memory used by the GPU and attributed to the game across all adapters, as reported by Windows.");
                     ui.separator();
-                    ui.label(RichText::new("Simulation").strong());
+                    ui.label(RichText::new("Simulation").strong().heading());
                     ui.label(format!(
                         "Simulation tick time: {} ms",
                         compact_number(game.sim.stats.tick_ms as f64)
@@ -1187,7 +1376,7 @@ pub fn draw(
                     ));
                     ui.separator();
                     let ui = &mut right[0];
-                    ui.label(RichText::new("Rendering").strong());
+                    ui.label(RichText::new("Rendering").strong().heading());
                     ui.label(format!("VSync: {}", if game.graphics.vsync { "on" } else { "off" }));
                     {
                         ui.label(if game.graphics.fps_limit == 0 {
@@ -1220,7 +1409,7 @@ pub fn draw(
                 ui.label(format!("Chunk uploads this frame: {}", compact_number(upload.chunks as f64)));
                 ui.label(format!("Region uploads this frame: {}", compact_number(upload.bricks as f64)));
                 ui.separator();
-                ui.label(RichText::new("Player and moon").strong());
+                ui.label(RichText::new("Player and moon").strong().heading());
                 let depth = game.depth_m(game.player.feet);
                 let mode = if game.player.noclip {
                     "fly"
@@ -1265,7 +1454,7 @@ pub fn draw(
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     let mat = materials.get(hit.material);
-                    ui.label(RichText::new("Aimed object").weak());
+                    ui.label(RichText::new("Aimed object").strong().heading());
                     ui.horizontal(|ui| {
                         swatch(ui, mat.color);
                         ui.label(RichText::new(&mat.display_name).strong());

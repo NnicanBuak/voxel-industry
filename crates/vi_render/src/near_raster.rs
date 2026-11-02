@@ -3,8 +3,7 @@
 //! the world and drawn by vertex pulling with one indirect draw. The raster pass only finds the
 //! primary hit; lighting, AO and shadows of those pixels still use rays.
 //!
-//! Faces store a packed voxel side and rectangle extents. Experimental greedy meshing
-//! merges coplanar sides of the same material inside each region slice.
+//! Faces store a packed voxel side; each exposed voxel side is one face.
 //! Each region owns pages of the face pool; only regions that entered the near set, changed,
 //! or border a change are meshed again.
 use std::collections::{HashMap, HashSet};
@@ -52,8 +51,6 @@ pub struct RasterStats {
 pub struct NearRaster {
     release: Option<wgpu::ComputePipeline>,
     mesh: Option<wgpu::ComputePipeline>,
-    greedy_mesh: Option<wgpu::ComputePipeline>,
-    greedy: bool,
     pub(crate) module: wgpu::ShaderModule,
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
     mesh_group: wgpu::BindGroup,
@@ -211,8 +208,6 @@ impl NearRaster {
         Self {
             release: None,
             mesh: None,
-            greedy_mesh: None,
-            greedy: false,
             module,
             pipeline_layout,
             mesh_group, geometry_layout, geometry_group, hybrid_layout,
@@ -244,17 +239,9 @@ impl NearRaster {
 
     pub(crate) fn pipeline_ready(&self) -> bool { self.mesh.is_some() }
 
-    pub(crate) fn set_pipelines(&mut self, release: wgpu::ComputePipeline, mesh: wgpu::ComputePipeline, greedy: wgpu::ComputePipeline) {
+    pub(crate) fn set_pipelines(&mut self, release: wgpu::ComputePipeline, mesh: wgpu::ComputePipeline) {
         self.release = Some(release);
         self.mesh = Some(mesh);
-        self.greedy_mesh = Some(greedy);
-    }
-
-    pub fn set_greedy(&mut self, enabled: bool) {
-        if self.greedy != enabled {
-            self.greedy = enabled;
-            self.invalidate();
-        }
     }
 
     /// Drops every face; the next [`Self::prepare`] meshes the whole near set again.
@@ -400,13 +387,8 @@ impl NearRaster {
                 pass.dispatch_workgroups(PAGES.max(SLOTS).div_ceil(64), 1, 1);
             }
             if self.mesh_pending > 0 {
-                if self.greedy {
-                    pass.set_pipeline(self.greedy_mesh.as_ref().expect("near pipelines prepared"));
-                    pass.dispatch_workgroups(6, 32, self.mesh_pending);
-                } else {
-                    pass.set_pipeline(self.mesh.as_ref().expect("near pipelines prepared"));
-                    pass.dispatch_workgroups(4, 4, self.mesh_pending * GROUPS_Z);
-                }
+                pass.set_pipeline(self.mesh.as_ref().expect("near pipelines prepared"));
+                pass.dispatch_workgroups(4, 4, self.mesh_pending * GROUPS_Z);
             }
         }
         self.release_pending = false;

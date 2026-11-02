@@ -415,7 +415,7 @@ fn clip_cell_empty(p: vec3f, level: u32) -> bool {
 }
 
 fn request_detail(cell: vec3i, distance: f32) {
-    if (distance * pixel_angle() > 4.0) { return; }
+    if (distance * pixel_angle() > DETAIL_REQUEST_LIMIT) { return; }
     if (any(cell < vec3i(0)) || any(cell >= vec3i(world_size()))) { return; }
     let c = cell >> vec3u(5u);
     let n = frame.dims.x;
@@ -642,6 +642,12 @@ fn safe_dir(rd: vec3f) -> vec3f {
     return select(rd, select(-tiny, tiny, rd >= vec3f(0.0)), abs(rd) < tiny);
 }
 
+// Exact voxels are traced while a voxel covers at least 1 / EXACT_DETAIL_LIMIT pixels (2 px
+// here, about 40 m at 1080p / 75 degrees); farther resident terrain uses the far field.
+// Detail requests reach twice as far, so data is resident before the switch.
+const EXACT_DETAIL_LIMIT: f32 = 0.5;
+const DETAIL_REQUEST_LIMIT: f32 = 2.0;
+
 // Angle covered by one pixel, radians.
 fn pixel_angle() -> f32 {
     return frame.cam_pos.w;
@@ -716,7 +722,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             requested_region = cc;
             request_detail(vox, t + t_base);
         }
-        let resident_far = e != PROCEDURAL_FLAG && (t + t_base) * pixel_angle() > 1.0;
+        let resident_far = e != PROCEDURAL_FLAG && (t + t_base) * pixel_angle() > EXACT_DETAIL_LIMIT;
         if (e == PROCEDURAL_FLAG || resident_far) {
             // Skip a whole unallocated macro cell if it cannot intersect the moon.
             let macro_cell = cc >> vec3u(3u);
@@ -732,7 +738,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // A coarse cell can be empty where the exact surface is slightly higher.
             // Request the crossed surface region as well as the final hit, otherwise
             // that hole never asks for its own data. Shadow rays do not enqueue work.
-            let requesting = !resident_far && skip_hidden && (t + t_base) * pixel_angle() <= 4.0;
+            let requesting = !resident_far && skip_hidden && (t + t_base) * pixel_angle() <= DETAIL_REQUEST_LIMIT;
             if (requesting) {
                 let region_center = vec3f(cc * 32) + 16.0;
                 let radial = region_center - frame.world.xyz;
@@ -784,10 +790,10 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // density can swell into that gap from its resident neighbours and briefly
             // occlude LOD0 while asynchronous streaming catches up. Traverse the generator's
             // voxel silhouette here, requesting full detail above, until that data arrives.
-            if (!resident_far && (t + t_base) * pixel_angle() <= 1.0) {
+            if (!resident_far && (t + t_base) * pixel_angle() <= EXACT_DETAIL_LIMIT) {
                 loop {
                     if (t > t_end || steps > max_steps || any((vox >> vec3u(5u)) != cc)) { break; }
-                    if ((t + t_base) * pixel_angle() > 1.0) { break; }
+                    if ((t + t_base) * pixel_angle() > EXACT_DETAIL_LIMIT) { break; }
                     steps++;
                     let m = procedural_material(vec3f(vox) + 0.5);
                     if (!stops(m, skip_hidden)) { seeking_air = false; }

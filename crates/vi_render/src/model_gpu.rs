@@ -4,6 +4,14 @@ use glam::{Mat4, Vec3};
 use std::{collections::HashMap, hash::{Hash, Hasher}, sync::{Arc, Weak}};
 use wgpu::util::DeviceExt;
 
+/// Instances inside and outside the draw radius, and the draw calls recorded for the former.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ModelDrawStats {
+    pub drawn: u32,
+    pub culled: u32,
+    pub draw_calls: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct MaterialUniform {
@@ -296,6 +304,7 @@ impl ModelRenderer {
                     }
                     (local_min, local_max) = vertex_bounds(&vertices);
                     queue.write_buffer(&draw.vertices, 0, bytemuck::cast_slice(&vertices));
+                    crate::renderer::note_upload(std::mem::size_of_val(vertices.as_slice()));
                 }
                 let center = world.transform_point3((local_min + local_max) * 0.5);
                 let half = (local_max - local_min) * 0.5;
@@ -319,6 +328,7 @@ impl ModelRenderer {
                         normal: normal.to_cols_array_2d(),
                     }),
                 );
+                crate::renderer::note_upload(std::mem::size_of::<DrawUniform>());
             }
             gpu.center = (bounds_min + bounds_max) * 0.5;
             gpu.radius = (bounds_max - bounds_min).length() * 0.5;
@@ -636,10 +646,16 @@ impl ModelRenderer {
         cached
     }
 
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool) {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool) -> ModelDrawStats {
         let mut blended = Vec::new();
+        let mut stats = ModelDrawStats::default();
         for i in &self.instances {
-            if !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) { continue; }
+            if !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
+                stats.culled += 1;
+                continue;
+            }
+            stats.drawn += 1;
+            stats.draw_calls += i.draws.len() as u32;
             for d in &i.draws {
                 let m = i.materials[d.material].as_ref().expect("visible material uploaded");
                 if m.blend {
@@ -657,6 +673,7 @@ impl ModelRenderer {
         for (d, m) in blended {
             self.draw_one(pass, d, m, wire);
         }
+        stats
     }
     fn draw_one(&self, pass: &mut wgpu::RenderPass<'_>, d: &Draw, m: &Material, wire: bool) {
         pass.set_pipeline(if wire { &self.wire } else if m.blend { &self.blended } else { &self.opaque });

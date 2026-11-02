@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
 use glam::{Vec2, Vec3};
@@ -14,6 +15,7 @@ use crate::build_pose::{glide, BuildVerdict, BUILD_REACH_M};
 use crate::meteors::MeteorSystem;
 use crate::moon_step::{ship_fraction, step_body};
 use crate::player_model::{ModelPose, PlayerModel};
+use crate::profiling::SimTimings;
 use crate::scene::{top_solid_radius, SkyLayout, Spawn};
 use crate::sim_worker::{configure_simulation_area, SimWorker, TickRequest};
 use crate::tool_model::{self, Basis, HeldTool, ToolPalette};
@@ -39,6 +41,7 @@ const PLAYER_BEHIND_M: f32 = 2.1;
 /// View pitch at the launch site, radians (positive looks up).
 const SPAWN_PITCH_RAD: f32 = 0.28;
 const MAX_SIM_TICKS_PER_FRAME: u32 = 3;
+const SIM_TIMING_LOG_CAP: usize = 64;
 const MAX_PHYSICS_STEPS_PER_FRAME: u32 = 6;
 const COMET_DELAY_S: f32 = 10.0;
 const COMET_GRAVITY_FRACTION: f32 = 0.10;
@@ -440,6 +443,11 @@ pub struct Game {
     ghost_lift: std::cell::Cell<(f32, f32)>,
     comet_direction: Vec3,
     pub background_tick_ms: f32,
+    /// Simulation tick timings not yet consumed by the profiler; capped so an idle profiler
+    /// cannot grow it.
+    pub sim_timing_log: Vec<SimTimings>,
+    /// Milliseconds spent applying worker results to the render world since last taken.
+    pub world_apply_ms: f32,
     pub background_ticks: u64,
 }
 
@@ -525,6 +533,8 @@ impl Game {
             ghost_lift: std::cell::Cell::new((0.0, 0.0)),
             comet_direction: Vec3::ZERO,
             background_tick_ms: 0.0,
+            sim_timing_log: Vec::new(),
+            world_apply_ms: 0.0,
             background_ticks: 0,
         })
     }
@@ -787,7 +797,10 @@ impl Game {
             .transpose()?
             .flatten()
         {
+            let apply_started = Instant::now();
             self.world.apply_simulation_updates(result.updates);
+            self.world_apply_ms += apply_started.elapsed().as_secs_f32() * 1000.0;
+            self.log_sim_timings(result.timings);
             self.world.set_flights(result.flights);
             self.world.set_body(result.body);
             self.player.apply_impulse_m_s(result.player_impulse_m_s);
@@ -803,6 +816,12 @@ impl Game {
             self.background_ticks += 1;
         }
         Ok(())
+    }
+
+    fn log_sim_timings(&mut self, timings: SimTimings) {
+        if self.sim_timing_log.len() < SIM_TIMING_LOG_CAP {
+            self.sim_timing_log.push(timings);
+        }
     }
 
     /// World part of a save: taken at once without a worker, otherwise the worker answers on
@@ -840,6 +859,8 @@ impl Game {
             return;
         }
         self.tick_count += 1;
+        let tick_started = Instant::now();
+        let mut timings = SimTimings::default();
         if std::mem::take(&mut self.debug_grant_progression_pending) {
             self.machines.grant_all_upgrades_and_buildings();
             self.machines.credits = DEBUG_MAX_CREDITS;
@@ -860,6 +881,7 @@ impl Game {
             tool_input,
             1.0 / SIM_HZ,
         );
+        timings.tools_ms = tick_started.elapsed().as_secs_f32() * 1000.0;
         if !self.paused {
             let impulse = crate::blast::player_impulse(
                 &self.tools.blast_events, self.player.collision_shapes(&self.world)[0].center(),
@@ -878,6 +900,7 @@ impl Game {
                 );
             }
             configure_simulation_area(&mut self.sim, &self.world, &self.machines, self.player.feet);
+            let granular_started = Instant::now();
             if let Some(budget) = self.sim_budget {
                 self.sim.step_budgeted_with_obstacles(
                     &mut self.world,
@@ -885,6 +908,8 @@ impl Game {
                     budget,
                     &collision_shapes,
                 );
+                timings.granular_ms = granular_started.elapsed().as_secs_f32() * 1000.0;
+                let machines_started = Instant::now();
                 self.machines.tick_budgeted(
                     &mut self.world,
                     self.player.feet,
@@ -893,15 +918,21 @@ impl Game {
                         max_ms: (1000.0 / SIM_HZ - self.sim.stats.tick_ms - 4.0).max(0.5),
                     },
                 );
+                timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
             } else {
                 self.sim
                     .step_with_obstacles(&mut self.world, &collision_shapes);
+                timings.granular_ms = granular_started.elapsed().as_secs_f32() * 1000.0;
+                let machines_started = Instant::now();
                 self.machines.tick(&mut self.world);
+                timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
             }
             if let Some(strike) = self.meteors.step(&mut self.world, dt).last() {
                 self.tools.message = Some(crate::meteors::strike_message(strike));
             }
+            let debris_started = Instant::now();
             let hit_energy = self.world.step_debris_with_obstacles(dt, &collision_shapes);
+            timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
             if hit_energy > 0.0 {
                 self.tools.suit_hit_count += 1;
                 self.tools.suit_hit_energy = hit_energy;
@@ -921,6 +952,8 @@ impl Game {
             self.machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
             progression.shovel_capacity_voxels, progression.dynamite_energy,
         );
+        timings.tick_ms = tick_started.elapsed().as_secs_f32() * 1000.0;
+        self.log_sim_timings(timings);
     }
 
     /// Grains of debris in flight.

@@ -250,6 +250,7 @@ impl Clipmaps {
                     .copy_from_slice(bytemuck::bytes_of(update));
             }
             queue.write_buffer(&self.updates, 0, &data);
+            crate::renderer::note_upload(data.len());
         }
     }
 

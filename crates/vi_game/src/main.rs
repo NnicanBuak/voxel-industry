@@ -9,6 +9,7 @@ mod blast;
 mod sound_captions;
 mod audio;
 mod background;
+mod bench_report;
 mod build;
 mod build_pose;
 mod diagnostics;
@@ -18,6 +19,7 @@ mod hardware;
 #[cfg(any(debug_assertions, test))]
 mod headless;
 mod hud;
+mod profiling;
 mod meteors;
 mod machine_models;
 mod moon_step;
@@ -107,9 +109,21 @@ fn run() -> Result<()> {
     }
 
     #[cfg(any(debug_assertions, test))]
+    let preset = args.bench_scenario.as_deref().map(headless::bench_preset).transpose()?;
+    #[cfg(any(debug_assertions, test))]
     {
-        if let Some(name) = &args.scenario {
-            scenarios::run(&mut game, name, args.ticks, args.scale)?;
+        if let Some(preset) = &preset {
+            if preset.sim_unlimited {
+                game.sim_budget = None;
+            }
+            if let Some(dust) = preset.dust {
+                game.graphics.dust = dust;
+            }
+        }
+        let preset_scenario = preset.as_ref().and_then(|p| p.scenario);
+        if let Some(name) = args.scenario.as_deref().or(preset_scenario) {
+            let ticks = if args.ticks > 0 { args.ticks } else { preset.as_ref().map_or(0, |p| p.ticks) };
+            scenarios::run(&mut game, name, ticks, args.scale)?;
         }
         if args.pitch.is_some() || args.walk > 0.0 {
             headless::pose_player(&mut game, args.pitch, args.walk)?;
@@ -143,11 +157,20 @@ fn run() -> Result<()> {
     }
     #[cfg(any(debug_assertions, test))]
     {
+        if let Some(preset) = preset.as_ref().filter(|p| p.models_per_scale > 0) {
+            headless::add_model_grid(&mut game, preset.models_per_scale * args.scale)?;
+        }
+        let bench = headless::BenchOptions {
+            profiling: args.profiling,
+            out: args.bench_out.clone(),
+            scenario: args.bench_scenario.clone().or_else(|| args.scenario.clone()).unwrap_or_else(|| "none".into()),
+            scale: args.scale,
+        };
         if args.bench_render > 0 {
-            return headless::benchmark_render(&mut game, args.view, args.size, args.bench_render, args.screenshot.as_deref());
+            return headless::benchmark_render(&mut game, args.view, args.size, args.bench_render, args.screenshot.as_deref(), &bench);
         }
         if args.bench_frames > 0 {
-            headless::benchmark_frames(&mut game, args.view, args.size, args.bench_frames)?;
+            headless::benchmark_frames(&mut game, args.view, args.size, args.bench_frames, &bench)?;
         }
         if let Some(path) = &args.screenshot {
             return headless::capture(&mut game, args.view, args.yaw, args.height, args.tilt, args.size, args.hud, path);

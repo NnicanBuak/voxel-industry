@@ -208,13 +208,8 @@ Use `--render-mode standard|cached` and `--gi|--no-gi`.
 and Cached Progressive. Faces are selected before the indirect draw: backfaces,
 offscreen faces and quads below 2 internal pixels² use tracing instead. Wireframe
 respects the selected radius; Off hides terrain triangles in wireframe.
-**Greedy Meshing (experimental)** merges coplanar faces of the same material into
-rectangles within each 32³ region. Destruction rebuilds affected regions and their
-boundary neighbours. It is a sub-option of Near rasterization and is inactive while Off;
-its selected value is preserved when Near rasterization is switched back on.
-Use `--greedy-meshing --raster-near 128` to reproduce it. Fewer quads do not by
-themselves establish a speedup; meshing cost and complete frame time also matter.
-The Smooth voxels mode and `--smooth` have been removed. Old saved fields are ignored.
+The Smooth voxels mode (`--smooth`) and Greedy Meshing (`--greedy-meshing`) have been removed. Old saved fields are ignored.
+Exact voxels are traced only while a voxel covers at least 2 pixels (about 40 m at 1080p); farther terrain uses the far field.
 See [cached rendering](docs/CACHED_RENDERING.md) for diagnostics and current limitations,
 and [GVOX comparison](docs/RENDER_GVOX_COMPARISON.md) for renderer tradeoffs.
 

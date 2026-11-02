@@ -34,8 +34,6 @@ pub struct GraphicsSettings {
     pub raster_near: u32,
     /// Radius for separate scene objects, in metres.
     pub object_draw_radius_m: u32,
-    /// Experimental greedy meshing of coplanar near-raster faces.
-    pub greedy_meshing: bool,
     /// Light dust accompanying moving voxels.
     pub dust: bool,
     /// Extinction per metre; zero disables fog.
@@ -63,7 +61,6 @@ impl Default for GraphicsSettings {
             ray_cost: false,
             raster_near: 0,
             object_draw_radius_m: 64,
-            greedy_meshing: false,
             dust: true,
             fog_density: 0.020,
             fog_color: [0.564712, 0.715694, 0.822786],
@@ -132,9 +129,6 @@ impl GraphicsSettings {
         }
         if let Some(radius) = args.raster_near {
             self.raster_near = radius;
-        }
-        if args.greedy_meshing {
-            self.greedy_meshing = true;
         }
         if let Some(dust) = args.dust {
             self.dust = dust;
@@ -268,11 +262,6 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                         }
                         ui.end_row();
 
-                        ui.add_enabled(settings.raster_near > 0, egui::Label::new("↳ Greedy Meshing (experimental)"));
-                        ui.add_enabled(settings.raster_near > 0, egui::Checkbox::new(&mut settings.greedy_meshing, "Enable"))
-                            .on_hover_text("Merges coplanar voxel faces of the same material while near rasterization is enabled. Destruction rebuilds affected regions. Performance is experimental.");
-                        ui.end_row();
-
                         ui.label("Dust");
                         ui.checkbox(&mut settings.dust, "Enable")
                             .on_hover_text("Light rising dust accompanies moving voxel particles. Independent of terrain meshing.");
@@ -396,22 +385,19 @@ mod tests {
     }
 
     #[test]
-    fn dust_and_greedy_meshing_preserve_legacy_settings() {
+    fn dust_preserves_legacy_settings() {
         for legacy in ["Voxels", "Spheres", "Smoke"] {
             let old: GraphicsSettings = ron::from_str(&format!("(smooth_voxels: true, particles: {legacy})")).unwrap();
-            assert!(!old.greedy_meshing);
             assert!(old.dust);
         }
-        for greedy in [false, true] {
-            for dust in [false, true] {
-                let settings = GraphicsSettings { greedy_meshing: greedy, dust,
-                    fog_density: 0.010, fog_color: [0.1, 0.4, 0.9], ..Default::default() };
-                let saved = ron::to_string(&settings).unwrap();
-                assert!(!saved.contains("particles:"));
-                assert!(!saved.contains("smooth_voxels:"));
-                assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), settings);
-                let _ = egui::Context::default().run(Default::default(), |ctx| { draw(ctx, &mut settings.clone(), true); });
-            }
+        for dust in [false, true] {
+            let settings = GraphicsSettings { dust,
+                fog_density: 0.010, fog_color: [0.1, 0.4, 0.9], ..Default::default() };
+            let saved = ron::to_string(&settings).unwrap();
+            assert!(!saved.contains("particles:"));
+            assert!(!saved.contains("smooth_voxels:"));
+            assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), settings);
+            let _ = egui::Context::default().run(Default::default(), |ctx| { draw(ctx, &mut settings.clone(), true); });
         }
     }
 }

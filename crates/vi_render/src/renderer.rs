@@ -501,6 +501,72 @@ pub struct PassTimes {
     pub raster: f32,
     /// Near mesh build of the last frame that rebuilt it.
     pub mesh: f32,
+    /// Separate glTF pass (profiling only).
+    pub models: f32,
+    /// Smoke/dust pass (profiling only).
+    pub smoke: f32,
+    /// Flying voxel cubes (profiling splits them from the legacy boxes).
+    pub particles: f32,
+    /// Legacy box objects (profiling splits them from the voxel particles).
+    pub boxes: f32,
+}
+
+impl PassTimes {
+    fn from_ticks(ticks: &[u64], period: f32) -> Self {
+        let ms = |i: usize| ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f32 * period / 1e6;
+        Self {
+            clipmaps: ms(SLOT_CLIPMAPS),
+            world: ms(SLOT_WORLD),
+            cache: ms(SLOT_CACHE),
+            gi: ms(SLOT_GI),
+            objects: ms(SLOT_BOXES) + ms(SLOT_PARTICLES),
+            composite: ms(SLOT_COMPOSITE),
+            vortex: ms(SLOT_VORTEX),
+            raster: ms(SLOT_RASTER) + ms(SLOT_RASTER_VIS_A) + ms(SLOT_RASTER_VIS_B),
+            mesh: ms(SLOT_MESH),
+            models: ms(SLOT_MODELS),
+            smoke: ms(SLOT_SMOKE),
+            particles: ms(SLOT_PARTICLES),
+            boxes: ms(SLOT_BOXES),
+        }
+    }
+}
+
+/// Asynchronously collected GPU timings and the bookkeeping needed to trust them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuTimings {
+    /// The adapter supports timestamp queries; without it nothing can be measured.
+    pub supported: bool,
+    /// Newest completed measurement, a few frames old at most.
+    pub latest: Option<PassTimes>,
+    /// Measurements read back since profiling was last enabled.
+    pub measured: u32,
+    /// Frames whose timestamps could not be read because every readback slot was busy.
+    pub skipped: u32,
+}
+
+/// Per-frame counters of the renderer, independent of timestamp support.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderFrameStats {
+    /// Render-pass draw calls recorded for the last frame (compute dispatches excluded).
+    pub draw_calls: u32,
+    pub models_drawn: u32,
+    pub models_culled: u32,
+    pub model_draw_calls: u32,
+    /// Voxels in flight drawn as cubes.
+    pub flying_voxels: u32,
+    /// Smoke/dust puffs drawn.
+    pub smoke_puffs: u32,
+    pub legacy_boxes: u32,
+    /// Bytes written with `queue.write_*` since the previous frame.
+    pub upload_bytes: u64,
+}
+
+static UPLOAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts bytes sent to the GPU through the queue; read once per frame by the renderer.
+pub(crate) fn note_upload(bytes: usize) {
+    UPLOAD_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Timestamp queries around the passes (two per pass).
@@ -512,9 +578,47 @@ struct GpuTimer {
     written: std::cell::Cell<u32>,
     /// Nanoseconds per timestamp tick.
     period: f32,
+    /// Non-blocking readback queue used by the F3 screen.
+    ring: Vec<TimerSlot>,
+    latest: std::cell::Cell<Option<PassTimes>>,
+    measured: std::cell::Cell<u32>,
+    skipped: std::cell::Cell<u32>,
 }
 
-const TIMESTAMPS: u32 = 24;
+/// One buffered frame of timestamps on its way to the CPU.
+struct TimerSlot {
+    buffer: wgpu::Buffer,
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+const SLOT_FREE: u8 = 0;
+/// The copy is in a command buffer that has been (or is about to be) submitted.
+const SLOT_RECORDED: u8 = 1;
+const SLOT_MAPPING: u8 = 2;
+const SLOT_READY: u8 = 3;
+const SLOT_FAILED: u8 = 4;
+/// Frames buffered for timestamp readback; a busy ring skips measurements instead of waiting.
+const TIMER_RING: usize = 4;
+
+// Timestamp pair index of each timed pass. Control slots feed the Cached Progressive budget and
+// are written whenever it is active; the rest exist only while profiling.
+const SLOT_WORLD: usize = 0;
+/// Legacy boxes; also the whole object pass when not profiling.
+const SLOT_BOXES: usize = 1;
+const SLOT_COMPOSITE: usize = 2;
+const SLOT_CLIPMAPS: usize = 3;
+const SLOT_RASTER: usize = 4;
+const SLOT_MESH: usize = 5;
+const SLOT_CACHE: usize = 6;
+const SLOT_GI: usize = 9;
+const SLOT_RASTER_VIS_A: usize = 10;
+const SLOT_RASTER_VIS_B: usize = 11;
+const SLOT_MODELS: usize = 12;
+const SLOT_SMOKE: usize = 13;
+const SLOT_PARTICLES: usize = 14;
+const SLOT_VORTEX: usize = 15;
+
+const TIMESTAMPS: u32 = 32;
 const TIMED_PASSES: u32 = TIMESTAMPS / 2;
 const TIMER_PAIR_BYTES: u64 = 2 * wgpu::QUERY_SIZE as u64;
 
@@ -560,7 +664,64 @@ impl GpuTimer {
             }),
             period: queue.get_timestamp_period(),
             written: std::cell::Cell::new(0),
+            ring: (0..TIMER_RING)
+                .map(|_| TimerSlot {
+                    buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("timer ring"),
+                        size,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }),
+                    state: Default::default(),
+                })
+                .collect(),
+            latest: Default::default(),
+            measured: Default::default(),
+            skipped: Default::default(),
         })
+    }
+
+    /// Reads finished slots and starts mapping recorded ones. Never waits for the GPU:
+    /// results arrive through the device poll the frame loop already performs.
+    fn poll_ring(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        for slot in &self.ring {
+            match slot.state.load(Acquire) {
+                SLOT_READY => {
+                    {
+                        let data = slot.buffer.slice(..).get_mapped_range();
+                        let ticks: &[u64] = bytemuck::cast_slice(&data);
+                        self.latest.set(Some(PassTimes::from_ticks(ticks, self.period)));
+                    }
+                    slot.buffer.unmap();
+                    self.measured.set(self.measured.get() + 1);
+                    slot.state.store(SLOT_FREE, Release);
+                }
+                SLOT_FAILED => {
+                    self.skipped.set(self.skipped.get() + 1);
+                    slot.state.store(SLOT_FREE, Release);
+                }
+                SLOT_RECORDED => {
+                    slot.state.store(SLOT_MAPPING, Release);
+                    let state = slot.state.clone();
+                    slot.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+                        state.store(if result.is_ok() { SLOT_READY } else { SLOT_FAILED }, Release);
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Forgets old results, e.g. when profiling starts, so stale frames are never shown.
+    fn reset_results(&self) {
+        self.latest.set(None);
+        self.measured.set(0);
+        self.skipped.set(0);
+    }
+
+    fn timings(&self) -> GpuTimings {
+        GpuTimings { supported: true, latest: self.latest.get(), measured: self.measured.get(), skipped: self.skipped.get() }
     }
 
     fn writes(&self, pass: u32) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
@@ -586,7 +747,9 @@ impl GpuTimer {
         self.written.set(self.written.get() | (1 << pass));
     }
 
-    fn resolve_written(&self, encoder: &mut wgpu::CommandEncoder) {
+    /// `async_readback` queues the results for [`Self::poll_ring`]; `blocking` keeps the
+    /// single buffer that [`VoxelRenderer::read_pass_times`] maps after waiting (benchmarks).
+    fn resolve_written(&self, encoder: &mut wgpu::CommandEncoder, async_readback: bool, blocking: bool) {
         // wgpu 25 does not track query initialization. Its Vulkan backend resolves with
         // WAIT, so resolving an omitted pass can hang and lose the device depending on
         // the driver. Resolve only timestamps recorded in this frame, including startup
@@ -596,7 +759,19 @@ impl GpuTimer {
             encoder.resolve_query_set(&self.queries, queries, &self.query_resolve, aligned);
             encoder.copy_buffer_to_buffer(&self.query_resolve, aligned, &self.resolve, packed, TIMER_PAIR_BYTES);
         }
-        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback, 0, self.resolve.size());
+        if blocking {
+            encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback, 0, self.resolve.size());
+        }
+        if async_readback {
+            use std::sync::atomic::Ordering::{Acquire, Release};
+            match self.ring.iter().find(|slot| slot.state.load(Acquire) == SLOT_FREE) {
+                Some(slot) => {
+                    encoder.copy_buffer_to_buffer(&self.resolve, 0, &slot.buffer, 0, self.resolve.size());
+                    slot.state.store(SLOT_RECORDED, Release);
+                }
+                None => self.skipped.set(self.skipped.get() + 1),
+            }
+        }
     }
 }
 
@@ -633,7 +808,7 @@ struct PreparedModePipelines {
     fill: Option<wgpu::RenderPipeline>,
     hybrid: Option<wgpu::RenderPipeline>,
     raster: Option<wgpu::RenderPipeline>,
-    near_compute: Option<(wgpu::ComputePipeline, wgpu::ComputePipeline, wgpu::ComputePipeline)>,
+    near_compute: Option<(wgpu::ComputePipeline, wgpu::ComputePipeline)>,
     sample_scene: Option<ScenePipelines>,
     geometry_world: Option<wgpu::RenderPipeline>,
     geometry_scene: Option<ScenePipelines>,
@@ -749,6 +924,12 @@ pub struct VoxelRenderer {
     feedback_frame: u32,
     targets: Option<Targets>,
     timer: Option<GpuTimer>,
+    /// Diagnostic GPU timers, extra timing passes and timestamp readback. Off by default;
+    /// rendering output and the Cached Progressive budget do not depend on it.
+    profiling: bool,
+    /// Benchmarks read timestamps after waiting for the GPU instead of through the async queue.
+    pub blocking_timer_readback: bool,
+    frame_stats: RenderFrameStats,
     sample_budget: SampleBudget,
     sample_cursor: u32,
     last_samples_seeded: bool,
@@ -774,8 +955,6 @@ pub struct VoxelRenderer {
     pub ray_cost: bool,
     /// Primary hits within this radius use packed rectangles; 0 traces everything.
     pub raster_near: f32,
-    /// Merge coplanar near-raster faces of the same material within each region.
-    pub greedy_meshing: bool,
     /// Full-resolution surfaces and independently accumulated sun visibility for Samples.
     /// The legacy sparse colour path remains only for diagnostic comparisons.
     pub samples_split_lighting: bool,
@@ -1312,6 +1491,9 @@ impl VoxelRenderer {
             feedback_frame: 0,
             targets: None,
             timer: GpuTimer::new(device, queue),
+            profiling: false,
+            blocking_timer_readback: false,
+            frame_stats: RenderFrameStats::default(),
             sample_budget: SampleBudget::new(device, TIMESTAMPS),
             sample_cursor: 0,
             last_samples_seeded: false,
@@ -1325,7 +1507,6 @@ impl VoxelRenderer {
             shadows: ShadowMode::Hard,
             ray_cost: false,
             raster_near: 0.0,
-            greedy_meshing: false,
             samples_split_lighting: true,
             dust: true,
             fog_distance_m: moon_fog_distance_m(world.radius()),
@@ -1356,7 +1537,7 @@ impl VoxelRenderer {
                 module: &self.near_raster.module, entry_point: Some(entry),
                 compilation_options: Default::default(), cache,
             });
-            self.near_raster.set_pipelines(compute("release_near"), compute("mesh_near"), compute("mesh_greedy"));
+            self.near_raster.set_pipelines(compute("release_near"), compute("mesh_near"));
         }
         self.wire_pipelines = Some(WireframePipelines {
             terrain: Self::make_world_mode_pipeline(device, &self.world_shader,
@@ -1451,7 +1632,7 @@ impl VoxelRenderer {
         self.light_history_pipeline = pipelines.light_history.or(self.light_history_pipeline.take());
         self.light_compose_pipeline = pipelines.light_compose.or(self.light_compose_pipeline.take());
         if let Some(pipelines) = pipelines.sample_scene { self.sample_scene = Some(pipelines); }
-        if let Some((release, mesh, greedy)) = pipelines.near_compute { self.near_raster.set_pipelines(release, mesh, greedy); }
+        if let Some((release, mesh)) = pipelines.near_compute { self.near_raster.set_pipelines(release, mesh); }
         let cache = &mut self.cached_traces;
         if let Some(pipeline) = &pipelines.samples { cache.samples = Some(pipeline.clone()); }
         if let Some(pipeline) = &pipelines.progressive { cache.progressive = Some(pipeline.clone()); }
@@ -1756,7 +1937,7 @@ impl VoxelRenderer {
                         label: Some(entry), layout: Some(&mesh_layout), module: &mesh_module,
                         entry_point: Some(entry), compilation_options: Default::default(), cache: cache_ref,
                     });
-                    pipelines.near_compute = Some((compute("release_near"), compute("mesh_near"), compute("mesh_greedy")));
+                    pipelines.near_compute = Some((compute("release_near"), compute("mesh_near")));
                     let targets = [Some(wgpu::ColorTargetState {
                         format: RASTER_ID_FORMAT,
                         blend: None,
@@ -2107,6 +2288,7 @@ impl VoxelRenderer {
             .collect();
         if !instances.is_empty() {
             queue.write_buffer(&self.particles, 0, bytemuck::cast_slice(&instances));
+            note_upload(std::mem::size_of_val(instances.as_slice()));
         }
         self.particle_count = instances.len() as u32;
 
@@ -2188,6 +2370,7 @@ impl VoxelRenderer {
         }
         if !visible.is_empty() {
             queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&visible));
+            note_upload(std::mem::size_of_val(visible.as_slice()));
         }
         self.outside_count = outside;
         self.object_view = Some(key);
@@ -2215,6 +2398,7 @@ impl VoxelRenderer {
         self.flag_words[0] = chunks.len() as u32;
         self.flag_words[1..chunks.len() + 1].copy_from_slice(&chunks);
         queue.write_buffer(&self.flags, 0, bytemuck::cast_slice(&self.flag_words));
+        note_upload(std::mem::size_of_val(self.flag_words.as_slice()));
     }
 
     /// Records the three passes, finishing in `view`.
@@ -2236,6 +2420,7 @@ impl VoxelRenderer {
         self.dust_puffs.retain(|puff| self.dust && scene.time >= puff.born && scene.time - puff.born < DUST_LIFETIME);
         if !self.dust_puffs.is_empty() {
             queue.write_buffer(&self.dust_buffer, 0, bytemuck::cast_slice(&self.dust_puffs));
+            note_upload(std::mem::size_of_val(self.dust_puffs.as_slice()));
         }
         self.feedback_frame = self.feedback_frame.wrapping_add(1);
         self.poll_mode_pipelines();
@@ -2248,6 +2433,7 @@ impl VoxelRenderer {
         self.prepare_active_pipelines(device);
         if let Some(timer) = &self.timer {
             self.sample_budget.poll(device, timer.period);
+            timer.poll_ring();
         }
         let scale = self.render_scale.clamp(MIN_RENDER_SCALE, 1.0);
         let scaled = |v: u32| ((v as f32 * scale).round() as u32).max(1);
@@ -2366,7 +2552,6 @@ impl VoxelRenderer {
         // Build only the usable near radius: hits stop where a pixel spans a voxel,
         // as traced rays do. Region/travel margins are clipped in the raster shader.
         let raster_ready = self.raster_pipeline.is_some() && self.world_hybrid_pipeline.is_some() && self.near_raster.pipeline_ready();
-        self.near_raster.set_greedy(self.greedy_meshing && self.raster_near > 0.0);
         let raster = if self.wireframe {
             let terrain = (self.terrain[0], self.terrain[1]);
             self.raster_near > 0.0 && self.world_visible && self.near_raster.prepare(queue, &self.gpu_world, camera.position,
@@ -2449,22 +2634,27 @@ impl VoxelRenderer {
             helmet: [scene.helmet_visible as u8 as f32, 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
+        note_upload(std::mem::size_of_val(&uniforms));
+        // Control timers feed the Cached Progressive budget and run whenever it is active;
+        // diagnostic timers (and the extra passes that isolate categories) only while profiling.
+        let control = if self.profiling || cache_active { self.timer.as_ref() } else { None };
+        let diag = if self.profiling { self.timer.as_ref() } else { None };
+        let mut draws = 0u32;
+        let mut model_stats = crate::model_gpu::ModelDrawStats::default();
         self.clipmaps.encode(
             encoder,
             &self.source_group,
-            self.timer
-                .as_ref()
-                .map(|timer| timer.compute_writes(3)),
+            control.map(|timer| timer.compute_writes(SLOT_CLIPMAPS as u32)),
         );
         if raster {
             self.near_raster.encode(
                 encoder,
                 &self.source_group,
-                self.timer.as_ref().map(|timer| timer.compute_writes(5)),
+                diag.map(|timer| timer.compute_writes(SLOT_MESH as u32)),
             );
             self.near_raster.encode_visibility(encoder, &self.source_group,
-                self.timer.as_ref().map(|timer| timer.compute_writes(10)),
-                self.timer.as_ref().map(|timer| timer.compute_writes(11)));
+                diag.map(|timer| timer.compute_writes(SLOT_RASTER_VIS_A as u32)),
+                diag.map(|timer| timer.compute_writes(SLOT_RASTER_VIS_B as u32)));
         }
         if self.vortices.is_none() && !self.vortex_inputs.is_empty() {
             self.vortices = Some(crate::vortex::VortexRenderer::new(device));
@@ -2475,7 +2665,7 @@ impl VoxelRenderer {
         }
         let targets = self.targets.as_ref().expect("targets created above");
 
-        let timer = self.timer.as_ref();
+        let timer = control;
         if self.wireframe {
             let pipelines = self.wire_pipelines.as_ref().expect("wireframe prepared");
             let mut pass = scene_pass(encoder, targets, None, "triangle wireframe", true, 0);
@@ -2520,19 +2710,21 @@ impl VoxelRenderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: timer.and_then(|t| t.writes(4)),
+                timestamp_writes: diag.and_then(|t| t.writes(SLOT_RASTER as u32)),
                 occlusion_query_set: None,
             });
             pass.set_pipeline(self.raster_pipeline.as_ref().expect("raster pipeline prepared"));
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_bind_group(1, &self.near_raster.geometry_group, &[]);
             pass.draw_indirect(&self.near_raster.draw, 0);
+            draws += 1;
         }
         if cache_active {
             self.cached_renderer.as_ref().unwrap().encode_prepare(encoder,&self.bind_group,&targets.hybrid_group,
-                timer.map(|t|t.compute_writes(6)));
-            let mut pass=scene_pass(encoder,targets,timer,"cached voxel geometry",true,0);
+                timer.map(|t|t.compute_writes(SLOT_CACHE as u32)));
+            let mut pass=scene_pass(encoder,targets,timer,"cached voxel geometry",true,SLOT_WORLD as u32);
             self.cached_renderer.as_ref().unwrap().draw(&mut pass,&self.bind_group,&targets.hybrid_group);
+            draws += 1;
         } else if self.world_visible && split {
             self.encode_split_lighting(encoder, targets, timer);
         } else if self.world_visible && accumulate {
@@ -2733,48 +2925,59 @@ impl VoxelRenderer {
             pass.set_pipeline(self.world_fill_pipeline.as_ref().expect("progressive fill pipeline prepared"));
             pass.draw(0..3, 0..1);
         } else {
-            let mut pass = scene_pass(encoder, targets, timer, "world", true, 0);
+            let mut pass = scene_pass(encoder, targets, timer, "world", true, SLOT_WORLD as u32);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_pipeline(&self.sky_pipeline);
             pass.draw(0..3, 0..1);
+            draws += 1;
             if raster {
                 pass.set_bind_group(1, &targets.hybrid_group, &[]);
                 pass.set_pipeline(self.world_hybrid_pipeline.as_ref().expect("hybrid pipeline prepared"));
                 pass.draw(0..3, 0..1);
+                draws += 1;
             } else if self.world_visible {
                 pass.set_pipeline(self.full_world_pipeline.as_ref().unwrap_or(&self.world_pipeline));
                 pass.draw(0..3, 0..1);
+                draws += 1;
             }
         }
         if cache_active && self.gi {
             self.cached_renderer.as_ref().unwrap().draw_gi(encoder,&targets.hdr,&self.bind_group,&targets.hybrid_group,
-                timer.and_then(|t|t.writes(9)));
+                timer.and_then(|t|t.writes(SLOT_GI as u32)));
+            draws += 1;
         }
         // The ray cost view shows primary rays only; rasterized boxes would cover them.
         if (self.world_visible || self.instance_count > 0) && !self.ray_cost && !accumulate && !split {
-            let mut pass = scene_pass(encoder, targets, timer, "objects", false, 1);
-            if self.opaque_particles() > 0 {
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_pipeline(self.full_scene_pipelines.as_ref().map_or(&self.particle_pipeline, |p| &p.particles));
-                // Three camera-facing faces per cube (see vs_particle).
-                pass.draw(0..18, 0..self.opaque_particles());
-            }
-            if self.instance_count > 0 {
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_pipeline(self.full_scene_pipelines.as_ref().map_or(&self.object_pipeline, |p| &p.objects));
-                pass.set_vertex_buffer(0, self.instances.slice(..));
-                pass.draw(0..18, 0..self.outside_count);
-                if self.outside_count < self.instance_count {
-                    pass.set_pipeline(self.full_scene_pipelines.as_ref().map_or(&self.object_inside_pipeline, |p| &p.inside));
-                    pass.draw(0..36, self.outside_count..self.instance_count);
+            let particles = self.opaque_particles() > 0;
+            let boxes = self.instance_count > 0;
+            if diag.is_some() {
+                // Profiling isolates the two categories into their own passes. Without it they
+                // share one pass, so the profiler is the only thing changing the pass structure.
+                if particles {
+                    let mut pass = scene_pass(encoder, targets, diag, "voxel particles", false, SLOT_PARTICLES as u32);
+                    draws += self.draw_particles(&mut pass);
+                }
+                if boxes {
+                    let mut pass = scene_pass(encoder, targets, diag, "legacy boxes", false, SLOT_BOXES as u32);
+                    draws += self.draw_boxes(&mut pass);
+                }
+            } else if particles || boxes {
+                let mut pass = scene_pass(encoder, targets, None, "objects", false, SLOT_BOXES as u32);
+                if particles {
+                    draws += self.draw_particles(&mut pass);
+                }
+                if boxes {
+                    draws += self.draw_boxes(&mut pass);
                 }
             }
         }
         if !self.ray_cost {
             if let Some(models) = &self.models {
-                let mut pass = scene_pass(encoder, targets, None, "glTF PBR models", false, 1);
+                let mut pass = scene_pass(encoder, targets, diag, "glTF PBR models", false, SLOT_MODELS as u32);
                 pass.set_bind_group(0, &self.bind_group, &[]);
-                models.draw(&mut pass, camera.position, self.object_draw_radius, false);
+                let drawn = models.draw(&mut pass, camera.position, self.object_draw_radius, false);
+                draws += drawn.draw_calls;
+                model_stats = drawn;
             }
         }
         if self.world_visible && !self.ray_cost && self.dust && !self.dust_puffs.is_empty() {
@@ -2787,13 +2990,14 @@ impl VoxelRenderer {
                         ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: diag.and_then(|t| t.writes(SLOT_SMOKE as u32)),
                     occlusion_query_set: None,
                 });
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_bind_group(1, &targets.smoke_group, &[]);
                 pass.draw(0..36, 0..self.dust_puffs.len() as u32);
+                draws += 1;
             }
         }
         }
@@ -2809,9 +3013,10 @@ impl VoxelRenderer {
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &targets.depth, depth_ops: None, stencil_ops: None,
                     }),
-                    timestamp_writes: timer.and_then(|t| t.writes(11)), occlusion_query_set: None,
+                    timestamp_writes: diag.and_then(|t| t.writes(SLOT_VORTEX as u32)), occlusion_query_set: None,
                 });
                 vortices.draw(&mut pass);
+                draws += 1;
             }
         }
         // Draw the marker after all 3D geometry. Reversed depth selects a muted tint
@@ -2825,6 +3030,7 @@ impl VoxelRenderer {
             pass.draw(0..36, range.clone());
             pass.set_pipeline(&self.marker_visible_pipeline);
             pass.draw(0..36, range);
+            draws += 2;
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2838,13 +3044,14 @@ impl VoxelRenderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: timer.and_then(|t| t.writes(2)),
+                timestamp_writes: diag.and_then(|t| t.writes(SLOT_COMPOSITE as u32)),
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.composite_pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_bind_group(1, &targets.composite_group, &[]);
             pass.draw(0..3, 0..1);
+            draws += 1;
         }
         if self.feedback_map.is_none() && !self.feedback_pending {
             encoder.copy_buffer_to_buffer(
@@ -2857,8 +3064,18 @@ impl VoxelRenderer {
             encoder.clear_buffer(&self.feedback, 0, None);
             self.feedback_pending = true;
         }
+        self.frame_stats = RenderFrameStats {
+            draw_calls: draws,
+            models_drawn: model_stats.drawn,
+            models_culled: model_stats.culled,
+            model_draw_calls: model_stats.draw_calls,
+            flying_voxels: self.particle_count,
+            smoke_puffs: if self.dust { self.dust_puffs.len() as u32 } else { 0 },
+            legacy_boxes: self.instance_count,
+            upload_bytes: UPLOAD_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed),
+        };
         if let Some(t) = timer {
-            t.resolve_written(encoder);
+            t.resolve_written(encoder, diag.is_some() && !self.blocking_timer_readback, diag.is_some() && self.blocking_timer_readback);
             if accumulate {
                 self.sample_budget.record(encoder, &t.resolve, sample_count, seed_samples);
             }
@@ -2880,6 +3097,29 @@ impl VoxelRenderer {
             self.sample_budget.stats.pixels = internal.0 * internal.1;
             self.sample_budget.stats.completed_sweeps = phase;
         }
+    }
+
+    /// Flying voxel cubes of the object pass. Returns the draw calls recorded.
+    fn draw_particles(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_pipeline(self.full_scene_pipelines.as_ref().map_or(&self.particle_pipeline, |p| &p.particles));
+        // Three camera-facing faces per cube (see vs_particle).
+        pass.draw(0..18, 0..self.opaque_particles());
+        1
+    }
+
+    /// Legacy box objects of the object pass. Returns the draw calls recorded.
+    fn draw_boxes(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_pipeline(self.full_scene_pipelines.as_ref().map_or(&self.object_pipeline, |p| &p.objects));
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        pass.draw(0..18, 0..self.outside_count);
+        if self.outside_count < self.instance_count {
+            pass.set_pipeline(self.full_scene_pipelines.as_ref().map_or(&self.object_inside_pipeline, |p| &p.inside));
+            pass.draw(0..36, self.outside_count..self.instance_count);
+            return 2;
+        }
+        1
     }
 
     /// Flights always remain opaque voxel cubes, also when dust is enabled.
@@ -2977,18 +3217,32 @@ impl VoxelRenderer {
         rx.recv().ok()?.ok()?;
         let ticks: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
         t.readback.unmap();
-        let ms = |i: usize| ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f32 * t.period / 1e6;
-        Some(PassTimes {
-            clipmaps: ms(3),
-            world: ms(0),
-            cache: ms(6),
-            gi: ms(9),
-            objects: ms(1),
-            composite: ms(2),
-            vortex: ms(11),
-            raster: ms(4) + ms(10) + ms(11),
-            mesh: ms(5),
-        })
+        Some(PassTimes::from_ticks(&ticks, t.period))
+    }
+
+    /// Switches diagnostic GPU timing on or off. Turning it on drops stale results; turning it
+    /// off stops the extra passes and readback copies at once (in-flight ones drain on their own).
+    pub fn set_profiling(&mut self, on: bool) {
+        if on && !self.profiling {
+            if let Some(timer) = &self.timer {
+                timer.reset_results();
+            }
+        }
+        self.profiling = on;
+    }
+
+    pub fn profiling(&self) -> bool {
+        self.profiling
+    }
+
+    /// Newest non-blocking GPU timings. `supported` is false without timestamp queries.
+    pub fn gpu_timings(&self) -> GpuTimings {
+        self.timer.as_ref().map_or_else(GpuTimings::default, GpuTimer::timings)
+    }
+
+    /// Counters of the last rendered frame.
+    pub fn frame_stats(&self) -> RenderFrameStats {
+        self.frame_stats
     }
 
     /// Last sparse batch and its asynchronously measured GPU cost.
@@ -3264,7 +3518,7 @@ mod tests {
                     timestamp_writes: Some(timer.compute_writes(pass)),
                 });
             }
-            timer.resolve_written(&mut encoder);
+            timer.resolve_written(&mut encoder, false, true);
             assert_eq!(timer.written.get(), 0, "query mask must be per frame");
             gpu.queue.submit([encoder.finish()]);
             let (tx, rx) = std::sync::mpsc::channel();
@@ -3285,6 +3539,72 @@ mod tests {
             }
             timer.readback.unmap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; checks the asynchronous timer queue and that profiling leaves the image unchanged"]
+    fn profiling_reads_timings_without_waiting_and_keeps_the_image() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(32);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("profiling test"),
+            size: wgpu::Extent3d { width: 192, height: 192, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, texture.format(), &world);
+        let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 25.0);
+        let camera = Camera { position: aim + Vec3::new(12.0, 10.0, 18.0),
+            forward: Vec3::new(-12.0, -10.0, -18.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, highlight: None, preview: None,
+            show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
+        let mut frame = |renderer: &mut VoxelRenderer, world: &mut World, profiling: bool| {
+            renderer.set_profiling(profiling);
+            renderer.sync(&gpu.device, &gpu.queue, world);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (192, 192), &camera, &scene);
+            gpu.queue.submit([encoder.finish()]);
+            // Poll without waiting, as the game does; timings arrive on later frames.
+            gpu.device.poll(wgpu::PollType::Poll).unwrap();
+        };
+        for _ in 0..6 {
+            frame(&mut renderer, &mut world, false);
+        }
+        gpu.device.poll(wgpu::PollType::Wait).unwrap();
+        assert_eq!(renderer.gpu_timings().measured, 0, "nothing is read back while profiling is off");
+        let off = crate::read_texture_rgba8(&gpu, &texture).unwrap();
+        for _ in 0..200 {
+            frame(&mut renderer, &mut world, true);
+            if renderer.gpu_timings().measured >= 8 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        gpu.device.poll(wgpu::PollType::Wait).unwrap();
+        let timings = renderer.gpu_timings();
+        assert!(timings.supported && timings.measured >= 8, "timings must arrive without PollType::Wait: {timings:?}");
+        let latest = timings.latest.expect("a measurement");
+        assert!(latest.world > 0.0 && latest.composite > 0.0, "{latest:?}");
+        assert!(renderer.frame_stats().draw_calls >= 2);
+        let on = crate::read_texture_rgba8(&gpu, &texture).unwrap();
+        assert!(on == off, "profiling must not change the image");
+        // Switching off stops the queue: the counter no longer moves and the ring drains.
+        let measured = renderer.gpu_timings().measured;
+        for _ in 0..10 {
+            frame(&mut renderer, &mut world, false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        gpu.device.poll(wgpu::PollType::Wait).unwrap();
+        frame(&mut renderer, &mut world, false);
+        assert!(renderer.gpu_timings().measured <= measured + TIMER_RING as u32);
+        let drained = renderer.gpu_timings().measured;
+        for _ in 0..4 {
+            frame(&mut renderer, &mut world, false);
+        }
+        assert_eq!(renderer.gpu_timings().measured, drained);
     }
 
     #[test]
@@ -3366,11 +3686,9 @@ mod tests {
         renderer.wireframe = true;
         // With no separate scene objects, Off must not rasterize terrain even in wireframe.
         renderer.set_objects(&gpu.device, &gpu.queue, &[]);
-        renderer.greedy_meshing = true;
         let off = draw(&mut renderer, &mut world);
         assert_eq!(off.chunks_exact(4).filter(|p| p[0] > 180).count(), 0,
-            "Off must not draw terrain triangles even when greedy meshing is selected");
-        renderer.greedy_meshing = false;
+            "Off must not draw terrain triangles");
         renderer.set_objects(&gpu.device, &gpu.queue, &[ObjectInstance {
             center: aim.to_array(), block: 0.0, half_extents: [4.0; 3],
             material: world.materials().require("regolith").unwrap() as u32,
@@ -3386,13 +3704,6 @@ mod tests {
         renderer.raster_near = 256.0;
         let wide_radius = draw(&mut renderer, &mut world);
         assert_ne!(tiny_radius, wide_radius, "Near rasterization radius must affect wireframe coverage");
-        let plain_stats = renderer.near_raster_stats(&gpu.device, &gpu.queue).unwrap();
-        renderer.greedy_meshing = true;
-        let greedy_wire = draw(&mut renderer, &mut world);
-        let greedy_stats = renderer.near_raster_stats(&gpu.device, &gpu.queue).unwrap();
-        assert_ne!(wide_radius, greedy_wire, "merged rectangle edges must change wireframe");
-        assert!(greedy_stats.faces < plain_stats.faces, "greedy mode must reduce terrain quads");
-        renderer.greedy_meshing = false;
         renderer.raster_near = 0.0;
         renderer.progressive = PROGRESSIVE_SAMPLES;
         renderer.fog_density = 1.0;
@@ -3841,12 +4152,6 @@ mod tests {
         assert!(differing(&reduced, &reduced_traced) < 0.005, "culled small faces must fall back to tracing");
         renderer.render_scale = 1.0;
         frame(&mut renderer, &mut world, 256.0);
-        renderer.greedy_meshing = true;
-        let greedy = frame(&mut renderer, &mut world, 256.0);
-        let greedy_stats = renderer.near_raster_stats(&gpu.device, &gpu.queue).unwrap();
-        assert!(greedy_stats.faces < full.faces, "greedy must reduce quads: {full:?} -> {greedy_stats:?}");
-        assert!(differing(&traced, &greedy) < 0.005, "greedy geometry differs from exact tracing");
-        println!("greedy meshing: {} -> {} cached quads; submitted {} -> {}", full.faces, greedy_stats.faces, full.visible_faces, greedy_stats.visible_faces);
 
         // Exercise a sphere cutting through visible terrain, then one entirely above it.
         // Region/travel margins must not change the image or leak far raster hits.
@@ -3881,9 +4186,6 @@ mod tests {
         let teal = cost.chunks_exact(4).filter(|p| p[0] < 20 && p[1] > 60 && p[2] > 80).count();
         assert!(teal as f32 > 0.2 * (size * size) as f32, "only {teal} rasterized pixels");
         renderer.ray_cost = false;
-        renderer.greedy_meshing = false;
-        let unmerged = frame(&mut renderer, &mut world, 256.0);
-        assert!(differing(&edited_traced, &unmerged) < 0.005, "switching greedy off must restore voxel faces");
         println!("near raster: {} regions, {} faces, {teal} rasterized pixels; edit re-meshed {meshed} regions", full.regions, full.faces);
     }
 
