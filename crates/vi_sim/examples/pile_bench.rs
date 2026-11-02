@@ -60,7 +60,7 @@ fn main() {
     let mut sim = GranularSim::new(&world);
     let budget = (mode == "tower").then_some(SimBudget::default());
     if budget.is_some() {
-        sim.set_simulation_area(&world, base.as_vec3(), 24.0 / WORLD_VOXEL_SIZE_M, &[]);
+        sim.set_simulation_area(&world, base.as_vec3(), 24.0 / WORLD_VOXEL_SIZE_M);
     }
     let mut total = Vec::new();
     let mut granular = Vec::new();

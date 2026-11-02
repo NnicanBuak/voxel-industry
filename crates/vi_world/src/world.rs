@@ -996,7 +996,8 @@ impl World {
 
     /// Installs regions saved by [`Self::export_edits`] as cold archives behind coarse proxies,
     /// so loading costs no meshing until they come into view. The mass ledger is not touched:
-    /// it is restored separately with the moon's body. Loose matter in them is woken.
+    /// it is restored separately with the moon's body. Loading is not a contact or voxel edit,
+    /// so restored loose matter stays asleep until touched or edited.
     pub fn import_edits(&mut self, edits: Vec<(u32, Vec<MaterialId>)>) {
         for (i, raw) in edits {
             let index = i as usize;
@@ -1013,7 +1014,6 @@ impl World {
             self.modified.insert(index);
             self.mark_resident(index);
             self.mark_dirty(index, u64::MAX);
-            self.request_wake(index);
         }
     }
 

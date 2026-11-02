@@ -171,21 +171,16 @@ impl Activity {
     }
 }
 
-/// Player proximity and persistent production areas are independent of wake requests.
+/// Player proximity limits work but never creates wake requests.
 /// Bounds and masks use the 8³ storage grid, while work is still batched by 32³ regions.
 struct SimulationArea {
     center: Vec3,
     radius_squared: f32,
-    bounds: Vec<(IVec3, IVec3)>,
-    production: HashMap<u32, u64>,
 }
 
 impl SimulationArea {
     fn mask(&self, world: &World, index: u32) -> u64 {
-        let mut mask = self.production.get(&index).copied().unwrap_or(0);
-        if mask == u64::MAX {
-            return mask;
-        }
+        let mut mask = 0;
         let min = (world.chunk_coord(index as usize) * CHUNK_SIZE).as_vec3();
         let max = min + Vec3::splat(CHUNK_SIZE as f32);
         if self.center.clamp(min, max).distance_squared(self.center) > self.radius_squared {
@@ -206,18 +201,6 @@ impl SimulationArea {
         }
         mask
     }
-}
-
-/// Inclusive local bounds on the 4³ activity grid inside a region.
-fn box_mask(lo: IVec3, hi: IVec3) -> u64 {
-    let row = ((1u64 << (hi.x - lo.x + 1)) - 1) << lo.x;
-    let mut mask = 0;
-    for z in lo.z..=hi.z {
-        for y in lo.y..=hi.y {
-            mask |= row << (4 * y + 16 * z);
-        }
-    }
-    mask
 }
 
 /// Simulation state: which chunks are awake and the shared lookup tables.
@@ -256,52 +239,17 @@ impl GranularSim {
         self.tick
     }
 
-    /// Restricts work to the player's sphere and production AABBs (world voxel coordinates).
-    /// Wake masks and sleep timers outside the area are retained, including across CPU eviction.
-    /// Expanding the area resumes one ordinary step, without replaying missed ticks.
-    /// Production masks are rebuilt only when their 8³ bounds change; a moving player reuses them.
-    pub fn set_simulation_area(
-        &mut self,
-        world: &World,
-        center: Vec3,
-        radius: f32,
-        production: &[(Vec3, Vec3)],
-    ) {
-        let last = IVec3::splat(world.size_voxels() / BRICK - 1);
-        let bounds: Vec<_> = production.iter().filter_map(|&(min, max)| {
-            let lo = min.floor().as_ivec3().div_euclid(IVec3::splat(BRICK)).max(IVec3::ZERO);
-            let hi = (max.ceil().as_ivec3() - IVec3::ONE)
-                .div_euclid(IVec3::splat(BRICK)).min(last);
-            lo.cmple(hi).all().then_some((lo, hi))
-        }).collect();
+    /// Restricts work to the player's sphere (world voxel coordinates).
+    /// Moving the sphere only resumes saved activity; untouched terrain stays asleep.
+    /// Wake masks and timers outside it survive detail eviction, without catch-up ticks.
+    pub fn set_simulation_area(&mut self, world: &World, center: Vec3, radius: f32) {
         let radius_squared = radius.max(0.0).powi(2);
         if self.area.as_ref().is_some_and(|a| {
-            a.center == center && a.radius_squared == radius_squared && a.bounds == bounds
+            a.center == center && a.radius_squared == radius_squared
         }) {
             return;
         }
-        let previous = self.area.take();
-        let production = if let Some(a) = previous.filter(|a| a.bounds == bounds) {
-            a.production
-        } else {
-            let mut masks = HashMap::new();
-            for &(lo, hi) in &bounds {
-                for z in lo.z / 4..=hi.z / 4 {
-                    for y in lo.y / 4..=hi.y / 4 {
-                        for x in lo.x / 4..=hi.x / 4 {
-                            let c = IVec3::new(x, y, z);
-                            let local_lo = (lo - c * 4).max(IVec3::ZERO);
-                            let local_hi = (hi - c * 4).min(IVec3::splat(3));
-                            if let Some(i) = world.chunk_index(c) {
-                                *masks.entry(i as u32).or_insert(0) |= box_mask(local_lo, local_hi);
-                            }
-                        }
-                    }
-                }
-            }
-            masks
-        };
-        let area = SimulationArea { center, radius_squared, bounds, production };
+        let area = SimulationArea { center, radius_squared };
         self.active.clear();
         for (&i, a) in &mut self.activity {
             a.allowed = area.mask(world, i);
@@ -355,6 +303,34 @@ impl GranularSim {
         obstacles: &[CollisionShape],
     ) {
         self.advance(world, Some((focus, budget)), obstacles);
+    }
+
+    /// Wakes loose matter touching the player, including the physics collision skin.
+    /// Pass player shapes only; buildings activate soil through voxel edits.
+    pub fn wake_player_contacts(&self, world: &mut World, player: &[CollisionShape]) {
+        for &shape in player {
+            let skin = 0.02; // Physics leaves a 0.01 voxel contact gap.
+            let shape = match shape {
+                CollisionShape::Box(mut s) => { s.half += Vec3::splat(skin); CollisionShape::Box(s) }
+                CollisionShape::Cylinder(mut s) => {
+                    s.radius += skin; s.half_height += skin; CollisionShape::Cylinder(s)
+                }
+                CollisionShape::Capsule(mut s) => { s.radius += skin; CollisionShape::Capsule(s) }
+            };
+            let lo = (shape.center() - shape.aabb_half()).floor().as_ivec3().max(IVec3::ZERO);
+            let hi = (shape.center() + shape.aabb_half()).floor().as_ivec3()
+                .min(IVec3::splat(world.size_voxels() - 1));
+            for z in lo.z..=hi.z {
+                for y in lo.y..=hi.y {
+                    for x in lo.x..=hi.x {
+                        let cell = IVec3::new(x, y, z);
+                        if world.materials().is_granular(world.get(cell)) && shape.overlaps_cell(cell) {
+                            world.wake_around(cell);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Applies supported mass through selected 16×16 boot treads. Only loose soil is displaced;

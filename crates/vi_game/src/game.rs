@@ -919,6 +919,7 @@ impl Game {
                     pressure,
                 );
             }
+            self.sim.wake_player_contacts(&mut self.world, &collision_shapes);
             configure_simulation_area(&mut self.sim, &self.world, &self.machines, self.player.feet);
             let granular_started = Instant::now();
             if let Some(budget) = self.sim_budget {
@@ -1199,6 +1200,7 @@ impl Game {
             });
         }
         let plan = self.build_plan()?;
+
         let spec = plan.line;
         // Preview the exact collider that a click will place, including abrupt terrain changes.
         let obb = self.machines.line_bounds(&spec);

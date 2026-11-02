@@ -22,12 +22,7 @@ pub(crate) fn step_body(
 ) {
     if *generator_revision != machines.generator_revision() {
         *generator_revision = machines.generator_revision();
-        // Loose matter must notice that gravity changed where generators come and go.
-        let old = world.body().generators().to_vec();
         let new = machines.gravity_sources();
-        for g in old.iter().chain(&new) {
-            world.wake_ball(g.center, g.radius + 8.0);
-        }
         world.body_mut().set_generators(new);
     }
     refresh_cargo(world, machines, tools, position);

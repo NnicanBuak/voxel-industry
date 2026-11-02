@@ -20,23 +20,17 @@ use crate::moon_step::{ship_fraction, step_body};
 use crate::save::{capture_world, WorldCapture};
 use crate::tools::{InventoryAction, ToolInput, Toolbelt};
 
-/// Covers the 20 m tool reach and the player's height, with a small activity-grid fringe.
-const PLAYER_SIM_RADIUS_M: f32 = 24.0;
+/// Maximum player distance for granular activity; proximity never wakes terrain.
+const PLAYER_SIM_RADIUS_M: f32 = 50.0;
 
-/// Shared by inline ticks and the worker, including ticks without a work/time budget.
+/// Shared by inline and worker ticks. Buildings cannot extend the player's gravity area.
 pub(crate) fn configure_simulation_area(
     sim: &mut GranularSim,
     world: &World,
-    machines: &MachineSystem,
+    _machines: &MachineSystem,
     focus: Vec3,
 ) {
-    // Avoid rebuilding interest masks on every tiny player movement. The added half-diagonal
-    // keeps the full player sphere covered while its centre snaps to an 8³ activity cell.
-    let cell = vi_world::BRICK_SIZE as f32;
-    let center = (focus / cell).floor() * cell + Vec3::splat(cell * 0.5);
-    let radius = PLAYER_SIM_RADIUS_M * vi_core::units::VOXELS_PER_METRE
-        + cell * 0.5 * 3.0f32.sqrt();
-    sim.set_simulation_area(world, center, radius, &machines.simulation_regions(world));
+    sim.set_simulation_area(world, focus, PLAYER_SIM_RADIUS_M * vi_core::units::VOXELS_PER_METRE);
 }
 
 /// Model collision geometry is independent of terrain and never wakes granular activity.
@@ -184,6 +178,7 @@ impl SimWorker {
                                 request.foot_pressure,
                             );
                         }
+                        sim.wake_player_contacts(&mut world, &request.collision_shapes);
                         configure_simulation_area(&mut sim, &world, &machines, request.focus);
                         let granular_started = Instant::now();
                         if let Some(budget) = request.budget {
@@ -511,6 +506,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn player_gravity_area_is_fifty_metres_and_never_wakes_untouched_sand() {
+        let mut world = small_world(640);
+        let sand = world.materials().require("anorthosite_sand").unwrap();
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let p = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 40.0))
+            .floor().as_ivec3();
+        world.set_quiet(p, sand);
+        let mut sim = GranularSim::new(&world);
+        configure_simulation_area(&mut sim, &world, &machines, p.as_vec3());
+        sim.step(&mut world);
+        assert_eq!(sim.stats.processed_bricks, 0);
+        world.wake_around(p);
+        configure_simulation_area(&mut sim, &world, &machines,
+            p.as_vec3() + Vec3::X * (51.0 * vi_core::units::VOXELS_PER_METRE));
+        sim.step(&mut world);
+        assert_eq!(world.get(p), sand, "51 metres is outside the gravity area");
+        configure_simulation_area(&mut sim, &world, &machines,
+            p.as_vec3() + Vec3::X * (49.0 * vi_core::units::VOXELS_PER_METRE));
+        sim.step(&mut world);
+        assert_eq!(world.get(p), AIR, "saved activity at 49 metres must resume");
+    }
 
     #[test]
     fn a_diagonal_drill_does_not_activate_terrain_far_from_its_shaft() {
@@ -534,7 +551,7 @@ mod tests {
         let mut sim = GranularSim::new(&world);
         configure_simulation_area(&mut sim, &world, &machines, Vec3::ZERO);
         sim.step(&mut world);
-        assert_eq!(world.get(shaft), AIR, "the diagonal shaft must remain active");
+        assert_eq!(world.get(shaft), sand, "a diagonal shaft cannot bypass the player radius");
         assert_eq!(world.get(unrelated), sand, "the large enclosing box is not the production area");
     }
 
