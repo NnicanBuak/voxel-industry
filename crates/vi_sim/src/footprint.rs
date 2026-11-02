@@ -102,7 +102,11 @@ mod tests {
     }
 
     fn pad() -> (World, IVec3, u8, [OrientedBox; 2]) {
-        let mut world = small_world(96);
+        pad_at_radius(96)
+    }
+
+    fn pad_at_radius(radius: u32) -> (World, IVec3, u8, [OrientedBox; 2]) {
+        let mut world = small_world(radius);
         let sand = world.materials().require("anorthosite_sand").unwrap();
         let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 12.0)).floor().as_ivec3();
         for z in -12..=12 {
@@ -214,7 +218,9 @@ mod tests {
 
     #[test]
     fn displaced_sand_flies_only_a_few_voxels_and_settles_quickly() {
-        let (mut world, base, sand, feet) = pad();
+        // Flight duration requires a stable near-surface gravity field; the tiny mask
+        // fixture's radius is comparable with the debris field-cache cell size.
+        let (mut world, base, sand, feet) = pad_at_radius(640);
         let before = world.grain_count();
         let moved = stamp(&mut world, &feet, FootPressure { feet: 1, ..load(1.0) });
         assert_eq!(world.grain_count(), before + moved as usize);

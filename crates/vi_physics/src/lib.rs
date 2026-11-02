@@ -876,8 +876,10 @@ mod tests {
         let mut contacts = 0;
         let mut previous_foot = 2;
         let mut grounded = 0;
+        let mut collision_up = player.up(&world);
         for _ in 0..120 {
             let up = player.up(&world);
+            collision_up = up;
             let (eye, feet) = (player.eye(&world), player.feet);
             player.update(&world, &PlayerInput { forward: 1.0, ..Default::default() }, 1.0 / 60.0);
             max_eye_rise = max_eye_rise.max((player.eye(&world) - eye).dot(up));
@@ -890,13 +892,15 @@ mod tests {
             }
             grounded += usize::from(player.grounded);
         }
-        assert!(player.feet.z > start.z + 70.0, "caught on small steps: {:?}", player.feet - start);
+        assert!(player.feet.z > start.z + player.vox(player.config.walk_speed) * 2.0 * 0.8, "caught on small steps: {:?}", player.feet - start);
         assert!(max_body_rise < 1.1, "oversized step: {max_body_rise} voxels");
         assert!(max_eye_rise < 0.5 && max_eye_rise < max_body_rise * 0.9,
             "eye/body peak rise: {max_eye_rise}/{max_body_rise} voxels");
         assert!(grounded > 110, "bounced off the steps: grounded {grounded}/120");
         assert!((5..=12).contains(&contacts), "wrong footprint cadence: {contacts}");
-        assert!(!player.overlaps(&world, player.feet, player.up(&world)));
+        // Match the orientation used by the final integration step. Recomputing radial
+        // up at the new feet rotates the capsule before the next collision solve.
+        assert!(!player.overlaps(&world, player.feet, collision_up));
     }
 
     #[test]
@@ -1317,9 +1321,8 @@ mod tests {
 
     #[test]
     fn walking_starts_and_stops_with_the_keys() {
-        let world = small_world(640);
-        let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
-        let start = world.center() + dir * (world.generator().surface_radius(dir) + 6.0);
+        // Acceleration is measured on the flat approach, independently of random terrain steps.
+        let (world, start) = stair_world();
         let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
         for _ in 0..300 {
             player.update(&world, &PlayerInput::default(), 1.0 / 60.0);
