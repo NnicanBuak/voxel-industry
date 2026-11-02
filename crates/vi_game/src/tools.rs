@@ -36,9 +36,9 @@ const SHOVEL_CYCLE_TICKS: u32 = 54;
 const SHOVEL_SCOOP_TICKS: std::ops::Range<u32> = 16..30;
 /// Suction beams: radius at the nozzle (m), growth per metre of range, reach (m), intake and
 /// outflow (m³/s), speed of blown grains (m/s) and edge of the blown ball (voxels).
-const VACUUM_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.25, spread: 0.1, reach_m: 3.0, m3_s: 0.3, eject_m_s: 4.0, ball: 12 };
+const VACUUM_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.25, spread: 0.1, reach_m: 3.0, m3_s: 0.3, eject_m_s: 4.0 };
 /// The shovel scoops and pours loose matter in discrete swings.
-const SHOVEL_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.2, spread: 0.0, reach_m: 2.2, m3_s: 0.06, eject_m_s: 1.5, ball: 8 };
+const SHOVEL_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.2, spread: 0.0, reach_m: 2.2, m3_s: 0.06, eject_m_s: 1.5 };
 /// Vacuum reach per level I..IV, metres; only the vacuum grows its reach with upgrades.
 const VACUUM_REACH_M: [f32; 4] = [3.0, 4.0, 5.0, 6.0];
 const VACUUM_RADIUS_M: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
@@ -239,8 +239,6 @@ struct BeamSpec {
     reach_m: f32,
     m3_s: f32,
     eject_m_s: f32,
-    /// Edge of the ball of grains blown at once, voxels.
-    ball: i32,
 }
 
 /// [`BeamSpec`] converted to voxels for the current voxel size.
@@ -254,7 +252,6 @@ struct Beam {
     /// Voxels pulled or blown per tick; fractions carry over.
     per_tick: f32,
     eject_m_s: f32,
-    ball: i32,
 }
 
 impl Beam {
@@ -265,7 +262,6 @@ impl Beam {
             reach: spec.reach_m / voxel_m,
             per_tick: spec.m3_s / voxel_m.powi(3) / SIM_HZ,
             eject_m_s: spec.eject_m_s,
-            ball: spec.ball,
         }
     }
 }
@@ -1387,21 +1383,6 @@ impl Toolbelt {
             self.vacuum_carry = 0.0;
             return;
         }
-        let edge = beam.ball as f32;
-        // Cells of the ball centre-out, so a partial ball is still round.
-        let mut offsets: Vec<(f32, IVec3)> = Vec::new();
-        for z in 0..beam.ball {
-            for y in 0..beam.ball {
-                for x in 0..beam.ball {
-                    let o = IVec3::new(x, y, z);
-                    let d2 = (o.as_vec3() + Vec3::splat(0.5 - edge * 0.5)).length_squared();
-                    if d2 <= edge * edge * 0.25 + 0.5 {
-                        offsets.push((d2, o));
-                    }
-                }
-            }
-        }
-        offsets.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| (a.1.x, a.1.y, a.1.z).cmp(&(b.1.x, b.1.y, b.1.z))));
         let source = if from_shovel { &self.shovel_load } else { &self.backpack };
         let available = source.get(&material).copied().unwrap_or(0) as usize;
         self.vacuum_carry += beam.per_tick;
@@ -1409,10 +1390,21 @@ impl Toolbelt {
         if pressed { self.vacuum_carry = self.vacuum_carry.max(beam.per_tick.max(1.0)); }
         let need = (self.vacuum_carry as usize).min(available);
         if need == 0 { return; }
-        let center = nozzle.as_vec3() + Vec3::splat(0.5) + look * (edge * 0.5);
-        let base = (center - Vec3::splat(edge * 0.5)).round().as_ivec3();
-        let launches = offsets.into_iter().map(|(_, o)| (base + o, material, look * beam.eject_m_s));
-        let blown = world.launch_grains_up_to(launches, need) as u32;
+        // One physical body and one rendered sphere until its first collision.
+        let count = need.min(u32::MAX as usize) as u32;
+        let radius = world.sand_ball_radius(count);
+        // Retreat toward the open mouth if the full portion would overlap nearby soil.
+        // Never teleport through a wall or consume material on a blocked launch.
+        let reach = radius + 0.5;
+        let mut blown = 0;
+        for i in 0..=(reach / 0.5).ceil() as u32 {
+            let center = origin + look * (reach - i as f32 * 0.5).max(0.0);
+            if open_path(world, origin, center)
+                && world.launch_sand_ball(center, material, count, look * beam.eject_m_s) {
+                blown = count;
+                break;
+            }
+        }
         let source = if from_shovel { &mut self.shovel_load } else { &mut self.backpack };
         if let Some(count) = source.get_mut(&material) {
             *count -= blown;

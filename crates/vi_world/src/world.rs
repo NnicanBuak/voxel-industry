@@ -140,6 +140,7 @@ pub struct World {
     pub(crate) flights_version: u64,
     /// Loose matter in free flight, see `debris.rs`.
     pub(crate) grains: Vec<Grain>,
+    pub(crate) sand_balls: Vec<crate::sand_ball::SandBall>,
     pub(crate) debris_stats: DebrisStats,
     /// Density by material id, g/cm³, for the mass ledger.
     densities: [f32; 256],
@@ -208,6 +209,7 @@ impl World {
             flights: Vec::new(),
             flights_version: 0,
             grains: Vec::new(),
+            sand_balls: Vec::new(),
             debris_stats: DebrisStats::default(),
             densities,
             body,
@@ -924,6 +926,7 @@ impl World {
             flights: self.flights.clone(),
             flights_version: self.flights_version,
             grains: self.grains.clone(),
+            sand_balls: self.sand_balls.clone(),
             debris_stats: self.debris_stats,
             densities: self.densities,
             body: self.body.clone(),

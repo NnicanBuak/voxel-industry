@@ -8,7 +8,9 @@ struct Flight {
     material: u32,
     to: vec3f,
     age: f32,
-    pad: vec3f,
+    radius: f32,
+    pad0: f32,
+    pad1: f32,
     duration: f32,
 };
 
@@ -17,12 +19,13 @@ struct Flight {
 struct ParticleOut {
     @builtin(position) pos: vec4f,
     @location(0) world: vec3f,
-    @location(1) @interpolate(flat) normal: vec3f,
+    @location(1) normal: vec3f,
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) material: u32,
     // Cube centre, world voxels.
     @location(4) @interpolate(flat) center: vec3f,
     @location(5) bary: vec3f,
+    @location(6) @interpolate(flat) radius: f32,
 };
 
 const QUAD: array<u32, 6> = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
@@ -33,7 +36,7 @@ fn particle_vertex(vi: u32, ii: u32) -> ParticleOut {
     let origin = mix(fl.start, fl.to, p);
     // One face per axis, the one on the camera's side. The opposite face is back-facing and
     // culled anyway; with the camera between both planes neither is visible.
-    let axis = vi / 6u;
+    let axis = (vi % 18u) / 6u;
     let positive = frame.cam_pos[axis] > origin[axis] + 0.5;
     let k = QUAD[vi % 6u];
     // Corner on the cube face, counter-clockwise seen from outside.
@@ -47,15 +50,26 @@ fn particle_vertex(vi: u32, ii: u32) -> ParticleOut {
         + select(vec3f(0.0), vec3f(v), axis_mask((axis + 2u) % 3u));
     let n = select(vec3f(0.0), vec3f(select(-1.0, 1.0, positive)), axis_mask(axis));
 
-    let w = origin + corner;
+    var w = origin + corner;
+    var normal = n;
+    if (fl.radius > 0.0) {
+        // 8 longitude segments, 6 latitude bands, two triangles per patch.
+        let tile = vi / 6u;
+        let c = QUAD[vi % 6u];
+        let longitude = f32(tile % 8u + (c & 1u)) * 6.28318530718 / 8.0;
+        let latitude = f32(tile / 8u + (c >> 1u)) * 3.14159265359 / 6.0;
+        normal = vec3f(sin(latitude) * cos(longitude), cos(latitude), sin(latitude) * sin(longitude));
+        w = origin + fl.radius + normal * fl.radius;
+    }
 
     var o: ParticleOut;
     o.pos = frame.view_proj * vec4f(w - frame.cam_pos.xyz, 1.0);
     o.world = w;
-    o.normal = n;
+    o.normal = normal;
     o.uv = vec2f(u, v);
     o.material = fl.material;
-    o.center = origin + 0.5;
+    o.center = origin + select(0.5, fl.radius, fl.radius > 0.0);
+    o.radius = fl.radius;
     o.bary = triangle_bary(vi);
     return o;
 }
@@ -87,7 +101,7 @@ struct ParticleGeometry {
 fn particle_surface(in: ParticleOut) -> ParticleSurface {
     var surface: ParticleSurface;
     surface.world = in.world;
-    surface.normal = in.normal;
+    surface.normal = normalize(in.normal);
     surface.depth = in.pos.z;
     return surface;
 }
@@ -123,7 +137,7 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
     // Grains take the smooth normal of the ground around them, like static natural voxels;
     // away from solid mass that is the radial up vector.
     var ns = surface.normal;
-    if (natural) {
+    if (natural && in.radius == 0.0) {
         let sf = smooth_field(in.center);
         let sn = natural_mass_normal(sf.xyz, in.center, sf.w);
         ns = normalize(mix(in.normal, sn, NATURAL_SMOOTH_NORMAL));
@@ -159,8 +173,9 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
 
 @vertex
 fn vs_particle_samples(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> ParticleOut {
-    var out = particle_vertex(vi % 18u, ii);
-    out.pos = sample_project(out.pos, vi / 18u);
+    let vertices = select(18u, 288u, flights[ii].radius > 0.0);
+    var out = particle_vertex(vi % vertices, ii);
+    out.pos = sample_project(out.pos, vi / vertices);
     return out;
 }
 

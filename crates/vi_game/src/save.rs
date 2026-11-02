@@ -5,7 +5,8 @@
 //! bincode, version-prefixed) and a readable `meta.ron` copy of its header. Writes go to a
 //! temporary file that replaces the old one by rename; the previous save is kept as `.bak`.
 //! Matter in transit is not stored: before a capture, voxels flying into a hand tool are let
-//! go and grains in flight are settled onto the ground below them, so no material is lost.
+//! go and individual grains settle onto the ground below. Coherent sand portions retain their
+//! position, velocity and voxel count until an actual collision.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -245,11 +246,15 @@ pub struct SaveState {
     pub player: PlayerSave,
     tools: ToolsSave,
     time_s: f32,
+    /// Optional extension, appended after the existing version-4 payload.
+    #[serde(skip)]
+    sand_balls: Vec<(Vec3, Vec3, MaterialId, u32)>,
 }
 
 /// The part of a save taken where the world is simulated (the worker thread, or the game
 /// itself without one).
 pub struct WorldCapture {
+    sand_balls: Vec<(Vec3, Vec3, MaterialId, u32)>,
     edits: Vec<(u32, Vec<MaterialId>)>,
     grains: Vec<(Vec3, Vec3, MaterialId)>,
     body: BodyState,
@@ -278,8 +283,9 @@ pub(crate) fn capture_world(
         log::info!("save: settled {settled} grains in flight");
     }
     WorldCapture {
+        sand_balls: world.export_sand_balls(),
         edits: world.export_edits(),
-        grains: world.export_grains(),
+        grains: world.export_individual_grains(),
         body: world.body().save_state(),
         machines: machines.save_state(),
         campaign: machines.campaign().into(),
@@ -331,6 +337,7 @@ impl PendingSave {
         tools.backpack = capture.backpack.into_iter().collect();
         tools.shovel_load = capture.shovel_load.into_iter().collect();
         let state = SaveState {
+            sand_balls: capture.sand_balls,
             edits: capture.edits,
             grains: capture.grains,
             body: capture.body,
@@ -423,6 +430,7 @@ pub(crate) fn encode(meta: &SaveMeta, state: &SaveState) -> Result<Vec<u8>> {
     let mut bytes = bincode::serialize(&(meta.version, meta, state)).context("encoding the save")?;
     bytes.extend(bincode::serialize(&state.campaign.parcels).context("encoding delivered rewards")?);
     bytes.extend(bincode::serialize(&state.campaign.building_levels)?);
+    bytes.extend(bincode::serialize(&state.sand_balls)?);
     Ok(bytes)
 }
 
@@ -436,6 +444,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(SaveMeta, SaveState)> {
     state.campaign.parcels = bincode::deserialize_from(&mut cursor).context("decoding delivered rewards")?;
     if (cursor.position() as usize) < bytes.len() {
         state.campaign.building_levels = bincode::deserialize_from(&mut cursor).context("decoding building levels")?;
+    }
+    if (cursor.position() as usize) < bytes.len() {
+        state.sand_balls = bincode::deserialize_from(&mut cursor).context("decoding coherent sand portions")?;
     }
     meta.version = FORMAT_VERSION;
     Ok((meta, state))
@@ -497,6 +508,7 @@ impl Game {
     pub fn apply_save(&mut self, state: SaveState) {
         self.world.import_edits(state.edits);
         self.world.import_grains(&state.grains);
+        self.world.import_sand_balls(&state.sand_balls);
         self.world.body_mut().restore_state(&state.body);
         self.machines.restore_state(&mut self.world, state.machines);
         self.machines.set_campaign(state.campaign.into());
@@ -623,6 +635,31 @@ mod tests {
     use vi_world::test_util::{load_config, load_materials};
 
     use super::*;
+
+    #[test]
+    fn coherent_portions_survive_capture_and_old_saves_still_decode() {
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        let pos = game.world.center() + Vec3::Y * (game.world.radius() + 18.0);
+        let material = game.world.materials().require("regolith").unwrap();
+        assert!(game.world.launch_sand_ball(pos, material, 77, Vec3::X));
+        let pending = game.begin_save(Path::new("unused")).unwrap();
+        let (_, meta, state) = pending.try_finish().unwrap().ok().unwrap();
+        assert_eq!(game.world.sand_ball_count(), 1, "capture broke a portion before collision");
+        assert_eq!(state.sand_balls.len(), 1);
+        assert!(state.grains.is_empty());
+        let bytes = encode(&meta, &state).unwrap();
+        let (_, restored_state) = decode(&bytes).unwrap();
+        let mut restored = Game::new(game.config.clone(), game.materials.clone()).unwrap();
+        restored.apply_save(restored_state);
+        assert_eq!(restored.world.sand_ball_count(), 1);
+        assert_eq!(restored.world.grain_count(), 77);
+        assert_eq!(restored.world.export_sand_balls(), game.world.export_sand_balls());
+        // Version-4 files written before the optional coherent-portion extension.
+        let mut legacy = bincode::serialize(&(meta.version, &meta, &state)).unwrap();
+        legacy.extend(bincode::serialize(&state.campaign.parcels).unwrap());
+        legacy.extend(bincode::serialize(&state.campaign.building_levels).unwrap());
+        assert!(decode(&legacy).unwrap().1.sand_balls.is_empty());
+    }
 
     fn fresh() -> Game {
         let mut game = Game::new(load_config(640), load_materials()).unwrap();

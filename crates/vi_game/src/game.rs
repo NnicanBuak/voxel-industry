@@ -936,7 +936,7 @@ impl Game {
                 self.tools.message = Some(crate::meteors::strike_message(strike));
             }
             let debris_started = Instant::now();
-            let hit_energy = self.world.step_debris_with_obstacles(dt, &collision_shapes);
+            let hit_energy = crate::sim_worker::step_loose_matter(&mut self.world, &self.machines, dt, &collision_shapes);
             timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
             if hit_energy > 0.0 {
                 self.tools.suit_hit_count += 1;

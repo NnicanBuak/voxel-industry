@@ -39,6 +39,17 @@ pub(crate) fn configure_simulation_area(
     sim.set_simulation_area(world, center, radius, &machines.simulation_regions(world));
 }
 
+/// Model collision geometry is independent of terrain and never wakes granular activity.
+pub(crate) fn step_loose_matter(world: &mut World, machines: &MachineSystem, dt: f32,
+    player: &[CollisionShape]) -> f32 {
+    if world.grain_count() == 0 { return 0.0; }
+    let buildings: Vec<_> = machines.model_colliders().map(|b| CollisionShape::Box(OrientedBox {
+        center: b.center, half: b.half_extents,
+        axes: [b.rotation * Vec3::X, b.rotation * Vec3::Y, b.rotation * Vec3::Z],
+    })).collect();
+    world.step_debris_with_contacts(dt, player, &buildings)
+}
+
 pub struct TickRequest {
     pub controls: Toolbelt,
     pub input: ToolInput,
@@ -204,7 +215,7 @@ impl SimWorker {
                             tools.message = Some(crate::meteors::strike_message(strike));
                         }
                         let debris_started = Instant::now();
-                        let hit_energy = world.step_debris_with_obstacles(1.0 / SIM_HZ, &request.collision_shapes);
+                        let hit_energy = step_loose_matter(&mut world, &machines, 1.0 / SIM_HZ, &request.collision_shapes);
                         timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
                         if hit_energy > 0.0 {
                             tools.suit_hit_count += 1;

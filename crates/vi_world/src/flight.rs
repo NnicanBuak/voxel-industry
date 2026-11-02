@@ -30,6 +30,8 @@ pub struct Flight {
     pub hides_destination: bool,
     /// Who drew it: [`FLIGHT_TAG_INTAKE`] marks cubes streaming into a hand tool.
     pub tag: u8,
+    /// Zero for a voxel cube; positive radius for a coherent sand sphere, voxels.
+    pub radius: f32,
 }
 
 /// Cosmetic cubes of matter being pulled into a hand tool.
@@ -77,6 +79,7 @@ impl World {
             duration: duration.max(1),
             hides_destination: false,
             tag: 0,
+            radius: 0.0,
         });
         self.flights_version += 1;
     }
@@ -91,6 +94,7 @@ impl World {
             duration: duration.max(1),
             hides_destination: false,
             tag: FLIGHT_TAG_INTAKE,
+            radius: 0.0,
         });
         self.flights_version += 1;
     }
@@ -106,6 +110,7 @@ impl World {
             duration: duration.max(1),
             hides_destination: true,
             tag: 0,
+            radius: 0.0,
         });
         self.flights_version += 1;
     }
@@ -120,6 +125,7 @@ impl World {
             duration: duration.max(1),
             hides_destination: false,
             tag: 0,
+            radius: 0.0,
         });
         self.flights_version += 1;
     }
@@ -160,6 +166,7 @@ impl World {
                 duration: duration.max(1),
                 hides_destination: true,
                 tag: 0,
+                radius: 0.0,
             });
         }
         if self.flights.len() != before {
@@ -171,7 +178,7 @@ impl World {
     pub(crate) fn record_flights(&mut self, flights: impl Iterator<Item = (Vec3, Vec3, MaterialId)>) {
         let before = self.flights.len();
         for (from, to, material) in flights {
-            self.flights.push(Flight { from, to, material, age: 0, duration: 1, hides_destination: false, tag: 0 });
+            self.flights.push(Flight { from, to, material, age: 0, duration: 1, hides_destination: false, tag: 0, radius: 0.0 });
         }
         if self.flights.len() != before {
             self.flights_version += 1;

@@ -1,3 +1,4 @@
+use vi_world::Flight;
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Mat4, Quat, Vec2, Vec3, Vec4};
 use vi_core::{MaterialRegistry, MaterialState};
@@ -393,8 +394,37 @@ struct GpuFlight {
     material: u32,
     to: [f32; 3],
     age: f32,
-    _pad: [f32; 3],
+    radius: f32,
+    _pad: [f32; 2],
     duration: f32,
+}
+
+/// Cull subpixel geometry using a conservative projected bounding sphere.
+/// Three pixels is a starting quality threshold, independent of material/physics size.
+const MIN_PARTICLE_PIXELS: f32 = 3.0;
+struct ParticleView {
+    position: Vec3,
+    forward: Vec3,
+    focal: f32,
+}
+impl ParticleView {
+    fn new(camera: &Camera, height: u32) -> Self {
+        Self { position: camera.position, forward: camera.forward.normalize_or_zero(),
+            focal: height.max(1) as f32 / (2.0 * (camera.fov_y * 0.5).tan()) }
+    }
+    fn visible(&self, f: &Flight, alpha: f32) -> bool {
+        let size = if f.radius > 0.0 { 2.0 * f.radius } else { 1.0 };
+        let radius = if f.radius > 0.0 { f.radius } else { 0.5 * 3.0_f32.sqrt() };
+        let t = ((f.age as f32 + alpha.clamp(0.0, 1.0)) / f.duration.max(1) as f32).clamp(0.0, 1.0);
+        let center = f.from.lerp(f.to, t) + Vec3::splat(size * 0.5);
+        let depth = (center - self.position).dot(self.forward);
+        if depth + radius <= NEAR { return false; }
+        2.0 * radius * self.focal >= MIN_PARTICLE_PIXELS * (depth - radius).max(NEAR)
+    }
+}
+#[cfg(test)]
+fn particle_visible(f: &Flight, camera: &Camera, height: u32, alpha: f32) -> bool {
+    ParticleView::new(camera, height).visible(f, alpha)
 }
 
 const MAX_DUST_PUFFS: usize = 512;
@@ -415,7 +445,7 @@ fn emit_dust(puffs: &mut Vec<GpuDust>, flights: &[vi_world::Flight], materials: 
     // Sparse emission, capped independently of flight count. Long flights emit only at launch.
     let stride = flights.len().div_ceil(16).max(16);
     for (i, flight) in flights.iter().enumerate().step_by(stride) {
-        if flight.age != 0 || !materials.is_granular(flight.material)
+        if flight.radius > 0.0 || flight.age != 0 || !materials.is_granular(flight.material)
             || flight.from.distance_squared(flight.to) < 0.01 { continue; }
         if puffs.len() >= MAX_DUST_PUFFS { break; }
         puffs.push(GpuDust {
@@ -560,7 +590,7 @@ pub struct RenderFrameStats {
     pub models_drawn: u32,
     pub models_culled: u32,
     pub model_draw_calls: u32,
-    /// Voxels in flight drawn as cubes.
+    /// Airborne draw instances; one coherent sphere may contain multiple voxels.
     pub flying_voxels: u32,
     /// Smoke/dust puffs drawn.
     pub smoke_puffs: u32,
@@ -955,6 +985,9 @@ pub struct VoxelRenderer {
     particles: wgpu::Buffer,
     flight_version: u64,
     particle_count: u32,
+    particle_cubes: u32,
+    flight_candidates: Vec<Flight>,
+    drawn_flights: Vec<GpuFlight>,
     /// Internal resolution of the world and object passes relative to the output, 0.25..1.
     /// Raymarching cost scales with pixel count; composite upsamples to the output size.
     pub render_scale: f32,
@@ -1554,6 +1587,9 @@ impl VoxelRenderer {
             particles,
             flight_version: 0,
             particle_count: 0,
+            particle_cubes: 0,
+            flight_candidates: Vec::new(),
+            drawn_flights: Vec::new(),
         }
     }
 
@@ -2304,7 +2340,7 @@ impl VoxelRenderer {
 
     /// Uploads the in-flight voxels and hides their destination cells in the GPU copy of the
     /// grid. Runs before the voxel upload so the grid and the particles describe one tick.
-    fn sync_flights(&mut self, queue: &wgpu::Queue, world: &World) {
+    fn sync_flights(&mut self, _queue: &wgpu::Queue, world: &World) {
         if world.flights_version() == self.flight_version {
             return;
         }
@@ -2312,23 +2348,7 @@ impl VoxelRenderer {
         let flights: Vec<_> = world.flights().iter()
             .take(MAX_PARTICLES).copied().collect();
 
-        let instances: Vec<GpuFlight> = flights
-            .iter()
-            .map(|f| GpuFlight {
-                from: f.from.to_array(),
-                material: f.material as u32,
-                to: f.to.to_array(),
-                age: f.age as f32,
-                _pad: [0.0; 3],
-                duration: f.duration.max(1) as f32,
-            })
-            .collect();
-        if !instances.is_empty() {
-            queue.write_buffer(&self.particles, 0, bytemuck::cast_slice(&instances));
-            note_upload(std::mem::size_of_val(instances.as_slice()));
-        }
-        self.particle_count = instances.len() as u32;
-
+        self.flight_candidates = flights.clone();
         // Moves beyond the drawn flights are not animated and stay visible in the grid.
         self.gpu_world.set_hidden(
             flights.iter().filter(|f| f.hides_destination).map(|f| f.destination()),
@@ -2336,6 +2356,39 @@ impl VoxelRenderer {
         if self.dust {
             emit_dust(&mut self.dust_puffs, &flights, world.materials(), -1.0);
         }
+    }
+
+    /// CPU selection precedes the instance upload and vertex processing, every frame.
+    fn prepare_particles(&mut self, queue: &wgpu::Queue, camera: &Camera, height: u32, alpha: f32) {
+        let view = ParticleView::new(camera, height);
+        let mut selected: Vec<_> = self.flight_candidates.iter().filter(|f| view.visible(f, alpha)).collect();
+        selected.sort_by_key(|f| f.radius > 0.0);
+        self.particle_cubes = selected.iter().take_while(|f| f.radius == 0.0).count() as u32;
+        let instances: Vec<GpuFlight> = selected.into_iter().map(|f| GpuFlight {
+            from: f.from.to_array(), material: f.material as u32, to: f.to.to_array(),
+            age: f.age as f32, radius: f.radius, _pad: [0.0; 2], duration: f.duration.max(1) as f32,
+        }).collect();
+        if bytemuck::cast_slice::<_, u8>(&instances) != bytemuck::cast_slice::<_, u8>(&self.drawn_flights) {
+            if !instances.is_empty() {
+                queue.write_buffer(&self.particles, 0, bytemuck::cast_slice(&instances));
+                note_upload(std::mem::size_of_val(instances.as_slice()));
+            }
+            self.drawn_flights = instances;
+        }
+        self.particle_count = self.drawn_flights.len() as u32;
+    }
+
+    fn draw_particle_instances(&self, pass: &mut wgpu::RenderPass<'_>, phase: u32) -> u32 {
+        let mut draws = 0;
+        if self.particle_cubes > 0 {
+            pass.draw(phase * 18..(phase + 1) * 18, 0..self.particle_cubes);
+            draws += 1;
+        }
+        if self.particle_cubes < self.particle_count {
+            pass.draw(phase * 288..(phase + 1) * 288, self.particle_cubes..self.particle_count);
+            draws += 1;
+        }
+        draws
     }
 
     /// Replaces the boxes drawn by the object pass.
@@ -2475,6 +2528,7 @@ impl VoxelRenderer {
         let scale = self.render_scale.clamp(MIN_RENDER_SCALE, 1.0);
         let scaled = |v: u32| ((v as f32 * scale).round() as u32).max(1);
         let internal = (scaled(size.0), scaled(size.1));
+        self.prepare_particles(queue, camera, internal.1, scene.tick_alpha);
         self.ensure_targets(device, internal);
         if self.progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting
             && self.sample_lighting.as_ref().is_none_or(|lighting| lighting.size != internal)
@@ -2721,7 +2775,7 @@ impl VoxelRenderer {
             }
             if self.world_visible {
                 pass.set_pipeline(&pipelines.scene.particles);
-                pass.draw(0..18, 0..self.opaque_particles());
+                self.draw_particle_instances(&mut pass, 0);
                 pass.set_pipeline(&pipelines.scene.objects);
                 pass.set_vertex_buffer(0, self.instances.slice(..));
                 pass.draw(0..18, 0..self.outside_count);
@@ -2785,7 +2839,7 @@ impl VoxelRenderer {
                     if !self.ray_cost {
                         if self.opaque_particles() > 0 {
                             pass.set_pipeline(&self.particle_pipeline);
-                            pass.draw(0..18, 0..self.opaque_particles());
+                            self.draw_particle_instances(&mut pass, 0);
                         }
                         if self.instance_count > 0 {
                             pass.set_pipeline(&self.object_pipeline);
@@ -2875,7 +2929,7 @@ impl VoxelRenderer {
                             tiles_x as f32, tiles_y as f32, 0.0, 1.0);
                         if self.opaque_particles() > 0 {
                             pass.set_pipeline(&pipelines.particles);
-                            pass.draw(batch_phase * 18..(batch_phase + 1) * 18, 0..self.opaque_particles());
+                            self.draw_particle_instances(&mut pass, batch_phase);
                         }
                         if self.instance_count > 0 {
                             pass.set_pipeline(&pipelines.objects);
@@ -3156,8 +3210,7 @@ impl VoxelRenderer {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_pipeline(self.full_scene_pipelines.as_ref().map_or(&self.particle_pipeline, |p| &p.particles));
         // Three camera-facing faces per cube (see vs_particle).
-        pass.draw(0..18, 0..self.opaque_particles());
-        1
+        self.draw_particle_instances(pass, 0)
     }
 
     /// Legacy box objects of the object pass. Returns the draw calls recorded.
@@ -3174,7 +3227,7 @@ impl VoxelRenderer {
         1
     }
 
-    /// Flights always remain opaque voxel cubes, also when dust is enabled.
+    /// Both loose voxel cubes and coherent portions remain opaque when dust is enabled.
     fn opaque_particles(&self) -> u32 {
         self.particle_count
     }
@@ -3218,7 +3271,7 @@ impl VoxelRenderer {
             if !self.ray_cost {
                 if self.opaque_particles() > 0 {
                     pass.set_pipeline(&scene.particles);
-                    pass.draw(0..18, 0..self.opaque_particles());
+                    self.draw_particle_instances(&mut pass, 0);
                 }
                 if self.instance_count > 0 {
                     pass.set_pipeline(&scene.objects);
@@ -3660,6 +3713,8 @@ mod tests {
         }
         assert_eq!(renderer.gpu_timings().measured, drained);
     }
+
+
 
     #[test]
     #[ignore = "requires a native GPU; validates blue voxel grid and mode transitions"]
@@ -5122,5 +5177,97 @@ mod tests {
                     "Smooth={smooth}, {shadows:?}: surface buffers differ from the full renderer ({mean}, {large} pixels)");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod particle_culling_tests {
+    use super::*;
+    fn flight(radius: f32) -> Flight {
+        Flight { from: Vec3::ZERO, to: Vec3::ZERO, material: 1, age: 0,
+            duration: 1, hides_destination: false, tag: 0, radius }
+    }
+    #[test]
+    #[ignore = "requires native GPU; sphere geometry and CPU instance culling"]
+    fn coherent_sphere_renders_and_small_distant_voxel_is_not_submitted() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(64);
+        let material = world.materials().require("regolith").unwrap();
+        let center = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0);
+        assert!(world.launch_sand_ball(center, material, 100, Vec3::ZERO));
+        world.step_debris(1.0 / 30.0);
+        let far = (center - Vec3::Z * 1000.0).floor().as_ivec3();
+        world.fly(far, far, material, 4);
+        let (width, height) = (160, 160);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sand ball regression"), size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, texture.format(), &world, gpu.pipeline_cache.clone());
+        renderer.shadows = ShadowMode::Off;
+        renderer.progressive = 1;
+        let camera = Camera { position: center + Vec3::Z * 25.0, forward: -Vec3::Z, up: Vec3::Y,
+            fov_y: 60f32.to_radians() };
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y,
+            sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02,
+            earth_rotation: 0.0, highlight: None, preview: None, show_flagged_chunks: false,
+            time: 0.0, tick_alpha: 0.5 };
+        let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
+            renderer.sync(&gpu.device, &gpu.queue, world);
+            renderer.wait_for_active_pipelines(&gpu.device);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (width, height), camera, &scene);
+            gpu.queue.submit([encoder.finish()]);
+            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            crate::read_texture_rgba8(&gpu, &texture).unwrap()
+        };
+        let ball = draw(&mut renderer, &mut world, &camera);
+        assert_eq!(renderer.particle_count, 1);
+        assert_eq!(renderer.particle_cubes, 0);
+        let saved = world.flights().to_vec();
+        world.set_flights(Vec::new());
+        let empty = draw(&mut renderer, &mut world, &camera);
+        let changed = ball.chunks_exact(4).zip(empty.chunks_exact(4)).filter(|(a, b)| a != b).count();
+        assert!(changed > 100, "sphere produced no visible geometry: {changed} changed pixels");
+        // Camera-only motion must re-evaluate visibility without a new simulation tick.
+        world.set_flights(saved);
+        let mut distant = camera;
+        distant.position.z += 1000.0;
+        draw(&mut renderer, &mut world, &distant);
+        assert_eq!(renderer.particle_count, 0);
+        draw(&mut renderer, &mut world, &camera);
+        assert_eq!(renderer.particle_count, 1);
+        if let Ok(path) = std::env::var("VI_SAND_BALL_CAPTURE") {
+            std::fs::write(path, &ball).unwrap();
+        }
+    }
+
+    #[test]
+    fn visibility_tracks_size_camera_resolution_and_fov() {
+        let mut camera = Camera { position: Vec3::new(0.0, 0.0, 1000.0),
+            forward: -Vec3::Z, up: Vec3::Y, fov_y: std::f32::consts::FRAC_PI_2 };
+        assert!(!particle_visible(&flight(0.0), &camera, 1080, 0.0));
+        assert!(particle_visible(&flight(5.0), &camera, 1080, 0.0));
+        camera.position.z = 100.0;
+        assert!(particle_visible(&flight(0.0), &camera, 1080, 0.0));
+        assert!(!particle_visible(&flight(0.0), &camera, 100, 0.0));
+        camera.position.z = 1000.0;
+        camera.fov_y = 0.2;
+        assert!(particle_visible(&flight(0.0), &camera, 1080, 0.0));
+        camera.forward = Vec3::Z;
+        assert!(!particle_visible(&flight(5.0), &camera, 1080, 0.0));
+    }
+    #[test]
+    fn selection_uses_current_interpolated_position() {
+        let mut f = flight(0.0);
+        f.from.z = 1000.0;
+        f.to.z = 50.0;
+        let camera = Camera { position: Vec3::ZERO, forward: Vec3::Z, up: Vec3::Y,
+            fov_y: std::f32::consts::FRAC_PI_2 };
+        assert!(!particle_visible(&f, &camera, 1080, 0.0));
+        assert!(particle_visible(&f, &camera, 1080, 1.0));
     }
 }

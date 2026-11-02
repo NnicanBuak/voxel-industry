@@ -86,16 +86,21 @@ impl SettleSearch {
 /// One storage tile serves many neighbouring impact searches, including their empty interiors.
 #[derive(Default)]
 struct SettleSpace {
+    obstacles: Vec<vi_core::CollisionShape>,
     air: HashMap<IVec3, [u64; 8]>,
 }
 
 impl SettleSpace {
     fn tile(&mut self, world: &World, tile: IVec3) -> &[u64; 8] {
+        let obstacles = &self.obstacles;
         self.air.entry(tile).or_insert_with(|| {
             let origin = tile * BRICK_SIZE;
+            let center = origin.as_vec3() + Vec3::splat(BRICK_SIZE as f32 * 0.5);
+            let blockers: Vec<_> = obstacles.iter().filter(|s|
+                (s.center() - center).abs().cmple(s.aabb_half() + Vec3::splat(BRICK_SIZE as f32 * 0.5)).all()).collect();
             match world.brick_view(origin) {
-                BrickView::Uniform(AIR) => [u64::MAX; 8],
-                BrickView::Uniform(_) => [0; 8],
+                BrickView::Uniform(AIR) if blockers.is_empty() => [u64::MAX; 8],
+                BrickView::Uniform(m) if m != AIR => [0; 8],
                 view => {
                     let mut mask = [0; 8];
                     for z in 0..8 {
@@ -105,7 +110,7 @@ impl SettleSpace {
                                     BrickView::Dense(data) => data[(x + y * 8 + z * 64) as usize],
                                     _ => world.get(origin + IVec3::new(x, y, z)),
                                 };
-                                if material == AIR {
+                                if material == AIR && !blockers.iter().any(|s| s.overlaps_cell(origin + IVec3::new(x, y, z))) {
                                     mask[z as usize] |= 1 << (x + y * 8);
                                 }
                             }
@@ -212,7 +217,7 @@ impl World {
     pub fn launch_grain(&mut self, cell: IVec3, material: MaterialId, velocity: Vec3) {
         let voxel_m = self.body.voxel_m();
         self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0 });
-        self.debris_stats.flying = self.grains.len();
+        self.debris_stats.flying = self.grain_count();
     }
 
     /// Launches grains from distinct empty cells, skipping cells occupied by matter already
@@ -229,7 +234,7 @@ impl World {
             self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0 });
             launched.push(true);
         }
-        self.debris_stats.flying = self.grains.len();
+        self.debris_stats.flying = self.grain_count();
         launched
     }
 
@@ -244,7 +249,7 @@ impl World {
             self.grains.push(Grain { pos: cell.as_vec3() + Vec3::splat(0.5), vel: velocity / voxel_m, material, waited: 0 });
             launched += 1;
         }
-        self.debris_stats.flying = self.grains.len();
+        self.debris_stats.flying = self.grain_count();
         launched
     }
 
@@ -280,7 +285,7 @@ impl World {
 
     /// Only accepted grains leave the world; permits per-resource intake limits.
     pub fn catch_grains_matching(&mut self, limit: usize, mut accepts: impl FnMut(Vec3, MaterialId) -> bool) -> Vec<(Vec3, MaterialId)> {
-        let mut caught = Vec::new();
+        let mut caught = self.catch_sand_balls(limit, &mut accepts);
         self.grains.retain(|g| {
             let near = caught.len() < limit && accepts(g.pos, g.material);
             if near {
@@ -288,20 +293,20 @@ impl World {
             }
             !near
         });
-        self.debris_stats.flying = self.grains.len();
+        self.debris_stats.flying = self.grain_count();
         caught
     }
 
     /// Grains in flight.
     pub fn grain_count(&self) -> usize {
-        self.grains.len()
+        self.grains.len() + self.sand_balls.iter().map(|b| b.count as usize).sum::<usize>()
     }
 
     /// Diagnostics in SI units: mass, kinetic energy, sum of scalar grain momenta.
     /// Evaluated on demand, outside the normal simulation tick.
     pub fn debris_kinetics(&self) -> (f64, f64, f64) {
         let voxel_m = self.body.voxel_m() as f64;
-        self.grains.iter().fold((0.0, 0.0, 0.0), |(mass, energy, momentum), grain| {
+        self.grains.iter().fold(self.sand_ball_kinetics(), |(mass, energy, momentum), grain| {
             let kg = self.materials().get(grain.material).density as f64 * 1000.0 * voxel_m.powi(3);
             let speed = grain.vel.length() as f64 * voxel_m;
             (mass + kg, energy + 0.5 * kg * speed * speed, momentum + kg * speed)
@@ -321,7 +326,15 @@ impl World {
     /// Bounce debris off suit colliders; return the strongest audible hit in joules.
     /// Grains remain in flight and keep their material and mass.
     pub fn step_debris_with_obstacles(&mut self, dt: f32, obstacles: &[vi_core::CollisionShape]) -> f32 {
+        self.step_debris_with_contacts(dt, obstacles, &[])
+    }
+
+    /// Machine colliders stop matter without producing a suit-hit sound.
+    pub fn step_debris_with_contacts(&mut self, dt: f32, obstacles: &[vi_core::CollisionShape],
+        buildings: &[vi_core::CollisionShape]) -> f32 {
         if self.grains.is_empty() {
+            self.step_sand_balls(dt, obstacles, buildings);
+            self.debris_stats.flying = self.grain_count();
             return 0.0;
         }
         let voxel_m = self.body.voxel_m();
@@ -341,11 +354,22 @@ impl World {
                 .collect()
         };
 
+        // Shared broad phase: never scan every building for every grain/substep.
+        let travel_reach = grains.iter().map(|g| g.vel.length() * dt).fold(0.0_f32, f32::max)
+            + 1.0 + self.body.reference_gravity() / voxel_m * dt * dt;
+        let building_cells: HashMap<IVec3, Vec<vi_core::CollisionShape>> = cells.iter().map(|&c| {
+            let half = (1 << (FIELD_CELL_SHIFT - 1)) as f32;
+            let center = (c << FIELD_CELL_SHIFT).as_vec3() + Vec3::splat(half);
+            let shapes = buildings.iter().copied().filter(|shape|
+                (shape.center() - center).abs().cmple(shape.aabb_half() + Vec3::splat(half + travel_reach)).all()).collect();
+            (c, shapes)
+        }).collect();
         let before: Vec<Vec3> = grains.iter().map(|g| g.pos).collect();
         let world: &World = self;
         let results: Vec<(Grain, Fate)> = grains
             .par_iter_mut()
             .map(|grain| {
+                let buildings = &building_cells[&key(grain.pos)];
                 let g = world.body.sphere_gravity().at(world.body.center(), grain.pos)
                     + deviation[&key(grain.pos)]
                     + world.body.artificial_at(grain.pos);
@@ -371,7 +395,7 @@ impl World {
                         grain.vel *= -0.25;
                         return (*grain, Fate::SuitHit(energy));
                     }
-                    if blocks(world, cell) {
+                    if blocks(world, cell) || buildings.iter().any(|s| s.overlaps_cell(cell)) {
                         return (*grain, Fate::Land);
                     }
                     grain.pos = next;
@@ -385,7 +409,7 @@ impl World {
         let mut flying = Vec::with_capacity(results.len());
         let mut trail = Vec::with_capacity(results.len());
         let mut settling = HashMap::new();
-        let mut space = SettleSpace::default();
+        let mut space = SettleSpace { obstacles: buildings.to_vec(), ..Default::default() };
         for ((grain, fate), before) in results.into_iter().zip(before) {
             match fate {
                 Fate::SuitHit(energy) => {
@@ -407,7 +431,9 @@ impl World {
                     let cell = grain.pos.floor().as_ivec3();
                     // The usual impact still has its last free cell. Avoid allocating search
                     // state and decoding a whole vacancy tile for this single write.
-                    if self.in_bounds(cell) && self.get(cell) == AIR && self.set(cell, grain.material) {
+                    if self.in_bounds(cell) && self.get(cell) == AIR
+                        && !building_cells[&key(before)].iter().any(|s| s.overlaps_cell(cell))
+                        && self.set(cell, grain.material) {
                         space.claim(cell);
                         stats.landed += 1;
                         continue;
@@ -426,29 +452,37 @@ impl World {
                 }
             }
         }
-        stats.flying = flying.len();
+        stats.flying = flying.len() + self.sand_balls.iter().map(|b| b.count as usize).sum::<usize>();
         self.debris_stats = stats;
         self.grains = flying;
         // A grain's position is its centre; the cube is drawn from its corner.
         self.record_flights(trail.into_iter().map(|(from, to, m)| (from - Vec3::splat(0.5), to - Vec3::splat(0.5), m)));
+        self.step_sand_balls(dt, obstacles, buildings);
+        self.debris_stats.flying = self.grain_count();
         impact_energy
     }
 
     /// Grains in flight as (centre, velocity voxels/s, material), for a save file.
-    pub fn export_grains(&self) -> Vec<(Vec3, Vec3, MaterialId)> {
+    pub fn export_individual_grains(&self) -> Vec<(Vec3, Vec3, MaterialId)> {
         self.grains.iter().map(|g| (g.pos, g.vel, g.material)).collect()
+    }
+
+    /// Expanded material census, including coherent portions.
+    pub fn export_grains(&self) -> Vec<(Vec3, Vec3, MaterialId)> {
+        self.grains.iter().map(|g| (g.pos, g.vel, g.material))
+            .chain(self.export_ball_grains()).collect()
     }
 
     /// Puts saved grains back in flight; see [`Self::export_grains`].
     pub fn import_grains(&mut self, grains: &[(Vec3, Vec3, MaterialId)]) {
         self.grains.extend(grains.iter().map(|&(pos, vel, material)| Grain { pos, vel, material, waited: 0 }));
-        self.debris_stats.flying = self.grains.len();
+        self.debris_stats.flying = self.grain_count();
     }
 
     /// Drops every grain in flight straight along the local gravity onto the ground below it
     /// and settles it there at once, so a save does not have to keep matter in the air.
     /// Grains with no ground under them (or no room in the pile) stay in flight. Returns the
-    /// number that settled.
+    /// number that settled. Coherent portions keep flying until collision.
     pub fn settle_grains_now(&mut self) -> usize {
         /// Longest drop searched, voxels.
         const MAX_DROP: i32 = 4096;
@@ -517,6 +551,7 @@ impl World {
             .filter(|&(kg, _)| kg > 0.0)
             .map(|(kg, sum)| Cargo { position: sum / kg as f32, mass_kg: kg })
             .collect();
+        cargo.extend(self.sand_ball_cargo());
         cargo.sort_by(|a, b| a.position.to_array().partial_cmp(&b.position.to_array()).unwrap_or(std::cmp::Ordering::Equal));
         cargo
     }
