@@ -1815,7 +1815,7 @@ mod tests {
             machines.set_quota_voxels(1_000_000);
             let material = world.materials().require("regolith").unwrap();
             let eye = origin + Vec3::new(0.0, 15.0, 25.0);
-            let mut hit = vi_world::raycast(&world, eye, -Vec3::Z, 60.0).unwrap();
+            let mut hit = machines.raycast_model(eye, -Vec3::Z, 60.0).expect("rocket model under the crosshair");
             hit.distance = 1.0;
             let mut tools = full_kit();
             tools.tool = tool;
@@ -1841,7 +1841,7 @@ mod tests {
         machines.set_quota_voxels(2);
         let material = world.materials().require("regolith").unwrap();
         let eye = origin + Vec3::new(0.0, 15.0, 25.0);
-        let hit = vi_world::raycast(&world, eye, -Vec3::Z, 60.0).expect("rocket must be under the crosshair");
+        let hit = machines.raycast_model(eye, -Vec3::Z, 60.0).expect("rocket must be under the crosshair");
         assert!(machines.is_rocket_cell(hit.cell));
         let mut tools = full_kit();
         tools.tool = Tool::Vacuum;

@@ -60,18 +60,40 @@ struct Draw {
     uniform: wgpu::Buffer,
     group: wgpu::BindGroup,
     center: Vec3,
+    uploaded_world: Option<Mat4>,
 }
+
+/// Exact pose inputs, scoped to an instance of the same immutable asset.
+/// The clock and loop flag cannot change the bind pose when animation is disabled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InstanceState {
+    transform: Mat4,
+    animation: Option<(usize, u32, bool)>,
+}
+
+impl InstanceState {
+    fn new(instance: &ModelInstance) -> Self {
+        Self {
+            transform: instance.transform,
+            animation: instance.animation.map(|clip| (clip, instance.time.to_bits(), instance.looping)),
+        }
+    }
+}
+
 struct Instance {
     asset: std::sync::Arc<ModelAsset>,
     materials: std::sync::Arc<Vec<Option<Material>>>,
     draws: Vec<Draw>,
     center: Vec3,
     radius: f32,
+    state: Option<InstanceState>,
 }
 pub(crate) struct ModelRenderer {
     opaque: wgpu::RenderPipeline,
     blended: wgpu::RenderPipeline,
     wire: wgpu::RenderPipeline,
+    shadow: wgpu::RenderPipeline,
+    shadow_revision: u64,
     material_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
     instances: Vec<Instance>,
@@ -81,7 +103,7 @@ pub(crate) struct ModelRenderer {
 }
 
 impl ModelRenderer {
-    pub fn new(device: &wgpu::Device, scene_layout: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(device: &wgpu::Device, scene_layout: &wgpu::BindGroupLayout, shadow_layout: &wgpu::BindGroupLayout) -> Self {
         let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -181,7 +203,35 @@ impl ModelRenderer {
                 cache: None,
             })
         };
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("glTF triangle shadow"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/model_shadow.wgsl").into()),
+        });
+        let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("glTF triangle shadow"),
+            bind_group_layouts: &[shadow_layout, &material_layout, &draw_layout],
+            push_constant_ranges: &[],
+        });
+        let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("glTF triangle shadow"), layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState { module: &shadow_shader, entry_point: Some("vs_shadow"),
+                compilation_options: Default::default(), buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex, attributes: &attributes,
+                }] },
+            fragment: Some(wgpu::FragmentState { module: &shadow_shader, entry_point: Some("fs_shadow"),
+                compilation_options: Default::default(), targets: &[] }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less, stencil: Default::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+            }),
+            multisample: Default::default(), multiview: None, cache: None,
+        });
         Self {
+            shadow,
+            shadow_revision: 0,
             opaque: pipeline(false, false),
             blended: pipeline(true, false),
             wire: pipeline(true, true),
@@ -199,6 +249,7 @@ impl ModelRenderer {
             return;
         }
         self.settings = settings;
+        self.shadow_revision = self.shadow_revision.wrapping_add(1);
         for (_, materials) in &self.materials {
             for m in materials.iter().flatten() {
                 let mut uniform = m.uniform;
@@ -231,6 +282,7 @@ impl ModelRenderer {
                 "model animation index is out of range"
             );
         }
+        let mut shadow_changed = false;
         // Reuse immutable GPU meshes and textures when only pose/placement changes.
         if self.instances.len() != instances.len()
             || self
@@ -239,6 +291,7 @@ impl ModelRenderer {
                 .zip(instances)
                 .any(|(a, b)| !std::sync::Arc::ptr_eq(&a.asset, &b.asset))
         {
+            shadow_changed = true;
             let mut old = std::mem::take(&mut self.instances);
             let mut uploaded = Vec::new();
             for instance in instances {
@@ -251,6 +304,10 @@ impl ModelRenderer {
             self.instances = uploaded;
         }
         for (gpu, instance) in self.instances.iter_mut().zip(instances) {
+            let state = InstanceState::new(instance);
+            if gpu.state == Some(state) {
+                continue;
+            }
             let pose = instance
                 .asset
                 .pose(instance.animation, instance.time, instance.looping);
@@ -266,6 +323,7 @@ impl ModelRenderer {
                     .skin
                     .filter(|_| pose[draw.node].determinant().abs() > 1e-12)
                 {
+                    shadow_changed = true;
                     let skin = &gpu.asset.skins[skin];
                     let matrices: Vec<_> = skin
                         .joints
@@ -314,25 +372,34 @@ impl ModelRenderer {
                 draw.center = center;
                 bounds_min = bounds_min.min(center - world_half);
                 bounds_max = bounds_max.max(center + world_half);
-                // Zero-scale animation keys are valid; hide degenerate geometry without NaNs.
-                let normal = if world.determinant().abs() > 1e-12 {
-                    world.inverse().transpose()
-                } else {
-                    Mat4::IDENTITY
-                };
-                queue.write_buffer(
-                    &draw.uniform,
-                    0,
-                    bytemuck::bytes_of(&DrawUniform {
-                        model: world.to_cols_array_2d(),
-                        normal: normal.to_cols_array_2d(),
-                    }),
-                );
-                crate::renderer::note_upload(std::mem::size_of::<DrawUniform>());
+                // Animated assets often contain rigid nodes. Keep their GPU uniforms and
+                // inverse matrices until the node transform actually changes. Skinned bounds
+                // and vertices above still update even when the mesh node itself stays put.
+                if draw.uploaded_world != Some(world) {
+                    shadow_changed = true;
+                    // Zero-scale animation keys are valid; hide degenerate geometry without NaNs.
+                    let normal = if world.determinant().abs() > 1e-12 {
+                        world.inverse().transpose()
+                    } else {
+                        Mat4::IDENTITY
+                    };
+                    queue.write_buffer(
+                        &draw.uniform,
+                        0,
+                        bytemuck::bytes_of(&DrawUniform {
+                            model: world.to_cols_array_2d(),
+                            normal: normal.to_cols_array_2d(),
+                        }),
+                    );
+                    crate::renderer::note_upload(std::mem::size_of::<DrawUniform>());
+                    draw.uploaded_world = Some(world);
+                }
             }
             gpu.center = (bounds_min + bounds_max) * 0.5;
             gpu.radius = (bounds_max - bounds_min).length() * 0.5;
+            gpu.state = Some(state);
         }
+        if shadow_changed { self.shadow_revision = self.shadow_revision.wrapping_add(1); }
         Ok(())
     }
 
@@ -417,6 +484,7 @@ impl ModelRenderer {
                         count: p.indices.len() as u32,
                         material: p.material,
                         center: Vec3::ZERO,
+                        uploaded_world: None,
                     });
                 }
             }
@@ -427,6 +495,7 @@ impl ModelRenderer {
             draws,
             center: Vec3::ZERO,
             radius: 0.0,
+            state: None,
         })
     }
 
@@ -646,6 +715,29 @@ impl ModelRenderer {
         cached
     }
 
+    pub fn shadow_revision(&self) -> u64 { self.shadow_revision }
+
+    pub fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32) -> u32 {
+        pass.set_pipeline(&self.shadow);
+        let mut count = 0;
+        for instance in &self.instances {
+            if !crate::renderer::within_object_radius(instance.center - camera, instance.radius, draw_radius) {
+                continue;
+            }
+            for draw in &instance.draws {
+                let material = instance.materials[draw.material].as_ref().expect("visible material uploaded");
+                if material.blend { continue; }
+                pass.set_bind_group(1, &material.group, &[]);
+                pass.set_bind_group(2, &draw.group, &[]);
+                pass.set_vertex_buffer(0, draw.vertices.slice(..));
+                pass.set_index_buffer(draw.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..draw.count, 0, 0..1);
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool) -> ModelDrawStats {
         let mut blended = Vec::new();
         let mut stats = ModelDrawStats::default();
@@ -748,4 +840,63 @@ fn vertex_bounds(vertices: &[Vertex]) -> (Vec3, Vec3) {
         let p = Vec3::from_array(v.position);
         (min.min(p), max.max(p))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> ModelInstance {
+        ModelInstance {
+            asset: Arc::new(ModelAsset::from_slice(include_bytes!("../../../assets/models/animated_cube.glb")).unwrap()),
+            transform: Mat4::IDENTITY,
+            animation: None,
+            time: 0.0,
+            looping: false,
+        }
+    }
+
+    #[test]
+    fn bind_pose_state_ignores_clock_but_tracks_placement() {
+        let mut instance = fixture();
+        let initial = InstanceState::new(&instance);
+        let bind_pose = instance.asset.pose(instance.animation, instance.time, instance.looping);
+        instance.time = 3.5;
+        instance.looping = true;
+        assert_eq!(initial, InstanceState::new(&instance));
+        assert_eq!(bind_pose, instance.asset.pose(instance.animation, instance.time, instance.looping));
+        instance.transform = Mat4::from_translation(Vec3::new(1.0e-6, 0.0, 0.0));
+        assert_ne!(initial, InstanceState::new(&instance), "even sub-voxel motion must invalidate");
+    }
+
+    #[test]
+    fn animated_state_tracks_time_clip_and_loop_policy() {
+        let mut instance = fixture();
+        instance.animation = Some(0);
+        instance.time = 0.5;
+        let initial = InstanceState::new(&instance);
+        assert_eq!(initial, InstanceState::new(&instance));
+        instance.time = f32::from_bits(instance.time.to_bits() + 1);
+        assert_ne!(initial, InstanceState::new(&instance), "no animation time tolerance");
+        instance.time = 0.5;
+        instance.looping = true;
+        assert_ne!(initial, InstanceState::new(&instance));
+        instance.looping = false;
+        instance.animation = None;
+        assert_ne!(initial, InstanceState::new(&instance));
+        instance.animation = Some(1);
+        assert_ne!(initial, InstanceState::new(&instance));
+    }
+
+    #[test]
+    fn skin_joints_can_move_while_mesh_uniform_stays_unchanged() {
+        let asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/skinned_cube.gltf")).unwrap();
+        let before = asset.pose(Some(0), 0.0, false);
+        let after = asset.pose(Some(0), 1.0, false);
+        let mesh = asset.nodes.iter().position(|node| node.skin.is_some()).unwrap();
+        let skin = &asset.skins[asset.nodes[mesh].skin.unwrap()];
+        assert_eq!(before[mesh], after[mesh]);
+        assert!(skin.joints.iter().any(|&joint| before[joint] != after[joint]),
+            "vertex updates must remain independent of the mesh uniform cache");
+    }
 }

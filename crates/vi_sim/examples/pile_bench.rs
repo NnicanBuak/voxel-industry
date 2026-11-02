@@ -1,8 +1,9 @@
 //! CPU-only pile reproduction: cargo run --release -p vi_sim --example pile_bench -- grid 48 600
+//! Append `obstacles` to measure a distant player collider without changing the pile.
 use std::time::Instant;
 
 use glam::{IVec3, Vec3};
-use vi_core::{units::WORLD_VOXEL_SIZE_M, AIR};
+use vi_core::{units::WORLD_VOXEL_SIZE_M, CollisionShape, OrientedCapsule, AIR};
 use vi_sim::{GranularSim, SimBudget};
 use vi_world::{test_util::moon_world, CHUNK_SIZE};
 
@@ -47,6 +48,15 @@ fn main() {
             }
         }
     }
+    // Optional player-sized obstacles well outside the pile, as in remote factory regions.
+    let obstacles: Vec<_> = if args.get(4).is_some_and(|arg| arg == "obstacles") {
+        (0..5).map(|i| CollisionShape::Capsule(OrientedCapsule {
+            center: base.as_vec3() + Vec3::new((side * 4) as f32, 10.0 + i as f32, 0.0),
+            axis: Vec3::Y,
+            radius: 2.0,
+            half_segment: 8.0,
+        })).collect()
+    } else { Vec::new() };
     let mut sim = GranularSim::new(&world);
     let budget = (mode == "tower").then_some(SimBudget::default());
     if budget.is_some() {
@@ -60,14 +70,14 @@ fn main() {
     let mut processed = 0;
     let mut deferred = 0;
     let started = Instant::now();
-    println!("mode={mode} side={side} height={height} grains={spawned} ticks={ticks} voxel_m={WORLD_VOXEL_SIZE_M} radius_m={} budget={budget:?} threads={} warmup=0 render=none machines=0", 1200.0 * WORLD_VOXEL_SIZE_M, rayon::current_num_threads());
+    println!("mode={mode} side={side} height={height} grains={spawned} ticks={ticks} voxel_m={WORLD_VOXEL_SIZE_M} radius_m={} budget={budget:?} threads={} warmup=0 render=none machines=0 obstacles={}", 1200.0 * WORLD_VOXEL_SIZE_M, rayon::current_num_threads(), obstacles.len());
     for tick in 0..ticks {
         let t = Instant::now();
         world.advance_flights();
         if let Some(budget) = budget {
-            sim.step_budgeted(&mut world, base.as_vec3(), budget);
+            sim.step_budgeted_with_obstacles(&mut world, base.as_vec3(), budget, &obstacles);
         } else {
-            sim.step(&mut world);
+            sim.step_with_obstacles(&mut world, &obstacles);
         }
         let a = t.elapsed().as_secs_f64() * 1000.0;
         world.step_debris(1.0 / 30.0);

@@ -503,6 +503,8 @@ pub struct PassTimes {
     pub mesh: f32,
     /// Separate glTF pass (profiling only).
     pub models: f32,
+    /// Depth-only sun pass of actual glTF triangles.
+    pub model_shadows: f32,
     /// Smoke/dust pass (profiling only).
     pub smoke: f32,
     /// Flying voxel cubes (profiling splits them from the legacy boxes).
@@ -525,6 +527,7 @@ impl PassTimes {
             raster: ms(SLOT_RASTER) + ms(SLOT_RASTER_VIS_A) + ms(SLOT_RASTER_VIS_B),
             mesh: ms(SLOT_MESH),
             models: ms(SLOT_MODELS),
+            model_shadows: ms(SLOT_MODEL_SHADOWS),
             smoke: ms(SLOT_SMOKE),
             particles: ms(SLOT_PARTICLES),
             boxes: ms(SLOT_BOXES),
@@ -618,7 +621,8 @@ const SLOT_SMOKE: usize = 13;
 const SLOT_PARTICLES: usize = 14;
 const SLOT_VORTEX: usize = 15;
 
-const TIMESTAMPS: u32 = 32;
+const SLOT_MODEL_SHADOWS: usize = 16;
+const TIMESTAMPS: u32 = 34;
 const TIMED_PASSES: u32 = TIMESTAMPS / 2;
 const TIMER_PAIR_BYTES: u64 = 2 * wgpu::QUERY_SIZE as u64;
 
@@ -913,6 +917,9 @@ pub struct VoxelRenderer {
     marker_count: u32,
     objects: Vec<ObjectInstance>,
     models: Option<crate::model_gpu::ModelRenderer>,
+    scene_shadows: crate::scene_shadows::SceneShadows,
+    /// Experimental geometry shadows; false retains legacy hull shadows for comparison.
+    pub model_shadows: bool,
     vortices: Option<crate::vortex::VortexRenderer>,
     vortex_inputs: Vec<crate::VacuumVortex>,
     vortex_settings: crate::VortexSettings,
@@ -1120,7 +1127,16 @@ impl VoxelRenderer {
                 count: None,
             },
             storage(11, wgpu::ShaderStages::VERTEX),
-
+            wgpu::BindGroupLayoutEntry {
+                binding: 12, visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 13, visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false, min_binding_size: None }, count: None,
+            },
         ]);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("voxel layout"),
@@ -1385,6 +1401,7 @@ impl VoxelRenderer {
             "vs_fullscreen", "fs_history_seed", &Self::history_targets(None), None, cache_ref,
         );
 
+        let scene_shadows = crate::scene_shadows::SceneShadows::new(device);
         let source_group = Self::make_bind_group(
             device,
             &source_layout,
@@ -1394,6 +1411,7 @@ impl VoxelRenderer {
             &flags,
             &feedback,
             &height_view,
+            None,
             None,
             None,
         );
@@ -1408,6 +1426,7 @@ impl VoxelRenderer {
             &height_view,
             Some(&particles),
             Some(&clipmaps),
+            Some(&scene_shadows),
         );
         log::info!(
             "renderer startup: renderer construction took {:.2}s",
@@ -1481,6 +1500,8 @@ impl VoxelRenderer {
             marker_count: 0,
             objects: Vec::new(),
             models: None,
+            scene_shadows,
+            model_shadows: true,
             vortices: None,
             vortex_inputs: Vec::new(),
             vortex_settings: Default::default(),
@@ -1987,6 +2008,7 @@ impl VoxelRenderer {
         height_view: &wgpu::TextureView,
         particles: Option<&wgpu::Buffer>,
         clipmaps: Option<&Clipmaps>,
+        scene_shadows: Option<&crate::scene_shadows::SceneShadows>,
     ) -> wgpu::BindGroup {
         let mut entries = vec![
             wgpu::BindGroupEntry {
@@ -2042,6 +2064,12 @@ impl VoxelRenderer {
                 binding: 11,
                 resource: flights.as_entire_binding(),
             });
+        }
+        if let Some(shadows) = scene_shadows {
+            entries.push(wgpu::BindGroupEntry { binding: 12,
+                resource: wgpu::BindingResource::TextureView(&shadows.view) });
+            entries.push(wgpu::BindGroupEntry { binding: 13,
+                resource: shadows.uniform.as_entire_binding() });
         }
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("voxel bind group"),
@@ -2247,6 +2275,7 @@ impl VoxelRenderer {
                 &self.height_view,
                 Some(&self.particles),
                 Some(&self.clipmaps),
+                Some(&self.scene_shadows),
             );
             self.source_group = Self::make_bind_group(
                 device,
@@ -2257,6 +2286,7 @@ impl VoxelRenderer {
                 &self.flags,
                 &self.feedback,
                 &self.height_view,
+                None,
                 None,
                 None,
             );
@@ -2319,7 +2349,7 @@ impl VoxelRenderer {
     /// Uploads glTF instances, reusing meshes/textures when only the animation pose changes.
     pub fn set_models(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[crate::ModelInstance]) -> anyhow::Result<()> {
         if self.models.is_none() && !instances.is_empty() {
-            self.models = Some(crate::model_gpu::ModelRenderer::new(device, &self.layout));
+            self.models = Some(crate::model_gpu::ModelRenderer::new(device, &self.layout, &self.scene_shadows.layout));
         }
         if let Some(models) = &mut self.models {
             models.set_settings(queue, self.model_pbr);
@@ -2385,7 +2415,8 @@ impl VoxelRenderer {
             + self.feedback.size()
             + self.feedback_readback.size()
             + self.flags.size()
-            + self.clipmaps.bytes();
+            + self.clipmaps.bytes()
+            + self.scene_shadows.bytes();
         stats
     }
 
@@ -2639,7 +2670,13 @@ impl VoxelRenderer {
         // diagnostic timers (and the extra passes that isolate categories) only while profiling.
         let control = if self.profiling || cache_active { self.timer.as_ref() } else { None };
         let diag = if self.profiling { self.timer.as_ref() } else { None };
-        let mut draws = 0u32;
+        let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !self.ray_cost;
+        let shadow_dirty = self.scene_shadows.prepare(queue, camera.position, scene.sun_dir, self.object_draw_radius,
+            shadow_enabled, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
+        let mut draws = if shadow_dirty {
+            self.scene_shadows.encode(encoder, self.models.as_ref(), camera.position, self.object_draw_radius,
+                diag.and_then(|timer| timer.writes(SLOT_MODEL_SHADOWS as u32)))
+        } else { 0 };
         let mut model_stats = crate::model_gpu::ModelDrawStats::default();
         self.clipmaps.encode(
             encoder,
@@ -3555,6 +3592,8 @@ mod tests {
         });
         let target = texture.create_view(&Default::default());
         let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, texture.format(), &world);
+        // Compare profiling only, never a cold fast fallback against a warmed full shader.
+        renderer.wait_for_active_pipelines(&gpu.device);
         let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 25.0);
         let camera = Camera { position: aim + Vec3::new(12.0, 10.0, 18.0),
             forward: Vec3::new(-12.0, -10.0, -18.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
@@ -3621,6 +3660,8 @@ mod tests {
         });
         let target = texture.create_view(&Default::default());
         let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, texture.format(), &world);
+        // Compare profiling only, never a cold fast fallback against a warmed full shader.
+        renderer.wait_for_active_pipelines(&gpu.device);
         let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 25.0);
         let camera = Camera { position: aim + Vec3::new(12.0, 10.0, 18.0),
             forward: Vec3::new(-12.0, -10.0, -18.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };

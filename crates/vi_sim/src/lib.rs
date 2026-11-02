@@ -606,6 +606,14 @@ impl GranularSim {
             .get(&(index as u32))
             .map_or(Vec3::ZERO, |a| a.deviation);
         let here = origin.as_vec3() + Vec3::splat(CHUNK_SIZE as f32 * 0.5);
+        // Reads reach one cell past the region boundary (falling, sliding and diagonal
+        // clearance). Distant player shapes cannot affect any of those cells; keep the
+        // exact narrow phase unchanged for regions whose padded bounds touch a shape.
+        let obstacles = if obstacles.iter().any(|shape| obstacle_reaches_chunk(*shape, here)) {
+            obstacles
+        } else {
+            &[]
+        };
         let generators: Vec<GravityGenerator> = body
             .generators()
             .iter()
@@ -690,6 +698,12 @@ impl GranularSim {
         }
         out
     }
+}
+
+#[inline]
+fn obstacle_reaches_chunk(shape: CollisionShape, center: Vec3) -> bool {
+    let half = shape.aabb_half() + Vec3::splat(CHUNK_SIZE as f32 * 0.5 + 1.0);
+    (shape.center() - center).abs().cmple(half).all()
 }
 
 #[inline]
@@ -882,8 +896,6 @@ impl ChunkCtx<'_> {
             return;
         }
         let fall = *self.sim.gravity.lookup(g);
-        let h = hash3(p, self.sim.tick as u32);
-
         // Near a generator's base the field can turn within a region; never step against it.
         let step = Some(self.fall_line.step(p))
             .filter(|s| s.as_vec3().dot(g) > 0.0)
@@ -899,6 +911,7 @@ impl ChunkCtx<'_> {
             return;
         }
 
+        let h = hash3(p, self.sim.tick as u32);
         let roll = h >> 8;
         if roll >= props.slide_threshold[m as usize] || fall.slide_count == 0 {
             return;

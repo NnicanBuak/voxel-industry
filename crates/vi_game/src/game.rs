@@ -449,6 +449,11 @@ pub struct Game {
     /// Milliseconds spent applying worker results to the render world since last taken.
     pub world_apply_ms: f32,
     pub background_ticks: u64,
+    /// Enabled only by offscreen profiling; includes collider setup and player integration.
+    #[cfg(any(debug_assertions, test))]
+    pub profile_physics: bool,
+    #[cfg(any(debug_assertions, test))]
+    pub physics_ms: f32,
 }
 
 impl Game {
@@ -536,6 +541,10 @@ impl Game {
             sim_timing_log: Vec::new(),
             world_apply_ms: 0.0,
             background_ticks: 0,
+            #[cfg(any(debug_assertions, test))]
+            profile_physics: false,
+            #[cfg(any(debug_assertions, test))]
+            physics_ms: 0.0,
         })
     }
 
@@ -645,11 +654,9 @@ impl Game {
             .map(|phase| tool_model::swing_pose(self.tools.tool, phase)).unwrap_or_default();
         self.hand_swing = self.hand_swing.approach(target, dt);
 
-        self.player.set_building_colliders(self.machines.model_colliders().map(|bounds| vi_core::shape::OrientedBox {
-            center: bounds.center,
-            axes: [bounds.rotation * Vec3::X, bounds.rotation * Vec3::Y, bounds.rotation * Vec3::Z],
-            half: bounds.half_extents,
-        }).collect());
+        #[cfg(any(debug_assertions, test))]
+        let physics_started = self.profile_physics.then(std::time::Instant::now);
+        self.refresh_player_colliders();
         let physics_dt = 1.0 / PHYSICS_HZ;
         self.physics_acc += dt;
         let mut movement = input.movement;
@@ -687,6 +694,10 @@ impl Game {
             );
         }
 
+        #[cfg(any(debug_assertions, test))]
+        if let Some(started) = physics_started {
+            self.physics_ms = started.elapsed().as_secs_f32() * 1000.0;
+        }
         self.update_comet(dt);
 
         self.refresh_target();
@@ -1480,11 +1491,21 @@ impl Game {
         let Some((feet, heading, pitch)) = self.rocket_stand() else { return false };
         self.player = Player::new(feet, heading, self.player.config);
         self.player.pitch = pitch;
+        self.refresh_player_colliders();
         true
+    }
+
+    fn refresh_player_colliders(&mut self) {
+        self.player.set_building_colliders(self.machines.model_colliders().map(|bounds| vi_core::shape::OrientedBox {
+            center: bounds.center,
+            axes: [bounds.rotation * Vec3::X, bounds.rotation * Vec3::Y, bounds.rotation * Vec3::Z],
+            half: bounds.half_extents,
+        }).collect());
     }
 
     /// Search the deck for a supported position with room for a standing player.
     fn stand_at_free_pad(&mut self) -> bool {
+        self.refresh_player_colliders();
         let Some((origin, rotation)) = self.machines.rocket_placement() else { return false };
         let scale = vi_core::units::VOXELS_PER_METRE;
         let mut candidates = Vec::new();
@@ -1501,6 +1522,7 @@ impl Game {
                 if self.player.can_stand_at(&self.world, feet) {
                     self.player = Player::new(feet, -(rotation * Vec3::Z), self.player.config);
                     self.player.pitch = SPAWN_PITCH_RAD;
+                    self.refresh_player_colliders();
                     return true;
                 }
             }

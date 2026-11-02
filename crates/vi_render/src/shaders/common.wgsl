@@ -51,6 +51,19 @@ struct Frame {
 @group(0) @binding(8) var height_map: texture_2d_array<f32>;
 @group(0) @binding(9) var clip_samples: texture_2d_array<f32>;
 @group(0) @binding(10) var clip_sampler: sampler;
+struct SceneShadowProjection { matrix: mat4x4f, origin: vec4f, params: vec4f };
+@group(0) @binding(12) var scene_shadow_depth: texture_depth_2d;
+@group(0) @binding(13) var<uniform> scene_shadow_projection: SceneShadowProjection;
+
+fn model_shadow_hit(p: vec3f) -> bool {
+    if (scene_shadow_projection.params.x < 0.5) { return false; }
+    let clip = scene_shadow_projection.matrix * vec4f(p - scene_shadow_projection.origin.xyz, 1.0);
+    let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+    if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || clip.z <= 0.0 || clip.z >= 1.0) { return false; }
+    let pixel = vec2i(uv * scene_shadow_projection.params.y);
+    let depth = textureLoad(scene_shadow_depth, pixel, 0);
+    return clip.z > depth + scene_shadow_projection.params.z;
+}
 
 const UNIFORM_FLAG: u32 = 0x80000000u;
 const PROCEDURAL_FLAG: u32 = 0x40000000u;
@@ -930,7 +943,9 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
 
 // Shadow traversal shares the exact destructible voxel geometry with primary rays.
 fn shadow_hit(p: vec3f, direction: vec3f, t_base: f32) -> bool {
-    return trace(p, direction, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit;
+    // Actual model triangles replace invisible collision hulls only while this map is enabled.
+    let model_shadows = scene_shadow_projection.params.x > 0.5;
+    return model_shadow_hit(p) || trace(p, direction, frame.lod_distances.w, SHADOW_STEPS, t_base, model_shadows).hit;
 }
 
 // Whether the sun is blocked from `p` (world voxels); `t_base` is the camera distance of `p`.
@@ -939,9 +954,17 @@ fn in_shadow(p: vec3f, t_base: f32) -> bool {
 }
 
 // Hard sun visibility: exactly one ray, or none when shadows are disabled.
-fn sun_shadow(p: vec3f, t_base: f32) -> f32 {
+fn sun_shadow_surface(surface: vec3f, voxel_start: vec3f, t_base: f32) -> f32 {
     if (frame.params.w < 0.0) { return 1.0; }
-    return select(1.0, 0.0, in_shadow(p, t_base));
+    // Natural terrain's DDA skip suppresses grain-scale noise; model silhouettes still start
+    // at the real receiver, so a low panel or the rim of an aperture is never skipped.
+    if (model_shadow_hit(surface)) { return 0.0; }
+    let skip_hidden = scene_shadow_projection.params.x > 0.5;
+    return select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
+        SHADOW_STEPS, t_base, skip_hidden).hit);
+}
+fn sun_shadow(p: vec3f, t_base: f32) -> f32 {
+    return sun_shadow_surface(p, p, t_base);
 }
 
 // Shadow ray start of a natural surface or grain. The first part of the ray is skipped so that

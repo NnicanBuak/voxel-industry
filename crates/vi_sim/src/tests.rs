@@ -333,11 +333,14 @@ fn falling_across_an_area_boundary_does_not_spread_simulation_beyond_it() {
     world.set(p, sand);
     let mut sim = GranularSim::new(&world);
     sim.set_simulation_area(&world, p.as_vec3() + Vec3::Y * 4.0, 1.0, &[]);
+    let index = world.chunk_index(World::chunk_of(p)).unwrap();
+    let destination = p + FallLine::new(world.gravity_at(chunk_center(&world, index))).step(p);
+    assert_eq!(destination.y, p.y - 1);
     sim.step(&mut world);
-    assert_eq!(world.get(p - IVec3::Y), sand);
+    assert_eq!(world.get(destination), sand);
     for _ in 0..SLEEP_TICKS * 3 {
         sim.step(&mut world);
-        assert_eq!(world.get(p - IVec3::Y), sand, "a boundary wake cannot enlarge the area");
+        assert_eq!(world.get(destination), sand, "a boundary wake cannot enlarge the area");
     }
     assert!(sim.active_chunks().is_empty());
     assert!(sim.stats.frozen_bricks > 0);
@@ -420,7 +423,13 @@ fn removing_support_wakes_a_sleeping_grain_across_a_chunk_boundary() {
     let index = world.chunk_index(World::chunk_of(p)).unwrap();
     let below = p + FallLine::new(world.gravity_at(chunk_center(&world, index))).step(p);
     assert_eq!(below.y, p.y - 1, "test setup: the support must lie in the chunk below");
-    world.set(below, AIR);
+    // Open the support under the grain and its diagonal clearance route. Removing only
+    // a diagonal destination leaves the solid slab blocking every face-connected path.
+    for z in -1..=1 {
+        for x in -1..=1 {
+            world.set(p + IVec3::new(x, -1, z), AIR);
+        }
+    }
     sim.step(&mut world);
     assert_eq!(world.get(p), AIR);
     assert_eq!(world.get(below), sand, "a grain must move only once even across chunk passes");
@@ -645,4 +654,69 @@ fn mountainous_terrain_does_not_shed_after_generation() {
     eprintln!("moves unlimited={unlimited} limited={limited}");
     assert!(unlimited > 1000, "control terrain should shed, got {unlimited}");
     assert_eq!(limited, 0, "a slope-limited moon must already be at rest");
+}
+
+
+#[test]
+fn obstacle_broadphase_preserves_every_neighbor_halo_direction() {
+    use vi_core::{OrientedCapsule, OrientedCylinder};
+    let origin = Vec3::new(64.0, 96.0, 128.0);
+    let center = origin + Vec3::splat(CHUNK_SIZE as f32 * 0.5);
+    let rotation = glam::Quat::from_rotation_y(0.7) * glam::Quat::from_rotation_x(0.4);
+    for z in [-1, 16, 32] {
+        for y in [-1, 16, 32] {
+            for x in [-1, 16, 32] {
+                let cell = origin.as_ivec3() + IVec3::new(x, y, z);
+                let at = cell.as_vec3() + Vec3::splat(0.5);
+                let shapes = [
+                    CollisionShape::Box(OrientedBox {
+                        center: at,
+                        axes: [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z],
+                        half: Vec3::new(0.2, 0.3, 0.4),
+                    }),
+                    CollisionShape::Cylinder(OrientedCylinder {
+                        center: at, axis: rotation * Vec3::Y, radius: 0.3, half_height: 0.4,
+                    }),
+                    CollisionShape::Capsule(OrientedCapsule {
+                        center: at, axis: rotation * Vec3::Y, radius: 0.3, half_segment: 0.4,
+                    }),
+                ];
+                for shape in shapes {
+                    assert!(shape.overlaps_cell(cell), "fixture shape must occupy {cell:?}");
+                    assert!(obstacle_reaches_chunk(shape, center), "lost halo collision at {cell:?}");
+                    let distant = center + Vec3::splat(256.0);
+                    assert!(!obstacle_reaches_chunk(shape, distant), "distant region must skip narrow phase");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn distant_player_shapes_keep_full_and_budgeted_simulation_identical() {
+    let simulate = |with_obstacles: bool, budgeted: bool| {
+        let mut world = small_world(96);
+        let cells = drop_blob(&mut world, 12.0, 3);
+        let focus = cells[0];
+        let obstacles = [CollisionShape::Box(OrientedBox {
+            center: world.center() + Vec3::splat(1000.0),
+            axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::splat(5.0),
+        })];
+        let obstacles = if with_obstacles { &obstacles[..] } else { &[] };
+        let mut sim = GranularSim::new(&world);
+        let mut work = Vec::new();
+        for _ in 0..45 {
+            if budgeted {
+                sim.step_budgeted_with_obstacles(&mut world, focus.as_vec3(),
+                    SimBudget { max_bricks: 7, max_ms: f32::INFINITY }, obstacles);
+            } else {
+                sim.step_with_obstacles(&mut world, obstacles);
+            }
+            work.push((sim.stats.moves, sim.stats.processed_bricks, sim.stats.deferred_bricks));
+        }
+        (census_cells(&world, focus, 24), work)
+    };
+    for budgeted in [false, true] {
+        assert_eq!(simulate(false, budgeted), simulate(true, budgeted));
+    }
 }

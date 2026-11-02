@@ -92,6 +92,9 @@ fn gltf_pbr_gpu_regression() {
         .set_models(&gpu.device, &gpu.queue, &[instance.clone()])
         .unwrap();
     let start = draw(&mut renderer, &mut world);
+    // Repeated input must preserve both placement and animation when the GPU state is reused.
+    renderer.set_models(&gpu.device, &gpu.queue, &[instance.clone()]).unwrap();
+    assert_eq!(draw(&mut renderer, &mut world), start, "cached model state changed the image");
     let difference = |a: &[u8], b: &[u8]| {
         a.chunks_exact(4)
             .zip(b.chunks_exact(4))
@@ -187,7 +190,8 @@ fn gltf_pbr_gpu_regression() {
         "model drawn through terrain"
     );
     // Save the actually rendered image for visual inspection.
-    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../diagnostics/gltf");
+    let folder = std::env::var_os("VI_GLTF_CAPTURE_DIR").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("voxel-industry/gltf-regression"));
     std::fs::create_dir_all(&folder).unwrap();
     image::save_buffer(
         folder.join("pbr.png"),

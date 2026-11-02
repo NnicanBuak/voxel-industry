@@ -1,0 +1,150 @@
+//! Candidate references for the geometry-shadow experiment; never overwrite approved images.
+use crate::{wgpu, Camera, GraphicsBackend, ModelAsset, ModelInstance, SceneParams, ShadowMode, VoxelRenderer};
+use glam::{IVec3, Mat4, Vec3};
+use std::sync::Arc;
+
+fn rectangle(out: &mut Vec<[f32; 3]>, x0: f32, x1: f32, z0: f32, z1: f32, y: f32) {
+    out.extend([[x0,y,z0], [x0,y,z1], [x1,y,z1], [x0,y,z0], [x1,y,z1], [x1,y,z0]]);
+}
+
+fn mesh(points: &[[f32; 3]], at: Vec3) -> ModelInstance {
+    ModelInstance { asset: Arc::new(ModelAsset::colored_triangles(points, &vec![[0.8,0.8,0.8,1.0]; points.len()], false).unwrap()),
+        transform: Mat4::from_translation(at), animation: None, time: 0.0, looping: false }
+}
+
+#[test]
+#[ignore = "requires exclusive native GPU; candidate geometry shadows and apertures"]
+fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
+    let gpu = pollster::block_on(crate::Gpu::new(GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let mut world = vi_world::test_util::small_world(32);
+    let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 24.0)).floor();
+    let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world);
+    renderer.fog_density = 0.0;
+    renderer.model_shadows = true;
+    renderer.object_draw_radius = 80.0;
+    renderer.shadows = ShadowMode::Hard;
+    renderer.wait_for_active_pipelines(&gpu.device);
+    let size = 256;
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("candidate geometry shadows"), size: wgpu::Extent3d { width:size, height:size, depth_or_array_layers:1 },
+        mip_level_count:1, sample_count:1, dimension:wgpu::TextureDimension::D2,
+        format:wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage:wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats:&[],
+    });
+    let target = texture.create_view(&Default::default());
+    let aim = base + Vec3::new(-8.0, 0.0, 0.0);
+    let camera = Camera { position:base + Vec3::new(-25.0,30.0,46.0),
+        forward:(aim - base - Vec3::new(-25.0,30.0,46.0)).normalize(), up:Vec3::Y, fov_y:55f32.to_radians() };
+    let scene = SceneParams { helmet_visible:false, flashlight:false, sun_dir:Vec3::new(1.0,1.0,0.0).normalize(),
+        sun_intensity:3.0, sun_visibility:0.0, earth_dir:Vec3::Z, earth_radius:0.01, earth_rotation:0.0,
+        highlight:None, preview:None, show_flagged_chunks:false, time:0.0, tick_alpha:0.0 };
+    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World, models: &[ModelInstance]| {
+        renderer.set_models(&gpu.device, &gpu.queue, models).unwrap();
+        for _ in 0..4 {
+            renderer.sync(&gpu.device,&gpu.queue,world);
+            let mut encoder=gpu.device.create_command_encoder(&Default::default());
+            renderer.render(&gpu.device,&gpu.queue,&mut encoder,&target,(size,size),&camera,&scene);
+            gpu.queue.submit([encoder.finish()]); gpu.device.poll(wgpu::PollType::Wait).unwrap();
+        }
+        crate::read_texture_rgba8(&gpu,&texture).unwrap()
+    };
+    let sample = |image: &[u8], p: Vec3| {
+        let view = Mat4::look_to_rh(Vec3::ZERO,camera.forward,camera.up);
+        let clip = Mat4::perspective_infinite_reverse_rh(camera.fov_y,1.0,0.1) * view * (p-camera.position).extend(1.0);
+        let ndc=clip.truncate()/clip.w;
+        let x=((ndc.x*0.5+0.5)*size as f32) as i32;
+        let y=((0.5-ndc.y*0.5)*size as f32) as i32;
+        let mut total=0.0;
+        for dy in -1..=1 { for dx in -1..=1 {
+            let i=(((y+dy) as u32*size+(x+dx) as u32)*4) as usize;
+            total += (image[i] as f32+image[i+1] as f32+image[i+2] as f32)/3.0;
+        }}
+        total/9.0
+    };
+    let mut receiver_points=Vec::new(); rectangle(&mut receiver_points,-30.0,30.0,-24.0,24.0,0.0);
+    let receiver=mesh(&receiver_points,base);
+    let mut ring_points=Vec::new();
+    rectangle(&mut ring_points,-6.0,-3.0,-6.0,6.0,12.0);
+    rectangle(&mut ring_points,3.0,6.0,-6.0,6.0,12.0);
+    rectangle(&mut ring_points,-3.0,3.0,-6.0,-3.0,12.0);
+    rectangle(&mut ring_points,-3.0,3.0,3.0,6.0,12.0);
+    let ring=mesh(&ring_points,base);
+    let empty=draw(&mut renderer,&mut world,&[receiver.clone()]);
+    let with_ring=draw(&mut renderer,&mut world,&[receiver.clone(),ring.clone()]);
+    let hole=base+Vec3::new(-12.0,0.0,0.0);
+    let rim=base+Vec3::new(-17.0,0.0,0.0);
+    assert!((sample(&with_ring,hole)-sample(&empty,hole)).abs()<3.0,"triangle aperture became opaque");
+    assert!(sample(&empty,rim)-sample(&with_ring,rim)>20.0,"glTF does not shadow glTF");
+    let removed=draw(&mut renderer,&mut world,&[receiver.clone()]);
+    assert_eq!(empty,removed,"removed caster left a stale shadow");
+    let mut moved=ring.clone(); moved.transform*=Mat4::from_translation(Vec3::new(12.0,0.0,0.0));
+    let moved_image=draw(&mut renderer,&mut world,&[receiver.clone(),moved]);
+    assert!((sample(&moved_image,rim)-sample(&empty,rim)).abs()<3.0,"moved caster left a stale shadow");
+
+    // MASK textures retain their real apertures; changing map controls invalidates the depth cache.
+    let mut panel_points=Vec::new(); rectangle(&mut panel_points,-6.0,6.0,-6.0,6.0,12.0);
+    let mut panel=mesh(&panel_points,base);
+    let asset=Arc::get_mut(&mut panel.asset).unwrap();
+    asset.document=gltf::Gltf::from_slice(br#"{"asset":{"version":"2.0"},"materials":[{"alphaMode":"MASK","alphaCutoff":0.5,"pbrMetallicRoughness":{"metallicFactor":0,"roughnessFactor":1,"baseColorTexture":{"index":0}}}],"textures":[{"source":0,"sampler":0}],"samplers":[{"magFilter":9728,"minFilter":9728,"wrapS":33071,"wrapT":33071}],"images":[{"uri":"synthetic-mask.png"}]}"#).unwrap().document;
+    let mut pixels=vec![255;3*3*4]; pixels[(1*3+1)*4+3]=0;
+    asset.images=vec![gltf::image::Data { pixels,format:gltf::image::Format::R8G8B8A8,width:3,height:3 }];
+    for vertex in &mut asset.meshes[0][0].vertices {
+        vertex.uv0=[(vertex.position[0]+6.0)/12.0,(vertex.position[2]+6.0)/12.0];
+    }
+    let masked=draw(&mut renderer,&mut world,&[receiver.clone(),panel.clone()]);
+    assert!((sample(&masked,hole)-sample(&empty,hole)).abs()<3.0,"alpha-mask aperture became opaque");
+    assert!(sample(&empty,rim)-sample(&masked,rim)>20.0,"alpha-mask solid rim lost its shadow");
+    renderer.model_pbr.maps[0]=false;
+    let unmasked=draw(&mut renderer,&mut world,&[receiver.clone(),panel.clone()]);
+    assert!(sample(&empty,hole)-sample(&unmasked,hole)>20.0,"material switch left a stale masked depth map");
+    renderer.model_pbr.maps[0]=true;
+    let remasked=draw(&mut renderer,&mut world,&[receiver.clone(),panel.clone()]);
+    assert_eq!(masked,remasked,"restored material controls did not restore the shadow");
+    panel.transform*=Mat4::from_scale(Vec3::new(-1.0,1.0,1.0));
+    let mirrored=draw(&mut renderer,&mut world,&[receiver.clone(),panel]);
+    assert!((sample(&mirrored,hole)-sample(&empty,hole)).abs()<3.0,"mirrored mask aperture became opaque");
+    assert!(sample(&empty,rim)-sample(&mirrored,rim)>20.0,"back-facing triangles stopped casting shadows");
+
+    // A real imported node animation moves the shadow; revisiting a pose restores the depth cache.
+    let mut animated=ModelInstance {
+        asset:Arc::new(ModelAsset::from_slice(include_bytes!("../../../assets/models/animated_cube.glb")).unwrap()),
+        transform:Mat4::from_translation(base+Vec3::Y*12.0)*Mat4::from_scale(Vec3::splat(8.0)),
+        animation:Some(0),time:0.0,looping:false,
+    };
+    let old_shadow=base+Vec3::new(-20.0,0.0,0.0);
+    let animation_start=draw(&mut renderer,&mut world,&[receiver.clone(),animated.clone()]);
+    assert!(sample(&empty,old_shadow)-sample(&animation_start,old_shadow)>20.0,"animated glTF has no initial shadow");
+    animated.time=1.0;
+    let animation_end=draw(&mut renderer,&mut world,&[receiver.clone(),animated.clone()]);
+    assert!((sample(&empty,old_shadow)-sample(&animation_end,old_shadow)).abs()<3.0,"animated caster left a stale shadow");
+    animated.time=0.0;
+    let animation_revisited=draw(&mut renderer,&mut world,&[receiver.clone(),animated]);
+    assert_eq!(animation_start,animation_revisited,"revisiting an animated pose changed its image");
+
+    // Invisible machine collision hulls are still present in storage, but no longer cast geometry shadows.
+    let hull=world.materials().require("machine_hull").unwrap();
+    for x in 0..6 { for y in 10..14 { for z in -6..6 { world.set(base.as_ivec3()+IVec3::new(x,y,z),hull); }}}
+    let hull_only=draw(&mut renderer,&mut world,&[receiver.clone()]);
+    assert!((sample(&hull_only,hole)-sample(&empty,hole)).abs()<3.0,"invisible collision hull still casts a shadow");
+    for x in 0..6 { for y in 10..14 { for z in -6..6 { world.set(base.as_ivec3()+IVec3::new(x,y,z),vi_core::AIR); }}}
+
+    // Voxel caster -> glTF receiver remains exact world traversal.
+    let opaque=world.materials().require("machine_light").unwrap();
+    for x in -4..4 { for y in 10..14 { for z in -6..6 { world.set(base.as_ivec3()+IVec3::new(x,y,z),opaque); }}}
+    let voxel_cast=draw(&mut renderer,&mut world,&[receiver.clone()]);
+    assert!(sample(&empty,hole)-sample(&voxel_cast,hole)>20.0,"Voxel -> glTF shadow missing");
+    for x in -4..4 { for y in 10..14 { for z in -6..6 { world.set(base.as_ivec3()+IVec3::new(x,y,z),vi_core::AIR); }}}
+
+    // glTF caster -> manufactured voxel receiver.
+    for x in -30..30 { for z in -24..24 { world.set(base.as_ivec3()+IVec3::new(x,-1,z),opaque); }}
+    let voxel_empty=draw(&mut renderer,&mut world,&[]);
+    let voxel_ring=draw(&mut renderer,&mut world,&[ring]);
+    assert!(sample(&voxel_empty,rim)-sample(&voxel_ring,rim)>20.0,"glTF -> Voxel shadow missing");
+    assert!((sample(&voxel_empty,hole)-sample(&voxel_ring,hole)).abs()<3.0,"voxel receiver lost triangle aperture");
+    if let Some(dir)=std::env::var_os("VI_SHADOW_CANDIDATE_DIR") {
+        let dir=std::path::PathBuf::from(dir); std::fs::create_dir_all(&dir).unwrap();
+        for (name,image) in [("gltf-receiver-clear",empty),("gltf-receiver-ring",with_ring),("voxel-caster",voxel_cast),("voxel-receiver",voxel_ring)] {
+            image::save_buffer(dir.join(format!("proposed-{name}.png")),&image,size,size,image::ColorType::Rgba8).unwrap();
+        }
+    }
+}

@@ -14,6 +14,8 @@ fn main() {
     );
     for (name, source) in [
         ("vortex", read("vortex")),
+        ("model shadow", read("model_shadow")),
+        ("voxel particles and smoke", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("particles"))),
         ("glTF PBR", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("model"))),
         ("cached", cached.clone()),
         ("GI", format!("{cached}\n{}", read("cached_gi"))),
