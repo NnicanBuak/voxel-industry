@@ -1,8 +1,8 @@
 //! World generator panel: edit the moon's settings with sliders, preview the surface, build a
-//! new moon from them and save them for the next start.
+//! new moon from them.
 //!
-//! Saved settings go to `world.user.ron` beside the documented defaults in `world.ron`, which
-//! stay untouched; at start-up the saved file wins when it exists.
+//! Defaults come from `WorldConfig::default()`. The settings of the moon being played are
+//! remembered in the user data directory so that a restart returns to the same moon.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -19,8 +19,7 @@ use vi_core::{MaterialRegistry, MaterialState};
 
 use crate::game::Game;
 
-pub const DEFAULT_WORLD_FILE: &str = "world.ron";
-pub const USER_WORLD_FILE: &str = "world.user.ron";
+pub const CURRENT_MOON_FILE: &str = "moon.ron";
 
 /// Preview edge, pixels.
 const PREVIEW_SIZE: usize = 256;
@@ -31,32 +30,41 @@ const PREVIEW_RELIEF: f32 = 4.0;
 const MAX_CRATER_OCTAVES: usize = 8;
 const MAX_LAYERS: usize = 12;
 
-/// Where world settings are read from and saved to.
+/// Where the settings of the moon being played are remembered between runs.
 pub struct WorldFiles {
-    pub defaults: PathBuf,
-    pub user: PathBuf,
+    current: PathBuf,
 }
 
 impl WorldFiles {
-    pub fn new(assets: &Path) -> Self {
-        Self { defaults: assets.join(DEFAULT_WORLD_FILE), user: assets.join(USER_WORLD_FILE) }
+    pub fn new(user_data: &Path) -> Self {
+        Self { current: user_data.join(CURRENT_MOON_FILE) }
     }
 
-    /// Saved settings if present, otherwise the defaults; also returns the file used.
-    pub fn load(&self) -> Result<(WorldConfig, &Path)> {
-        let path = if self.user.is_file() { &self.user } else { &self.defaults };
-        Ok((vi_core::assets::load_ron(path)?, path))
+    /// Settings of the moon played last, `None` before the first start or when unreadable.
+    pub fn load(&self) -> Option<WorldConfig> {
+        if !self.current.is_file() {
+            return None;
+        }
+        match vi_core::assets::load_ron(&self.current) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                log::warn!("ignoring {}: {error:#}", self.current.display());
+                None
+            }
+        }
     }
 
-    pub fn load_defaults(&self) -> Result<WorldConfig> {
-        vi_core::assets::load_ron(&self.defaults)
+    pub fn exists(&self) -> bool {
+        self.current.is_file()
     }
 
     pub fn save(&self, config: &WorldConfig) -> Result<()> {
         let pretty = ron::ser::PrettyConfig::new().depth_limit(3).struct_names(false);
         let text = ron::ser::to_string_pretty(config, pretty).context("serializing world settings")?;
-        let header = "// Saved by the in-game world generator (F2). Delete this file to return to world.ron.\n";
-        std::fs::write(&self.user, format!("{header}{text}\n")).with_context(|| format!("writing {}", self.user.display()))
+        let header = "// Settings of the moon being played; written by the game, not a place for defaults.
+";
+        std::fs::write(&self.current, format!("{header}{text}
+")).with_context(|| format!("writing {}", self.current.display()))
     }
 }
 
@@ -81,8 +89,6 @@ pub struct WorldGenPanel {
     draft: WorldConfig,
     /// Settings of the moon being played.
     current: WorldConfig,
-    /// Settings as last saved or loaded from disk.
-    saved: WorldConfig,
     status: Option<Status>,
     texture: Option<egui::TextureHandle>,
     relief_m: (f32, f32),
@@ -195,27 +201,24 @@ fn log_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::
 }
 
 impl WorldGenPanel {
-    pub fn has_saved_settings(&self) -> bool {
-        self.files.user.is_file()
+    pub fn has_saved_moon(&self) -> bool {
+        self.files.exists()
     }
     /// Persist the world that actually reached the screen, including its generator settings.
     pub fn persist_generated(&mut self, game: &mut Game, saver: &mut crate::save::AutoSaver) -> Result<()> {
         saver.save_now(game).context("saving the generated moon")?;
         self.files.save(&game.config).context("saving the generated moon's settings")?;
-        self.saved = game.config.clone();
         Ok(())
     }
 
     /// `saves` is the save root; the first moon is loaded from there when its save fits.
     pub fn new(files: WorldFiles, materials: Arc<MaterialRegistry>, current: WorldConfig, saves: Option<PathBuf>) -> Self {
-        let saved = files.load().map(|(c, _)| c).unwrap_or_else(|_| current.clone());
         Self {
             open: false,
             files,
             materials,
             draft: current.clone(),
             current,
-            saved,
             status: None,
             texture: None,
             relief_m: (0.0, 0.0),
@@ -494,7 +497,7 @@ impl WorldGenPanel {
                 t.mountain_erosion = steps as u32;
                 changed = true;
             }
-            changed |= slider(ui, "spawn crater size", &mut t.spawn_crater_radius, 0.0..=0.3, "Radius of the crater cut exactly at the spawn point, fraction of the moon radius; 0 = none");
+            changed |= slider(ui, "spawn crater radius, m", &mut t.spawn_crater_radius_m, 0.0..=60.0, "Radius of the crater cut exactly at the spawn point; 0 = none");
             changed |= slider(ui, "spawn crater depth, m", &mut t.spawn_crater_depth_m, 0.0..=20.0, "Depth of the spawn crater floor below the surrounding ground");
             changed |= slider(ui, "layer uplift", &mut t.mountain_uplift, 0.0..=1.0, "How much of a mountain's height the rock layers beneath it rise");
             changed |= slider(ui, "regolith max slope", &mut t.max_slope, 0.0..=1.5, "Steepest slope (rise/run) regolith covers; it thins from half of this and leaves bare rock above, so loose grains do not slide after generation. 0 = every slope");
@@ -605,28 +608,13 @@ impl WorldGenPanel {
             {
                 self.start_generation(false);
             }
-            if ui.add_enabled(self.draft != self.saved, egui::Button::new("Save settings")).clicked() {
-                match self.files.save(&self.draft) {
-                    Ok(()) => {
-                        self.saved = self.draft.clone();
-                        self.status = Some(Status { text: format!("Saved to {}; used at the next start", self.files.user.display()), error: false });
-                    }
-                    Err(e) => self.status = Some(Status { text: format!("Save failed: {e:#}"), error: true }),
-                }
-            }
             if ui.add_enabled(self.draft != self.current, egui::Button::new("Undo edits")).on_hover_text("Back to the settings of the moon being played").clicked() {
                 self.draft = self.current.clone();
                 self.changed_at = Some(Instant::now());
             }
-            if ui.button("Defaults").on_hover_text("Load world.ron (saved settings stay until you save again)").clicked() {
-                match self.files.load_defaults() {
-                    Ok(mut defaults) => {
-                        defaults.seed = random_seed();
-                        self.draft = defaults;
-                        self.changed_at = Some(Instant::now());
-                    }
-                    Err(e) => self.status = Some(Status { text: format!("Cannot read defaults: {e:#}"), error: true }),
-                }
+            if ui.button("Defaults").on_hover_text("Built-in settings with a new random seed").clicked() {
+                self.draft = WorldConfig { seed: random_seed(), ..WorldConfig::default() };
+                self.changed_at = Some(Instant::now());
             }
         });
         if let Some((_, started, _)) = &self.generation {
@@ -654,19 +642,17 @@ mod tests {
     }
 
     #[test]
-    fn saved_settings_load_back_unchanged_and_win_over_defaults() {
+    fn remembered_moon_loads_back_unchanged() {
         let dir = std::env::temp_dir().join(format!("vi-worldgen-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy(assets().join(DEFAULT_WORLD_FILE), dir.join(DEFAULT_WORLD_FILE)).unwrap();
         let files = WorldFiles::new(&dir);
-        let mut config = files.load_defaults().unwrap();
+        assert!(files.load().is_none());
+        let mut config = WorldConfig::default();
         config.seed = 4242;
         config.terrain.craters.pop();
         config.heightmap_resolution = None;
         files.save(&config).unwrap();
-        let (loaded, source) = files.load().unwrap();
-        assert_eq!(source, files.user.as_path());
-        assert_eq!(loaded, config);
+        assert_eq!(files.load().unwrap(), config);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -674,7 +660,7 @@ mod tests {
     #[test]
     fn default_moon_starts_on_the_pad_inside_the_spawn_crater() {
         let materials = vi_world::test_util::load_materials();
-        let config = WorldFiles::new(&assets()).load_defaults().unwrap();
+        let config = WorldConfig::default();
         let mut game = Game::new(config.clone(), materials).unwrap();
         game.install_launch_site();
         let (origin, _) = game.machines.rocket_placement().expect("the launch pad must fit in the crater");
@@ -685,14 +671,13 @@ mod tests {
         let rim = game.world.generator().radius();
         assert!((pad - floor).abs() < 8.0, "pad at {pad}, crater floor at {floor}");
         let depth_m = (rim - floor) * vi_core::units::WORLD_VOXEL_SIZE_M;
-        assert!((depth_m - 3.0).abs() < 0.5, "crater floor {depth_m} m below the mean surface");
+        assert!((depth_m - 6.5).abs() < 0.5, "crater floor {depth_m} m below the mean surface");
     }
     #[test]
     fn generated_moon_replaces_old_save_and_is_selected_on_restart() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target").join(format!("vi-generated-moon-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy(assets().join(DEFAULT_WORLD_FILE), dir.join(DEFAULT_WORLD_FILE)).unwrap();
         let files = WorldFiles::new(&dir);
         let materials = vi_world::test_util::load_materials();
         let mut old_config = vi_world::test_util::load_config(640);
@@ -709,7 +694,7 @@ mod tests {
         let mut panel = WorldGenPanel::new(files, materials.clone(), old_config, Some(dir.join("saves")));
         panel.persist_generated(&mut generated, &mut saver).unwrap();
 
-        let (selected, _) = panel.files.load().unwrap();
+        let selected = panel.files.load().unwrap();
         assert_eq!(selected, config);
         let restored = crate::save::new_or_loaded(selected, materials, Some(&dir.join("saves"))).unwrap();
         assert_eq!(restored.time, 42.0, "the old save with the same seed must not return");
@@ -718,7 +703,7 @@ mod tests {
 
     #[test]
     fn preview_shades_a_disc_and_reports_relief() {
-        let mut config: WorldConfig = vi_core::assets::load_ron(&assets().join(DEFAULT_WORLD_FILE)).unwrap();
+        let mut config = WorldConfig::default();
         config.radius_voxels = 1024;
         let preview = render_preview(config, [0.5; 3]);
         let lit = preview.image.pixels.iter().filter(|p| p.a() > 0).count();
@@ -730,9 +715,9 @@ mod tests {
     #[test]
     fn panel_draws_and_builds_its_preview_without_a_window() {
         let materials = Arc::new(MaterialRegistry::load(&assets().join("materials.ron")).unwrap());
-        let mut config: WorldConfig = vi_core::assets::load_ron(&assets().join(DEFAULT_WORLD_FILE)).unwrap();
+        let mut config = WorldConfig::default();
         config.radius_voxels = 1024;
-        let mut panel = WorldGenPanel::new(WorldFiles::new(&assets()), materials, config, None);
+        let mut panel = WorldGenPanel::new(WorldFiles::new(&std::env::temp_dir()), materials, config, None);
         panel.open = true;
         let ctx = egui::Context::default();
         let deadline = Instant::now() + Duration::from_secs(20);

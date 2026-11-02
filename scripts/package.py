@@ -26,7 +26,7 @@ from distribution import distribution_dir
 ROOT = Path(__file__).resolve().parent.parent
 BIN = "voxel-industry"
 # Assets the executable embeds and extracts beside itself (see vi_core::assets).
-ASSETS = ("materials.ron", "world.ron", "vacuum_vortex.ron")
+ASSETS = ("materials.ron",)
 
 # Official Microsoft release, pinned. The hash guards against a replaced download.
 DXC_URL = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip"

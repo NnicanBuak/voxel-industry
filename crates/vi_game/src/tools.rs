@@ -47,8 +47,8 @@ const SHOVEL_RADIUS_M: [f32; 4] = [0.2, 0.3, 0.4, 1.5];
 const ROCKET_UNLOAD_S: f32 = 3.0;
 /// Fixed reach of the hammer and the hand drill, metres, close to the vacuum's base reach.
 const HAMMER_REACH_M: f32 = 3.0;
-/// Depth of a pile the beam reaches into, from the first grain it touches.
-const VACUUM_PILE_DEPTH_M: f32 = 0.5;
+/// Depth below the surface the suction zone reaches, metres.
+const VACUUM_PILE_DEPTH_M: f32 = 1.0;
 /// Speed of grains streaming into the nozzle, m/s.
 const VACUUM_GRAIN_SPEED_M_S: f32 = 5.0;
 /// Cosmetic intake flights per tick, independent of the amount of material collected.
@@ -349,6 +349,9 @@ pub struct Toolbelt {
     loose: Vec<(Vec3, MaterialId)>,
     /// Working end of the held tool and the direction to the aim point, world voxels.
     muzzle: (Vec3, Vec3),
+    /// Surface point under the crosshair and its distance from the eye, voxels; centre of the
+    /// zone the vacuum and shovel work in.
+    aim: Option<(Vec3, f32)>,
 }
 
 /// A voxel flying from the world to a hand tool.
@@ -519,6 +522,7 @@ impl Toolbelt {
             shovel_load: BTreeMap::new(),
             loose: Vec::new(),
             muzzle: (Vec3::ZERO, Vec3::Z),
+            aim: None,
         };
         belt.sync_default();
         belt
@@ -1168,6 +1172,7 @@ impl Toolbelt {
             direction = look;
         }
         self.muzzle = (position, direction);
+        self.aim = hit.map(|h| (h.point, h.distance));
     }
 
     /// Level I..IV of a hand tool.
@@ -1296,57 +1301,40 @@ impl Toolbelt {
     /// beam's path blocks it. Each voxel leaves the grid at once but only reaches the tool when
     /// it has flown there; a sample of them is drawn as flying cubes.
     fn collect(&mut self, world: &mut World, beam: Beam, to_shovel: bool) {
-        let (origin, look) = self.muzzle;
-        let look = look.normalize_or_zero();
-        if look == Vec3::ZERO {
+        let origin = self.muzzle.0;
+        // Only the marked zone works, so matter between the tool and the zone is left alone.
+        let Some((aim, distance)) = self.aim.filter(|&(_, distance)| distance <= beam.reach) else {
             return;
-        }
+        };
         self.vacuum_carry += beam.per_tick;
         let budget = self.vacuum_carry as usize;
         if budget == 0 {
             return;
         }
 
-        // The cone is swept slice by slice along the dominant axis, so the work follows the
-        // cone's volume rather than the cube around it (the beam is ~100 voxels long).
-        let axis = if look.x.abs() >= look.y.abs() && look.x.abs() >= look.z.abs() {
-            0
-        } else if look.y.abs() >= look.z.abs() {
-            1
-        } else {
-            2
-        };
-        let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
-        let forward = if look[axis] > 0.0 { 1 } else { -1 };
-        let first = origin[axis].floor() as i32;
-        let slices = (beam.reach * look[axis].abs()).ceil() as i32 + 1;
-        let pile_depth = self.sizes.vacuum_pile_depth;
+        // Same radius as the dig marker, so the ring shows exactly what is taken.
+        let radius = beam.nozzle + beam.spread * distance + 0.5;
+        // The zone is a column along the line of sight: the ring on the surface, `radius` above
+        // it and one pile depth below, so a pile is eaten from the top down.
+        let look = (aim - origin).normalize_or_zero();
+        if look == Vec3::ZERO {
+            return;
+        }
+        let depth = self.sizes.vacuum_pile_depth;
+        let reach = radius.max(depth).ceil() as i32;
+        let centre = aim.floor().as_ivec3();
 
         // (score, cell, material): lower scores are taken first.
         let mut candidates: Vec<(f32, IVec3, MaterialId)> = Vec::new();
-        let mut contact: Option<f32> = None;
         let mut full = false;
-        for k in 0..slices {
-            let coord = first + forward * k;
-            let s = ((coord as f32 + 0.5) - origin[axis]) / look[axis];
-            if s < 0.0 || s > beam.reach {
-                continue;
-            }
-            let centre = origin + look * s;
-            let rho = beam.nozzle + beam.spread * s;
-            // A slice cuts the cone at up to 1/cos(angle to the axis) of its radius.
-            let w = (rho * 1.8 + 1.0).ceil() as i32;
-            let (ca, cb) = (centre[a].floor() as i32, centre[b].floor() as i32);
-            for ia in ca - w..=ca + w {
-                for ib in cb - w..=cb + w {
-                    let mut cell = IVec3::ZERO;
-                    cell[axis] = coord;
-                    cell[a] = ia;
-                    cell[b] = ib;
-                    let to_cell = cell.as_vec3() + Vec3::splat(0.5) - origin;
-                    let along = to_cell.dot(look);
-                    let perp = (to_cell - look * along).length();
-                    if perp > beam.nozzle + beam.spread * along.max(0.0) + 0.5 {
+        for dx in -reach..=reach {
+            for dy in -reach..=reach {
+                for dz in -reach..=reach {
+                    let cell = centre + IVec3::new(dx, dy, dz);
+                    let to_aim = cell.as_vec3() + Vec3::splat(0.5) - aim;
+                    let along = to_aim.dot(look);
+                    let perp = (to_aim - look * along).length();
+                    if perp > radius || along < -radius || along > depth {
                         continue;
                     }
                     let m = world.get(cell);
@@ -1357,17 +1345,8 @@ impl Toolbelt {
                         } else {
                             full = true;
                         }
-                        contact.get_or_insert(s);
                     }
                 }
-            }
-            let ahead = world.get(centre.floor().as_ivec3());
-            if ahead != AIR && !world.materials().is_granular(ahead) {
-                break;
-            }
-            // Only the first part of a pile: the beam does not reach through it.
-            if contact.is_some_and(|c| s > c + pile_depth) {
-                break;
             }
         }
         let by_score = |x: &(f32, IVec3, MaterialId), y: &(f32, IVec3, MaterialId)| {
@@ -1634,6 +1613,13 @@ mod tests {
         let r = world.generator().surface_radius(Vec3::Y) + 1.0 / vi_core::units::WORLD_VOXEL_SIZE_M;
         let eye = world.center() + Vec3::Y * r;
         (eye, -world.up_at(eye))
+    }
+
+    /// Surface hit `distance` voxels from `eye` along `look`, as the crosshair would report it.
+    fn aim_at(world: &World, eye: Vec3, look: Vec3, distance: f32) -> Option<RayHit> {
+        let point = eye + look * distance;
+        let cell = point.floor().as_ivec3();
+        Some(RayHit { cell, normal: IVec3::NEG_X, point, distance, material: world.get(cell) })
     }
 
     fn blow(primary: bool, secondary: bool) -> ToolInput {
@@ -1918,6 +1904,7 @@ mod tests {
         let cells = pile(&mut world, origin, regolith);
         let mut tools = full_kit();
         tools.muzzle = (eye + look * 2.0, look);
+        tools.aim = Some((origin.as_vec3() + Vec3::new(4.0, 0.5, 0.5), 19.0));
         let per_tick = tools.sizes.vacuum.per_tick as u32;
         assert!(per_tick > 4);
         let mut peak = 0;
@@ -1963,6 +1950,7 @@ mod tests {
         tools.muzzle = (eye, Vec3::X);
         let origin = eye.floor().as_ivec3() + IVec3::X * 15;
         world.set(origin, regolith);
+        tools.aim = Some((origin.as_vec3() + Vec3::splat(0.5), 15.0));
         tools.collect(&mut world, tools.sizes.vacuum, false);
         assert_eq!(world.get(origin), AIR);
         assert_eq!(tools.backpack_total(), 0, "credited before arrival");
@@ -1988,7 +1976,8 @@ mod tests {
             tools.tool = Tool::Vacuum;
             for _ in 0..3 {
                 world.advance_flights();
-                tools.apply(&mut world, &mut machines, None, eye, Vec3::X, blow(true, false), 1.0 / SIM_HZ);
+                let hit = aim_at(&world, eye, Vec3::X, 40.0);
+                tools.apply(&mut world, &mut machines, hit, eye, Vec3::X, blow(true, false), 1.0 / SIM_HZ);
             }
             let remaining = cells.iter().filter(|&&c| world.get(c) == regolith).count() as u32;
             let flying = tools.pending.len() as u32;
@@ -2072,7 +2061,8 @@ mod tests {
             tools.sync_campaign(CampaignProgress { shovel: tier + 1, ..Default::default() }, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
             tools.muzzle = (eye, Vec3::X);
             let origin = eye.floor().as_ivec3();
-            for x in 0..=22 { for y in -20..=20 { for z in -20..=20 {
+            tools.aim = Some(((origin + IVec3::new(3, 0, 0)).as_vec3(), 10.0));
+            for x in -20..=22 { for y in -20..=20 { for z in -20..=20 {
                 world.set(origin + IVec3::new(x, y, z), AIR);
             } } }
             for x in 3..22 { for y in -14..=14 { for z in -14..=14 {
@@ -2147,6 +2137,7 @@ mod tests {
         tools.muzzle = (eye, Vec3::X);
         tools.backpack.insert(regolith, 100);
         let origin = eye.floor().as_ivec3() + IVec3::X * 10;
+        tools.aim = Some((origin.as_vec3() + Vec3::splat(0.5), 10.0));
         world.set(origin, regolith);
         world.set(origin + IVec3::Y, basalt);
         tools.collect(&mut world, tools.sizes.vacuum, false);
@@ -2220,13 +2211,15 @@ mod tests {
             let regolith = world.materials().require("regolith").unwrap();
             let (eye, _) = stand(&world);
             let look = world.up_at(eye).any_orthonormal_vector();
-            let cells = pile(&mut world, (eye + look * 30.0).floor().as_ivec3(), regolith);
+            let cells = pile(&mut world, (eye + look * 20.0).floor().as_ivec3(), regolith);
             let mut tools = Toolbelt::new();
             let click = ToolInput { primary, primary_pressed: true, ..Default::default() };
-            tools.apply(&mut world, &mut machines, None, eye, look, click, 1.0 / SIM_HZ);
+            let hit = aim_at(&world, eye, look, 20.0);
+            tools.apply(&mut world, &mut machines, hit, eye, look, click, 1.0 / SIM_HZ);
             let mut saw_pending = false;
             for _ in 0..SHOVEL_CYCLE_TICKS + 30 {
-                tools.apply(&mut world, &mut machines, None, eye, look, ToolInput::default(), 1.0 / SIM_HZ);
+                let hit = aim_at(&world, eye, look, 20.0);
+                tools.apply(&mut world, &mut machines, hit, eye, look, ToolInput::default(), 1.0 / SIM_HZ);
                 saw_pending |= !tools.pending.is_empty();
                 assert_eq!(world.grain_count(), 0, "releasing the shovel dropped matter");
             }
@@ -2246,7 +2239,7 @@ mod tests {
         let regolith = world.materials().require("regolith").unwrap();
         let (eye, _) = stand(&world);
         let level = world.up_at(eye).any_orthonormal_vector();
-        let origin = (eye + level * 30.0).floor().as_ivec3();
+        let origin = (eye + level * 20.0).floor().as_ivec3();
         let cells = pile(&mut world, origin, regolith);
         let total = cells.len() as u32;
         let mut tools = Toolbelt::new();
@@ -2255,7 +2248,8 @@ mod tests {
         assert_eq!(capacity, 100);
         // Hold LMB through several shovelfuls: the blade never takes more than one portion.
         for _ in 0..SHOVEL_CYCLE_TICKS * 3 {
-            tools.apply(&mut world, &mut machines, None, eye, level, blow(true, false), 1.0 / SIM_HZ);
+            let hit = aim_at(&world, eye, level, 20.0);
+            tools.apply(&mut world, &mut machines, hit, eye, level, blow(true, false), 1.0 / SIM_HZ);
             assert!(tools.shovel_total() + tools.shovel_reserved <= capacity);
         }
         for _ in 0..SHOVEL_CYCLE_TICKS + 30 {

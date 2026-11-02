@@ -6,14 +6,40 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 
-const DEFAULT_ASSETS: [(&str, &[u8]); 3] = [
-    (
-        "materials.ron",
-        include_bytes!("../../../assets/materials.ron"),
-    ),
-    ("world.ron", include_bytes!("../../../assets/world.ron")),
-    ("vacuum_vortex.ron", include_bytes!("../../../assets/vacuum_vortex.ron")),
-];
+/// Files kept beside the executable so the player can edit them. Everything else that shapes
+/// the game (world generation, effects) lives in code.
+const DEFAULT_ASSETS: [(&str, &[u8]); 1] = [(
+    "materials.ron",
+    include_bytes!("../../../assets/materials.ron"),
+)];
+
+/// Directory for saves and player preferences: `VI_DATA` when set, otherwise the per-user
+/// application data folder (`%LOCALAPPDATA%`, `$XDG_DATA_HOME` or `~/.local/share`,
+/// `~/Library/Application Support`), falling back to `userdata` beside the executable.
+pub fn user_data_dir() -> Result<PathBuf> {
+    let path = user_data_path(std::env::current_exe().ok().as_deref());
+    std::fs::create_dir_all(&path)
+        .with_context(|| format!("creating user data directory {}", path.display()))?;
+    Ok(path)
+}
+
+fn user_data_path(exe: Option<&Path>) -> PathBuf {
+    let env = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    if let Some(path) = env("VI_DATA") {
+        return path;
+    }
+    let base = if cfg!(windows) {
+        env("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|home| home.join("Library/Application Support"))
+    } else {
+        env("XDG_DATA_HOME").or_else(|| env("HOME").map(|home| home.join(".local/share")))
+    };
+    match base {
+        Some(base) => base.join("voxel-industry"),
+        None => exe.and_then(Path::parent).unwrap_or(Path::new(".")).join("userdata"),
+    }
+}
 
 /// Prepares assets beside the executable, or in the explicit `VI_ASSETS` directory.
 /// Missing defaults are extracted from the binary; existing files are never overwritten here.
@@ -101,8 +127,6 @@ mod tests {
             assert_eq!(std::fs::read(assets.join(name)).unwrap(), data);
         }
         let materials = crate::MaterialRegistry::load(&assets.join("materials.ron")).unwrap();
-        let config: crate::config::WorldConfig = load_ron(&assets.join("world.ron")).unwrap();
-        assert!(config.radius_voxels > 0);
         assert!(materials.require("regolith").is_ok());
     }
 
@@ -111,9 +135,7 @@ mod tests {
         let directory = TestDir::new();
         let assets = prepare_assets_dir(&directory.exe(), None).unwrap();
         let preserved = [
-            ("world.ron", b"custom world defaults".as_slice()),
-            ("world.user.ron", b"saved world settings".as_slice()),
-            ("graphics.user.ron", b"saved graphics settings".as_slice()),
+            ("notes.txt", b"player notes".as_slice()),
         ];
         for (name, data) in preserved {
             std::fs::write(assets.join(name), data).unwrap();

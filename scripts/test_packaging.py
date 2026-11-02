@@ -65,7 +65,7 @@ class PackagingTests(unittest.TestCase):
     def make_package(self, root, name):
         folder = root / name
         (folder / "assets").mkdir(parents=True)
-        (folder / "assets" / "world.ron").write_text("fixture", encoding="ascii")
+        (folder / "assets" / "materials.ron").write_text("fixture", encoding="ascii")
         binary = folder / ("voxel-industry.exe" if name.startswith("windows-") else "voxel-industry")
         binary.write_bytes(b"test executable")
         with contextlib.redirect_stdout(io.StringIO()):
@@ -82,7 +82,7 @@ class PackagingTests(unittest.TestCase):
             archive = self.make_package(Path(tmp), "linux-x64")
             with tarfile.open(archive) as tar:
                 self.assertEqual(tar.getmember("voxel-industry-linux-x64/voxel-industry").mode, 0o755)
-                self.assertEqual(tar.getmember("voxel-industry-linux-x64/assets/world.ron").mode, 0o644)
+                self.assertEqual(tar.getmember("voxel-industry-linux-x64/assets/materials.ron").mode, 0o644)
             checksum = archive.with_name(archive.name + ".sha256").read_text(encoding="ascii")
             self.assertEqual(checksum, f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
 

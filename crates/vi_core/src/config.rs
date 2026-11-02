@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// Moon generation parameters loaded from `world.ron`.
+/// Moon generation parameters. The defaults live in this file's `Default` impls; the in-game
+/// generator (F2) edits a copy and the moon being played remembers its own settings.
 ///
 /// Sizes marked "fraction" are relative to `radius_voxels`, so presets with a different
 /// radius keep the same overall look. Fields ending in `_m` are metres and are converted with
@@ -26,6 +27,79 @@ pub struct WorldConfig {
     /// Gravity, spin and orbit of the moon.
     #[serde(default)]
     pub physics: PhysicsConfig,
+}
+
+impl Default for WorldConfig {
+    fn default() -> Self {
+        Self {
+            seed: 1969,
+            // 4096 voxels * 0.1 m: a moon of about 820 m across.
+            radius_voxels: 4096,
+            // 512 voxels = 51.2 m of airspace above the surface for structures.
+            margin_voxels: 512,
+            heightmap_resolution: Some(1365),
+            terrain: TerrainConfig::default(),
+            regolith: RegolithConfig::default(),
+            // Shell volume (not depth) shrinks with depth: breccia 38%, anorthosite 25%,
+            // basalt 16%, ilmenite 10%, peridotite 7%, iron 4%.
+            layers: [
+                ("breccia", 2.0),
+                ("anorthosite", 0.854),
+                ("basalt", 0.723),
+                ("ilmenite", 0.602),
+                ("peridotite", 0.486),
+                ("iron_nickel", 0.363),
+            ]
+            .into_iter()
+            .map(|(material, top)| LayerConfig { material: material.to_string(), top })
+            .collect(),
+            core: CoreConfig::default(),
+            // The north pole of the cube grid: near it the surface lies flat in the voxel
+            // grid, far from poles every voxel becomes a step. The tiny offsets keep the
+            // longitude (-120 degrees).
+            spawn_direction: [-5.3e-17, 1.0, -3.06e-17],
+            physics: PhysicsConfig::default(),
+        }
+    }
+}
+
+impl Default for TerrainConfig {
+    fn default() -> Self {
+        Self {
+            hills_amplitude: 0.004,
+            hills_scale: 0.075,
+            mesa_height: 0.0025,
+            mesa_scale: 0.10,
+            craters: [(0.36, 0.10, 0.35), (0.12, 0.17, 0.45), (0.045, 0.30, 0.55), (0.016, 0.35, 0.50)]
+                .into_iter()
+                .map(|(cell, depth_ratio, probability)| CraterOctave { cell, depth_ratio, probability })
+                .collect(),
+            mountain_height: 0.04,
+            mountain_scale: 0.2,
+            mountain_coverage: 0.45,
+            mountain_erosion: 120,
+            mountain_uplift: 0.85,
+            // An ordinary 20 m crater cut exactly at the spawn point; mountains keep off it.
+            // Regolith is 5 to 6 m thick (5.5 m +- 0.5 m), so 6.5 m reaches bedrock.
+            spawn_crater_radius_m: 20.0,
+            spawn_crater_depth_m: 6.5,
+            // Regolith thins out on slopes from 0.85 * max_slope and leaves bare rock above it.
+            // Weathered mountains rest at about 0.45, so only crags and peak tips go bare.
+            max_slope: 0.6,
+        }
+    }
+}
+
+impl Default for RegolithConfig {
+    fn default() -> Self {
+        Self { material: "regolith".to_string(), thickness_m: 5.5, thickness_variation_m: 0.5 }
+    }
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        Self { material: "cheese".to_string(), radius: 0.16, hole_cell_m: 4.5, hole_probability: 0.55 }
+    }
 }
 
 /// Physical model of the moon as it is taken apart. Defaults describe the intact Moon scaled
@@ -87,11 +161,11 @@ pub struct TerrainConfig {
     /// How much of a mountain's height the rock layers beneath it rise, 0..1.
     #[serde(default)]
     pub mountain_uplift: f32,
-    /// Radius of the crater generated exactly at the spawn point, fraction of the moon radius.
-    /// 0 disables it.
+    /// Radius of the crater generated exactly at the spawn point, metres. 0 disables it.
     #[serde(default)]
-    pub spawn_crater_radius: f32,
-    /// Depth of the spawn crater floor below the surrounding ground, metres.
+    pub spawn_crater_radius_m: f32,
+    /// Depth of the spawn crater floor below the surrounding ground, metres. Deeper than the
+    /// regolith blanket, so the whole floor is bare bedrock.
     #[serde(default)]
     pub spawn_crater_depth_m: f32,
     /// Steepest slope (rise over run) loose regolith can cover; it thins out from half of this

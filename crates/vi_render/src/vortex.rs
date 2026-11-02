@@ -10,7 +10,7 @@ const MAX_RIBBONS: u32 = 24;
 const MAX_SEGMENTS: u32 = 64;
 const MAX_VORTICES: usize = 32;
 
-/// Editable in assets/vacuum_vortex.ron; distances are world voxels (0.1 m).
+/// Tuned in code (`Default`); distances are world voxels (0.1 m).
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct VortexSettings {

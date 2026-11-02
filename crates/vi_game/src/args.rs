@@ -51,7 +51,7 @@ pub struct Args {
     /// Seconds of scripted forward walking before a capture (after settling on the ground).
     #[cfg(any(debug_assertions, test))]
     pub walk: f32,
-    /// Override `radius_voxels` from world.ron.
+    /// Override `radius_voxels` of the default world.
     pub radius: Option<u32>,
     /// Simulation ticks to run before a capture.
     #[cfg(any(debug_assertions, test))]

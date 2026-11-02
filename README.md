@@ -12,16 +12,17 @@ cargo run --release -p vi_game
 ```
 
 Smaller moon for quick iteration: `--radius 256`. On startup, the game creates an `assets/`
-directory beside its executable and extracts any missing `materials.ron` and `world.ron`
-from defaults embedded at build time. Existing defaults and saved user settings are never
-overwritten. Distributing the executable alone is sufficient; shaders and the footprint
+directory beside its executable and extracts a missing `materials.ron` from the default
+embedded at build time; an existing file is never overwritten. Distributing the executable alone is sufficient; shaders and the footprint
 mask are embedded too. `VI_ASSETS` explicitly selects another directory (also initialized
 if missing), for example `VI_ASSETS=assets` to use the repository's source settings.
 The selected directory must be writable when resources are missing.
 
-World settings come from `assets/world.ron`. The in-game world generator (F2) edits them
-with sliders, previews the surface, builds a new moon in the background and saves to
-`assets/world.user.ron`, which takes precedence at start-up; delete it to return to the defaults.
+Saves, graphics preferences and the settings of the moon being played go to the per-user data
+directory (`%LOCALAPPDATA%/voxel-industry`, `~/.local/share/voxel-industry`; `VI_DATA`
+overrides it). World generation defaults live in code (`WorldConfig::default()` in
+`vi_core::config`). The in-game world generator (F2) edits a copy with sliders, previews
+the surface and builds a new moon in the background; "Defaults" restores the built-in values.
 
 The window opens at once and shows the sky (HUD: "Generating the moon…").
 The configured moon is generated and uploaded in the background, on a separate thread
@@ -101,7 +102,7 @@ WASD, мышь, Space, Ctrl, Shift, ЛКМ/ПКМ, цифры и колесо
 E открывает ракету, F удаляет постройки, R вращает постройку, P ставит игру
 на паузу, F3 показывает диагностику.
 
-Размеры и настройки нового мира берутся из общего `assets/world.ron` без браузерных
+Размеры и настройки нового мира берутся из встроенных значений по умолчанию без браузерных
 переопределений. Размер вокселя, стартовая платформа с ракетой и баланс производств
 совпадают с настольной версией. Симуляция и подготовка рендера
 выполняются в потоке браузера, поэтому загрузка может временно задержать страницу.
@@ -165,7 +166,7 @@ workflow, и после успешной сборки архивы macOS и ве
 (`gh run download <id>`), они хранятся ограниченное время.
 
 API выбирается в меню Esc → Graphics → Graphics API и сохраняется в
-`assets/graphics.user.ron`; после смены игра сразу перезапускается (текущая луна не
+`graphics.user.ron` in the user data directory; после смены игра сразу перезапускается (текущая луна не
 сохраняется). Если сохранённый API не запускается, игра сбрасывает его на Auto.
 Флаг `--backend` перекрывает сохранённый выбор на один запуск.
 Сборка не подтверждает работоспособность шейдеров или скорость на конкретном компьютере:
@@ -190,7 +191,7 @@ fail-fast errors and severe stack/heap corruption can prevent crash handlers fro
 
 Graphics settings are available on **Esc**: VSync, frame limit, render resolution,
 fullscreen, progressive rendering, the player model and ray traversal diagnostics.
-Changes apply immediately and are saved to `assets/graphics.user.ron` when resuming or
+Changes apply immediately and are saved to `graphics.user.ron` in the user data directory when resuming or
 closing the window. Defaults are **100% render resolution and VSync on**. With VSync
 disabled, the default software limit is 60 FPS; set it to 0 for no software limit.
 Command-line flags override saved settings: `--no-vsync --fps-limit 120` sets a 120 FPS
@@ -330,7 +331,7 @@ is the build limit.
 ## Physics of a dying moon
 
 The moon is a physical body whose mass is booked voxel by voxel (`vi_moon`, tuned in the
-`physics` block of `assets/world.ron`). Digging a shaft to the cheese core barely changes it;
+`PhysicsConfig` defaults in `vi_core::config`). Digging a shaft to the cheese core barely changes it;
 taking the whole moon apart forces the industry to be rebuilt for near-weightlessness.
 
 | What changes | How it is modelled |
@@ -351,7 +352,7 @@ under uneven mining is not.
 
 | Crate | Role |
 |---|---|
-| `vi_core` | materials (`assets/materials.ron`), world config (`assets/world.ron`), noise |
+| `vi_core` | materials (`assets/materials.ron`), world config defaults (`WorldConfig::default()`), noise |
 | `vi_moon` | the moon as a body: mass ledger, gravity field, rotation and sky, orbit classification |
 | `vi_world` | region/chunk storage, moon generator, procedural (unmaterialized) regions, ray picking, flying debris |
 | `vi_sim` | granular cellular automaton: live gravity field, parallel region batches, chunk activity and sleep |

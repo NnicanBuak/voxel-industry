@@ -749,8 +749,8 @@ impl App {
                 }
                 self.loading_preview = None;
                 // A generated moon must replace any save with the same seed before its
-                // settings become the defaults for the next launch.
-                if !self.stand_in || !self.worldgen.has_saved_settings() {
+                // settings are remembered for the next launch.
+                if !self.stand_in || !self.worldgen.has_saved_moon() {
                     if let Some(autosave) = &mut self.autosave {
                         if let Err(error) = self.worldgen.persist_generated(&mut game, autosave) {
                             log::error!("could not save generated moon: {error:#}");

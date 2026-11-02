@@ -61,7 +61,9 @@ fn run() -> Result<()> {
     let args = Args::parse()?;
 
     let assets = vi_core::assets::find_assets_dir()?;
-    let graphics_path = assets.join(graphics::USER_GRAPHICS_FILE);
+    // Saves and player preferences live in the per-user data directory, not beside the game.
+    let user_data = vi_core::assets::user_data_dir()?;
+    let graphics_path = user_data.join(graphics::USER_GRAPHICS_FILE);
     // Scripted captures stay reproducible and use defaults plus explicit CLI flags.
     let mut graphics = if args.opens_window() {
         GraphicsSettings::load(&graphics_path).unwrap_or_else(|error| {
@@ -73,12 +75,14 @@ fn run() -> Result<()> {
     };
     graphics.apply_args(&args);
     let materials = Arc::new(MaterialRegistry::load(&assets.join("materials.ron"))?);
-    let files = worldgen::WorldFiles::new(&assets);
+    let files = worldgen::WorldFiles::new(&user_data);
     // Only interactive play reads and writes saves; captures and scenarios stay reproducible.
-    let saves = (args.opens_window() && !args.has_scenario()).then(|| assets.join(save::SAVES_DIR));
-    let (mut config, source): (WorldConfig, _) = files.load()?;
-    log::info!("world settings from {}", source.display());
-    if saves.is_some() && source == files.defaults {
+    let saves = (args.opens_window() && !args.has_scenario()).then(|| user_data.join(save::SAVES_DIR));
+    // Captures and scenarios always start from the built-in settings.
+    let remembered = if saves.is_some() { files.load() } else { None };
+    let mut config: WorldConfig = remembered.clone().unwrap_or_default();
+    log::info!("world settings: {}", if remembered.is_some() { "the moon played last" } else { "built-in defaults" });
+    if saves.is_some() && remembered.is_none() {
         config.seed = worldgen::random_seed();
         log::info!("new moon seed: {}", config.seed);
     }
