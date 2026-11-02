@@ -14,8 +14,8 @@ pub mod progression;
 pub mod route;
 
 pub use machines::{
-    Clearance, Port, PortKind, AUTOLIFT_MARGIN_M, LEGACY_BLOCK_M, PLATFORM_EDGE_M, PLATFORM_HEIGHT_M, PLATFORM_M, PlatformAim, MachineInventory, MachineModelPlacement, DrillModelPose, DrillStatus, LineSpec, MachineBudget, MachineKind, MachineStats, MachineSystem, MachinesSave, Obb, PlaceError, Placement, QuotaRequirement, RocketPhase, RocketStatus, Visual,
-    BELT_HEIGHT_M, BELT_SPEED, BLOCK_M, DRILL_MODEL_SCALE, ELEVATOR_MIN_BLOCKS, FLIGHT_S, PAD_RADIUS_M, PLANET_PROJECTOR_LOCAL, ROCKET_HALF_M, ROCKET_HEIGHT_M, MAX_LINE_BLOCKS,
+    Clearance, Port, PortKind, AUTOLIFT_MARGIN_M, LEGACY_BLOCK_M, PLATFORM_EDGE_M, PLATFORM_HEIGHT_M, PLATFORM_M, PlatformAim, MachineInventory, MachineModelPlacement, SiteModelPose, DrillModelPose, DrillStatus, LineSpec, MachineBudget, MachineKind, MachineStats, MachineSystem, MachinesSave, Obb, PlaceError, Placement, QuotaRequirement, RocketPhase, RocketStatus, Visual,
+    BELT_HEIGHT_M, BELT_SPEED, BLOCK_M, DECK_HEIGHT_M, DRILL_MODEL_SCALE, ELEVATOR_MIN_BLOCKS, FLIGHT_S, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M, PAD_RADIUS_M, PLANET_PROJECTOR_LOCAL, ROCKET_HALF_M, ROCKET_HEIGHT_M, MAX_LINE_BLOCKS,
 };
 pub use mining::{blast_energy_j, explode, explode_energy, fracture, MineOutcome, Miner};
 pub use placement::{basis_rotation, dominant_axis, gravity_rotation, rotate_local, snap_right_angles, RotateAxis};

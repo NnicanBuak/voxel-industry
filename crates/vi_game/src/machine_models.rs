@@ -7,11 +7,13 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use glam::{Mat4, Vec3};
-use vi_machines::{MachineKind, MachineModelPlacement, Placement, BLOCK_M};
+use vi_machines::{MachineKind, MachineModelPlacement, Placement, SiteModelPose, BLOCK_M, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M};
 use vi_render::{ModelAsset, ModelInstance};
 
 const DRILL: &[u8] = include_bytes!("../../../assets/models/drill.glb");
 const COMPRESSOR: &[u8] = include_bytes!("../../../assets/models/compressor.glb");
+const ROCKET: &[u8] = include_bytes!("../../../assets/models/rocket.glb");
+const LAUNCH_PAD: &[u8] = include_bytes!("../../../assets/models/launch_pad.glb");
 
 struct ModelPart {
     asset: Arc<ModelAsset>,
@@ -54,7 +56,12 @@ struct MachineModel {
     drill: Option<DrillAttachments>,
 }
 
-pub struct MachineModels { models: HashMap<MachineKind, MachineModel> }
+pub struct MachineModels {
+    models: HashMap<MachineKind, MachineModel>,
+    /// The launch site: the rocket standing on the pad's circle, and the pad's deck.
+    rocket: ModelPart,
+    launch_pad: ModelPart,
+}
 
 impl MachineModels {
     pub fn new() -> Result<Self> {
@@ -72,12 +79,30 @@ impl MachineModels {
             offset: Vec3::new(0.0, 0.004_24, 0.0723),
             drill: None,
         };
-        Ok(Self { models: HashMap::from([(MachineKind::Drill, drill), (MachineKind::Compressor, compressor)]) })
+        Ok(Self {
+            models: HashMap::from([(MachineKind::Drill, drill), (MachineKind::Compressor, compressor)]),
+            rocket: ModelPart::load(ROCKET, &[], None)?,
+            launch_pad: ModelPart::load(LAUNCH_PAD, &[], None)?,
+        })
     }
 
     pub fn instances(&self, placements: impl Iterator<Item = MachineModelPlacement>, time: f32) -> Vec<ModelInstance> {
         let mut out = Vec::new();
         for pose in placements {
+            match pose.site {
+                Some(SiteModelPose::Pad) => {
+                    out.push(self.launch_pad.instance(pose.placement, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M, time));
+                    continue;
+                }
+                Some(SiteModelPose::Rocket { altitude_m }) => {
+                    // Out of sight in flight: only the exhaust is drawn then.
+                    if let Some(altitude_m) = altitude_m {
+                        out.push(self.rocket.instance(pose.placement, LAUNCH_MODEL_SCALE, Vec3::Y * altitude_m, time));
+                    }
+                    continue;
+                }
+                None => {}
+            }
             let Some(model) = self.models.get(&pose.placement.kind) else { continue };
             let scale = pose.drill.map_or(1.0, |rig| if rig.legacy { BLOCK_M / 5.014_142 } else { rig.scale });
             let offset = model.offset * scale;
@@ -107,9 +132,9 @@ mod tests {
         let compressor = Placement::new(MachineKind::Compressor, Vec3::new(20.0, 30.0, 40.0), glam::Quat::from_rotation_y(0.5));
         let drill = Placement::new(MachineKind::Drill, Vec3::new(80.0, 90.0, 100.0), glam::Quat::IDENTITY);
         let poses = [
-            MachineModelPlacement { placement: compressor, drill: None },
-            MachineModelPlacement { placement: compressor, drill: None },
-            MachineModelPlacement { placement: drill, drill: Some(DrillModelPose { legacy: false, depth_m: 0.0, scale: 0.5 }) },
+            MachineModelPlacement { placement: compressor, drill: None, site: None },
+            MachineModelPlacement { placement: compressor, drill: None, site: None },
+            MachineModelPlacement { placement: drill, drill: Some(DrillModelPose { legacy: false, depth_m: 0.0, scale: 0.5 }), site: None },
         ];
         let instances = registry.instances(poses.into_iter(), 1.25);
         assert_eq!(instances.len(), 5);
@@ -119,5 +144,28 @@ mod tests {
         let expected = compressor.origin + compressor.rotation * Vec3::new(0.0, 0.004_24, 0.0723) * vi_core::units::VOXELS_PER_METRE;
         assert!(instances[0].transform.transform_point3(Vec3::ZERO).abs_diff_eq(expected, 1e-4));
         assert!((instances[2].transform.x_axis.truncate().length() - 0.5 * vi_core::units::VOXELS_PER_METRE).abs() < 1e-4);
+    }
+
+    #[test]
+    fn launch_site_models_follow_the_pad_and_the_rocket_and_hide_in_flight() {
+        let registry = MachineModels::new().unwrap();
+        let pad = Placement::new(MachineKind::Platform, Vec3::new(50.0, 60.0, 70.0), glam::Quat::from_rotation_y(0.3));
+        let rocket = Placement::new(MachineKind::Rocket, Vec3::new(50.0, 70.0, 70.0), glam::Quat::from_rotation_y(0.3));
+        let pose = |placement, site| MachineModelPlacement { placement, drill: None, site: Some(site) };
+        let vpm = vi_core::units::VOXELS_PER_METRE;
+
+        let instances = registry.instances([
+            pose(pad, SiteModelPose::Pad),
+            pose(rocket, SiteModelPose::Rocket { altitude_m: Some(4.0) }),
+        ].into_iter(), 0.0);
+        assert_eq!(instances.len(), 2);
+        let expected_pad = pad.origin + pad.rotation * PAD_MODEL_OFFSET_M * vpm;
+        assert!(instances[0].transform.transform_point3(Vec3::ZERO).abs_diff_eq(expected_pad, 1e-3));
+        let expected_rocket = rocket.origin + rocket.rotation * Vec3::Y * 4.0 * vpm;
+        assert!(instances[1].transform.transform_point3(Vec3::ZERO).abs_diff_eq(expected_rocket, 1e-3));
+        assert!((instances[1].transform.y_axis.truncate().length() - LAUNCH_MODEL_SCALE * vpm).abs() < 1e-3);
+
+        let away = registry.instances([pose(rocket, SiteModelPose::Rocket { altitude_m: None })].into_iter(), 0.0);
+        assert!(away.is_empty(), "a rocket out of sight is not drawn");
     }
 }

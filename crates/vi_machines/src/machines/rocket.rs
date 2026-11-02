@@ -1,10 +1,14 @@
 //! Cargo rocket on its launch pad: the only buyer of what the moon gives up.
 //!
-//! Loose matter enters through four bays at the rocket's foot: belts and elevators dump onto
-//! the intake in front of a bay, and grains blown by the vacuum or poured from the bucket are
-//! pulled in while they fly past a bay mouth. Once the quota is aboard the bays shut, the
-//! engines light and the rocket leaves for [`FLIGHT_S`] seconds. The cargo leaves the moon at
-//! lift-off; its price is paid on touchdown, together with a larger quota.
+//! Loose matter reaches the rocket over the marked circle of the deck: belts and elevators
+//! dump onto the intake at the circle's edge, matter lying on the circle is pulled up into
+//! the rocket's belly, and grains blown by the vacuum or poured from the bucket are caught
+//! while they fly past a mouth. Once the quota is aboard the engines light and the rocket
+//! leaves for [`FLIGHT_S`] seconds. The cargo leaves the moon at lift-off; its price is paid
+//! on touchdown, together with a larger quota.
+//!
+//! The rocket and the deck are polygon models (`rocket.glb`, `launch_pad.glb`) drawn by the
+//! game; this module keeps their solid stand-in, the loading geometry and the exhaust.
 
 use std::collections::{BTreeMap, HashSet};
 use std::f32::consts::PI;
@@ -16,14 +20,23 @@ use vi_moon::{Cargo, MassProfile};
 use vi_world::World;
 
 // The rocket and its pad keep their own 0.5 m lattice, independent of the rail cell size.
-use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, LEGACY_BLOCK_M as BLOCK_M, PLATFORM_HEIGHT_M, PLATFORM_M, TICK_HZ};
+use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, PLATFORM_HEIGHT_M, PLATFORM_M, TICK_HZ};
 use crate::progression::Reward;
 
-/// Half the rocket's footprint, metres: six building blocks across.
-pub const ROCKET_HALF_M: f32 = 3.0 * BLOCK_M;
-/// Height rounded to the nearest model voxel after enlarging the original 4.5 m rocket.
-pub const ROCKET_HEIGHT_M: f32 = 6.8;
-const MODEL_SCALE: Vec3 = Vec3::new(2.0, 1.5, 2.0);
+/// Scale of the rocket and deck models relative to their glTF sources. Both share it: the
+/// boosters' outer edges stand on the edge of the deck's marked circle.
+pub const LAUNCH_MODEL_SCALE: f32 = 0.6;
+/// Rocket model tip above its feet, metres, after scaling (16.1 m in the source).
+pub const ROCKET_HEIGHT_M: f32 = 9.7;
+/// Half the rocket's footprint, metres: the outer edge of the boosters (3.77 m in the source).
+pub const ROCKET_HALF_M: f32 = 2.3;
+/// Deck plate above the deck model's base, metres (2.8 m in the source). The crater floor is
+/// this far below the deck, so the model's base rests on it.
+pub const DECK_HEIGHT_M: f32 = 2.8 * LAUNCH_MODEL_SCALE;
+/// Where the deck model's origin lies in the pad foundation's frame, metres: the marked
+/// circle (centred at (0.45, -0.9) in the source) lies under the rocket's axis and the deck
+/// plate in the foundation's top plane.
+pub const PAD_MODEL_OFFSET_M: Vec3 = Vec3::new(-0.45 * LAUNCH_MODEL_SCALE, PLATFORM_HEIGHT_M - DECK_HEIGHT_M, 0.9 * LAUNCH_MODEL_SCALE);
 /// Half the side of the launch deck, metres: from the rocket's axis to the deck edge.
 pub const PAD_RADIUS_M: f32 = PLATFORM_M * 0.5;
 /// Position of the planet display's fixed projector in the rocket frame, metres.
@@ -31,21 +44,20 @@ pub const PLANET_PROJECTOR_LOCAL: Vec3 = Vec3::new(2.0, 0.0, 2.0);
 /// Lift-off to touchdown, seconds.
 pub const FLIGHT_S: f32 = 30.0;
 
-/// Radius of the circular material-collection zone, metres. A white ring on the deck marks it.
+/// Radius of the circular material-collection zone, metres: the circle marked on the deck
+/// model (3.78 m in the source).
 const EXTRACTION_RADIUS_M: f32 = 2.25;
-/// Height above the deck searched for loose matter, metres.
+/// Height above the deck searched for loose matter, metres. The search reaches down to the
+/// crater floor as well: the deck carries no voxels, so matter on the circle falls there.
 const EXTRACTION_HEIGHT_M: f32 = 5.5;
 /// Loose voxels moved into the rocket's receivers per machine tick.
 const EXTRACTION_PER_TICK: usize = 16;
 /// Speed of the visible stream into a rocket receiver, metres per second.
 const EXTRACTION_SPEED_M_S: f32 = 2.5;
-/// Segments and width of the ring marking the collection zone, metres.
-const RING_SEGMENTS: usize = 48;
-const RING_WIDTH_M: f32 = 0.06;
-/// Crater floor depth below the deck, metres: the deck's legs stand on it. The floor is a
-/// sphere about the moon's centre, so it is level for gravity everywhere instead of a plane
-/// that would climb the curvature away from the pad.
-const CRATER_DEPTH_M: f32 = 3.0;
+/// Crater floor depth below the deck, metres: the deck model and the foundation's legs stand
+/// on it. The floor is a sphere about the moon's centre, so it is level for gravity
+/// everywhere instead of a plane that would climb the curvature away from the pad.
+pub(crate) const CRATER_DEPTH_M: f32 = DECK_HEIGHT_M;
 /// Arc radius of the level crater floor, metres; it leaves room around the deck.
 const CRATER_FLOOR_RADIUS_M: f32 = 10.0;
 /// Rise of the crater wall per metre outward. Gentler than one voxel up per voxel across,
@@ -54,25 +66,22 @@ const CRATER_WALL_SLOPE: f32 = 0.4;
 /// Relief above the deck level that the wall still cuts through at its outer edge, metres.
 const CRATER_RELIEF_M: f32 = 2.0;
 
-/// Apothem of the twelve-sided body, metres.
-const BODY_R: f32 = 0.70;
-/// Top of the cylindrical body and of the nose cone, metres.
-const BODY_TOP_M: f32 = 2.62;
-const NOSE_TOP_M: f32 = 3.75;
-/// Bay opening on each side: half width and bottom/top, metres. Low enough for a belt on the
-/// pad to dump into.
-const BAY_HALF_W: f32 = 0.22;
-const BAY_Y0: f32 = 0.32;
-const BAY_Y1: f32 = 0.86;
-const BAY_DISPLAY_COLUMNS: usize = 8;
-const BAY_DISPLAY_ROWS: usize = 10;
-/// Intake in front of each bay, metres: half width, top, and reach out from the hull. It
-/// covers the last block of a belt that points at the bay.
+/// Where the four feeds meet the circle, metres from the axis: a belt pointing at the rocket
+/// ends here, its front edge at the circle's rim. Feeds face the rocket's four sides.
+const FEED_R_M: f32 = 2.2;
+/// Intake at each feed, metres: half width, top, and how far it reaches out from the rim. It
+/// covers the last block of a belt that points at the rocket.
 const INTAKE_HALF_W: f32 = 0.45;
 const INTAKE_TOP_M: f32 = 1.1;
 const INTAKE_REACH_M: f32 = 0.6;
-/// Grains in flight within this distance of a bay mouth are pulled in, metres.
+/// Height of a feed's mouth over the deck, metres.
+const MOUTH_Y_M: f32 = 0.6;
+/// Grains in flight within this distance of a mouth are pulled in, metres.
 const CATCH_RADIUS_M: f32 = 0.7;
+/// The four receivers cargo flies into sit under the rocket's body (1.98 m up), this far
+/// from its axis along each side, metres.
+const RECEIVER_Y_M: f32 = 2.0;
+const RECEIVER_R_M: f32 = 0.45;
 
 /// First quota, kg, and its growth per flight.
 const FIRST_QUOTA_KG: f64 = 5000.0;
@@ -85,10 +94,9 @@ const OPENING_S: f32 = 2.0;
 const ASCENT_S: f32 = 8.0;
 const DESCENT_S: f32 = 8.0;
 const THRUST_M_S2: f32 = 3.0;
-/// Hologram fades out over this part of the closing, seconds.
-
-/// How far the lower receiver flaps fold down and out when open, radians.
-const DOOR_OPEN_RAD: f32 = 100.0 * PI / 180.0;
+/// Engine nozzles of the rocket model in its frame, metres: offset along local x and exit
+/// radius (core engine, then the two boosters').
+const ENGINES: [(f32, f32); 3] = [(0.0, 0.6), (-1.45, 0.52), (1.45, 0.52)];
 
 /// What the rocket is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,14 +281,10 @@ impl Rocket {
         self.value = 0.0;
     }
 
-    /// Bay doors: 1 open, 0 shut.
-    fn doors(&self, t: f32) -> f32 {
-        match self.phase {
-            RocketPhase::Loading => 1.0,
-            RocketPhase::Closing => 1.0 - (t / CLOSING_S).min(1.0),
-            RocketPhase::Opening => (t / OPENING_S).min(1.0),
-            RocketPhase::Countdown | RocketPhase::Flight => 0.0,
-        }
+    /// Height over the pad at the current tick plus `alpha` of the next, metres; `None`
+    /// while out of sight.
+    pub(super) fn altitude_at(&self, tick: u64, alpha: f32) -> Option<f32> {
+        self.altitude_m(self.elapsed_s(tick, alpha))
     }
 
     fn hologram(&self, t: f32) -> f32 {
@@ -311,8 +315,8 @@ impl Rocket {
     fn flame_m(&self, t: f32) -> f32 {
         let flicker = 0.85 + 0.15 * (t * 47.0).sin() * (t * 13.0).cos();
         match self.phase {
-            RocketPhase::Countdown => (0.15 + 0.25 * (t / COUNTDOWN_S)) * flicker,
-            RocketPhase::Flight if self.altitude_m(t).is_some() => 1.3 * flicker,
+            RocketPhase::Countdown => (0.4 + 0.7 * (t / COUNTDOWN_S)) * flicker,
+            RocketPhase::Flight if self.altitude_m(t).is_some() => 3.2 * flicker,
             _ => 0.0,
         }
     }
@@ -365,7 +369,6 @@ impl Rocket {
         world: &mut World,
         tick: u64,
         voxel_m: f32,
-        hull_material: MaterialId,
         origin: Vec3,
         requirements: &BTreeMap<MaterialId, u32>,
         compressed: &[MaterialId; 256],
@@ -447,9 +450,7 @@ impl Rocket {
                     if materials.is_granular(m) {
                         let compartment = nearest_receiver(&layout.extractor.receivers, c.as_vec3());
                         self.load(&materials, voxel_m3, m, compartment);
-                    }
-                    if m != hull_material {
-                        world.set(c, hull_material);
+                        world.set(c, AIR);
                     }
                 }
                 let paid = std::mem::take(&mut self.payment);
@@ -515,38 +516,89 @@ fn receiver_flight_ticks(from: Vec3, to: Vec3, voxel_m: f32) -> u16 {
         .clamp(4.0, 40.0) as u16
 }
 
-/// Box with its own turn in a frame of local metres.
-fn turned(x: Xform, center: Vec3, half: Vec3, turn: Quat) -> Obb {
-    Obb { center: x.to_world(center), half_extents: half * x.scale, rotation: x.rotation * turn }
+/// Box collider fitted to a model, in the model's own metres: centre, half extents and a
+/// turn about the x axis (radians, used by the ramp).
+struct ModelBox {
+    center: [f32; 3],
+    half: [f32; 3],
+    tilt: f32,
 }
 
-/// Rasterize the same enlarged model used for rendering, including its nose and legs.
-/// Closed doors define the fixed hull; moving flaps and cargo do not reserve extra cells.
-pub(super) fn hull_cells(x: Xform, pal: &Palette) -> Vec<IVec3> {
-    let mut rocket = Rocket::new(0);
-    rocket.phase = RocketPhase::Opening;
-    let mut visuals = Vec::new();
-    rocket_visuals(x, &rocket, 0, 0.0, pal, &mut visuals);
+const fn model_box(center: [f32; 3], half: [f32; 3]) -> ModelBox {
+    ModelBox { center, half, tilt: 0.0 }
+}
+
+/// Rocket model in the model's own metres, feet at y = 0 and the core on the axis. The core,
+/// each booster and the nose are separate boxes: the boosters stand 1.3 m clear of the core.
+const ROCKET_BOXES: [ModelBox; 10] = [
+    model_box([0.0, 1.0, 0.0], [1.0, 1.0, 1.0]),
+    model_box([0.0, 8.0, 0.0], [1.3, 6.0, 1.3]),
+    model_box([0.0, 14.5, 0.0], [1.1, 0.5, 1.1]),
+    model_box([0.0, 15.55, 0.0], [0.6, 0.55, 0.6]),
+    model_box([-2.42, 1.0, 0.0], [0.85, 1.0, 0.85]),
+    model_box([-2.42, 6.5, 0.0], [0.95, 4.5, 0.95]),
+    model_box([-2.42, 11.75, 0.0], [0.5, 0.75, 0.5]),
+    model_box([2.42, 1.0, 0.0], [0.85, 1.0, 0.85]),
+    model_box([2.42, 6.5, 0.0], [0.95, 4.5, 0.95]),
+    model_box([2.42, 11.75, 0.0], [0.5, 0.75, 0.5]),
+];
+
+/// Deck model in the model's own metres: the deck plate, then every part standing out of it
+/// by more than a metre, then the ramp, which runs down to the ground along +z.
+const PAD_BOXES: [ModelBox; 8] = [
+    model_box([0.0, 1.4, -0.25], [8.2, 1.4, 8.35]),
+    model_box([-5.8, 4.3, -4.7], [0.8, 1.5, 1.1]),
+    model_box([-7.5, 3.75, -0.9], [1.0, 0.95, 1.3]),
+    model_box([-7.2, 7.8, -0.9], [0.6, 3.1, 0.8]),
+    model_box([8.85, 5.4, -3.3], [0.75, 2.6, 0.8]),
+    model_box([6.81, 8.4, -3.4], [3.06, 0.8, 1.14]),
+    ModelBox { center: [2.97, 1.3, 8.5], half: [1.0, 0.15, 2.7], tilt: 0.546 },
+    // Cabin on the far deck edge.
+    model_box([-1.25, 3.45, -7.7], [1.25, 0.65, 1.1]),
+];
+
+/// Boxes of a model as oriented boxes: model metres are scaled and moved by `offset` (metres,
+/// in the machine's frame) and then placed by `x`.
+fn model_obbs(x: Xform, boxes: &[ModelBox], offset: Vec3) -> Vec<Obb> {
+    boxes.iter().map(|b| Obb {
+        center: x.to_world(Vec3::from(b.center) * LAUNCH_MODEL_SCALE + offset),
+        half_extents: Vec3::from(b.half) * LAUNCH_MODEL_SCALE * x.scale,
+        rotation: x.rotation * Quat::from_rotation_x(b.tilt),
+    }).collect()
+}
+
+/// Box colliders of the rocket in the rocket's frame.
+pub(super) fn rocket_colliders(x: Xform) -> Vec<Obb> {
+    model_obbs(x, &ROCKET_BOXES, Vec3::ZERO)
+}
+
+/// Box colliders of the deck model in the pad foundation's frame.
+pub(super) fn pad_colliders(x: Xform) -> Vec<Obb> {
+    model_obbs(x, &PAD_BOXES, PAD_MODEL_OFFSET_M)
+}
+
+/// Cells the rocket owns: those of its box colliders. They carry no voxels.
+pub(super) fn hull_cells(x: Xform) -> Vec<IVec3> {
     let mut cells = HashSet::new();
-    for visual in visuals {
-        cells.extend(obb_cells(&visual.obb));
+    for obb in rocket_colliders(x) {
+        cells.extend(obb_cells(&obb));
     }
     let mut cells: Vec<IVec3> = cells.into_iter().collect();
     cells.sort_by_key(|c| (c.y, c.z, c.x));
     cells
 }
 
-/// Frame of the bay facing local direction `k` × 90° about up.
+/// Frame of the feed facing local direction `k` × 90° about up.
 fn face(x: Xform, k: usize) -> Xform {
     Xform { rotation: x.rotation * Quat::from_rotation_y(k as f32 * PI * 0.5), ..x }
 }
 
-/// Where a belt cell has to stand to feed bay `k`, and the way that belt runs: its front edge
-/// meets the body wall, inside the bay's intake.
+/// Where a belt cell has to stand to feed side `k`, and the way that belt runs: its front edge
+/// meets the circle's rim, inside the side's intake.
 pub(super) fn belt_inputs(x: Xform) -> [(Vec3, Quat); 4] {
     std::array::from_fn(|k| {
         let f = face(x, k);
-        (f.to_world(Vec3::new(0.0, 0.0, BODY_R * MODEL_SCALE.z + 0.25)), f.rotation * Quat::from_rotation_y(PI))
+        (f.to_world(Vec3::new(0.0, 0.0, FEED_R_M + 0.25)), f.rotation * Quat::from_rotation_y(PI))
     })
 }
 
@@ -556,16 +608,16 @@ pub(super) fn layout(x: Xform, hull: &HashSet<IVec3>) -> RocketLayout {
     for k in 0..4 {
         let f = face(x, k);
         intake.extend(f.cells(
-            Vec3::new(-INTAKE_HALF_W, 0.0, BODY_R * MODEL_SCALE.z - 0.1),
-            Vec3::new(INTAKE_HALF_W, INTAKE_TOP_M, BODY_R * MODEL_SCALE.z + INTAKE_REACH_M),
+            Vec3::new(-INTAKE_HALF_W, -DECK_HEIGHT_M, FEED_R_M - 0.3),
+            Vec3::new(INTAKE_HALF_W, INTAKE_TOP_M, FEED_R_M + INTAKE_REACH_M),
             &HashSet::new(),
             |l| l.y,
         ));
-        mouths.push(f.to_world(Vec3::new(0.0, (BAY_Y0 + BAY_Y1) * 0.5 * MODEL_SCALE.y, BODY_R * MODEL_SCALE.z + 0.25)));
+        mouths.push(f.to_world(Vec3::new(0.0, MOUTH_Y_M, FEED_R_M + 0.25)));
     }
     let pickup = x
         .cells(
-            Vec3::new(-EXTRACTION_RADIUS_M, 0.0, -EXTRACTION_RADIUS_M),
+            Vec3::new(-EXTRACTION_RADIUS_M, -DECK_HEIGHT_M, -EXTRACTION_RADIUS_M),
             Vec3::new(EXTRACTION_RADIUS_M, EXTRACTION_HEIGHT_M, EXTRACTION_RADIUS_M),
             &HashSet::new(),
             |l| l.y,
@@ -573,12 +625,10 @@ pub(super) fn layout(x: Xform, hull: &HashSet<IVec3>) -> RocketLayout {
         .into_iter()
         .filter(|&c| {
             let l = x.to_local(c.as_vec3() + Vec3::splat(0.5));
-            l.x * l.x + l.z * l.z <= EXTRACTION_RADIUS_M * EXTRACTION_RADIUS_M && l.y >= 0.0
+            l.x * l.x + l.z * l.z <= EXTRACTION_RADIUS_M * EXTRACTION_RADIUS_M && l.y >= -DECK_HEIGHT_M
         })
         .collect();
-    let receivers = std::array::from_fn(|k| {
-        face(x, k).to_world(Vec3::new(0.0, (BAY_Y0 + BAY_Y1) * 0.5 * MODEL_SCALE.y, BODY_R * MODEL_SCALE.z + 0.02))
-    });
+    let receivers = std::array::from_fn(|k| face(x, k).to_world(Vec3::new(0.0, RECEIVER_Y_M, RECEIVER_R_M)));
     let mut hull: Vec<IVec3> = hull.iter().copied().collect();
     hull.sort_by_key(|c| (c.y, c.z, c.x));
     RocketLayout {
@@ -593,20 +643,6 @@ pub(super) fn layout(x: Xform, hull: &HashSet<IVec3>) -> RocketLayout {
 /// rocket with its top plane at the rocket's foot. Its legs reach down to the crater floor.
 pub(super) fn pad_foundations(x: Xform) -> Vec<Vec3> {
     vec![x.to_world(Vec3::new(0.0, -PLATFORM_HEIGHT_M, 0.0))]
-}
-
-/// White ring on the deck around the collection zone, drawn with the rocket's machine.
-pub(super) fn pad_markings(x: Xform, pal: &Palette, out: &mut Vec<Visual>) {
-    let r = EXTRACTION_RADIUS_M;
-    let half_len = PI * r / RING_SEGMENTS as f32 * 1.08;
-    for k in 0..RING_SEGMENTS {
-        let angle = k as f32 * std::f32::consts::TAU / RING_SEGMENTS as f32;
-        let turn = Quat::from_rotation_y(angle);
-        let center = turn * Vec3::new(0.0, 0.007, r);
-        out.push(Visual { obb: turned(x, center, Vec3::new(half_len, 0.005, RING_WIDTH_M * 0.5), turn), material: pal.light, block: 0.0 });
-    }
-    out.push(Visual { obb: x.obb(PLANET_PROJECTOR_LOCAL + Vec3::new(-0.25, 0.0, -0.25), PLANET_PROJECTOR_LOCAL + Vec3::new(0.25, BLOCK_M, 0.25)), material: pal.frame, block: 0.0 });
-    out.push(Visual { obb: x.obb(PLANET_PROJECTOR_LOCAL + Vec3::new(-0.18, BLOCK_M, -0.18), PLANET_PROJECTOR_LOCAL + Vec3::new(0.18, BLOCK_M + 0.02, 0.18)), material: pal.glow, block: 0.0 });
 }
 
 /// Level crater around the pad, in world voxels. Distances along the floor are arcs on the
@@ -745,28 +781,22 @@ impl Painter<'_> {
         }
     }
 
-    /// Upright drum built from grid-aligned strips with a stepped circular outline.
-    fn drum(&mut self, apothem: f32, y0: f32, y1: f32, material: MaterialId) {
+    /// Upright drum with its axis `cx` along x, built from grid-aligned strips with a stepped
+    /// circular outline.
+    fn column(&mut self, cx: f32, apothem: f32, y0: f32, y1: f32, material: MaterialId) {
         const CELL: f32 = 0.1;
         let radius = (apothem / CELL).round().max(1.0) as i32;
         for column in -radius..radius {
-            let cx = (column as f32 + 0.5) * CELL;
+            let dx = (column as f32 + 0.5) * CELL;
             let depth = ((radius as f32 * radius as f32 - (column as f32 + 0.5).powi(2))
                 .sqrt().ceil() as i32).max(1);
             self.cuboid(
-                Vec3::new(cx, (y0 + y1) * 0.5, 0.0),
+                Vec3::new(cx + dx, (y0 + y1) * 0.5, 0.0),
                 Vec3::new(CELL * 0.5, (y1 - y0) * 0.5, depth as f32 * CELL),
                 Quat::IDENTITY,
                 material,
             );
         }
-    }
-
-    /// Bar from `a` to `b` with a square section of half side `r`.
-    fn strut(&mut self, a: Vec3, b: Vec3, r: f32, turn: Quat, material: MaterialId) {
-        let d = turn * (b - a);
-        let along = Quat::from_rotation_arc(Vec3::Y, d.normalize());
-        self.cuboid(turn * (a + b) * 0.5, Vec3::new(r, d.length() * 0.5, r), along, material);
     }
 }
 
@@ -775,18 +805,31 @@ mod voxel_model_tests {
     use super::*;
 
     #[test]
-    fn enlarged_collision_covers_the_nose_and_landing_legs() {
-        let world = vi_world::test_util::small_world(32);
-        let machines = super::super::MachineSystem::new(world.materials()).unwrap();
+    fn box_colliders_cover_the_core_boosters_bells_and_nose() {
         for rotation in [Quat::IDENTITY, Quat::from_rotation_z(0.4)] {
             let x = Xform { origin: Vec3::splat(100.5), rotation, scale: 10.0 };
-            let hull: HashSet<_> = hull_cells(x, &machines.palette).into_iter().collect();
-            // The previous approximation ended at 5.25 m and omitted the diagonal feet.
-            for point in [Vec3::new(0.0, 6.5, 0.0), Vec3::new(1.4, 0.05, 1.4), Vec3::new(1.3, 3.0, 0.0)] {
-                let cell = x.to_world(point).floor().as_ivec3();
-                assert!(hull.contains(&cell), "missing collision at {point:?}, rotation {rotation:?}");
+            let hull: HashSet<_> = hull_cells(x).into_iter().collect();
+            let cell = |point: Vec3| x.to_world(point).floor().as_ivec3();
+            for point in [
+                Vec3::new(0.0, 9.4, 0.0),
+                Vec3::new(0.0, 3.0, 0.0),
+                Vec3::new(0.0, 0.5, 0.0),
+                Vec3::new(1.45, 4.0, 0.0),
+                Vec3::new(-1.45, 0.5, 0.0),
+                Vec3::new(1.45, 6.0, 0.0),
+            ] {
+                assert!(hull.contains(&cell(point)), "missing collision at {point:?}, rotation {rotation:?}");
             }
-            assert!(!hull.contains(&x.to_world(Vec3::new(3.0, 3.0, 0.0)).floor().as_ivec3()));
+            // The stand-in stays within the model's footprint and height.
+            for &c in &hull {
+                let local = x.to_local(c.as_vec3() + Vec3::splat(0.5));
+                assert!(local.x.abs() <= ROCKET_HALF_M + 0.1 && local.z.abs() <= 1.2, "cell outside the footprint: {local:?}");
+                assert!(local.y >= -0.1 && local.y <= ROCKET_HEIGHT_M + 0.1, "cell outside the height: {local:?}");
+            }
+            // Free air beside the boosters, above their nose cones and in front of the core.
+            for point in [Vec3::new(3.0, 3.0, 0.0), Vec3::new(1.45, 7.9, 0.0), Vec3::new(0.0, 3.0, 2.0)] {
+                assert!(!hull.contains(&cell(point)), "collision in free air at {point:?}, rotation {rotation:?}");
+            }
         }
     }
 
@@ -836,158 +879,27 @@ mod voxel_model_tests {
     }
 }
 
-/// The rocket itself, for the current tick plus `alpha` of the next.
+/// The rocket's exhaust for the current tick plus `alpha` of the next. The body itself is the
+/// rocket model; the flames and the splash on the pad belong to the machine's own visuals.
 pub(super) fn rocket_visuals(x: Xform, rocket: &Rocket, tick: u64, alpha: f32, pal: &Palette, out: &mut Vec<Visual>) {
     let t = rocket.elapsed_s(tick, alpha);
     let Some(altitude) = rocket.altitude_m(t) else { return };
-    let up = x.rotation * Vec3::Y;
-    let mut p = Painter { x, lift: up * (altitude * x.scale), out, cells: BTreeMap::new(), model_scale: MODEL_SCALE };
-    let doors = rocket.doors(t);
-    let lit = rocket.hologram(t) > 0.5;
-
-    // Engine bell, skirt and stepped body with its blue band.
-    p.drum(0.34, 0.0, 0.04, pal.dark);
-    p.drum(0.28, 0.04, 0.22, pal.dark);
-    p.drum(BODY_R + 0.02, 0.22, 0.30, pal.dark);
-    p.drum(BODY_R, 0.30, 1.05, pal.white);
-    p.drum(BODY_R + 0.006, 1.05, 1.35, pal.blue);
-    p.drum(BODY_R, 1.35, 2.50, pal.white);
-    p.drum(BODY_R + 0.01, 2.50, BODY_TOP_M, pal.dark);
-    // Nose cone in steps, a dark cap and the antenna with its beacon.
-    let steps = 6;
-    let h = (NOSE_TOP_M - BODY_TOP_M) / steps as f32;
-    for i in 0..steps {
-        let s = i as f32 / (steps - 1) as f32;
-        let apothem = BODY_R - 0.04 + (0.20 - (BODY_R - 0.04)) * s;
-        let y0 = BODY_TOP_M + i as f32 * h;
-        p.drum(apothem, y0, y0 + h, if i == 2 { pal.blue } else { pal.white });
-    }
-    p.drum(0.16, NOSE_TOP_M, NOSE_TOP_M + 0.1, pal.dark);
-    let tip = 4.5 - 0.07;
-    p.cuboid(Vec3::Y * ((NOSE_TOP_M + 0.1 + tip) * 0.5), Vec3::new(0.015, (tip - NOSE_TOP_M - 0.1) * 0.5, 0.015), Quat::IDENTITY, pal.light);
-    p.cuboid(Vec3::Y * (tip + 0.035), Vec3::splat(0.035), Quat::IDENTITY, if lit { pal.glow } else { pal.dark });
-
-    // Porthole over the front bay, ladder beside it.
-    p.cuboid(Vec3::new(0.0, 1.9, BODY_R + 0.01), Vec3::new(0.25, 0.25, 0.03), Quat::IDENTITY, pal.light);
-    p.cuboid(Vec3::new(0.0, 1.9, BODY_R + 0.04), Vec3::new(0.18, 0.18, 0.025), Quat::IDENTITY, pal.glass);
-    let ladder = Quat::IDENTITY;
-    for side in [-0.09, 0.09] {
-        p.cuboid(ladder * Vec3::new(side + 0.42, 1.35, BODY_R + 0.04), Vec3::new(0.012, 0.5, 0.012), ladder, pal.stripe);
-    }
-    for k in 0..6 {
-        p.cuboid(ladder * Vec3::new(0.42, 0.95 + k as f32 * 0.16, BODY_R + 0.04), Vec3::new(0.09, 0.01, 0.01), ladder, pal.stripe);
-    }
-
-    // Service panels, vents and status lights on the four sides of the enlarged hull.
-    for k in 0..4 {
-        let turn = Quat::from_rotation_y(k as f32 * PI * 0.5);
-        let at = |v: Vec3| turn * v;
-        for side in [-1.0, 1.0] {
-            let x = side * 0.42;
-            p.cuboid(at(Vec3::new(x, 2.22, BODY_R + 0.025)), Vec3::new(0.10, 0.18, 0.025), turn, pal.dark);
-            for row in 0..3 {
-                p.cuboid(at(Vec3::new(x, 2.12 + row as f32 * 0.10, BODY_R + 0.055)), Vec3::new(0.07, 0.015, 0.015), turn, pal.light);
-            }
-            p.cuboid(at(Vec3::new(x, 1.48, BODY_R + 0.035)), Vec3::new(0.06, 0.06, 0.03), turn, pal.glow);
-        }
-        if k != 0 {
-            p.cuboid(at(Vec3::new(0.0, 1.88, BODY_R + 0.02)), Vec3::new(0.20, 0.23, 0.025), turn, pal.dark);
-            p.cuboid(at(Vec3::new(0.0, 1.88, BODY_R + 0.05)), Vec3::new(0.13, 0.15, 0.02), turn, pal.glass);
-        }
-    }
-
-    // Landing legs on the diagonals.
-    for k in 0..4 {
-        let turn = Quat::from_rotation_y(PI * 0.25 + k as f32 * PI * 0.5);
-        let (joint, knee, foot) = (Vec3::new(0.0, 0.95, BODY_R - 0.05), Vec3::new(0.0, 0.35, BODY_R + 0.02), Vec3::new(0.0, 0.06, 1.0));
-        p.strut(joint, foot, 0.035, turn, pal.light);
-        p.strut(knee, foot, 0.025, turn, pal.dark);
-        p.cuboid(turn * joint, Vec3::splat(0.06), turn, pal.dark);
-        p.cuboid(turn * Vec3::new(0.0, 0.03, 1.0), Vec3::new(0.11, 0.03, 0.11), turn, pal.dark);
-    }
-
-    // Four receivers with fixed side walls and a lower-hinged flap that folds down and out.
-    let (w, y0, y1) = (BAY_HALF_W, BAY_Y0, BAY_Y1);
-    let half_h = (y1 - y0) * 0.5;
-    for k in 0..4 {
-        let turn = Quat::from_rotation_y(k as f32 * PI * 0.5);
-        let at = |v: Vec3| turn * v;
-        p.cuboid(at(Vec3::new(0.0, y0 + half_h, BODY_R - 0.025)), Vec3::new(w, half_h, 0.008), turn, pal.dark);
-        for side in [-1.0, 1.0] {
-            // Deep side cheeks make each intake a chute, not just a framed hole.
-            p.cuboid(
-                at(Vec3::new(side * (w - 0.025), y0 + half_h, BODY_R - 0.005)),
-                Vec3::new(0.035, half_h, 0.11),
-                turn,
-                pal.stripe,
-            );
-        }
-        p.cuboid(
-            at(Vec3::new(0.0, y1 + 0.01, BODY_R + 0.01)),
-            Vec3::new(w + 0.04, 0.02, 0.02),
-            turn,
-            pal.stripe,
-        );
-        for (slot, material) in receiver_display_materials(rocket, k).into_iter().enumerate() {
-            let column = slot % BAY_DISPLAY_COLUMNS;
-            let row = slot / BAY_DISPLAY_COLUMNS;
-            let cell = Vec3::new(
-                (column as f32 - (BAY_DISPLAY_COLUMNS as f32 - 1.0) * 0.5) * 0.05,
-                y0 + 0.03 + row as f32 * 0.05,
-                BODY_R + 0.005,
-            );
-            p.cuboid(at(cell), Vec3::splat(0.022), turn, material);
-        }
-        if lit {
-            p.cuboid(at(Vec3::new(0.0, y1 - 0.03, BODY_R + 0.014)), Vec3::new(w - 0.03, 0.012, 0.004), turn, pal.glow);
-        }
-        let hinge = Vec3::new(0.0, y0, BODY_R + 0.035);
-        let swing = Quat::from_rotation_x(DOOR_OPEN_RAD * doors);
-        let door = hinge + swing * Vec3::new(0.0, half_h, 0.0);
-        p.cuboid(at(door), Vec3::new(w + 0.03, half_h + 0.015, 0.018), turn * swing, pal.light);
-        p.cuboid(at(hinge), Vec3::new(w + 0.045, 0.025, 0.028), turn, pal.dark);
-    }
-
-    // Exhaust: a glowing ring on the pad during the countdown, a long flame in flight.
     let flame = rocket.flame_m(t);
-    if flame > 0.0 {
+    if flame <= 0.0 {
+        return;
+    }
+    let up = x.rotation * Vec3::Y;
+    let mut p = Painter { x, lift: up * (altitude * x.scale), out, cells: BTreeMap::new(), model_scale: Vec3::ONE };
+    for (cx, radius) in ENGINES {
         if rocket.phase == RocketPhase::Countdown {
-            p.drum(0.30 + flame * 0.3, 0.0, 0.03 + flame * 0.15, pal.spark);
+            // A glowing splash on the pad under each nozzle.
+            p.column(cx, radius * (1.0 + flame * 0.3), 0.0, 0.03 + flame * 0.1, pal.spark);
         } else {
-            p.prism(Vec3::Y * (-flame * 0.5), Quat::IDENTITY, 0.22, flame * 0.5, 6, pal.spark);
-            p.prism(Vec3::Y * (-flame * 0.3), Quat::IDENTITY, 0.11, flame * 0.3, 3, pal.glow);
+            // Exhaust plume: a long cone-like prism with a shorter, hotter core.
+            let at = |len: f32| Vec3::new(cx, -len * 0.5, 0.0);
+            p.prism(at(flame), Quat::IDENTITY, radius * 0.8, flame * 0.5, 6, pal.spark);
+            p.prism(at(flame * 0.6), Quat::IDENTITY, radius * 0.4, flame * 0.3, 3, pal.glow);
         }
     }
     p.finish();
-}
-
-/// A compact voxel pile for each closable receiver; its fill level follows that compartment's load.
-fn receiver_display_materials(rocket: &Rocket, compartment: usize) -> Vec<MaterialId> {
-    let contents = &rocket.compartments[compartment];
-    let total: u64 = contents.values().map(|&count| count as u64).sum();
-    if total == 0 {
-        return Vec::new();
-    }
-    let capacity = (rocket.quota_kg / 4.0).max(1.0);
-    let visual_capacity = BAY_DISPLAY_COLUMNS * BAY_DISPLAY_ROWS;
-    let displayed = (rocket.compartment_mass_kg[compartment] / capacity * visual_capacity as f64)
-        .ceil()
-        .clamp(0.0, visual_capacity as f64) as usize;
-    let entries: Vec<(MaterialId, u64)> = contents
-        .iter()
-        .map(|(&material, &count)| (material, count as u64))
-        .collect();
-    let mut result = Vec::with_capacity(displayed);
-    for slot in 0..displayed {
-        let sample = (slot as u64 * total / displayed as u64).min(total - 1);
-        let mut cumulative = 0;
-        for &(material, count) in &entries {
-            cumulative += count;
-            if sample < cumulative {
-                result.push(material);
-                break;
-            }
-        }
-    }
-    result
 }

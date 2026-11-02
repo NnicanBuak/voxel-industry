@@ -94,11 +94,9 @@ impl RewardParcel {
 }
 
 /// Buildings offered on construction turns; each has four upgrade levels.
-pub const BUILDING_ORDER: [MachineKind; 6] = [
+pub const BUILDING_ORDER: [MachineKind; 4] = [
     MachineKind::Platform,
-    MachineKind::Conveyor,
     MachineKind::Container,
-    MachineKind::Elevator,
     MachineKind::Drill,
     MachineKind::Compressor,
 ];
@@ -407,6 +405,17 @@ mod tests {
 assert!(p.offers.iter().all(|r| !matches!(r, Reward::Building(_))));
 p.refresh_offers(2); assert_eq!(p.offers.len(), 3);
 assert!(p.offers.iter().all(|r| matches!(r, Reward::Building(_))));
+    }
+
+    #[test]
+    fn retired_transport_is_never_offered() {
+        let mut progress = CampaignProgress::default();
+        for quota in 1..100 {
+            progress.refresh_offers(quota);
+            assert!(progress.offers.iter().all(|reward| !matches!(reward,
+                Reward::Building(MachineKind::Conveyor | MachineKind::Elevator))));
+            if !progress.offers.is_empty() { progress.toggle_offer(0); progress.grant_selected(); }
+        }
     }
 
     #[test]

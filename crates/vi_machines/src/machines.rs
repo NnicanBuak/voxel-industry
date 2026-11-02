@@ -17,7 +17,7 @@ use crate::progression::{CampaignProgress, ProgressionConfig};
 mod rocket;
 mod belt;
 
-pub use rocket::{QuotaRequirement, RocketPhase, RocketStatus, FLIGHT_S, PAD_RADIUS_M, PLANET_PROJECTOR_LOCAL, ROCKET_HALF_M, ROCKET_HEIGHT_M};
+pub use rocket::{QuotaRequirement, RocketPhase, RocketStatus, DECK_HEIGHT_M, FLIGHT_S, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M, PAD_RADIUS_M, PLANET_PROJECTOR_LOCAL, ROCKET_HALF_M, ROCKET_HEIGHT_M};
 
 /// Edge of one belt or lift cell, metres: every belt is one such cell and an elevator is a
 /// column of them, in their own grid, independent of the planet's voxel grid.
@@ -39,6 +39,15 @@ const PLATFORM_GRID_M: f32 = 1.0;
 /// square inside it aims at the slot on top, metres.
 pub const PLATFORM_EDGE_M: f32 = 2.0;
 const PLATFORM_POST_M: f32 = 0.2;
+/// Offset of each leg's axis from the foundation centre along x and z, metres: the middle of
+/// the corner cell of the deck's one-metre grid.
+const PLATFORM_LEG_OFFSET_M: f32 = (PLATFORM_M - PLATFORM_GRID_M) * 0.5;
+/// Hydraulic sleeve under the deck: width and maximum length, metres.
+const PLATFORM_SLEEVE_M: f32 = 0.5;
+const PLATFORM_SLEEVE_LEN_M: f32 = 0.9;
+/// Footpad at the bottom of a leg: width and thickness, metres.
+const PLATFORM_PAD_M: f32 = 0.8;
+const PLATFORM_PAD_THICKNESS_M: f32 = 0.15;
 /// Scale of newly built ground-drill models relative to the source glTF.
 pub const DRILL_MODEL_SCALE: f32 = 0.5;
 const PREVIOUS_DRILL_MODEL_SCALE: f32 = 1.0 / 1.5;
@@ -239,11 +248,21 @@ pub struct DrillModelPose {
     pub scale: f32,
 }
 
+/// Which part of the launch site a model placement is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SiteModelPose {
+    /// The launch pad's deck, standing on the pad foundation.
+    Pad,
+    /// The cargo rocket; `altitude_m` is its height over the pad, `None` while out of sight.
+    Rocket { altitude_m: Option<f32> },
+}
+
 /// A machine placement with optional animated rig state.
 #[derive(Clone, Copy, Debug)]
 pub struct MachineModelPlacement {
     pub placement: Placement,
     pub drill: Option<DrillModelPose>,
+    pub site: Option<SiteModelPose>,
 }
 
 /// A straight row of buildings dragged out from one block.
@@ -461,10 +480,6 @@ struct Palette {
     glow: MaterialId,
     hull: MaterialId,
     spark: MaterialId,
-    stripe: MaterialId,
-    white: MaterialId,
-    blue: MaterialId,
-    glass: MaterialId,
 }
 
 impl Palette {
@@ -953,6 +968,12 @@ pub struct MachineBudget {
     pub max_ms: f32,
 }
 
+/// Whether a machine's hull is written into the world as voxels. Modelled bodies and the
+/// launch site (rocket and pad) keep ownership of their cells but collide through boxes.
+fn voxel_hull(kind: MachineKind, fixed: bool) -> bool {
+    !(matches!(kind, MachineKind::Drill | MachineKind::Compressor | MachineKind::Rocket) || (kind == MachineKind::Platform && fixed))
+}
+
 /// Elevator shaft height in whole blocks.
 fn elevator_blocks(length_m: f32) -> i32 {
     ((length_m / BLOCK_M).round() as i32).max(ELEVATOR_MIN_BLOCKS)
@@ -997,10 +1018,6 @@ impl MachineSystem {
                 glow: materials.require("glow")?,
                 hull: materials.require("machine_hull")?,
                 spark: materials.require("spark")?,
-                stripe: materials.require("rail")?,
-                white: materials.require("rocket_white")?,
-                blue: materials.require("rocket_blue")?,
-                glass: materials.require("player_visor")?,
             },
             rates: Rates {
                 voxel_m: voxel_size_m,
@@ -1115,6 +1132,7 @@ impl MachineSystem {
             if let State::Platform { supports } = &m.state {
                 self.add_platform_supports(world, &m.placement, *supports, &mut layout);
             }
+            if m.fixed { self.add_pad_cells(&m.placement, &mut layout); }
             Machine {
                 id: m.id,
                 placement: m.placement,
@@ -1149,7 +1167,7 @@ impl MachineSystem {
         self.occupied = Arc::new(occupied);
         // Old saves stored voxel collision geometry for these models. Keep ownership for
         // placement and interaction while removing the obsolete world geometry.
-        for machine in self.machines.iter().filter(|m| matches!(m.placement.kind, MachineKind::Drill | MachineKind::Compressor)) {
+        for machine in self.machines.iter().filter(|m| !voxel_hull(m.placement.kind, m.fixed)) {
             if machine.placement.kind == MachineKind::Drill {
                 let height = if machine.legacy_drill { LEGACY_BLOCK_M } else { drill_size(machine.drill_scale).y };
                 let center = Xform::new(&machine.placement, self.rates.voxel_m).to_world(Vec3::Y * (height * 0.5));
@@ -1222,14 +1240,20 @@ impl MachineSystem {
         })
     }
 
-    /// All machine placements for lookup in the shared model registry.
-    pub fn model_placements(&self) -> impl Iterator<Item = MachineModelPlacement> + '_ {
-        self.machines.iter().map(|m| MachineModelPlacement {
+    /// All machine placements for lookup in the shared model registry. `alpha` (0..1) is the
+    /// fraction of the current tick elapsed, so a flying rocket glides between ticks.
+    pub fn model_placements(&self, alpha: f32) -> impl Iterator<Item = MachineModelPlacement> + '_ {
+        self.machines.iter().map(move |m| MachineModelPlacement {
             placement: m.placement,
             drill: match &m.state {
                 State::Drill { front, .. } => Some(DrillModelPose {
                     legacy: m.legacy_drill, depth_m: *front as f32 * self.rates.voxel_m, scale: m.drill_scale,
                 }),
+                _ => None,
+            },
+            site: match &m.state {
+                State::Rocket(rocket) => Some(SiteModelPose::Rocket { altitude_m: rocket.altitude_at(self.tick, alpha) }),
+                State::Platform { .. } if m.fixed => Some(SiteModelPose::Pad),
                 _ => None,
             },
         })
@@ -1243,15 +1267,22 @@ impl MachineSystem {
         })
     }
 
-    /// Modelled machine bodies use oriented colliders, independent of terrain voxels.
+    /// Modelled machine bodies use oriented box colliders, independent of terrain voxels. The
+    /// launch site is a set of boxes fitted to its models; the rocket's leave with it.
     pub fn model_colliders(&self) -> impl Iterator<Item = Obb> + '_ {
-        self.machines.iter().filter(|m| matches!(m.placement.kind, MachineKind::Drill | MachineKind::Compressor)).map(|m| {
-            let size = if m.placement.kind == MachineKind::Compressor {
-                m.placement.kind.size_m(m.placement.length_m)
-            } else if m.legacy_drill { Vec3::splat(LEGACY_BLOCK_M) } else { drill_size(m.drill_scale) };
-            Xform::new(&m.placement, self.rates.voxel_m).obb(
-                Vec3::new(-size.x * 0.5, 0.0, -size.z * 0.5),
-                Vec3::new(size.x * 0.5, size.y, size.z * 0.5))
+        self.machines.iter().flat_map(|m| -> Vec<Obb> {
+            let x = Xform::new(&m.placement, self.rates.voxel_m);
+            match m.placement.kind {
+                MachineKind::Drill | MachineKind::Compressor => {
+                    let size = if m.placement.kind == MachineKind::Compressor {
+                        m.placement.kind.size_m(m.placement.length_m)
+                    } else if m.legacy_drill { Vec3::splat(LEGACY_BLOCK_M) } else { drill_size(m.drill_scale) };
+                    vec![x.obb(Vec3::new(-size.x * 0.5, 0.0, -size.z * 0.5), Vec3::new(size.x * 0.5, size.y, size.z * 0.5))]
+                }
+                MachineKind::Rocket if !matches!(&m.state, State::Rocket(r) if r.phase == RocketPhase::Flight) => rocket::rocket_colliders(x),
+                MachineKind::Platform if m.fixed => rocket::pad_colliders(x),
+                _ => Vec::new(),
+            }
         })
     }
 
@@ -1409,7 +1440,7 @@ impl MachineSystem {
 
     fn hull_cells(&self, p: &Placement) -> Vec<IVec3> {
         if p.kind == MachineKind::Rocket {
-            return rocket::hull_cells(Xform::new(p, self.rates.voxel_m), &self.palette);
+            return rocket::hull_cells(Xform::new(p, self.rates.voxel_m));
         }
         let (mut lo, mut hi) = Self::column(p);
         if p.kind == MachineKind::Conveyor {
@@ -1440,7 +1471,7 @@ impl MachineSystem {
             obb_cells(&x.obb(Vec3::new(-size.x * 0.5, 0.0, -size.z * 0.5), Vec3::new(size.x * 0.5, size.y, size.z * 0.5)))
         } else { self.hull_cells(p) };
         let hull: HashSet<IVec3> = hull_cells.iter().copied().collect();
-        let mut visuals: Vec<Visual> = Self::parts(p.kind, blocks)
+        let visuals: Vec<Visual> = Self::parts(p.kind, blocks)
             .into_iter()
             .map(|part| Visual {
                 obb: x.obb(part.min, part.max),
@@ -1448,9 +1479,6 @@ impl MachineSystem {
                 block: if part.grid { (if p.kind == MachineKind::Platform { PLATFORM_GRID_M } else { BLOCK_M }) * x.scale } else { 0.0 },
             })
             .collect();
-        if p.kind == MachineKind::Rocket {
-            rocket::pad_markings(x, &self.palette, &mut visuals);
-        }
         let v = self.rates.voxel_m;
         let (h, b) = (BLOCK_M * 0.5, BLOCK_M);
         // Output layer through the front face of the block at `base` (local metres): resting on
@@ -1653,7 +1681,7 @@ impl MachineSystem {
     /// Find solid natural rock or a lower foundation beneath each corner.
     fn platform_supports(&self, world: &World, p: &Placement) -> Result<[f32; 4], PlaceError> {
         let x = Xform::new(p, self.rates.voxel_m);
-        let corner = (PLATFORM_M - 3.0 * PLATFORM_POST_M) * 0.5;
+        let corner = PLATFORM_LEG_OFFSET_M;
         let mut lengths = [0.0; 4];
         for (i, (sx, sz)) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].into_iter().enumerate() {
             let origin = x.to_world(Vec3::new(sx * corner, 0.0, sz * corner));
@@ -1690,25 +1718,56 @@ impl MachineSystem {
         Ok(lengths)
     }
 
+    /// The launch pad owns the cells of the models' box colliders as well as its slab, so
+    /// nothing is built into its towers and tools find the pad there.
+    fn add_pad_cells(&self, p: &Placement, layout: &mut Layout) {
+        let mut cells: HashSet<IVec3> = layout.hull.iter().copied().collect();
+        for obb in rocket::pad_colliders(Xform::new(p, self.rates.voxel_m)) {
+            for cell in obb_cells(&obb) {
+                if cells.insert(cell) { layout.hull.push(cell); }
+            }
+        }
+    }
+
     /// Support lengths are saved in the platform state. Slice long,
     /// tilted posts to avoid rasterizing a large mostly-empty axis-aligned box.
     fn add_platform_supports(&self, world: &World, p: &Placement, lengths: [f32; 4], layout: &mut Layout) {
         let x = Xform::new(p, self.rates.voxel_m);
-        let corner = (PLATFORM_M - 3.0 * PLATFORM_POST_M) * 0.5;
+        let corner = PLATFORM_LEG_OFFSET_M;
         let half = PLATFORM_POST_M * 0.5;
         let mut cells: HashSet<IVec3> = layout.hull.iter().copied().collect();
         for (i, (sx, sz)) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].into_iter().enumerate() {
             let depth = lengths[i];
             let (cx, cz) = (sx * corner, sz * corner);
-            // A small housing remains visible even when the deck touches the ground.
+            let sleeve_half = PLATFORM_SLEEVE_M * 0.5;
+            // The hydraulic sleeve stays visible even when the deck touches the ground.
+            let sleeve = depth.min(PLATFORM_SLEEVE_LEN_M).max(0.12);
             layout.visuals.push(Visual {
-                obb: x.obb(Vec3::new(cx - half, -0.08, cz - half), Vec3::new(cx + half, 0.12, cz + half)),
+                obb: x.obb(Vec3::new(cx - sleeve_half, -sleeve, cz - sleeve_half), Vec3::new(cx + sleeve_half, 0.0, cz + sleeve_half)),
+                material: self.palette.dark, block: 0.0,
+            });
+            // Mounting collar where the cylinder meets the deck.
+            let collar = sleeve_half + 0.06;
+            layout.visuals.push(Visual {
+                obb: x.obb(Vec3::new(cx - collar, -0.12, cz - collar), Vec3::new(cx + collar, 0.0, cz + collar)),
                 material: self.palette.frame, block: 0.0,
             });
             if depth <= 0.0 { continue; }
             let lo = Vec3::new(cx - half, -depth, cz - half);
             let hi = Vec3::new(cx + half, 0.0, cz + half);
-            layout.visuals.push(Visual { obb: x.obb(lo, hi), material: self.palette.frame, block: 0.0 });
+            // The piston rod pushed out of the sleeve; the sleeve hides its upper part.
+            layout.visuals.push(Visual { obb: x.obb(lo, hi), material: self.palette.light, block: 0.0 });
+            // Footpad, widest at the rock with a stepped shoulder under the rod.
+            let pad = PLATFORM_PAD_M * 0.5;
+            let shoulder = pad * 0.55;
+            layout.visuals.push(Visual {
+                obb: x.obb(Vec3::new(cx - pad, -depth, cz - pad), Vec3::new(cx + pad, -depth + PLATFORM_PAD_THICKNESS_M, cz + pad)),
+                material: self.palette.frame, block: 0.0,
+            });
+            layout.visuals.push(Visual {
+                obb: x.obb(Vec3::new(cx - shoulder, -depth + PLATFORM_PAD_THICKNESS_M, cz - shoulder), Vec3::new(cx + shoulder, -depth + PLATFORM_PAD_THICKNESS_M + 0.12, cz + shoulder)),
+                material: self.palette.dark, block: 0.0,
+            });
             let slices = (depth / 2.0).ceil().max(1.0) as usize;
             for slice in 0..slices {
                 let y0 = -depth + depth * slice as f32 / slices as f32;
@@ -1735,6 +1794,8 @@ impl MachineSystem {
             let Ok(lengths) = self.platform_supports(world, &placement) else { continue };
             let mut layout = self.layout(&placement);
             self.add_platform_supports(world, &placement, lengths, &mut layout);
+            let fixed = self.machines[index].fixed;
+            if fixed { self.add_pad_cells(&placement, &mut layout); }
             let new_cells: HashSet<_> = layout.hull.iter().copied()
                 .filter(|cell| self.occupied.get(cell).is_none_or(|owner| *owner == id))
                 .collect();
@@ -1757,7 +1818,7 @@ impl MachineSystem {
             let mut bricks = HashSet::new();
             for cell in new_cells {
                 if self.occupied.get(&cell).is_none() {
-                    world.set(cell, self.palette.hull);
+                    if voxel_hull(MachineKind::Platform, fixed) { world.set(cell, self.palette.hull); }
                     Arc::make_mut(&mut self.occupied).insert(cell, id);
                 }
                 if self.occupied.get(&cell) == Some(&id) {
@@ -1986,6 +2047,7 @@ impl MachineSystem {
         let supports = if placement.kind == MachineKind::Platform {
             let supports = self.platform_supports(world, &placement)?;
             self.add_platform_supports(world, &placement, supports, &mut layout);
+            if fixed { self.add_pad_cells(&placement, &mut layout); }
             Some(supports)
         } else { None };
         self.place_layout(world, placement, fixed, layout, supports)
@@ -2006,8 +2068,8 @@ impl MachineSystem {
             if self.occupied.contains_key(&c) {
                 continue;
             }
-            // Modelled bodies retain ownership without writing voxel collision geometry.
-            world.set(c, if matches!(placement.kind, MachineKind::Drill | MachineKind::Compressor) { AIR } else { self.palette.hull });
+            // Modelled bodies and the launch site keep ownership but write no voxel geometry.
+            world.set(c, if voxel_hull(placement.kind, fixed) { self.palette.hull } else { AIR });
             Arc::make_mut(&mut self.occupied).insert(c, id);
             bricks.insert(Occupancy::address(c).0);
         }
@@ -2277,7 +2339,7 @@ impl MachineSystem {
                         let p = origin + IVec3::new(x, y, z);
                         if self.occupied.get(&p) == Some(&id) {
                             Arc::make_mut(&mut self.occupied).remove(&p);
-                            if !matches!(machine.placement.kind, MachineKind::Drill | MachineKind::Compressor) || world.get(p) == self.palette.hull {
+                            if voxel_hull(machine.placement.kind, machine.fixed) || world.get(p) == self.palette.hull {
                                 world.set(p, AIR);
                             }
                         }
@@ -2582,7 +2644,9 @@ impl MachineSystem {
         let h = BLOCK_M * 0.5;
         let travel = ((self.tick as f32 + alpha) * BELT_SPEED / TICK_HZ).rem_euclid(BLOCK_M * 0.5);
         for m in &self.machines {
-            if !drill_models || !matches!(m.placement.kind, MachineKind::Drill | MachineKind::Conveyor | MachineKind::Elevator | MachineKind::Compressor) {
+            // The launch pad's deck is a polygon model; its foundation only gives it a hull.
+            let modelled_pad = m.fixed && m.placement.kind == MachineKind::Platform;
+            if !modelled_pad && (!drill_models || !matches!(m.placement.kind, MachineKind::Drill | MachineKind::Conveyor | MachineKind::Elevator | MachineKind::Compressor)) {
                 out.extend(m.visuals.iter().copied());
             }
             let x = Xform::new(&m.placement, self.rates.voxel_m);
@@ -3051,7 +3115,6 @@ impl MachineSystem {
             })
             .collect();
         let mut deliveries: Vec<(usize, MaterialId)> = Vec::new();
-        let hull_material = self.palette.hull;
         let mut earned = 0.0;
         let quota_requirements = self.current_quota_requirements();
         let mut quota_returned = false;
@@ -3282,7 +3345,6 @@ impl MachineSystem {
                         world,
                         tick,
                         rates.voxel_m,
-                        hull_material,
                         machine.placement.origin,
                         &quota_requirements,
                         &self.compressed_for,

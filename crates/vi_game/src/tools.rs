@@ -104,7 +104,7 @@ pub enum Tool {
 impl Tool {
     /// Every selectable tool: [`Self::TOOLS`] then [`Self::BUILDINGS`]; tests sweep it.
     #[cfg(test)]
-    pub const HOTBAR: [Tool; 9] = [
+    pub const HOTBAR: [Tool; 7] = [
         Tool::Hammer,
         Tool::HandDrill,
         Tool::Shovel,
@@ -112,8 +112,6 @@ impl Tool {
         Tool::Dynamite,
         Tool::Build(MachineKind::Platform),
         Tool::Build(MachineKind::Drill),
-        Tool::Build(MachineKind::Conveyor),
-        Tool::Build(MachineKind::Elevator),
     ];
 
     pub fn label(self) -> &'static str {
@@ -455,7 +453,7 @@ impl Toolbelt {
 
     pub fn tool_bar(&self) -> Vec<Tool> {
         if self.build_menu {
-            MachineKind::ALL.into_iter().filter(|&kind| kind != MachineKind::Rocket && self.campaign.unlocked(kind)).map(Tool::Build).collect()
+            MachineKind::ALL.into_iter().filter(|&kind| vi_machines::BUILDING_ORDER.contains(&kind) && self.campaign.unlocked(kind)).map(Tool::Build).collect()
         } else {
             self.hand_tools()
         }
@@ -1650,6 +1648,21 @@ mod tests {
         let cfg = vi_machines::ProgressionConfig::load_default().unwrap();
         tools.sync_campaign(campaign, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
         tools
+    }
+
+    #[test]
+    fn retired_transport_is_not_selectable_even_if_previously_unlocked() {
+        let mut tools = full_kit();
+        tools.build_menu = true;
+        let bar = tools.tool_bar();
+        for kind in [MachineKind::Conveyor, MachineKind::Elevator] {
+            assert!(!bar.contains(&Tool::Build(kind)));
+            tools.select(Tool::Build(kind));
+            assert_ne!(tools.tool, Tool::Build(kind));
+        }
+        for kind in [MachineKind::Platform, MachineKind::Drill, MachineKind::Container, MachineKind::Compressor] {
+            assert!(bar.contains(&Tool::Build(kind)));
+        }
     }
 
     #[test]

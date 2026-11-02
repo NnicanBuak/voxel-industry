@@ -531,7 +531,7 @@ impl Game {
         if let Some(scene) = &self.cataclysm { return scene.models(); }
         let mut models: Vec<_> = self.imported_models.iter().cloned().map(|mut m| { m.time += self.time; m }).collect();
         models.extend(self.transport_models.instances(self.machines.transport_placements()));
-        models.extend(self.machine_models.instances(self.machines.model_placements(), self.time));
+        models.extend(self.machine_models.instances(self.machines.model_placements(self.tick_alpha()), self.time));
         models
     }
 

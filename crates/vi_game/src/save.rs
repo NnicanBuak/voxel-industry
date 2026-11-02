@@ -214,7 +214,7 @@ impl From<&CampaignProgress> for CampaignSave {
 
 impl From<CampaignSave> for CampaignProgress {
     fn from(c: CampaignSave) -> Self {
-        Self {
+        let mut progress = Self {
             shovel: c.shovel,
             hammer: c.hammer,
             vacuum: c.vacuum,
@@ -229,8 +229,31 @@ impl From<CampaignSave> for CampaignProgress {
             parcels: c.parcels.clone(),
             building_levels: c.building_levels.clone(),
             ..CampaignProgress::default()
+        };
+        // Keep surviving selections attached to their original offers when old saves contain
+        // retired transport upgrades. Preserve the saved buildings and their levels.
+        let old_offers = std::mem::take(&mut progress.offers);
+        let mut selected = Vec::new();
+        for (index, reward) in old_offers.iter().copied().enumerate() {
+            if retired_reward(reward) { continue; }
+            if progress.selected_offers.contains(&index) { selected.push(progress.offers.len()); }
+            progress.offers.push(reward);
         }
+        progress.selected_offers = selected;
+        let retired_parcels: Vec<_> = progress.parcels.iter()
+            .filter(|parcel| retired_reward(parcel.reward))
+            .map(|parcel| parcel.id)
+            .collect();
+        for id in retired_parcels { progress.collect_parcel(id); }
+        if !old_offers.is_empty() && progress.offers.is_empty() {
+            progress.refresh_offers(progress.quota);
+        }
+        progress
     }
+}
+
+fn retired_reward(reward: Reward) -> bool {
+    matches!(reward, Reward::Building(MachineKind::Conveyor | MachineKind::Elevator))
 }
 
 /// Everything a save restores.
@@ -513,7 +536,12 @@ impl Game {
         self.tools.adjust = tools.adjust;
         self.tools.elevator_height_m = tools.elevator_height_m;
         self.tools.build_menu = tools.build_menu;
-        self.tools.select(tools.tool.into());
+        let saved_tool = tools.tool.into();
+        if matches!(saved_tool, Tool::Build(MachineKind::Conveyor | MachineKind::Elevator)) {
+            self.tools.select(Tool::Empty);
+        } else {
+            self.tools.select(saved_tool);
+        }
         if let Some(selected) = tools.selected {
             for _ in 0..self.tools.backpack.len() {
                 if self.tools.selected_material() == Some(selected) {
@@ -630,6 +658,32 @@ mod tests {
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
         game.install_launch_site();
         game
+    }
+
+    #[test]
+    fn retired_transport_offers_are_removed_without_changing_other_selections() {
+        let mut campaign = CampaignProgress::default();
+        campaign.offers = vec![Reward::Building(MachineKind::Conveyor), Reward::Jetpack, Reward::Building(MachineKind::Elevator)];
+        campaign.selected_offers = vec![1];
+        campaign.grant(Reward::Building(MachineKind::Elevator));
+        campaign.parcels = vec![
+            RewardParcel { id: 1, reward: Reward::Building(MachineKind::Elevator), level: Some(3), delivered_tick: 2 },
+            RewardParcel { id: 2, reward: Reward::Jetpack, level: Some(1), delivered_tick: 2 },
+        ];
+        let restored: CampaignProgress = CampaignSave::from(&campaign).into();
+        assert_eq!(restored.offers, vec![Reward::Jetpack]);
+        assert_eq!(restored.selected_offers, vec![0]);
+        assert!(restored.unlocked(MachineKind::Elevator));
+        assert_eq!(restored.building_level(MachineKind::Elevator), 3);
+        assert_eq!(restored.parcels.len(), 1);
+        assert_eq!(restored.parcels[0].reward, Reward::Jetpack);
+
+        campaign.offers = vec![Reward::Building(MachineKind::Conveyor)];
+        campaign.selected_offers = vec![0];
+        let restored: CampaignProgress = CampaignSave::from(&campaign).into();
+        assert!(!restored.offers.is_empty());
+        assert!(restored.selected_offers.is_empty());
+        assert!(restored.offers.iter().all(|&reward| !retired_reward(reward)));
     }
 
     #[test]

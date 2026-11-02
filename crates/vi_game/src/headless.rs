@@ -443,6 +443,13 @@ fn camera_for(game: &Game, view: View) -> Camera {
 fn camera_with(game: &Game, view: View, yaw_deg: f32, height_m: f32, tilt: f32) -> Camera {
     if game.cataclysm.is_some() { return game.camera(); }
     let frame = game.spawn.frame;
+    if let Ok(v) = std::env::var("VI_CAM") {
+        let p: Vec<f32> = v.split(',').map(|s| s.trim().parse().unwrap()).collect();
+        let m = vi_core::units::WORLD_VOXEL_SIZE_M;
+        let at = |n: f32, u: f32, e: f32| game.spawn.feet + (frame.north * n + frame.up * u + frame.east * e) / m;
+        let pos = at(p[0], p[1], p[2]);
+        return Camera { position: pos, forward: (at(p[3], p[4], p[5]) - pos).normalize(), up: frame.up, fov_y: p.get(6).copied().unwrap_or(60.0).to_radians() };
+    }
     let center = game.world.center();
     match view {
         View::Surface => game.camera(),
