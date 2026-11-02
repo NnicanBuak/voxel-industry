@@ -45,6 +45,7 @@ enum DebugView {
     #[default]
     Normal,
     ActiveChunks,
+    SurfaceGrid,
     Wireframe,
     RayTraversal,
 }
@@ -53,7 +54,8 @@ impl DebugView {
     fn next(self) -> Self {
         match self {
             Self::Normal => Self::ActiveChunks,
-            Self::ActiveChunks => Self::Wireframe,
+            Self::ActiveChunks => Self::SurfaceGrid,
+            Self::SurfaceGrid => Self::Wireframe,
             Self::Wireframe => Self::RayTraversal,
             Self::RayTraversal => Self::Normal,
         }
@@ -625,6 +627,7 @@ impl App {
                 self.game.tools.message = Some(match self.debug_view {
                     DebugView::Normal => "Debug view: normal",
                     DebugView::ActiveChunks => "Debug view: active chunks",
+                    DebugView::SurfaceGrid => "Поверхность вокселей: синяя сетка",
                     DebugView::Wireframe => "Debug view: wireframe (transparent faces)",
                     DebugView::RayTraversal => "Debug view: ray traversal cost",
                 }.into());
@@ -921,6 +924,7 @@ impl App {
                 frame_cpu.gpu_upload_prep_ms = elapsed_ms(lap);
             }
             renderer.wireframe = self.debug_view == DebugView::Wireframe;
+            renderer.surface_grid = self.debug_view == DebugView::SurfaceGrid;
             if self.debug_view == DebugView::ActiveChunks {
                 renderer.set_flagged_chunks(
                     &gfx.gpu.queue,

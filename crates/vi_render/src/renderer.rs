@@ -888,6 +888,8 @@ pub struct VoxelRenderer {
     wire_pipelines: Option<WireframePipelines>,
     /// Triangle diagnostic, independent of normal render and lighting settings.
     pub wireframe: bool,
+    /// Blue grid on the visible voxel faces, independent of triangle wireframe.
+    pub surface_grid: bool,
     object_pipeline: wgpu::RenderPipeline,
     object_inside_pipeline: wgpu::RenderPipeline,
     marker_visible_pipeline: wgpu::RenderPipeline,
@@ -1473,6 +1475,7 @@ impl VoxelRenderer {
             fill_layout,
             wire_pipelines: None,
             wireframe: false,
+            surface_grid: false,
             object_pipeline,
             object_inside_pipeline,
             marker_visible_pipeline,
@@ -2542,6 +2545,7 @@ impl VoxelRenderer {
             self.world_revision = self.world_revision.wrapping_add(1);
         }
         let debug_flags = scene.show_flagged_chunks as u32
+            | if self.surface_grid { 32 } else { 0 }
             | (self.ray_cost as u32) << 1
             | if self.wireframe { WIREFRAME_FLAG } else { 0 }
             | if accumulate { ACCUMULATE_FLAG } else { 0 };
@@ -3699,6 +3703,61 @@ mod tests {
             assert!(image.chunks_exact(4).any(|p| p[0] > p[2].saturating_add(30) && p[0] > p[1].saturating_add(10)), "ghost should be orange: {kind:?}");
             assert!(images.iter().all(|previous| previous != &image), "ghost should differ: {kind:?}");
             images.push(image);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; validates blue voxel grid and mode transitions"]
+    fn surface_grid_overlays_voxel_faces_and_switches_off() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(32);
+        let ground = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 4.0)).floor().as_ivec3();
+        let material = world.materials().require("regolith").unwrap();
+        for x in -8..=8 {
+            for z in -8..=8 { world.set(ground + IVec3::new(x, 0, z), material); }
+        }
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("surface grid regression"),
+            size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, texture.format(), &world);
+        renderer.progressive = 1;
+        renderer.fog_density = 0.0;
+        renderer.wait_for_active_pipelines(&gpu.device);
+        let camera = Camera { position: ground.as_vec3() + Vec3::new(0.3, 12.0, 8.0),
+            forward: Vec3::new(0.0, -12.0, -8.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, highlight: None, preview: None,
+            show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
+        let draw = |renderer: &mut VoxelRenderer, world: &mut World| {
+            for _ in 0..4 {
+                renderer.sync(&gpu.device, &gpu.queue, world);
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (128, 128), &camera, &scene);
+                gpu.queue.submit([encoder.finish()]);
+                gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            }
+            crate::read_texture_rgba8(&gpu, &texture).unwrap()
+        };
+        let normal = draw(&mut renderer, &mut world);
+        let blue_pixels = |pixels: &[u8]| pixels.chunks_exact(4)
+            .filter(|p| p[2] > p[0].saturating_add(40) && p[2] > p[1].saturating_add(20)).count();
+        for radius in [0.0, 128.0] {
+            renderer.raster_near = radius;
+            renderer.surface_grid = true;
+            let grid = draw(&mut renderer, &mut world);
+            if let Ok(path) = std::env::var("VI_SURFACE_GRID_CAPTURE") {
+                image::save_buffer(path, &grid, 128, 128, image::ColorType::Rgba8).unwrap();
+            }
+            assert!(blue_pixels(&grid) > blue_pixels(&normal) + 100,
+                "missing blue voxel edges, raster radius {radius}: normal {}, grid {}", blue_pixels(&normal), blue_pixels(&grid));
+            renderer.surface_grid = false;
+            let restored = draw(&mut renderer, &mut world);
+            assert!(blue_pixels(&restored) < blue_pixels(&grid) - 100, "grid remains after disabling it");
         }
     }
 

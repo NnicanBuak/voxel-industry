@@ -58,6 +58,8 @@ fn ray_cost_color(hit: Hit) -> vec3f {
     return c * (0.04 + 0.9 * level * level);
 }
 
+const DEBUG_SURFACE_GRID: u32 = 32u;
+
 fn world_hit(pos: vec2f) -> Hit {
     return trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true, true);
 }
@@ -226,6 +228,20 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
         let outline = 1.0 - smoothstep(0.04, 0.09, edge);
         col = mix(col * 1.25 + vec3f(0.03), vec3f(1.0), outline * 0.8);
         emission = mix(emission * 1.25 + vec3f(0.03), vec3f(1.0), outline * 0.8);
+    }
+
+    // Follow the exposed voxel faces rather than the mesh's merged triangles. Fade out
+    // subpixel cells to keep distant terrain from becoming a solid blue patch.
+    if ((frame.dims.y & DEBUG_SURFACE_GRID) != 0u && hit.lod == 1) {
+        let uv = vec2f(p[(axis + 1) % 3], p[(axis + 2) % 3]);
+        let grid_uv = fract(uv);
+        let border = min(grid_uv, vec2f(1.0) - grid_uv);
+        let width = clamp(footprint, 0.015, 0.12);
+        let grid = (1.0 - smoothstep(width, width * 2.0, min(border.x, border.y)))
+            * (1.0 - smoothstep(0.2, 0.7, footprint));
+        let blue = vec3f(0.01, 0.08, 1.2);
+        col = mix(col, blue, grid);
+        emission = mix(emission, blue, grid);
     }
 
     out.hit = true;

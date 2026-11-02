@@ -869,13 +869,9 @@ impl Toolbelt {
         Some(BuildPlan { line, grid_aligned: aim.grid_aligned, snapped_to_building, lift_m, autolift, held: held.is_some(), in_air, path: None, note: None })
     }
 
-    /// Height that lifts a row onto the ground: against the averaged ground while building is on,
-    /// against the voxels otherwise (scripted ticks and tests that never turned building on).
+    /// Lift against local voxels: a regional average can cross cliffs and float above the ground.
     fn lift_for(&self, world: &World, machines: &MachineSystem, line: &LineSpec) -> f32 {
-        match &self.surface {
-            Some(surface) => machines.line_lift_flat(surface, line),
-            None => machines.line_lift_m(world, line),
-        }
+        machines.line_lift_m(world, line)
     }
 
     /// A foundation (or row) whose slot and heading are fixed: the cursor only picks its height, in
@@ -956,10 +952,7 @@ impl Toolbelt {
         let autolift = !start.fixed && !end_fixed;
         let mut lift_m = 0.0;
         if autolift && !path.is_empty() {
-            lift_m = match &self.surface {
-                Some(surface) => machines.path_lift_flat(surface, &path),
-                None => machines.path_lift_m(world, &path),
-            };
+            lift_m = machines.path_lift_m(world, &path);
             for cell in &mut path {
                 cell.origin += up * (lift_m / self.voxel_m);
             }
@@ -1101,8 +1094,7 @@ impl Toolbelt {
             self.message = Some(format!("Position set: move the cursor along the vertical to pick the height (up to {:.0} m), click to build. RMB cancels", PLATFORM_STAGE_MAX_RISE_M));
             return;
         }
-        // The hologram only knew the averaged ground; the build itself clears the real terrain.
-        let spec = if plan.autolift { machines.line_above_terrain(world, &spec) } else { spec };
+        // The plan already clears local voxels; place exactly the previewed collider.
         let (built, refused) = machines.place_line_exact(world, &spec);
         self.report_build(kind, built.len(), refused);
     }
@@ -1724,6 +1716,39 @@ mod tests {
     use vi_world::test_util::moon_world;
 
     use super::*;
+
+    #[test]
+    fn cached_regional_surface_does_not_change_autolift() {
+        let world = moon_world(96);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let (eye, _) = stand(&world);
+        let mut tools = Toolbelt::new();
+        tools.surface = machines.sample_build_surface(&world, eye, 250.0);
+        assert!(tools.surface.is_some());
+        let mut differs_from_average = false;
+        for offset in [-20.0, 0.0, 20.0] {
+            let line = LineSpec {
+                kind: MachineKind::Platform,
+                origin: eye + Vec3::Y * offset,
+                rotation: Quat::IDENTITY,
+                step: IVec3::ZERO,
+                count: 1,
+                height_m: 1.0,
+            };
+            let exact = machines.line_lift_m(&world, &line);
+            differs_from_average |= (machines.line_lift_flat(tools.surface().unwrap(), &line) - exact).abs() > 0.01;
+            assert_eq!(tools.lift_for(&world, &machines, &line), exact,
+                "a regional average must not move the collider away from local terrain");
+            if exact > 0.0 {
+                let mut raised = line;
+                raised.origin += Vec3::Y * (exact / tools.voxel_m);
+                assert_eq!(machines.line_lift_m(&world, &raised), 0.0, "lift must clear the ground");
+                raised.origin -= Vec3::Y * (vi_machines::AUTOLIFT_MARGIN_M * 2.0 / tools.voxel_m);
+                assert!(machines.line_lift_m(&world, &raised) > 0.0, "lift must stay close to the highest contact");
+            }
+        }
+        assert!(differs_from_average, "fixture must reproduce the regional averaging error");
+    }
 
     /// Eye a metre above the surface along +Y, and the down direction there.
     fn stand(world: &World) -> (Vec3, Vec3) {

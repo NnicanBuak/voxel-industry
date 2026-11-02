@@ -11,7 +11,7 @@ use vi_render::{Camera, GraphicsBackend, ObjectInstance, PreviewBox, PreviewKind
 use vi_sim::{GranularSim, SimBudget};
 use vi_world::{raycast, raycast_where, RayHit, World};
 
-use crate::build_pose::{glide, BuildVerdict, BUILD_REACH_M};
+use crate::build_pose::{BuildVerdict, BUILD_REACH_M};
 use crate::meteors::MeteorSystem;
 use crate::moon_step::{ship_fraction, step_body};
 use crate::player_model::{ModelPose, PlayerModel};
@@ -439,8 +439,6 @@ pub struct Game {
     /// Random meteor falls; advances with the simulation.
     pub meteors: MeteorSystem,
     weak_gravity_s: f32,
-    /// Autolift height the ghost currently shows (metres) and the time it was drawn (seconds).
-    ghost_lift: std::cell::Cell<(f32, f32)>,
     comet_direction: Vec3,
     pub background_tick_ms: f32,
     /// Simulation tick timings not yet consumed by the profiler; capped so an idle profiler
@@ -535,7 +533,6 @@ impl Game {
             flashlight: false, reward_reveal: Vec::new(), reward_reveal_started: std::time::Instant::now(),
             meteors: MeteorSystem::new(progression.meteors, METEOR_SEED),
             weak_gravity_s: 0.0,
-            ghost_lift: std::cell::Cell::new((0.0, 0.0)),
             comet_direction: Vec3::ZERO,
             background_tick_ms: 0.0,
             sim_timing_log: Vec::new(),
@@ -1211,18 +1208,8 @@ impl Game {
             });
         }
         let spec = plan.line;
-        let mut obb = self.machines.line_bounds(&spec);
-        // Autolift is exact for the build, but the ghost glides to a new height.
-        let shown_lift = if plan.autolift {
-            let (shown, at) = self.ghost_lift.get();
-            let shown = glide(shown, plan.lift_m, self.time - at);
-            self.ghost_lift.set((shown, self.time));
-            shown
-        } else {
-            self.ghost_lift.set((plan.lift_m, self.time));
-            plan.lift_m
-        };
-        obb.center -= spec.rotation * Vec3::Y * ((plan.lift_m - shown_lift) * vi_core::units::VOXELS_PER_METRE);
+        // Preview the exact collider that a click will place, including abrupt terrain changes.
+        let obb = self.machines.line_bounds(&spec);
         let verdict = if plan.in_air { BuildVerdict::Forbidden } else { self.build_verdict(&spec) };
         let placements = self.machines.line_placements(&spec);
         let rotation = if spec.kind == vi_machines::MachineKind::Platform { obb.rotation } else { placements.first().map_or(obb.rotation, |p| p.rotation) };
