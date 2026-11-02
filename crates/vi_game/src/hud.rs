@@ -1121,11 +1121,20 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
                 perf_card(ui, card_width, "Frame p99", if perf.valid { format!("{:.1}", perf.frame_ms.p99) } else { "…".into() }, "ms");
                 perf_card(ui, card_width, "TPS", format!("{:.0}", hud.tps), "");
             });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Frame time").heading().strong());
             if perf.valid {
-                ui.label(RichText::new(format!(
-                    "Frame time p50 {} · p95 {} · p99 {} · max {}",
-                    ms_label(perf.frame_ms.p50), ms_label(perf.frame_ms.p95), ms_label(perf.frame_ms.p99), ms_label(perf.frame_ms.max),
-                )).size(12.0));
+                egui::Grid::new("frame_times").num_columns(4).spacing([18.0, 4.0]).min_col_width(100.0).show(ui, |ui| {
+                    let frame = &perf.frame_ms;
+                    cpu_cell(ui, "Median (p50)", frame.p50);
+                    cpu_cell(ui, "p95", frame.p95);
+                    ui.end_row();
+                    cpu_cell(ui, "p99", frame.p99);
+                    cpu_cell(ui, "Max", frame.max);
+                    ui.end_row();
+                });
+            } else {
+                ui.label("Collecting…");
             }
             ui.add_space(8.0);
             ui.label(RichText::new("GPU timings").heading().strong());
@@ -1134,10 +1143,14 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
                 (true, Some(t)) => {
                     let world = t.world + t.cache;
                     let other = t.boxes + t.clipmaps + t.raster + t.mesh + t.gi + t.vortex + t.composite;
-                    let rows = [
-                        ("Voxel World", world), ("glTF Models", t.models), ("Voxel Particles", t.particles),
-                        ("Smoke Particles", t.smoke), ("Other GPU", other),
-                    ];
+                    // Profiling runs the surface search as its own pass, so the world splits into
+                    // finding the surface and lighting it; without that pass only the total is known.
+                    let mut rows = if t.surface > 0.0 {
+                        vec![("World: surface search", t.surface), ("World: lighting", (world - t.surface).max(0.0))]
+                    } else {
+                        vec![("Voxel World", world)]
+                    };
+                    rows.extend([("glTF Models", t.models), ("Voxel Particles", t.particles), ("Smoke Particles", t.smoke), ("Other GPU", other)]);
                     let scale = rows.iter().map(|r| r.1).fold(0.0_f32, f32::max);
                     for (name, ms) in rows {
                         gpu_row(ui, name, Some(ms), scale);
@@ -1147,7 +1160,7 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
                         ms_label(t.boxes), ms_label(t.clipmaps), ms_label(t.raster + t.mesh), ms_label(t.gi), ms_label(t.vortex), ms_label(t.composite),
                     )).size(12.0));
                     ui.label(RichText::new(format!(
-                        "Sum of passes {} (profiling splits the object pass, so it is slightly above the game cost)",
+                        "Sum of passes {} (profiling splits the object pass, so it is slightly above the game cost; the surface search pass is extra and not counted)",
                         ms_label(world + t.models + t.particles + t.smoke + other),
                     )).size(12.0));
                 }
@@ -1155,7 +1168,7 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
                     ui.label("Waiting for the first GPU measurement…");
                 }
                 (false, _) => {
-                    for name in ["Voxel World", "glTF Models", "Voxel Particles", "Smoke Particles", "Other GPU"] {
+                    for name in ["World: surface search", "World: lighting", "glTF Models", "Voxel Particles", "Smoke Particles", "Other GPU"] {
                         gpu_row(ui, name, None, 1.0);
                     }
                     ui.label(RichText::new("GPU timestamp queries are not supported by this adapter.").size(12.0));

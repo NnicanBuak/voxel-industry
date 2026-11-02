@@ -494,6 +494,9 @@ pub struct PassTimes {
     pub gi: f32,
     pub clipmaps: f32,
     pub world: f32,
+    /// Primary-ray surface search alone: the world pass with shadows and AO off (profiling only,
+    /// an extra pass that the game does not run). Lighting is `world - surface`.
+    pub surface: f32,
     pub objects: f32,
     pub composite: f32,
     pub vortex: f32,
@@ -519,6 +522,7 @@ impl PassTimes {
         Self {
             clipmaps: ms(SLOT_CLIPMAPS),
             world: ms(SLOT_WORLD),
+            surface: ms(SLOT_SURFACE),
             cache: ms(SLOT_CACHE),
             gi: ms(SLOT_GI),
             objects: ms(SLOT_BOXES) + ms(SLOT_PARTICLES),
@@ -622,7 +626,8 @@ const SLOT_PARTICLES: usize = 14;
 const SLOT_VORTEX: usize = 15;
 
 const SLOT_MODEL_SHADOWS: usize = 16;
-const TIMESTAMPS: u32 = 34;
+const SLOT_SURFACE: usize = 17;
+const TIMESTAMPS: u32 = 36;
 const TIMED_PASSES: u32 = TIMESTAMPS / 2;
 const TIMER_PAIR_BYTES: u64 = 2 * wgpu::QUERY_SIZE as u64;
 
@@ -2962,6 +2967,14 @@ impl VoxelRenderer {
             pass.set_pipeline(self.world_fill_pipeline.as_ref().expect("progressive fill pipeline prepared"));
             pass.draw(0..3, 0..1);
         } else {
+            if diag.is_some() && self.world_visible && !raster && !self.ray_cost && self.full_world_pipeline.is_some() {
+                // Profiling only: the same primary rays with cheap lighting, to split the world pass
+                // into surface search and lighting. The real pass below clears what this draws.
+                let mut pass = scene_pass(encoder, targets, diag, "world surface search (profiling)", true, SLOT_SURFACE as u32);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_pipeline(&self.world_pipeline);
+                pass.draw(0..3, 0..1);
+            }
             let mut pass = scene_pass(encoder, targets, timer, "world", true, SLOT_WORLD as u32);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_pipeline(&self.sky_pipeline);
