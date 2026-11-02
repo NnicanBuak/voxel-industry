@@ -113,6 +113,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     // clipmap hits have no voxels to show and are shaded entirely from the density field.
     var smooth_w = select(smoothstep(0.15, 0.65, footprint), 1.0, natural && hit.lod >= 16);
     if (natural) { smooth_w = max(smooth_w, NATURAL_SMOOTH_NORMAL); }
+    if (exact_voxels()) { smooth_w = 0.0; }
 
     if (smooth_w > 0.0) {
         var sn = vec3f(0.0);

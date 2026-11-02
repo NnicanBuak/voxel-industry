@@ -464,7 +464,7 @@ fn voxel_at(p: vec3i) -> u32 {
         return 0u;
     }
     let e = chunk_entry(p >> vec3u(5u));
-    if (e == PROCEDURAL_FLAG) { return procedural_material(vec3f(p) + 0.5); }
+    if (e == PROCEDURAL_FLAG) { return select(procedural_material(vec3f(p) + 0.5), 0u, exact_voxels()); }
     if ((e & UNIFORM_FLAG) != 0u) {
         return e & 0xFFu;
     }
@@ -661,6 +661,12 @@ fn safe_dir(rd: vec3f) -> vec3f {
 const EXACT_DETAIL_LIMIT: f32 = 0.5;
 const DETAIL_REQUEST_LIMIT: f32 = 2.0;
 
+// Benchmark mode: only resident voxels exist. Regions without GPU data are empty, and the far
+// field, clipmaps, detail requests and smoothed shading are off, so another tracer sees the same geometry.
+fn exact_voxels() -> bool {
+    return frame.lod_distances.y > 0.5;
+}
+
 // Angle covered by one pixel, radians.
 fn pixel_angle() -> f32 {
     return frame.cam_pos.w;
@@ -735,14 +741,27 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         carried = false;
         let cc = vox >> vec3u(5u);
         let e = chunk_entry(cc);
+        let exact = exact_voxels();
+        if (exact && e == PROCEDURAL_FLAG) {
+            // No data means empty; leave the whole unallocated macro cell at once when possible.
+            seeking_air = false;
+            let macro_cell = cc >> vec3u(3u);
+            let mn = i32(frame.dims.w);
+            if (grid[u32(macro_cell.x + macro_cell.y * mn + macro_cell.z * mn * mn)] == PROCEDURAL_FLAG) {
+                t = advance(ro, rd, inv, macro_cell * 256, 256, &vox, &axis);
+            } else {
+                t = advance(ro, rd, inv, cc * 32, 32, &vox, &axis);
+            }
+            continue;
+        }
         // A coarse proxy keeps one sample per chunk, so grates, thin decks and small rocks can
         // be missing and the ray crosses the region without a hit. Visibility of the crossing
         // itself requests the exact data; otherwise lost detail could never be loaded again.
-        if (primary && (e & (COARSE_FLAG | UNIFORM_FLAG)) == COARSE_FLAG && any(cc != requested_region)) {
+        if (!exact && primary && (e & (COARSE_FLAG | UNIFORM_FLAG)) == COARSE_FLAG && any(cc != requested_region)) {
             requested_region = cc;
             request_detail(vox, t + t_base);
         }
-        let resident_far = e != PROCEDURAL_FLAG && (t + t_base) * pixel_angle() > EXACT_DETAIL_LIMIT;
+        let resident_far = !exact && e != PROCEDURAL_FLAG && (t + t_base) * pixel_angle() > EXACT_DETAIL_LIMIT;
         if (e == PROCEDURAL_FLAG || resident_far) {
             // Skip a whole unallocated macro cell if it cannot intersect the moon.
             let macro_cell = cc >> vec3u(3u);
@@ -1037,6 +1056,7 @@ fn clip_occupancy(p: vec3f, reach: f32) -> f32 {
 // gradients that do not change by whole voxels while sand moves. Building hulls are not
 // part of the cache; their contact darkening comes from the per-voxel corner AO.
 fn wide_ao(p: vec3f, n: vec3f, footprint: f32) -> f32 {
+    if (exact_voxels()) { return 1.0; }
     let k = 4.0 * max(1.0, footprint);
     let occ = 0.45 * clip_occupancy(p + n * k, k)
         + 0.35 * clip_occupancy(p + n * (2.0 * k), 2.0 * k)

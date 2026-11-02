@@ -970,6 +970,9 @@ pub struct VoxelRenderer {
     pub shadows: ShadowMode,
     /// Debug view of primary ray classes and traversal cost instead of the shaded world.
     pub ray_cost: bool,
+    /// Benchmark mode: trace only resident voxels, without far field, clipmaps or smoothed
+    /// shading, so tracers that differ in LOD handling can be compared on the same geometry.
+    pub exact_voxels: bool,
     /// Full-resolution surfaces and independently accumulated sun visibility for Samples.
     /// The legacy sparse colour path remains only for diagnostic comparisons.
     pub samples_split_lighting: bool,
@@ -1515,6 +1518,7 @@ impl VoxelRenderer {
             progressive: 1,
             shadows: ShadowMode::Hard,
             ray_cost: false,
+            exact_voxels: false,
             samples_split_lighting: true,
             dust: true,
             fog_distance_m: moon_fog_distance_m(world.radius()),
@@ -2559,7 +2563,7 @@ impl VoxelRenderer {
                 internal.1 as f32 / size.1.max(1) as f32,
                 self.shadows.shader_value(),
             ],
-            lod_distances: [0.0, 0.0, 0.0, 2.0 * self.radius],
+            lod_distances: [0.0, self.exact_voxels as u8 as f32, 0.0, 2.0 * self.radius],
             terrain: self.terrain,
             dims: [
                 self.gpu_world.dims(),

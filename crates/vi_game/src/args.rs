@@ -101,15 +101,18 @@ pub struct Args {
     pub gi: Option<bool>,
     /// Render the ray cost debug view.
     pub ray_cost: bool,
+    /// Trace only resident voxels (no far field, clipmaps or smooth shading), for benchmarks.
+    pub exact_voxels: bool,
     /// Sun shadow quality override.
     pub shadows: Option<vi_render::ShadowMode>,
     /// Dust accompanying voxel flights.
     pub dust: Option<bool>,
+    pub model_shadows: Option<bool>,
     pub fog_density: Option<f32>,
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|cave|mass-destruction] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--exact-voxels] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1]";
 
 #[cfg(not(any(debug_assertions, test)))]
 const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal|dx12] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached] [--gi|--no-gi] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1]";
@@ -196,8 +199,10 @@ impl Args {
             progressive: None,
             gi: None,
             ray_cost: false,
+            exact_voxels: false,
             shadows: None,
             dust: None,
+            model_shadows: None,
             fog_density: None,
         };
         while let Some(arg) = it.next() {
@@ -293,6 +298,7 @@ impl Args {
                     args.progressive = Some(block);
                 }
                 "--ray-cost" => args.ray_cost = true,
+                "--exact-voxels" => args.exact_voxels = true,
                 "--shadows" => {
                     args.shadows = Some(match value()?.as_str() {
                         "hard" => vi_render::ShadowMode::Hard,
@@ -300,6 +306,8 @@ impl Args {
                         other => bail!("--shadows must be hard or off, not '{other}'"),
                     });
                 }
+                "--model-shadows" => args.model_shadows = Some(true),
+                "--no-model-shadows" => args.model_shadows = Some(false),
                 "--dust" => args.dust = Some(true),
                 "--no-dust" => args.dust = Some(false),
                 "--fog-density" => {

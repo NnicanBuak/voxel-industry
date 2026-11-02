@@ -306,6 +306,36 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let c = c.as_vec3();
             game.camera_override = Some(look_at(c + up * m(7.0) - north * m(8.0), c, up));
         }
+        // Renderer comparison scenes (`--bench-scenario moon-surface|cave|mass-destruction`).
+        "rt-surface" => {
+            // Open ground seen from standing height; the launch pad stays behind the camera.
+            let at = ground_point(game, game.spawn.feet - north * m(20.0) + east * m(5.0)) + up * m(1.7);
+            game.camera_override = Some(look_at(at, at - north * m(30.0) + east * m(10.0) - up * m(2.0), up));
+        }
+        "rt-cave" => {
+            // A chamber under the ground reached by a shaft: many enclosed, open surfaces.
+            let top = ground_point(game, site + east * m(30.0));
+            let centre = top - up * m(10.0);
+            carve_ball(game, centre, m(9.0));
+            for step in 0..10 {
+                carve_ball(game, top - up * m(step as f32), m(2.0));
+            }
+            let eye = centre - up * m(6.0);
+            game.camera_override = Some(look_at(eye, centre + north * m(7.0) + up * m(1.0), up));
+        }
+        "rt-destruction" => {
+            // Ten blasts in a ring while sand rains onto it: the geometry keeps changing as the
+            // granular simulation settles, so frame-loop runs measure the cost of edits.
+            let sand = game.materials.require("anorthosite_sand")?;
+            let centre = ground_cell(game, site).as_vec3();
+            for k in 0..10 {
+                let a = k as f32 * std::f32::consts::TAU / 10.0;
+                let cell = ground_cell(game, centre + north * m(a.cos() * 12.0) + east * m(a.sin() * 12.0));
+                explode(&mut game.world, cell - offset(rot, Vec3::new(0.0, 1.5, 0.0)), m(3.0), 6.0);
+                spawn_blob(&mut game.world, cell + offset(rot, Vec3::new(0.0, 6.0 + k as f32, 0.0)), m(1.5) as i32, sand);
+            }
+            game.camera_override = Some(look_at(centre + up * m(14.0) - north * m(18.0), centre, up));
+        }
         "tools" | "suction" | "suction-one" | "suction-many" | "suction-occlusion" => {
             // Every hand tool at levels I..IV in a grid: tools in rows, levels in columns.
             let regolith = game.materials.require("regolith")?;
@@ -523,7 +553,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
                 game.debug_send_rocket();
             }
         }
-        other => bail!("unknown scenario '{other}' (cataclysm, explode, dig, chain, pit, factory, visual, dismantle, rocket, launch)"),
+        other => bail!("unknown scenario '{other}' (cataclysm, explode, dig, chain, pit, factory, visual, dismantle, rocket, launch, rt-surface, rt-cave, rt-destruction)"),
     }
 
     if game.cataclysm.is_some() {

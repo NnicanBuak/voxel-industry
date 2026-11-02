@@ -29,10 +29,15 @@ pub struct GraphicsSettings {
     /// Sun shadow quality, independent of render resolution.
     pub shadows: ShadowMode,
     pub ray_cost: bool,
+    /// Command-line only, never saved: see `--exact-voxels`.
+    #[serde(skip)]
+    pub exact_voxels: bool,
     /// Radius for separate scene objects, in metres.
     pub object_draw_radius_m: u32,
     /// Light dust accompanying moving voxels.
     pub dust: bool,
+    /// glTF models cast shadows from their actual triangles instead of their collision hulls.
+    pub model_shadows: bool,
     /// Extinction per metre; zero disables fog.
     pub fog_density: f32,
     /// Linear RGB scattering tint, edited with egui's linear RGB picker.
@@ -56,8 +61,10 @@ impl Default for GraphicsSettings {
             gi: false,
             shadows: ShadowMode::Hard,
             ray_cost: false,
+            exact_voxels: false,
             object_draw_radius_m: 64,
             dust: true,
+            model_shadows: true,
             fog_density: 0.020,
             fog_color: [0.564712, 0.715694, 0.822786],
             day_night_cycle: true,
@@ -122,6 +129,12 @@ impl GraphicsSettings {
         }
         if args.ray_cost {
             self.ray_cost = true;
+        }
+        if args.exact_voxels {
+            self.exact_voxels = true;
+        }
+        if let Some(enabled) = args.model_shadows {
+            self.model_shadows = enabled;
         }
         if let Some(dust) = args.dust {
             self.dust = dust;
@@ -244,6 +257,11 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                         ui.label("Dust");
                         ui.checkbox(&mut settings.dust, "Enable")
                             .on_hover_text("Light rising dust accompanies moving voxel particles. Independent of terrain meshing.");
+                        ui.end_row();
+
+                        ui.label("Model shadows");
+                        ui.checkbox(&mut settings.model_shadows, "Enable")
+                            .on_hover_text("Buildings and other glTF models cast shadows from their real shape.");
                         ui.end_row();
 
                         ui.label("Helmet");

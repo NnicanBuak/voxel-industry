@@ -349,7 +349,7 @@ impl Gfx {
             renderer.gi = game.graphics.gi;
             renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.dust = game.graphics.dust;
-            renderer.model_shadows = true;
+            renderer.model_shadows = game.graphics.model_shadows;
             renderer.fog_density = game.graphics.fog_density;
             renderer.fog_color = game.graphics.fog_color;
             renderer.prepare_active_pipelines(&gpu.device);
@@ -714,7 +714,7 @@ impl App {
                 renderer.gi = graphics.gi;
                 renderer.object_draw_radius = graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
                 renderer.dust = graphics.dust;
-                renderer.model_shadows = true;
+                renderer.model_shadows = graphics.model_shadows;
                 renderer.fog_density = graphics.fog_density;
                 renderer.fog_color = graphics.fog_color;
                 #[cfg(any(debug_assertions, test))]
@@ -954,9 +954,10 @@ impl App {
             renderer.gi = self.game.graphics.gi;
             renderer.shadows = self.game.graphics.shadows;
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
+            renderer.exact_voxels = self.game.graphics.exact_voxels;
             renderer.object_draw_radius = self.game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.dust = self.game.graphics.dust;
-            renderer.model_shadows = true;
+            renderer.model_shadows = self.game.graphics.model_shadows;
             renderer.fog_density = self.game.graphics.fog_density;
             renderer.fog_color = self.game.graphics.fog_color;
             #[cfg(any(debug_assertions, test))]

@@ -35,7 +35,7 @@ pub struct BenchPreset {
     pub models_per_scale: u32,
 }
 
-pub const BENCH_SCENARIOS: &str = "static-world|factory|many-models|voxel-flow|smoke|full-simulation";
+pub const BENCH_SCENARIOS: &str = "static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|cave|mass-destruction";
 
 pub fn bench_preset(name: &str) -> Result<BenchPreset> {
     let none = BenchPreset { scenario: None, ticks: 0, sim_unlimited: false, dust: None, models_per_scale: 0 };
@@ -46,6 +46,11 @@ pub fn bench_preset(name: &str) -> Result<BenchPreset> {
         "voxel-flow" => BenchPreset { scenario: Some("explode"), ticks: 4, dust: Some(false), ..none },
         "smoke" => BenchPreset { scenario: Some("explode"), ticks: 4, dust: Some(true), ..none },
         "full-simulation" => BenchPreset { scenario: Some("factory"), sim_unlimited: true, ..none },
+        // Renderer comparison scenes: the first two are frozen-frame scenes (`--bench-render`), the
+        // last needs the frame loop (`--bench-frames`) because its geometry keeps changing.
+        "moon-surface" => BenchPreset { scenario: Some("rt-surface"), ..none },
+        "cave" => BenchPreset { scenario: Some("rt-cave"), ..none },
+        "mass-destruction" => BenchPreset { scenario: Some("rt-destruction"), sim_unlimited: true, dust: Some(false), ..none },
         other => anyhow::bail!("unknown --bench-scenario '{other}': {BENCH_SCENARIOS}"),
     })
 }
@@ -83,9 +88,10 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
     renderer.gi = game.graphics.gi;
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
+    renderer.exact_voxels = game.graphics.exact_voxels;
     renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
     renderer.dust = game.graphics.dust;
-    renderer.model_shadows = true;
+    renderer.model_shadows = game.graphics.model_shadows;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
     game.configure_scenario_renderer(renderer);
@@ -122,6 +128,7 @@ fn base_report(
         .num("render_scale", renderer.render_scale)
         .text("render_mode", if renderer.progressive == 1 { "standard" } else { "cached" })
         .flag("gi", renderer.gi)
+        .flag("exact_voxels", renderer.exact_voxels)
         .text("shadows", format!("{:?}", renderer.shadows))
         .flag("dust", renderer.dust)
         .num("fog_density", renderer.fog_density)
@@ -140,6 +147,7 @@ fn base_report(
             |budget| format!("{} chunks or {:.1} ms (soft limit)", budget.max_bricks, budget.max_ms)))
         .num("machines", game.machines.count() as f64)
         .num("resident_regions", game.world.resident_chunks().count() as f64)
+        .num("resident_coarse_proxies", game.world.resident_chunks().filter(|(_, c)| matches!(c, vi_world::Chunk::Coarse(_))).count() as f64)
         .text("ui", "not drawn (offscreen, no vsync)");
 }
 
@@ -550,8 +558,9 @@ pub fn capture(
             renderer.gi = game.graphics.gi;
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
+    renderer.exact_voxels = game.graphics.exact_voxels;
     renderer.dust = game.graphics.dust;
-    renderer.model_shadows = true;
+    renderer.model_shadows = game.graphics.model_shadows;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
     game.configure_scenario_renderer(&mut renderer);
