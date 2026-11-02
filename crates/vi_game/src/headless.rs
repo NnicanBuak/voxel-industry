@@ -33,7 +33,7 @@ pub fn benchmark_render(
     game.configure_scenario_renderer(&mut renderer);
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
-    renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
+    renderer.set_objects(&gpu.device, &gpu.queue, &game.overlay_instances());
     renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
     renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
     let upload = renderer.upload_stats();
@@ -205,7 +205,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         game.update(dt, &FrameInput::default())?;
         let updated = Instant::now();
         renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
-        renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
+        renderer.set_objects(&gpu.device, &gpu.queue, &game.overlay_instances());
         renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
         renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
         let uploaded = Instant::now();
@@ -309,7 +309,7 @@ pub fn capture(
     game.configure_scenario_renderer(&mut renderer);
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
-    renderer.set_objects(&gpu.device, &gpu.queue, &game.object_instances());
+    renderer.set_objects(&gpu.device, &gpu.queue, &game.overlay_instances());
     renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
     renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
     let stats = renderer.upload_stats();

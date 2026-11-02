@@ -1,10 +1,12 @@
 //! GPU voxel raymarcher.
 
 mod gpu;
+mod box_models;
 mod model;
 mod model_gpu;
 mod vortex;
 pub use vortex::{VacuumVortex, VortexSettings};
+pub use box_models::{unit_box_glb, BoxModels};
 pub use model::{ModelAsset, ModelInstance, ModelPbrSettings, AnimationClip};
 #[cfg(test)]
 mod model_tests;

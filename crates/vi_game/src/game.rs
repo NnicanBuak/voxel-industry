@@ -215,7 +215,7 @@ mod input_tests {
         let mut game = flying_game();
         let placement = vi_machines::Placement::new(vi_machines::MachineKind::Drill, game.world.center(), glam::Quat::IDENTITY);
         game.machines.place(&mut game.world, placement).unwrap();
-        let models = game.model_instances();
+        let models = game.authored_model_instances();
         assert_eq!(models.len(), 3);
         assert!(models.iter().all(|model| model.looping && model.animation.is_some()));
         let expected_scale = vi_machines::DRILL_MODEL_SCALE * vi_core::units::VOXELS_PER_METRE;
@@ -232,7 +232,7 @@ mod input_tests {
         assert!(game.machines.visuals(0.0).is_empty(), "compressor has procedural visuals");
         assert!(game.machines.visuals_with_drill_models(0.0).is_empty());
         assert_eq!(game.object_instances().len(), before, "compressor adds an object box");
-        assert_eq!(game.model_instances().len(), 1, "compressor GLB is missing");
+        assert_eq!(game.authored_model_instances().len(), 1, "compressor GLB is missing");
         let inside = (placement.origin + Vec3::Y * vi_core::units::VOXELS_PER_METRE).floor().as_ivec3();
         assert_eq!(game.world.get(inside), vi_core::AIR);
         assert_eq!(game.machines.model_colliders().count(), 1);
@@ -382,6 +382,7 @@ pub struct Game {
     pub player: Player,
     player_model: PlayerModel,
     tool_palette: ToolPalette,
+    box_models: vi_render::BoxModels,
     /// 0..1 smoothed "tool in use" state that raises the first-person hands.
     arm_work: f32,
     hand_swing: tool_model::SwingPose,
@@ -471,6 +472,7 @@ impl Game {
         );
         let player_model = PlayerModel::new(&materials);
         let tool_palette = ToolPalette::new(&materials);
+        let box_models = vi_render::BoxModels::new(&materials)?;
         Ok(Self {
             config: world_config,
             graphics_backend: GraphicsBackend::Auto,
@@ -484,6 +486,7 @@ impl Game {
             player,
             player_model,
             tool_palette,
+            box_models,
             arm_work: 0.0,
             hand_swing: tool_model::SwingPose::default(),
             tools,
@@ -526,9 +529,17 @@ impl Game {
         })
     }
 
+    /// Every model of the scene, boxes included, for the single glTF pass.
     pub fn model_instances(&self) -> Vec<vi_render::ModelInstance> {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &self.cataclysm { return scene.models(); }
+        let mut models = self.authored_model_instances();
+        models.extend(self.box_models.instances(self.object_instances().into_iter().filter(|o| o.block >= 0.0)));
+        models
+    }
+
+    /// Models that come from glTF assets and procedural meshes, without the box bridge.
+    fn authored_model_instances(&self) -> Vec<vi_render::ModelInstance> {
         let mut models: Vec<_> = self.imported_models.iter().cloned().map(|mut m| { m.time += self.time; m }).collect();
         models.extend(self.transport_models.instances(self.machines.transport_placements()));
         models.extend(self.machine_models.instances(self.machines.model_placements(self.tick_alpha()), self.time));
@@ -1256,6 +1267,11 @@ impl Game {
         let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
         let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
         Some(tool_model::held_basis(hand, held.tool, held.swing))
+    }
+
+    /// Overlay boxes that stay in the object pass; every other box is drawn as a glTF model.
+    pub fn overlay_instances(&self) -> Vec<ObjectInstance> {
+        self.object_instances().into_iter().filter(|o| o.block < 0.0).collect()
     }
 
     /// Boxes for the object pass: building blocks, belt marks, elevator buckets, the player's tool, and thrown dynamite.
