@@ -1251,6 +1251,7 @@ mod tests {
         let mut player = grounded_player(&world);
         let dt = 1.0 / 60.0;
         player.jet_heat = 0.5;
+        player.jet_recharging = false;
         player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
         assert_eq!(player.jet_heat(), 0.5, "cooled while jumping");
         for _ in 0..30 {
