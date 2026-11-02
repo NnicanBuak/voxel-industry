@@ -1652,7 +1652,9 @@ pub fn draw(
                 _ => kind.display_name().to_string(),
             };
             let cost = game.machines.line_cost(&line);
-            let terrain_blocked = game.build_check(&line) == Err(vi_machines::PlaceError::TooMuchTerrain);
+            let check = game.build_check(&line);
+            let terrain_blocked = check == Err(vi_machines::PlaceError::TooMuchTerrain);
+            let air_blocked = check == Err(vi_machines::PlaceError::TooMuchAir);
             let verdict = if plan.in_air { crate::build_pose::BuildVerdict::Forbidden } else { game.build_verdict(&line) };
             let pose = if plan.held {
                 "Held   [H] release  [Arrows] move  [PgUp/PgDn] height  (Ctrl: 0.5 m)".to_string()
@@ -1663,9 +1665,9 @@ pub fn draw(
             } else {
                 "[H] hold   [Wheel] rotate   [Ctrl] grid".to_string()
             };
-            (text, plan.grid_aligned, cost, terrain_blocked, verdict, pose, plan.in_air)
+            (text, plan.grid_aligned, cost, terrain_blocked, air_blocked, verdict, pose, plan.in_air)
         });
-        if let Some((text, grid_aligned, cost, terrain_blocked, verdict, pose, in_air)) = readout {
+        if let Some((text, grid_aligned, cost, terrain_blocked, air_blocked, verdict, pose, in_air)) = readout {
             egui::Area::new(egui::Id::new("build_size"))
                 .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
                 .show(ctx, |ui| {
@@ -1685,7 +1687,16 @@ pub fn draw(
                         };
                         ui.label(RichText::new(format!("Cost: {} cr{note}", compact_number(cost as f64))).color(colour));
                         if terrain_blocked {
-                            ui.label(RichText::new("Too much terrain: clear the area first").color(Color32::LIGHT_RED));
+                            ui.label(RichText::new(format!(
+                                "Over {:.0}% of it would sink into the terrain: clear the area first",
+                                vi_machines::MAX_BURIED_FRACTION * 100.0
+                            )).color(Color32::LIGHT_RED));
+                        }
+                        if air_blocked {
+                            ui.label(RichText::new(format!(
+                                "Over {:.0}% of the base would hang in the air: level it with a foundation",
+                                vi_machines::MAX_AIR_FRACTION * 100.0
+                            )).color(Color32::LIGHT_RED));
                         }
                         match verdict {
                             crate::build_pose::BuildVerdict::Warning => {
@@ -1694,7 +1705,7 @@ pub fn draw(
                             crate::build_pose::BuildVerdict::Forbidden if in_air => {
                                 ui.label(RichText::new("Cannot build in the air: aim at the ground or a foundation").color(Color32::LIGHT_RED));
                             }
-                            crate::build_pose::BuildVerdict::Forbidden if !terrain_blocked => {
+                            crate::build_pose::BuildVerdict::Forbidden if !terrain_blocked && !air_blocked => {
                                 ui.label(RichText::new("Cannot build here").color(Color32::LIGHT_RED));
                             }
                             _ => {}

@@ -307,7 +307,7 @@ mod tests {
         assert!(placed.distance(free_center - world.up_at(free_center) * half) < 1e-3);
     }
 
-    /// Ground point of the flat test surface plus a rock bump under one corner of a block.
+    /// A rock shelf 1.5 m above the aimed point, wider than a container: too much to build into.
     fn bumpy_scene() -> (World, MachineSystem, RayHit) {
         let (mut world, machines, origin) = scene();
         let rock = (0..80)
@@ -315,35 +315,37 @@ mod tests {
             .find(|&material| material != vi_core::AIR)
             .expect("ground below the test point");
         let point = origin + Vec3::new(0.37, 0.0, 0.19);
-        // A 0.4 m pillar poking up under the far corner of a 0.5 m block.
         let hit = RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: vox(2.0), material: vi_core::AIR };
-        // The block's heading comes from the view, so find its corner in the block's own frame.
-        let free = aim_building(&world, MachineKind::Platform, BLOCK_M, Some(&hit), point + Vec3::Y * vox(2.0), Vec3::NEG_Y, Quat::IDENTITY);
-        let corner = free.origin + free.rotation * Vec3::new(vox(0.2), 0.0, vox(0.2));
-        for step in 0..4 {
-            world.set((corner + Vec3::Y * step as f32).floor().as_ivec3(), rock);
+        let (shelf, half) = (vox(1.5).round() as i32, vox(4.0).ceil() as i32);
+        let centre = point.floor().as_ivec3();
+        for z in -half..=half {
+            for x in -half..=half {
+                for y in -50..shelf {
+                    world.set(centre + IVec3::new(x, y, z), rock);
+                }
+            }
         }
         (world, machines, hit)
     }
 
     fn block_plan(tools: &mut Toolbelt, world: &World, machines: &MachineSystem, hit: &RayHit) -> BuildPlan {
-        tools.tool = Tool::Build(MachineKind::Platform);
+        tools.tool = Tool::Build(MachineKind::Container);
         tools.build_plan(world, machines, Some(hit), hit.point + Vec3::Y * vox(2.0), Vec3::NEG_Y).unwrap()
     }
 
     #[test]
-    fn autolift_clears_the_pillar_under_a_corner_and_keeps_the_horizontal_pose() {
+    fn autolift_lifts_out_of_a_shelf_to_the_buried_limit_and_keeps_the_horizontal_pose() {
         let (world, machines, hit) = bumpy_scene();
         let mut tools = Toolbelt::new();
         let plan = block_plan(&mut tools, &world, &machines, &hit);
         assert!(plan.autolift);
-        assert!(plan.lift_m > 0.0, "the pillar was ignored");
+        assert!(plan.lift_m > 0.5, "the shelf was ignored");
         let up = world.up_at(hit.point);
-        let free = aim_building(&world, MachineKind::Platform, BLOCK_M, Some(&hit), hit.point + Vec3::Y * vox(2.0), Vec3::NEG_Y, Quat::IDENTITY);
+        let free = aim_building(&world, MachineKind::Container, MachineKind::Container.default_length_m(), Some(&hit), hit.point + Vec3::Y * vox(2.0), Vec3::NEG_Y, Quat::IDENTITY);
         let moved = plan.line.origin - free.origin;
         assert!((moved.dot(up) - vox(plan.lift_m)).abs() < 1e-3);
         assert!((moved - up * moved.dot(up)).length() < 1e-3, "autolift moved the building sideways");
-        assert!(machines.line_lift_m(&world, &plan.line) == 0.0, "the lifted building still touches the terrain");
+        assert!(machines.line_lift_m(&world, &plan.line) == 0.0, "the lifted building is still buried past the limit");
         assert_eq!(machines.check_line_exact(&world, &plan.line), Ok(()));
     }
 
@@ -375,11 +377,12 @@ mod tests {
         let (world, machines, hit) = bumpy_scene();
         let mut tools = Toolbelt::new();
         let base = block_plan(&mut tools, &world, &machines, &hit);
-        tools.nudge_height(1.0, true);
-        let raised = block_plan(&mut tools, &world, &machines, &hit);
+        // Only foundations can be raised; every other building can be sunk by hand.
+        tools.nudge_height(-1.0, true);
+        let lowered = block_plan(&mut tools, &world, &machines, &hit);
         let up = world.up_at(hit.point);
-        assert!(((raised.line.origin - base.line.origin).dot(up) - vox(0.5)).abs() < 1e-3);
-        assert!((raised.lift_m - base.lift_m).abs() < 1e-6);
+        assert!(((base.line.origin - lowered.line.origin).dot(up) - vox(0.5)).abs() < 1e-3);
+        assert!((lowered.lift_m - base.lift_m).abs() < 1e-6);
     }
 
     #[test]

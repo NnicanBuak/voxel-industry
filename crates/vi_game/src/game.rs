@@ -242,17 +242,32 @@ mod input_tests {
     }
 
     #[test]
-    fn drill_preview_is_invalid_when_terrain_is_inside_the_body() {
+    fn drill_preview_follows_the_ground_rules() {
         let mut game = flying_game();
         game.tools.tool = Tool::Build(vi_machines::MachineKind::Drill);
-        let point = game.world.center() + Vec3::Y * (game.world.generator().surface_radius(Vec3::Y) + 10.0);
-        game.target = Some(RayHit { cell: point.floor().as_ivec3(), normal: glam::IVec3::Y, point, distance: 10.0, material: vi_core::AIR });
-        assert!(game.preview().unwrap().valid);
-        // Terrain in the lower half of the body is climbed by autolift; in the upper half it blocks.
-        let cell = (point + Vec3::Y * 2.2 * vi_core::units::VOXELS_PER_METRE).floor().as_ivec3();
-        let ground = game.materials.require("regolith").unwrap();
-        game.world.set(cell, ground);
+        let surface = game.world.center() + Vec3::Y * game.world.generator().surface_radius(Vec3::Y);
+        let aim_at = |game: &mut Game, point: Vec3| {
+            game.target = Some(RayHit { cell: point.floor().as_ivec3(), normal: glam::IVec3::Y, point, distance: 10.0, material: vi_core::AIR });
+        };
+        aim_at(&mut game, surface);
+        assert!(game.preview().unwrap().valid, "a rig resting on the ground");
+        // A metre above the ground its base hangs in the air, and autolift never lowers it.
+        aim_at(&mut game, surface + Vec3::Y * vi_core::units::VOXELS_PER_METRE);
         assert!(!game.preview().unwrap().valid);
+        // A 1.5 m shelf buries more than 30% of the 2.6 m rig: autolift climbs it and the climb is valid.
+        let regolith = game.materials.require("regolith").unwrap();
+        let centre = surface.floor().as_ivec3();
+        let (shelf, half) = ((1.5 * vi_core::units::VOXELS_PER_METRE) as i32, (3.0 * vi_core::units::VOXELS_PER_METRE) as i32);
+        for z in -half..=half {
+            for x in -half..=half {
+                for y in -30..shelf {
+                    game.world.set(centre + glam::IVec3::new(x, y, z), regolith);
+                }
+            }
+        }
+        aim_at(&mut game, surface);
+        assert!(game.build_plan().unwrap().lift_m > 0.5, "autolift ignored the shelf");
+        assert!(game.preview().unwrap().valid);
     }
 
     #[test]

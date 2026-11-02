@@ -795,8 +795,9 @@ impl Toolbelt {
             line.origin = held.origin;
             line.rotation = held.rotation;
         }
-        // Resting on a building or fixed by hand, the height is the player's call.
-        let autolift = held.is_none() && !snapped_to_building;
+        // Resting on a building or fixed by hand, the height is the player's call. Foundations are
+        // never lifted: they level the ground and reach it with their legs.
+        let autolift = held.is_none() && !snapped_to_building && kind != MachineKind::Platform;
         let mut lift_m = 0.0;
         if autolift {
             lift_m = self.lift_for(world, machines, &line);
@@ -812,7 +813,7 @@ impl Toolbelt {
         Some(BuildPlan { line, grid_aligned: aim.grid_aligned, snapped_to_building, lift_m, autolift, held: held.is_some(), in_air })
     }
 
-    /// Lift against local voxels: a regional average can cross cliffs and float above the ground.
+    /// Lift against the local ground: a regional average can cross cliffs and float above it.
     fn lift_for(&self, world: &World, machines: &MachineSystem, line: &LineSpec) -> f32 {
         machines.line_lift_m(world, line)
     }
@@ -919,8 +920,7 @@ impl Toolbelt {
             self.message = Some(format!("Position set: move the cursor along the vertical to pick the height (up to {:.0} m), click to build. RMB cancels", PLATFORM_STAGE_MAX_RISE_M));
             return;
         }
-        // The hologram only knew the averaged ground; the build itself clears the real terrain.
-        let spec = if plan.autolift { machines.line_above_terrain(world, &spec) } else { spec };
+        // The plan already clears local voxels; place exactly the previewed collider.
         let (built, refused) = machines.place_line_exact(world, &spec);
         self.report_build(kind, built.len(), refused);
     }
@@ -929,7 +929,8 @@ impl Toolbelt {
         let why = |e: PlaceError| match e {
             PlaceError::OutOfWorld => "outside the build limit",
             PlaceError::Overlap => "overlaps a building",
-            PlaceError::TooMuchTerrain => "too much terrain",
+            PlaceError::TooMuchTerrain => "more than 30% of it would sink into the terrain",
+            PlaceError::TooMuchAir => "more than half of its base would hang in the air",
             PlaceError::Locked => "building is locked: choose its unlock card at the rocket",
             PlaceError::InsufficientCredits => "not enough credits",
             PlaceError::NoFoundation => "no solid rock or foundation beneath the foundation",
@@ -1540,12 +1541,12 @@ mod tests {
         let mut differs_from_average = false;
         for offset in [-20.0, 0.0, 20.0] {
             let line = LineSpec {
-                kind: MachineKind::Platform,
+                kind: MachineKind::Container,
                 origin: eye + Vec3::Y * offset,
                 rotation: Quat::IDENTITY,
                 step: IVec3::ZERO,
                 count: 1,
-                height_m: 1.0,
+                height_m: MachineKind::Container.default_length_m(),
             };
             let exact = machines.line_lift_m(&world, &line);
             differs_from_average |= (machines.line_lift_flat(tools.surface().unwrap(), &line) - exact).abs() > 0.01;

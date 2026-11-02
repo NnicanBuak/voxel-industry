@@ -30,6 +30,25 @@ fn ground_point(world: &World, offset_xz: IVec3) -> Vec3 {
     Vec3::new(column.x as f32 + 0.5, (y + 1) as f32, column.z as f32 + 0.5)
 }
 
+/// Levels a square of terrain around `centre` to the plane `y = top` (voxels), so a building rests
+/// on it flat whatever the moon's curvature and roughness. `half_m` is half the square's side.
+fn level_ground(world: &mut World, centre: Vec3, half_m: f32, top: f32) {
+    let rock = world.get((Vec3::new(centre.x, top, centre.z) - Vec3::Y * 3.0).floor().as_ivec3());
+    assert_ne!(rock, AIR, "no rock to level with");
+    let half = vox(half_m).ceil() as i32;
+    let (cx, cz, top) = (centre.x.floor() as i32, centre.z.floor() as i32, top.floor() as i32);
+    for z in cz - half..=cz + half {
+        for x in cx - half..=cx + half {
+            for y in top - 40..top {
+                world.set(IVec3::new(x, y, z), rock);
+            }
+            for y in top..top + 60 {
+                world.set(IVec3::new(x, y, z), AIR);
+            }
+        }
+    }
+}
+
 /// Voxels covering `metres`.
 fn vox(metres: f32) -> f32 {
     metres / voxel_m()
@@ -224,19 +243,30 @@ fn working_drill_with_buffered_matter_can_be_removed() {
 }
 
 #[test]
-fn drill_preview_and_build_reject_terrain_above_its_base() {
+fn drill_preview_and_build_reject_a_rig_buried_past_the_limit() {
     let mut world = small_world(640);
     let mut machines = system(&world);
     machines.grant_everything();
-    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
-    let placement = Placement::new(MachineKind::Drill, origin, Quat::IDENTITY);
-    let cell = (origin + Vec3::Y * vox(1.0)).floor().as_ivec3();
+    let ground = ground_point(&world, IVec3::ZERO);
+    level_ground(&mut world, ground, 4.0, ground.y);
+    // A shelf of regolith over the whole footprint, 1.5 m of the rig's 2.6 m height.
     let regolith = world.materials().require("regolith").unwrap();
-    world.set(cell, regolith);
-    let spec = row(MachineKind::Drill, origin, Quat::IDENTITY, IVec3::ZERO, 1);
+    let shelf = vox(1.5).round() as i32;
+    for z in -25..=25 {
+        for x in -25..=25 {
+            for y in 0..shelf {
+                world.set(IVec3::new(ground.x.floor() as i32 + x, ground.y as i32 + y, ground.z.floor() as i32 + z), regolith);
+            }
+        }
+    }
+    let placement = Placement::new(MachineKind::Drill, ground, Quat::IDENTITY);
+    let spec = row(MachineKind::Drill, ground, Quat::IDENTITY, IVec3::ZERO, 1);
     assert_eq!(machines.check_line_exact(&world, &spec), Err(PlaceError::TooMuchTerrain));
     assert_eq!(machines.place_paid(&mut world, placement), Err(PlaceError::TooMuchTerrain));
-    assert_eq!(world.get(cell), regolith);
+    // Autolift stops at the limit, and the row it picks is accepted.
+    let lifted = machines.line_above_terrain(&world, &spec);
+    assert!(lifted.origin.y > ground.y);
+    assert_eq!(machines.check_line_exact(&world, &lifted), Ok(()));
 }
 
 #[test]
@@ -859,8 +889,10 @@ fn a_line_stops_when_money_runs_out_and_only_built_blocks_are_paid() {
     let mut again = system(&world);
     again.grant_everything();
     again.credits = 2000.0;
-    let first = again.place_paid(&mut world, Placement::new(MachineKind::Drill, origin + Vec3::Z * vox(40.0), Quat::IDENTITY)).unwrap();
-    let overlapping = again.place_paid(&mut world, Placement::new(MachineKind::Drill, origin + Vec3::Z * vox(40.0), Quat::IDENTITY));
+    let drill_at = ground_point(&world, IVec3::new(0, 0, 40));
+    level_ground(&mut world, drill_at, 4.0, drill_at.y);
+    let first = again.place_paid(&mut world, Placement::new(MachineKind::Drill, drill_at, Quat::IDENTITY)).unwrap();
+    let overlapping = again.place_paid(&mut world, Placement::new(MachineKind::Drill, drill_at, Quat::IDENTITY));
     assert_eq!(overlapping, Err(PlaceError::Overlap));
     assert_eq!(again.credits, 1000.0, "a refused placement was charged");
     let _ = first;
@@ -1099,9 +1131,10 @@ fn the_flat_lift_puts_a_buried_box_on_the_averaged_ground_and_leaves_a_resting_o
 }
 
 #[test]
-fn the_flat_check_sees_neighbours_without_reading_voxels() {
+fn the_flat_check_sees_neighbours_without_rasterising_buildings() {
     let (world, mut machines, surface, ground) = flat_scene();
     let mut world_copy = world;
+    level_ground(&mut world_copy, ground, 8.0, ground.y);
     machines.place(&mut world_copy, Placement::new(MachineKind::Container, ground, Quat::IDENTITY)).unwrap();
     let on_top = single(MachineKind::Container, ground);
     assert_eq!(machines.check_line_flat(&world_copy, &surface, &on_top), Err(PlaceError::Overlap));
@@ -1212,4 +1245,93 @@ fn route_preview_cost() {
         let planned = route::plan(start, near_end, true, false, cell, &mut |pose| { calls += 1; label == "real" && !machines.belt_cell_free(&world, pose) });
         println!("near route ({label}): {:?} cells, {calls} blocked() calls in {:?}", planned.map(|p| p.len()), t.elapsed());
     }
+}
+
+/// A flat 16 m square at the world's top.
+fn level_scene() -> (World, MachineSystem, Vec3) {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    machines.grant_everything();
+    let ground = ground_point(&world, IVec3::ZERO);
+    level_ground(&mut world, ground, 8.0, ground.y);
+    (world, machines, ground)
+}
+
+#[test]
+fn a_building_may_sink_into_the_terrain_by_thirty_percent_of_its_volume() {
+    let (world, machines, ground) = level_scene();
+    // A container is 2 m tall: 0.5 m is 25% of it, 0.7 m is 35%.
+    let shallow = single(MachineKind::Container, ground - Vec3::Y * vox(0.5));
+    let deep = single(MachineKind::Container, ground - Vec3::Y * vox(0.7));
+    assert_eq!(machines.check_line_exact(&world, &shallow), Ok(()));
+    assert_eq!(machines.check_line_exact(&world, &deep), Err(PlaceError::TooMuchTerrain));
+}
+
+#[test]
+fn autolift_lifts_to_the_buried_limit_and_no_further() {
+    let (world, machines, ground) = level_scene();
+    let buried = single(MachineKind::Container, ground - Vec3::Y * vox(1.5));
+    // 1.5 m under a flat surface; 30% of 2 m may stay below it.
+    let lift = machines.line_lift_m(&world, &buried);
+    assert!((lift - (1.5 - 0.6)).abs() < 0.03, "lifted {lift} m");
+    let lifted = machines.line_above_terrain(&world, &buried);
+    assert_eq!(machines.check_line_exact(&world, &lifted), Ok(()));
+    assert_eq!(machines.line_lift_m(&world, &lifted), 0.0, "lifting twice must change nothing");
+    // A building that already rests within the limit is not moved.
+    let resting = single(MachineKind::Container, ground - Vec3::Y * vox(0.4));
+    assert_eq!(machines.line_lift_m(&world, &resting), 0.0);
+}
+
+#[test]
+fn foundations_are_never_autolifted_and_ignore_the_ground_rules() {
+    let (world, machines, ground) = level_scene();
+    let deck = single(MachineKind::Platform, ground - Vec3::Y * vox(0.8));
+    assert_eq!(machines.line_lift_m(&world, &deck), 0.0);
+    assert_eq!(machines.line_above_terrain(&world, &deck).origin, deck.origin);
+    assert_ne!(machines.check_line_exact(&world, &deck), Err(PlaceError::TooMuchTerrain));
+}
+
+#[test]
+fn more_than_half_of_the_base_in_the_air_forbids_building() {
+    let (mut world, machines, ground) = level_scene();
+    // Cut the ground away from z = `edge` onwards; the container spans z = +-2.5 m.
+    let cut = |world: &mut World, edge_m: f32| {
+        for z in (ground.z + vox(edge_m)).floor() as i32..=(ground.z + vox(4.0)).floor() as i32 {
+            for x in -20..=20 {
+                for y in 1..=40 {
+                    world.set(IVec3::new(ground.x.floor() as i32 + x, ground.y as i32 - y, z), AIR);
+                }
+            }
+        }
+    };
+    let container = single(MachineKind::Container, ground);
+    cut(&mut world, 0.5);
+    assert_eq!(machines.check_line_exact(&world, &container), Ok(()), "40% over the edge is allowed");
+    cut(&mut world, -0.5);
+    assert_eq!(machines.check_line_exact(&world, &container), Err(PlaceError::TooMuchAir));
+    // Lifting never helps a base that hangs.
+    assert!(machines.check_line_exact(&world, &machines.line_above_terrain(&world, &container)).is_err());
+}
+
+#[test]
+fn the_flat_check_applies_the_same_ground_rules() {
+    let (world, machines, ground) = level_scene();
+    let surface = machines.sample_build_surface(&world, ground + Vec3::Y * vox(2.0), vox(10.0)).expect("terrain to average");
+    let buried = single(MachineKind::Container, ground - Vec3::Y * vox(0.7));
+    assert_eq!(machines.check_line_flat(&world, &surface, &buried), Err(PlaceError::TooMuchTerrain));
+    let hovering = single(MachineKind::Container, ground + Vec3::Y * vox(1.0));
+    assert_eq!(machines.check_line_flat(&world, &surface, &hovering), Err(PlaceError::TooMuchAir));
+    assert_eq!(machines.check_line_flat(&world, &surface, &single(MachineKind::Container, ground)), Ok(()));
+}
+
+#[test]
+fn a_building_on_a_foundation_counts_as_supported() {
+    let (mut world, mut machines, ground) = level_scene();
+    let deck_at = ground + Vec3::Y * vox(3.0);
+    machines.place(&mut world, Placement::new(MachineKind::Platform, deck_at, Quat::IDENTITY)).unwrap();
+    let on_deck = single(MachineKind::Container, deck_at + Vec3::Y * vox(PLATFORM_HEIGHT_M));
+    assert_eq!(machines.check_line_exact(&world, &on_deck), Ok(()));
+    // The same height beside the foundation hangs in the air.
+    let beside = single(MachineKind::Container, deck_at + Vec3::new(vox(8.0), vox(PLATFORM_HEIGHT_M), 0.0));
+    assert_eq!(machines.check_line_exact(&world, &beside), Err(PlaceError::TooMuchAir));
 }

@@ -3,7 +3,8 @@
 //! The build tool judges its hologram every frame, several times a frame. Rasterising a
 //! building into thousands of world voxels for that is far too slow, so while building is on
 //! the area around the player is sampled once into a [`BuildSurface`] and every preview check
-//! is a handful of box tests. Placing for real still uses the exact voxel checks.
+//! is a handful of box tests plus the column probes of the ground rules. Placing for real still
+//! uses the exact voxel checks for overlaps.
 
 use glam::Vec3;
 use vi_core::AIR;
@@ -102,9 +103,9 @@ impl MachineSystem {
         if lowest < 0.0 { -lowest * self.rates.voxel_m + AUTOLIFT_MARGIN_M } else { 0.0 }
     }
 
-    /// [`Self::check_line_exact`] without touching a single world voxel: the world limit, the
-    /// reach of a foundation's legs, and box tests against the neighbouring buildings. Terrain is
-    /// the caller's business ([`Self::line_lift_flat`]).
+    /// [`Self::check_line_exact`] without rasterising any building: the world limit, the reach of a
+    /// foundation's legs, box tests against the neighbouring buildings, and the ground rules, which
+    /// read one probe ray per sampled footprint column.
     pub fn check_line_flat(&self, world: &World, surface: &BuildSurface, spec: &LineSpec) -> Result<(), PlaceError> {
         let placements = self.line_placements(spec);
         for p in &placements {
@@ -117,6 +118,7 @@ impl MachineSystem {
             if p.kind.clearance() == Clearance::Hard && self.overlaps_building(p) {
                 return Err(PlaceError::Overlap);
             }
+            self.check_ground(world, p)?;
         }
         Ok(())
     }

@@ -15,19 +15,19 @@ use crate::progression::{CampaignProgress, ProgressionConfig};
 
 mod rocket;
 mod flat;
+mod ground;
 
 pub use flat::BuildSurface;
 
+pub use ground::{MAX_AIR_FRACTION, MAX_BURIED_FRACTION};
 pub use rocket::{QuotaRequirement, RocketPhase, RocketStatus, DECK_HEIGHT_M, FLIGHT_S, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M, PAD_RADIUS_M, PLANET_PROJECTOR_LOCAL, ROCKET_HALF_M, ROCKET_HEIGHT_M};
 
 /// Legacy building cell edge, metres.
 pub const BLOCK_M: f32 = LEGACY_BLOCK_M;
 /// Edge of a drill's building cell, metres.
 pub const LEGACY_BLOCK_M: f32 = 0.5;
-/// Clearance left above the highest terrain voxel when a building is lifted over it, metres.
+/// Extra height autolift adds beyond the exact solution, metres.
 pub const AUTOLIFT_MARGIN_M: f32 = 0.01;
-/// Most passes of the autolift search; each climbs one band of terrain.
-const AUTOLIFT_MAX_PASSES: usize = 64;
 /// Foundation module footprint and deck thickness, metres.
 pub const PLATFORM_M: f32 = 5.0;
 pub const PLATFORM_HEIGHT_M: f32 = 1.0;
@@ -713,7 +713,10 @@ pub enum Clearance {
 pub enum PlaceError {
     OutOfWorld,
     Overlap,
+    /// More of the building would sink into the terrain than [`MAX_BURIED_FRACTION`] allows.
     TooMuchTerrain,
+    /// More of the base would hang over air than [`MAX_AIR_FRACTION`] allows.
+    TooMuchAir,
     Locked,
     InsufficientCredits,
     NoFoundation,
@@ -1320,70 +1323,6 @@ impl MachineSystem {
         frame.obb(lo, hi)
     }
 
-    /// Lift a player-built line until every building's full footprint clears the highest
-    /// terrain voxel beneath it. The voxel corners are projected into each building's local
-    /// frame, so tilted voxel-grid steps are included even when their centres sit below the base.
-    pub fn line_above_terrain(&self, world: &World, spec: &LineSpec) -> LineSpec {
-        let mut adjusted = *spec;
-        adjusted.origin += adjusted.rotation * Vec3::Y * (self.line_lift_m(world, spec) / self.rates.voxel_m);
-        adjusted
-    }
-
-    /// Height in metres along the row's local up that clears the highest terrain voxel under
-    /// every building of the row, plus [`AUTOLIFT_MARGIN_M`]. Terrain anywhere in the lower
-    /// half of a building's volume counts, so a pillar is climbed rather than clipped. Zero
-    /// when the row already clears the terrain, so lifting twice changes nothing.
-    pub fn line_lift_m(&self, world: &World, spec: &LineSpec) -> f32 {
-        self.placements_lift_m(world, &self.line_placements(spec))
-    }
-
-    fn placements_lift_m(&self, world: &World, placements: &[Placement]) -> f32 {
-        let mut total = 0.0f32;
-        // Each pass lifts to the highest voxel it saw; terrain above the old reach is then
-        // inside the new one, until the building rests on top of the whole obstacle.
-        for _ in 0..AUTOLIFT_MAX_PASSES {
-            let lift = placements.iter()
-                .map(|placement| {
-                    let mut raised = *placement;
-                    raised.origin += raised.rotation * Vec3::Y * (total / self.rates.voxel_m);
-                    self.terrain_clearance(world, &raised)
-                })
-                .fold(0.0f32, f32::max);
-            if lift <= 0.0 { break; }
-            total += lift;
-        }
-        if total > 0.0 { total + AUTOLIFT_MARGIN_M } else { 0.0 }
-    }
-
-    fn terrain_clearance(&self, world: &World, p: &Placement) -> f32 {
-        let x = Xform::new(p, self.rates.voxel_m);
-        let (lo, hi) = Self::column(p);
-        let voxel_half = self.rates.voxel_m * 0.5;
-        let local_x = p.rotation * Vec3::X;
-        let local_y = p.rotation * Vec3::Y;
-        let local_z = p.rotation * Vec3::Z;
-        let support = Vec3::new(local_x.abs().element_sum(), local_y.abs().element_sum(), local_z.abs().element_sum()) * voxel_half;
-        let reach = ((hi.y - lo.y) * 0.5).max(voxel_half + support.y);
-        let search = x.obb(Vec3::new(lo.x, -self.rates.voxel_m * 2.0, lo.z), Vec3::new(hi.x, reach + self.rates.voxel_m, hi.z));
-        let mut highest = 0.0f32;
-        for cell in obb_cells(&search) {
-            if !world.in_bounds(cell) || self.occupied.contains_key(&cell) || world.get(cell) == AIR {
-                continue;
-            }
-            let centre = cell.as_vec3() + Vec3::splat(0.5);
-            let local = x.to_local(centre);
-            if local.x < lo.x - support.x || local.x > hi.x + support.x
-                || local.z < lo.z - support.z || local.z > hi.z + support.z
-                || local.y > reach {
-                continue;
-            }
-            // A world voxel is axis-aligned. Its highest corner in local building-up gives the
-            // actual clearance needed when that voxel leans into the platform footprint.
-            highest = highest.max(local.y + support.y);
-        }
-        highest
-    }
-
     /// A foundation leg rests on solid natural rock or on another foundation, never on loose
     /// material or other structures.
     fn supports_leg(&self, world: &World, own: &Placement, cell: IVec3, material: MaterialId) -> bool {
@@ -1592,36 +1531,25 @@ impl MachineSystem {
         self.line_placements(spec).iter().try_for_each(|p| self.check_player_placement(world, p))
     }
 
-    /// Player construction may replace only a small amount of terrain, including the cleared outlet.
+    /// Player construction: free of other buildings, within the ground rules of
+    /// [`Self::check_ground`], and with at most a little terrain in a drill's outlet.
     pub fn check_player_placement(&self, world: &World, p: &Placement) -> Result<(), PlaceError> {
         let layout = self.layout(p);
         self.check_cells(world, p, &layout.hull)?;
         if p.kind == MachineKind::Platform {
             self.platform_supports(world, p)?;
-            // A foundation may sink into terrain; autolift keeps it out unless the player opts out.
+            // A foundation may sink into terrain: it levels rough ground and is never autolifted.
             return Ok(());
         }
-        // At most 10% of the hull and 0.1 m³, allowing small surface irregularities.
+        self.check_ground(world, p)?;
+        // At most 10% of the hull and 0.1 m³ of solid terrain may block the outlet.
         let cap = ((0.1 / self.rates.voxel_m.powi(3)).floor() as usize).max(1);
         let limit = (layout.hull.len() / 10).max(1).min(cap);
-        let transform = Xform::new(p, self.rates.voxel_m);
-        let mut affected = HashSet::new();
-        for &cell in &layout.hull {
-            if !self.occupied.contains_key(&cell) && world.get(cell) != AIR {
-                // Permit only a shallow contact at the base, not terrain inside the building.
-                let local = transform.to_local(cell.as_vec3() + Vec3::splat(0.5));
-                if local.y > self.rates.voxel_m * 1.0 { return Err(PlaceError::TooMuchTerrain); }
-                affected.insert(cell);
-                if affected.len() > limit { return Err(PlaceError::TooMuchTerrain); }
-            }
-        }
-        for &cell in &layout.clear {
+        let blocked = layout.clear.iter().filter(|&&cell| {
             let material = world.get(cell);
-            if material != AIR && !world.materials().is_granular(material) && !self.occupied.contains_key(&cell) {
-                affected.insert(cell);
-                if affected.len() > limit { return Err(PlaceError::TooMuchTerrain); }
-            }
-        }
+            material != AIR && !world.materials().is_granular(material) && !self.occupied.contains_key(&cell)
+        }).count();
+        if blocked > limit { return Err(PlaceError::TooMuchTerrain); }
         Ok(())
     }
 
