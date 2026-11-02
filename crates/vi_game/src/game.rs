@@ -527,7 +527,7 @@ impl Game {
             rocket_menu_open: false,
             machine_menu_cell: None,
             inventory_actions_pending: Vec::new(),
-            flashlight: true, reward_reveal: Vec::new(), reward_reveal_started: std::time::Instant::now(),
+            flashlight: false, reward_reveal: Vec::new(), reward_reveal_started: std::time::Instant::now(),
             meteors: MeteorSystem::new(progression.meteors, METEOR_SEED),
             weak_gravity_s: 0.0,
             ghost_lift: std::cell::Cell::new((0.0, 0.0)),

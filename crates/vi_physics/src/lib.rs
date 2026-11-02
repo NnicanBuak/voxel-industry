@@ -111,6 +111,8 @@ pub struct Player {
     jet_heat: f32,
     /// Overloaded: the jetpack stays off until the gauge has cooled back to zero.
     jet_locked: bool,
+    /// The player has touched the ground since the last thrust: the gauge cools, in the air too.
+    jet_recharging: bool,
     /// The jetpack burned this update.
     jetting: bool,
     building_colliders: Vec<OrientedBox>,
@@ -180,6 +182,7 @@ impl Player {
             jetpack: None,
             jet_heat: 0.0,
             jet_locked: false,
+            jet_recharging: false,
             jetting: false,
             building_colliders: Vec::new(),
         }
@@ -444,7 +447,12 @@ impl Player {
         // the gauge; at 100% it cuts out until the gauge cools back to zero.
         let jet = self.jetpack;
         self.jetting = jet.is_some() && (input.jump || input.crouch) && !self.grounded && !self.jet_locked && !self.crouching;
+        if self.grounded && !(input.jump && !self.crouching && dt > 0.0) {
+            self.jet_recharging = true;
+        }
         if let (true, Some(jet)) = (self.jetting, jet) {
+            // New thrust interrupts the recharge until the ground is touched again.
+            self.jet_recharging = false;
             self.jet_heat = (self.jet_heat + dt / jet.fill_s.max(0.1)).min(1.0);
             if self.jet_heat >= 1.0 {
                 self.jet_locked = true;
@@ -457,7 +465,7 @@ impl Player {
             } else if v_up < self.vox(jet.max_rise_m_s) {
                 v_up = (v_up + self.vox(local_g + jet.lift_m_s2) * dt).min(self.vox(jet.max_rise_m_s).max(v_up));
             }
-        } else if self.grounded && !(input.jump && !self.crouching && dt > 0.0) {
+        } else if self.jet_recharging {
             self.jet_heat = (self.jet_heat - dt / JET_COOL_S).max(0.0);
             if self.jet_heat == 0.0 {
                 self.jet_locked = false;
@@ -1223,7 +1231,7 @@ mod tests {
         while !player.grounded {
             let heat = player.jet_heat();
             player.update(&world, &PlayerInput::default(), dt);
-            assert_eq!(player.jet_heat(), heat, "cooled in the air");
+            assert_eq!(player.jet_heat(), heat, "cooled in the air before touching the ground");
         }
         let heat_on_landing = player.jet_heat();
         let mut cooled = 0.0;
@@ -1238,7 +1246,7 @@ mod tests {
     }
 
     #[test]
-    fn jetpack_heat_is_preserved_in_air_and_noclip() {
+    fn jetpack_heat_is_preserved_until_the_ground_is_touched_and_in_noclip() {
         let world = moon_world(640);
         let mut player = grounded_player(&world);
         let dt = 1.0 / 60.0;
@@ -1255,6 +1263,36 @@ mod tests {
         player.update(&world, &PlayerInput::default(), dt);
         assert_eq!(player.jet_heat(), 0.5);
         assert!(player.jet_locked());
+    }
+
+    #[test]
+    fn jetpack_recharge_starts_on_the_ground_continues_in_the_air_and_stops_on_thrust() {
+        let world = moon_world(640);
+        let mut player = grounded_player(&world);
+        player.jetpack = Some(Jetpack { fill_s: 3.5, lift_m_s2: 3.0, max_rise_m_s: 4.5 });
+        let dt = 1.0 / 60.0;
+        player.jet_heat = 0.5;
+        // Touch the ground, then jump: the gauge keeps cooling in the air.
+        player.update(&world, &PlayerInput::default(), dt);
+        player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+        let mut heat = player.jet_heat();
+        for _ in 0..20 {
+            player.update(&world, &PlayerInput::default(), dt);
+            assert!(!player.grounded);
+            assert!(player.jet_heat() < heat, "no recharge in the air after touching the ground");
+            heat = player.jet_heat();
+        }
+        // Thrust stops the recharge until the ground is touched again.
+        player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+        assert!(player.jetting());
+        heat = player.jet_heat();
+        for _ in 0..10 {
+            player.update(&world, &PlayerInput::default(), dt);
+            if player.grounded {
+                break;
+            }
+            assert_eq!(player.jet_heat(), heat, "recharged after thrust without touching the ground");
+        }
     }
 
     #[test]
