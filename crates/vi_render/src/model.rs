@@ -56,9 +56,10 @@ pub struct AnimationClip {
 
 const UDIM_FIRST_TILE: u32 = 1001;
 
-/// Tile of a UV point as `[column, row]`; `None` outside the 10-column UDIM grid or for non-finite UVs.
+/// Tile of a glTF UV point as `[column, row]`; `None` outside the 10-column UDIM grid or for non-finite UVs.
+/// glTF's V axis points down while UDIM rows count up, so row = floor(1 - v).
 fn udim_cell(uv: [f32; 2]) -> Option<[u32; 2]> {
-    let (u, v) = (uv[0].floor(), uv[1].floor());
+    let (u, v) = (uv[0].floor(), (1.0 - uv[1]).floor());
     ((0.0..10.0).contains(&u) && (0.0..100.0).contains(&v)).then(|| [u as u32, v as u32])
 }
 
@@ -116,7 +117,7 @@ fn split_udim(p: Primitive, uv_set: usize, tile_material: impl Fn(u32) -> usize)
             if index == next {
                 let mut vertex = p.vertices[i as usize];
                 let target = if uv_set == 0 { &mut vertex.uv0 } else { &mut vertex.uv1 };
-                *target = [target[0] - col as f32, target[1] - row as f32];
+                *target = [target[0] - col as f32, target[1] + row as f32];
                 group.out.vertices.push(vertex);
                 if skinned {
                     group.out.joints.push(p.joints[i as usize]);
@@ -859,7 +860,8 @@ mod tests {
         let vertices = vec![
             vertex(0.1, 0.1), vertex(1.0, 0.1), vertex(0.1, 0.9),
             vertex(1.2, 0.2), vertex(1.8, 0.2), vertex(1.2, 0.8),
-            vertex(0.2, 1.2), vertex(0.8, 1.2), vertex(0.2, 1.8),
+            // glTF V is inverted: UDIM row 1 sits at v in -1..0.
+            vertex(0.2, -0.2), vertex(0.8, -0.2), vertex(0.2, -0.8),
         ];
         let weights = vec![[1.0, 0.0, 0.0, 0.0]; 9];
         let joints = (0..9).map(|i| [i as u16, 0, 0, 0]).collect();
