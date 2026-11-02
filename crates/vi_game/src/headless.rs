@@ -128,10 +128,16 @@ fn base_report(
         .num("object_draw_radius_m", game.graphics.object_draw_radius_m as f64)
         .text("scenario", opts.scenario.clone())
         .num("scale", opts.scale)
+        .num("radius_voxels", game.world.radius())
+        .num("voxel_size_m", vi_core::units::WORLD_VOXEL_SIZE_M)
+        .text("gpu_lighting_scope", "surface lighting included in world/models/particles; GI timed separately")
         .text("profiling", format!("{:?}", opts.profiling))
         .num("frames", frames)
         .num("warmup_frames", warmup)
         .flag("sim_unlimited", game.sim_budget.is_none())
+        .num("simulation_nominal_hz", crate::game::SIM_HZ)
+        .text("granular_budget", game.sim_budget.map_or_else(|| "unlimited".to_owned(),
+            |budget| format!("{} chunks or {:.1} ms (soft limit)", budget.max_bricks, budget.max_ms)))
         .num("machines", game.machines.count() as f64)
         .num("resident_regions", game.world.resident_chunks().count() as f64)
         .text("ui", "not drawn (offscreen, no vsync)");
@@ -151,6 +157,9 @@ fn render_counter_fields(report: &mut Report, renderer: &VoxelRenderer, uploaded
     let stats = renderer.frame_stats();
     report
         .num("draw_calls", stats.draw_calls)
+        .text("draw_calls_scope", "last measured frame; upload bytes are averaged")
+        .num("gpu_world_cache_bytes", renderer.upload_stats().gpu_bytes as f64)
+        .missing("gpu_process_resident_bytes")
         .num("gltf_drawn", stats.models_drawn)
         .num("gltf_culled", stats.models_culled)
         .num("gltf_draw_calls", stats.model_draw_calls)
@@ -362,11 +371,16 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         view_formats: &[],
     });
     let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    game.profile_physics = opts.profiling.gpu_timers();
     game.start_background_simulation()?;
     let monitor = start_hardware_monitor(opts);
     let warmup = 60;
     let mut times = Vec::with_capacity(frames as usize);
     let mut stages = [0.0f64; 4];
+    let mut physics_ms = 0.0f64;
+    let mut model_prepare_ms = 0.0f64;
+    let mut sim_tick_samples = Vec::new();
+    let mut work = [0u64; 6];
     let mut meshed = 0u64;
     let mut previous = Instant::now();
     let mut initial_ticks = 0;
@@ -391,13 +405,24 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         game.update(dt, &FrameInput::default())?;
         for tick in std::mem::take(&mut game.sim_timing_log) {
             if frame >= warmup {
+                // Background mode publishes at most one completed tick per update.
+                // Count work on completion, never once per rendered frame.
+                work[0] += game.sim.stats.moves;
+                work[1] += game.sim.stats.processed_bricks as u64;
+                work[2] += game.machines.stats.processed as u64;
+                work[3] = work[3].max(game.sim.stats.deferred_bricks as u64);
+                work[4] = work[4].max(game.machines.stats.deferred as u64);
+                work[5] += 1;
+                sim_tick_samples.push(tick.tick_ms);
                 sim.sim_tick(tick);
             }
         }
         let updated = Instant::now();
         renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
         renderer.set_objects(&gpu.device, &gpu.queue, &game.overlay_instances());
+        let model_started = Instant::now();
         renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
+        let model_elapsed = model_started.elapsed().as_secs_f64() * 1000.0;
         renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
         let uploaded = Instant::now();
         let camera = camera_for(game, view);
@@ -422,6 +447,8 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         gpu.device.poll(wgpu::PollType::Wait)?;
         if frame >= warmup {
             times.push(started.elapsed().as_secs_f32() * 1000.0);
+            physics_ms += game.physics_ms as f64;
+            model_prepare_ms += model_elapsed;
             stages[0] += updated.duration_since(started).as_secs_f64() * 1000.0;
             stages[1] += uploaded.duration_since(updated).as_secs_f64() * 1000.0;
             stages[2] += scene_ready.duration_since(uploaded).as_secs_f64() * 1000.0;
@@ -460,6 +487,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         .num("cpu_gpu_upload_prep_ms", stages[1] / frames as f64)
         .num("cpu_scene_params_ms", stages[2] / frames as f64)
         .num("cpu_encode_and_gpu_wait_ms", stages[3] / frames as f64)
+        .num("cpu_model_prepare_ms", model_prepare_ms / frames as f64)
         .num("sim_ticks_per_s", ticks_per_s)
         .num("sim_ticks_sampled", sim.snapshot.sim_ticks)
         .num("sim_granular_ms", tick.granular_ms)
@@ -472,6 +500,27 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         .num("sim_worker_wait_ms", tick.wait_ms)
         .num("sim_active_chunks", game.sim.stats.active_bricks as f64)
         .num("sim_deferred_chunks", game.sim.stats.deferred_bricks as f64);
+    let sim_p = percentiles(sim_tick_samples.iter().copied());
+    if opts.profiling.gpu_timers() {
+        report.num("cpu_physics_ms", physics_ms / frames as f64);
+    } else {
+        report.missing("cpu_physics_ms");
+    }
+    if sim_tick_samples.is_empty() {
+        report.missing("sim_tick_p50_ms").missing("sim_tick_p99_ms").missing("sim_tick_max_ms");
+    } else {
+        report.num("sim_tick_p50_ms", sim_p.p50).num("sim_tick_p99_ms", sim_p.p99).num("sim_tick_max_ms", sim_p.max);
+    }
+    report.num("sim_material_moves_total", work[0] as f64)
+        .num("sim_material_moves_per_s", work[0] as f64 / elapsed as f64)
+        .num("sim_processed_chunks_total", work[1] as f64)
+        .num("sim_processed_machines_total", work[2] as f64)
+        .num("sim_processed_machines_per_s", work[2] as f64 / elapsed as f64)
+        .num("sim_deferred_chunks_peak", work[3] as f64)
+        .num("sim_deferred_machines_peak", work[4] as f64)
+        .num("sim_work_ticks_sampled", work[5] as f64);
+    report.num("sim_deferred_machines", game.machines.stats.deferred as f64)
+        .num("sim_processed_machines_last_tick", game.machines.stats.processed as f64);
     render_counter_fields(&mut report, &renderer, uploaded_bytes, frames);
     gpu_log.write(&mut report, &renderer, opts.profiling.gpu_timers());
     log_gpu_categories(&report);

@@ -59,7 +59,7 @@ fn ray_cost_color(hit: Hit) -> vec3f {
 }
 
 fn world_hit(pos: vec2f) -> Hit {
-    return trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true);
+    return trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true, true);
 }
 
 fn shade_world(pos: vec2f) -> WorldShade {
@@ -206,7 +206,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
         if (natural) {
             start = natural_shadow_start(p + lift + ns * max(1.25, footprint * 1.5));
         }
-        shadow = sun_shadow(start, hit.t);
+        shadow = sun_shadow_surface(p + lift, start, hit.t);
     }
     var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
     var emission = vec3f(0.0);
@@ -314,7 +314,7 @@ fn raster_hit(pos: vec2f) -> Hit {
 fn fs_world_hybrid(in: FullscreenOut) -> WorldOut {
     var hit = raster_hit(in.pos.xy);
     if (!hit.hit) {
-        hit = trace(frame.cam_pos.xyz, pixel_ray(in.pos.xy), 1e6, MAX_STEPS, 0.0, true);
+        hit = trace(frame.cam_pos.xyz, pixel_ray(in.pos.xy), 1e6, MAX_STEPS, 0.0, true, true);
     }
     let shade = shade_hit(in.pos.xy, hit);
     if (!shade.hit) {

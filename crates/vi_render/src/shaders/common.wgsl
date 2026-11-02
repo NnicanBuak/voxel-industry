@@ -51,6 +51,19 @@ struct Frame {
 @group(0) @binding(8) var height_map: texture_2d_array<f32>;
 @group(0) @binding(9) var clip_samples: texture_2d_array<f32>;
 @group(0) @binding(10) var clip_sampler: sampler;
+struct SceneShadowProjection { matrix: mat4x4f, origin: vec4f, params: vec4f };
+@group(0) @binding(12) var scene_shadow_depth: texture_depth_2d;
+@group(0) @binding(13) var<uniform> scene_shadow_projection: SceneShadowProjection;
+
+fn model_shadow_hit(p: vec3f) -> bool {
+    if (scene_shadow_projection.params.x < 0.5) { return false; }
+    let clip = scene_shadow_projection.matrix * vec4f(p - scene_shadow_projection.origin.xyz, 1.0);
+    let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+    if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || clip.z <= 0.0 || clip.z >= 1.0) { return false; }
+    let pixel = vec2i(uv * scene_shadow_projection.params.y);
+    let depth = textureLoad(scene_shadow_depth, pixel, 0);
+    return clip.z > depth + scene_shadow_projection.params.z;
+}
 
 const UNIFORM_FLAG: u32 = 0x80000000u;
 const PROCEDURAL_FLAG: u32 = 0x40000000u;
@@ -656,7 +669,10 @@ fn pixel_angle() -> f32 {
 // Hierarchical DDA: region (32) -> chunk (8) -> exact voxel (1). `vox` is the current
 // voxel; each level derives its cell from it, so leaving an inner loop resumes the outer one.
 // `t_base` is the camera distance of the ray origin, so secondary rays use the same LOD.
-fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_hidden: bool) -> Hit {
+// `skip_hidden` passes through building hulls. Only `primary` rays (from the camera) leave a solid
+// start volume unseen and request detail; secondary rays always stop at terrain, even when they
+// start inside it, so shadows never leak through steps.
+fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_hidden: bool, primary: bool) -> Hit {
     var hit: Hit;
     hit.hit = false;
     hit.axis = -1;
@@ -686,7 +702,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
     // Primary rays inside solid terrain must leave the initial solid volume first.
     // Internal solid/solid boundaries are hidden faces; shadow rays still hit solid origins.
     var seeking_air = false;
-    if (skip_hidden && all(ro >= vec3f(0.0)) && all(ro < vec3f(size))) {
+    if (primary && all(ro >= vec3f(0.0)) && all(ro < vec3f(size))) {
         seeking_air = stops(voxel_at(vox), true);
     }
     let t_end = min(t_exit, tmax);
@@ -700,9 +716,13 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
     var requested_region = vec3i(-1);
     var window_lo = vec3f(0.0);
     var window_hi = vec3f(0.0);
+    // How far a cached sample can reach beyond the solid that fills it: a box filter of half a
+    // step plus one trilinear cell, at the finest level the height map does not replace.
+    var cache_swell = 0.0;
     if (analytic_from > 0u && analytic_from < 8u) {
         let info = frame.clip_levels[analytic_from - 1u];
         let spacing = f32(info.w);
+        cache_swell = 1.5 * spacing + 8.0;
         window_lo = (vec3f(info.xyz) + 1.0) * spacing;
         window_hi = (vec3f(info.xyz) + 62.0) * spacing;
     }
@@ -718,7 +738,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         // A coarse proxy keeps one sample per chunk, so grates, thin decks and small rocks can
         // be missing and the ray crosses the region without a hit. Visibility of the crossing
         // itself requests the exact data; otherwise lost detail could never be loaded again.
-        if (skip_hidden && (e & (COARSE_FLAG | UNIFORM_FLAG)) == COARSE_FLAG && any(cc != requested_region)) {
+        if (primary && (e & (COARSE_FLAG | UNIFORM_FLAG)) == COARSE_FLAG && any(cc != requested_region)) {
             requested_region = cc;
             request_detail(vox, t + t_base);
         }
@@ -738,7 +758,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // A coarse cell can be empty where the exact surface is slightly higher.
             // Request the crossed surface region as well as the final hit, otherwise
             // that hole never asks for its own data. Shadow rays do not enqueue work.
-            let requesting = !resident_far && skip_hidden && (t + t_base) * pixel_angle() <= DETAIL_REQUEST_LIMIT;
+            let requesting = !resident_far && primary && (t + t_base) * pixel_angle() <= DETAIL_REQUEST_LIMIT;
             if (requesting) {
                 let region_center = vec3f(cc * 32) + 16.0;
                 let radial = region_center - frame.world.xyz;
@@ -763,11 +783,18 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     let p1 = ro + rd * exit_t;
                     // Cheap rejections first: no longer than a normal interval, inside a cache
                     // window, or below the lowest surface. Above the highest one no fetch is needed.
-                    var clear = exit_t > t + 16.0
-                        && !(analytic_from > 0u && segment_hits_box(p0, p1, window_lo, window_hi));
+                    // A region that ends inside the exact zone is walked voxel by voxel from the
+                    // height map alone, never from the cache, so the window cannot matter there.
+                    // Beyond every region holding explicit voxels (`helmet.y`) the cache differs
+                    // from the height map only within `cache_swell` of the procedural surface.
+                    let exact_exit = (exit_t + t_base) * pixel_angle() <= EXACT_DETAIL_LIMIT;
+                    let min_radius = segment_min_radius(p0, p1);
+                    let windowed = analytic_from > 0u && !exact_exit && segment_hits_box(p0, p1, window_lo, window_hi);
+                    let cache_free = windowed && min_radius > frame.helmet.y + cache_swell;
+                    var clear = exit_t > t + 16.0 && (cache_free || !windowed);
                     var lowest = 0.0;
                     if (clear) {
-                        lowest = segment_min_radius(p0, p1) - margin;
+                        lowest = min_radius - select(margin, max(margin, cache_swell), cache_free);
                         clear = lowest > frame.terrain.x;
                     }
                     if (clear && lowest <= frame.terrain.y) {
@@ -930,7 +957,9 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
 
 // Shadow traversal shares the exact destructible voxel geometry with primary rays.
 fn shadow_hit(p: vec3f, direction: vec3f, t_base: f32) -> bool {
-    return trace(p, direction, frame.lod_distances.w, SHADOW_STEPS, t_base, false).hit;
+    // Actual model triangles replace invisible collision hulls only while this map is enabled.
+    let model_shadows = scene_shadow_projection.params.x > 0.5;
+    return model_shadow_hit(p) || trace(p, direction, frame.lod_distances.w, SHADOW_STEPS, t_base, model_shadows, false).hit;
 }
 
 // Whether the sun is blocked from `p` (world voxels); `t_base` is the camera distance of `p`.
@@ -939,9 +968,17 @@ fn in_shadow(p: vec3f, t_base: f32) -> bool {
 }
 
 // Hard sun visibility: exactly one ray, or none when shadows are disabled.
-fn sun_shadow(p: vec3f, t_base: f32) -> f32 {
+fn sun_shadow_surface(surface: vec3f, voxel_start: vec3f, t_base: f32) -> f32 {
     if (frame.params.w < 0.0) { return 1.0; }
-    return select(1.0, 0.0, in_shadow(p, t_base));
+    // Natural terrain's DDA skip suppresses grain-scale noise; model silhouettes still start
+    // at the real receiver, so a low panel or the rim of an aperture is never skipped.
+    if (model_shadow_hit(surface)) { return 0.0; }
+    let skip_hidden = scene_shadow_projection.params.x > 0.5;
+    return select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
+        SHADOW_STEPS, t_base, skip_hidden, false).hit);
+}
+fn sun_shadow(p: vec3f, t_base: f32) -> f32 {
+    return sun_shadow_surface(p, p, t_base);
 }
 
 // Shadow ray start of a natural surface or grain. The first part of the ray is skipped so that

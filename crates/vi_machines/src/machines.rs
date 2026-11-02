@@ -803,6 +803,14 @@ pub struct MachinesSave {
 #[derive(Clone, Default)]
 struct Occupancy {
     bricks: HashMap<IVec3, Owners>,
+    /// Unique per mutation across all systems, so a cached query can tell whether the map it
+    /// read is still the one it sees (see [`MachineSystem::occupancy_revision`]).
+    revision: u64,
+}
+
+fn next_occupancy_revision() -> u64 {
+    static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone)]
@@ -831,6 +839,7 @@ impl Occupancy {
     }
 
     fn insert(&mut self, cell: IVec3, value: u32) {
+        self.revision = next_occupancy_revision();
         let (brick, voxel) = Self::address(cell);
         let owners = self.bricks.entry(brick).or_insert(Owners::Uniform(0));
         if let Owners::Uniform(owner) = owners {
@@ -1188,6 +1197,7 @@ impl MachineSystem {
             };
             occupied.bricks.insert(brick, owners);
         }
+        occupied.revision = next_occupancy_revision();
         self.occupied = Arc::new(occupied);
         // Old saves stored voxel collision geometry for these models. Keep ownership for
         // placement and interaction while removing the obsolete world geometry.
@@ -2593,6 +2603,11 @@ impl MachineSystem {
             .filter(|port| port.kind == kind && port.pose.origin.distance(point) <= radius)
             .filter(|port| self.belt_cell_free(world, port.pose))
             .min_by(|a, b| a.pose.origin.distance(point).total_cmp(&b.pose.origin.distance(point)))
+    }
+
+    /// Changes whenever any cell changes owner; equal values mean equal placement answers.
+    pub fn occupancy_revision(&self) -> u64 {
+        self.occupied.revision
     }
 
     /// Whether a belt cell may stand at `pose` without crossing another building's volume.

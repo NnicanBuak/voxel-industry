@@ -449,6 +449,11 @@ pub struct Game {
     /// Milliseconds spent applying worker results to the render world since last taken.
     pub world_apply_ms: f32,
     pub background_ticks: u64,
+    /// Enabled only by offscreen profiling; includes collider setup and player integration.
+    #[cfg(any(debug_assertions, test))]
+    pub profile_physics: bool,
+    #[cfg(any(debug_assertions, test))]
+    pub physics_ms: f32,
 }
 
 impl Game {
@@ -536,6 +541,10 @@ impl Game {
             sim_timing_log: Vec::new(),
             world_apply_ms: 0.0,
             background_ticks: 0,
+            #[cfg(any(debug_assertions, test))]
+            profile_physics: false,
+            #[cfg(any(debug_assertions, test))]
+            physics_ms: 0.0,
         })
     }
 
@@ -645,6 +654,8 @@ impl Game {
             .map(|phase| tool_model::swing_pose(self.tools.tool, phase)).unwrap_or_default();
         self.hand_swing = self.hand_swing.approach(target, dt);
 
+        #[cfg(any(debug_assertions, test))]
+        let physics_started = self.profile_physics.then(std::time::Instant::now);
         self.refresh_player_colliders();
         let physics_dt = 1.0 / PHYSICS_HZ;
         self.physics_acc += dt;
@@ -683,6 +694,10 @@ impl Game {
             );
         }
 
+        #[cfg(any(debug_assertions, test))]
+        if let Some(started) = physics_started {
+            self.physics_ms = started.elapsed().as_secs_f32() * 1000.0;
+        }
         self.update_comet(dt);
 
         self.refresh_target();

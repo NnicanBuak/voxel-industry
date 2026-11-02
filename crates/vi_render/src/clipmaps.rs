@@ -6,7 +6,8 @@ pub const CLIP_SIZE: i32 = 64;
 pub const CLIP_LEVELS: usize = 8;
 const BASE_STEP: i32 = 4;
 const UPDATE_STRIDE: usize = 32;
-const MAX_UPDATES: usize = CLIP_LEVELS * 9 * 9 * 9;
+const BLOCK_AXIS: usize = 9;
+const MAX_UPDATES: usize = CLIP_LEVELS * BLOCK_AXIS * BLOCK_AXIS * BLOCK_AXIS;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -61,6 +62,50 @@ fn entering(old: IVec3, new: IVec3, level: usize) -> Vec<Update> {
     updates
 }
 
+/// A 64-sample window touches at most nine aligned eight-sample blocks per axis.
+/// One nine-bit mask per y/z row deduplicates blocks without hashing or sorting.
+struct UpdateBlocks {
+    origin: IVec3,
+    first: IVec3,
+    rows: [u16; BLOCK_AXIS * BLOCK_AXIS],
+}
+
+impl UpdateBlocks {
+    fn new(origin: IVec3) -> Self {
+        Self {
+            origin,
+            first: origin.div_euclid(IVec3::splat(8)),
+            rows: [0; BLOCK_AXIS * BLOCK_AXIS],
+        }
+    }
+
+    fn mark(&mut self, lo: IVec3, end: IVec3) {
+        let lo = lo.max(self.origin);
+        let end = end.min(self.origin + IVec3::splat(CLIP_SIZE));
+        if end.cmple(lo).any() { return; }
+        let first = lo.div_euclid(IVec3::splat(8)) - self.first;
+        let last = (end - IVec3::ONE).div_euclid(IVec3::splat(8)) - self.first;
+        let mask = ((1u16 << (last.x - first.x + 1)) - 1) << first.x;
+        for z in first.z..=last.z {
+            for y in first.y..=last.y {
+                self.rows[z as usize * BLOCK_AXIS + y as usize] |= mask;
+            }
+        }
+    }
+
+    fn append_updates(&self, pending: &mut Vec<Update>, level: usize) {
+        let hi = self.origin + IVec3::splat(CLIP_SIZE);
+        for (row, &mask) in self.rows.iter().enumerate() {
+            let mut mask = mask;
+            while mask != 0 {
+                let x = mask.trailing_zeros() as i32;
+                mask &= mask - 1;
+                let b = self.first + IVec3::new(x, (row % BLOCK_AXIS) as i32, (row / BLOCK_AXIS) as i32);
+                pending.extend(Update::new((b * 8).max(self.origin), (b * 8 + IVec3::splat(8)).min(hi), level));
+            }
+        }
+    }
+}
 pub struct Clipmaps {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
@@ -210,46 +255,31 @@ impl Clipmaps {
             let center = (camera / (step * 4) as f32).floor().as_ivec3() * 4;
             let origin = center - IVec3::splat(CLIP_SIZE / 2);
             let old = IVec3::from_array(self.levels[level].origin_step[..3].try_into().unwrap());
+            // Nothing enters a stationary clipmap, and without world edits every sample stays valid.
+            if self.initialized && old == origin && dirty_regions.is_empty() { continue; }
             let hi = origin + IVec3::splat(CLIP_SIZE);
             // World-space sample blocks deduplicate edits and entering slabs.
             // Distant edits never fill the space between them.
-            let mut blocks = std::collections::HashSet::new();
-            let mut mark = |lo: IVec3, end: IVec3| {
-                let lo = lo.max(origin); let end = end.min(hi);
-                if end.cmple(lo).any() { return; }
-                let first = lo.div_euclid(IVec3::splat(8));
-                let last = (end - IVec3::ONE).div_euclid(IVec3::splat(8));
-                for z in first.z..=last.z { for y in first.y..=last.y { for x in first.x..=last.x {
-                    blocks.insert(IVec3::new(x,y,z));
-                }}}
-            };
-            if !self.initialized { mark(origin, hi); }
+            let mut blocks = UpdateBlocks::new(origin);
+            if !self.initialized { blocks.mark(origin, hi); }
             else {
                 for slab in entering(old, origin, level) {
                     let lo = IVec3::from_array(slab.min_level[..3].try_into().unwrap());
-                    mark(lo, lo + IVec3::new(slab.extent[0] as i32, slab.extent[1] as i32, slab.extent[2] as i32));
+                    blocks.mark(lo, lo + IVec3::new(slab.extent[0] as i32, slab.extent[1] as i32, slab.extent[2] as i32));
                 }
                 for &p in &dirty_regions {
-                    mark(p.div_euclid(IVec3::splat(step)) - IVec3::ONE,
+                    blocks.mark(p.div_euclid(IVec3::splat(step)) - IVec3::ONE,
                         (p + IVec3::splat(32)).div_euclid(IVec3::splat(step)) + IVec3::splat(2));
                 }
             }
-            let mut blocks: Vec<_> = blocks.into_iter().collect();
-            blocks.sort_unstable_by_key(|b| (b.z,b.y,b.x));
-            for b in blocks {
-                self.pending.extend(Update::new((b*8).max(origin), (b*8+IVec3::splat(8)).min(hi), level));
-            }
+            blocks.append_updates(&mut self.pending, level);
             self.levels[level].origin_step = origin.extend(step).to_array();
         }
         self.initialized = true;
         assert!(self.pending.len() <= MAX_UPDATES);
         if !self.pending.is_empty() {
-            let mut data = vec![0u8; self.pending.len() * UPDATE_STRIDE];
-            for (i, update) in self.pending.iter().enumerate() {
-                data[i * UPDATE_STRIDE..i * UPDATE_STRIDE + 32]
-                    .copy_from_slice(bytemuck::bytes_of(update));
-            }
-            queue.write_buffer(&self.updates, 0, &data);
+            let data = bytemuck::cast_slice(&self.pending);
+            queue.write_buffer(&self.updates, 0, data);
             crate::renderer::note_upload(data.len());
         }
     }
@@ -278,6 +308,83 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    fn reference_updates(origin: IVec3, bounds: &[(IVec3, IVec3)]) -> Vec<Update> {
+        let hi = origin + IVec3::splat(CLIP_SIZE);
+        let mut blocks = HashSet::new();
+        for &(lo, end) in bounds {
+            let lo = lo.max(origin);
+            let end = end.min(hi);
+            if end.cmple(lo).any() { continue; }
+            let first = lo.div_euclid(IVec3::splat(8));
+            let last = (end - IVec3::ONE).div_euclid(IVec3::splat(8));
+            for z in first.z..=last.z { for y in first.y..=last.y { for x in first.x..=last.x {
+                blocks.insert(IVec3::new(x, y, z));
+            }}}
+        }
+        let mut blocks: Vec<_> = blocks.into_iter().collect();
+        blocks.sort_unstable_by_key(|b| (b.z, b.y, b.x));
+        blocks.into_iter().filter_map(|b| Update::new((b * 8).max(origin), (b * 8 + IVec3::splat(8)).min(hi), 3)).collect()
+    }
+
+    #[test]
+    fn update_masks_match_hashed_blocks_at_negative_and_unaligned_origins() {
+        for x in [-65, -64, -63, -9, -8, -7, -1, 0, 1, 4, 7, 8, 9, 63, 64] {
+            for y in [-65, -8, -1, 0, 4, 7, 64] {
+                let origin = IVec3::new(x, y, x - y);
+                let hi = origin + IVec3::splat(CLIP_SIZE);
+                let mut bounds = vec![
+                    (origin - IVec3::ONE, origin + IVec3::ONE),
+                    (hi - IVec3::ONE, hi + IVec3::ONE),
+                    (origin, origin),
+                    (hi, hi + IVec3::splat(8)),
+                    (origin - IVec3::splat(32), origin - IVec3::ONE),
+                ];
+                for k in 0..32 {
+                    let lo = origin + IVec3::new((k * 17 % 96) - 16, (k * 29 % 96) - 16, (k * 43 % 96) - 16);
+                    bounds.push((lo, lo + IVec3::new(9, 13, 21)));
+                }
+                for full in [false, true] {
+                    if full { bounds.push((origin - IVec3::splat(64), hi + IVec3::splat(64))); }
+                    let mut blocks = UpdateBlocks::new(origin);
+                    for &(lo, end) in &bounds { blocks.mark(lo, end); }
+                    let mut actual = Vec::new();
+                    blocks.append_updates(&mut actual, 3);
+                    let expected = reference_updates(origin, &bounds);
+                    assert_eq!(actual.len(), expected.len(), "origin {origin:?}");
+                    for (a, b) in actual.iter().zip(&expected) {
+                        assert_eq!((a.min_level, a.extent), (b.min_level, b.extent), "origin {origin:?}");
+                    }
+                    assert_eq!(bytemuck::cast_slice::<Update, u8>(&actual).len(), actual.len() * UPDATE_STRIDE);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark of clipmap block preparation; run explicitly without concurrent benchmarks"]
+    fn update_masks_cpu_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let origin = IVec3::new(-28, -60, 4);
+        let bounds: Vec<_> = (0..2048).map(|k| {
+            let lo = origin + IVec3::new((k * 17 % 96) - 16, (k * 29 % 96) - 16, (k * 43 % 96) - 16);
+            (lo, lo + IVec3::splat(11))
+        }).collect();
+        let rounds = 500;
+        let start = Instant::now();
+        for _ in 0..rounds { black_box(reference_updates(black_box(origin), black_box(&bounds))); }
+        let reference = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..rounds {
+            let mut blocks = UpdateBlocks::new(black_box(origin));
+            for &(lo, end) in black_box(&bounds) { blocks.mark(lo, end); }
+            let mut pending = Vec::new();
+            blocks.append_updates(&mut pending, 3);
+            black_box(pending);
+        }
+        let masks = start.elapsed();
+        println!("clipmap preparation ({rounds} x {} edit bounds): hash/sort {reference:?}, row masks {masks:?}, speedup {:.2}x", bounds.len(), reference.as_secs_f64() / masks.as_secs_f64());
+    }
     #[test]
     fn toroidal_slabs_cover_only_new_samples_without_gaps_or_duplicates() {
         let old = IVec3::new(-32, 7, -9);

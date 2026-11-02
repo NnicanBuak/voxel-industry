@@ -660,3 +660,68 @@ fn mountainous_terrain_does_not_shed_after_generation() {
     assert!(limited * 1000 <= unlimited, "a slope-limited moon must already be at rest, got {limited} of {unlimited}");
 }
 
+
+
+#[test]
+fn obstacle_broadphase_preserves_every_neighbor_halo_direction() {
+    use vi_core::{OrientedCapsule, OrientedCylinder};
+    let origin = Vec3::new(64.0, 96.0, 128.0);
+    let center = origin + Vec3::splat(CHUNK_SIZE as f32 * 0.5);
+    let rotation = glam::Quat::from_rotation_y(0.7) * glam::Quat::from_rotation_x(0.4);
+    for z in [-1, 16, 32] {
+        for y in [-1, 16, 32] {
+            for x in [-1, 16, 32] {
+                let cell = origin.as_ivec3() + IVec3::new(x, y, z);
+                let at = cell.as_vec3() + Vec3::splat(0.5);
+                let shapes = [
+                    CollisionShape::Box(OrientedBox {
+                        center: at,
+                        axes: [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z],
+                        half: Vec3::new(0.2, 0.3, 0.4),
+                    }),
+                    CollisionShape::Cylinder(OrientedCylinder {
+                        center: at, axis: rotation * Vec3::Y, radius: 0.3, half_height: 0.4,
+                    }),
+                    CollisionShape::Capsule(OrientedCapsule {
+                        center: at, axis: rotation * Vec3::Y, radius: 0.3, half_segment: 0.4,
+                    }),
+                ];
+                for shape in shapes {
+                    assert!(shape.overlaps_cell(cell), "fixture shape must occupy {cell:?}");
+                    assert!(obstacle_reaches_chunk(shape, center), "lost halo collision at {cell:?}");
+                    let distant = center + Vec3::splat(256.0);
+                    assert!(!obstacle_reaches_chunk(shape, distant), "distant region must skip narrow phase");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn distant_player_shapes_keep_full_and_budgeted_simulation_identical() {
+    let simulate = |with_obstacles: bool, budgeted: bool| {
+        let mut world = small_world(96);
+        let cells = drop_blob(&mut world, 12.0, 3);
+        let focus = cells[0];
+        let obstacles = [CollisionShape::Box(OrientedBox {
+            center: world.center() + Vec3::splat(1000.0),
+            axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::splat(5.0),
+        })];
+        let obstacles = if with_obstacles { &obstacles[..] } else { &[] };
+        let mut sim = GranularSim::new(&world);
+        let mut work = Vec::new();
+        for _ in 0..45 {
+            if budgeted {
+                sim.step_budgeted_with_obstacles(&mut world, focus.as_vec3(),
+                    SimBudget { max_bricks: 7, max_ms: f32::INFINITY }, obstacles);
+            } else {
+                sim.step_with_obstacles(&mut world, obstacles);
+            }
+            work.push((sim.stats.moves, sim.stats.processed_bricks, sim.stats.deferred_bricks));
+        }
+        (census_cells(&world, focus, 24), work)
+    };
+    for budgeted in [false, true] {
+        assert_eq!(simulate(false, budgeted), simulate(true, budgeted));
+    }
+}

@@ -66,15 +66,22 @@ struct ParticleSurface {
     depth: f32,
 };
 
+// Particle surfaces are rasterized cube faces: their depth already is the hardware
+// depth. Do not export frag_depth just to write that value back; keeping it implicit
+// allows depth rejection before the expensive surface shading.
 struct ParticleColor {
     @location(0) color: vec4f,
-    @builtin(frag_depth) depth: f32,
 };
 
 struct ParticleSample {
     @location(0) color: vec4f,
     @location(1) aux: vec2f,
-    @builtin(frag_depth) depth: f32,
+};
+
+struct ParticleGeometry {
+    @location(0) base: vec4f,
+    @location(1) normal: vec4f,
+    @location(2) emission: vec4f,
 };
 
 fn particle_surface(in: ParticleOut) -> ParticleSurface {
@@ -92,7 +99,6 @@ fn fs_particle_fast(in: ParticleOut) -> ParticleColor {
     var out: ParticleColor;
     let ao = 0.85;
     out.color = vec4f(mat.rgb * lighting(surface.world, surface.normal, 1.0, ao), 1.0);
-    out.depth = surface.depth;
     return out;
 }
 
@@ -130,7 +136,7 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
         // The grain's own cell is hidden from shadow rays; start just off its face.
         var start = surface.world + surface.normal * 0.05 + up * 0.5;
         if (natural) { start = natural_shadow_start(start); }
-        shadow = sun_shadow(start, dist);
+        shadow = sun_shadow_surface(surface.world + surface.normal * 0.05, start, dist);
     }
     var col = albedo * lighting(surface.world, ns, shadow * mix(1.0, ao, AO_DIRECT), ao);
     var emission = vec3f(0.0);
@@ -163,7 +169,6 @@ fn fs_particle(in: ParticleOut) -> ParticleColor {
     let surface = particle_surface(in);
     var out: ParticleColor;
     out.color = shade_particle(in, surface, in.pos.xy).color;
-    out.depth = surface.depth;
     return out;
 }
 
@@ -173,19 +178,23 @@ fn fs_particle_samples(in: ParticleOut) -> ParticleSample {
     var out: ParticleSample;
     out.color = shade_particle(in, surface, sample_pixel(in.pos.xy)).color;
     out.aux = vec2f(surface.depth, frame.anim.w);
-    out.depth = surface.depth;
     return out;
 }
 
 @fragment
-fn fs_particle_geometry(in: ParticleOut) -> GBufferOut {
+fn fs_particle_geometry(in: ParticleOut) -> ParticleGeometry {
     let surface = particle_surface(in);
     let n = abs(surface.normal);
     var axis = 0u;
     if (n.y > n.x) { axis = 1u; }
     if (n.z > n[axis]) { axis = 2u; }
-    return surface_buffer(shade_particle(in, surface, in.pos.xy), in.material, 2u, axis,
+    let buffers = surface_buffer(shade_particle(in, surface, in.pos.xy), in.material, 2u, axis,
         false, surface.depth);
+    var out: ParticleGeometry;
+    out.base = buffers.base;
+    out.normal = buffers.normal;
+    out.emission = buffers.emission;
+    return out;
 }
 
 // Independent, short-lived dust accompanying opaque voxel flights. The volume integral
@@ -210,7 +219,7 @@ const SMOKE_DENSITY: f32 = 0.055;
 struct SmokeOut {
     @builtin(position) pos: vec4f,
     @location(0) @interpolate(flat) center: vec3f,
-    @location(1) @interpolate(flat) material: u32,
+    @location(1) @interpolate(flat) color: vec3f,
     @location(2) @interpolate(flat) radius: f32,
     @location(3) @interpolate(flat) fade: f32,
 };
@@ -246,7 +255,10 @@ fn vs_smoke(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     var o: SmokeOut;
     o.pos = frame.view_proj * vec4f(w - frame.cam_pos.xyz, 1.0);
     o.center = center;
-    o.material = puff.material;
+    // Lighting depends only on this puff, not on its covered pixel. Flat output keeps
+    // exactly one colour for all faces, including when the camera is inside the box.
+    let normal = normalize(center - frame.world.xyz);
+    o.color = materials[puff.material].rgb * lighting(center, normal, 1.0, 1.0);
     o.radius = radius;
     o.fade = (1.0 - life) * (1.0 - life);
     return o;
@@ -269,11 +281,7 @@ fn fs_smoke(in: SmokeOut) -> @location(0) vec4f {
     let tau = SMOKE_DENSITY / (1.7724539 * r) * line * wisp * in.fade;
     let alpha = 1.0 - exp(-tau);
     if (alpha < 0.0005) { discard; }
-    let up = normalize(in.center - frame.world.xyz);
-    let mat = materials[in.material];
-    // Dust scatters light without a self-shadow ray; lit like ground facing up.
-    let color = mat.rgb * lighting(in.center, up, 1.0, 1.0);
-    return vec4f(color * alpha, alpha);
+    return vec4f(in.color * alpha, alpha);
 }
 
 @fragment

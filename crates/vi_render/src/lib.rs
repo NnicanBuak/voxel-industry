@@ -4,6 +4,9 @@ mod gpu;
 mod box_models;
 mod model;
 mod model_gpu;
+mod scene_shadows;
+#[cfg(test)]
+mod scene_shadow_tests;
 mod vortex;
 pub use vortex::{VacuumVortex, VortexSettings};
 pub use box_models::{unit_box_glb, BoxModels};

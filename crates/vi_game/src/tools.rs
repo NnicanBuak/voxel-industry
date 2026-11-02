@@ -288,6 +288,20 @@ struct Sizes {
     dynamite_fuse_ticks: u32,
 }
 
+/// Inputs and answer of the last belt route search. The preview asks for the same route
+/// several times a frame, and every frame while the aim holds still.
+#[derive(Default)]
+struct RouteCache(std::sync::Mutex<Option<(RouteKey, Result<Vec<Placement>, vi_machines::route::RouteError>)>>);
+
+/// Start and end poses, their fixed flags, and the occupancy revision the search read.
+type RouteKey = (Vec3, Quat, Vec3, Quat, bool, bool, u64);
+
+impl Clone for RouteCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Player inventory, active tool and build settings.
 #[derive(Clone)]
 pub struct Toolbelt {
@@ -310,6 +324,7 @@ pub struct Toolbelt {
     pub line_start: Option<LineStart>,
     /// Where the belt route being laid out begins; set by the first click.
     pub route_start: Option<RouteStart>,
+    route_cache: RouteCache,
     /// Foundation (or row) whose position the clicks have fixed; the cursor now picks its height.
     pub platform_stage: Option<PlatformStage>,
     /// Averaged ground around the player, sampled when building turned on and kept until it turns
@@ -490,6 +505,7 @@ impl Toolbelt {
             build_mode: BuildMode::Single,
             line_start: None,
             route_start: None,
+            route_cache: RouteCache::default(),
             platform_stage: None,
             surface: None,
             elevator_height_m: MachineKind::Elevator.default_length_m(),
@@ -889,6 +905,18 @@ impl Toolbelt {
         BuildPlan { line, grid_aligned: true, snapped_to_building: true, lift_m: 0.0, autolift: false, held: false, in_air: false, path: None, note: None }
     }
 
+    /// [`MachineSystem::plan_route`], answered from the last search while nothing it read changed.
+    fn route(&self, world: &World, machines: &MachineSystem, start: vi_machines::route::Pose, end: vi_machines::route::Pose, start_fixed: bool, end_fixed: bool) -> Result<Vec<Placement>, vi_machines::route::RouteError> {
+        let key = (start.origin, start.rotation, end.origin, end.rotation, start_fixed, end_fixed, machines.occupancy_revision());
+        let mut cache = self.route_cache.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, result)) = cache.as_ref().filter(|(cached, _)| *cached == key) {
+            return result.clone();
+        }
+        let result = machines.plan_route(world, start, end, start_fixed, end_fixed);
+        *cache = Some((key, result.clone()));
+        result
+    }
+
     /// Belts are laid from point to point: the first click picks where the belt starts (a
     /// building's output or a free spot), the plan then follows the crosshair to a building's
     /// input or a free spot and shows the whole route.
@@ -921,7 +949,7 @@ impl Toolbelt {
             // A free end takes the aimed height; the belt slopes up or down to reach it.
             None => (vi_machines::route::Pose { origin: aim.origin, rotation: start.pose.rotation }, false),
         };
-        let (mut path, note) = match machines.plan_route(world, start.pose, end, start.fixed, end_fixed) {
+        let (mut path, note) = match self.route(world, machines, start.pose, end, start.fixed, end_fixed) {
             Ok(path) => (path, None),
             Err(error) => (Vec::new(), Some(error.describe())),
         };
