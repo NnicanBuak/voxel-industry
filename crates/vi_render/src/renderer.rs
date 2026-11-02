@@ -4907,7 +4907,7 @@ mod particle_culling_tests {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (width, height), camera, &scene);
             gpu.queue.submit([encoder.finish()]);
-            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             crate::read_texture_rgba8(&gpu, &texture).unwrap()
         };
         let ball = draw(&mut renderer, &mut world, &camera);
