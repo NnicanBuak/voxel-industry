@@ -115,8 +115,22 @@ pub struct Player {
     jet_recharging: bool,
     /// The jetpack burned this update.
     jetting: bool,
+    /// Space was held during the previous update; thrust needs a fresh press in the air.
+    jump_was_held: bool,
+    /// Space was pressed anew in the air and has not been released since.
+    jet_pressed: bool,
+    /// Eased 0..1 forward-dash strength; tilts the view down by `JET_DASH_TILT`.
+    jet_dash: f32,
     building_colliders: Vec<OrientedBox>,
 }
+
+/// View pitch added downwards at full dash, radians (45°).
+const JET_DASH_TILT: f32 = std::f32::consts::FRAC_PI_4;
+/// Forward dash acceleration and top speed relative to the jetpack's lift and rise rate.
+const JET_DASH_ACCEL_SCALE: f32 = 2.0;
+const JET_DASH_SPEED_SCALE: f32 = 2.0;
+/// Rate at which the view eases into and out of the dash tilt, 1/s.
+const JET_DASH_EASE: f32 = 8.0;
 
 /// Seconds the overload gauge takes to fall from full to zero.
 pub const JET_COOL_S: f32 = 15.0;
@@ -184,6 +198,9 @@ impl Player {
             jet_locked: false,
             jet_recharging: false,
             jetting: false,
+            jump_was_held: false,
+            jet_pressed: false,
+            jet_dash: 0.0,
             building_colliders: Vec::new(),
         }
     }
@@ -261,7 +278,8 @@ impl Player {
 
     pub fn view_dir(&self, world: &World) -> Vec3 {
         let up = self.up(world);
-        (self.heading * self.pitch.cos() + up * self.pitch.sin()).normalize()
+        let pitch = (self.pitch - self.jet_dash * JET_DASH_TILT).max(-1.55);
+        (self.heading * pitch.cos() + up * pitch.sin()).normalize()
     }
 
     /// A single rounded movement collider, independent of the boot geometry.
@@ -406,6 +424,9 @@ impl Player {
             self.foot_contact_mask = 0;
             self.footprint_distance_m = 0.0;
             self.jetting = false;
+            self.jump_was_held = input.jump;
+            self.jet_pressed = false;
+            self.jet_dash = 0.0;
             return;
         }
 
@@ -443,10 +464,22 @@ impl Player {
         };
         v_h += (wish - v_h) * (control * dt).min(1.0);
         let mut v_up = v_up - self.vox(local_g) * dt;
-        // Jetpack: Space and Ctrl provide upward and downward thrust in the air. Both fill
-        // the gauge; at 100% it cuts out until the gauge cools back to zero.
+        // Jetpack: a fresh Space press in the air (not the one that left the ground), Ctrl and
+        // Shift provide upward, downward and forward thrust. All fill the gauge; at 100% it cuts
+        // out until the gauge cools back to zero.
+        if self.grounded || !input.jump {
+            self.jet_pressed = false;
+        } else if !self.jump_was_held {
+            self.jet_pressed = true;
+        }
+        self.jump_was_held = input.jump;
         let jet = self.jetpack;
-        self.jetting = jet.is_some() && (input.jump || input.crouch) && !self.grounded && !self.jet_locked && !self.crouching;
+        let can_burn = jet.is_some() && !self.grounded && !self.jet_locked && !self.crouching;
+        let lifting = can_burn && self.jet_pressed && input.jump;
+        let dashing = can_burn && input.sprint;
+        self.jetting = can_burn && (lifting || dashing || input.crouch);
+        let dash_target = if dashing { 1.0 } else { 0.0 };
+        self.jet_dash += (dash_target - self.jet_dash) * (dt * JET_DASH_EASE).min(1.0);
         if self.grounded && !(input.jump && !self.crouching && dt > 0.0) {
             self.jet_recharging = true;
         }
@@ -462,8 +495,21 @@ impl Player {
                 if v_up > limit {
                     v_up = (v_up - self.vox(jet.lift_m_s2) * dt).max(limit);
                 }
-            } else if v_up < self.vox(jet.max_rise_m_s) {
-                v_up = (v_up + self.vox(local_g + jet.lift_m_s2) * dt).min(self.vox(jet.max_rise_m_s).max(v_up));
+            } else if lifting {
+                if v_up < self.vox(jet.max_rise_m_s) {
+                    v_up = (v_up + self.vox(local_g + jet.lift_m_s2) * dt).min(self.vox(jet.max_rise_m_s).max(v_up));
+                }
+            } else if dashing {
+                // The dash holds altitude: the thrust only cancels the local pull.
+                v_up += self.vox(local_g) * dt;
+            }
+            if dashing {
+                let top = self.vox(jet.max_rise_m_s * JET_DASH_SPEED_SCALE);
+                let forward_speed = v_h.dot(heading);
+                if forward_speed < top {
+                    let step = self.vox(jet.lift_m_s2 * JET_DASH_ACCEL_SCALE) * dt;
+                    v_h += heading * step.min(top - forward_speed);
+                }
             }
         } else if self.jet_recharging {
             self.jet_heat = (self.jet_heat - dt / JET_COOL_S).max(0.0);
@@ -1214,10 +1260,14 @@ mod tests {
         // On the ground Shift only sprints: no thrust and no heat.
         player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
         assert!(!player.jetting() && player.jet_heat() == 0.0);
-        // Jump, then hold Space in the air.
-        player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
-        player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
-        assert!(!player.jetting() && player.jet_heat() == 0.0, "Shift must not activate the jetpack in the air");
+        // Jump and keep Space held: the jump's own press must not fire the jetpack.
+        for _ in 0..20 {
+            player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+            assert!(!player.jetting() && player.jet_heat() == 0.0, "held Space from the ground fired the jetpack");
+        }
+        // Release, then press Space again in the air.
+        player.update(&world, &PlayerInput::default(), dt);
+        assert!(!player.grounded, "landed before the second press");
         let mut peak = 0.0f32;
         let mut locked_at = None;
         for tick in 0..(10.0 / dt) as usize {
@@ -1317,6 +1367,34 @@ mod tests {
         assert!(with_jet.velocity.dot(up) < without_jet.velocity.dot(up));
         assert!(with_jet.jetting() && with_jet.jet_heat() > 0.0);
         assert!(!without_jet.jetting() && without_jet.jet_heat() == 0.0);
+    }
+
+    #[test]
+    fn shift_in_the_air_dashes_forward_with_the_view_tilted_down_forty_five_degrees() {
+        let world = moon_world(640);
+        let mut player = grounded_player(&world);
+        player.jetpack = Some(Jetpack { fill_s: 3.5, lift_m_s2: 3.0, max_rise_m_s: 4.5 });
+        let dt = 1.0 / 60.0;
+        let up = player.up(&world);
+        player.pitch = 0.0;
+        // On the ground Shift only sprints.
+        player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
+        assert!(!player.jetting() && player.jet_dash == 0.0);
+        player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+        let forward = |p: &Player| p.velocity.dot(p.heading) / vi_core::units::VOXELS_PER_METRE;
+        let before = forward(&player);
+        for _ in 0..60 {
+            player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
+            assert!(player.jetting() || player.grounded);
+        }
+        assert!(forward(&player) > before + 2.0, "dash gained only {} m/s", forward(&player) - before);
+        let tilt = player.view_dir(&world).dot(up).asin();
+        assert!((tilt + std::f32::consts::FRAC_PI_4).abs() < 0.05, "view tilt {tilt} rad");
+        // Releasing Shift eases the view back level.
+        for _ in 0..30 {
+            player.update(&world, &PlayerInput::default(), dt);
+        }
+        assert!(player.view_dir(&world).dot(up).asin().abs() < 0.05);
     }
 
     #[test]
