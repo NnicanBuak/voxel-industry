@@ -1,13 +1,15 @@
 //! Where the build tool puts a block, and rows of blocks dragged out from it.
 //!
-//! A press picks the first block, the drag follows the crosshair along one of its axes, and
-//! release builds the row.
+//! In row mode a click picks the first block, the crosshair then follows one of its horizontal
+//! axes, and a second click fixes the row. Rows never run vertically.
 //! The first placement follows the aimed point and local gravity without snapping to neighbours.
 
 use glam::{IVec3, Quat, Vec3};
 use vi_machines::route::Pose;
 use vi_machines::Placement;
-use vi_machines::{dominant_axis, gravity_rotation, LineSpec, MachineKind, BLOCK_M, MAX_LINE_BLOCKS};
+use vi_machines::{dominant_axis, gravity_rotation, LineSpec, MachineKind, MAX_LINE_BLOCKS};
+#[cfg(test)]
+use vi_machines::BLOCK_M;
 #[cfg(test)]
 use vi_machines::MachineSystem;
 use vi_world::{RayHit, World};
@@ -19,6 +21,37 @@ pub const AIR_BUILD_M: f32 = 3.0;
 /// Heading step of the gravity-aligned default orientation, degrees.
 const YAW_STEP_DEG: f32 = 15.0;
 
+/// How the build tool lays buildings that come in rows (foundations and elevators).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuildMode {
+    /// One building per click.
+    #[default]
+    Single,
+    /// Two clicks: the row's first and last building.
+    Row,
+}
+
+impl BuildMode {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Single => Self::Row,
+            Self::Row => Self::Single,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Single => "Single object",
+            Self::Row => "Row",
+        }
+    }
+}
+
+/// Whether the building has a [`BuildMode`] to choose from.
+pub fn supports_row(kind: MachineKind) -> bool {
+    matches!(kind, MachineKind::Platform | MachineKind::Elevator)
+}
+
 /// Original first block of the row being dragged; temporary grid alignment never changes it.
 #[derive(Clone, Copy, Debug)]
 pub struct LineStart {
@@ -27,15 +60,19 @@ pub struct LineStart {
     pub rotation: Quat,
 }
 
-/// Foundation whose slot and heading are fixed by the first click; only its height is still open.
+/// Foundation, or a row of them, whose slot and heading are fixed by the clicks; only the height
+/// is still open.
 #[derive(Clone, Copy, Debug)]
 pub struct PlatformStage {
     pub origin: Vec3,
     pub rotation: Quat,
+    /// Unit step between foundations along one of the first one's horizontal axes.
+    pub step: IVec3,
+    pub count: usize,
 }
 
 /// Highest a staged foundation may be raised above its slot, metres.
-pub const PLATFORM_STAGE_MAX_RISE_M: f32 = 40.0;
+pub const PLATFORM_STAGE_MAX_RISE_M: f32 = vi_machines::PLATFORM_MAX_RISE_M;
 
 /// First cell of the belt route being laid out; the route ends where the player clicks next.
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +104,8 @@ pub struct BuildPlan {
     pub autolift: bool,
     /// The hologram is frozen with H.
     pub held: bool,
+    /// Nothing is aimed at (or the building was raised off its support): it would hang in the air.
+    pub in_air: bool,
     /// Belt cells of a point-to-point route; empty when no route reaches the aim.
     pub path: Option<Vec<Placement>>,
     /// Why a route could not be planned.
@@ -123,7 +162,7 @@ pub fn aim_building(world: &World, kind: MachineKind, height_m: f32, hit: Option
 }
 
 /// Joins the row's aimed end to a neighbouring grid slot. Project the original start onto
-/// the nearest axis through that slot and round its length in that grid, so every block
+/// the nearest horizontal axis through that slot and round its length in that grid, so every block
 /// lines up and the end stays attached. Keep `start` intact so aiming away restores free drag.
 pub fn line_aligned_to(start: LineStart, height_m: f32, target: BlockAim) -> LineSpec {
     let block = start.kind.size_m(height_m).x / vi_core::units::WORLD_VOXEL_SIZE_M;
@@ -131,7 +170,7 @@ pub fn line_aligned_to(start: LineStart, height_m: f32, target: BlockAim) -> Lin
     let first_center = start.origin + start.rotation * Vec3::Y * half_height;
     let target_center = target.origin + target.rotation * Vec3::Y * half_height;
     let delta = target.rotation.inverse() * (target_center - first_center) / block;
-    let axis = dominant_axis(delta);
+    let axis = dominant_axis(Vec3::new(delta.x, 0.0, delta.z));
     let steps = delta.dot(axis.as_vec3()).round().clamp(0.0, (line_limit(start.kind) - 1) as f32) as usize;
     let step = if steps == 0 { IVec3::ZERO } else { axis };
     LineSpec {
@@ -149,16 +188,15 @@ fn line_limit(kind: MachineKind) -> usize {
     if kind == MachineKind::Platform { ZOOP_MAX } else { MAX_LINE_BLOCKS }
 }
 
-/// Row from `start` towards the crosshair: along whichever axis of the first block the view
-/// ray passes closest to, as far as the ray's closest point on that axis.
+/// Row from `start` towards the crosshair: along whichever horizontal axis of the first block the
+/// view ray passes closest to, as far as the ray's closest point on that axis.
 pub fn line_to(start: LineStart, height_m: f32, eye: Vec3, look: Vec3) -> LineSpec {
-    let mut size = start.kind.size_m(height_m) / vi_core::units::WORLD_VOXEL_SIZE_M;
-    if start.kind == MachineKind::Elevator { size.y = BLOCK_M / vi_core::units::WORLD_VOXEL_SIZE_M; }
+    let size = start.kind.size_m(height_m) / vi_core::units::WORLD_VOXEL_SIZE_M;
     let center = start.origin + start.rotation * Vec3::Y * (size.y * 0.5);
     let look = look.normalize_or_zero();
     let reach = (line_limit(start.kind) - 1) as f32;
     let mut best = (f32::MAX, IVec3::Z, 0.0f32);
-    for axis in [IVec3::X, IVec3::Y, IVec3::Z] {
+    for axis in [IVec3::X, IVec3::Z] {
         let dir = start.rotation * axis.as_vec3();
         let w = eye - center;
         let along = look.dot(dir);
@@ -366,12 +404,13 @@ mod tests {
         let eye = center - look * vox(6.0);
         let mut tools = Toolbelt::new();
         tools.tool = Tool::Build(MachineKind::Elevator);
-        let preview = tools.build_line(&world, &machines, None, eye, look).unwrap();
+        let ground = RayHit { cell: center.floor().as_ivec3(), normal: IVec3::Y, point: center - rotation * Vec3::Y * vox(BLOCK_M * 0.5), distance: vox(6.0), material: vi_core::AIR };
+        let preview = tools.build_line(&world, &machines, Some(&ground), eye, look).unwrap();
         assert_eq!(preview.count, 1);
         assert!(machines.check_line_quick(&world, &preview).is_ok());
         let press = ToolInput { primary: true, primary_pressed: true, ..Default::default() };
-        tools.apply(&mut world, &mut machines, None, eye, look, press, 1.0 / 30.0);
-        tools.apply(&mut world, &mut machines, None, eye, look, ToolInput::default(), 1.0 / 30.0);
+        tools.apply(&mut world, &mut machines, Some(ground), eye, look, press, 1.0 / 30.0);
+        tools.apply(&mut world, &mut machines, Some(ground), eye, look, ToolInput::default(), 1.0 / 30.0);
         assert_eq!(machines.count(), 2, "the previewed block was not built: {:?}", tools.message);
         assert!(tools.line_start.is_none());
     }
@@ -530,13 +569,13 @@ mod tests {
     }
 
     #[test]
-    fn aligned_rows_round_length_on_all_axes_and_keep_the_target_within_the_limit() {
+    fn aligned_rows_round_length_on_horizontal_axes_and_keep_the_target_within_the_limit() {
         let block = vox(BLOCK_M);
         let rotation = Quat::from_rotation_y(0.33) * Quat::from_rotation_x(0.2);
         let target = BlockAim { origin: Vec3::new(20.37, 50.23, -30.91), rotation, grid_aligned: true };
         let half_height = MachineKind::Elevator.size_m(2.5).y * 0.5 / vi_core::units::WORLD_VOXEL_SIZE_M;
         let end_center = target.origin + rotation * Vec3::Y * half_height;
-        for axis in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
+        for axis in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
             for requested in [1, 3, MAX_LINE_BLOCKS, MAX_LINE_BLOCKS + 50] {
                 let first_center = end_center - rotation * axis.as_vec3() * ((requested as f32 - 0.8) * block);
                 let start = LineStart { kind: MachineKind::Elevator, origin: first_center - Vec3::Y * half_height, rotation: Quat::IDENTITY };
@@ -551,6 +590,212 @@ mod tests {
                 assert!(grid.distance(grid.round()) < 1e-3);
             }
         }
+    }
+
+    #[test]
+    fn rows_never_run_vertically() {
+        let start = LineStart { kind: MachineKind::Platform, origin: Vec3::ZERO, rotation: Quat::IDENTITY };
+        // Looking straight up the first foundation's vertical axis from far below it.
+        let line = line_to(start, 5.0, Vec3::new(0.0, -300.0, 0.0), Vec3::Y);
+        assert_eq!(line.step.y, 0);
+        let up = BlockAim { origin: Vec3::new(1.0, 400.0, 0.0), rotation: Quat::IDENTITY, grid_aligned: true };
+        assert_eq!(line_aligned_to(start, 5.0, up).step.y, 0);
+    }
+
+    fn click() -> ToolInput {
+        ToolInput { primary: true, primary_pressed: true, ..Default::default() }
+    }
+
+    fn ground_hit(point: Vec3) -> RayHit {
+        RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: vox(2.0), material: vi_core::AIR }
+    }
+
+    /// Flat ground wide enough for a row of foundations.
+    fn wide_scene() -> (World, MachineSystem, Vec3) {
+        let world = small_world(640);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        machines.grant_everything();
+        let origin = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + vox(1.0));
+        (world, machines, origin)
+    }
+
+    #[test]
+    fn a_foundation_takes_one_click_for_the_spot_and_one_for_the_height() {
+        let (mut world, mut machines, origin) = wide_scene();
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(MachineKind::Platform);
+        let hit = ground_hit(origin);
+        let eye = origin + Vec3::Y * vox(2.0);
+        let dt = 1.0 / 30.0;
+        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, click(), dt);
+        let stage = tools.platform_stage.expect("the first click fixes the spot");
+        assert_eq!((stage.count, machines.count()), (1, 0));
+
+        // The cursor passes the slot vertical axis four metres up.
+        let eye = stage.origin + Vec3::new(vox(3.0), vox(4.0), 0.0);
+        let plan = tools.build_plan(&world, &machines, Some(&hit), eye, Vec3::NEG_X).unwrap();
+        let up = stage.rotation * Vec3::Y;
+        assert!(((plan.line.origin - stage.origin).dot(up) - vox(4.0)).abs() < 1e-3);
+        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_X, click(), dt);
+        assert!(tools.platform_stage.is_none());
+        assert_eq!(machines.count(), 1, "{:?}", tools.message);
+    }
+
+    #[test]
+    fn a_staged_foundation_rises_ten_metres_at_most() {
+        let (mut world, mut machines, origin) = wide_scene();
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(MachineKind::Platform);
+        let hit = ground_hit(origin);
+        tools.apply(&mut world, &mut machines, Some(hit), origin + Vec3::Y * vox(2.0), Vec3::NEG_Y, click(), 1.0 / 30.0);
+        let stage = tools.platform_stage.unwrap();
+        let eye = stage.origin + Vec3::new(vox(3.0), vox(30.0), 0.0);
+        let plan = tools.build_plan(&world, &machines, Some(&hit), eye, Vec3::NEG_X).unwrap();
+        assert!(((plan.line.origin - stage.origin).dot(stage.rotation * Vec3::Y) - vox(10.0)).abs() < 1e-3);
+        assert_eq!(PLATFORM_STAGE_MAX_RISE_M, 10.0);
+    }
+
+    #[test]
+    fn row_mode_lays_foundations_between_two_clicks_and_never_upwards() {
+        let (mut world, mut machines, origin) = wide_scene();
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(MachineKind::Platform);
+        assert_eq!(tools.build_mode, BuildMode::Single);
+        assert!(tools.toggle_build_mode());
+        assert_eq!(tools.build_mode, BuildMode::Row);
+        let dt = 1.0 / 30.0;
+
+        let eye = origin + Vec3::Y * vox(3.0);
+        tools.apply(&mut world, &mut machines, Some(ground_hit(origin)), eye, Vec3::NEG_Y, click(), dt);
+        assert!(tools.line_start.is_some() && tools.platform_stage.is_none(), "the first click only starts the row");
+
+        // Aiming at the ground two foundations further along: three in a level row.
+        let end = origin + Vec3::X * vox(2.0 * vi_machines::PLATFORM_M);
+        let eye = end + Vec3::Y * vox(3.0);
+        tools.apply(&mut world, &mut machines, Some(ground_hit(end)), eye, Vec3::NEG_Y, click(), dt);
+        let stage = tools.platform_stage.expect("the second click ends the row");
+        assert_eq!(stage.count, 3);
+        assert_eq!(stage.step.y, 0, "rows stay level");
+        let along = (stage.rotation * stage.step.as_vec3()).normalize();
+        assert!(along.dot(Vec3::X).abs() > 0.9, "the row runs towards the second click: {along:?}");
+        assert!(tools.line_start.is_none());
+
+        let eye = stage.origin + Vec3::new(vox(3.0), 0.0, 0.0);
+        tools.apply(&mut world, &mut machines, Some(ground_hit(end)), eye, Vec3::NEG_X, click(), dt);
+        assert_eq!(machines.count(), 3, "{:?}", tools.message);
+    }
+
+    #[test]
+    fn rmb_cancels_a_half_made_row_or_height() {
+        let (mut world, mut machines, origin) = wide_scene();
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(MachineKind::Platform);
+        tools.toggle_build_mode();
+        let hit = ground_hit(origin);
+        let eye = origin + Vec3::Y * vox(3.0);
+        let cancel = ToolInput { secondary_pressed: true, ..Default::default() };
+        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, click(), 1.0 / 30.0);
+        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, cancel, 1.0 / 30.0);
+        assert!(tools.line_start.is_none() && machines.count() == 0);
+        tools.toggle_build_mode();
+        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, click(), 1.0 / 30.0);
+        assert!(tools.platform_stage.is_some());
+        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, cancel, 1.0 / 30.0);
+        assert!(tools.platform_stage.is_none() && machines.count() == 0);
+    }
+
+    #[test]
+    fn only_buildings_that_come_in_rows_have_a_mode() {
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(MachineKind::Container);
+        assert!(!tools.supports_modes() && !tools.toggle_build_mode());
+        tools.tool = Tool::Build(MachineKind::Elevator);
+        assert!(tools.supports_modes() && tools.toggle_build_mode());
+        assert_eq!(tools.build_mode, BuildMode::Row);
+        assert!(tools.toggle_build_mode());
+        assert_eq!(tools.build_mode, BuildMode::Single);
+        tools.tool = Tool::Shovel;
+        assert!(!tools.toggle_build_mode());
+    }
+
+    #[test]
+    fn nothing_is_built_in_the_air() {
+        let (mut world, mut machines, origin) = wide_scene();
+        let eye = origin + Vec3::Y * vox(3.0);
+        for kind in [MachineKind::Platform, MachineKind::Container, MachineKind::Elevator, MachineKind::Drill, MachineKind::Conveyor] {
+            let mut tools = Toolbelt::new();
+            tools.tool = Tool::Build(kind);
+            let plan = tools.build_plan(&world, &machines, None, eye, Vec3::Z).unwrap();
+            assert!(plan.in_air, "{kind:?} may hang in the air");
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::Z, click(), 1.0 / 30.0);
+            assert_eq!(machines.count(), 0, "{kind:?} was built in the air");
+            assert!(tools.platform_stage.is_none() && tools.route_start.is_none());
+            assert!(tools.message.as_deref().is_some_and(|m| m.contains("air")), "{kind:?}: {:?}", tools.message);
+        }
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(MachineKind::Container);
+        assert!(!tools.build_plan(&world, &machines, Some(&ground_hit(origin)), eye, Vec3::NEG_Y).unwrap().in_air);
+    }
+
+    #[test]
+    fn buildings_other_than_foundations_cannot_be_raised() {
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(MachineKind::Container);
+        tools.nudge_height(1.0, false);
+        assert_eq!(tools.pose.height_m, 0.0);
+        tools.nudge_height(-1.0, false);
+        assert_eq!(tools.pose.height_m, -1.0);
+        tools.tool = Tool::Build(MachineKind::Platform);
+        tools.pose.reset();
+        for _ in 0..30 {
+            tools.nudge_height(1.0, false);
+        }
+        assert_eq!(tools.pose.height_m, PLATFORM_STAGE_MAX_RISE_M);
+    }
+
+    #[test]
+    fn the_ground_is_sampled_once_per_building_session_and_dropped_when_it_ends() {
+        let (mut world, mut machines, hit) = bumpy_scene();
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(MachineKind::Container);
+        let eye = hit.point + Vec3::Y * vox(2.0);
+        assert!(tools.surface().is_none());
+        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, ToolInput::default(), 1.0 / 30.0);
+        let surface = *tools.surface().expect("sampled on entering build mode");
+        let before = tools.build_plan(&world, &machines, Some(&hit), eye, Vec3::NEG_Y).unwrap().lift_m;
+
+        // Digging a trench afterwards does not change what the hologram is judged against.
+        for x in -30..30 {
+            for z in -30..30 {
+                for y in 1..8 {
+                    world.set((hit.point + Vec3::new(x as f32, -(y as f32), z as f32)).floor().as_ivec3(), vi_core::AIR);
+                }
+            }
+        }
+        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, ToolInput::default(), 1.0 / 30.0);
+        assert_eq!(tools.build_plan(&world, &machines, Some(&hit), eye, Vec3::NEG_Y).unwrap().lift_m, before);
+        assert!((surface.height(hit.point) - tools.surface().unwrap().height(hit.point)).abs() < 1e-6);
+
+        tools.tool = Tool::Shovel;
+        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, ToolInput::default(), 1.0 / 30.0);
+        assert!(tools.surface().is_none(), "the ground must not outlive building");
+        tools.tool = Tool::Build(MachineKind::Container);
+        tools.apply(&mut world, &mut machines, Some(hit), eye, Vec3::NEG_Y, ToolInput::default(), 1.0 / 30.0);
+        assert!(tools.surface().is_some());
+    }
+
+    #[test]
+    fn walking_out_of_the_sampled_ball_samples_again_around_the_player() {
+        let (mut world, mut machines, origin) = wide_scene();
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(MachineKind::Container);
+        let eye = origin + Vec3::Y * vox(2.0);
+        tools.apply(&mut world, &mut machines, None, eye, Vec3::Z, ToolInput::default(), 1.0 / 30.0);
+        let first = *tools.surface().unwrap();
+        let moved = eye + Vec3::X * vox(60.0);
+        assert!(first.covers(eye) && !first.covers(moved));
+        tools.apply(&mut world, &mut machines, None, moved, Vec3::Z, ToolInput::default(), 1.0 / 30.0);
+        assert!(tools.surface().unwrap().covers(moved));
     }
 
 }

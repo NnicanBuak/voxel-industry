@@ -3,13 +3,14 @@ use std::collections::BTreeMap;
 use glam::{IVec3, Quat, Vec3};
 use vi_core::{MaterialId, MaterialRegistry, AIR};
 use vi_machines::{
-    blast_energy_j, explode_energy, basis_rotation, rotate_local, CampaignProgress, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, ProgressionConfig, RotateAxis, BLOCK_M, Placement, PortKind,
+    blast_energy_j, explode_energy, basis_rotation, rotate_local, BuildSurface, CampaignProgress, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, ProgressionConfig, RotateAxis, BLOCK_M, Placement, PortKind,
     ELEVATOR_MIN_BLOCKS,
 };
 use vi_world::{RayHit, World};
 
 use crate::tool_model::{self, Basis};
-use crate::build::{aim_building, line_aligned_to, line_to, yaw_only, BlockAim, BuildPlan, LineStart, PlatformStage, RouteStart, PLATFORM_STAGE_MAX_RISE_M};
+use crate::build::{aim_building, line_aligned_to, line_to, supports_row, yaw_only, BlockAim, BuildMode, BuildPlan, LineStart, PlatformStage, RouteStart, PLATFORM_STAGE_MAX_RISE_M};
+use crate::build_pose::BUILD_REACH_M;
 use crate::build_pose::{PORT_SNAP_M, grid_steps_m, lift_on_grid, snap_to_grid, HeldPose, ManualPose, FOUNDATION_ROTATE_STEP_DEG};
 
 /// Hand drill power: cubic metres of hardness-1 rock per second.
@@ -72,6 +73,10 @@ const DYNAMITE_HAND_M: f32 = 0.5;
 const COOLDOWN_TICKS: u32 = 12;
 /// How far ahead of the eye the aim point lies when nothing is in sight, metres.
 const AIM_FAR_M: f32 = 6.0;
+/// Shown when a click aims at nothing: buildings stand on the ground or on a foundation.
+const IN_AIR_MESSAGE: &str = "Cannot build in the air: aim at the ground or a foundation";
+/// How far past the build reach the sampled ground extends, metres.
+const BUILD_SURFACE_MARGIN_M: f32 = 5.0;
 /// Rotation steps for building, degrees.
 pub const ROTATE_STEP_DEG: f32 = 15.0;
 pub const ROTATE_FINE_STEP_DEG: f32 = 5.0;
@@ -299,12 +304,17 @@ pub struct Toolbelt {
     pub grid_align: bool,
     /// Frozen hologram and height offset of the building being placed.
     pub pose: ManualPose,
-    /// First block of the row being dragged out, set when the build button goes down.
+    /// Single building per click, or a row between two clicks (R).
+    pub build_mode: BuildMode,
+    /// First building of the row being laid out, set by the first click in row mode.
     pub line_start: Option<LineStart>,
     /// Where the belt route being laid out begins; set by the first click.
     pub route_start: Option<RouteStart>,
-    /// Foundation whose position the first click has fixed; the cursor now picks its height.
+    /// Foundation (or row) whose position the clicks have fixed; the cursor now picks its height.
     pub platform_stage: Option<PlatformStage>,
+    /// Averaged ground around the player, sampled when building turned on and kept until it turns
+    /// off; the hologram is judged against it instead of the voxel grid.
+    surface: Option<BuildSurface>,
     pub elevator_height_m: f32,
     /// Hotbar shows buildings instead of hand tools (Tab).
     pub build_menu: bool,
@@ -402,6 +412,7 @@ impl Toolbelt {
         self.grid_align = source.grid_align;
         self.pose = source.pose;
         self.route_start = source.route_start;
+        self.build_mode = source.build_mode;
         self.elevator_height_m = source.elevator_height_m;
         self.build_menu = source.build_menu;
     }
@@ -476,9 +487,11 @@ impl Toolbelt {
             adjust: Quat::IDENTITY,
             grid_align: false,
             pose: ManualPose::default(),
+            build_mode: BuildMode::Single,
             line_start: None,
             route_start: None,
             platform_stage: None,
+            surface: None,
             elevator_height_m: MachineKind::Elevator.default_length_m(),
             build_menu: false,
             last_tool: Tool::Shovel,
@@ -666,6 +679,56 @@ impl Toolbelt {
         }
     }
 
+    /// R: one building per click, or a row between two clicks. Half-made rows are dropped.
+    /// `false` when the selected building has no choice to make.
+    pub fn toggle_build_mode(&mut self) -> bool {
+        let Tool::Build(kind) = self.tool else { return false };
+        if !supports_row(kind) {
+            return false;
+        }
+        self.build_mode = self.build_mode.toggled();
+        self.line_start = None;
+        self.platform_stage = None;
+        self.message = Some(format!("Build mode: {}", self.build_mode.label()));
+        true
+    }
+
+    /// The selected building can be laid in a row.
+    pub fn supports_modes(&self) -> bool {
+        matches!(self.tool, Tool::Build(kind) if supports_row(kind))
+    }
+
+    /// Rows are laid out in this mode for the selected building.
+    fn row_mode(&self, kind: MachineKind) -> bool {
+        self.build_mode == BuildMode::Row && supports_row(kind)
+    }
+
+    /// The `length_m` a building of `kind` is made with: an elevator's height, a foundation's edge.
+    fn length_m(&self, kind: MachineKind) -> f32 {
+        if kind == MachineKind::Elevator { self.elevator_height_m } else { kind.default_length_m() }
+    }
+
+    /// Averaged ground used by the hologram checks; `None` until building has been on for a tick.
+    pub fn surface(&self) -> Option<&BuildSurface> {
+        self.surface.as_ref()
+    }
+
+    /// Samples the ground when building turns on and again only when the player walks so far that
+    /// the aim leaves the sampled ball; it is dropped as soon as building turns off.
+    fn refresh_surface(&mut self, world: &World, machines: &MachineSystem, eye: Vec3, hit: Option<&RayHit>) {
+        if !matches!(self.tool, Tool::Build(_)) {
+            self.surface = None;
+            return;
+        }
+        let aim = hit.map_or(eye, |hit| hit.point);
+        if self.surface.is_some_and(|surface| surface.covers(eye) && surface.covers(aim)) {
+            return;
+        }
+        // The ball reaches a little beyond the farthest point the player can aim at.
+        let radius = (BUILD_REACH_M + BUILD_SURFACE_MARGIN_M) / self.voxel_m;
+        self.surface = machines.sample_build_surface(world, eye, radius);
+    }
+
     /// Fraction of the backpack's per-material limit used by its fullest resource, 0..1.
     pub fn backpack_fill(&self) -> f32 {
         self.backpack.values().copied().max().unwrap_or(0) as f32 / self.sizes.backpack.max(1) as f32
@@ -711,7 +774,8 @@ impl Toolbelt {
     /// rotation, autolift, manual offset. Clearance is judged by the caller on the result.
     pub fn build_plan(&self, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<BuildPlan> {
         let Tool::Build(kind) = self.tool else { return None };
-        let mut aim = aim_building(world, kind, self.elevator_height_m, hit, eye, look, self.adjust);
+        let length_m = self.length_m(kind);
+        let mut aim = aim_building(world, kind, length_m, hit, eye, look, self.adjust);
         let mut snapped_to_building = false;
         if self.grid_align {
             let (horizontal, vertical) = grid_steps_m(kind);
@@ -754,16 +818,16 @@ impl Toolbelt {
                 }
             }
         }
-        let line = match self.line_start.filter(|start| start.kind == kind && matches!(kind, MachineKind::Conveyor | MachineKind::Elevator | MachineKind::Platform)) {
-            Some(start) if aim.grid_aligned => line_aligned_to(start, self.elevator_height_m, aim),
-            Some(start) => line_to(start, self.elevator_height_m, eye, look),
+        let line = match self.line_start.filter(|start| start.kind == kind && supports_row(kind)) {
+            Some(start) if aim.grid_aligned => line_aligned_to(start, length_m, aim),
+            Some(start) => line_to(start, length_m, eye, look),
             None => LineSpec {
                 kind,
                 origin: aim.origin,
                 rotation: aim.rotation,
                 step: IVec3::ZERO,
                 count: 1,
-                height_m: self.elevator_height_m,
+                height_m: length_m,
             },
         };
         let mut line = line;
@@ -776,7 +840,7 @@ impl Toolbelt {
         let autolift = held.is_none() && !snapped_to_building;
         let mut lift_m = 0.0;
         if autolift {
-            lift_m = machines.line_lift_m(world, &line);
+            lift_m = self.lift_for(world, machines, &line);
             if self.grid_align {
                 lift_m = lift_on_grid(lift_m, grid_steps_m(kind).1);
             }
@@ -785,11 +849,22 @@ impl Toolbelt {
         if held.is_none() && self.pose.height_m != 0.0 {
             line.origin += line.rotation * Vec3::Y * (self.pose.height_m / self.voxel_m);
         }
-        Some(BuildPlan { line, grid_aligned: aim.grid_aligned, snapped_to_building, lift_m, autolift, held: held.is_some(), path: None, note: None })
+        let in_air = held.is_none() && hit.is_none();
+        Some(BuildPlan { line, grid_aligned: aim.grid_aligned, snapped_to_building, lift_m, autolift, held: held.is_some(), in_air, path: None, note: None })
     }
 
-    /// A foundation whose slot and heading are fixed: the cursor only picks its height, in whole
-    /// foundation thicknesses above that slot, by where the view ray passes the slot's vertical axis.
+    /// Height that lifts a row onto the ground: against the averaged ground while building is on,
+    /// against the voxels otherwise (scripted ticks and tests that never turned building on).
+    fn lift_for(&self, world: &World, machines: &MachineSystem, line: &LineSpec) -> f32 {
+        match &self.surface {
+            Some(surface) => machines.line_lift_flat(surface, line),
+            None => machines.line_lift_m(world, line),
+        }
+    }
+
+    /// A foundation (or row) whose slot and heading are fixed: the cursor only picks its height, in
+    /// whole foundation thicknesses above that slot up to [`PLATFORM_STAGE_MAX_RISE_M`], by where the
+    /// view ray passes the slot's vertical axis.
     fn staged_platform_plan(&self, stage: PlatformStage, eye: Vec3, look: Vec3) -> BuildPlan {
         let up = stage.rotation * Vec3::Y;
         let look = look.normalize_or_zero();
@@ -807,11 +882,11 @@ impl Toolbelt {
             kind: MachineKind::Platform,
             origin: stage.origin + up * (height_m / self.voxel_m),
             rotation: stage.rotation,
-            step: IVec3::ZERO,
-            count: 1,
-            height_m: self.elevator_height_m,
+            step: stage.step,
+            count: stage.count,
+            height_m: MachineKind::Platform.default_length_m(),
         };
-        BuildPlan { line, grid_aligned: true, snapped_to_building: true, lift_m: 0.0, autolift: false, held: false, path: None, note: None }
+        BuildPlan { line, grid_aligned: true, snapped_to_building: true, lift_m: 0.0, autolift: false, held: false, in_air: false, path: None, note: None }
     }
 
     /// Belts are laid from point to point: the first click picks where the belt starts (a
@@ -835,10 +910,10 @@ impl Toolbelt {
             let mut line = single(origin, rotation, 1);
             let mut lift_m = 0.0;
             if !snapped {
-                lift_m = machines.line_lift_m(world, &line);
+                lift_m = self.lift_for(world, machines, &line);
                 line.origin += line.rotation * Vec3::Y * ((lift_m + self.pose.height_m) / self.voxel_m);
             }
-            return BuildPlan { line, grid_aligned: aim.grid_aligned, snapped_to_building: snapped, lift_m, autolift: !snapped, held: false, path: None, note: None };
+            return BuildPlan { line, grid_aligned: aim.grid_aligned, snapped_to_building: snapped, lift_m, autolift: !snapped, held: false, in_air: hit.is_none() && !snapped, path: None, note: None };
         };
         let up = start.pose.rotation * Vec3::Y;
         let (end, end_fixed) = match port {
@@ -853,7 +928,10 @@ impl Toolbelt {
         let autolift = !start.fixed && !end_fixed;
         let mut lift_m = 0.0;
         if autolift && !path.is_empty() {
-            lift_m = machines.path_lift_m(world, &path);
+            lift_m = match &self.surface {
+                Some(surface) => machines.path_lift_flat(surface, &path),
+                None => machines.path_lift_m(world, &path),
+            };
             for cell in &mut path {
                 cell.origin += up * (lift_m / self.voxel_m);
             }
@@ -866,6 +944,7 @@ impl Toolbelt {
             lift_m,
             autolift,
             held: false,
+            in_air: hit.is_none() && !end_fixed,
             path: Some(path),
             note,
         }
@@ -878,6 +957,10 @@ impl Toolbelt {
             return;
         }
         let Some(plan) = self.build_plan(world, machines, hit, eye, look) else { return };
+        if plan.in_air {
+            self.message = Some(IN_AIR_MESSAGE.into());
+            return;
+        }
         let Some(start) = self.route_start else {
             let lifted = plan.line.rotation * Vec3::Y * (plan.lift_m / self.voxel_m);
             self.route_start = Some(RouteStart {
@@ -912,8 +995,16 @@ impl Toolbelt {
     /// Page Up / Page Down; `fine` (Ctrl) halves the step.
     pub fn nudge_height(&mut self, direction: f32, fine: bool) {
         if let Tool::Build(kind) = self.tool {
+            // Only foundations stand on legs; everything else rests on what is under it.
+            if direction > 0.0 && kind != MachineKind::Platform {
+                self.message = Some("Buildings stand on the ground or a foundation and cannot be raised".into());
+                return;
+            }
             self.pose.kind = Some(kind);
             self.pose.nudge_height(direction, fine, self.voxel_m);
+            if kind == MachineKind::Platform && !self.pose.is_held() {
+                self.pose.height_m = self.pose.height_m.min(PLATFORM_STAGE_MAX_RISE_M);
+            }
         }
     }
 
@@ -922,8 +1013,9 @@ impl Toolbelt {
         matches!(self.tool, Tool::Build(_)) && self.pose.nudge_horizontal(direction, self.voxel_m)
     }
 
-    /// Build tool for one tick: the button going down picks the first block, releasing it
-    /// builds the row; RMB cancels the drag.
+    /// Build tool for one tick. A click builds one building; in row mode the first click picks the
+    /// row's first building and the second one its end. A foundation then waits for a click
+    /// that fixes its height. RMB cancels.
     #[allow(clippy::too_many_arguments)]
     fn build(&mut self, world: &mut World, machines: &mut MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, input: ToolInput, kind: MachineKind) {
         if self.line_start.is_some_and(|start| start.kind != kind) {
@@ -961,32 +1053,28 @@ impl Toolbelt {
             self.build_route(world, machines, hit, eye, look, input);
             return;
         }
-        if !matches!(kind, MachineKind::Conveyor | MachineKind::Elevator | MachineKind::Platform) {
-            if !input.primary_pressed { return; }
-            let Some(spec) = self.build_line(world, machines, hit, eye, look) else { return };
-            let (built, refused) = machines.place_line_exact(world, &spec);
-            self.message = Some(if built.is_empty() {
-                match refused {
-                    Some(PlaceError::TooMuchTerrain) => "Cannot build here: too much terrain".to_string(),
-                    _ => format!("Cannot build here: {:?}", refused),
-                }
-            } else { format!("Built {}", kind.display_name()) });
+        if !input.primary_pressed {
             return;
         }
-        if input.primary_pressed && self.line_start.is_none() {
-            let Some(plan) = self.build_plan(world, machines, hit, eye, look) else { return };
+        let Some(plan) = self.build_plan(world, machines, hit, eye, look) else { return };
+        if plan.in_air {
+            self.message = Some(IN_AIR_MESSAGE.into());
+            return;
+        }
+        if self.row_mode(kind) && self.line_start.is_none() {
             self.line_start = Some(LineStart { kind, origin: plan.line.origin, rotation: plan.line.rotation });
-        }
-        if input.primary || self.line_start.is_none() {
+            self.message = Some("Row start set: aim at the last building and click. RMB cancels".into());
             return;
         }
-        let Some(spec) = self.build_line(world, machines, hit, eye, look) else { return };
         self.line_start = None;
-        if kind == MachineKind::Platform && spec.count == 1 {
-            self.platform_stage = Some(PlatformStage { origin: spec.origin, rotation: spec.rotation });
-            self.message = Some("Position set: move the cursor along the vertical to pick the height, click to build. RMB cancels".into());
+        let spec = plan.line;
+        if kind == MachineKind::Platform {
+            self.platform_stage = Some(PlatformStage { origin: spec.origin, rotation: spec.rotation, step: spec.step, count: spec.count });
+            self.message = Some(format!("Position set: move the cursor along the vertical to pick the height (up to {:.0} m), click to build. RMB cancels", PLATFORM_STAGE_MAX_RISE_M));
             return;
         }
+        // The hologram only knew the averaged ground; the build itself clears the real terrain.
+        let spec = if plan.autolift { machines.line_above_terrain(world, &spec) } else { spec };
         let (built, refused) = machines.place_line_exact(world, &spec);
         self.report_build(kind, built.len(), refused);
     }
@@ -1030,6 +1118,7 @@ impl Toolbelt {
         self.advance_pending();
         self.retry_loose(world);
         self.update_muzzle(world, hit.as_ref(), eye, look, input.anchor, !input.primary && (input.secondary || input.secondary_pressed));
+        self.refresh_surface(world, machines, eye, hit.as_ref());
         if let Some(id) = input.remove {
             self.line_start = None;
             if machines.remove_by_id(world, id) {

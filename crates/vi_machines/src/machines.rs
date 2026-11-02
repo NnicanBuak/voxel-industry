@@ -16,6 +16,9 @@ use crate::progression::{CampaignProgress, ProgressionConfig};
 
 mod rocket;
 mod belt;
+mod flat;
+
+pub use flat::BuildSurface;
 
 pub use rocket::{QuotaRequirement, RocketPhase, RocketStatus, DECK_HEIGHT_M, FLIGHT_S, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M, PAD_RADIUS_M, PLANET_PROJECTOR_LOCAL, ROCKET_HALF_M, ROCKET_HEIGHT_M};
 
@@ -31,17 +34,36 @@ pub const AUTOLIFT_MARGIN_M: f32 = 0.01;
 /// Most passes of the autolift search; each climbs one band of terrain.
 const AUTOLIFT_MAX_PASSES: usize = 64;
 /// Foundation module footprint and deck thickness, metres.
-pub const PLATFORM_M: f32 = 10.0;
+pub const PLATFORM_M: f32 = 5.0;
 pub const PLATFORM_HEIGHT_M: f32 = 1.0;
+/// Footprint of the launch pad's foundation, metres: the deck model is built for it. Foundations
+/// saved before they had a size of their own (`length_m` below one metre) were this wide too.
+pub const PAD_PLATFORM_M: f32 = 10.0;
+/// Highest a foundation's legs may reach above the ground or the foundation below, metres.
+pub const PLATFORM_MAX_RISE_M: f32 = 10.0;
+/// Longest leg a foundation may stand on, metres: the rise plus what a slope under its footprint adds.
+pub const PLATFORM_MAX_LEG_M: f32 = PLATFORM_MAX_RISE_M + 5.0;
 /// Edge of the square texture repeated over a foundation, metres.
 const PLATFORM_GRID_M: f32 = 1.0;
 /// Width of the border of a foundation's top face that aims at the neighbouring slot; the
 /// square inside it aims at the slot on top, metres.
-pub const PLATFORM_EDGE_M: f32 = 2.0;
+pub const PLATFORM_EDGE_M: f32 = 1.0;
 const PLATFORM_POST_M: f32 = 0.2;
 /// Offset of each leg's axis from the foundation centre along x and z, metres: the middle of
 /// the corner cell of the deck's one-metre grid.
-const PLATFORM_LEG_OFFSET_M: f32 = (PLATFORM_M - PLATFORM_GRID_M) * 0.5;
+fn platform_leg_offset_m(edge_m: f32) -> f32 {
+    (edge_m - PLATFORM_GRID_M) * 0.5
+}
+
+/// Footprint edge of a foundation whose `Placement::length_m` is `length_m`, metres.
+pub fn platform_edge_m(length_m: f32) -> f32 {
+    if length_m < 1.0 {
+        return PAD_PLATFORM_M;
+    }
+    // Whole voxels, like every other building's bounds.
+    let voxel = vi_core::units::WORLD_VOXEL_SIZE_M;
+    (length_m / voxel).round() * voxel
+}
 /// Hydraulic sleeve under the deck: width and maximum length, metres.
 const PLATFORM_SLEEVE_M: f32 = 0.5;
 const PLATFORM_SLEEVE_LEN_M: f32 = 0.9;
@@ -153,7 +175,7 @@ impl MachineKind {
     pub fn size_m(self, height_m: f32) -> Vec3 {
         match self {
             Self::Drill => drill_size(DRILL_MODEL_SCALE),
-            Self::Platform => Vec3::new(PLATFORM_M, PLATFORM_HEIGHT_M, PLATFORM_M),
+            Self::Platform => Vec3::new(platform_edge_m(height_m), PLATFORM_HEIGHT_M, platform_edge_m(height_m)),
             Self::Container => Vec3::new(2.0, 2.0, 5.0),
             Self::Compressor => Vec3::new(2.6, 3.4, 3.9),
             Self::Rocket => Vec3::new(2.0 * ROCKET_HALF_M, ROCKET_HEIGHT_M, 2.0 * ROCKET_HALF_M),
@@ -186,7 +208,6 @@ impl MachineKind {
         self == MachineKind::Platform
     }
 
-    /// Dragging over the ground lays a rectangle of these instead of a row.
     /// Foundations and belts are structural and may cross other buildings.
     pub fn clearance(self) -> Clearance {
         match self {
@@ -207,9 +228,10 @@ impl MachineKind {
         }
     }
 
-    /// Default `length_m` for [`Placement`].
+    /// Default `length_m` for [`Placement`]: an elevator's height, a foundation's edge.
     pub fn default_length_m(self) -> f32 {
         match self {
+            MachineKind::Platform => PLATFORM_M,
             MachineKind::Elevator => ELEVATOR_HEIGHT_M,
             MachineKind::Rocket => ROCKET_HEIGHT_M,
             _ => BLOCK_M,
@@ -230,7 +252,7 @@ pub struct Placement {
     pub origin: Vec3,
     /// Local-to-world orientation; a conveyor carries matter along its local +z.
     pub rotation: Quat,
-    /// Elevator height, metres (rounded to whole blocks); ignored by other kinds.
+    /// Elevator height, metres (rounded to whole blocks), or a foundation's edge; ignored by other kinds.
     pub length_m: f32,
 }
 
@@ -265,7 +287,7 @@ pub struct MachineModelPlacement {
     pub site: Option<SiteModelPose>,
 }
 
-/// A straight row of buildings dragged out from one block.
+/// A straight horizontal row of buildings laid out from one block.
 #[derive(Clone, Copy, Debug)]
 pub struct LineSpec {
     pub kind: MachineKind,
@@ -300,6 +322,8 @@ pub struct PlatformAim {
     pub stacked: bool,
     /// Local unit direction of the aimed edge.
     pub edge: Vec3,
+    /// Footprint edge of the aimed foundation, metres.
+    pub edge_m: f32,
 }
 
 /// A box to draw: building blocks and their moving parts.
@@ -989,11 +1013,11 @@ fn column_blocks(p: &Placement) -> i32 {
 }
 
 /// Half the width of a building's footprint, metres.
-fn footprint_half(kind: MachineKind) -> f32 {
-    if kind == MachineKind::Rocket {
+fn footprint_half(p: &Placement) -> f32 {
+    if p.kind == MachineKind::Rocket {
         ROCKET_HALF_M
-    } else if kind == MachineKind::Platform {
-        PLATFORM_M * 0.5
+    } else if p.kind == MachineKind::Platform {
+        platform_edge_m(p.length_m) * 0.5
     } else {
         BLOCK_M * 0.5
     }
@@ -1216,7 +1240,7 @@ impl MachineSystem {
     pub fn reward_building_visuals(&self, kind: MachineKind) -> Vec<Visual> {
         let placement = Placement { kind, origin: Vec3::ZERO, rotation: Quat::IDENTITY, length_m: kind.default_length_m() };
         let x = Xform::new(&placement, self.rates.voxel_m);
-        let mut parts: Vec<_> = Self::parts(kind, column_blocks(&placement)).into_iter().map(|p| Visual {
+        let mut parts: Vec<_> = Self::parts(kind, column_blocks(&placement), placement.length_m).into_iter().map(|p| Visual {
             obb: x.obb(p.min, p.max), material: self.palette.material(p.paint), block: 0.0,
         }).collect();
         if kind == MachineKind::Conveyor {
@@ -1375,7 +1399,7 @@ impl MachineSystem {
     }
 
     /// Fixed boxes of a building in local metres.
-    fn parts(kind: MachineKind, blocks: i32) -> Vec<Part> {
+    fn parts(kind: MachineKind, blocks: i32, length_m: f32) -> Vec<Part> {
         use Paint::*;
         let (b, h) = if kind == MachineKind::Drill { (LEGACY_BLOCK_M, LEGACY_BLOCK_M * 0.5) } else { (BLOCK_M, BLOCK_M * 0.5) };
         // Faces that sit on a block face poke out by this much so they do not z-fight.
@@ -1420,10 +1444,13 @@ impl MachineSystem {
             MachineKind::Compressor => Vec::new(),
             MachineKind::Container => vec![part([-1.0, 0.0, -2.5], [1.0, 2.0, 2.5], Frame)],
             // Drawn with a repeating one-metre grid, see `PLATFORM_GRID_M`.
-            MachineKind::Platform => vec![
-                block_part([-PLATFORM_M * 0.5, 0.0, -PLATFORM_M * 0.5], [PLATFORM_M * 0.5, PLATFORM_HEIGHT_M - 0.08, PLATFORM_M * 0.5], Dark),
-                block_part([-PLATFORM_M * 0.5, PLATFORM_HEIGHT_M - 0.08, -PLATFORM_M * 0.5], [PLATFORM_M * 0.5, PLATFORM_HEIGHT_M, PLATFORM_M * 0.5], Frame),
-            ],
+            MachineKind::Platform => {
+                let half = platform_edge_m(length_m) * 0.5;
+                vec![
+                    block_part([-half, 0.0, -half], [half, PLATFORM_HEIGHT_M - 0.08, half], Dark),
+                    block_part([-half, PLATFORM_HEIGHT_M - 0.08, -half], [half, PLATFORM_HEIGHT_M, half], Frame),
+                ]
+            }
         }
     }
 
@@ -1471,7 +1498,7 @@ impl MachineSystem {
             obb_cells(&x.obb(Vec3::new(-size.x * 0.5, 0.0, -size.z * 0.5), Vec3::new(size.x * 0.5, size.y, size.z * 0.5)))
         } else { self.hull_cells(p) };
         let hull: HashSet<IVec3> = hull_cells.iter().copied().collect();
-        let visuals: Vec<Visual> = Self::parts(p.kind, blocks)
+        let visuals: Vec<Visual> = Self::parts(p.kind, blocks, p.length_m)
             .into_iter()
             .map(|part| Visual {
                 obb: x.obb(part.min, part.max),
@@ -1550,13 +1577,18 @@ impl MachineSystem {
         Xform::new(p, self.rates.voxel_m).obb(lo, hi)
     }
 
-    /// Buildings a dragged row makes. A conveyor row turns every belt to run along the row; an
-    /// elevator row dragged up or down becomes one elevator that tall, at least
+    /// The `length_m` the buildings of a row are made with: only elevators take the row's height.
+    fn row_length_m(spec: &LineSpec) -> f32 {
+        if spec.kind == MachineKind::Elevator { spec.height_m } else { spec.kind.default_length_m() }
+    }
+
+    /// Buildings a row makes. A conveyor row turns every belt to run along the row; an
+    /// elevator row stepping up or down becomes one elevator that tall, at least
     /// [`ELEVATOR_MIN_BLOCKS`] blocks.
     pub fn line_placements(&self, spec: &LineSpec) -> Vec<Placement> {
         let count = spec.count.clamp(1, MAX_LINE_BLOCKS);
         let step = spec.step.as_vec3();
-        let mut size = spec.kind.size_m(spec.height_m) / self.rates.voxel_m;
+        let mut size = spec.kind.size_m(Self::row_length_m(spec)) / self.rates.voxel_m;
         if spec.kind == MachineKind::Elevator && spec.step.y != 0 {
             size.y = BLOCK_M / self.rates.voxel_m;
         }
@@ -1681,7 +1713,7 @@ impl MachineSystem {
     /// Find solid natural rock or a lower foundation beneath each corner.
     fn platform_supports(&self, world: &World, p: &Placement) -> Result<[f32; 4], PlaceError> {
         let x = Xform::new(p, self.rates.voxel_m);
-        let corner = PLATFORM_LEG_OFFSET_M;
+        let corner = platform_leg_offset_m(platform_edge_m(p.length_m));
         let mut lengths = [0.0; 4];
         for (i, (sx, sz)) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].into_iter().enumerate() {
             let origin = x.to_world(Vec3::new(sx * corner, 0.0, sz * corner));
@@ -1711,6 +1743,7 @@ impl MachineSystem {
             depth = contact;
             lengths[i] = depth;
         }
+        if lengths.iter().any(|&leg| leg > PLATFORM_MAX_LEG_M) { return Err(PlaceError::NoFoundation); }
         let mut layout = Layout { hull: Vec::new(), clear: Vec::new(), visuals: Vec::new(), function: Function::Passive };
         self.add_platform_supports(world, p, lengths, &mut layout);
         if layout.hull.iter().any(|cell| !world.in_bounds(*cell)) { return Err(PlaceError::OutOfWorld); }
@@ -1733,7 +1766,7 @@ impl MachineSystem {
     /// tilted posts to avoid rasterizing a large mostly-empty axis-aligned box.
     fn add_platform_supports(&self, world: &World, p: &Placement, lengths: [f32; 4], layout: &mut Layout) {
         let x = Xform::new(p, self.rates.voxel_m);
-        let corner = PLATFORM_LEG_OFFSET_M;
+        let corner = platform_leg_offset_m(platform_edge_m(p.length_m));
         let half = PLATFORM_POST_M * 0.5;
         let mut cells: HashSet<IVec3> = layout.hull.iter().copied().collect();
         for (i, (sx, sz)) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].into_iter().enumerate() {
@@ -1841,7 +1874,7 @@ impl MachineSystem {
             return self.check(world, p);
         }
         let x = Xform::new(p, self.rates.voxel_m);
-        let h = footprint_half(p.kind) - self.rates.voxel_m;
+        let h = footprint_half(p) - self.rates.voxel_m;
         for j in 0..column_blocks(p) {
             let y0 = j as f32 * BLOCK_M;
             for ix in [-h, 0.0, h] {
@@ -1933,7 +1966,7 @@ impl MachineSystem {
     fn check_cells_with(&self, world: &World, p: &Placement, hull: &[IVec3], soft_clearance: bool) -> Result<(), PlaceError> {
         let block = (BLOCK_M / self.rates.voxel_m).round() + 1.0;
         let column = column_blocks(p) as f32 * (block - 1.0) + 1.0;
-        let width = (2.0 * footprint_half(p.kind) / self.rates.voxel_m).round() + 1.0;
+        let width = (2.0 * footprint_half(p) / self.rates.voxel_m).round() + 1.0;
         let allowed = if p.kind == MachineKind::Conveyor {
             (2.0 * block * SEAM_LAYERS) as usize
         } else {
@@ -2368,23 +2401,26 @@ impl MachineSystem {
         let id = *self.occupied.get(&cell)?;
         let machine = self.machines.iter().find(|m| m.id == id && m.placement.kind == MachineKind::Platform)?;
         let p = machine.placement;
+        let edge_m = platform_edge_m(p.length_m);
         let local = Xform::new(&p, self.rates.voxel_m).to_local(point);
         let face = dominant_axis(p.rotation.inverse() * normal.as_vec3());
         let nearest_edge = if local.x.abs() >= local.z.abs() { Vec3::X * local.x.signum() } else { Vec3::Z * local.z.signum() };
-        let inner = PLATFORM_M * 0.5 - PLATFORM_EDGE_M;
+        let inner = edge_m * 0.5 - PLATFORM_EDGE_M;
         let on_top = face.y > 0 && local.x.abs() <= inner && local.z.abs() <= inner;
         let edge = if face.y != 0 { nearest_edge } else { face.as_vec3() };
-        let beside = p.origin + p.rotation * edge * (PLATFORM_M / self.rates.voxel_m);
+        // A neighbour is a standard foundation, so it sits flush against the aimed one's edge.
+        let beside = p.origin + p.rotation * edge * ((edge_m + PLATFORM_M) * 0.5 / self.rates.voxel_m);
         let above = p.origin + p.rotation * Vec3::Y * (PLATFORM_HEIGHT_M / self.rates.voxel_m);
-        let stacked = on_top && self.check(world, &Placement::new(MachineKind::Platform, above, p.rotation)).is_ok();
-        Some(PlatformAim { origin: if stacked { above } else { beside }, rotation: p.rotation, anchor: p.origin, stacked, edge })
+        // Foundations may cross other buildings, so a stack only has to stay inside the world.
+        let stacked = on_top && self.in_world(world, &Placement::new(MachineKind::Platform, above, p.rotation));
+        Some(PlatformAim { origin: if stacked { above } else { beside }, rotation: p.rotation, anchor: p.origin, stacked, edge, edge_m })
     }
 
     /// Thin highlight boxes on the aimed foundation's top face: the inner square for stacking and
     /// a strip along each edge for the neighbours; the zone that `aim` picked is lit.
     pub fn platform_zones(&self, aim: &PlatformAim) -> Vec<Visual> {
         let x = Xform::new(&Placement::new(MachineKind::Platform, aim.anchor, aim.rotation), self.rates.voxel_m);
-        let (half, inner) = (PLATFORM_M * 0.5, PLATFORM_M * 0.5 - PLATFORM_EDGE_M);
+        let (half, inner) = (aim.edge_m * 0.5, aim.edge_m * 0.5 - PLATFORM_EDGE_M);
         let (y0, y1) = (PLATFORM_HEIGHT_M + 0.01, PLATFORM_HEIGHT_M + 0.04);
         let zone = |lo: (f32, f32), hi: (f32, f32), lit: bool| Visual {
             obb: x.obb(Vec3::new(lo.0, y0, lo.1), Vec3::new(hi.0, y1, hi.1)),
@@ -2430,7 +2466,7 @@ impl MachineSystem {
             let blocks = column_blocks(&m.placement) as f32;
             let level = (local.y / BLOCK_M - 0.5).round().clamp(0.0, blocks - 1.0);
             // Slot centres beside the footprint, in blocks; a wide footprint has several per side.
-            let out = footprint_half(m.placement.kind) / BLOCK_M + 0.5;
+            let out = footprint_half(&m.placement) / BLOCK_M + 0.5;
             let across = |v: f32| (v / BLOCK_M).round().clamp(1.0 - out, out - 1.0);
             let (ax, az) = (across(local.x), across(local.z));
             // Four side slots at the aimed level and the two ends: constant work even for a tower.
@@ -2470,7 +2506,7 @@ impl MachineSystem {
             let x = Xform::new(&m.placement, self.rates.voxel_m);
             let eye = x.to_local(eye);
             let dir = m.placement.rotation.inverse() * look;
-            let h = footprint_half(m.placement.kind);
+            let h = footprint_half(&m.placement);
             let (lo, hi) = (Vec3::new(-h, 0.0, -h), Vec3::new(h, column_blocks(&m.placement) as f32 * BLOCK_M, h));
             // Slots beside a wide footprint line up with the block the ray passes.
             let reach = (h / BLOCK_M - 0.5).max(0.0);
@@ -3001,7 +3037,9 @@ impl MachineSystem {
         // the player cannot take them down.
         for at in rocket::pad_foundations(x) {
             // NOTE: a foundation that overlaps an earlier building is simply left out.
-            let _ = self.place_as(world, Placement::new(MachineKind::Platform, at, rotation), true);
+            let mut pad = Placement::new(MachineKind::Platform, at, rotation);
+            pad.length_m = PAD_PLATFORM_M;
+            let _ = self.place_as(world, pad, true);
         }
         self.place(world, placement)
     }

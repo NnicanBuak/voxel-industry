@@ -777,7 +777,7 @@ mod tests {
             }
         }
         game.world.launch_grain(base + IVec3::new(3, 4, 3), sand, Vec3::ZERO);
-        let block = surface + (surface - center).normalize() * 120.0 + east * 60.0;
+        let block = surface + (surface - center).normalize() * 60.0 + east * 60.0;
         game.machines.place(&mut game.world, Placement::new(MachineKind::Platform, block, Quat::from_rotation_y(0.4))).unwrap();
         game.tools.backpack.insert(sand, 1234);
         game.machines.credits = 777.5;

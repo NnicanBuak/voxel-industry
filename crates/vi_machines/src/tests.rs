@@ -2025,7 +2025,7 @@ fn foundation_aim_stacks_on_the_middle_and_continues_beside_the_border() {
     assert!(middle.stacked);
     assert!((middle.origin - (origin + Vec3::Y * vox(PLATFORM_HEIGHT_M))).length() < 1e-3);
 
-    let border = aim(top(4.5, 0.5), IVec3::Y);
+    let border = aim(top(2.0, 0.5), IVec3::Y);
     assert!(!border.stacked);
     assert!((border.origin - (origin + Vec3::X * vox(PLATFORM_M))).length() < 1e-3);
 
@@ -2044,4 +2044,102 @@ fn drills_stand_on_the_moon_and_not_on_a_foundation() {
     assert_eq!(machines.place(&mut world, Placement::new(MachineKind::Drill, on_deck, Quat::IDENTITY)), Err(PlaceError::OnFoundation));
     let beside = origin + Vec3::X * vox(PLATFORM_M * 2.0);
     assert!(machines.place(&mut world, Placement::new(MachineKind::Drill, beside, Quat::IDENTITY)).is_ok());
+}
+
+/// Averaged ground around the world's top, sampled the way the build tool does.
+fn flat_scene() -> (World, MachineSystem, BuildSurface, Vec3) {
+    let world = small_world(640);
+    let mut machines = system(&world);
+    machines.grant_everything();
+    let ground = ground_point(&world, IVec3::ZERO);
+    let surface = machines.sample_build_surface(&world, ground + Vec3::Y * vox(2.0), vox(25.0)).expect("terrain to average");
+    (world, machines, surface, ground)
+}
+
+fn single(kind: MachineKind, origin: Vec3) -> LineSpec {
+    LineSpec { kind, origin, rotation: Quat::IDENTITY, step: IVec3::ZERO, count: 1, height_m: kind.default_length_m() }
+}
+
+#[test]
+fn foundations_are_five_metres_wide_and_old_ones_keep_their_ten() {
+    let world = small_world(640);
+    let machines = system(&world);
+    let new = machines.bounds(&Placement::new(MachineKind::Platform, Vec3::ZERO, Quat::IDENTITY));
+    assert!((new.half_extents.x * 2.0 - vox(5.0)).abs() < 1e-3 && (new.half_extents.z * 2.0 - vox(5.0)).abs() < 1e-3);
+    let mut saved = Placement::new(MachineKind::Platform, Vec3::ZERO, Quat::IDENTITY);
+    saved.length_m = LEGACY_BLOCK_M;
+    assert!((machines.bounds(&saved).half_extents.x * 2.0 - vox(PAD_PLATFORM_M)).abs() < 1e-3);
+}
+
+#[test]
+fn the_flat_lift_puts_a_buried_box_on_the_averaged_ground_and_leaves_a_resting_one() {
+    let (_, machines, surface, ground) = flat_scene();
+    // The mean level differs from the highest voxel by the terrain's roughness.
+    let level = ground - Vec3::Y * surface.height(ground);
+    let resting = single(MachineKind::Container, level + Vec3::Y * vox(0.3));
+    assert_eq!(machines.line_lift_flat(&surface, &resting), 0.0);
+    let buried = single(MachineKind::Container, level - Vec3::Y * vox(0.3));
+    let lift = machines.line_lift_flat(&surface, &buried);
+    // A flat box sits on a curved ground: its corners clear it a little before the middle does.
+    assert!((lift - 0.3).abs() < 0.08, "lifted {lift} m");
+}
+
+#[test]
+fn the_flat_check_sees_neighbours_without_reading_voxels() {
+    let (world, mut machines, surface, ground) = flat_scene();
+    let mut world_copy = world;
+    machines.place(&mut world_copy, Placement::new(MachineKind::Container, ground, Quat::IDENTITY)).unwrap();
+    let on_top = single(MachineKind::Container, ground);
+    assert_eq!(machines.check_line_flat(&world_copy, &surface, &on_top), Err(PlaceError::Overlap));
+    let beside = single(MachineKind::Container, ground + Vec3::X * vox(3.0));
+    assert_eq!(machines.check_line_flat(&world_copy, &surface, &beside), Ok(()));
+    // Flush against it is a seam, not an overlap.
+    let flush = single(MachineKind::Container, ground + Vec3::X * vox(2.0));
+    assert_eq!(machines.check_line_flat(&world_copy, &surface, &flush), Ok(()));
+    // Foundations may cross buildings, with a warning.
+    let deck = single(MachineKind::Platform, ground + Vec3::Y * vox(0.5));
+    assert_eq!(machines.check_line_flat(&world_copy, &surface, &deck), Ok(()));
+    assert!(machines.line_soft_overlap_flat(&deck));
+    assert!(!machines.line_soft_overlap_flat(&beside));
+}
+
+#[test]
+fn foundation_legs_reach_fifteen_metres_and_no_further() {
+    let (mut world, mut machines, surface, ground) = flat_scene();
+    let deck = single(MachineKind::Platform, ground + Vec3::Y * vox(8.0));
+    assert_eq!(machines.check_line_flat(&world, &surface, &deck), Ok(()));
+    // The same deck over ground that lies 20 m below it.
+    let deep = BuildSurface::at_level(world.center(), ground, vox(25.0), (ground - world.center()).length() - vox(12.0));
+    assert_eq!(machines.check_line_flat(&world, &deep, &deck), Err(PlaceError::NoFoundation));
+
+    // A foundation stacked on another stands on it, however far down the ground is.
+    machines.place(&mut world, Placement::new(MachineKind::Platform, deck.origin, Quat::IDENTITY)).unwrap();
+    let stacked = single(MachineKind::Platform, deck.origin + Vec3::Y * vox(PLATFORM_HEIGHT_M));
+    assert_eq!(machines.check_line_flat(&world, &deep, &stacked), Ok(()));
+}
+
+#[test]
+fn the_real_placement_refuses_legs_over_fifteen_metres() {
+    let (mut world, mut machines, _, ground) = flat_scene();
+    let origin = ground + Vec3::Y * vox(9.0);
+    // Dig a pit under the deck: the legs now have to reach 9 m + 7 m.
+    for z in -40..40 {
+        for x in -40..40 {
+            for y in 0..70 {
+                world.set((ground + Vec3::new(x as f32, -(y as f32) - 1.0, z as f32)).floor().as_ivec3(), AIR);
+            }
+        }
+    }
+    assert_eq!(machines.place(&mut world, Placement::new(MachineKind::Platform, origin, Quat::IDENTITY)), Err(PlaceError::NoFoundation));
+    // Lower, the legs need 3 m + 7 m and reach the pit floor.
+    let low = ground + Vec3::Y * vox(3.0);
+    assert!(machines.place(&mut world, Placement::new(MachineKind::Platform, low, Quat::IDENTITY)).is_ok());
+}
+
+#[test]
+fn averaging_ignores_buildings_standing_on_the_ground() {
+    let (mut world, mut machines, before, ground) = flat_scene();
+    machines.place(&mut world, Placement::new(MachineKind::Platform, ground + Vec3::Y * vox(3.0), Quat::IDENTITY)).unwrap();
+    let after = machines.sample_build_surface(&world, ground + Vec3::Y * vox(2.0), vox(25.0)).unwrap();
+    assert!((after.height(ground + Vec3::Y * vox(1.0)) - before.height(ground + Vec3::Y * vox(1.0))).abs() < 0.2);
 }

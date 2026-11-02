@@ -567,6 +567,10 @@ impl App {
                     self.game.tools.toggle_hold(plan.as_ref());
                     return;
                 }
+                KeyCode::KeyR if self.game.tools.supports_modes() => {
+                    self.game.tools.toggle_build_mode();
+                    return;
+                }
                 KeyCode::PageUp | KeyCode::PageDown => {
                     let direction = if code == KeyCode::PageUp { 1.0 } else { -1.0 };
                     self.game.tools.nudge_height(direction, self.keys.control_pressed());

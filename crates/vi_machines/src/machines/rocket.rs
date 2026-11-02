@@ -20,7 +20,7 @@ use vi_moon::{Cargo, MassProfile};
 use vi_world::World;
 
 // The rocket and its pad keep their own 0.5 m lattice, independent of the rail cell size.
-use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, PLATFORM_HEIGHT_M, PLATFORM_M, TICK_HZ};
+use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, PAD_PLATFORM_M, PLATFORM_HEIGHT_M, TICK_HZ};
 use crate::progression::Reward;
 
 /// Scale of the rocket and deck models relative to their glTF sources. Both share it: the
@@ -38,7 +38,7 @@ pub const DECK_HEIGHT_M: f32 = 2.8 * LAUNCH_MODEL_SCALE;
 /// plate in the foundation's top plane.
 pub const PAD_MODEL_OFFSET_M: Vec3 = Vec3::new(-0.45 * LAUNCH_MODEL_SCALE, PLATFORM_HEIGHT_M - DECK_HEIGHT_M, 0.9 * LAUNCH_MODEL_SCALE);
 /// Half the side of the launch deck, metres: from the rocket's axis to the deck edge.
-pub const PAD_RADIUS_M: f32 = PLATFORM_M * 0.5;
+pub const PAD_RADIUS_M: f32 = PAD_PLATFORM_M * 0.5;
 /// Position of the planet display's fixed projector in the rocket frame, metres.
 pub const PLANET_PROJECTOR_LOCAL: Vec3 = Vec3::new(2.0, 0.0, 2.0);
 /// Lift-off to touchdown, seconds.

@@ -1184,7 +1184,7 @@ impl Game {
                 let bounds = self.machines.bounds(placement);
                 *slot = (rotation.inverse() * (bounds.center - obb.center)).extend(bounds.half_extents.y).to_array();
             }
-            let verdict = self.path_verdict(path);
+            let verdict = if plan.in_air { BuildVerdict::Forbidden } else { self.path_verdict(path) };
             return Some(PreviewBox {
                 center: obb.center,
                 half_extents: obb.half_extents,
@@ -1208,7 +1208,7 @@ impl Game {
             plan.lift_m
         };
         obb.center -= spec.rotation * Vec3::Y * ((plan.lift_m - shown_lift) * vi_core::units::VOXELS_PER_METRE);
-        let verdict = self.build_verdict(&spec);
+        let verdict = if plan.in_air { BuildVerdict::Forbidden } else { self.build_verdict(&spec) };
         let placements = self.machines.line_placements(&spec);
         let rotation = if spec.kind == vi_machines::MachineKind::Platform { obb.rotation } else { placements.first().map_or(obb.rotation, |p| p.rotation) };
         let mut parts = [[0.0; 4]; 64];
@@ -1245,7 +1245,20 @@ impl Game {
     /// Whether the pose may be built, built with a warning, or not at all. Foundations and
     /// belts (soft clearance) cross other buildings with a warning; the rest may not.
     pub fn build_verdict(&self, line: &vi_machines::LineSpec) -> BuildVerdict {
-        BuildVerdict::from_checks(self.machines.check_line_exact(&self.world, line), self.machines.line_soft_overlap(&self.world, line))
+        let soft = match self.tools.surface() {
+            Some(_) => self.machines.line_soft_overlap_flat(line),
+            None => self.machines.line_soft_overlap(&self.world, line),
+        };
+        BuildVerdict::from_checks(self.build_check(line), soft)
+    }
+
+    /// Hard checks of the hologram. While building is on they are box tests against the averaged
+    /// ground, cheap enough to run every frame; the build itself still checks the voxels.
+    pub fn build_check(&self, line: &vi_machines::LineSpec) -> Result<(), vi_machines::PlaceError> {
+        match self.tools.surface() {
+            Some(surface) => self.machines.check_line_flat(&self.world, surface, line),
+            None => self.machines.check_line_exact(&self.world, line),
+        }
     }
 
     /// [`Self::build_verdict`] for a belt route; an empty route is never buildable.

@@ -1572,14 +1572,15 @@ pub fn draw(
                     game.tools.tool_level(Tool::Dynamite),
                     game.tools.dynamites.len()
                 ),
-                Tool::Build(vi_machines::MachineKind::Platform) => {
-                    "Aim at a foundation: its middle stacks on top, its border adds a neighbour   LMB: fix the position, move the cursor for the height (1 m steps), LMB again to build   drag: a row   RMB: cancel".to_string()
-                }
+                Tool::Build(vi_machines::MachineKind::Platform) => format!(
+                    "Aim at the ground or a foundation: its middle stacks on top, its border adds a neighbour   LMB: fix the position, move the cursor for the height (1 m steps, up to {:.0} m), LMB again to build   [R]: single / row   RMB: cancel",
+                    crate::build::PLATFORM_STAGE_MAX_RISE_M
+                ),
                 Tool::Build(vi_machines::MachineKind::Conveyor) => {
-                    "Hold LMB and drag: a row of belts running the way you drag   RMB on a belt side: open/close its wall".to_string()
+                    "LMB: start a belt at a building's output or a free spot, LMB again: build the route   RMB: cancel, or open/close a belt's wall".to_string()
                 }
                 Tool::Build(vi_machines::MachineKind::Elevator) => format!(
-                    "Drag up: an elevator that tall (3 blocks or more)   click: {:.1} m (Ctrl+wheel)   feed any block's side, the head throws out its front",
+                    "LMB: build an elevator {:.1} m tall (Ctrl+wheel)   [R]: single / row   feed any block's side, the head throws out its front",
                     game.tools.elevator_height_m
                 ),
                 Tool::Build(_) => "LMB: build one object".to_string(),
@@ -1642,11 +1643,12 @@ pub fn draw(
                     (Some(path), _) => format!("Belt x {}   (click to build, RMB cancels)", path.len()),
                     (None, _) => "Belt".to_string(),
                 },
-                vi_machines::MachineKind::Elevator if line.step.y != 0 && blocks > 1 => {
-                    format!("Elevator {:.1} m", blocks as f32 * vi_machines::BLOCK_M)
-                }
+                _ if kind == vi_machines::MachineKind::Platform && game.tools.platform_stage.is_some() => format!(
+                    "{} x {blocks}   pick the height (max {:.0} m), click to build",
+                    kind.display_name(), crate::build::PLATFORM_STAGE_MAX_RISE_M
+                ),
                 _ if blocks > 1 => {
-                    format!("{} x {blocks}   (release to build)", kind.display_name())
+                    format!("{} x {blocks}   (click to set the end of the row)", kind.display_name())
                 }
                 vi_machines::MachineKind::Elevator => format!(
                     "Elevator {:.1} m   (Ctrl + wheel ±{:.0} m)",
@@ -1662,8 +1664,8 @@ pub fn draw(
                 ),
                 None => (
                     game.machines.line_cost(&line),
-                    game.machines.check_line_exact(&game.world, &line) == Err(vi_machines::PlaceError::TooMuchTerrain),
-                    game.build_verdict(&line),
+                    game.build_check(&line) == Err(vi_machines::PlaceError::TooMuchTerrain),
+                    if plan.in_air { crate::build_pose::BuildVerdict::Forbidden } else { game.build_verdict(&line) },
                 ),
             };
             let pose = if plan.held {
@@ -1675,13 +1677,16 @@ pub fn draw(
             } else {
                 "[H] hold   [Wheel] rotate   [Ctrl] grid".to_string()
             };
-            (text, plan.grid_aligned, cost, terrain_blocked, verdict, pose)
+            (text, plan.grid_aligned, cost, terrain_blocked, verdict, pose, plan.in_air)
         });
-        if let Some((text, grid_aligned, cost, terrain_blocked, verdict, pose)) = readout {
+        if let Some((text, grid_aligned, cost, terrain_blocked, verdict, pose, in_air)) = readout {
             egui::Area::new(egui::Id::new("build_size"))
                 .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        if game.tools.supports_modes() {
+                            ui.label(RichText::new(format!("Mode: {}   [R]", game.tools.build_mode.label())).strong().color(Color32::LIGHT_BLUE));
+                        }
                         ui.label(RichText::new(text).strong().color(Color32::WHITE));
                         let affordable = cost <= game.machines.credits;
                         let colour = if affordable { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED };
@@ -1699,6 +1704,9 @@ pub fn draw(
                         match verdict {
                             crate::build_pose::BuildVerdict::Warning => {
                                 ui.label(RichText::new("Crosses another building").color(Color32::YELLOW));
+                            }
+                            crate::build_pose::BuildVerdict::Forbidden if in_air => {
+                                ui.label(RichText::new("Cannot build in the air: aim at the ground or a foundation").color(Color32::LIGHT_RED));
                             }
                             crate::build_pose::BuildVerdict::Forbidden if !terrain_blocked => {
                                 ui.label(RichText::new("Cannot build here").color(Color32::LIGHT_RED));
