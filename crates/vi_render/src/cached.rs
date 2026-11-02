@@ -33,7 +33,6 @@ struct Gi {
     groups: [wgpu::BindGroup; 2],
     pipeline: Option<wgpu::RenderPipeline>,
     pending: Option<Receiver<wgpu::RenderPipeline>>,
-    empty: wgpu::BindGroup,
 }
 struct Readback {
     buffer: wgpu::Buffer,
@@ -49,6 +48,9 @@ pub(crate) struct CachedRenderer {
     work: wgpu::Buffer,
     _hits: [wgpu::Buffer; 2],
     layout: wgpu::BindGroupLayout,
+    /// Group 1 is unused by the cached passes; kept so the cache keeps group 2.
+    empty_layout: wgpu::BindGroupLayout,
+    empty: wgpu::BindGroup,
     scene_layout: wgpu::BindGroupLayout,
     source: String,
     pipelines: Option<Pipelines>,
@@ -79,7 +81,6 @@ impl CachedRenderer {
         device: &wgpu::Device,
         size: (u32, u32),
         scene: &wgpu::BindGroupLayout,
-        hybrid: &wgpu::BindGroupLayout,
         cache: Option<std::sync::Arc<ShaderCache>>,
     ) -> Self {
         let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
@@ -164,16 +165,24 @@ impl CachedRenderer {
                 ],
             })
         });
+        let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unused cached group"),
+            entries: &[],
+        });
+        let empty = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("unused cached group"),
+            layout: &empty_layout,
+            entries: &[],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cached voxel pipeline"),
-            bind_group_layouts: &[scene, hybrid, &layout],
+            bind_group_layouts: &[scene, &empty_layout, &layout],
             push_constant_ranges: &[],
         });
         let source = format!(
-            "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}\n{}\n{}",
+            "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}\n{}",
             vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
             include_str!("shaders/common.wgsl"),
-            include_str!("shaders/raster.wgsl"),
             include_str!("shaders/world.wgsl"),
             include_str!("shaders/cached.wgsl")
         );
@@ -234,6 +243,8 @@ impl CachedRenderer {
             work,
             _hits: hits,
             layout,
+            empty_layout,
+            empty,
             scene_layout: scene.clone(),
             source,
             pipelines: None,
@@ -427,16 +438,7 @@ impl CachedRenderer {
                 ],
             })
         });
-        // Reuse the scene and hybrid layouts from the main pipeline, adding optional group 3.
-        let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("unused GI raster group"),
-            entries: &[],
-        });
-        let empty = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("unused GI raster"),
-            layout: &empty_layout,
-            entries: &[],
-        });
+        // Reuse the scene layout from the main pipeline, adding optional group 3.
         let source = format!(
             "{}\n{}",
             self.source,
@@ -445,12 +447,12 @@ impl CachedRenderer {
         let (tx, rx) = mpsc::channel();
         let d = device.clone();
         let scene = self.scene_layout.clone();
-        let hybrid = empty_layout;
+        let empty_layout = self.empty_layout.clone();
         let cache_layout = self.layout.clone();
         let _ = crate::spawn_pipeline("optional-diffuse-GI", move || {
             let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("diffuse GI"),
-                bind_group_layouts: &[&scene, &hybrid, &cache_layout, &layout],
+                bind_group_layouts: &[&scene, &empty_layout, &cache_layout, &layout],
                 push_constant_ranges: &[],
             });
             let m = d.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -464,14 +466,12 @@ impl CachedRenderer {
             groups,
             pipeline: None,
             pending: Some(rx),
-            empty,
         });
     }
     pub fn encode_prepare(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         scene: &wgpu::BindGroup,
-        hybrid: &wgpu::BindGroup,
         timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         let Some(p) = &self.pipelines else {
@@ -504,7 +504,7 @@ impl CachedRenderer {
                 timestamp_writes: writes,
             });
             pass.set_bind_group(0, scene, &[]);
-            pass.set_bind_group(1, hybrid, &[]);
+            pass.set_bind_group(1, &self.empty, &[]);
             pass.set_bind_group(2, &self.groups[self.index], &[]);
             pass.set_pipeline(pipeline);
             let groups = (self.size.0 * self.size.1).div_ceil(64);
@@ -515,11 +515,10 @@ impl CachedRenderer {
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         scene: &'a wgpu::BindGroup,
-        hybrid: &'a wgpu::BindGroup,
     ) {
         pass.set_pipeline(&self.pipelines.as_ref().unwrap().render);
         pass.set_bind_group(0, scene, &[]);
-        pass.set_bind_group(1, hybrid, &[]);
+        pass.set_bind_group(1, &self.empty, &[]);
         pass.set_bind_group(2, &self.groups[self.index], &[]);
         pass.draw(0..3, 0..1);
     }
@@ -528,7 +527,6 @@ impl CachedRenderer {
         encoder: &mut wgpu::CommandEncoder,
         hdr: &wgpu::TextureView,
         scene: &wgpu::BindGroup,
-        _hybrid: &wgpu::BindGroup,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         let Some(gi) = &self.gi else {
@@ -553,7 +551,7 @@ impl CachedRenderer {
         });
         pass.set_pipeline(p);
         pass.set_bind_group(0, scene, &[]);
-        pass.set_bind_group(1, &gi.empty, &[]);
+        pass.set_bind_group(1, &self.empty, &[]);
         pass.set_bind_group(2, &self.groups[self.index], &[]);
         pass.set_bind_group(3, &gi.groups[self.index], &[]);
         pass.draw(0..3, 0..1);

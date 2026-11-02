@@ -29,9 +29,6 @@ pub struct GraphicsSettings {
     /// Sun shadow quality, independent of render resolution.
     pub shadows: ShadowMode,
     pub ray_cost: bool,
-    /// Rasterize primary hits within this many world voxels, 0 = trace every pixel.
-    /// Used by Standard and Cached Progressive rendering.
-    pub raster_near: u32,
     /// Radius for separate scene objects, in metres.
     pub object_draw_radius_m: u32,
     /// Light dust accompanying moving voxels.
@@ -59,7 +56,6 @@ impl Default for GraphicsSettings {
             gi: false,
             shadows: ShadowMode::Hard,
             ray_cost: false,
-            raster_near: 0,
             object_draw_radius_m: 64,
             dust: true,
             fog_density: 0.020,
@@ -126,9 +122,6 @@ impl GraphicsSettings {
         }
         if args.ray_cost {
             self.ray_cost = true;
-        }
-        if let Some(radius) = args.raster_near {
-            self.raster_near = radius;
         }
         if let Some(dust) = args.dust {
             self.dust = dust;
@@ -248,20 +241,6 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                         ui.add(egui::Slider::new(&mut settings.object_draw_radius_m, 16..=256).suffix(" m"));
                         ui.end_row();
 
-                        ui.label("Near rasterization").on_hover_text(
-                            "Rasterizes nearby voxel faces with a projected area of at least 2 internal pixels squared. Smaller faces use rays. Works with Standard and Cached Progressive. Off also hides terrain triangles in wireframe."
-                        );
-                        {
-                            egui::ComboBox::from_id_salt("near rasterization")
-                                .selected_text(raster_name(settings.raster_near))
-                                .show_ui(ui, |ui| {
-                                    for radius in [0, 64, vi_render::DEFAULT_RASTER_RADIUS, 256] {
-                                        ui.selectable_value(&mut settings.raster_near, radius, raster_name(radius));
-                                    }
-                                });
-                        }
-                        ui.end_row();
-
                         ui.label("Dust");
                         ui.checkbox(&mut settings.dust, "Enable")
                             .on_hover_text("Light rising dust accompanies moving voxel particles. Independent of terrain meshing.");
@@ -304,14 +283,6 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
             });
     });
     resume
-}
-
-pub fn raster_name(radius: u32) -> String {
-    if radius == 0 {
-        "Off".into()
-    } else {
-        format!("{:.1} m", radius as f32 * vi_core::units::WORLD_VOXEL_SIZE_M)
-    }
 }
 
 pub fn shadow_name(mode: ShadowMode) -> &'static str {

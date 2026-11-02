@@ -3,7 +3,6 @@
 // Progressive mode traces one pixel per block each frame into a compact target, merges
 // it into a persistent history and fills the scene targets from that; a still camera
 // converges to the full image after block² frames.
-// The hybrid pass takes near primary hits from the raster pass (raster.wgsl) and traces the rest.
 
 struct WorldOut {
     @location(0) color: vec4f,
@@ -68,7 +67,7 @@ fn shade_world(pos: vec2f) -> WorldShade {
     return shade_hit(pos, world_hit(pos));
 }
 
-// Shades the primary hit of the ray through `pos`, whether traced or rasterized.
+// Shades the primary hit of the ray through `pos`.
 fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     let ro = frame.cam_pos.xyz;
     let rd = pixel_ray(pos);
@@ -290,55 +289,6 @@ fn fs_world_fast(in: FullscreenOut) -> WorldOut {
     let ao = 0.85;
     out.color = vec4f(mat.rgb * lighting(p, n, 1.0, ao), 1.0);
     out.depth = depth_of(hit.t, rd);
-    return out;
-}
-
-// Group 1 of the hybrid world pass: face index + 1 per pixel from the near raster pass, and
-// the mesh allocator (index 5 is set when the page pool overflowed and faces are missing).
-@group(1) @binding(5) var raster_ids: texture_2d<u32>;
-@group(1) @binding(6) var<storage, read> raster_state: array<u32>;
-
-// Primary hit rebuilt from the rasterized face under the pixel: the same cell, axis and
-// distance a traced ray reports for that face. Beyond `lod_distances.x` rays switch to
-// coarser representations, so those pixels and pixels without a face are traced instead.
-fn raster_hit(pos: vec2f) -> Hit {
-    var hit: Hit;
-    hit.hit = false;
-    hit.axis = -1;
-    hit.lod = 1;
-    hit.steps = 0;
-    let id = textureLoad(raster_ids, vec2i(pos), 0).x;
-    if (id == 0u || raster_state[5] != 0u) { return hit; }
-    let index = id - 1u;
-    let f = raster_face(raster_pages[index / RASTER_PAGE], raster_faces[index]);
-    let ro = frame.cam_pos.xyz;
-    let rd = pixel_ray(pos);
-    let t = (f32(raster_plane(f)) - ro[f.axis]) / rd[f.axis];
-    if (!(t >= 0.0) || t > frame.lod_distances.x) { return hit; }
-    hit.hit = true;
-    hit.t = t;
-    hit.mat = f.mat;
-    // Recover the actual hit cell along the face plane for AO, highlighting and material detail.
-    hit.cell = vec3i(floor(ro + rd * t));
-    hit.cell[f.axis] = f.cell[f.axis];
-    hit.axis = f.axis;
-    hit.lod = select(1, 8, f.coarse);
-    return hit;
-}
-
-@fragment
-fn fs_world_hybrid(in: FullscreenOut) -> WorldOut {
-    var hit = raster_hit(in.pos.xy);
-    if (!hit.hit) {
-        hit = trace(frame.cam_pos.xyz, pixel_ray(in.pos.xy), 1e6, MAX_STEPS, 0.0, true, true);
-    }
-    let shade = shade_hit(in.pos.xy, hit);
-    if (!shade.hit) {
-        discard;
-    }
-    var out: WorldOut;
-    out.color = shade.color;
-    out.depth = shade.depth;
     return out;
 }
 

@@ -47,7 +47,7 @@
 Не переносить автоматически: GI/отражения ради ускорения простого света;
 полную перезагрузку изменённого объекта; все атрибуты материала на каждый воксель.
 
-## Near rasterization: что обнаружено и изменено
+## Near rasterization (удалена 03.11.2026): что было обнаружено и изменено
 
 Растр и трассировка ищут одну и ту же ближайшую поверхность. Ближний растр
 позволяет получить её из треугольников вместо обхода вокселей на каждый пиксель.
@@ -89,5 +89,5 @@ CLI принимает `--shadows hard|off`. Удалены конусные п�
 - [Свет, GI и денойзинг](https://github.com/GabeRundlett/gvox_engine/blob/3653f0e2d7d7e44967bbc04b9b6df497c0c0b28f/src/renderer/kajiya/kajiya.hpp), [выбор TAA/FSR](https://github.com/GabeRundlett/gvox_engine/blob/3653f0e2d7d7e44967bbc04b9b6df497c0c0b28f/src/renderer/renderer.cpp).
 
 Локальные точки проверки: `shaders/common.wgsl`, `voxel_buffers.rs`,
-`clipmaps.rs`, `near_raster.rs`, `renderer.rs`, `sample_lighting.rs` в
+`clipmaps.rs`, `renderer.rs`, `sample_lighting.rs` в
 `crates/vi_render/src`, настройки в `crates/vi_game/src/graphics.rs`.

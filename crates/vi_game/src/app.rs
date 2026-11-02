@@ -346,7 +346,6 @@ impl Gfx {
             renderer.set_world_visible(true);
             renderer.progressive = game.graphics.progressive;
             renderer.gi = game.graphics.gi;
-            renderer.raster_near = game.graphics.raster_near as f32;
             renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.dust = game.graphics.dust;
             renderer.fog_density = game.graphics.fog_density;
@@ -704,7 +703,6 @@ impl App {
                 let mut renderer = VoxelRenderer::new_cached(&device, &queue, format, &game.world, pipeline_cache);
                 renderer.progressive = graphics.progressive;
                 renderer.gi = graphics.gi;
-                renderer.raster_near = graphics.raster_near as f32;
                 renderer.object_draw_radius = graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
                 renderer.dust = graphics.dust;
                 renderer.fog_density = graphics.fog_density;
@@ -946,7 +944,6 @@ impl App {
             renderer.gi = self.game.graphics.gi;
             renderer.shadows = self.game.graphics.shadows;
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
-            renderer.raster_near = self.game.graphics.raster_near as f32;
             renderer.object_draw_radius = self.game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.dust = self.game.graphics.dust;
             renderer.fog_density = self.game.graphics.fog_density;

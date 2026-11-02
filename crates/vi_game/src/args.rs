@@ -100,15 +100,13 @@ pub struct Args {
     pub ray_cost: bool,
     /// Sun shadow quality override.
     pub shadows: Option<vi_render::ShadowMode>,
-    /// Near rasterization radius in world voxels, 0 = off.
-    pub raster_near: Option<u32>,
     /// Dust accompanying voxel flights.
     pub dust: Option<bool>,
     pub fog_density: Option<f32>,
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--shadows hard|off] [--raster-near VOXELS (0 = off)] [--dust|--no-dust] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal|dx12] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1]";
 
 #[cfg(not(any(debug_assertions, test)))]
 const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal|dx12] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached] [--gi|--no-gi] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1]";
@@ -194,7 +192,6 @@ impl Args {
             gi: None,
             ray_cost: false,
             shadows: None,
-            raster_near: None,
             dust: None,
             fog_density: None,
         };
@@ -296,7 +293,6 @@ impl Args {
                         other => bail!("--shadows must be hard or off, not '{other}'"),
                     });
                 }
-                "--raster-near" => args.raster_near = Some(value()?.parse()?),
                 "--dust" => args.dust = Some(true),
                 "--no-dust" => args.dust = Some(false),
                 "--fog-density" => {
@@ -332,13 +328,6 @@ mod tests {
     fn removed_modes_are_rejected() {
         assert!(Args::parse_from(["--smooth".to_owned()].into_iter()).is_err());
         assert!(Args::parse_from(["--greedy-meshing".to_owned()].into_iter()).is_err());
-    }
-
-    #[test]
-    fn raster_near_option_sets_the_radius() {
-        let mut settings = crate::graphics::GraphicsSettings::default();
-        settings.apply_args(&parse(&["--raster-near", "128"]));
-        assert_eq!(settings.raster_near, 128);
     }
 
     #[test]

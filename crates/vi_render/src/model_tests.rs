@@ -121,7 +121,6 @@ fn gltf_pbr_gpu_regression() {
     assert_eq!(draw(&mut renderer, &mut world), start, "changing radius must restore PBR");
 
     renderer.wireframe = true;
-    renderer.raster_near = 0.0;
     renderer.object_draw_radius = 0.0;
     let empty_wire = draw(&mut renderer, &mut world);
     renderer.object_draw_radius = draw_radius;

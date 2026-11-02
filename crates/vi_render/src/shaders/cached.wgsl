@@ -145,8 +145,7 @@ fn fs_cached(in: FullscreenOut) -> WorldOut {
         }
     }
     if (!reuse) {
-        if (frame.lod_distances.x > 0.0) { h = raster_hit(in.pos.xy); }
-        if (!h.hit) { h = world_hit(in.pos.xy); }
+        h = world_hit(in.pos.xy);
         atomicAdd(&cache_work[1],1u);
         var normal = vec3f(0.0);
         if (h.hit) {

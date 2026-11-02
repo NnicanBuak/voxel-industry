@@ -1140,7 +1140,7 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
             match (gpu.supported, gpu.latest) {
                 (true, Some(t)) => {
                     let world = t.world + t.cache;
-                    let other = t.boxes + t.clipmaps + t.raster + t.mesh + t.gi + t.vortex + t.composite;
+                    let other = t.boxes + t.clipmaps + t.gi + t.vortex + t.composite;
                     // Profiling runs the surface search as its own pass, so the world splits into
                     // finding the surface and lighting it; without that pass only the total is known.
                     let mut rows = if t.surface > 0.0 {
@@ -1155,8 +1155,8 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
                         timing_row(ui, name, Some(*ms), scale, 170.0, 80.0);
                     }
                     ui.label(RichText::new(format!(
-                        "Other: Legacy Boxes {} · Clipmaps {} · Near Raster {} · GI {} · Vortex {} · Composite {}",
-                        ms_label(t.boxes), ms_label(t.clipmaps), ms_label(t.raster + t.mesh), ms_label(t.gi), ms_label(t.vortex), ms_label(t.composite),
+                        "Other: Legacy Boxes {} · Clipmaps {} · GI {} · Vortex {} · Composite {}",
+                        ms_label(t.boxes), ms_label(t.clipmaps), ms_label(t.gi), ms_label(t.vortex), ms_label(t.composite),
                     )).size(12.0));
                     ui.label(RichText::new(format!(
                         "Sum of passes {} (profiling splits the object pass, so it is slightly above the game cost; the surface search pass is extra and not counted)",

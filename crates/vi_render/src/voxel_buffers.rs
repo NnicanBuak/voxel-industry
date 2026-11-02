@@ -395,15 +395,6 @@ impl GpuWorld {
         self.grid[page as usize + (c[0] & 7) + (c[1] & 7) * 8 + (c[2] & 7) * 64]
     }
 
-    /// GPU entry of the region at `c`; outside the world, uniform air like the shaders' reads.
-    pub fn region_entry(&self, c: IVec3) -> u32 {
-        let n = self.dims as i32;
-        if c.cmplt(IVec3::ZERO).any() || c.cmpge(IVec3::splat(n)).any() {
-            return UNIFORM_FLAG | AIR as u32;
-        }
-        self.grid_entry((c.x + c.y * n + c.z * n * n) as usize)
-    }
-
     fn table_slot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> Option<u32> {
         if let Some(&slot) = self.chunk_slot.get(&index) { return Some(slot); }
         if self.table_alloc.next == self.table_alloc.capacity && self.table_alloc.free.is_empty() { self.grow_tables(device, queue); }

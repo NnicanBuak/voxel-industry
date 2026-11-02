@@ -82,7 +82,6 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
     renderer.gi = game.graphics.gi;
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
-    renderer.raster_near = game.graphics.raster_near as f32;
     renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
     renderer.dust = game.graphics.dust;
     renderer.fog_density = game.graphics.fog_density;
@@ -122,7 +121,6 @@ fn base_report(
         .text("render_mode", if renderer.progressive == 1 { "standard" } else { "cached" })
         .flag("gi", renderer.gi)
         .text("shadows", format!("{:?}", renderer.shadows))
-        .num("raster_near_voxels", renderer.raster_near)
         .flag("dust", renderer.dust)
         .num("fog_density", renderer.fog_density)
         .num("object_draw_radius_m", game.graphics.object_draw_radius_m as f64)
@@ -308,23 +306,6 @@ pub fn benchmark_render(
     render_counter_fields(&mut report, &renderer, uploaded_bytes, frames);
     gpu_log.write(&mut report, &renderer, opts.profiling.gpu_timers());
     log_gpu_categories(&report);
-    if renderer.raster_near > 0.0 && opts.profiling.gpu_timers() {
-        // The frozen frames reuse one face set; time a fresh build separately. This single
-        // frame is read back after waiting for the GPU, which only a benchmark may do.
-        renderer.blocking_timer_readback = true;
-        renderer.invalidate_near_raster();
-        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("near mesh rebuild") });
-        renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, size, &camera, &scene);
-        gpu.queue.submit([encoder.finish()]);
-        let mesh = renderer.read_pass_times(&gpu.device).map_or(0.0, |t| t.mesh);
-        renderer.blocking_timer_readback = false;
-        report.num("near_mesh_full_build_ms", mesh);
-        if let Some(s) = renderer.near_raster_stats(&gpu.device, &gpu.queue) {
-            log::info!("near raster: radius {} voxels, {} regions, {} faces in {} pages ({:.1} MiB, {} scanned pages, {} submitted quads){}, full mesh build {:.2} ms",
-                renderer.raster_near, s.regions, s.faces, s.pages, s.pages as f64 * 256.0 / (1024.0 * 1024.0), s.drawn_pages, s.visible_faces,
-                if s.overflow { ", POOL OVERFLOW: traced instead" } else { "" }, mesh);
-        }
-    }
     if let Some(out) = &opts.out {
         report.write(out)?;
     }
@@ -381,7 +362,6 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let mut model_prepare_ms = 0.0f64;
     let mut sim_tick_samples = Vec::new();
     let mut work = [0u64; 6];
-    let mut meshed = 0u64;
     let mut previous = Instant::now();
     let mut initial_ticks = 0;
     let mut measured = Instant::now();
@@ -454,7 +434,6 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
             stages[2] += scene_ready.duration_since(uploaded).as_secs_f64() * 1000.0;
             stages[3] += scene_ready.elapsed().as_secs_f64() * 1000.0;
             apply_ms += std::mem::take(&mut game.world_apply_ms) as f64;
-            meshed += renderer.near_raster_meshed() as u64;
             uploaded_bytes += renderer.frame_stats().upload_bytes;
             gpu_log.observe(&renderer);
         }
@@ -473,9 +452,6 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     );
     log::info!("frame stages avg: update {:.2} ms, upload {:.2} ms, scene {:.2} ms, encode/GPU wait {:.2} ms",
         stages[0] / frames as f64, stages[1] / frames as f64, stages[2] / frames as f64, stages[3] / frames as f64);
-    if renderer.raster_near > 0.0 {
-        log::info!("near raster: {:.1} regions meshed per frame", meshed as f64 / frames as f64);
-    }
     sim.publish(Default::default(), Default::default());
     let tick = sim.snapshot.sim;
     let mut report = Report::default();
@@ -572,7 +548,6 @@ pub fn capture(
             renderer.gi = game.graphics.gi;
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
-    renderer.raster_near = game.graphics.raster_near as f32;
     renderer.dust = game.graphics.dust;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
@@ -667,15 +642,14 @@ pub fn capture(
     );
     if let Some(t) = renderer.read_pass_times(&gpu.device) {
         log::info!(
-            "GPU passes: clipmaps {:.2} ms, near raster {:.2} ms, world {:.2} ms, objects {:.2} ms ({} boxes), vortex {:.2} ms, composite {:.2} ms, total {:.2} ms",
+            "GPU passes: clipmaps {:.2} ms, world {:.2} ms, objects {:.2} ms ({} boxes), vortex {:.2} ms, composite {:.2} ms, total {:.2} ms",
             t.clipmaps,
-            t.raster,
             t.world,
             t.objects,
             game.object_instances().len(),
             t.vortex,
             t.composite,
-            t.clipmaps + t.raster + t.world + t.objects + t.vortex + t.composite
+            t.clipmaps + t.world + t.objects + t.vortex + t.composite
         );
     }
 

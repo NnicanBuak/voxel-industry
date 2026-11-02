@@ -20,7 +20,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS = ("static-world", "many-models", "voxel-flow", "smoke", "factory", "full-simulation")
 CONDITIONS = ("benchmark", "scenario", "scale", "gpu", "gpu_backend", "gpu_driver", "width", "height",
-              "render_scale", "render_mode", "gi", "shadows", "raster_near_voxels", "dust",
+              "render_scale", "render_mode", "gi", "shadows", "dust",
               "fog_density", "object_draw_radius_m", "profiling", "frames", "warmup_frames", "sim_unlimited", "machines")
 
 

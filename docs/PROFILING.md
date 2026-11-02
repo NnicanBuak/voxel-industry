@@ -28,7 +28,7 @@ CPU и GPU работают параллельно, поэтому их врем
 
 GPU (по проходам, `vi_render::PassTimes`): Voxel World (мир + кэш; при профилировании делится на
 **поиск поверхности** и **освещение**, см. ниже), glTF Models, Voxel
-Particles, Smoke Particles, Legacy Boxes, Clipmaps, Near Raster (+ сборка меша), GI, Vortex,
+Particles, Smoke Particles, Legacy Boxes, Clipmaps, GI, Vortex,
 Composite. Чтобы отделить частицы и legacy-боксы от общего прохода объектов, при профилировании
 они рисуются двумя проходами (Load/Store, картинка та же). В `Off` проход один. Накладные расходы
 этого разделения, замер ниже: меньше 1 % кадра.
