@@ -25,11 +25,11 @@ use crate::progression::Reward;
 
 /// Scale of the rocket and deck models relative to their glTF sources. Both share it: the
 /// boosters' outer edges stand on the edge of the deck's marked circle.
-pub const LAUNCH_MODEL_SCALE: f32 = 0.6;
-/// Rocket model tip above its feet, metres, after scaling (16.1 m in the source).
-pub const ROCKET_HEIGHT_M: f32 = 9.7;
+pub const LAUNCH_MODEL_SCALE: f32 = 1.0;
+/// Rocket model tip above its feet, metres, rounded up to the voxel grid (16.1 m in the source).
+pub const ROCKET_HEIGHT_M: f32 = 16.1;
 /// Half the rocket's footprint, metres: the outer edge of the boosters (3.77 m in the source).
-pub const ROCKET_HALF_M: f32 = 2.3;
+pub const ROCKET_HALF_M: f32 = 3.8;
 /// Deck plate above the deck model's base, metres (2.8 m in the source). The crater floor is
 /// this far below the deck, so the model's base rests on it.
 pub const DECK_HEIGHT_M: f32 = 2.8 * LAUNCH_MODEL_SCALE;
@@ -40,13 +40,13 @@ pub const PAD_MODEL_OFFSET_M: Vec3 = Vec3::new(-0.45 * LAUNCH_MODEL_SCALE, PLATF
 /// Half the side of the launch deck, metres: from the rocket's axis to the deck edge.
 pub const PAD_RADIUS_M: f32 = PAD_PLATFORM_M * 0.5;
 /// Position of the planet display's fixed projector in the rocket frame, metres.
-pub const PLANET_PROJECTOR_LOCAL: Vec3 = Vec3::new(2.0, 0.0, 2.0);
+pub const PLANET_PROJECTOR_LOCAL: Vec3 = Vec3::new(3.33, 0.0, 3.33);
 /// Lift-off to touchdown, seconds.
 pub const FLIGHT_S: f32 = 30.0;
 
 /// Radius of the circular material-collection zone, metres: the circle marked on the deck
 /// model (3.78 m in the source).
-const EXTRACTION_RADIUS_M: f32 = 2.25;
+const EXTRACTION_RADIUS_M: f32 = 3.78 * LAUNCH_MODEL_SCALE;
 /// Height above the deck searched for loose matter, metres. The search reaches down to the
 /// crater floor as well: the deck carries no voxels, so matter on the circle falls there.
 const EXTRACTION_HEIGHT_M: f32 = 5.5;
@@ -59,7 +59,7 @@ const EXTRACTION_SPEED_M_S: f32 = 2.5;
 /// everywhere instead of a plane that would climb the curvature away from the pad.
 pub(crate) const CRATER_DEPTH_M: f32 = DECK_HEIGHT_M;
 /// Arc radius of the level crater floor, metres; it leaves room around the deck.
-const CRATER_FLOOR_RADIUS_M: f32 = 10.0;
+const CRATER_FLOOR_RADIUS_M: f32 = 16.7 * LAUNCH_MODEL_SCALE;
 /// Rise of the crater wall per metre outward. Gentler than one voxel up per voxel across,
 /// so no exposed wall grain has a free cell diagonally below it and the slope does not slide.
 const CRATER_WALL_SLOPE: f32 = 0.4;
@@ -68,7 +68,7 @@ const CRATER_RELIEF_M: f32 = 2.0;
 
 /// Where the four feeds meet the circle, metres from the axis: a belt pointing at the rocket
 /// ends here, its front edge at the circle's rim. Feeds face the rocket's four sides.
-const FEED_R_M: f32 = 2.2;
+const FEED_R_M: f32 = 3.7 * LAUNCH_MODEL_SCALE;
 /// Intake at each feed, metres: half width, top, and how far it reaches out from the rim. It
 /// covers the last block of a belt that points at the rocket.
 const INTAKE_HALF_W: f32 = 0.45;
@@ -78,10 +78,10 @@ const INTAKE_REACH_M: f32 = 0.6;
 const MOUTH_Y_M: f32 = 0.6;
 /// Grains in flight within this distance of a mouth are pulled in, metres.
 const CATCH_RADIUS_M: f32 = 0.7;
-/// The four receivers cargo flies into sit under the rocket's body (1.98 m up), this far
+/// The four receivers cargo flies into sit under the rocket's body (3.3 m up), this far
 /// from its axis along each side, metres.
-const RECEIVER_Y_M: f32 = 2.0;
-const RECEIVER_R_M: f32 = 0.45;
+const RECEIVER_Y_M: f32 = 3.3 * LAUNCH_MODEL_SCALE;
+const RECEIVER_R_M: f32 = 0.75 * LAUNCH_MODEL_SCALE;
 
 /// First quota, kg, and its growth per flight.
 const FIRST_QUOTA_KG: f64 = 5000.0;
@@ -96,7 +96,7 @@ const DESCENT_S: f32 = 8.0;
 const THRUST_M_S2: f32 = 3.0;
 /// Engine nozzles of the rocket model in its frame, metres: offset along local x and exit
 /// radius (core engine, then the two boosters').
-const ENGINES: [(f32, f32); 3] = [(0.0, 0.6), (-1.45, 0.52), (1.45, 0.52)];
+const ENGINES: [(f32, f32); 3] = [(0.0, 1.0), (-2.42, 0.87), (2.42, 0.87)];
 
 /// What the rocket is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -639,8 +639,8 @@ pub(super) fn layout(x: Xform, hull: &HashSet<IVec3>) -> RocketLayout {
     }
 }
 
-/// Bottom-centre origin (world voxels) of the launch deck: one 10 m foundation under the
-/// rocket with its top plane at the rocket's foot. Its legs reach down to the crater floor.
+/// Bottom-centre origin (world voxels) of the launch deck foundation, with its top plane at
+/// the rocket's foot. Its legs reach down to the crater floor.
 pub(super) fn pad_foundations(x: Xform) -> Vec<Vec3> {
     vec![x.to_world(Vec3::new(0.0, -PLATFORM_HEIGHT_M, 0.0))]
 }
@@ -809,25 +809,25 @@ mod voxel_model_tests {
         for rotation in [Quat::IDENTITY, Quat::from_rotation_z(0.4)] {
             let x = Xform { origin: Vec3::splat(100.5), rotation, scale: 10.0 };
             let hull: HashSet<_> = hull_cells(x).into_iter().collect();
-            let cell = |point: Vec3| x.to_world(point).floor().as_ivec3();
+            let cell = |point: Vec3| x.to_world(point * LAUNCH_MODEL_SCALE).floor().as_ivec3();
             for point in [
-                Vec3::new(0.0, 9.4, 0.0),
+                Vec3::new(0.0, 15.6, 0.0),
                 Vec3::new(0.0, 3.0, 0.0),
                 Vec3::new(0.0, 0.5, 0.0),
-                Vec3::new(1.45, 4.0, 0.0),
-                Vec3::new(-1.45, 0.5, 0.0),
-                Vec3::new(1.45, 6.0, 0.0),
+                Vec3::new(2.42, 6.7, 0.0),
+                Vec3::new(-2.42, 0.8, 0.0),
+                Vec3::new(2.42, 10.0, 0.0),
             ] {
                 assert!(hull.contains(&cell(point)), "missing collision at {point:?}, rotation {rotation:?}");
             }
             // The stand-in stays within the model's footprint and height.
             for &c in &hull {
                 let local = x.to_local(c.as_vec3() + Vec3::splat(0.5));
-                assert!(local.x.abs() <= ROCKET_HALF_M + 0.1 && local.z.abs() <= 1.2, "cell outside the footprint: {local:?}");
+                assert!(local.x.abs() <= ROCKET_HALF_M + 0.1 && local.z.abs() <= 1.3 * LAUNCH_MODEL_SCALE + 0.1, "cell outside the footprint: {local:?}");
                 assert!(local.y >= -0.1 && local.y <= ROCKET_HEIGHT_M + 0.1, "cell outside the height: {local:?}");
             }
             // Free air beside the boosters, above their nose cones and in front of the core.
-            for point in [Vec3::new(3.0, 3.0, 0.0), Vec3::new(1.45, 7.9, 0.0), Vec3::new(0.0, 3.0, 2.0)] {
+            for point in [Vec3::new(5.0, 5.0, 0.0), Vec3::new(2.42, 13.2, 0.0), Vec3::new(0.0, 5.0, 3.3)] {
                 assert!(!hull.contains(&cell(point)), "collision in free air at {point:?}, rotation {rotation:?}");
             }
         }

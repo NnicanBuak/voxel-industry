@@ -163,7 +163,12 @@ mod tests {
         assert!(instances[0].transform.transform_point3(Vec3::ZERO).abs_diff_eq(expected_pad, 1e-3));
         let expected_rocket = rocket.origin + rocket.rotation * Vec3::Y * 4.0 * vpm;
         assert!(instances[1].transform.transform_point3(Vec3::ZERO).abs_diff_eq(expected_rocket, 1e-3));
-        assert!((instances[1].transform.y_axis.truncate().length() - LAUNCH_MODEL_SCALE * vpm).abs() < 1e-3);
+        for instance in &instances {
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                assert!((instance.transform.transform_vector3(axis).length() - vpm).abs() < 1e-3,
+                    "launch models must preserve source metres on every axis");
+            }
+        }
 
         let away = registry.instances([pose(rocket, SiteModelPose::Rocket { altitude_m: None })].into_iter(), 0.0);
         assert!(away.is_empty(), "a rocket out of sight is not drawn");

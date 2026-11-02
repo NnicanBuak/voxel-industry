@@ -36,9 +36,8 @@ const AUTOLIFT_MAX_PASSES: usize = 64;
 /// Foundation module footprint and deck thickness, metres.
 pub const PLATFORM_M: f32 = 5.0;
 pub const PLATFORM_HEIGHT_M: f32 = 1.0;
-/// Footprint of the launch pad's foundation, metres: the deck model is built for it. Foundations
-/// saved before they had a size of their own (`length_m` below one metre) were this wide too.
-pub const PAD_PLATFORM_M: f32 = 10.0;
+/// Footprint of the launch pad's foundation, metres, matching the unscaled deck model.
+pub const PAD_PLATFORM_M: f32 = 16.7;
 /// Highest a foundation's legs may reach above the ground or the foundation below, metres.
 pub const PLATFORM_MAX_RISE_M: f32 = 10.0;
 /// Longest leg a foundation may stand on, metres: the rise plus what a slope under its footprint adds.
@@ -58,7 +57,7 @@ fn platform_leg_offset_m(edge_m: f32) -> f32 {
 /// Footprint edge of a foundation whose `Placement::length_m` is `length_m`, metres.
 pub fn platform_edge_m(length_m: f32) -> f32 {
     if length_m < 1.0 {
-        return PAD_PLATFORM_M;
+        return 10.0;
     }
     // Whole voxels, like every other building's bounds.
     let voxel = vi_core::units::WORLD_VOXEL_SIZE_M;
@@ -1146,7 +1145,14 @@ impl MachineSystem {
         for machine in &self.machines {
             belt::register(world, &machine.state, false);
         }
-        self.machines = save.machines.into_iter().map(|m| {
+        let resized_pads: Vec<_> = save.machines.iter()
+            .filter(|m| m.fixed && m.placement.kind == MachineKind::Platform && m.placement.length_m < PAD_PLATFORM_M)
+            .map(|m| m.placement).collect();
+        let mut site_hulls = Vec::new();
+        self.machines = save.machines.into_iter().map(|mut m| {
+            if m.fixed && m.placement.kind == MachineKind::Platform {
+                m.placement.length_m = PAD_PLATFORM_M;
+            }
             let legacy_drill = m.placement.kind == MachineKind::Drill && m.bricks.len() <= 27;
             let drill_scale = if m.placement.kind == MachineKind::Drill && !legacy_drill {
                 let saved: HashSet<_> = m.bricks.iter().copied().collect();
@@ -1166,6 +1172,9 @@ impl MachineSystem {
                 self.add_platform_supports(world, &m.placement, *supports, &mut layout);
             }
             if m.fixed { self.add_pad_cells(&m.placement, &mut layout); }
+            if m.placement.kind == MachineKind::Rocket || (m.fixed && m.placement.kind == MachineKind::Platform) {
+                site_hulls.push((m.id, layout.hull.clone()));
+            }
             Machine {
                 id: m.id,
                 placement: m.placement,
@@ -1215,6 +1224,36 @@ impl MachineSystem {
                     }
                 } } }
             }
+        }
+        // Rebuild model ownership from current dimensions, including saves made at scale 0.6.
+        // Preserve cells belonging to neighbouring player buildings.
+        for (id, hull) in site_hulls {
+            let machine = self.machines.iter_mut().find(|m| m.id == id).unwrap();
+            let occupied = Arc::make_mut(&mut self.occupied);
+            let mut dirty = HashSet::new();
+            for &brick in machine.bricks.iter() {
+                for z in 0..8 { for y in 0..8 { for x in 0..8 {
+                    let cell = brick * 8 + IVec3::new(x, y, z);
+                    if occupied.get(&cell) == Some(&id) { occupied.remove(&cell); dirty.insert(brick); }
+                } } }
+            }
+            let mut bricks = HashSet::new();
+            for cell in hull {
+                if world.in_bounds(cell) && !occupied.contains_key(&cell) {
+                    occupied.insert(cell, id);
+                    let brick = Occupancy::address(cell).0;
+                    bricks.insert(brick);
+                    dirty.insert(brick);
+                }
+            }
+            for brick in dirty { occupied.compact(brick); }
+            machine.bricks = Arc::from(bricks.into_iter().collect::<Vec<_>>());
+        }
+        for pad in resized_pads {
+            let origin = pad.origin + pad.rotation * Vec3::Y * (PLATFORM_HEIGHT_M / self.rates.voxel_m);
+            let placement = Placement::new(MachineKind::Rocket, origin, pad.rotation);
+            let crater = rocket::Crater::new(Xform::new(&placement, self.rates.voxel_m), world);
+            rocket::carve_crater(&crater, world);
         }
         self.next_id = save.next_id.max(self.machines.iter().map(|m| m.id + 1).max().unwrap_or(1));
         self.tick = save.tick;
@@ -3558,6 +3597,33 @@ fn drill_dig(
 mod drill_save_size_tests {
     use super::*;
     use vi_world::test_util::small_world;
+
+    #[test]
+    fn restored_launch_models_rebuild_ownership_at_source_size() {
+        let mut world = small_world(640);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let origin = world.center() + Vec3::Y * (world.generator().radius() + 10.0);
+        let rocket = Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY);
+        machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+        let mut saved = machines.save_state();
+        let pad = saved.machines.iter_mut().find(|m| m.fixed).unwrap();
+        pad.placement.length_m = 10.0;
+        // Old saves only reserved cells belonging to the reduced models.
+        saved.occupancy.clear();
+        let credits = saved.credits;
+        machines.restore_state(&mut world, saved);
+        assert_eq!(machines.credits, credits);
+        assert_eq!(machines.machines.iter().find(|m| m.fixed).unwrap().placement.length_m, PAD_PLATFORM_M);
+        let x = Xform::new(&rocket, machines.rates.voxel_m);
+        for point in [Vec3::new(0.0, 15.5, 0.0), Vec3::new(7.0, -0.5, 0.0)] {
+            let cell = x.to_world(point).floor().as_ivec3();
+            assert!(machines.describe(&world, cell).is_some(), "restored model has no ownership at {point:?}");
+            assert_eq!(world.get(cell), AIR, "restored model must not stamp voxel geometry");
+        }
+        let sand = world.materials().require("anorthosite_sand").unwrap();
+        let hull = x.to_world(Vec3::Y * 15.5).floor().as_ivec3();
+        assert_eq!(machines.load_rocket_at(world.materials(), hull, sand, 1), 1);
+    }
 
     #[test]
     fn restored_drills_keep_their_saved_footprint_and_output() {

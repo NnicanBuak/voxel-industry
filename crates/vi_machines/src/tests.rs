@@ -110,7 +110,7 @@ fn model_contains(machines: &MachineSystem, point: Vec3) -> bool {
 /// A cell in the intake at the +z side of an unrotated rocket at `origin`, just outside the
 /// deck's marked circle.
 fn bay_cell(origin: Vec3) -> IVec3 {
-    (origin + Vec3::new(0.0, vox(0.5), vox(2.4))).floor().as_ivec3()
+    (origin + Vec3::new(0.0, vox(0.5), vox(3.9))).floor().as_ivec3()
 }
 
 #[test]
@@ -410,7 +410,7 @@ fn rows_turn_belts_along_the_drag_and_stack_elevators() {
 fn conveyor_bed_has_one_voxel_of_collision_and_a_flush_visible_base() {
     let mut world = small_world(640);
     let mut machines = system(&world);
-    let origin = (ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0)).floor();
+    let origin = (ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(DECK_HEIGHT_M + 0.5)).floor();
     let placement = Placement::new(MachineKind::Conveyor, origin, Quat::IDENTITY);
     machines.place(&mut world, placement).unwrap();
     let hull = world.materials().require("machine_hull").unwrap();
@@ -540,8 +540,8 @@ fn belt_row_carries_voxels_into_a_rocket() {
     let mut world = small_world(640);
     let regolith = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
-    // Keep the pickup volume (1.68 m below the deck) clear of natural regolith.
-    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0);
+    // Keep the pickup volume clear of natural regolith.
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(DECK_HEIGHT_M + 0.5);
     let (belts, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 6));
     assert_eq!((belts.len(), refused), (6, None));
     machines.place(&mut world, rocket_after(origin + Vec3::Z * vox(6.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
@@ -562,11 +562,11 @@ fn forty_eight_belt_lines_deliver_their_full_load_without_loss() {
     let mut world = small_world(640);
     let mut machines = system(&world);
     let sand = world.materials().require("anorthosite_sand").unwrap();
-    let base = ground_point(&world, IVec3::ZERO) + Vec3::new(-vox(12.0), vox(2.0), -vox(22.0));
+    let base = ground_point(&world, IVec3::ZERO) + Vec3::new(-vox(12.0), vox(DECK_HEIGHT_M + 0.5), -vox(22.0));
     let mut loaded = 0;
     for lane in 0..48 {
         // Lanes far enough apart for the rockets at their ends.
-        let origin = base + Vec3::new(vox((lane % 8) as f32 * 5.0), 0.0, vox((lane / 8) as f32 * 7.0));
+        let origin = base + Vec3::new(vox((lane % 8) as f32 * 8.0), 0.0, vox((lane / 8) as f32 * 10.0));
         let (built, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 6));
         assert_eq!((built.len(), refused), (6, None), "lane {lane} was not fully built");
         machines.place(&mut world, rocket_after(origin + Vec3::Z * vox(6.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
@@ -587,8 +587,8 @@ fn belts_keep_running_past_the_machine_budget() {
     let mut world = small_world(640);
     let regolith = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
-    // Keep the pickup volume (1.68 m below the deck) clear of natural regolith.
-    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0);
+    // Keep the pickup volume clear of natural regolith.
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(DECK_HEIGHT_M + 0.5);
     machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 4));
     machines.place(&mut world, rocket_after(origin + Vec3::Z * vox(4.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
     let loaded = load_belt(&mut world, origin, regolith) as u32;
@@ -616,7 +616,7 @@ fn open_belt_end_spills_voxels() {
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let mut machines = system(&world);
     // Belts hang above the ground so gravity can clear the open end.
-    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(DECK_HEIGHT_M + 0.5);
     machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 3));
     // First voxel row past the last belt block.
     let end_z = (origin.z + vox(2.5 * BLOCK_M)).floor() as i32;
@@ -659,8 +659,8 @@ fn machine_budget_prioritizes_nearby_rockets_without_starving_distant_ones() {
     let mut world = small_world(640);
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let mut machines = system(&world);
-    // Keep the pickup volume (1.68 m below the deck) clear of natural regolith.
-    let near = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0);
+    // Keep the pickup volume clear of natural regolith.
+    let near = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(DECK_HEIGHT_M + 0.5);
     let far = near + Vec3::Z * vox(8.0);
     for origin in [near, far] {
         machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
@@ -687,10 +687,10 @@ fn machine_snapshots_keep_inventory_and_geometry_independent() {
     let mut world = small_world(640);
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let mut machines = system(&world);
-    // Keep the pickup volume (1.68 m below the deck) clear of natural regolith.
-    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0);
+    // Keep the pickup volume clear of natural regolith.
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(DECK_HEIGHT_M + 0.5);
     machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
-    let block = origin + Vec3::X * vox(3.0);
+    let block = origin + Vec3::X * vox(ROCKET_HALF_M + PLATFORM_M * 0.5 + 0.5);
     machines.place(&mut world, Placement::new(MachineKind::Platform, block, Quat::IDENTITY)).unwrap();
     world.set(bay_cell(origin), sand);
     machines.tick(&mut world);
@@ -898,7 +898,7 @@ fn launch_site_stands_in_a_level_crater() {
         assert!((r - floor_r).abs() < 1.5, "floor at {arc_m} m, angle {angle}: {:.1} voxels off", r - floor_r);
     }
     // The wall rises outward and meets the original surface.
-    let wall = top((Vec3::Y + Vec3::X * (vox(13.0) / floor_r).tan()).normalize());
+    let wall = top((Vec3::Y + Vec3::X * (vox(16.7 + 3.0) / floor_r).tan()).normalize());
     assert!(wall > floor_r + vox(0.8) && wall < floor_r + vox(1.6), "wall {:.1} m over the floor", (wall - floor_r) * voxel_m());
 }
 
@@ -1204,10 +1204,10 @@ fn rocket_pulls_in_grains_flying_past_a_bay() {
     let mut world = small_world(640);
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let mut machines = system(&world);
-    // Keep the pickup volume (1.68 m below the deck) clear of natural regolith.
-    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0);
+    // Keep the pickup volume clear of natural regolith.
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(DECK_HEIGHT_M + 0.5);
     machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
-    let mouth = origin + Vec3::new(0.0, vox(0.6), vox(2.45));
+    let mouth = origin + Vec3::new(0.0, vox(0.6), vox(3.95));
     world.launch_grain(mouth.floor().as_ivec3(), sand, Vec3::NEG_Z);
     world.launch_grain((mouth + Vec3::X * vox(3.0)).floor().as_ivec3(), sand, Vec3::NEG_Z);
     machines.tick(&mut world);
@@ -1258,7 +1258,7 @@ fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32, w
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let mut machines = system(&world);
     let dir = direction.normalize();
-    let surface = world.center() + dir * (world.generator().surface_radius(dir) + vox(2.0));
+    let surface = world.center() + dir * (world.generator().surface_radius(dir) + vox(DECK_HEIGHT_M + 0.5));
     let up = world.up_at(surface);
     let rotation = basis_rotation(up, Quat::from_axis_angle(up, yaw_deg.to_radians()) * up.any_orthonormal_vector());
     let b = vox(BLOCK_M);
@@ -1304,6 +1304,8 @@ fn tilted_belt_run(layers: usize, ticks: usize, direction: Vec3, yaw_deg: f32, w
             }
         }
     }
+    // Register the resting load on the conveyor lattice before gravity starts.
+    machines.tick(&mut world);
     let mut sim = vi_sim::GranularSim::new(&world);
     for _ in 0..ticks {
         sim.step(&mut world);
@@ -2068,7 +2070,7 @@ fn foundations_are_five_metres_wide_and_old_ones_keep_their_ten() {
     assert!((new.half_extents.x * 2.0 - vox(5.0)).abs() < 1e-3 && (new.half_extents.z * 2.0 - vox(5.0)).abs() < 1e-3);
     let mut saved = Placement::new(MachineKind::Platform, Vec3::ZERO, Quat::IDENTITY);
     saved.length_m = LEGACY_BLOCK_M;
-    assert!((machines.bounds(&saved).half_extents.x * 2.0 - vox(PAD_PLATFORM_M)).abs() < 1e-3);
+    assert!((machines.bounds(&saved).half_extents.x * 2.0 - vox(10.0)).abs() < 1e-3);
 }
 
 #[test]

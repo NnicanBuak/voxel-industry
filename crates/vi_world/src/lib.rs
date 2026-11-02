@@ -81,7 +81,8 @@ pub mod test_util {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/world.ron");
         let mut cfg: WorldConfig = vi_core::assets::load_ron(&fixture).expect("test world.ron");
         cfg.radius_voxels = radius;
-        cfg.margin_voxels = (12.0 * vi_core::units::VOXELS_PER_METRE) as u32;
+        // Leave room for the full-size launch vehicle and raised factory fixtures.
+        cfg.margin_voxels = (24.0 * vi_core::units::VOXELS_PER_METRE) as u32;
         cfg.heightmap_resolution = Some(radius.min(256));
         // Preserve the original small fixtures' layer thickness in voxels. Production worlds
         // retain their metre-based settings; a tiny test moon must still expose every layer.
