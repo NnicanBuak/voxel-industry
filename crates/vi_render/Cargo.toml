@@ -19,4 +19,4 @@ gltf = { version = "1.4.1", features = ["KHR_materials_unlit", "KHR_materials_em
 image.workspace = true
 
 [build-dependencies]
-naga = { version = "25.0", features = ["wgsl-in"] }
+naga = { version = "30.0.1", features = ["wgsl-in"] }
