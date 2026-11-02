@@ -3,6 +3,95 @@ use crate::{wgpu, Camera, GraphicsBackend, ModelAsset, ModelInstance, SceneParam
 use glam::{IVec3, Mat4, Vec3};
 use std::sync::Arc;
 
+#[test]
+#[ignore = "requires a native GPU; tilted foundation hull self-shadow regression"]
+fn foundation_models_do_not_shadow_their_own_voxel_hulls() {
+    let gpu = pollster::block_on(crate::Gpu::new(GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let mut world = vi_world::test_util::small_world(32);
+    let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 45.0)).floor();
+    let rotation = glam::Quat::from_rotation_z(0.31);
+    let normal = rotation * Vec3::Y;
+    let half = Vec3::new(25.0, 5.0, 25.0);
+    let top = base + normal * half.y;
+    let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world);
+    renderer.fog_density = 0.0;
+    renderer.shadows = ShadowMode::Hard;
+    renderer.object_draw_radius = 200.0;
+    renderer.wait_for_active_pipelines(&gpu.device);
+    let receiver = ModelInstance {
+        asset: Arc::new(ModelAsset::from_slice(&crate::unit_box_glb([0.7, 0.4, 0.1], false)).unwrap()),
+        transform: Mat4::from_scale_rotation_translation(half * 2.0, rotation, base),
+        animation: None, time: 0.0, looping: false,
+    };
+    renderer.set_models(&gpu.device, &gpu.queue, &[receiver]).unwrap();
+    let size = 192;
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("foundation hull regression"),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+    });
+    let target = texture.create_view(&Default::default());
+    let position = top + rotation * Vec3::new(0.0, 65.0, 55.0);
+    let camera = Camera { position, forward: (top - position).normalize(), up: normal, fov_y: 55f32.to_radians() };
+    let scene = SceneParams {
+        helmet_visible: false, flashlight: false,
+        sun_dir: rotation * Vec3::new(1.0, 0.3, 0.0).normalize(), sun_intensity: 3.0,
+        sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.01, earth_rotation: 0.0,
+        highlight: None, preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
+    };
+    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World| {
+        for _ in 0..4 {
+            renderer.sync(&gpu.device, &gpu.queue, world);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (size,size), &camera, &scene);
+            gpu.queue.submit([encoder.finish()]);
+            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+        }
+        crate::read_texture_rgba8(&gpu, &texture).unwrap()
+    };
+    let clear = draw(&mut renderer, &mut world);
+    let hull = world.materials().require("machine_hull").unwrap();
+    // Match machine hull voxelization: cell centres inside the rotated box.
+    for z in -30..=30 { for y in -15..=15 { for x in -30..=30 {
+        let cell = base.as_ivec3() + IVec3::new(x,y,z);
+        let local = rotation.inverse() * (cell.as_vec3() + Vec3::splat(0.5) - base);
+        if local.abs().cmple(half).all() { world.set(cell, hull); }
+    }}}
+    let with_hull = draw(&mut renderer, &mut world);
+    // Sample the top face away from silhouette pixels; hulls must not change direct light.
+    let sample = |image: &[u8], p: Vec3| {
+        let view = Mat4::look_to_rh(Vec3::ZERO,camera.forward,camera.up);
+        let clip = Mat4::perspective_infinite_reverse_rh(camera.fov_y,1.0,0.1) * view * (p-camera.position).extend(1.0);
+        let ndc = clip.truncate()/clip.w;
+        let x = ((ndc.x*0.5+0.5)*size as f32) as usize;
+        let y = ((0.5-ndc.y*0.5)*size as f32) as usize;
+        image[(y*size as usize+x)*4] as i32
+    };
+    let mut changed = 0;
+    for x in -18..=18 { for z in -18..=18 {
+        let p = top + rotation * Vec3::new(x as f32, 0.0, z as f32);
+        if (sample(&clear,p)-sample(&with_hull,p)).abs() > 3 { changed += 1; }
+    }}
+    assert_eq!(changed, 0, "own voxel hull darkened {changed} top-face samples");
+    // An independent voxel object above the deck must still cast a shadow.
+    let opaque = world.materials().require("machine_light").unwrap();
+    let caster = top + scene.sun_dir * 16.0;
+    for x in -4..=4 { for y in -4..=4 { for z in -4..=4 {
+        world.set(caster.floor().as_ivec3()+IVec3::new(x,y,z), opaque);
+    }}}
+    let occluded = draw(&mut renderer, &mut world);
+    assert!(sample(&with_hull,top)-sample(&occluded,top)>20, "external voxel shadow disappeared");
+    if let Some(dir) = std::env::var_os("VI_SHADOW_CANDIDATE_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name,image) in [("clear",clear),("hull",with_hull),("caster",occluded)] {
+            image::save_buffer(dir.join(format!("foundation-{name}.png")),&image,size,size,image::ColorType::Rgba8).unwrap();
+        }
+    }
+}
+
 fn rectangle(out: &mut Vec<[f32; 3]>, x0: f32, x1: f32, z0: f32, z1: f32, y: f32) {
     out.extend([[x0,y,z0], [x0,y,z1], [x1,y,z1], [x0,y,z0], [x1,y,z1], [x1,y,z0]]);
 }

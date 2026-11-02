@@ -58,7 +58,8 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
     let occlusion = select(1.0,textureSample(ao_map, ao_sampler, model_uv(v, material.uv.w)).r, (material.switches.x & 8u) != 0u);
     let emission = select(vec3f(0.0),textureSample(emission_map, emission_sampler, model_uv(v, u32(material.flags.x))).rgb * material.emission.rgb * material.controls.w, (material.switches.x & 16u) != 0u);
     let is_front = front == (v.handedness > 0.0);
-    var n = normalize(v.normal) * select(-1.0, 1.0, is_front);
+    let geometric_normal = normalize(v.normal) * select(-1.0, 1.0, is_front);
+    var n = geometric_normal;
     // Derivative tangent frame also works for meshes exported without TANGENT attributes.
     let dp1 = dpdx(v.world); let dp2 = dpdy(v.world);
     let duv1 = dpdx(model_uv(v, material.uv.z)); let duv2 = dpdy(model_uv(v, material.uv.z));
@@ -109,7 +110,14 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
     let specular = distribution * visibility * fresnel;
     let diffuse = (vec3f(1.0)-fresnel) * (1.0-metallic) * base.rgb / 3.14159265;
     var shadow = 1.0;
-    if (nl > 0.0 && frame.params.w >= 0.0) { shadow = sun_shadow(v.world + n * 0.05, length(v.world-frame.cam_pos.xyz)); }
+    if (nl > 0.0 && frame.params.w >= 0.0) {
+        // Box models share the legacy object's voxel hull: a triangle-sized bias can
+        // remain inside its stair steps. Normal maps must not steer this offset.
+        // Geometry shadows skip hulls and retain their small receiver bias.
+        let voxel_bias = select(1.5, 0.05, scene_shadow_projection.params.x > 0.5);
+        shadow = sun_shadow_surface(v.world + geometric_normal * 0.05,
+            v.world + geometric_normal * voxel_bias, length(v.world-frame.cam_pos.xyz));
+    }
     let direct = (diffuse+specular) * nl * frame.sun_dir.w * shadow * mix(1.0, occlusion, AO_DIRECT);
     // Low diffuse ambient; environment-map specular IBL is not implemented here.
     let ambient = base.rgb * (1.0-metallic) * material.lighting.x * mix(1.0,occlusion,material.factors.w);
