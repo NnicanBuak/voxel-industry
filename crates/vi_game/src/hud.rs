@@ -697,7 +697,7 @@ fn rocket_bearing(screen: egui::Rect, camera: &vi_render::Camera, target: glam::
 /// Navigation stays anchored to the launch pad, including while the rocket is away.
 fn rocket_beacon(ctx: &egui::Context, game: &Game) {
     let Some((origin, rotation)) = game.machines.rocket_placement() else { return };
-    let camera = game.camera();
+    let camera = game.view_camera();
     let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
     let distance_m = origin.distance(camera.position) * voxel_m;
     if distance_m < 20.0 { return; }
@@ -737,7 +737,7 @@ fn planet_hologram(ctx: &egui::Context, game: &Game) {
     let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
     let base = origin + rotation * vi_machines::PLANET_PROJECTOR_LOCAL / voxel_m;
     let center = base + rotation * glam::Vec3::Y * (1.65 / voxel_m);
-    let camera = game.camera();
+    let camera = game.view_camera();
     let Some((screen_center, distance_m)) = project(ctx, &camera, center) else { return };
     if distance_m > HOLOGRAM_RANGE_M || !ctx.screen_rect().expand(100.0).contains(screen_center) { return; }
     let to = center - camera.position;
@@ -891,7 +891,7 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
     if rocket.hologram <= 0.01 {
         return;
     }
-    let camera = game.camera();
+    let camera = game.view_camera();
     let Some((origin, rotation)) = game.machines.rocket_placement() else { return };
     let Some(position) = rocket_hologram_position(origin, rotation, camera.position, game.player.config.eye_height) else { return };
     let Some((center, distance_m)) = project(ctx, &camera, position) else { return };

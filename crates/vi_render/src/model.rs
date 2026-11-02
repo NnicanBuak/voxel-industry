@@ -603,6 +603,8 @@ pub struct ModelInstance {
     pub animation: Option<usize>,
     pub time: f32,
     pub looping: bool,
+    /// Casts sun shadows but is skipped by the camera pass, like a body seen from its own eyes.
+    pub shadow_only: bool,
 }
 
 #[cfg(test)]
@@ -624,6 +626,21 @@ mod tests {
         assert!(asset.document.materials().next().unwrap().pbr_metallic_roughness().base_color_texture().is_some());
         let (min, max) = asset.bounds().unwrap();
         assert!(min.y > -0.01 && max.y > 2.9, "remaining body bounds: {min:?} .. {max:?}");
+    }
+
+    #[test]
+    fn human_glb_is_a_skinned_textured_body_with_one_idle_loop() {
+        let asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/human.glb")).unwrap();
+        assert_eq!(asset.animations.len(), 1);
+        assert_eq!(asset.animations[0].name, "Idle_Pricol");
+        assert_eq!(asset.skins.len(), 1);
+        assert_eq!(asset.images.len(), 2);
+        let (min, max) = asset.bounds().unwrap();
+        // Feet on the origin, facing +Z, close to 1.85 m tall.
+        assert!(min.y.abs() < 0.05 && (max.y - 1.85).abs() < 0.05, "bounds {min:?} .. {max:?}");
+        let pose = asset.pose(Some(0), 0.1, true);
+        let named = |name: &str| asset.document.nodes().find(|n| n.name() == Some(name)).unwrap().index();
+        assert!(pose[named("ball_l")].transform_point3(Vec3::ZERO).z > pose[named("foot_l")].transform_point3(Vec3::ZERO).z);
     }
 
     #[test]

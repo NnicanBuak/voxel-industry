@@ -1,16 +1,28 @@
-//! Position of the held item in first-person view. The helmet is drawn separately.
+//! The player's body model and the position of the held item in first-person view.
+//! The helmet is drawn separately.
 
-use glam::Vec3;
+use std::sync::Arc;
+
+use anyhow::Result;
+use glam::{Mat4, Vec3};
 use vi_core::units::VOXELS_PER_METRE as VPM;
 use vi_core::MaterialRegistry;
 use vi_physics::Player;
+use vi_render::{ModelAsset, ModelInstance};
 use vi_world::World;
 
 use crate::tool_model::{swing_pose, Basis, HeldTool};
 use crate::tools::Tool;
 
-#[derive(Clone, Copy, Debug)]
-pub struct PlayerModel;
+const BODY_GLB: &[u8] = include_bytes!("../../../assets/models/human.glb");
+/// Standing height of the source model, metres. Scaled to the player's collision height.
+const BODY_HEIGHT_M: f32 = 1.85;
+
+/// Skinned body of the player. The asset has a single idle clip, so walking slides in that pose.
+#[derive(Clone)]
+pub struct PlayerModel {
+    body: Arc<ModelAsset>,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ModelPose {
@@ -34,7 +46,27 @@ impl Frame {
 }
 
 impl PlayerModel {
-    pub fn new(_materials: &MaterialRegistry) -> Self { Self }
+    pub fn new(_materials: &MaterialRegistry) -> Result<Self> {
+        let body = ModelAsset::from_slice(BODY_GLB)?;
+        anyhow::ensure!(!body.animations.is_empty(), "player body model has no idle clip");
+        Ok(Self { body: Arc::new(body) })
+    }
+
+    /// Body standing on the player's feet and facing their heading, looping its idle clip on
+    /// game `time` (seconds). Crouching squashes it vertically like the first-person hands.
+    pub fn body_instance(&self, player: &Player, world: &World, time: f32, shadow_only: bool) -> ModelInstance {
+        let (frame, up) = self.body_frame(player, world);
+        let scale = player.config.height / BODY_HEIGHT_M * VPM;
+        // glTF faces +Z with +X on the character's left.
+        let left = -frame.right;
+        let transform = Mat4::from_cols(
+            (left * scale).extend(0.0),
+            (up * scale * frame.squash).extend(0.0),
+            (frame.forward * scale).extend(0.0),
+            frame.origin.extend(1.0),
+        );
+        ModelInstance { asset: self.body.clone(), transform, animation: Some(0), time, looping: true, shadow_only }
+    }
 
     fn arm_geometry(f: &Frame, player: &Player, pose: ModelPose, side: f32) -> (Frame, Vec3, Vec3, Vec3, Vec3) {
         let stride = player.walk_phase.sin() * player.walk_amount;

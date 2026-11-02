@@ -69,6 +69,7 @@ pub fn add_model_grid(game: &mut Game, count: u32) -> Result<()> {
             animation: (!asset.animations.is_empty()).then_some(0),
             time: 0.0,
             looping: true,
+            shadow_only: false,
             transform: glam::Mat4::from_scale_rotation_translation(glam::Vec3::splat(vpm), rotation, at),
         });
     }
@@ -84,6 +85,7 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
     renderer.dust = game.graphics.dust;
+    renderer.model_shadows = true;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
     game.configure_scenario_renderer(renderer);
@@ -549,6 +551,7 @@ pub fn capture(
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.dust = game.graphics.dust;
+    renderer.model_shadows = true;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
     game.configure_scenario_renderer(&mut renderer);
@@ -699,7 +702,7 @@ fn camera_with(game: &Game, view: View, yaw_deg: f32, height_m: f32, tilt: f32) 
     }
     let center = game.world.center();
     match view {
-        View::Surface => game.camera(),
+        View::Surface => game.view_camera(),
         View::High => {
             let v = vi_core::units::WORLD_VOXEL_SIZE_M;
             let pos = game.spawn.feet + frame.up * (22.0 / v) - frame.north * (15.0 / v);
