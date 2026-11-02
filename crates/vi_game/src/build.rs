@@ -530,6 +530,32 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_route_is_replaced_once_a_building_stands_in_its_way() {
+        let (mut world, mut machines, origin) = scene();
+        let drill = machines.place(&mut world, Placement::new(MachineKind::Drill, origin, Quat::IDENTITY)).unwrap();
+        let port = machines.ports().into_iter().find(|p| p.machine == drill && p.kind == vi_machines::PortKind::Output).unwrap().pose;
+        let aim = |point: Vec3| RayHit { cell: point.floor().as_ivec3(), normal: IVec3::Y, point, distance: vox(3.0), material: vi_core::AIR };
+        let mut tools = Toolbelt::new();
+        tools.tool = Tool::Build(MachineKind::Conveyor);
+        tools.route_start = Some(crate::build::RouteStart { pose: port, fixed: true });
+        let eye = port.origin + Vec3::Y * vox(2.0);
+        let far = aim(port.origin + port.rotation * Vec3::new(0.0, 0.0, vox(5.0)));
+
+        let first = tools.build_plan(&world, &machines, Some(&far), eye, Vec3::NEG_Y).unwrap().path.unwrap();
+        let again = tools.build_plan(&world, &machines, Some(&far), eye, Vec3::NEG_Y).unwrap().path.unwrap();
+        assert!(first.len() >= 4, "{} cells", first.len());
+        assert_eq!(first.iter().map(|c| c.origin).collect::<Vec<_>>(), again.iter().map(|c| c.origin).collect::<Vec<_>>());
+
+        // A block on the straight way: the preview must route around it, not reuse the old answer.
+        let middle = first[first.len() / 2];
+        machines.place(&mut world, Placement::new(MachineKind::Drill, middle.origin, Quat::IDENTITY)).expect("a drill stands on the route");
+        let detour = tools.build_plan(&world, &machines, Some(&far), eye, Vec3::NEG_Y).unwrap();
+        let blocked = detour.path.unwrap_or_default();
+        assert!(blocked.is_empty() || blocked.iter().all(|c| c.origin.distance(middle.origin) > 1e-3), "route still crosses the new building");
+        assert_ne!(first.iter().map(|c| c.origin).collect::<Vec<_>>(), blocked.iter().map(|c| c.origin).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn aligned_rows_round_length_on_all_axes_and_keep_the_target_within_the_limit() {
         let block = vox(BLOCK_M);
         let rotation = Quat::from_rotation_y(0.33) * Quat::from_rotation_x(0.2);

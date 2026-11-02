@@ -6,7 +6,7 @@
 //! ends differ in height the rise is spread evenly over the chain as a gentle slope.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::f32::consts::FRAC_PI_2;
 
 use glam::{Quat, Vec3};
@@ -89,19 +89,40 @@ pub fn plan(
         origin: start.origin + start.rotation * Vec3::new(i as f32, 0.0, j as f32) * cell_voxels,
         rotation: start.rotation * Quat::from_rotation_y(heading as f32 * FRAC_PI_2),
     };
-    let distance = |i: i32, j: i32| (goal.0 - i).abs() + (goal.1 - j).abs();
+    // Lower bound on the cost left: the lattice distance plus the turns that cannot be avoided
+    // (none for a goal straight ahead, one beside or ahead-aside, two behind: no U-turns).
+    let estimate = |i: i32, j: i32, heading: usize| {
+        let (di, dj) = (goal.0 - i, goal.1 - j);
+        let (hx, hz) = HEADINGS[heading];
+        let ahead = di * hx + dj * hz;
+        let aside = di * hz - dj * hx;
+        let turns = if (di, dj) == (0, 0) { 0 } else if ahead < 0 { 2 } else if aside != 0 { 1 } else { 0 };
+        di.abs() + dj.abs() + turns * TURN_COST
+    };
 
     type Node = (i32, i32, usize);
-    let mut best: HashMap<Node, i32> = HashMap::new();
-    let mut parent: HashMap<Node, Node> = HashMap::new();
+    // Flat arrays over the bounded lattice: hashing cells and nodes dominated the search.
+    let side = (2 * reach + 1) as usize;
+    let cell_slot = |i: i32, j: i32| (i + reach) as usize * side + (j + reach) as usize;
+    let slot = |(i, j, heading): Node| cell_slot(i, j) * 4 + heading;
+    let unslot = |slot: usize| -> Node {
+        let cell = slot / 4;
+        ((cell / side) as i32 - reach, (cell % side) as i32 - reach, slot % 4)
+    };
+    const NO_PARENT: u32 = u32::MAX;
+    const UNKNOWN: u8 = 0;
+    const FREE: u8 = 1;
+    const BLOCKED: u8 = 2;
+    let mut best = vec![i32::MAX; side * side * 4];
+    let mut parent = vec![NO_PARENT; side * side * 4];
+    let mut free = vec![UNKNOWN; side * side];
     let mut open = BinaryHeap::new();
-    let mut free: HashMap<(i32, i32), bool> = HashMap::new();
     let origin: Node = (0, 0, 0);
-    best.insert(origin, 0);
-    open.push(Reverse((distance(0, 0), 0, origin)));
+    best[slot(origin)] = 0;
+    open.push(Reverse((estimate(0, 0, 0), 0, origin)));
     let mut found = None;
     while let Some(Reverse((_, cost, node))) = open.pop() {
-        if best.get(&node).is_some_and(|&known| known < cost) {
+        if best[slot(node)] < cost {
             continue;
         }
         let (i, j, heading) = node;
@@ -120,21 +141,31 @@ pub fn plan(
             if arriving && end_fixed && next_heading == (end_heading + 2) % 4 {
                 continue;
             }
-            if !arriving && !*free.entry((ni, nj)).or_insert_with(|| !blocked(lattice(ni, nj, next_heading))) {
-                continue;
+            if !arriving {
+                let state = &mut free[cell_slot(ni, nj)];
+                if *state == UNKNOWN {
+                    *state = if blocked(lattice(ni, nj, next_heading)) { BLOCKED } else { FREE };
+                }
+                if *state == BLOCKED {
+                    continue;
+                }
             }
             let next_cost = cost + 1 + if turn == 0 { 0 } else { TURN_COST };
             let next: Node = (ni, nj, next_heading);
-            if best.get(&next).is_none_or(|&known| next_cost < known) {
-                best.insert(next, next_cost);
-                parent.insert(next, node);
-                open.push(Reverse((next_cost + distance(ni, nj), next_cost, next)));
+            let next_slot = slot(next);
+            if next_cost < best[next_slot] {
+                best[next_slot] = next_cost;
+                parent[next_slot] = slot(node) as u32;
+                open.push(Reverse((next_cost + estimate(ni, nj, next_heading), next_cost, next)));
             }
         }
     }
-    let mut chain = vec![found.ok_or(RouteError::Blocked)?];
-    while let Some(&previous) = parent.get(chain.last().ok_or(RouteError::Blocked)?) {
-        chain.push(previous);
+    let found = found.ok_or(RouteError::Blocked)?;
+    let mut chain = vec![found];
+    let mut at = slot(found);
+    while parent[at] != NO_PARENT {
+        at = parent[at] as usize;
+        chain.push(unslot(at));
     }
     chain.reverse();
     if chain.len() > MAX_ROUTE_CELLS {
@@ -191,6 +222,7 @@ pub fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn pose(x: f32, z: f32, heading: usize) -> Pose {
         Pose { origin: Vec3::new(x, 0.0, z), rotation: Quat::from_rotation_y(heading as f32 * FRAC_PI_2) }
@@ -281,5 +313,73 @@ mod tests {
         let cells = straight(pose(0.0, 0.0, 0), pose(0.0, -10.0, 0), true, &mut |_| false).unwrap();
         let before_last = cells[cells.len() - 2];
         assert!(forward(&before_last).z > -0.5, "arrived against the end heading");
+    }
+
+    /// Plain Dijkstra over the same lattice, to check the guided search stays cost-optimal.
+    fn reference_cost(goal: (i32, i32), reach: i32, blocked: &dyn Fn(i32, i32) -> bool) -> Option<i32> {
+        let mut best = HashMap::new();
+        let mut open = BinaryHeap::new();
+        best.insert((0, 0, 0usize), 0);
+        open.push(Reverse((0, (0, 0, 0usize))));
+        while let Some(Reverse((cost, (i, j, heading)))) = open.pop() {
+            if best[&(i, j, heading)] < cost {
+                continue;
+            }
+            if (i, j) == goal {
+                return Some(cost);
+            }
+            for turn in [0usize, 1, 3] {
+                let next_heading = (heading + turn) % 4;
+                let (ni, nj) = (i + HEADINGS[next_heading].0, j + HEADINGS[next_heading].1);
+                if ni.abs() > reach || nj.abs() > reach || ((ni, nj) != goal && blocked(ni, nj)) {
+                    continue;
+                }
+                let next = cost + 1 + if turn == 0 { 0 } else { TURN_COST };
+                if best.get(&(ni, nj, next_heading)).is_none_or(|&known| next < known) {
+                    best.insert((ni, nj, next_heading), next);
+                    open.push(Reverse((next, (ni, nj, next_heading))));
+                }
+            }
+        }
+        None
+    }
+
+    fn chain_cost(cells: &[Pose]) -> i32 {
+        let turns = cells.windows(2).filter(|p| forward(&p[0]).distance(forward(&p[1])) > 1e-4).count() as i32;
+        // Leaving the start heading on the first step is a turn too, though no cell shows it.
+        let first = i32::from(cells.len() > 1 && forward(&cells[0]).distance(Vec3::Z) > 1e-4);
+        cells.len() as i32 - 1 + (turns + first) * TURN_COST
+    }
+
+    #[test]
+    fn the_guided_search_finds_the_cheapest_route_among_obstacles() {
+        let mut seed = 0x2545F491u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..60 {
+            let goal = ((random() % 21) as i32 - 10, (random() % 21) as i32 - 10);
+            if goal == (0, 0) {
+                continue;
+            }
+            let density = 5 + round % 4 * 5;
+            let walls: std::collections::HashSet<(i32, i32)> = (-17..=17)
+                .flat_map(|i| (-17..=17).map(move |j| (i, j)))
+                .filter(|&c| c != (0, 0) && c != goal && random() % 100 < density)
+                .collect();
+            let reach = goal.0.abs().max(goal.1.abs()) + DETOUR_CELLS;
+            let blocked = |i: i32, j: i32| walls.contains(&(i, j));
+            let expected = reference_cost(goal, reach, &blocked);
+            let end = pose(goal.0 as f32 * 5.0, goal.1 as f32 * 5.0, 0);
+            let planned = plan(pose(0.0, 0.0, 0), end, false, false, 5.0, &mut |p| blocked((p.origin.x / 5.0).round() as i32, (p.origin.z / 5.0).round() as i32));
+            match (expected, planned) {
+                (Some(cost), Ok(cells)) => assert_eq!(chain_cost(&cells), cost, "goal {goal:?}, round {round}"),
+                (None, Err(RouteError::Blocked)) => {}
+                other => panic!("goal {goal:?}, round {round}: {other:?}"),
+            }
+        }
     }
 }

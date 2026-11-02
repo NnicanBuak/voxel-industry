@@ -2045,3 +2045,58 @@ fn drills_stand_on_the_moon_and_not_on_a_foundation() {
     let beside = origin + Vec3::X * vox(PLATFORM_M * 2.0);
     assert!(machines.place(&mut world, Placement::new(MachineKind::Drill, beside, Quat::IDENTITY)).is_ok());
 }
+
+/// Cost of the belt-tool preview: port snapping plus route search among many buildings.
+/// Run with `cargo test -p vi_machines --release route_preview_cost -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn route_preview_cost() {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    machines.grant_everything();
+    let side = 14;
+    for ix in 0..side {
+        for iz in 0..side {
+            let origin = ground_point(&world, IVec3::new((ix as f32 * vox(6.0)) as i32 - 60, 0, (iz as f32 * vox(6.0)) as i32 - 60));
+            let _ = machines.place(&mut world, Placement::new(MachineKind::Drill, origin, Quat::IDENTITY));
+        }
+    }
+    let t = std::time::Instant::now();
+    let ports = machines.ports();
+    println!("ports: {} in {:?}", ports.len(), t.elapsed());
+    let start = ports.iter().find(|p| p.kind == PortKind::Output).unwrap().pose;
+    let probe = start.origin + Vec3::new(vox(40.0), 0.0, vox(30.0));
+    let t = std::time::Instant::now();
+    let near = machines.nearest_port(&world, probe, vox(3.0), PortKind::Input);
+    println!("nearest_port: {:?} in {:?}", near.is_some(), t.elapsed());
+    for (label, dx, dz) in [("near", 20.0, 10.0), ("far", 150.0, 120.0), ("beyond", 400.0, 400.0)] {
+        let end = route::Pose { origin: start.origin + Vec3::new(vox(dx), 0.0, vox(dz)), rotation: start.rotation };
+        let t = std::time::Instant::now();
+        let result = machines.plan_route(&world, start, end, true, false);
+        println!("plan_route {label}: {:?} in {:?}", result.as_ref().map(|p| p.len()), t.elapsed());
+    }
+    let mut calls = 0u32;
+    let end = route::Pose { origin: start.origin + Vec3::new(vox(30.0), 0.0, vox(30.0)), rotation: start.rotation };
+    let t = std::time::Instant::now();
+    let walled = route::plan(start, end, true, false, BLOCK_M / voxel_m(), &mut |_| { calls += 1; true });
+    println!("walled-in {:?}: {calls} blocked() calls in {:?}", walled.err(), t.elapsed());
+    // Worst case: the goal is walled in, so the search covers its whole detour area.
+    let cell = BLOCK_M / voxel_m();
+    let goal = start.origin + Vec3::new(1.0, 0.0, 40.0) * 0.0 + start.rotation * Vec3::new(0.0, 0.0, 40.0 * cell);
+    let end = route::Pose { origin: goal, rotation: start.rotation };
+    let mut calls = 0u32;
+    let t = std::time::Instant::now();
+    let walled = route::plan(start, end, true, false, cell, &mut |pose| { calls += 1; (pose.origin - goal).length() < 3.0 * cell });
+    println!("enclosed goal {:?}: {calls} blocked() calls in {:?}", walled.err(), t.elapsed());
+    let mut real = 0u32;
+    let t = std::time::Instant::now();
+    let walled = route::plan(start, end, true, false, cell, &mut |pose| { real += 1; let _ = machines.belt_cell_free(&world, pose); (pose.origin - goal).length() < 3.0 * cell });
+    println!("enclosed goal with real belt_cell_free {:?}: {real} calls in {:?}", walled.err(), t.elapsed());
+    let near_end = route::Pose { origin: start.origin + Vec3::new(vox(20.0), 0.0, vox(10.0)), rotation: start.rotation };
+    for label in ["free", "real"] {
+        let mut calls = 0u32;
+        let t = std::time::Instant::now();
+        let planned = route::plan(start, near_end, true, false, cell, &mut |pose| { calls += 1; label == "real" && !machines.belt_cell_free(&world, pose) });
+        println!("near route ({label}): {:?} cells, {calls} blocked() calls in {:?}", planned.map(|p| p.len()), t.elapsed());
+    }
+}
