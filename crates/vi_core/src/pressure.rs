@@ -51,8 +51,11 @@ impl FootPressure {
         let depth_voxels = (1.0 + penetration).floor().clamp(1.0, 24.0) as u32;
         Some(SoilResponse {
             depth_voxels,
-            ejecta_energy_j: force * voxel_m * 0.48 + impact.energy_j() * 0.48,
-            ejecta_impulse_ns: force * 0.24 + impact.impulse_ns() * 0.40,
+            // Walking needs enough tangential motion for grains to clear the boot print.
+            // Keep the ejecta bounded by contact work and impulse, while allocating a larger
+            // share of both to the short, low-gravity footstep flight.
+            ejecta_energy_j: force * voxel_m * 0.90 + impact.energy_j() * 0.75,
+            ejecta_impulse_ns: force * 0.48 + impact.impulse_ns() * 0.80,
         })
     }
 }

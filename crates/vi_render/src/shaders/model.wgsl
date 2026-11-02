@@ -110,7 +110,7 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
     let diffuse = (vec3f(1.0)-fresnel) * (1.0-metallic) * base.rgb / 3.14159265;
     var shadow = 1.0;
     if (nl > 0.0 && frame.params.w >= 0.0) { shadow = sun_shadow(v.world + n * 0.05, length(v.world-frame.cam_pos.xyz)); }
-    let direct = (diffuse+specular) * nl * frame.sun_dir.w * shadow;
+    let direct = (diffuse+specular) * nl * frame.sun_dir.w * shadow * mix(1.0, occlusion, AO_DIRECT);
     // Low diffuse ambient; environment-map specular IBL is not implemented here.
     let ambient = base.rgb * (1.0-metallic) * material.lighting.x * mix(1.0,occlusion,material.factors.w);
     return vec4f((direct + ambient + emission)*material.lighting.y, alpha);

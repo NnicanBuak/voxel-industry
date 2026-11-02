@@ -75,7 +75,7 @@ const CLIP_ANALYTIC_TEXELS: f32 = 4.0;
 const SHADOW_MAX_SKIP: f32 = 16.0;
 // Share of ambient occlusion also applied to direct sunlight, so the gradient stays visible
 // on lit ground instead of only in shade.
-const AO_DIRECT: f32 = 0.35;
+const AO_DIRECT: f32 = 0.70;
 // Minimum weight of the smooth density normal in natural-surface shading (0 = voxel faces).
 const NATURAL_SMOOTH_NORMAL: f32 = 0.8;
 // Fill of the fullest neighbouring chunk (0..1) below which the smooth normal of natural
