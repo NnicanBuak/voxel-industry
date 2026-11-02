@@ -1058,11 +1058,13 @@ fn perf_card(ui: &mut egui::Ui, width: f32, name: &str, value: String, unit: &st
         });
 }
 
-/// One GPU row: label, bar scaled to the slowest category, value on the right.
-fn gpu_row(ui: &mut egui::Ui, name: &str, value: Option<f32>, scale_ms: f32) {
+/// One timing row: label, bar scaled to the slowest entry of its list, value on the right.
+fn timing_row(ui: &mut egui::Ui, name: &str, value: Option<f32>, scale_ms: f32, name_width: f32, value_width: f32) {
     ui.horizontal(|ui| {
-        ui.add_sized([120.0, 18.0], egui::Label::new(RichText::new(name).size(14.0)));
-        let (rect, _) = ui.allocate_exact_size(egui::vec2((ui.available_width() - 80.0).max(40.0), 10.0), egui::Sense::hover());
+        // Exact-size slot with the text at its left edge, so bars line up whatever the label.
+        let (slot, _) = ui.allocate_exact_size(egui::vec2(name_width, 18.0), egui::Sense::hover());
+        ui.painter().text(slot.left_center(), Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), Color32::WHITE);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2((ui.available_width() - value_width).max(24.0), 10.0), egui::Sense::hover());
         let rect = rect.translate(egui::vec2(0.0, 4.0));
         ui.painter().rect_filled(rect, 5.0, Color32::from_white_alpha(18));
         if let Some(ms) = value {
@@ -1080,6 +1082,12 @@ fn gpu_row(ui: &mut egui::Ui, name: &str, value: Option<f32>, scale_ms: f32) {
 fn cpu_cell(ui: &mut egui::Ui, name: &str, value: f32) {
     ui.label(RichText::new(name).size(14.0));
     ui.label(RichText::new(ms_label(value)).size(14.0).monospace());
+}
+
+/// Entries slowest first, each named with its place in the list ("1. Name").
+fn ranked<'a>(mut rows: Vec<(&'a str, f32)>) -> Vec<(String, f32)> {
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    rows.into_iter().enumerate().map(|(i, (name, ms))| (format!("{}. {name}", i + 1), ms)).collect()
 }
 
 /// Compact performance window for F3: cards, GPU bars and CPU timings.
@@ -1151,9 +1159,10 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
                         vec![("Voxel World", world)]
                     };
                     rows.extend([("glTF Models", t.models), ("Voxel Particles", t.particles), ("Smoke Particles", t.smoke), ("Other GPU", other)]);
+                    let rows = ranked(rows);
                     let scale = rows.iter().map(|r| r.1).fold(0.0_f32, f32::max);
-                    for (name, ms) in rows {
-                        gpu_row(ui, name, Some(ms), scale);
+                    for (name, ms) in &rows {
+                        timing_row(ui, name, Some(*ms), scale, 170.0, 80.0);
                     }
                     ui.label(RichText::new(format!(
                         "Other: Legacy Boxes {} · Clipmaps {} · Near Raster {} · GI {} · Vortex {} · Composite {}",
@@ -1169,7 +1178,7 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
                 }
                 (false, _) => {
                     for name in ["World: surface search", "World: lighting", "glTF Models", "Voxel Particles", "Smoke Particles", "Other GPU"] {
-                        gpu_row(ui, name, None, 1.0);
+                        timing_row(ui, name, None, 1.0, 170.0, 80.0);
                     }
                     ui.label(RichText::new("GPU timestamp queries are not supported by this adapter.").size(12.0));
                 }
@@ -1177,23 +1186,20 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
             ui.add_space(8.0);
             ui.label(RichText::new("CPU timings").heading().strong());
             if perf.valid {
-                egui::Grid::new("cpu_timings").num_columns(4).spacing([18.0, 4.0]).min_col_width(100.0).show(ui, |ui| {
-                    let (sim, cpu) = (&perf.sim, &perf.cpu);
-                    cpu_cell(ui, "Granular Sim", sim.granular_ms);
-                    cpu_cell(ui, "Machines", sim.machines_ms);
-                    ui.end_row();
-                    cpu_cell(ui, "Debris Physics", sim.debris_ms);
-                    cpu_cell(ui, "World Updates", sim.world_updates_ms);
-                    ui.end_row();
-                    cpu_cell(ui, "Model Prepare", cpu.model_prepare_ms);
-                    cpu_cell(ui, "GPU Upload Prep", cpu.gpu_upload_prep_ms);
-                    ui.end_row();
-                    cpu_cell(ui, "Render Encoding", cpu.render_encode_ms);
-                    cpu_cell(ui, "Game Update", cpu.game_update_ms);
-                    ui.end_row();
-                    cpu_cell(ui, "World Apply", cpu.world_apply_ms);
-                    cpu_cell(ui, "UI", cpu.ui_ms);
-                    ui.end_row();
+                let (sim, cpu) = (&perf.sim, &perf.cpu);
+                let rows = ranked(vec![
+                    ("Granular Sim", sim.granular_ms), ("Machines", sim.machines_ms),
+                    ("Debris Physics", sim.debris_ms), ("World Updates", sim.world_updates_ms),
+                    ("Model Prepare", cpu.model_prepare_ms), ("GPU Upload Prep", cpu.gpu_upload_prep_ms),
+                    ("Render Encoding", cpu.render_encode_ms), ("Game Update", cpu.game_update_ms),
+                    ("World Apply", cpu.world_apply_ms), ("UI", cpu.ui_ms),
+                ]);
+                let scale = rows.iter().map(|r| r.1).fold(0.0_f32, f32::max);
+                // Two columns, filled across so the places read 1. 2. / 3. 4. / ...
+                ui.columns(2, |columns| {
+                    for (i, (name, ms)) in rows.iter().enumerate() {
+                        timing_row(&mut columns[i % 2], name, Some(*ms), scale, 138.0, 62.0);
+                    }
                 });
                 ui.label(RichText::new(format!(
                     "Simulation worker thread: tick {} (tools {} · snapshot {}), idle {} · {} ticks sampled",
