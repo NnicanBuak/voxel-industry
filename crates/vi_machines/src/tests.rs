@@ -99,6 +99,14 @@ fn rocket_after(slot: Vec3, rotation: Quat) -> Placement {
     Placement::new(MachineKind::Rocket, slot + rotation * Vec3::Z * vox(ROCKET_HALF_M + BLOCK_M * 0.5), rotation)
 }
 
+/// Whether a point lies inside one of the model's actual collision boxes.
+fn model_contains(machines: &MachineSystem, point: Vec3) -> bool {
+    machines.model_colliders().any(|bounds| {
+        let local = bounds.rotation.inverse() * (point - bounds.center);
+        local.abs().cmple(bounds.half_extents).all()
+    })
+}
+
 /// A cell in the intake at the +z side of an unrotated rocket at `origin`, just outside the
 /// deck's marked circle.
 fn bay_cell(origin: Vec3) -> IVec3 {
@@ -532,7 +540,8 @@ fn belt_row_carries_voxels_into_a_rocket() {
     let mut world = small_world(640);
     let regolith = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    // Keep the pickup volume (1.68 m below the deck) clear of natural regolith.
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0);
     let (belts, refused) = machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 6));
     assert_eq!((belts.len(), refused), (6, None));
     machines.place(&mut world, rocket_after(origin + Vec3::Z * vox(6.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
@@ -578,7 +587,8 @@ fn belts_keep_running_past_the_machine_budget() {
     let mut world = small_world(640);
     let regolith = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    // Keep the pickup volume (1.68 m below the deck) clear of natural regolith.
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0);
     machines.place_line(&mut world, &row(MachineKind::Conveyor, origin, Quat::IDENTITY, IVec3::Z, 4));
     machines.place(&mut world, rocket_after(origin + Vec3::Z * vox(4.0 * BLOCK_M), Quat::IDENTITY)).unwrap();
     let loaded = load_belt(&mut world, origin, regolith) as u32;
@@ -649,7 +659,8 @@ fn machine_budget_prioritizes_nearby_rockets_without_starving_distant_ones() {
     let mut world = small_world(640);
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let mut machines = system(&world);
-    let near = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    // Keep the pickup volume (1.68 m below the deck) clear of natural regolith.
+    let near = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0);
     let far = near + Vec3::Z * vox(8.0);
     for origin in [near, far] {
         machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
@@ -676,7 +687,8 @@ fn machine_snapshots_keep_inventory_and_geometry_independent() {
     let mut world = small_world(640);
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    // Keep the pickup volume (1.68 m below the deck) clear of natural regolith.
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0);
     machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
     let block = origin + Vec3::X * vox(3.0);
     machines.place(&mut world, Placement::new(MachineKind::Platform, block, Quat::IDENTITY)).unwrap();
@@ -891,50 +903,50 @@ fn launch_site_stands_in_a_level_crater() {
 }
 
 #[test]
-fn launch_deck_is_one_foundation_on_legs_down_to_the_crater_floor() {
+fn launch_deck_uses_model_collision_without_voxel_hulls() {
     let mut world = moon_world(640);
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
-    let hull = world.materials().require("machine_hull").unwrap();
     assert_eq!(machines.count() - 1, 1, "the deck is one foundation");
     // Foundations are never ticked and never take a budgeted machine slot from the rocket.
     machines.tick_budgeted(&mut world, origin, MachineBudget { max_machines: 1, max_ms: f32::INFINITY });
     assert_eq!((machines.stats.processed, machines.stats.deferred), (1, 0));
     assert!(machines.simulation_regions(&world).len() < 64, "every foundation keeps sand awake");
-    // The deck is solid under the collection ring, so poured matter waits there for the rocket.
+    // The deck has model collision under the collection ring, without invisible voxel hulls.
     for x in [-1.0, -0.4, 0.4, 1.0] {
         let below = (origin + Vec3::new(vox(x), -vox(0.25), vox(1.0))).floor().as_ivec3();
-        assert_eq!(world.get(below), hull, "hole in the deck at {x} m");
+        assert_eq!(world.get(below), AIR, "the model deck must not stamp voxels");
+        assert!(model_contains(&machines, below.as_vec3() + Vec3::splat(0.5)), "hole in deck collision at {x} m");
     }
-    // Legs reach from the deck down to the crater floor; beneath the middle the deck is open.
-    for (dx, dz, solid) in [(4.5, 4.5, true), (-4.5, 4.5, true), (0.0, 2.0, false)] {
-        let column = origin + Vec3::new(vox(dx), 0.0, vox(dz));
-        let air = (12..=30)
-            .filter(|&i| world.get((column - Vec3::Y * vox(0.1 * i as f32)).floor().as_ivec3()) == AIR)
-            .count();
-        assert_eq!(air == 0, solid, "column at ({dx}, {dz}) m: {air} air samples under the deck");
-    }
+    // Model-only collision still reserves the deck and protects it against demolition.
+    let deck = (origin + Vec3::new(vox(3.0), -vox(0.25), 0.0)).floor().as_ivec3();
+    assert!(machines.describe(&world, deck).is_some());
+    assert!(!machines.remove_at(&mut world, deck));
+    let below = origin + Vec3::new(0.0, -vox(DECK_HEIGHT_M + 0.5), vox(2.0));
+    assert!(!model_contains(&machines, below), "collision extends below the deck model");
 }
 
 #[test]
 fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     let mut world = moon_world(640);
     let regolith = world.materials().require("regolith").unwrap();
-    let hull = world.materials().require("machine_hull").unwrap();
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
 
     // The deck of foundations survives a blast and cannot be demolished, nor can the rocket.
     let pad_cell = (origin + Vec3::new(vox(3.95), -vox(0.1), 0.0)).floor().as_ivec3();
-    assert_eq!(world.get(pad_cell), hull);
+    assert_eq!(world.get(pad_cell), AIR);
+    assert!(model_contains(&machines, pad_cell.as_vec3() + Vec3::splat(0.5)));
     assert!(machines.describe(&world, pad_cell).is_some_and(|d| d.starts_with("Launch pad")));
     explode(&mut world, pad_cell + IVec3::Y * 4, vox(1.0), 20.0);
-    assert_eq!(world.get(pad_cell), hull, "a blast broke the launch pad");
+    assert_eq!(world.get(pad_cell), AIR);
+    assert!(model_contains(&machines, pad_cell.as_vec3() + Vec3::splat(0.5)), "a blast broke the launch pad");
     assert!(!machines.remove_at(&mut world, pad_cell), "the launch pad was demolished");
     let body = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
-    assert_eq!(world.get(body), hull);
+    assert_eq!(world.get(body), AIR);
+    assert!(model_contains(&machines, body.as_vec3() + Vec3::splat(0.5)));
     assert!(!machines.remove_at(&mut world, body));
     assert_eq!(machines.remove_in_box(&mut world, body - IVec3::splat(4), body + IVec3::splat(4)), 0);
     assert_eq!(machines.credits, 100.0, "the game starts with 100 credits");
@@ -978,6 +990,7 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     assert!((world.body().shipped_kg() - shipped - loaded.loaded_kg).abs() < 1e-9);
     assert!(machines.cargo(world.materials()).is_empty());
     assert_eq!(world.get(body), AIR);
+    assert!(!model_contains(&machines, body.as_vec3() + Vec3::splat(0.5)));
     assert_eq!(machines.credits, 100.0, "nothing is paid before the return");
     assert_eq!(machines.campaign().quota, 1, "the next quota waits for the return");
     let before = machines.campaign().clone();
@@ -996,7 +1009,8 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     assert_eq!(landed.flights, 1);
     assert_eq!(landed.quota, 2, "the next quota opens on return");
     assert!(landed.selected_offers.is_empty(), "new cards start unselected");
-    assert_eq!(world.get(body), hull);
+    assert_eq!(world.get(body), AIR);
+    assert!(model_contains(&machines, body.as_vec3() + Vec3::splat(0.5)));
     assert_eq!(machines.rocket_contents().get(&regolith), Some(&1));
     tick_until(&mut machines, &mut world, RocketPhase::Loading, 120);
 }
@@ -1190,7 +1204,8 @@ fn rocket_pulls_in_grains_flying_past_a_bay() {
     let mut world = small_world(640);
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    // Keep the pickup volume (1.68 m below the deck) clear of natural regolith.
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(2.0);
     machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
     let mouth = origin + Vec3::new(0.0, vox(0.6), vox(2.45));
     world.launch_grain(mouth.floor().as_ivec3(), sand, Vec3::NEG_Z);

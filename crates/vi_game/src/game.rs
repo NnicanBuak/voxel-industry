@@ -645,11 +645,7 @@ impl Game {
             .map(|phase| tool_model::swing_pose(self.tools.tool, phase)).unwrap_or_default();
         self.hand_swing = self.hand_swing.approach(target, dt);
 
-        self.player.set_building_colliders(self.machines.model_colliders().map(|bounds| vi_core::shape::OrientedBox {
-            center: bounds.center,
-            axes: [bounds.rotation * Vec3::X, bounds.rotation * Vec3::Y, bounds.rotation * Vec3::Z],
-            half: bounds.half_extents,
-        }).collect());
+        self.refresh_player_colliders();
         let physics_dt = 1.0 / PHYSICS_HZ;
         self.physics_acc += dt;
         let mut movement = input.movement;
@@ -1480,11 +1476,23 @@ impl Game {
         let Some((feet, heading, pitch)) = self.rocket_stand() else { return false };
         self.player = Player::new(feet, heading, self.player.config);
         self.player.pitch = pitch;
+        self.refresh_player_colliders();
         true
+    }
+
+    /// Hands the current model collision boxes to the player; needed before any standing check
+    /// that happens outside the regular update.
+    fn refresh_player_colliders(&mut self) {
+        self.player.set_building_colliders(self.machines.model_colliders().map(|bounds| vi_core::shape::OrientedBox {
+            center: bounds.center,
+            axes: [bounds.rotation * Vec3::X, bounds.rotation * Vec3::Y, bounds.rotation * Vec3::Z],
+            half: bounds.half_extents,
+        }).collect());
     }
 
     /// Search the deck for a supported position with room for a standing player.
     fn stand_at_free_pad(&mut self) -> bool {
+        self.refresh_player_colliders();
         let Some((origin, rotation)) = self.machines.rocket_placement() else { return false };
         let scale = vi_core::units::VOXELS_PER_METRE;
         let mut candidates = Vec::new();
@@ -1501,6 +1509,7 @@ impl Game {
                 if self.player.can_stand_at(&self.world, feet) {
                     self.player = Player::new(feet, -(rotation * Vec3::Z), self.player.config);
                     self.player.pitch = SPAWN_PITCH_RAD;
+                    self.refresh_player_colliders();
                     return true;
                 }
             }

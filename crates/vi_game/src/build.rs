@@ -534,11 +534,12 @@ mod tests {
         let block = vox(BLOCK_M);
         let rotation = Quat::from_rotation_y(0.33) * Quat::from_rotation_x(0.2);
         let target = BlockAim { origin: Vec3::new(20.37, 50.23, -30.91), rotation, grid_aligned: true };
-        let end_center = target.origin + rotation * Vec3::Y * (block * 0.5);
+        let half_height = MachineKind::Elevator.size_m(2.5).y * 0.5 / vi_core::units::WORLD_VOXEL_SIZE_M;
+        let end_center = target.origin + rotation * Vec3::Y * half_height;
         for axis in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z] {
             for requested in [1, 3, MAX_LINE_BLOCKS, MAX_LINE_BLOCKS + 50] {
                 let first_center = end_center - rotation * axis.as_vec3() * ((requested as f32 - 0.8) * block);
-                let start = LineStart { kind: MachineKind::Elevator, origin: first_center - Vec3::Y * (block * 0.5), rotation: Quat::IDENTITY };
+                let start = LineStart { kind: MachineKind::Elevator, origin: first_center - Vec3::Y * half_height, rotation: Quat::IDENTITY };
                 let line = line_aligned_to(start, 2.5, target);
                 assert_eq!(line.count, requested.min(MAX_LINE_BLOCKS));
                 assert_eq!(line.step, if requested == 1 { IVec3::ZERO } else { axis });
