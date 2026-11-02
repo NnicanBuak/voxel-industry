@@ -46,9 +46,8 @@ struct Material {
     uniform: MaterialUniform,
     buffer: wgpu::Buffer,
 }
-struct Draw {
-    node: usize,
-    primitive: usize,
+/// Immutable GPU geometry of one primitive, shared by every instance of the asset.
+struct Mesh {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     edges: wgpu::Buffer,
@@ -56,11 +55,45 @@ struct Draw {
     local_min: Vec3,
     local_max: Vec3,
     count: u32,
+}
+
+/// (mesh index, primitive index) inside one asset.
+type MeshKey = (usize, usize);
+
+struct Draw {
+    node: usize,
+    primitive: usize,
+    mesh: Arc<Mesh>,
+    /// Per-instance vertices of skinned nodes; static nodes draw the shared mesh.
+    skinned: Option<wgpu::Buffer>,
     material: usize,
     uniform: wgpu::Buffer,
     group: wgpu::BindGroup,
     center: Vec3,
     uploaded_world: Option<Mat4>,
+}
+
+impl Draw {
+    fn vertex_buffer(&self) -> &wgpu::Buffer {
+        self.skinned.as_ref().unwrap_or(&self.mesh.vertices)
+    }
+}
+
+/// Pass state already set by this renderer. Consecutive draws of the same asset skip the
+/// redundant calls; all pipelines share one layout, so bind groups survive pipeline changes.
+#[derive(Default)]
+struct Bound<'a> {
+    pipeline: Option<u8>,
+    material: Option<&'a Material>,
+    vertices: Option<&'a wgpu::Buffer>,
+    indices: Option<&'a wgpu::Buffer>,
+}
+
+fn changed<T>(slot: &Option<&T>, value: &T) -> bool {
+    if slot.is_some_and(|bound| std::ptr::eq(bound, value)) {
+        return false;
+    }
+    true
 }
 
 /// Exact pose inputs, scoped to an instance of the same immutable asset.
@@ -98,6 +131,7 @@ pub(crate) struct ModelRenderer {
     draw_layout: wgpu::BindGroupLayout,
     instances: Vec<Instance>,
     materials: Vec<(std::sync::Arc<ModelAsset>, std::sync::Arc<Vec<Option<Material>>>)>,
+    geometry: Vec<(Arc<ModelAsset>, Arc<HashMap<MeshKey, Arc<Mesh>>>)>,
     textures: HashMap<TextureKey, Vec<Weak<CachedTexture>>>,
     settings: crate::ModelPbrSettings,
 }
@@ -239,6 +273,7 @@ impl ModelRenderer {
             draw_layout,
             instances: Vec::new(),
             materials: Vec::new(),
+            geometry: Vec::new(),
             textures: HashMap::new(),
             settings: Default::default(),
         }
@@ -266,6 +301,7 @@ impl ModelRenderer {
         instances: &[ModelInstance],
     ) -> Result<()> {
         self.materials.retain(|(asset, _)| std::sync::Arc::strong_count(asset) > 1);
+        self.geometry.retain(|(asset, _)| Arc::strong_count(asset) > 1);
         self.textures.retain(|_, entries| {
             entries.retain(|entry| entry.strong_count() > 0);
             !entries.is_empty()
@@ -317,8 +353,8 @@ impl ModelRenderer {
                 let node = &gpu.asset.nodes[draw.node];
                 let p = &gpu.asset.meshes[node.mesh.unwrap()][draw.primitive];
                 let world = instance.transform * pose[draw.node];
-                let mut local_min = draw.local_min;
-                let mut local_max = draw.local_max;
+                let mut local_min = draw.mesh.local_min;
+                let mut local_max = draw.mesh.local_max;
                 if let Some(skin) = node
                     .skin
                     .filter(|_| pose[draw.node].determinant().abs() > 1e-12)
@@ -361,7 +397,11 @@ impl ModelRenderer {
                             .to_array();
                     }
                     (local_min, local_max) = vertex_bounds(&vertices);
-                    queue.write_buffer(&draw.vertices, 0, bytemuck::cast_slice(&vertices));
+                    queue.write_buffer(
+                        draw.skinned.as_ref().expect("skinned node owns its vertices"),
+                        0,
+                        bytemuck::cast_slice(&vertices),
+                    );
                     crate::renderer::note_upload(std::mem::size_of_val(vertices.as_slice()));
                 }
                 let center = world.transform_point3((local_min + local_max) * 0.5);
@@ -435,18 +475,16 @@ impl ModelRenderer {
             self.materials.push((asset.clone(), materials.clone()));
             materials
         };
+        let geometry = self.geometry(device, asset, &nodes);
         for i in nodes {
             if let Some(mesh) = asset.nodes[i].mesh {
                 for (j, p) in asset.meshes[mesh].iter().enumerate() {
-                    let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("glTF vertices"),
-                        contents: bytemuck::cast_slice(&p.vertices),
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    });
-                    let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("glTF triangles"),
-                        contents: bytemuck::cast_slice(&p.indices),
-                        usage: wgpu::BufferUsages::INDEX,
+                    let skinned = asset.nodes[i].skin.map(|_| {
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("glTF skinned vertices"),
+                            contents: bytemuck::cast_slice(&p.vertices),
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        })
                     });
                     let uniform = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("glTF node"),
@@ -462,27 +500,14 @@ impl ModelRenderer {
                             resource: uniform.as_entire_binding(),
                         }],
                     });
-                    let edge_indices: Vec<u32> = p.indices.chunks_exact(3)
-                        .flat_map(|t| [t[0], t[1], t[1], t[2], t[2], t[0]]).collect();
-                    let edges = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("glTF triangle edges"),
-                        contents: bytemuck::cast_slice(&edge_indices),
-                        usage: wgpu::BufferUsages::INDEX,
-                    });
-                    let (local_min, local_max) = vertex_bounds(&p.vertices);
                     draws.push(Draw {
-                        edges,
-                        edge_count: edge_indices.len() as u32,
-                        local_min,
-                        local_max,
                         node: i,
                         primitive: j,
-                        vertices,
-                        indices,
+                        mesh: geometry[&(mesh, j)].clone(),
+                        skinned,
+                        material: p.material,
                         uniform,
                         group,
-                        count: p.indices.len() as u32,
-                        material: p.material,
                         center: Vec3::ZERO,
                         uploaded_world: None,
                     });
@@ -497,6 +522,45 @@ impl ModelRenderer {
             radius: 0.0,
             state: None,
         })
+    }
+
+    /// GPU buffers are per asset, not per instance: thousands of identical machines share one copy.
+    fn geometry(
+        &mut self,
+        device: &wgpu::Device,
+        asset: &Arc<ModelAsset>,
+        nodes: &[usize],
+    ) -> Arc<HashMap<MeshKey, Arc<Mesh>>> {
+        if let Some((_, cached)) = self.geometry.iter().find(|(a, _)| Arc::ptr_eq(a, asset)) {
+            return cached.clone();
+        }
+        let mut meshes = HashMap::new();
+        for &i in nodes {
+            let Some(mesh) = asset.nodes[i].mesh else { continue };
+            for (j, p) in asset.meshes[mesh].iter().enumerate() {
+                meshes.entry((mesh, j)).or_insert_with(|| {
+                    let buffer = |label, contents: &[u8], usage| {
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
+                    };
+                    let edge_indices: Vec<u32> = p.indices.chunks_exact(3)
+                        .flat_map(|t| [t[0], t[1], t[1], t[2], t[2], t[0]]).collect();
+                    let (local_min, local_max) = vertex_bounds(&p.vertices);
+                    Arc::new(Mesh {
+                        vertices: buffer("glTF vertices", bytemuck::cast_slice(&p.vertices),
+                            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST),
+                        indices: buffer("glTF triangles", bytemuck::cast_slice(&p.indices), wgpu::BufferUsages::INDEX),
+                        edges: buffer("glTF triangle edges", bytemuck::cast_slice(&edge_indices), wgpu::BufferUsages::INDEX),
+                        edge_count: edge_indices.len() as u32,
+                        local_min,
+                        local_max,
+                        count: p.indices.len() as u32,
+                    })
+                });
+            }
+        }
+        let meshes = Arc::new(meshes);
+        self.geometry.push((asset.clone(), meshes.clone()));
+        meshes
     }
 
     fn material(
@@ -719,6 +783,7 @@ impl ModelRenderer {
 
     pub fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32) -> u32 {
         pass.set_pipeline(&self.shadow);
+        let mut bound = Bound::default();
         let mut count = 0;
         for instance in &self.instances {
             if !crate::renderer::within_object_radius(instance.center - camera, instance.radius, draw_radius) {
@@ -727,11 +792,8 @@ impl ModelRenderer {
             for draw in &instance.draws {
                 let material = instance.materials[draw.material].as_ref().expect("visible material uploaded");
                 if material.blend { continue; }
-                pass.set_bind_group(1, &material.group, &[]);
-                pass.set_bind_group(2, &draw.group, &[]);
-                pass.set_vertex_buffer(0, draw.vertices.slice(..));
-                pass.set_index_buffer(draw.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..draw.count, 0, 0..1);
+                Self::bind(pass, &mut bound, draw, material, false);
+                pass.draw_indexed(0..draw.mesh.count, 0, 0..1);
                 count += 1;
             }
         }
@@ -741,6 +803,7 @@ impl ModelRenderer {
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool) -> ModelDrawStats {
         let mut blended = Vec::new();
         let mut stats = ModelDrawStats::default();
+        let mut bound = Bound::default();
         for i in &self.instances {
             if !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
                 stats.culled += 1;
@@ -753,7 +816,7 @@ impl ModelRenderer {
                 if m.blend {
                     blended.push((d, m));
                 } else {
-                    self.draw_one(pass, d, m, wire);
+                    self.draw_one(pass, &mut bound, d, m, wire);
                 }
             }
         }
@@ -763,17 +826,37 @@ impl ModelRenderer {
                 .total_cmp(&a.center.distance_squared(camera))
         });
         for (d, m) in blended {
-            self.draw_one(pass, d, m, wire);
+            self.draw_one(pass, &mut bound, d, m, wire);
         }
         stats
     }
-    fn draw_one(&self, pass: &mut wgpu::RenderPass<'_>, d: &Draw, m: &Material, wire: bool) {
-        pass.set_pipeline(if wire { &self.wire } else if m.blend { &self.blended } else { &self.opaque });
-        pass.set_bind_group(1, &m.group, &[]);
+
+    fn bind<'a>(pass: &mut wgpu::RenderPass<'_>, bound: &mut Bound<'a>, d: &'a Draw, m: &'a Material, wire: bool) {
+        if changed(&bound.material, m) {
+            pass.set_bind_group(1, &m.group, &[]);
+            bound.material = Some(m);
+        }
         pass.set_bind_group(2, &d.group, &[]);
-        pass.set_vertex_buffer(0, d.vertices.slice(..));
-        pass.set_index_buffer(if wire { d.edges.slice(..) } else { d.indices.slice(..) }, wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..if wire { d.edge_count } else { d.count }, 0, 0..1);
+        let vertices = d.vertex_buffer();
+        if changed(&bound.vertices, vertices) {
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            bound.vertices = Some(vertices);
+        }
+        let indices = if wire { &d.mesh.edges } else { &d.mesh.indices };
+        if changed(&bound.indices, indices) {
+            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            bound.indices = Some(indices);
+        }
+    }
+
+    fn draw_one<'a>(&self, pass: &mut wgpu::RenderPass<'_>, bound: &mut Bound<'a>, d: &'a Draw, m: &'a Material, wire: bool) {
+        let kind = if wire { 0 } else if m.blend { 1 } else { 2 };
+        if bound.pipeline != Some(kind) {
+            pass.set_pipeline(match kind { 0 => &self.wire, 1 => &self.blended, _ => &self.opaque });
+            bound.pipeline = Some(kind);
+        }
+        Self::bind(pass, bound, d, m, wire);
+        pass.draw_indexed(0..if wire { d.mesh.edge_count } else { d.mesh.count }, 0, 0..1);
     }
 }
 
