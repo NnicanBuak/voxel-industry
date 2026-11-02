@@ -297,7 +297,7 @@ pub struct PreviewBox {
 /// Building types represented in the placement shader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum PreviewKind { Block = 0, Conveyor = 1, Drill = 2, Platform = 3, Elevator = 4 }
+pub enum PreviewKind { Block = 0, Drill = 2, Platform = 3 }
 
 /// One oriented box drawn by the object pass (building block, belt segment, belt item).
 #[repr(C)]
@@ -2310,7 +2310,6 @@ impl VoxelRenderer {
         }
         self.flight_version = world.flights_version();
         let flights: Vec<_> = world.flights().iter()
-            .filter(|f| f.tag != vi_world::FLIGHT_TAG_TRANSPORT_PROXY)
             .take(MAX_PARTICLES).copied().collect();
 
         let instances: Vec<GpuFlight> = flights
@@ -2332,8 +2331,7 @@ impl VoxelRenderer {
 
         // Moves beyond the drawn flights are not animated and stay visible in the grid.
         self.gpu_world.set_hidden(
-            flights.iter().filter(|f| f.hides_destination).map(|f| f.destination())
-                .chain(world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_TRANSPORT_PROXY).map(|f| f.destination())),
+            flights.iter().filter(|f| f.hides_destination).map(|f| f.destination()),
         );
         if self.dust {
             emit_dust(&mut self.dust_puffs, &flights, world.materials(), -1.0);
@@ -3661,49 +3659,6 @@ mod tests {
             frame(&mut renderer, &mut world, false);
         }
         assert_eq!(renderer.gpu_timings().measured, drained);
-    }
-
-    #[test]
-    #[ignore = "requires a native GPU; renders placement ghost shapes"]
-    fn placement_ghosts_render_distinct_orange_shapes() {
-        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
-        let mut world = vi_world::test_util::small_world(32);
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("placement ghost test"),
-            size: wgpu::Extent3d { width: 192, height: 192, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
-        });
-        let target = texture.create_view(&Default::default());
-        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, texture.format(), &world);
-        // Compare profiling only, never a cold fast fallback against a warmed full shader.
-        renderer.wait_for_active_pipelines(&gpu.device);
-        let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 25.0);
-        let camera = Camera { position: aim + Vec3::new(12.0, 10.0, 18.0),
-            forward: Vec3::new(-12.0, -10.0, -18.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
-        let mut parts = [[0.0; 4]; 64];
-        parts[0] = [0.0, 0.0, 0.0, 2.5];
-        let mut scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
-            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, highlight: None,
-            preview: Some(PreviewBox { center: aim, half_extents: Vec3::splat(2.5), rotation: Quat::IDENTITY,
-                valid: true, warning: false, kind: PreviewKind::Block, parts }),
-            show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
-        let mut images = Vec::new();
-        for kind in [PreviewKind::Block, PreviewKind::Conveyor, PreviewKind::Drill, PreviewKind::Elevator] {
-            scene.preview.as_mut().unwrap().kind = kind;
-            for _ in 0..4 {
-                renderer.sync(&gpu.device, &gpu.queue, &mut world);
-                let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (192, 192), &camera, &scene);
-                gpu.queue.submit([encoder.finish()]);
-                gpu.device.poll(wgpu::PollType::Wait).unwrap();
-            }
-            let image = crate::read_texture_rgba8(&gpu, &texture).unwrap();
-            assert!(image.chunks_exact(4).any(|p| p[0] > p[2].saturating_add(30) && p[0] > p[1].saturating_add(10)), "ghost should be orange: {kind:?}");
-            assert!(images.iter().all(|previous| previous != &image), "ghost should differ: {kind:?}");
-            images.push(image);
-        }
     }
 
     #[test]

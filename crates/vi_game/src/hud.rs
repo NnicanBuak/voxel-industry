@@ -258,17 +258,7 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, s: f32, reward: Reward, accent: 
             p.circle_filled(pt(0.3, -0.82), s * 0.13, Color32::from_rgb(255, 245, 160));
         }
         Reward::Building(kind) => match kind {
-            vi_machines::MachineKind::Conveyor => {
-                p.rect_filled(rect(-0.9, 0.0, 0.9, 0.5), s * 0.25, dark);
-                p.circle_filled(pt(-0.7, 0.25), s * 0.3, steel);
-                p.circle_filled(pt(0.7, 0.25), s * 0.3, steel);
-                p.add(egui::Shape::convex_polygon(vec![pt(-0.5, -0.55), pt(0.1, -0.55), pt(0.1, -0.8), pt(0.7, -0.35), pt(0.1, 0.0), pt(0.1, -0.2), pt(-0.5, -0.2)], accent, egui::Stroke::NONE));
-            }
-            vi_machines::MachineKind::Elevator => {
-                p.rect_stroke(rect(-0.45, -0.9, 0.45, 0.9), 4.0, line(3.0), egui::StrokeKind::Inside);
-                p.add(egui::Shape::convex_polygon(vec![pt(0.0, -0.65), pt(0.3, -0.2), pt(0.1, -0.2), pt(0.1, 0.3), pt(-0.1, 0.3), pt(-0.1, -0.2), pt(-0.3, -0.2)], accent, egui::Stroke::NONE));
-                p.rect_filled(rect(-0.28, 0.4, 0.28, 0.75), 3.0, steel);
-            }
+
             vi_machines::MachineKind::Drill => {
                 p.add(egui::Shape::convex_polygon(vec![pt(-0.65, 0.3), pt(0.65, 0.3), pt(0.0, -0.9)], Color32::TRANSPARENT, line(3.0)));
                 p.line_segment([pt(-0.3, -0.2), pt(0.3, -0.2)], line(2.5));
@@ -1595,13 +1585,7 @@ pub fn draw(
                     "Aim at the ground or a foundation: its middle stacks on top, its border adds a neighbour   LMB: fix the position, move the cursor for the height (1 m steps, up to {:.0} m), LMB again to build   [R]: single / row   RMB: cancel",
                     crate::build::PLATFORM_STAGE_MAX_RISE_M
                 ),
-                Tool::Build(vi_machines::MachineKind::Conveyor) => {
-                    "LMB: start a belt at a building's output or a free spot, LMB again: build the route   RMB: cancel, or open/close a belt's wall".to_string()
-                }
-                Tool::Build(vi_machines::MachineKind::Elevator) => format!(
-                    "LMB: build an elevator {:.1} m tall (Ctrl+wheel)   [R]: single / row   feed any block's side, the head throws out its front",
-                    game.tools.elevator_height_m
-                ),
+
                 Tool::Build(_) => "LMB: build one object".to_string(),
             };
             ui.label(RichText::new(hint).weak());
@@ -1656,12 +1640,7 @@ pub fn draw(
             let line = plan.line;
             let blocks = line.count;
             let text = match kind {
-                vi_machines::MachineKind::Conveyor => match (&plan.path, game.tools.route_start) {
-                    (_, None) => "Belt: click a building's output or a free spot to start".to_string(),
-                    (Some(path), _) if path.is_empty() => format!("Belt: {}", plan.note.unwrap_or("no route to this point")),
-                    (Some(path), _) => format!("Belt x {}   (click to build, RMB cancels)", path.len()),
-                    (None, _) => "Belt".to_string(),
-                },
+
                 _ if kind == vi_machines::MachineKind::Platform && game.tools.platform_stage.is_some() => format!(
                     "{} x {blocks}   pick the height (max {:.0} m), click to build",
                     kind.display_name(), crate::build::PLATFORM_STAGE_MAX_RISE_M
@@ -1669,24 +1648,12 @@ pub fn draw(
                 _ if blocks > 1 => {
                     format!("{} x {blocks}   (click to set the end of the row)", kind.display_name())
                 }
-                vi_machines::MachineKind::Elevator => format!(
-                    "Elevator {:.1} m   (Ctrl + wheel ±{:.0} m)",
-                    game.tools.elevator_height_m, vi_machines::BLOCK_M
-                ),
+
                 _ => kind.display_name().to_string(),
             };
-            let (cost, terrain_blocked, verdict) = match plan.path.as_deref() {
-                Some(path) => (
-                    game.machines.path_cost(path),
-                    game.machines.check_path_exact(&game.world, path) == Err(vi_machines::PlaceError::TooMuchTerrain),
-                    game.path_verdict(path),
-                ),
-                None => (
-                    game.machines.line_cost(&line),
-                    game.build_check(&line) == Err(vi_machines::PlaceError::TooMuchTerrain),
-                    if plan.in_air { crate::build_pose::BuildVerdict::Forbidden } else { game.build_verdict(&line) },
-                ),
-            };
+            let cost = game.machines.line_cost(&line);
+            let terrain_blocked = game.build_check(&line) == Err(vi_machines::PlaceError::TooMuchTerrain);
+            let verdict = if plan.in_air { crate::build_pose::BuildVerdict::Forbidden } else { game.build_verdict(&line) };
             let pose = if plan.held {
                 "Held   [H] release  [Arrows] move  [PgUp/PgDn] height  (Ctrl: 0.5 m)".to_string()
             } else if plan.snapped_to_building {

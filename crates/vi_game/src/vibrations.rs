@@ -4,7 +4,6 @@ use crate::{game::Game, tools::Tool};
 #[derive(Default)]
 pub struct Vibrations {
     pub drill: f32,
-    pub conveyor: f32,
     pub tool: f32,
     pub tool_contact: f32,
     pub impact: f32,
@@ -39,9 +38,9 @@ impl Tracker {
             match game.tools.tool_contact_kind { Tool::Hammer => 0.65, Tool::Shovel => 0.24, _ => 0.0 }
         } else { 0.0 };
         self.tool_contact = game.tools.tool_contact_count;
-        let (drill, conveyor) = if grounded {
-            game.machines.vibration_levels(game.player.feet, game.world.body().voxel_m())
-        } else { (0.0, 0.0) };
+        let drill = if grounded {
+            game.machines.vibration_level(game.player.feet, game.world.body().voxel_m())
+        } else { 0.0 };
         let tool = if grounded && (primary || secondary) {
             match game.tools.tool {
                 Tool::HandDrill if game.target.is_some() => 0.8,
@@ -67,7 +66,7 @@ impl Tracker {
             Tool::HandDrill => 1.5, Tool::Hammer => 0.7, Tool::Shovel => 0.9,
             Tool::Vacuum => 1.15, Tool::Build(_) => 1.3, _ => 1.0,
         };
-        Vibrations { drill, conveyor, tool, tool_contact, suit_hit, dynamite, jump, landing, impact: impact.min(1.0), jetpack: if game.player.jetting() && !game.player.noclip { 1.0 } else { 0.0 }, grounded, tool_rate }
+        Vibrations { drill, tool, tool_contact, suit_hit, dynamite, jump, landing, impact: impact.min(1.0), jetpack: if game.player.jetting() && !game.player.noclip { 1.0 } else { 0.0 }, grounded, tool_rate }
     }
 }
 
@@ -122,7 +121,7 @@ mod tests {
 /// Shared envelopes keep both backends soft on starts, stops and overlapping sources.
 #[derive(Default)]
 pub struct Mix {
-    gains: [f32; 8],
+    gains: [f32; 7],
     impact: f32,
     suit_hit: ContactPulse,
     dynamite_strength: f32,
@@ -133,7 +132,7 @@ pub struct Mix {
 }
 
 impl Mix {
-    pub fn update(&mut self, signal: &Vibrations, dt: f32) -> [f32; 8] {
+    pub fn update(&mut self, signal: &Vibrations, dt: f32) -> [f32; 7] {
         let suit_hit_gain = self.suit_hit.update(signal.suit_hit, dt, 0.11) * 0.85;
         let tool_gain = self.tool_pulse.update(signal.tool_contact, dt, 0.18) * 0.6;
         let jump_gain = self.contacts[0].update(signal.jump, dt, 0.22) * 0.45;
@@ -155,18 +154,18 @@ impl Mix {
         let rate = if self.tool_rate == 0.0 { signal.tool_rate } else { self.tool_rate };
         self.tool_rate = rate + (signal.tool_rate - rate) * (1.0 - (-dt / 0.18).exp());
         let contact = if signal.grounded { 1.0 } else { 0.0 };
-        let targets = [signal.drill * contact * 0.48, signal.conveyor * contact * 0.32, signal.tool * contact * 0.60, self.impact * 1.80, signal.jetpack * 0.65, 0.0, 0.0, 0.0];
+        let targets = [signal.drill * contact * 0.48, signal.tool * contact * 0.60, self.impact * 1.80, signal.jetpack * 0.65, 0.0, 0.0, 0.0];
         for (index, (gain, target)) in self.gains.iter_mut().zip(targets).enumerate() {
-            let time = if target > *gain { if index == 5 { 0.008 } else if index == 3 { 0.035 } else { 0.09 } } else { 0.22 };
+            let time = if target > *gain { if index == 4 { 0.008 } else if index == 2 { 0.035 } else { 0.09 } } else { 0.22 };
             *gain += (target - *gain) * (1.0 - (-dt / time).exp());
         }
         // Keep a nearby factory plus a tool plus a blast from becoming overpowering.
         let mut output = self.gains;
-        output[2] = output[2].max(tool_gain);
-        output[3] = output[3].max(dynamite_gain);
-        output[5] = suit_hit_gain;
-        output[6] = jump_gain;
-        output[7] = landing_gain;
+        output[1] = output[1].max(tool_gain);
+        output[2] = output[2].max(dynamite_gain);
+        output[4] = suit_hit_gain;
+        output[5] = jump_gain;
+        output[6] = landing_gain;
         let total: f32 = output.iter().sum();
         let scale = 0.95 / total.max(0.95);
         output.map(|gain| gain * scale)
@@ -180,13 +179,13 @@ mod mix_tests {
     #[test]
     fn vibration_mix_fades_and_limits_overlapping_sources() {
         let mut mix = Mix::default();
-        let signal = Vibrations { grounded: true, drill: 1.0, conveyor: 1.0, tool: 1.0, impact: 1.0, tool_rate: 1.0, ..Default::default() };
+        let signal = Vibrations { grounded: true, drill: 1.0, tool: 1.0, impact: 1.0, tool_rate: 1.0, ..Default::default() };
         let first = mix.update(&signal, 0.016);
         assert!(first.iter().sum::<f32>() < 0.95, "no abrupt full-volume start");
         for _ in 0..120 { mix.update(&signal, 0.016); }
         let loud = mix.update(&signal, 0.016);
         assert!(loud.iter().sum::<f32>() <= 0.951);
-        assert!(loud[3] > loud[..3].iter().sum::<f32>(), "shock dominates the machinery and tool mix");
+        assert!(loud[2] > loud[..2].iter().sum::<f32>(), "shock dominates the machinery and tool mix");
         let quiet = Vibrations { tool_rate: 1.0, ..Default::default() };
         for _ in 0..900 { mix.update(&quiet, 0.016); }
         assert!(mix.update(&quiet, 0.016).iter().all(|gain| *gain < 0.001));
@@ -202,13 +201,13 @@ mod jetpack_tests {
         let burning = Vibrations { jetpack: 1.0, grounded: false, tool_rate: 1.0, ..Default::default() };
         for _ in 0..60 { mix.update(&burning, 0.016); }
         let gains = mix.update(&burning, 0.016);
-        assert!(gains[4] > 0.5);
-        assert!(gains[..4].iter().all(|gain| *gain == 0.0));
+        assert!(gains[3] > 0.5);
+        assert!(gains[..3].iter().all(|gain| *gain == 0.0));
         let stopped = Vibrations { tool_rate: 1.0, ..Default::default() };
-        let fading = mix.update(&stopped, 0.016)[4];
-        assert!(fading > 0.0 && fading < gains[4]);
+        let fading = mix.update(&stopped, 0.016)[3];
+        assert!(fading > 0.0 && fading < gains[3]);
         for _ in 0..120 { mix.update(&stopped, 0.016); }
-        assert!(mix.update(&stopped, 0.016)[4] < 0.001);
+        assert!(mix.update(&stopped, 0.016)[3] < 0.001);
     }
 }
 
@@ -219,12 +218,12 @@ mod blast_tests {
     fn a_meteor_has_a_strong_onset_and_a_long_tail() {
         let mut mix = Mix::default();
         let blast = Vibrations { grounded: true, impact: 1.0, tool_rate: 1.0, ..Default::default() };
-        assert!(mix.update(&blast, 0.016)[3] > 0.5);
+        assert!(mix.update(&blast, 0.016)[2] > 0.5);
         let tail = Vibrations { grounded: true, tool_rate: 1.0, ..Default::default() };
         for _ in 0..125 { mix.update(&tail, 0.016); }
-        assert!(mix.update(&tail, 0.016)[3] > 0.5, "the wave should remain substantial after two seconds");
+        assert!(mix.update(&tail, 0.016)[2] > 0.5, "the wave should remain substantial after two seconds");
         for _ in 0..750 { mix.update(&tail, 0.016); }
-        assert!(mix.update(&tail, 0.016)[3] < 0.001);
+        assert!(mix.update(&tail, 0.016)[2] < 0.001);
     }
 }
 
@@ -237,8 +236,8 @@ mod suit_tests {
         mix.update(&Vibrations { grounded: true, impact: 1.0, tool_rate: 1.0, ..Default::default() }, 0.016);
         let airborne = Vibrations { suit_hit: 1.0, tool_rate: 1.0, ..Default::default() };
         let gains = mix.update(&airborne, 0.016);
-        assert!(gains[3] > 0.1, "resonance must survive loss of support");
-        assert!(gains[5] > 0.3, "direct debris impact must sound in flight");
+        assert!(gains[2] > 0.1, "resonance must survive loss of support");
+        assert!(gains[4] > 0.3, "direct debris impact must sound in flight");
     }
 }
 
@@ -250,15 +249,15 @@ mod dynamite_tests {
         for dt in [1.0 / 30.0, 1.0 / 60.0, 1.0 / 144.0] {
             let mut mix = Mix::default();
             let hit = Vibrations { dynamite: 1.0, tool_rate: 1.0, ..Default::default() };
-            assert!(mix.update(&hit, dt)[3] > 0.4);
+            assert!(mix.update(&hit, dt)[2] > 0.4);
             let quiet = Vibrations { tool_rate: 1.0, ..Default::default() };
             let mut elapsed = 0.0;
             while elapsed < 1.01 {
-                let gain = mix.update(&quiet, dt)[3];
+                let gain = mix.update(&quiet, dt)[2];
                 elapsed += dt;
                 if elapsed >= 1.001 { assert_eq!(gain, 0.0); }
             }
-            assert_eq!(mix.update(&quiet, 0.5)[3], 0.0);
+            assert_eq!(mix.update(&quiet, 0.5)[2], 0.0);
         }
     }
 }
@@ -276,10 +275,10 @@ mod close_blast_tests {
         assert_eq!(strength, 1.0);
         let mut mix = Mix::default();
         let hit = Vibrations { dynamite: strength, tool_rate: 1.0, ..Default::default() };
-        assert!(mix.update(&hit, 1.0 / 60.0)[3] > 0.5);
+        assert!(mix.update(&hit, 1.0 / 60.0)[2] > 0.5);
         let quiet = Vibrations { tool_rate: 1.0, ..Default::default() };
         for _ in 0..61 { mix.update(&quiet, 1.0 / 60.0); }
-        assert_eq!(mix.update(&quiet, 1.0 / 60.0)[3], 0.0);
+        assert_eq!(mix.update(&quiet, 1.0 / 60.0)[2], 0.0);
     }
 
     #[test]
@@ -302,14 +301,14 @@ mod contact_tests {
         let mut mix = Mix::default();
         let takeoff = Vibrations { jump: 1.0, tool_rate: 1.0, ..Default::default() };
         let gains = mix.update(&takeoff, 0.016);
-        assert!(gains[6] > 0.3 && gains[7] == 0.0);
+        assert!(gains[5] > 0.3 && gains[6] == 0.0);
         let quiet = Vibrations { tool_rate: 1.0, ..Default::default() };
         for _ in 0..16 { mix.update(&quiet, 0.016); }
-        assert_eq!(mix.update(&quiet, 0.016)[6], 0.0);
+        assert_eq!(mix.update(&quiet, 0.016)[5], 0.0);
         let landing = Vibrations { landing: landing_strength(6.0), tool_rate: 1.0, ..Default::default() };
-        assert!(mix.update(&landing, 0.016)[7] > gains[6]);
+        assert!(mix.update(&landing, 0.016)[6] > gains[5]);
         for _ in 0..32 { mix.update(&quiet, 0.016); }
-        assert_eq!(mix.update(&quiet, 0.016)[7], 0.0);
+        assert_eq!(mix.update(&quiet, 0.016)[6], 0.0);
     }
 }
 
@@ -320,11 +319,11 @@ mod tool_contact_tests {
     fn contact_pulse_is_quiet_without_contact_and_soft_for_shovel() {
         let mut mix = Mix::default();
         let quiet = Vibrations { grounded: true, tool_rate: 1.0, ..Default::default() };
-        assert_eq!(mix.update(&quiet, 0.016)[2], 0.0);
+        assert_eq!(mix.update(&quiet, 0.016)[1], 0.0);
         let scoop = Vibrations { tool_contact: 0.24, ..quiet };
-        assert!(mix.update(&scoop, 0.016)[2] > 0.0);
+        assert!(mix.update(&scoop, 0.016)[1] > 0.0);
         for _ in 0..15 { mix.update(&quiet, 0.016); }
-        assert_eq!(mix.update(&quiet, 0.016)[2], 0.0);
+        assert_eq!(mix.update(&quiet, 0.016)[1], 0.0);
         assert_eq!(landing_strength(0.5), 0.0, "minor walking corrections are not landings");
     }
 }
@@ -339,13 +338,13 @@ mod debris_audio_tests {
         assert!(suit_hit_strength(400.0) > 0.99);
         let mut mix = Mix::default();
         let hit = Vibrations { suit_hit: suit_hit_strength(100.0), tool_rate: 1.0, ..Default::default() };
-        assert!(mix.update(&hit, 0.016)[5] > 0.3);
+        assert!(mix.update(&hit, 0.016)[4] > 0.3);
         let quiet = Vibrations { tool_rate: 1.0, ..Default::default() };
         for _ in 0..8 { mix.update(&quiet, 0.016); }
-        assert_eq!(mix.update(&quiet, 0.016)[5], 0.0);
+        assert_eq!(mix.update(&quiet, 0.016)[4], 0.0);
         for _ in 0..120 {
             let tiny = Vibrations { suit_hit: suit_hit_strength(1.0), tool_rate: 1.0, ..Default::default() };
-            assert!(mix.update(&tiny, 0.016)[5] < 0.03, "a rain of small hits stays quiet");
+            assert!(mix.update(&tiny, 0.016)[4] < 0.03, "a rain of small hits stays quiet");
         }
     }
 }

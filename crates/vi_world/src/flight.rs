@@ -36,8 +36,6 @@ pub struct Flight {
 pub const FLIGHT_TAG_INTAKE: u8 = 1;
 /// Cosmetic cargo flight to a specific rocket receiver.
 pub const FLIGHT_TAG_ROCKET: u8 = 2;
-/// World backing cells drawn instead as aligned conveyor cargo by the object pass.
-pub const FLIGHT_TAG_TRANSPORT_PROXY: u8 = 3;
 
 impl Flight {
     /// The grid cell the cube ends in.
@@ -47,15 +45,6 @@ impl Flight {
 }
 
 impl World {
-    /// Hide backing cells while the machine pass draws their local-lattice cubes.
-    pub fn set_transport_proxies(&mut self, cells: impl Iterator<Item = (IVec3, MaterialId)>) {
-        self.flights.retain(|f| f.tag != FLIGHT_TAG_TRANSPORT_PROXY);
-        self.flights.extend(cells.map(|(cell, material)| Flight {
-            from: cell.as_vec3(), to: cell.as_vec3(), material, age: 0,
-            duration: 4, hides_destination: true, tag: FLIGHT_TAG_TRANSPORT_PROXY,
-        }));
-        self.flights_version += 1;
-    }
 
     /// Flights currently animating.
     pub fn flights(&self) -> &[Flight] {

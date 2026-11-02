@@ -656,8 +656,7 @@ impl App {
         }
     }
 
-    /// Wheel up selects the previous tool, Alt + wheel selects cargo to pour, and Ctrl + wheel
-    /// adjusts elevator height. While building, the wheel turns the building instead.
+    /// Wheel selects tools or rotates the building; Alt selects cargo to pour.
     fn on_wheel(&mut self, steps: i32) {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &mut self.game.cataclysm {
@@ -665,10 +664,7 @@ impl App {
             return;
         }
         if self.game.menu_open() { return; }
-        let ctrl = self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
-        if ctrl && matches!(self.game.tools.tool, Tool::Build(_)) {
-            self.game.tools.adjust_build(steps);
-        } else if matches!(self.game.tools.tool, Tool::Build(_)) {
+        if matches!(self.game.tools.tool, Tool::Build(_)) {
             // The wheel turns the building about local gravity; Alt selects the fine step.
             let on_grid = self.game.build_plan().is_some_and(|plan| plan.grid_aligned);
             let fine = self.keys.alt_pressed();

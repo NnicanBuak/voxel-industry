@@ -52,5 +52,5 @@ def render(name, cutoff, tone, seed):
 
 
 if __name__ == '__main__':
-    for settings in [('suit_drill', 190, 62, 1), ('suit_conveyor', 115, 42, 2), ('suit_tool', 240, 83, 3), ('suit_impact', 95, 34, 4), ('suit_jetpack', 360, 56, 5), ('suit_collision', 420, 105, 6), ('suit_jump', 500, 130, 7), ('suit_landing', 240, 68, 8)]:
+    for settings in [('suit_drill', 190, 62, 1), ('suit_tool', 240, 83, 3), ('suit_impact', 95, 34, 4), ('suit_jetpack', 360, 56, 5), ('suit_collision', 420, 105, 6), ('suit_jump', 500, 130, 7), ('suit_landing', 240, 68, 8)]:
         render(*settings)

@@ -30,7 +30,6 @@ mod scenarios;
 mod scene;
 mod sim_worker;
 mod tool_model;
-mod transport_model;
 mod tools;
 mod suction;
 mod worldgen;

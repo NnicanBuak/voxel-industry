@@ -11,7 +11,7 @@ pub struct SuitAudio {
     breathing: Sink,
     movement: Sink,
     movement_gain: f32,
-    vibrations: [Sink; 8],
+    vibrations: [Sink; 7],
     tracker: crate::vibrations::Tracker,
     mix: crate::vibrations::Mix,
     // Must outlive the sinks. Embedded assets also work in a standalone executable.
@@ -50,7 +50,6 @@ impl SuitAudio {
         movement.append(movement_source.repeat_infinite());
         let vibrations = [
             include_bytes!("../../../assets/audio/suit_drill.ogg").as_slice(),
-            include_bytes!("../../../assets/audio/suit_conveyor.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_jetpack.ogg").as_slice(),
@@ -77,7 +76,7 @@ impl SuitAudio {
         self.breathing.play();
         let signal = self.tracker.sample(game, primary, secondary, dt);
         let targets = self.mix.update(&signal, dt);
-        self.vibrations[2].set_speed(self.mix.tool_rate);
+        self.vibrations[1].set_speed(self.mix.tool_rate);
         for (sink, gain) in self.vibrations.iter().zip(targets) {
             sink.set_volume(gain * volume.clamp(0.0, 1.0));
             sink.play();
@@ -113,7 +112,6 @@ mod tests {
     fn vibration_assets_are_audible_and_decode() {
         for bytes in [
             include_bytes!("../../../assets/audio/suit_drill.ogg").as_slice(),
-            include_bytes!("../../../assets/audio/suit_conveyor.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_tool.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_impact.ogg").as_slice(),
             include_bytes!("../../../assets/audio/suit_jetpack.ogg").as_slice(),

@@ -24,10 +24,9 @@ impl Captions {
         if !active || game.graphics.sound_volume <= 0.0 { self.rows.clear(); return; }
         for row in &mut self.rows { row.remaining -= dt.max(0.0); }
         self.rows.retain(|row| row.remaining > 0.0);
-        if sound.drill > 0.01 || sound.conveyor > 0.01 {
+        if sound.drill > 0.01 {
             let origins = game.machines.vibration_origins(game.player.feet);
             if sound.drill > 0.01 { self.hear("Работает бур", origins[0]); }
-            if sound.conveyor > 0.01 { self.hear("Работает транспортёр", origins[1]); }
         }
         if sound.tool > 0.01 {
             self.hear(match game.tools.tool {

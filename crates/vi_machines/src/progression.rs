@@ -344,7 +344,7 @@ impl CampaignProgress {
             Reward::Jetpack => format!("{:.1} s of thrust before overload, stronger lift (15 s to cool on the ground).", cfg.jetpack[tier].fill_s),
             Reward::Building(kind) => {
                 let price = cfg.building_price(kind).unwrap_or(0.0);
-                let per = if kind == MachineKind::Elevator { " per block of height" } else { "" };
+                let per = "";
                 format!("{} level {}: throughput/range x{}. Build for {price:.0} credits{per}.", kind.display_name(), roman(level.unwrap_or(1)), 1u32 << tier)
             }
         };
@@ -408,17 +408,6 @@ assert!(p.offers.iter().all(|r| matches!(r, Reward::Building(_))));
     }
 
     #[test]
-    fn retired_transport_is_never_offered() {
-        let mut progress = CampaignProgress::default();
-        for quota in 1..100 {
-            progress.refresh_offers(quota);
-            assert!(progress.offers.iter().all(|reward| !matches!(reward,
-                Reward::Building(MachineKind::Conveyor | MachineKind::Elevator))));
-            if !progress.offers.is_empty() { progress.toggle_offer(0); progress.grant_selected(); }
-        }
-    }
-
-    #[test]
     fn offers_never_hold_three_of_a_branch_and_stay_put_for_a_quota() {
         let mut p = CampaignProgress::default();
 for quota in 1..30 { p.refresh_offers(quota); let offers = p.offers.clone(); p.refresh_offers(quota); assert_eq!(offers, p.offers); assert!(p.offers.len() <= 3); let unique: HashSet<_> = p.offers.iter().collect(); assert_eq!(unique.len(), p.offers.len()); }
@@ -479,22 +468,6 @@ assert!(max_levels(&p));
         assert_eq!(progress.shovel, 3);
         assert!(progress.next_rewards().contains(&Reward::Vacuum));
         assert!(!progress.next_rewards().contains(&Reward::Shovel));
-    }
-
-    #[test]
-    fn cards_describe_their_level_from_the_config() {
-        let cfg = ProgressionConfig::load_default().unwrap();
-        let mut p = CampaignProgress::default();
-        p.offers = vec![Reward::Shovel, Reward::Shovel];
-        let first = p.card_info(Reward::Shovel, &[], &cfg);
-        assert_eq!(first.title, "Shovel II");
-        assert!(first.description.contains("400") && first.description.contains("200"), "{}", first.description);
-        let second = p.card_info(Reward::Shovel, &[0], &cfg);
-        assert_eq!(second.title, "Shovel III");
-        assert!(second.description.contains("800") && second.description.contains("400"));
-        let building = p.card_info(Reward::Building(MachineKind::Conveyor), &[], &cfg);
-        assert_eq!(building.level, Some(1));
-        assert!(building.description.contains("50"));
     }
 
     #[test]

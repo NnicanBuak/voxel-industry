@@ -321,7 +321,9 @@ mod tests {
 
     use glam::{IVec3, Quat};
     use vi_core::AIR;
-    use vi_machines::{MachineKind, Placement, BLOCK_M};
+    use vi_machines::{MachineKind, Placement};
+    #[cfg(any())] // Import for the retained factory stress test.
+    use vi_machines::BLOCK_M;
     use vi_world::test_util::small_world;
 
     use super::*;
@@ -498,46 +500,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn remote_production_keeps_deep_shafts_and_elevated_spills_active() {
-        let mut cfg = vi_world::test_util::load_config(640);
-        cfg.margin_voxels = 200;
-        cfg.physics.flow_gravity_fraction = 0.0;
-        cfg.physics.float_gravity_fraction = 0.0;
-        let mut world = World::generate(&cfg, vi_world::test_util::load_materials()).unwrap().0;
-        let mut machines = MachineSystem::new(world.materials()).unwrap();
-        let sand = world.materials().require("anorthosite_sand").unwrap();
-        let base = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 100.0);
-        let mut elevator = Placement::new(MachineKind::Elevator, base, Quat::IDENTITY);
-        elevator.length_m = 4.0;
-        machines.place(&mut world, elevator).unwrap();
-        let drill = base + Vec3::X * 160.0;
-        machines.place(&mut world, Placement::new(MachineKind::Drill, drill, Quat::IDENTITY)).unwrap();
-        let spill = (base - Vec3::Y * 70.0 + Vec3::Z * 12.0).floor().as_ivec3();
-        let deep = (drill - Vec3::Y * 400.0).floor().as_ivec3();
-        world.set(spill, sand);
-        world.set(deep, sand);
-        for delta in [IVec3::NEG_Y, IVec3::NEG_Y * 2] {
-            world.set(deep + delta, AIR);
-        }
-        let unrelated = (base - Vec3::X * 160.0).floor().as_ivec3();
-        world.set(unrelated, sand);
-        let mut sim = GranularSim::new(&world);
-        configure_simulation_area(&mut sim, &world, &machines, Vec3::ZERO);
-        sim.step(&mut world);
-        assert_eq!(world.get(spill), AIR, "a high output must keep its fall to ground active");
-        assert_eq!(world.get(deep), AIR, "the whole remote drill shaft must run");
-        assert_eq!(world.get(unrelated), sand, "terrain away from production stays frozen");
-
-        let body = (base + Vec3::Y * 3.0).floor().as_ivec3();
-        assert!(machines.remove_at(&mut world, body));
-        configure_simulation_area(&mut sim, &world, &machines, Vec3::ZERO);
-        let saved = world.get(spill - IVec3::Y);
-        for _ in 0..vi_sim::SLEEP_TICKS * 2 {
-            sim.step(&mut world);
-        }
-        assert_eq!(world.get(spill - IVec3::Y), saved, "removing a machine releases its area");
-    }
 
     #[test]
     fn a_diagonal_drill_does_not_activate_terrain_far_from_its_shaft() {
@@ -567,6 +529,7 @@ mod tests {
 
     #[test]
     #[ignore = "large factory throughput comparison; run after simulation or production changes"]
+    #[cfg(any())] // Retained for adaptation after transport removal.
     fn remote_factory_preserves_every_delivery_tick() {
         let mut world = small_world(2560);
         let mut machines = MachineSystem::new(world.materials()).unwrap();

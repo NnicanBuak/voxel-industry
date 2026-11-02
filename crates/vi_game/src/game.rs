@@ -401,7 +401,6 @@ pub struct Game {
     pub showcase: Vec<(Basis, HeldTool)>,
     /// Imported polygon models. Their independent animation clocks advance with game time.
     pub imported_models: Vec<vi_render::ModelInstance>,
-    transport_models: crate::transport_model::TransportModels,
     machine_models: crate::machine_models::MachineModels,
     /// Seconds since start.
     pub time: f32,
@@ -508,7 +507,6 @@ impl Game {
             cataclysm: None,
             showcase: Vec::new(),
             imported_models: Vec::new(),
-            transport_models: crate::transport_model::TransportModels::new()?,
             machine_models: crate::machine_models::MachineModels::new()?,
             time: 0.0,
             tick_count: 0,
@@ -557,7 +555,6 @@ impl Game {
     /// Models that come from glTF assets and procedural meshes, without the box bridge.
     fn authored_model_instances(&self) -> Vec<vi_render::ModelInstance> {
         let mut models: Vec<_> = self.imported_models.iter().cloned().map(|mut m| { m.time += self.time; m }).collect();
-        models.extend(self.transport_models.instances(self.machines.transport_placements()));
         models.extend(self.machine_models.instances(self.machines.model_placements(self.tick_alpha()), self.time));
         models
     }
@@ -1187,26 +1184,6 @@ impl Game {
             });
         }
         let plan = self.build_plan()?;
-        if let Some(path) = plan.path.as_deref().filter(|path| !path.is_empty()) {
-            // A belt route is drawn cell by cell in the frame of its first cell.
-            let obb = self.machines.path_bounds(path);
-            let rotation = path[0].rotation;
-            let mut parts = [[0.0; 4]; 64];
-            for (slot, placement) in parts.iter_mut().zip(path) {
-                let bounds = self.machines.bounds(placement);
-                *slot = (rotation.inverse() * (bounds.center - obb.center)).extend(bounds.half_extents.y).to_array();
-            }
-            let verdict = if plan.in_air { BuildVerdict::Forbidden } else { self.path_verdict(path) };
-            return Some(PreviewBox {
-                center: obb.center,
-                half_extents: obb.half_extents,
-                rotation,
-                parts,
-                valid: verdict != BuildVerdict::Forbidden,
-                warning: verdict == BuildVerdict::Warning,
-                kind: PreviewKind::Conveyor,
-            });
-        }
         let spec = plan.line;
         // Preview the exact collider that a click will place, including abrupt terrain changes.
         let obb = self.machines.line_bounds(&spec);
@@ -1237,9 +1214,7 @@ impl Game {
             kind: match spec.kind {
                 vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Container | vi_machines::MachineKind::Compressor => PreviewKind::Block,
                 vi_machines::MachineKind::Platform => PreviewKind::Platform,
-                vi_machines::MachineKind::Conveyor => PreviewKind::Conveyor,
                 vi_machines::MachineKind::Drill => PreviewKind::Drill,
-                vi_machines::MachineKind::Elevator => PreviewKind::Elevator,
             },
         })
     }
@@ -1261,14 +1236,6 @@ impl Game {
             Some(surface) => self.machines.check_line_flat(&self.world, surface, line),
             None => self.machines.check_line_exact(&self.world, line),
         }
-    }
-
-    /// [`Self::build_verdict`] for a belt route; an empty route is never buildable.
-    pub fn path_verdict(&self, path: &[vi_machines::Placement]) -> BuildVerdict {
-        if path.is_empty() {
-            return BuildVerdict::Forbidden;
-        }
-        BuildVerdict::from_checks(self.machines.check_path_exact(&self.world, path), self.machines.path_soft_overlap(&self.world, path))
     }
 
     /// Row and grid alignment state under the crosshair, for the HUD.
@@ -1318,7 +1285,7 @@ impl Game {
         self.object_instances().into_iter().filter(|o| o.block < 0.0).collect()
     }
 
-    /// Boxes for the object pass: building blocks, belt marks, elevator buckets, the player's tool, and thrown dynamite.
+    /// Boxes for the object pass: buildings, the player's tool, and thrown dynamite.
     pub fn object_instances(&self) -> Vec<ObjectInstance> {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &self.cataclysm { return scene.sand_instances(); }

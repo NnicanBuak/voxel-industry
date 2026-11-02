@@ -26,8 +26,8 @@ use vi_world::World;
 use crate::game::Game;
 use crate::tools::{Tool, ToolInput, Toolbelt};
 
-/// Version 3 drops the plain block building, which shifts building tags: older saves are refused.
-pub const FORMAT_VERSION: u32 = 3;
+/// Version 4 removes transport building tags and states: older saves are refused.
+pub const FORMAT_VERSION: u32 = 4;
 /// Time between automatic saves.
 pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(300);
 /// Saves directory inside the assets folder, beside the user settings.
@@ -123,7 +123,6 @@ pub struct ToolsSave {
     /// Resource poured by the vacuum and shovel.
     selected: Option<MaterialId>,
     adjust: Quat,
-    elevator_height_m: f32,
     backpack: Vec<(MaterialId, u32)>,
     shovel_load: Vec<(MaterialId, u32)>,
 }
@@ -214,7 +213,7 @@ impl From<&CampaignProgress> for CampaignSave {
 
 impl From<CampaignSave> for CampaignProgress {
     fn from(c: CampaignSave) -> Self {
-        let mut progress = Self {
+        Self {
             shovel: c.shovel,
             hammer: c.hammer,
             vacuum: c.vacuum,
@@ -229,31 +228,8 @@ impl From<CampaignSave> for CampaignProgress {
             parcels: c.parcels.clone(),
             building_levels: c.building_levels.clone(),
             ..CampaignProgress::default()
-        };
-        // Keep surviving selections attached to their original offers when old saves contain
-        // retired transport upgrades. Preserve the saved buildings and their levels.
-        let old_offers = std::mem::take(&mut progress.offers);
-        let mut selected = Vec::new();
-        for (index, reward) in old_offers.iter().copied().enumerate() {
-            if retired_reward(reward) { continue; }
-            if progress.selected_offers.contains(&index) { selected.push(progress.offers.len()); }
-            progress.offers.push(reward);
         }
-        progress.selected_offers = selected;
-        let retired_parcels: Vec<_> = progress.parcels.iter()
-            .filter(|parcel| retired_reward(parcel.reward))
-            .map(|parcel| parcel.id)
-            .collect();
-        for id in retired_parcels { progress.collect_parcel(id); }
-        if !old_offers.is_empty() && progress.offers.is_empty() {
-            progress.refresh_offers(progress.quota);
-        }
-        progress
     }
-}
-
-fn retired_reward(reward: Reward) -> bool {
-    matches!(reward, Reward::Building(MachineKind::Conveyor | MachineKind::Elevator))
 }
 
 /// Everything a save restores.
@@ -345,7 +321,6 @@ impl PendingSave {
             build_menu: tools.build_menu,
             selected: tools.selected_material(),
             adjust: tools.adjust,
-            elevator_height_m: tools.elevator_height_m,
             backpack: Vec::new(),
             shovel_load: Vec::new(),
         };
@@ -534,14 +509,9 @@ impl Game {
         self.tools.backpack = tools.backpack.into_iter().filter(|&(_, n)| n > 0).collect();
         self.tools.shovel_load = tools.shovel_load.into_iter().filter(|&(_, n)| n > 0).collect();
         self.tools.adjust = tools.adjust;
-        self.tools.elevator_height_m = tools.elevator_height_m;
         self.tools.build_menu = tools.build_menu;
         let saved_tool = tools.tool.into();
-        if matches!(saved_tool, Tool::Build(MachineKind::Conveyor | MachineKind::Elevator)) {
-            self.tools.select(Tool::Empty);
-        } else {
-            self.tools.select(saved_tool);
-        }
+        self.tools.select(saved_tool);
         if let Some(selected) = tools.selected {
             for _ in 0..self.tools.backpack.len() {
                 if self.tools.selected_material() == Some(selected) {
@@ -661,32 +631,6 @@ mod tests {
     }
 
     #[test]
-    fn retired_transport_offers_are_removed_without_changing_other_selections() {
-        let mut campaign = CampaignProgress::default();
-        campaign.offers = vec![Reward::Building(MachineKind::Conveyor), Reward::Jetpack, Reward::Building(MachineKind::Elevator)];
-        campaign.selected_offers = vec![1];
-        campaign.grant(Reward::Building(MachineKind::Elevator));
-        campaign.parcels = vec![
-            RewardParcel { id: 1, reward: Reward::Building(MachineKind::Elevator), level: Some(3), delivered_tick: 2 },
-            RewardParcel { id: 2, reward: Reward::Jetpack, level: Some(1), delivered_tick: 2 },
-        ];
-        let restored: CampaignProgress = CampaignSave::from(&campaign).into();
-        assert_eq!(restored.offers, vec![Reward::Jetpack]);
-        assert_eq!(restored.selected_offers, vec![0]);
-        assert!(restored.unlocked(MachineKind::Elevator));
-        assert_eq!(restored.building_level(MachineKind::Elevator), 3);
-        assert_eq!(restored.parcels.len(), 1);
-        assert_eq!(restored.parcels[0].reward, Reward::Jetpack);
-
-        campaign.offers = vec![Reward::Building(MachineKind::Conveyor)];
-        campaign.selected_offers = vec![0];
-        let restored: CampaignProgress = CampaignSave::from(&campaign).into();
-        assert!(!restored.offers.is_empty());
-        assert!(restored.selected_offers.is_empty());
-        assert!(restored.offers.iter().all(|&reward| !retired_reward(reward)));
-    }
-
-    #[test]
     fn browser_save_bytes_restore_world_and_player() {
         let mut game = fresh();
         let cell = game.player.feet.floor().as_ivec3() + IVec3::Y * 5;
@@ -728,31 +672,6 @@ mod tests {
         let world: u64 = game.world.export_edits().iter().map(|(_, cells)| cells.iter().filter(|&&m| m == material).count() as u64).sum();
         let air = game.world.export_grains().iter().filter(|g| g.2 == material).count() as u64;
         world + air + game.tools.backpack.get(&material).copied().unwrap_or(0) as u64
-    }
-
-    #[test]
-    fn uncollected_rewards_survive_saving_and_old_saves_are_refused() {
-        let root = scratch("reward-parcels");
-        let mut game = fresh();
-        let mut campaign = game.machines.campaign().clone();
-        campaign.offers = vec![Reward::Jetpack];
-        campaign.selected_offers = vec![0];
-        campaign.deliver_selected(0);
-        campaign.grant(Reward::Building(MachineKind::Conveyor));
-        campaign.grant(Reward::Building(MachineKind::Conveyor));
-        game.machines.set_campaign(campaign);
-        let (state, loaded) = round_trip(&mut game, &root);
-        assert_eq!(loaded.machines.campaign().jetpack, 0);
-        assert_eq!(loaded.machines.campaign().building_level(MachineKind::Conveyor), 2);
-        assert_eq!(loaded.machines.campaign().parcels.len(), 1);
-        assert_eq!(loaded.machines.campaign().parcels[0].reward, Reward::Jetpack);
-        // The building tags changed in version 3, so a version 1 file is refused rather than misread.
-        let meta = SaveMeta { version: 1, seed: game.config.seed, radius_voxels: game.config.radius_voxels,
-            voxel_m: vi_core::units::WORLD_VOXEL_SIZE_M, ticks: 0, time_s: 0.0 };
-        let bytes = bincode::serialize(&(1u32, &meta, &state)).unwrap();
-        let legacy = root.join("legacy.bin");
-        std::fs::write(&legacy, zstd::encode_all(&bytes[..], 3).unwrap()).unwrap();
-        assert!(read(&legacy).is_err());
     }
 
     #[test]

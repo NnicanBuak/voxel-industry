@@ -2,10 +2,14 @@
 
 use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use glam::{IVec3, Quat, Vec3};
 use vi_core::AIR;
-use vi_machines::{explode, gravity_rotation, LineSpec, MachineKind, Placement, BLOCK_M};
+use vi_machines::{explode, gravity_rotation, MachineKind, Placement};
+#[cfg(any())] // Imports for retained transport stress scenarios.
+use vi_machines::{LineSpec, BLOCK_M};
+#[cfg(any())]
+use anyhow::Context;
 use vi_render::Camera;
 
 use crate::game::{Game, SIM_HZ};
@@ -41,6 +45,7 @@ fn place(game: &mut Game, placement: Placement) -> Result<u32> {
 }
 
 /// Builds a row of `count` blocks from `origin` along the local axis `step` of `rotation`.
+#[cfg(any())] // Retained for future stress-scenario adaptation.
 fn row(game: &mut Game, kind: MachineKind, origin: Vec3, rotation: Quat, step: IVec3, count: usize) -> Result<()> {
     let spec = LineSpec { kind, origin, rotation, step, count, height_m: kind.default_length_m() };
     match game.machines.place_line(&mut game.world, &spec) {
@@ -50,12 +55,14 @@ fn row(game: &mut Game, kind: MachineKind, origin: Vec3, rotation: Quat, step: I
 }
 
 /// Origin of the block `blocks` steps along local `axis` from `origin`.
+#[cfg(any())] // Retained for future stress-scenario adaptation.
 fn block_from(origin: Vec3, rotation: Quat, axis: Vec3, blocks: f32) -> Vec3 {
     origin + rotation * axis * (blocks * BLOCK_M / vi_core::units::WORLD_VOXEL_SIZE_M)
 }
 
 /// Belts from the block a machine delivers onto, `count` blocks straight ahead; returns the
 /// block just past the last belt.
+#[cfg(any())] // Retained for future stress-scenario adaptation.
 fn belts_from(game: &mut Game, source: u32, count: usize) -> Result<(Vec3, Quat)> {
     let (start, rot) = game.machines.output_block(source).context("source has no output")?;
     row(game, MachineKind::Conveyor, start, rot, IVec3::Z, count)?;
@@ -63,11 +70,13 @@ fn belts_from(game: &mut Game, source: u32, count: usize) -> Result<(Vec3, Quat)
 }
 
 /// Production lines in a factory of the given scale.
+#[cfg(any())] // Retained for future stress-scenario adaptation.
 fn factory_lines(scale: u32) -> u32 {
     48 * scale
 }
 
 /// Grid of factory cells (columns east, rows north); each cell holds one production line.
+#[cfg(any())] // Retained for future stress-scenario adaptation.
 fn factory_grid(scale: u32) -> (u32, u32) {
     let lines = factory_lines(scale);
     let cols = ((lines as f32 * 1.1).sqrt().ceil() as u32).max(1);
@@ -75,12 +84,16 @@ fn factory_grid(scale: u32) -> (u32, u32) {
 }
 
 /// Cell size, metres (east, north).
+#[cfg(any())]
 const CELL_EAST_M: f32 = 5.0;
+#[cfg(any())]
 const CELL_NORTH_M: f32 = 12.0;
 /// Lift height of the elevated lines, metres.
+#[cfg(any())]
 const TOWER_M: f32 = 8.0;
 
 /// Factory footprint, metres (east, north).
+#[cfg(any())] // Retained for future stress-scenario adaptation.
 fn factory_extent(scale: u32) -> (f32, f32) {
     let (cols, rows) = factory_grid(scale);
     (cols as f32 * CELL_EAST_M, rows as f32 * CELL_NORTH_M)
@@ -94,6 +107,7 @@ fn factory_extent(scale: u32) -> (f32, f32) {
 /// 3. spill: drill -> 8 belts with an open end.
 /// NOTE: kinds 0 and 1 ended in hoppers until hoppers were removed; the one cargo rocket of the
 /// game cannot serve a grid of lines, so every line now spills.
+#[cfg(any())] // Retained for future stress-scenario adaptation.
 fn build_factory(game: &mut Game, site: Vec3, scale: u32) -> Result<()> {
     let v = vi_core::units::WORLD_VOXEL_SIZE_M;
     let m = |metres: f32| metres / v;
@@ -132,6 +146,7 @@ fn build_factory(game: &mut Game, site: Vec3, scale: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any())] // Retained for future stress-scenario adaptation.
 fn build_line(game: &mut Game, base: Vec3, kind: usize) -> Result<()> {
     let north = game.spawn.frame.north;
     let drill_at = ground_point(game, base);
@@ -232,6 +247,7 @@ pub fn run_with_progress(game: &mut Game, name: &str, ticks: u32, scale: u32, pr
 }
 
 fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Option<&std::sync::atomic::AtomicU32>) -> Result<()> {
+    let _ = scale; // Retained CLI parameter for the factory scenario's future adaptation.
     let v = vi_core::units::WORLD_VOXEL_SIZE_M;
     // Metres to voxels.
     let m = |metres: f32| metres / v;
@@ -243,9 +259,11 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
     let rot = gravity_rotation(up, north, 15f32.to_radians());
     let offset = |rot: Quat, local_m: Vec3| (rot * (local_m / v)).round().as_ivec3();
     // Ongoing load added each tick by stress scenarios: (ticks between sand drops, blasts).
+    #[allow(unused_mut)] // Factory churn is retained in the disabled scenario below.
     let mut churn: Option<(u32, u32, Vec<Vec3>)> = None;
 
     match name {
+        "transport" | "visual" | "chain" | "pit" | "factory" => bail!("scenario '{name}' awaits adaptation after conveyor and elevator removal"),
         "cataclysm" => {
             game.cataclysm = Some(crate::cataclysm::Cataclysm::new_with_progress(&game.world, progress)?);
             log::info!("cataclysm: original generator, radius {}, {} original voxels in fragments",
@@ -256,6 +274,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
                 game.cataclysm.as_ref().unwrap().fragment_count(), game.cataclysm.as_ref().unwrap().cheese_voxels,
                 game.cataclysm.as_ref().unwrap().sand_voxels);
         }
+        #[cfg(any())] // Retained for adaptation.
         "transport" => {
             let start=ground_point(game,site)+up*m(0.7)-east*m(1.5);
             row(game,MachineKind::Conveyor,start,rot,IVec3::Z,6)?;
@@ -267,6 +286,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let focus=foot+up*m(1.3);
             game.camera_override=Some(look_at(focus+east*m(4.0)-north*m(5.0)+up*m(2.0),focus,up));
         }
+        #[cfg(any())] // Retained for adaptation.
         "visual" => {
             // A long row under grazing sunlight. The elevated view exposes the bed's sides,
             // moving treads and wall joins without hiding them behind the nearer wall.
@@ -347,7 +367,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             game.install_launch_site();
             let mut campaign = game.machines.campaign().clone();
             campaign.offers = vec![vi_machines::Reward::Hammer, vi_machines::Reward::Backpack,
-                vi_machines::Reward::Jetpack, vi_machines::Reward::Building(MachineKind::Conveyor)];
+                vi_machines::Reward::Jetpack, vi_machines::Reward::Building(MachineKind::Container)];
             campaign.selected_offers = vec![0, 1, 2, 3];
             campaign.deliver_selected(0);
             game.machines.set_campaign(campaign);
@@ -406,6 +426,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let c = c.as_vec3();
             game.camera_override = Some(look_at(c + up * m(5.0) - north * m(7.0), c, up));
         }
+        #[cfg(any())] // Retained for adaptation.
         "chain" => {
             // Drill rig -> belts north, a corner, belts east with an open end.
             let drill_at = ground_point(game, site);
@@ -416,6 +437,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let mid = (drill_at + end) * 0.5;
             game.camera_override = Some(look_at(mid + up * m(8.0) - east * m(9.0) - north * m(6.0), mid + up * m(1.5), up));
         }
+        #[cfg(any())] // Retained for adaptation.
         "pit" => {
             // Sandustry-style quarry: rubble at the bottom is lifted out by an elevator, then a
             // belt carries it away and spills it.
@@ -450,6 +472,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let focus = rim.as_vec3() + north * m(3.0) - up * m(2.0);
             game.camera_override = Some(look_at(focus + up * m(9.0) + east * m(10.0) - north * m(6.0), focus, up));
         }
+        #[cfg(any())] // Retained for adaptation.
         "factory" => {
             build_factory(game, site, scale)?;
             let spread = factory_extent(scale);

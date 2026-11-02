@@ -82,24 +82,6 @@ mod cache_tests {
     use super::*;
 
     #[test]
-    fn overlapping_transport_volumes_release_cargo_only_after_both_are_removed() {
-        let mut world = crate::test_util::small_world(64);
-        let cell = IVec3::new(30, 62, 30);
-        let sand = world.materials().require("anorthosite_sand").unwrap();
-        world.set(cell, sand);
-        world.drain_wake_bricks();
-        world.add_transport_cells(&[cell]);
-        world.add_transport_cells(&[cell]);
-        world.remove_transport_cells(&[cell]);
-        assert!(world.is_transport_cell(cell));
-        assert!(world.simulation_snapshot().is_transport_cell(cell));
-        assert!(world.drain_wake_bricks().is_empty());
-        world.remove_transport_cells(&[cell]);
-        assert!(!world.is_transport_cell(cell));
-        assert!(!world.drain_wake_bricks().is_empty(), "released cargo must wake");
-    }
-
-    #[test]
     fn cache_pressure_does_not_evict_visible_regions() {
         let mut world = crate::test_util::small_world(256);
         let visible: Vec<u32> = (0..4097).collect();
@@ -154,8 +136,6 @@ pub struct World {
     dirty_list: Vec<u32>,
     wake_bricks: HashMap<u32, u64>,
     wake_list: Vec<u32>,
-    /// Reference counts keep overlapping conveyor volumes independent.
-    transport_cells: HashMap<IVec3, u32>,
     pub(crate) flights: Vec<Flight>,
     pub(crate) flights_version: u64,
     /// Loose matter in free flight, see `debris.rs`.
@@ -225,7 +205,6 @@ impl World {
             ready_tx,
             ready_rx: Mutex::new(ready_rx),
             stream_frame: 0,
-            transport_cells: HashMap::new(),
             flights: Vec::new(),
             flights_version: 0,
             grains: Vec::new(),
@@ -234,31 +213,6 @@ impl World {
             body,
         };
         Ok((world, stats))
-    }
-
-    /// Conveyor cargo is moved by machines instead of granular gravity.
-    pub fn is_transport_cell(&self, cell: IVec3) -> bool {
-        self.transport_cells.contains_key(&cell)
-    }
-
-    pub fn add_transport_cells(&mut self, cells: &[IVec3]) {
-        for &cell in cells {
-            *self.transport_cells.entry(cell).or_default() += 1;
-        }
-    }
-
-    pub fn remove_transport_cells(&mut self, cells: &[IVec3]) {
-        for &cell in cells {
-            if let Some(count) = self.transport_cells.get_mut(&cell) {
-                *count -= 1;
-                if *count == 0 {
-                    self.transport_cells.remove(&cell);
-                    if self.materials.is_granular(self.get(cell)) {
-                        self.wake_around(cell);
-                    }
-                }
-            }
-        }
     }
 
     pub fn materials(&self) -> &Arc<MaterialRegistry> {
@@ -967,7 +921,6 @@ impl World {
             dirty_list: Vec::new(),
             wake_bricks: self.wake_bricks.clone(),
             wake_list: self.wake_list.clone(),
-            transport_cells: self.transport_cells.clone(),
             flights: self.flights.clone(),
             flights_version: self.flights_version,
             grains: self.grains.clone(),

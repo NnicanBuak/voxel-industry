@@ -3,15 +3,14 @@ use std::collections::BTreeMap;
 use glam::{IVec3, Quat, Vec3};
 use vi_core::{MaterialId, MaterialRegistry, AIR};
 use vi_machines::{
-    blast_energy_j, explode_energy, basis_rotation, rotate_local, BuildSurface, CampaignProgress, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, ProgressionConfig, RotateAxis, BLOCK_M, Placement, PortKind,
-    ELEVATOR_MIN_BLOCKS,
+    blast_energy_j, explode_energy, rotate_local, BuildSurface, CampaignProgress, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, ProgressionConfig, RotateAxis,
 };
 use vi_world::{RayHit, World};
 
 use crate::tool_model::{self, Basis};
-use crate::build::{aim_building, line_aligned_to, line_to, supports_row, yaw_only, BlockAim, BuildMode, BuildPlan, LineStart, PlatformStage, RouteStart, PLATFORM_STAGE_MAX_RISE_M};
+use crate::build::{aim_building, line_aligned_to, line_to, supports_row, yaw_only, BuildMode, BuildPlan, LineStart, PlatformStage, PLATFORM_STAGE_MAX_RISE_M};
 use crate::build_pose::BUILD_REACH_M;
-use crate::build_pose::{PORT_SNAP_M, grid_steps_m, lift_on_grid, snap_to_grid, HeldPose, ManualPose, FOUNDATION_ROTATE_STEP_DEG};
+use crate::build_pose::{grid_steps_m, lift_on_grid, snap_to_grid, HeldPose, ManualPose, FOUNDATION_ROTATE_STEP_DEG};
 
 /// Hand drill power: cubic metres of hardness-1 rock per second.
 const HAND_DRILL_POWER_M3: f32 = 1.25;
@@ -288,20 +287,6 @@ struct Sizes {
     dynamite_fuse_ticks: u32,
 }
 
-/// Inputs and answer of the last belt route search. The preview asks for the same route
-/// several times a frame, and every frame while the aim holds still.
-#[derive(Default)]
-struct RouteCache(std::sync::Mutex<Option<(RouteKey, Result<Vec<Placement>, vi_machines::route::RouteError>)>>);
-
-/// Start and end poses, their fixed flags, and the occupancy revision the search read.
-type RouteKey = (Vec3, Quat, Vec3, Quat, bool, bool, u64);
-
-impl Clone for RouteCache {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-
 /// Player inventory, active tool and build settings.
 #[derive(Clone)]
 pub struct Toolbelt {
@@ -322,15 +307,11 @@ pub struct Toolbelt {
     pub build_mode: BuildMode,
     /// First building of the row being laid out, set by the first click in row mode.
     pub line_start: Option<LineStart>,
-    /// Where the belt route being laid out begins; set by the first click.
-    pub route_start: Option<RouteStart>,
-    route_cache: RouteCache,
     /// Foundation (or row) whose position the clicks have fixed; the cursor now picks its height.
     pub platform_stage: Option<PlatformStage>,
     /// Averaged ground around the player, sampled when building turned on and kept until it turns
     /// off; the hologram is judged against it instead of the voxel grid.
     surface: Option<BuildSurface>,
-    pub elevator_height_m: f32,
     /// Hotbar shows buildings instead of hand tools (Tab).
     pub build_menu: bool,
     /// What each bar had selected when it was last left, restored when it comes back.
@@ -426,9 +407,7 @@ impl Toolbelt {
         self.adjust = source.adjust;
         self.grid_align = source.grid_align;
         self.pose = source.pose;
-        self.route_start = source.route_start;
         self.build_mode = source.build_mode;
-        self.elevator_height_m = source.elevator_height_m;
         self.build_menu = source.build_menu;
     }
 
@@ -504,11 +483,8 @@ impl Toolbelt {
             pose: ManualPose::default(),
             build_mode: BuildMode::Single,
             line_start: None,
-            route_start: None,
-            route_cache: RouteCache::default(),
             platform_stage: None,
             surface: None,
-            elevator_height_m: MachineKind::Elevator.default_length_m(),
             build_menu: false,
             last_tool: Tool::Shovel,
             last_build: Tool::Build(MachineKind::Platform),
@@ -683,18 +659,6 @@ impl Toolbelt {
         self.tool = if self.tool_bar().contains(&candidate) { candidate } else { self.tool_bar().first().copied().unwrap_or(Tool::Empty) };
     }
 
-    /// Ctrl + wheel changes elevator height by one lift cell ([`BLOCK_M`]).
-    pub fn adjust_build(&mut self, delta: i32) {
-        match self.tool {
-            Tool::Build(MachineKind::Elevator) => {
-                let d = delta as f32 * BLOCK_M;
-                let lowest = ELEVATOR_MIN_BLOCKS as f32 * BLOCK_M;
-                self.elevator_height_m = (self.elevator_height_m + d).clamp(lowest, 32.0);
-            }
-            _ => {}
-        }
-    }
-
     /// R: one building per click, or a row between two clicks. Half-made rows are dropped.
     /// `false` when the selected building has no choice to make.
     pub fn toggle_build_mode(&mut self) -> bool {
@@ -719,9 +683,9 @@ impl Toolbelt {
         self.build_mode == BuildMode::Row && supports_row(kind)
     }
 
-    /// The `length_m` a building of `kind` is made with: an elevator's height, a foundation's edge.
+    /// The default placement length for the selected building.
     fn length_m(&self, kind: MachineKind) -> f32 {
-        if kind == MachineKind::Elevator { self.elevator_height_m } else { kind.default_length_m() }
+        kind.default_length_m()
     }
 
     /// Averaged ground used by the hologram checks; `None` until building has been on for a tick.
@@ -816,24 +780,7 @@ impl Toolbelt {
                 snapped_to_building = true;
             }
         }
-        if kind == MachineKind::Conveyor {
-            return Some(self.conveyor_plan(world, machines, hit, aim));
-        }
-        if kind == MachineKind::Elevator {
-            if let Some((origin, rotation, neighbour_origin)) = hit.and_then(|h| {
-                let (origin, rotation) = machines.snap_to_building(h.cell, h.point, h.normal)?;
-                let (neighbour_origin, _) = machines.aimed_block(h.cell, h.point, h.normal)?;
-                Some((origin, rotation, neighbour_origin))
-            }) {
-                let up = world.up_at(origin);
-                let forward = rotation * Vec3::Z;
-                if (rotation * Vec3::Y).dot(world.up_at(neighbour_origin)) > 0.9999 && (forward - up * forward.dot(up)).length_squared() > 1e-8 {
-                    let rotation = basis_rotation(up, forward) * yaw_only(self.adjust);
-                    aim = crate::build::BlockAim { origin, rotation, grid_aligned: true };
-                    snapped_to_building = true;
-                }
-            }
-        }
+
         let line = match self.line_start.filter(|start| start.kind == kind && supports_row(kind)) {
             Some(start) if aim.grid_aligned => line_aligned_to(start, length_m, aim),
             Some(start) => line_to(start, length_m, eye, look),
@@ -866,7 +813,7 @@ impl Toolbelt {
             line.origin += line.rotation * Vec3::Y * (self.pose.height_m / self.voxel_m);
         }
         let in_air = held.is_none() && hit.is_none();
-        Some(BuildPlan { line, grid_aligned: aim.grid_aligned, snapped_to_building, lift_m, autolift, held: held.is_some(), in_air, path: None, note: None })
+        Some(BuildPlan { line, grid_aligned: aim.grid_aligned, snapped_to_building, lift_m, autolift, held: held.is_some(), in_air })
     }
 
     /// Lift against local voxels: a regional average can cross cliffs and float above the ground.
@@ -898,111 +845,7 @@ impl Toolbelt {
             count: stage.count,
             height_m: MachineKind::Platform.default_length_m(),
         };
-        BuildPlan { line, grid_aligned: true, snapped_to_building: true, lift_m: 0.0, autolift: false, held: false, in_air: false, path: None, note: None }
-    }
-
-    /// [`MachineSystem::plan_route`], answered from the last search while nothing it read changed.
-    fn route(&self, world: &World, machines: &MachineSystem, start: vi_machines::route::Pose, end: vi_machines::route::Pose, start_fixed: bool, end_fixed: bool) -> Result<Vec<Placement>, vi_machines::route::RouteError> {
-        let key = (start.origin, start.rotation, end.origin, end.rotation, start_fixed, end_fixed, machines.occupancy_revision());
-        let mut cache = self.route_cache.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, result)) = cache.as_ref().filter(|(cached, _)| *cached == key) {
-            return result.clone();
-        }
-        let result = machines.plan_route(world, start, end, start_fixed, end_fixed);
-        *cache = Some((key, result.clone()));
-        result
-    }
-
-    /// Belts are laid from point to point: the first click picks where the belt starts (a
-    /// building's output or a free spot), the plan then follows the crosshair to a building's
-    /// input or a free spot and shows the whole route.
-    fn conveyor_plan(&self, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, aim: BlockAim) -> BuildPlan {
-        let single = |origin: Vec3, rotation: Quat, count: usize| LineSpec {
-            kind: MachineKind::Conveyor,
-            origin,
-            rotation,
-            step: IVec3::ZERO,
-            count,
-            height_m: self.elevator_height_m,
-        };
-        let probe = hit.map_or(aim.origin, |h| h.point);
-        let wanted = if self.route_start.is_some() { PortKind::Input } else { PortKind::Output };
-        let port = machines.nearest_port(world, probe, PORT_SNAP_M / self.voxel_m, wanted);
-        let Some(start) = self.route_start else {
-            let snapped = port.is_some();
-            let (origin, rotation) = port.map_or((aim.origin, aim.rotation), |p| (p.pose.origin, p.pose.rotation));
-            let mut line = single(origin, rotation, 1);
-            let mut lift_m = 0.0;
-            if !snapped {
-                lift_m = self.lift_for(world, machines, &line);
-                line.origin += line.rotation * Vec3::Y * ((lift_m + self.pose.height_m) / self.voxel_m);
-            }
-            return BuildPlan { line, grid_aligned: aim.grid_aligned, snapped_to_building: snapped, lift_m, autolift: !snapped, held: false, in_air: hit.is_none() && !snapped, path: None, note: None };
-        };
-        let up = start.pose.rotation * Vec3::Y;
-        let (end, end_fixed) = match port {
-            Some(p) => (p.pose, true),
-            // A free end takes the aimed height; the belt slopes up or down to reach it.
-            None => (vi_machines::route::Pose { origin: aim.origin, rotation: start.pose.rotation }, false),
-        };
-        let (mut path, note) = match self.route(world, machines, start.pose, end, start.fixed, end_fixed) {
-            Ok(path) => (path, None),
-            Err(error) => (Vec::new(), Some(error.describe())),
-        };
-        let autolift = !start.fixed && !end_fixed;
-        let mut lift_m = 0.0;
-        if autolift && !path.is_empty() {
-            lift_m = machines.path_lift_m(world, &path);
-            for cell in &mut path {
-                cell.origin += up * (lift_m / self.voxel_m);
-            }
-        }
-        let first = path.first().copied().unwrap_or_else(|| Placement::new(MachineKind::Conveyor, start.pose.origin, start.pose.rotation));
-        BuildPlan {
-            line: single(first.origin, first.rotation, path.len().max(1)),
-            grid_aligned: aim.grid_aligned,
-            snapped_to_building: end_fixed,
-            lift_m,
-            autolift,
-            held: false,
-            in_air: hit.is_none() && !end_fixed,
-            path: Some(path),
-            note,
-        }
-    }
-
-    /// Belt tool for one tick: the first click sets where the route starts, the second builds
-    /// it up to the crosshair; RMB cancels.
-    fn build_route(&mut self, world: &mut World, machines: &mut MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, input: ToolInput) {
-        if !input.primary_pressed {
-            return;
-        }
-        let Some(plan) = self.build_plan(world, machines, hit, eye, look) else { return };
-        if plan.in_air {
-            self.message = Some(IN_AIR_MESSAGE.into());
-            return;
-        }
-        let Some(start) = self.route_start else {
-            let lifted = plan.line.rotation * Vec3::Y * (plan.lift_m / self.voxel_m);
-            self.route_start = Some(RouteStart {
-                pose: vi_machines::route::Pose { origin: plan.line.origin - lifted, rotation: plan.line.rotation },
-                fixed: plan.snapped_to_building,
-            });
-            self.pose.reset();
-            self.message = Some("Belt start set: aim at another building's input or a free spot and click. RMB cancels".into());
-            return;
-        };
-        let Some(path) = plan.path.filter(|path| !path.is_empty()) else {
-            self.message = Some(format!("No route there: {}", plan.note.unwrap_or("the way is blocked")));
-            return;
-        };
-        let (built, refused) = machines.place_path_exact(world, &path);
-        self.route_start = None;
-        self.message = Some(match (built.len(), refused) {
-            (0, Some(e)) => format!("Cannot build the belt: {e:?}"),
-            (n, None) => format!("Built a belt of {n} cells"),
-            (n, Some(e)) => format!("Built {n} belt cells; the rest {e:?}"),
-        });
+        BuildPlan { line, grid_aligned: true, snapped_to_building: true, lift_m: 0.0, autolift: false, held: false, in_air: false }
     }
 
     /// H: freeze the hologram at the pose it shows now, or release it.
@@ -1059,21 +902,7 @@ impl Toolbelt {
             self.message = Some("Row cancelled".into());
             return;
         }
-        if input.secondary_pressed && kind == MachineKind::Conveyor && self.route_start.take().is_some() {
-            self.message = Some("Belt cancelled".into());
-            return;
-        }
-        if input.secondary_pressed && kind == MachineKind::Conveyor {
-            if let Some((left, open)) = hit.and_then(|h| machines.toggle_wall(world, h.cell, h.point)) {
-                let side = if left { "Left" } else { "Right" };
-                self.message = Some(format!("{side} wall {}", if open { "opened" } else { "closed" }));
-            }
-            return;
-        }
-        if kind == MachineKind::Conveyor {
-            self.build_route(world, machines, hit, eye, look, input);
-            return;
-        }
+
         if !input.primary_pressed {
             return;
         }
@@ -1094,7 +923,8 @@ impl Toolbelt {
             self.message = Some(format!("Position set: move the cursor along the vertical to pick the height (up to {:.0} m), click to build. RMB cancels", PLATFORM_STAGE_MAX_RISE_M));
             return;
         }
-        // The plan already clears local voxels; place exactly the previewed collider.
+        // The hologram only knew the averaged ground; the build itself clears the real terrain.
+        let spec = if plan.autolift { machines.line_above_terrain(world, &spec) } else { spec };
         let (built, refused) = machines.place_line_exact(world, &spec);
         self.report_build(kind, built.len(), refused);
     }
@@ -1154,9 +984,7 @@ impl Toolbelt {
         if self.tool != Tool::Build(MachineKind::Platform) {
             self.platform_stage = None;
         }
-        if self.tool != Tool::Build(MachineKind::Conveyor) {
-            self.route_start = None;
-        }
+
         if self.pose.kind.is_some() && self.tool != Tool::Build(self.pose.kind.unwrap_or(MachineKind::Platform)) {
             self.pose.reset();
         }
@@ -1622,7 +1450,7 @@ impl Toolbelt {
     }
 
     /// Moves thrown sticks one tick and blows up those whose fuse ran out.
-    fn step_dynamite(&mut self, world: &mut World, machines: &MachineSystem, dt: f32) {
+    fn step_dynamite(&mut self, world: &mut World, _machines: &MachineSystem, dt: f32) {
         if self.dynamites.is_empty() {
             return;
         }
@@ -1636,14 +1464,6 @@ impl Toolbelt {
             }
             let g = world.gravity_at(d.position);
             if d.stuck {
-                // A belt carries a resting stick like the sand around it, until it runs into
-                // something or off the end.
-                if let Some(drift) = machines.belt_drift(d.position) {
-                    let next = d.position + drift * dt;
-                    if world.get(next.floor().as_ivec3()) == AIR {
-                        d.position = next;
-                    }
-                }
                 // Resting on something; falls again once the ground below is dug or blasted away.
                 let below = (d.position + g.normalize_or_zero()).floor().as_ivec3();
                 if world.get(below) != AIR {
@@ -1776,21 +1596,6 @@ mod tests {
         let cfg = vi_machines::ProgressionConfig::load_default().unwrap();
         tools.sync_campaign(campaign, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
         tools
-    }
-
-    #[test]
-    fn retired_transport_is_not_selectable_even_if_previously_unlocked() {
-        let mut tools = full_kit();
-        tools.build_menu = true;
-        let bar = tools.tool_bar();
-        for kind in [MachineKind::Conveyor, MachineKind::Elevator] {
-            assert!(!bar.contains(&Tool::Build(kind)));
-            tools.select(Tool::Build(kind));
-            assert_ne!(tools.tool, Tool::Build(kind));
-        }
-        for kind in [MachineKind::Platform, MachineKind::Drill, MachineKind::Container, MachineKind::Compressor] {
-            assert!(bar.contains(&Tool::Build(kind)));
-        }
     }
 
     #[test]
@@ -2470,40 +2275,6 @@ mod tests {
         };
         let (one, eight) = (broken(1), broken(4));
         assert!((eight / one - 8.0).abs() < 0.5, "energy ratio {}", eight / one);
-    }
-
-    #[test]
-    fn a_belt_carries_a_resting_stick_like_sand() {
-        let mut world = vi_world::test_util::small_world(640);
-        let mut machines = MachineSystem::new(world.materials()).unwrap();
-        let column = world.center().as_ivec3();
-        let mut y = world.size_voxels() - 1;
-        while world.get(IVec3::new(column.x, y, column.z)) == AIR {
-            y -= 1;
-        }
-        let origin = Vec3::new(column.x as f32 + 0.5, (y + 1) as f32, column.z as f32 + 0.5) + Vec3::Y * 20.0;
-        let row = LineSpec { kind: MachineKind::Conveyor, origin, rotation: Quat::IDENTITY, step: IVec3::Z, count: 4, height_m: BLOCK_M };
-        assert_eq!(machines.place_line(&mut world, &row).1, None);
-        let mut tools = Toolbelt::new();
-        tools.tool = Tool::Empty;
-        let start = origin + Vec3::new(0.0, 1.5, -2.0);
-        tools.dynamites.push(Dynamite {
-            position: start,
-            velocity: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-            spin: Vec3::ZERO,
-            fuse: 1000,
-            stuck: true,
-            level: 1,
-            energy_scale: 1.0,
-        });
-        let ticks = 30;
-        for _ in 0..ticks {
-            tools.apply(&mut world, &mut machines, None, start, Vec3::Z, ToolInput::default(), 1.0 / SIM_HZ);
-        }
-        let carried = tools.dynamites[0].position - start;
-        let expected = vi_machines::BELT_SPEED / tools.voxel_m * ticks as f32 / SIM_HZ;
-        assert!((carried.z - expected).abs() < 1.0 && carried.x.abs() < 0.1, "carried {carried} instead of {expected} along the belt");
     }
 
     #[test]

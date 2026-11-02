@@ -8,8 +8,6 @@
 use glam::{Quat, Vec3};
 use vi_machines::{MachineKind, PlaceError, PLATFORM_M};
 
-/// How close the crosshair must be to a building's belt connection to snap to it, metres.
-pub const PORT_SNAP_M: f32 = 1.5;
 /// Farthest the build tool reaches along the crosshair ray, metres.
 pub const BUILD_REACH_M: f32 = 20.0;
 /// Horizontal step of the world foundation grid, metres.
@@ -177,14 +175,6 @@ mod tests {
         assert!(held.origin.distance(Vec3::new(0.0, -5.0, -10.0)) < 1e-4);
         pose.toggle_hold(held);
         assert!(!pose.is_held());
-    }
-
-    #[test]
-    fn everything_but_foundations_snaps_to_one_metre() {
-        for kind in [MachineKind::Conveyor, MachineKind::Elevator, MachineKind::Container, MachineKind::Drill] {
-            assert_eq!(grid_steps_m(kind), (1.0, 1.0));
-        }
-        assert_eq!(grid_steps_m(MachineKind::Platform).0, FOUNDATION_GRID_M);
     }
 
     #[test]

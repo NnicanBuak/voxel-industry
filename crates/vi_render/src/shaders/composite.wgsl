@@ -175,7 +175,7 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
         let o = ro - frame.preview_center.xyz;
         let origin = vec3f(dot(o, ax), dot(o, ay), dot(o, az));
         let ld = vec3f(dot(rd, ax), dot(rd, ay), dot(rd, az));
-        // The ghost parts below are drawn for the 0.5 m belt cell (5 voxels), not the 1 m building block.
+        // Ghost geometry uses a half-metre cell (5 voxels).
         let b = 5.0;
         if (kind == 0u) {
             let hit = box_hit(origin, 1.0 / safe_dir(ld), -overall_h, overall_h);
@@ -215,34 +215,11 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
         let x = min(h.x, b * 0.5);
         let z = min(h.z, b * 0.5);
         let bottom = -h.y;
-        if (kind == 1u) {
-            // Thin bed, one-voxel side walls and a raised forward arrow.
-            let t = b * 0.2;
-            col = ghost_part(col, lo, ld, vec3f(-h.x, bottom, -h.z), vec3f(h.x, bottom+t, h.z), scene_t, tint, 0.23);
-            col = ghost_part(col, lo, ld, vec3f(-h.x, bottom+t, -h.z), vec3f(-h.x+t, h.y, h.z), scene_t, tint, 0.16);
-            col = ghost_part(col, lo, ld, vec3f(h.x-t, bottom+t, -h.z), vec3f(h.x, h.y, h.z), scene_t, tint, 0.16);
-            col = ghost_part(col, lo, ld, vec3f(-x*0.12, bottom+t, -z*0.65), vec3f(x*0.12, bottom+t*1.12, z*0.05), scene_t, tint, 0.5);
-            col = ghost_part(col, lo, ld, vec3f(-x*0.55, bottom+t, z*0.05), vec3f(x*0.55, bottom+t*1.12, z*0.25), scene_t, tint, 0.5);
-            col = ghost_part(col, lo, ld, vec3f(-x*0.36, bottom+t, z*0.25), vec3f(x*0.36, bottom+t*1.12, z*0.45), scene_t, tint, 0.5);
-            col = ghost_part(col, lo, ld, vec3f(-x*0.17, bottom+t, z*0.45), vec3f(x*0.17, bottom+t*1.12, z*0.65), scene_t, tint, 0.5);
-        } else if (kind == 2u) {
+        if (kind == 2u) {
             // Housing, downward shaft and forward outlet.
             col = ghost_part(col, lo, ld, -h, h, scene_t, tint, 0.14);
             col = ghost_part(col, lo, ld, vec3f(-x*0.25, bottom-b*0.75, -z*0.25), vec3f(x*0.25, bottom, z*0.25), scene_t, tint, 0.42);
             col = ghost_part(col, lo, ld, vec3f(-x*0.55, bottom+b*0.08, h.z), vec3f(x*0.55, bottom+b*0.38, h.z+b*0.32), scene_t, tint, 0.48);
-        } else if (kind == 4u) {
-            // The vertical chain and head outlet distinguish the elevator from a solid column.
-            let t = b * 0.1;
-            col = ghost_part(col, lo, ld, vec3f(-h.x, bottom, -h.z), vec3f(h.x, bottom+t, h.z), scene_t, tint, 0.2);
-            col = ghost_part(col, lo, ld, vec3f(-h.x, h.y-b, -h.z), h, scene_t, tint, 0.18);
-            col = ghost_part(col, lo, ld, vec3f(-t, bottom, -t), vec3f(t, h.y, t), scene_t, tint, 0.45);
-            col = ghost_part(col, lo, ld, vec3f(-x*0.55, h.y-b*0.9, h.z), vec3f(x*0.55, h.y-b*0.55, h.z+b*0.3), scene_t, tint, 0.5);
-            for (var ix = -1; ix <= 1; ix += 2) {
-                for (var iz = -1; iz <= 1; iz += 2) {
-                    let c = vec2f(f32(ix)*(h.x-t), f32(iz)*(h.z-t));
-                    col = ghost_part(col, lo, ld, vec3f(c.x-t, bottom, c.y-t), vec3f(c.x+t, h.y, c.y+t), scene_t, tint, 0.25);
-                }
-            }
         }
           }
         }

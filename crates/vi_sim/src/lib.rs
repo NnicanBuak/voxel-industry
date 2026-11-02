@@ -876,9 +876,7 @@ impl ChunkCtx<'_> {
             return;
         }
         let p = self.origin + l;
-        if self.world.is_transport_cell(p) {
-            return;
-        }
+
         let at = p.as_vec3() + Vec3::splat(0.5);
         let to_center = self.center - at;
         let r2 = to_center.length_squared();

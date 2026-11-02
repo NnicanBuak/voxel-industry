@@ -1,6 +1,6 @@
 //! Cargo rocket on its launch pad: the only buyer of what the moon gives up.
 //!
-//! Loose matter reaches the rocket over the marked circle of the deck: belts and elevators
+//! Loose matter reaches the rocket over the marked circle of the deck: machines
 //! dump onto the intake at the circle's edge, matter lying on the circle is pulled up into
 //! the rocket's belly, and grains blown by the vacuum or poured from the bucket are caught
 //! while they fly past a mouth. Once the quota is aboard the engines light and the rocket
@@ -593,9 +593,8 @@ fn face(x: Xform, k: usize) -> Xform {
     Xform { rotation: x.rotation * Quat::from_rotation_y(k as f32 * PI * 0.5), ..x }
 }
 
-/// Where a belt cell has to stand to feed side `k`, and the way that belt runs: its front edge
-/// meets the circle's rim, inside the side's intake.
-pub(super) fn belt_inputs(x: Xform) -> [(Vec3, Quat); 4] {
+/// Input connection poses at the circle's rim, inside each side's intake.
+pub(super) fn input_poses(x: Xform) -> [(Vec3, Quat); 4] {
     std::array::from_fn(|k| {
         let f = face(x, k);
         (f.to_world(Vec3::new(0.0, 0.0, FEED_R_M + 0.25)), f.rotation * Quat::from_rotation_y(PI))

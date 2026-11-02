@@ -7,7 +7,7 @@
 
 use glam::{Mat3, Quat, Vec3};
 use vi_core::MaterialRegistry;
-use vi_machines::{MachineKind, Reward};
+use vi_machines::Reward;
 use vi_render::ObjectInstance;
 
 use crate::meteors::Meteor;
@@ -635,7 +635,6 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
         }
         Tool::Build(_) => {
             let (stripe, lens) = match held.tool {
-                Tool::Build(MachineKind::Conveyor) => (Paint::Dark, Paint::Glow),
                 _ => (Paint::Frame, Paint::Glow),
             };
             let mut parts = BUILDER.to_vec();

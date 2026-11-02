@@ -94,11 +94,6 @@ impl MachineSystem {
         self.placements_lift_flat(surface, &self.line_placements(spec))
     }
 
-    /// [`Self::line_lift_flat`] for the cells of a belt route.
-    pub fn path_lift_flat(&self, surface: &BuildSurface, path: &[Placement]) -> f32 {
-        self.placements_lift_flat(surface, path)
-    }
-
     fn placements_lift_flat(&self, surface: &BuildSurface, placements: &[Placement]) -> f32 {
         let lowest = placements.iter()
             .flat_map(|p| self.bottom_corners(p))

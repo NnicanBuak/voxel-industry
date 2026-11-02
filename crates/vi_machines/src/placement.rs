@@ -122,3 +122,10 @@ mod tests {
         assert!((q * Vec3::Y - Vec3::Y).length() < 1e-3, "24 × 15° should be a full turn");
     }
 }
+
+/// World-space origin and local orientation of a machine connection.
+#[derive(Clone, Copy, Debug)]
+pub struct PortPose {
+    pub origin: Vec3,
+    pub rotation: Quat,
+}
