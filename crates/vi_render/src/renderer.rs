@@ -381,7 +381,7 @@ struct FrameUniforms {
     /// Fog start, extinction per voxel, outer radius, scale height (world voxels).
     fog: [f32; 4],
     fog_color: [f32; 4],
-    /// x = first-person helmet visibility; remaining lanes reserved.
+    /// x = first-person helmet visibility, y = radius beyond which no region holds explicit voxels.
     helmet: [f32; 4],
 }
 
@@ -1501,7 +1501,7 @@ impl VoxelRenderer {
             objects: Vec::new(),
             models: None,
             scene_shadows,
-            model_shadows: true,
+            model_shadows: false,
             vortices: None,
             vortex_inputs: Vec::new(),
             vortex_settings: Default::default(),
@@ -2662,7 +2662,7 @@ impl VoxelRenderer {
                 (self.radius * 0.03).clamp(24.0, 128.0),
             ],
             fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], 0.0],
-            helmet: [scene.helmet_visible as u8 as f32, 0.0, 0.0, 0.0],
+            helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), 0.0, 0.0],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         note_upload(std::mem::size_of_val(&uniforms));

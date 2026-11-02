@@ -59,7 +59,7 @@ fn ray_cost_color(hit: Hit) -> vec3f {
 }
 
 fn world_hit(pos: vec2f) -> Hit {
-    return trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true);
+    return trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true, true);
 }
 
 fn shade_world(pos: vec2f) -> WorldShade {
@@ -314,7 +314,7 @@ fn raster_hit(pos: vec2f) -> Hit {
 fn fs_world_hybrid(in: FullscreenOut) -> WorldOut {
     var hit = raster_hit(in.pos.xy);
     if (!hit.hit) {
-        hit = trace(frame.cam_pos.xyz, pixel_ray(in.pos.xy), 1e6, MAX_STEPS, 0.0, true);
+        hit = trace(frame.cam_pos.xyz, pixel_ray(in.pos.xy), 1e6, MAX_STEPS, 0.0, true, true);
     }
     let shade = shade_hit(in.pos.xy, hit);
     if (!shade.hit) {

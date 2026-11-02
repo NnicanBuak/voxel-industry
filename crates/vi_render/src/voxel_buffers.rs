@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use glam::IVec3;
+use glam::{IVec3, Vec3};
 use vi_core::{MaterialId, AIR};
 use vi_world::chunk::brick_index;
 use vi_world::{voxel_index, Brick, Chunk, World, BRICKS_PER_CHUNK, BRICK_VOLUME, CHUNK_SIZE};
@@ -10,6 +10,8 @@ use vi_world::{voxel_index, Brick, Chunk, World, BRICKS_PER_CHUNK, BRICK_VOLUME,
 pub const UNIFORM_FLAG: u32 = 0x8000_0000;
 pub const PROCEDURAL_FLAG: u32 = 0x4000_0000;
 pub const COARSE_FLAG: u32 = 0x2000_0000;
+/// Radial bucket width of the explicit-region histogram, voxels.
+const SHELL_VOXELS: f32 = 32.0;
 const TABLE_STRIDE: u64 = (BRICKS_PER_CHUNK * 4) as u64;
 const BRICK_STRIDE: u64 = BRICK_VOLUME as u64;
 
@@ -141,6 +143,9 @@ pub struct GpuWorld {
     /// Destination cells of voxels drawn as moving cubes. The GPU copy holds air there, so rays
     /// never see a grain twice and the shaders need no per-step lookup.
     hidden: HiddenCells,
+    /// Regions that may hold explicit solids (anything but procedural or uniform air), counted per
+    /// shell of [`SHELL_VOXELS`] around the moon centre; see [`Self::explicit_radius`].
+    explicit_shells: Vec<u32>,
     grid_writes: Vec<Range<usize>>,
     table_writes: Vec<Range<usize>>,
     brick_writes: Vec<BrickUpload>,
@@ -227,6 +232,7 @@ impl GpuWorld {
             pending: world.resident_chunks().map(|(i, _)| (i, u64::MAX)).collect(),
             grid_writes: Vec::new(), table_writes: Vec::new(), brick_writes: Vec::new(), first_upload: true,
             hidden: HiddenCells::new(),
+            explicit_shells: Vec::new(),
             table_alloc: SlotAlloc { next: 0, capacity: 1024, free: Vec::new() },
             brick_alloc: SlotAlloc { next: 0, capacity: 16_384, free: Vec::new() },
             max_buffer_bytes,
@@ -241,6 +247,22 @@ impl GpuWorld {
     }
 
     pub fn dims(&self) -> u32 { self.dims }
+
+    /// Distance from the moon centre, voxels, beyond which no region holds explicit voxels. Rays
+    /// past it (plus the cache's reach) see only the procedural surface, so they may skip the
+    /// density cache. Zero when every region is procedural or air.
+    pub fn explicit_radius(&self) -> f32 {
+        self.explicit_shells.iter().rposition(|&count| count > 0).map_or(0.0, |shell| (shell + 1) as f32 * SHELL_VOXELS)
+    }
+
+    /// Shell of the farthest corner of a region, for [`Self::explicit_radius`].
+    fn shell_of(&self, index: usize, center: Vec3) -> usize {
+        let n = self.dims as usize;
+        let c = IVec3::new((index % n) as i32, (index / n % n) as i32, (index / (n * n)) as i32);
+        let middle = c.as_vec3() * 32.0 + Vec3::splat(16.0);
+        // A region's corner lies at most 16 * sqrt(3) voxels from its middle.
+        ((middle.distance(center) + 28.0) / SHELL_VOXELS) as usize
+    }
 
     /// Replaces the hidden cells. Chunks gaining or losing one are queued for the next
     /// [`Self::sync`], so a grain that landed reappears in the same upload as the new flights.
@@ -446,6 +468,14 @@ impl GpuWorld {
         };
         let address = self.grid_address(device, queue, index);
         if self.grid[address] != entry {
+            let holds = |e: u32| e != PROCEDURAL_FLAG && (e & UNIFORM_FLAG == 0 || e & 0xFF != AIR as u32);
+            let (was, is) = (holds(self.grid[address]), holds(entry));
+            if was || is {
+                let shell = self.shell_of(index, world.center());
+                if self.explicit_shells.len() <= shell { self.explicit_shells.resize(shell + 1, 0); }
+                if was { self.explicit_shells[shell] -= 1; }
+                if is { self.explicit_shells[shell] += 1; }
+            }
             self.grid[address] = entry;
             self.grid_writes.push(address..address + 1);
         }
