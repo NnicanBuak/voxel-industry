@@ -4519,6 +4519,38 @@ mod tests {
         renderer.render_scale = 1.0;
         scene.helmet_visible = false;
         assert_eq!(clear, draw(&mut renderer, &scene), "helmet left a trace after being hidden");
+
+        // Compare against the same lit sky without glass: the sun's own glare must
+        // not count as a visor reflection. Moving the light must move the glint.
+        let mut peaks = Vec::new();
+        for x in [-0.45, 0.45, 0.0] {
+            scene.sun_dir = Vec3::new(x, 0.25, 1.0).normalize();
+            scene.sun_visibility = 1.0;
+            scene.helmet_visible = false;
+            let background = draw(&mut renderer, &scene);
+            scene.helmet_visible = true;
+            let lit = draw(&mut renderer, &scene);
+            let mut peak = (0i32, 0usize);
+            let mut bright_pixels = 0;
+            for y in 30..150 {
+                for x in 20..300 {
+                    let i = (y * 320 + x) * 4;
+                    let gain = lit[i] as i32 - background[i] as i32;
+                    if gain > 25 { bright_pixels += 1; }
+                    if gain > peak.0 { peak = (gain, x); }
+                }
+            }
+            assert!(peak.0 > 30, "sunlight produces no visible visor glint: {peak:?}");
+            assert!(bright_pixels < 320 * 180 / 20,
+                "visor reflection washes out the view: {bright_pixels} bright pixels");
+            peaks.push(peak.1);
+            if let Ok(dir) = std::env::var("VI_HELMET_CAPTURE") {
+                std::fs::create_dir_all(&dir).unwrap();
+                image::save_buffer(std::path::Path::new(&dir).join(format!("visor-{}.png", peaks.len())),
+                    &lit, 320, 180, image::ColorType::Rgba8).unwrap();
+            }
+        }
+        assert!(peaks[0].abs_diff(peaks[1]) > 40, "visor glint did not follow the light: {peaks:?}");
     }
 
     /// Exact frames of every deterministic mode for shader refactors: run once with
