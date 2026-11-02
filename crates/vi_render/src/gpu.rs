@@ -68,7 +68,7 @@ impl GraphicsBackend {
             Self::Vulkan => wgpu::Backends::VULKAN,
             Self::Metal => wgpu::Backends::METAL,
         };
-        let mut descriptor = wgpu::InstanceDescriptor {
+        let descriptor = wgpu::InstanceDescriptor {
             backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         };
@@ -84,12 +84,24 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub pipeline_cache: Option<std::sync::Arc<crate::ShaderCache>>,
+    /// The device was created with ray query and acceleration structures; see [`Gpu::with_ray_tracing`].
+    pub ray_tracing: bool,
 }
 
 impl Gpu {
     /// Picks a high-performance adapter. Requests the adapter's own limits because the
     /// brick pool needs storage bindings far above the WebGPU defaults (128 MiB).
     pub async fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self> {
+        Self::create(instance, surface, false).await
+    }
+
+    /// Like [`Gpu::new`], and also enables ray query when the adapter offers it (`ray_tracing` tells
+    /// whether it did). The feature is experimental in wgpu and stays off for the regular device.
+    pub async fn with_ray_tracing(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self> {
+        Self::create(instance, surface, true).await
+    }
+
+    async fn create(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, want_ray_tracing: bool) -> Result<Self> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -108,12 +120,26 @@ impl Gpu {
 
         // Per-pass GPU timers when the hardware has them; rendering works without.
         let optional = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_CACHE;
+        let mut required_features = adapter.features() & optional;
+        let ray_tracing = want_ray_tracing && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        if want_ray_tracing && !ray_tracing {
+            log::warn!("ray query is not available on {}", info.name);
+        }
+        if ray_tracing {
+            required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("vi device"),
-                required_features: adapter.features() & optional,
+                required_features,
                 required_limits: adapter.limits(),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                // SAFETY: the experimental ray query feature is only requested for the RT renderer,
+                // which validates acceleration structures with a startup self-test.
+                experimental_features: if ray_tracing {
+                    unsafe { wgpu::ExperimentalFeatures::enabled() }
+                } else {
+                    wgpu::ExperimentalFeatures::disabled()
+                },
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
             })
@@ -129,7 +155,7 @@ impl Gpu {
         });
 
         let pipeline_cache = crate::ShaderCache::load(&device, &info);
-        Ok(Self { instance, adapter, device, queue, pipeline_cache })
+        Ok(Self { instance, adapter, device, queue, pipeline_cache, ray_tracing })
     }
 
     /// Instance with the platform's preferred backends.

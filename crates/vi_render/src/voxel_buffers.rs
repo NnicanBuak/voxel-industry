@@ -150,6 +150,9 @@ pub struct GpuWorld {
     table_writes: Vec<Range<usize>>,
     brick_writes: Vec<BrickUpload>,
     first_upload: bool,
+    /// Occupancy of every updated region for the ray tracing mirror, while tracking is enabled.
+    rt_track: bool,
+    rt_changes: Vec<(usize, Vec<crate::rt::Prim>)>,
     pub grid_buf: wgpu::Buffer,
     pub table_buf: wgpu::Buffer,
     pub brick_buf: wgpu::Buffer,
@@ -231,6 +234,7 @@ impl GpuWorld {
             dims, grid_used: root_count, free_pages: Vec::new(), chunk_slot: std::collections::HashMap::new(),
             pending: world.resident_chunks().map(|(i, _)| (i, u64::MAX)).collect(),
             grid_writes: Vec::new(), table_writes: Vec::new(), brick_writes: Vec::new(), first_upload: true,
+            rt_track: false, rt_changes: Vec::new(),
             hidden: HiddenCells::new(),
             explicit_shells: Vec::new(),
             table_alloc: SlotAlloc { next: 0, capacity: 1024, free: Vec::new() },
@@ -247,6 +251,21 @@ impl GpuWorld {
     }
 
     pub fn dims(&self) -> u32 { self.dims }
+
+    /// Starts collecting per-region occupancy for [`crate::rt::RtScene`]. Regions already resident
+    /// are queued at once; later updates arrive with the regular [`Self::sync`].
+    pub fn enable_rt_tracking(&mut self, world: &World) {
+        if std::mem::replace(&mut self.rt_track, true) { return; }
+        for (index, chunk) in world.resident_chunks() {
+            let hidden = self.hidden.get(&index).map_or(&[][..], Vec::as_slice);
+            self.rt_changes.push((index, crate::rt::region_prims(chunk, hidden)));
+        }
+    }
+
+    /// Occupancy changes since the last call, oldest first; a later entry for a region replaces an earlier one.
+    pub fn take_rt_changes(&mut self) -> Vec<(usize, Vec<crate::rt::Prim>)> {
+        std::mem::take(&mut self.rt_changes)
+    }
 
     /// Distance from the moon centre, voxels, beyond which no region holds explicit voxels. Rays
     /// past it (plus the cache's reach) see only the procedural surface, so they may skip the
@@ -416,6 +435,7 @@ impl GpuWorld {
             }
             chunk => chunk,
         };
+        if self.rt_track { self.rt_changes.push((index, crate::rt::region_prims(chunk, &hidden))); }
         let entry = match chunk {
             Chunk::Uniform(m) => { self.release_chunk(index); UNIFORM_FLAG | *m as u32 }
             Chunk::Procedural => { self.release_chunk(index); PROCEDURAL_FLAG }

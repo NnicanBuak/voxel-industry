@@ -17,6 +17,7 @@ mod clipmaps;
 mod cached;
 pub use cached::CacheStats;
 mod renderer;
+pub mod rt;
 mod sample_budget;
 mod sample_lighting;
 mod shader_cache;

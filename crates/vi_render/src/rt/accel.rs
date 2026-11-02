@@ -1,0 +1,330 @@
+//! Acceleration structures over the occupancy of [`super::occupancy`].
+//!
+//! Every non-empty region owns a contiguous range of primitives in two shared buffers (AABBs for
+//! the BLAS build, occupancy masks for the shader) and one BLAS sized for that range. A single
+//! TLAS holds one instance per region; its custom data is the first primitive of the range, so a
+//! shader finds the chunk of a hit at `custom_data + primitive_index`.
+//!
+//! Edits are queued and applied in [`RtScene::build`] with a per-call region budget, so a burst of
+//! digging cannot stall a frame. The AABBs, masks and BLAS of a region change together, which keeps
+//! a region consistent for the whole time it is visible.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
+
+use super::occupancy::Prim;
+
+/// Bytes of one AABB primitive: two `vec3<f32>`.
+const AABB_STRIDE: u64 = 24;
+/// Bytes of one occupancy mask: 512 bits.
+const MASK_STRIDE: u64 = 64;
+/// Region sizes in primitives. A region owns the smallest range that fits it.
+const CLASSES: [u32; 4] = [8, 16, 32, 64];
+const INITIAL_POOL: u32 = 4096;
+const INITIAL_INSTANCES: u32 = 256;
+const IDENTITY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+fn class_of(count: u32) -> usize {
+    CLASSES.iter().position(|&c| count <= c).expect("a region holds at most 64 chunks")
+}
+
+/// Counters for the debug overlay and benchmarks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtStats {
+    /// Regions with a BLAS.
+    pub regions: u32,
+    /// Chunks (AABBs) in use.
+    pub prims: u32,
+    /// Chunk slots allocated in the shared buffers.
+    pub pool_prims: u32,
+    pub tlas_instances: u32,
+    /// Bytes of AABB and mask buffers (the acceleration structures themselves are not exposed by wgpu).
+    pub data_bytes: u64,
+    /// Regions still waiting for [`RtScene::build`].
+    pub queued: u32,
+}
+
+/// What one [`RtScene::build`] call did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtBuildStats {
+    pub regions: u32,
+    pub removed: u32,
+    pub blas_created: u32,
+    pub tlas_built: bool,
+    /// CPU time of the call, ms: allocation, buffer writes and command recording.
+    pub cpu_ms: f32,
+    pub queued_left: u32,
+}
+
+struct Region {
+    base: u32,
+    class: usize,
+    count: u32,
+    blas: wgpu::Blas,
+    instance: u32,
+}
+
+struct Pool {
+    next: u32,
+    capacity: u32,
+    free: [Vec<u32>; 4],
+}
+
+impl Pool {
+    fn alloc(&mut self, class: usize) -> u32 {
+        if let Some(base) = self.free[class].pop() {
+            return base;
+        }
+        let base = self.next;
+        self.next += CLASSES[class];
+        base
+    }
+
+    fn release(&mut self, base: u32, class: usize) {
+        self.free[class].push(base);
+    }
+}
+
+pub struct RtScene {
+    dims: u32,
+    aabbs: wgpu::Buffer,
+    masks: wgpu::Buffer,
+    pool: Pool,
+    regions: HashMap<usize, Region>,
+    pending: HashMap<usize, Vec<Prim>>,
+    queue: VecDeque<usize>,
+    tlas: wgpu::Tlas,
+    tlas_capacity: u32,
+    next_instance: u32,
+    free_instances: Vec<u32>,
+    tlas_dirty: bool,
+    /// Bumped when a buffer or the TLAS is reallocated so bind groups get rebuilt.
+    pub generation: u64,
+}
+
+fn new_tlas(device: &wgpu::Device, capacity: u32) -> wgpu::Tlas {
+    device.create_tlas(&wgpu::CreateTlasDescriptor {
+        label: Some("rt tlas"),
+        max_instances: capacity,
+        flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+        update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+    })
+}
+
+fn new_blas(device: &wgpu::Device, class: usize) -> wgpu::Blas {
+    device.create_blas(
+        &wgpu::CreateBlasDescriptor {
+            label: Some("rt region blas"),
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        },
+        wgpu::BlasGeometrySizeDescriptors::AABBs { descriptors: vec![size_descriptor(CLASSES[class])] },
+    )
+}
+
+fn size_descriptor(primitive_count: u32) -> wgpu::BlasAABBGeometrySizeDescriptor {
+    wgpu::BlasAABBGeometrySizeDescriptor { primitive_count, flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE }
+}
+
+fn pool_buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+}
+
+const AABB_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::BLAS_INPUT
+    .union(wgpu::BufferUsages::STORAGE)
+    .union(wgpu::BufferUsages::COPY_DST)
+    .union(wgpu::BufferUsages::COPY_SRC);
+const MASK_USAGE: wgpu::BufferUsages =
+    wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST).union(wgpu::BufferUsages::COPY_SRC);
+
+impl RtScene {
+    /// `dims` is the world size in regions per axis. The device must have been created with
+    /// `EXPERIMENTAL_RAY_QUERY` (see `Gpu::with_ray_tracing`).
+    pub fn new(device: &wgpu::Device, dims: u32) -> Self {
+        Self {
+            dims,
+            aabbs: pool_buffer(device, "rt aabbs", INITIAL_POOL as u64 * AABB_STRIDE, AABB_USAGE),
+            masks: pool_buffer(device, "rt masks", INITIAL_POOL as u64 * MASK_STRIDE, MASK_USAGE),
+            pool: Pool { next: 0, capacity: INITIAL_POOL, free: Default::default() },
+            regions: HashMap::new(),
+            pending: HashMap::new(),
+            queue: VecDeque::new(),
+            tlas: new_tlas(device, INITIAL_INSTANCES),
+            tlas_capacity: INITIAL_INSTANCES,
+            next_instance: 0,
+            free_instances: Vec::new(),
+            tlas_dirty: false,
+            generation: 0,
+        }
+    }
+
+    /// AABBs of all chunks, `vec3<f32>` min and max per primitive (24 bytes), in voxel coordinates.
+    pub fn aabb_buffer(&self) -> &wgpu::Buffer {
+        &self.aabbs
+    }
+
+    /// 16 words per primitive; bit `x + 8y + 64z` of the chunk.
+    pub fn mask_buffer(&self) -> &wgpu::Buffer {
+        &self.masks
+    }
+
+    /// The top-level structure. Valid for tracing after the first [`Self::build`] with a region in it.
+    pub fn tlas(&self) -> &wgpu::Tlas {
+        &self.tlas
+    }
+
+    pub fn stats(&self) -> RtStats {
+        RtStats {
+            regions: self.regions.len() as u32,
+            prims: self.regions.values().map(|r| r.count).sum(),
+            pool_prims: self.pool.next,
+            tlas_instances: self.regions.len() as u32,
+            data_bytes: self.aabbs.size() + self.masks.size(),
+            queued: self.queue.len() as u32,
+        }
+    }
+
+    /// Queues region occupancy from `GpuWorld::take_rt_changes`. A newer entry replaces an older one.
+    pub fn queue_changes(&mut self, changes: Vec<(usize, Vec<Prim>)>) {
+        for (index, prims) in changes {
+            if self.pending.insert(index, prims).is_none() {
+                self.queue.push_back(index);
+            }
+        }
+    }
+
+    /// Applies up to `max_regions` queued regions and rebuilds what changed.
+    pub fn build(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, max_regions: usize) -> RtBuildStats {
+        let started = Instant::now();
+        let mut stats = RtBuildStats::default();
+        let mut built = Vec::new();
+        while stats.regions as usize + stats.removed as usize + built.len() < max_regions {
+            let Some(index) = self.queue.pop_front() else { break };
+            let prims = self.pending.remove(&index).expect("queued region has data");
+            if prims.is_empty() {
+                stats.removed += self.remove(index) as u32;
+                continue;
+            }
+            stats.blas_created += self.place(device, queue, index, &prims) as u32;
+            built.push(index);
+        }
+        stats.regions = built.len() as u32;
+        if !built.is_empty() || self.tlas_dirty {
+            let sizes: Vec<_> = built.iter().map(|i| size_descriptor(self.regions[i].count)).collect();
+            let entries: Vec<_> = built
+                .iter()
+                .zip(&sizes)
+                .map(|(i, size)| {
+                    let region = &self.regions[i];
+                    wgpu::BlasBuildEntry {
+                        blas: &region.blas,
+                        geometry: wgpu::BlasGeometries::AabbGeometries(vec![wgpu::BlasAabbGeometry {
+                            size,
+                            stride: AABB_STRIDE,
+                            aabb_buffer: &self.aabbs,
+                            primitive_offset: (region.base as u64 * AABB_STRIDE) as u32,
+                        }]),
+                    }
+                })
+                .collect();
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rt build") });
+            let live = !self.regions.is_empty();
+            encoder.build_acceleration_structures(entries.iter(), live.then_some(&self.tlas));
+            queue.submit([encoder.finish()]);
+            stats.tlas_built = live;
+            self.tlas_dirty = false;
+        }
+        stats.queued_left = self.queue.len() as u32;
+        stats.cpu_ms = started.elapsed().as_secs_f32() * 1e3;
+        stats
+    }
+
+    fn remove(&mut self, index: usize) -> bool {
+        let Some(region) = self.regions.remove(&index) else { return false };
+        self.pool.release(region.base, region.class);
+        self.tlas[region.instance as usize] = None;
+        self.free_instances.push(region.instance);
+        self.tlas_dirty = true;
+        true
+    }
+
+    /// Writes AABBs and masks of a region, creating or resizing its BLAS. Returns whether a BLAS was created.
+    fn place(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize, prims: &[Prim]) -> bool {
+        let class = class_of(prims.len() as u32);
+        let old = self.regions.get(&index).map(|r| (r.base, r.class));
+        let resized = old.is_none_or(|(_, c)| c != class);
+        let base = if resized {
+            self.ensure_pool(device, queue, class);
+            self.pool.alloc(class)
+        } else {
+            old.unwrap().0
+        };
+        let n = self.dims as usize;
+        let origin = [index % n, index / n % n, index / (n * n)].map(|c| (c * 32) as f32);
+        let mut aabbs = Vec::<f32>::with_capacity(prims.len() * 6);
+        let mut masks = Vec::<u32>::with_capacity(prims.len() * 16);
+        for p in prims {
+            aabbs.extend((0..3).map(|k| origin[k] + p.min[k] as f32));
+            aabbs.extend((0..3).map(|k| origin[k] + p.max[k] as f32));
+            masks.extend_from_slice(&p.mask);
+        }
+        queue.write_buffer(&self.aabbs, base as u64 * AABB_STRIDE, bytemuck::cast_slice(&aabbs));
+        queue.write_buffer(&self.masks, base as u64 * MASK_STRIDE, bytemuck::cast_slice(&masks));
+
+        let instance = match self.regions.get(&index) {
+            Some(region) => region.instance,
+            None => self.take_instance(device),
+        };
+        let region = self.regions.remove(&index);
+        let blas = match region {
+            Some(r) if !resized => r.blas,
+            other => {
+                if let Some(r) = other {
+                    self.pool.release(r.base, r.class);
+                }
+                new_blas(device, class)
+            }
+        };
+        self.tlas[instance as usize] = Some(wgpu::TlasInstance::new(&blas, IDENTITY, base, 0xFF));
+        self.regions.insert(index, Region { base, class, count: prims.len() as u32, blas, instance });
+        self.tlas_dirty = true;
+        resized
+    }
+
+    fn take_instance(&mut self, device: &wgpu::Device) -> u32 {
+        if let Some(slot) = self.free_instances.pop() {
+            return slot;
+        }
+        if self.next_instance == self.tlas_capacity {
+            let capacity = self.tlas_capacity * 2;
+            let mut tlas = new_tlas(device, capacity);
+            for region in self.regions.values() {
+                tlas[region.instance as usize] =
+                    Some(wgpu::TlasInstance::new(&region.blas, IDENTITY, region.base, 0xFF));
+            }
+            self.tlas = tlas;
+            self.tlas_capacity = capacity;
+            self.generation += 1;
+        }
+        self.next_instance += 1;
+        self.next_instance - 1
+    }
+
+    /// Grows the shared buffers so an allocation of `class` fits.
+    fn ensure_pool(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, class: usize) {
+        if self.pool.free[class].is_empty() && self.pool.next + CLASSES[class] > self.pool.capacity {
+            let capacity = (self.pool.capacity * 3 / 2).max(self.pool.next + CLASSES[class]);
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rt grow") });
+            let aabbs = pool_buffer(device, "rt aabbs", capacity as u64 * AABB_STRIDE, AABB_USAGE);
+            let masks = pool_buffer(device, "rt masks", capacity as u64 * MASK_STRIDE, MASK_USAGE);
+            encoder.copy_buffer_to_buffer(&self.aabbs, 0, &aabbs, 0, self.aabbs.size());
+            encoder.copy_buffer_to_buffer(&self.masks, 0, &masks, 0, self.masks.size());
+            queue.submit([encoder.finish()]);
+            log::info!("rt primitive pool grew to {capacity} chunks");
+            self.aabbs = aabbs;
+            self.masks = masks;
+            self.pool.capacity = capacity;
+            self.generation += 1;
+        }
+    }
+}
