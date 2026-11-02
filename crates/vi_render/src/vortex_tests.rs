@@ -166,6 +166,7 @@ fn gpu_depth_hides_only_occluded_ribbons_and_preserves_side_and_front_flow() {
         ),
     });
     let blocker = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        multiview_mask: None,
         label: Some("opaque center blocker"),
         layout: None,
         vertex: wgpu::VertexState {
@@ -187,13 +188,12 @@ fn gpu_depth_hides_only_occluded_ribbons_and_preserves_side_and_front_flow() {
         primitive: Default::default(),
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::Always,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Always),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        multiview: None,
         cache: None,
     });
     let mut render = |surface_depth: f32, ribbons: bool, size: (u32, u32), time: f32| -> Vec<u8> {
@@ -217,8 +217,9 @@ fn gpu_depth_hides_only_occluded_ribbons_and_preserves_side_and_front_flow() {
         {
             // Clear represents a broad opaque cube face at the chosen depth.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                multiview_mask: None,
                 label: Some("opaque fixture"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                     view: &target,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -245,8 +246,9 @@ fn gpu_depth_hides_only_occluded_ribbons_and_preserves_side_and_front_flow() {
         }
         if ribbons {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                multiview_mask: None,
                 label: Some("vortex fixture"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                     view: &target,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -289,9 +291,9 @@ fn gpu_depth_hides_only_occluded_ribbons_and_preserves_side_and_front_flow() {
             .map_async(wgpu::MapMode::Read, move |result| {
                 tx.send(result).unwrap();
             });
-        device.poll(wgpu::PollType::Wait).unwrap();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         rx.recv().unwrap().unwrap();
-        let bytes = readback.slice(..).get_mapped_range().to_vec();
+        let bytes = readback.slice(..).get_mapped_range().unwrap().to_vec();
         readback.unmap();
         bytes
     };

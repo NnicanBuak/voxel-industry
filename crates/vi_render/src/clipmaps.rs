@@ -210,8 +210,8 @@ impl Clipmaps {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("clipmap generation"),
-            bind_group_layouts: &[layout, &update_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(layout), Some(&update_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("3D density clipmaps"),

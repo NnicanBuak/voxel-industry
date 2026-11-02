@@ -358,7 +358,7 @@ mod tests {
                 pass.dispatch_workgroups(256, 1, 1);
             }
             gpu.queue.submit([encoder.finish()]);
-            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             if let Some(sample) = monitor.poll() {
                 latest = Some(sample);
             }

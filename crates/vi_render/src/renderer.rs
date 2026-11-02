@@ -26,8 +26,8 @@ const MAX_PARTICLES: usize = 131_072;
 fn depth_state(compare: wgpu::CompareFunction) -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {
         format: DEPTH_FORMAT,
-        depth_write_enabled: true,
-        depth_compare: compare,
+        depth_write_enabled: Some(true),
+        depth_compare: Some(compare),
         stencil: wgpu::StencilState::default(),
         bias: wgpu::DepthBiasState::default(),
     }
@@ -63,20 +63,21 @@ fn make_object_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layo
         targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState::ALPHA_BLENDING);
     }
     let mut depth = depth_state(if fragment == "fs_marker_occluded" { wgpu::CompareFunction::Less } else { wgpu::CompareFunction::GreaterEqual });
-    depth.depth_write_enabled = !wireframe && !marker;
+    depth.depth_write_enabled = Some(!wireframe && !marker);
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        multiview_mask: None,
         label: Some(fragment), layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader, entry_point: Some(vertex),
-            buffers: &[wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<ObjectInstance>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance, attributes: &attributes }],
+            buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<ObjectInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance, attributes: &attributes })],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState { module: shader, entry_point: Some(fragment),
             targets: &targets, compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() } }),
         primitive: wgpu::PrimitiveState { cull_mode, ..Default::default() },
         depth_stencil: Some(depth),
-        multisample: Default::default(), multiview: None, cache,
+        multisample: Default::default(), cache,
     })
 }
 
@@ -91,8 +92,9 @@ fn make_particle_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, la
         targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState::ALPHA_BLENDING);
     }
     let mut depth = depth_state(wgpu::CompareFunction::GreaterEqual);
-    depth.depth_write_enabled = !wireframe;
+    depth.depth_write_enabled = Some(!wireframe);
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        multiview_mask: None,
         label: Some(fragment), layout: Some(layout),
         vertex: wgpu::VertexState { module: shader, entry_point: Some(if samples { "vs_particle_samples" } else { "vs_particle" }), buffers: &[],
             compilation_options: Default::default() },
@@ -100,7 +102,7 @@ fn make_particle_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, la
             targets: &targets, compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() } }),
         primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
         depth_stencil: Some(depth),
-        multisample: Default::default(), multiview: None, cache,
+        multisample: Default::default(), cache,
     })
 }
 
@@ -708,7 +710,7 @@ impl GpuTimer {
             match slot.state.load(Acquire) {
                 SLOT_READY => {
                     {
-                        let data = slot.buffer.slice(..).get_mapped_range();
+                        let data = slot.buffer.slice(..).get_mapped_range().unwrap();
                         let ticks: &[u64] = bytemuck::cast_slice(&data);
                         self.latest.set(Some(PassTimes::from_ticks(ticks, self.period)));
                     }
@@ -1229,21 +1231,21 @@ impl VoxelRenderer {
 
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
         let lighting_layouts = LightLayouts::new(device, &layout);
         let composite_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("composite pipeline layout"),
-                bind_group_layouts: &[&layout, &composite_layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&layout), Some(&composite_layout)],
+                immediate_size: 0,
             });
         let depth_state = |compare| {
             Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
-                depth_write_enabled: true,
-                depth_compare: compare,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(compare),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             })
@@ -1255,6 +1257,7 @@ impl VoxelRenderer {
         })];
 
         let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            multiview_mask: None,
             label: Some("sky background"),
             layout: Some(&scene_layout),
             vertex: wgpu::VertexState {
@@ -1272,12 +1275,12 @@ impl VoxelRenderer {
             primitive: Default::default(),
             depth_stencil: depth_state(wgpu::CompareFunction::Always),
             multisample: Default::default(),
-            multiview: None,
             cache: cache_ref,
         });
 
         let world_pipeline_started = std::time::Instant::now();
         let world_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            multiview_mask: None,
             label: Some("world pass"),
             layout: Some(&scene_layout),
             vertex: wgpu::VertexState {
@@ -1295,7 +1298,6 @@ impl VoxelRenderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: depth_state(wgpu::CompareFunction::Always),
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
             cache: cache_ref,
         });
         log::info!(
@@ -1305,8 +1307,8 @@ impl VoxelRenderer {
 
         let fill_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("progressive fill layout"),
-            bind_group_layouts: &[&layout, &fill_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout), Some(&fill_layout)],
+            immediate_size: 0,
         });
 
         let smoke_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1324,8 +1326,8 @@ impl VoxelRenderer {
         });
         let smoke_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("smoke layout"),
-            bind_group_layouts: &[&layout, &smoke_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout), Some(&smoke_layout)],
+            immediate_size: 0,
         });
 
         let object_inside_pipeline = make_object_pipeline(device, &object_shader, &scene_layout,
@@ -1361,6 +1363,7 @@ impl VoxelRenderer {
         };
 
         let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            multiview_mask: None,
             label: Some("composite pass"),
             layout: Some(&composite_pipeline_layout),
             vertex: wgpu::VertexState {
@@ -1382,7 +1385,6 @@ impl VoxelRenderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
             cache: cache_ref,
         });
         let history_seed_shader = module("full-resolution history seed", include_str!("shaders/history_seed.wgsl"));
@@ -1567,6 +1569,7 @@ impl VoxelRenderer {
             ("EVALUATE_SHADOWS", if fragment_entry == "fs_world_geometry" { 0.0 } else { 1.0 }),
         ];
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            multiview_mask: None,
             label: Some(label),
             layout: Some(layout),
             vertex: wgpu::VertexState {
@@ -1590,7 +1593,6 @@ impl VoxelRenderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
             cache,
         })
     }
@@ -1826,6 +1828,7 @@ impl VoxelRenderer {
                         },
                     };
                     pipelines.smoke = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        multiview_mask: None,
                         label: Some("smoke"), layout: Some(&smoke_layout),
                         vertex: wgpu::VertexState { module: &particle_shader, entry_point: Some("vs_smoke"), buffers: &[],
                             compilation_options: Default::default() },
@@ -1833,7 +1836,7 @@ impl VoxelRenderer {
                             targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
                             compilation_options: Default::default() }),
                         primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Front), ..Default::default() },
-                        depth_stencil: None, multisample: Default::default(), multiview: None, cache: cache_ref,
+                        depth_stencil: None, multisample: Default::default(), cache: cache_ref,
                     }));
                 }
                 if split_world {
@@ -2169,7 +2172,7 @@ impl VoxelRenderer {
         let mut visible = Vec::new();
         if let Some(result) = self.feedback_map.as_ref().and_then(|rx| rx.try_recv().ok()) {
             if result.is_ok() {
-                let data = self.feedback_readback.slice(..).get_mapped_range();
+                let data = self.feedback_readback.slice(..).get_mapped_range().unwrap();
                 visible = bytemuck::cast_slice::<u8, u32>(&data)
                     .iter()
                     .filter_map(|&v| v.checked_sub(1))
@@ -2663,11 +2666,12 @@ impl VoxelRenderer {
                         }
                     }
                 }
-                let color = |view| Some(wgpu::RenderPassColorAttachment {
+                let color = |view| Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                     view, resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 });
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    multiview_mask: None,
                     label: Some("seed full-resolution history"),
                     color_attachments: &[color(&targets.history_color), color(&targets.history_aux)],
                     depth_stencil_attachment: None, timestamp_writes: timer.and_then(|t| t.writes(10)), occlusion_query_set: None,
@@ -2682,7 +2686,7 @@ impl VoxelRenderer {
             let weight = 1.0 / (phase.min(SAMPLE_WINDOW) + 1) as f64;
             let load = wgpu::LoadOp::Load;
             let attachment = |view| {
-                Some(wgpu::RenderPassColorAttachment {
+                Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                     view,
                     resolve_target: None,
                     ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
@@ -2690,11 +2694,12 @@ impl VoxelRenderer {
             };
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    multiview_mask: None,
                     label: Some("world (budgeted sample trace)"),
                     color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment { view: &targets.sample_color, resolve_target: None,
+                        Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: &targets.sample_color, resolve_target: None,
                             ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
-                        Some(wgpu::RenderPassColorAttachment { view: &targets.sample_aux, resolve_target: None,
+                        Some(wgpu::RenderPassColorAttachment { depth_slice: None, view: &targets.sample_aux, resolve_target: None,
                             ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
                     ],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -2715,11 +2720,12 @@ impl VoxelRenderer {
                 }
             }
             {
-                let sample_attachment = |view| Some(wgpu::RenderPassColorAttachment {
+                let sample_attachment = |view| Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                     view, resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 });
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    multiview_mask: None,
                     label: Some("scene geometry (budgeted samples)"),
                     color_attachments: &[sample_attachment(&targets.sample_color), sample_attachment(&targets.sample_aux)],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -2755,6 +2761,7 @@ impl VoxelRenderer {
             }
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    multiview_mask: None,
                     label: Some("world (sample accumulation merge)"),
                     color_attachments: &[attachment(&targets.history_color), attachment(&targets.history_aux)],
                     depth_stencil_attachment: None,
@@ -2776,7 +2783,7 @@ impl VoxelRenderer {
             pass.draw(0..3, 0..1);
         } else if self.world_visible && block > 1 {
             let history = |view, load| {
-                Some(wgpu::RenderPassColorAttachment {
+                Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                     view,
                     resolve_target: None,
                     ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
@@ -2785,6 +2792,7 @@ impl VoxelRenderer {
             let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    multiview_mask: None,
                     label: Some("world (progressive trace)"),
                     color_attachments: &[
                         history(&targets.sample_color, clear),
@@ -2804,6 +2812,7 @@ impl VoxelRenderer {
             {
                 // Untraced pixels keep their earlier samples, so the history is loaded.
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    multiview_mask: None,
                     label: Some("world (progressive merge)"),
                     color_attachments: &[
                         history(&targets.history_color, wgpu::LoadOp::Load),
@@ -2895,8 +2904,9 @@ impl VoxelRenderer {
         if self.world_visible && !self.ray_cost && self.dust && !self.dust_puffs.is_empty() {
             if let Some(pipeline) = &self.smoke_pipeline {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    multiview_mask: None,
                     label: Some("smoke"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                         view: &targets.hdr,
                         resolve_target: None,
                         ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
@@ -2916,8 +2926,9 @@ impl VoxelRenderer {
         if !self.ray_cost && !self.wireframe && !self.vortex_inputs.is_empty() {
             if let Some(vortices) = &self.vortices {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    multiview_mask: None,
                     label: Some("vacuum vortex"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                         view: &targets.hdr, resolve_target: None,
                         ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                     })],
@@ -2946,8 +2957,9 @@ impl VoxelRenderer {
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                multiview_mask: None,
                 label: Some("composite"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                     view,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -3054,12 +3066,13 @@ impl VoxelRenderer {
         let lighting = self.sample_lighting.as_ref().expect("lighting buffers created with the targets");
         let i = lighting.index;
         let surfaces = &lighting.geometry[i];
-        let cleared = |view| Some(wgpu::RenderPassColorAttachment {
+        let cleared = |view| Some(wgpu::RenderPassColorAttachment { depth_slice: None,
             view, resolve_target: None,
             ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
         });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                multiview_mask: None,
                 label: Some("samples surface buffers"),
                 color_attachments: &[cleared(&surfaces.base), cleared(&surfaces.normal), cleared(&surfaces.emission)],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -3092,6 +3105,7 @@ impl VoxelRenderer {
         }
         let fullscreen = |encoder: &mut wgpu::CommandEncoder, label, view, index, pipeline: &Option<wgpu::RenderPipeline>, groups: &[&wgpu::BindGroup]| {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                multiview_mask: None,
                 label: Some(label), color_attachments: &[cleared(view)], depth_stencil_attachment: None,
                 timestamp_writes: timer.and_then(|t| t.writes(index)), occlusion_query_set: None,
             });
@@ -3124,9 +3138,9 @@ impl VoxelRenderer {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        device.poll(wgpu::PollType::Wait).ok()?;
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
         rx.recv().ok()?.ok()?;
-        let ticks: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        let ticks: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
         t.readback.unmap();
         Some(PassTimes::from_ticks(&ticks, t.period))
     }
@@ -3189,8 +3203,9 @@ fn scene_pass<'e>(
         wgpu::LoadOp::Load
     };
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        multiview_mask: None,
         label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None,
             view: &targets.hdr,
             resolve_target: None,
             ops: wgpu::Operations {
@@ -3361,7 +3376,7 @@ fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) ->
     });
     buffer
         .slice(..)
-        .get_mapped_range_mut()
+        .get_mapped_range_mut().unwrap()
         .copy_from_slice(bytemuck::cast_slice(&data));
     buffer.unmap();
     buffer
@@ -3419,10 +3434,10 @@ mod tests {
             gpu.queue.submit([encoder.finish()]);
             let (tx, rx) = std::sync::mpsc::channel();
             timer.readback.slice(..).map_async(wgpu::MapMode::Read, move |result| { tx.send(result).unwrap(); });
-            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             rx.recv().unwrap().unwrap();
             {
-                let bytes = timer.readback.slice(..).get_mapped_range();
+                let bytes = timer.readback.slice(..).get_mapped_range().unwrap();
                 let ticks: &[u64] = bytemuck::cast_slice(&bytes);
                 for pass in 0..TIMED_PASSES {
                     let pair = &ticks[pass as usize * 2..pass as usize * 2 + 2];
@@ -3471,7 +3486,7 @@ mod tests {
         for _ in 0..6 {
             frame(&mut renderer, &mut world, false);
         }
-        gpu.device.poll(wgpu::PollType::Wait).unwrap();
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         assert_eq!(renderer.gpu_timings().measured, 0, "nothing is read back while profiling is off");
         let off = crate::read_texture_rgba8(&gpu, &texture).unwrap();
         for _ in 0..200 {
@@ -3481,7 +3496,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        gpu.device.poll(wgpu::PollType::Wait).unwrap();
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let timings = renderer.gpu_timings();
         assert!(timings.supported && timings.measured >= 8, "timings must arrive without PollType::Wait: {timings:?}");
         let latest = timings.latest.expect("a measurement");
@@ -3495,7 +3510,7 @@ mod tests {
             frame(&mut renderer, &mut world, false);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        gpu.device.poll(wgpu::PollType::Wait).unwrap();
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         frame(&mut renderer, &mut world, false);
         assert!(renderer.gpu_timings().measured <= measured + TIMER_RING as u32);
         let drained = renderer.gpu_timings().measured;
@@ -3540,7 +3555,7 @@ mod tests {
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (128, 128), &camera, &scene);
                 gpu.queue.submit([encoder.finish()]);
-                gpu.device.poll(wgpu::PollType::Wait).unwrap();
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             }
             crate::read_texture_rgba8(&gpu, &texture).unwrap()
         };
@@ -3592,7 +3607,7 @@ mod tests {
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (256, 256), &camera, &scene);
                 gpu.queue.submit([encoder.finish()]);
-                gpu.device.poll(wgpu::PollType::Wait).unwrap();
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             }
             crate::read_texture_rgba8(&gpu, &texture).unwrap()
         };
@@ -3695,7 +3710,7 @@ mod tests {
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (width, height), &camera, &scene);
                 gpu.queue.submit([encoder.finish()]);
-                gpu.device.poll(wgpu::PollType::Wait).unwrap();
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             }
             crate::read_texture_rgba8(&gpu, &texture).unwrap()
         };
@@ -3770,7 +3785,7 @@ mod tests {
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (width, height), &camera, scene);
                 gpu.queue.submit([encoder.finish()]);
-                gpu.device.poll(wgpu::PollType::Wait).unwrap();
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             }
             crate::read_texture_rgba8(&gpu, &texture).unwrap()
         };
@@ -3953,7 +3968,7 @@ mod tests {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (128, 128), camera, &scene);
             gpu.queue.submit([encoder.finish()]);
-            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         };
         for block in [2, 4] {
             renderer.progressive = block;
@@ -4046,7 +4061,7 @@ mod tests {
                 &scene,
             );
             gpu.queue.submit([encoder.finish()]);
-            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         };
         let read = |renderer: &VoxelRenderer| {
             let extent = renderer.clipmaps.texture.size();
@@ -4085,9 +4100,9 @@ mod tests {
                 .map_async(wgpu::MapMode::Read, move |result| {
                     tx.send(result).unwrap();
                 });
-            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             rx.recv().unwrap().unwrap();
-            let data = buffer.slice(..).get_mapped_range().to_vec();
+            let data = buffer.slice(..).get_mapped_range().unwrap().to_vec();
             buffer.unmap();
             data
         };
@@ -4382,7 +4397,7 @@ mod tests {
         });
         uniforms
             .slice(..)
-            .get_mapped_range_mut()
+            .get_mapped_range_mut().unwrap()
             .copy_from_slice(bytemuck::bytes_of(&frame));
         uniforms.unmap();
         let feedback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -4424,9 +4439,9 @@ mod tests {
         readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             tx.send(r).unwrap();
         });
-        gpu.device.poll(wgpu::PollType::Wait).unwrap();
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         rx.recv().unwrap().unwrap();
-        let data = readback.slice(..).get_mapped_range();
+        let data = readback.slice(..).get_mapped_range().unwrap();
         let found: std::collections::HashSet<u32> = bytemuck::cast_slice::<u8, u32>(&data)
             .iter()
             .copied()
@@ -4503,7 +4518,7 @@ mod tests {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (192, 192), camera, &scene);
             gpu.queue.submit([encoder.finish()]);
-            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             crate::read_texture_rgba8(&gpu, &texture).unwrap()
         };
         let diff = |a: &[u8], b: &[u8]| {
@@ -4601,7 +4616,7 @@ mod tests {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (320, 180), &camera, scene);
             gpu.queue.submit([encoder.finish()]);
-            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             crate::read_texture_rgba8(&gpu, &texture).unwrap()
         };
         let mut draw = draw;
@@ -4705,7 +4720,7 @@ mod tests {
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (width, height), &camera, &scene);
                 gpu.queue.submit([encoder.finish()]);
-                gpu.device.poll(wgpu::PollType::Wait).unwrap();
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             }
             crate::read_texture_rgba8(&gpu, &texture).unwrap()
         };
@@ -4811,7 +4826,7 @@ mod tests {
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (width, height), &camera, &scene);
                 gpu.queue.submit([encoder.finish()]);
-                gpu.device.poll(wgpu::PollType::Wait).unwrap();
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             }
             crate::read_texture_rgba8(&gpu, &texture).unwrap()
         };

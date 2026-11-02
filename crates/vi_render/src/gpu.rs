@@ -88,7 +88,7 @@ impl GraphicsBackend {
         };
         let mut descriptor = wgpu::InstanceDescriptor {
             backends,
-            ..wgpu::InstanceDescriptor::from_env_or_default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         };
         if dxc_beside_exe() {
             // WGPU_DX12_COMPILER still overrides this.
@@ -96,7 +96,7 @@ impl GraphicsBackend {
         }
         log::info!("graphics API request: {self:?}; validation flags: {:?}; DX12 compiler: {:?}",
             descriptor.flags, descriptor.backend_options.dx12.shader_compiler);
-        wgpu::Instance::new(&descriptor)
+        wgpu::Instance::new(descriptor)
     }
 }
 
@@ -118,6 +118,7 @@ impl Gpu {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
                 compatible_surface: surface,
+                apply_limit_buckets: false,
             })
             .await
             .context("no compatible GPU adapter")?;
@@ -135,6 +136,7 @@ impl Gpu {
                 label: Some("vi device"),
                 required_features: adapter.features() & optional,
                 required_limits: adapter.limits(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
             })
@@ -192,10 +194,10 @@ pub fn read_texture_rgba8(gpu: &Gpu, texture: &wgpu::Texture) -> Result<Vec<u8>>
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    gpu.device.poll(wgpu::PollType::Wait).context("device poll")?;
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).context("device poll")?;
     rx.recv().context("map callback dropped")?.context("buffer map failed")?;
 
-    let data = slice.get_mapped_range();
+    let data = slice.get_mapped_range().unwrap();
     let mut out = Vec::with_capacity((unpadded * height) as usize);
     for row in 0..height {
         let start = (row * padded) as usize;

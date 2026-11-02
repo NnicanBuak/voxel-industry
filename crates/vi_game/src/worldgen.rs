@@ -383,13 +383,13 @@ impl WorldGenPanel {
         let mut changed = false;
         egui::Window::new("World generator")
             .open(&mut open)
-            .default_pos([ctx.screen_rect().right() - 440.0, 60.0])
+            .default_pos([ctx.content_rect().right() - 440.0, 60.0])
             .default_width(420.0)
             .resizable(true)
             .show(ctx, |ui| {
                 self.preview_ui(ui);
                 ui.separator();
-                egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() - 480.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 480.0).show(ui, |ui| {
                     changed |= self.settings_ui(ui);
                 });
                 ui.separator();
@@ -722,7 +722,7 @@ mod tests {
         let ctx = egui::Context::default();
         let deadline = Instant::now() + Duration::from_secs(20);
         while panel.texture.is_none() && Instant::now() < deadline {
-            let _ = ctx.run(egui::RawInput::default(), |ctx| panel.draw(ctx));
+            ctx.run_ui(egui::RawInput::default(), |ui| panel.draw(ui.ctx())).drop_without_applying_deltas();
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(panel.texture.is_some(), "preview never arrived");

@@ -176,8 +176,8 @@ impl CachedRenderer {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cached voxel pipeline"),
-            bind_group_layouts: &[scene, &empty_layout, &layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(scene), Some(&empty_layout), Some(&layout)],
+            immediate_size: 0,
         });
         let source = format!(
             "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}\n{}",
@@ -287,7 +287,7 @@ impl CachedRenderer {
             }
             if let Some(Ok(result)) = slot.pending.as_ref().map(|r| r.try_recv()) {
                 if result.is_ok() {
-                    let data = slot.buffer.slice(..).get_mapped_range();
+                    let data = slot.buffer.slice(..).get_mapped_range().unwrap();
                     let count: &[u32] = bytemuck::cast_slice(&data[..64]);
                     self.stats.primary_rays = count[1];
                     self.stats.reused = count[2];
@@ -452,8 +452,8 @@ impl CachedRenderer {
         let _ = crate::spawn_pipeline("optional-diffuse-GI", move || {
             let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("diffuse GI"),
-                bind_group_layouts: &[&scene, &empty_layout, &cache_layout, &layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&scene), Some(&empty_layout), Some(&cache_layout), Some(&layout)],
+                immediate_size: 0,
             });
             let m = d.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("single bounce diffuse GI"),
@@ -536,8 +536,9 @@ impl CachedRenderer {
             return;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            multiview_mask: None,
             label: Some("single bounce GI"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                 view: hdr,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -584,6 +585,7 @@ fn render_pipeline(
 ) -> wgpu::RenderPipeline {
     let constants = [];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        multiview_mask: None,
         label: Some(fragment),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -622,14 +624,13 @@ fn render_pipeline(
         } else {
             Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Always,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
                 stencil: Default::default(),
                 bias: Default::default(),
             })
         },
         multisample: Default::default(),
-        multiview: None,
         cache,
     })
 }

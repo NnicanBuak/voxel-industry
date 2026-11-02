@@ -79,7 +79,7 @@ impl SampleBudget {
             let result = slot.mapping.as_ref().and_then(|rx| rx.try_recv().ok());
             if let Some(result) = result {
                 if result.is_ok() {
-                    let data = slot.buffer.slice(..).get_mapped_range();
+                    let data = slot.buffer.slice(..).get_mapped_range().unwrap();
                     let ticks: &[u64] = bytemuck::cast_slice(&data);
                     let ms = |i: usize| {
                         ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f32 * period / 1e6

@@ -334,6 +334,7 @@ impl Gfx {
             present_mode: game.graphics.present_mode(&caps.present_modes),
             desired_maximum_frame_latency: 1,
             alpha_mode: caps.alpha_modes[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
             view_formats: vec![],
         };
         surface.configure(&gpu.device, &config);
@@ -367,7 +368,7 @@ impl Gfx {
             None,
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
-        let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false);
+        let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions { dithering: false, ..Default::default() });
         Ok(Self {
             window,
             surface,
@@ -635,6 +636,9 @@ impl App {
             KeyCode::F3 => {
                 self.set_profiling(self.profiling.toggled_f3());
             }
+            KeyCode::F4 if !self.keys.alt_pressed() => {
+                self.hud.show_details = !self.hud.show_details;
+            }
             KeyCode::F1 => {
                 self.game.graphics.player_model_visible = !self.game.graphics.player_model_visible;
             }
@@ -825,14 +829,14 @@ impl App {
         gfx.apply_graphics(&self.game.graphics);
         // Acquire before sampling input: the swapchain may wait for presentation/vsync.
         let frame = match gfx.surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 let (w, h) = (gfx.config.width, gfx.config.height);
                 gfx.resize(w, h);
                 return;
             }
-            Err(e) => {
-                log::warn!("surface error: {e}");
+            other => {
+                log::warn!("surface error: {other:?}");
                 return;
             }
         };
@@ -996,7 +1000,9 @@ impl App {
         if self.profiling == ProfilingMode::F3 {
             if self.hud.gpu_name.is_empty() {
                 let info = gfx.gpu.adapter.get_info();
-                self.hud.gpu_name = format!("{} ({:?})", info.name, info.backend);
+                self.hud.gpu_name = info.name.clone();
+                self.hud.gpu_api = format!("{:?} · {:?}", info.backend, info.device_type);
+                self.hud.gpu_driver = format!("{} {}", info.driver, info.driver_info).trim().to_owned();
             }
         }
         self.hud.cache = gfx.renderer.as_ref().map(VoxelRenderer::cache_stats).unwrap_or_default();
@@ -1032,7 +1038,8 @@ impl App {
             Some(worldgen.generation_error().unwrap_or("Не удалось подготовить планету. Подробности — в генераторе [F2]").to_owned())
         };
         let ui_lap = timing.then(Instant::now);
-        let output = gfx.egui_ctx.run(raw_input, |ctx| {
+        let mut output = gfx.egui_ctx.run_ui(raw_input, |ui| {
+            let ctx = ui.ctx();
             actions = hud::draw(
                 ctx,
                 game,
@@ -1055,6 +1062,9 @@ impl App {
             let render_stats = gfx.renderer.as_ref().map(VoxelRenderer::frame_stats).unwrap_or_default();
             self.perf.frame(dt * 1000.0, frame_cpu, render_stats);
             if std::mem::take(&mut self.publish_perf) {
+                self.hud.display_hz = gfx.window.current_monitor()
+                    .and_then(|monitor| monitor.refresh_rate_millihertz())
+                    .map(|millihertz| millihertz as f32 / 1000.0);
                 let gpu = gfx.renderer.as_ref().map(VoxelRenderer::gpu_timings).unwrap_or_default();
                 self.perf.publish(gpu, render_stats);
                 self.hud.perf = self.perf.snapshot.clone();
@@ -1079,9 +1089,11 @@ impl App {
             size_in_pixels: [size.0, size.1],
             pixels_per_point: output.pixels_per_point,
         };
-        for (id, delta) in &output.textures_delta.set {
-            gfx.egui_renderer
-                .update_texture(&gfx.gpu.device, &gfx.gpu.queue, *id, delta);
+        for (id, deltas) in &output.textures_delta.set {
+            for delta in deltas {
+                gfx.egui_renderer
+                    .update_texture(&gfx.gpu.device, &gfx.gpu.queue, *id, delta);
+            }
         }
         let extra = gfx.egui_renderer.update_buffers(
             &gfx.gpu.device,
@@ -1092,8 +1104,9 @@ impl App {
         );
         {
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                multiview_mask: None,
                 label: Some("egui"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1111,13 +1124,15 @@ impl App {
         for id in &output.textures_delta.free {
             gfx.egui_renderer.free_texture(id);
         }
+        // Every delta is applied above; egui asserts that none is dropped unhandled.
+        output.textures_delta.clear();
         gfx.frame_done.store(false, Ordering::Release);
         gfx.gpu
             .queue
             .submit(extra.into_iter().chain([encoder.finish()]));
         let frame_done = Arc::clone(&gfx.frame_done);
         gfx.gpu.queue.on_submitted_work_done(move || frame_done.store(true, Ordering::Release));
-        frame.present();
+        gfx.gpu.queue.present(frame);
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             log::info!("first frame presented {:.0} ms after the window loop started", self.started.elapsed().as_secs_f32() * 1000.0);
@@ -1194,7 +1209,7 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(gfx) = &mut self.gfx else { return };
         let egui_response = gfx.egui_state.on_window_event(&gfx.window, &event);
-        let egui_wants_pointer = gfx.egui_ctx.wants_pointer_input();
+        let egui_wants_pointer = gfx.egui_ctx.egui_wants_pointer_input();
 
         match event {
             WindowEvent::CloseRequested => {

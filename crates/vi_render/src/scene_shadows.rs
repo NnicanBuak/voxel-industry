@@ -86,6 +86,7 @@ impl SceneShadows {
         camera: Vec3, reach: f32, timer: Option<wgpu::RenderPassTimestampWrites<'_>>) -> u32 {
         // Clear every redraw, including empty scenes: removed/moved models leave no stale shadows.
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            multiview_mask: None,
             label: Some("model triangle sun shadows"), color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &self.view,

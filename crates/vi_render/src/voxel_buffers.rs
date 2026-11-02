@@ -302,7 +302,7 @@ impl GpuWorld {
                 self.flush_uploads(queue);
                 if self.first_upload {
                     queue.submit([]);
-                    device.poll(wgpu::PollType::Wait).expect("initial voxel upload failed");
+                    device.poll(wgpu::PollType::wait_indefinitely()).expect("initial voxel upload failed");
                 }
             }
         }
@@ -524,7 +524,7 @@ fn create_init(device: &wgpu::Device, label: &str, data: &[u8], usage: wgpu::Buf
         usage,
         mapped_at_creation: true,
     });
-    buffer.slice(..).get_mapped_range_mut()[..data.len()].copy_from_slice(data);
+    buffer.slice(..).get_mapped_range_mut().unwrap().slice(..data.len()).copy_from_slice(data);
     buffer.unmap();
     buffer
 }

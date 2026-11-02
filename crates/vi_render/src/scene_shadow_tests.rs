@@ -47,7 +47,7 @@ fn foundation_models_do_not_shadow_their_own_voxel_hulls() {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (size,size), &camera, &scene);
             gpu.queue.submit([encoder.finish()]);
-            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         }
         crate::read_texture_rgba8(&gpu, &texture).unwrap()
     };
@@ -133,7 +133,7 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
             renderer.sync(&gpu.device,&gpu.queue,world);
             let mut encoder=gpu.device.create_command_encoder(&Default::default());
             renderer.render(&gpu.device,&gpu.queue,&mut encoder,&target,(size,size),&camera,&scene);
-            gpu.queue.submit([encoder.finish()]); gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            gpu.queue.submit([encoder.finish()]); gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         }
         crate::read_texture_rgba8(&gpu,&texture).unwrap()
     };

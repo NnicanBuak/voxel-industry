@@ -77,6 +77,11 @@ pub struct HudState {
     pub hardware: crate::hardware::HardwareStats,
     /// The adapter actually selected by the renderer, including its native API.
     pub gpu_name: String,
+    /// Native graphics API and device type of the selected adapter.
+    pub gpu_api: String,
+    pub gpu_driver: String,
+    /// Refresh rate of the monitor showing the window, sampled while F3 is open.
+    pub display_hz: Option<f32>,
     pub cache: vi_render::CacheStats,
     /// Averages published a few times per second while F3 is open.
     pub perf: crate::profiling::PerfSnapshot,
@@ -111,6 +116,9 @@ impl HudState {
             tps: 0.0,
             hardware: Default::default(),
             gpu_name: String::new(),
+            gpu_api: String::new(),
+            gpu_driver: String::new(),
+            display_hz: None,
             cache: Default::default(),
             perf: Default::default(),
             show_details: false,
@@ -657,7 +665,7 @@ fn quota_fill(rocket: &RocketStatus) -> f32 {
 /// Screen point (points) of a world point and its distance along the view, metres; `None`
 /// behind the camera.
 pub(crate) fn project(ctx: &egui::Context, camera: &vi_render::Camera, p: glam::Vec3) -> Option<(egui::Pos2, f32)> {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let forward = camera.forward.normalize();
     let right = forward.cross(camera.up).normalize();
     let up = right.cross(forward);
@@ -708,7 +716,7 @@ fn rocket_beacon(ctx: &egui::Context, game: &Game) {
             .is_some_and(|hit| hit.distance < to.length() - 4.0);
         if !hidden { return; }
     }
-    let (center, edge) = rocket_bearing(ctx.screen_rect(), &camera, target);
+    let (center, edge) = rocket_bearing(ctx.content_rect(), &camera, target);
     let color = Color32::from_rgb(HOLO.0, HOLO.1, HOLO.2);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("rocket_beacon")));
     painter.circle_filled(center, 17.0, Color32::from_black_alpha(190));
@@ -721,7 +729,7 @@ fn rocket_beacon(ctx: &egui::Context, game: &Game) {
     ], color, egui::Stroke::NONE));
     painter.line_segment([center + egui::vec2(0.0, 8.0), center + egui::vec2(0.0, 12.0)], egui::Stroke::new(2.0, color));
     if edge {
-        let dir = (center - ctx.screen_rect().center()).normalized();
+        let dir = (center - ctx.content_rect().center()).normalized();
         let side = egui::vec2(-dir.y, dir.x);
         let tip = center + dir * 26.0;
         painter.line_segment([tip - dir * 6.0 + side * 5.0, tip], egui::Stroke::new(2.0, color));
@@ -739,11 +747,11 @@ fn planet_hologram(ctx: &egui::Context, game: &Game) {
     let center = base + rotation * glam::Vec3::Y * (1.65 / voxel_m);
     let camera = game.view_camera();
     let Some((screen_center, distance_m)) = project(ctx, &camera, center) else { return };
-    if distance_m > HOLOGRAM_RANGE_M || !ctx.screen_rect().expand(100.0).contains(screen_center) { return; }
+    if distance_m > HOLOGRAM_RANGE_M || !ctx.content_rect().expand(100.0).contains(screen_center) { return; }
     let to = center - camera.position;
     if vi_world::raycast(&game.world, camera.position, to.normalize(), to.length())
         .is_some_and(|hit| hit.distance < to.length() - 4.0) { return; }
-    let points_per_m = ctx.screen_rect().height() / (2.0 * (camera.fov_y * 0.5).tan() * distance_m);
+    let points_per_m = ctx.content_rect().height() / (2.0 * (camera.fov_y * 0.5).tan() * distance_m);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("planet_hologram")));
     if let Some((tip, _)) = project(ctx, &camera, base + rotation * glam::Vec3::Y * (vi_machines::BLOCK_M / voxel_m)) {
         let w = 0.65 * points_per_m;
@@ -901,7 +909,7 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
             return;
         }
     }
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let points_per_m = screen.height() / (2.0 * (camera.fov_y * 0.5).tan() * distance_m);
     let width = (HOLOGRAM_WIDTH_M * points_per_m).clamp(HOLOGRAM_MIN_PT, HOLOGRAM_MAX_PT);
     let k = width / 260.0;
@@ -991,8 +999,7 @@ fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
 }
 
 fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
-    ui.label(RichText::new("Frame time history · 0–50 ms · 120 frames").strong().heading());
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(280.0), 76.0 * (ui.text_style_height(&egui::TextStyle::Body) / 15.0)), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 72.0), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, Color32::from_gray(24));
     let threshold_y = rect.bottom() - (16.67 / FRAMETIME_GRAPH_MS) * rect.height();
@@ -1007,8 +1014,15 @@ fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
         egui::pos2(rect.right() - 3.0, threshold_y - 2.0),
         Align2::RIGHT_BOTTOM,
         "16.7 ms",
-        egui::FontId::monospace(9.0),
+        egui::FontId::monospace(11.0),
         Color32::LIGHT_GREEN,
+    );
+    painter.text(
+        rect.left_top() + egui::vec2(4.0, 2.0),
+        Align2::LEFT_TOP,
+        format!("{FRAMETIME_GRAPH_MS:.0} ms"),
+        egui::FontId::monospace(11.0),
+        PERF_DIM,
     );
     if history_ms.len() < 2 {
         return;
@@ -1028,7 +1042,10 @@ fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
     ));
 }
 
-const PERF_WINDOW_WIDTH: f32 = 520.0;
+const PERF_WINDOW_WIDTH: f32 = 560.0;
+/// Body text of the F3 window; lists use it so they stay readable at a glance.
+const PERF_TEXT: f32 = 15.0;
+const PERF_DIM: Color32 = Color32::from_gray(160);
 
 /// Milliseconds with one decimal below 100 ms, none above.
 fn ms_label(value: f32) -> String {
@@ -1039,12 +1056,12 @@ fn perf_card(ui: &mut egui::Ui, width: f32, name: &str, value: String, unit: &st
     egui::Frame::new()
         .fill(Color32::from_white_alpha(14))
         .corner_radius(8.0)
-        .inner_margin(egui::Margin::symmetric(12, 10))
+        .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_width(width - 24.0);
-            ui.label(RichText::new(name).size(14.0));
-            ui.label(RichText::new(value).size(28.0).strong());
-            ui.label(RichText::new(if unit.is_empty() { " " } else { unit }).size(12.0));
+            ui.set_width(width - 20.0);
+            ui.label(RichText::new(name).size(14.0).color(PERF_DIM));
+            ui.label(RichText::new(value).size(26.0).strong());
+            ui.label(RichText::new(if unit.is_empty() { " " } else { unit }).size(13.0).color(PERF_DIM));
         });
 }
 
@@ -1069,28 +1086,48 @@ fn timing_row(ui: &mut egui::Ui, name: &str, value: Option<f32>, scale_ms: f32, 
     });
 }
 
-fn cpu_cell(ui: &mut egui::Ui, name: &str, value: f32) {
-    ui.label(RichText::new(name).size(14.0));
-    ui.label(RichText::new(ms_label(value)).size(14.0).monospace());
-}
-
 /// Entries slowest first, each named with its place in the list ("1. Name").
 fn ranked<'a>(mut rows: Vec<(&'a str, f32)>) -> Vec<(String, f32)> {
     rows.sort_by(|a, b| b.1.total_cmp(&a.1));
     rows.into_iter().enumerate().map(|(i, (name, ms))| (format!("{}. {name}", i + 1), ms)).collect()
 }
 
-/// Compact performance window for F3: cards, GPU bars and CPU timings.
+/// Value and unit for a byte count: MiB below 1 GiB, GiB above.
+fn memory_value(bytes: Option<u64>) -> (String, &'static str) {
+    match bytes {
+        Some(b) if b >= 1 << 30 => (format!("{:.1}", b as f64 / (1u64 << 30) as f64), "GiB"),
+        Some(b) => (format!("{:.0}", b as f64 / 1_048_576.0), "MiB"),
+        None => ("—".to_owned(), ""),
+    }
+}
+
+fn memory_text(bytes: Option<u64>) -> String {
+    let (value, unit) = memory_value(bytes);
+    if unit.is_empty() { value } else { format!("{value} {unit}") }
+}
+
+fn percent_text(value: Option<f32>) -> String {
+    value.map_or("—".to_owned(), |v| format!("{v:.0}"))
+}
+
+/// One "name  value" line of a system list; call inside an `egui::Grid`.
+fn info_row(ui: &mut egui::Ui, name: &str, value: String) {
+    ui.label(RichText::new(name).size(PERF_TEXT).color(PERF_DIM));
+    ui.label(RichText::new(value).size(PERF_TEXT));
+    ui.end_row();
+}
+
+/// Performance window for F3: load cards, frame time graph, GPU and CPU timings, system lists.
 /// Values come from the published snapshot, refreshed only a few times per second.
-fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
-    let perf = hud.perf.clone();
+fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: &VecDeque<f32>) {
+    let perf = &hud.perf;
     egui::Window::new("performance [F3]")
         .title_bar(false)
         .resizable(false)
         .collapsible(false)
         .anchor(Align2::LEFT_TOP, [10.0, 10.0])
         .auto_sized()
-        .frame(egui::Frame::window(&ctx.style())
+        .frame(egui::Frame::window(&ctx.global_style())
             .fill(Color32::from_rgba_unmultiplied(16, 17, 20, 214))
             .corner_radius(12.0)
             .inner_margin(egui::Margin::same(16)))
@@ -1108,31 +1145,32 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
                 ));
                 ui.label(RichText::new("Voxel Industry · Performance").heading().strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    ui.label(RichText::new("F3").size(11.0));
+                    ui.label(RichText::new("F3 · F4 details").size(12.0).color(PERF_DIM));
                 });
             });
             ui.add_space(8.0);
             let gap = ui.spacing().item_spacing.x;
-            let card_width = (ui.available_width() - gap * 2.0) / 3.0;
+            let card_width = (ui.available_width() - gap * 4.0) / 5.0;
+            let hardware = &hud.hardware;
+            let (ram, ram_unit) = memory_value(hardware.process_memory_bytes);
             ui.horizontal(|ui| {
                 perf_card(ui, card_width, "FPS", format!("{:.0}", hud.fps), "");
-                perf_card(ui, card_width, "Frame p99", if perf.valid { format!("{:.1}", perf.frame_ms.p99) } else { "…".into() }, "ms");
                 perf_card(ui, card_width, "TPS", format!("{:.0}", hud.tps), "");
+                perf_card(ui, card_width, "CPU", percent_text(hardware.cpu_game), "%");
+                perf_card(ui, card_width, "GPU", percent_text(hardware.gpu_game), "%");
+                perf_card(ui, card_width, "RAM", ram, ram_unit);
             });
             ui.add_space(8.0);
             ui.label(RichText::new("Frame time").heading().strong());
+            frametime_graph(ui, frametimes_ms);
             if perf.valid {
-                egui::Grid::new("frame_times").num_columns(4).spacing([18.0, 4.0]).min_col_width(100.0).show(ui, |ui| {
-                    let frame = &perf.frame_ms;
-                    cpu_cell(ui, "Median (p50)", frame.p50);
-                    cpu_cell(ui, "p95", frame.p95);
-                    ui.end_row();
-                    cpu_cell(ui, "p99", frame.p99);
-                    cpu_cell(ui, "Max", frame.max);
-                    ui.end_row();
+                let frame = &perf.frame_ms;
+                ui.columns(4, |columns| {
+                    for (column, (name, ms)) in columns.iter_mut().zip([("Median", frame.p50), ("p95", frame.p95), ("p99", frame.p99), ("Max", frame.max)]) {
+                        column.label(RichText::new(name).size(13.0).color(PERF_DIM));
+                        column.label(RichText::new(ms_label(ms)).size(PERF_TEXT).monospace());
+                    }
                 });
-            } else {
-                ui.label("Collecting…");
             }
             ui.add_space(8.0);
             ui.label(RichText::new("GPU timings").heading().strong());
@@ -1140,7 +1178,6 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
             match (gpu.supported, gpu.latest) {
                 (true, Some(t)) => {
                     let world = t.world + t.cache;
-                    let other = t.boxes + t.clipmaps + t.gi + t.vortex + t.composite;
                     // Profiling runs the surface search as its own pass, so the world splits into
                     // finding the surface and lighting it; without that pass only the total is known.
                     let mut rows = if t.surface > 0.0 {
@@ -1148,29 +1185,21 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
                     } else {
                         vec![("Voxel World", world)]
                     };
-                    rows.extend([("glTF Models", t.models), ("Voxel Particles", t.particles), ("Smoke Particles", t.smoke), ("Other GPU", other)]);
+                    rows.extend([("glTF Models", t.models), ("Voxel Particles", t.particles), ("Smoke Particles", t.smoke)]);
                     let rows = ranked(rows);
                     let scale = rows.iter().map(|r| r.1).fold(0.0_f32, f32::max);
                     for (name, ms) in &rows {
                         timing_row(ui, name, Some(*ms), scale, 170.0, 80.0);
                     }
-                    ui.label(RichText::new(format!(
-                        "Other: Legacy Boxes {} · Clipmaps {} · GI {} · Vortex {} · Composite {}",
-                        ms_label(t.boxes), ms_label(t.clipmaps), ms_label(t.gi), ms_label(t.vortex), ms_label(t.composite),
-                    )).size(12.0));
-                    ui.label(RichText::new(format!(
-                        "Sum of passes {} (profiling splits the object pass, so it is slightly above the game cost; the surface search pass is extra and not counted)",
-                        ms_label(world + t.models + t.particles + t.smoke + other),
-                    )).size(12.0));
                 }
                 (true, None) => {
-                    ui.label("Waiting for the first GPU measurement…");
+                    ui.label(RichText::new("Waiting for the first GPU measurement…").size(PERF_TEXT));
                 }
                 (false, _) => {
-                    for name in ["World: surface search", "World: lighting", "glTF Models", "Voxel Particles", "Smoke Particles", "Other GPU"] {
+                    for name in ["World: surface search", "World: lighting", "glTF Models", "Voxel Particles", "Smoke Particles"] {
                         timing_row(ui, name, None, 1.0, 170.0, 80.0);
                     }
-                    ui.label(RichText::new("GPU timestamp queries are not supported by this adapter.").size(12.0));
+                    ui.label(RichText::new("GPU timestamp queries are not supported by this adapter.").size(PERF_TEXT));
                 }
             }
             ui.add_space(8.0);
@@ -1185,48 +1214,65 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState) {
                     ("World Apply", cpu.world_apply_ms), ("UI", cpu.ui_ms),
                 ]);
                 let scale = rows.iter().map(|r| r.1).fold(0.0_f32, f32::max);
-                // Two columns, filled across so the places read 1. 2. / 3. 4. / ...
-                ui.columns(2, |columns| {
-                    for (i, (name, ms)) in rows.iter().enumerate() {
-                        timing_row(&mut columns[i % 2], name, Some(*ms), scale, 138.0, 62.0);
-                    }
+                // Two columns filled downwards: places 1-5 on the left, 6-10 on the right.
+                let per_column = rows.len().div_ceil(2);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 30.0;
+                    ui.columns(2, |columns| {
+                        for (i, (name, ms)) in rows.iter().enumerate() {
+                            timing_row(&mut columns[i / per_column], name, Some(*ms), scale, 132.0, 62.0);
+                        }
+                    });
                 });
-                ui.label(RichText::new(format!(
-                    "Simulation worker thread: tick {} (tools {} · snapshot {}), idle {} · {} ticks sampled",
-                    ms_label(perf.sim.tick_ms), ms_label(perf.sim.tools_ms), ms_label(perf.sim.snapshot_ms),
-                    ms_label(perf.sim.wait_ms), perf.sim_ticks,
-                )).size(12.0));
             } else {
-                ui.label("Collecting…");
+                ui.label(RichText::new("Collecting…").size(PERF_TEXT));
             }
-            ui.add_space(6.0);
+            ui.add_space(8.0);
+            ui.label(RichText::new("System").heading().strong());
+            egui::Grid::new("system_info").num_columns(2).spacing([18.0, 4.0]).min_col_width(130.0).show(ui, |ui| {
+                let pending = |text: &str| if text.is_empty() { "…".to_owned() } else { text.to_owned() };
+                info_row(ui, "CPU", hardware.cpu_name.clone());
+                info_row(ui, "Threads", format!("{} · system load {}%", hardware.logical_cpus, percent_text(hardware.cpu_system)));
+                info_row(ui, "GPU", pending(&hud.gpu_name));
+                info_row(ui, "Graphics API", pending(&hud.gpu_api));
+                info_row(ui, "Driver", pending(&hud.gpu_driver));
+                info_row(ui, "GPU memory", format!(
+                    "{} dedicated · {} shared", memory_text(hardware.gpu_memory_bytes), memory_text(hardware.gpu_shared_memory_bytes)));
+                let graphics = &game.graphics;
+                info_row(ui, "Render", format!(
+                    "{:.0}% scale · {} · {} shadows",
+                    graphics.render_scale * 100.0,
+                    if graphics.progressive == 1 { "Standard" } else { "Cached" },
+                    crate::graphics::shadow_name(graphics.shadows),
+                ));
+                // The software limit only exists without VSync; with it the display sets the pace.
+                info_row(ui, "Presentation", match (graphics.vsync, graphics.fps_limit) {
+                    (true, _) => format!("VSync on · display {}", hud.display_hz.map_or("refresh rate".to_owned(), |hz| format!("{hz:.0} Hz"))),
+                    (false, 0) => "VSync off · uncapped".to_owned(),
+                    (false, limit) => format!("VSync off · limit {limit} FPS"),
+                });
+                info_row(ui, "Build", format!(
+                    "v{} · {} · {}", env!("CARGO_PKG_VERSION"), env!("VI_GIT_COMMIT"),
+                    if cfg!(debug_assertions) { "debug" } else { "release" }));
+            });
             if perf.valid {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Scene").heading().strong());
                 let r = &perf.render;
-                ui.label(RichText::new(format!(
-                    "Draw calls {} · glTF drawn {} / culled {} ({} calls) · flying voxels {} · smoke {} · legacy boxes {} · GPU upload {:.1} KiB/frame",
-                    r.draw_calls, r.models_drawn, r.models_culled, r.model_draw_calls,
-                    compact_number(r.flying_voxels as f64), compact_number(r.smoke_puffs as f64),
-                    r.legacy_boxes, perf.upload_bytes / 1024.0,
-                )).size(12.0));
-                if gpu.supported {
-                    ui.label(RichText::new(format!("GPU timer readbacks {} · skipped {}", gpu.measured, gpu.skipped)).size(12.0));
-                }
-            }
-            let hardware = &hud.hardware;
-            let load = |value: Option<f32>| value.map_or("—".to_owned(), |v| format!("{v:.0}%"));
-            ui.label(RichText::new(format!(
-                "CPU game {} · GPU game {} · RAM {} · {}",
-                load(hardware.cpu_game), load(hardware.gpu_game),
-                hardware.process_memory_bytes.map_or("—".to_owned(), |b| format!("{:.0} MiB", b as f64 / 1_048_576.0)),
-                if hud.gpu_name.is_empty() { "GPU …" } else { hud.gpu_name.as_str() },
-            )).size(12.0));
-            if ui.small_button(if hud.show_details { "Hide camera and world details" } else { "Camera and world details" }).clicked() {
-                hud.show_details = !hud.show_details;
+                egui::Grid::new("scene_info").num_columns(2).spacing([18.0, 4.0]).min_col_width(130.0).show(ui, |ui| {
+                    info_row(ui, "Draw calls", r.draw_calls.to_string());
+                    info_row(ui, "glTF models", format!("{} drawn · {} culled · {} calls", r.models_drawn, r.models_culled, r.model_draw_calls));
+                    info_row(ui, "Flying voxels", compact_number(r.flying_voxels as f64));
+                    info_row(ui, "Smoke puffs", compact_number(r.smoke_puffs as f64));
+                    info_row(ui, "GPU upload", format!("{:.1} KiB/frame", perf.upload_bytes / 1024.0));
+                    info_row(ui, "Simulation worker", format!(
+                        "tick {} · idle {} · {} ticks", ms_label(perf.sim.tick_ms), ms_label(perf.sim.wait_ms), perf.sim_ticks));
+                });
             }
         });
 }
 
-fn camera_debug(ui: &mut egui::Ui, game: &Game, grabbed: bool) {
+fn camera_debug(ui: &mut egui::Ui, game: &Game) {
     let camera = game.camera();
     let frame = crate::scene::SurfaceFrame::at(camera.up);
     let forward = camera.forward.normalize_or_zero();
@@ -1242,8 +1288,8 @@ fn camera_debug(ui: &mut egui::Ui, game: &Game, grabbed: bool) {
     ui.monospace(format!("Yaw: {}°\nPitch: {}°", compact_number(yaw as f64), compact_number(pitch as f64)))
         .on_hover_text("Angles in the local tangent frame. Positive pitch looks up; positive yaw turns east.");
     ui.monospace(format!("FOV: {}°", compact_number(camera.fov_y.to_degrees() as f64)));
-    let copy_shortcut = grabbed && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F6));
-    if ui.button("Copy camera pose [F6]").on_hover_text("Copy exact camera vectors and render settings. F6 also works while the mouse is captured.").clicked() || copy_shortcut {
+    ui.label("F6: copy camera pose and render settings");
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F6)) {
         // Debug formatting preserves the f32 values needed to reproduce roundoff bugs.
         ui.ctx().copy_text(format!(
             "Camera position: world voxels\nYaw (local): {yaw:.9} deg\nPitch (local): {pitch:.9} deg\n{camera:#?}\nRender scale: {}\nProgressive block: {}\nShadows: {}\nRay cost view: {}",
@@ -1295,11 +1341,11 @@ pub fn draw(
     let materials = game.materials.clone();
 
     if show_debug {
-        perf_window(ctx, hud);
+        perf_window(ctx, hud, game, frametimes_ms);
     }
     if show_debug && hud.show_details {
         // Reserve two stable columns and scale typography to fit the viewport.
-        let available = ctx.screen_rect().size() - egui::vec2(32.0, 32.0);
+        let available = ctx.content_rect().size() - egui::vec2(32.0, 32.0);
         let scale = (available.x / 1120.0).min(available.y / 820.0).min(1.0).max(0.1);
         egui::Window::new("debug [F3]")
             .title_bar(false)
@@ -1307,7 +1353,7 @@ pub fn draw(
             .anchor(Align2::RIGHT_TOP, [-10.0, 10.0])
             .fixed_size(egui::vec2(1120.0 * scale, 800.0 * scale))
             .scroll(false)
-            .frame(egui::Frame::window(&ctx.style()).fill(Color32::from_black_alpha(150)))
+            .frame(egui::Frame::window(&ctx.global_style()).fill(Color32::from_black_alpha(150)))
             .show(ctx, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 ui.visuals_mut().override_text_color = Some(Color32::WHITE);
@@ -1318,57 +1364,7 @@ pub fn draw(
                 ui.columns(2, |columns| {
                     let (left, right) = columns.split_at_mut(1);
                     let ui = &mut left[0];
-                    camera_debug(ui, game, grabbed);
-                    ui.separator();
-                    ui.label(RichText::new("Performance").strong().heading());
-                    ui.label(format!("Frame rate: {} FPS", compact_number(hud.fps as f64)));
-                    ui.label(format!(
-                        "Frame time: {} ms",
-                        compact_number(frametimes_ms.back().copied().unwrap_or(0.0) as f64)
-                    ));
-                    ui.label(format!(
-                        "Simulation rate: {} / {} TPS",
-                        compact_number(hud.tps as f64),
-                        compact_number(crate::game::SIM_HZ as f64)
-                    ));
-                    frametime_graph(ui, frametimes_ms);
-                    ui.separator();
-                    ui.label(RichText::new("Hardware · 1 s samples").strong().heading());
-                    let hardware = &hud.hardware;
-                    let load = |value: Option<f32>| match value {
-                        Some(value) => format!("{}%", compact_number(value as f64)),
-                        None if !hardware.sampled => "sampling…".into(),
-                        None => "unavailable".into(),
-                    };
-                    ui.label(format!("CPU: {}", hardware.cpu_name));
-                    ui.label(format!("Logical CPUs available: {}", compact_number(hardware.logical_cpus as f64)));
-                    ui.label(format!("CPU system load: {}", load(hardware.cpu_system)));
-                    let ram = match hardware.process_memory_bytes {
-                        Some(bytes) => format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
-                        None if !hardware.sampled => "sampling...".into(),
-                        None => "unavailable".into(),
-                    };
-                    ui.label(format!("RAM game usage: {ram}"))
-                        .on_hover_text("Physical RAM currently resident for the game process (working set).");
-                    ui.label(format!("CPU game load: {}", load(hardware.cpu_game)))
-                        .on_hover_text("Share of total CPU capacity used by all game threads; 100% means all logical CPUs are busy.");
-                    ui.label(format!("GPU: {}", hud.gpu_name));
-                    ui.label(format!("GPU game load: {}", load(hardware.gpu_game)))
-                        .on_hover_text("Utilization of this game's busiest GPU engine (3D, compute or copy). Engines are not added together. Windows counter; unavailable when the driver does not expose it.");
-                    let memory = match hardware.gpu_memory_bytes {
-                        Some(bytes) => format!("{:.2} GiB", bytes as f64 / 1024.0_f64.powi(3)),
-                        None if !hardware.sampled => "sampling...".into(),
-                        None => "unavailable".into(),
-                    };
-                    ui.label(format!("GPU game memory: {memory}"))
-                        .on_hover_text("Dedicated GPU memory attributed to the game across all adapters, as reported by Windows. Unavailable when the counter is not exposed.");
-                    let shared_memory = match hardware.gpu_shared_memory_bytes {
-                        Some(bytes) => format!("{:.2} GiB", bytes as f64 / 1024.0_f64.powi(3)),
-                        None if !hardware.sampled => "sampling...".into(),
-                        None => "unavailable".into(),
-                    };
-                    ui.label(format!("GPU game shared memory: {shared_memory}"))
-                        .on_hover_text("System memory used by the GPU and attributed to the game across all adapters, as reported by Windows.");
+                    camera_debug(ui, game);
                     ui.separator();
                     ui.label(RichText::new("Simulation").strong().heading());
                     ui.label(format!(
@@ -1387,7 +1383,7 @@ pub fn draw(
                     let ui = &mut right[0];
                     ui.label(RichText::new("Rendering").strong().heading());
                     ui.label(format!("VSync: {}", if game.graphics.vsync { "on" } else { "off" }));
-                    {
+                    if !game.graphics.vsync {
                         ui.label(if game.graphics.fps_limit == 0 {
                             "Frame limit: off".to_string()
                         } else {
@@ -1516,7 +1512,7 @@ pub fn draw(
     let reveal_index = (reveal_time / 2.5) as usize;
     if game.rocket_menu_open && reveal_index < game.reward_reveal.len() {
         egui::Area::new(egui::Id::new("reward_reveal")).order(egui::Order::Foreground).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
-            let rect = ctx.screen_rect();
+            let rect = ctx.content_rect();
             ui.allocate_rect(rect, egui::Sense::click_and_drag());
             ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(245));
             let phase = (reveal_time % 2.5 / 0.4).min(1.0);
@@ -1529,14 +1525,14 @@ pub fn draw(
             egui::Window::new("Cargo rocket")
                 .auto_sized()
                 .title_bar(false)
-                .frame(egui::Frame::window(&ctx.style()).fill(Color32::from_rgb(15, 19, 27)).inner_margin(16.0))
+                .frame(egui::Frame::window(&ctx.global_style()).fill(Color32::from_rgb(15, 19, 27)).inner_margin(16.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.set_width(ROCKET_MENU_WIDTH);
                     egui::ScrollArea::vertical()
-                        .max_height((ctx.screen_rect().height() - 52.0).max(0.0))
+                        .max_height((ctx.content_rect().height() - 52.0).max(0.0))
                         .show(ui, |ui| rocket_menu(ui, game, &rocket, &materials, &mut hud.transfer_step, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions));
                 });
         }
@@ -1546,7 +1542,7 @@ pub fn draw(
         if let Some(inventory) = game.machines.inventory_at(cell) {
             egui::Window::new("Machine inventory").auto_sized().collapsible(false).resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| { ui.set_width(MACHINE_MENU_WIDTH); egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - 80.0).max(0.0)).show(ui, |ui| machine_menu(ui, game, &inventory, &materials, &mut hud.transfer_step, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions)); });
+                .show(ctx, |ui| { ui.set_width(MACHINE_MENU_WIDTH); egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 80.0).max(0.0)).show(ui, |ui| machine_menu(ui, game, &inventory, &materials, &mut hud.transfer_step, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions)); });
         } else { actions.close_rocket_menu = true; }
     }
 
@@ -1765,7 +1761,7 @@ pub fn draw(
             egui::Order::Foreground,
             egui::Id::new("loading spinner"),
         ));
-        let c = ctx.screen_rect().center();
+        let c = ctx.content_rect().center();
         let time = ctx.input(|input| input.time) as f32;
         let rotation = time * 3.0;
         for i in 0..12 {
@@ -1781,7 +1777,7 @@ pub fn draw(
             egui::Order::Foreground,
             egui::Id::new("crosshair"),
         ));
-        let c = ctx.screen_rect().center();
+        let c = ctx.content_rect().center();
         let stroke = egui::Stroke::new(1.5_f32, Color32::from_white_alpha(220));
         painter.line_segment([c - egui::vec2(8.0, 0.0), c + egui::vec2(8.0, 0.0)], stroke);
         painter.line_segment([c - egui::vec2(0.0, 8.0), c + egui::vec2(0.0, 8.0)], stroke);

@@ -179,8 +179,8 @@ impl ModelRenderer {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glTF PBR"),
-            bind_group_layouts: &[scene_layout, &material_layout, &draw_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(scene_layout), Some(&material_layout), Some(&draw_layout)],
+            immediate_size: 0,
         });
         let source = format!(
             "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}",
@@ -195,17 +195,18 @@ impl ModelRenderer {
         let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x2,4=>Float32x4,5=>Float32x4];
         let pipeline = |blend, wire| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                multiview_mask: None,
                 label: Some("glTF PBR"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_model"),
                     compilation_options: Default::default(),
-                    buffers: &[wgpu::VertexBufferLayout {
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &attributes,
-                    }],
+                    })],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
@@ -229,13 +230,12 @@ impl ModelRenderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: !blend && !wire,
-                    depth_compare: wgpu::CompareFunction::GreaterEqual,
+                    depth_write_enabled: Some(!blend && !wire),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                multiview: None,
                 cache: None,
             })
         };
@@ -245,25 +245,26 @@ impl ModelRenderer {
         });
         let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glTF triangle shadow"),
-            bind_group_layouts: &[shadow_layout, &material_layout, &draw_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(shadow_layout), Some(&material_layout), Some(&draw_layout)],
+            immediate_size: 0,
         });
         let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            multiview_mask: None,
             label: Some("glTF triangle shadow"), layout: Some(&shadow_pipeline_layout),
             vertex: wgpu::VertexState { module: &shadow_shader, entry_point: Some("vs_shadow"),
-                compilation_options: Default::default(), buffers: &[wgpu::VertexBufferLayout {
+                compilation_options: Default::default(), buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex, attributes: &attributes,
-                }] },
+                })] },
             fragment: Some(wgpu::FragmentState { module: &shadow_shader, entry_point: Some("fs_shadow"),
                 compilation_options: Default::default(), targets: &[] }),
             primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less, stencil: Default::default(),
+                format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less), stencil: Default::default(),
                 bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
             }),
-            multisample: Default::default(), multiview: None, cache: None,
+            multisample: Default::default(), cache: None,
         });
         Self {
             shadow,

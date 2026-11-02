@@ -238,7 +238,7 @@ pub fn benchmark_render(
         });
         renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, size, &camera, &scene);
         gpu.queue.submit([encoder.finish()]);
-        gpu.device.poll(wgpu::PollType::Wait)?;
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
         // A destroyed world intentionally has no full-world pipeline, which
         // `preparing()` otherwise continues to wait for.
         if (!world_visible || !renderer.preparing())
@@ -285,7 +285,7 @@ pub fn benchmark_render(
         );
         let encoded = frame_started.elapsed();
         gpu.queue.submit([encoder.finish()]);
-        gpu.device.poll(wgpu::PollType::Wait)?;
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
         if frame >= warmup {
             times.push(frame_started.elapsed().as_secs_f32() * 1000.0);
             encode_ms += encoded.as_secs_f64() * 1000.0;
@@ -426,7 +426,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         );
         gpu.queue.submit([encoder.finish()]);
         // One frame in flight; driver queueing cannot inflate measured FPS.
-        gpu.device.poll(wgpu::PollType::Wait)?;
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
         if frame >= warmup {
             times.push(started.elapsed().as_secs_f32() * 1000.0);
             physics_ms += game.physics_ms as f64;
@@ -602,7 +602,7 @@ pub fn capture(
     let bench_started = Instant::now();
     for i in 0..warmup {
         if i % 4 == 0 {
-            gpu.device.poll(wgpu::PollType::Wait)?;
+            gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
         }
         renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
         let mut encoder = gpu
@@ -621,7 +621,7 @@ pub fn capture(
         );
         gpu.queue.submit([encoder.finish()]);
     }
-    gpu.device.poll(wgpu::PollType::Wait)?;
+    gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
     let streamed = renderer.upload_stats();
     log::info!(
         "streamed {} resident regions, {} chunks, world {} MiB, GPU data {} MiB",
@@ -755,7 +755,7 @@ fn draw_hud(
     hud: bool,
 ) -> Vec<wgpu::CommandBuffer> {
     let ctx = egui::Context::default();
-    let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false);
+    let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions { dithering: false, ..Default::default() });
     let mut state = crate::hud::HudState::new();
     // `VI_CAPTURE_F3=1` shows the F3 window filled with fixed demo numbers, for layout checks.
     let show_f3 = std::env::var_os("VI_CAPTURE_F3").is_some();
@@ -763,32 +763,47 @@ fn draw_hud(
         state.fps = 60.0;
         state.tps = 30.0;
         state.perf = crate::profiling::PerfSnapshot::demo();
+        state.hardware.cpu_game = Some(18.0);
+        state.hardware.gpu_game = Some(46.0);
+        state.hardware.cpu_system = Some(31.0);
+        state.hardware.process_memory_bytes = Some(1_900_000_000);
+        state.hardware.gpu_memory_bytes = Some(2_300_000_000);
+        state.hardware.gpu_shared_memory_bytes = Some(180_000_000);
+        state.show_details = true;
+        state.gpu_name = "Intel(R) Arc(TM) B580 Graphics".into();
+        state.gpu_api = "Vulkan · DiscreteGpu".into();
+        state.gpu_driver = "Intel Corporation 101.8864".into();
     }
-    let frametimes = VecDeque::new();
+    let frametimes: VecDeque<f32> = if show_f3 { (0..120).map(|i| 16.0 + 4.0 * (i as f32 * 0.3).sin() + if i % 37 == 0 { 12.0 } else { 0.0 }).collect() } else { VecDeque::new() };
     let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0 as f32, size.1 as f32));
     // The first pass sizes the windows and builds the font atlas; the second is drawn.
     let mut deltas = Vec::new();
     let mut output = None;
     for pass in 0..2 {
         // Let window fade-ins settle before checking captured UI readability.
-        let out = ctx.run(egui::RawInput { screen_rect: Some(screen_rect), time: Some(pass as f64), ..Default::default() }, |ctx| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen_rect), time: Some(pass as f64), ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
             if hud { crate::hud::draw(ctx, game, &mut state, upload, true, None, show_f3, &frametimes); }
         });
-        deltas.push(out.textures_delta.clone());
+        deltas.push(std::mem::take(&mut out.textures_delta));
         output = Some(out);
     }
     let output = output.expect("two HUD passes ran");
-    for delta in &deltas {
-        for (id, image) in &delta.set {
-            renderer.update_texture(&gpu.device, &gpu.queue, *id, image);
+    for mut delta in deltas {
+        for (id, images) in &delta.set {
+            for image in images {
+                renderer.update_texture(&gpu.device, &gpu.queue, *id, image);
+            }
         }
+        delta.clear();
     }
     let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
     let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [size.0, size.1], pixels_per_point: output.pixels_per_point };
     let extra = renderer.update_buffers(&gpu.device, &gpu.queue, encoder, &primitives, &screen);
     let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        multiview_mask: None,
         label: Some("hud"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None,
             view: target,
             resolve_target: None,
             ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },

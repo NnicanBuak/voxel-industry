@@ -46,7 +46,7 @@ impl LightLayouts {
         });
         let empty = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("unused light group"), entries: &[] });
         let pipeline = |label, layouts: &[&wgpu::BindGroupLayout]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(label), bind_group_layouts: layouts, push_constant_ranges: &[],
+            label: Some(label), bind_group_layouts: &layouts.iter().map(|layout| Some(*layout)).collect::<Vec<_>>(), immediate_size: 0,
         });
         let trace_pipeline = pipeline("Samples light trace", &[scene, &geometry]);
         let history_pipeline = pipeline("Samples light history", &[scene, &geometry, &history]);

@@ -383,14 +383,15 @@ impl VortexRenderer {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vortex"),
-            bind_group_layouts: &[&layout, &depth_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout), Some(&depth_layout)],
+            immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vortex"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/vortex.wgsl").into()),
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            multiview_mask: None,
             label: Some("depth-tested vortex ribbons"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -415,13 +416,12 @@ impl VortexRenderer {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            multiview: None,
             cache: None,
         });
         let indices: Vec<u16> = (0..MAX_SEGMENTS as u16)

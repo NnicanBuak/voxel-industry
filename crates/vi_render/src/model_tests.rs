@@ -71,7 +71,7 @@ fn gltf_pbr_gpu_regression() {
                 &scene,
             );
             gpu.queue.submit([encoder.finish()]);
-            gpu.device.poll(wgpu::PollType::Wait).unwrap();
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         }
         crate::read_texture_rgba8(&gpu, &texture).unwrap()
     };

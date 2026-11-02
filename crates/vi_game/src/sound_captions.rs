@@ -64,7 +64,7 @@ impl Captions {
             };
             (text, (row.remaining / 0.65).clamp(0.0, 1.0))
         }).collect();
-        let text_width = ctx.fonts(|fonts| {
+        let text_width = ctx.fonts_mut(|fonts| {
             lines.iter().map(|(text, _)| {
                 fonts.layout_no_wrap(text.clone(), egui::FontId::proportional(15.0), Color32::WHITE).size().x
             }).fold(0.0_f32, f32::max).ceil()
@@ -128,10 +128,12 @@ mod layout_tests {
         let mut rect = None;
         let mut last = None;
         for _ in 0..3 {
-            last = Some(ctx.run(egui::RawInput {
+            let mut output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
                 ..Default::default()
-            }, |ctx| { rect = captions.draw_at(ctx, Vec3::ZERO, Vec3::X); }));
+            }, |ui| { rect = captions.draw_at(ui.ctx(), Vec3::ZERO, Vec3::X); });
+            output.textures_delta.clear();
+            last = Some(output);
         }
         let panel = rect.unwrap();
         assert!(panel.width() < 260.0, "caption panel must fit its text: {panel:?}");

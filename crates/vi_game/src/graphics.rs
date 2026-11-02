@@ -151,9 +151,9 @@ impl GraphicsSettings {
 pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vsync: bool) -> bool {
     let mut resume = false;
     egui::Modal::new(egui::Id::new("graphics settings")).show(ctx, |ui| {
-        ui.set_width(400.0_f32.min((ctx.screen_rect().width() - 40.0).max(100.0)));
+        ui.set_width(400.0_f32.min((ctx.content_rect().width() - 40.0).max(100.0)));
         egui::ScrollArea::vertical()
-            .max_height((ctx.screen_rect().height() - 40.0).max(80.0))
+            .max_height((ctx.content_rect().height() - 40.0).max(80.0))
             .show(ui, |ui| {
                 ui.heading("Settings");
                 ui.label("Changes apply immediately. Resume to save them.");
@@ -368,7 +368,7 @@ mod tests {
             assert!(!saved.contains("particles:"));
             assert!(!saved.contains("smooth_voxels:"));
             assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), settings);
-            let _ = egui::Context::default().run(Default::default(), |ctx| { draw(ctx, &mut settings.clone(), true); });
+            egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), true); }).drop_without_applying_deltas();
         }
     }
 }
