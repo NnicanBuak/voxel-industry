@@ -47,7 +47,7 @@ impl Default for PlayerConfig {
             jump_height: 1.4,
             height: 2.0,
             radius: 0.35,
-            eye_height: 1.94,
+            eye_height: 1.7,
             crouch_height: 1.2,
             crouch_eye_height: 1.14,
             crouch_speed_multiplier: 0.45,
@@ -824,7 +824,7 @@ mod tests {
         let up = player.up(&world);
         let capsule = player.collider_with_height(feet, up, player.config.height);
         assert!(((capsule.half_segment + capsule.radius) * 2.0 - player.vox(2.0)).abs() < 1e-4);
-        let expected_eye = player.vox(1.94) + Vec3::Z.dot(up) * player.vox(player.config.eye_forward);
+        let expected_eye = player.vox(1.7) + Vec3::Z.dot(up) * player.vox(player.config.eye_forward);
         assert!(((player.eye(&world) - feet).dot(up) - expected_eye).abs() < 1e-3);
         let ceiling = (feet + up * player.vox(1.9)).floor().as_ivec3();
         world.set(ceiling, world.materials().require("anorthosite").unwrap());
