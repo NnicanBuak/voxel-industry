@@ -294,6 +294,7 @@ impl GraphicsSettings {
 
 /// What the menu needs to know about the machine and the window.
 pub struct MenuEnv<'a> {
+    pub calibration_status: Option<&'a str>,
     /// Window size in pixels; the render resolution list is built from it.
     pub window: (u32, u32),
     /// Labels of the connected monitors, in the system's order.
@@ -469,6 +470,11 @@ fn render_resolution_row(ui: &mut egui::Ui, settings: &mut GraphicsSettings, env
 }
 
 fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSettings, env: &MenuEnv) {
+    if settings.quality == Quality::Auto && settings.auto_preset.is_none() {
+        if let Some(status) = env.calibration_status {
+            ui.small(status);
+        }
+    }
     grid.show(ui, |ui| {
         ui.label("Quality");
         egui::ComboBox::from_id_salt("quality preset")
@@ -912,7 +918,7 @@ mod tests {
 
     #[test]
     fn automatic_ray_tracing_names_what_it_chose() {
-        let env = |ray_tracing_support| MenuEnv { window: (1920, 1080), monitors: &[], can_disable_vsync: true, ray_tracing_support, backend: "Vulkan", current_monitor: None };
+        let env = |ray_tracing_support| MenuEnv { calibration_status: None, window: (1920, 1080), monitors: &[], can_disable_vsync: true, ray_tracing_support, backend: "Vulkan", current_monitor: None };
         let mut settings = GraphicsSettings { ray_tracing: RayTracing::Auto, gi: false, ..Default::default() };
         assert_eq!(ray_tracing_name(&settings, &env(Some(true))), "Auto (On)");
         settings.gi = true;
@@ -996,7 +1002,7 @@ mod tests {
             assert!(!saved.contains("particles:"));
             assert!(!saved.contains("smooth_voxels:"));
             assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), settings);
-            egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), &MenuEnv { window: (1920, 1080), monitors: &["one".to_owned()], can_disable_vsync: true, ray_tracing_support: Some(true), backend: "Vulkan", current_monitor: Some("one") }); }).drop_without_applying_deltas();
+            egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), &MenuEnv { calibration_status: None, window: (1920, 1080), monitors: &["one".to_owned()], can_disable_vsync: true, ray_tracing_support: Some(true), backend: "Vulkan", current_monitor: Some("one") }); }).drop_without_applying_deltas();
         }
     }
 }

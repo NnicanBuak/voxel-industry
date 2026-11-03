@@ -6,6 +6,7 @@
 //! different preset from the same table.
 
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 use vi_render::{wgpu, ShadowMode};
 
 use crate::graphics::GraphicsSettings;
@@ -14,10 +15,16 @@ use crate::graphics::GraphicsSettings;
 /// the CPU, the interface and presentation.
 pub const BUDGET_MS: f32 = 14.0;
 
-/// Frames skipped before measuring: pipelines compile and the world streams in meanwhile.
+/// Maximum warm-up frames; slow frames use the wall-time limit instead.
 pub const CALIBRATION_WARMUP_FRAMES: u32 = 150;
-/// GPU timestamp readings the measurement takes the median of.
+/// Target number of readings; slow trials can use MIN_SAMPLES after SAMPLE_TIME.
 pub const CALIBRATION_SAMPLES: usize = 90;
+// Frame counts alone make a slow preset take minutes to reject. Keep the normal
+// sample count on fast GPUs, but bound each trial in wall time as well.
+const WARMUP_TIME: Duration = Duration::from_secs(2);
+const SAMPLE_TIME: Duration = Duration::from_secs(2);
+const TRIAL_TIMEOUT: Duration = Duration::from_secs(8);
+const MIN_SAMPLES: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Preset {
@@ -199,6 +206,8 @@ pub fn sync_calibration(graphics: &mut GraphicsSettings, calibration: &mut Optio
 /// shadows that ignore resolution) still ends on a preset that was seen to fit.
 #[derive(Debug, Default)]
 pub struct Calibration {
+    started: Option<Instant>,
+    sampling_started: Option<Instant>,
     frames: u32,
     last_measured: u32,
     samples: Vec<f32>,
@@ -220,28 +229,52 @@ impl Calibration {
 
     /// Feeds one frame. `measured` counts timestamp readbacks (a new reading when it changes),
     /// `total_ms` is the newest reading. Returns the median once enough samples are in.
-    pub fn observe(&mut self, measured: u32, total_ms: Option<f32>) -> Option<f32> {
+    #[cfg(test)]
+    fn observe(&mut self, measured: u32, total_ms: Option<f32>) -> Option<f32> {
+        self.observe_at(measured, total_ms, Instant::now())
+    }
+
+    fn observe_at(&mut self, measured: u32, total_ms: Option<f32>, now: Instant) -> Option<f32> {
+        let started = *self.started.get_or_insert(now);
         self.frames += 1;
-        if self.frames <= self.warmup_frames() || measured == self.last_measured {
+        if self.frames <= self.warmup_frames() && now.duration_since(started) < WARMUP_TIME {
             self.last_measured = measured;
             return None;
         }
-        self.last_measured = measured;
-        self.samples.push(total_ms?);
-        if self.samples.len() < CALIBRATION_SAMPLES {
+        let sampling_started = *self.sampling_started.get_or_insert(now);
+        if measured != self.last_measured {
+            self.last_measured = measured;
+            if let Some(ms) = total_ms.filter(|ms| ms.is_finite() && *ms > 0.0) {
+                self.samples.push(ms);
+            }
+        }
+        if self.samples.len() < CALIBRATION_SAMPLES
+            && !(self.samples.len() >= MIN_SAMPLES && now.duration_since(sampling_started) >= SAMPLE_TIME) {
             return None;
         }
         self.samples.sort_by(f32::total_cmp);
         Some(self.samples[self.samples.len() / 2])
     }
 
-    /// The adapter never delivered a reading: gives up after the warm-up and a further wait.
-    fn hopeless(&self) -> bool {
-        self.frames > self.warmup_frames() + 600 && self.samples.is_empty()
+    /// Also handles a readback stream that stops after only a few samples.
+    fn hopeless(&self, now: Instant) -> bool {
+        self.started.is_some_and(|started| now.duration_since(started) >= TRIAL_TIMEOUT)
+            || self.frames > self.warmup_frames() + 600
+    }
+
+    pub fn progress(&self) -> String {
+        let seconds = self.started.map_or(0.0, |start| start.elapsed().as_secs_f32());
+        if self.sampling_started.is_none() {
+            format!("Прогрев: {:.1} с / 2 с. Проверка {} / {MAX_ROUNDS}", seconds.min(2.0), self.rounds + 1)
+        } else {
+            format!("Замер: {} / {CALIBRATION_SAMPLES} отсчётов, {:.1} с / 8 с. Проверка {} / {MAX_ROUNDS}", self.samples.len(), seconds, self.rounds + 1)
+        }
     }
 
     fn next_round(&mut self) {
         self.frames = 0;
+        self.started = None;
+        self.sampling_started = None;
         self.samples.clear();
         self.rounds += 1;
     }
@@ -266,9 +299,13 @@ impl Calibration {
     /// One frame of the measurement. When it ends, sets the chosen preset and the automatic-choice
     /// fields of `graphics`; an adapter without GPU timing keeps the preset it started with.
     pub fn step(&mut self, graphics: &mut GraphicsSettings, window_height: u32, timers: bool, measured: u32, total_ms: Option<f32>) -> Option<Outcome> {
+        self.step_at(graphics, window_height, timers, measured, total_ms, Instant::now())
+    }
+
+    fn step_at(&mut self, graphics: &mut GraphicsSettings, window_height: u32, timers: bool, measured: u32, total_ms: Option<f32>, now: Instant) -> Option<Outcome> {
         let applied = QualityOptions::of(graphics);
         let current = Preset::ALL.into_iter().find(|p| p.options() == applied).unwrap_or(Preset::Low);
-        let ms = if timers { self.observe(measured, total_ms) } else { None };
+        let ms = if timers { self.observe_at(measured, total_ms, now) } else { None };
         let (preset, note) = match ms {
             Some(ms) => match self.next_trial(current, ms, &applied, window_height).filter(|_| self.rounds + 1 < MAX_ROUNDS) {
                 Some(trial) => {
@@ -284,7 +321,7 @@ impl Calibration {
                     None => (current, format!("{ms:.1} ms of GPU time per frame, over the {BUDGET_MS:.0} ms budget even here")),
                 },
             },
-            None if !timers || self.hopeless() => (current, "GPU timing is unavailable".to_owned()),
+            None if !timers || self.hopeless(now) => (self.fits.unwrap_or(current), "GPU timing is unavailable or insufficient".to_owned()),
             None => return None,
         };
         preset.options().apply(graphics);
@@ -304,6 +341,40 @@ pub struct Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_frames_finish_a_trial_without_waiting_for_240_frames() {
+        let mut settings = GraphicsSettings::default();
+        Preset::Medium.options().apply(&mut settings);
+        let mut calibration = Calibration::default();
+        let start = Instant::now();
+        let mut done = None;
+        for frame in 0..=50 {
+            done = calibration.step_at(&mut settings, 1080, true, frame + 1, Some(12.0), start + Duration::from_millis(frame as u64 * 100));
+            if done.is_some() { break; }
+        }
+        assert_eq!(done.expect("10 FPS must finish within five seconds").preset, Preset::Medium);
+        assert!(calibration.samples.len() >= MIN_SAMPLES);
+    }
+
+    #[test]
+    fn missing_or_stalled_readbacks_end_within_the_trial_deadline() {
+        for partial in [false, true] {
+            let mut settings = GraphicsSettings::default();
+            Preset::Medium.options().apply(&mut settings);
+            let mut calibration = Calibration::default();
+            let start = Instant::now();
+            assert!(calibration.step_at(&mut settings, 1080, true, 0, None, start).is_none());
+            if partial {
+                assert!(calibration.step_at(&mut settings, 1080, true, 1, Some(12.0), start + WARMUP_TIME).is_none());
+                assert_eq!(calibration.samples.len(), 1);
+            }
+            let done = calibration.step_at(&mut settings, 1080, true, u32::from(partial), Some(12.0), start + TRIAL_TIMEOUT)
+                .expect("even a partially stalled timer must stop measuring");
+            assert!(done.note.contains("unavailable"));
+            assert_eq!(settings.auto_preset, Some(Preset::Medium));
+        }
+    }
 
     #[test]
     fn menu_auto_and_defaults_restart_calibration_and_manual_presets_cancel_it() {

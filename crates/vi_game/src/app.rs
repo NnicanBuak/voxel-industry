@@ -1163,6 +1163,15 @@ impl App {
             Some(worldgen.generation_error().unwrap_or("Не удалось подготовить планету. Подробности — в генераторе [F2]").to_owned())
         };
         let ui_lap = timing.then(Instant::now);
+        let calibration_status = self.calibration.as_ref().map(|calibration| {
+            if self.stand_in || self.handover.is_some() {
+                "Ожидание загрузки мира".to_owned()
+            } else if gfx.renderer.as_ref().is_some_and(|renderer| renderer.rt_pending()) {
+                "Ожидание готовности аппаратной трассировки".to_owned()
+            } else {
+                calibration.progress()
+            }
+        });
         let mut output = gfx.egui_ctx.run_ui(raw_input, |ui| {
             let ctx = ui.ctx();
             actions = hud::draw(
@@ -1178,6 +1187,7 @@ impl App {
             worldgen.draw(ctx);
             if show_graphics {
                 close_graphics = graphics::draw(ctx, &mut game.graphics, &graphics::MenuEnv {
+                    calibration_status: calibration_status.as_deref(),
                     window: size,
                     monitors: &monitors,
                     can_disable_vsync,
