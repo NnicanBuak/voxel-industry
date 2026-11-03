@@ -399,6 +399,7 @@ impl Gfx {
             renderer.dust = game.graphics.dust;
             renderer.model_shadows = game.graphics.object_shadows.triangle_map();
             renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
+            renderer.object_shadow_map_size = game.graphics.object_shadow_resolution;
             renderer.reflections = game.graphics.reflections;
             renderer.impostor_lod = game.graphics.impostor_lod.validated();
             renderer.fog_density = game.graphics.fog_density;
@@ -799,6 +800,7 @@ impl App {
                 renderer.dust = graphics.dust;
                 renderer.model_shadows = graphics.object_shadows.triangle_map();
                 renderer.voxel_object_shadows = graphics.object_shadows.voxel_hulls();
+                renderer.object_shadow_map_size = graphics.object_shadow_resolution;
                 renderer.reflections = graphics.reflections;
                 renderer.impostor_lod = graphics.impostor_lod.validated();
                 renderer.fog_density = graphics.fog_density;
@@ -1051,6 +1053,7 @@ impl App {
             renderer.dust = self.game.graphics.dust;
             renderer.model_shadows = self.game.graphics.object_shadows.triangle_map();
             renderer.voxel_object_shadows = self.game.graphics.object_shadows.voxel_hulls();
+            renderer.object_shadow_map_size = self.game.graphics.object_shadow_resolution;
             renderer.reflections = self.game.graphics.reflections;
             renderer.impostor_lod = self.game.graphics.impostor_lod.validated();
             renderer.fog_density = self.game.graphics.fog_density;

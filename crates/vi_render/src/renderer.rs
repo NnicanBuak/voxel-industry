@@ -925,6 +925,7 @@ pub struct VoxelRenderer {
     source_layout: wgpu::BindGroupLayout,
     source_group: wgpu::BindGroup,
     bound_generation: u64,
+    bound_shadow_generation: u64,
     uniforms: wgpu::Buffer,
     materials: wgpu::Buffer,
     flags: wgpu::Buffer,
@@ -947,9 +948,10 @@ pub struct VoxelRenderer {
     scene_shadows: crate::scene_shadows::SceneShadows,
     /// Sun depth map of the model triangles: buildings and models cast shadows from their real shape.
     pub model_shadows: bool,
-    /// Building hulls are solid voxels for the sun rays, which trace the voxel grid (blocky shadows).
-    /// With the depth map and this both off, objects cast no shadows.
+    /// The depth map is read per voxel cell, so shadows are blocky (Pixelated). Needs `model_shadows`.
     pub voxel_object_shadows: bool,
+    /// Side of the square sun depth map in texels; larger maps give sharper object shadows.
+    pub object_shadow_map_size: u32,
     /// Models reflect the voxel world (frame.helmet.z); off keeps the plain direct + ambient shading.
     pub reflections: bool,
     vortices: Option<crate::vortex::VortexRenderer>,
@@ -1515,6 +1517,7 @@ impl VoxelRenderer {
             composite_layout,
             bind_group,
             bound_generation: gpu_world.generation,
+            bound_shadow_generation: 0,
             uniforms,
             materials,
             flags,
@@ -1536,6 +1539,7 @@ impl VoxelRenderer {
             scene_shadows,
             model_shadows: false,
             voxel_object_shadows: false,
+            object_shadow_map_size: crate::scene_shadows::DEFAULT_MAP_SIZE,
             reflections: false,
             vortices: None,
             vortex_inputs: Vec::new(),
@@ -2248,7 +2252,9 @@ impl VoxelRenderer {
             log::info!("camera inside a solid voxel: {inside} (cell {cell}, material {})", world.get(cell));
         }
         self.camera_in_solid = inside;
-        if self.gpu_world.generation != self.bound_generation {
+        self.scene_shadows.resize(device, self.object_shadow_map_size);
+        if self.gpu_world.generation != self.bound_generation || self.scene_shadows.generation != self.bound_shadow_generation {
+            self.bound_shadow_generation = self.scene_shadows.generation;
             self.bind_group = Self::make_bind_group(
                 device,
                 &self.layout,

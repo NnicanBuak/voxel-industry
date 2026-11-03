@@ -71,6 +71,8 @@ pub struct GraphicsSettings {
     pub reflections: bool,
     /// Shadows cast by buildings and glTF models.
     pub object_shadows: ObjectShadows,
+    /// Side of the sun depth map of object shadows, texels (one of `OBJECT_SHADOW_RESOLUTIONS`).
+    pub object_shadow_resolution: u32,
     /// Extinction per metre; zero disables fog.
     pub fog_density: f32,
     /// Linear RGB scattering tint, edited with egui's linear RGB picker.
@@ -110,6 +112,7 @@ impl Default for GraphicsSettings {
             dust: true,
             reflections: true,
             object_shadows: ObjectShadows::Hard,
+            object_shadow_resolution: 4096,
             fog_density: 0.020,
             fog_color: [0.564712, 0.715694, 0.822786],
             day_night_cycle: true,
@@ -516,7 +519,18 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
                 }
             })
             .response
-            .on_hover_text("Shadows of buildings and glTF models. Hard Shadows follow the real triangles of the models. Pixelated casts them from the blocky voxel shapes of the buildings, traced through the voxel grid like the terrain. Off casts none. Voxel shadows Off turns every shadow off.");
+            .on_hover_text("Shadows of buildings and glTF models. Hard Shadows follow the real triangles of the models. Pixelated draws the same shadow map but reads it per voxel cell, so shadows follow the voxel grid. Off casts none. Voxel shadows Off turns every shadow off.");
+        ui.end_row();
+
+        ui.label("Object shadow quality")
+            .on_hover_text("Resolution of the sun depth map of object shadows. Higher is sharper but costs GPU memory and time when objects move. The map covers the object draw radius.");
+        egui::ComboBox::from_id_salt("object shadow resolution")
+            .selected_text(format!("{0}x{0}", settings.object_shadow_resolution))
+            .show_ui(ui, |ui| {
+                for size in OBJECT_SHADOW_RESOLUTIONS {
+                    ui.selectable_value(&mut settings.object_shadow_resolution, size, format!("{size}x{size}"));
+                }
+            });
         ui.end_row();
 
         ui.label("Reflections");
@@ -622,6 +636,9 @@ fn sound_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSetting
     });
 }
 
+/// Selectable sides of the object shadow depth map, texels.
+pub const OBJECT_SHADOW_RESOLUTIONS: [u32; 4] = [1024, 2048, 4096, 8192];
+
 /// Shadows cast by models and buildings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObjectShadows {
@@ -631,7 +648,7 @@ pub enum ObjectShadows {
     #[default]
     #[serde(alias = "Smooth")]
     Hard,
-    /// The voxel hulls of the buildings are solid for the sun rays, which trace the voxel grid.
+    /// The same sun depth map, read once per voxel cell: shadows follow the voxel grid.
     Pixelated,
 }
 
@@ -648,10 +665,10 @@ impl ObjectShadows {
 
     /// Whether the sun depth map of model triangles is drawn and read.
     pub fn triangle_map(self) -> bool {
-        self == Self::Hard
+        self != Self::Off
     }
 
-    /// Whether the voxel hulls of buildings stop sun rays.
+    /// Whether the depth map is read per voxel cell instead of per texel.
     pub fn voxel_hulls(self) -> bool {
         self == Self::Pixelated
     }

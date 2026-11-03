@@ -108,6 +108,7 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
     renderer.dust = game.graphics.dust;
     renderer.model_shadows = game.graphics.object_shadows.triangle_map();
     renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
+    renderer.object_shadow_map_size = game.graphics.object_shadow_resolution;
     renderer.reflections = game.graphics.reflections;
     renderer.impostor_lod = game.graphics.impostor_lod.validated();
     renderer.fog_density = game.graphics.fog_density;
@@ -648,6 +649,7 @@ pub fn capture(
     renderer.dust = game.graphics.dust;
     renderer.model_shadows = game.graphics.object_shadows.triangle_map();
     renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
+    renderer.object_shadow_map_size = game.graphics.object_shadow_resolution;
     renderer.reflections = game.graphics.reflections;
     renderer.impostor_lod = game.graphics.impostor_lod.validated();
     renderer.fog_density = game.graphics.fog_density;

@@ -55,11 +55,18 @@ struct SceneShadowProjection { matrix: mat4x4f, origin: vec4f, params: vec4f };
 @group(0) @binding(12) var scene_shadow_depth: texture_depth_2d;
 @group(0) @binding(13) var<uniform> scene_shadow_projection: SceneShadowProjection;
 
+// Pixelated object shadows (params.w): the receiver snaps to the centre of its voxel, so the depth
+// map is read once per voxel cell and the shadow follows the voxel grid.
+fn model_shadow_lookup(p: vec3f) -> vec3f {
+    if (scene_shadow_projection.params.w < 0.5) { return p; }
+    return floor(p) + vec3f(0.5);
+}
+
 // Share of the sun that passes the model triangles at `p`: 1 lit, 0 covered. One texel of the depth
 // map is read, so the shadow is hard-edged.
 fn model_shadow_visibility(p: vec3f) -> f32 {
     if (scene_shadow_projection.params.x < 0.5) { return 1.0; }
-    let clip = scene_shadow_projection.matrix * vec4f(p - scene_shadow_projection.origin.xyz, 1.0);
+    let clip = scene_shadow_projection.matrix * vec4f(model_shadow_lookup(p) - scene_shadow_projection.origin.xyz, 1.0);
     let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
     if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || clip.z <= 0.0 || clip.z >= 1.0) { return 1.0; }
     let size = scene_shadow_projection.params.y;
@@ -67,19 +74,12 @@ fn model_shadow_visibility(p: vec3f) -> f32 {
     return select(1.0, 0.0, limit > textureLoad(scene_shadow_depth, vec2i(uv * size), 0));
 }
 
-// Building hulls are invisible to sun rays unless the voxel object shadows (params.w) are on: a
-// triangle model drawn over them, or no object shadows at all.
+// Building hulls never stop sun rays: object shadows come from the model depth map.
 fn hulls_hidden() -> bool {
-    return scene_shadow_projection.params.w < 0.5;
+    return true;
 }
 fn model_shadow_hit(p: vec3f) -> bool {
-    if (scene_shadow_projection.params.x < 0.5) { return false; }
-    let clip = scene_shadow_projection.matrix * vec4f(p - scene_shadow_projection.origin.xyz, 1.0);
-    let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
-    if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || clip.z <= 0.0 || clip.z >= 1.0) { return false; }
-    let pixel = vec2i(uv * scene_shadow_projection.params.y);
-    let depth = textureLoad(scene_shadow_depth, pixel, 0);
-    return clip.z > depth + scene_shadow_projection.params.z;
+    return model_shadow_visibility(p) <= 0.0;
 }
 
 const UNIFORM_FLAG: u32 = 0x80000000u;
