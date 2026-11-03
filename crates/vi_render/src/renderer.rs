@@ -960,6 +960,8 @@ pub struct VoxelRenderer {
     center: Vec3,
     radius: f32,
     world_visible: bool,
+    /// The camera is inside solid material: the world is not traced at all (see [`Self::sync`]).
+    camera_in_solid: bool,
     particles: wgpu::Buffer,
     flight_version: u64,
     particle_count: u32,
@@ -1529,6 +1531,7 @@ impl VoxelRenderer {
             center: world.center(),
             radius: world.radius(),
             world_visible: true,
+            camera_in_solid: false,
             render_scale: 1.0,
             progressive: 1,
             shadows: ShadowMode::Hard,
@@ -2210,6 +2213,7 @@ impl VoxelRenderer {
         self.sync_flights(queue, world);
         self.gpu_world.sync(device, queue, world);
         self.sync_rt(device, queue, world);
+        self.camera_in_solid = self.camera_cell_is_solid(world);
         if self.gpu_world.generation != self.bound_generation {
             self.bind_group = Self::make_bind_group(
                 device,
@@ -2239,6 +2243,22 @@ impl VoxelRenderer {
             );
             self.bound_generation = self.gpu_world.generation;
         }
+    }
+
+    /// Whether the voxel holding the camera stops primary rays. Building hulls do not: the camera
+    /// may stand inside one. Tracers that show resident voxels only treat procedural terrain as air.
+    fn camera_cell_is_solid(&self, world: &World) -> bool {
+        let cell = self.focus.floor().as_ivec3();
+        let resident_only = self.exact_voxels || self.render_mode != crate::rt::RenderMode::Standard;
+        let material = if resident_only {
+            let local = cell & 31;
+            world.chunk_index(World::chunk_of(cell))
+                .and_then(|index| world.chunk(index).get(local.x, local.y, local.z))
+                .unwrap_or(vi_core::AIR)
+        } else {
+            world.get(cell)
+        };
+        material != vi_core::AIR && !world.materials().get(material).invisible
     }
 
     /// Creates or resizes the G-buffer of the RT path and rebinds reallocated acceleration structures.
@@ -2511,10 +2531,13 @@ impl VoxelRenderer {
         let internal = (scaled(size.0), scaled(size.1));
         self.prepare_particles(queue, camera, internal.1, scene.tick_alpha);
         self.ensure_targets(device, internal);
+        // Inside a solid voxel every ray would first have to leave it: skip the world and draw the
+        // rest (sky, objects, particles) instead of spending GPU time on the inside.
+        let trace_world = self.world_visible && !self.camera_in_solid;
         let rt_active = self.render_mode != crate::rt::RenderMode::Standard
             && !self.wireframe
             && !self.ray_cost
-            && self.world_visible
+            && trace_world
             && crate::rt::RtFrame::supported(device, internal)
             && self.rt.ready();
         if rt_active {
@@ -2563,7 +2586,7 @@ impl VoxelRenderer {
             }
             None => ([0.0; 4], [[0.0; 4]; 3]),
         };
-        let wants_cache = (self.progressive != 1 || self.gi) && !self.wireframe && !self.ray_cost && self.world_visible && !rt_active;
+        let wants_cache = (self.progressive != 1 || self.gi) && !self.wireframe && !self.ray_cost && trace_world && !rt_active;
         if wants_cache && crate::cached::CachedRenderer::supported(device, internal) {
             if self.cached_renderer.as_ref().is_none_or(|c| c.size()!=internal) {
                 self.cached_renderer=Some(crate::cached::CachedRenderer::new(device,internal,&self.layout,self.pipeline_cache.clone()));
@@ -2749,9 +2772,9 @@ impl VoxelRenderer {
             let mut pass=scene_pass(encoder,targets,timer,"cached voxel geometry",true,SLOT_WORLD as u32);
             self.cached_renderer.as_ref().unwrap().draw(&mut pass,&self.bind_group);
             draws += 1;
-        } else if self.world_visible && split {
+        } else if trace_world && split {
             self.encode_split_lighting(encoder, targets, timer);
-        } else if self.world_visible && accumulate {
+        } else if trace_world && accumulate {
             if seed_samples {
                 {
                     // Every pixel gets its own current primary hit, including while the
@@ -2893,7 +2916,7 @@ impl VoxelRenderer {
             pass.set_bind_group(1, &targets.fill_group, &[]);
             pass.set_pipeline(self.world_fill_pipeline.as_ref().expect("progressive fill pipeline prepared"));
             pass.draw(0..3, 0..1);
-        } else if self.world_visible && block > 1 {
+        } else if trace_world && block > 1 {
             let history = |view, load| {
                 Some(wgpu::RenderPassColorAttachment { depth_slice: None,
                     view,
@@ -2955,7 +2978,7 @@ impl VoxelRenderer {
             pass.set_pipeline(self.world_fill_pipeline.as_ref().expect("progressive fill pipeline prepared"));
             pass.draw(0..3, 0..1);
         } else {
-            if diag.is_some() && self.world_visible && !self.ray_cost && !rt_active && self.full_world_pipeline.is_some() {
+            if diag.is_some() && trace_world && !self.ray_cost && !rt_active && self.full_world_pipeline.is_some() {
                 // Profiling only: the same primary rays with cheap lighting, to split the world pass
                 // into surface search and lighting. The real pass below clears what this draws.
                 let mut pass = scene_pass(encoder, targets, diag, "world surface search (profiling)", true, SLOT_SURFACE as u32);
@@ -2981,7 +3004,7 @@ impl VoxelRenderer {
             if let Some(frame) = rt_frame {
                 frame.draw_light(&mut pass);
                 draws += 1;
-            } else if self.world_visible {
+            } else if trace_world {
                 pass.set_pipeline(self.full_world_pipeline.as_ref().unwrap_or(&self.world_pipeline));
                 pass.draw(0..3, 0..1);
                 draws += 1;

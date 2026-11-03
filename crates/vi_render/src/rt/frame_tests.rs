@@ -194,3 +194,39 @@ fn rt_frame_matches_the_dda_frame_in_exact_mode() {
     let after = rig.draw(3);
     assert_eq!(difference(&before, &after).1, 0, "the image changed after a resolution round trip");
 }
+
+#[test]
+#[ignore = "requires a native GPU with Vulkan ray query"]
+fn camera_inside_a_voxel_skips_the_world_in_every_mode() {
+    let mut rig = Rig::new();
+    let base = (rig.world.center() + Vec3::Y * (rig.world.generator().surface_radius(Vec3::Y) + 6.0)).floor().as_ivec3();
+    let outside_camera = rig.camera;
+    for mode in [RenderMode::Standard, RenderMode::Dda, RenderMode::Rt] {
+        // The G-buffer paths start from outside; they only become active once the mirror is built.
+        rig.camera = outside_camera;
+        rig.renderer.set_world_visible(true);
+        if mode == RenderMode::Standard {
+            rig.renderer.render_mode = mode;
+        } else {
+            rig.draw_mode(mode);
+        }
+        // Inside the stair block, looking at its own faces.
+        rig.camera.position = base.as_vec3() + Vec3::new(5.5, 0.5, 5.5);
+        rig.camera.forward = Vec3::new(1.0, 0.3, 0.2).normalize();
+        let inside = rig.draw(3);
+        rig.renderer.set_world_visible(false);
+        let no_world = rig.draw(3);
+        let (mean, large) = difference(&inside, &no_world);
+        println!("{mode:?}: inside the voxel vs no world: mean {mean:.4}, {large} pixels");
+        assert_eq!(large, 0, "{mode:?} still traced the world from inside a voxel");
+    }
+    // Stepping out into the air brings the world back.
+    rig.renderer.set_world_visible(true);
+    rig.camera.position = base.as_vec3() + Vec3::new(-6.0, 4.0, -6.0);
+    rig.camera.forward = Vec3::new(1.0, -0.2, 1.0).normalize();
+    rig.renderer.render_mode = RenderMode::Standard;
+    let outside = rig.draw(3);
+    rig.renderer.set_world_visible(false);
+    let no_world = rig.draw(3);
+    assert!(difference(&outside, &no_world).1 > 100, "the world should be drawn from the air");
+}
