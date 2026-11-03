@@ -433,34 +433,39 @@ fn display_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSetti
         );
         ui.end_row();
 
-        ui.label("Render resolution");
-        egui::ComboBox::from_id_salt("render resolution")
-            .selected_text(resolution_name(settings, env.window))
-            .show_ui(ui, |ui| {
-                // The window's own size comes first and follows the window when it is resized.
-                let native = settings.render_height == 0 && settings.render_scale >= 1.0;
-                if ui.selectable_label(native, format!("{}×{}", env.window.0, env.window.1)).clicked() {
-                    settings.render_height = 0;
-                    settings.render_scale = 1.0;
-                }
-                // Heights above the window would be upscaled, which the renderer does not do.
-                for height in RESOLUTIONS.into_iter().rev().filter(|height| *height < env.window.1) {
-                    let label = format!("{}×{height}", resolution_width(height, env.window));
-                    if ui.selectable_label(settings.render_height == height, label).clicked() {
-                        settings.render_height = height;
-                        settings.render_scale = 1.0;
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Internal resolution of the voxel world. It is stretched to the window, so lower values trade sharpness for speed.");
-        ui.end_row();
+        render_resolution_row(ui, settings, env);
     });
     ui.add_space(8.0);
     ui.small("0 FPS removes the software limit. VSync follows the display refresh rate.");
     if !settings.vsync && !env.can_disable_vsync {
         ui.colored_label(egui::Color32::YELLOW, "This graphics backend requires VSync.");
     }
+}
+
+/// Shared by Display and Graphics so every preset option can be adjusted from Graphics.
+fn render_resolution_row(ui: &mut egui::Ui, settings: &mut GraphicsSettings, env: &MenuEnv) {
+    ui.label("Render resolution");
+    egui::ComboBox::from_id_salt("render resolution")
+        .selected_text(resolution_name(settings, env.window))
+        .show_ui(ui, |ui| {
+            // The window's own size comes first and follows the window when it is resized.
+            let native = settings.render_height == 0 && settings.render_scale >= 1.0;
+            if ui.selectable_label(native, format!("{}×{}", env.window.0, env.window.1)).clicked() {
+                settings.render_height = 0;
+                settings.render_scale = 1.0;
+            }
+            // Heights above the window would be upscaled, which the renderer does not do.
+            for height in RESOLUTIONS.into_iter().rev().filter(|height| *height < env.window.1) {
+                let label = format!("{}×{height}", resolution_width(height, env.window));
+                if ui.selectable_label(settings.render_height == height, label).clicked() {
+                    settings.render_height = height;
+                    settings.render_scale = 1.0;
+                }
+            }
+        })
+        .response
+        .on_hover_text("Internal resolution of the voxel world. It is stretched to the window, so lower values trade sharpness for speed.");
+    ui.end_row();
 }
 
 fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSettings, env: &MenuEnv) {
@@ -479,7 +484,21 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
                 }
             })
             .response
-            .on_hover_text("Auto measures this GPU once and settles on the highest preset that keeps the GPU frame within 14 ms (about 60 FPS). Editing any quality option switches to Custom.");
+            .on_hover_text("Auto measures this GPU once and settles on the highest preset that keeps the GPU frame within 14 ms (about 60 FPS). Presets also change render resolution and distant model quality, shown below. Editing any quality option switches to Custom.");
+        ui.end_row();
+
+        render_resolution_row(ui, settings, env);
+
+        ui.label("Качество дальних моделей");
+        egui::ComboBox::from_id_salt("impostor quality")
+            .selected_text(format!("{:?}", settings.impostor_lod.quality))
+            .show_ui(ui, |ui| {
+                for quality in [vi_render::ImpostorQuality::Low, vi_render::ImpostorQuality::Medium, vi_render::ImpostorQuality::High] {
+                    ui.selectable_value(&mut settings.impostor_lod.quality, quality, format!("{quality:?}"));
+                }
+            })
+            .response
+            .on_hover_text("Качество упрощённых изображений дальних моделей (импостеров). Пресеты Low/Medium используют соответствующее качество, High/Ultra — High.");
         ui.end_row();
 
         ui.label("Hardware Ray Tracing");
