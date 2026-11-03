@@ -151,7 +151,7 @@ fn instance(asset: &Arc<ModelAsset>, center: Vec3, size: f32, id: u64) -> ModelI
         animation: None,
         time: 0.0,
         looping: false,
-        shadow_only: false,
+        shadow_only: false, layer: crate::ModelLayer::World,
         lod: ModelLodPolicy::Auto { id },
     }
 }
@@ -232,7 +232,7 @@ fn impostor_visual_regression() {
         animation: None,
         time: 0.0,
         looping: false,
-        shadow_only: false,
+        shadow_only: false, layer: crate::ModelLayer::World,
         lod: ModelLodPolicy::MeshOnly,
     };
     // A hidden caster isolates its shadow from its camera image and the receiver's own shading.

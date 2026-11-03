@@ -124,6 +124,7 @@ struct Instance {
     state: Option<InstanceState>,
     /// Skipped by `draw`; `draw_shadows` still renders it.
     shadow_only: bool,
+    layer: crate::ModelLayer,
 }
 pub(crate) struct ModelRenderer {
     opaque: wgpu::RenderPipeline,
@@ -298,7 +299,7 @@ impl ModelRenderer {
         for instance in inputs {
             let mut weight=0.0;
             if let (crate::ModelLodPolicy::Auto {id}, Some(asset))=(instance.lod,instance.asset.impostor()) {
-                if !wire && self.settings.maps == [true;5] && self.settings.normal_scale == 1.0 && instance.animation.is_none() && instance.transform.determinant().abs()>1e-12 {
+                if instance.layer == crate::ModelLayer::World && !instance.shadow_only && !wire && self.settings.maps == [true;5] && self.settings.normal_scale == 1.0 && instance.animation.is_none() && instance.transform.determinant().abs()>1e-12 {
                     let px=crate::impostor::projected_pixels(asset.bounds_min,asset.bounds_max,instance.transform,camera,size);
                     let quality_px=crate::impostor::quality_pixels(px,asset.bounds_min,asset.bounds_max,instance.transform);
                     weight=asset.lod_weight(settings,quality_px,self.lod_weights.get(&id).copied()); weights.insert(id,weight);
@@ -387,6 +388,8 @@ impl ModelRenderer {
             self.instances = uploaded;
         }
         for (gpu, instance) in self.instances.iter_mut().zip(instances) {
+            shadow_changed |= gpu.layer != instance.layer || gpu.shadow_only != instance.shadow_only;
+            gpu.layer = instance.layer;
             gpu.shadow_only = instance.shadow_only;
             let state = InstanceState::new(instance);
             let fade = match instance.lod { crate::ModelLodPolicy::Auto { id } => [self.lod_weights.get(&id).copied().unwrap_or(0.0), (id & 65535) as f32,0.0,0.0], _ => [0.0;4] };
@@ -573,7 +576,7 @@ impl ModelRenderer {
             center: Vec3::ZERO,
             radius: 0.0,
             state: None,
-            shadow_only: false,
+            shadow_only: false, layer: crate::ModelLayer::World,
         })
     }
 
@@ -832,13 +835,16 @@ impl ModelRenderer {
         cached
     }
 
+    pub fn has_viewmodels(&self) -> bool { self.instances.iter().any(|i| i.layer == crate::ModelLayer::Viewmodel && !i.shadow_only) }
+
     pub fn shadow_revision(&self) -> u64 { self.shadow_revision }
 
-    pub fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32) -> u32 {
+    pub fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, exclude_player: bool) -> u32 {
         pass.set_pipeline(&self.shadow);
         let mut bound = Bound::default();
         let mut count = 0;
         for instance in &self.instances {
+            if instance.layer == crate::ModelLayer::Viewmodel || (exclude_player && instance.layer == crate::ModelLayer::Player) { continue; }
             if instance.asset.impostor().is_none() && !crate::renderer::within_object_radius(instance.center - camera, instance.radius, draw_radius) {
                 continue;
             }
@@ -853,13 +859,13 @@ impl ModelRenderer {
         count + self.impostors.draw_shadows(pass)
     }
 
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool) -> ModelDrawStats {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool, viewmodel: bool) -> ModelDrawStats {
         let mut blended = Vec::new();
         let mut stats = ModelDrawStats::default();
-        if !wire { let (instances, calls) = self.impostors.draw(pass); stats.drawn += instances; stats.draw_calls += calls; }
+        if !wire && !viewmodel { let (instances, calls) = self.impostors.draw(pass); stats.drawn += instances; stats.draw_calls += calls; }
         let mut bound = Bound::default();
-        for i in self.instances.iter().filter(|i| !i.shadow_only) {
-            if i.asset.impostor().is_none() && !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
+        for i in self.instances.iter().filter(|i| !i.shadow_only && (i.layer == crate::ModelLayer::Viewmodel) == viewmodel) {
+            if !viewmodel && i.asset.impostor().is_none() && !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
                 stats.culled += 1;
                 continue;
             }
@@ -996,7 +1002,7 @@ mod tests {
             animation: None,
             time: 0.0,
             looping: false,
-            shadow_only: false, lod: crate::ModelLodPolicy::MeshOnly,
+            shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly,
         }
     }
 

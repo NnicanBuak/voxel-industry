@@ -15,7 +15,7 @@ mod scene_shadow_tests;
 mod vortex;
 pub use vortex::{VacuumVortex, VortexSettings};
 pub use box_models::{unit_box_glb, BoxModels};
-pub use model::{ModelAsset, ModelInstance, ModelPbrSettings, AnimationClip};
+pub use model::{ModelAsset, ModelInstance, ModelLayer, ModelPbrSettings, AnimationClip};
 #[cfg(test)]
 mod model_tests;
 mod clipmaps;

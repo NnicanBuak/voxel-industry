@@ -4,6 +4,7 @@
 @group(1) @binding(0) var hdr_tex: texture_2d<f32>;
 @group(1) @binding(1) var depth_tex: texture_depth_2d;
 @group(1) @binding(2) var depth_sampler: sampler;
+@group(1) @binding(3) var viewmodel_depth_tex: texture_depth_2d;
 
 // Bilinear HDR fetch in scene-target pixels. Manual, because the composite group only has a
 // non-filtering sampler (required for the depth texture).
@@ -122,7 +123,9 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
     if (normals_debug() || (frame.dims.y & DEBUG_WIREFRAME) != 0u) { return vec4f(col, 1.0); }
     // Nearest sampling at pixel centres also works on the GLSL backend, whose translator
     // does not implement textureLoad for depth images.
-    let depth = textureSampleLevel(depth_tex, depth_sampler, ip * frame.resolution.xy * 0.5, 0);
+    let uv = ip * frame.resolution.xy * 0.5;
+    let foreground_depth = textureSampleLevel(viewmodel_depth_tex, depth_sampler, uv, 0);
+    let depth = select(textureSampleLevel(depth_tex, depth_sampler, uv, 0), foreground_depth, foreground_depth > 0.0);
     let ro = frame.cam_pos.xyz;
     let rd = pixel_ray(ip);
     let is_sky = depth <= 0.0;

@@ -74,7 +74,7 @@ pub fn add_model_grid(game: &mut Game, count: u32) -> Result<()> {
             animation: (!asset.animations.is_empty()).then_some(0),
             time: 0.0,
             looping: true,
-            shadow_only: false, lod: vi_render::ModelLodPolicy::MeshOnly,
+            shadow_only: false, layer: vi_render::ModelLayer::World, lod: vi_render::ModelLodPolicy::MeshOnly,
             transform: glam::Mat4::from_scale_rotation_translation(glam::Vec3::splat(vpm), rotation, at),
         });
     }

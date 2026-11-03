@@ -154,7 +154,7 @@ fn run() -> Result<()> {
             animation,
             time: args.model_time - game.time,
             looping: args.opens_window(),
-            shadow_only: false, lod: vi_render::ModelLodPolicy::MeshOnly,
+            shadow_only: false, layer: vi_render::ModelLayer::World, lod: vi_render::ModelLodPolicy::MeshOnly,
             transform: glam::Mat4::from_scale_rotation_translation(
                 glam::Vec3::splat(vpm * args.model_scale), rotation,
                 game.player.feet + forward * (3.0 * vpm),

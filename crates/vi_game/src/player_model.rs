@@ -65,7 +65,7 @@ impl PlayerModel {
             (frame.forward * scale).extend(0.0),
             frame.origin.extend(1.0),
         );
-        ModelInstance { asset: self.body.clone(), transform, animation: Some(0), time, looping: true, shadow_only, lod: vi_render::ModelLodPolicy::MeshOnly }
+        ModelInstance { asset: self.body.clone(), transform, animation: Some(0), time, looping: true, shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly }
     }
 
     fn arm_geometry(f: &Frame, player: &Player, pose: ModelPose, side: f32) -> (Frame, Vec3, Vec3, Vec3, Vec3) {

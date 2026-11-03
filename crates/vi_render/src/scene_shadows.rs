@@ -104,7 +104,7 @@ impl SceneShadows {
     }
 
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, models: Option<&crate::model_gpu::ModelRenderer>,
-        camera: Vec3, reach: f32, timer: Option<wgpu::RenderPassTimestampWrites<'_>>) -> u32 {
+        camera: Vec3, reach: f32, timer: Option<wgpu::RenderPassTimestampWrites<'_>>, exclude_player: bool) -> u32 {
         // Clear every redraw, including empty scenes: removed/moved models leave no stale shadows.
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             multiview_mask: None,
@@ -116,7 +116,7 @@ impl SceneShadows {
             }), timestamp_writes: timer, occlusion_query_set: None,
         });
         pass.set_bind_group(0, &self.group, &[]);
-        models.map_or(0, |models| models.draw_shadows(&mut pass, camera, reach))
+        models.map_or(0, |models| models.draw_shadows(&mut pass, camera, reach, exclude_player))
     }
 }
 

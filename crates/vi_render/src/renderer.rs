@@ -819,6 +819,7 @@ struct Targets {
     size: (u32, u32),
     hdr: wgpu::TextureView,
     depth: wgpu::TextureView,
+    viewmodel_depth: wgpu::TextureView,
     composite_group: wgpu::BindGroup,
     /// Progressive mode: traced pixels persist here between frames.
     history_color: wgpu::TextureView,
@@ -952,6 +953,8 @@ pub struct VoxelRenderer {
     objects: Vec<ObjectInstance>,
     models: Option<crate::model_gpu::ModelRenderer>,
     scene_shadows: crate::scene_shadows::SceneShadows,
+    viewmodel_shadows: crate::scene_shadows::SceneShadows,
+    viewmodel_group: wgpu::BindGroup,
     /// Sun depth map of the model triangles: buildings and models cast shadows from their real shape.
     pub model_shadows: bool,
     /// The depth map is read per voxel cell, so shadows are blocky (Pixelated). Needs `model_shadows`.
@@ -1237,6 +1240,11 @@ impl VoxelRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None,
+                },
             ],
         });
 
@@ -1446,6 +1454,7 @@ impl VoxelRenderer {
         );
 
         let scene_shadows = crate::scene_shadows::SceneShadows::new(device);
+        let viewmodel_shadows = crate::scene_shadows::SceneShadows::new(device);
         let source_group = Self::make_bind_group(
             device,
             &source_layout,
@@ -1472,6 +1481,8 @@ impl VoxelRenderer {
             Some(&clipmaps),
             Some(&scene_shadows),
         );
+        let viewmodel_group = Self::make_bind_group(device, &layout, &uniforms, &gpu_world,
+            &materials, &flags, &feedback, &height_view, Some(&particles), Some(&clipmaps), Some(&viewmodel_shadows));
         log::info!(
             "renderer startup: renderer construction took {:.2}s",
             renderer_startup.elapsed().as_secs_f32()
@@ -1548,6 +1559,8 @@ impl VoxelRenderer {
             objects: Vec::new(),
             models: None,
             scene_shadows,
+            viewmodel_shadows,
+            viewmodel_group,
             model_shadows: false,
             voxel_object_shadows: false,
             object_shadow_map_size: crate::scene_shadows::DEFAULT_MAP_SIZE,
@@ -2101,6 +2114,7 @@ impl VoxelRenderer {
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let hdr = texture("hdr", HDR_FORMAT, usage);
         let depth = texture("depth", DEPTH_FORMAT, usage);
+        let viewmodel_depth = texture("first-person depth", DEPTH_FORMAT, usage);
         let depth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nearest depth"),
             ..Default::default()
@@ -2121,6 +2135,7 @@ impl VoxelRenderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&depth_sampler),
                 },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&viewmodel_depth) },
             ],
         });
         let history_color = texture("progressive history colour", HDR_FORMAT, usage);
@@ -2159,6 +2174,7 @@ impl VoxelRenderer {
             size,
             hdr,
             depth,
+            viewmodel_depth,
             composite_group,
             history_color,
             history_aux,
@@ -2264,8 +2280,12 @@ impl VoxelRenderer {
         }
         self.camera_in_solid = inside;
         self.scene_shadows.resize(device, self.object_shadow_map_size);
+        self.viewmodel_shadows.resize(device, self.object_shadow_map_size);
         if self.gpu_world.generation != self.bound_generation || self.scene_shadows.generation != self.bound_shadow_generation {
             self.bound_shadow_generation = self.scene_shadows.generation;
+            self.viewmodel_group = Self::make_bind_group(device, &self.layout, &self.uniforms, &self.gpu_world,
+                &self.materials, &self.flags, &self.feedback, &self.height_view, Some(&self.particles),
+                Some(&self.clipmaps), Some(&self.viewmodel_shadows));
             self.bind_group = Self::make_bind_group(
                 device,
                 &self.layout,
@@ -2541,7 +2561,7 @@ impl VoxelRenderer {
             + self.feedback_readback.size()
             + self.flags.size()
             + self.clipmaps.bytes()
-            + self.scene_shadows.bytes();
+            + self.scene_shadows.bytes() + self.viewmodel_shadows.bytes();
         stats
     }
 
@@ -2819,8 +2839,14 @@ impl VoxelRenderer {
             shadow_enabled, self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
         let mut draws = if shadow_dirty {
             self.scene_shadows.encode(encoder, self.models.as_ref(), camera.position, self.object_draw_radius,
-                diag.and_then(|timer| timer.writes(SLOT_MODEL_SHADOWS as u32)))
+                diag.and_then(|timer| timer.writes(SLOT_MODEL_SHADOWS as u32)), false)
         } else { 0 };
+        let has_viewmodels = self.models.as_ref().is_some_and(|m| m.has_viewmodels());
+        if self.viewmodel_shadows.prepare(queue, camera.position, scene.sun_dir, self.object_draw_radius,
+            shadow_enabled && has_viewmodels, self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision())) {
+            draws += self.viewmodel_shadows.encode(encoder, self.models.as_ref(), camera.position,
+                self.object_draw_radius, None, true);
+        }
         let mut model_stats = crate::model_gpu::ModelDrawStats::default();
         self.clipmaps.encode(
             encoder,
@@ -2853,7 +2879,7 @@ impl VoxelRenderer {
                 }
             }
             if let Some(models) = &self.models {
-                models.draw(&mut pass, camera.position, self.object_draw_radius, true);
+                models.draw(&mut pass, camera.position, self.object_draw_radius, true, false);
             }
         } else {
         if cache_active {
@@ -3135,7 +3161,7 @@ impl VoxelRenderer {
             if let Some(models) = &self.models {
                 let mut pass = scene_pass(encoder, targets, diag, "glTF PBR models", false, SLOT_MODELS as u32);
                 pass.set_bind_group(0, &self.bind_group, &[]);
-                let drawn = models.draw(&mut pass, camera.position, self.object_draw_radius, false);
+                let drawn = models.draw(&mut pass, camera.position, self.object_draw_radius, false, false);
                 draws += drawn.draw_calls;
                 model_stats = drawn;
             }
@@ -3193,6 +3219,29 @@ impl VoxelRenderer {
             pass.set_pipeline(&self.marker_visible_pipeline);
             pass.draw(0..36, range);
             draws += 2;
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("first-person tools"), multiview_mask: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.hdr, depth_slice: None, resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.viewmodel_depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }), timestamp_writes: None, occlusion_query_set: None,
+            });
+            if has_viewmodels && !self.ray_cost {
+                pass.set_bind_group(0, &self.viewmodel_group, &[]);
+                let stats = self.models.as_ref().unwrap().draw(&mut pass, camera.position,
+                    self.object_draw_radius, self.wireframe, true);
+                draws += stats.draw_calls;
+                model_stats.draw_calls += stats.draw_calls;
+                model_stats.drawn += stats.drawn;
+                model_stats.culled += stats.culled;
+            }
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

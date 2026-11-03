@@ -202,6 +202,8 @@ mod input_tests {
         let body = |game: &Game| game.model_instances().into_iter().find(|m| m.animation.is_some() && m.looping).unwrap();
         // First person: the body only casts its shadow.
         assert!(body(&game).shadow_only);
+        assert_eq!(body(&game).layer, vi_render::ModelLayer::Player);
+        assert!(game.model_instances().iter().any(|m| m.layer == vi_render::ModelLayer::Viewmodel));
         assert_eq!(game.view_camera().position, eye.position);
         game.toggle_third_person();
         let aim = game.camera();
@@ -213,10 +215,14 @@ mod input_tests {
         assert!(((aim.position - view.position).normalize() - eye.forward).length() < 1e-3);
         assert!(aim.position.distance(view.position) <= THIRD_PERSON_BACK_M * VPM + 1e-3);
         assert!(!body(&game).shadow_only || aim.position.distance(view.position) < THIRD_PERSON_MIN_BACK_M * VPM);
+        if !body(&game).shadow_only {
+            assert!(game.model_instances().iter().all(|m| m.layer != vi_render::ModelLayer::Viewmodel));
+        }
         // Scripted cameras never use the rig.
         game.camera_override = Some(eye);
         assert_eq!(game.view_camera().position, eye.position);
         assert!(body(&game).shadow_only);
+        assert!(game.model_instances().iter().all(|m| m.layer != vi_render::ModelLayer::Viewmodel));
     }
 
     #[test]
@@ -594,7 +600,7 @@ impl Game {
         })
     }
 
-    /// Every model of the scene, boxes included, for the single glTF pass.
+    /// Scene models, with first-person tools assigned to the foreground pass.
     pub fn model_instances(&self) -> Vec<vi_render::ModelInstance> {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &self.cataclysm { return scene.models(); }
@@ -602,7 +608,16 @@ impl Game {
         // Always present so the body's shadow exists in first person, where it is not drawn.
         let body_visible = self.third_person_rig().is_some_and(|(_, back)| back >= THIRD_PERSON_MIN_BACK_M * VPM);
         models.push(self.player_model.body_instance(&self.player, &self.world, self.time, !body_visible));
-        models.extend(self.box_models.instances(self.object_instances().into_iter().filter(|o| o.block >= 0.0)));
+        let first_person = self.camera_override.is_none() && !body_visible;
+        models.extend(self.box_models.instances(self.object_instances_with_held(!first_person).into_iter().filter(|o| o.block >= 0.0)));
+        if first_person {
+            let mut boxes = Vec::new();
+            self.append_held_tool(&mut boxes);
+            models.extend(self.box_models.instances(boxes).into_iter().map(|mut model| {
+                model.layer = vi_render::ModelLayer::Viewmodel;
+                model
+            }));
+        }
         models
     }
 
@@ -1379,6 +1394,21 @@ impl Game {
 
     /// Boxes for the object pass: buildings, the player's tool, and thrown dynamite.
     pub fn object_instances(&self) -> Vec<ObjectInstance> {
+        self.object_instances_with_held(true)
+    }
+
+    fn append_held_tool(&self, objects: &mut Vec<ObjectInstance>) {
+        let mut held = self.held_tool(self.tools.swing_phase(0.0));
+        // Contact sounds and the visible strike share the authoritative simulation phase.
+        if !matches!(held.tool, Tool::Hammer | Tool::Shovel) {
+            held.visual_swing = Some(self.hand_swing);
+        }
+        let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
+        let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
+        self.tool_palette.append_held(objects, hand, held);
+    }
+
+    fn object_instances_with_held(&self, include_held: bool) -> Vec<ObjectInstance> {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &self.cataclysm { return scene.sand_instances(); }
         let mut objects: Vec<ObjectInstance> = self
@@ -1393,16 +1423,8 @@ impl Game {
                 rotation: v.obb.rotation.to_array(),
             })
             .collect();
-        // Scripted captures use their own camera, which is not inside the helmet.
-        if self.camera_override.is_none() {
-            let mut held = self.held_tool(self.tools.swing_phase(0.0));
-            // Contact sounds and the visible strike share the authoritative simulation phase.
-            if !matches!(held.tool, Tool::Hammer | Tool::Shovel) {
-                held.visual_swing = Some(self.hand_swing);
-            }
-            let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
-            let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
-            self.tool_palette.append_held(&mut objects, hand, held);
+        if include_held && self.camera_override.is_none() {
+            self.append_held_tool(&mut objects);
         }
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);

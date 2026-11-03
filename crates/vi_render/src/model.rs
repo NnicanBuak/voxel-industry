@@ -723,6 +723,15 @@ impl Default for ModelPbrSettings {
     }
 }
 
+/// Rendering and shadow role of a model, independent of camera visibility.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelLayer {
+    #[default]
+    World,
+    Player,
+    Viewmodel,
+}
+
 /// Transform maps model metres to world voxels; animation time is in seconds.
 #[derive(Clone)]
 pub struct ModelInstance {
@@ -733,6 +742,7 @@ pub struct ModelInstance {
     pub looping: bool,
     /// Casts sun shadows but is skipped by the camera pass, like a body seen from its own eyes.
     pub shadow_only: bool,
+    pub layer: ModelLayer,
     pub lod: crate::ModelLodPolicy,
 }
 

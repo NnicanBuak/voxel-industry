@@ -21,7 +21,7 @@ fn foundation_models_do_not_shadow_their_own_voxel_hulls() {
     let receiver = ModelInstance {
         asset: Arc::new(ModelAsset::from_slice(&crate::unit_box_glb([0.7, 0.4, 0.1], false)).unwrap()),
         transform: Mat4::from_scale_rotation_translation(half * 2.0, rotation, base),
-        animation: None, time: 0.0, looping: false, shadow_only: false, lod: crate::ModelLodPolicy::MeshOnly,
+        animation: None, time: 0.0, looping: false, shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly,
     };
     renderer.set_models(&gpu.device, &gpu.queue, &[receiver]).unwrap();
     let size = 192;
@@ -98,7 +98,7 @@ fn rectangle(out: &mut Vec<[f32; 3]>, x0: f32, x1: f32, z0: f32, z1: f32, y: f32
 
 fn mesh(points: &[[f32; 3]], at: Vec3) -> ModelInstance {
     ModelInstance { asset: Arc::new(ModelAsset::colored_triangles(points, &vec![[0.8,0.8,0.8,1.0]; points.len()], false).unwrap()),
-        transform: Mat4::from_translation(at), animation: None, time: 0.0, looping: false, shadow_only: false, lod: crate::ModelLodPolicy::MeshOnly }
+        transform: Mat4::from_translation(at), animation: None, time: 0.0, looping: false, shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly }
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
     let mut animated=ModelInstance {
         asset:Arc::new(ModelAsset::from_slice(include_bytes!("../../../assets/models/animated_cube.glb")).unwrap()),
         transform:Mat4::from_translation(base+Vec3::Y*12.0)*Mat4::from_scale(Vec3::splat(8.0)),
-        animation:Some(0),time:0.0,looping:false,shadow_only: false, lod: crate::ModelLodPolicy::MeshOnly,
+        animation:Some(0),time:0.0,looping:false,shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly,
     };
     let old_shadow=base+Vec3::new(-20.0,0.0,0.0);
     let animation_start=draw(&mut renderer,&mut world,&[receiver.clone(),animated.clone()]);
@@ -239,4 +239,87 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
             image::save_buffer(dir.join(format!("proposed-{name}.png")),&image,size,size,image::ColorType::Rgba8).unwrap();
         }
     }
+}
+
+
+#[test]
+#[ignore = "requires exclusive native GPU; first-person foreground and shadow regression"]
+fn viewmodel_overlays_world_and_receives_only_environment_shadows() {
+    let gpu = pollster::block_on(crate::Gpu::new(GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let mut world = vi_world::test_util::small_world(32);
+    let base = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 60.0);
+    let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world);
+    renderer.fog_density = 0.0;
+    renderer.reflections = false;
+    renderer.model_shadows = true;
+    renderer.object_draw_radius = 80.0;
+    renderer.shadows = ShadowMode::Hard;
+    renderer.wait_for_active_pipelines(&gpu.device);
+    let size = 128;
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("viewmodel regression"), size: wgpu::Extent3d { width:size, height:size, depth_or_array_layers:1 },
+        mip_level_count:1, sample_count:1, dimension:wgpu::TextureDimension::D2,
+        format:wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage:wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats:&[],
+    });
+    let target = texture.create_view(&Default::default());
+    let camera = Camera { position:base + Vec3::new(0.0,20.0,20.0),
+        forward:Vec3::new(0.0,-1.0,-1.0).normalize(), up:Vec3::Y, fov_y:55f32.to_radians() };
+    let scene = SceneParams { helmet_visible:false, flashlight:false, sun_dir:Vec3::new(1.0,1.0,0.0).normalize(),
+        sun_intensity:3.0, sun_visibility:0.0, earth_dir:Vec3::Z, earth_radius:0.01, earth_rotation:0.0,
+        highlight:None, preview:None, show_flagged_chunks:false, time:0.0, tick_alpha:0.0 };
+    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World, models: &[ModelInstance]| {
+        renderer.set_models(&gpu.device, &gpu.queue, models).unwrap();
+        renderer.set_focus(camera.position);
+        for _ in 0..4 {
+            renderer.sync(&gpu.device,&gpu.queue,world);
+            let mut encoder=gpu.device.create_command_encoder(&Default::default());
+            renderer.render(&gpu.device,&gpu.queue,&mut encoder,&target,(size,size),&camera,&scene);
+            gpu.queue.submit([encoder.finish()]);
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        }
+        crate::read_texture_rgba8(&gpu,&texture).unwrap()
+    };
+    let sample = |image: &[u8]| {
+        let mut total = 0.0;
+        for y in size/2-2..size/2+2 { for x in size/2-2..size/2+2 {
+            let i = ((y*size+x)*4) as usize;
+            total += (image[i] as f32+image[i+1] as f32+image[i+2] as f32)/3.0;
+        }}
+        total/16.0
+    };
+    let mut points=Vec::new(); rectangle(&mut points,-8.0,8.0,-8.0,8.0,0.0);
+    let mut receiver=mesh(&points,base);
+    let mut caster=mesh(&points,base+Vec3::new(12.0,12.0,0.0));
+    caster.shadow_only=true;
+    caster.layer=crate::ModelLayer::Player;
+    // Settle streaming before comparisons.
+    for _ in 0..4 { draw(&mut renderer,&mut world,&[receiver.clone()]); }
+    let clear=sample(&draw(&mut renderer,&mut world,&[receiver.clone()]));
+    let world_shadow=sample(&draw(&mut renderer,&mut world,&[receiver.clone(),caster.clone()]));
+    assert!(clear-world_shadow>20.0,"player must still shadow world: {clear} / {world_shadow}");
+    receiver.layer=crate::ModelLayer::Viewmodel;
+    let player=sample(&draw(&mut renderer,&mut world,&[receiver.clone(),caster.clone()]));
+    assert!((clear-player).abs()<3.0,"player shadow reached viewmodel: {clear} / {player}");
+    caster.layer=crate::ModelLayer::World;
+    let environment=sample(&draw(&mut renderer,&mut world,&[receiver.clone(),caster]));
+    assert!(clear-environment>20.0,"environment model shadow missing: {clear} / {environment}");
+    // A world surface closer to the camera must not cover the tool.
+    let mut blocker_points=Vec::new(); rectangle(&mut blocker_points,-4.0,4.0,-4.0,4.0,0.0);
+    let mut blocker=mesh(&blocker_points,base+Vec3::new(0.0,8.0,8.0));
+    blocker.asset=Arc::new(ModelAsset::colored_triangles(&blocker_points,
+        &vec![[0.8,0.05,0.05,1.0];blocker_points.len()],true).unwrap());
+    let overlay=sample(&draw(&mut renderer,&mut world,&[receiver.clone(),blocker.clone()]));
+    assert!((clear-overlay).abs()<3.0,"world depth covered foreground: {clear} / {overlay}");
+    receiver.layer=crate::ModelLayer::World;
+    let covered=sample(&draw(&mut renderer,&mut world,&[receiver.clone(),blocker]));
+    assert!((clear-covered).abs()>3.0,"occlusion fixture must cover world receiver");
+    receiver.layer=crate::ModelLayer::Viewmodel;
+    let opaque=world.materials().require("machine_light").unwrap();
+    let center=(base+Vec3::new(12.0,12.0,0.0)).floor().as_ivec3();
+    for x in -4..=4 { for y in -4..=4 { for z in -4..=4 {
+        world.set(center+IVec3::new(x,y,z),opaque);
+    }}}
+    let voxel=sample(&draw(&mut renderer,&mut world,&[receiver]));
+    assert!(clear-voxel>20.0,"voxel environment shadow missing: {clear} / {voxel}");
 }

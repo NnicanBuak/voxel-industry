@@ -56,7 +56,7 @@ impl ModelPart {
             animation: self.animation,
             time,
             looping: self.animation.is_some(),
-            shadow_only: false, lod,
+            shadow_only: false, layer: vi_render::ModelLayer::World, lod,
         }
     }
 }
