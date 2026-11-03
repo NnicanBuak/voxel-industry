@@ -391,6 +391,7 @@ impl Gfx {
             renderer.dust = game.graphics.dust;
             renderer.model_shadows = game.graphics.model_shadows;
             renderer.smooth_object_shadows = game.graphics.object_shadows == crate::graphics::ObjectShadows::Smooth;
+            renderer.reflections = game.graphics.reflections;
             renderer.fog_density = game.graphics.fog_density;
             renderer.fog_color = game.graphics.fog_color;
             renderer.prepare_active_pipelines(&gpu.device);
@@ -789,6 +790,7 @@ impl App {
                 renderer.dust = graphics.dust;
                 renderer.model_shadows = graphics.model_shadows;
                 renderer.smooth_object_shadows = graphics.object_shadows == crate::graphics::ObjectShadows::Smooth;
+                renderer.reflections = graphics.reflections;
                 renderer.fog_density = graphics.fog_density;
                 renderer.fog_color = graphics.fog_color;
                 #[cfg(any(debug_assertions, test))]
@@ -1039,6 +1041,7 @@ impl App {
             renderer.dust = self.game.graphics.dust;
             renderer.model_shadows = self.game.graphics.model_shadows;
             renderer.smooth_object_shadows = self.game.graphics.object_shadows == graphics::ObjectShadows::Smooth;
+            renderer.reflections = self.game.graphics.reflections;
             renderer.fog_density = self.game.graphics.fog_density;
             renderer.fog_color = self.game.graphics.fog_color;
             #[cfg(any(debug_assertions, test))]

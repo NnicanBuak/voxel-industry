@@ -943,6 +943,8 @@ pub struct VoxelRenderer {
     pub model_shadows: bool,
     /// Soft, filtered edges for shadows cast by models; off reads the shadow map texel by texel.
     pub smooth_object_shadows: bool,
+    /// Models reflect the voxel world (frame.helmet.z); off keeps the plain direct + ambient shading.
+    pub reflections: bool,
     vortices: Option<crate::vortex::VortexRenderer>,
     vortex_inputs: Vec<crate::VacuumVortex>,
     vortex_settings: crate::VortexSettings,
@@ -1522,6 +1524,7 @@ impl VoxelRenderer {
             scene_shadows,
             model_shadows: false,
             smooth_object_shadows: false,
+            reflections: false,
             vortices: None,
             vortex_inputs: Vec::new(),
             vortex_settings: Default::default(),
@@ -2753,7 +2756,7 @@ impl VoxelRenderer {
                 (self.radius * 0.03).clamp(24.0, 128.0),
             ],
             fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], 0.0],
-            helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), 0.0, 0.0],
+            helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), self.reflections as u8 as f32, 0.0],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         note_upload(std::mem::size_of_val(&uniforms));

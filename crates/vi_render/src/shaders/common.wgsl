@@ -1263,6 +1263,40 @@ fn box_hit(ro: vec3f, inv: vec3f, bmin: vec3f, bmax: vec3f) -> vec2f {
     return vec2f(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z));
 }
 
+// Radiance arriving at `ro` along `rd` for specular reflections: the voxel world is traced and lit
+// by the sun (with its shadow) plus the same ambient as the primary view; a miss shows the sky.
+// Cheaper than the primary shading on purpose: face normal blended towards the radial up on
+// natural ground, no corner AO. `t_base` is the distance from the camera, used for detail.
+// Reflection rays are short and cheap: far terrain in a mirror is a faint smear anyway (voxels, steps).
+const REFLECTION_REACH: f32 = 160.0;
+const REFLECTION_STEPS: i32 = 160;
+fn reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f {
+    // Building hulls are invisible: with a triangle model drawn over them they are skipped, as for shadows.
+    let hit = trace(ro, rd, min(frame.lod_distances.w, REFLECTION_REACH), REFLECTION_STEPS, t_base,
+        scene_shadow_projection.params.x > 0.5, false);
+    if (!hit.hit) { return sky(rd); }
+    let q = ro + rd * hit.t;
+    let mat = materials[hit.mat];
+    let natural = mat.w < -0.5;
+    let up = normalize(q - frame.world.xyz);
+    var n = up;
+    if (hit.axis >= 0) {
+        n = vec3f(axis_vec(hit.axis)) * select(1.0, -1.0, rd[hit.axis] > 0.0);
+        if (natural) { n = normalize(mix(n, up, 0.7)); }
+        // Beyond a few voxels each face is below a pixel: light the smooth ground instead.
+        n = normalize(mix(n, up, smoothstep(4.0, 40.0, hit.t)));
+    }
+    var albedo = mat.rgb;
+    if (natural) { albedo *= natural_blotch(hit.cell, (t_base + hit.t) * pixel_angle()); }
+    // Natural ground skips the first part of its shadow ray like the primary view, so grain-sized
+    // bumps do not speckle the reflection.
+    let surface = q + n * 0.35;
+    let shadow = sun_shadow_surface(surface, select(surface, natural_shadow_start(surface), natural), t_base + hit.t);
+    var col = albedo * lighting(q, n, shadow, 0.8);
+    if (mat.w > 0.5 && mat.w < 1.5) { col += mat.rgb * 0.8; }
+    return col;
+}
+
 // Sunlight plus hemispheric ambient at a point with shading normal `n`. Day-side ambient
 // stands in for light bounced off surrounding regolith; the night side keeps faint earthshine.
 fn lighting(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {

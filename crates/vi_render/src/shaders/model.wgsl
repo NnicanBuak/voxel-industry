@@ -51,6 +51,8 @@ struct ModelOut {
     return out;
 }
 fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_set == 1u); }
+// Reflections below this share of the surface colour are not worth a ray.
+const REFLECTION_MIN_SHARE: f32 = 0.06;
 @fragment fn fs_model(v: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let base = select(vec4f(1.0),textureSample(base_map, base_sampler, model_uv(v, material.uv.x)), (material.switches.x & 1u) != 0u) * material.base * v.color;
     let mr = select(vec4f(1.0),textureSample(mr_map, mr_sampler, model_uv(v, material.uv.y)), (material.switches.x & 2u) != 0u);
@@ -119,9 +121,25 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
             v.world + geometric_normal * voxel_bias, length(v.world-frame.cam_pos.xyz));
     }
     let direct = (diffuse+specular) * nl * frame.sun_dir.w * shadow * mix(1.0, occlusion, AO_DIRECT);
-    // Low diffuse ambient; environment-map specular IBL is not implemented here.
+    // Mirror of the surroundings. One sharp ray: jittering it inside the GGX lobe speckles without a
+    // temporal filter, so rough surfaces fade the reflection out instead of blurring it. The sun
+    // glint above already covers the brightest reflection.
+    var mirror = vec3f(0.0);
+    let reflect_weight = 1.0 - smoothstep(0.45, 0.85, roughness);
+    // Split-sum style Fresnel: grazing angles reflect more, rough ones less.
+    let fr = f0 + (max(vec3f(1.0 - roughness), f0) - f0) * pow(1.0 - nv, 5.0);
+    // A ray costs as much as a shadow ray: skip faint reflections (face-on dielectrics).
+    if (frame.helmet.z > 0.5 && reflect_weight * max(fr.r, max(fr.g, fr.b)) > REFLECTION_MIN_SHARE) {
+        var dir = reflect(-view, n);
+        // A normal map can bend the mirror direction into the surface: use the geometric one.
+        if (dot(dir, geometric_normal) <= 0.02) { dir = reflect(-view, geometric_normal); }
+        let origin = v.world + geometric_normal * 0.35;
+        let env = reflection_radiance(origin, dir, length(v.world - frame.cam_pos.xyz));
+        mirror = env * fr * reflect_weight * mix(1.0, occlusion, material.factors.w);
+    }
+    // Low diffuse ambient; reflections of the world come from the mirror ray above.
     let ambient = base.rgb * (1.0-metallic) * material.lighting.x * mix(1.0,occlusion,material.factors.w);
-    return vec4f((direct + ambient + emission)*material.lighting.y, alpha);
+    return vec4f((direct + ambient + mirror + emission)*material.lighting.y, alpha);
 }
 
 // Edges use the same posed vertices as PBR, including skinning and node animation.

@@ -108,6 +108,7 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
     renderer.dust = game.graphics.dust;
     renderer.model_shadows = game.graphics.model_shadows;
     renderer.smooth_object_shadows = game.graphics.object_shadows == crate::graphics::ObjectShadows::Smooth;
+    renderer.reflections = game.graphics.reflections;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
     game.configure_scenario_renderer(renderer);
@@ -643,6 +644,7 @@ pub fn capture(
     renderer.dust = game.graphics.dust;
     renderer.model_shadows = game.graphics.model_shadows;
     renderer.smooth_object_shadows = game.graphics.object_shadows == crate::graphics::ObjectShadows::Smooth;
+    renderer.reflections = game.graphics.reflections;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
     game.configure_scenario_renderer(&mut renderer);

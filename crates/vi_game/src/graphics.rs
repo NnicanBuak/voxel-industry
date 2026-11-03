@@ -68,6 +68,8 @@ pub struct GraphicsSettings {
     pub dust: bool,
     /// glTF models cast shadows from their actual triangles instead of their collision hulls.
     pub model_shadows: bool,
+    /// Specular reflections of the voxel world in glTF models, and the voxel material model.
+    pub reflections: bool,
     /// Edges of those shadows: filtered, or read texel by texel from the shadow map.
     pub object_shadows: ObjectShadows,
     /// Extinction per metre; zero disables fog.
@@ -107,6 +109,7 @@ impl Default for GraphicsSettings {
             object_draw_radius_m: 64,
             dust: true,
             model_shadows: true,
+            reflections: true,
             object_shadows: ObjectShadows::Smooth,
             fog_density: 0.020,
             fog_color: [0.564712, 0.715694, 0.822786],
@@ -183,6 +186,7 @@ impl GraphicsSettings {
             self.progressive = if block==1 {1} else {2};
         }
         if let Some(gi) = args.gi { self.gi = gi; }
+        if let Some(reflections) = args.reflections { self.reflections = reflections; }
         if let Some(shadows) = args.shadows {
             self.shadows = shadows;
         }
@@ -490,6 +494,11 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.label("Model shadows");
         ui.checkbox(&mut settings.model_shadows, "Enable")
             .on_hover_text("Buildings and other glTF models cast shadows from their real shape.");
+        ui.end_row();
+
+        ui.label("Reflections");
+        ui.checkbox(&mut settings.reflections, "Enable")
+            .on_hover_text("Shiny glTF models mirror the terrain and buildings around them. One switch for models and voxels.");
         ui.end_row();
 
         ui.label("Object shadows");
