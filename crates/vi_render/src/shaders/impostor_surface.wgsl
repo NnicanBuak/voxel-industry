@@ -45,6 +45,32 @@ fn intersect_box(ro:vec3f,rd:vec3f)->vec2f {
 fn trace_view(ro:vec3f,rd:vec3f,interval:vec2f,view:u32,mip:f32)->Surface {
     let v=impostor.views[view];let center=(impostor.minimum.xyz+impostor.maximum.xyz)*0.5;
     let denom=dot(rd,v.direction.xyz);var result:Surface;result.valid=false;if abs(denom)<1e-5 {return result;}
+    // Complex assets use a bounded front-to-back scan. Fixed-point jumps can
+    // oscillate between disconnected parts of a rocket or a thin platform.
+    let dense=u32(v.direction.w);
+    if dense>0u {
+        let begin=max(interval.x,0.0);
+        let step=(interval.y-begin)/f32(dense);
+        let tolerance=max(length(impostor.maximum.xyz-impostor.minimum.xyz)/impostor.minimum.w*exp2(mip)*2.0,1e-5);
+        for(var i=0u;i<=dense;i++) {
+            let t=begin+f32(i)*step;
+            let p=ro+rd*t;
+            let s=atlas_surface(p,view,mip);
+            if !s.valid {continue;}
+            let hit=t+(s.normal_depth.w-dot(p-center,v.direction.xyz))/denom;
+            if hit<begin || hit>interval.y || abs(hit-t)>step+tolerance/abs(denom) {continue;}
+            let refined=atlas_surface(ro+rd*hit,view,mip);
+            if refined.valid && abs(refined.normal_depth.w-dot(ro+rd*hit-center,v.direction.xyz))<=tolerance {
+                result=refined;result.t=hit;return result;
+            }
+            // A thin surface may lie between scan samples. Keep its covered
+            // source texel only within one scan footprint instead of dropping it.
+            if abs(hit-t)<=step {
+                result=s;result.t=hit;return result;
+            }
+        }
+        return result;
+    }
     var t=max(interval.x,0.0);let steps=select(select(12u,6u,QUALITY==2u),2u,QUALITY==1u);
     let tolerance=max(length(impostor.maximum.xyz-impostor.minimum.xyz)/impostor.minimum.w*exp2(f32(mip))*3.0,1e-5);
     for(var i=0u;i<steps;i++) {
@@ -67,7 +93,7 @@ fn trace_impostor(ro:vec3f,rd:vec3f,mip:f32)->Surface {
     if w[axes[1]]>w[axes[0]] {let t=axes[0];axes[0]=axes[1];axes[1]=t;}
     if w[axes[2]]>w[axes[1]] {let t=axes[1];axes[1]=axes[2];axes[2]=t;}
     if w[axes[1]]>w[axes[0]] {let t=axes[0];axes[0]=axes[1];axes[1]=t;}
-    let count=min(QUALITY,3u);var total=0.0;
+    let count=select(min(QUALITY,3u),3u,impostor.views[0].direction.w>0.0);var total=0.0;
     for(var i=0u;i<count;i++) {
         let axis=axes[i];let index=axis*2u+select(1u,0u,dir[axis]>=0.0);let weight=w[axis];if weight<0.001 {continue;}
         let s=trace_view(ro,rd,interval,index,mip);if !s.valid {continue;}

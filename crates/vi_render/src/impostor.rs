@@ -3,7 +3,7 @@ use anyhow::{ensure, Result};
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImpostorQuality {
     Low,
@@ -123,6 +123,8 @@ pub struct ImpostorLodPolicy {
     pub min_impostor_resolution_ratio: f32,
     pub transition_ratio: f32,
     pub bias: f32,
+    /// Bounded surface reconstruction budget; zero opts into the legacy fast path.
+    pub reconstruction_steps: u32,
 }
 impl Default for ImpostorLodPolicy {
     fn default() -> Self {
@@ -132,6 +134,7 @@ impl Default for ImpostorLodPolicy {
             min_impostor_resolution_ratio: 1.0,
             transition_ratio: 0.25,
             bias: 1.0,
+            reconstruction_steps: 128,
         }
     }
 }

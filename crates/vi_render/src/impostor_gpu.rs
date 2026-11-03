@@ -35,11 +35,11 @@ struct Batch {
     capacity: usize,
     count: u32,
     visible: u32,
+    crossed: bool,
 }
 pub(crate) struct ImpostorRenderer {
     layout: wgpu::BindGroupLayout,
     color: Vec<Option<wgpu::RenderPipeline>>,
-    shadow: wgpu::RenderPipeline,
     pipeline: Box<dyn Fn(&wgpu::Device, u32, u32) -> wgpu::RenderPipeline + Send + Sync>,
     batches: HashMap<usize, Batch>,
     variant: usize,
@@ -49,7 +49,7 @@ impl ImpostorRenderer {
     pub fn new(
         device: &wgpu::Device,
         scene_layout: &wgpu::BindGroupLayout,
-        shadow_layout: &wgpu::BindGroupLayout,
+        _shadow_layout: &wgpu::BindGroupLayout,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("impostor atlas and instances"),
@@ -102,54 +102,6 @@ impl ImpostorRenderer {
             label: Some("impostor PBR"),
             source: wgpu::ShaderSource::Wgsl(color_source.into()),
         });
-        let material = include_str!("shaders/model_lighting.wgsl")
-            .split("fn shade_model_surface")
-            .next()
-            .unwrap();
-        let shadow_source = format!(
-            "{material}\n{shared}\n{}",
-            include_str!("shaders/impostor_shadow.wgsl")
-        );
-        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("impostor ray surface shadow"),
-            source: wgpu::ShaderSource::Wgsl(shadow_source.into()),
-        });
-        let shadow_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("impostor sun shadow"),
-                bind_group_layouts: &[Some(shadow_layout), Some(&layout)],
-                immediate_size: 0,
-            });
-        let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("impostor sun ray intersections"),
-            layout: Some(&shadow_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shadow_shader,
-                entry_point: Some("vs_shadow_card"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shadow_shader,
-                entry_point: Some("fs_shadow_card"),
-                targets: &[],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
         let scene_layout = scene_layout.clone();
         let batch_layout = layout.clone();
         let pipeline = move |device: &wgpu::Device, quality, planes| {
@@ -200,10 +152,9 @@ impl ImpostorRenderer {
                 cache: None,
             })
         };
-        let color = (0..6).map(|_| None).collect();
+        let color = (0..9).map(|_| None).collect();
         Self {
             layout,
-            shadow,
             pipeline: Box::new(pipeline),
             color,
             batches: HashMap::new(),
@@ -310,6 +261,13 @@ impl ImpostorRenderer {
             self.color[self.variant] = Some((self.pipeline)(device, quality, planes));
         }
         for (key, (asset, instances, visible)) in groups {
+            let extent = asset.bounds_max - asset.bounds_min;
+            let crossed = asset.policy.unwrap_or_default().reconstruction_steps > 0
+                && crossed_silhouette(extent);
+            let crossed_variant = 6 + self.variant / 2;
+            if crossed && self.color[crossed_variant].is_none() {
+                self.color[crossed_variant] = Some((self.pipeline)(device, (self.variant / 2 + 1) as u32, 2));
+            }
             if !self.batches.contains_key(&key) {
                 let size = asset.mips[0].size;
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -383,6 +341,7 @@ impl ImpostorRenderer {
                 self.batches.insert(
                     key,
                     Batch {
+                        crossed,
                         asset: asset.clone(),
                         texture,
                         uniform,
@@ -422,7 +381,7 @@ impl ImpostorRenderer {
                 views: asset.views.map(|v| View {
                     right: v.right.extend(v.half_extent[0]).to_array(),
                     up: v.up.extend(v.half_extent[1]).to_array(),
-                    direction: v.direction.extend(0.0).to_array(),
+                    direction: v.direction.extend(asset.policy.unwrap_or_default().reconstruction_steps.min(256) as f32).to_array(),
                     rect: v.rect.map(|v| v as f32),
                 }),
                 settings: material,
@@ -434,6 +393,7 @@ impl ImpostorRenderer {
             queue.write_buffer(&batch.instances, 0, bytemuck::cast_slice(&instances));
             batch.count = instances.len() as u32;
             batch.visible = visible;
+            batch.crossed = crossed;
         }
         self.batches
             .retain(|_, b| b.count > 0 || Arc::strong_count(&b.asset) > 1);
@@ -447,16 +407,6 @@ impl ImpostorRenderer {
             })
             .sum();
         Ok(())
-    }
-    pub fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
-        pass.set_pipeline(&self.shadow);
-        let mut calls = 0;
-        for b in self.batches.values().filter(|b| b.count > 0) {
-            pass.set_bind_group(1, &b.group, &[]);
-            pass.draw(0..6, 0..b.count);
-            calls += 1;
-        }
-        calls
     }
     pub fn stats(&self) -> (u32, u32, u64) {
         (
@@ -472,11 +422,31 @@ impl ImpostorRenderer {
         pass.set_pipeline(pipeline);
         let (mut n, mut calls) = (0, 0);
         for b in self.batches.values().filter(|b| b.visible > 0) {
+            let variant = if b.crossed { 6 + self.variant / 2 } else { self.variant };
+            pass.set_pipeline(self.color[variant].as_ref().unwrap());
             pass.set_bind_group(1, &b.group, &[]);
-            pass.draw(0..if self.variant % 2 == 0 { 6 } else { 18 }, 0..b.count);
+            let vertices = if b.crossed { 12 } else if self.variant % 2 == 0 { 6 } else { 18 };
+            pass.draw(0..vertices, 0..b.count);
             n += b.visible;
             calls += 1;
         }
         (n, calls)
+    }
+}
+
+// Tall assets with a balanced horizontal footprint use two vertical cards.
+fn crossed_silhouette(extent: glam::Vec3) -> bool {
+    extent.min_element() > 0.0 && extent.y > extent.x.max(extent.z) * 1.5
+        && extent.x.min(extent.z) / extent.x.max(extent.z) >= 0.4
+}
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+    #[test]
+    fn crossed_cards_follow_shape_instead_of_model_names() {
+        assert!(crossed_silhouette(glam::Vec3::new(7.6, 16.1, 3.5)));
+        assert!(!crossed_silhouette(glam::Vec3::new(18.0, 5.0, 18.0)));
+        assert!(!crossed_silhouette(glam::Vec3::new(2.0, 8.0, 0.5)));
+        assert!(!crossed_silhouette(glam::Vec3::ZERO));
     }
 }

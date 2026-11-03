@@ -215,7 +215,7 @@ fn impostor_visual_regression() {
         );
         rig.save(&format!("orbit-{angle}"), &image);
     }
-    // An independent receiver verifies that the impostor writes sun depth, not just camera depth.
+    // An independent receiver verifies that impostors do not cast sun shadows.
     let points = [
         [-12.0, -3.0, -12.0],
         [-12.0, -3.0, 12.0],
@@ -235,16 +235,14 @@ fn impostor_visual_regression() {
         shadow_only: false, layer: crate::ModelLayer::World,
         lod: ModelLodPolicy::MeshOnly,
     };
-    // A hidden caster isolates its shadow from its camera image and the receiver's own shading.
+    rig.renderer.shadows = ShadowMode::Off;
+    let (unshadowed, _) = rig.draw(&[ground.clone(), model.clone()], 2);
     rig.renderer.shadows = ShadowMode::Hard;
+    let (far, _) = rig.draw(&[ground.clone(), model.clone()], 2);
+    assert!(changed(&unshadowed, &far) < 5, "impostor must not cast a sun shadow");
     let (receiver, _) = rig.draw(&[ground.clone()], 2);
     let mut caster = model.clone();
     caster.shadow_only = true;
-    let (far, _) = rig.draw(&[ground.clone(), caster.clone()], 2);
-    assert!(
-        changed(&receiver, &far) > 30,
-        "impostor must cast a sun shadow"
-    );
     rig.renderer.impostor_lod.enabled = false;
     let (near, _) = rig.draw(&[ground.clone(), caster.clone()], 2);
     rig.save("mesh-shadow", &near);

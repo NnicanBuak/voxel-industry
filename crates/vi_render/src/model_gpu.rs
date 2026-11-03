@@ -856,7 +856,7 @@ impl ModelRenderer {
                 count += 1;
             }
         }
-        count + self.impostors.draw_shadows(pass)
+        count
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool, viewmodel: bool) -> ModelDrawStats {
