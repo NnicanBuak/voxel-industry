@@ -349,7 +349,6 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, env: &MenuEnv)
         ui.separator();
         let before = QualityOptions::of(settings);
         let quality_before = settings.quality;
-        let impostor_before = settings.impostor_lod;
         egui::ScrollArea::vertical()
             .max_height((ctx.content_rect().height() - 160.0).max(80.0))
             .show(ui, |ui| {
@@ -374,9 +373,6 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, env: &MenuEnv)
             });
         settings.impostor_lod = settings.impostor_lod.validated();
         settings.note_manual_edit(before, quality_before);
-        if settings.impostor_lod != impostor_before && settings.quality == quality_before {
-            settings.quality = Quality::Custom;
-        }
         ui.add_space(8.0);
         ui.separator();
         ui.horizontal(|ui| {
@@ -561,43 +557,6 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.label("Dust");
         ui.checkbox(&mut settings.dust, "Enable")
             .on_hover_text("Light rising dust accompanies moving voxel particles. Independent of terrain meshing.");
-        ui.end_row();
-
-        ui.label("Impostor LOD");
-        ui.checkbox(&mut settings.impostor_lod.enabled, "Enable");
-        ui.end_row();
-        ui.label("Impostor quality");
-        egui::ComboBox::from_id_salt("impostor quality").selected_text(format!("{:?}", settings.impostor_lod.quality)).show_ui(ui, |ui| {
-            for q in [vi_render::ImpostorQuality::Low, vi_render::ImpostorQuality::Medium, vi_render::ImpostorQuality::High] {
-                ui.selectable_value(&mut settings.impostor_lod.quality, q, format!("{q:?}"));
-            }
-        });
-        ui.end_row();
-        ui.label("Impostor geometry");
-        egui::ComboBox::from_id_salt("impostor geometry").selected_text(format!("{:?}", settings.impostor_lod.geometry)).show_ui(ui, |ui| {
-            for g in [vi_render::ImpostorGeometry::SinglePlane, vi_render::ImpostorGeometry::TriPlanar] {
-                ui.selectable_value(&mut settings.impostor_lod.geometry, g, format!("{g:?}"));
-            }
-        });
-        ui.end_row();
-        ui.label("Automatic impostor LOD");
-        ui.checkbox(&mut settings.impostor_lod.automatic, "Use baked quality metrics");
-        ui.end_row();
-        ui.label("Early impostor transition (experimental)");
-        ui.checkbox(&mut settings.impostor_lod.early_transition, "Enable")
-            .on_hover_text("RT reflections are not implemented. Early transitions need per-asset GPU cost validation.");
-        ui.end_row();
-        ui.label("Impostor mip visualization");
-        ui.checkbox(&mut settings.impostor_lod.debug_mip, "Enable");
-        ui.end_row();
-        ui.label("Forced impostor mip (-1 = auto)");
-        ui.add(egui::DragValue::new(&mut settings.impostor_lod.forced_mip).range(-1.0..=11.0));
-        ui.end_row();
-        ui.label("Manual impostor pixels");
-        ui.add(egui::DragValue::new(&mut settings.impostor_lod.impostor_pixels).range(1.0..=512.0));
-        ui.end_row();
-        ui.label("Manual mesh pixels");
-        ui.add(egui::DragValue::new(&mut settings.impostor_lod.mesh_pixels).range(2.0..=1024.0));
         ui.end_row();
 
         ui.label("Fog color");
