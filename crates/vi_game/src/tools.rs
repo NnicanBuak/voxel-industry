@@ -1391,7 +1391,7 @@ impl Toolbelt {
         if pressed { self.vacuum_carry = self.vacuum_carry.max(beam.per_tick.max(1.0)); }
         let need = (self.vacuum_carry as usize).min(available);
         if need == 0 { return; }
-        // One physical body and one rendered sphere until its first collision.
+        // One physical body and one rendered voxel shell until its first collision.
         let count = need.min(u32::MAX as usize) as u32;
         let radius = world.sand_ball_radius(count);
         // Retreat toward the open mouth if the full portion would overlap nearby soil.
