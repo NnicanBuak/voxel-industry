@@ -47,6 +47,7 @@ enum DebugView {
     Normal,
     ActiveChunks,
     SurfaceGrid,
+    Normals,
     Wireframe,
     RayTraversal,
 }
@@ -56,7 +57,8 @@ impl DebugView {
         match self {
             Self::Normal => Self::ActiveChunks,
             Self::ActiveChunks => Self::SurfaceGrid,
-            Self::SurfaceGrid => Self::Wireframe,
+            Self::SurfaceGrid => Self::Normals,
+            Self::Normals => Self::Wireframe,
             Self::Wireframe => Self::RayTraversal,
             Self::RayTraversal => Self::Normal,
         }
@@ -713,6 +715,7 @@ impl App {
                     DebugView::Normal => "Debug view: normal",
                     DebugView::ActiveChunks => "Debug view: active chunks",
                     DebugView::SurfaceGrid => "Поверхность вокселей: синяя сетка",
+                    DebugView::Normals => "Debug view: world-space normals (RGB = XYZ)",
                     DebugView::Wireframe => "Debug view: wireframe (transparent faces)",
                     DebugView::RayTraversal => "Debug view: ray traversal cost",
                 }.into());
@@ -1020,6 +1023,7 @@ impl App {
             }
             renderer.wireframe = self.debug_view == DebugView::Wireframe;
             renderer.surface_grid = self.debug_view == DebugView::SurfaceGrid;
+            renderer.normals_debug = self.debug_view == DebugView::Normals;
             if self.debug_view == DebugView::ActiveChunks {
                 renderer.set_flagged_chunks(
                     &gfx.gpu.queue,
