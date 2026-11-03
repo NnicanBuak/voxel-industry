@@ -169,6 +169,30 @@ pub fn adapter_key(info: &wgpu::AdapterInfo) -> u64 {
     hash.max(1)
 }
 
+/// Keeps calibration in sync with menu choices, including Auto reselected and Defaults reset.
+/// A zero adapter key invalidates an in-flight measurement as well as a saved result.
+pub fn sync_calibration(graphics: &mut GraphicsSettings, calibration: &mut Option<Calibration>, key: u64, initial: Preset) {
+    if graphics.quality != Quality::Auto {
+        *calibration = None;
+        return;
+    }
+    if graphics.auto_adapter == key {
+        if let Some(preset) = graphics.auto_preset {
+            preset.options().apply(graphics);
+            *calibration = None;
+            return;
+        }
+        if calibration.is_some() {
+            return;
+        }
+    }
+    log::info!("automatic quality: measuring adapter {key} (starting at {})", initial.label());
+    initial.options().apply(graphics);
+    graphics.auto_adapter = key;
+    graphics.auto_preset = None;
+    *calibration = Some(Calibration::default());
+}
+
 /// Measures the GPU time of the running game and settles on a preset by trial: it measures under
 /// the preset in force, moves to the one the cost model predicts (or one step down when the frame
 /// is over budget) and measures again, so a scene the model does not describe (heavy models,
@@ -280,6 +304,66 @@ pub struct Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_auto_and_defaults_restart_calibration_and_manual_presets_cancel_it() {
+        let mut graphics = GraphicsSettings::default();
+        let mut calibration = None;
+        let sync = |graphics: &mut GraphicsSettings, calibration: &mut Option<Calibration>| {
+            sync_calibration(graphics, calibration, 42, Preset::High);
+        };
+        sync(&mut graphics, &mut calibration);
+        assert_eq!(graphics.auto_adapter, 42);
+        calibration.as_mut().unwrap().frames = 100;
+        sync(&mut graphics, &mut calibration);
+        assert_eq!(calibration.as_ref().unwrap().frames, 100, "ordinary frames keep progress");
+
+        graphics.choose_auto_quality();
+        sync(&mut graphics, &mut calibration);
+        assert_eq!(calibration.as_ref().unwrap().frames, 0, "reselecting Auto starts over");
+
+        calibration.as_mut().unwrap().frames = 100;
+        graphics = GraphicsSettings::default();
+        sync(&mut graphics, &mut calibration);
+        assert_eq!(calibration.as_ref().unwrap().frames, 0, "Defaults starts a fresh measurement");
+        assert_eq!(QualityOptions::of(&graphics), Preset::High.options());
+
+        for preset in Preset::ALL {
+            graphics.choose_preset(preset);
+            sync(&mut graphics, &mut calibration);
+            assert!(calibration.is_none());
+            assert_eq!(QualityOptions::of(&graphics), preset.options());
+        }
+        graphics.choose_auto_quality();
+        sync(&mut graphics, &mut calibration);
+        assert!(calibration.is_some(), "Auto after a manual preset starts measuring");
+        let mut finished = false;
+        for frame in 1..20_000 {
+            sync(&mut graphics, &mut calibration);
+            if calibration.as_mut().unwrap().step(&mut graphics, 1080, true, frame, Some(6.0)).is_some() {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "per-frame synchronization must let calibration finish");
+        sync(&mut graphics, &mut calibration);
+        assert!(calibration.is_none());
+        assert_eq!(graphics.auto_preset, Some(Preset::Ultra));
+    }
+
+    #[test]
+    fn saved_auto_result_is_reused_only_on_the_same_adapter() {
+        let mut graphics = GraphicsSettings::default();
+        graphics.auto_adapter = 42;
+        graphics.auto_preset = Some(Preset::Medium);
+        let mut calibration = None;
+        sync_calibration(&mut graphics, &mut calibration, 42, Preset::High);
+        assert!(calibration.is_none());
+        assert_eq!(QualityOptions::of(&graphics), Preset::Medium.options());
+        sync_calibration(&mut graphics, &mut calibration, 43, Preset::High);
+        assert!(calibration.is_some());
+        assert_eq!((graphics.auto_adapter, graphics.auto_preset), (43, None));
+    }
 
     #[test]
     fn presets_are_ordered_by_predicted_cost() {

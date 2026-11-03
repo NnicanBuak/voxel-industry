@@ -525,25 +525,16 @@ impl App {
         self.grabbed = grab;
     }
 
-    /// Applies the saved automatic preset, or starts measuring this adapter when there is none.
-    fn start_quality(&mut self, info: &wgpu::AdapterInfo) {
-        use crate::quality::{adapter_key, Calibration, Preset, Quality};
-        let graphics = &mut self.game.graphics;
-        if graphics.quality != Quality::Auto {
-            return;
-        }
-        let key = adapter_key(info);
-        match graphics.auto_preset.filter(|_| graphics.auto_adapter == key) {
-            Some(preset) => preset.options().apply(graphics),
-            None => {
-                let preset = Preset::for_device(info.device_type);
-                log::info!("automatic quality: measuring {} (starting at {})", info.name, preset.label());
-                preset.options().apply(graphics);
-                graphics.auto_adapter = key;
-                graphics.auto_preset = None;
-                self.calibration = Some(Calibration::default());
-            }
-        }
+    /// Reconcile menu resets and preset changes before rendering the next frame.
+    fn sync_quality(&mut self) {
+        let Some(gfx) = &self.gfx else { return };
+        let info = gfx.gpu.adapter.get_info();
+        crate::quality::sync_calibration(
+            &mut self.game.graphics,
+            &mut self.calibration,
+            crate::quality::adapter_key(&info),
+            crate::quality::Preset::for_device(info.device_type),
+        );
     }
 
     fn save_graphics(&mut self) {
@@ -915,6 +906,7 @@ impl App {
     }
 
     fn frame(&mut self) {
+        self.sync_quality();
         let Some(gfx) = &mut self.gfx else { return };
         match gfx.frame_ready() {
             Ok(true) => {}
@@ -1325,7 +1317,6 @@ impl ApplicationHandler for App {
                 // A window opened behind other windows must not lock the pointer: the grab
                 // follows focus (Focused(true)) or the first click.
                 let focused = gfx.window.has_focus();
-                self.start_quality(&gfx.gpu.adapter.get_info());
                 log::info!(
                     "ray tracing: {:?} on a GPU {} ray query, drawing with {:?}",
                     self.game.graphics.ray_tracing,
