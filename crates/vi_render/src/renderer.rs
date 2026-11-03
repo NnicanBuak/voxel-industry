@@ -539,6 +539,12 @@ pub struct PassTimes {
 }
 
 impl PassTimes {
+    /// Everything the GPU spent on the frame, without the diagnostic split passes.
+    pub fn total(&self) -> f32 {
+        self.world + self.cache + self.rt_trace + self.rt_shadow + self.models + self.model_shadows
+            + self.particles + self.smoke + self.boxes + self.clipmaps + self.gi + self.vortex + self.composite
+    }
+
     fn from_ticks(ticks: &[u64], period: f32) -> Self {
         let ms = |i: usize| ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f32 * period / 1e6;
         Self {
@@ -2217,7 +2223,12 @@ impl VoxelRenderer {
         self.sync_flights(queue, world);
         self.gpu_world.sync(device, queue, world);
         self.sync_rt(device, queue, world);
-        self.camera_in_solid = self.camera_cell_is_solid(world);
+        let inside = self.camera_cell_is_solid(world);
+        if inside != self.camera_in_solid {
+            let cell = self.focus.floor().as_ivec3();
+            log::info!("camera inside a solid voxel: {inside} (cell {cell}, material {})", world.get(cell));
+        }
+        self.camera_in_solid = inside;
         if self.gpu_world.generation != self.bound_generation {
             self.bind_group = Self::make_bind_group(
                 device,
@@ -2247,6 +2258,12 @@ impl VoxelRenderer {
             );
             self.bound_generation = self.gpu_world.generation;
         }
+    }
+
+    /// Where streaming and the camera-inside-a-voxel test look until the next `render` call. A frozen
+    /// frame that syncs before its first render sets it, or the world centre (rock) would hide the world.
+    pub fn set_focus(&mut self, position: Vec3) {
+        self.focus = position;
     }
 
     /// Whether the voxel holding the camera stops primary rays. Building hulls do not: the camera

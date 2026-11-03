@@ -1244,7 +1244,7 @@ fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: 
                 let graphics = &game.graphics;
                 info_row(ui, "Render", format!(
                     "{:.0}% scale · {} · {} shadows",
-                    graphics.render_scale * 100.0,
+                    graphics.scale_in_use * 100.0,
                     if graphics.progressive == 1 { "Standard" } else { "Cached" },
                     crate::graphics::shadow_name(graphics.shadows),
                 ));
@@ -1296,7 +1296,7 @@ fn camera_debug(ui: &mut egui::Ui, game: &Game) {
         // Debug formatting preserves the f32 values needed to reproduce roundoff bugs.
         ui.ctx().copy_text(format!(
             "Camera position: world voxels\nYaw (local): {yaw:.9} deg\nPitch (local): {pitch:.9} deg\n{camera:#?}\nRender scale: {}\nProgressive block: {}\nShadows: {}\nRay cost view: {}",
-            game.graphics.render_scale,
+            game.graphics.scale_in_use,
             game.graphics.progressive,
             crate::graphics::shadow_name(game.graphics.shadows),
             game.graphics.ray_cost,
@@ -1393,7 +1393,7 @@ pub fn draw(
                             format!("Frame limit: {} FPS", compact_number(game.graphics.fps_limit as f64))
                     });
                 }
-                ui.label(format!("Render scale: {:.0}%", game.graphics.render_scale * 100.0));
+                ui.label(format!("Render scale: {:.0}%", game.graphics.scale_in_use * 100.0));
                 ui.label(format!("Shadows: {}", crate::graphics::shadow_name(game.graphics.shadows)));
                 ui.label(format!("Render mode: {}",if game.graphics.progressive==1 {"Standard"} else {"Cached Progressive"}));
                 ui.label(format!("GI: {}",if game.graphics.gi {"On"} else {"Off"}));

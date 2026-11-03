@@ -92,12 +92,16 @@ pub struct Args {
     pub scale: u32,
     /// World render resolution relative to the output, 0.25..1. Default: 1.
     pub render_scale: Option<f32>,
+    /// Internal render height in pixels (`--render-height 720`).
+    pub render_height: Option<u32>,
     /// Window frame rate cap without VSync, 0 = uncapped. Default: 60.
     pub fps_limit: Option<u32>,
     /// Override the saved VSync preference. Default: enabled.
     pub vsync: Option<bool>,
     /// Progressive world tracing block edge: 1 (off), 2 or 4.
     pub progressive: Option<u32>,
+    /// Quality preset: `auto`, `low`, `medium`, `high` or `ultra`.
+    pub quality: Option<crate::quality::Quality>,
     pub gi: Option<bool>,
     /// Render the ray cost debug view.
     pub ray_cost: bool,
@@ -116,10 +120,10 @@ pub struct Args {
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|cave|mass-destruction] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--exact-voxels] [--rt-split 1|2|4] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|cave|mass-destruction] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1]";
 
 #[cfg(not(any(debug_assertions, test)))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -198,6 +202,7 @@ impl Args {
             #[cfg(any(debug_assertions, test))]
             scale: 1,
             render_scale: None,
+            render_height: None,
             fps_limit: None,
             vsync: None,
             progressive: None,
@@ -209,6 +214,7 @@ impl Args {
             shadows: None,
             dust: None,
             model_shadows: None,
+            quality: None,
             fog_density: None,
         };
         while let Some(arg) = it.next() {
@@ -287,6 +293,7 @@ impl Args {
                     }
                     args.render_scale = Some(v);
                 }
+                "--render-height" => args.render_height = Some(value()?.parse()?),
                 "--fps-limit" => args.fps_limit = Some(value()?.parse()?),
                 "--vsync" => args.vsync = Some(true),
                 "--no-vsync" => args.vsync = Some(false),
@@ -324,6 +331,17 @@ impl Args {
                         "hard" => vi_render::ShadowMode::Hard,
                         "off" => vi_render::ShadowMode::Off,
                         other => bail!("--shadows must be hard or off, not '{other}'"),
+                    });
+                }
+                "--quality" => {
+                    use crate::quality::{Preset, Quality};
+                    args.quality = Some(match value()?.as_str() {
+                        "auto" => Quality::Auto,
+                        "low" => Quality::Preset(Preset::Low),
+                        "medium" => Quality::Preset(Preset::Medium),
+                        "high" => Quality::Preset(Preset::High),
+                        "ultra" => Quality::Preset(Preset::Ultra),
+                        other => bail!("unknown --quality '{other}' (auto, low, medium, high, ultra)"),
                     });
                 }
                 "--model-shadows" => args.model_shadows = Some(true),

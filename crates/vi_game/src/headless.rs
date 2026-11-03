@@ -92,8 +92,9 @@ fn open_gpu(game: &Game) -> Result<Gpu> {
     })
 }
 
-fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts: &BenchOptions) {
-    renderer.render_scale = game.graphics.render_scale;
+fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts: &BenchOptions, size: (u32, u32)) {
+    game.graphics.scale_in_use = game.graphics.effective_scale(size.1);
+    renderer.render_scale = game.graphics.scale_in_use;
     renderer.progressive = game.graphics.progressive;
     renderer.gi = game.graphics.gi;
     renderer.shadows = game.graphics.shadows;
@@ -253,8 +254,9 @@ pub fn benchmark_render(
     let gpu = open_gpu(game)?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
-    configure_bench_renderer(game, &mut renderer, opts);
+    configure_bench_renderer(game, &mut renderer, opts, size);
     renderer.wait_for_active_pipelines(&gpu.device);
+    renderer.set_focus(camera_for(game, view).position);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     wait_for_rt(&gpu, &mut renderer, game)?;
     renderer.set_objects(&gpu.device, &gpu.queue, &game.overlay_instances());
@@ -403,7 +405,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let gpu = open_gpu(game)?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
-    configure_bench_renderer(game, &mut renderer, opts);
+    configure_bench_renderer(game, &mut renderer, opts, size);
     renderer.wait_for_active_pipelines(&gpu.device);
     wait_for_rt(&gpu, &mut renderer, game)?;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -628,7 +630,8 @@ pub fn capture(
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let started = Instant::now();
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
-    renderer.render_scale = game.graphics.render_scale;
+    game.graphics.scale_in_use = game.graphics.effective_scale(size.1);
+    renderer.render_scale = game.graphics.scale_in_use;
     renderer.progressive = game.graphics.progressive;
             renderer.gi = game.graphics.gi;
     renderer.shadows = game.graphics.shadows;

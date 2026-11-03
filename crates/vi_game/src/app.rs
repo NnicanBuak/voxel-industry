@@ -17,6 +17,7 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::monitor::MonitorHandle;
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::background;
@@ -174,6 +175,8 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         profiling: ProfilingMode::Off,
         perf: PerfCollector::default(),
         publish_perf: false,
+        calibration: None,
+        save_graphics_soon: false,
         hardware_monitor: None,
         debug_view,
         graphics_menu_open: false,
@@ -248,6 +251,31 @@ struct Gfx {
     /// Set by wgpu when the submitted frame completes; input stays live while it runs.
     frame_done: Arc<AtomicBool>,
     present_modes: Vec<wgpu::PresentMode>,
+    /// Monitor choice last applied to the window (`GraphicsSettings::monitor`).
+    applied_monitor: u32,
+}
+
+/// The `index`-th monitor of the system's list (1-based); zero and unknown indices mean "let the
+/// system decide".
+fn monitor_by_index(mut monitors: impl Iterator<Item = MonitorHandle>, index: u32) -> Option<MonitorHandle> {
+    monitors.nth(index.checked_sub(1)? as usize)
+}
+
+/// Top-left corner that centres a window of `size` pixels on `monitor`.
+fn centered_on(monitor: &MonitorHandle, size: winit::dpi::PhysicalSize<u32>) -> PhysicalPosition<i32> {
+    let (origin, area) = (monitor.position(), monitor.size());
+    PhysicalPosition::new(
+        origin.x + (area.width.saturating_sub(size.width) / 2) as i32,
+        origin.y + (area.height.saturating_sub(size.height) / 2) as i32,
+    )
+}
+
+/// Menu entries of the monitor list: position in the system's list, name and resolution.
+fn monitor_labels(window: &Window) -> Vec<String> {
+    window.available_monitors().enumerate().map(|(index, monitor)| {
+        let size = monitor.size();
+        format!("{} · {} · {}×{}", index + 1, monitor.name().unwrap_or_else(|| "Monitor".to_owned()), size.width, size.height)
+    }).collect()
 }
 
 struct App {
@@ -266,6 +294,9 @@ struct App {
     perf: PerfCollector,
     /// The FPS window closed this frame: publish a fresh snapshot to the F3 screen.
     publish_perf: bool,
+    /// Running GPU measurement for the automatic quality preset, if one is needed.
+    calibration: Option<crate::quality::Calibration>,
+    save_graphics_soon: bool,
     /// Runs only while the F3 screen is open.
     hardware_monitor: Option<crate::hardware::HardwareMonitor>,
     debug_view: DebugView,
@@ -300,10 +331,14 @@ struct App {
 
 impl Gfx {
     fn new(event_loop: &ActiveEventLoop, game: &Game, world_visible: bool) -> Result<Self> {
-        let attributes = Window::default_attributes()
+        let monitor = monitor_by_index(event_loop.available_monitors(), game.graphics.monitor);
+        let mut attributes = Window::default_attributes()
             .with_title("Voxel Industry")
             .with_inner_size(LogicalSize::new(1600.0, 900.0))
-            .with_fullscreen(game.graphics.fullscreen.then(|| Fullscreen::Borderless(None)));
+            .with_fullscreen(game.graphics.fullscreen.then(|| Fullscreen::Borderless(monitor.clone())));
+        if let Some(monitor) = monitor.as_ref().filter(|_| !game.graphics.fullscreen) {
+            attributes = attributes.with_position(centered_on(monitor, LogicalSize::new(1600.0, 900.0).to_physical(monitor.scale_factor())));
+        }
         let started = Instant::now();
         let window = Arc::new(event_loop.create_window(attributes)?);
         let created = started.elapsed();
@@ -342,7 +377,7 @@ impl Gfx {
             view_formats: vec![],
         };
         surface.configure(&gpu.device, &config);
-        log::info!("presentation mode: {:?}, render resolution: {:.0}%", config.present_mode, game.graphics.render_scale * 100.0);
+        log::info!("presentation mode: {:?}, render resolution: {:.0}%", config.present_mode, game.graphics.effective_scale(config.height) * 100.0);
         let preview = StartupPreview::new(&gpu.device, format);
 
         let renderer = if world_visible {
@@ -385,6 +420,7 @@ impl Gfx {
             egui_renderer,
             frame_done: Arc::new(AtomicBool::new(true)),
             present_modes: caps.present_modes,
+            applied_monitor: game.graphics.monitor,
         })
     }
 
@@ -405,8 +441,18 @@ impl Gfx {
             self.surface.configure(&self.gpu.device, &self.config);
             log::info!("presentation mode: {mode:?}");
         }
-        if self.window.fullscreen().is_some() != settings.fullscreen {
-            self.window.set_fullscreen(settings.fullscreen.then(|| Fullscreen::Borderless(None)));
+        let monitor_changed = self.applied_monitor != settings.monitor;
+        if monitor_changed {
+            self.applied_monitor = settings.monitor;
+        }
+        let target = monitor_by_index(self.window.available_monitors(), settings.monitor);
+        if self.window.fullscreen().is_some() != settings.fullscreen || (monitor_changed && settings.fullscreen) {
+            self.window.set_fullscreen(settings.fullscreen.then(|| Fullscreen::Borderless(target.clone())));
+        } else if monitor_changed {
+            if let Some(monitor) = target {
+                let size = self.window.outer_size();
+                self.window.set_outer_position(centered_on(&monitor, size));
+            }
         }
     }
 
@@ -460,6 +506,27 @@ impl App {
             self.secondary = false;
         }
         self.grabbed = grab;
+    }
+
+    /// Applies the saved automatic preset, or starts measuring this adapter when there is none.
+    fn start_quality(&mut self, info: &wgpu::AdapterInfo) {
+        use crate::quality::{adapter_key, Calibration, Preset, Quality};
+        let graphics = &mut self.game.graphics;
+        if graphics.quality != Quality::Auto {
+            return;
+        }
+        let key = adapter_key(info);
+        match graphics.auto_preset.filter(|_| graphics.auto_adapter == key) {
+            Some(preset) => preset.options().apply(graphics),
+            None => {
+                let preset = Preset::for_device(info.device_type);
+                log::info!("automatic quality: measuring {} (starting at {})", info.name, preset.label());
+                preset.options().apply(graphics);
+                graphics.auto_adapter = key;
+                graphics.auto_preset = None;
+                self.calibration = Some(Calibration::default());
+            }
+        }
     }
 
     fn save_graphics(&mut self) {
@@ -861,6 +928,9 @@ impl App {
             log::debug!("{:.1} FPS", self.hud.fps);
         }
 
+        if std::mem::take(&mut self.save_graphics_soon) {
+            self.save_graphics();
+        }
         let fly = self.game.player.noclip;
         let menu_open = self.game.menu_open();
         let movement = PlayerInput {
@@ -925,7 +995,7 @@ impl App {
         let camera = self.game.render_camera();
         let scene = self.game.scene_params_for_camera(self.debug_view == DebugView::ActiveChunks, &camera);
         if let Some(renderer) = gfx.renderer.as_mut() {
-            renderer.set_profiling(timing);
+            renderer.set_profiling(timing || self.calibration.is_some());
             let lap = timing.then(Instant::now);
             renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
             if let Some(lap) = lap {
@@ -953,7 +1023,8 @@ impl App {
                 frame_cpu.model_prepare_ms = elapsed_ms(lap);
             }
             renderer.set_vortices(self.game.suction_funnels(), crate::suction::settings());
-            renderer.render_scale = self.game.graphics.render_scale;
+            self.game.graphics.scale_in_use = self.game.graphics.effective_scale(size.1);
+            renderer.render_scale = self.game.graphics.scale_in_use;
             renderer.progressive = self.game.graphics.progressive;
             renderer.gi = self.game.graphics.gi;
             renderer.shadows = self.game.graphics.shadows;
@@ -980,6 +1051,23 @@ impl App {
             );
             if let Some(lap) = lap {
                 frame_cpu.render_encode_ms = elapsed_ms(lap);
+            }
+            if !self.stand_in && self.handover.is_none() {
+                if let Some(calibration) = &mut self.calibration {
+                    let timings = renderer.gpu_timings();
+                    let done = if self.game.graphics.quality == crate::quality::Quality::Auto {
+                        calibration.step(&mut self.game.graphics, size.1, timings.supported, timings.measured, timings.latest.map(|times| times.total()))
+                    } else {
+                        self.calibration = None;
+                        None
+                    };
+                    if let Some(done) = done {
+                        self.calibration = None;
+                        self.save_graphics_soon = true;
+                        log::info!("automatic quality: {} ({})", done.preset.label(), done.note);
+                        self.hud.notify(format!("Graphics quality set to {} ({})", done.preset.label(), done.note), self.game.time);
+                    }
+                }
             }
         } else {
             let preview = self.loading_preview.unwrap_or(LoadingPreview {
@@ -1024,6 +1112,7 @@ impl App {
         let show_debug = self.profiling == ProfilingMode::F3;
         let frametimes_ms = &self.frametimes_ms;
         let show_graphics = self.graphics_menu_open;
+        let monitors = if show_graphics { monitor_labels(&gfx.window) } else { Vec::new() };
         let can_disable_vsync = [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox]
             .iter().any(|mode| gfx.present_modes.contains(mode));
         let mut close_graphics = false;
@@ -1059,7 +1148,7 @@ impl App {
             );
             worldgen.draw(ctx);
             if show_graphics {
-                close_graphics = graphics::draw(ctx, &mut game.graphics, can_disable_vsync);
+                close_graphics = graphics::draw(ctx, &mut game.graphics, can_disable_vsync, size, &monitors);
             }
         });
         if timing {
@@ -1192,6 +1281,7 @@ impl ApplicationHandler for App {
                 // A window opened behind other windows must not lock the pointer: the grab
                 // follows focus (Focused(true)) or the first click.
                 let focused = gfx.window.has_focus();
+                self.start_quality(&gfx.gpu.adapter.get_info());
                 self.gfx = Some(gfx);
                 if self.focused && focused {
                     self.set_grab(true);
