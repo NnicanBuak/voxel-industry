@@ -132,6 +132,7 @@ fn split_udim(p: Primitive, uv_set: usize, tile_material: impl Fn(u32) -> usize)
 
 /// CPU asset shared by independently animated instances. Supports glTF JSON and binary GLB.
 pub struct ModelAsset {
+    pub(crate) impostor: Option<Arc<crate::ImpostorAsset>>,
     pub(crate) meshes: Vec<Vec<Primitive>>,
     pub(crate) nodes: Vec<Node>,
     pub(crate) roots: Vec<usize>,
@@ -143,6 +144,28 @@ pub struct ModelAsset {
 }
 
 impl ModelAsset {
+    pub fn content_hash(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(format!("{:?}", self.document.as_json()).as_bytes());
+        for root in &self.roots { h.update((*root as u64).to_le_bytes()); }
+        for node in &self.nodes { h.update(bytemuck::bytes_of(&node.matrix)); }
+        for mesh in &self.meshes { for p in mesh { h.update(bytemuck::cast_slice(&p.vertices)); h.update(bytemuck::cast_slice(&p.indices)); } }
+        for image in &self.images { h.update(&image.pixels); }
+        h.finalize().into()
+    }
+    pub fn impostor(&self) -> Option<&Arc<crate::ImpostorAsset>> { self.impostor.as_ref() }
+    pub fn attach_impostor(&mut self, bytes: &[u8]) -> Result<()> {
+        let data = crate::ImpostorAsset::from_bytes(bytes)?;
+        ensure!(self.animations.is_empty() && self.skins.is_empty(), "animated models cannot use static impostors");
+        ensure!(self.document.materials().all(|m| m.alpha_mode() != gltf::material::AlphaMode::Blend), "blended models cannot use static impostors");
+        let (min,max) = self.bounds().context("empty impostor model")?;
+        ensure!(min.abs_diff_eq(data.bounds_min,1e-4) && max.abs_diff_eq(data.bounds_max,1e-4), "impostor bounds do not match model");
+        ensure!(self.content_hash() == data.source_hash, "impostor source does not match model");
+        self.impostor = Some(Arc::new(data));
+        Ok(())
+    }
+
     /// Builds a rigid, vertex-colored triangle mesh in caller-defined local units.
     pub fn colored_triangles(positions: &[[f32; 3]], colors: &[[f32; 4]], emissive: bool) -> Result<Self> {
         ensure!(!positions.is_empty() && positions.len() % 3 == 0 && positions.len() == colors.len(),
@@ -166,6 +189,7 @@ impl ModelAsset {
             }
         }
         Ok(Self {
+            impostor: None,
             meshes: vec![vec![Primitive { vertices, indices: (0..positions.len() as u32).collect(),
                 material: 0, joints: Vec::new(), weights: Vec::new() }]],
             nodes: vec![Node { children: Vec::new(), mesh: Some(0), skin: None, matrix: Mat4::IDENTITY,
@@ -500,6 +524,7 @@ impl ModelAsset {
             });
         }
         Ok(Self {
+            impostor: None,
             meshes,
             nodes,
             roots,
@@ -548,6 +573,7 @@ impl ModelAsset {
 
     /// Limit the rendered scene to named root nodes while retaining the shared node hierarchy.
     pub fn select_roots(&mut self, names: &[&str]) -> Result<()> {
+        self.impostor = None;
         let mut roots = Vec::with_capacity(names.len());
         for name in names {
             let index = self.document.nodes().find(|node| node.name() == Some(*name))
@@ -707,6 +733,7 @@ pub struct ModelInstance {
     pub looping: bool,
     /// Casts sun shadows but is skipped by the camera pass, like a body seen from its own eyes.
     pub shadow_only: bool,
+    pub lod: crate::ModelLodPolicy,
 }
 
 #[cfg(test)]

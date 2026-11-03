@@ -389,6 +389,7 @@ impl Gfx {
             renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.dust = game.graphics.dust;
             renderer.model_shadows = game.graphics.model_shadows;
+            renderer.impostor_lod = game.graphics.impostor_lod.validated();
             renderer.fog_density = game.graphics.fog_density;
             renderer.fog_color = game.graphics.fog_color;
             renderer.prepare_active_pipelines(&gpu.device);
@@ -786,6 +787,7 @@ impl App {
                 renderer.object_draw_radius = graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
                 renderer.dust = graphics.dust;
                 renderer.model_shadows = graphics.model_shadows;
+                renderer.impostor_lod = graphics.impostor_lod.validated();
                 renderer.fog_density = graphics.fog_density;
                 renderer.fog_color = graphics.fog_color;
                 #[cfg(any(debug_assertions, test))]
@@ -1035,6 +1037,7 @@ impl App {
             renderer.object_draw_radius = self.game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.dust = self.game.graphics.dust;
             renderer.model_shadows = self.game.graphics.model_shadows;
+            renderer.impostor_lod = self.game.graphics.impostor_lod.validated();
             renderer.fog_density = self.game.graphics.fog_density;
             renderer.fog_color = self.game.graphics.fog_color;
             #[cfg(any(debug_assertions, test))]

@@ -1,0 +1,5 @@
+[
+    (name: "compressor", path: "assets/models/compressor.glb", resolution: 1024),
+    (name: "rocket", path: "assets/models/rocket.glb", resolution: 1024),
+    (name: "launch_pad", path: "assets/models/launch_pad.glb", resolution: 1024),
+]

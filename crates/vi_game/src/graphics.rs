@@ -15,6 +15,7 @@ pub const USER_GRAPHICS_FILE: &str = "graphics.user.ron";
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GraphicsSettings {
+    pub impostor_lod: vi_render::ImpostorLodSettings,
     /// Native graphics API. Unlike the other options it is read at start-up only, so
     /// changing it in the menu restarts the game.
     pub backend: GraphicsBackend,
@@ -78,6 +79,7 @@ pub struct GraphicsSettings {
 impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
+            impostor_lod: Default::default(),
             backend: GraphicsBackend::Auto,
             quality: Quality::Auto,
             auto_adapter: 0,
@@ -113,7 +115,8 @@ impl GraphicsSettings {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let settings: Self = vi_core::assets::load_ron(path)?;
+        let mut settings: Self = vi_core::assets::load_ron(path)?;
+        settings.impostor_lod = settings.impostor_lod.validated();
         if !(MIN_RENDER_SCALE..=1.0).contains(&settings.render_scale) {
             bail!("render scale must be in {MIN_RENDER_SCALE}..1");
         }
@@ -257,6 +260,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                 ui.separator();
                 let before = QualityOptions::of(settings);
                 let quality_before = settings.quality;
+                let impostor_before = settings.impostor_lod;
                 egui::Grid::new("graphics options")
                     .num_columns(2)
                     .spacing([20.0, 12.0])
@@ -386,6 +390,25 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                             .on_hover_text("Light rising dust accompanies moving voxel particles. Independent of terrain meshing.");
                         ui.end_row();
 
+                        ui.label("Impostor LOD");
+                        ui.checkbox(&mut settings.impostor_lod.enabled, "Enable");
+                        ui.end_row();
+                        ui.label("Impostor quality");
+                        egui::ComboBox::from_id_salt("impostor quality").selected_text(format!("{:?}",settings.impostor_lod.quality)).show_ui(ui,|ui| {
+                            for q in [vi_render::ImpostorQuality::Low,vi_render::ImpostorQuality::Medium,vi_render::ImpostorQuality::High] {ui.selectable_value(&mut settings.impostor_lod.quality,q,format!("{q:?}"));}
+                        });
+                        ui.end_row();
+                        ui.label("Impostor geometry");
+                        egui::ComboBox::from_id_salt("impostor geometry").selected_text(format!("{:?}",settings.impostor_lod.geometry)).show_ui(ui,|ui| {
+                            for g in [vi_render::ImpostorGeometry::SinglePlane,vi_render::ImpostorGeometry::TriPlanar] {ui.selectable_value(&mut settings.impostor_lod.geometry,g,format!("{g:?}"));}
+                        });
+                        ui.end_row();
+                        ui.label("Impostor pixels");
+                        ui.add(egui::DragValue::new(&mut settings.impostor_lod.impostor_pixels).range(1.0..=512.0));
+                        ui.end_row();
+                        ui.label("Mesh pixels");
+                        ui.add(egui::DragValue::new(&mut settings.impostor_lod.mesh_pixels).range(2.0..=1024.0));
+                        ui.end_row();
                         ui.label("Model shadows");
                         ui.checkbox(&mut settings.model_shadows, "Enable")
                             .on_hover_text("Buildings and other glTF models cast shadows from their real shape.");
@@ -414,7 +437,9 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                 if settings.progressive != 1 {
                     ui.small("Full-resolution geometry reuse. Moving views refresh within four frames; scene edits update immediately.");
                 }
+                settings.impostor_lod = settings.impostor_lod.validated();
                 settings.note_manual_edit(before, quality_before);
+                if settings.impostor_lod != impostor_before { settings.quality = Quality::Custom; }
                 ui.add_space(8.0);
                 ui.separator();
                 ui.horizontal(|ui| {

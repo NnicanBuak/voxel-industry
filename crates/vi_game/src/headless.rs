@@ -74,7 +74,7 @@ pub fn add_model_grid(game: &mut Game, count: u32) -> Result<()> {
             animation: (!asset.animations.is_empty()).then_some(0),
             time: 0.0,
             looping: true,
-            shadow_only: false,
+            shadow_only: false, lod: vi_render::ModelLodPolicy::MeshOnly,
             transform: glam::Mat4::from_scale_rotation_translation(glam::Vec3::splat(vpm), rotation, at),
         });
     }
@@ -107,6 +107,7 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
     renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
     renderer.dust = game.graphics.dust;
     renderer.model_shadows = game.graphics.model_shadows;
+    renderer.impostor_lod = game.graphics.impostor_lod.validated();
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
     game.configure_scenario_renderer(renderer);
@@ -214,6 +215,9 @@ fn render_counter_fields(report: &mut Report, renderer: &VoxelRenderer, uploaded
         .num("gltf_drawn", stats.models_drawn)
         .num("gltf_culled", stats.models_culled)
         .num("gltf_draw_calls", stats.model_draw_calls)
+        .num("impostors_drawn",stats.impostors_drawn)
+        .num("impostor_draw_calls",stats.impostor_draw_calls)
+        .num("impostor_gpu_bytes",stats.impostor_gpu_bytes as f64)
         .num("flying_voxels", stats.flying_voxels)
         .num("smoke_puffs", stats.smoke_puffs)
         .num("legacy_boxes", stats.legacy_boxes)
@@ -641,6 +645,7 @@ pub fn capture(
     renderer.rt_build_budget = usize::MAX;
     renderer.dust = game.graphics.dust;
     renderer.model_shadows = game.graphics.model_shadows;
+    renderer.impostor_lod = game.graphics.impostor_lod.validated();
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
     game.configure_scenario_renderer(&mut renderer);

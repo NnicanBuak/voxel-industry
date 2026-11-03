@@ -21,10 +21,12 @@ fn main() {
 {}", read("rt_trace"))),
         ("RT light", format!("{rt}
 {}", read("rt_light"))),
+        ("impostor bake",read("impostor_bake")),
+        ("impostor",format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}\n{}\n{}\n{}",read("model_lighting"),read("impostor_dither"),read("impostor_surface"),read("impostor"))),
         ("vortex", read("vortex")),
         ("model shadow", read("model_shadow")),
         ("voxel particles and smoke", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("particles"))),
-        ("glTF PBR", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("model"))),
+        ("glTF PBR", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", format!("{}\n{}\n{}", read("impostor_dither"),read("model_lighting"),read("model")))),
         ("cached", cached.clone()),
         ("GI", format!("{cached}\n{}", read("cached_gi"))),
         ("clipmaps", format!("{common}\n{}", read("clipmaps"))),

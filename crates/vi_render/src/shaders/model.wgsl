@@ -1,14 +1,4 @@
 // glTF metallic/roughness: color/emission textures are sRGB, data maps are linear.
-struct ModelMaterial {
-    base: vec4f,
-    emission: vec4f,
-    factors: vec4f,
-    uv: vec4u,
-    flags: vec4f,
-    controls: vec4f,
-    lighting: vec4f,
-    switches: vec4u,
-};
 @group(1) @binding(0) var<uniform> material: ModelMaterial;
 @group(1) @binding(1) var base_map: texture_2d<f32>;
 @group(1) @binding(2) var base_sampler: sampler;
@@ -20,7 +10,7 @@ struct ModelMaterial {
 @group(1) @binding(8) var ao_sampler: sampler;
 @group(1) @binding(9) var emission_map: texture_2d<f32>;
 @group(1) @binding(10) var emission_sampler: sampler;
-struct ModelTransform { model: mat4x4f, normal: mat4x4f };
+struct ModelTransform { model: mat4x4f, normal: mat4x4f, lod: vec4f };
 @group(2) @binding(0) var<uniform> node: ModelTransform;
 struct ModelVertex {
     @location(0) position: vec3f,
@@ -52,6 +42,7 @@ struct ModelOut {
 }
 fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_set == 1u); }
 @fragment fn fs_model(v: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    if (impostor_dither(v.position.xy, node.lod.y) < node.lod.x) { discard; }
     let base = select(vec4f(1.0),textureSample(base_map, base_sampler, model_uv(v, material.uv.x)), (material.switches.x & 1u) != 0u) * material.base * v.color;
     let mr = select(vec4f(1.0),textureSample(mr_map, mr_sampler, model_uv(v, material.uv.y)), (material.switches.x & 2u) != 0u);
     let nm = select(vec3f(0.0,0.0,1.0),textureSample(normal_map, normal_sampler, model_uv(v, material.uv.z)).xyz * 2.0 - 1.0, (material.switches.x & 4u) != 0u);
@@ -81,47 +72,7 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
     if (material.flags.y == 2.0) { alpha = base.a; }
     let metallic = select(clamp(material.factors.x * mr.b,0.0,1.0),material.controls.x,material.controls.x >= 0.0);
     let roughness = select(clamp(material.factors.y * mr.g,0.045,1.0),material.controls.y,material.controls.y >= 0.0);
-    switch material.switches.y {
-        case 1u: { return vec4f(base.rgb,alpha); }
-        case 2u: { return vec4f(n*0.5+0.5,alpha); }
-        case 3u: { return vec4f(vec3f(metallic),alpha); }
-        case 4u: { return vec4f(vec3f(roughness),alpha); }
-        case 5u: { return vec4f(emission*material.lighting.y,alpha); }
-        default: {}
-    }
-    if (material.emission.w > 0.5) { return vec4f(base.rgb*material.lighting.y, alpha); }
-    let view = normalize(frame.cam_pos.xyz - v.world);
-    let light = normalize(frame.sun_dir.xyz);
-    let half_dir = normalize(view + light);
-    let nv = max(dot(n,view), 0.0001);
-    let nl = max(dot(n,light), 0.0);
-    let nh = max(dot(n,half_dir), 0.0);
-    let vh = max(dot(view,half_dir), 0.0);
-    let f0 = mix(vec3f(0.04), base.rgb, metallic);
-    let fresnel = f0 + (vec3f(1.0)-f0) * pow(1.0-vh,5.0);
-    let a = roughness * roughness;
-    let a2 = a*a;
-    let denom = nh*nh*(a2-1.0)+1.0;
-    let distribution = a2 / max(3.14159265*denom*denom, 1e-7);
-    // Height-correlated Smith GGX visibility.
-    let gv = nl * sqrt(nv*nv*(1.0-a2)+a2);
-    let gl = nv * sqrt(nl*nl*(1.0-a2)+a2);
-    let visibility = 0.5 / max(gv+gl,1e-5);
-    let specular = distribution * visibility * fresnel;
-    let diffuse = (vec3f(1.0)-fresnel) * (1.0-metallic) * base.rgb / 3.14159265;
-    var shadow = 1.0;
-    if (nl > 0.0 && frame.params.w >= 0.0) {
-        // Box models share the legacy object's voxel hull: a triangle-sized bias can
-        // remain inside its stair steps. Normal maps must not steer this offset.
-        // Geometry shadows skip hulls and retain their small receiver bias.
-        let voxel_bias = select(1.5, 0.05, scene_shadow_projection.params.x > 0.5);
-        shadow = sun_shadow_surface(v.world + geometric_normal * 0.05,
-            v.world + geometric_normal * voxel_bias, length(v.world-frame.cam_pos.xyz));
-    }
-    let direct = (diffuse+specular) * nl * frame.sun_dir.w * shadow * mix(1.0, occlusion, AO_DIRECT);
-    // Low diffuse ambient; environment-map specular IBL is not implemented here.
-    let ambient = base.rgb * (1.0-metallic) * material.lighting.x * mix(1.0,occlusion,material.factors.w);
-    return vec4f((direct + ambient + emission)*material.lighting.y, alpha);
+    return shade_model_surface(base, alpha, n, geometric_normal, metallic, roughness, occlusion, emission, v.world, material);
 }
 
 // Edges use the same posed vertices as PBR, including skinning and node animation.
