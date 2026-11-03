@@ -88,7 +88,7 @@ impl Harness {
         let world = vi_world::test_util::small_world(radius);
         let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 6.0)).floor().as_ivec3();
         let mut gw = GpuWorld::new(&gpu.device, &gpu.queue, &world);
-        gw.enable_rt_tracking(&world);
+        gw.enable_rt_tracking(&world, true);
         let scene = RtScene::new(&gpu.device, world.dims() as u32, split);
         let probe = Probe::new(&gpu.device);
         Self { gpu, world, gw, scene, hidden: HashSet::new(), base, probe }

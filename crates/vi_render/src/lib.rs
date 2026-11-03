@@ -27,6 +27,7 @@ mod sample_budget;
 mod sample_lighting;
 mod shader_cache;
 mod startup_preview;
+mod svo;
 mod voxel_buffers;
 
 pub use gpu::{read_texture_rgba8, Gpu, GraphicsBackend};

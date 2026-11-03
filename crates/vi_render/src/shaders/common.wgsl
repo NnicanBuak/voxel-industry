@@ -40,7 +40,8 @@ struct Frame {
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
-@group(0) @binding(1) var<storage, read> grid: array<u32>;
+// Region octree: nine words per node (eight children, then the LOD table slot of a region node).
+@group(0) @binding(1) var<storage, read> nodes: array<u32>;
 @group(0) @binding(2) var<storage, read> tables: array<u32>;
 @group(0) @binding(3) var<storage, read> bricks: array<u32>;
 // rgb albedo, w: -1 natural surface, 0 manufactured, 1 self-lit, 2 invisible (building hull).
@@ -85,6 +86,11 @@ fn model_shadow_hit(p: vec3f) -> bool {
 const UNIFORM_FLAG: u32 = 0x80000000u;
 const PROCEDURAL_FLAG: u32 = 0x40000000u;
 const COARSE_FLAG: u32 = 0x20000000u;
+const PTR_FLAG: u32 = 0x10000000u;
+const NODE_MASK: u32 = 0x0FFFFFFFu;
+const NODE_WORDS: u32 = 9u;
+// Table words of one region slot: 16³ + 8³ + 4³ + 2³ + 1 LOD records of four words.
+const LOD_TABLE_WORDS: u32 = 18724u;
 const MAX_STEPS: i32 = 2400;
 const SHADOW_STEPS: i32 = 600;
 const DEBUG_ACTIVE_CHUNKS: u32 = 1u;
@@ -206,13 +212,79 @@ fn world_size() -> i32 {
     return i32(frame.dims.x) * 32;
 }
 
+// Octree cell covering a voxel: a leaf (uniform, procedural) of any size from one region up, or
+// a region pointer (size 32). `min` and `size` are in voxels; cells are aligned to their size.
+struct SvoCell {
+    word: u32,
+    min: vec3i,
+    size: i32,
+};
+
+// Last height-5 node visited (256 voxels): neighbouring lookups skip the upper levels.
+const SVO_CACHE_HEIGHT: u32 = 5u;
+var<private> svo_cache_node: u32 = 0u;
+var<private> svo_cache_min: vec3i = vec3i(-1);
+
+// Descends from the root. A node of height h spans 2^(h+3) voxels; its words cover 2^(h+2).
+fn svo_cell(p: vec3i) -> SvoCell {
+    let top = frame.dims.w;
+    var node = 0u;
+    var h = top;
+    if (top > SVO_CACHE_HEIGHT && all((p & vec3i(-(1 << (SVO_CACHE_HEIGHT + 3u)))) == svo_cache_min)) {
+        node = svo_cache_node;
+        h = SVO_CACHE_HEIGHT;
+    }
+    loop {
+        let shift = h + 2u;
+        let b = (p >> vec3u(shift)) & vec3i(1);
+        let w = nodes[node * NODE_WORDS + u32(b.x + b.y * 2 + b.z * 4)];
+        if ((w & PTR_FLAG) == 0u || h == 3u) {
+            var cell: SvoCell;
+            cell.word = w;
+            cell.size = 1 << shift;
+            cell.min = p & vec3i(-cell.size);
+            return cell;
+        }
+        node = w & NODE_MASK;
+        h -= 1u;
+        if (h == SVO_CACHE_HEIGHT) {
+            svo_cache_node = node;
+            svo_cache_min = p & vec3i(-(1 << (SVO_CACHE_HEIGHT + 3u)));
+        }
+    }
+    return SvoCell(0u, vec3i(0), 0);
+}
+
+// Word of the region at region coordinate `c`: PROCEDURAL_FLAG, UNIFORM_FLAG | material, or a
+// region pointer (PTR_FLAG, plus COARSE_FLAG for a coarse proxy).
 fn chunk_entry(c: vec3i) -> u32 {
-    let n = i32(frame.dims.w);
-    let root = c >> vec3u(3u);
-    let page = grid[u32(root.x + root.y * n + root.z * n * n)];
-    if (page == PROCEDURAL_FLAG) { return PROCEDURAL_FLAG; }
-    let local = c & vec3i(7);
-    return grid[page + u32(local.x + local.y * 8 + local.z * 64)];
+    return svo_cell(c << vec3u(5u)).word;
+}
+
+struct ChunkCell {
+    word: u32,
+    min: vec3i,
+    size: i32,
+};
+
+// Chunk word at voxel `p` of a region pointer `e`: UNIFORM_FLAG | material or a dense brick slot.
+// Equal uniform chunks merge into 16-voxel cells, which a ray crosses in one step.
+fn region_chunk(e: u32, p: vec3i) -> ChunkCell {
+    let region = (e & NODE_MASK) * NODE_WORDS;
+    let s = (p >> vec3u(4u)) & vec3i(1);
+    let w = nodes[region + u32(s.x + s.y * 2 + s.z * 4)];
+    var cell: ChunkCell;
+    if ((w & PTR_FLAG) == 0u) {
+        cell.word = w;
+        cell.size = 16;
+        cell.min = p & vec3i(-16);
+        return cell;
+    }
+    let q = (p >> vec3u(3u)) & vec3i(1);
+    cell.word = nodes[(w & NODE_MASK) * NODE_WORDS + u32(q.x + q.y * 2 + q.z * 4)];
+    cell.size = 8;
+    cell.min = p & vec3i(-8);
+    return cell;
 }
 
 fn brick_voxel(slot: u32, local: vec3i) -> u32 {
@@ -478,13 +550,11 @@ fn voxel_at(p: vec3i) -> u32 {
     if ((e & UNIFORM_FLAG) != 0u) {
         return e & 0xFFu;
     }
-    let l = p & vec3i(31);
-    let b = l >> vec3u(3u);
-    let be = tables[(e & ~COARSE_FLAG) * 18788u + u32(b.x + b.y * 4 + b.z * 16)];
+    let be = region_chunk(e, p).word;
     if ((be & UNIFORM_FLAG) != 0u) {
         return be & 0xFFu;
     }
-    return brick_voxel(be, l & vec3i(7));
+    return brick_voxel(be, p & vec3i(7));
 }
 
 // Voxels drawn as moving cubes are already air in the GPU copy (see `GpuWorld::set_hidden`).
@@ -546,8 +616,7 @@ fn brick_fill(b: vec3i) -> f32 {
     if ((e & UNIFORM_FLAG) != 0u) {
         return select(0.0, 1.0, (e & 0xFFu) != 0u);
     }
-    let lb = b & vec3i(3);
-    let be = tables[(e & ~COARSE_FLAG) * 18788u + u32(lb.x + lb.y * 4 + lb.z * 16)];
+    let be = region_chunk(e, p).word;
     if ((be & UNIFORM_FLAG) != 0u) {
         return select(0.0, 1.0, (be & 0xFFu) != 0u);
     }
@@ -561,8 +630,7 @@ fn field_material(b: vec3i) -> u32 {
     let e = chunk_entry(p >> vec3u(5u));
     if (e == PROCEDURAL_FLAG) { return procedural_material(vec3f(p) + 4.0); }
     if ((e & UNIFORM_FLAG) != 0u) { return e & 255u; }
-    let l = b & vec3i(3);
-    let be = tables[(e & ~COARSE_FLAG) * 18788u + u32(l.x + l.y * 4 + l.z * 16)];
+    let be = region_chunk(e, p).word;
     if ((be & UNIFORM_FLAG) != 0u) { return be & 255u; }
     return (brick_lod[be].z >> 8u) & 255u;
 }
@@ -713,11 +781,12 @@ fn lod_level(footprint: f32) -> i32 {
 fn resident_lod(cmin: vec3i, level: i32) -> vec4u {
     let e = chunk_entry(cmin >> vec3u(5u));
     if (e == PROCEDURAL_FLAG || (e & UNIFORM_FLAG) != 0u) { return vec4u(0u); }
-    var offset = 64u;
+    var offset = 0u;
     var side = 16u;
     for (var l = 1; l < level; l++) { offset += side*side*side*4u; side >>= 1u; }
     let c = vec3u(cmin & vec3i(31)) >> vec3u(u32(level));
-    let i = (e & ~COARSE_FLAG)*18788u + offset + (c.x+c.y*side+c.z*side*side)*4u;
+    let slot = nodes[(e & NODE_MASK) * NODE_WORDS + 8u];
+    let i = slot * LOD_TABLE_WORDS + offset + (c.x+c.y*side+c.z*side*side)*4u;
     return vec4u(tables[i],tables[i+1u],tables[i+2u],tables[i+3u]);
 }
 fn lod_resident_material(cmin: vec3i, level: i32) -> u32 {
@@ -837,7 +906,8 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         if (any(vox < vec3i(0)) || any(vox >= vec3i(size_i))) { break; }
         steps++;
         let cc = vox >> vec3u(5u);
-        let e = chunk_entry(cc);
+        let cell = svo_cell(vox);
+        let e = cell.word;
         let exact = exact_voxels();
         if (rt_hybrid() && e != PROCEDURAL_FLAG && (e & COARSE_FLAG) == 0u && (t + t_base) * pixel_angle() <= EXACT_DETAIL_LIMIT) {
             // Explicit voxels within the exact-voxel distance belong to the hardware-traced pass,
@@ -852,15 +922,9 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             }
         }
         if (exact && e == PROCEDURAL_FLAG) {
-            // No data means empty; leave the whole unallocated macro cell at once when possible.
+            // No data means empty; the octree leaf leaves all of it in one step.
             seeking_air = false;
-            let macro_cell = cc >> vec3u(3u);
-            let mn = i32(frame.dims.w);
-            if (grid[u32(macro_cell.x + macro_cell.y * mn + macro_cell.z * mn * mn)] == PROCEDURAL_FLAG) {
-                t = advance(ro, rd, inv, macro_cell * 256, 256, &vox, &axis);
-            } else {
-                t = advance(ro, rd, inv, cc * 32, 32, &vox, &axis);
-            }
+            t = advance(ro, rd, inv, cell.min, cell.size, &vox, &axis);
             continue;
         }
         // A coarse proxy keeps one sample per chunk, so grates, thin decks and small rocks can
@@ -879,15 +943,12 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         if (e == PROCEDURAL_FLAG || resident_far) {
             // Only the analytic field exists in a procedural region, so empty space can be leapt.
             let analytic_only = e == PROCEDURAL_FLAG;
-            // Skip a whole unallocated macro cell if it cannot intersect the moon.
-            let macro_cell = cc >> vec3u(3u);
-            let mn = i32(frame.dims.w);
-            let root = grid[u32(macro_cell.x + macro_cell.y * mn + macro_cell.z * mn * mn)];
-            let macro_min = vec3f(macro_cell * 256);
-            let nearest = clamp(frame.world.xyz, macro_min, macro_min + 256.0);
-            if (!resident_far && root == PROCEDURAL_FLAG && distance(nearest, frame.world.xyz) > frame.terrain.y) {
+            // Skip a whole procedural octree leaf if it cannot intersect the moon.
+            let cell_lo = vec3f(cell.min);
+            let nearest = clamp(frame.world.xyz, cell_lo, cell_lo + f32(cell.size));
+            if (analytic_only && distance(nearest, frame.world.xyz) > frame.terrain.y) {
                 seeking_air = false;
-                t = advance(ro, rd, inv, macro_cell * 256, 256, &vox, &axis);
+                t = advance(ro, rd, inv, cell.min, cell.size, &vox, &axis);
                 continue;
             }
             // A coarse cell can be empty where the exact surface is slightly higher.
@@ -916,8 +977,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                 if (free > 16.0) {
                     var leap_vox = vox;
                     var leap_axis = axis;
-                    let cap_size = select(32, 256, root == PROCEDURAL_FLAG);
-                    let cap_t = advance(ro, rd, inv, vox & vec3i(-cap_size), cap_size, &leap_vox, &leap_axis);
+                    let cap_t = advance(ro, rd, inv, cell.min, cell.size, &leap_vox, &leap_axis);
                     seeking_air = false;
                     if (t + free >= cap_t) {
                         t = cap_t; vox = leap_vox; axis = leap_axis;
@@ -927,7 +987,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     }
                     continue;
                 }
-                var size = select(32, 256, root == PROCEDURAL_FLAG);
+                var size = cell.size;
                 var skipped = false;
                 loop {
                     var skip_vox = vox;
@@ -1020,7 +1080,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                 hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1; hit.steps = steps;
                 return hit;
             }
-            t = advance(ro, rd, inv, cc * 32, 32, &vox, &axis);
+            t = advance(ro, rd, inv, cell.min, cell.size, &vox, &axis);
             continue;
         }
         loop {
@@ -1028,8 +1088,8 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             if (any((vox >> vec3u(5u)) != cc)) { break; }
             steps++;
             let bc = vox >> vec3u(3u);
-            let lb = bc & vec3i(3);
-            let be = tables[(e & ~COARSE_FLAG) * 18788u + u32(lb.x + lb.y * 4 + lb.z * 16)];
+            let chunk = region_chunk(e, vox);
+            let be = chunk.word;
             if ((be & UNIFORM_FLAG) != 0u) {
                 let m = be & 0xFFu;
                 if (!stops(m, skip_hidden)) { seeking_air = false; }
@@ -1038,7 +1098,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     hit.lod = select(1, 8, (e & COARSE_FLAG) != 0u); hit.steps = steps;
                     return hit;
                 }
-                t = advance(ro, rd, inv, bc * 8, 8, &vox, &axis);
+                t = advance(ro, rd, inv, chunk.min, chunk.size, &vox, &axis);
                 continue;
             }
             // Only nearby surfaces descend to exact voxels, regardless of machine activity.

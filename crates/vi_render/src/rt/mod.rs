@@ -20,4 +20,4 @@ pub use accel::{RtBuildStats, RtScene, RtStats};
 pub use frame::RtFrame;
 pub use gi::RtGi;
 pub use runtime::{RenderMode, RtRuntime, RtSlot, RtStatus};
-pub use occupancy::{region_prims, Prim};
+pub use occupancy::{region_prims, region_prims_with, Prim};

@@ -2027,7 +2027,7 @@ impl VoxelRenderer {
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: gpu_world.grid_buf.as_entire_binding(),
+                resource: gpu_world.node_buf.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -2379,7 +2379,7 @@ impl VoxelRenderer {
         if matches!(self.rt, crate::rt::RtSlot::Idle) {
             self.rt = crate::rt::RtSlot::start(device, queue, self.gpu_world.dims(), self.rt_split);
             if self.rt.runtime().is_some() {
-                self.gpu_world.enable_rt_tracking(world);
+                self.gpu_world.enable_rt_tracking(world, self.exact_voxels);
             }
         }
         let budget = self.rt_build_budget;
@@ -2810,7 +2810,7 @@ impl VoxelRenderer {
                 self.gpu_world.dims(),
                 debug_flags,
                 self.feedback_frame,
-                self.gpu_world.dims().div_ceil(8),
+                self.gpu_world.root_height(),
             ],
             anim: [scene.tick_alpha.clamp(0.0, 1.0), block as f32,
                 light_frame.as_ref().map_or(if accumulate { phase % SAMPLE_WRAP } else { phase }, |f| f.sample_index) as f32, stamp as f32],

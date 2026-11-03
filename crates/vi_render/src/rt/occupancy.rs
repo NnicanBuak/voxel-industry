@@ -92,7 +92,14 @@ fn brick_prim(chunk: usize, brick: &Brick, hidden: &[(u8, u16)]) -> Option<Prim>
 
 /// Primitives of one region in chunk order. Empty for air and procedural regions.
 pub fn region_prims(region: &Chunk, hidden: &[(u8, u16)]) -> Vec<Prim> {
+    region_prims_with(region, hidden, true)
+}
+
+/// [`region_prims`] with a choice about coarse proxies. The hybrid tracer leaves them to the DDA
+/// (`rt_chunk` rejects `lod > 1`), so without `coarse` they cost neither build time nor ray steps.
+pub fn region_prims_with(region: &Chunk, hidden: &[(u8, u16)], coarse: bool) -> Vec<Prim> {
     match region {
+        Chunk::Coarse(_) if !coarse => Vec::new(),
         Chunk::Procedural => Vec::new(),
         Chunk::Uniform(m) if *m == AIR => Vec::new(),
         Chunk::Uniform(m) => (0..BRICKS_PER_CHUNK).filter_map(|c| brick_prim(c, &Brick::Uniform(*m), hidden)).collect(),
@@ -137,6 +144,13 @@ mod tests {
         assert_eq!((prims[0].min, prims[0].max), ([8, 8, 0], [16, 16, 8]));
         assert_eq!((prims[1].min, prims[1].max), ([8, 0, 8], [16, 8, 16]));
         assert!(prims.iter().all(|p| p.lod == 8 && p.solid_count() == 512));
+    }
+
+    #[test]
+    fn coarse_proxies_can_be_left_to_the_dda() {
+        let samples = Box::new([ROCK; BRICKS_PER_CHUNK]);
+        assert!(region_prims_with(&Chunk::Coarse(samples), &[], false).is_empty());
+        assert_eq!(region_prims_with(&Chunk::Uniform(ROCK), &[], false).len(), 64);
     }
 
     #[test]

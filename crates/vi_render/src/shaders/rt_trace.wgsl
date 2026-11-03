@@ -28,11 +28,9 @@ fn rt_material(cell: vec3i) -> u32 {
     let e = chunk_entry(cell >> vec3u(5u));
     if (e == PROCEDURAL_FLAG) { return 0u; }
     if ((e & UNIFORM_FLAG) != 0u) { return e & 0xFFu; }
-    let l = cell & vec3i(31);
-    let b = l >> vec3u(3u);
-    let be = tables[(e & ~COARSE_FLAG) * 18788u + u32(b.x + b.y * 4 + b.z * 16)];
+    let be = region_chunk(e, cell).word;
     if ((be & UNIFORM_FLAG) != 0u) { return be & 0xFFu; }
-    return brick_voxel(be, l & vec3i(7));
+    return brick_voxel(be, cell & vec3i(7));
 }
 
 fn rt_bit(base: u32, local: vec3i) -> bool {
@@ -215,6 +213,15 @@ fn rt_store_shadow(gid: vec3u, shadow: f32) {
     rt_hits[i].tags = tags | (u32(clamp(shadow, 0.0, 1.0) * 255.0 + 0.5) << RT_SHADOW_SHIFT);
 }
 
+// Sun elevation (sine, over the local horizon) above which far terrain cannot reach the ray:
+// the DDA over the far field is skipped there, it is most of the shadow pass cost.
+const RT_FAR_SHADOW_MAX_SIN: f32 = 0.3;
+
+fn rt_far_shadow_possible(surface: vec3f) -> bool {
+    let up = normalize(surface - frame.world.xyz);
+    return dot(up, frame.sun_dir.xyz) < RT_FAR_SHADOW_MAX_SIN;
+}
+
 // Sun visibility from the hardware-traced hit.
 @compute @workgroup_size(8, 8)
 fn rt_shadow(@builtin(global_invocation_id) gid: vec3u) {
@@ -231,7 +238,7 @@ fn rt_shadow(@builtin(global_invocation_id) gid: vec3u) {
                 let r = rt_trace(job.start, frame.sun_dir.xyz, frame.lod_distances.w, hulls_hidden(), true);
                 shadow = model * select(1.0, 0.0, r.found);
                 // Far terrain and coarse proxies shade the near ground too; only the DDA knows them.
-                if (rt_hybrid() && shadow > 0.0) {
+                if (rt_hybrid() && shadow > 0.0 && rt_far_shadow_possible(job.surface)) {
                     shadow = min(shadow, sun_shadow_surface(job.surface, job.start, job.t));
                 }
             }

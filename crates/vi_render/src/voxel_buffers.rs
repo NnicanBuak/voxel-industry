@@ -6,14 +6,13 @@ use vi_core::{MaterialId, AIR};
 use vi_world::chunk::brick_index;
 use vi_world::{voxel_index, Brick, Chunk, World, BRICKS_PER_CHUNK, BRICK_VOLUME, CHUNK_SIZE};
 
-/// Entry flag: the low 8 bits hold a material for the whole cell instead of a slot index.
-pub const UNIFORM_FLAG: u32 = 0x8000_0000;
-pub const PROCEDURAL_FLAG: u32 = 0x4000_0000;
-pub const COARSE_FLAG: u32 = 0x2000_0000;
+use crate::svo::{self, Svo};
+pub use crate::svo::{COARSE_FLAG, PROCEDURAL_FLAG, UNIFORM_FLAG};
+
 /// Radial bucket width of the explicit-region histogram, voxels.
 const SHELL_VOXELS: f32 = 32.0;
-// 64 chunk entries followed by 16³ + 8³ + 4³ + 2³ + 1 LOD records.
-const TABLE_WORDS: usize = BRICKS_PER_CHUNK + 4681 * 4;
+// 16³ + 8³ + 4³ + 2³ + 1 LOD records of four words per region.
+const TABLE_WORDS: usize = 4681 * 4;
 const TABLE_STRIDE: u64 = (TABLE_WORDS * 4) as u64;
 const BRICK_STRIDE: u64 = BRICK_VOLUME as u64;
 
@@ -138,8 +137,9 @@ fn masked_brick_entry(brick: &Brick, hidden: &[u16]) -> Result<u32, Box<[Materia
     }
 }
 
-/// Sparse GPU mirror: macro grid -> resident chunk pages -> brick tables -> voxel bricks.
-/// Missing entries use the procedural silhouette; cold edits retain coarse brick materials.
+/// Sparse GPU mirror: region octree ([`Svo`]) -> chunk words -> dense voxel bricks, plus a LOD
+/// table per explicit region. Missing cells use the procedural silhouette; cold edits retain
+/// coarse chunk materials.
 pub struct GpuWorld {
     /// Regions whose GPU representation changed since the last clipmap update.
     pub changed_regions: Vec<usize>,
@@ -147,15 +147,14 @@ pub struct GpuWorld {
     /// them. Whole-region uploads are streaming and stay out, so loading keeps its progressive fill.
     pub edited_chunks: Vec<(usize, u64)>,
     dims: u32,
-    grid: Vec<u32>,
+    svo: Svo,
     chunk_slot: std::collections::HashMap<usize, u32>,
+    /// Per LOD table slot: the 64 chunk words of the region (uniform entry or dense brick slot).
+    chunk_words: Vec<[u32; BRICKS_PER_CHUNK]>,
     tables: Vec<u32>,
     table_alloc: SlotAlloc,
     brick_alloc: SlotAlloc,
     max_buffer_bytes: u64,
-    /// Used prefix of the macro grid and its allocated chunk pages.
-    grid_used: usize,
-    free_pages: Vec<usize>,
     pending: std::collections::HashMap<usize, u64>,
     /// Destination cells of voxels drawn as moving cubes. The GPU copy holds air there, so rays
     /// never see a grain twice and the shaders need no per-step lookup.
@@ -163,16 +162,19 @@ pub struct GpuWorld {
     /// Regions that may hold explicit solids (anything but procedural or uniform air), counted per
     /// shell of [`SHELL_VOXELS`] around the moon centre; see [`Self::explicit_radius`].
     explicit_shells: Vec<u32>,
-    grid_writes: Vec<Range<usize>>,
     table_writes: Vec<Range<usize>>,
     brick_writes: Vec<BrickUpload>,
     first_upload: bool,
     /// Occupancy of every updated region for the ray tracing mirror, while tracking is enabled.
     rt_track: bool,
+    /// Coarse proxies get primitives too; only the resident-only (`exact_voxels`) mode draws them with rays.
+    rt_coarse: bool,
     lod_cache: HashMap<usize, Vec<LodCell>>,
     lod_pending: HashMap<usize, u64>,
     rt_changes: Vec<(usize, Vec<crate::rt::Prim>)>,
-    pub grid_buf: wgpu::Buffer,
+    /// Octree nodes, [`svo::NODE_WORDS`] words each; node 0 is the root.
+    pub node_buf: wgpu::Buffer,
+    /// Per explicit region: the LOD aggregate pyramid.
     pub table_buf: wgpu::Buffer,
     pub brick_buf: wgpu::Buffer,
     /// Per brick slot: coarse occupancy and dominant material for distant rendering.
@@ -324,33 +326,31 @@ pub fn brick_lod(data: &[MaterialId; BRICK_VOLUME]) -> [u32; 4] {
 }
 
 impl GpuWorld {
-    /// Sparse 256³-voxel macro grid -> optional 8³ chunk pages -> brick tables.
-    /// Unresident entries use the shared procedural silhouette, never an air placeholder.
+    /// Region octree -> chunk words -> dense bricks.
+    /// Unresident cells use the shared procedural silhouette, never an air placeholder.
     pub fn new(device: &wgpu::Device, _queue: &wgpu::Queue, world: &World) -> Self {
         let dims = world.dims() as u32;
-        let roots = dims.div_ceil(8);
-        let root_count = roots.pow(3) as usize;
         let limits = device.limits();
         let max_buffer_bytes = (limits.max_storage_buffer_binding_size as u64 & !0xff).min(limits.max_buffer_size);
-        let grid = vec![PROCEDURAL_FLAG; root_count + 65_536];
-        let tables = vec![UNIFORM_FLAG; 1024 * TABLE_WORDS];
+        let svo = Svo::new(dims);
+        let tables = vec![0; 1024 * TABLE_WORDS];
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let mut result = Self {
             lod_cache: HashMap::new(), lod_pending: HashMap::new(),
-            dims, grid_used: root_count, free_pages: Vec::new(), chunk_slot: std::collections::HashMap::new(),
+            dims, chunk_words: vec![[UNIFORM_FLAG; BRICKS_PER_CHUNK]; 1024], chunk_slot: std::collections::HashMap::new(),
             pending: world.resident_chunks().map(|(i, _)| (i, u64::MAX)).collect(),
-            grid_writes: Vec::new(), table_writes: Vec::new(), brick_writes: Vec::new(), first_upload: true,
-            rt_track: false, rt_changes: Vec::new(),
+            table_writes: Vec::new(), brick_writes: Vec::new(), first_upload: true,
+            rt_track: false, rt_coarse: false, rt_changes: Vec::new(),
             hidden: HiddenCells::new(),
             explicit_shells: Vec::new(),
             table_alloc: SlotAlloc { next: 0, capacity: 1024, free: Vec::new() },
             brick_alloc: SlotAlloc { next: 0, capacity: 16_384, free: Vec::new() },
             max_buffer_bytes,
-            grid_buf: create_init(device, "sparse grid", bytemuck::cast_slice(&grid), usage),
+            node_buf: create_init(device, "octree nodes", bytemuck::cast_slice(&svo.nodes), usage),
             table_buf: create_init(device, "region tables", bytemuck::cast_slice(&tables), usage),
             brick_buf: create_init(device, "voxel chunks", &vec![0; 16_384 * BRICK_VOLUME], usage),
             brick_lod_buf: create_init(device, "chunk lod", &vec![0; 16_384 * LOD_STRIDE as usize], usage),
-            grid, tables, generation: 0, stats: UploadStats::default(), changed_regions: Vec::new(), edited_chunks: Vec::new(),
+            svo, tables, generation: 0, stats: UploadStats::default(), changed_regions: Vec::new(), edited_chunks: Vec::new(),
         };
         result.refresh_stats();
         result
@@ -358,13 +358,17 @@ impl GpuWorld {
 
     pub fn dims(&self) -> u32 { self.dims }
 
+    /// Height of the octree root in chunks (see [`svo`]); the shader descends from it.
+    pub fn root_height(&self) -> u32 { self.svo.height() }
+
     /// Starts collecting per-region occupancy for [`crate::rt::RtScene`]. Regions already resident
     /// are queued at once; later updates arrive with the regular [`Self::sync`].
-    pub fn enable_rt_tracking(&mut self, world: &World) {
+    pub fn enable_rt_tracking(&mut self, world: &World, coarse: bool) {
         if std::mem::replace(&mut self.rt_track, true) { return; }
+        self.rt_coarse = coarse;
         for (index, chunk) in world.resident_chunks() {
             let hidden = self.hidden.get(&index).map_or(&[][..], Vec::as_slice);
-            self.rt_changes.push((index, crate::rt::region_prims(chunk, hidden)));
+            self.rt_changes.push((index, crate::rt::region_prims_with(chunk, hidden, self.rt_coarse)));
         }
     }
 
@@ -403,7 +407,7 @@ impl GpuWorld {
     fn refresh_stats(&mut self) {
         self.stats.bricks_in_use = self.brick_alloc.in_use();
         self.stats.brick_capacity = self.brick_alloc.capacity;
-        self.stats.gpu_bytes = self.grid_buf.size() + self.table_buf.size() + self.brick_buf.size() + self.brick_lod_buf.size();
+        self.stats.gpu_bytes = self.node_buf.size() + self.table_buf.size() + self.brick_buf.size() + self.brick_lod_buf.size();
     }
 
     pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World) {
@@ -457,9 +461,9 @@ impl GpuWorld {
 
     fn flush_uploads(&mut self, queue: &wgpu::Queue) {
         let uploaded_before = self.stats.upload_bytes;
-        for range in merged_ranges(std::mem::take(&mut self.grid_writes)) {
-            let data = bytemuck::cast_slice(&self.grid[range.clone()]);
-            queue.write_buffer(&self.grid_buf, range.start as u64 * 4, data);
+        for range in merged_ranges(self.svo.take_writes()) {
+            let data = bytemuck::cast_slice(&self.svo.nodes[range.clone()]);
+            queue.write_buffer(&self.node_buf, range.start as u64 * 4, data);
             self.stats.writes += 1;
             self.stats.upload_bytes += data.len() as u64;
         }
@@ -504,39 +508,20 @@ impl GpuWorld {
         crate::renderer::note_upload((self.stats.upload_bytes - uploaded_before) as usize);
     }
 
-    fn grid_address(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> usize {
+    fn region_coords(&self, index: usize) -> IVec3 {
         let n = self.dims as usize;
-        let c = [index % n, index / n % n, index / (n * n)];
-        let r = self.dims.div_ceil(8) as usize;
-        let root = c[0] / 8 + c[1] / 8 * r + c[2] / 8 * r * r;
-        if self.grid[root] == PROCEDURAL_FLAG {
-            let page = self.free_pages.pop().unwrap_or(self.grid_used);
-            let needed = page + 512;
-            if needed > self.grid.len() {
-                let size = (self.grid.len() * 3 / 2).max(needed);
-                assert!(size as u64 * 4 <= self.max_buffer_bytes, "sparse page pool exceeds GPU limit");
-                self.grid.resize(size, PROCEDURAL_FLAG);
-                self.flush_uploads(queue);
-                self.grid_buf = grow_buffer(device, queue, &self.grid_buf, size as u64 * 4, "sparse grid");
-                self.generation += 1;
-            }
-            self.grid[page..needed].fill(PROCEDURAL_FLAG);
-            self.grid_writes.push(page..needed);
-            self.grid[root] = page as u32;
-            self.grid_writes.push(root..root + 1);
-            self.grid_used = self.grid_used.max(needed);
-        }
-        self.grid[root] as usize + (c[0] & 7) + (c[1] & 7) * 8 + (c[2] & 7) * 64
+        IVec3::new((index % n) as i32, (index / n % n) as i32, (index / (n * n)) as i32)
     }
 
-    /// Current GPU entry of a region, without allocating a page for it.
-    fn grid_entry(&self, index: usize) -> u32 {
-        let n = self.dims as usize;
-        let c = [index % n, index / n % n, index / (n * n)];
-        let r = self.dims.div_ceil(8) as usize;
-        let page = self.grid[c[0] / 8 + c[1] / 8 * r + c[2] / 8 * r * r];
-        if page == PROCEDURAL_FLAG { return PROCEDURAL_FLAG; }
-        self.grid[page as usize + (c[0] & 7) + (c[1] & 7) * 8 + (c[2] & 7) * 64]
+    /// Keeps room for one region's nodes, growing the GPU copy before any write can reach past it.
+    fn reserve_nodes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        // A region needs 9 nodes and a split path of at most one node per level.
+        if !self.svo.reserve(32 + self.svo.height() as usize) { return; }
+        let size = self.svo.nodes.len() as u64 * 4;
+        assert!(size <= self.max_buffer_bytes, "octree exceeds GPU limit");
+        self.flush_uploads(queue);
+        self.node_buf = grow_buffer(device, queue, &self.node_buf, size, "octree nodes");
+        self.generation += 1;
     }
 
     fn table_slot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> Option<u32> {
@@ -548,6 +533,7 @@ impl GpuWorld {
     }
 
     fn update_chunk(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, index: usize, mask: u64) {
+        self.reserve_nodes(device, queue);
         let lod_mask=self.lod_pending.remove(&index).unwrap_or(mask);
         if mask != 0 { self.changed_regions.push(index); self.stats.chunks += 1; }
         let hidden = self.hidden.get(&index).cloned().unwrap_or_default();
@@ -561,34 +547,35 @@ impl GpuWorld {
             chunk => chunk,
         };
         if self.rt_track && mask != 0 { self.rt_changes.push((index, crate::rt::region_prims(chunk, &hidden))); }
+        let coords = self.region_coords(index);
+        let previous = self.svo.get(coords);
         let entry = match chunk {
             Chunk::Uniform(m) => { self.release_chunk(index); UNIFORM_FLAG | *m as u32 }
             Chunk::Procedural => { self.release_chunk(index); PROCEDURAL_FLAG }
-            Chunk::Coarse(_) if mask == 0 => self.grid_entry(index),
+            Chunk::Coarse(_) if mask == 0 => previous,
             Chunk::Coarse(data) => {
                 self.release_chunk(index);
                 let Some(slot) = self.table_slot(device, queue, index) else { return };
-                let base = slot as usize * TABLE_WORDS;
-                for (b, &m) in data.iter().enumerate() { self.tables[base + b] = UNIFORM_FLAG | m as u32; }
-                self.table_writes.push(base..base + BRICKS_PER_CHUNK);
-                COARSE_FLAG | slot
+                let words = std::array::from_fn(|b| UNIFORM_FLAG | data[b] as u32);
+                self.chunk_words[slot as usize] = words;
+                self.svo.build_region(self.svo.region_node(coords), &words, true, slot)
             }
             Chunk::Bricked(bricks) => {
-                // NOTE: a coarse proxy's table holds per-chunk silhouette samples, not bricks.
+                // NOTE: a coarse proxy's chunk words are silhouette samples, not bricks.
                 // A partial dirty mask after it would keep those samples for every clean chunk
-                // and show 8³ holes (air samples) or blocks, so the whole table is rebuilt.
-                if self.grid_entry(index) & COARSE_FLAG != 0 { self.release_chunk(index); }
+                // and show 8³ holes (air samples) or blocks, so the whole region is rebuilt.
+                if previous & COARSE_FLAG != 0 { self.release_chunk(index); }
                 let was_new = !self.chunk_slot.contains_key(&index);
                 let Some(slot) = self.table_slot(device, queue, index) else { return };
-                let base = slot as usize * TABLE_WORDS;
-                if was_new { self.tables[base..base + BRICKS_PER_CHUNK].fill(UNIFORM_FLAG); }
+                let mut words = self.chunk_words[slot as usize];
+                if was_new { words = [UNIFORM_FLAG; BRICKS_PER_CHUNK]; }
                 let mut cells = Vec::new();
                 for (b, brick) in bricks.iter().enumerate() {
                     if !was_new && mask & (1u64 << b) == 0 { continue; }
                     cells.clear();
                     cells.extend(hidden.iter().filter(|&&(hb, _)| hb as usize == b).map(|&(_, v)| v));
-                    let old = self.tables[base + b];
-                    self.tables[base + b] = match masked_brick_entry(brick, &cells) {
+                    let old = words[b];
+                    words[b] = match masked_brick_entry(brick, &cells) {
                         Ok(uniform) => { if old & UNIFORM_FLAG == 0 { self.brick_alloc.release(old); } uniform }
                         Err(data) => {
                             let target = if old & UNIFORM_FLAG == 0 { Some(old) } else { self.alloc_brick(device, queue) };
@@ -599,11 +586,15 @@ impl GpuWorld {
                         }
                     };
                 }
-                if mask != 0 || was_new { self.table_writes.push(base..base + BRICKS_PER_CHUNK); }
-                slot
+                self.chunk_words[slot as usize] = words;
+                let word = self.svo.build_region(self.svo.region_node(coords), &words, false, slot);
+                // Equal uniform chunks collapse the region into a leaf with no dense bricks left.
+                if word & svo::PTR_FLAG == 0 { self.release_chunk(index); }
+                word
             }
         };
-        if entry != PROCEDURAL_FLAG && entry & UNIFORM_FLAG == 0 {
+        if entry & svo::PTR_FLAG != 0 {
+            let slot = self.chunk_slot[&index];
             let n = world.dims();
             let origin = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n*n)) * 32;
             let sample = |local: IVec3| {
@@ -629,7 +620,7 @@ impl GpuWorld {
             };
             let cache=self.lod_cache.entry(index).or_default();
             let changed=update_lod(cache,lod_mask,sample,world.materials());
-            let base=(entry & !COARSE_FLAG) as usize*TABLE_WORDS+BRICKS_PER_CHUNK;
+            let base=slot as usize*TABLE_WORDS;
             for i in changed {
                 let words=pack_lod(cache[i]);
                 let start=base+i*4;
@@ -640,40 +631,26 @@ impl GpuWorld {
             }
         }
 
-        let address = self.grid_address(device, queue, index);
-        if self.grid[address] != entry {
+        if previous != entry {
             let holds = |e: u32| e != PROCEDURAL_FLAG && (e & UNIFORM_FLAG == 0 || e & 0xFF != AIR as u32);
-            let (was, is) = (holds(self.grid[address]), holds(entry));
+            let (was, is) = (holds(previous), holds(entry));
             if was || is {
                 let shell = self.shell_of(index, world.center());
                 if self.explicit_shells.len() <= shell { self.explicit_shells.resize(shell + 1, 0); }
                 if was { self.explicit_shells[shell] -= 1; }
                 if is { self.explicit_shells[shell] += 1; }
             }
-            self.grid[address] = entry;
-            self.grid_writes.push(address..address + 1);
-        }
-        if entry == PROCEDURAL_FLAG {
-            let roots = self.dims.div_ceil(8) as usize;
-            let root_count = roots.pow(3);
-            let page = root_count + (address - root_count) / 512 * 512;
-            if self.grid[page..page + 512].iter().all(|&v| v == PROCEDURAL_FLAG) {
-                let n = self.dims as usize;
-                let root = index % n / 8 + (index / n % n / 8) * roots + (index / (n * n) / 8) * roots * roots;
-                self.grid[root] = PROCEDURAL_FLAG;
-                self.grid_writes.push(root..root + 1);
-                self.free_pages.push(page);
-            }
+            self.svo.set_region(coords, entry);
         }
     }
 
     fn release_chunk(&mut self, index: usize) {
         self.lod_cache.remove(&index);
         let Some(slot) = self.chunk_slot.remove(&index) else { return };
-        let base = slot as usize * TABLE_WORDS;
-        for &e in &self.tables[base..base + BRICKS_PER_CHUNK] {
+        for &e in &self.chunk_words[slot as usize] {
             if e & UNIFORM_FLAG == 0 { self.brick_alloc.release(e); }
         }
+        self.chunk_words[slot as usize] = [UNIFORM_FLAG; BRICKS_PER_CHUNK];
         self.table_alloc.release(slot);
     }
 
@@ -696,7 +673,8 @@ impl GpuWorld {
         if new <= old { return; }
         self.flush_uploads(queue);
         self.table_buf = grow_buffer(device, queue, &self.table_buf, new * TABLE_STRIDE, "region tables");
-        self.tables.resize(new as usize * TABLE_WORDS, UNIFORM_FLAG);
+        self.tables.resize(new as usize * TABLE_WORDS, 0);
+        self.chunk_words.resize(new as usize, [UNIFORM_FLAG; BRICKS_PER_CHUNK]);
         self.table_alloc.capacity = new as u32;
         self.generation += 1;
     }
@@ -828,7 +806,7 @@ mod tests {
         world.set(p+IVec3::X,material);
         world.set(p,material);
         let mut mirror=GpuWorld::new(&gpu.device,&gpu.queue,&world);
-        mirror.enable_rt_tracking(&world);
+        mirror.enable_rt_tracking(&world, true);
         mirror.sync(&gpu.device,&gpu.queue,&mut world);
         mirror.take_rt_changes();
         let index=world.chunk_index(World::chunk_of(p)).unwrap();
@@ -862,14 +840,16 @@ mod tests {
         world.drain_dirty();
         // Only one chunk is marked dirty, as a simulation edit relative to its own copy would be.
         gpu_world.update_chunk(&gpu.device, &gpu.queue, &world, i, 1);
-        let entry = gpu_world.grid_entry(i);
+        let coords = gpu_world.region_coords(i);
+        let entry = gpu_world.svo.get(coords);
         assert_eq!(entry & (COARSE_FLAG | UNIFORM_FLAG | PROCEDURAL_FLAG), 0);
+        let node = entry & svo::NODE_MASK;
         let Chunk::Bricked(bricks) = world.chunk(i) else { panic!("expected bricked storage") };
-        let base = entry as usize * TABLE_WORDS;
         for (b, brick) in bricks.iter().enumerate() {
+            let word = gpu_world.svo.chunk_word(node, IVec3::new(b as i32 % 4, b as i32 / 4 % 4, b as i32 / 16));
             match brick_entry(brick) {
-                Ok(uniform) => assert_eq!(gpu_world.tables[base + b], uniform, "chunk {b}"),
-                Err(_) => assert_eq!(gpu_world.tables[base + b] & UNIFORM_FLAG, 0, "chunk {b}"),
+                Ok(uniform) => assert_eq!(word, uniform, "chunk {b}"),
+                Err(_) => assert_eq!(word & UNIFORM_FLAG, 0, "chunk {b}"),
             }
         }
     }
