@@ -50,6 +50,7 @@ pub struct Generator {
     height_min: f32,
     height_max: f32,
     regolith: MaterialId,
+    dense_regolith: Option<MaterialId>,
     regolith_thickness: f32,
     regolith_variation: f32,
     /// (normalized top radius, material), outermost first.
@@ -122,6 +123,7 @@ impl Generator {
             height_min,
             height_max,
             regolith: materials.require(&cfg.regolith.material)?,
+            dense_regolith: materials.compressed(materials.require(&cfg.regolith.material)?),
             regolith_thickness: cfg.voxels(cfg.regolith.thickness_m),
             regolith_variation: cfg.voxels(cfg.regolith.thickness_variation_m),
             layers,
@@ -244,6 +246,14 @@ impl Generator {
             return self.regolith;
         }
 
+        // The added mountain volume is consolidated surface material. Digging through it
+        // reaches the original strata; exposed peaks stay solid instead of shedding sand.
+        if let Some(dense) = self.dense_regolith {
+            if depth < self.mountain.sample(dir) {
+                return dense;
+            }
+        }
+
         let rn = r / self.radius;
         if rn < self.core_radius {
             return if self.cheese_hole(v) { AIR } else { self.core };
@@ -318,6 +328,11 @@ impl Generator {
 
     /// Material if a buried distance band lies within one rock layer, else `None`.
     fn uniform_layer(&self, dmin: f32, dmax: f32) -> Option<MaterialId> {
+        // Mountain bases vary with direction; this global lower bound keeps uniform storage
+        // from replacing consolidated mountain material with the underlying rock layer.
+        if self.dense_regolith.is_some() && dmax >= self.height_min - self.mountain_peak {
+            return None;
+        }
         let lo = dmin / self.radius;
         let hi = dmax / self.radius;
         if lo < self.core_radius {
@@ -605,6 +620,45 @@ impl SpawnCrater {
 mod spawn_crater_tests {
     use super::*;
     use crate::test_util::{load_config, load_materials};
+
+    #[test]
+    fn mountains_are_dense_regolith_under_sand_and_storage_matches_sampling() {
+        let materials = load_materials();
+        let mut cfg = load_config(128);
+        cfg.regolith.thickness_m = 0.2;
+        cfg.regolith.thickness_variation_m = 0.0;
+        let mut g = Generator::new(&cfg, &materials).unwrap();
+        // A controlled 64-voxel mountain above the original 128-voxel surface.
+        g.height = CubeMap::build(64, |_| 192.0);
+        g.mountain = CubeMap::build(64, |_| 64.0);
+        g.height_min = 192.0;
+        g.height_max = 192.0;
+        g.mountain_peak = 64.0;
+        g.regolith_cover = None;
+        g.excavation = CubeMap::build(32, |_| 0.0);
+        let center = g.center();
+        let at = |radius: f32| (center + Vec3::Y * radius).floor().as_ivec3();
+        let sand = materials.require("regolith").unwrap();
+        let dense = materials.require("compressed_regolith").unwrap();
+        assert_eq!(g.voxel(at(191.0)), dense, "the summit is exposed solid regolith");
+        // A lower mountain away from the highest summit keeps its loose surface cover.
+        g.mountain_peak = 128.0;
+        assert_eq!(g.voxel(at(191.0)), sand);
+        assert_eq!(g.voxel(at(180.0)), dense);
+        assert_ne!(g.voxel(at(120.0)), dense);
+        assert_eq!(materials.get(dense).fracture_product, sand);
+        // Test a buried chunk too: its uniform fast path must not return bedrock.
+        let coord = at(144.0) / CHUNK_SIZE;
+        let chunk = g.generate_chunk(coord);
+        for z in 0..CHUNK_SIZE {
+            for y in 0..CHUNK_SIZE {
+                for x in 0..CHUNK_SIZE {
+                    let local = IVec3::new(x, y, z);
+                    assert_eq!(chunk.get(x, y, z), Some(g.voxel(coord * CHUNK_SIZE + local)));
+                }
+            }
+        }
+    }
 
     #[test]
     fn spawn_sits_in_a_natural_crater_with_bare_rock_floor_and_mountains_kept_away() {

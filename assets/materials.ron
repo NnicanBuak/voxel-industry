@@ -1,23 +1,23 @@
 // Material table. Id = position in this list + 1 (0 is air).
 // Mining breaks a Solid voxel into its `fracture_product` (loose rubble), kicked out as debris.
 // Deeper layers: denser, harder to break, more valuable.
-// Colours are linear RGB. Regolith is light grey and breccia is dark grey.
+// Colours are linear RGB. Regolith is light grey and breccia is greenish grey.
 // Deeper families have distinct saturated hues, shared by their loose and compressed forms:
 //   anorthosite = cyan   basalt = orange   ilmenite = violet
 //   peridotite = green   iron-nickel = red   cheese core = gold
 [
     // --- Surface ---------------------------------------------------------
-    (name: "regolith", display_name: "Regolith", state: Granular,
+    (name: "regolith", display_name: "Regolith sand", state: Granular,
      density: 1.5, hardness: 0.5, repose: 0.45, cohesion: 0.35,
      color: (0.55, 0.55, 0.55), price: 1.0),
 
     // --- Layers, outermost first ------------------------------------------
     (name: "breccia", display_name: "Breccia", state: Solid,
-     density: 2.4, hardness: 1.0, color: (0.09, 0.09, 0.09),
+     density: 2.4, hardness: 1.0, color: (0.24, 0.29, 0.25),
      fracture_product: Some("breccia_rubble"), price: 3.0),
     (name: "breccia_rubble", display_name: "Breccia rubble", state: Granular,
      density: 2.4, hardness: 0.5, repose: 0.40, cohesion: 0.2,
-     color: (0.14, 0.14, 0.14), price: 3.0),
+     color: (0.30, 0.35, 0.31), price: 3.0),
 
     (name: "anorthosite", display_name: "Anorthosite", state: Solid,
      density: 2.8, hardness: 2.0, color: (0.06, 0.62, 0.85),
@@ -118,11 +118,11 @@
     (name: "extraction_grate", display_name: "Extraction grate", state: Machine,
      density: 5.0, color: (0.48, 0.52, 0.56)),
     // Appended to preserve IDs in existing saves. One voxel contains three loose voxels.
-    (name: "compressed_regolith", display_name: "Compressed Regolith", state: Solid,
+    (name: "compressed_regolith", display_name: "Regolith", state: Solid,
      density: 4.5, hardness: 1.0, color: (0.55, 0.55, 0.55),
      fracture_product: Some("regolith"), compressed_from: Some("regolith"), price: 3.0),
     (name: "compressed_breccia_rubble", display_name: "Compressed Breccia", state: Solid,
-     density: 7.2, hardness: 1.0, color: (0.09, 0.09, 0.09),
+     density: 7.2, hardness: 1.0, color: (0.24, 0.29, 0.25),
      fracture_product: Some("breccia_rubble"), compressed_from: Some("breccia_rubble"), price: 9.0),
     (name: "compressed_anorthosite_sand", display_name: "Compressed Anorthosite", state: Solid,
      density: 8.4, hardness: 1.0, color: (0.06, 0.62, 0.85),
