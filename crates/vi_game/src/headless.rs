@@ -103,6 +103,7 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
     renderer.normal_interpolation = game.graphics.normal_interpolation;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.exact_voxels = game.graphics.exact_voxels;
+    renderer.svo = game.graphics.svo;
     renderer.render_mode = game.graphics.tracer;
     renderer.rt_split = game.graphics.rt_split;
     // Benchmarks measure the finished mirror, not the build-up of it.
@@ -172,6 +173,7 @@ fn base_report(
         .text("render_mode", if renderer.progressive == 1 { "standard" } else { "cached" })
         .flag("gi", renderer.gi)
         .flag("exact_voxels", renderer.exact_voxels)
+        .flag("svo", renderer.svo)
         .text("tracer", format!("{:?}", renderer.render_mode))
         .num("rt_blas_split", renderer.rt_split)
         .text("shadows", format!("{:?}", renderer.shadows))
@@ -650,6 +652,7 @@ pub fn capture(
     renderer.normal_interpolation = game.graphics.normal_interpolation;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.exact_voxels = game.graphics.exact_voxels;
+    renderer.svo = game.graphics.svo;
     renderer.render_mode = game.graphics.tracer;
     renderer.rt_build_budget = usize::MAX;
     renderer.dust = game.graphics.dust;

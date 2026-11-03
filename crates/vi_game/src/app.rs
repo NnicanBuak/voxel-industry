@@ -1013,6 +1013,7 @@ impl App {
         if let Some(renderer) = gfx.renderer.as_mut() {
             renderer.set_profiling(timing || self.calibration.is_some());
             let lap = timing.then(Instant::now);
+            renderer.svo = self.game.graphics.svo;
             renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
             if let Some(lap) = lap {
                 frame_cpu.gpu_upload_prep_ms = elapsed_ms(lap);

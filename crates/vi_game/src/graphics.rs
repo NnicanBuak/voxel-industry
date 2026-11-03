@@ -19,6 +19,8 @@ pub struct GraphicsSettings {
     pub normal_strength: f32,
     pub normal_filter_radius: u32,
     pub normal_interpolation: bool,
+    /// Manual opt-in, deliberately excluded from quality presets and auto calibration.
+    pub svo: bool,
     /// Native graphics API. Unlike the other options it is read at start-up only, so
     /// changing it in the menu restarts the game.
     pub backend: GraphicsBackend,
@@ -94,6 +96,7 @@ impl Default for GraphicsSettings {
             normal_strength: 0.5,
             normal_filter_radius: 1,
             normal_interpolation: false,
+            svo: false,
             backend: GraphicsBackend::Auto,
             quality: Quality::Auto,
             auto_adapter: 0,
@@ -195,6 +198,7 @@ impl GraphicsSettings {
             self.progressive = if block==1 {1} else {2};
         }
         if let Some(gi) = args.gi { self.gi = gi; }
+        if let Some(svo) = args.svo { self.svo = svo; }
         if let Some(reflections) = args.reflections { self.reflections = reflections; }
         if let Some(shadows) = args.shadows {
             self.shadows = shadows;
@@ -357,6 +361,8 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, env: &MenuEnv)
                     Tab::Display => display_tab(ui, grid, settings, env),
                     Tab::Graphics => {
                         graphics_tab(ui, grid, settings, env);
+                        ui.checkbox(&mut settings.svo, "Разреженное дерево вокселей (SVO)")
+                            .on_hover_text("Экспериментальный обход вокселей. Может ускорить или замедлить рендер в зависимости от сцены.");
                         ui.separator();
                         ui.label("Нормали природных поверхностей");
                         let mut enabled = settings.normal_strength > 0.0;
@@ -838,6 +844,27 @@ mod tests {
         let settings = GraphicsSettings { day_night_cycle: false, ..Default::default() };
         let saved = ron::to_string(&settings).unwrap();
         assert!(!ron::from_str::<GraphicsSettings>(&saved).unwrap().day_night_cycle);
+    }
+
+    #[test]
+    fn svo_requires_explicit_opt_in_and_presets_preserve_the_choice() {
+        assert!(!GraphicsSettings::default().svo);
+        assert!(!ron::from_str::<GraphicsSettings>("(vsync: false)").unwrap().svo);
+        for enabled in [false, true] {
+            let mut settings = GraphicsSettings { svo: enabled, ..Default::default() };
+            let saved = ron::to_string(&settings).unwrap();
+            assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().svo, enabled);
+            for preset in Preset::ALL {
+                settings.choose_preset(preset);
+                assert_eq!(settings.svo, enabled);
+            }
+            settings.choose_auto_quality();
+            assert_eq!(settings.svo, enabled);
+            for preset in Preset::ALL {
+                preset.options().apply(&mut settings);
+                assert_eq!(settings.svo, enabled, "auto calibration also applies these options");
+            }
+        }
     }
 
     #[test]

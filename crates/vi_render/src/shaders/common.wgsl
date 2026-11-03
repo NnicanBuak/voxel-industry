@@ -40,7 +40,7 @@ struct Frame {
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
-// Region octree: nine words per node (eight children, then the LOD table slot of a region node).
+// Two-level grid, or optional region octree: nine words per node (eight children, then LOD slot).
 @group(0) @binding(1) var<storage, read> nodes: array<u32>;
 @group(0) @binding(2) var<storage, read> tables: array<u32>;
 @group(0) @binding(3) var<storage, read> bricks: array<u32>;
@@ -89,8 +89,9 @@ const COARSE_FLAG: u32 = 0x20000000u;
 const PTR_FLAG: u32 = 0x10000000u;
 const NODE_MASK: u32 = 0x0FFFFFFFu;
 const NODE_WORDS: u32 = 9u;
-// Table words of one region slot: 16³ + 8³ + 4³ + 2³ + 1 LOD records of four words.
-const LOD_TABLE_WORDS: u32 = 18724u;
+// Table words of one region slot: 64 chunk words, then 16³ + 8³ + 4³ + 2³ + 1 four-word LODs.
+const LOD_TABLE_WORDS: u32 = 18788u;
+fn svo_enabled() -> bool { return (frame.dims.y & 1024u) != 0u; }
 const MAX_STEPS: i32 = 2400;
 const SHADOW_STEPS: i32 = 600;
 const DEBUG_ACTIVE_CHUNKS: u32 = 1u;
@@ -227,6 +228,18 @@ var<private> svo_cache_min: vec3i = vec3i(-1);
 
 // Descends from the root. A node of height h spans 2^(h+3) voxels; its words cover 2^(h+2).
 fn svo_cell(p: vec3i) -> SvoCell {
+    if (!svo_enabled()) {
+        let c = p >> vec3u(5u);
+        let root = c >> vec3u(3u);
+        let n = i32(frame.dims.w);
+        let page = nodes[u32(root.x + root.y * n + root.z * n * n)];
+        if (page == PROCEDURAL_FLAG) {
+            return SvoCell(PROCEDURAL_FLAG, p & vec3i(-256), 256);
+        }
+        let local = c & vec3i(7);
+        let word = nodes[page + u32(local.x + local.y * 8 + local.z * 64)];
+        return SvoCell(word, p & vec3i(-32), 32);
+    }
     let top = frame.dims.w;
     var node = 0u;
     var h = top;
@@ -270,6 +283,10 @@ struct ChunkCell {
 // Chunk word at voxel `p` of a region pointer `e`: UNIFORM_FLAG | material or a dense brick slot.
 // Equal uniform chunks merge into 16-voxel cells, which a ray crosses in one step.
 fn region_chunk(e: u32, p: vec3i) -> ChunkCell {
+    if (!svo_enabled()) {
+        let b = (p >> vec3u(3u)) & vec3i(3);
+        return ChunkCell(tables[(e & NODE_MASK) * LOD_TABLE_WORDS + u32(b.x + b.y * 4 + b.z * 16)], p & vec3i(-8), 8);
+    }
     let region = (e & NODE_MASK) * NODE_WORDS;
     let s = (p >> vec3u(4u)) & vec3i(1);
     let w = nodes[region + u32(s.x + s.y * 2 + s.z * 4)];
@@ -785,8 +802,9 @@ fn resident_lod(cmin: vec3i, level: i32) -> vec4u {
     var side = 16u;
     for (var l = 1; l < level; l++) { offset += side*side*side*4u; side >>= 1u; }
     let c = vec3u(cmin & vec3i(31)) >> vec3u(u32(level));
-    let slot = nodes[(e & NODE_MASK) * NODE_WORDS + 8u];
-    let i = slot * LOD_TABLE_WORDS + offset + (c.x+c.y*side+c.z*side*side)*4u;
+    var slot = e & NODE_MASK;
+    if (svo_enabled()) { slot = nodes[slot * NODE_WORDS + 8u]; }
+    let i = slot * LOD_TABLE_WORDS + 64u + offset + (c.x+c.y*side+c.z*side*side)*4u;
     return vec4u(tables[i],tables[i+1u],tables[i+2u],tables[i+3u]);
 }
 fn lod_resident_material(cmin: vec3i, level: i32) -> u32 {

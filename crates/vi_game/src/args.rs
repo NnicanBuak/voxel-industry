@@ -111,6 +111,8 @@ pub struct Args {
     pub exact_voxels: bool,
     /// Tracer of the voxel world: the software DDA or hardware ray tracing (`--render-mode rt`).
     pub tracer: Option<vi_render::RenderMode>,
+    /// Explicit sparse-octree opt-in, independent of quality presets.
+    pub svo: Option<bool>,
     /// Blocks per region axis of the RT acceleration structure: 1, 2 or 4.
     pub rt_split: Option<u32>,
     /// Sun shadow quality override.
@@ -124,10 +126,10 @@ pub struct Args {
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|cave|mass-destruction] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--reflections|--no-reflections] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|cave|mass-destruction] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--svo|--no-svo] [--reflections|--no-reflections] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1]";
 
 #[cfg(not(any(debug_assertions, test)))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--reflections|--no-reflections] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--svo|--no-svo] [--reflections|--no-reflections] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -215,6 +217,7 @@ impl Args {
             ray_cost: false,
             exact_voxels: false,
             tracer: None,
+            svo: None,
             rt_split: None,
             shadows: None,
             dust: None,
@@ -305,6 +308,8 @@ impl Args {
                 "--no-vsync" => args.vsync = Some(false),
                 "--gi" => args.gi = Some(true),
                 "--no-gi" => args.gi = Some(false),
+                "--svo" => args.svo = Some(true),
+                "--no-svo" => args.svo = Some(false),
                 "--reflections" => args.reflections = Some(true),
                 "--no-reflections" => args.reflections = Some(false),
                 "--render-mode" => {
@@ -392,6 +397,19 @@ mod tests {
 
     fn parse(args: &[&str]) -> Args {
         Args::parse_from(args.iter().map(|s| s.to_string())).unwrap()
+    }
+
+    #[test]
+    fn svo_cli_override_is_explicit_and_applied_after_quality() {
+        assert_eq!(parse(&[]).svo, None);
+        for (flag, enabled) in [("--svo", true), ("--no-svo", false)] {
+            let args = parse(&[flag, "--quality", "ultra"]);
+            assert_eq!(args.svo, Some(enabled));
+            let mut settings = crate::graphics::GraphicsSettings::default();
+            settings.apply_args(&args);
+            assert_eq!(settings.svo, enabled);
+        }
+        assert_eq!(parse(&["--svo", "--no-svo"]).svo, Some(false));
     }
 
     #[test]

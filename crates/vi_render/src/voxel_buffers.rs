@@ -11,8 +11,8 @@ pub use crate::svo::{COARSE_FLAG, PROCEDURAL_FLAG, UNIFORM_FLAG};
 
 /// Radial bucket width of the explicit-region histogram, voxels.
 const SHELL_VOXELS: f32 = 32.0;
-// 16³ + 8³ + 4³ + 2³ + 1 LOD records of four words per region.
-const TABLE_WORDS: usize = 4681 * 4;
+// 64 chunk words followed by 16³ + 8³ + 4³ + 2³ + 1 four-word LOD records per region.
+const TABLE_WORDS: usize = BRICKS_PER_CHUNK + 4681 * 4;
 const TABLE_STRIDE: u64 = (TABLE_WORDS * 4) as u64;
 const BRICK_STRIDE: u64 = BRICK_VOLUME as u64;
 
@@ -137,9 +137,8 @@ fn masked_brick_entry(brick: &Brick, hidden: &[u16]) -> Result<u32, Box<[Materia
     }
 }
 
-/// Sparse GPU mirror: region octree ([`Svo`]) -> chunk words -> dense voxel bricks, plus a LOD
-/// table per explicit region. Missing cells use the procedural silhouette; cold edits retain
-/// coarse chunk materials.
+/// Sparse GPU mirror: a two-level grid or optional region octree ([`Svo`]), then chunk words
+/// and dense voxel data, plus LOD tables. Missing cells use the procedural silhouette.
 pub struct GpuWorld {
     /// Regions whose GPU representation changed since the last clipmap update.
     pub changed_regions: Vec<usize>,
@@ -148,6 +147,11 @@ pub struct GpuWorld {
     pub edited_chunks: Vec<(usize, u64)>,
     dims: u32,
     svo: Svo,
+    svo_enabled: bool,
+    grid: Vec<u32>,
+    grid_used: usize,
+    free_pages: Vec<usize>,
+    grid_writes: Vec<Range<usize>>,
     chunk_slot: std::collections::HashMap<usize, u32>,
     /// Per LOD table slot: the 64 chunk words of the region (uniform entry or dense brick slot).
     chunk_words: Vec<[u32; BRICKS_PER_CHUNK]>,
@@ -172,9 +176,9 @@ pub struct GpuWorld {
     lod_cache: HashMap<usize, Vec<LodCell>>,
     lod_pending: HashMap<usize, u64>,
     rt_changes: Vec<(usize, Vec<crate::rt::Prim>)>,
-    /// Octree nodes, [`svo::NODE_WORDS`] words each; node 0 is the root.
+    /// Two-level grid pages, or octree nodes with node 0 as the root when SVO is enabled.
     pub node_buf: wgpu::Buffer,
-    /// Per explicit region: the LOD aggregate pyramid.
+    /// Per explicit region: 64 chunk words and the LOD aggregate pyramid.
     pub table_buf: wgpu::Buffer,
     pub brick_buf: wgpu::Buffer,
     /// Per brick slot: coarse occupancy and dominant material for distant rendering.
@@ -326,17 +330,24 @@ pub fn brick_lod(data: &[MaterialId; BRICK_VOLUME]) -> [u32; 4] {
 }
 
 impl GpuWorld {
-    /// Region octree -> chunk words -> dense bricks.
+    /// Defaults to the two-level grid; SVO requires explicit opt-in.
     /// Unresident cells use the shared procedural silhouette, never an air placeholder.
     pub fn new(device: &wgpu::Device, _queue: &wgpu::Queue, world: &World) -> Self {
+        Self::new_with_svo(device, _queue, world, false)
+    }
+
+    fn new_with_svo(device: &wgpu::Device, _queue: &wgpu::Queue, world: &World, svo_enabled: bool) -> Self {
         let dims = world.dims() as u32;
         let limits = device.limits();
         let max_buffer_bytes = (limits.max_storage_buffer_binding_size as u64 & !0xff).min(limits.max_buffer_size);
         let svo = Svo::new(dims);
+        let roots = (dims.div_ceil(8) as usize).pow(3);
+        let grid = if svo_enabled { Vec::new() } else { vec![PROCEDURAL_FLAG; roots + 65_536] };
         let tables = vec![0; 1024 * TABLE_WORDS];
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let mut result = Self {
             lod_cache: HashMap::new(), lod_pending: HashMap::new(),
+            svo_enabled, grid_used: roots, free_pages: Vec::new(), grid_writes: Vec::new(),
             dims, chunk_words: vec![[UNIFORM_FLAG; BRICKS_PER_CHUNK]; 1024], chunk_slot: std::collections::HashMap::new(),
             pending: world.resident_chunks().map(|(i, _)| (i, u64::MAX)).collect(),
             table_writes: Vec::new(), brick_writes: Vec::new(), first_upload: true,
@@ -346,11 +357,11 @@ impl GpuWorld {
             table_alloc: SlotAlloc { next: 0, capacity: 1024, free: Vec::new() },
             brick_alloc: SlotAlloc { next: 0, capacity: 16_384, free: Vec::new() },
             max_buffer_bytes,
-            node_buf: create_init(device, "octree nodes", bytemuck::cast_slice(&svo.nodes), usage),
+            node_buf: create_init(device, "octree nodes", bytemuck::cast_slice(if svo_enabled { &svo.nodes } else { &grid }), usage),
             table_buf: create_init(device, "region tables", bytemuck::cast_slice(&tables), usage),
             brick_buf: create_init(device, "voxel chunks", &vec![0; 16_384 * BRICK_VOLUME], usage),
             brick_lod_buf: create_init(device, "chunk lod", &vec![0; 16_384 * LOD_STRIDE as usize], usage),
-            svo, tables, generation: 0, stats: UploadStats::default(), changed_regions: Vec::new(), edited_chunks: Vec::new(),
+            svo, grid, tables, generation: 0, stats: UploadStats::default(), changed_regions: Vec::new(), edited_chunks: Vec::new(),
         };
         result.refresh_stats();
         result
@@ -358,8 +369,19 @@ impl GpuWorld {
 
     pub fn dims(&self) -> u32 { self.dims }
 
-    /// Height of the octree root in chunks (see [`svo`]); the shader descends from it.
-    pub fn root_height(&self) -> u32 { self.svo.height() }
+    /// Octree root height, or root-grid width for the two-level lookup.
+    pub fn root_height(&self) -> u32 {
+        if self.svo_enabled { self.svo.height() } else { self.dims.div_ceil(8) }
+    }
+
+    pub fn set_svo_enabled(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, enabled: bool) {
+        if enabled == self.svo_enabled { return; }
+        let mut replacement = Self::new_with_svo(device, queue, world, enabled);
+        replacement.hidden = std::mem::take(&mut self.hidden);
+        replacement.generation = self.generation + 1;
+        if self.rt_track { replacement.enable_rt_tracking(world, self.rt_coarse); }
+        *self = replacement;
+    }
 
     /// Starts collecting per-region occupancy for [`crate::rt::RtScene`]. Regions already resident
     /// are queued at once; later updates arrive with the regular [`Self::sync`].
@@ -461,8 +483,10 @@ impl GpuWorld {
 
     fn flush_uploads(&mut self, queue: &wgpu::Queue) {
         let uploaded_before = self.stats.upload_bytes;
-        for range in merged_ranges(self.svo.take_writes()) {
-            let data = bytemuck::cast_slice(&self.svo.nodes[range.clone()]);
+        let ranges = if self.svo_enabled { self.svo.take_writes() } else { std::mem::take(&mut self.grid_writes) };
+        for range in merged_ranges(ranges) {
+            let words = if self.svo_enabled { &self.svo.nodes } else { &self.grid };
+            let data = bytemuck::cast_slice(&words[range.clone()]);
             queue.write_buffer(&self.node_buf, range.start as u64 * 4, data);
             self.stats.writes += 1;
             self.stats.upload_bytes += data.len() as u64;
@@ -515,6 +539,7 @@ impl GpuWorld {
 
     /// Keeps room for one region's nodes, growing the GPU copy before any write can reach past it.
     fn reserve_nodes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.svo_enabled { return; }
         // A region needs 9 nodes and a split path of at most one node per level.
         if !self.svo.reserve(32 + self.svo.height() as usize) { return; }
         let size = self.svo.nodes.len() as u64 * 4;
@@ -522,6 +547,57 @@ impl GpuWorld {
         self.flush_uploads(queue);
         self.node_buf = grow_buffer(device, queue, &self.node_buf, size, "octree nodes");
         self.generation += 1;
+    }
+
+    fn grid_address(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> usize {
+        let n = self.dims as usize;
+        let c = [index % n, index / n % n, index / (n * n)];
+        let r = self.dims.div_ceil(8) as usize;
+        let root = c[0] / 8 + c[1] / 8 * r + c[2] / 8 * r * r;
+        if self.grid[root] == PROCEDURAL_FLAG {
+            let page = self.free_pages.pop().unwrap_or(self.grid_used);
+            let needed = page + 512;
+            if needed > self.grid.len() {
+                let size = (self.grid.len() * 3 / 2).max(needed);
+                assert!(size as u64 * 4 <= self.max_buffer_bytes, "sparse page pool exceeds GPU limit");
+                self.grid.resize(size, PROCEDURAL_FLAG);
+                self.flush_uploads(queue);
+                self.node_buf = grow_buffer(device, queue, &self.node_buf, size as u64 * 4, "sparse grid");
+                self.generation += 1;
+            }
+            self.grid[page..needed].fill(PROCEDURAL_FLAG);
+            self.grid_writes.push(page..needed);
+            self.grid[root] = page as u32;
+            self.grid_writes.push(root..root + 1);
+            self.grid_used = self.grid_used.max(needed);
+        }
+        self.grid[root] as usize + (c[0] & 7) + (c[1] & 7) * 8 + (c[2] & 7) * 64
+    }
+
+    /// Current GPU entry of a region, without allocating a page for it.
+    fn grid_entry(&self, index: usize) -> u32 {
+        let n = self.dims as usize;
+        let c = [index % n, index / n % n, index / (n * n)];
+        let r = self.dims.div_ceil(8) as usize;
+        let page = self.grid[c[0] / 8 + c[1] / 8 * r + c[2] / 8 * r * r];
+        if page == PROCEDURAL_FLAG { return PROCEDURAL_FLAG; }
+        self.grid[page as usize + (c[0] & 7) + (c[1] & 7) * 8 + (c[2] & 7) * 64]
+    }
+
+    fn region_entry(&self, index: usize) -> u32 {
+        if self.svo_enabled { self.svo.get(self.region_coords(index)) } else { self.grid_entry(index) }
+    }
+
+    fn build_region(&mut self, coords: IVec3, words: &[u32; BRICKS_PER_CHUNK], coarse: bool, slot: u32) -> u32 {
+        if self.svo_enabled {
+            return self.svo.build_region(self.svo.region_node(coords), words, coarse, slot);
+        }
+        let base = slot as usize * TABLE_WORDS;
+        if self.tables[base..base + BRICKS_PER_CHUNK] != words[..] {
+            self.tables[base..base + BRICKS_PER_CHUNK].copy_from_slice(words);
+            self.table_writes.push(base..base + BRICKS_PER_CHUNK);
+        }
+        svo::PTR_FLAG | (if coarse { COARSE_FLAG } else { 0 }) | slot
     }
 
     fn table_slot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> Option<u32> {
@@ -548,7 +624,7 @@ impl GpuWorld {
         };
         if self.rt_track && mask != 0 { self.rt_changes.push((index, crate::rt::region_prims(chunk, &hidden))); }
         let coords = self.region_coords(index);
-        let previous = self.svo.get(coords);
+        let previous = self.region_entry(index);
         let entry = match chunk {
             Chunk::Uniform(m) => { self.release_chunk(index); UNIFORM_FLAG | *m as u32 }
             Chunk::Procedural => { self.release_chunk(index); PROCEDURAL_FLAG }
@@ -558,7 +634,7 @@ impl GpuWorld {
                 let Some(slot) = self.table_slot(device, queue, index) else { return };
                 let words = std::array::from_fn(|b| UNIFORM_FLAG | data[b] as u32);
                 self.chunk_words[slot as usize] = words;
-                self.svo.build_region(self.svo.region_node(coords), &words, true, slot)
+                self.build_region(coords, &words, true, slot)
             }
             Chunk::Bricked(bricks) => {
                 // NOTE: a coarse proxy's chunk words are silhouette samples, not bricks.
@@ -587,7 +663,7 @@ impl GpuWorld {
                     };
                 }
                 self.chunk_words[slot as usize] = words;
-                let word = self.svo.build_region(self.svo.region_node(coords), &words, false, slot);
+                let word = self.build_region(coords, &words, false, slot);
                 // Equal uniform chunks collapse the region into a leaf with no dense bricks left.
                 if word & svo::PTR_FLAG == 0 { self.release_chunk(index); }
                 word
@@ -623,7 +699,7 @@ impl GpuWorld {
             let base=slot as usize*TABLE_WORDS;
             for i in changed {
                 let words=pack_lod(cache[i]);
-                let start=base+i*4;
+                let start=base+BRICKS_PER_CHUNK+i*4;
                 if self.tables[start..start+4] != words {
                     self.tables[start..start+4].copy_from_slice(&words);
                     self.table_writes.push(start..start+4);
@@ -640,7 +716,25 @@ impl GpuWorld {
                 if was { self.explicit_shells[shell] -= 1; }
                 if is { self.explicit_shells[shell] += 1; }
             }
-            self.svo.set_region(coords, entry);
+            if self.svo_enabled {
+                self.svo.set_region(coords, entry);
+            } else {
+                let address = self.grid_address(device, queue, index);
+                self.grid[address] = entry;
+                self.grid_writes.push(address..address + 1);
+                if entry == PROCEDURAL_FLAG {
+                    let roots = (self.dims.div_ceil(8) as usize).pow(3);
+                    let page = roots + (address - roots) / 512 * 512;
+                    if self.grid[page..page + 512].iter().all(|&v| v == PROCEDURAL_FLAG) {
+                        let r = self.dims.div_ceil(8) as usize;
+                        let c = coords.as_uvec3();
+                        let root = (c.x / 8) as usize + (c.y / 8) as usize * r + (c.z / 8) as usize * r * r;
+                        self.grid[root] = PROCEDURAL_FLAG;
+                        self.grid_writes.push(root..root + 1);
+                        self.free_pages.push(page);
+                    }
+                }
+            }
         }
     }
 
@@ -795,6 +889,65 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a native GPU; checks live lookup changes with edits and hidden voxels"]
+    fn switching_svo_preserves_voxels_and_hidden_cells() {
+        fn snapshot(mirror: &GpuWorld, world: &World) -> Vec<[u32; 64]> {
+            world.resident_chunks().map(|(i, _)| {
+                let e = mirror.region_entry(i);
+                if e & svo::PTR_FLAG == 0 { return [e; 64]; }
+                if mirror.svo_enabled {
+                    std::array::from_fn(|b| mirror.svo.chunk_word(e & svo::NODE_MASK,
+                        IVec3::new(b as i32 % 4, b as i32 / 4 % 4, b as i32 / 16)))
+                } else {
+                    let base = (e & svo::NODE_MASK) as usize * TABLE_WORDS;
+                    mirror.tables[base..base + 64].try_into().unwrap()
+                }
+            }).collect()
+        }
+        let gpu = pollster::block_on(crate::Gpu::new(crate::Gpu::default_instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(64);
+        let p = world.center().as_ivec3() + IVec3::new(37, 5, -70);
+        let material = world.materials().require("regolith").unwrap();
+        world.set(p, material);
+        let mut mirror = GpuWorld::new(&gpu.device, &gpu.queue, &world);
+        assert!(!mirror.svo_enabled);
+        mirror.set_hidden([p]);
+        mirror.enable_rt_tracking(&world, false);
+        mirror.sync(&gpu.device, &gpu.queue, &mut world);
+        let before = snapshot(&mirror, &world);
+        let generation = mirror.generation;
+        mirror.set_svo_enabled(&gpu.device, &gpu.queue, &world, true);
+        mirror.sync(&gpu.device, &gpu.queue, &mut world);
+        assert!(mirror.generation > generation);
+        assert!(mirror.rt_track && !mirror.rt_coarse);
+        assert_eq!(mirror.hidden, group_hidden(mirror.dims, [p]));
+        // Dense-slot numbers may change during a rebuild. This region is masked uniform air,
+        // so validate its actual word rather than allocator identity across the whole world.
+        let index = world.chunk_index(World::chunk_of(p)).unwrap();
+        let coords = mirror.region_coords(index);
+        let e = mirror.region_entry(index);
+        let b = (p - coords * 32) / 8;
+        let word = if e & svo::PTR_FLAG == 0 { e } else { mirror.svo.chunk_word(e & svo::NODE_MASK, b) };
+        let flat_word = before[world.resident_chunks().position(|(i, _)| i == index).unwrap()][(b.x+b.y*4+b.z*16) as usize];
+        assert_eq!(word, flat_word);
+        world.set(p + IVec3::X, material);
+        mirror.set_hidden([]);
+        mirror.sync(&gpu.device, &gpu.queue, &mut world);
+        let before = snapshot(&mirror, &world);
+        mirror.set_svo_enabled(&gpu.device, &gpu.queue, &world, false);
+        mirror.sync(&gpu.device, &gpu.queue, &mut world);
+        let after = snapshot(&mirror, &world);
+        for (a, b) in before.iter().zip(&after) {
+            for (&a, &b) in a.iter().zip(b) {
+                if a & (UNIFORM_FLAG | PROCEDURAL_FLAG) != 0 { assert_eq!(a, b); }
+            }
+        }
+        assert!(mirror.hidden.is_empty());
+        assert!(!mirror.svo_enabled);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires a native GPU; validates sparse LOD uploads and RT invalidation"]
     fn unchanged_lod_refresh_uploads_nothing_and_does_not_rebuild_rt() {
         let gpu=pollster::block_on(crate::Gpu::new(crate::Gpu::default_instance(),None)).unwrap();
@@ -833,7 +986,7 @@ mod tests {
         let mut world = vi_world::test_util::small_world(96);
         let p = world.center().as_ivec3() + glam::IVec3::Y * 40;
         let i = world.chunk_index(World::chunk_of(p)).unwrap();
-        let mut gpu_world = GpuWorld::new(&gpu.device, &gpu.queue, &world);
+        let mut gpu_world = GpuWorld::new_with_svo(&gpu.device, &gpu.queue, &world, true);
         world.apply_simulation_updates(vec![(i as u32, u64::MAX, Chunk::Coarse(Box::new([AIR; BRICKS_PER_CHUNK])), true)]);
         gpu_world.sync(&gpu.device, &gpu.queue, &mut world);
         world.materialize(i);

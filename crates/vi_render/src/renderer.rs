@@ -1012,6 +1012,8 @@ pub struct VoxelRenderer {
     /// Benchmark mode: trace only resident voxels, without far field, clipmaps or smoothed
     /// shading, so tracers that differ in LOD handling can be compared on the same geometry.
     pub exact_voxels: bool,
+    /// Optional sparse octree traversal; independent of quality presets.
+    pub svo: bool,
     /// Tracer of the voxel world. `Rt` needs a device created with ray query and shows resident
     /// voxels only; until its self-test passes the frame is drawn by the DDA.
     pub render_mode: crate::rt::RenderMode,
@@ -1593,6 +1595,7 @@ impl VoxelRenderer {
             shadows: ShadowMode::Hard,
             ray_cost: false,
             exact_voxels: false,
+            svo: false,
             render_mode: crate::rt::RenderMode::Standard,
             rt_build_budget: 64,
             rt_split: 1,
@@ -2271,6 +2274,7 @@ impl VoxelRenderer {
         world.stream_visible(&visible, self.focus);
         // Before the voxel upload: the grid and the cubes must describe one tick.
         self.sync_flights(queue, world);
+        self.gpu_world.set_svo_enabled(device, queue, world, self.svo);
         self.gpu_world.sync(device, queue, world);
         self.sync_rt(device, queue, world);
         let inside = self.camera_cell_is_solid(world);
@@ -2707,6 +2711,7 @@ impl VoxelRenderer {
             | if self.geometric_normals_debug { 128 } else { 0 }
             | if self.normal_filter_radius >= 2 { 256 } else { 0 }
             | if self.normal_interpolation { 512 } else { 0 }
+            | if self.svo { 1024 } else { 0 }
             | ((self.normal_strength.clamp(0.0, 1.0) * 255.0).round() as u32) << 16
             | (self.ray_cost as u32) << 1
             | if self.wireframe { WIREFRAME_FLAG } else { 0 }
