@@ -158,6 +158,8 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
     rectangle(&mut ring_points,-3.0,3.0,-6.0,-3.0,12.0);
     rectangle(&mut ring_points,-3.0,3.0,3.0,6.0,12.0);
     let ring=mesh(&ring_points,base);
+    // Terrain detail streams in over the first frames; settle it so the images below compare shadows only.
+    draw(&mut renderer,&mut world,&[receiver.clone()]);
     let empty=draw(&mut renderer,&mut world,&[receiver.clone()]);
     let with_ring=draw(&mut renderer,&mut world,&[receiver.clone(),ring.clone()]);
     let hole=base+Vec3::new(-12.0,0.0,0.0);

@@ -218,6 +218,40 @@ impl CubeMap {
         change
     }
 
+    /// Upper bound of the surface slope (height change per unit of arc length) on a sphere of
+    /// `radius`: the largest difference of neighbouring texels over their spacing, summed over the
+    /// two face axes because bilinear filtering cannot exceed it. Sizes safe ray-marching steps.
+    pub fn max_slope(&self, radius: f32) -> f32 {
+        let res = self.res as usize;
+        let step = 2.0 / res as f32;
+        let (along_u, along_v) = (0..6usize)
+            .into_par_iter()
+            .map(|face| {
+                let texels = &self.data[face * res * res..(face + 1) * res * res];
+                let (mut gu, mut gv) = (0.0f32, 0.0f32);
+                for y in 0..res {
+                    let v = (y as f32 + 0.5) * step - 1.0;
+                    for x in 0..res {
+                        let u = (x as f32 + 0.5) * step - 1.0;
+                        // Arc length per face-coordinate step of the normalized cube mapping.
+                        let denominator = 1.0 + u * u + v * v;
+                        let arc_u = step * (1.0 + v * v).sqrt() / denominator * radius;
+                        let arc_v = step * (1.0 + u * u).sqrt() / denominator * radius;
+                        let here = texels[y * res + x];
+                        if x + 1 < res {
+                            gu = gu.max((texels[y * res + x + 1] - here).abs() / arc_u);
+                        }
+                        if y + 1 < res {
+                            gv = gv.max((texels[(y + 1) * res + x] - here).abs() / arc_v);
+                        }
+                    }
+                }
+                (gu, gv)
+            })
+            .reduce(|| (0.0, 0.0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+        along_u + along_v
+    }
+
     pub fn min_max(&self) -> (f32, f32) {
         self.data
             .iter()

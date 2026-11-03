@@ -162,6 +162,12 @@ impl Generator {
         self.height.data()
     }
 
+    /// Largest slope of the height map, measured on its lowest radius so it never underestimates.
+    pub fn terrain_slope_bound(&self) -> f32 {
+        let (min, _) = self.height_range_global();
+        self.height.max_slope(min.max(1.0))
+    }
+
     pub fn surface_material(&self) -> MaterialId {
         self.regolith
     }
