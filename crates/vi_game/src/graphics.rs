@@ -600,11 +600,6 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.add(egui::DragValue::new(&mut settings.impostor_lod.mesh_pixels).range(2.0..=1024.0));
         ui.end_row();
 
-        ui.label("Fog density");
-        ui.add(egui::DragValue::new(&mut settings.fog_density).range(0.0..=1.0).speed(0.001).max_decimals(3).suffix(" / m"))
-            .on_hover_text("Fog density per metre. Zero disables fog. Applies immediately in every rendering mode.");
-        ui.end_row();
-
         ui.label("Fog color");
         ui.color_edit_button_rgb(&mut settings.fog_color)
             .on_hover_text("Scattering color of the fog. Applies immediately and is saved with the graphics settings.");

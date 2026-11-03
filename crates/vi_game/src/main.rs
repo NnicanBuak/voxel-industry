@@ -73,7 +73,6 @@ fn run() -> Result<()> {
     } else {
         GraphicsSettings::default()
     };
-    graphics.apply_args(&args);
     let materials = Arc::new(MaterialRegistry::load(&assets.join("materials.ron"))?);
     let files = worldgen::WorldFiles::new(&user_data);
     // Only interactive play reads and writes saves; captures and scenarios stay reproducible.
@@ -94,6 +93,9 @@ fn run() -> Result<()> {
     if let Some(radius) = radius {
         config.radius_voxels = radius;
     }
+    // Keep atmospheric depth consistent across planet sizes (4096 voxels -> 0.002 / m).
+    graphics.fog_density = 8.192 / config.radius_voxels.max(1) as f32;
+    graphics.apply_args(&args);
 
     if args.opens_before_world() {
         return open_window_first(&args, files, materials, config, graphics, graphics_path, saves);
