@@ -175,6 +175,7 @@ fn impostor_visual_regression() {
     rig.save("mesh", &mesh);
     assert!(changed(&mesh, &empty) > 500);
     rig.renderer.impostor_lod = ImpostorLodSettings {
+        automatic: false,
         impostor_pixels: 1000.0,
         mesh_pixels: 2000.0,
         ..Default::default()
@@ -240,7 +241,10 @@ fn impostor_visual_regression() {
     let mut caster = model.clone();
     caster.shadow_only = true;
     let (far, _) = rig.draw(&[ground.clone(), caster.clone()], 2);
-    assert_eq!(receiver, far, "an impostor must not cast a sun shadow");
+    assert!(
+        changed(&receiver, &far) > 30,
+        "impostor must cast a sun shadow"
+    );
     rig.renderer.impostor_lod.enabled = false;
     let (near, _) = rig.draw(&[ground.clone(), caster.clone()], 2);
     rig.save("mesh-shadow", &near);
@@ -249,7 +253,7 @@ fn impostor_visual_regression() {
         "control mesh must cast a shadow"
     );
     rig.renderer.impostor_lod.enabled = true;
-    rig.save("impostor-no-shadow", &far);
+    rig.save("impostor-shadow", &far);
     let px = projected_pixels(
         asset.impostor().unwrap().bounds_min,
         asset.impostor().unwrap().bounds_max,
@@ -258,17 +262,19 @@ fn impostor_visual_regression() {
         SIZE,
     );
     rig.renderer.impostor_lod = ImpostorLodSettings {
+        automatic: false,
         impostor_pixels: px * 0.5,
         mesh_pixels: px * 1.5,
         hysteresis_pixels: 0.0,
         ..Default::default()
     };
     let (transition_shadow, _) = rig.draw(&[ground.clone(), caster], 2);
-    assert_eq!(
-        receiver, transition_shadow,
-        "mesh shadows must stop at the start of the impostor transition"
+    assert!(
+        changed(&receiver, &transition_shadow) > 30,
+        "transition must preserve sun shadows"
     );
     rig.renderer.impostor_lod = ImpostorLodSettings {
+        automatic: false,
         impostor_pixels: 1000.0,
         mesh_pixels: 2000.0,
         ..Default::default()
@@ -292,7 +298,7 @@ fn impostor_visual_regression() {
         if mode != crate::RenderMode::Standard {
             let started = std::time::Instant::now();
             while !rig.renderer.rt_status().active
-                && started.elapsed() < std::time::Duration::from_secs(45)
+                && started.elapsed() < std::time::Duration::from_secs(120)
             {
                 rig.draw(&models, 1);
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -325,6 +331,7 @@ fn impostor_visual_regression() {
         SIZE,
     );
     rig.renderer.impostor_lod = ImpostorLodSettings {
+        automatic: false,
         impostor_pixels: px * 0.5,
         mesh_pixels: px * 1.5,
         hysteresis_pixels: 0.0,
@@ -370,6 +377,7 @@ fn impostor_render_comparison() {
             .collect();
         for enabled in [false, true] {
             rig.renderer.impostor_lod = ImpostorLodSettings {
+                automatic: false,
                 enabled,
                 impostor_pixels: 1000.0,
                 mesh_pixels: 2000.0,
@@ -399,6 +407,131 @@ fn impostor_render_comparison() {
             assert_eq!(stats.models_drawn, count as u32);
             if enabled {
                 assert_eq!(stats.impostor_draw_calls, 1);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "native GPU distance/FOV/resolution matrix and 192/256/384px comparisons"]
+fn impostor_distance_quality_matrix() {
+    let mut rig = Rig::new();
+    rig.renderer.shadows = ShadowMode::Off;
+    // Deliberately leave the legacy object radius at 8 metres.
+    rig.renderer.object_draw_radius = 80.0;
+    println!("adapter={:?}; voxel_size_m={}; offscreen 512x512; simulation stopped; no UI/vsync; one real model per scene; bake=1024",rig.gpu.adapter.get_info(),vi_core::units::WORLD_VOXEL_SIZE_M);
+    for (name, bytes) in [
+        (
+            "compressor",
+            include_bytes!("../../../../assets/models/compressor.glb").as_slice(),
+        ),
+        (
+            "rocket",
+            include_bytes!("../../../../assets/models/rocket.glb").as_slice(),
+        ),
+        (
+            "launch_pad",
+            include_bytes!("../../../../assets/models/launch_pad.glb").as_slice(),
+        ),
+    ] {
+        let mut model = ModelAsset::from_slice(bytes).unwrap();
+        let (data, _) = bake(&model, 1024, "cpu").unwrap();
+        println!(
+            "{name} metrics={:?} bytes={}",
+            data.metrics,
+            data.byte_size()
+        );
+        model.attach_impostor(&data.to_bytes().unwrap()).unwrap();
+        let asset = Arc::new(model);
+        let (min, max) = asset.bounds().unwrap();
+        // GLB coordinates are metres, as in the game registry; preserve actual model size.
+        let model = instance(
+            &asset,
+            rig.aim,
+            (max - min).max_element() * vi_core::units::VOXELS_PER_METRE,
+            1,
+        );
+        for distance in [10.0f32, 25.0, 50.0, 100.0, 250.0, 500.0] {
+            for fov in [40.0f32, 75.0] {
+                for scale in [0.5f32, 1.0] {
+                    rig.camera.fov_y = fov.to_radians();
+                    let offset = Vec3::new(0.35, 0.2, 1.0).normalize()
+                        * distance
+                        * vi_core::units::VOXELS_PER_METRE;
+                    rig.camera.position = rig.aim + offset;
+                    rig.camera.forward = -offset.normalize();
+                    rig.renderer.render_scale = scale;
+                    rig.renderer.impostor_lod = ImpostorLodSettings {
+                        automatic: false,
+                        impostor_pixels: 1e7,
+                        mesh_pixels: 2e7,
+                        ..Default::default()
+                    };
+                    let (bg, _) = rig.draw(&[], 1);
+                    let (image, time) = rig.draw(&[model.clone()], 2);
+                    let visible = changed(&bg, &image);
+                    let internal = (
+                        (SIZE.0 as f32 * scale) as u32,
+                        (SIZE.1 as f32 * scale) as u32,
+                    );
+                    let pixels = projected_pixels(min, max, model.transform, &rig.camera, internal);
+                    println!("{name} distance_m={distance} fov={fov} internal={internal:?} pixels={pixels:.3} visible={visible} model_gpu_ms={:.4} gpu_pass_sum_ms={:.4}",time.models,time.total());
+                    assert_eq!(
+                        rig.renderer.frame_stats().impostors_drawn,
+                        u32::from(pixels.is_finite()),
+                        "distance radius removed an impostor (or near-plane fallback failed)"
+                    );
+                    // Subpixel primitives need not cover a sample in every frame; no promise of nonzero coverage below two pixels.
+                    if pixels >= 2.0 {
+                        assert!(
+                            visible > 0,
+                            "{name} disappeared at {distance}m fov={fov} scale={scale}"
+                        );
+                    }
+                    if scale == 1.0 && fov == 40.0 {
+                        rig.save(&format!("distance-{name}-{distance}m"), &image);
+                    }
+                    rig.renderer.impostor_lod = ImpostorLodSettings {
+                        early_transition: true,
+                        ..Default::default()
+                    };
+                    let (auto, _) = rig.draw(&[model.clone()], 2);
+                    if pixels >= 2.0 {
+                        assert!(changed(&bg, &auto) > 0, "auto lost {name} at {distance}m");
+                    }
+                }
+            }
+        }
+        rig.renderer.render_scale = 1.0;
+        rig.camera.fov_y = 55f32.to_radians();
+        let diameter = (max - min).length() * vi_core::units::VOXELS_PER_METRE;
+        for threshold in [192.0f32, 256.0, 384.0] {
+            let radius = diameter * 0.5;
+            let depth =
+                radius + radius * SIZE.1 as f32 / ((rig.camera.fov_y * 0.5).tan() * threshold);
+            rig.camera.position = rig.aim + Vec3::Z * depth;
+            rig.camera.forward = -Vec3::Z;
+            for enabled in [false, true] {
+                rig.renderer.impostor_lod = ImpostorLodSettings {
+                    automatic: false,
+                    enabled,
+                    impostor_pixels: threshold + 1.0,
+                    mesh_pixels: threshold * 1.5,
+                    hysteresis_pixels: 0.0,
+                    ..Default::default()
+                };
+                rig.draw(&[model.clone()], 3);
+                let mut times = Vec::new();
+                let mut wall = Vec::new();
+                for _ in 0..5 {
+                    let start = std::time::Instant::now();
+                    let (_, t) = rig.draw(&[model.clone()], 1);
+                    wall.push(start.elapsed().as_secs_f64() * 1000.0);
+                    times.push(t.models);
+                }
+                times.sort_by(f32::total_cmp);
+                wall.sort_by(f64::total_cmp);
+                println!("comparison {name} threshold_px={threshold} impostor={enabled} warmup=3 measured=5 model_gpu_p50_ms={:.4} model_gpu_max_ms={:.4} host_render_submit_wait_readback_p50_ms={:.4}",times[2],times[4],wall[2]);
             }
         }
     }

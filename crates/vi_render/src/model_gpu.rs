@@ -22,7 +22,7 @@ pub(crate) struct MaterialUniform {
     flags: [f32; 4],    // emissive UV, alpha mode, cutoff, double sided
     controls: [f32; 4],
     lighting: [f32; 4],
-    switches: [u32; 4],
+    pub(crate) switches: [u32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -141,6 +141,7 @@ pub(crate) struct ModelRenderer {
     pub(crate) pending: Vec<ModelInstance>,
     pub(crate) impostors: crate::impostor_gpu::ImpostorRenderer,
     lod_weights: HashMap<u64,f32>,
+    card_shadow_key: u64,
 }
 
 impl ModelRenderer {
@@ -246,7 +247,7 @@ impl ModelRenderer {
         };
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("glTF triangle shadow"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/model_shadow.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}",include_str!("shaders/impostor_dither.wgsl"),include_str!("shaders/model_shadow.wgsl")).into()),
         });
         let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glTF triangle shadow"),
@@ -285,8 +286,9 @@ impl ModelRenderer {
             textures: HashMap::new(),
             settings: Default::default(),
             pending: Vec::new(),
-            impostors: crate::impostor_gpu::ImpostorRenderer::new(device, scene_layout),
+            impostors: crate::impostor_gpu::ImpostorRenderer::new(device, scene_layout, shadow_layout),
             lod_weights: HashMap::new(),
+            card_shadow_key: 0,
         }
     }
 
@@ -298,12 +300,22 @@ impl ModelRenderer {
             if let (crate::ModelLodPolicy::Auto {id}, Some(asset))=(instance.lod,instance.asset.impostor()) {
                 if !wire && self.settings.maps == [true;5] && self.settings.normal_scale == 1.0 && instance.animation.is_none() && instance.transform.determinant().abs()>1e-12 {
                     let px=crate::impostor::projected_pixels(asset.bounds_min,asset.bounds_max,instance.transform,camera,size);
-                    weight=settings.weight(px,self.lod_weights.get(&id).copied()); weights.insert(id,weight);
+                    let quality_px=crate::impostor::quality_pixels(px,asset.bounds_min,asset.bounds_max,instance.transform);
+                    weight=asset.lod_weight(settings,quality_px,self.lod_weights.get(&id).copied()); weights.insert(id,weight);
                 }
             }
-            if weight>0.0 && !instance.shadow_only {cards.push((instance.clone(),weight));}
+            if weight>0.0 {cards.push((instance.clone(),weight));}
             if weight<1.0 {meshes.push(instance);}
         }
+        if self.lod_weights != weights { self.shadow_revision = self.shadow_revision.wrapping_add(1); }
+        let mut shadow_key = std::collections::hash_map::DefaultHasher::new();
+        for (card, weight) in &cards {
+            (Arc::as_ptr(&card.asset) as usize).hash(&mut shadow_key);
+            for v in card.transform.to_cols_array() { v.to_bits().hash(&mut shadow_key); }
+            weight.to_bits().hash(&mut shadow_key);
+        }
+        let key = shadow_key.finish();
+        if self.card_shadow_key != key { self.card_shadow_key = key; self.shadow_revision = self.shadow_revision.wrapping_add(1); }
         self.lod_weights=weights;
         self.impostors.prepare(device,queue,&cards,camera,size,radius,settings,self.settings)?;
         self.set_instances(device,queue,&meshes)
@@ -827,9 +839,7 @@ impl ModelRenderer {
         let mut bound = Bound::default();
         let mut count = 0;
         for instance in &self.instances {
-            // Stop casting as soon as a static object enters the impostor transition.
-            if instance.draws.first().is_some_and(|d| d.lod[0] > 0.0) { continue; }
-            if !crate::renderer::within_object_radius(instance.center - camera, instance.radius, draw_radius) {
+            if instance.asset.impostor().is_none() && !crate::renderer::within_object_radius(instance.center - camera, instance.radius, draw_radius) {
                 continue;
             }
             for draw in &instance.draws {
@@ -840,7 +850,7 @@ impl ModelRenderer {
                 count += 1;
             }
         }
-        count
+        count + self.impostors.draw_shadows(pass)
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool) -> ModelDrawStats {
@@ -849,7 +859,7 @@ impl ModelRenderer {
         if !wire { let (instances, calls) = self.impostors.draw(pass); stats.drawn += instances; stats.draw_calls += calls; }
         let mut bound = Bound::default();
         for i in self.instances.iter().filter(|i| !i.shadow_only) {
-            if !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
+            if i.asset.impostor().is_none() && !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
                 stats.culled += 1;
                 continue;
             }

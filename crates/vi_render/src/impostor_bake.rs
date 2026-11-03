@@ -244,7 +244,7 @@ fn sample(scene: &Scene, m: &BakeMaterial, map: usize, uv: [Vec2; 2]) -> Vec4 {
 fn raster_cpu(
     scene: &Scene,
     center: Vec3,
-    views: &[ImpostorView; 6],
+    views: &[ImpostorView],
     size: u32,
 ) -> Vec<ImpostorTexel> {
     let mut pixels = vec![ImpostorTexel::default(); (size * size) as usize];
@@ -370,7 +370,7 @@ fn raster_cpu(
     }
     pixels
 }
-/// Padding and mip filtering never read across view cells. Stop before cells lose their gutters.
+/// Independent view layers allow a complete mip chain without cross-view bleeding.
 fn finish(
     asset: &ModelAsset,
     size: u32,
@@ -378,126 +378,325 @@ fn finish(
     pixels: Vec<ImpostorTexel>,
 ) -> Result<ImpostorAsset> {
     let (min, max) = asset.bounds().context("empty scene")?;
+    let scene = prepare(asset)?;
+    let metrics = measure_lod(&scene, min, max, &views, size, &pixels);
+    let layer_size = size / 2;
+    let mut layers = vec![ImpostorTexel::default(); (layer_size * layer_size * 6) as usize];
+    for (i, v) in views.iter().enumerate() {
+        let [rx, ry, rw, rh] = v.rect;
+        for y in 0..layer_size {
+            for x in 0..layer_size {
+                let sx = rx + ((x as f32 + 0.5) * rw as f32 / layer_size as f32) as u32;
+                let sy = ry + ((y as f32 + 0.5) * rh as f32 / layer_size as f32) as u32;
+                layers[i * (layer_size * layer_size) as usize + (y * layer_size + x) as usize] =
+                    pixels[(sy.min(ry + rh - 1) * size + sx.min(rx + rw - 1)) as usize];
+            }
+        }
+    }
+    let coverage: [f32; 6] = std::array::from_fn(|i| {
+        let n = (layer_size * layer_size) as usize;
+        layers[i * n..(i + 1) * n]
+            .iter()
+            .filter(|p| p.base[3] >= 0.25)
+            .count() as f32
+            / n as f32
+    });
     let mut result = ImpostorAsset {
         version: FORMAT_VERSION,
         source_hash: asset.content_hash(),
         bounds_min: min,
         bounds_max: max,
-        views,
-        mips: Vec::new(),
+        views: views.map(|mut v| {
+            v.rect = [0, 0, layer_size, layer_size];
+            v
+        }),
+        metrics,
+        policy: None,
+        mips: vec![ImpostorMip {
+            size: layer_size,
+            texels: layers,
+        }],
     };
-    let mut size = size;
-    let mut pixels = pixels;
-    loop {
-        // Dilate material/depth into a two-pixel gutter but preserve coverage.
-        for _ in 0..2 {
-            let old = pixels.clone();
-            for v in views {
-                let base_size = if result.mips.is_empty() {
-                    size
-                } else {
-                    result.mips[0].size
-                };
-                let shift = base_size.ilog2() - size.ilog2();
-                let [x, y, w, h] = v.rect.map(|n| n >> shift);
-                let cellx = (v.rect[0] / (base_size / 3)) * (size / 3);
-                let celly = (v.rect[1] / (base_size / 2)) * (size / 2);
-                for py in
-                    y.saturating_sub(2).max(celly)..(y + h + 2).min(celly + size / 2).min(size)
-                {
-                    for px in
-                        x.saturating_sub(2).max(cellx)..(x + w + 2).min(cellx + size / 3).min(size)
-                    {
-                        let i = (py * size + px) as usize;
-                        if old[i].base[3] > 0.0 {
+    let mut n = layer_size;
+    while n > 1 {
+        let next = n / 2;
+        let old = &result.mips.last().unwrap().texels;
+        let mut texels = Vec::with_capacity((next * next * 6) as usize);
+        for view in 0..6 {
+            let start = texels.len();
+            for y in 0..next {
+                for x in 0..next {
+                    let block: [ImpostorTexel; 4] = std::array::from_fn(|k| {
+                        old[(view * n * n + (y * 2 + k as u32 / 2) * n + x * 2 + k as u32 % 2)
+                            as usize]
+                    });
+                    let mut out = ImpostorTexel::default();
+                    let mut total = 0.0;
+                    let mut front = f32::NEG_INFINITY;
+                    for p in block {
+                        let alpha = p.base[3];
+                        if alpha <= 0.0 {
                             continue;
                         }
-                        let mut found = None;
-                        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                            let nx = px as i32 + dx;
-                            let ny = py as i32 + dy;
-                            if nx >= cellx as i32
-                                && nx < (cellx + size / 3) as i32
-                                && ny >= celly as i32
-                                && ny < (celly + size / 2) as i32
-                            {
-                                let p = old[(ny as u32 * size + nx as u32) as usize];
-                                if p.base[3] > 0.0 {
-                                    found = Some(p);
-                                    break;
-                                }
-                            }
+                        for k in 0..3 {
+                            out.base[k] += p.base[k] * alpha;
                         }
-                        if let Some(mut p) = found {
-                            p.base[3] = 0.0;
-                            pixels[i] = p;
+                        for k in 0..4 {
+                            out.material[k] += p.material[k] * alpha;
+                            out.emission[k] += p.emission[k] * alpha;
                         }
+                        // Foreground depth and its normal travel together; never average separate surfaces.
+                        if p.normal_depth[3] > front {
+                            front = p.normal_depth[3];
+                            out.normal_depth = p.normal_depth;
+                        }
+                        total += alpha;
                     }
+                    if total > 0.0 {
+                        for k in 0..3 {
+                            out.base[k] /= total;
+                        }
+                        for k in 0..4 {
+                            out.material[k] /= total;
+                            out.emission[k] /= total;
+                        }
+                        out.base[3] = total * 0.25;
+                    }
+                    texels.push(out);
                 }
             }
+            preserve_coverage(&mut texels[start..], coverage[view as usize]);
         }
-        result.mips.push(ImpostorMip {
-            size,
-            texels: pixels,
-        });
-        if size <= 64 {
-            break;
-        }
-        let old = &result.mips.last().unwrap().texels;
-        let next = size / 2;
-        pixels = vec![ImpostorTexel::default(); (next * next) as usize];
-        let base = result.mips[0].size;
-        let shift = base.ilog2() - size.ilog2();
-        for view in views {
-            let [rx, ry, rw, rh] = view.rect;
-            let sx = rx >> shift;
-            let sy = ry >> shift;
-            let ex = ((rx + rw) >> shift).max(sx + 1).min(size);
-            let ey = ((ry + rh) >> shift).max(sy + 1).min(size);
-            let nx = rx >> (shift + 1);
-            let ny = ry >> (shift + 1);
-            let ne = ((rx + rw) >> (shift + 1)).max(nx + 1).min(next);
-            let nb = ((ry + rh) >> (shift + 1)).max(ny + 1).min(next);
-            for y in ny..nb {
-                for x in nx..ne {
-                    let mut sum = ImpostorTexel::default();
-                    let mut coverage = 0.0;
-                    let mut count = 0.0;
-                    for dy in 0..2 {
-                        for dx in 0..2 {
-                            let px = (x * 2 + dx).clamp(sx, ex - 1);
-                            let py = (y * 2 + dy).clamp(sy, ey - 1);
-                            let p = old[(py * size + px) as usize];
-                            coverage += p.base[3];
-                            if p.base[3] > 0.0 {
-                                let a: &mut [f32] =
-                                    bytemuck::cast_slice_mut(std::slice::from_mut(&mut sum));
-                                let b: &[f32] = bytemuck::cast_slice(std::slice::from_ref(&p));
-                                for (a, b) in a.iter_mut().zip(b) {
-                                    *a += b;
-                                }
-                                count += 1.0;
-                            }
-                        }
-                    }
-                    if count > 0.0 {
-                        for v in bytemuck::cast_slice_mut::<ImpostorTexel, f32>(
-                            std::slice::from_mut(&mut sum),
-                        ) {
-                            *v /= count;
-                        }
-                        let n = Vec4::from(sum.normal_depth);
-                        sum.normal_depth =
-                            n.truncate().normalize_or(Vec3::Y).extend(n.w).to_array();
-                        sum.base[3] = coverage * 0.25;
-                    }
-                    pixels[(y * next + x) as usize] = sum;
-                }
-            }
-        }
-        size = next;
+        result.mips.push(ImpostorMip { size: next, texels });
+        n = next;
     }
     Ok(result)
+}
+fn preserve_coverage(pixels: &mut [ImpostorTexel], target: f32) {
+    if target == 0.0 {
+        return;
+    }
+    let desired = (target * pixels.len() as f32).round().max(1.0) as usize;
+    let mut alphas: Vec<_> = pixels
+        .iter()
+        .filter_map(|p| (p.base[3] > 0.0).then_some(p.base[3]))
+        .collect();
+    alphas.sort_unstable_by(|a, b| b.total_cmp(a));
+    if alphas.is_empty() {
+        return;
+    }
+    let cutoff = alphas[desired.min(alphas.len()) - 1];
+    let scale = 0.2501 / cutoff.max(1e-20);
+    for p in pixels {
+        p.base[3] = (p.base[3] * scale).min(1.0);
+    }
+}
+
+fn measure_lod(
+    scene: &Scene,
+    min: Vec3,
+    max: Vec3,
+    views: &[ImpostorView; 6],
+    size: u32,
+    pixels: &[ImpostorTexel],
+) -> ImpostorLodMetrics {
+    let (density, fraction) = texture_density(scene);
+    ImpostorLodMetrics {
+        texels_per_unit: density,
+        textured_area_fraction: fraction,
+        reconstruction_error: std::array::from_fn(|q| {
+            validation_error(scene, min, max, views, size, pixels, q)
+        }),
+        view_resolution: views
+            .iter()
+            .map(|v| v.rect[2].min(v.rect[3]) as f32)
+            .fold(f32::INFINITY, f32::min),
+    }
+}
+fn texture_density(scene: &Scene) -> (f32, f32) {
+    let (mut area, mut textured, mut density) = (0.0, 0.0, 0.0);
+    for tri in scene.vertices.chunks_exact(3) {
+        let p: [Vec3; 3] = std::array::from_fn(|i| tri[i].position.into());
+        let a = (p[1] - p[0]).cross(p[2] - p[0]).length() * 0.5;
+        if a <= 1e-12 {
+            continue;
+        }
+        area += a;
+        let m = &scene.materials[tri[0].material as usize];
+        let mut d = 0.0f32;
+        for (map, texture) in m.textures.iter().enumerate() {
+            if m.wraps[map][3] == 0 {
+                continue;
+            }
+            let uv: [Vec2; 3] = std::array::from_fn(|i| {
+                if texture[3] == 0 {
+                    tri[i].uv0.into()
+                } else {
+                    tri[i].uv1.into()
+                }
+            });
+            let uv_area = (uv[1] - uv[0]).perp_dot(uv[2] - uv[0]).abs() * 0.5;
+            d = d.max((uv_area * texture[1] as f32 * texture[2] as f32 / a).sqrt());
+        }
+        if d > 0.0 {
+            textured += a;
+            density += d * a;
+        }
+    }
+    (
+        density / area.max(1e-12),
+        (textured / area.max(1e-12)).clamp(0.0, 1.0),
+    )
+}
+/// CPU counterpart of the surface reconstruction at each quality, used only at bake time.
+fn proxy_depth(
+    ro: Vec3,
+    rd: Vec3,
+    min: Vec3,
+    max: Vec3,
+    views: &[ImpostorView; 6],
+    size: u32,
+    pixels: &[ImpostorTexel],
+    quality: usize,
+) -> Option<f32> {
+    let safe = Vec3::new(
+        if rd.x.abs() < 1e-9 { 1e-9 } else { rd.x },
+        if rd.y.abs() < 1e-9 { 1e-9 } else { rd.y },
+        if rd.z.abs() < 1e-9 { 1e-9 } else { rd.z },
+    );
+    let a = (min - ro) / safe;
+    let b = (max - ro) / safe;
+    let lo = a.min(b).max_element().max(0.0);
+    let hi = a.max(b).min_element();
+    if hi < lo {
+        return None;
+    }
+    let mut axes = [0usize, 1, 2];
+    axes.sort_by(|a, b| rd[*b].abs().total_cmp(&rd[*a].abs()));
+    let mut best: Option<f32> = None;
+    let tolerance = (max - min).length() / size as f32 * 3.0;
+    let steps = [2, 6, 12][quality];
+    for axis in axes.into_iter().take(quality + 1) {
+        let v = &views[axis * 2 + usize::from(rd[axis] > 0.0)];
+        let denom = rd.dot(v.direction);
+        if denom.abs() < 1e-5 {
+            continue;
+        }
+        let mut t = lo;
+        for _ in 0..steps {
+            let p = ro + rd * t;
+            let d = p - (min + max) * 0.5;
+            let uv = Vec2::new(
+                d.dot(v.right) / v.half_extent[0],
+                -d.dot(v.up) / v.half_extent[1],
+            ) * 0.5
+                + Vec2::splat(0.5);
+            if uv.min_element() < 0.0 || uv.max_element() > 1.0 {
+                break;
+            }
+            let [x, y, w, h] = v.rect;
+            let sx = x + (uv.x * w as f32).floor().min((w - 1) as f32) as u32;
+            let sy = y + (uv.y * h as f32).floor().min((h - 1) as f32) as u32;
+            let s = pixels[(sy * size + sx) as usize];
+            if s.base[3] < 0.25 {
+                t += ((hi - lo) / steps as f32).max(tolerance);
+                if t > hi {
+                    break;
+                }
+                continue;
+            }
+            let delta = (s.normal_depth[3] - d.dot(v.direction)) / denom;
+            if delta.abs() * denom.abs() <= tolerance {
+                best = Some(best.map_or(t, |b| b.min(t)));
+                break;
+            }
+            t = (t + delta).clamp(lo, hi);
+        }
+    }
+    best
+}
+fn validation_error(
+    scene: &Scene,
+    min: Vec3,
+    max: Vec3,
+    views: &[ImpostorView; 6],
+    size: u32,
+    pixels: &[ImpostorTexel],
+    quality: usize,
+) -> f32 {
+    const N: u32 = 48;
+    let center = (min + max) * 0.5;
+    let half = (max - min) * 0.5;
+    let diameter = (max - min).length();
+    let mut error = 0.0f32;
+    for i in 0..8 {
+        let direction = Vec3::new(
+            if i & 1 == 0 { 1.0 } else { -1.0 },
+            if i & 2 == 0 { 0.7 } else { -0.7 },
+            if i & 4 == 0 { 1.0 } else { -1.0 },
+        )
+        .normalize();
+        let right = Vec3::Y.cross(direction).normalize();
+        let up = direction.cross(right);
+        let extent = Vec2::new(half.dot(right.abs()), half.dot(up.abs())).max(Vec2::splat(1e-5));
+        let view = ImpostorView {
+            direction,
+            right,
+            up,
+            half_extent: extent.to_array(),
+            rect: [0, 0, N, N],
+        };
+        let truth = raster_cpu(scene, center, &[view], N);
+        let mut reference = Vec::new();
+        let mut proxy = Vec::new();
+        for y in 0..N {
+            for x in 0..N {
+                let q = (Vec2::new(x as f32 + 0.5, y as f32 + 0.5) / N as f32 * 2.0 - Vec2::ONE)
+                    * extent;
+                let ro = center + right * q.x - up * q.y + direction * diameter;
+                let hit = proxy_depth(ro, -direction, min, max, views, size, pixels, quality);
+                let t = &truth[(y * N + x) as usize];
+                reference.push(t.base[3] >= 0.25);
+                proxy.push(hit.is_some());
+                if let Some(distance) = hit.filter(|_| t.base[3] >= 0.25) {
+                    error = error.max((diameter - distance - t.normal_depth[3]).abs());
+                }
+            }
+        }
+        // Manhattan distance to the other silhouette conservatively bounds the sampled gap.
+        for (a, b) in [(&reference, &proxy), (&proxy, &reference)] {
+            let mut dist: Vec<u32> = b.iter().map(|v| if *v { 0 } else { N * 2 }).collect();
+            for y in 0..N {
+                for x in 0..N {
+                    let j = (y * N + x) as usize;
+                    if x > 0 {
+                        dist[j] = dist[j].min(dist[j - 1] + 1);
+                    }
+                    if y > 0 {
+                        dist[j] = dist[j].min(dist[j - N as usize] + 1);
+                    }
+                }
+            }
+            for y in (0..N).rev() {
+                for x in (0..N).rev() {
+                    let j = (y * N + x) as usize;
+                    if x + 1 < N {
+                        dist[j] = dist[j].min(dist[j + 1] + 1);
+                    }
+                    if y + 1 < N {
+                        dist[j] = dist[j].min(dist[j + N as usize] + 1);
+                    }
+                }
+            }
+            for (j, covered) in a.iter().enumerate() {
+                if *covered {
+                    error = error.max(dist[j] as f32 * extent.max_element() * 2.0 / N as f32);
+                }
+            }
+        }
+        error = error.max(extent.max_element() * 2.0 / N as f32);
+    }
+    error + diameter * 2.0 / N as f32
 }
 
 pub fn bake(asset: &ModelAsset, size: u32, backend: &str) -> Result<(ImpostorAsset, String)> {
@@ -544,6 +743,8 @@ pub struct BakeEntry {
     #[serde(default)]
     pub roots: Vec<String>,
     pub resolution: u32,
+    #[serde(default)]
+    pub policy: Option<ImpostorLodPolicy>,
 }
 pub fn bake_manifest(
     entries: &[BakeEntry],
@@ -571,6 +772,7 @@ pub fn bake_manifest(
         let mut h = Sha256::new();
         h.update(model.content_hash());
         h.update(e.resolution.to_le_bytes());
+        h.update(bincode::serialize(&e.policy)?);
         h.update(backend.as_bytes());
         h.update(include_bytes!("impostor_bake.rs"));
         h.update(include_bytes!("impostor_bake/gpu.rs"));
@@ -579,8 +781,9 @@ pub fn bake_manifest(
         let hash = format!("{:x}", h.finalize());
         let target = out.join(format!("{}-{hash}.impostor", e.name));
         if !target.exists() {
-            let (baked, used) = bake(&model, e.resolution, backend)
+            let (mut baked, used) = bake(&model, e.resolution, backend)
                 .with_context(|| format!("baking {}", path.display()))?;
+            baked.policy = e.policy.map(ImpostorLodPolicy::validated);
             let temporary = target.with_extension("tmp");
             std::fs::write(&temporary, baked.to_bytes()?)?;
             std::fs::rename(&temporary, &target)?;
@@ -605,11 +808,12 @@ mod tests {
             .unwrap();
         let (a, backend) = bake(&model, 256, "cpu").unwrap();
         assert_eq!(backend, "cpu");
-        for v in &a.views {
+        for (i, v) in a.views.iter().enumerate() {
             let [x, y, w, h] = v.rect;
-            assert!((y..y + h)
-                .any(|py| (x..x + w)
-                    .any(|px| a.mips[0].texels[(py * 256 + px) as usize].base[3] > 0.0)));
+            assert!((y..y + h).any(|py| (x..x + w)
+                .any(
+                    |px| a.mips[0].texels[i * 128 * 128 + (py * 128 + px) as usize].base[3] > 0.0
+                )));
         }
         let data = a.to_bytes().unwrap();
         let mut model = model;
@@ -650,26 +854,22 @@ mod tests {
         }
         let atlas = finish(&model, 1024, views, pixels).unwrap();
         for mip in &atlas.mips {
-            let shift = 1024u32.ilog2() - mip.size.ilog2();
-            for (i, v) in views.iter().enumerate() {
-                let [x, y, w, h] = v.rect;
-                let nx = x >> shift;
-                let ny = y >> shift;
-                for py in ny..((y + h) >> shift).max(ny + 1) {
-                    for px in nx..((x + w) >> shift).max(nx + 1) {
-                        let p = mip.texels[(py * mip.size + px) as usize];
-                        if p.base[3] > 0.0 {
-                            assert!(
-                                (p.base[0] - i as f32 / 8.0).abs() < 1e-6,
-                                "mip {} mixed view {i}",
-                                mip.size
-                            );
-                        }
+            let n = (mip.size * mip.size) as usize;
+            for i in 0..6 {
+                for p in &mip.texels[i * n..(i + 1) * n] {
+                    if p.base[3] > 0.0 {
+                        assert!(
+                            (p.base[0] - i as f32 / 8.0).abs() < 1e-6,
+                            "mip {} mixed view {i}",
+                            mip.size
+                        );
                     }
                 }
             }
         }
+        assert_eq!(atlas.mips.last().unwrap().size, 1);
     }
+
     #[test]
     fn alpha_mask_keeps_holes_in_every_mip() {
         let asset = ModelAsset::colored_triangles(
@@ -696,6 +896,89 @@ mod tests {
             .any(|p| p.base[3] > 0.0));
     }
     #[test]
+    fn texel_density_weights_geometry_and_small_high_resolution_decals() {
+        let model = ModelAsset::colored_triangles(
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &[[1.0; 4]; 3],
+            false,
+        )
+        .unwrap();
+        let mut scene = prepare(&model).unwrap();
+        for (v, uv) in scene
+            .vertices
+            .iter_mut()
+            .zip([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+        {
+            v.uv0 = uv;
+        }
+        scene.materials[0].textures[0] = [0, 64, 64, 0];
+        scene.materials[0].wraps[0][3] = 1;
+        assert!((texture_density(&scene).0 - 64.0).abs() < 1e-4);
+        let mut decal = scene.materials[0];
+        decal.textures[0] = [0, 4096, 4096, 0];
+        scene.materials.push(decal);
+        let tiny: Vec<_> = scene
+            .vertices
+            .iter()
+            .map(|v| {
+                let mut v = *v;
+                v.position = Vec3::from(v.position)
+                    .mul_add(Vec3::splat(0.001), Vec3::ZERO)
+                    .to_array();
+                v.material = 1;
+                v
+            })
+            .collect();
+        scene.vertices.extend(tiny);
+        let (d, f) = texture_density(&scene);
+        assert!(
+            d > 64.0 && d < 70.0,
+            "tiny decal dominated model density: {d}"
+        );
+        assert_eq!(f, 1.0);
+    }
+    #[test]
+    fn thin_coverage_and_foreground_depth_survive_to_one_pixel() {
+        let asset = ModelAsset::colored_triangles(
+            &[[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]],
+            &[[1.0; 4]; 3],
+            false,
+        )
+        .unwrap();
+        let (min, max) = asset.bounds().unwrap();
+        let views = views(min, max, 256);
+        let mut pixels = vec![ImpostorTexel::default(); 256 * 256];
+        for view in views {
+            let [x, y, w, h] = view.rect;
+            for py in y..y + h {
+                let px = x + w / 2;
+                pixels[(py * 256 + px) as usize] = ImpostorTexel {
+                    base: [0.8, 0.2, 0.1, 1.0],
+                    normal_depth: [0.0, 0.0, 1.0, 7.0],
+                    ..Default::default()
+                };
+            }
+        }
+        let asset = finish(&asset, 256, views, pixels).unwrap();
+        for mip in &asset.mips {
+            let n = (mip.size * mip.size) as usize;
+            for view in 0..6 {
+                assert!(
+                    mip.texels[view * n..(view + 1) * n]
+                        .iter()
+                        .any(|p| p.base[3] >= 0.25),
+                    "thin view {view} vanished in mip {}",
+                    mip.size
+                );
+                for p in &mip.texels[view * n..(view + 1) * n] {
+                    if p.base[3] > 0.0 {
+                        assert_eq!(p.normal_depth[3], 7.0);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn sampler_wrap_and_linear_color_are_consistent() {
         assert_eq!(wrap(-1, 4, 0), 3);
         assert_eq!(wrap(-1, 4, 1), 0);
@@ -712,7 +995,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(backend, "cpu");
-        assert_eq!(asset.mips[0].size, 256);
+        assert_eq!(asset.mips[0].size, 128);
         assert!(bake_using(&model, 256, "gpu", |_, _, _, _| anyhow::bail!("no adapter")).is_err());
         let (_, backend) = bake_using(&model, 256, "cpu", |_, _, _, _| {
             panic!("CPU mode requested a GPU")
@@ -739,11 +1022,12 @@ mod tests {
             include_bytes!("../../../assets/models/compressor.glb"),
         )
         .unwrap();
-        let entries = [BakeEntry {
+        let mut entries = [BakeEntry {
             name: "model".into(),
             path: "model.glb".into(),
             roots: Vec::new(),
             resolution: 256,
+            policy: None,
         }];
         let first = bake_manifest(&entries, &root, &out, "cpu").unwrap();
         assert_eq!(first, bake_manifest(&entries, &root, &out, "cpu").unwrap());
@@ -752,6 +1036,18 @@ mod tests {
         let changed = bake_manifest(&entries, &root, &out, "cpu").unwrap();
         assert_ne!(first, changed);
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+        let override_policy = ImpostorLodPolicy {
+            bias: 2.0,
+            ..Default::default()
+        };
+        entries[0].policy = Some(override_policy);
+        let overridden = bake_manifest(&entries, &root, &out, "cpu").unwrap();
+        assert_ne!(changed, overridden);
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3);
+        assert!(std::fs::read_dir(&out).unwrap().any(|entry| {
+            let data = std::fs::read(entry.unwrap().path()).unwrap();
+            ImpostorAsset::from_bytes(&data).unwrap().policy == Some(override_policy)
+        }));
         assert!(root
             .canonicalize()
             .unwrap()

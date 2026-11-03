@@ -15,11 +15,13 @@ struct CardFragment {@location(0) color:vec4f,@builtin(frag_depth) depth:f32};
     let instance=card_instances[v.instance];if instance.lod.w>0.5 {discard;}
     if impostor_dither(v.position.xy,instance.lod.y)>=instance.lod.x {discard;}
     let world_rd=normalize(v.world-frame.cam_pos.xyz);let ro=(instance.inverse*vec4f(frame.cam_pos.xyz,1.0)).xyz;let rd=(instance.inverse*vec4f(world_rd,0.0)).xyz;
-    let surface=trace_impostor(ro,rd,i32(instance.lod.z));if !surface.valid {discard;}
+    let surface=trace_impostor(ro,rd,instance.lod.z);if !surface.valid {discard;}
     let local=ro+rd*surface.t;let world=(instance.model*vec4f(local,1.0)).xyz;
     let clip=frame.view_proj*vec4f(world-frame.cam_pos.xyz,1.0);if clip.w<=0.0||clip.z/clip.w>1.0||clip.z/clip.w<0.0 {discard;}
     let normal=normalize((instance.normal*vec4f(normalize(surface.normal_depth.xyz),0.0)).xyz);
     var settings=impostor.settings;settings.emission.w=surface.material.w;
     let metallic=select(surface.material.y,settings.controls.x,settings.controls.x>=0.0);let roughness=select(surface.material.x,settings.controls.y,settings.controls.y>=0.0);
-    var o:CardFragment;o.depth=clip.z/clip.w;o.color=shade_model_surface(surface.base,1.0,normal,normal,metallic,roughness,surface.material.z,surface.emission.rgb*settings.controls.w,world,settings);return o;
+    var o:CardFragment;o.depth=clip.z/clip.w;o.color=shade_model_surface(surface.base,1.0,normal,normal,metallic,roughness,surface.material.z,surface.emission.rgb*settings.controls.w,world,settings);
+    if impostor.settings.switches.w!=0u {let hue=instance.lod.z/ max(impostor.maximum.w-1.0,1.0);o.color=vec4f(hue,1.0-hue,0.25+0.5*fract(instance.lod.z),1.0);}
+    return o;
 }

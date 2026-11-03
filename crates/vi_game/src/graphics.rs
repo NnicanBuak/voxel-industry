@@ -403,10 +403,23 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vs
                             for g in [vi_render::ImpostorGeometry::SinglePlane,vi_render::ImpostorGeometry::TriPlanar] {ui.selectable_value(&mut settings.impostor_lod.geometry,g,format!("{g:?}"));}
                         });
                         ui.end_row();
-                        ui.label("Impostor pixels");
+                        ui.label("Automatic impostor LOD");
+                        ui.checkbox(&mut settings.impostor_lod.automatic, "Use baked quality metrics");
+                        ui.end_row();
+                        ui.label("Early impostor transition (experimental)");
+                        ui.checkbox(&mut settings.impostor_lod.early_transition, "Enable")
+                            .on_hover_text("RT reflections are not implemented. Early transitions need per-asset GPU cost validation.");
+                        ui.end_row();
+                        ui.label("Impostor mip visualization");
+                        ui.checkbox(&mut settings.impostor_lod.debug_mip, "Enable");
+                        ui.end_row();
+                        ui.label("Forced impostor mip (-1 = auto)");
+                        ui.add(egui::DragValue::new(&mut settings.impostor_lod.forced_mip).range(-1.0..=11.0));
+                        ui.end_row();
+                        ui.label("Manual impostor pixels");
                         ui.add(egui::DragValue::new(&mut settings.impostor_lod.impostor_pixels).range(1.0..=512.0));
                         ui.end_row();
-                        ui.label("Mesh pixels");
+                        ui.label("Manual mesh pixels");
                         ui.add(egui::DragValue::new(&mut settings.impostor_lod.mesh_pixels).range(2.0..=1024.0));
                         ui.end_row();
                         ui.label("Model shadows");

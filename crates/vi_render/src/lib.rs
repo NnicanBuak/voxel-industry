@@ -8,7 +8,7 @@ pub mod impostor;
 #[cfg(feature = "impostor-bake")]
 pub mod impostor_bake;
 mod impostor_gpu;
-pub use impostor::{ImpostorAsset, ImpostorView, ImpostorQuality, ImpostorGeometry, ImpostorLodSettings, ModelLodPolicy};
+pub use impostor::{ImpostorAsset, ImpostorView, ImpostorQuality, ImpostorGeometry, ImpostorLodSettings, ImpostorLodPolicy, ModelLodPolicy};
 mod scene_shadows;
 #[cfg(test)]
 mod scene_shadow_tests;

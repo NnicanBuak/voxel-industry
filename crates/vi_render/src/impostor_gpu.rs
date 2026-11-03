@@ -39,13 +39,18 @@ struct Batch {
 pub(crate) struct ImpostorRenderer {
     layout: wgpu::BindGroupLayout,
     color: Vec<Option<wgpu::RenderPipeline>>,
+    shadow: wgpu::RenderPipeline,
     pipeline: Box<dyn Fn(&wgpu::Device, u32, u32) -> wgpu::RenderPipeline + Send + Sync>,
     batches: HashMap<usize, Batch>,
     variant: usize,
     pub bytes: u64,
 }
 impl ImpostorRenderer {
-    pub fn new(device: &wgpu::Device, scene_layout: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        scene_layout: &wgpu::BindGroupLayout,
+        shadow_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("impostor atlas and instances"),
             entries: &[
@@ -96,6 +101,54 @@ impl ImpostorRenderer {
         let color_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("impostor PBR"),
             source: wgpu::ShaderSource::Wgsl(color_source.into()),
+        });
+        let material = include_str!("shaders/model_lighting.wgsl")
+            .split("fn shade_model_surface")
+            .next()
+            .unwrap();
+        let shadow_source = format!(
+            "{material}\n{shared}\n{}",
+            include_str!("shaders/impostor_shadow.wgsl")
+        );
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("impostor ray surface shadow"),
+            source: wgpu::ShaderSource::Wgsl(shadow_source.into()),
+        });
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("impostor sun shadow"),
+                bind_group_layouts: &[Some(shadow_layout), Some(&layout)],
+                immediate_size: 0,
+            });
+        let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("impostor sun ray intersections"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_shader,
+                entry_point: Some("vs_shadow_card"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shadow_shader,
+                entry_point: Some("fs_shadow_card"),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
         });
         let scene_layout = scene_layout.clone();
         let batch_layout = layout.clone();
@@ -150,6 +203,7 @@ impl ImpostorRenderer {
         let color = (0..6).map(|_| None).collect();
         Self {
             layout,
+            shadow,
             pipeline: Box::new(pipeline),
             color,
             batches: HashMap::new(),
@@ -194,7 +248,7 @@ impl ImpostorRenderer {
         cards: &[(ModelInstance, f32)],
         camera: &Camera,
         size: (u32, u32),
-        radius: f32,
+        _radius: f32,
         settings: ImpostorLodSettings,
         pbr: ModelPbrSettings,
     ) -> anyhow::Result<()> {
@@ -214,17 +268,6 @@ impl ImpostorRenderer {
         let mut groups: HashMap<usize, (Arc<ImpostorAsset>, Vec<Instance>, u32)> = HashMap::new();
         for (model, weight) in cards {
             let asset = model.asset.impostor().unwrap();
-            let center = model
-                .transform
-                .transform_point3((asset.bounds_min + asset.bounds_max) * 0.5);
-            let half = (asset.bounds_max - asset.bounds_min) * 0.5;
-            let r = (model.transform.x_axis.truncate().abs() * half.x
-                + model.transform.y_axis.truncate().abs() * half.y
-                + model.transform.z_axis.truncate().abs() * half.z)
-                .length();
-            if !crate::renderer::within_object_radius(center - camera.position, r, radius) {
-                continue;
-            }
             let key = Arc::as_ptr(asset) as usize;
             let entry = groups
                 .entry(key)
@@ -240,10 +283,11 @@ impl ImpostorRenderer {
                 camera,
                 size,
             );
-            let mip = ((asset.views[0].rect[2].max(asset.views[0].rect[3]) as f32
-                / pixels.max(1.0))
-            .log2()
-            .floor())
+            let mip = if settings.forced_mip >= 0.0 {
+                settings.forced_mip
+            } else {
+                (asset.mips[0].size as f32 / pixels.max(1.0)).log2()
+            }
             .clamp(0.0, (asset.mips.len() - 1) as f32);
             entry.1.push(Instance {
                 model: model.transform.to_cols_array_2d(),
@@ -273,7 +317,7 @@ impl ImpostorRenderer {
                     size: wgpu::Extent3d {
                         width: size,
                         height: size,
-                        depth_or_array_layers: 4,
+                        depth_or_array_layers: 24,
                     },
                     mip_level_count: asset.mips.len() as u32,
                     sample_count: 1,
@@ -283,9 +327,12 @@ impl ImpostorRenderer {
                     view_formats: &[],
                 });
                 for (level, mip) in asset.mips.iter().enumerate() {
-                    for channel in 0..4 {
-                        let pixels: Vec<[f32; 4]> = mip
-                            .texels
+                    for layer in 0..24 {
+                        let channel = layer % 4;
+                        let view = layer / 4;
+                        let n = (mip.size * mip.size) as usize;
+                        let pixels: Vec<[f32; 4]> = mip.texels
+                            [view as usize * n..(view as usize + 1) * n]
                             .iter()
                             .map(|p| match channel {
                                 0 => p.base,
@@ -301,7 +348,7 @@ impl ImpostorRenderer {
                                 origin: wgpu::Origin3d {
                                     x: 0,
                                     y: 0,
-                                    z: channel,
+                                    z: layer,
                                 },
                                 aspect: wgpu::TextureAspect::All,
                             },
@@ -364,7 +411,8 @@ impl ImpostorRenderer {
                     &batch.instances,
                 );
             }
-            let material = crate::model_gpu::impostor_material(pbr);
+            let mut material = crate::model_gpu::impostor_material(pbr);
+            material.switches[3] = settings.debug_mip as u32;
             let uniform = Uniform {
                 min: asset
                     .bounds_min
@@ -399,6 +447,16 @@ impl ImpostorRenderer {
             })
             .sum();
         Ok(())
+    }
+    pub fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
+        pass.set_pipeline(&self.shadow);
+        let mut calls = 0;
+        for b in self.batches.values().filter(|b| b.count > 0) {
+            pass.set_bind_group(1, &b.group, &[]);
+            pass.draw(0..6, 0..b.count);
+            calls += 1;
+        }
+        calls
     }
     pub fn stats(&self) -> (u32, u32, u64) {
         (
