@@ -673,6 +673,29 @@ fn lod_resident_material(cmin: vec3i, level: i32) -> u32 {
     return field_material(b);
 }
 
+// Material of a voxel LOD cell in a coarse proxy region (entry `e`). The proxy's 8³ chunk under
+// the cell centre is compared with the generator at that chunk's centre: where they agree the
+// chunk is untouched terrain and the cell follows the generator's surface (`below`: the cell centre
+// is under it), so the proxy looks like the unedited moon; where they differ (an edit or a
+// building) the chunk's own material fills the cell until the exact data streams in.
+fn coarse_cell_material(e: u32, cmin: vec3i, size: i32, below: bool, centre: vec3f, radius: f32) -> u32 {
+    let cell = cmin + vec3i(size >> 1);
+    let b = cell >> vec3u(3u);
+    var proxy = e & 0xFFu;
+    if ((e & UNIFORM_FLAG) == 0u) {
+        let lb = b & vec3i(3);
+        let be = tables[(e & ~COARSE_FLAG) * 64u + u32(lb.x + lb.y * 4 + lb.z * 16)];
+        proxy = select(brick_voxel(be, vec3i(4)), be & 0xFFu, (be & UNIFORM_FLAG) != 0u);
+    }
+    let brick_centre = vec3f(b * 8) + 4.0 - frame.world.xyz;
+    let brick_radius = length(brick_centre);
+    let generated = brick_radius < frame.terrain.x
+        || (brick_radius <= frame.terrain.y && brick_radius < surface_height(brick_centre));
+    if (stops(proxy, true) != generated) { return proxy; }
+    if (!below) { return 0u; }
+    return select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x);
+}
+
 fn pixel_angle() -> f32 {
     return frame.cam_pos.w;
 }
@@ -741,10 +764,16 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         let e = chunk_entry(cc);
         let exact = exact_voxels();
         if (rt_hybrid() && e != PROCEDURAL_FLAG && (e & COARSE_FLAG) == 0u && (t + t_base) * pixel_angle() <= EXACT_DETAIL_LIMIT) {
-            // Explicit voxels within the exact-voxel distance belong to the hardware-traced pass;
-            // farther resident terrain uses the far field below, as without RT.
-            t = advance(ro, rd, inv, cc * 32, 32, &vox, &axis);
-            continue;
+            // Explicit voxels within the exact-voxel distance belong to the hardware-traced pass,
+            // whose rays end at that distance. A region is left to it only when the ray leaves the
+            // region before then; otherwise its far part would be drawn by neither pass (holes).
+            var skip_vox = vox;
+            var skip_axis = axis;
+            let exit_t = advance(ro, rd, inv, cc * 32, 32, &skip_vox, &skip_axis);
+            if ((exit_t + t_base) * pixel_angle() <= EXACT_DETAIL_LIMIT) {
+                t = exit_t; vox = skip_vox; axis = skip_axis;
+                continue;
+            }
         }
         if (exact && e == PROCEDURAL_FLAG) {
             // No data means empty; leave the whole unallocated macro cell at once when possible.
@@ -765,8 +794,13 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             requested_region = cc;
             request_detail(vox, t + t_base);
         }
-        let resident_far = !exact && e != PROCEDURAL_FLAG && (t + t_base) * pixel_angle() > EXACT_DETAIL_LIMIT;
-        if (e == PROCEDURAL_FLAG || resident_far) {
+        // A coarse proxy holds one material per 8³ chunk; drawn as is it shows 0.8 m cubes. Its
+        // cells follow the generator's surface instead, except chunks that differ from it (edits).
+        let coarse = !exact && e != PROCEDURAL_FLAG && (e & COARSE_FLAG) != 0u;
+        let resident_far = !exact && e != PROCEDURAL_FLAG && !coarse && (t + t_base) * pixel_angle() > EXACT_DETAIL_LIMIT;
+        if (e == PROCEDURAL_FLAG || resident_far || coarse) {
+            // Only the analytic field exists in a procedural region, so empty space can be leapt.
+            let analytic_only = e == PROCEDURAL_FLAG;
             // Skip a whole unallocated macro cell if it cannot intersect the moon.
             let macro_cell = cc >> vec3u(3u);
             let mn = i32(frame.dims.w);
@@ -781,7 +815,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // A coarse cell can be empty where the exact surface is slightly higher.
             // Request the crossed surface region as well as the final hit, otherwise
             // that hole never asks for its own data. Shadow rays do not enqueue work.
-            let requesting = !resident_far && primary && (t + t_base) * pixel_angle() <= DETAIL_REQUEST_LIMIT;
+            let requesting = analytic_only && primary && (t + t_base) * pixel_angle() <= DETAIL_REQUEST_LIMIT;
             if (requesting) {
                 let region_center = vec3f(cc * 32) + 16.0;
                 let radial = region_center - frame.world.xyz;
@@ -794,7 +828,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // Only the analytic field applies there, so no surface is skipped. While detail is
             // requested, the margin keeps every skipped region at least 68 voxels from the
             // surface, beyond the 48-voxel request band.
-            if (!resident_far) {
+            if (analytic_only) {
                 let margin = select(1.0, 96.0, requesting);
                 // The height above ground changes by at most `lipschitz` per unit of distance, so a
                 // ray that clears the margin here stays clear for that far; the leap ends at the
@@ -875,7 +909,9 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     var above = 1e9;
                     if (radius < frame.terrain.x) { above = -1.0; }
                     else if (radius <= frame.terrain.y) { above = radius - surface_height(centre); }
-                    if (above < 0.0) { m = select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x); }
+                    if (coarse) {
+                        m = coarse_cell_material(e, cmin, size, above < 0.0, centre, radius);
+                    } else if (above < 0.0) { m = select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x); }
                     else {
                         let free = above / frame.helmet.w - 0.87 * f32(size);
                         if (free > f32(size)) {
