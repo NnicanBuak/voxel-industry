@@ -1,59 +1,58 @@
 // Material table. Id = position in this list + 1 (0 is air).
 // Mining breaks a Solid voxel into its `fracture_product` (loose rubble), kicked out as debris.
 // Deeper layers: denser, harder to break, more valuable.
-// Colours are linear RGB. Every family has its own hue so that grey-ish rocks stay apart even
-// under the terrain shader's brightness blotches (x0.5..1.9); a granular product keeps the hue
-// of its solid and is lighter / more saturated:
-//   regolith = warm tan   breccia = cool slate blue   anorthosite = bright cool white
-//   basalt = neutral black   ilmenite = indigo   peridotite = green   iron-nickel = rust
+// Colours are linear RGB. Regolith is light grey and breccia is dark grey.
+// Deeper families have distinct saturated hues, shared by their loose and compressed forms:
+//   anorthosite = cyan   basalt = orange   ilmenite = violet
+//   peridotite = green   iron-nickel = red   cheese core = gold
 [
     // --- Surface ---------------------------------------------------------
     (name: "regolith", display_name: "Regolith", state: Granular,
      density: 1.5, hardness: 0.5, repose: 0.45, cohesion: 0.35,
-     color: (0.33, 0.28, 0.21), price: 1.0),
+     color: (0.55, 0.55, 0.55), price: 1.0),
 
     // --- Layers, outermost first ------------------------------------------
     (name: "breccia", display_name: "Breccia", state: Solid,
-     density: 2.4, hardness: 1.0, color: (0.14, 0.17, 0.23),
+     density: 2.4, hardness: 1.0, color: (0.09, 0.09, 0.09),
      fracture_product: Some("breccia_rubble"), price: 3.0),
     (name: "breccia_rubble", display_name: "Breccia rubble", state: Granular,
      density: 2.4, hardness: 0.5, repose: 0.40, cohesion: 0.2,
-     color: (0.23, 0.29, 0.38), price: 3.0),
+     color: (0.14, 0.14, 0.14), price: 3.0),
 
     (name: "anorthosite", display_name: "Anorthosite", state: Solid,
-     density: 2.8, hardness: 2.0, color: (0.74, 0.76, 0.77),
+     density: 2.8, hardness: 2.0, color: (0.06, 0.62, 0.85),
      fracture_product: Some("anorthosite_sand"), price: 6.0),
     (name: "anorthosite_sand", display_name: "Anorthosite sand", state: Granular,
      density: 2.8, hardness: 0.5, repose: 0.50, cohesion: 0.1,
-     color: (0.86, 0.89, 0.90), price: 6.0),
+     color: (0.10, 0.78, 0.95), price: 6.0),
 
     (name: "basalt", display_name: "Basalt", state: Solid,
-     density: 3.1, hardness: 3.5, color: (0.10, 0.10, 0.10),
+     density: 3.1, hardness: 3.5, color: (0.90, 0.27, 0.04),
      fracture_product: Some("basalt_gravel"), price: 12.0),
     (name: "basalt_gravel", display_name: "Basalt gravel", state: Granular,
      density: 3.1, hardness: 0.5, repose: 0.35, cohesion: 0.1,
-     color: (0.17, 0.17, 0.17), price: 12.0),
+     color: (0.98, 0.40, 0.07), price: 12.0),
 
     (name: "ilmenite", display_name: "Ilmenite basalt", state: Solid,
-     density: 3.8, hardness: 5.0, color: (0.14, 0.10, 0.22),
+     density: 3.8, hardness: 5.0, color: (0.48, 0.06, 0.85),
      fracture_product: Some("ilmenite_sand"), price: 25.0),
     (name: "ilmenite_sand", display_name: "Ilmenite sand", state: Granular,
      density: 3.8, hardness: 0.5, repose: 0.45, cohesion: 0.05,
-     color: (0.25, 0.18, 0.40), price: 25.0),
+     color: (0.65, 0.12, 0.98), price: 25.0),
 
     (name: "peridotite", display_name: "Peridotite", state: Solid,
-     density: 4.3, hardness: 7.0, color: (0.30, 0.38, 0.24),
+     density: 4.3, hardness: 7.0, color: (0.12, 0.72, 0.06),
      fracture_product: Some("olivine_sand"), price: 50.0),
     (name: "olivine_sand", display_name: "Olivine sand", state: Granular,
      density: 4.3, hardness: 0.5, repose: 0.50, cohesion: 0.05,
-     color: (0.38, 0.48, 0.28), price: 50.0),
+     color: (0.22, 0.90, 0.10), price: 50.0),
 
     (name: "iron_nickel", display_name: "Iron-nickel", state: Solid,
-     density: 7.8, hardness: 10.0, color: (0.46, 0.25, 0.17),
+     density: 7.8, hardness: 10.0, color: (0.82, 0.06, 0.12),
      fracture_product: Some("iron_grit"), price: 120.0),
     (name: "iron_grit", display_name: "Iron grit", state: Granular,
      density: 7.8, hardness: 0.5, repose: 0.30, cohesion: 0.0,
-     color: (0.62, 0.35, 0.22), price: 120.0),
+     color: (0.98, 0.12, 0.20), price: 120.0),
 
     // --- Core: the moon really is made of cheese ----------------------------
     (name: "cheese", display_name: "Lunar cheese", state: Solid,
@@ -120,25 +119,25 @@
      density: 5.0, color: (0.48, 0.52, 0.56)),
     // Appended to preserve IDs in existing saves. One voxel contains three loose voxels.
     (name: "compressed_regolith", display_name: "Compressed Regolith", state: Solid,
-     density: 4.5, hardness: 1.0, color: (0.33, 0.28, 0.21),
+     density: 4.5, hardness: 1.0, color: (0.55, 0.55, 0.55),
      fracture_product: Some("regolith"), compressed_from: Some("regolith"), price: 3.0),
     (name: "compressed_breccia_rubble", display_name: "Compressed Breccia", state: Solid,
-     density: 7.2, hardness: 1.0, color: (0.14, 0.17, 0.23),
+     density: 7.2, hardness: 1.0, color: (0.09, 0.09, 0.09),
      fracture_product: Some("breccia_rubble"), compressed_from: Some("breccia_rubble"), price: 9.0),
     (name: "compressed_anorthosite_sand", display_name: "Compressed Anorthosite", state: Solid,
-     density: 8.4, hardness: 1.0, color: (0.74, 0.76, 0.77),
+     density: 8.4, hardness: 1.0, color: (0.06, 0.62, 0.85),
      fracture_product: Some("anorthosite_sand"), compressed_from: Some("anorthosite_sand"), price: 18.0),
     (name: "compressed_basalt_gravel", display_name: "Compressed Basalt", state: Solid,
-     density: 9.3, hardness: 1.0, color: (0.10, 0.10, 0.10),
+     density: 9.3, hardness: 1.0, color: (0.90, 0.27, 0.04),
      fracture_product: Some("basalt_gravel"), compressed_from: Some("basalt_gravel"), price: 36.0),
     (name: "compressed_ilmenite_sand", display_name: "Compressed Ilmenite basalt", state: Solid,
-     density: 11.4, hardness: 1.0, color: (0.14, 0.10, 0.22),
+     density: 11.4, hardness: 1.0, color: (0.48, 0.06, 0.85),
      fracture_product: Some("ilmenite_sand"), compressed_from: Some("ilmenite_sand"), price: 75.0),
     (name: "compressed_olivine_sand", display_name: "Compressed Peridotite", state: Solid,
-     density: 12.9, hardness: 1.0, color: (0.30, 0.38, 0.24),
+     density: 12.9, hardness: 1.0, color: (0.12, 0.72, 0.06),
      fracture_product: Some("olivine_sand"), compressed_from: Some("olivine_sand"), price: 150.0),
     (name: "compressed_iron_grit", display_name: "Compressed Iron-nickel", state: Solid,
-     density: 23.4, hardness: 1.0, color: (0.46, 0.25, 0.17),
+     density: 23.4, hardness: 1.0, color: (0.82, 0.06, 0.12),
      fracture_product: Some("iron_grit"), compressed_from: Some("iron_grit"), price: 360.0),
     (name: "compressed_cheese_crumbs", display_name: "Compressed Lunar cheese", state: Solid,
      density: 33.0, hardness: 1.0, color: (0.95, 0.74, 0.22),
