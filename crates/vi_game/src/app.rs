@@ -47,6 +47,8 @@ enum DebugView {
     Normal,
     ActiveChunks,
     SurfaceGrid,
+    Normals,
+    GeometricNormals,
     Wireframe,
     RayTraversal,
 }
@@ -56,7 +58,9 @@ impl DebugView {
         match self {
             Self::Normal => Self::ActiveChunks,
             Self::ActiveChunks => Self::SurfaceGrid,
-            Self::SurfaceGrid => Self::Wireframe,
+            Self::SurfaceGrid => Self::Normals,
+            Self::Normals => Self::GeometricNormals,
+            Self::GeometricNormals => Self::Wireframe,
             Self::Wireframe => Self::RayTraversal,
             Self::RayTraversal => Self::Normal,
         }
@@ -714,6 +718,8 @@ impl App {
                     DebugView::Normal => "Debug view: normal",
                     DebugView::ActiveChunks => "Debug view: active chunks",
                     DebugView::SurfaceGrid => "Поверхность вокселей: синяя сетка",
+                    DebugView::Normals => "Shading normals (world XYZ = RGB)",
+                    DebugView::GeometricNormals => "Geometric normals (world XYZ = RGB)",
                     DebugView::Wireframe => "Debug view: wireframe (transparent faces)",
                     DebugView::RayTraversal => "Debug view: ray traversal cost",
                 }.into());
@@ -1021,6 +1027,8 @@ impl App {
             }
             renderer.wireframe = self.debug_view == DebugView::Wireframe;
             renderer.surface_grid = self.debug_view == DebugView::SurfaceGrid;
+            renderer.normals_debug = matches!(self.debug_view, DebugView::Normals | DebugView::GeometricNormals);
+            renderer.geometric_normals_debug = self.debug_view == DebugView::GeometricNormals;
             if self.debug_view == DebugView::ActiveChunks {
                 renderer.set_flagged_chunks(
                     &gfx.gpu.queue,
@@ -1057,6 +1065,9 @@ impl App {
             renderer.object_shadow_map_size = self.game.graphics.object_shadow_resolution;
             renderer.reflections = self.game.graphics.reflections;
             renderer.impostor_lod = self.game.graphics.impostor_lod.validated();
+            renderer.normal_strength = self.game.graphics.normal_strength;
+            renderer.normal_filter_radius = self.game.graphics.normal_filter_radius;
+            renderer.normal_interpolation = self.game.graphics.normal_interpolation;
             renderer.fog_density = self.game.graphics.fog_density;
             renderer.fog_color = self.game.graphics.fog_color;
             #[cfg(any(debug_assertions, test))]

@@ -85,6 +85,7 @@ fn rock_texel(face_uv: vec2f) -> f32 {
 
 @fragment
 fn fs_object_fast(in: ObjectOut) -> @location(0) vec4f {
+    if (normals_debug()) { return normal_color(in.normal,in.normal); }
     let mat = materials[in.material];
     var col = mat.rgb * lighting(in.world, normalize(in.normal), 1.0, 0.9);
     if (mat.w > 0.5 && mat.w < 1.5) { col += mat.rgb * 1.2; }
@@ -94,6 +95,10 @@ fn fs_object_fast(in: ObjectOut) -> @location(0) vec4f {
 fn shade_object(in: ObjectOut, pixel: vec2f) -> SurfaceShade {
     let mat = materials[in.material];
     let n = normalize(in.normal);
+    if (normals_debug()) {
+        var out: SurfaceShade; out.color = normal_color(n,n); out.normal = n; out.ao = 1.0;
+        return out;
+    }
     var rock = 1.0;
     if (mat.w < -1.5) {
         let axis = in.local_axis;

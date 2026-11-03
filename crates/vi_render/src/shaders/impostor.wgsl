@@ -22,6 +22,6 @@ struct CardFragment {@location(0) color:vec4f,@builtin(frag_depth) depth:f32};
     var settings=impostor.settings;settings.emission.w=surface.material.w;
     let metallic=select(surface.material.y,settings.controls.x,settings.controls.x>=0.0);let roughness=select(surface.material.x,settings.controls.y,settings.controls.y>=0.0);
     var o:CardFragment;o.depth=clip.z/clip.w;o.color=shade_model_surface(surface.base,1.0,normal,normal,metallic,roughness,surface.material.z,surface.emission.rgb*settings.controls.w,world,settings);
-    if impostor.settings.switches.w!=0u {let hue=instance.lod.z/ max(impostor.maximum.w-1.0,1.0);o.color=vec4f(hue,1.0-hue,0.25+0.5*fract(instance.lod.z),1.0);}
+    if impostor.settings.switches.w!=0u && !normals_debug() {let hue=instance.lod.z/ max(impostor.maximum.w-1.0,1.0);o.color=vec4f(hue,1.0-hue,0.25+0.5*fract(instance.lod.z),1.0);}
     return o;
 }

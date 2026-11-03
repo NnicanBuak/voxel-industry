@@ -119,7 +119,7 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
     let ip = in.pos.xy * frame.params.yz;
     var col = textureLoad(hdr_tex, vec2i(ip), 0).rgb;
     if (frame.params.y < 1.0) { col = hdr_bilinear(ip); }
-    if ((frame.dims.y & DEBUG_WIREFRAME) != 0u) { return vec4f(col, 1.0); }
+    if (normals_debug() || (frame.dims.y & DEBUG_WIREFRAME) != 0u) { return vec4f(col, 1.0); }
     // Nearest sampling at pixel centres also works on the GLSL backend, whose translator
     // does not implement textureLoad for depth images.
     let depth = textureSampleLevel(depth_tex, depth_sampler, ip * frame.resolution.xy * 0.5, 0);

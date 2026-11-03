@@ -43,6 +43,7 @@ struct HistoryOut {
 fn fs_sky(in: FullscreenOut) -> WorldOut {
     var out: WorldOut;
     out.color = vec4f(sky(pixel_ray(in.pos.xy)), 1.0);
+    if (normals_debug()) { out.color = vec4f(0.0,0.0,0.0,1.0); }
     out.depth = 0.0;
     return out;
 }
@@ -76,16 +77,16 @@ struct ShadowSetup {
 
 fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool) -> ShadowSetup {
     var s: ShadowSetup;
-    s.needed = dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP;
+    s.needed = dot(n, frame.sun_dir.xyz) > 0.0 && dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP;
     if (!s.needed) { return s; }
     // Exclude voxel-scale self-shadow acne while retaining larger occluders and
     // cast shadows. This changes shading only, never geometry or simulation.
-    // A smooth hit can lie below the cube face; start from the shading normal only.
+    // Use the actual face for the bias; a shading normal must not move the ray into solid matter.
     let lift = n * 0.05;
     s.surface = p + lift;
-    s.start = p + lift + ns * max(footprint * 1.5, 0.0);
+    s.start = p + lift + n * max(footprint * 1.5, 0.0);
     if (natural) {
-        s.start = natural_shadow_start(p + lift + ns * max(1.25, footprint * 1.5));
+        s.start = natural_shadow_start(p + lift + n * max(1.25, footprint * 1.5));
     }
     return s;
 }
@@ -101,6 +102,8 @@ fn shade_world(pos: vec2f) -> WorldShade {
 // Shading normal of a hit: the voxel face `n` up close, blended to the smooth surface normal as
 // voxels shrink below a pixel. Shared with the G-buffer shadow pass, which starts its rays from it.
 fn hit_shading_normal(hit: Hit, p: vec3f, n: vec3f, footprint: f32, natural: bool) -> vec3f {
+    if (!natural || exact_voxels() || ((frame.dims.y >> 16u) & 255u) == 0u) { return n; }
+    if (hit.lod == 1 && footprint <= 0.15) { return local_surface_normal(p,n); }
     // Shading normal: the voxel face up close, the smooth brick-density normal once voxels
     // shrink below a pixel (shadow rays also start above sub-pixel steps).
     var ns = n;
@@ -150,6 +153,11 @@ fn hit_shading_normal(hit: Hit, p: vec3f, n: vec3f, footprint: f32, natural: boo
             ns = normalize(mix(n, sn, smooth_w));
         }
     }
+    if (hit.lod == 1 && footprint < 0.65) {
+        let local = local_surface_normal(p,n);
+        if (dot(ns,n) <= 0.0) { return local; }
+        return normalize(mix(local,ns,smoothstep(0.15,0.65,footprint)));
+    }
     return ns;
 }
 
@@ -193,6 +201,11 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     let cell_fine = 1.0 - smoothstep(0.35, 1.0, footprint / lod);
 
     let ns = hit_shading_normal(hit, p, n, footprint, natural);
+    if (normals_debug()) {
+        out.hit = true; out.color = normal_color(ns,n);
+        out.depth = depth_of(hit.t,rd); out.normal = ns; out.ao = 1.0;
+        return out;
+    }
 
     // Face-local coordinates for AO and edge shading.
     let ua = (axis + 1) % 3;
@@ -247,6 +260,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
             shadow = sun_shadow_surface(setup.surface, setup.start, hit.t);
         }
     }
+    shadow *= select(0.0, 1.0, dot(n,frame.sun_dir.xyz)>0.0);
     var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
     var emission = vec3f(0.0);
 
@@ -307,6 +321,12 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
 // the selected shadow/sampling pipeline compiles. No stand-in sphere or world-detail loss.
 @fragment
 fn fs_world_fast(in: FullscreenOut) -> WorldOut {
+    if (normals_debug()) {
+        let shade = shade_world(in.pos.xy);
+        if (!shade.hit) { discard; }
+        var debug_out: WorldOut; debug_out.color = shade.color; debug_out.depth = shade.depth;
+        return debug_out;
+    }
     let rd = pixel_ray(in.pos.xy);
     let hit = world_hit(in.pos.xy);
     let debug = (frame.dims.y & DEBUG_RAY_COST) != 0u;
@@ -320,13 +340,12 @@ fn fs_world_fast(in: FullscreenOut) -> WorldOut {
     request_detail(hit.cell, hit.t);
     let p = frame.cam_pos.xyz + rd * hit.t;
     let mat = materials[hit.mat];
-    var n = normalize(p - frame.world.xyz);
-    if (mat.w >= -0.5 && hit.axis >= 0) {
-        n = vec3f(axis_vec(hit.axis)) * select(1.0, -1.0, rd[hit.axis] > 0.0);
-    }
-
+    let axis = max(hit.axis, 0);
+    let n = vec3f(axis_vec(axis)) * select(1.0, -1.0, rd[axis] > 0.0);
+    let ns = hit_shading_normal(hit, p, n, hit.t * pixel_angle(), mat.w < -0.5);
     let ao = 0.85;
-    out.color = vec4f(mat.rgb * lighting(p, n, 1.0, ao), 1.0);
+    let visible = select(0.0, 1.0, dot(n,frame.sun_dir.xyz)>0.0);
+    out.color = vec4f(mat.rgb * lighting(p, ns, visible, ao), 1.0);
     out.depth = depth_of(hit.t, rd);
     return out;
 }

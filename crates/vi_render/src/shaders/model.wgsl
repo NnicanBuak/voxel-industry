@@ -70,6 +70,11 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
     if (material.flags.y == 1.0 && base.a < material.flags.z) { discard; }
     var alpha = 1.0;
     if (material.flags.y == 2.0) { alpha = base.a; }
+    if (normals_debug()) {
+        var face = normalize(cross(dp1,dp2));
+        face *= select(-1.0,1.0,dot(face,geometric_normal)>=0.0);
+        return vec4f(normal_color(n,face).rgb,alpha);
+    }
     let metallic = select(clamp(material.factors.x * mr.b,0.0,1.0),material.controls.x,material.controls.x >= 0.0);
     let roughness = select(clamp(material.factors.y * mr.g,0.045,1.0),material.controls.y,material.controls.y >= 0.0);
     return shade_model_surface(base, alpha, n, geometric_normal, metallic, roughness, occlusion, emission, v.world, material);
