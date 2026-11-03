@@ -272,10 +272,18 @@ fn centered_on(monitor: &MonitorHandle, size: winit::dpi::PhysicalSize<u32>) -> 
 
 /// Menu entries of the monitor list: position in the system's list, name and resolution.
 fn monitor_labels(window: &Window) -> Vec<String> {
-    window.available_monitors().enumerate().map(|(index, monitor)| {
-        let size = monitor.size();
-        format!("{} · {} · {}×{}", index + 1, monitor.name().unwrap_or_else(|| "Monitor".to_owned()), size.width, size.height)
-    }).collect()
+    window.available_monitors().enumerate().map(|(index, monitor)| monitor_label(index, &monitor)).collect()
+}
+
+fn monitor_label(index: usize, monitor: &winit::monitor::MonitorHandle) -> String {
+    let size = monitor.size();
+    format!("{} · {} · {}×{}", index + 1, monitor.name().unwrap_or_else(|| "Monitor".to_owned()), size.width, size.height)
+}
+
+/// Label of the monitor the window is on, as in `monitor_labels`.
+fn current_monitor_label(window: &Window) -> Option<String> {
+    let current = window.current_monitor()?;
+    window.available_monitors().enumerate().find(|(_, monitor)| *monitor == current).map(|(index, monitor)| monitor_label(index, &monitor))
 }
 
 struct App {
@@ -1122,6 +1130,8 @@ impl App {
         let frametimes_ms = &self.frametimes_ms;
         let show_graphics = self.graphics_menu_open;
         let monitors = if show_graphics { monitor_labels(&gfx.window) } else { Vec::new() };
+        let current_monitor = if show_graphics { current_monitor_label(&gfx.window) } else { None };
+        let backend = format!("{:?}", gfx.gpu.adapter.get_info().backend);
         let can_disable_vsync = [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox]
             .iter().any(|mode| gfx.present_modes.contains(mode));
         let mut close_graphics = false;
@@ -1162,6 +1172,8 @@ impl App {
                     monitors: &monitors,
                     can_disable_vsync,
                     ray_tracing_available: gfx.gpu.ray_tracing,
+                    backend: &backend,
+                    current_monitor: current_monitor.as_deref(),
                 });
             }
         });

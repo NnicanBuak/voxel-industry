@@ -290,6 +290,10 @@ pub struct MenuEnv<'a> {
     pub can_disable_vsync: bool,
     /// The GPU was opened with ray query, so the ray tracing renderer can run on it.
     pub ray_tracing_available: bool,
+    /// Graphics API the device was opened with, for the label of an automatic choice.
+    pub backend: &'a str,
+    /// Label of the monitor the window is on, in the same form as `monitors`.
+    pub current_monitor: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,7 +369,10 @@ fn display_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSetti
     grid.show(ui, |ui| {
         ui.label("Graphics API");
         egui::ComboBox::from_id_salt("graphics api")
-            .selected_text(settings.backend.label())
+            .selected_text(match settings.backend {
+                GraphicsBackend::Auto => format!("Auto ({})", env.backend),
+                chosen => chosen.label().to_owned(),
+            })
             .show_ui(ui, |ui| {
                 for backend in GraphicsBackend::selectable() {
                     ui.selectable_value(&mut settings.backend, *backend, backend.label());
@@ -377,7 +384,10 @@ fn display_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSetti
 
         ui.label("Monitor");
         egui::ComboBox::from_id_salt("monitor")
-            .selected_text(monitor_name(settings.monitor, env.monitors))
+            .selected_text(match (settings.monitor, env.current_monitor) {
+                (0, Some(current)) => format!("Automatic ({current})"),
+                (index, _) => monitor_name(index, env.monitors).to_owned(),
+            })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut settings.monitor, 0, "Automatic");
                 for (index, name) in env.monitors.iter().enumerate() {
@@ -452,7 +462,7 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
 
         ui.label("Ray tracing");
         egui::ComboBox::from_id_salt("ray tracing")
-            .selected_text(settings.ray_tracing.label())
+            .selected_text(ray_tracing_name(settings, env))
             .show_ui(ui, |ui| {
                 for choice in RayTracing::ALL {
                     // Without ray query on the device the hardware path cannot start.
@@ -667,6 +677,18 @@ fn monitor_name(index: u32, monitors: &[String]) -> &str {
     }
 }
 
+/// The ray tracing choice, with what Auto settled on.
+fn ray_tracing_name(settings: &GraphicsSettings, env: &MenuEnv) -> String {
+    if settings.ray_tracing != RayTracing::Auto {
+        return settings.ray_tracing.label().to_owned();
+    }
+    let tracer = match settings.resolve_tracer(env.ray_tracing_available) {
+        vi_render::RenderMode::Rt => "hardware",
+        _ => "software",
+    };
+    format!("Auto ({tracer})")
+}
+
 fn legacy_quality() -> Quality {
     Quality::Custom
 }
@@ -819,6 +841,18 @@ mod tests {
     }
 
     #[test]
+    fn automatic_ray_tracing_names_what_it_chose() {
+        let env = |ray_tracing_available| MenuEnv { window: (1920, 1080), monitors: &[], can_disable_vsync: true, ray_tracing_available, backend: "Vulkan", current_monitor: None };
+        let mut settings = GraphicsSettings { ray_tracing: RayTracing::Auto, gi: false, ..Default::default() };
+        assert_eq!(ray_tracing_name(&settings, &env(true)), "Auto (software)");
+        settings.gi = true;
+        assert_eq!(ray_tracing_name(&settings, &env(true)), "Auto (hardware)");
+        assert_eq!(ray_tracing_name(&settings, &env(false)), "Auto (software)");
+        settings.ray_tracing = RayTracing::Off;
+        assert_eq!(ray_tracing_name(&settings, &env(true)), "Off");
+    }
+
+    #[test]
     fn mouse_sensitivity_defaults_to_one_and_round_trips() {
         let old: GraphicsSettings = ron::from_str("(vsync: false)").unwrap();
         assert_eq!(old.mouse_sensitivity, 1.0);
@@ -891,7 +925,7 @@ mod tests {
             assert!(!saved.contains("particles:"));
             assert!(!saved.contains("smooth_voxels:"));
             assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), settings);
-            egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), &MenuEnv { window: (1920, 1080), monitors: &["one".to_owned()], can_disable_vsync: true, ray_tracing_available: true }); }).drop_without_applying_deltas();
+            egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), &MenuEnv { window: (1920, 1080), monitors: &["one".to_owned()], can_disable_vsync: true, ray_tracing_available: true, backend: "Vulkan", current_monitor: Some("one") }); }).drop_without_applying_deltas();
         }
     }
 }
