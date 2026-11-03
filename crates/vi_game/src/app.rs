@@ -272,10 +272,18 @@ fn centered_on(monitor: &MonitorHandle, size: winit::dpi::PhysicalSize<u32>) -> 
 
 /// Menu entries of the monitor list: position in the system's list, name and resolution.
 fn monitor_labels(window: &Window) -> Vec<String> {
-    window.available_monitors().enumerate().map(|(index, monitor)| {
-        let size = monitor.size();
-        format!("{} · {} · {}×{}", index + 1, monitor.name().unwrap_or_else(|| "Monitor".to_owned()), size.width, size.height)
-    }).collect()
+    window.available_monitors().enumerate().map(|(index, monitor)| monitor_label(index, &monitor)).collect()
+}
+
+fn monitor_label(index: usize, monitor: &winit::monitor::MonitorHandle) -> String {
+    let size = monitor.size();
+    format!("{} · {} · {}×{}", index + 1, monitor.name().unwrap_or_else(|| "Monitor".to_owned()), size.width, size.height)
+}
+
+/// Label of the monitor the window is on, as in `monitor_labels`.
+fn current_monitor_label(window: &Window) -> Option<String> {
+    let current = window.current_monitor()?;
+    window.available_monitors().enumerate().find(|(_, monitor)| *monitor == current).map(|(index, monitor)| monitor_label(index, &monitor))
 }
 
 struct App {
@@ -345,11 +353,12 @@ impl Gfx {
         let instance = game.graphics_backend.instance();
         let surface = instance.create_surface(window.clone())?;
         let instanced = started.elapsed();
-        let gpu = if game.graphics.tracer != vi_render::RenderMode::Standard {
-            pollster::block_on(Gpu::with_ray_tracing(instance, Some(&surface)))?
-        } else {
-            pollster::block_on(Gpu::new(instance, Some(&surface)))?
-        };
+        // Ray query is opened when the tracer asks for it and on every GPU that has ray tracing
+        // cores, so the menu can switch ray tracing on and off without restarting.
+        let (forced, setting) = (game.graphics.tracer != vi_render::RenderMode::Standard, game.graphics.ray_tracing);
+        let gpu = pollster::block_on(Gpu::with_ray_tracing_where(instance, Some(&surface), |info| {
+            forced || setting == graphics::RayTracing::On || graphics::gpu_has_ray_tracing_cores(info.device_type)
+        }))?;
         log::info!(
             "window {:.0} ms, graphics instance {:.0} ms, device {:.0} ms",
             created.as_secs_f32() * 1000.0,
@@ -388,7 +397,9 @@ impl Gfx {
             renderer.gi = game.graphics.gi;
             renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.dust = game.graphics.dust;
-            renderer.model_shadows = game.graphics.model_shadows;
+            renderer.model_shadows = game.graphics.object_shadows.triangle_map();
+            renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
+            renderer.reflections = game.graphics.reflections;
             renderer.impostor_lod = game.graphics.impostor_lod.validated();
             renderer.fog_density = game.graphics.fog_density;
             renderer.fog_color = game.graphics.fog_color;
@@ -786,7 +797,9 @@ impl App {
                 renderer.gi = graphics.gi;
                 renderer.object_draw_radius = graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
                 renderer.dust = graphics.dust;
-                renderer.model_shadows = graphics.model_shadows;
+                renderer.model_shadows = graphics.object_shadows.triangle_map();
+                renderer.voxel_object_shadows = graphics.object_shadows.voxel_hulls();
+                renderer.reflections = graphics.reflections;
                 renderer.impostor_lod = graphics.impostor_lod.validated();
                 renderer.fog_density = graphics.fog_density;
                 renderer.fog_color = graphics.fog_color;
@@ -946,7 +959,7 @@ impl App {
             jump: !menu_open && self.keys.contains(&KeyCode::Space),
             sprint: !menu_open && self.keys.contains(&KeyCode::ShiftLeft),
             crouch: !menu_open && !fly && self.keys.contains(&KeyCode::ControlLeft),
-            look: if menu_open { Vec2::ZERO } else { self.mouse_delta * MOUSE_SENSITIVITY },
+            look: if menu_open { Vec2::ZERO } else { self.mouse_delta * MOUSE_SENSITIVITY * self.game.graphics.mouse_sensitivity },
         };
         self.mouse_delta = Vec2::ZERO;
         self.game.tools.grid_align = !menu_open && self.keys.control_pressed();
@@ -1032,11 +1045,13 @@ impl App {
             renderer.shadows = self.game.graphics.shadows;
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
             renderer.exact_voxels = self.game.graphics.exact_voxels;
-            renderer.render_mode = self.game.graphics.tracer;
+            renderer.render_mode = self.game.graphics.resolve_tracer(gfx.gpu.ray_tracing);
             renderer.rt_split = self.game.graphics.rt_split;
             renderer.object_draw_radius = self.game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.dust = self.game.graphics.dust;
-            renderer.model_shadows = self.game.graphics.model_shadows;
+            renderer.model_shadows = self.game.graphics.object_shadows.triangle_map();
+            renderer.voxel_object_shadows = self.game.graphics.object_shadows.voxel_hulls();
+            renderer.reflections = self.game.graphics.reflections;
             renderer.impostor_lod = self.game.graphics.impostor_lod.validated();
             renderer.fog_density = self.game.graphics.fog_density;
             renderer.fog_color = self.game.graphics.fog_color;
@@ -1056,7 +1071,9 @@ impl App {
                 frame_cpu.render_encode_ms = elapsed_ms(lap);
             }
             if !self.stand_in && self.handover.is_none() {
-                if let Some(calibration) = &mut self.calibration {
+                // The ray tracing path starts a few seconds after the window: measuring the software
+                // fallback meanwhile would pick a preset for the wrong renderer.
+                if let Some(calibration) = self.calibration.as_mut().filter(|_| !renderer.rt_pending()) {
                     let timings = renderer.gpu_timings();
                     let done = if self.game.graphics.quality == crate::quality::Quality::Auto {
                         calibration.step(&mut self.game.graphics, size.1, timings.supported, timings.measured, timings.latest.map(|times| times.total()))
@@ -1116,6 +1133,8 @@ impl App {
         let frametimes_ms = &self.frametimes_ms;
         let show_graphics = self.graphics_menu_open;
         let monitors = if show_graphics { monitor_labels(&gfx.window) } else { Vec::new() };
+        let current_monitor = if show_graphics { current_monitor_label(&gfx.window) } else { None };
+        let backend = format!("{:?}", gfx.gpu.adapter.get_info().backend);
         let can_disable_vsync = [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox]
             .iter().any(|mode| gfx.present_modes.contains(mode));
         let mut close_graphics = false;
@@ -1151,7 +1170,14 @@ impl App {
             );
             worldgen.draw(ctx);
             if show_graphics {
-                close_graphics = graphics::draw(ctx, &mut game.graphics, can_disable_vsync, size, &monitors);
+                close_graphics = graphics::draw(ctx, &mut game.graphics, &graphics::MenuEnv {
+                    window: size,
+                    monitors: &monitors,
+                    can_disable_vsync,
+                    ray_tracing_available: gfx.gpu.ray_tracing,
+                    backend: &backend,
+                    current_monitor: current_monitor.as_deref(),
+                });
             }
         });
         if timing {
@@ -1285,6 +1311,12 @@ impl ApplicationHandler for App {
                 // follows focus (Focused(true)) or the first click.
                 let focused = gfx.window.has_focus();
                 self.start_quality(&gfx.gpu.adapter.get_info());
+                log::info!(
+                    "ray tracing: {:?} on a GPU {} ray query, drawing with {:?}",
+                    self.game.graphics.ray_tracing,
+                    if gfx.gpu.ray_tracing { "with" } else { "without" },
+                    self.game.graphics.resolve_tracer(gfx.gpu.ray_tracing),
+                );
                 self.gfx = Some(gfx);
                 if self.focused && focused {
                     self.set_grab(true);

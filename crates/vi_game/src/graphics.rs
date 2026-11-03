@@ -52,10 +52,14 @@ pub struct GraphicsSettings {
     /// Command-line only, never saved: see `--exact-voxels`.
     #[serde(skip)]
     pub exact_voxels: bool,
-    /// Command-line only, never saved: `--render-mode rt` traces resident voxels with hardware
-    /// ray tracing; the far field of the moon does not exist there yet.
+    /// Hardware ray tracing: automatic on discrete GPUs that support it, or forced on or off.
+    pub ray_tracing: RayTracing,
+    /// Command-line only, never saved: `--render-mode rt|dda|standard` overrides `ray_tracing`.
+    /// RT traces resident voxels only; the far field of the moon does not exist there yet.
     #[serde(skip)]
     pub tracer: vi_render::RenderMode,
+    /// Multiplier of the mouse look speed, within `MOUSE_SENSITIVITY_RANGE`.
+    pub mouse_sensitivity: f32,
     /// Command-line only: `--rt-split`, blocks per region axis in the RT acceleration structure.
     #[serde(skip)]
     pub rt_split: u32,
@@ -63,8 +67,10 @@ pub struct GraphicsSettings {
     pub object_draw_radius_m: u32,
     /// Light dust accompanying moving voxels.
     pub dust: bool,
-    /// glTF models cast shadows from their actual triangles instead of their collision hulls.
-    pub model_shadows: bool,
+    /// Specular reflections of the voxel world in glTF models, and the voxel material model.
+    pub reflections: bool,
+    /// Shadows cast by buildings and glTF models.
+    pub object_shadows: ObjectShadows,
     /// Extinction per metre; zero disables fog.
     pub fog_density: f32,
     /// Linear RGB scattering tint, edited with egui's linear RGB picker.
@@ -96,11 +102,14 @@ impl Default for GraphicsSettings {
             shadows: ShadowMode::Hard,
             ray_cost: false,
             exact_voxels: false,
+            ray_tracing: RayTracing::Auto,
             tracer: vi_render::RenderMode::Standard,
+            mouse_sensitivity: 1.0,
             rt_split: 1,
             object_draw_radius_m: 64,
             dust: true,
-            model_shadows: true,
+            reflections: true,
+            object_shadows: ObjectShadows::Hard,
             fog_density: 0.020,
             fog_color: [0.564712, 0.715694, 0.822786],
             day_night_cycle: true,
@@ -129,6 +138,9 @@ impl GraphicsSettings {
         if !settings.fog_density.is_finite() || !(0.0..=1.0).contains(&settings.fog_density)
             || settings.fog_color.iter().any(|c| !c.is_finite() || !(0.0..=1.0).contains(c)) {
             bail!("fog density and RGB channels must be in 0..1");
+        }
+        if !settings.mouse_sensitivity.is_finite() || !MOUSE_SENSITIVITY_RANGE.contains(&settings.mouse_sensitivity) {
+            bail!("mouse sensitivity must be in {}..{}", MOUSE_SENSITIVITY_RANGE.start(), MOUSE_SENSITIVITY_RANGE.end());
         }
         if !settings.sound_volume.is_finite() || !(0.0..=1.0).contains(&settings.sound_volume) {
             bail!("sound volume must be in 0..1");
@@ -174,6 +186,7 @@ impl GraphicsSettings {
             self.progressive = if block==1 {1} else {2};
         }
         if let Some(gi) = args.gi { self.gi = gi; }
+        if let Some(reflections) = args.reflections { self.reflections = reflections; }
         if let Some(shadows) = args.shadows {
             self.shadows = shadows;
         }
@@ -185,12 +198,20 @@ impl GraphicsSettings {
         }
         if let Some(tracer) = args.tracer {
             self.tracer = tracer;
+            match tracer {
+                vi_render::RenderMode::Standard => self.ray_tracing = RayTracing::Off,
+                vi_render::RenderMode::Rt => self.ray_tracing = RayTracing::On,
+                vi_render::RenderMode::Dda => {}
+            }
         }
         if let Some(split) = args.rt_split {
             self.rt_split = split;
         }
+        if let Some(mode) = args.object_shadows {
+            self.object_shadows = mode;
+        }
         if let Some(enabled) = args.model_shadows {
-            self.model_shadows = enabled;
+            self.object_shadows = if enabled { ObjectShadows::Hard } else { ObjectShadows::Off };
         }
         if let Some(dust) = args.dust {
             self.dust = dust;
@@ -206,6 +227,22 @@ impl GraphicsSettings {
             self.render_height as f32 / window_height.max(1) as f32
         };
         scale.clamp(MIN_RENDER_SCALE, 1.0)
+    }
+
+    /// The tracer to draw with. The diagnostic DDA mode and the command-line choice win; otherwise
+    /// the setting decides, and `device_has_ray_query` says whether the GPU was opened for RT.
+    pub fn resolve_tracer(&self, device_has_ray_query: bool) -> vi_render::RenderMode {
+        use vi_render::RenderMode;
+        if self.tracer == RenderMode::Dda {
+            return RenderMode::Dda;
+        }
+        match self.ray_tracing {
+            RayTracing::Off => RenderMode::Standard,
+            RayTracing::On => RenderMode::Rt,
+            // Indirect light runs on the G-buffer of the RT path, so it brings that path with it.
+            RayTracing::Auto if device_has_ray_query && (RT_DRAWS_FAR_FIELD || self.gi) => RenderMode::Rt,
+            RayTracing::Auto => RenderMode::Standard,
+        }
     }
 
     /// Applies a preset by hand: the choice stays fixed until another one is made.
@@ -247,226 +284,413 @@ impl GraphicsSettings {
     }
 }
 
+/// What the menu needs to know about the machine and the window.
+pub struct MenuEnv<'a> {
+    /// Window size in pixels; the render resolution list is built from it.
+    pub window: (u32, u32),
+    /// Labels of the connected monitors, in the system's order.
+    pub monitors: &'a [String],
+    pub can_disable_vsync: bool,
+    /// The GPU was opened with ray query, so the ray tracing renderer can run on it.
+    pub ray_tracing_available: bool,
+    /// Graphics API the device was opened with, for the label of an automatic choice.
+    pub backend: &'a str,
+    /// Label of the monitor the window is on, in the same form as `monitors`.
+    pub current_monitor: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Display,
+    Graphics,
+    Game,
+    Controls,
+    Sound,
+}
+
+impl Tab {
+    const ALL: [Tab; 5] = [Tab::Display, Tab::Graphics, Tab::Game, Tab::Controls, Tab::Sound];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Display => "Display",
+            Self::Graphics => "Graphics",
+            Self::Game => "Game",
+            Self::Controls => "Controls",
+            Self::Sound => "Sound",
+        }
+    }
+}
+
 /// Changes apply live. The caller saves them when this returns true (Resume).
-pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, can_disable_vsync: bool, window: (u32, u32), monitors: &[String]) -> bool {
+pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, env: &MenuEnv) -> bool {
     let mut resume = false;
     egui::Modal::new(egui::Id::new("graphics settings")).show(ctx, |ui| {
-        ui.set_width(400.0_f32.min((ctx.content_rect().width() - 40.0).max(100.0)));
+        ui.set_width(440.0_f32.min((ctx.content_rect().width() - 40.0).max(100.0)));
+        ui.heading("Settings");
+        ui.label("Changes apply immediately. Resume to save them.");
+        let tab_id = egui::Id::new("settings tab");
+        let mut tab = ctx.data_mut(|data| data.get_temp::<Tab>(tab_id)).unwrap_or(Tab::Display);
+        ui.horizontal(|ui| {
+            for candidate in Tab::ALL {
+                ui.selectable_value(&mut tab, candidate, candidate.label());
+            }
+        });
+        ctx.data_mut(|data| data.insert_temp(tab_id, tab));
+        ui.separator();
+        let before = QualityOptions::of(settings);
+        let quality_before = settings.quality;
+        let impostor_before = settings.impostor_lod;
         egui::ScrollArea::vertical()
-            .max_height((ctx.content_rect().height() - 40.0).max(80.0))
+            .max_height((ctx.content_rect().height() - 160.0).max(80.0))
             .show(ui, |ui| {
-                ui.heading("Settings");
-                ui.label("Changes apply immediately. Resume to save them.");
-                ui.separator();
-                let before = QualityOptions::of(settings);
-                let quality_before = settings.quality;
-                let impostor_before = settings.impostor_lod;
-                egui::Grid::new("graphics options")
-                    .num_columns(2)
-                    .spacing([20.0, 12.0])
-                    .show(ui, |ui| {
-                        ui.label("Day / night cycle");
-                        ui.checkbox(&mut settings.day_night_cycle, "Enable")
-                            .on_hover_text("Pause or resume the Moon and Earth at their current positions.");
-                        ui.end_row();
-
-                        ui.label("Sound volume");
-                        ui.add(egui::Slider::new(&mut settings.sound_volume, 0.0..=1.0)
-                            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
-                            .custom_parser(|text| text.trim_end_matches('%').trim().parse::<f64>().ok().map(|value| value / 100.0)));
-                        ui.end_row();
-
-                        {
-                            ui.label("Graphics API");
-                            egui::ComboBox::from_id_salt("graphics api")
-                                .selected_text(settings.backend.label())
-                                .show_ui(ui, |ui| {
-                                    for backend in GraphicsBackend::selectable() {
-                                        ui.selectable_value(&mut settings.backend, *backend, backend.label());
-                                    }
-                                })
-                                .response
-                                .on_hover_text("Changing the API saves the settings and restarts the game at once; the current moon is not kept.");
-                            ui.end_row();
-
-                            ui.label("VSync");
-                            ui.checkbox(&mut settings.vsync, "Synchronize with the display");
-                            ui.end_row();
-
-                            ui.label("Frame limit without VSync");
-                            ui.add_enabled(
-                                !settings.vsync,
-                                egui::DragValue::new(&mut settings.fps_limit).range(0..=1000).suffix(" FPS"),
-                            );
-                            ui.end_row();
-
-                            ui.label("Monitor");
-                            egui::ComboBox::from_id_salt("monitor")
-                                .selected_text(monitor_name(settings.monitor, monitors))
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut settings.monitor, 0, "Automatic");
-                                    for (index, name) in monitors.iter().enumerate() {
-                                        ui.selectable_value(&mut settings.monitor, index as u32 + 1, name);
-                                    }
-                                });
-                            ui.end_row();
-
-                            ui.label("Fullscreen");
-                            ui.checkbox(&mut settings.fullscreen, "Borderless");
-                            ui.end_row();
-                        }
-
-                        ui.label("Quality");
-                        egui::ComboBox::from_id_salt("quality preset")
-                            .selected_text(quality_name(settings))
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(settings.quality == Quality::Auto, "Auto").clicked() {
-                                    settings.choose_auto_quality();
-                                }
-                                for preset in Preset::ALL {
-                                    if ui.selectable_label(settings.quality == Quality::Preset(preset), preset.label()).clicked() {
-                                        settings.choose_preset(preset);
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text("Auto measures this GPU once and settles on the highest preset that keeps the GPU frame within 14 ms (about 60 FPS). Editing any option below switches to Custom.");
-                        ui.end_row();
-
-                        ui.label("Render resolution");
-                        egui::ComboBox::from_id_salt("render resolution")
-                            .selected_text(resolution_name(settings, window))
-                            .show_ui(ui, |ui| {
-                                // The window's own size comes first and follows the window when it is resized.
-                                let native = settings.render_height == 0 && settings.render_scale >= 1.0;
-                                if ui.selectable_label(native, format!("{}×{}", window.0, window.1)).clicked() {
-                                    settings.render_height = 0;
-                                    settings.render_scale = 1.0;
-                                }
-                                // Heights above the window would be upscaled, which the renderer does not do.
-                                for height in RESOLUTIONS.into_iter().rev().filter(|height| *height < window.1) {
-                                    let label = format!("{}×{height}", resolution_width(height, window));
-                                    if ui.selectable_label(settings.render_height == height, label).clicked() {
-                                        settings.render_height = height;
-                                        settings.render_scale = 1.0;
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text("Internal resolution of the voxel world. It is stretched to the window, so lower values trade sharpness for speed.");
-                        ui.end_row();
-
-                        ui.label("Render mode");
-                        egui::ComboBox::from_id_salt("progressive rendering")
-                            .selected_text(progressive_name(settings.progressive))
-                            .show_ui(ui, |ui| {
-                                for block in [1, 2] {
-                                    ui.selectable_value(&mut settings.progressive, block, progressive_name(block));
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("Global illumination");
-                        ui.checkbox(&mut settings.gi, "One diffuse bounce")
-                            .on_hover_text("Indirect diffuse lighting with a separate GPU budget. Off releases GI history buffers.");
-                        ui.end_row();
-
-                        ui.label("Shadows");
-                        egui::ComboBox::from_id_salt("shadow mode")
-                            .selected_text(shadow_name(settings.shadows))
-                            .show_ui(ui, |ui| {
-                                for mode in [ShadowMode::Hard, ShadowMode::Off] {
-                                    ui.selectable_value(&mut settings.shadows, mode, shadow_name(mode));
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("Object draw radius").on_hover_text("Hides building blocks and glTF models beyond this distance from their bounds.");
-                        ui.add(egui::Slider::new(&mut settings.object_draw_radius_m, 16..=256).suffix(" m"));
-                        ui.end_row();
-
-                        ui.label("Dust");
-                        ui.checkbox(&mut settings.dust, "Enable")
-                            .on_hover_text("Light rising dust accompanies moving voxel particles. Independent of terrain meshing.");
-                        ui.end_row();
-
-                        ui.label("Impostor LOD");
-                        ui.checkbox(&mut settings.impostor_lod.enabled, "Enable");
-                        ui.end_row();
-                        ui.label("Impostor quality");
-                        egui::ComboBox::from_id_salt("impostor quality").selected_text(format!("{:?}",settings.impostor_lod.quality)).show_ui(ui,|ui| {
-                            for q in [vi_render::ImpostorQuality::Low,vi_render::ImpostorQuality::Medium,vi_render::ImpostorQuality::High] {ui.selectable_value(&mut settings.impostor_lod.quality,q,format!("{q:?}"));}
-                        });
-                        ui.end_row();
-                        ui.label("Impostor geometry");
-                        egui::ComboBox::from_id_salt("impostor geometry").selected_text(format!("{:?}",settings.impostor_lod.geometry)).show_ui(ui,|ui| {
-                            for g in [vi_render::ImpostorGeometry::SinglePlane,vi_render::ImpostorGeometry::TriPlanar] {ui.selectable_value(&mut settings.impostor_lod.geometry,g,format!("{g:?}"));}
-                        });
-                        ui.end_row();
-                        ui.label("Automatic impostor LOD");
-                        ui.checkbox(&mut settings.impostor_lod.automatic, "Use baked quality metrics");
-                        ui.end_row();
-                        ui.label("Early impostor transition (experimental)");
-                        ui.checkbox(&mut settings.impostor_lod.early_transition, "Enable")
-                            .on_hover_text("RT reflections are not implemented. Early transitions need per-asset GPU cost validation.");
-                        ui.end_row();
-                        ui.label("Impostor mip visualization");
-                        ui.checkbox(&mut settings.impostor_lod.debug_mip, "Enable");
-                        ui.end_row();
-                        ui.label("Forced impostor mip (-1 = auto)");
-                        ui.add(egui::DragValue::new(&mut settings.impostor_lod.forced_mip).range(-1.0..=11.0));
-                        ui.end_row();
-                        ui.label("Manual impostor pixels");
-                        ui.add(egui::DragValue::new(&mut settings.impostor_lod.impostor_pixels).range(1.0..=512.0));
-                        ui.end_row();
-                        ui.label("Manual mesh pixels");
-                        ui.add(egui::DragValue::new(&mut settings.impostor_lod.mesh_pixels).range(2.0..=1024.0));
-                        ui.end_row();
-                        ui.label("Model shadows");
-                        ui.checkbox(&mut settings.model_shadows, "Enable")
-                            .on_hover_text("Buildings and other glTF models cast shadows from their real shape.");
-                        ui.end_row();
-
-                        ui.label("Helmet");
-                        ui.checkbox(&mut settings.player_model_visible, "Show");
-                        ui.end_row();
-
-                        ui.label("Fog density");
-                        ui.add(egui::DragValue::new(&mut settings.fog_density).range(0.0..=1.0).speed(0.001).max_decimals(3).suffix(" / m"))
-                            .on_hover_text("Fog density per metre. Zero disables fog. Applies immediately in every rendering mode.");
-                        ui.end_row();
-                        ui.label("Fog color");
-                        ui.color_edit_button_rgb(&mut settings.fog_color)
-                            .on_hover_text("Scattering color of the fog. Applies immediately and is saved with the graphics settings.");
-                        ui.end_row();
-                    });
-                ui.add_space(8.0);
-                {
-                    ui.small("0 FPS removes the software limit. VSync follows the display refresh rate.");
-                    if !settings.vsync && !can_disable_vsync {
-                        ui.colored_label(egui::Color32::YELLOW, "This graphics backend requires VSync.");
-                    }
+                let grid = egui::Grid::new(("settings grid", tab.label())).num_columns(2).spacing([20.0, 12.0]);
+                match tab {
+                    Tab::Display => display_tab(ui, grid, settings, env),
+                    Tab::Graphics => graphics_tab(ui, grid, settings, env),
+                    Tab::Game => game_tab(ui, grid, settings),
+                    Tab::Controls => controls_tab(ui, grid, settings),
+                    Tab::Sound => sound_tab(ui, grid, settings),
                 }
-                if settings.progressive != 1 {
-                    ui.small("Full-resolution geometry reuse. Moving views refresh within four frames; scene edits update immediately.");
-                }
-                settings.impostor_lod = settings.impostor_lod.validated();
-                settings.note_manual_edit(before, quality_before);
-                if settings.impostor_lod != impostor_before { settings.quality = Quality::Custom; }
-                ui.add_space(8.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Defaults").clicked() {
-                        // The API is not a live option: resetting it would restart the game.
-                        *settings = GraphicsSettings { backend: settings.backend, ..GraphicsSettings::default() };
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        resume = ui.button("Resume [Esc]").clicked();
-                    });
-                });
             });
+        settings.impostor_lod = settings.impostor_lod.validated();
+        settings.note_manual_edit(before, quality_before);
+        if settings.impostor_lod != impostor_before && settings.quality == quality_before {
+            settings.quality = Quality::Custom;
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Defaults").clicked() {
+                // The API is not a live option: resetting it would restart the game.
+                *settings = GraphicsSettings { backend: settings.backend, ..GraphicsSettings::default() };
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                resume = ui.button("Resume [Esc]").clicked();
+            });
+        });
     });
     resume
+}
+
+fn display_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSettings, env: &MenuEnv) {
+    grid.show(ui, |ui| {
+        ui.label("Graphics API");
+        egui::ComboBox::from_id_salt("graphics api")
+            .selected_text(match settings.backend {
+                GraphicsBackend::Auto => format!("Auto ({})", env.backend),
+                chosen => chosen.label().to_owned(),
+            })
+            .show_ui(ui, |ui| {
+                for backend in GraphicsBackend::selectable() {
+                    ui.selectable_value(&mut settings.backend, *backend, backend.label());
+                }
+            })
+            .response
+            .on_hover_text("Changing the API saves the settings and restarts the game at once; the current moon is not kept.");
+        ui.end_row();
+
+        ui.label("Monitor");
+        egui::ComboBox::from_id_salt("monitor")
+            .selected_text(match (settings.monitor, env.current_monitor) {
+                (0, Some(current)) => format!("Automatic ({current})"),
+                (index, _) => monitor_name(index, env.monitors).to_owned(),
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut settings.monitor, 0, "Automatic");
+                for (index, name) in env.monitors.iter().enumerate() {
+                    ui.selectable_value(&mut settings.monitor, index as u32 + 1, name);
+                }
+            });
+        ui.end_row();
+
+        ui.label("Fullscreen");
+        ui.checkbox(&mut settings.fullscreen, "Borderless");
+        ui.end_row();
+
+        ui.label("VSync");
+        ui.checkbox(&mut settings.vsync, "Synchronize with the display");
+        ui.end_row();
+
+        ui.label("Frame limit without VSync");
+        ui.add_enabled(
+            !settings.vsync,
+            egui::DragValue::new(&mut settings.fps_limit).range(0..=1000).suffix(" FPS"),
+        );
+        ui.end_row();
+
+        ui.label("Render resolution");
+        egui::ComboBox::from_id_salt("render resolution")
+            .selected_text(resolution_name(settings, env.window))
+            .show_ui(ui, |ui| {
+                // The window's own size comes first and follows the window when it is resized.
+                let native = settings.render_height == 0 && settings.render_scale >= 1.0;
+                if ui.selectable_label(native, format!("{}×{}", env.window.0, env.window.1)).clicked() {
+                    settings.render_height = 0;
+                    settings.render_scale = 1.0;
+                }
+                // Heights above the window would be upscaled, which the renderer does not do.
+                for height in RESOLUTIONS.into_iter().rev().filter(|height| *height < env.window.1) {
+                    let label = format!("{}×{height}", resolution_width(height, env.window));
+                    if ui.selectable_label(settings.render_height == height, label).clicked() {
+                        settings.render_height = height;
+                        settings.render_scale = 1.0;
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Internal resolution of the voxel world. It is stretched to the window, so lower values trade sharpness for speed.");
+        ui.end_row();
+    });
+    ui.add_space(8.0);
+    ui.small("0 FPS removes the software limit. VSync follows the display refresh rate.");
+    if !settings.vsync && !env.can_disable_vsync {
+        ui.colored_label(egui::Color32::YELLOW, "This graphics backend requires VSync.");
+    }
+}
+
+fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSettings, env: &MenuEnv) {
+    grid.show(ui, |ui| {
+        ui.label("Quality");
+        egui::ComboBox::from_id_salt("quality preset")
+            .selected_text(quality_name(settings))
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(settings.quality == Quality::Auto, "Auto").clicked() {
+                    settings.choose_auto_quality();
+                }
+                for preset in Preset::ALL {
+                    if ui.selectable_label(settings.quality == Quality::Preset(preset), preset.label()).clicked() {
+                        settings.choose_preset(preset);
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Auto measures this GPU once and settles on the highest preset that keeps the GPU frame within 14 ms (about 60 FPS). Editing any quality option switches to Custom.");
+        ui.end_row();
+
+        ui.label("Ray tracing");
+        egui::ComboBox::from_id_salt("ray tracing")
+            .selected_text(ray_tracing_name(settings, env))
+            .show_ui(ui, |ui| {
+                for choice in RayTracing::ALL {
+                    // Without ray query on the device the hardware path cannot start.
+                    let enabled = env.ray_tracing_available || choice != RayTracing::On;
+                    ui.add_enabled_ui(enabled, |ui| ui.selectable_value(&mut settings.ray_tracing, choice, choice.label()));
+                }
+            })
+            .response
+            .on_hover_text("Auto turns hardware ray tracing on for discrete GPUs that support it. Auto stays on the software tracer until ray tracing can draw distant terrain; On shows nearby voxels only.");
+        ui.end_row();
+
+        ui.label("Render mode");
+        egui::ComboBox::from_id_salt("progressive rendering")
+            .selected_text(progressive_name(settings.progressive))
+            .show_ui(ui, |ui| {
+                for block in [1, 2] {
+                    ui.selectable_value(&mut settings.progressive, block, progressive_name(block));
+                }
+            });
+        ui.end_row();
+
+        ui.label("Global illumination");
+        ui.checkbox(&mut settings.gi, "One diffuse bounce")
+            .on_hover_text("Indirect diffuse light: one ray per four pixels each frame, accumulated over time and smoothed. Runs on the ray tracing path of GPUs that support it (Auto switches to it); other GPUs keep the older screen cache. Off releases its buffers.");
+        ui.end_row();
+
+        ui.label("Voxel shadows");
+        egui::ComboBox::from_id_salt("shadow mode")
+            .selected_text(shadow_name(settings.shadows))
+            .show_ui(ui, |ui| {
+                for mode in [ShadowMode::Hard, ShadowMode::Off] {
+                    ui.selectable_value(&mut settings.shadows, mode, shadow_name(mode));
+                }
+            });
+        ui.end_row();
+
+        ui.label("Object shadows");
+        egui::ComboBox::from_id_salt("object shadows")
+            .selected_text(settings.object_shadows.label())
+            .show_ui(ui, |ui| {
+                for mode in ObjectShadows::ALL {
+                    ui.selectable_value(&mut settings.object_shadows, mode, mode.label());
+                }
+            })
+            .response
+            .on_hover_text("Shadows of buildings and glTF models. Hard Shadows follow the real triangles of the models. Pixelated casts them from the blocky voxel shapes of the buildings, traced through the voxel grid like the terrain. Off casts none. Voxel shadows Off turns every shadow off.");
+        ui.end_row();
+
+        ui.label("Reflections");
+        ui.checkbox(&mut settings.reflections, "Enable")
+            .on_hover_text("Shiny glTF models mirror the terrain and buildings around them. One switch for models and voxels.");
+        ui.end_row();
+
+        ui.label("Object draw radius").on_hover_text("Hides building blocks and glTF models beyond this distance from their bounds.");
+        ui.add(egui::Slider::new(&mut settings.object_draw_radius_m, 16..=256).suffix(" m"));
+        ui.end_row();
+
+        ui.label("Dust");
+        ui.checkbox(&mut settings.dust, "Enable")
+            .on_hover_text("Light rising dust accompanies moving voxel particles. Independent of terrain meshing.");
+        ui.end_row();
+
+        ui.label("Impostor LOD");
+        ui.checkbox(&mut settings.impostor_lod.enabled, "Enable");
+        ui.end_row();
+        ui.label("Impostor quality");
+        egui::ComboBox::from_id_salt("impostor quality").selected_text(format!("{:?}", settings.impostor_lod.quality)).show_ui(ui, |ui| {
+            for q in [vi_render::ImpostorQuality::Low, vi_render::ImpostorQuality::Medium, vi_render::ImpostorQuality::High] {
+                ui.selectable_value(&mut settings.impostor_lod.quality, q, format!("{q:?}"));
+            }
+        });
+        ui.end_row();
+        ui.label("Impostor geometry");
+        egui::ComboBox::from_id_salt("impostor geometry").selected_text(format!("{:?}", settings.impostor_lod.geometry)).show_ui(ui, |ui| {
+            for g in [vi_render::ImpostorGeometry::SinglePlane, vi_render::ImpostorGeometry::TriPlanar] {
+                ui.selectable_value(&mut settings.impostor_lod.geometry, g, format!("{g:?}"));
+            }
+        });
+        ui.end_row();
+        ui.label("Automatic impostor LOD");
+        ui.checkbox(&mut settings.impostor_lod.automatic, "Use baked quality metrics");
+        ui.end_row();
+        ui.label("Early impostor transition (experimental)");
+        ui.checkbox(&mut settings.impostor_lod.early_transition, "Enable")
+            .on_hover_text("RT reflections are not implemented. Early transitions need per-asset GPU cost validation.");
+        ui.end_row();
+        ui.label("Impostor mip visualization");
+        ui.checkbox(&mut settings.impostor_lod.debug_mip, "Enable");
+        ui.end_row();
+        ui.label("Forced impostor mip (-1 = auto)");
+        ui.add(egui::DragValue::new(&mut settings.impostor_lod.forced_mip).range(-1.0..=11.0));
+        ui.end_row();
+        ui.label("Manual impostor pixels");
+        ui.add(egui::DragValue::new(&mut settings.impostor_lod.impostor_pixels).range(1.0..=512.0));
+        ui.end_row();
+        ui.label("Manual mesh pixels");
+        ui.add(egui::DragValue::new(&mut settings.impostor_lod.mesh_pixels).range(2.0..=1024.0));
+        ui.end_row();
+
+        ui.label("Fog density");
+        ui.add(egui::DragValue::new(&mut settings.fog_density).range(0.0..=1.0).speed(0.001).max_decimals(3).suffix(" / m"))
+            .on_hover_text("Fog density per metre. Zero disables fog. Applies immediately in every rendering mode.");
+        ui.end_row();
+
+        ui.label("Fog color");
+        ui.color_edit_button_rgb(&mut settings.fog_color)
+            .on_hover_text("Scattering color of the fog. Applies immediately and is saved with the graphics settings.");
+        ui.end_row();
+    });
+    if !env.ray_tracing_available {
+        ui.add_space(8.0);
+        ui.small("This GPU has no hardware ray tracing; the software tracer is used.");
+    }
+    if settings.progressive != 1 {
+        ui.add_space(8.0);
+        ui.small("Full-resolution geometry reuse. Moving views refresh within four frames; scene edits update immediately.");
+    }
+}
+
+fn game_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSettings) {
+    grid.show(ui, |ui| {
+        ui.label("Day / night cycle");
+        ui.checkbox(&mut settings.day_night_cycle, "Enable")
+            .on_hover_text("Pause or resume the Moon and Earth at their current positions.");
+        ui.end_row();
+
+        ui.label("Helmet");
+        ui.checkbox(&mut settings.player_model_visible, "Show");
+        ui.end_row();
+    });
+}
+
+fn controls_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSettings) {
+    grid.show(ui, |ui| {
+        ui.label("Mouse sensitivity");
+        ui.add(egui::Slider::new(&mut settings.mouse_sensitivity, MOUSE_SENSITIVITY_RANGE)
+            .custom_formatter(|value, _| format!("{value:.2}×")));
+        ui.end_row();
+    });
+}
+
+fn sound_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSettings) {
+    grid.show(ui, |ui| {
+        ui.label("Sound volume");
+        ui.add(egui::Slider::new(&mut settings.sound_volume, 0.0..=1.0)
+            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
+            .custom_parser(|text| text.trim_end_matches('%').trim().parse::<f64>().ok().map(|value| value / 100.0)));
+        ui.end_row();
+    });
+}
+
+/// Shadows cast by models and buildings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObjectShadows {
+    /// Buildings and models cast no shadows.
+    Off,
+    /// A sun depth map of the real model triangles (saved as `Smooth` before this mode existed).
+    #[default]
+    #[serde(alias = "Smooth")]
+    Hard,
+    /// The voxel hulls of the buildings are solid for the sun rays, which trace the voxel grid.
+    Pixelated,
+}
+
+impl ObjectShadows {
+    pub const ALL: [ObjectShadows; 3] = [ObjectShadows::Off, ObjectShadows::Hard, ObjectShadows::Pixelated];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Hard => "Hard Shadows",
+            Self::Pixelated => "Pixelated",
+        }
+    }
+
+    /// Whether the sun depth map of model triangles is drawn and read.
+    pub fn triangle_map(self) -> bool {
+        self == Self::Hard
+    }
+
+    /// Whether the voxel hulls of buildings stop sun rays.
+    pub fn voxel_hulls(self) -> bool {
+        self == Self::Pixelated
+    }
+}
+
+/// How the voxel world is traced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RayTracing {
+    /// Hardware ray tracing on discrete GPUs that support it, the software tracer elsewhere.
+    #[default]
+    Auto,
+    Off,
+    On,
+}
+
+impl RayTracing {
+    pub const ALL: [RayTracing; 3] = [RayTracing::Auto, RayTracing::Off, RayTracing::On];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Off => "Off",
+            Self::On => "On",
+        }
+    }
+}
+
+/// Multiplier of the mouse look speed.
+pub const MOUSE_SENSITIVITY_RANGE: std::ops::RangeInclusive<f32> = 0.2..=3.0;
+
+/// The RT renderer draws the whole moon, not only the voxels that are resident near the player.
+/// Until it does, `RayTracing::Auto` keeps the software tracer, because RT alone shows a floating
+/// disc of terrain with empty sky around it. `On` still selects it.
+pub const RT_DRAWS_FAR_FIELD: bool = false;
+
+/// Hardware ray tracing is meant for discrete GPUs: integrated ones (such as the AMD iGPU of the
+/// reference machine) expose ray query but have no ray tracing cores and trace slower with it.
+pub fn gpu_has_ray_tracing_cores(kind: vi_render::wgpu::DeviceType) -> bool {
+    kind == vi_render::wgpu::DeviceType::DiscreteGpu
 }
 
 /// Popular internal resolutions by height. The width follows the window's aspect ratio.
@@ -496,6 +720,18 @@ fn monitor_name(index: u32, monitors: &[String]) -> &str {
         0 => "Automatic",
         n => monitors.get(n as usize - 1).map_or("Not connected", String::as_str),
     }
+}
+
+/// The ray tracing choice, with what Auto settled on.
+fn ray_tracing_name(settings: &GraphicsSettings, env: &MenuEnv) -> String {
+    if settings.ray_tracing != RayTracing::Auto {
+        return settings.ray_tracing.label().to_owned();
+    }
+    let tracer = match settings.resolve_tracer(env.ray_tracing_available) {
+        vi_render::RenderMode::Rt => "hardware",
+        _ => "software",
+    };
+    format!("Auto ({tracer})")
 }
 
 fn legacy_quality() -> Quality {
@@ -607,6 +843,69 @@ mod tests {
     }
 
     #[test]
+    fn ray_tracing_is_automatic_unless_chosen_or_forced_on_the_command_line() {
+        use vi_render::RenderMode;
+        let mut settings = GraphicsSettings::default();
+        assert_eq!(settings.ray_tracing, RayTracing::Auto);
+        // Rt only once it draws the far field; the check keeps the test valid when the flag flips.
+        let auto_rt = if RT_DRAWS_FAR_FIELD { RenderMode::Rt } else { RenderMode::Standard };
+        assert_eq!(settings.resolve_tracer(true), auto_rt);
+        settings.gi = true;
+        assert_eq!(settings.resolve_tracer(true), RenderMode::Rt, "GI needs the G-buffer path");
+        assert_eq!(settings.resolve_tracer(false), RenderMode::Standard);
+        settings.gi = false;
+        assert_eq!(settings.resolve_tracer(false), RenderMode::Standard);
+        settings.ray_tracing = RayTracing::Off;
+        assert_eq!(settings.resolve_tracer(true), RenderMode::Standard);
+        settings.ray_tracing = RayTracing::On;
+        assert_eq!(settings.resolve_tracer(false), RenderMode::Rt);
+        // The diagnostic DDA mode wins over the setting.
+        settings.tracer = RenderMode::Dda;
+        assert_eq!(settings.resolve_tracer(true), RenderMode::Dda);
+        // Files saved before the setting existed are automatic too.
+        let old: GraphicsSettings = ron::from_str("(vsync: false)").unwrap();
+        assert_eq!(old.ray_tracing, RayTracing::Auto);
+    }
+
+    #[test]
+    fn only_discrete_gpus_count_as_having_ray_tracing_cores() {
+        use vi_render::wgpu::DeviceType;
+        assert!(gpu_has_ray_tracing_cores(DeviceType::DiscreteGpu));
+        assert!(!gpu_has_ray_tracing_cores(DeviceType::IntegratedGpu));
+        assert!(!gpu_has_ray_tracing_cores(DeviceType::Cpu));
+    }
+
+    #[test]
+    fn object_shadows_are_hard_by_default_and_saved() {
+        let old: GraphicsSettings = ron::from_str("(vsync: false)").unwrap();
+        assert_eq!(old.object_shadows, ObjectShadows::Hard);
+        let smooth: GraphicsSettings = ron::from_str("(object_shadows: Smooth)").unwrap();
+        assert_eq!(smooth.object_shadows, ObjectShadows::Hard);
+        let saved = ron::to_string(&GraphicsSettings { object_shadows: ObjectShadows::Pixelated, ..Default::default() }).unwrap();
+        assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().object_shadows, ObjectShadows::Pixelated);
+    }
+
+    #[test]
+    fn automatic_ray_tracing_names_what_it_chose() {
+        let env = |ray_tracing_available| MenuEnv { window: (1920, 1080), monitors: &[], can_disable_vsync: true, ray_tracing_available, backend: "Vulkan", current_monitor: None };
+        let mut settings = GraphicsSettings { ray_tracing: RayTracing::Auto, gi: false, ..Default::default() };
+        assert_eq!(ray_tracing_name(&settings, &env(true)), "Auto (software)");
+        settings.gi = true;
+        assert_eq!(ray_tracing_name(&settings, &env(true)), "Auto (hardware)");
+        assert_eq!(ray_tracing_name(&settings, &env(false)), "Auto (software)");
+        settings.ray_tracing = RayTracing::Off;
+        assert_eq!(ray_tracing_name(&settings, &env(true)), "Off");
+    }
+
+    #[test]
+    fn mouse_sensitivity_defaults_to_one_and_round_trips() {
+        let old: GraphicsSettings = ron::from_str("(vsync: false)").unwrap();
+        assert_eq!(old.mouse_sensitivity, 1.0);
+        let saved = ron::to_string(&GraphicsSettings { mouse_sensitivity: 2.5, ..Default::default() }).unwrap();
+        assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().mouse_sensitivity, 2.5);
+    }
+
+    #[test]
     fn a_fresh_install_is_automatic_and_presets_round_trip() {
         assert_eq!(GraphicsSettings::default().quality, Quality::Auto);
         let mut settings = GraphicsSettings::default();
@@ -671,7 +970,7 @@ mod tests {
             assert!(!saved.contains("particles:"));
             assert!(!saved.contains("smooth_voxels:"));
             assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), settings);
-            egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), true, (1920, 1080), &["one".to_owned()]); }).drop_without_applying_deltas();
+            egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), &MenuEnv { window: (1920, 1080), monitors: &["one".to_owned()], can_disable_vsync: true, ray_tracing_available: true, backend: "Vulkan", current_monitor: Some("one") }); }).drop_without_applying_deltas();
         }
     }
 }

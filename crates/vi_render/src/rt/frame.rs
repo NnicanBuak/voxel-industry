@@ -4,7 +4,7 @@
 
 use wgpu::util::DeviceExt;
 
-use super::RtScene;
+use super::{RtGi, RtScene};
 
 /// Bytes of one G-buffer texel (`RtHit` in rt_gbuffer.wgsl); it also holds the sun visibility.
 const HIT_STRIDE: u64 = 16;
@@ -47,6 +47,11 @@ pub struct RtFrame {
     dda_primary: wgpu::ComputePipeline,
     dda_shadow: wgpu::ComputePipeline,
     light: wgpu::RenderPipeline,
+    /// Indirect light passes; present while the setting is on. The lighting pass reads their result.
+    gi: Option<RtGi>,
+    /// Stand-ins for the GI buffers while the passes are off (the lighting pass always binds them).
+    gi_dummy: wgpu::Buffer,
+    gi_offsets: wgpu::Buffer,
 }
 
 fn storage(binding: u32, visibility: wgpu::ShaderStages, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -112,7 +117,7 @@ impl RtFrame {
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rt light"),
-            entries: &[storage(0, fragment, true), uniform(1, fragment)],
+            entries: &[storage(0, fragment, true), uniform(1, fragment), storage(2, fragment, true), uniform(3, fragment)],
         });
         let building_grid_inv = vi_core::units::BUILDING_BLOCK_VOXELS.recip();
         let trace_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -161,7 +166,14 @@ impl RtFrame {
             cache,
         });
 
-        let (hits, params, trace_group, light_group) = Self::resources(device, &trace_layout, &light_layout, scene, size);
+        let gi_dummy = buffer(device, "rt gi placeholder", 16);
+        let gi_offsets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rt gi offsets"),
+            contents: bytemuck::cast_slice(&[0u32; 4]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let (hits, params, trace_group, light_group) =
+            Self::resources(device, &trace_layout, &light_layout, scene, size, &gi_dummy, &gi_offsets);
         Self {
             size,
             hits,
@@ -176,6 +188,9 @@ impl RtFrame {
             dda_primary,
             dda_shadow,
             light,
+            gi: None,
+            gi_dummy,
+            gi_offsets,
         }
     }
 
@@ -186,6 +201,8 @@ impl RtFrame {
         light_layout: &wgpu::BindGroupLayout,
         scene: &RtScene,
         size: (u32, u32),
+        gi_data: &wgpu::Buffer,
+        gi_offsets: &wgpu::Buffer,
     ) -> (wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup, wgpu::BindGroup) {
         let pixels = u64::from(size.0) * u64::from(size.1);
         let hits = buffer(device, "rt g-buffer", pixels * HIT_STRIDE);
@@ -200,6 +217,8 @@ impl RtFrame {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: hits.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: gi_data.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: gi_offsets.as_entire_binding() },
             ],
         });
         let trace_group = Self::trace_group(device, trace_layout, scene, &hits, &params);
@@ -208,8 +227,10 @@ impl RtFrame {
 
     /// Reallocates the G-buffer for a new resolution; the pipelines are kept.
     pub fn resize(&mut self, device: &wgpu::Device, scene: &RtScene, size: (u32, u32)) {
+        // The GI state is sized to the frame: it is created again by `set_gi`.
+        self.gi = None;
         let (hits, params, trace_group, light_group) =
-            Self::resources(device, &self.trace_layout, &self.light_layout, scene, size);
+            Self::resources(device, &self.trace_layout, &self.light_layout, scene, size, &self.gi_dummy, &self.gi_offsets);
         self.hits = hits;
         self.params = params;
         self.trace_group = trace_group;
@@ -247,6 +268,51 @@ impl RtFrame {
         self.hits.size()
     }
 
+    /// Switches the indirect light passes on or off, creating their buffers for the current size.
+    /// Returns whether they are running (they need a state buffer within the storage binding limit).
+    pub fn set_gi(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene_layout: &wgpu::BindGroupLayout,
+        wanted: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> bool {
+        let wanted = wanted && RtGi::supported(device, self.size);
+        if wanted == self.gi.is_some() {
+            return wanted;
+        }
+        self.gi = wanted.then(|| RtGi::new(device, scene_layout, &self.trace_layout, self.size, cache));
+        let (data, offsets) = match &self.gi {
+            Some(gi) => gi.result(),
+            None => (&self.gi_dummy, [0; 4]),
+        };
+        queue.write_buffer(&self.gi_offsets, 0, bytemuck::cast_slice(&offsets));
+        self.light_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rt light"),
+            layout: &self.light_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.hits.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: data.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.gi_offsets.as_entire_binding() },
+            ],
+        });
+        wanted
+    }
+
+    /// Whether the indirect light passes run in this frame's `encode`.
+    pub fn gi_ready(&self) -> bool {
+        self.gi.is_some()
+    }
+
+    /// Advances the indirect light history to the current camera; call once per frame, before `encode`.
+    pub fn gi_begin(&mut self, queue: &wgpu::Queue, view_proj: [[f32; 4]; 4], cam_pos: [f32; 4]) {
+        if let Some(gi) = self.gi.as_mut() {
+            gi.begin_frame(queue, view_proj, cam_pos);
+        }
+    }
+
     /// Rebinds the acceleration structure and pools after `scene` reallocated them.
     pub fn sync(&mut self, device: &wgpu::Device, scene: &RtScene) {
         if self.generation != scene.generation {
@@ -264,6 +330,7 @@ impl RtFrame {
         scene_group: &wgpu::BindGroup,
         trace_timing: Option<wgpu::ComputePassTimestampWrites<'_>>,
         shadow_timing: Option<wgpu::ComputePassTimestampWrites<'_>>,
+        gi_timing: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         let groups = (self.size.0.div_ceil(8), self.size.1.div_ceil(8));
         let (primary, shadow) = if software { (&self.dda_primary, &self.dda_shadow) } else { (&self.primary, &self.shadow) };
@@ -273,6 +340,9 @@ impl RtFrame {
             pass.set_bind_group(0, scene_group, &[]);
             pass.set_bind_group(1, &self.trace_group, &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
+        }
+        if let Some(gi) = &self.gi {
+            gi.encode(encoder, software, scene_group, &self.trace_group, gi_timing);
         }
     }
 

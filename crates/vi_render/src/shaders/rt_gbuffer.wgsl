@@ -5,15 +5,16 @@
 
 struct RtHit {
     t: f32,
-    // Bits 0-7 material (0 = miss), 8-9 entry axis + 1, 10-15 lod, 31 the sun reaches the point
-    // (written by the shadow pass).
+    // Bits 0-7 material (0 = miss), 8-9 entry axis + 1, 10-15 lod, 16-23 the share of the sun that
+    // reaches the point, 0-255 (written by the shadow pass).
     tags: u32,
     // The cell as three 21-bit coordinates: x and the low 11 bits of y, then the rest of y and z.
     cell_lo: u32,
     cell_hi: u32,
 };
 
-const RT_LIT_BIT: u32 = 0x80000000u;
+const RT_SHADOW_SHIFT: u32 = 16u;
+const RT_SHADOW_MASK: u32 = 0xFFu << 16u;
 
 fn rt_is_hit(h: RtHit) -> bool {
     return (h.tags & 0xFFu) != 0u;

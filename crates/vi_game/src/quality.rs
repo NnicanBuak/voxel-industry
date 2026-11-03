@@ -43,15 +43,20 @@ impl Preset {
     /// The options a preset stands for. Fog, sound, window and API options are not quality
     /// settings and are left alone; model shadows stay on because the hull fallback is slower.
     pub fn options(self) -> QualityOptions {
-        let (render_height, shadows, gi, object_draw_radius_m, dust) = match self {
-            Self::Low => (540, ShadowMode::Off, false, 48, false),
+        let (render_height, shadows, gi, object_draw_radius_m, dust, reflections) = match self {
+            Self::Low => (540, ShadowMode::Off, false, 48, false, false),
             // NOTE: sun shadows of models cost 30+ ms in the spawn scene at any resolution, so they
             // only come with High; the lower presets differ in resolution and distances.
-            Self::Medium => (720, ShadowMode::Off, false, 96, true),
-            Self::High => (1080, ShadowMode::Hard, false, 128, true),
-            Self::Ultra => (0, ShadowMode::Hard, true, 256, true),
+            Self::Medium => (720, ShadowMode::Off, false, 96, true, false),
+            Self::High => (1080, ShadowMode::Hard, false, 128, true, true),
+            Self::Ultra => (0, ShadowMode::Hard, true, 256, true, true),
         };
-        QualityOptions { impostor_quality: match self { Self::Low=>vi_render::ImpostorQuality::Low,Self::Medium=>vi_render::ImpostorQuality::Medium,_=>vi_render::ImpostorQuality::High }, render_height, render_scale: 1.0, shadows, gi, object_draw_radius_m, dust }
+        let impostor_quality = match self {
+            Self::Low => vi_render::ImpostorQuality::Low,
+            Self::Medium => vi_render::ImpostorQuality::Medium,
+            _ => vi_render::ImpostorQuality::High,
+        };
+        QualityOptions { impostor_quality, render_height, render_scale: 1.0, shadows, gi, object_draw_radius_m, dust, reflections }
     }
 
     /// Preset used before any measurement, from the kind of adapter alone.
@@ -85,6 +90,8 @@ pub struct QualityOptions {
     pub gi: bool,
     pub object_draw_radius_m: u32,
     pub dust: bool,
+    /// Reflections of the world in models (one ray per shiny pixel, +15 ms in the spawn scene).
+    pub reflections: bool,
 }
 
 impl QualityOptions {
@@ -97,6 +104,7 @@ impl QualityOptions {
             gi: settings.gi,
             object_draw_radius_m: settings.object_draw_radius_m,
             dust: settings.dust,
+            reflections: settings.reflections,
         }
     }
 
@@ -108,6 +116,7 @@ impl QualityOptions {
         settings.gi = self.gi;
         settings.object_draw_radius_m = self.object_draw_radius_m;
         settings.dust = self.dust;
+        settings.reflections = self.reflections;
     }
 }
 

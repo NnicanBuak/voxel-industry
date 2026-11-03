@@ -8,6 +8,8 @@ struct ModelMaterial {
     lighting: vec4f,
     switches: vec4u,
 };
+// Reflections below this share of the surface colour are not worth a ray.
+const REFLECTION_MIN_SHARE: f32 = 0.06;
 fn shade_model_surface(base: vec4f, alpha: f32, n: vec3f, geometric_normal: vec3f,
     metallic: f32, roughness: f32, occlusion: f32, emission: vec3f, world: vec3f, settings: ModelMaterial) -> vec4f {
     switch settings.switches.y {
@@ -43,12 +45,28 @@ fn shade_model_surface(base: vec4f, alpha: f32, n: vec3f, geometric_normal: vec3
         // Box models share the legacy object's voxel hull: a triangle-sized bias can
         // remain inside its stair steps. Normal maps must not steer this offset.
         // Geometry shadows skip hulls and retain their small receiver bias.
-        let voxel_bias = select(1.5, 0.05, scene_shadow_projection.params.x > 0.5);
+        let voxel_bias = select(1.5, 0.05, hulls_hidden());
         shadow = sun_shadow_surface(world + geometric_normal * 0.05,
             world + geometric_normal * voxel_bias, length(world-frame.cam_pos.xyz));
     }
     let direct = (diffuse+specular) * nl * frame.sun_dir.w * shadow * mix(1.0, occlusion, AO_DIRECT);
-    // Low diffuse ambient; environment-map specular IBL is not implemented here.
+    // Mirror of the surroundings. One sharp ray: jittering it inside the GGX lobe speckles without a
+    // temporal filter, so rough surfaces fade the reflection out instead of blurring it. The sun
+    // glint above already covers the brightest reflection.
+    var mirror = vec3f(0.0);
+    let reflect_weight = 1.0 - smoothstep(0.45, 0.85, roughness);
+    // Split-sum style Fresnel: grazing angles reflect more, rough ones less.
+    let fr = f0 + (max(vec3f(1.0 - roughness), f0) - f0) * pow(1.0 - nv, 5.0);
+    // A ray costs as much as a shadow ray: skip faint reflections (face-on dielectrics).
+    if (frame.helmet.z > 0.5 && reflect_weight * max(fr.r, max(fr.g, fr.b)) > REFLECTION_MIN_SHARE) {
+        var dir = reflect(-view, n);
+        // A normal map can bend the mirror direction into the surface: use the geometric one.
+        if (dot(dir, geometric_normal) <= 0.02) { dir = reflect(-view, geometric_normal); }
+        let origin = world + geometric_normal * 0.35;
+        let env = reflection_radiance(origin, dir, length(world - frame.cam_pos.xyz));
+        mirror = env * fr * reflect_weight * mix(1.0, occlusion, settings.factors.w);
+    }
+    // Low diffuse ambient; reflections of the world come from the mirror ray above.
     let ambient = base.rgb * (1.0-metallic) * settings.lighting.x * mix(1.0,occlusion,settings.factors.w);
-    return vec4f((direct + ambient + emission)*settings.lighting.y, alpha);
+    return vec4f((direct + ambient + mirror + emission)*settings.lighting.y, alpha);
 }

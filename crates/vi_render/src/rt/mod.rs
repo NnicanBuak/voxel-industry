@@ -7,6 +7,7 @@
 pub mod accel;
 pub mod caps;
 pub mod frame;
+pub mod gi;
 pub mod occupancy;
 pub mod probe;
 pub mod runtime;
@@ -17,5 +18,6 @@ mod tests;
 
 pub use accel::{RtBuildStats, RtScene, RtStats};
 pub use frame::RtFrame;
+pub use gi::RtGi;
 pub use runtime::{RenderMode, RtRuntime, RtSlot, RtStatus};
 pub use occupancy::{region_prims, Prim};

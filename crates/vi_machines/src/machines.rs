@@ -1451,6 +1451,10 @@ impl MachineSystem {
         }).collect();
         for (index, id, placement, old_lengths) in due {
             let Ok(lengths) = self.platform_supports(world, &placement) else { continue };
+            // The hull follows from the placement and the support lengths alone. Rebuilding it for
+            // unchanged lengths cost hundreds of milliseconds every 30 ticks on the launch pad
+            // (about 870 000 cells), a frame spike with no building on the map.
+            if lengths == old_lengths { continue; }
             let mut layout = self.layout(&placement);
             self.add_platform_supports(world, &placement, lengths, &mut layout);
             let fixed = self.machines[index].fixed;

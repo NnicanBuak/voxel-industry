@@ -106,7 +106,9 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
     renderer.rt_build_budget = usize::MAX;
     renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
     renderer.dust = game.graphics.dust;
-    renderer.model_shadows = game.graphics.model_shadows;
+    renderer.model_shadows = game.graphics.object_shadows.triangle_map();
+    renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
+    renderer.reflections = game.graphics.reflections;
     renderer.impostor_lod = game.graphics.impostor_lod.validated();
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
@@ -644,7 +646,9 @@ pub fn capture(
     renderer.render_mode = game.graphics.tracer;
     renderer.rt_build_budget = usize::MAX;
     renderer.dust = game.graphics.dust;
-    renderer.model_shadows = game.graphics.model_shadows;
+    renderer.model_shadows = game.graphics.object_shadows.triangle_map();
+    renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
+    renderer.reflections = game.graphics.reflections;
     renderer.impostor_lod = game.graphics.impostor_lod.validated();
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
@@ -654,6 +658,13 @@ pub fn capture(
     renderer.blocking_timer_readback = true;
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
+    // The self-test of the ray tracing path runs for seconds: without waiting, the warm-up frames
+    // would draw with the software tracer and the capture would depend on timing.
+    if renderer.render_mode != vi_render::RenderMode::Standard
+        && !renderer.wait_for_rt(&gpu.device, &gpu.queue, &mut game.world, std::time::Duration::from_secs(120))
+    {
+        log::warn!("ray tracing did not become ready; the capture uses the software tracer");
+    }
     renderer.set_objects(&gpu.device, &gpu.queue, &game.overlay_instances());
     renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
     renderer.set_vortices(game.suction_funnels(), crate::suction::settings());

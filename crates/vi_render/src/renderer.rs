@@ -374,7 +374,8 @@ struct FrameUniforms {
     /// Fog start, extinction per voxel, outer radius, scale height (world voxels).
     fog: [f32; 4],
     fog_color: [f32; 4],
-    /// x = first-person helmet visibility, y = radius beyond which no region holds explicit voxels.
+    /// x = first-person helmet visibility, y = radius beyond which no region holds explicit voxels,
+    /// z = reflections enabled, w = Lipschitz constant of the height above the terrain field.
     helmet: [f32; 4],
 }
 
@@ -930,6 +931,8 @@ pub struct VoxelRenderer {
     flag_words: Vec<u32>,
     height_view: wgpu::TextureView,
     terrain: [f32; 4],
+    /// Lipschitz constant of the height above the terrain field, for safe empty-space leaps.
+    terrain_lipschitz: f32,
     feedback: wgpu::Buffer,
     feedback_readback: wgpu::Buffer,
     feedback_map: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
@@ -942,8 +945,13 @@ pub struct VoxelRenderer {
     objects: Vec<ObjectInstance>,
     models: Option<crate::model_gpu::ModelRenderer>,
     scene_shadows: crate::scene_shadows::SceneShadows,
-    /// Experimental geometry shadows; false retains legacy hull shadows for comparison.
+    /// Sun depth map of the model triangles: buildings and models cast shadows from their real shape.
     pub model_shadows: bool,
+    /// Building hulls are solid voxels for the sun rays, which trace the voxel grid (blocky shadows).
+    /// With the depth map and this both off, objects cast no shadows.
+    pub voxel_object_shadows: bool,
+    /// Models reflect the voxel world (frame.helmet.z); off keeps the plain direct + ambient shading.
+    pub reflections: bool,
     vortices: Option<crate::vortex::VortexRenderer>,
     vortex_inputs: Vec<crate::VacuumVortex>,
     vortex_settings: crate::VortexSettings,
@@ -1054,6 +1062,9 @@ impl VoxelRenderer {
             gpu_world_started.elapsed().as_secs_f32()
         );
         let (height_view, terrain) = create_height_texture(device, queue, world);
+        let slope = world.generator().terrain_slope_bound();
+        let terrain_lipschitz = (1.0 + slope * slope).sqrt();
+        log::info!("terrain slope bound {slope:.2}, height Lipschitz constant {terrain_lipschitz:.2}");
         let feedback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("visible chunks"),
             size: (FEEDBACK_WORDS * 4) as u64,
@@ -1510,6 +1521,7 @@ impl VoxelRenderer {
             flag_words,
             height_view,
             terrain,
+            terrain_lipschitz,
             feedback,
             feedback_readback,
             feedback_map: None,
@@ -1523,6 +1535,8 @@ impl VoxelRenderer {
             models: None,
             scene_shadows,
             model_shadows: false,
+            voxel_object_shadows: false,
+            reflections: false,
             vortices: None,
             vortex_inputs: Vec::new(),
             vortex_settings: Default::default(),
@@ -2275,7 +2289,7 @@ impl VoxelRenderer {
     /// may stand inside one. Tracers that show resident voxels only treat procedural terrain as air.
     fn camera_cell_is_solid(&self, world: &World) -> bool {
         let cell = self.focus.floor().as_ivec3();
-        let resident_only = self.exact_voxels || self.render_mode != crate::rt::RenderMode::Standard;
+        let resident_only = self.exact_voxels;
         let material = if resident_only {
             let local = cell & 31;
             world.chunk_index(World::chunk_of(cell))
@@ -2288,7 +2302,7 @@ impl VoxelRenderer {
     }
 
     /// Creates or resizes the G-buffer of the RT path and rebinds reallocated acceleration structures.
-    fn prepare_rt_frame(&mut self, device: &wgpu::Device, internal: (u32, u32)) {
+    fn prepare_rt_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, internal: (u32, u32), want_gi: bool) {
         let Some(rt) = self.rt.runtime_mut() else { return };
         if let Some(frame) = rt.frame.as_mut().filter(|f| f.size() != internal) {
             frame.resize(device, &rt.scene, internal);
@@ -2315,6 +2329,7 @@ impl VoxelRenderer {
         }
         if let Some(frame) = rt.frame.as_mut() {
             frame.sync(device, &rt.scene);
+            frame.set_gi(device, queue, &self.layout, want_gi, self.pipeline_cache.as_ref().map(|c| &c.pipeline));
         }
     }
 
@@ -2358,6 +2373,12 @@ impl VoxelRenderer {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// Ray tracing is the chosen mode but its passes are not drawing yet: the startup self-test or the
+    /// first build is still running. False once it works or has given up.
+    pub fn rt_pending(&self) -> bool {
+        self.render_mode != crate::rt::RenderMode::Standard && !self.rt.failed() && !self.rt_drawn
     }
 
     /// State of the ray tracing path for the debug screen and benchmark reports.
@@ -2568,7 +2589,7 @@ impl VoxelRenderer {
             && crate::rt::RtFrame::supported(device, internal)
             && self.rt.ready();
         if rt_active {
-            self.prepare_rt_frame(device, internal);
+            self.prepare_rt_frame(device, queue, internal, self.gi);
         }
         self.rt_drawn = rt_active;
         if self.progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting
@@ -2689,6 +2710,13 @@ impl VoxelRenderer {
         }
 
         self.clipmaps.prepare(queue, camera.position, &changed, self.gpu_world.dims());
+        // Indirect light of the G-buffer path replaces the cached GI there; its history follows the camera.
+        let gi_active = rt_active && self.rt.runtime().and_then(|rt| rt.frame.as_ref()).is_some_and(|f| f.gi_ready());
+        if gi_active {
+            if let Some(frame) = self.rt.runtime_mut().and_then(|rt| rt.frame.as_mut()) {
+                frame.gi_begin(queue, view_proj.to_cols_array_2d(), camera.position.extend(0.0).to_array());
+            }
+        }
         let uniforms = FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             cam_pos: camera.position.extend(pixel_angle).to_array(),
@@ -2727,7 +2755,14 @@ impl VoxelRenderer {
                 internal.1 as f32 / size.1.max(1) as f32,
                 self.shadows.shader_value(),
             ],
-            lod_distances: [0.0, (self.exact_voxels || rt_active) as u8 as f32, 0.0, 2.0 * self.radius],
+            // Hybrid: hardware rays for regions with explicit voxels, the DDA for the rest. The
+            // exact-voxels benchmark mode stays resident-only for every tracer.
+            lod_distances: [
+                gi_active as u8 as f32,
+                self.exact_voxels as u8 as f32,
+                (rt_active && self.render_mode == crate::rt::RenderMode::Rt && !self.exact_voxels) as u8 as f32,
+                2.0 * self.radius,
+            ],
             terrain: self.terrain,
             dims: [
                 self.gpu_world.dims(),
@@ -2749,7 +2784,7 @@ impl VoxelRenderer {
                 (self.radius * 0.03).clamp(24.0, 128.0),
             ],
             fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], 0.0],
-            helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), 0.0, 0.0],
+            helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), self.reflections as u8 as f32, self.terrain_lipschitz],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         note_upload(std::mem::size_of_val(&uniforms));
@@ -2759,7 +2794,7 @@ impl VoxelRenderer {
         let diag = if self.profiling { self.timer.as_ref() } else { None };
         let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !self.ray_cost;
         let shadow_dirty = self.scene_shadows.prepare(queue, camera.position, scene.sun_dir, self.object_draw_radius,
-            shadow_enabled, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
+            shadow_enabled, self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
         let mut draws = if shadow_dirty {
             self.scene_shadows.encode(encoder, self.models.as_ref(), camera.position, self.object_draw_radius,
                 diag.and_then(|timer| timer.writes(SLOT_MODEL_SHADOWS as u32)))
@@ -3027,6 +3062,7 @@ impl VoxelRenderer {
                     &self.bind_group,
                     diag.map(|t| t.compute_writes(SLOT_RT_TRACE as u32)),
                     diag.map(|t| t.compute_writes(SLOT_RT_SHADOW as u32)),
+                    diag.map(|t| t.compute_writes(SLOT_GI as u32)),
                 );
             }
             let mut pass = scene_pass(encoder, targets, timer, "world", true, SLOT_WORLD as u32);
@@ -3427,12 +3463,14 @@ fn create_height_texture(
 ) -> (wgpu::TextureView, [f32; 4]) {
     let (res, data) = world.generator().height_data();
     let levels = max_mips(res, data);
+    let materials = world.generator().surface_material_map();
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("procedural moon silhouette"),
+        // Layers 0..6: surface radius of the six cube faces. Layers 6..12: surface material ids.
         size: wgpu::Extent3d {
             width: res,
             height: res,
-            depth_or_array_layers: 6,
+            depth_or_array_layers: 12,
         },
         mip_level_count: levels.len() as u32 + 1,
         sample_count: 1,
@@ -3441,9 +3479,10 @@ fn create_height_texture(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    write_height_level(queue, &texture, 0, res, data);
+    write_height_level(queue, &texture, 0, 0, res, data);
+    write_height_level(queue, &texture, 0, 6, res, materials.data().1);
     for (m, (size, level)) in levels.iter().enumerate() {
-        write_height_level(queue, &texture, m as u32 + 1, *size, level);
+        write_height_level(queue, &texture, m as u32 + 1, 0, *size, level);
     }
     let (min, max) = world.generator().height_range_global();
     let terrain = [
@@ -3472,7 +3511,7 @@ fn faces_misaligned_in_one_write(size: u32) -> bool {
 
 /// Uploads one mip level of the six-face `R32Float` height map; `texels` holds the faces back to back.
 /// NOTE: a misaligned level is written face by face; each write then starts at offset 0.
-fn write_height_level(queue: &wgpu::Queue, texture: &wgpu::Texture, mip_level: u32, size: u32, texels: &[f32]) {
+fn write_height_level(queue: &wgpu::Queue, texture: &wgpu::Texture, mip_level: u32, first_layer: u32, size: u32, texels: &[f32]) {
     let layout = wgpu::TexelCopyBufferLayout {
         offset: 0,
         bytes_per_row: Some(size * 4),
@@ -3487,7 +3526,7 @@ fn write_height_level(queue: &wgpu::Queue, texture: &wgpu::Texture, mip_level: u
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level,
-                origin: wgpu::Origin3d { x: 0, y: 0, z: if faces_at_once { 0 } else { write as u32 } },
+                origin: wgpu::Origin3d { x: 0, y: 0, z: first_layer + if faces_at_once { 0 } else { write as u32 } },
                 aspect: wgpu::TextureAspect::All,
             },
             bytemuck::cast_slice(&texels[range]),

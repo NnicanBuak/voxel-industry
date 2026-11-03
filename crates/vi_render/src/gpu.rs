@@ -101,16 +101,30 @@ impl Gpu {
     /// Picks a high-performance adapter. Requests the adapter's own limits because the
     /// brick pool needs storage bindings far above the WebGPU defaults (128 MiB).
     pub async fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self> {
-        Self::create(instance, surface, false).await
+        Self::create(instance, surface, |_| false).await
     }
 
     /// Like [`Gpu::new`], and also enables ray query when the adapter offers it (`ray_tracing` tells
     /// whether it did). The feature is experimental in wgpu and stays off for the regular device.
     pub async fn with_ray_tracing(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self> {
-        Self::create(instance, surface, true).await
+        Self::create(instance, surface, |_| true).await
     }
 
-    async fn create(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, want_ray_tracing: bool) -> Result<Self> {
+    /// Like [`Gpu::with_ray_tracing`], but asks `wanted` about the chosen adapter first, so the
+    /// caller can enable ray query only on hardware worth it.
+    pub async fn with_ray_tracing_where(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        wanted: impl FnOnce(&wgpu::AdapterInfo) -> bool,
+    ) -> Result<Self> {
+        Self::create(instance, surface, wanted).await
+    }
+
+    async fn create(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        wanted: impl FnOnce(&wgpu::AdapterInfo) -> bool,
+    ) -> Result<Self> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: power_preference(),
@@ -130,6 +144,7 @@ impl Gpu {
         // Per-pass GPU timers when the hardware has them; rendering works without.
         let optional = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_CACHE;
         let mut required_features = adapter.features() & optional;
+        let want_ray_tracing = wanted(&info);
         let ray_tracing = want_ray_tracing && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
         if want_ray_tracing && !ray_tracing {
             log::warn!("ray query is not available on {}", info.name);
