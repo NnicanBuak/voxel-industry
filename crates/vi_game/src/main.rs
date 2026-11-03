@@ -20,6 +20,7 @@ mod hardware;
 mod headless;
 mod hud;
 mod profiling;
+mod quality;
 mod meteors;
 mod machine_models;
 mod moon_step;

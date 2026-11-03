@@ -161,7 +161,7 @@ impl GpuLog {
             ("vortex", |t| t.vortex),
             ("composite", |t| t.composite),
             ("objects_unsplit", |t| t.objects),
-            ("pass_sum", |t| t.world + t.cache + t.rt_trace + t.rt_shadow + t.models + t.model_shadows + t.particles + t.smoke + t.boxes + t.clipmaps + t.gi + t.vortex + t.composite),
+            ("pass_sum", PassTimes::total),
         ];
         for (name, pick) in categories {
             if !profiling || !timings.supported || self.samples.is_empty() {
