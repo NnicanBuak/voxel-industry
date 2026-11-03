@@ -36,6 +36,9 @@ pub struct GraphicsSettings {
     /// ray tracing; the far field of the moon does not exist there yet.
     #[serde(skip)]
     pub tracer: vi_render::RenderMode,
+    /// Command-line only: `--rt-split`, blocks per region axis in the RT acceleration structure.
+    #[serde(skip)]
+    pub rt_split: u32,
     /// Radius for separate scene objects, in metres.
     pub object_draw_radius_m: u32,
     /// Light dust accompanying moving voxels.
@@ -67,6 +70,7 @@ impl Default for GraphicsSettings {
             ray_cost: false,
             exact_voxels: false,
             tracer: vi_render::RenderMode::Standard,
+            rt_split: 1,
             object_draw_radius_m: 64,
             dust: true,
             model_shadows: true,
@@ -140,6 +144,9 @@ impl GraphicsSettings {
         }
         if let Some(tracer) = args.tracer {
             self.tracer = tracer;
+        }
+        if let Some(split) = args.rt_split {
+            self.rt_split = split;
         }
         if let Some(enabled) = args.model_shadows {
             self.model_shadows = enabled;

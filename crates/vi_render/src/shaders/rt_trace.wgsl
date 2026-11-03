@@ -9,9 +9,8 @@
 // 16 words per chunk; bit x + 8y + 64z.
 @group(1) @binding(2) var<storage, read> rt_masks: array<u32>;
 @group(1) @binding(3) var<storage, read_write> rt_hits: array<RtHit>;
-@group(1) @binding(4) var<storage, read_write> rt_shadows: array<f32>;
 // Width and height of the G-buffer.
-@group(1) @binding(5) var<uniform> rt_size: vec4u;
+@group(1) @binding(4) var<uniform> rt_size: vec4u;
 
 const RT_CHUNK_STEPS: i32 = 28;
 
@@ -128,9 +127,13 @@ fn rt_store(gid: vec3u, found: bool, t: f32, cell: vec3i, axis: i32, mat: u32, l
     var h: RtHit;
     h.t = t;
     h.tags = 0u;
+    h.cell_lo = 0u;
+    h.cell_hi = 0u;
     if (found) {
         h.tags = mat | (u32(axis + 1) << 8u) | (u32(lod) << 10u);
-        h.cx = cell.x; h.cy = cell.y; h.cz = cell.z;
+        let packed = rt_pack_cell(cell);
+        h.cell_lo = packed.x;
+        h.cell_hi = packed.y;
     }
     rt_hits[gid.y * rt_size.x + gid.x] = h;
 }
@@ -163,7 +166,7 @@ struct ShadowJob {
 fn shadow_job(gid: vec3u) -> ShadowJob {
     var job: ShadowJob;
     let g = rt_hits[gid.y * rt_size.x + gid.x];
-    if (g.tags == 0u) {
+    if (!rt_is_hit(g)) {
         job.kind = 0u;
         return job;
     }
@@ -184,6 +187,13 @@ fn shadow_job(gid: vec3u) -> ShadowJob {
     return job;
 }
 
+// Stores the sun visibility of a pixel in the lit bit of its G-buffer record.
+fn rt_store_shadow(gid: vec3u, shadow: f32) {
+    let i = gid.y * rt_size.x + gid.x;
+    let tags = rt_hits[i].tags & ~RT_LIT_BIT;
+    rt_hits[i].tags = tags | select(0u, RT_LIT_BIT, shadow > 0.5);
+}
+
 // Sun visibility from the hardware-traced hit.
 @compute @workgroup_size(8, 8)
 fn rt_shadow(@builtin(global_invocation_id) gid: vec3u) {
@@ -202,7 +212,7 @@ fn rt_shadow(@builtin(global_invocation_id) gid: vec3u) {
             }
         }
     }
-    rt_shadows[gid.y * rt_size.x + gid.x] = shadow;
+    rt_store_shadow(gid, shadow);
 }
 
 // Sun visibility with the DDA, as shade_hit computes it without a G-buffer.
@@ -214,5 +224,5 @@ fn dda_shadow(@builtin(global_invocation_id) gid: vec3u) {
     if (job.kind == 2u) {
         shadow = sun_shadow_surface(job.surface, job.start, job.t);
     }
-    rt_shadows[gid.y * rt_size.x + gid.x] = shadow;
+    rt_store_shadow(gid, shadow);
 }

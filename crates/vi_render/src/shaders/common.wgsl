@@ -428,6 +428,8 @@ fn clip_cell_empty(p: vec3f, level: u32) -> bool {
 }
 
 fn request_detail(cell: vec3i, distance: f32) {
+    // Exact-voxels mode shows resident data only, so nothing is ever streamed in for it.
+    if (exact_voxels()) { return; }
     if (distance * pixel_angle() > DETAIL_REQUEST_LIMIT) { return; }
     if (any(cell < vec3i(0)) || any(cell >= vec3i(world_size()))) { return; }
     let c = cell >> vec3u(5u);

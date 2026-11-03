@@ -77,6 +77,15 @@ impl GraphicsBackend {
     }
 }
 
+/// High-performance adapter by default; `VI_GPU_POWER=low` picks the integrated one, which lets
+/// benchmarks compare both GPUs of a machine.
+fn power_preference() -> wgpu::PowerPreference {
+    match std::env::var("VI_GPU_POWER").as_deref() {
+        Ok("low") => wgpu::PowerPreference::LowPower,
+        _ => wgpu::PowerPreference::HighPerformance,
+    }
+}
+
 /// Device and queue shared by the voxel renderer and the UI.
 pub struct Gpu {
     pub instance: wgpu::Instance,
@@ -104,7 +113,7 @@ impl Gpu {
     async fn create(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, want_ray_tracing: bool) -> Result<Self> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
+                power_preference: power_preference(),
                 force_fallback_adapter: false,
                 compatible_surface: surface,
                 apply_limit_buckets: false,

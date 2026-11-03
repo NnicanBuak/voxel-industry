@@ -1,22 +1,43 @@
 // G-buffer of the ray tracing path: the first hit of every primary ray, as written by the trace
 // pass and read by the shadow and lighting passes. Position and normal follow from the distance,
-// the entry face and the pixel ray; the cell and material feed `shade_hit` unchanged.
+// the entry face and the pixel ray; the cell and material feed `shade_hit` unchanged. One record
+// is 16 bytes, so a pass reads it with a single load.
 
 struct RtHit {
     t: f32,
-    // 0 for a miss, otherwise material | (entry axis + 1) << 8 | lod << 10.
+    // Bits 0-7 material (0 = miss), 8-9 entry axis + 1, 10-15 lod, 31 the sun reaches the point
+    // (written by the shadow pass).
     tags: u32,
-    cx: i32,
-    cy: i32,
-    cz: i32,
+    // The cell as three 21-bit coordinates: x and the low 11 bits of y, then the rest of y and z.
+    cell_lo: u32,
+    cell_hi: u32,
 };
+
+const RT_LIT_BIT: u32 = 0x80000000u;
+
+fn rt_is_hit(h: RtHit) -> bool {
+    return (h.tags & 0xFFu) != 0u;
+}
+
+fn rt_pack_cell(c: vec3i) -> vec2u {
+    let v = vec3u(c) & vec3u(0x1FFFFFu);
+    return vec2u(v.x | (v.y << 21u), (v.y >> 11u) | (v.z << 10u));
+}
+
+fn rt_unpack_cell(lo: u32, hi: u32) -> vec3i {
+    return vec3i(
+        i32(lo & 0x1FFFFFu),
+        i32((lo >> 21u) | ((hi & 0x3FFu) << 11u)),
+        i32(hi >> 10u),
+    );
+}
 
 fn rt_unpack(h: RtHit) -> Hit {
     var hit: Hit;
-    hit.hit = h.tags != 0u;
+    hit.hit = rt_is_hit(h);
     hit.t = h.t;
     hit.mat = h.tags & 0xFFu;
-    hit.cell = vec3i(h.cx, h.cy, h.cz);
+    hit.cell = rt_unpack_cell(h.cell_lo, h.cell_hi);
     hit.axis = i32((h.tags >> 8u) & 3u) - 1;
     hit.lod = max(i32((h.tags >> 10u) & 63u), 1);
     hit.steps = 1;

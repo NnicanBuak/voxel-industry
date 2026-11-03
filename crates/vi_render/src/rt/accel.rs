@@ -1,8 +1,9 @@
 //! Acceleration structures over the occupancy of [`super::occupancy`].
 //!
-//! Every non-empty region owns a contiguous range of primitives in two shared buffers (AABBs for
-//! the BLAS build, occupancy masks for the shader) and one BLAS sized for that range. A single
-//! TLAS holds one instance per region; its custom data is the first primitive of the range, so a
+//! Every non-empty block owns a contiguous range of primitives in two shared buffers (AABBs for
+//! the BLAS build, occupancy masks for the shader) and one BLAS sized for that range. A block is
+//! a whole region (32³ voxels) or, with a split, an equal part of one (16³ or 8³). A single
+//! TLAS holds one instance per block; its custom data is the first primitive of the range, so a
 //! shader finds the chunk of a hit at `custom_data + primitive_index`.
 //!
 //! Edits are queued and applied in [`RtScene::build`] with a per-call region budget, so a burst of
@@ -20,7 +21,7 @@ const AABB_STRIDE: u64 = 32;
 /// Bytes of one occupancy mask: 512 bits.
 const MASK_STRIDE: u64 = 64;
 /// Region sizes in primitives. A region owns the smallest range that fits it.
-const CLASSES: [u32; 4] = [8, 16, 32, 64];
+const CLASSES: [u32; 7] = [1, 2, 4, 8, 16, 32, 64];
 const INITIAL_POOL: u32 = 4096;
 const INITIAL_INSTANCES: u32 = 256;
 const IDENTITY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -68,7 +69,7 @@ struct Region {
 struct Pool {
     next: u32,
     capacity: u32,
-    free: [Vec<u32>; 4],
+    free: [Vec<u32>; CLASSES.len()],
 }
 
 impl Pool {
@@ -88,6 +89,8 @@ impl Pool {
 
 pub struct RtScene {
     dims: u32,
+    /// Blocks per region axis: 1 (one BLAS per region), 2 (16³ blocks) or 4 (one BLAS per chunk).
+    split: usize,
     aabbs: wgpu::Buffer,
     masks: wgpu::Buffer,
     pool: Pool,
@@ -139,11 +142,13 @@ const MASK_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST).union(wgpu::BufferUsages::COPY_SRC);
 
 impl RtScene {
-    /// `dims` is the world size in regions per axis. The device must have been created with
-    /// `EXPERIMENTAL_RAY_QUERY` (see `Gpu::with_ray_tracing`).
-    pub fn new(device: &wgpu::Device, dims: u32) -> Self {
+    /// `dims` is the world size in regions per axis; `split` the blocks per region axis (1, 2 or 4).
+    /// The device must have been created with `EXPERIMENTAL_RAY_QUERY` (see `Gpu::with_ray_tracing`).
+    pub fn new(device: &wgpu::Device, dims: u32, split: u32) -> Self {
+        assert!(matches!(split, 1 | 2 | 4), "BLAS split must be 1, 2 or 4");
         Self {
             dims,
+            split: split as usize,
             aabbs: pool_buffer(device, "rt aabbs", INITIAL_POOL as u64 * AABB_STRIDE, AABB_USAGE),
             masks: pool_buffer(device, "rt masks", INITIAL_POOL as u64 * MASK_STRIDE, MASK_USAGE),
             pool: Pool { next: 0, capacity: INITIAL_POOL, free: Default::default() },
@@ -204,15 +209,21 @@ impl RtScene {
         let started = Instant::now();
         let mut stats = RtBuildStats::default();
         let mut built = Vec::new();
-        while stats.regions as usize + stats.removed as usize + built.len() < max_regions {
+        let blocks = self.split.pow(3);
+        let mut taken = 0;
+        while taken < max_regions {
             let Some(index) = self.queue.pop_front() else { break };
+            taken += 1;
             let prims = self.pending.remove(&index).expect("queued region has data");
-            if prims.is_empty() {
-                stats.removed += self.remove(index) as u32;
-                continue;
+            for (block, prims) in self.split_prims(prims).into_iter().enumerate() {
+                let key = index * blocks + block;
+                if prims.is_empty() {
+                    stats.removed += self.remove(key) as u32;
+                } else {
+                    stats.blas_created += self.place(device, queue, key, &prims) as u32;
+                    built.push(key);
+                }
             }
-            stats.blas_created += self.place(device, queue, index, &prims) as u32;
-            built.push(index);
         }
         stats.regions = built.len() as u32;
         if !built.is_empty() || self.tlas_dirty {
@@ -245,6 +256,19 @@ impl RtScene {
         stats
     }
 
+    /// Sorts the chunks of a region into its blocks.
+    fn split_prims(&self, prims: Vec<Prim>) -> Vec<Vec<Prim>> {
+        let split = self.split;
+        let mut blocks = vec![Vec::new(); split.pow(3)];
+        let per = 4 / split;
+        for p in prims {
+            let c = p.chunk as usize;
+            let (x, y, z) = (c % 4 / per, c / 4 % 4 / per, c / 16 / per);
+            blocks[x + y * split + z * split * split].push(p);
+        }
+        blocks
+    }
+
     fn remove(&mut self, index: usize) -> bool {
         let Some(region) = self.regions.remove(&index) else { return false };
         self.pool.release(region.base, region.class);
@@ -266,7 +290,8 @@ impl RtScene {
             old.unwrap().0
         };
         let n = self.dims as usize;
-        let origin = [index % n, index / n % n, index / (n * n)].map(|c| (c * 32) as f32);
+        let region = index / self.split.pow(3);
+        let origin = [region % n, region / n % n, region / (n * n)].map(|c| (c * 32) as f32);
         let mut aabbs = Vec::<f32>::with_capacity(prims.len() * 8);
         let mut masks = Vec::<u32>::with_capacity(prims.len() * 16);
         for p in prims {

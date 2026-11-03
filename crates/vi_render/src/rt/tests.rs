@@ -79,13 +79,17 @@ impl Harness {
     }
 
     fn new_sized(radius: u32) -> Self {
+        Self::new_split(radius, 1)
+    }
+
+    fn new_split(radius: u32, split: u32) -> Self {
         let gpu = pollster::block_on(crate::Gpu::with_ray_tracing(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
         assert!(gpu.ray_tracing, "this test needs ray query");
         let world = vi_world::test_util::small_world(radius);
         let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 6.0)).floor().as_ivec3();
         let mut gw = GpuWorld::new(&gpu.device, &gpu.queue, &world);
         gw.enable_rt_tracking(&world);
-        let scene = RtScene::new(&gpu.device, world.dims() as u32);
+        let scene = RtScene::new(&gpu.device, world.dims() as u32, split);
         let probe = Probe::new(&gpu.device);
         Self { gpu, world, gw, scene, hidden: HashSet::new(), base, probe }
     }
@@ -147,7 +151,19 @@ impl Harness {
 #[test]
 #[ignore = "requires a native GPU with Vulkan ray query"]
 fn tlas_hits_match_cpu_dda_through_edits_growth_and_removal() {
-    let mut h = Harness::new();
+    edit_sequence(1);
+}
+
+#[test]
+#[ignore = "requires a native GPU with Vulkan ray query"]
+fn split_blas_blocks_match_cpu_dda_through_edits() {
+    edit_sequence(2);
+    edit_sequence(4);
+}
+
+fn edit_sequence(split: u32) {
+    println!("--- BLAS split {split}");
+    let mut h = Harness::new_split(64, split);
     let rock = h.world.materials().require("anorthosite").unwrap();
 
     // Stairs plus a floating slab: several regions, mixed uniform and dense chunks.
@@ -200,7 +216,8 @@ fn tlas_hits_match_cpu_dda_through_edits_growth_and_removal() {
     let changes = h.gw.take_rt_changes();
     h.scene.queue_changes(changes);
     let first = h.scene.build(&h.gpu.device, &h.gpu.queue, 2);
-    assert!(first.regions + first.removed <= 2 && first.queued_left > 0, "{first:?}");
+    // The budget counts regions; a split region yields several BLAS.
+    assert!(first.regions + first.removed <= 2 * (split as u32).pow(3) && first.queued_left > 0, "{first:?}");
     let mut rounds = 1;
     while h.scene.stats().queued > 0 {
         h.scene.build(&h.gpu.device, &h.gpu.queue, 2);
@@ -223,7 +240,7 @@ fn pool_and_tlas_grow_with_many_regions() {
     let probe = Probe::new(&gpu.device);
     // 8³ solid regions: 512 instances and 32 768 chunks, past the initial 256 and 4096.
     let dims = 8usize;
-    let mut scene = RtScene::new(&gpu.device, dims as u32);
+    let mut scene = RtScene::new(&gpu.device, dims as u32, 1);
     let before = scene.generation;
     scene.queue_changes((0..dims * dims * dims).map(|i| (i, rock_region())).collect());
     let built = scene.build(&gpu.device, &gpu.queue, usize::MAX);
@@ -266,10 +283,15 @@ fn terrain_build_cost() {
     let changes = h.gw.take_rt_changes();
     h.scene.queue_changes(changes);
     let occupancy_ms = t.elapsed().as_secs_f64() * 1e3;
+    let allocated = |h: &Harness| h.gpu.device.generate_allocator_report().map(|r| r.total_allocated_bytes);
+    let before_build = allocated(&h);
     let t = std::time::Instant::now();
     let first = h.scene.build(&h.gpu.device, &h.gpu.queue, usize::MAX);
     h.gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let first_ms = t.elapsed().as_secs_f64() * 1e3;
+    if let (Some(a), Some(b)) = (before_build, allocated(&h)) {
+        println!("device memory grew by {:.2} MiB with the first build (BLAS, TLAS, scratch)", (b - a) as f64 / 1048576.0);
+    }
     let stats = h.scene.stats();
     println!("resident regions {resident}; GpuWorld sync (with occupancy) {sync_ms:.0} ms");
     println!("first build: {first:?}; wall incl. GPU {first_ms:.1} ms");

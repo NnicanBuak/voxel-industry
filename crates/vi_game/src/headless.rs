@@ -100,6 +100,7 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.exact_voxels = game.graphics.exact_voxels;
     renderer.render_mode = game.graphics.tracer;
+    renderer.rt_split = game.graphics.rt_split;
     // Benchmarks measure the finished mirror, not the build-up of it.
     renderer.rt_build_budget = usize::MAX;
     renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
@@ -164,6 +165,7 @@ fn base_report(
         .flag("gi", renderer.gi)
         .flag("exact_voxels", renderer.exact_voxels)
         .text("tracer", format!("{:?}", renderer.render_mode))
+        .num("rt_blas_split", renderer.rt_split)
         .text("shadows", format!("{:?}", renderer.shadows))
         .flag("dust", renderer.dust)
         .num("fog_density", renderer.fog_density)
@@ -184,6 +186,11 @@ fn base_report(
         .num("resident_regions", game.world.resident_chunks().count() as f64)
         .num("resident_coarse_proxies", game.world.resident_chunks().filter(|(_, c)| matches!(c, vi_world::Chunk::Coarse(_))).count() as f64)
         .text("ui", "not drawn (offscreen, no vsync)");
+    // Everything the process allocated on the device (buffers, textures, acceleration structures).
+    match gpu.device.generate_allocator_report() {
+        Some(memory) => report.num("gpu_allocated_bytes", memory.total_allocated_bytes as f64),
+        None => report.missing("gpu_allocated_bytes"),
+    };
 }
 
 fn frame_fields(report: &mut Report, times: &[f32], elapsed: f32, frames: u32) {
@@ -398,6 +405,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
     configure_bench_renderer(game, &mut renderer, opts);
     renderer.wait_for_active_pipelines(&gpu.device);
+    wait_for_rt(&gpu, &mut renderer, game)?;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("frame benchmark"),
         size: wgpu::Extent3d {
@@ -430,6 +438,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let mut sim = PerfCollector::default();
     let mut apply_ms = 0.0f64;
     let mut uploaded_bytes = 0u64;
+    let mut rt_builds = Vec::new();
     for frame in 0..warmup + frames {
         let started = Instant::now();
         let dt = started.duration_since(previous).as_secs_f32();
@@ -497,6 +506,9 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
             apply_ms += std::mem::take(&mut game.world_apply_ms) as f64;
             uploaded_bytes += renderer.frame_stats().upload_bytes;
             gpu_log.observe(&renderer);
+            if renderer.render_mode != vi_render::RenderMode::Standard {
+                rt_builds.push(renderer.rt_status().build);
+            }
         }
     }
     let elapsed = measured.elapsed().as_secs_f32();
@@ -517,6 +529,18 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let tick = sim.snapshot.sim;
     let mut report = Report::default();
     base_report(&mut report, "frames", game, &gpu, &renderer, opts, size, frames, warmup);
+    if !rt_builds.is_empty() {
+        // Per frame: the mirror's rebuild of the regions the simulation changed.
+        let cpu = percentiles(rt_builds.iter().map(|b| b.cpu_ms));
+        let n = rt_builds.len() as f64;
+        report
+            .num("rt_build_frame_cpu_mean_ms", rt_builds.iter().map(|b| b.cpu_ms as f64).sum::<f64>() / n)
+            .num("rt_build_frame_cpu_p99_ms", cpu.p99)
+            .num("rt_build_regions_per_frame_mean", rt_builds.iter().map(|b| b.regions as f64).sum::<f64>() / n)
+            .num("rt_blas_created_total", rt_builds.iter().map(|b| b.blas_created as f64).sum::<f64>())
+            .num("rt_removed_regions_total", rt_builds.iter().map(|b| b.removed as f64).sum::<f64>())
+            .num("rt_queued_left_max", rt_builds.iter().map(|b| b.queued_left).max().unwrap_or(0));
+    }
     frame_fields(&mut report, &times, elapsed, frames);
     report
         .num("cpu_game_update_ms", (stages[0] - apply_ms) / frames as f64)

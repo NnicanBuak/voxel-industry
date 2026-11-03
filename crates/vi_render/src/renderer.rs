@@ -988,6 +988,9 @@ pub struct VoxelRenderer {
     pub render_mode: crate::rt::RenderMode,
     /// Regions the ray tracing mirror may rebuild per frame; `usize::MAX` removes the limit.
     pub rt_build_budget: usize,
+    /// Blocks per region axis in the acceleration structure: 1 (a BLAS per 32³ region), 2 or 4.
+    /// Read when the ray tracing path starts.
+    pub rt_split: u32,
     rt: crate::rt::RtSlot,
     rt_drawn: bool,
     /// Full-resolution surfaces and independently accumulated sun visibility for Samples.
@@ -1539,6 +1542,7 @@ impl VoxelRenderer {
             exact_voxels: false,
             render_mode: crate::rt::RenderMode::Standard,
             rt_build_budget: 64,
+            rt_split: 1,
             rt: crate::rt::RtSlot::Idle,
             rt_drawn: false,
             samples_split_lighting: true,
@@ -2299,7 +2303,7 @@ impl VoxelRenderer {
             return;
         }
         if matches!(self.rt, crate::rt::RtSlot::Idle) {
-            self.rt = crate::rt::RtSlot::start(device, queue, self.gpu_world.dims());
+            self.rt = crate::rt::RtSlot::start(device, queue, self.gpu_world.dims(), self.rt_split);
             if self.rt.runtime().is_some() {
                 self.gpu_world.enable_rt_tracking(world);
             }

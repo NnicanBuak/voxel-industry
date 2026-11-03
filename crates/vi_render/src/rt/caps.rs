@@ -61,7 +61,7 @@ fn probe_prims() -> Vec<Prim> {
 pub fn self_test(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<SelfTest, String> {
     check_device(device, 1)?;
     let started = Instant::now();
-    let mut scene = RtScene::new(device, 1);
+    let mut scene = RtScene::new(device, 1, 1);
     scene.queue_changes(vec![(0, probe_prims())]);
     let built = scene.build(device, queue, 1);
     if built.regions != 1 || !built.tlas_built {

@@ -960,6 +960,7 @@ impl App {
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
             renderer.exact_voxels = self.game.graphics.exact_voxels;
             renderer.render_mode = self.game.graphics.tracer;
+            renderer.rt_split = self.game.graphics.rt_split;
             renderer.object_draw_radius = self.game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.dust = self.game.graphics.dust;
             renderer.model_shadows = self.game.graphics.model_shadows;

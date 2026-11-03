@@ -105,6 +105,8 @@ pub struct Args {
     pub exact_voxels: bool,
     /// Tracer of the voxel world: the software DDA or hardware ray tracing (`--render-mode rt`).
     pub tracer: Option<vi_render::RenderMode>,
+    /// Blocks per region axis of the RT acceleration structure: 1, 2 or 4.
+    pub rt_split: Option<u32>,
     /// Sun shadow quality override.
     pub shadows: Option<vi_render::ShadowMode>,
     /// Dust accompanying voxel flights.
@@ -114,7 +116,7 @@ pub struct Args {
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|cave|mass-destruction] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--exact-voxels] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|cave|mass-destruction] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--exact-voxels] [--rt-split 1|2|4] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1]";
 
 #[cfg(not(any(debug_assertions, test)))]
 const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1]";
@@ -203,6 +205,7 @@ impl Args {
             ray_cost: false,
             exact_voxels: false,
             tracer: None,
+            rt_split: None,
             shadows: None,
             dust: None,
             model_shadows: None,
@@ -309,6 +312,13 @@ impl Args {
                 }
                 "--ray-cost" => args.ray_cost = true,
                 "--exact-voxels" => args.exact_voxels = true,
+                "--rt-split" => {
+                    let split: u32 = value()?.parse()?;
+                    if ![1, 2, 4].contains(&split) {
+                        bail!("--rt-split must be 1, 2 or 4");
+                    }
+                    args.rt_split = Some(split);
+                }
                 "--shadows" => {
                     args.shadows = Some(match value()?.as_str() {
                         "hard" => vi_render::ShadowMode::Hard,

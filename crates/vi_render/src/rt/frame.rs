@@ -6,10 +6,8 @@ use wgpu::util::DeviceExt;
 
 use super::RtScene;
 
-/// Bytes of one G-buffer texel (`RtHit` in rt_gbuffer.wgsl).
-const HIT_STRIDE: u64 = 20;
-/// Bytes of one shadow mask value.
-const SHADOW_STRIDE: u64 = 4;
+/// Bytes of one G-buffer texel (`RtHit` in rt_gbuffer.wgsl); it also holds the sun visibility.
+const HIT_STRIDE: u64 = 16;
 
 /// Shader source of the compute passes. `building_grid_inv` is prepended like for every voxel shader.
 pub fn trace_source(building_grid_inv: f32) -> String {
@@ -37,7 +35,6 @@ pub fn light_source(building_grid_inv: f32) -> String {
 pub struct RtFrame {
     size: (u32, u32),
     hits: wgpu::Buffer,
-    shadows: wgpu::Buffer,
     params: wgpu::Buffer,
     trace_layout: wgpu::BindGroupLayout,
     light_layout: wgpu::BindGroupLayout,
@@ -109,14 +106,13 @@ impl RtFrame {
                 storage(1, compute, true),
                 storage(2, compute, true),
                 storage(3, compute, false),
-                storage(4, compute, false),
-                uniform(5, compute),
+                uniform(4, compute),
             ],
         });
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let light_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rt light"),
-            entries: &[storage(0, fragment, true), storage(1, fragment, true), uniform(2, fragment)],
+            entries: &[storage(0, fragment, true), uniform(1, fragment)],
         });
         let building_grid_inv = vi_core::units::BUILDING_BLOCK_VOXELS.recip();
         let trace_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -165,11 +161,10 @@ impl RtFrame {
             cache,
         });
 
-        let (hits, shadows, params, trace_group, light_group) = Self::resources(device, &trace_layout, &light_layout, scene, size);
+        let (hits, params, trace_group, light_group) = Self::resources(device, &trace_layout, &light_layout, scene, size);
         Self {
             size,
             hits,
-            shadows,
             params,
             trace_layout,
             light_layout,
@@ -191,10 +186,9 @@ impl RtFrame {
         light_layout: &wgpu::BindGroupLayout,
         scene: &RtScene,
         size: (u32, u32),
-    ) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup, wgpu::BindGroup) {
+    ) -> (wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup, wgpu::BindGroup) {
         let pixels = u64::from(size.0) * u64::from(size.1);
         let hits = buffer(device, "rt g-buffer", pixels * HIT_STRIDE);
-        let shadows = buffer(device, "rt shadow mask", pixels * SHADOW_STRIDE);
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("rt frame size"),
             contents: bytemuck::cast_slice(&[size.0, size.1, 0, 0]),
@@ -205,20 +199,18 @@ impl RtFrame {
             layout: light_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: hits.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: shadows.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
             ],
         });
-        let trace_group = Self::trace_group(device, trace_layout, scene, &hits, &shadows, &params);
-        (hits, shadows, params, trace_group, light_group)
+        let trace_group = Self::trace_group(device, trace_layout, scene, &hits, &params);
+        (hits, params, trace_group, light_group)
     }
 
     /// Reallocates the G-buffer for a new resolution; the pipelines are kept.
     pub fn resize(&mut self, device: &wgpu::Device, scene: &RtScene, size: (u32, u32)) {
-        let (hits, shadows, params, trace_group, light_group) =
+        let (hits, params, trace_group, light_group) =
             Self::resources(device, &self.trace_layout, &self.light_layout, scene, size);
         self.hits = hits;
-        self.shadows = shadows;
         self.params = params;
         self.trace_group = trace_group;
         self.light_group = light_group;
@@ -231,7 +223,6 @@ impl RtFrame {
         layout: &wgpu::BindGroupLayout,
         scene: &RtScene,
         hits: &wgpu::Buffer,
-        shadows: &wgpu::Buffer,
         params: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -242,8 +233,7 @@ impl RtFrame {
                 wgpu::BindGroupEntry { binding: 1, resource: scene.aabb_buffer().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: scene.mask_buffer().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: hits.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: shadows.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: params.as_entire_binding() },
             ],
         })
     }
@@ -252,15 +242,15 @@ impl RtFrame {
         self.size
     }
 
-    /// Bytes of the G-buffer and the shadow mask.
+    /// Bytes of the G-buffer.
     pub fn bytes(&self) -> u64 {
-        self.hits.size() + self.shadows.size()
+        self.hits.size()
     }
 
     /// Rebinds the acceleration structure and pools after `scene` reallocated them.
     pub fn sync(&mut self, device: &wgpu::Device, scene: &RtScene) {
         if self.generation != scene.generation {
-            self.trace_group = Self::trace_group(device, &self.trace_layout, scene, &self.hits, &self.shadows, &self.params);
+            self.trace_group = Self::trace_group(device, &self.trace_layout, scene, &self.hits, &self.params);
             self.generation = scene.generation;
         }
     }
