@@ -14,8 +14,9 @@ use std::time::Instant;
 
 use super::occupancy::Prim;
 
-/// Bytes of one AABB primitive: two `vec3<f32>`.
-const AABB_STRIDE: u64 = 24;
+/// Bytes of one AABB record: min and max as `vec3<f32>` (what the BLAS build reads), then the
+/// primitive's lod and a spare word for the shaders.
+const AABB_STRIDE: u64 = 32;
 /// Bytes of one occupancy mask: 512 bits.
 const MASK_STRIDE: u64 = 64;
 /// Region sizes in primitives. A region owns the smallest range that fits it.
@@ -158,7 +159,7 @@ impl RtScene {
         }
     }
 
-    /// AABBs of all chunks, `vec3<f32>` min and max per primitive (24 bytes), in voxel coordinates.
+    /// AABB records of all chunks (32 bytes: min, max, lod, spare), in voxel coordinates.
     pub fn aabb_buffer(&self) -> &wgpu::Buffer {
         &self.aabbs
     }
@@ -171,6 +172,11 @@ impl RtScene {
     /// The top-level structure. Valid for tracing after the first [`Self::build`] with a region in it.
     pub fn tlas(&self) -> &wgpu::Tlas {
         &self.tlas
+    }
+
+    /// Whether the TLAS holds built geometry, so tracing against it is valid.
+    pub fn ready(&self) -> bool {
+        !self.regions.is_empty() && !self.tlas_dirty
     }
 
     pub fn stats(&self) -> RtStats {
@@ -261,11 +267,12 @@ impl RtScene {
         };
         let n = self.dims as usize;
         let origin = [index % n, index / n % n, index / (n * n)].map(|c| (c * 32) as f32);
-        let mut aabbs = Vec::<f32>::with_capacity(prims.len() * 6);
+        let mut aabbs = Vec::<f32>::with_capacity(prims.len() * 8);
         let mut masks = Vec::<u32>::with_capacity(prims.len() * 16);
         for p in prims {
             aabbs.extend((0..3).map(|k| origin[k] + p.min[k] as f32));
             aabbs.extend((0..3).map(|k| origin[k] + p.max[k] as f32));
+            aabbs.extend([p.lod as f32, 0.0]);
             masks.extend_from_slice(&p.mask);
         }
         queue.write_buffer(&self.aabbs, base as u64 * AABB_STRIDE, bytemuck::cast_slice(&aabbs));

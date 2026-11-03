@@ -1,6 +1,7 @@
 enable wgpu_ray_query;
 
-// Test-only tracer: first solid voxel along each ray through the region TLAS.
+// Probe tracer: first solid voxel along each ray through the region TLAS, for the startup self-test
+// and the GPU tests.
 @group(0) @binding(0) var acc: acceleration_structure;
 @group(0) @binding(1) var<storage, read> aabbs: array<f32>;
 @group(0) @binding(2) var<storage, read> masks: array<u32>;
@@ -21,8 +22,8 @@ fn bit_set(base: u32, local: vec3<i32>) -> bool {
 fn trace_chunk(o: vec3<f32>, d: vec3<f32>, idx: u32, t_hi: f32) -> ChunkHit {
     var r: ChunkHit;
     r.hit = false;
-    let bmin = vec3<f32>(aabbs[idx * 6u], aabbs[idx * 6u + 1u], aabbs[idx * 6u + 2u]);
-    let bmax = vec3<f32>(aabbs[idx * 6u + 3u], aabbs[idx * 6u + 4u], aabbs[idx * 6u + 5u]);
+    let bmin = vec3<f32>(aabbs[idx * 8u], aabbs[idx * 8u + 1u], aabbs[idx * 8u + 2u]);
+    let bmax = vec3<f32>(aabbs[idx * 8u + 3u], aabbs[idx * 8u + 4u], aabbs[idx * 8u + 5u]);
     let org = vec3<i32>(floor(bmin / 8.0)) * 8;
     let inv = 1.0 / d;
     let t0 = (bmin - o) * inv;

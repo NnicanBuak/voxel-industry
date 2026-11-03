@@ -1180,7 +1180,10 @@ fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: 
                     let world = t.world + t.cache;
                     // Profiling runs the surface search as its own pass, so the world splits into
                     // finding the surface and lighting it; without that pass only the total is known.
-                    let mut rows = if t.surface > 0.0 {
+                    let mut rows = if t.rt_trace > 0.0 {
+                        // G-buffer path (--render-mode dda|rt): trace and shadows are compute passes, the world pass lights.
+                        vec![("G-buffer: trace", t.rt_trace), ("G-buffer: shadows", t.rt_shadow), ("G-buffer: lighting", world)]
+                    } else if t.surface > 0.0 {
                         vec![("World: surface search", t.surface), ("World: lighting", (world - t.surface).max(0.0))]
                     } else {
                         vec![("Voxel World", world)]

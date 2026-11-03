@@ -25,6 +25,7 @@ mod startup_preview;
 mod voxel_buffers;
 
 pub use gpu::{read_texture_rgba8, Gpu, GraphicsBackend};
+pub use rt::{RenderMode, RtStatus};
 pub use renderer::{Camera, ShadowMode, ObjectInstance, PassTimes, GpuTimings, RenderFrameStats, PreviewBox, PreviewKind, SceneParams, VoxelRenderer, PROGRESSIVE_SAMPLES, MIN_RENDER_SCALE, SUN_ANGULAR_RADIUS};
 pub use startup_preview::StartupPreview;
 pub use sample_budget::SamplesStats;

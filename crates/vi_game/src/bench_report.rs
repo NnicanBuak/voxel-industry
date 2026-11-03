@@ -145,8 +145,10 @@ impl GpuLog {
         report.flag("gpu_timestamps_supported", timings.supported);
         report.num("gpu_samples", self.samples.len() as f64);
         report.num("gpu_samples_skipped", timings.skipped as f64);
-        let categories: [(&str, fn(&PassTimes) -> f32); 14] = [
+        let categories: [(&str, fn(&PassTimes) -> f32); 16] = [
             ("voxel_world", |t| t.world + t.cache),
+            ("rt_trace", |t| t.rt_trace),
+            ("rt_shadow", |t| t.rt_shadow),
             ("voxel_world_surface", |t| t.surface),
             ("voxel_world_lighting", |t| if t.surface > 0.0 { (t.world + t.cache - t.surface).max(0.0) } else { 0.0 }),
             ("gltf_models", |t| t.models),
@@ -159,7 +161,7 @@ impl GpuLog {
             ("vortex", |t| t.vortex),
             ("composite", |t| t.composite),
             ("objects_unsplit", |t| t.objects),
-            ("pass_sum", |t| t.world + t.cache + t.models + t.model_shadows + t.particles + t.smoke + t.boxes + t.clipmaps + t.gi + t.vortex + t.composite),
+            ("pass_sum", |t| t.world + t.cache + t.rt_trace + t.rt_shadow + t.models + t.model_shadows + t.particles + t.smoke + t.boxes + t.clipmaps + t.gi + t.vortex + t.composite),
         ];
         for (name, pick) in categories {
             if !profiling || !timings.supported || self.samples.is_empty() {

@@ -59,6 +59,35 @@ fn ray_cost_color(hit: Hit) -> vec3f {
 
 const DEBUG_SURFACE_GRID: u32 = 32u;
 
+// The G-buffer path computes sun visibility in its own pass; shade_hit then reads it from
+// `shadow_in` instead of tracing.
+override SHADOW_FROM_BUFFER: bool = false;
+var<private> shadow_in: f32 = 1.0;
+
+// Where the sun ray of a hit starts. `needed` is false for faces turned away from the sun: they
+// stay unlit without a ray.
+struct ShadowSetup {
+    needed: bool,
+    surface: vec3f,
+    start: vec3f,
+};
+
+fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool) -> ShadowSetup {
+    var s: ShadowSetup;
+    s.needed = dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP;
+    if (!s.needed) { return s; }
+    // Exclude voxel-scale self-shadow acne while retaining larger occluders and
+    // cast shadows. This changes shading only, never geometry or simulation.
+    // A smooth hit can lie below the cube face; start from the shading normal only.
+    let lift = n * 0.05;
+    s.surface = p + lift;
+    s.start = p + lift + ns * max(footprint * 1.5, 0.0);
+    if (natural) {
+        s.start = natural_shadow_start(p + lift + ns * max(1.25, footprint * 1.5));
+    }
+    return s;
+}
+
 fn world_hit(pos: vec2f) -> Hit {
     return trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true, true);
 }
@@ -197,18 +226,15 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     }
 
     var shadow = 0.0;
-    if (!EVALUATE_SHADOWS) {
+    if (SHADOW_FROM_BUFFER) {
+        shadow = shadow_in;
+    } else if (!EVALUATE_SHADOWS) {
         shadow = 1.0;
-    } else if (dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
-        // Exclude voxel-scale self-shadow acne while retaining larger occluders and
-        // cast shadows. This changes shading only, never geometry or simulation.
-        // A smooth hit can lie below the cube face; start from the shading normal only.
-        let lift = n * 0.05;
-        var start = p + lift + ns * max(footprint * 1.5, 0.0);
-        if (natural) {
-            start = natural_shadow_start(p + lift + ns * max(1.25, footprint * 1.5));
+    } else {
+        let setup = hit_shadow_setup(p, n, ns, footprint, natural);
+        if (setup.needed) {
+            shadow = sun_shadow_surface(setup.surface, setup.start, hit.t);
         }
-        shadow = sun_shadow_surface(p + lift, start, hit.t);
     }
     var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
     var emission = vec3f(0.0);

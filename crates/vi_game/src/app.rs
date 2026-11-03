@@ -310,7 +310,11 @@ impl Gfx {
         let instance = game.graphics_backend.instance();
         let surface = instance.create_surface(window.clone())?;
         let instanced = started.elapsed();
-        let gpu = pollster::block_on(Gpu::new(instance, Some(&surface)))?;
+        let gpu = if game.graphics.tracer != vi_render::RenderMode::Standard {
+            pollster::block_on(Gpu::with_ray_tracing(instance, Some(&surface)))?
+        } else {
+            pollster::block_on(Gpu::new(instance, Some(&surface)))?
+        };
         log::info!(
             "window {:.0} ms, graphics instance {:.0} ms, device {:.0} ms",
             created.as_secs_f32() * 1000.0,
@@ -955,6 +959,7 @@ impl App {
             renderer.shadows = self.game.graphics.shadows;
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
             renderer.exact_voxels = self.game.graphics.exact_voxels;
+            renderer.render_mode = self.game.graphics.tracer;
             renderer.object_draw_radius = self.game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.dust = self.game.graphics.dust;
             renderer.model_shadows = self.game.graphics.model_shadows;

@@ -82,6 +82,16 @@ pub fn add_model_grid(game: &mut Game, count: u32) -> Result<()> {
     Ok(())
 }
 
+/// Opens the GPU; the device gets ray query when the RT tracer was requested.
+fn open_gpu(game: &Game) -> Result<Gpu> {
+    let instance = game.graphics_backend.instance();
+    Ok(if game.graphics.tracer != vi_render::RenderMode::Standard {
+        pollster::block_on(Gpu::with_ray_tracing(instance, None))?
+    } else {
+        pollster::block_on(Gpu::new(instance, None))?
+    })
+}
+
 fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts: &BenchOptions) {
     renderer.render_scale = game.graphics.render_scale;
     renderer.progressive = game.graphics.progressive;
@@ -89,6 +99,9 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.exact_voxels = game.graphics.exact_voxels;
+    renderer.render_mode = game.graphics.tracer;
+    // Benchmarks measure the finished mirror, not the build-up of it.
+    renderer.rt_build_budget = usize::MAX;
     renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
     renderer.dust = game.graphics.dust;
     renderer.model_shadows = game.graphics.model_shadows;
@@ -101,6 +114,27 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
 /// The F3 screen's background work, so its cost shows up in an F3 run.
 fn start_hardware_monitor(opts: &BenchOptions) -> Option<crate::hardware::HardwareMonitor> {
     opts.profiling.hardware_monitor().then(|| crate::hardware::HardwareMonitor::start().ok()).flatten()
+}
+
+/// Waits for the RT tracer to pass its self-test and build the world; a no-op for the DDA.
+fn wait_for_rt(gpu: &Gpu, renderer: &mut VoxelRenderer, game: &mut Game) -> Result<()> {
+    if renderer.render_mode == vi_render::RenderMode::Standard {
+        return Ok(());
+    }
+    let started = Instant::now();
+    if !renderer.wait_for_rt(&gpu.device, &gpu.queue, &mut game.world, Duration::from_secs(180)) {
+        anyhow::bail!("the ray tracing renderer did not become ready: {:?}", renderer.rt_status());
+    }
+    let status = renderer.rt_status();
+    log::info!(
+        "ray tracing ready after {:.2}s: self-test {:?} ms, {} regions, {} chunks, {:.2} MiB of occupancy data",
+        started.elapsed().as_secs_f32(),
+        status.self_test_ms,
+        status.stats.regions,
+        status.stats.prims,
+        status.stats.data_bytes as f64 / (1024.0 * 1024.0)
+    );
+    Ok(())
 }
 
 /// Settings, hardware and measurement conditions common to every record.
@@ -129,6 +163,7 @@ fn base_report(
         .text("render_mode", if renderer.progressive == 1 { "standard" } else { "cached" })
         .flag("gi", renderer.gi)
         .flag("exact_voxels", renderer.exact_voxels)
+        .text("tracer", format!("{:?}", renderer.render_mode))
         .text("shadows", format!("{:?}", renderer.shadows))
         .flag("dust", renderer.dust)
         .num("fog_density", renderer.fog_density)
@@ -175,6 +210,18 @@ fn render_counter_fields(report: &mut Report, renderer: &VoxelRenderer, uploaded
         .num("smoke_puffs", stats.smoke_puffs)
         .num("legacy_boxes", stats.legacy_boxes)
         .num("gpu_upload_bytes_per_frame", uploaded_bytes as f64 / frames.max(1) as f64);
+    let rt = renderer.rt_status();
+    report
+        .flag("rt_active", rt.active)
+        .text("rt_state", rt.state.clone())
+        .num("rt_self_test_ms", rt.self_test_ms.unwrap_or(f32::NAN))
+        .num("rt_regions", rt.stats.regions)
+        .num("rt_chunks", rt.stats.prims)
+        .num("rt_tlas_instances", rt.stats.tlas_instances)
+        .num("rt_data_bytes", rt.stats.data_bytes as f64)
+        .num("rt_gbuffer_bytes", rt.gbuffer_bytes as f64)
+        .num("rt_build_regions_last_frame", rt.build.regions)
+        .num("rt_build_cpu_ms_last_frame", rt.build.cpu_ms);
     // Cached Progressive steers its budget from its own timers, which run with profiling off
     // too; these must not depend on the profiling mode.
     let cache = renderer.cache_stats();
@@ -196,12 +243,13 @@ pub fn benchmark_render(
     path: Option<&Path>,
     opts: &BenchOptions,
 ) -> Result<()> {
-    let gpu = pollster::block_on(Gpu::new(game.graphics_backend.instance(), None))?;
+    let gpu = open_gpu(game)?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
     configure_bench_renderer(game, &mut renderer, opts);
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
+    wait_for_rt(&gpu, &mut renderer, game)?;
     renderer.set_objects(&gpu.device, &gpu.queue, &game.overlay_instances());
     renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
     renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
@@ -235,9 +283,11 @@ pub fn benchmark_render(
     // wait_for_active_pipelines. Confirm that the selected cache has actually
     // produced a statistics readback before starting the measured warmup.
     let world_visible = game.cataclysm.as_ref().is_none_or(|scene| scene.intact());
+    let rt_required = renderer.render_mode != vi_render::RenderMode::Standard && !renderer.ray_cost && world_visible;
     let cache_required = (renderer.progressive != 1 || renderer.gi)
         && !renderer.ray_cost
-        && world_visible;
+        && world_visible
+        && !rt_required;
     let readiness_started = Instant::now();
     let readiness_timeout = Duration::from_secs(120);
     loop {
@@ -251,6 +301,7 @@ pub fn benchmark_render(
         // `preparing()` otherwise continues to wait for.
         if (!world_visible || !renderer.preparing())
             && (!cache_required || renderer.cache_stats().pixels > 0)
+            && (!rt_required || renderer.rt_status().active)
         {
             break;
         }
@@ -342,7 +393,7 @@ fn log_gpu_categories(report: &Report) {
 
 /// Offscreen CPU + GPU frame-loop measurement; simulation runs concurrently on its worker.
 pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u32, opts: &BenchOptions) -> Result<()> {
-    let gpu = pollster::block_on(Gpu::new(game.graphics_backend.instance(), None))?;
+    let gpu = open_gpu(game)?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
     configure_bench_renderer(game, &mut renderer, opts);
@@ -549,7 +600,7 @@ pub fn capture(
     hud: bool,
     path: &Path,
 ) -> Result<()> {
-    let gpu = pollster::block_on(Gpu::new(game.graphics_backend.instance(), None))?;
+    let gpu = open_gpu(game)?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let started = Instant::now();
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
@@ -559,6 +610,8 @@ pub fn capture(
     renderer.shadows = game.graphics.shadows;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.exact_voxels = game.graphics.exact_voxels;
+    renderer.render_mode = game.graphics.tracer;
+    renderer.rt_build_budget = usize::MAX;
     renderer.dust = game.graphics.dust;
     renderer.model_shadows = game.graphics.model_shadows;
     renderer.fog_density = game.graphics.fog_density;

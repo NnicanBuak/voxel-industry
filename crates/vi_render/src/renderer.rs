@@ -513,6 +513,10 @@ pub(crate) fn within_object_radius(relative_center: Vec3, bounds_radius: f32, dr
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassTimes {
     pub cache: f32,
+    /// Ray tracing path: primary rays into the G-buffer, then sun shadows (profiling only);
+    /// its lighting is part of `world`.
+    pub rt_trace: f32,
+    pub rt_shadow: f32,
     pub gi: f32,
     pub clipmaps: f32,
     pub world: f32,
@@ -542,6 +546,8 @@ impl PassTimes {
             world: ms(SLOT_WORLD),
             surface: ms(SLOT_SURFACE),
             cache: ms(SLOT_CACHE),
+            rt_trace: ms(SLOT_RT_TRACE),
+            rt_shadow: ms(SLOT_RT_SHADOW),
             gi: ms(SLOT_GI),
             objects: ms(SLOT_BOXES) + ms(SLOT_PARTICLES),
             composite: ms(SLOT_COMPOSITE),
@@ -639,7 +645,9 @@ const SLOT_VORTEX: usize = 15;
 
 const SLOT_MODEL_SHADOWS: usize = 16;
 const SLOT_SURFACE: usize = 17;
-const TIMESTAMPS: u32 = 36;
+const SLOT_RT_TRACE: usize = 18;
+const SLOT_RT_SHADOW: usize = 19;
+const TIMESTAMPS: u32 = 40;
 const TIMED_PASSES: u32 = TIMESTAMPS / 2;
 const TIMER_PAIR_BYTES: u64 = 2 * wgpu::QUERY_SIZE as u64;
 
@@ -973,6 +981,13 @@ pub struct VoxelRenderer {
     /// Benchmark mode: trace only resident voxels, without far field, clipmaps or smoothed
     /// shading, so tracers that differ in LOD handling can be compared on the same geometry.
     pub exact_voxels: bool,
+    /// Tracer of the voxel world. `Rt` needs a device created with ray query and shows resident
+    /// voxels only; until its self-test passes the frame is drawn by the DDA.
+    pub render_mode: crate::rt::RenderMode,
+    /// Regions the ray tracing mirror may rebuild per frame; `usize::MAX` removes the limit.
+    pub rt_build_budget: usize,
+    rt: crate::rt::RtSlot,
+    rt_drawn: bool,
     /// Full-resolution surfaces and independently accumulated sun visibility for Samples.
     /// The legacy sparse colour path remains only for diagnostic comparisons.
     pub samples_split_lighting: bool,
@@ -1097,7 +1112,7 @@ impl VoxelRenderer {
             storage(6, stages),
             wgpu::BindGroupLayoutEntry {
                 binding: 7,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: false },
                     has_dynamic_offset: false,
@@ -1123,7 +1138,7 @@ impl VoxelRenderer {
         layout_entries.extend([
             wgpu::BindGroupLayoutEntry {
                 binding: 9,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
                     view_dimension: wgpu::TextureViewDimension::D2Array,
@@ -1133,18 +1148,18 @@ impl VoxelRenderer {
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 10,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
             storage(11, wgpu::ShaderStages::VERTEX),
             wgpu::BindGroupLayoutEntry {
-                binding: 12, visibility: wgpu::ShaderStages::FRAGMENT,
+                binding: 12, visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth,
                     view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None,
             },
             wgpu::BindGroupLayoutEntry {
-                binding: 13, visibility: wgpu::ShaderStages::FRAGMENT,
+                binding: 13, visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false, min_binding_size: None }, count: None,
             },
@@ -1519,6 +1534,10 @@ impl VoxelRenderer {
             shadows: ShadowMode::Hard,
             ray_cost: false,
             exact_voxels: false,
+            render_mode: crate::rt::RenderMode::Standard,
+            rt_build_budget: 64,
+            rt: crate::rt::RtSlot::Idle,
+            rt_drawn: false,
             samples_split_lighting: true,
             dust: true,
             fog_distance_m: moon_fog_distance_m(world.radius()),
@@ -2190,6 +2209,7 @@ impl VoxelRenderer {
         // Before the voxel upload: the grid and the cubes must describe one tick.
         self.sync_flights(queue, world);
         self.gpu_world.sync(device, queue, world);
+        self.sync_rt(device, queue, world);
         if self.gpu_world.generation != self.bound_generation {
             self.bind_group = Self::make_bind_group(
                 device,
@@ -2219,6 +2239,84 @@ impl VoxelRenderer {
             );
             self.bound_generation = self.gpu_world.generation;
         }
+    }
+
+    /// Creates or resizes the G-buffer of the RT path and rebinds reallocated acceleration structures.
+    fn prepare_rt_frame(&mut self, device: &wgpu::Device, internal: (u32, u32)) {
+        let Some(rt) = self.rt.runtime_mut() else { return };
+        if let Some(frame) = rt.frame.as_mut().filter(|f| f.size() != internal) {
+            frame.resize(device, &rt.scene, internal);
+        }
+        if rt.frame.is_none() {
+            let depth = wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            };
+            let started = std::time::Instant::now();
+            rt.frame = Some(crate::rt::RtFrame::new(
+                device,
+                &self.layout,
+                &rt.scene,
+                internal,
+                &Self::hdr_targets(),
+                Some(depth),
+                self.pipeline_cache.as_ref().map(|c| &c.pipeline),
+            ));
+            log::info!("ray tracing: frame passes for {}x{} ready in {:.2}s", internal.0, internal.1, started.elapsed().as_secs_f32());
+        }
+        if let Some(frame) = rt.frame.as_mut() {
+            frame.sync(device, &rt.scene);
+        }
+    }
+
+    /// Feeds the ray tracing mirror with the world changes of this sync and builds up to
+    /// `rt_build_budget` regions of it. Starts the runtime on first use.
+    fn sync_rt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
+        if self.render_mode == crate::rt::RenderMode::Standard {
+            return;
+        }
+        if matches!(self.rt, crate::rt::RtSlot::Idle) {
+            self.rt = crate::rt::RtSlot::start(device, queue, self.gpu_world.dims());
+            if self.rt.runtime().is_some() {
+                self.gpu_world.enable_rt_tracking(world);
+            }
+        }
+        let budget = self.rt_build_budget;
+        if let Some(rt) = self.rt.runtime_mut() {
+            // Changes are queued even during the self-test (a later entry replaces an earlier one
+            // for the same region), so nothing is lost and nothing piles up.
+            rt.scene.queue_changes(self.gpu_world.take_rt_changes());
+            if rt.poll() {
+                rt.build = rt.scene.build(device, queue, budget);
+            }
+        }
+    }
+
+    /// Blocks until the ray tracing path has passed its self-test and built all queued regions.
+    /// False when it cannot run or `timeout` passes. For benchmarks and tests.
+    pub fn wait_for_rt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World, timeout: std::time::Duration) -> bool {
+        let started = std::time::Instant::now();
+        // One regular sync hands the world to the mirror; after that only the RT part runs, since
+        // a full sync would also stream regions in or out while nothing is being drawn.
+        self.sync(device, queue, world);
+        loop {
+            self.sync_rt(device, queue, world);
+            if self.rt.settled() {
+                return true;
+            }
+            if self.render_mode == crate::rt::RenderMode::Standard || self.rt.failed() || started.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// State of the ray tracing path for the debug screen and benchmark reports.
+    pub fn rt_status(&self) -> crate::rt::RtStatus {
+        self.rt.status(self.render_mode != crate::rt::RenderMode::Standard, self.rt_drawn)
     }
 
     /// Uploads the in-flight voxels and hides their destination cells in the GPU copy of the
@@ -2413,6 +2511,16 @@ impl VoxelRenderer {
         let internal = (scaled(size.0), scaled(size.1));
         self.prepare_particles(queue, camera, internal.1, scene.tick_alpha);
         self.ensure_targets(device, internal);
+        let rt_active = self.render_mode != crate::rt::RenderMode::Standard
+            && !self.wireframe
+            && !self.ray_cost
+            && self.world_visible
+            && crate::rt::RtFrame::supported(device, internal)
+            && self.rt.ready();
+        if rt_active {
+            self.prepare_rt_frame(device, internal);
+        }
+        self.rt_drawn = rt_active;
         if self.progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting
             && self.sample_lighting.as_ref().is_none_or(|lighting| lighting.size != internal)
         {
@@ -2455,7 +2563,7 @@ impl VoxelRenderer {
             }
             None => ([0.0; 4], [[0.0; 4]; 3]),
         };
-        let wants_cache = (self.progressive != 1 || self.gi) && !self.wireframe && !self.ray_cost && self.world_visible;
+        let wants_cache = (self.progressive != 1 || self.gi) && !self.wireframe && !self.ray_cost && self.world_visible && !rt_active;
         if wants_cache && crate::cached::CachedRenderer::supported(device, internal) {
             if self.cached_renderer.as_ref().is_none_or(|c| c.size()!=internal) {
                 self.cached_renderer=Some(crate::cached::CachedRenderer::new(device,internal,&self.layout,self.pipeline_cache.clone()));
@@ -2563,7 +2671,7 @@ impl VoxelRenderer {
                 internal.1 as f32 / size.1.max(1) as f32,
                 self.shadows.shader_value(),
             ],
-            lod_distances: [0.0, self.exact_voxels as u8 as f32, 0.0, 2.0 * self.radius],
+            lod_distances: [0.0, (self.exact_voxels || rt_active) as u8 as f32, 0.0, 2.0 * self.radius],
             terrain: self.terrain,
             dims: [
                 self.gpu_world.dims(),
@@ -2847,7 +2955,7 @@ impl VoxelRenderer {
             pass.set_pipeline(self.world_fill_pipeline.as_ref().expect("progressive fill pipeline prepared"));
             pass.draw(0..3, 0..1);
         } else {
-            if diag.is_some() && self.world_visible && !self.ray_cost && self.full_world_pipeline.is_some() {
+            if diag.is_some() && self.world_visible && !self.ray_cost && !rt_active && self.full_world_pipeline.is_some() {
                 // Profiling only: the same primary rays with cheap lighting, to split the world pass
                 // into surface search and lighting. The real pass below clears what this draws.
                 let mut pass = scene_pass(encoder, targets, diag, "world surface search (profiling)", true, SLOT_SURFACE as u32);
@@ -2855,12 +2963,25 @@ impl VoxelRenderer {
                 pass.set_pipeline(&self.world_pipeline);
                 pass.draw(0..3, 0..1);
             }
+            let rt_frame = if rt_active { self.rt.runtime().and_then(|rt| rt.frame.as_ref()) } else { None };
+            if let Some(frame) = rt_frame {
+                frame.encode(
+                    encoder,
+                    self.render_mode == crate::rt::RenderMode::Dda,
+                    &self.bind_group,
+                    diag.map(|t| t.compute_writes(SLOT_RT_TRACE as u32)),
+                    diag.map(|t| t.compute_writes(SLOT_RT_SHADOW as u32)),
+                );
+            }
             let mut pass = scene_pass(encoder, targets, timer, "world", true, SLOT_WORLD as u32);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_pipeline(&self.sky_pipeline);
             pass.draw(0..3, 0..1);
             draws += 1;
-            if self.world_visible {
+            if let Some(frame) = rt_frame {
+                frame.draw_light(&mut pass);
+                draws += 1;
+            } else if self.world_visible {
                 pass.set_pipeline(self.full_world_pipeline.as_ref().unwrap_or(&self.world_pipeline));
                 pass.draw(0..3, 0..1);
                 draws += 1;

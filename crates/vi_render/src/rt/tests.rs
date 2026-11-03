@@ -8,6 +8,7 @@ use vi_core::{MaterialId, AIR};
 use vi_world::chunk::{brick_index, voxel_index};
 use vi_world::{Chunk, World};
 
+use super::probe::Probe;
 use super::RtScene;
 use crate::voxel_buffers::GpuWorld;
 
@@ -56,59 +57,10 @@ impl Lcg {
     }
 }
 
-fn trace(gpu: &crate::Gpu, pipeline: &wgpu::ComputePipeline, scene: &RtScene, rays: &[(Vec3, Vec3)]) -> Vec<Option<IVec3>> {
-    use wgpu::util::DeviceExt;
-    let device = &gpu.device;
-    let data: Vec<[f32; 4]> = rays.iter().flat_map(|(o, d)| [[o.x, o.y, o.z, 0.0], [d.x, d.y, d.z, 0.0]]).collect();
-    let ray_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: None, contents: bytemuck::cast_slice(&data), usage: wgpu::BufferUsages::STORAGE,
-    });
-    let size = rays.len() as u64 * 16;
-    let hit_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None, size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
-    });
-    let read = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None, size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-    });
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: scene.tlas().as_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: scene.aabb_buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: scene.mask_buffer().as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: ray_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: hit_buf.as_entire_binding() },
-        ],
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(rays.len().div_ceil(64) as u32, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&hit_buf, 0, &read, 0, size);
-    gpu.queue.submit([encoder.finish()]);
-    read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let out: Vec<[i32; 4]> = bytemuck::cast_slice(&read.slice(..).get_mapped_range().unwrap()).to_vec();
-    out.iter().map(|h| (h[3] != 0).then(|| IVec3::new(h[0], h[1], h[2]))).collect()
-}
-
-fn trace_pipeline(gpu: &crate::Gpu) -> wgpu::ComputePipeline {
-    let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("rt test trace"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("test_trace.wgsl").into()),
-    });
-    gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("rt test trace"),
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    })
+fn trace(gpu: &crate::Gpu, probe: &Probe, scene: &RtScene, rays: &[(Vec3, Vec3)]) -> Vec<Option<IVec3>> {
+    let rays: Vec<_> = rays.iter().map(|(o, d)| (o.to_array(), d.to_array())).collect();
+    let hits = probe.trace(&gpu.device, &gpu.queue, scene, &rays).unwrap();
+    hits.into_iter().map(|h| h.map(IVec3::from_array)).collect()
 }
 
 struct Harness {
@@ -118,7 +70,7 @@ struct Harness {
     scene: RtScene,
     hidden: HashSet<IVec3>,
     base: IVec3,
-    pipeline: wgpu::ComputePipeline,
+    probe: Probe,
 }
 
 impl Harness {
@@ -134,8 +86,8 @@ impl Harness {
         let mut gw = GpuWorld::new(&gpu.device, &gpu.queue, &world);
         gw.enable_rt_tracking(&world);
         let scene = RtScene::new(&gpu.device, world.dims() as u32);
-        let pipeline = trace_pipeline(&gpu);
-        Self { gpu, world, gw, scene, hidden: HashSet::new(), base, pipeline }
+        let probe = Probe::new(&gpu.device);
+        Self { gpu, world, gw, scene, hidden: HashSet::new(), base, probe }
     }
 
     /// Sends world edits to the mirror: `sync` collects them, the scene applies up to `budget` regions.
@@ -168,7 +120,7 @@ impl Harness {
     }
 
     fn gpu_hits(&self, rays: &[(Vec3, Vec3)]) -> Vec<Option<IVec3>> {
-        trace(&self.gpu, &self.pipeline, &self.scene, rays)
+        trace(&self.gpu, &self.probe, &self.scene, rays)
     }
 
     /// Compares first hits; returns (rays that hit on the CPU, mismatches).
@@ -268,7 +220,7 @@ fn rock_region() -> Vec<super::Prim> {
 fn pool_and_tlas_grow_with_many_regions() {
     let gpu = pollster::block_on(crate::Gpu::with_ray_tracing(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
     assert!(gpu.ray_tracing, "this test needs ray query");
-    let pipeline = trace_pipeline(&gpu);
+    let probe = Probe::new(&gpu.device);
     // 8³ solid regions: 512 instances and 32 768 chunks, past the initial 256 and 4096.
     let dims = 8usize;
     let mut scene = RtScene::new(&gpu.device, dims as u32);
@@ -283,7 +235,7 @@ fn pool_and_tlas_grow_with_many_regions() {
         .map(|i| (Vec3::new((i * 7 % 256) as f32 + 0.5, 300.0, (i * 13 % 256) as f32 + 0.5), -Vec3::Y))
         .collect();
     let check = |scene: &RtScene, expect: &dyn Fn(Vec3) -> Option<IVec3>, label: &str| {
-        let hits = trace(&gpu, &pipeline, scene, &straight_down);
+        let hits = trace(&gpu, &probe, scene, &straight_down);
         let wrong = straight_down.iter().zip(&hits).filter(|((o, _), g)| expect(*o) != **g).count();
         println!("{label}: {wrong} of {RAYS} rays differ; {:?}", scene.stats());
         assert_eq!(wrong, 0, "{label}");

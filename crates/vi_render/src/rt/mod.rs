@@ -5,9 +5,17 @@
 //! an 8³ chunk is `vi_world::Brick`.
 
 pub mod accel;
+pub mod caps;
+pub mod frame;
 pub mod occupancy;
+pub mod probe;
+pub mod runtime;
+#[cfg(test)]
+mod frame_tests;
 #[cfg(test)]
 mod tests;
 
 pub use accel::{RtBuildStats, RtScene, RtStats};
+pub use frame::RtFrame;
+pub use runtime::{RenderMode, RtRuntime, RtSlot, RtStatus};
 pub use occupancy::{region_prims, Prim};

@@ -32,6 +32,10 @@ pub struct GraphicsSettings {
     /// Command-line only, never saved: see `--exact-voxels`.
     #[serde(skip)]
     pub exact_voxels: bool,
+    /// Command-line only, never saved: `--render-mode rt` traces resident voxels with hardware
+    /// ray tracing; the far field of the moon does not exist there yet.
+    #[serde(skip)]
+    pub tracer: vi_render::RenderMode,
     /// Radius for separate scene objects, in metres.
     pub object_draw_radius_m: u32,
     /// Light dust accompanying moving voxels.
@@ -62,6 +66,7 @@ impl Default for GraphicsSettings {
             shadows: ShadowMode::Hard,
             ray_cost: false,
             exact_voxels: false,
+            tracer: vi_render::RenderMode::Standard,
             object_draw_radius_m: 64,
             dust: true,
             model_shadows: true,
@@ -132,6 +137,9 @@ impl GraphicsSettings {
         }
         if args.exact_voxels {
             self.exact_voxels = true;
+        }
+        if let Some(tracer) = args.tracer {
+            self.tracer = tracer;
         }
         if let Some(enabled) = args.model_shadows {
             self.model_shadows = enabled;

@@ -11,7 +11,16 @@ fn main() {
         "const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{world}\n{}",
         read("cached")
     );
+    let rt = format!("const BUILDING_GRID_INV: f32 = 0.2;
+{common}
+{world}
+{}", read("rt_gbuffer"));
     for (name, source) in [
+        ("RT trace", format!("enable wgpu_ray_query;
+{rt}
+{}", read("rt_trace"))),
+        ("RT light", format!("{rt}
+{}", read("rt_light"))),
         ("vortex", read("vortex")),
         ("model shadow", read("model_shadow")),
         ("voxel particles and smoke", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("particles"))),

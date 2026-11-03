@@ -18,6 +18,8 @@ pub struct Prim {
     /// Tight bounds in voxels from the region corner (0–32); `max` is exclusive.
     pub min: [u8; 3],
     pub max: [u8; 3],
+    /// Cell size the DDA reports for a hit: 8 for coarse far-field proxies, otherwise 1.
+    pub lod: u8,
     /// Bit `x + 8y + 64z` of the chunk is set for a solid voxel.
     pub mask: [u32; 16],
 }
@@ -30,7 +32,12 @@ impl Prim {
     /// Chunk filled with one solid material.
     fn full(chunk: usize) -> Self {
         let min = Self::corner(chunk);
-        Self { chunk: chunk as u8, min, max: min.map(|v| v + 8), mask: [u32::MAX; 16] }
+        Self { chunk: chunk as u8, min, max: min.map(|v| v + 8), lod: 1, mask: [u32::MAX; 16] }
+    }
+
+    /// Chunk of a coarse proxy: solid as a whole, and shaded as one 8-voxel cell.
+    fn coarse(chunk: usize) -> Self {
+        Self { lod: 8, ..Self::full(chunk) }
     }
 
     /// Bounds and mask of the non-air voxels; `None` for an all-air chunk.
@@ -52,7 +59,7 @@ impl Prim {
             return None;
         }
         let corner = Self::corner(chunk);
-        Some(Self { chunk: chunk as u8, min: std::array::from_fn(|k| corner[k] + lo[k]), max: std::array::from_fn(|k| corner[k] + hi[k]), mask })
+        Some(Self { chunk: chunk as u8, min: std::array::from_fn(|k| corner[k] + lo[k]), max: std::array::from_fn(|k| corner[k] + hi[k]), lod: 1, mask })
     }
 
     /// Number of solid voxels.
@@ -89,7 +96,7 @@ pub fn region_prims(region: &Chunk, hidden: &[(u8, u16)]) -> Vec<Prim> {
         Chunk::Procedural => Vec::new(),
         Chunk::Uniform(m) if *m == AIR => Vec::new(),
         Chunk::Uniform(m) => (0..BRICKS_PER_CHUNK).filter_map(|c| brick_prim(c, &Brick::Uniform(*m), hidden)).collect(),
-        Chunk::Coarse(samples) => samples.iter().enumerate().filter(|(_, &m)| m != AIR).map(|(c, _)| Prim::full(c)).collect(),
+        Chunk::Coarse(samples) => samples.iter().enumerate().filter(|(_, &m)| m != AIR).map(|(c, _)| Prim::coarse(c)).collect(),
         Chunk::Bricked(bricks) => bricks.iter().enumerate().filter_map(|(c, brick)| brick_prim(c, brick, hidden)).collect(),
     }
 }
@@ -115,7 +122,7 @@ mod tests {
     fn solid_region_is_sixty_four_full_chunks() {
         let prims = region_prims(&Chunk::Uniform(ROCK), &[]);
         assert_eq!(prims.len(), 64);
-        assert!(prims.iter().all(|p| p.solid_count() == 512));
+        assert!(prims.iter().all(|p| p.solid_count() == 512 && p.lod == 1));
         let last = prims.last().unwrap();
         assert_eq!((last.chunk, last.min, last.max), (63, [24, 24, 24], [32, 32, 32]));
     }
@@ -129,6 +136,7 @@ mod tests {
         assert_eq!(prims.iter().map(|p| p.chunk).collect::<Vec<_>>(), [5, 17]);
         assert_eq!((prims[0].min, prims[0].max), ([8, 8, 0], [16, 16, 8]));
         assert_eq!((prims[1].min, prims[1].max), ([8, 0, 8], [16, 8, 16]));
+        assert!(prims.iter().all(|p| p.lod == 8 && p.solid_count() == 512));
     }
 
     #[test]
