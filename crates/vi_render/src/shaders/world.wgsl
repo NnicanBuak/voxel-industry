@@ -23,6 +23,8 @@ struct WorldShade {
     normal: vec3f,
     ao: f32,
     emission: vec3f,
+    // Surface colour before lighting; the G-buffer GI pass multiplies its irradiance by it.
+    albedo: vec3f,
 };
 
 // Progressive history: shaded colour, and reversed-Z depth (0 = sky) with the view stamp.
@@ -279,6 +281,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
 
     out.hit = true;
     out.color = vec4f(col, 1.0);
+    out.albedo = albedo;
     out.normal = ns;
     out.ao = ao_term;
     out.emission = emission;

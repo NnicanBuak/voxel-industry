@@ -24,7 +24,7 @@ struct Frame {
     preview_z: vec4f,
     preview_parts: array<vec4f, 64>,
     params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow mode (-1 off, 0 hard)
-    lod_distances: vec4f, // x reserved, y exact voxels, z hybrid ray tracing, w shadow reach (world voxels)
+    lod_distances: vec4f, // x indirect light from the G-buffer GI pass, y exact voxels, z hybrid ray tracing, w shadow reach (world voxels)
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
     anim: vec4f,         // x = progress through the current simulation tick (0..1),
@@ -1276,37 +1276,62 @@ fn reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f {
         scene_shadow_projection.params.x > 0.5, false);
     if (!hit.hit) { return sky(rd); }
     let q = ro + rd * hit.t;
-    let mat = materials[hit.mat];
-    let natural = mat.w < -0.5;
-    let up = normalize(q - frame.world.xyz);
-    var n = up;
-    if (hit.axis >= 0) {
-        n = vec3f(axis_vec(hit.axis)) * select(1.0, -1.0, rd[hit.axis] > 0.0);
-        if (natural) { n = normalize(mix(n, up, 0.7)); }
-        // Beyond a few voxels each face is below a pixel: light the smooth ground instead.
-        n = normalize(mix(n, up, smoothstep(4.0, 40.0, hit.t)));
-    }
-    var albedo = mat.rgb;
-    if (natural) { albedo *= natural_blotch(hit.cell, (t_base + hit.t) * pixel_angle()); }
+    let n = secondary_normal(rd, hit.axis, q, hit.t);
     // Natural ground skips the first part of its shadow ray like the primary view, so grain-sized
     // bumps do not speckle the reflection.
     let surface = q + n * 0.35;
+    let natural = materials[hit.mat].w < -0.5;
     let shadow = sun_shadow_surface(surface, select(surface, natural_shadow_start(surface), natural), t_base + hit.t);
-    var col = albedo * lighting(q, n, shadow, 0.8);
+    return secondary_lit(hit.mat, hit.cell, q, n, shadow, t_base + hit.t);
+}
+
+// Shading of a hit found by a secondary ray (reflection, indirect light): cheaper than the primary
+// view on purpose. The face normal blends towards the radial up on natural ground and beyond a few
+// voxels, where each face is below a pixel; `axis` < 0 (coarse or procedural hit) uses the up vector.
+fn secondary_normal(rd: vec3f, axis: i32, q: vec3f, t: f32) -> vec3f {
+    let up = normalize(q - frame.world.xyz);
+    if (axis < 0) { return up; }
+    var n = vec3f(axis_vec(axis)) * select(1.0, -1.0, rd[axis] > 0.0);
+    n = normalize(mix(n, up, smoothstep(4.0, 40.0, t)));
+    return n;
+}
+
+// Radiance leaving a secondary hit: albedo times sun (with the caller's `shadow`) and the full
+// ambient, plus the glow of indicator voxels. `dist` is the distance from the camera, for detail.
+fn secondary_lit(mat_id: u32, cell: vec3i, q: vec3f, n: vec3f, shadow: f32, dist: f32) -> vec3f {
+    let mat = materials[mat_id];
+    var albedo = mat.rgb;
+    if (mat.w < -0.5) {
+        albedo *= natural_blotch(cell, dist * pixel_angle());
+        // Natural ground is lit mostly by its smooth normal, like the primary view.
+        let up = normalize(q - frame.world.xyz);
+        var col = albedo * lighting_with(q, normalize(mix(n, up, 0.7)), shadow, 0.8, 1.0);
+        return col;
+    }
+    var col = albedo * lighting_with(q, n, shadow, 0.8, 1.0);
     if (mat.w > 0.5 && mat.w < 1.5) { col += mat.rgb * 0.8; }
     return col;
 }
 
+// Share (0..1) of the indirect light that the G-buffer GI pass supplies for the surface being
+// shaded; the lighting pass sets it per pixel, every other pass leaves it at zero.
+var<private> gi_share: f32 = 0.0;
+
 // Sunlight plus hemispheric ambient at a point with shading normal `n`. Day-side ambient
 // stands in for light bounced off surrounding regolith; the night side keeps faint earthshine.
 fn lighting(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
+    // The G-buffer GI pass supplies the bounced light: the day-side hemispheric stand-in shrinks.
+    return lighting_with(p, n, shadow, ao, 1.0 - 0.5 * gi_share);
+}
+
+fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -> vec3f {
     let sun = frame.sun_dir.xyz;
     let up = normalize(p - frame.world.xyz);
     // Wrapped diffuse: faces edge-on to the sun fade out instead of dropping to bare ambient.
     let ndl = clamp((dot(n, sun) + TERMINATOR_WRAP) / (1.0 + TERMINATOR_WRAP), 0.0, 1.0);
     let day = smoothstep(-0.15, 0.25, dot(up, sun));
     let hemi = 0.55 + 0.45 * dot(n, up);
-    let ambient = vec3f(0.24, 0.25, 0.27) * hemi * day + vec3f(0.02, 0.03, 0.05);
+    let ambient = vec3f(0.24, 0.25, 0.27) * hemi * day * ambient_scale + vec3f(0.02, 0.03, 0.05);
     let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
     let delta = frame.cam_pos.xyz - p;
     let distance_m = length(delta) * 0.1;

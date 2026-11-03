@@ -653,6 +653,13 @@ pub fn capture(
     renderer.blocking_timer_readback = true;
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
+    // The self-test of the ray tracing path runs for seconds: without waiting, the warm-up frames
+    // would draw with the software tracer and the capture would depend on timing.
+    if renderer.render_mode != vi_render::RenderMode::Standard
+        && !renderer.wait_for_rt(&gpu.device, &gpu.queue, &mut game.world, std::time::Duration::from_secs(120))
+    {
+        log::warn!("ray tracing did not become ready; the capture uses the software tracer");
+    }
     renderer.set_objects(&gpu.device, &gpu.queue, &game.overlay_instances());
     renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
     renderer.set_vortices(game.suction_funnels(), crate::suction::settings());

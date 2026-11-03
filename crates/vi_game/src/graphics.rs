@@ -239,7 +239,8 @@ impl GraphicsSettings {
         match self.ray_tracing {
             RayTracing::Off => RenderMode::Standard,
             RayTracing::On => RenderMode::Rt,
-            RayTracing::Auto if device_has_ray_query && RT_DRAWS_FAR_FIELD => RenderMode::Rt,
+            // Indirect light runs on the G-buffer of the RT path, so it brings that path with it.
+            RayTracing::Auto if device_has_ray_query && (RT_DRAWS_FAR_FIELD || self.gi) => RenderMode::Rt,
             RayTracing::Auto => RenderMode::Standard,
         }
     }
@@ -478,7 +479,7 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
 
         ui.label("Global illumination");
         ui.checkbox(&mut settings.gi, "One diffuse bounce")
-            .on_hover_text("Indirect diffuse lighting with a separate GPU budget. Off releases GI history buffers.");
+            .on_hover_text("Indirect diffuse light: one ray per four pixels each frame, accumulated over time and smoothed. Runs on the ray tracing path of GPUs that support it (Auto switches to it); other GPUs keep the older screen cache. Off releases its buffers.");
         ui.end_row();
 
         ui.label("Shadows");
@@ -776,6 +777,10 @@ mod tests {
         // Rt only once it draws the far field; the check keeps the test valid when the flag flips.
         let auto_rt = if RT_DRAWS_FAR_FIELD { RenderMode::Rt } else { RenderMode::Standard };
         assert_eq!(settings.resolve_tracer(true), auto_rt);
+        settings.gi = true;
+        assert_eq!(settings.resolve_tracer(true), RenderMode::Rt, "GI needs the G-buffer path");
+        assert_eq!(settings.resolve_tracer(false), RenderMode::Standard);
+        settings.gi = false;
         assert_eq!(settings.resolve_tracer(false), RenderMode::Standard);
         settings.ray_tracing = RayTracing::Off;
         assert_eq!(settings.resolve_tracer(true), RenderMode::Standard);

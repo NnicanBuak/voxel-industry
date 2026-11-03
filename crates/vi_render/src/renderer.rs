@@ -2289,7 +2289,7 @@ impl VoxelRenderer {
     }
 
     /// Creates or resizes the G-buffer of the RT path and rebinds reallocated acceleration structures.
-    fn prepare_rt_frame(&mut self, device: &wgpu::Device, internal: (u32, u32)) {
+    fn prepare_rt_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, internal: (u32, u32), want_gi: bool) {
         let Some(rt) = self.rt.runtime_mut() else { return };
         if let Some(frame) = rt.frame.as_mut().filter(|f| f.size() != internal) {
             frame.resize(device, &rt.scene, internal);
@@ -2316,6 +2316,7 @@ impl VoxelRenderer {
         }
         if let Some(frame) = rt.frame.as_mut() {
             frame.sync(device, &rt.scene);
+            frame.set_gi(device, queue, &self.layout, want_gi, self.pipeline_cache.as_ref().map(|c| &c.pipeline));
         }
     }
 
@@ -2574,7 +2575,7 @@ impl VoxelRenderer {
             && crate::rt::RtFrame::supported(device, internal)
             && self.rt.ready();
         if rt_active {
-            self.prepare_rt_frame(device, internal);
+            self.prepare_rt_frame(device, queue, internal, self.gi);
         }
         self.rt_drawn = rt_active;
         if self.progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting
@@ -2689,6 +2690,13 @@ impl VoxelRenderer {
         }
 
         self.clipmaps.prepare(queue, camera.position, &changed, self.gpu_world.dims());
+        // Indirect light of the G-buffer path replaces the cached GI there; its history follows the camera.
+        let gi_active = rt_active && self.rt.runtime().and_then(|rt| rt.frame.as_ref()).is_some_and(|f| f.gi_ready());
+        if gi_active {
+            if let Some(frame) = self.rt.runtime_mut().and_then(|rt| rt.frame.as_mut()) {
+                frame.gi_begin(queue, view_proj.to_cols_array_2d(), camera.position.extend(0.0).to_array());
+            }
+        }
         let uniforms = FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             cam_pos: camera.position.extend(pixel_angle).to_array(),
@@ -2730,7 +2738,7 @@ impl VoxelRenderer {
             // Hybrid: hardware rays for regions with explicit voxels, the DDA for the rest. The
             // exact-voxels benchmark mode stays resident-only for every tracer.
             lod_distances: [
-                0.0,
+                gi_active as u8 as f32,
                 self.exact_voxels as u8 as f32,
                 (rt_active && self.render_mode == crate::rt::RenderMode::Rt && !self.exact_voxels) as u8 as f32,
                 2.0 * self.radius,
@@ -3034,6 +3042,7 @@ impl VoxelRenderer {
                     &self.bind_group,
                     diag.map(|t| t.compute_writes(SLOT_RT_TRACE as u32)),
                     diag.map(|t| t.compute_writes(SLOT_RT_SHADOW as u32)),
+                    diag.map(|t| t.compute_writes(SLOT_GI as u32)),
                 );
             }
             let mut pass = scene_pass(encoder, targets, timer, "world", true, SLOT_WORLD as u32);
