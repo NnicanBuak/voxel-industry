@@ -1343,10 +1343,13 @@ pub fn draw(
     let mut actions = HudActions::default();
     let materials = game.materials.clone();
 
-    if show_debug {
+    // Release: F3 is a static overlay (FPS, camera, rendering, player, planet); the deep
+    // profiling window and its F4 toggle exist only in debug builds.
+    let deep_profiling = cfg!(debug_assertions);
+    if show_debug && deep_profiling {
         perf_window(ctx, hud, game, frametimes_ms);
     }
-    if show_debug && hud.show_details {
+    if show_debug && (hud.show_details || !deep_profiling) {
         // Reserve two stable columns and scale typography to fit the viewport.
         let available = ctx.content_rect().size() - egui::vec2(32.0, 32.0);
         let scale = (available.x / 1120.0).min(available.y / 820.0).min(1.0).max(0.1);
@@ -1367,21 +1370,11 @@ pub fn draw(
                 ui.columns(2, |columns| {
                     let (left, right) = columns.split_at_mut(1);
                     let ui = &mut left[0];
+                    if !deep_profiling {
+                        ui.label(RichText::new(format!("FPS: {:.0}", hud.fps)).strong().heading());
+                        ui.separator();
+                    }
                     camera_debug(ui, game);
-                    ui.separator();
-                    ui.label(RichText::new("Simulation").strong().heading());
-                    ui.label(format!(
-                        "Simulation tick time: {} ms",
-                        compact_number(game.sim.stats.tick_ms as f64)
-                    ));
-                    ui.label(format!(
-                        "Active simulation chunks: {}",
-                        compact_number(game.sim.stats.active_bricks as f64)
-                    ));
-                    ui.label(format!(
-                        "Deferred simulation chunks: {}",
-                        compact_number(game.sim.stats.deferred_bricks as f64)
-                    ));
                     ui.separator();
                     let ui = &mut right[0];
                     ui.label(RichText::new("Rendering").strong().heading());

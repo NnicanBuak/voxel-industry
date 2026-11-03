@@ -161,7 +161,7 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let frame_interval = game.graphics.frame_interval();
-    let debug_view = if game.graphics.ray_cost { DebugView::RayTraversal } else { DebugView::Normal };
+    let debug_view = if cfg!(debug_assertions) && game.graphics.ray_cost { DebugView::RayTraversal } else { DebugView::Normal };
     let mut app = App {
         audio: crate::audio::SuitAudio::new(),
         game,
@@ -707,6 +707,7 @@ impl App {
                     self.set_grab(false);
                 }
             }
+            #[cfg(any(debug_assertions, test))]
             KeyCode::F3 if self.keys.alt_pressed() => {
                 self.debug_view = self.debug_view.next();
                 self.game.tools.message = Some(match self.debug_view {

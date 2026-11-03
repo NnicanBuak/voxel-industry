@@ -21,12 +21,14 @@ pub enum ProfilingMode {
 }
 
 impl ProfilingMode {
+    /// Deep profiling (GPU timers, CPU timers, hardware monitor) is debug-only; in release the
+    /// F3 mode is a static overlay (FPS, camera, player, planet) with no measurement work.
     pub fn gpu_timers(self) -> bool {
-        self != Self::Off
+        cfg!(debug_assertions) && self != Self::Off
     }
 
     pub fn hardware_monitor(self) -> bool {
-        self == Self::F3
+        cfg!(debug_assertions) && self == Self::F3
     }
 
     /// F3 key: toggles the screen without touching a running benchmark.
@@ -220,7 +222,8 @@ mod tests {
         assert_eq!(ProfilingMode::Off.toggled_f3(), ProfilingMode::F3);
         assert_eq!(ProfilingMode::F3.toggled_f3(), ProfilingMode::Off);
         assert_eq!(ProfilingMode::Benchmark.toggled_f3(), ProfilingMode::Benchmark);
-        assert!(ProfilingMode::Benchmark.gpu_timers() && !ProfilingMode::Benchmark.hardware_monitor());
+        assert_eq!(ProfilingMode::Benchmark.gpu_timers(), cfg!(debug_assertions));
+        assert!(!ProfilingMode::Benchmark.hardware_monitor());
         assert!(!ProfilingMode::Off.gpu_timers() && !ProfilingMode::Off.hardware_monitor());
     }
 
