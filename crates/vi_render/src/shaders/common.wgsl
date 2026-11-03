@@ -236,6 +236,15 @@ fn surface_height(d: vec3f) -> f32 {
         mix(textureLoad(height_map, vec2i(lo.x, hi.y), face, 0).x, textureLoad(height_map, hi, face, 0).x, f.x), f.y);
 }
 
+// Material of the top voxel of the generator's surface in direction `d`: regolith where its blanket
+// holds, bedrock where it is thin or absent. Layers 6..12 of `height_map`, nearest texel.
+fn surface_top_material(d: vec3f) -> u32 {
+    let texel = cube_texel(d);
+    let limit = i32(frame.terrain.z) - 1;
+    let q = clamp(vec2i(round(texel.p)), vec2i(0), vec2i(limit));
+    return u32(textureLoad(height_map, q, texel.face + 6, 0).x + 0.5);
+}
+
 fn procedural_material(p: vec3f) -> u32 {
     let d = p - frame.world.xyz;
     let r = length(d);
@@ -836,7 +845,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     var above = 1e9;
                     if (radius < frame.terrain.x) { above = -1.0; }
                     else if (radius <= frame.terrain.y) { above = radius - surface_height(centre); }
-                    if (above < 0.0) { m = u32(frame.terrain.w); }
+                    if (above < 0.0) { m = select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x); }
                     else {
                         let free = above / frame.helmet.z - 0.87 * f32(size);
                         if (free > f32(size)) {

@@ -168,6 +168,24 @@ impl Generator {
         self.height.max_slope(min.max(1.0))
     }
 
+    /// Material of the top voxel under every height-map texel, as float ids. Distant terrain
+    /// reads it, so the bedrock the generator exposes where the regolith blanket is thin shows at
+    /// every range, not only where voxels are resident.
+    pub fn surface_material_map(&self) -> CubeMap {
+        let (res, _) = self.height.data();
+        CubeMap::build(res, |dir| {
+            let surface = self.height.sample(dir);
+            for depth in [0.5, 1.5, 3.0] {
+                let voxel = (self.center + dir * (surface - depth)).floor().as_ivec3();
+                let material = self.voxel(voxel);
+                if material != AIR {
+                    return material as f32;
+                }
+            }
+            self.regolith as f32
+        })
+    }
+
     pub fn surface_material(&self) -> MaterialId {
         self.regolith
     }
