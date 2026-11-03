@@ -11,7 +11,7 @@ fn fs_world_rt(in: FullscreenOut) -> WorldOut {
     let g = rt_hits[i];
     // The sky pass has already drawn the misses.
     if (!rt_is_hit(g)) { discard; }
-    shadow_in = select(0.0, 1.0, (g.tags & RT_LIT_BIT) != 0u);
+    shadow_in = f32((g.tags & RT_SHADOW_MASK) >> RT_SHADOW_SHIFT) / 255.0;
     let shade = shade_hit(in.pos.xy, rt_unpack(g));
     var out: WorldOut;
     out.color = shade.color;

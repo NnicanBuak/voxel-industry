@@ -941,6 +941,8 @@ pub struct VoxelRenderer {
     scene_shadows: crate::scene_shadows::SceneShadows,
     /// Experimental geometry shadows; false retains legacy hull shadows for comparison.
     pub model_shadows: bool,
+    /// Soft, filtered edges for shadows cast by models; off reads the shadow map texel by texel.
+    pub smooth_object_shadows: bool,
     vortices: Option<crate::vortex::VortexRenderer>,
     vortex_inputs: Vec<crate::VacuumVortex>,
     vortex_settings: crate::VortexSettings,
@@ -1519,6 +1521,7 @@ impl VoxelRenderer {
             models: None,
             scene_shadows,
             model_shadows: false,
+            smooth_object_shadows: false,
             vortices: None,
             vortex_inputs: Vec::new(),
             vortex_settings: Default::default(),
@@ -2760,7 +2763,7 @@ impl VoxelRenderer {
         let diag = if self.profiling { self.timer.as_ref() } else { None };
         let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !self.ray_cost;
         let shadow_dirty = self.scene_shadows.prepare(queue, camera.position, scene.sun_dir, self.object_draw_radius,
-            shadow_enabled, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
+            shadow_enabled, self.smooth_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
         let mut draws = if shadow_dirty {
             self.scene_shadows.encode(encoder, self.models.as_ref(), camera.position, self.object_draw_radius,
                 diag.and_then(|timer| timer.writes(SLOT_MODEL_SHADOWS as u32)))

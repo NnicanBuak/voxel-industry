@@ -68,6 +68,8 @@ pub struct GraphicsSettings {
     pub dust: bool,
     /// glTF models cast shadows from their actual triangles instead of their collision hulls.
     pub model_shadows: bool,
+    /// Edges of those shadows: filtered, or read texel by texel from the shadow map.
+    pub object_shadows: ObjectShadows,
     /// Extinction per metre; zero disables fog.
     pub fog_density: f32,
     /// Linear RGB scattering tint, edited with egui's linear RGB picker.
@@ -105,6 +107,7 @@ impl Default for GraphicsSettings {
             object_draw_radius_m: 64,
             dust: true,
             model_shadows: true,
+            object_shadows: ObjectShadows::Smooth,
             fog_density: 0.020,
             fog_color: [0.564712, 0.715694, 0.822786],
             day_night_cycle: true,
@@ -199,6 +202,9 @@ impl GraphicsSettings {
         }
         if let Some(split) = args.rt_split {
             self.rt_split = split;
+        }
+        if let Some(mode) = args.object_shadows {
+            self.object_shadows = mode;
         }
         if let Some(enabled) = args.model_shadows {
             self.model_shadows = enabled;
@@ -486,6 +492,18 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
             .on_hover_text("Buildings and other glTF models cast shadows from their real shape.");
         ui.end_row();
 
+        ui.label("Object shadows");
+        egui::ComboBox::from_id_salt("object shadows")
+            .selected_text(settings.object_shadows.label())
+            .show_ui(ui, |ui| {
+                for mode in ObjectShadows::ALL {
+                    ui.selectable_value(&mut settings.object_shadows, mode, mode.label());
+                }
+            })
+            .response
+            .on_hover_text("Smooth fades the edge of shadows cast by buildings and models. Pixelated shows the shadow map texel by texel: blocky, slightly cheaper.");
+        ui.end_row();
+
         ui.label("Object draw radius").on_hover_text("Hides building blocks and glTF models beyond this distance from their bounds.");
         ui.add(egui::Slider::new(&mut settings.object_draw_radius_m, 16..=256).suffix(" m"));
         ui.end_row();
@@ -545,6 +563,27 @@ fn sound_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSetting
             .custom_parser(|text| text.trim_end_matches('%').trim().parse::<f64>().ok().map(|value| value / 100.0)));
         ui.end_row();
     });
+}
+
+/// Edge quality of shadows cast by models and buildings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObjectShadows {
+    /// The shadow map is read through a filter, so edges fade.
+    #[default]
+    Smooth,
+    /// The shadow map is read texel by texel.
+    Pixelated,
+}
+
+impl ObjectShadows {
+    pub const ALL: [ObjectShadows; 2] = [ObjectShadows::Smooth, ObjectShadows::Pixelated];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smooth => "Smooth",
+            Self::Pixelated => "Pixelated",
+        }
+    }
 }
 
 /// How the voxel world is traced.
@@ -747,6 +786,14 @@ mod tests {
         assert!(gpu_has_ray_tracing_cores(DeviceType::DiscreteGpu));
         assert!(!gpu_has_ray_tracing_cores(DeviceType::IntegratedGpu));
         assert!(!gpu_has_ray_tracing_cores(DeviceType::Cpu));
+    }
+
+    #[test]
+    fn object_shadows_are_smooth_by_default_and_saved() {
+        let old: GraphicsSettings = ron::from_str("(vsync: false)").unwrap();
+        assert_eq!(old.object_shadows, ObjectShadows::Smooth);
+        let saved = ron::to_string(&GraphicsSettings { object_shadows: ObjectShadows::Pixelated, ..Default::default() }).unwrap();
+        assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().object_shadows, ObjectShadows::Pixelated);
     }
 
     #[test]

@@ -9,11 +9,11 @@ pub(crate) const MAP_SIZE: u32 = 2048;
 pub(crate) struct ShadowUniform {
     matrix: [[f32; 4]; 4],
     origin: [f32; 4],
-    // enabled, map width, depth bias, reserved
+    // enabled, map width, depth bias, smooth filter
     params: [f32; 4],
 }
 
-fn projection(camera: Vec3, sun: Vec3, reach: f32, enabled: bool) -> ShadowUniform {
+fn projection(camera: Vec3, sun: Vec3, reach: f32, enabled: bool, smooth: bool) -> ShadowUniform {
     let sun = sun.normalize_or(Vec3::Y);
     let up = if sun.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
     let reach = reach.max(16.0);
@@ -28,7 +28,7 @@ fn projection(camera: Vec3, sun: Vec3, reach: f32, enabled: bool) -> ShadowUnifo
     ShadowUniform {
         matrix: matrix.to_cols_array_2d(),
         origin: origin.extend(0.0).to_array(),
-        params: [enabled as u8 as f32, MAP_SIZE as f32, 0.05 / (2.0 * reach), 0.0],
+        params: [enabled as u8 as f32, MAP_SIZE as f32, 0.05 / (2.0 * reach), smooth as u8 as f32],
     }
 }
 
@@ -71,8 +71,8 @@ impl SceneShadows {
 
     pub fn bytes(&self) -> u64 { (MAP_SIZE as u64).pow(2) * 4 + std::mem::size_of::<ShadowUniform>() as u64 }
 
-    pub fn prepare(&mut self, queue: &wgpu::Queue, camera: Vec3, sun: Vec3, reach: f32, enabled: bool, revision: u64) -> bool {
-        let uniform = projection(camera, sun, reach, enabled);
+    pub fn prepare(&mut self, queue: &wgpu::Queue, camera: Vec3, sun: Vec3, reach: f32, enabled: bool, smooth: bool, revision: u64) -> bool {
+        let uniform = projection(camera, sun, reach, enabled, smooth);
         let changed = self.previous != Some((uniform, revision));
         if self.previous.is_none_or(|(old, _)| old != uniform) {
             queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
@@ -106,7 +106,7 @@ mod tests {
     fn sun_projection_uses_near_to_far_depth_and_preserves_vertical_sun() {
         for sun in [Vec3::X, Vec3::Y, -Vec3::Y, Vec3::new(0.2, 0.8, 0.5)] {
             let camera = Vec3::new(10500.0, -6100.0, 23400.0);
-            let uniform = projection(camera, sun, 640.0, true);
+            let uniform = projection(camera, sun, 640.0, true, true);
             let matrix = Mat4::from_cols_array_2d(&uniform.matrix);
             let origin = Vec3::from_slice(&uniform.origin);
             let center = matrix.transform_point3(camera - origin);

@@ -208,11 +208,11 @@ fn shadow_job(gid: vec3u) -> ShadowJob {
     return job;
 }
 
-// Stores the sun visibility of a pixel in the lit bit of its G-buffer record.
+// Stores the sun visibility of a pixel (8 bits) in its G-buffer record.
 fn rt_store_shadow(gid: vec3u, shadow: f32) {
     let i = gid.y * rt_size.x + gid.x;
-    let tags = rt_hits[i].tags & ~RT_LIT_BIT;
-    rt_hits[i].tags = tags | select(0u, RT_LIT_BIT, shadow > 0.5);
+    let tags = rt_hits[i].tags & ~RT_SHADOW_MASK;
+    rt_hits[i].tags = tags | (u32(clamp(shadow, 0.0, 1.0) * 255.0 + 0.5) << RT_SHADOW_SHIFT);
 }
 
 // Sun visibility from the hardware-traced hit.
@@ -224,15 +224,16 @@ fn rt_shadow(@builtin(global_invocation_id) gid: vec3u) {
     if (job.kind == 2u) {
         shadow = 1.0;
         if (frame.params.w >= 0.0) {
-            if (model_shadow_hit(job.surface)) {
+            let model = model_shadow_visibility(job.surface);
+            if (model <= 0.0) {
                 shadow = 0.0;
             } else {
                 let skip_hidden = scene_shadow_projection.params.x > 0.5;
                 let r = rt_trace(job.start, frame.sun_dir.xyz, frame.lod_distances.w, skip_hidden, true);
-                shadow = select(1.0, 0.0, r.found);
+                shadow = model * select(1.0, 0.0, r.found);
                 // Far terrain and coarse proxies shade the near ground too; only the DDA knows them.
-                if (rt_hybrid() && shadow > 0.5) {
-                    shadow = sun_shadow_surface(job.surface, job.start, job.t);
+                if (rt_hybrid() && shadow > 0.0) {
+                    shadow = min(shadow, sun_shadow_surface(job.surface, job.start, job.t));
                 }
             }
         }
