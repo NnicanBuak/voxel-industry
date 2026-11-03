@@ -942,10 +942,11 @@ pub struct VoxelRenderer {
     objects: Vec<ObjectInstance>,
     models: Option<crate::model_gpu::ModelRenderer>,
     scene_shadows: crate::scene_shadows::SceneShadows,
-    /// Experimental geometry shadows; false retains legacy hull shadows for comparison.
+    /// Sun depth map of the model triangles: buildings and models cast shadows from their real shape.
     pub model_shadows: bool,
-    /// Soft, filtered edges for shadows cast by models; off reads the shadow map texel by texel.
-    pub smooth_object_shadows: bool,
+    /// Building hulls are solid voxels for the sun rays, which trace the voxel grid (blocky shadows).
+    /// With the depth map and this both off, objects cast no shadows.
+    pub voxel_object_shadows: bool,
     /// Models reflect the voxel world (frame.helmet.z); off keeps the plain direct + ambient shading.
     pub reflections: bool,
     vortices: Option<crate::vortex::VortexRenderer>,
@@ -1530,7 +1531,7 @@ impl VoxelRenderer {
             models: None,
             scene_shadows,
             model_shadows: false,
-            smooth_object_shadows: false,
+            voxel_object_shadows: false,
             reflections: false,
             vortices: None,
             vortex_inputs: Vec::new(),
@@ -2781,7 +2782,7 @@ impl VoxelRenderer {
         let diag = if self.profiling { self.timer.as_ref() } else { None };
         let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !self.ray_cost;
         let shadow_dirty = self.scene_shadows.prepare(queue, camera.position, scene.sun_dir, self.object_draw_radius,
-            shadow_enabled, self.smooth_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
+            shadow_enabled, self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
         let mut draws = if shadow_dirty {
             self.scene_shadows.encode(encoder, self.models.as_ref(), camera.position, self.object_draw_radius,
                 diag.and_then(|timer| timer.writes(SLOT_MODEL_SHADOWS as u32)))

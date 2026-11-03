@@ -118,7 +118,7 @@ pub struct Args {
     /// Dust accompanying voxel flights.
     pub dust: Option<bool>,
     pub model_shadows: Option<bool>,
-    /// `--object-shadows smooth|pixelated`.
+    /// `--object-shadows off|hard|pixelated`.
     pub object_shadows: Option<crate::graphics::ObjectShadows>,
     pub fog_density: Option<f32>,
 }
@@ -355,9 +355,10 @@ impl Args {
                 "--object-shadows" => {
                     use crate::graphics::ObjectShadows;
                     args.object_shadows = Some(match value()?.as_str() {
-                        "smooth" => ObjectShadows::Smooth,
+                        "off" => ObjectShadows::Off,
+                        "hard" | "smooth" => ObjectShadows::Hard,
                         "pixelated" => ObjectShadows::Pixelated,
-                        other => bail!("unknown --object-shadows '{other}' (smooth, pixelated)"),
+                        other => bail!("unknown --object-shadows '{other}' (off, hard, pixelated)"),
                     });
                 }
                 "--model-shadows" => args.model_shadows = Some(true),

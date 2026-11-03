@@ -55,9 +55,8 @@ struct SceneShadowProjection { matrix: mat4x4f, origin: vec4f, params: vec4f };
 @group(0) @binding(12) var scene_shadow_depth: texture_depth_2d;
 @group(0) @binding(13) var<uniform> scene_shadow_projection: SceneShadowProjection;
 
-// Share of the sun that passes the model triangles at `p`: 1 lit, 0 covered. The smooth filter
-// (params.w) reads a tent kernel of 4x4 texels, so an edge fades over about two texels instead of
-// stepping texel by texel; the pixelated mode reads one texel.
+// Share of the sun that passes the model triangles at `p`: 1 lit, 0 covered. One texel of the depth
+// map is read, so the shadow is hard-edged.
 fn model_shadow_visibility(p: vec3f) -> f32 {
     if (scene_shadow_projection.params.x < 0.5) { return 1.0; }
     let clip = scene_shadow_projection.matrix * vec4f(p - scene_shadow_projection.origin.xyz, 1.0);
@@ -65,26 +64,14 @@ fn model_shadow_visibility(p: vec3f) -> f32 {
     if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || clip.z <= 0.0 || clip.z >= 1.0) { return 1.0; }
     let size = scene_shadow_projection.params.y;
     let limit = clip.z - scene_shadow_projection.params.z;
-    if (scene_shadow_projection.params.w < 0.5) {
-        return select(1.0, 0.0, limit > textureLoad(scene_shadow_depth, vec2i(uv * size), 0));
-    }
-    let at = uv * size - 0.5;
-    let base = vec2i(floor(at));
-    let f = at - floor(at);
-    let last = vec2i(i32(size) - 1);
-    var lit = 0.0;
-    for (var j = -1; j <= 2; j++) {
-        let wy = max(0.0, 2.0 - abs(f32(j) - f.y));
-        for (var i = -1; i <= 2; i++) {
-            let w = wy * max(0.0, 2.0 - abs(f32(i) - f.x));
-            let q = clamp(base + vec2i(i, j), vec2i(0), last);
-            lit += w * select(1.0, 0.0, limit > textureLoad(scene_shadow_depth, q, 0));
-        }
-    }
-    // The tent weights of four taps per axis always add up to 4.
-    return lit / 16.0;
+    return select(1.0, 0.0, limit > textureLoad(scene_shadow_depth, vec2i(uv * size), 0));
 }
 
+// Building hulls are invisible to sun rays unless the voxel object shadows (params.w) are on: a
+// triangle model drawn over them, or no object shadows at all.
+fn hulls_hidden() -> bool {
+    return scene_shadow_projection.params.w < 0.5;
+}
 fn model_shadow_hit(p: vec3f) -> bool {
     if (scene_shadow_projection.params.x < 0.5) { return false; }
     let clip = scene_shadow_projection.matrix * vec4f(p - scene_shadow_projection.origin.xyz, 1.0);
@@ -972,8 +959,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
 // Shadow traversal shares the exact destructible voxel geometry with primary rays.
 fn shadow_hit(p: vec3f, direction: vec3f, t_base: f32) -> bool {
     // Actual model triangles replace invisible collision hulls only while this map is enabled.
-    let model_shadows = scene_shadow_projection.params.x > 0.5;
-    return model_shadow_hit(p) || trace(p, direction, frame.lod_distances.w, SHADOW_STEPS, t_base, model_shadows, false).hit;
+    return model_shadow_hit(p) || trace(p, direction, frame.lod_distances.w, SHADOW_STEPS, t_base, hulls_hidden(), false).hit;
 }
 
 // Whether the sun is blocked from `p` (world voxels); `t_base` is the camera distance of `p`.
@@ -988,9 +974,8 @@ fn sun_shadow_surface(surface: vec3f, voxel_start: vec3f, t_base: f32) -> f32 {
     // at the real receiver, so a low panel or the rim of an aperture is never skipped.
     let model = model_shadow_visibility(surface);
     if (model <= 0.0) { return 0.0; }
-    let skip_hidden = scene_shadow_projection.params.x > 0.5;
     return model * select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
-        SHADOW_STEPS, t_base, skip_hidden, false).hit);
+        SHADOW_STEPS, t_base, hulls_hidden(), false).hit);
 }
 fn sun_shadow(p: vec3f, t_base: f32) -> f32 {
     return sun_shadow_surface(p, p, t_base);
@@ -1224,7 +1209,7 @@ const REFLECTION_STEPS: i32 = 160;
 fn reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f {
     // Building hulls are invisible: with a triangle model drawn over them they are skipped, as for shadows.
     let hit = trace(ro, rd, min(frame.lod_distances.w, REFLECTION_REACH), REFLECTION_STEPS, t_base,
-        scene_shadow_projection.params.x > 0.5, false);
+        hulls_hidden(), false);
     if (!hit.hit) { return sky(rd); }
     let q = ro + rd * hit.t;
     let n = secondary_normal(rd, hit.axis, q, hit.t);

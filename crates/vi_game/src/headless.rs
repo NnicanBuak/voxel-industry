@@ -106,8 +106,8 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
     renderer.rt_build_budget = usize::MAX;
     renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
     renderer.dust = game.graphics.dust;
-    renderer.model_shadows = game.graphics.model_shadows;
-    renderer.smooth_object_shadows = game.graphics.object_shadows == crate::graphics::ObjectShadows::Smooth;
+    renderer.model_shadows = game.graphics.object_shadows.triangle_map();
+    renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
     renderer.reflections = game.graphics.reflections;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;
@@ -642,8 +642,8 @@ pub fn capture(
     renderer.render_mode = game.graphics.tracer;
     renderer.rt_build_budget = usize::MAX;
     renderer.dust = game.graphics.dust;
-    renderer.model_shadows = game.graphics.model_shadows;
-    renderer.smooth_object_shadows = game.graphics.object_shadows == crate::graphics::ObjectShadows::Smooth;
+    renderer.model_shadows = game.graphics.object_shadows.triangle_map();
+    renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
     renderer.reflections = game.graphics.reflections;
     renderer.fog_density = game.graphics.fog_density;
     renderer.fog_color = game.graphics.fog_color;

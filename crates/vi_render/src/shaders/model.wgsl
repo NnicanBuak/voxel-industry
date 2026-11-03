@@ -116,7 +116,7 @@ const REFLECTION_MIN_SHARE: f32 = 0.06;
         // Box models share the legacy object's voxel hull: a triangle-sized bias can
         // remain inside its stair steps. Normal maps must not steer this offset.
         // Geometry shadows skip hulls and retain their small receiver bias.
-        let voxel_bias = select(1.5, 0.05, scene_shadow_projection.params.x > 0.5);
+        let voxel_bias = select(1.5, 0.05, hulls_hidden());
         shadow = sun_shadow_surface(v.world + geometric_normal * 0.05,
             v.world + geometric_normal * voxel_bias, length(v.world-frame.cam_pos.xyz));
     }

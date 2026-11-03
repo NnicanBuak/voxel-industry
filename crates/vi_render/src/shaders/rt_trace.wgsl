@@ -228,8 +228,7 @@ fn rt_shadow(@builtin(global_invocation_id) gid: vec3u) {
             if (model <= 0.0) {
                 shadow = 0.0;
             } else {
-                let skip_hidden = scene_shadow_projection.params.x > 0.5;
-                let r = rt_trace(job.start, frame.sun_dir.xyz, frame.lod_distances.w, skip_hidden, true);
+                let r = rt_trace(job.start, frame.sun_dir.xyz, frame.lod_distances.w, hulls_hidden(), true);
                 shadow = model * select(1.0, 0.0, r.found);
                 // Far terrain and coarse proxies shade the near ground too; only the DDA knows them.
                 if (rt_hybrid() && shadow > 0.0) {

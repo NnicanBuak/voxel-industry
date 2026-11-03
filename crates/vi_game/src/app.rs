@@ -389,8 +389,8 @@ impl Gfx {
             renderer.gi = game.graphics.gi;
             renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.dust = game.graphics.dust;
-            renderer.model_shadows = game.graphics.model_shadows;
-            renderer.smooth_object_shadows = game.graphics.object_shadows == crate::graphics::ObjectShadows::Smooth;
+            renderer.model_shadows = game.graphics.object_shadows.triangle_map();
+            renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
             renderer.reflections = game.graphics.reflections;
             renderer.fog_density = game.graphics.fog_density;
             renderer.fog_color = game.graphics.fog_color;
@@ -788,8 +788,8 @@ impl App {
                 renderer.gi = graphics.gi;
                 renderer.object_draw_radius = graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
                 renderer.dust = graphics.dust;
-                renderer.model_shadows = graphics.model_shadows;
-                renderer.smooth_object_shadows = graphics.object_shadows == crate::graphics::ObjectShadows::Smooth;
+                renderer.model_shadows = graphics.object_shadows.triangle_map();
+                renderer.voxel_object_shadows = graphics.object_shadows.voxel_hulls();
                 renderer.reflections = graphics.reflections;
                 renderer.fog_density = graphics.fog_density;
                 renderer.fog_color = graphics.fog_color;
@@ -1039,8 +1039,8 @@ impl App {
             renderer.rt_split = self.game.graphics.rt_split;
             renderer.object_draw_radius = self.game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
             renderer.dust = self.game.graphics.dust;
-            renderer.model_shadows = self.game.graphics.model_shadows;
-            renderer.smooth_object_shadows = self.game.graphics.object_shadows == graphics::ObjectShadows::Smooth;
+            renderer.model_shadows = self.game.graphics.object_shadows.triangle_map();
+            renderer.voxel_object_shadows = self.game.graphics.object_shadows.voxel_hulls();
             renderer.reflections = self.game.graphics.reflections;
             renderer.fog_density = self.game.graphics.fog_density;
             renderer.fog_color = self.game.graphics.fog_color;
