@@ -30,7 +30,7 @@ fn rt_material(cell: vec3i) -> u32 {
     if ((e & UNIFORM_FLAG) != 0u) { return e & 0xFFu; }
     let l = cell & vec3i(31);
     let b = l >> vec3u(3u);
-    let be = tables[(e & ~COARSE_FLAG) * 64u + u32(b.x + b.y * 4 + b.z * 16)];
+    let be = tables[(e & ~COARSE_FLAG) * 18788u + u32(b.x + b.y * 4 + b.z * 16)];
     if ((be & UNIFORM_FLAG) != 0u) { return be & 0xFFu; }
     return brick_voxel(be, l & vec3i(7));
 }

@@ -12,7 +12,9 @@ pub const PROCEDURAL_FLAG: u32 = 0x4000_0000;
 pub const COARSE_FLAG: u32 = 0x2000_0000;
 /// Radial bucket width of the explicit-region histogram, voxels.
 const SHELL_VOXELS: f32 = 32.0;
-const TABLE_STRIDE: u64 = (BRICKS_PER_CHUNK * 4) as u64;
+// 64 chunk entries followed by 16³ + 8³ + 4³ + 2³ + 1 LOD records.
+const TABLE_WORDS: usize = BRICKS_PER_CHUNK + 4681 * 4;
+const TABLE_STRIDE: u64 = (TABLE_WORDS * 4) as u64;
 const BRICK_STRIDE: u64 = BRICK_VOLUME as u64;
 
 /// Bytes of level-of-detail data per brick slot (see [`brick_lod`]).
@@ -174,6 +176,68 @@ fn brick_entry(brick: &Brick) -> Result<u32, &[MaterialId; BRICK_VOLUME]> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct LodCell {
+    count: u32,
+    color: Vec3,
+    normal: Vec3,
+    area: u32,
+    material: u32,
+}
+
+// All levels are built once per changed region, never by the pixel shader.
+fn region_lod(data: &[MaterialId], registry: &vi_core::MaterialRegistry) -> Vec<u32> {
+    let solid = |x: i32, y: i32, z: i32| -> bool {
+        let m = data[((x + 1) + (y + 1) * 34 + (z + 1) * 34 * 34) as usize];
+        m != AIR && !registry.get(m).invisible
+    };
+    let mut cells = Vec::with_capacity(32768);
+    for z in 0..32 { for y in 0..32 { for x in 0..32 {
+        let m = data[((x+1)+(y+1)*34+(z+1)*34*34) as usize];
+        let mut cell = LodCell::default();
+        if solid(x,y,z) {
+            cell.count = 1;
+            cell.color = Vec3::from_array(registry.get(m).color);
+            cell.material = m as u32;
+            for axis in [IVec3::X, IVec3::Y, IVec3::Z, IVec3::NEG_X, IVec3::NEG_Y, IVec3::NEG_Z] {
+                if !solid(x+axis.x,y+axis.y,z+axis.z) {
+                    cell.normal += axis.as_vec3(); cell.area += 1;
+                }
+            }
+        }
+        cells.push(cell);
+    } } }
+    let mut words = Vec::with_capacity(4681*4);
+    let mut side = 32;
+    while side > 1 {
+        let n = side / 2;
+        let mut next = Vec::with_capacity(n*n*n);
+        for z in 0..n { for y in 0..n { for x in 0..n {
+            let mut cell = LodCell::default();
+            let mut largest = 0;
+            for dz in 0..2 { for dy in 0..2 { for dx in 0..2 {
+                let child = cells[(2*x+dx)+(2*y+dy)*side+(2*z+dz)*side*side];
+                cell.count += child.count; cell.color += child.color;
+                cell.normal += child.normal; cell.area += child.area;
+                if child.count > largest { largest = child.count; cell.material = child.material; }
+            } } }
+            let color = cell.color / cell.count.max(1) as f32;
+            let rgb = color.clamp(Vec3::ZERO,Vec3::ONE) * 255.0;
+            let normal = cell.normal / cell.area.max(1) as f32;
+            let enc = |v: f32| ((v.clamp(-1.0,1.0)*511.0).round() as i32 as u32) & 1023;
+            words.extend_from_slice(&[
+                cell.count | (cell.material << 16),
+                (rgb.x.round() as u32) | ((rgb.y.round() as u32)<<8) | ((rgb.z.round() as u32)<<16),
+                enc(normal.x) | (enc(normal.y)<<10) | (enc(normal.z)<<20),
+                cell.area,
+            ]);
+            next.push(cell);
+        } } }
+        cells = next; side = n;
+    }
+    words
+}
+
 /// Level-of-detail summary of a dense brick, read by the shader for distant rays:
 /// `[0..1]` 64-bit mask of 2³-voxel cells, `[2]` bits 0–7 mask of 4³-voxel cells, bits 8–15
 /// dominant non-air material, bit 16 whole brick solid, `[3]` non-air voxel count (0–512,
@@ -228,7 +292,7 @@ impl GpuWorld {
         let limits = device.limits();
         let max_buffer_bytes = (limits.max_storage_buffer_binding_size as u64 & !0xff).min(limits.max_buffer_size);
         let grid = vec![PROCEDURAL_FLAG; root_count + 65_536];
-        let tables = vec![UNIFORM_FLAG; 1024 * BRICKS_PER_CHUNK];
+        let tables = vec![UNIFORM_FLAG; 1024 * TABLE_WORDS];
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let mut result = Self {
             dims, grid_used: root_count, free_pages: Vec::new(), chunk_slot: std::collections::HashMap::new(),
@@ -311,6 +375,19 @@ impl GpuWorld {
             // NOTE: streaming always replaces whole regions; edits mark only touched chunks.
             if mask != u64::MAX {
                 self.edited_chunks.push((index as usize, mask));
+            }
+        }
+        // Surface normals depend on a one-voxel halo, including edits across region borders.
+        let dirty: Vec<_> = self.pending.keys().copied().collect();
+        let n = world.dims();
+        for index in dirty {
+            let c = IVec3::new(index as i32 % n,index as i32/n % n,index as i32/(n*n));
+            for d in [IVec3::X,IVec3::Y,IVec3::Z,IVec3::NEG_X,IVec3::NEG_Y,IVec3::NEG_Z] {
+                let q = c+d;
+                if q.cmpge(IVec3::ZERO).all() && q.cmplt(IVec3::splat(n)).all() {
+                    let neighbor = (q.x+q.y*n+q.z*n*n) as usize;
+                    if self.chunk_slot.contains_key(&neighbor) { self.pending.entry(neighbor).or_insert(0); }
+                }
             }
         }
         let mut pending: Vec<_> = self.pending.drain().collect();
@@ -442,7 +519,7 @@ impl GpuWorld {
             Chunk::Coarse(data) => {
                 self.release_chunk(index);
                 let Some(slot) = self.table_slot(device, queue, index) else { return };
-                let base = slot as usize * BRICKS_PER_CHUNK;
+                let base = slot as usize * TABLE_WORDS;
                 for (b, &m) in data.iter().enumerate() { self.tables[base + b] = UNIFORM_FLAG | m as u32; }
                 self.table_writes.push(base..base + BRICKS_PER_CHUNK);
                 COARSE_FLAG | slot
@@ -454,7 +531,7 @@ impl GpuWorld {
                 if self.grid_entry(index) & COARSE_FLAG != 0 { self.release_chunk(index); }
                 let was_new = !self.chunk_slot.contains_key(&index);
                 let Some(slot) = self.table_slot(device, queue, index) else { return };
-                let base = slot as usize * BRICKS_PER_CHUNK;
+                let base = slot as usize * TABLE_WORDS;
                 if was_new { self.tables[base..base + BRICKS_PER_CHUNK].fill(UNIFORM_FLAG); }
                 let mut cells = Vec::new();
                 for (b, brick) in bricks.iter().enumerate() {
@@ -477,6 +554,33 @@ impl GpuWorld {
                 slot
             }
         };
+        if entry != PROCEDURAL_FLAG && entry & UNIFORM_FLAG == 0 {
+            let n = world.dims();
+            let origin = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n*n)) * 32;
+            let mut data = Vec::with_capacity(34*34*34);
+            for z in -1..33 { for y in -1..33 { for x in -1..33 {
+                let p = origin + IVec3::new(x,y,z);
+                let mut m = if x>=0 && x<32 && y>=0 && y<32 && z>=0 && z<32 {
+                    match chunk {
+                        Chunk::Bricked(b) => match &b[brick_index(x,y,z)] {
+                            Brick::Uniform(m) => *m,
+                            Brick::Dense(d) => d[voxel_index(x,y,z)],
+                        },
+                        Chunk::Coarse(b) => b[brick_index(x,y,z)],
+                        _ => world.get(p),
+                    }
+                } else { world.get(p) };
+                if hidden.iter().any(|&(b,v)| {
+                    x >= 0 && x < 32 && y >= 0 && y < 32 && z >= 0 && z < 32
+                        && b as usize == brick_index(x,y,z) && v as usize == voxel_index(x,y,z)
+                }) { m = AIR; }
+                data.push(m);
+            } } }
+            let lod = region_lod(&data, world.materials());
+            let base = (entry & !COARSE_FLAG) as usize * TABLE_WORDS + BRICKS_PER_CHUNK;
+            self.tables[base..base+lod.len()].copy_from_slice(&lod);
+            self.table_writes.push(base..base+lod.len());
+        }
         let address = self.grid_address(device, queue, index);
         if self.grid[address] != entry {
             let holds = |e: u32| e != PROCEDURAL_FLAG && (e & UNIFORM_FLAG == 0 || e & 0xFF != AIR as u32);
@@ -506,7 +610,7 @@ impl GpuWorld {
 
     fn release_chunk(&mut self, index: usize) {
         let Some(slot) = self.chunk_slot.remove(&index) else { return };
-        let base = slot as usize * BRICKS_PER_CHUNK;
+        let base = slot as usize * TABLE_WORDS;
         for &e in &self.tables[base..base + BRICKS_PER_CHUNK] {
             if e & UNIFORM_FLAG == 0 { self.brick_alloc.release(e); }
         }
@@ -532,7 +636,7 @@ impl GpuWorld {
         if new <= old { return; }
         self.flush_uploads(queue);
         self.table_buf = grow_buffer(device, queue, &self.table_buf, new * TABLE_STRIDE, "region tables");
-        self.tables.resize(new as usize * BRICKS_PER_CHUNK, UNIFORM_FLAG);
+        self.tables.resize(new as usize * TABLE_WORDS, UNIFORM_FLAG);
         self.table_alloc.capacity = new as u32;
         self.generation += 1;
     }
@@ -568,6 +672,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn region_pyramid_averages_all_colors_and_excludes_internal_faces() {
+        let registry = vi_core::MaterialRegistry::from_ron_str(include_str!("../../../assets/materials.ron")).unwrap();
+        let a = registry.require("regolith").unwrap();
+        let b = registry.require("basalt").unwrap();
+        let mut data = vec![AIR;34*34*34];
+        for z in 0..32 { for y in 0..32 { for x in 0..32 {
+            data[(x+1)+(y+1)*34+(z+1)*34*34] = if x<16 { a } else { b };
+        } } }
+        let lod = region_lod(&data,&registry);
+        assert_eq!(lod.len(),4681*4);
+        let root = &lod[lod.len()-4..];
+        assert_eq!(root[0]&65535,32768);
+        assert_eq!(root[3],6*32*32,"only outer faces count");
+        assert_eq!(root[2],0,"closed cube has cancelling face normals");
+        let expected = (Vec3::from_array(registry.get(a).color)+Vec3::from_array(registry.get(b).color))*0.5;
+        for c in 0..3 {
+            let actual = ((root[1]>>(c*8))&255) as f32/255.0;
+            assert!((actual-expected[c]).abs()<=1.0/255.0);
+        }
+        // A half-space extending through the halo has only its upward-facing surface.
+        for z in -1i32..33 { for y in -1i32..33 { for x in -1i32..33 {
+            data[((x+1)+(y+1)*34+(z+1)*34*34) as usize] = if y<16 { a } else { AIR };
+        } } }
+        let lod = region_lod(&data,&registry);
+        let root = &lod[lod.len()-4..];
+        assert_eq!(root[0]&65535,16384);
+        assert_eq!(root[3],1024);
+        assert_eq!(root[2],511<<10);
+    }
+
+    #[test]
     fn upload_ranges_preserve_reused_page_updates_and_skip_gaps() {
         // A page clear overlaps its later cell writes; another table is independent.
         let ranges = vec![200..201, 100..612, 613..620, 612..613, 900..910, 110..111];
@@ -591,7 +726,7 @@ mod tests {
         let entry = gpu_world.grid_entry(i);
         assert_eq!(entry & (COARSE_FLAG | UNIFORM_FLAG | PROCEDURAL_FLAG), 0);
         let Chunk::Bricked(bricks) = world.chunk(i) else { panic!("expected bricked storage") };
-        let base = entry as usize * BRICKS_PER_CHUNK;
+        let base = entry as usize * TABLE_WORDS;
         for (b, brick) in bricks.iter().enumerate() {
             match brick_entry(brick) {
                 Ok(uniform) => assert_eq!(gpu_world.tables[base + b], uniform, "chunk {b}"),

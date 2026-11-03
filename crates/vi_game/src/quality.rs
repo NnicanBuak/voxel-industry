@@ -63,7 +63,12 @@ impl Preset {
             Self::Medium => vi_render::ImpostorQuality::Medium,
             _ => vi_render::ImpostorQuality::High,
         };
-        QualityOptions { impostor_quality, render_height, render_scale: 1.0, shadows, gi, object_draw_radius_m, dust, reflections }
+        let (normal_strength, normal_filter_radius, normal_interpolation) = match self {
+            Self::Low | Self::Medium => (0.0, 1, false),
+            Self::High => (0.5, 1, false),
+            Self::Ultra => (0.5, 2, true),
+        };
+        QualityOptions { normal_strength, normal_filter_radius, normal_interpolation, impostor_quality, render_height, render_scale: 1.0, shadows, gi, object_draw_radius_m, dust, reflections }
     }
 
     /// Preset used before any measurement, from the kind of adapter alone.
@@ -88,6 +93,9 @@ pub enum Quality {
 /// The settings a preset sets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QualityOptions {
+    pub normal_strength: f32,
+    pub normal_filter_radius: u32,
+    pub normal_interpolation: bool,
     pub impostor_quality: vi_render::ImpostorQuality,
     /// Internal render height in pixels; zero renders at the window size.
     pub render_height: u32,
@@ -104,6 +112,9 @@ pub struct QualityOptions {
 impl QualityOptions {
     pub fn of(settings: &GraphicsSettings) -> Self {
         Self {
+            normal_strength: settings.normal_strength,
+            normal_filter_radius: settings.normal_filter_radius,
+            normal_interpolation: settings.normal_interpolation,
             impostor_quality: settings.impostor_lod.quality,
             render_height: settings.render_height,
             render_scale: settings.render_scale,
@@ -116,6 +127,9 @@ impl QualityOptions {
     }
 
     pub fn apply(self, settings: &mut GraphicsSettings) {
+        settings.normal_strength = self.normal_strength;
+        settings.normal_filter_radius = self.normal_filter_radius;
+        settings.normal_interpolation = self.normal_interpolation;
         settings.impostor_lod.quality = self.impostor_quality;
         settings.render_height = self.render_height;
         settings.render_scale = self.render_scale;
@@ -153,7 +167,16 @@ pub fn reference_cost_ms(options: &QualityOptions, window_height: u32) -> f32 {
     let pixels = ratio * ratio;
     let shadows = if options.shadows == ShadowMode::Off { 0.0 } else { reference::SHADOW_MS };
     let gi = if options.gi { reference::GI_MS } else { 0.0 };
-    reference::FIXED_MS + pixels * (reference::SURFACE_MS + shadows + gi)
+    // Planning estimate, NOT a measured GPU time: 0.5 ms for 27 occupancy reads.
+    // Actual cost depends on nearby terrain coverage and caching; calibration verifies trials.
+    // Strength changes appearance, not work, unless quantized to zero by the shader.
+    let normals = if (options.normal_strength.clamp(0.0, 1.0) * 255.0).round() == 0.0 {
+        0.0
+    } else {
+        let samples = if options.normal_filter_radius >= 2 { 125.0 } else { 27.0 };
+        0.5 * samples / 27.0 * if options.normal_interpolation { 8.0 } else { 1.0 }
+    };
+    reference::FIXED_MS + pixels * (reference::SURFACE_MS + shadows + gi + normals)
 }
 
 /// The highest preset whose predicted time fits the budget, given the measured GPU time under
@@ -171,7 +194,7 @@ pub fn choose_preset(measured_ms: f32, applied: &QualityOptions, window_height: 
 /// FNV-1a over name, API and driver, so the saved value stays valid across builds (zero is never
 /// returned and means "not measured").
 pub fn adapter_key(info: &wgpu::AdapterInfo) -> u64 {
-    let text = format!("{}|{:?}|{}", info.name, info.backend, info.driver);
+    let text = format!("{}|{:?}|{}", info.name, info.backend, format!("{}|normal-presets-v1", info.driver));
     let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
     hash.max(1)
 }
@@ -419,7 +442,7 @@ mod tests {
         assert!(finished, "per-frame synchronization must let calibration finish");
         sync(&mut graphics, &mut calibration);
         assert!(calibration.is_none());
-        assert_eq!(graphics.auto_preset, Some(Preset::Ultra));
+        assert_eq!(graphics.auto_preset, Some(Preset::High));
     }
 
     #[test]
@@ -445,7 +468,9 @@ mod tests {
     #[test]
     fn cost_model_matches_the_measured_reference_points() {
         // Measured on the reference adapter: 5.41 ms at 100% with shadows, 3.15 ms at 75%.
-        let high = reference_cost_ms(&Preset::High.options(), 1080);
+        let mut legacy = Preset::High.options();
+        legacy.normal_strength = 0.0;
+        let high = reference_cost_ms(&legacy, 1080);
         assert!((high - 5.41).abs() < 0.05, "{high}");
         let medium = reference_cost_ms(&Preset::Medium.options(), 1080);
         // 720p without shadows: 0.44 of the pixels of 1080p; the measured 75% and 50% scales bracket it.
@@ -453,10 +478,29 @@ mod tests {
     }
 
     #[test]
+    fn normal_cost_tracks_filter_interpolation_and_disable() {
+        let mut options = Preset::High.options();
+        let simple = reference_cost_ms(&options, 1080);
+        options.normal_filter_radius = 2;
+        let wide = reference_cost_ms(&options, 1080);
+        options.normal_interpolation = true;
+        let interpolated = reference_cost_ms(&options, 1080);
+        assert!(simple < wide && wide < interpolated);
+        options.normal_strength = 0.0;
+        let off = reference_cost_ms(&options, 1080);
+        assert!(off < simple);
+        options.normal_filter_radius = 1;
+        options.normal_interpolation = false;
+        assert_eq!(off, reference_cost_ms(&options, 1080));
+        assert_eq!(Preset::Low.options().normal_strength, 0.0);
+        assert_eq!(Preset::Medium.options().normal_strength, 0.0);
+    }
+
+    #[test]
     fn a_slower_adapter_gets_a_lower_preset() {
         let high = Preset::High.options();
         let reference = reference_cost_ms(&high, 1080);
-        assert_eq!(choose_preset(reference * 0.5, &high, 1080, BUDGET_MS), Preset::Ultra);
+        assert_eq!(choose_preset(reference * 0.25, &high, 1080, BUDGET_MS), Preset::Ultra);
         assert_eq!(choose_preset(reference * 1.5, &high, 1080, BUDGET_MS), Preset::High);
         assert_eq!(choose_preset(reference * 4.0, &high, 1080, BUDGET_MS), Preset::Medium);
         assert_eq!(choose_preset(reference * 8.0, &high, 1080, BUDGET_MS), Preset::Low);
@@ -522,7 +566,7 @@ mod tests {
         assert_eq!((settings.auto_preset, settings.quality), (Some(Preset::Medium), Quality::Auto));
         assert_eq!(QualityOptions::of(&settings), Preset::Medium.options());
         // Faster than the reference: moves up and verifies Ultra.
-        let (done, _) = settle(Preset::High, |o| 0.5 * reference_cost_ms(o, 1080));
+        let (done, _) = settle(Preset::High, |o| 0.25 * reference_cost_ms(o, 1080));
         assert_eq!(done.preset, Preset::Ultra);
     }
 

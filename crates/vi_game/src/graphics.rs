@@ -92,8 +92,8 @@ impl Default for GraphicsSettings {
         Self {
             impostor_lod: Default::default(),
             normal_strength: 0.5,
-            normal_filter_radius: 2,
-            normal_interpolation: true,
+            normal_filter_radius: 1,
+            normal_interpolation: false,
             backend: GraphicsBackend::Auto,
             quality: Quality::Auto,
             auto_adapter: 0,
@@ -359,12 +359,18 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, env: &MenuEnv)
                         graphics_tab(ui, grid, settings, env);
                         ui.separator();
                         ui.label("Нормали природных поверхностей");
-                        ui.add(egui::Slider::new(&mut settings.normal_strength, 0.0..=1.0).text("Сила"));
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut settings.normal_filter_radius, 1, "3×3×3");
-                            ui.selectable_value(&mut settings.normal_filter_radius, 2, "5×5×5");
+                        let mut enabled = settings.normal_strength > 0.0;
+                        if ui.checkbox(&mut enabled, "Локальные нормали").changed() {
+                            settings.normal_strength = if enabled { 0.5 } else { 0.0 };
+                        }
+                        ui.add_enabled_ui(enabled, |ui| {
+                            ui.add(egui::Slider::new(&mut settings.normal_strength, 0.0..=1.0).text("Сила"));
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut settings.normal_filter_radius, 1, "3×3×3");
+                                ui.selectable_value(&mut settings.normal_filter_radius, 2, "5×5×5");
+                            });
+                            ui.checkbox(&mut settings.normal_interpolation, "Интерполяция локального поля");
                         });
-                        ui.checkbox(&mut settings.normal_interpolation, "Интерполяция локального поля");
                     },
                     Tab::Game => game_tab(ui, grid, settings),
                     Tab::Controls => controls_tab(ui, grid, settings),
@@ -965,6 +971,21 @@ mod tests {
         assert_eq!(monitor_name(0, &[]), "Automatic");
         assert_eq!(monitor_name(2, &["a".to_owned(), "b".to_owned()]), "b");
         assert_eq!(monitor_name(3, &["a".to_owned()]), "Not connected");
+    }
+
+    #[test]
+    fn disabling_normals_is_custom_and_survives_save() {
+        let mut settings = GraphicsSettings::default();
+        settings.choose_preset(Preset::High);
+        let before = QualityOptions::of(&settings);
+        let quality = settings.quality;
+        settings.normal_strength = 0.0;
+        settings.note_manual_edit(before, quality);
+        assert_eq!(settings.quality, Quality::Custom);
+        let saved = ron::to_string(&settings).unwrap();
+        let loaded: GraphicsSettings = ron::from_str(&saved).unwrap();
+        assert_eq!(loaded.normal_strength, 0.0);
+        assert_eq!(loaded.quality, Quality::Custom);
     }
 
     #[test]

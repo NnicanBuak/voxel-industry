@@ -102,6 +102,7 @@ fn shade_world(pos: vec2f) -> WorldShade {
 // Shading normal of a hit: the voxel face `n` up close, blended to the smooth surface normal as
 // voxels shrink below a pixel. Shared with the G-buffer shadow pass, which starts its rays from it.
 fn hit_shading_normal(hit: Hit, p: vec3f, n: vec3f, footprint: f32, natural: bool) -> vec3f {
+    if (hit.lod == 32 && natural && !exact_voxels()) { return lod_normal(hit,n); }
     if (!natural || exact_voxels() || ((frame.dims.y >> 16u) & 255u) == 0u) { return n; }
     if (hit.lod == 1 && footprint <= 0.15) { return local_surface_normal(p,n); }
     // Shading normal: the voxel face up close, the smooth brick-density normal once voxels
@@ -239,7 +240,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     // Low-frequency patches only, as on real regolith; no per-voxel noise that would
     // sparkle when grains move.
     let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
-    var albedo = mat.rgb;
+    var albedo = lod_color(hit, mat.rgb);
     if (natural) {
         albedo *= natural_blotch(hit.cell, footprint);
     } else {

@@ -98,6 +98,9 @@ fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts:
     renderer.progressive = game.graphics.progressive;
     renderer.gi = game.graphics.gi;
     renderer.shadows = game.graphics.shadows;
+    renderer.normal_strength = game.graphics.normal_strength;
+    renderer.normal_filter_radius = game.graphics.normal_filter_radius;
+    renderer.normal_interpolation = game.graphics.normal_interpolation;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.exact_voxels = game.graphics.exact_voxels;
     renderer.render_mode = game.graphics.tracer;
@@ -642,6 +645,9 @@ pub fn capture(
     renderer.progressive = game.graphics.progressive;
             renderer.gi = game.graphics.gi;
     renderer.shadows = game.graphics.shadows;
+    renderer.normal_strength = game.graphics.normal_strength;
+    renderer.normal_filter_radius = game.graphics.normal_filter_radius;
+    renderer.normal_interpolation = game.graphics.normal_interpolation;
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.exact_voxels = game.graphics.exact_voxels;
     renderer.render_mode = game.graphics.tracer;

@@ -3541,7 +3541,7 @@ fn create_height_texture(
         size: wgpu::Extent3d {
             width: res,
             height: res,
-            depth_or_array_layers: 12,
+            depth_or_array_layers: 30,
         },
         mip_level_count: levels.len() as u32 + 1,
         sample_count: 1,
@@ -3554,6 +3554,26 @@ fn create_height_texture(
     write_height_level(queue, &texture, 0, 6, res, materials.data().1);
     for (m, (size, level)) in levels.iter().enumerate() {
         write_height_level(queue, &texture, m as u32 + 1, 0, *size, level);
+    }
+    // Filter actual linear colors, never material IDs. Each channel occupies six cube faces.
+    for channel in 0..3 {
+        let mut colors: Vec<f32> = materials.data().1.iter().map(|&m| world.materials().get(m as u8).color[channel]).collect();
+        let mut size = res;
+        let mut mip = 0;
+        loop {
+            write_height_level(queue, &texture, mip, 12 + channel as u32*6, size, &colors);
+            if size == 1 { break; }
+            let n = (size/2).max(1);
+            let mut next = Vec::with_capacity((6*n*n) as usize);
+            for face in 0..6 { for y in 0..n { for x in 0..n {
+                let mut sum = 0.0;
+                for dy in 0..2 { for dx in 0..2 {
+                    sum += colors[(face*size*size+(2*y+dy).min(size-1)*size+(2*x+dx).min(size-1)) as usize];
+                } }
+                next.push(sum*0.25);
+            } } }
+            colors = next; size = n; mip += 1;
+        }
     }
     let (min, max) = world.generator().height_range_global();
     let terrain = [

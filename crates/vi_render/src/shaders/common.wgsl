@@ -480,7 +480,7 @@ fn voxel_at(p: vec3i) -> u32 {
     }
     let l = p & vec3i(31);
     let b = l >> vec3u(3u);
-    let be = tables[(e & ~COARSE_FLAG) * 64u + u32(b.x + b.y * 4 + b.z * 16)];
+    let be = tables[(e & ~COARSE_FLAG) * 18788u + u32(b.x + b.y * 4 + b.z * 16)];
     if ((be & UNIFORM_FLAG) != 0u) {
         return be & 0xFFu;
     }
@@ -547,7 +547,7 @@ fn brick_fill(b: vec3i) -> f32 {
         return select(0.0, 1.0, (e & 0xFFu) != 0u);
     }
     let lb = b & vec3i(3);
-    let be = tables[(e & ~COARSE_FLAG) * 64u + u32(lb.x + lb.y * 4 + lb.z * 16)];
+    let be = tables[(e & ~COARSE_FLAG) * 18788u + u32(lb.x + lb.y * 4 + lb.z * 16)];
     if ((be & UNIFORM_FLAG) != 0u) {
         return select(0.0, 1.0, (be & 0xFFu) != 0u);
     }
@@ -562,7 +562,7 @@ fn field_material(b: vec3i) -> u32 {
     if (e == PROCEDURAL_FLAG) { return procedural_material(vec3f(p) + 4.0); }
     if ((e & UNIFORM_FLAG) != 0u) { return e & 255u; }
     let l = b & vec3i(3);
-    let be = tables[(e & ~COARSE_FLAG) * 64u + u32(l.x + l.y * 4 + l.z * 16)];
+    let be = tables[(e & ~COARSE_FLAG) * 18788u + u32(l.x + l.y * 4 + l.z * 16)];
     if ((be & UNIFORM_FLAG) != 0u) { return be & 255u; }
     return (brick_lod[be].z >> 8u) & 255u;
 }
@@ -709,12 +709,67 @@ fn lod_level(footprint: f32) -> i32 {
 
 // Material of a resident voxel LOD cell, or air. Small cells read the voxel at their centre; from
 // 8 voxels up the fill of the brick under the centre decides, so thin structures do not flicker.
+// Packed aggregate: occupied count/material, linear RGB8, signed normal10, surface area.
+fn resident_lod(cmin: vec3i, level: i32) -> vec4u {
+    let e = chunk_entry(cmin >> vec3u(5u));
+    if (e == PROCEDURAL_FLAG || (e & UNIFORM_FLAG) != 0u) { return vec4u(0u); }
+    var offset = 64u;
+    var side = 16u;
+    for (var l = 1; l < level; l++) { offset += side*side*side*4u; side >>= 1u; }
+    let c = vec3u(cmin & vec3i(31)) >> vec3u(u32(level));
+    let i = (e & ~COARSE_FLAG)*18788u + offset + (c.x+c.y*side+c.z*side*side)*4u;
+    return vec4u(tables[i],tables[i+1u],tables[i+2u],tables[i+3u]);
+}
 fn lod_resident_material(cmin: vec3i, level: i32) -> u32 {
-    let c = cmin + vec3i((1 << u32(level)) >> 1u);
-    if (level < 3) { return voxel_at(c); }
-    let b = c >> vec3u(3u);
-    if (brick_fill(b) < 0.5) { return 0u; }
-    return field_material(b);
+    if (level == 0) { return voxel_at(cmin); }
+    let e = chunk_entry(cmin >> vec3u(5u));
+    if ((e & UNIFORM_FLAG) != 0u) { return e & 255u; }
+    let a = resident_lod(cmin, level);
+    let volume = 1u << u32(3*level);
+    return select(0u, (a.x >> 16u) & 255u, (a.x & 65535u)*2u >= volume);
+}
+fn lod_color(hit: Hit, fallback: vec3f) -> vec3f {
+    if (hit.lod == 16) {
+        let radial = vec3f(hit.cell) - frame.world.xyz;
+        let texel = cube_texel(radial);
+        let footprint = max(hit.t*pixel_angle(),1.0);
+        let mip = clamp(log2(max(footprint / heightmap_texel(),1.0)),0.0,f32(textureNumLevels(height_map)-1u));
+        let m = i32(floor(mip));
+        let next = min(m+1,i32(textureNumLevels(height_map))-1);
+        var color = vec3f(0.0);
+        for (var channel=0; channel<3; channel++) {
+            var values = vec2f(0.0);
+            for (var j=0; j<2; j++) {
+                let l = select(m,next,j==1);
+                let size = vec2i(textureDimensions(height_map,l));
+                let q = (texel.p+0.5)/frame.terrain.z*vec2f(size)-0.5;
+                let base = vec2i(floor(q));
+                let f = fract(q);
+                var value = 0.0;
+                for (var y=0; y<2; y++) { for (var x=0; x<2; x++) {
+                    let w = select(1.0-f,f,vec2i(x,y)==vec2i(1));
+                    value += textureLoad(height_map,clamp(base+vec2i(x,y),vec2i(0),size-1),texel.face+12+channel*6,l).x*w.x*w.y;
+                } }
+                values[j] = value;
+            }
+            color[channel] = mix(values.x,values.y,fract(mip));
+        }
+        return color;
+    }
+    if (hit.lod != 32) { return fallback; }
+    let level = lod_level(hit.t*pixel_angle());
+    if (level == 0) { return fallback; }
+    let a = resident_lod(hit.cell,level);
+    if ((a.x & 65535u) == 0u) { return fallback; }
+    return vec3f(f32(a.y & 255u),f32((a.y>>8u)&255u),f32((a.y>>16u)&255u))/255.0;
+}
+fn lod_normal(hit: Hit, fallback: vec3f) -> vec3f {
+    let level = lod_level(hit.t*pixel_angle());
+    if (hit.lod != 32 || level == 0) { return fallback; }
+    let a = resident_lod(hit.cell,level);
+    let n = vec3f(vec3i(vec3u(a.z<<22u,a.z<<12u,a.z<<2u))>>vec3u(22u));
+    if (dot(n,n)<1.0 || dot(n,fallback)<=0.0) { return fallback; }
+    return normalize(n);
 }
 
 fn pixel_angle() -> f32 {
@@ -974,7 +1029,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             steps++;
             let bc = vox >> vec3u(3u);
             let lb = bc & vec3i(3);
-            let be = tables[(e & ~COARSE_FLAG) * 64u + u32(lb.x + lb.y * 4 + lb.z * 16)];
+            let be = tables[(e & ~COARSE_FLAG) * 18788u + u32(lb.x + lb.y * 4 + lb.z * 16)];
             if ((be & UNIFORM_FLAG) != 0u) {
                 let m = be & 0xFFu;
                 if (!stops(m, skip_hidden)) { seeking_air = false; }
