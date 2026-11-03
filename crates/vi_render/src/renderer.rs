@@ -388,8 +388,16 @@ struct GpuFlight {
     to: [f32; 3],
     age: f32,
     radius: f32,
-    _pad: [f32; 2],
+    /// Vertex count of this size batch, also the stride between Samples phases.
+    vertices: u32,
+    _pad: f32,
     duration: f32,
+}
+
+/// Six directions, one quad per column of the discrete sphere's bounding grid.
+fn sand_ball_vertices(radius: f32) -> u32 {
+    let side = 2 * (radius - 0.5).max(0.0).floor() as u32 + 1;
+    36 * side * side
 }
 
 /// Cull subpixel geometry using a conservative projected bounding sphere.
@@ -407,7 +415,7 @@ impl ParticleView {
     }
     fn visible(&self, f: &Flight, alpha: f32) -> bool {
         let size = if f.radius > 0.0 { 2.0 * f.radius } else { 1.0 };
-        let radius = if f.radius > 0.0 { f.radius } else { 0.5 * 3.0_f32.sqrt() };
+        let radius = if f.radius > 0.0 { f.radius + 0.5 * 3.0_f32.sqrt() } else { 0.5 * 3.0_f32.sqrt() };
         let t = ((f.age as f32 + alpha.clamp(0.0, 1.0)) / f.duration.max(1) as f32).clamp(0.0, 1.0);
         let center = f.from.lerp(f.to, t) + Vec3::splat(size * 0.5);
         let depth = (center - self.position).dot(self.forward);
@@ -592,7 +600,7 @@ pub struct RenderFrameStats {
     pub impostors_drawn: u32,
     pub impostor_draw_calls: u32,
     pub impostor_gpu_bytes: u64,
-    /// Airborne draw instances; one coherent sphere may contain multiple voxels.
+    /// Airborne draw instances; one coherent voxel sphere may contain multiple voxels.
     pub flying_voxels: u32,
     /// Smoke/dust puffs drawn.
     pub smoke_puffs: u32,
@@ -995,6 +1003,7 @@ pub struct VoxelRenderer {
     flight_version: u64,
     particle_count: u32,
     particle_cubes: u32,
+    particle_ball_draws: Vec<(u32, std::ops::Range<u32>)>,
     flight_candidates: Vec<Flight>,
     drawn_flights: Vec<GpuFlight>,
     /// Internal resolution of the world and object passes relative to the output, 0.25..1.
@@ -1620,6 +1629,7 @@ impl VoxelRenderer {
             flight_version: 0,
             particle_count: 0,
             particle_cubes: 0,
+            particle_ball_draws: Vec::new(),
             flight_candidates: Vec::new(),
             drawn_flights: Vec::new(),
         }
@@ -2451,11 +2461,20 @@ impl VoxelRenderer {
     fn prepare_particles(&mut self, queue: &wgpu::Queue, camera: &Camera, height: u32, alpha: f32) {
         let view = ParticleView::new(camera, height);
         let mut selected: Vec<_> = self.flight_candidates.iter().filter(|f| view.visible(f, alpha)).collect();
-        selected.sort_by_key(|f| f.radius > 0.0);
+        selected.sort_by_key(|f| if f.radius > 0.0 { sand_ball_vertices(f.radius) } else { 0 });
         self.particle_cubes = selected.iter().take_while(|f| f.radius == 0.0).count() as u32;
+        self.particle_ball_draws.clear();
+        for (i, f) in selected.iter().enumerate().skip(self.particle_cubes as usize) {
+            let vertices = sand_ball_vertices(f.radius);
+            if let Some((_, range)) = self.particle_ball_draws.last_mut().filter(|(v, _)| *v == vertices) {
+                range.end = i as u32 + 1;
+            } else {
+                self.particle_ball_draws.push((vertices, i as u32..i as u32 + 1));
+            }
+        }
         let instances: Vec<GpuFlight> = selected.into_iter().map(|f| GpuFlight {
             from: f.from.to_array(), material: f.material as u32, to: f.to.to_array(),
-            age: f.age as f32, radius: f.radius, _pad: [0.0; 2], duration: f.duration.max(1) as f32,
+            age: f.age as f32, radius: f.radius, vertices: sand_ball_vertices(f.radius), _pad: 0.0, duration: f.duration.max(1) as f32,
         }).collect();
         if bytemuck::cast_slice::<_, u8>(&instances) != bytemuck::cast_slice::<_, u8>(&self.drawn_flights) {
             if !instances.is_empty() {
@@ -2473,8 +2492,8 @@ impl VoxelRenderer {
             pass.draw(phase * 18..(phase + 1) * 18, 0..self.particle_cubes);
             draws += 1;
         }
-        if self.particle_cubes < self.particle_count {
-            pass.draw(phase * 288..(phase + 1) * 288, self.particle_cubes..self.particle_count);
+        for (vertices, instances) in &self.particle_ball_draws {
+            pass.draw(phase * vertices..(phase + 1) * vertices, instances.clone());
             draws += 1;
         }
         draws
@@ -5271,8 +5290,8 @@ mod particle_culling_tests {
             duration: 1, hides_destination: false, tag: 0, radius }
     }
     #[test]
-    #[ignore = "requires native GPU; sphere geometry and CPU instance culling"]
-    fn coherent_sphere_renders_and_small_distant_voxel_is_not_submitted() {
+    #[ignore = "requires native GPU; voxel shell geometry and CPU instance culling"]
+    fn coherent_voxel_ball_renders_and_small_distant_voxel_is_not_submitted() {
         let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
         let mut world = vi_world::test_util::small_world(64);
         let material = world.materials().require("regolith").unwrap();
@@ -5292,6 +5311,8 @@ mod particle_culling_tests {
         let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, texture.format(), &world, gpu.pipeline_cache.clone());
         renderer.shadows = ShadowMode::Off;
         renderer.progressive = 1;
+        renderer.normals_debug = true;
+        renderer.geometric_normals_debug = true;
         let camera = Camera { position: center + Vec3::Z * 25.0, forward: -Vec3::Z, up: Vec3::Y,
             fov_y: 60f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y,
@@ -5315,6 +5336,13 @@ mod particle_culling_tests {
         let empty = draw(&mut renderer, &mut world, &camera);
         let changed = ball.chunks_exact(4).zip(empty.chunks_exact(4)).filter(|(a, b)| a != b).count();
         assert!(changed > 100, "sphere produced no visible geometry: {changed} changed pixels");
+        // Head-on view must show only flat +Z normals. A smooth sphere has a gradient.
+        let colors: std::collections::HashSet<_> = ball.chunks_exact(4).zip(empty.chunks_exact(4))
+            .filter(|(a, b)| a != b).map(|(a, _)| a.to_vec()).collect();
+        assert_eq!(colors.len(), 1, "voxel faces must have a single axis-aligned normal");
+        let color = colors.iter().next().unwrap();
+        assert!(color[2] > 250 && (180..=195).contains(&color[0]) && (180..=195).contains(&color[1]),
+            "backface culling must expose the outward +Z normal: {color:?}");
         // Camera-only motion must re-evaluate visibility without a new simulation tick.
         world.set_flights(saved);
         let mut distant = camera;
@@ -5324,7 +5352,12 @@ mod particle_culling_tests {
         draw(&mut renderer, &mut world, &camera);
         assert_eq!(renderer.particle_count, 1);
         if let Ok(path) = std::env::var("VI_SAND_BALL_CAPTURE") {
-            std::fs::write(path, &ball).unwrap();
+            renderer.normals_debug = false;
+            renderer.geometric_normals_debug = false;
+            let offset = Vec3::new(12.0, 9.0, 20.0);
+            let angled = Camera { position: center + offset, forward: -offset.normalize(), ..camera };
+            let image = draw(&mut renderer, &mut world, &angled);
+            std::fs::write(path, &image).unwrap();
         }
     }
 

@@ -30,7 +30,7 @@ pub struct Flight {
     pub hides_destination: bool,
     /// Who drew it: [`FLIGHT_TAG_INTAKE`] marks cubes streaming into a hand tool.
     pub tag: u8,
-    /// Zero for a voxel cube; positive radius for a coherent sand sphere, voxels.
+    /// Zero for a voxel cube; positive radius for a coherent voxel-surfaced sand ball, voxels.
     pub radius: f32,
 }
 

@@ -9,7 +9,7 @@ struct Flight {
     to: vec3f,
     age: f32,
     radius: f32,
-    pad0: f32,
+    vertices: u32,
     pad1: f32,
     duration: f32,
 };
@@ -22,7 +22,7 @@ struct ParticleOut {
     @location(1) normal: vec3f,
     @location(2) uv: vec2f,
     @location(3) @interpolate(flat) material: u32,
-    // Cube centre, world voxels.
+    // Surface voxel centre, world voxels.
     @location(4) @interpolate(flat) center: vec3f,
     @location(5) bary: vec3f,
     @location(6) @interpolate(flat) radius: f32,
@@ -52,14 +52,38 @@ fn particle_vertex(vi: u32, ii: u32) -> ParticleOut {
 
     var w = origin + corner;
     var normal = n;
+    var center = origin + 0.5;
     if (fl.radius > 0.0) {
-        // 8 longitude segments, 6 latitude bands, two triangles per patch.
+        // A solid voxel sphere has one exposed face at either end of each axis column.
+        // Emit only that shell: no interior cubes, separate particles or smooth normals.
+        let r = max(fl.radius - 0.5, 0.0);
+        let half = floor(r);
+        let side = u32(half) * 2u + 1u;
         let tile = vi / 6u;
-        let c = QUAD[vi % 6u];
-        let longitude = f32(tile % 8u + (c & 1u)) * 6.28318530718 / 8.0;
-        let latitude = f32(tile / 8u + (c >> 1u)) * 3.14159265359 / 6.0;
-        normal = vec3f(sin(latitude) * cos(longitude), cos(latitude), sin(latitude) * sin(longitude));
-        w = origin + fl.radius + normal * fl.radius;
+        let face = tile / (side * side);
+        let column = tile % (side * side);
+        let a = f32(column % side) - half;
+        let b = f32(column / side) - half;
+        let remaining = r * r - a * a - b * b;
+        let height = floor(sqrt(max(remaining, 0.0)));
+        let axis = face / 2u;
+        let positive = face % 2u == 1u;
+        let sign = select(-1.0, 1.0, positive);
+        var cu = f32(k & 1u);
+        if (!positive) { cu = 1.0 - cu; }
+        let u_axis = (axis + 1u) % 3u;
+        let v_axis = (axis + 2u) % 3u;
+        let offset = select(vec3f(0.0), vec3f(sign * height), axis_mask(axis))
+            + select(vec3f(0.0), vec3f(a), axis_mask(u_axis))
+            + select(vec3f(0.0), vec3f(b), axis_mask(v_axis));
+        center = origin + fl.radius + offset;
+        normal = select(vec3f(0.0), vec3f(sign), axis_mask(axis));
+        w = center + normal * 0.5
+            + select(vec3f(0.0), vec3f(cu - 0.5), axis_mask(u_axis))
+            + select(vec3f(0.0), vec3f(v - 0.5), axis_mask(v_axis));
+        // Empty columns collapse to degenerate triangles before rasterization.
+        if (remaining < 0.0) { w = center; }
+        u = cu;
     }
 
     var o: ParticleOut;
@@ -68,7 +92,7 @@ fn particle_vertex(vi: u32, ii: u32) -> ParticleOut {
     o.normal = normal;
     o.uv = vec2f(u, v);
     o.material = fl.material;
-    o.center = origin + select(0.5, fl.radius, fl.radius > 0.0);
+    o.center = center;
     o.radius = fl.radius;
     o.bary = triangle_bary(vi);
     return o;
@@ -185,7 +209,7 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
 
 @vertex
 fn vs_particle_samples(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> ParticleOut {
-    let vertices = select(18u, 288u, flights[ii].radius > 0.0);
+    let vertices = select(18u, flights[ii].vertices, flights[ii].radius > 0.0);
     var out = particle_vertex(vi % vertices, ii);
     out.pos = sample_project(out.pos, vi / vertices);
     return out;
