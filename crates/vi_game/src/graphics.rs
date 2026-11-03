@@ -229,7 +229,7 @@ impl GraphicsSettings {
         match self.ray_tracing {
             RayTracing::Off => RenderMode::Standard,
             RayTracing::On => RenderMode::Rt,
-            RayTracing::Auto if device_has_ray_query => RenderMode::Rt,
+            RayTracing::Auto if device_has_ray_query && RT_DRAWS_FAR_FIELD => RenderMode::Rt,
             RayTracing::Auto => RenderMode::Standard,
         }
     }
@@ -453,7 +453,7 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
                 }
             })
             .response
-            .on_hover_text("Auto turns hardware ray tracing on for discrete GPUs that support it. It shows nearby voxels only (no distant terrain) until the far field is ported.");
+            .on_hover_text("Auto turns hardware ray tracing on for discrete GPUs that support it. Auto stays on the software tracer until ray tracing can draw distant terrain; On shows nearby voxels only.");
         ui.end_row();
 
         ui.label("Render mode");
@@ -571,6 +571,11 @@ impl RayTracing {
 
 /// Multiplier of the mouse look speed.
 pub const MOUSE_SENSITIVITY_RANGE: std::ops::RangeInclusive<f32> = 0.2..=3.0;
+
+/// The RT renderer draws the whole moon, not only the voxels that are resident near the player.
+/// Until it does, `RayTracing::Auto` keeps the software tracer, because RT alone shows a floating
+/// disc of terrain with empty sky around it. `On` still selects it.
+pub const RT_DRAWS_FAR_FIELD: bool = false;
 
 /// Hardware ray tracing is meant for discrete GPUs: integrated ones (such as the AMD iGPU of the
 /// reference machine) expose ray query but have no ray tracing cores and trace slower with it.
@@ -720,7 +725,9 @@ mod tests {
         use vi_render::RenderMode;
         let mut settings = GraphicsSettings::default();
         assert_eq!(settings.ray_tracing, RayTracing::Auto);
-        assert_eq!(settings.resolve_tracer(true), RenderMode::Rt);
+        // Rt only once it draws the far field; the check keeps the test valid when the flag flips.
+        let auto_rt = if RT_DRAWS_FAR_FIELD { RenderMode::Rt } else { RenderMode::Standard };
+        assert_eq!(settings.resolve_tracer(true), auto_rt);
         assert_eq!(settings.resolve_tracer(false), RenderMode::Standard);
         settings.ray_tracing = RayTracing::Off;
         assert_eq!(settings.resolve_tracer(true), RenderMode::Standard);
