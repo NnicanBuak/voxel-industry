@@ -357,11 +357,11 @@ impl Gfx {
         let instance = game.graphics_backend.instance();
         let surface = instance.create_surface(window.clone())?;
         let instanced = started.elapsed();
-        // Ray query is opened when the tracer asks for it and on every GPU that has ray tracing
-        // cores, so the menu can switch ray tracing on and off without restarting.
+        // Request ray query on GPU adapters when supported, including integrated and unknown
+        // models, so hardware tracing can be switched without restarting.
         let (forced, setting) = (game.graphics.tracer != vi_render::RenderMode::Standard, game.graphics.ray_tracing);
         let gpu = pollster::block_on(Gpu::with_ray_tracing_where(instance, Some(&surface), |info| {
-            forced || setting == graphics::RayTracing::On || graphics::gpu_has_ray_tracing_cores(info.device_type)
+            forced || setting == graphics::RayTracing::On || graphics::gpu_may_support_ray_tracing(info.device_type)
         }))?;
         log::info!(
             "window {:.0} ms, graphics instance {:.0} ms, device {:.0} ms",
@@ -1189,7 +1189,7 @@ impl App {
                     window: size,
                     monitors: &monitors,
                     can_disable_vsync,
-                    ray_tracing_available: gfx.gpu.ray_tracing,
+                    ray_tracing_support: graphics::hardware_ray_tracing_support(gfx.gpu.adapter.get_info().device_type, gfx.gpu.ray_tracing),
                     backend: &backend,
                     current_monitor: current_monitor.as_deref(),
                 });

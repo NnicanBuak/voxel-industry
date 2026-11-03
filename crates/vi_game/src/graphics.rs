@@ -55,10 +55,10 @@ pub struct GraphicsSettings {
     /// Command-line only, never saved: see `--exact-voxels`.
     #[serde(skip)]
     pub exact_voxels: bool,
-    /// Hardware ray tracing: automatic on discrete GPUs that support it, or forced on or off.
+    /// Hardware ray tracing: automatic when ray query is supported, or forced on or off.
     pub ray_tracing: RayTracing,
     /// Command-line only, never saved: `--render-mode rt|dda|standard` overrides `ray_tracing`.
-    /// RT traces resident voxels only; the far field of the moon does not exist there yet.
+    /// Hardware rays trace resident voxels; the hybrid terrain path supplies the far field.
     #[serde(skip)]
     pub tracer: vi_render::RenderMode,
     /// Multiplier of the mouse look speed, within `MOUSE_SENSITIVITY_RANGE`.
@@ -248,8 +248,7 @@ impl GraphicsSettings {
         match self.ray_tracing {
             RayTracing::Off => RenderMode::Standard,
             RayTracing::On => RenderMode::Rt,
-            // Indirect light runs on the G-buffer of the RT path, so it brings that path with it.
-            RayTracing::Auto if device_has_ray_query && (RT_DRAWS_FAR_FIELD || self.gi) => RenderMode::Rt,
+            RayTracing::Auto if device_has_ray_query => RenderMode::Rt,
             RayTracing::Auto => RenderMode::Standard,
         }
     }
@@ -300,8 +299,8 @@ pub struct MenuEnv<'a> {
     /// Labels of the connected monitors, in the system's order.
     pub monitors: &'a [String],
     pub can_disable_vsync: bool,
-    /// The GPU was opened with ray query, so the ray tracing renderer can run on it.
-    pub ray_tracing_available: bool,
+    /// Confirmed API support, or None when the adapter could not be identified.
+    pub ray_tracing_support: Option<bool>,
     /// Graphics API the device was opened with, for the label of an automatic choice.
     pub backend: &'a str,
     /// Label of the monitor the window is on, in the same form as `monitors`.
@@ -483,18 +482,18 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
             .on_hover_text("Auto measures this GPU once and settles on the highest preset that keeps the GPU frame within 14 ms (about 60 FPS). Editing any quality option switches to Custom.");
         ui.end_row();
 
-        ui.label("Ray tracing");
-        egui::ComboBox::from_id_salt("ray tracing")
-            .selected_text(ray_tracing_name(settings, env))
-            .show_ui(ui, |ui| {
-                for choice in RayTracing::ALL {
-                    // Without ray query on the device the hardware path cannot start.
-                    let enabled = env.ray_tracing_available || choice != RayTracing::On;
-                    ui.add_enabled_ui(enabled, |ui| ui.selectable_value(&mut settings.ray_tracing, choice, choice.label()));
-                }
-            })
-            .response
-            .on_hover_text("Auto turns hardware ray tracing on for discrete GPUs that support it. Auto stays on the software tracer until ray tracing can draw distant terrain; On shows nearby voxels only.");
+        ui.label("Hardware Ray Tracing");
+        ui.add_enabled_ui(env.ray_tracing_support != Some(false), |ui| {
+            egui::ComboBox::from_id_salt("ray tracing")
+                .selected_text(ray_tracing_name(settings, env))
+                .show_ui(ui, |ui| {
+                    for choice in RayTracing::ALL {
+                        ui.selectable_value(&mut settings.ray_tracing, choice, choice.label());
+                    }
+                })
+                .response
+                .on_hover_text("Auto enables hardware ray tracing when supported. Nearby terrain uses hardware rays; distant terrain uses the shared terrain renderer.");
+        });
         ui.end_row();
 
         ui.label("Render mode");
@@ -564,7 +563,7 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
             .on_hover_text("Scattering color of the fog. Applies immediately and is saved with the graphics settings.");
         ui.end_row();
     });
-    if !env.ray_tracing_available {
+    if env.ray_tracing_support == Some(false) {
         ui.add_space(8.0);
         ui.small("This GPU has no hardware ray tracing; the software tracer is used.");
     }
@@ -647,7 +646,7 @@ impl ObjectShadows {
 /// How the voxel world is traced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RayTracing {
-    /// Hardware ray tracing on discrete GPUs that support it, the software tracer elsewhere.
+    /// Hardware ray tracing whenever the active graphics device supports ray query.
     #[default]
     Auto,
     Off,
@@ -669,15 +668,20 @@ impl RayTracing {
 /// Multiplier of the mouse look speed.
 pub const MOUSE_SENSITIVITY_RANGE: std::ops::RangeInclusive<f32> = 0.2..=3.0;
 
-/// The RT renderer draws the whole moon, not only the voxels that are resident near the player.
-/// Until it does, `RayTracing::Auto` keeps the software tracer, because RT alone shows a floating
-/// disc of terrain with empty sky around it. `On` still selects it.
-pub const RT_DRAWS_FAR_FIELD: bool = false;
+/// Unknown adapters remain selectable; a confirmed ray-query feature always takes precedence.
+pub fn hardware_ray_tracing_support(kind: vi_render::wgpu::DeviceType, ray_query: bool) -> Option<bool> {
+    if ray_query {
+        Some(true)
+    } else if kind == vi_render::wgpu::DeviceType::Other {
+        None
+    } else {
+        Some(false)
+    }
+}
 
-/// Hardware ray tracing is meant for discrete GPUs: integrated ones (such as the AMD iGPU of the
-/// reference machine) expose ray query but have no ray tracing cores and trace slower with it.
-pub fn gpu_has_ray_tracing_cores(kind: vi_render::wgpu::DeviceType) -> bool {
-    kind == vi_render::wgpu::DeviceType::DiscreteGpu
+/// Ask every GPU adapter for ray query when available, including integrated and unknown GPUs.
+pub fn gpu_may_support_ray_tracing(kind: vi_render::wgpu::DeviceType) -> bool {
+    kind != vi_render::wgpu::DeviceType::Cpu
 }
 
 /// Popular internal resolutions by height. The width follows the window's aspect ratio.
@@ -714,11 +718,11 @@ fn ray_tracing_name(settings: &GraphicsSettings, env: &MenuEnv) -> String {
     if settings.ray_tracing != RayTracing::Auto {
         return settings.ray_tracing.label().to_owned();
     }
-    let tracer = match settings.resolve_tracer(env.ray_tracing_available) {
-        vi_render::RenderMode::Rt => "hardware",
-        _ => "software",
-    };
-    format!("Auto ({tracer})")
+    match env.ray_tracing_support {
+        Some(true) => "Auto (On)".to_owned(),
+        Some(false) => "Auto (Off)".to_owned(),
+        None => "Auto".to_owned(),
+    }
 }
 
 fn legacy_quality() -> Quality {
@@ -845,9 +849,7 @@ mod tests {
         use vi_render::RenderMode;
         let mut settings = GraphicsSettings::default();
         assert_eq!(settings.ray_tracing, RayTracing::Auto);
-        // Rt only once it draws the far field; the check keeps the test valid when the flag flips.
-        let auto_rt = if RT_DRAWS_FAR_FIELD { RenderMode::Rt } else { RenderMode::Standard };
-        assert_eq!(settings.resolve_tracer(true), auto_rt);
+        assert_eq!(settings.resolve_tracer(true), RenderMode::Rt);
         settings.gi = true;
         assert_eq!(settings.resolve_tracer(true), RenderMode::Rt, "GI needs the G-buffer path");
         assert_eq!(settings.resolve_tracer(false), RenderMode::Standard);
@@ -866,11 +868,17 @@ mod tests {
     }
 
     #[test]
-    fn only_discrete_gpus_count_as_having_ray_tracing_cores() {
+    fn hardware_rt_uses_features_and_keeps_unknown_adapters_selectable() {
         use vi_render::wgpu::DeviceType;
-        assert!(gpu_has_ray_tracing_cores(DeviceType::DiscreteGpu));
-        assert!(!gpu_has_ray_tracing_cores(DeviceType::IntegratedGpu));
-        assert!(!gpu_has_ray_tracing_cores(DeviceType::Cpu));
+        for kind in [DeviceType::DiscreteGpu, DeviceType::IntegratedGpu, DeviceType::VirtualGpu, DeviceType::Other] {
+            assert!(gpu_may_support_ray_tracing(kind));
+            assert_eq!(hardware_ray_tracing_support(kind, true), Some(true));
+        }
+        assert!(!gpu_may_support_ray_tracing(DeviceType::Cpu));
+        assert_eq!(hardware_ray_tracing_support(DeviceType::DiscreteGpu, false), Some(false));
+        assert_eq!(hardware_ray_tracing_support(DeviceType::IntegratedGpu, false), Some(false));
+        assert_eq!(hardware_ray_tracing_support(DeviceType::Cpu, false), Some(false));
+        assert_eq!(hardware_ray_tracing_support(DeviceType::Other, false), None);
     }
 
     #[test]
@@ -885,14 +893,15 @@ mod tests {
 
     #[test]
     fn automatic_ray_tracing_names_what_it_chose() {
-        let env = |ray_tracing_available| MenuEnv { window: (1920, 1080), monitors: &[], can_disable_vsync: true, ray_tracing_available, backend: "Vulkan", current_monitor: None };
+        let env = |ray_tracing_support| MenuEnv { window: (1920, 1080), monitors: &[], can_disable_vsync: true, ray_tracing_support, backend: "Vulkan", current_monitor: None };
         let mut settings = GraphicsSettings { ray_tracing: RayTracing::Auto, gi: false, ..Default::default() };
-        assert_eq!(ray_tracing_name(&settings, &env(true)), "Auto (software)");
+        assert_eq!(ray_tracing_name(&settings, &env(Some(true))), "Auto (On)");
         settings.gi = true;
-        assert_eq!(ray_tracing_name(&settings, &env(true)), "Auto (hardware)");
-        assert_eq!(ray_tracing_name(&settings, &env(false)), "Auto (software)");
+        assert_eq!(ray_tracing_name(&settings, &env(Some(true))), "Auto (On)");
+        assert_eq!(ray_tracing_name(&settings, &env(Some(false))), "Auto (Off)");
+        assert_eq!(ray_tracing_name(&settings, &env(None)), "Auto");
         settings.ray_tracing = RayTracing::Off;
-        assert_eq!(ray_tracing_name(&settings, &env(true)), "Off");
+        assert_eq!(ray_tracing_name(&settings, &env(Some(true))), "Off");
     }
 
     #[test]
@@ -968,7 +977,7 @@ mod tests {
             assert!(!saved.contains("particles:"));
             assert!(!saved.contains("smooth_voxels:"));
             assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), settings);
-            egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), &MenuEnv { window: (1920, 1080), monitors: &["one".to_owned()], can_disable_vsync: true, ray_tracing_available: true, backend: "Vulkan", current_monitor: Some("one") }); }).drop_without_applying_deltas();
+            egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), &MenuEnv { window: (1920, 1080), monitors: &["one".to_owned()], can_disable_vsync: true, ray_tracing_support: Some(true), backend: "Vulkan", current_monitor: Some("one") }); }).drop_without_applying_deltas();
         }
     }
 }
