@@ -24,7 +24,7 @@ struct Frame {
     preview_z: vec4f,
     preview_parts: array<vec4f, 64>,
     params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow mode (-1 off, 0 hard)
-    lod_distances: vec4f, // xyz reserved, w shadow reach (world voxels)
+    lod_distances: vec4f, // x reserved, y exact voxels, z hybrid ray tracing, w shadow reach (world voxels)
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
     anim: vec4f,         // x = progress through the current simulation tick (0..1),
@@ -669,6 +669,12 @@ fn exact_voxels() -> bool {
     return frame.lod_distances.y > 0.5;
 }
 
+// Hybrid ray tracing: hardware rays find the voxels of regions that hold explicit data, and this
+// DDA only handles the rest (coarse proxies, procedural far field), asking the world for detail.
+fn rt_hybrid() -> bool {
+    return frame.lod_distances.z > 0.5;
+}
+
 // Angle covered by one pixel, radians.
 fn pixel_angle() -> f32 {
     return frame.cam_pos.w;
@@ -744,6 +750,12 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         let cc = vox >> vec3u(5u);
         let e = chunk_entry(cc);
         let exact = exact_voxels();
+        if (rt_hybrid() && e != PROCEDURAL_FLAG && (e & COARSE_FLAG) == 0u && (t + t_base) * pixel_angle() <= EXACT_DETAIL_LIMIT) {
+            // Explicit voxels within the exact-voxel distance belong to the hardware-traced pass;
+            // farther resident terrain uses the far field below, as without RT.
+            t = advance(ro, rd, inv, cc * 32, 32, &vox, &axis);
+            continue;
+        }
         if (exact && e == PROCEDURAL_FLAG) {
             // No data means empty; leave the whole unallocated macro cell at once when possible.
             seeking_air = false;

@@ -45,6 +45,8 @@ fn rt_chunk(o: vec3f, d: vec3f, inv: vec3f, index: u32, t_hi: f32, skip_hidden: 
     var r: RtResult;
     r.found = false;
     r.axis = -1;
+    // Coarse proxies stand for far terrain; the hybrid DDA draws that with its smooth far field.
+    if (rt_hybrid() && rt_aabbs[index * 8u + 6u] > 1.5) { return r; }
     let bmin = vec3f(rt_aabbs[index * 8u], rt_aabbs[index * 8u + 1u], rt_aabbs[index * 8u + 2u]);
     let bmax = vec3f(rt_aabbs[index * 8u + 3u], rt_aabbs[index * 8u + 4u], rt_aabbs[index * 8u + 5u]);
     let org = vec3i(floor(bmin / 8.0)) * 8;
@@ -141,7 +143,24 @@ fn rt_store(gid: vec3u, found: bool, t: f32, cell: vec3i, axis: i32, mat: u32, l
 @compute @workgroup_size(8, 8)
 fn rt_primary(@builtin(global_invocation_id) gid: vec3u) {
     if (any(gid.xy >= rt_size.xy)) { return; }
-    let r = rt_trace(frame.cam_pos.xyz, pixel_ray(vec2f(gid.xy) + 0.5), 1e6, true, false);
+    let ro = frame.cam_pos.xyz;
+    let rd = pixel_ray(vec2f(gid.xy) + 0.5);
+    // Hybrid: hardware rays reach as far as exact voxels are drawn; the far field takes over there.
+    let reach = select(1e6, EXACT_DETAIL_LIMIT / max(pixel_angle(), 1e-7), rt_hybrid());
+    let r = rt_trace(ro, rd, reach, true, false);
+    if (rt_hybrid()) {
+        // The DDA covers the regions without explicit voxels, up to the hardware hit.
+        let rt_found = r.found;
+        let rt_t = r.t;
+        let far = trace(ro, rd, select(1e6, rt_t, rt_found), MAX_STEPS, 0.0, true, true);
+        let far_hit = far.hit;
+        let far_t = far.t;
+        let nearer = !rt_found || far_t < rt_t;
+        if (far_hit && nearer) {
+            rt_store(gid, true, far_t, far.cell, far.axis, far.mat, far.lod);
+            return;
+        }
+    }
     rt_store(gid, r.found, r.t, r.cell, r.axis, r.mat, r.lod);
 }
 
@@ -178,8 +197,10 @@ fn shadow_job(gid: vec3u) -> ShadowJob {
     if (axis < 0) { axis = 1; }
     let n = vec3f(axis_vec(axis)) * select(1.0, -1.0, rd[axis] > 0.0);
     let natural = materials[hit.mat].w < -0.5;
-    // Exact voxels shade with the face normal and no distance smoothing (see shade_hit).
-    let setup = hit_shadow_setup(p, n, n, hit.t * pixel_angle(), natural);
+    // The same shading normal as shade_hit, so far smooth terrain does not shadow itself.
+    let footprint = hit.t * pixel_angle();
+    let ns = hit_shading_normal(hit, p, n, footprint, natural);
+    let setup = hit_shadow_setup(p, n, ns, footprint, natural);
     job.kind = select(1u, 2u, setup.needed);
     job.surface = setup.surface;
     job.start = setup.start;
@@ -209,6 +230,10 @@ fn rt_shadow(@builtin(global_invocation_id) gid: vec3u) {
                 let skip_hidden = scene_shadow_projection.params.x > 0.5;
                 let r = rt_trace(job.start, frame.sun_dir.xyz, frame.lod_distances.w, skip_hidden, true);
                 shadow = select(1.0, 0.0, r.found);
+                // Far terrain and coarse proxies shade the near ground too; only the DDA knows them.
+                if (rt_hybrid() && shadow > 0.5) {
+                    shadow = sun_shadow_surface(job.surface, job.start, job.t);
+                }
             }
         }
     }

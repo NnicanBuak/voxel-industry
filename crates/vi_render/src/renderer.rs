@@ -2270,7 +2270,7 @@ impl VoxelRenderer {
     /// may stand inside one. Tracers that show resident voxels only treat procedural terrain as air.
     fn camera_cell_is_solid(&self, world: &World) -> bool {
         let cell = self.focus.floor().as_ivec3();
-        let resident_only = self.exact_voxels || self.render_mode != crate::rt::RenderMode::Standard;
+        let resident_only = self.exact_voxels;
         let material = if resident_only {
             let local = cell & 31;
             world.chunk_index(World::chunk_of(cell))
@@ -2721,7 +2721,14 @@ impl VoxelRenderer {
                 internal.1 as f32 / size.1.max(1) as f32,
                 self.shadows.shader_value(),
             ],
-            lod_distances: [0.0, (self.exact_voxels || rt_active) as u8 as f32, 0.0, 2.0 * self.radius],
+            // Hybrid: hardware rays for regions with explicit voxels, the DDA for the rest. The
+            // exact-voxels benchmark mode stays resident-only for every tracer.
+            lod_distances: [
+                0.0,
+                self.exact_voxels as u8 as f32,
+                (rt_active && self.render_mode == crate::rt::RenderMode::Rt && !self.exact_voxels) as u8 as f32,
+                2.0 * self.radius,
+            ],
             terrain: self.terrain,
             dims: [
                 self.gpu_world.dims(),

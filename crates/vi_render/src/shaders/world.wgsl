@@ -96,43 +96,9 @@ fn shade_world(pos: vec2f) -> WorldShade {
     return shade_hit(pos, world_hit(pos));
 }
 
-// Shades the primary hit of the ray through `pos`.
-fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
-    let ro = frame.cam_pos.xyz;
-    let rd = pixel_ray(pos);
-    var out: WorldShade;
-
-    if ((frame.dims.y & DEBUG_RAY_COST) != 0u) {
-        if (hit.hit) { request_detail(hit.cell, hit.t); }
-        out.hit = true;
-        out.color = vec4f(ray_cost_color(hit), 1.0);
-        // Misses get a tiny depth so the composite does not paint Earth or the sun over them.
-        out.depth = select(1e-9, depth_of(hit.t, rd), hit.hit);
-        return out;
-    }
-    if (!hit.hit) {
-        out.hit = false;
-        return out;
-    }
-
-    let mat = materials[hit.mat];
-    let natural = mat.w < -0.5;
-    request_detail(hit.cell, hit.t);
-    let p = ro + rd * hit.t;
-    var axis = hit.axis;
-    if (axis < 0) { axis = 1; }
-    let av = axis_vec(axis);
-    let face_sign = select(1, -1, rd[axis] > 0.0);
-    let n_i = av * face_sign;
-    let n = vec3f(n_i);
-
-    // Detail that would alias at this distance fades out: `fine` is per-voxel detail,
-    // `cell_fine` detail at the size of the cell that was hit.
-    let footprint = hit.t * pixel_angle();
-    let lod = f32(hit.lod);
-    let fine = 1.0 - smoothstep(0.35, 1.0, footprint);
-    let cell_fine = 1.0 - smoothstep(0.35, 1.0, footprint / lod);
-
+// Shading normal of a hit: the voxel face `n` up close, blended to the smooth surface normal as
+// voxels shrink below a pixel. Shared with the G-buffer shadow pass, which starts its rays from it.
+fn hit_shading_normal(hit: Hit, p: vec3f, n: vec3f, footprint: f32, natural: bool) -> vec3f {
     // Shading normal: the voxel face up close, the smooth brick-density normal once voxels
     // shrink below a pixel (shadow rays also start above sub-pixel steps).
     var ns = n;
@@ -182,6 +148,47 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
             ns = normalize(mix(n, sn, smooth_w));
         }
     }
+    return ns;
+}
+
+// Shades the primary hit of the ray through `pos`.
+fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
+    let ro = frame.cam_pos.xyz;
+    let rd = pixel_ray(pos);
+    var out: WorldShade;
+
+    if ((frame.dims.y & DEBUG_RAY_COST) != 0u) {
+        if (hit.hit) { request_detail(hit.cell, hit.t); }
+        out.hit = true;
+        out.color = vec4f(ray_cost_color(hit), 1.0);
+        // Misses get a tiny depth so the composite does not paint Earth or the sun over them.
+        out.depth = select(1e-9, depth_of(hit.t, rd), hit.hit);
+        return out;
+    }
+    if (!hit.hit) {
+        out.hit = false;
+        return out;
+    }
+
+    let mat = materials[hit.mat];
+    let natural = mat.w < -0.5;
+    request_detail(hit.cell, hit.t);
+    let p = ro + rd * hit.t;
+    var axis = hit.axis;
+    if (axis < 0) { axis = 1; }
+    let av = axis_vec(axis);
+    let face_sign = select(1, -1, rd[axis] > 0.0);
+    let n_i = av * face_sign;
+    let n = vec3f(n_i);
+
+    // Detail that would alias at this distance fades out: `fine` is per-voxel detail,
+    // `cell_fine` detail at the size of the cell that was hit.
+    let footprint = hit.t * pixel_angle();
+    let lod = f32(hit.lod);
+    let fine = 1.0 - smoothstep(0.35, 1.0, footprint);
+    let cell_fine = 1.0 - smoothstep(0.35, 1.0, footprint / lod);
+
+    let ns = hit_shading_normal(hit, p, n, footprint, natural);
 
     // Face-local coordinates for AO and edge shading.
     let ua = (axis + 1) % 3;
