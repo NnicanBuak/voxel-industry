@@ -31,7 +31,12 @@ struct ShadowOut {
 @fragment fn fs_shadow(v: ShadowOut) {
     if impostor_dither(v.position.xy,v.lod.y)<v.lod.x {discard;}
     let uv = select(v.uv0, v.uv1, shadow_material.uv.x == 1u);
-    let texel = textureSample(shadow_base_map, shadow_base_sampler, uv);
+    // Virtualized alpha masks read whatever is resident; shadows never request pages.
+    let dx = dpdx(uv); let dy = dpdy(uv);
+    var vt: VtLookup;
+    if (shadow_material.switches.z != 0u) { vt = vt_lookup(shadow_material.switches.z, uv, dx, dy); }
+    let texel = select(textureSample(shadow_base_map, shadow_base_sampler, uv), vt_fetch(vt_atlas_base, vt),
+        vt.ok && (shadow_material.switches.w & 1u) != 0u);
     let alpha = select(1.0, texel.a, (shadow_material.switches.x & 1u) != 0u)
         * shadow_material.base.a * v.alpha;
     if (shadow_material.flags.y == 1.0 && alpha < shadow_material.flags.z) { discard; }

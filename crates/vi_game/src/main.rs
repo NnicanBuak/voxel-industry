@@ -26,6 +26,7 @@ mod machine_models;
 mod moon_step;
 mod player_model;
 mod save;
+mod svt;
 #[cfg(any(debug_assertions, test))]
 mod scenarios;
 mod scene;
@@ -61,6 +62,8 @@ fn run() -> Result<()> {
     let args = Args::parse()?;
 
     let assets = vi_core::assets::find_assets_dir(env!("VI_ASSET_BUILD_ID"))?;
+    let svt_enabled = args.svt.unwrap_or_else(|| std::env::var("VI_SVT").map_or(true, |v| v != "0"));
+    svt::init(svt_enabled.then(|| assets.join("vt")), args.svt_settings());
     // Saves and player preferences live in the per-user data directory, not beside the game.
     let user_data = vi_core::assets::user_data_dir()?;
     let graphics_path = user_data.join(graphics::USER_GRAPHICS_FILE);
@@ -137,7 +140,9 @@ fn run() -> Result<()> {
         game.third_person = args.third_person;
     }
     if let Some(path) = &args.model {
-        let asset = Arc::new(vi_render::ModelAsset::load(path)?);
+        let mut asset = vi_render::ModelAsset::load(path)?;
+        svt::attach_file(&mut asset, path);
+        let asset = Arc::new(asset);
         let animation = if let Some(name) = &args.model_animation {
             Some(asset.animation_index(name).with_context(|| {
                 let names = asset.animations.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");

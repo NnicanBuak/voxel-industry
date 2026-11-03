@@ -1188,7 +1188,7 @@ fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: 
                     } else {
                         vec![("Voxel World", world)]
                     };
-                    rows.extend([("glTF Models", t.models), ("Voxel Particles", t.particles), ("Smoke Particles", t.smoke)]);
+                    rows.extend([("glTF Models", t.models), ("SVT Feedback", t.svt_feedback), ("Voxel Particles", t.particles), ("Smoke Particles", t.smoke)]);
                     let rows = ranked(rows);
                     let scale = rows.iter().map(|r| r.1).fold(0.0_f32, f32::max);
                     for (name, ms) in &rows {
@@ -1268,6 +1268,15 @@ fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: 
                     info_row(ui, "Flying voxels", compact_number(r.flying_voxels as f64));
                     info_row(ui, "Smoke puffs", compact_number(r.smoke_puffs as f64));
                     info_row(ui, "GPU upload", format!("{:.1} KiB/frame", perf.upload_bytes / 1024.0));
+                    if r.svt.registrations > 0 {
+                        let s = &r.svt;
+                        info_row(ui, "SVT VRAM", format!("{} of {} budget", memory_text(Some(s.vram_bytes)), memory_text(Some(s.budget_bytes))));
+                        info_row(ui, "SVT pages", format!("{} resident of {} · {} pinned · hit rate {:.0}%",
+                            s.resident_pages, s.capacity_pages, s.pinned_pages, s.cache_hit_rate * 100.0));
+                        info_row(ui, "SVT streaming", format!("{} faults · {} uploads · {} evictions/frame · {} queued · {} loading",
+                            s.page_faults, s.uploads_frame, s.evictions_frame, s.queued, s.in_flight));
+                        info_row(ui, "SVT CPU", format!("streaming {} · update {}", ms_label(s.streaming_cpu_ms), ms_label(s.update_cpu_ms)));
+                    }
                     info_row(ui, "Simulation worker", format!(
                         "tick {} · idle {} · {} ticks", ms_label(perf.sim.tick_ms), ms_label(perf.sim.wait_ms), perf.sim_ticks));
                 });

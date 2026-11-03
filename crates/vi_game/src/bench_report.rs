@@ -145,7 +145,7 @@ impl GpuLog {
         report.flag("gpu_timestamps_supported", timings.supported);
         report.num("gpu_samples", self.samples.len() as f64);
         report.num("gpu_samples_skipped", timings.skipped as f64);
-        let categories: [(&str, fn(&PassTimes) -> f32); 16] = [
+        let categories: [(&str, fn(&PassTimes) -> f32); 17] = [
             ("voxel_world", |t| t.world + t.cache),
             ("rt_trace", |t| t.rt_trace),
             ("rt_shadow", |t| t.rt_shadow),
@@ -153,6 +153,7 @@ impl GpuLog {
             ("voxel_world_lighting", |t| if t.surface > 0.0 { (t.world + t.cache - t.surface).max(0.0) } else { 0.0 }),
             ("gltf_models", |t| t.models),
             ("model_shadows", |t| t.model_shadows),
+            ("svt_feedback", |t| t.svt_feedback),
             ("voxel_particles", |t| t.particles),
             ("smoke_particles", |t| t.smoke),
             ("legacy_boxes", |t| t.boxes),

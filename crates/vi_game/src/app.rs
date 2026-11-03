@@ -396,6 +396,7 @@ impl Gfx {
         let renderer = if world_visible {
             let built = Instant::now();
             let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
+            renderer.svt = crate::svt::settings();
             renderer.set_world_visible(true);
             renderer.progressive = game.graphics.progressive;
             renderer.gi = game.graphics.gi;
@@ -792,6 +793,7 @@ impl App {
             let prepared = background::run(|| {
                 game.start_background_simulation()?;
                 let mut renderer = VoxelRenderer::new_cached(&device, &queue, format, &game.world, pipeline_cache);
+                renderer.svt = crate::svt::settings();
                 renderer.progressive = graphics.progressive;
                 renderer.gi = graphics.gi;
                 renderer.object_draw_radius = graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;

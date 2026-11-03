@@ -43,6 +43,10 @@ struct Material {
     group: wgpu::BindGroup,
     // Keep cache entries alive while the bind group uses their textures.
     _textures: Vec<Arc<CachedTexture>>,
+    /// Keeps the virtual texture registration (table range and pages) alive.
+    _vt: Option<Arc<crate::vt::VtRegistration>>,
+    /// Sampled through SVT; drawn by the feedback pass.
+    virtual_texture: bool,
     blend: bool,
     uniform: MaterialUniform,
     buffer: wgpu::Buffer,
@@ -143,6 +147,9 @@ pub(crate) struct ModelRenderer {
     pub(crate) impostors: crate::impostor_gpu::ImpostorRenderer,
     lod_weights: HashMap<u64,f32>,
     card_shadow_key: u64,
+    vt: crate::vt::VirtualTextureManager,
+    /// `None` when fragment shaders cannot write storage buffers (pages then stay at the tail).
+    vt_feedback: Option<wgpu::RenderPipeline>,
 }
 
 impl ModelRenderer {
@@ -184,16 +191,19 @@ impl ModelRenderer {
             label: Some("glTF node"),
             entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
         });
+        let vt = crate::vt::VirtualTextureManager::new(device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glTF PBR"),
-            bind_group_layouts: &[Some(scene_layout), Some(&material_layout), Some(&draw_layout)],
+            bind_group_layouts: &[Some(scene_layout), Some(&material_layout), Some(&draw_layout), Some(&vt.sample_layout)],
             immediate_size: 0,
         });
         let source = format!(
             "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}",
             vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
             include_str!("shaders/common.wgsl"),
-            format!("{}\n{}\n{}", include_str!("shaders/impostor_dither.wgsl"), include_str!("shaders/model_lighting.wgsl"), include_str!("shaders/model.wgsl"))
+            [include_str!("shaders/impostor_dither.wgsl"), include_str!("shaders/model_lighting.wgsl"),
+                include_str!("shaders/virtual_texture.wgsl"), include_str!("shaders/virtual_texture_sample.wgsl"),
+                include_str!("shaders/model.wgsl"), include_str!("shaders/vt_feedback.wgsl")].join("\n")
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("glTF PBR"),
@@ -248,11 +258,12 @@ impl ModelRenderer {
         };
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("glTF triangle shadow"),
-            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}",include_str!("shaders/impostor_dither.wgsl"),include_str!("shaders/model_shadow.wgsl")).into()),
+            source: wgpu::ShaderSource::Wgsl([include_str!("shaders/impostor_dither.wgsl"), include_str!("shaders/virtual_texture.wgsl"),
+                include_str!("shaders/virtual_texture_sample.wgsl"), include_str!("shaders/model_shadow.wgsl")].join("\n").into()),
         });
         let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glTF triangle shadow"),
-            bind_group_layouts: &[Some(shadow_layout), Some(&material_layout), Some(&draw_layout)],
+            bind_group_layouts: &[Some(shadow_layout), Some(&material_layout), Some(&draw_layout), Some(&vt.sample_layout)],
             immediate_size: 0,
         });
         let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -273,7 +284,17 @@ impl ModelRenderer {
             }),
             multisample: Default::default(), cache: None,
         });
+        let vt_feedback = vt.feedback_layout.as_ref().map(|feedback_layout| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("SVT feedback"),
+                bind_group_layouts: &[Some(scene_layout), Some(&material_layout), Some(&draw_layout), Some(feedback_layout)],
+                immediate_size: 0,
+            });
+            crate::vt::feedback_pipeline(device, &shader, &layout, &attributes)
+        });
         Self {
+            vt,
+            vt_feedback,
             shadow,
             shadow_revision: 0,
             opaque: pipeline(false, false),
@@ -319,7 +340,76 @@ impl ModelRenderer {
         if self.card_shadow_key != key { self.card_shadow_key = key; self.shadow_revision = self.shadow_revision.wrapping_add(1); }
         self.lod_weights=weights;
         self.impostors.prepare(device,queue,&cards,camera,size,radius,settings,self.settings)?;
-        self.set_instances(device,queue,&meshes)
+        let result = self.set_instances(device,queue,&meshes);
+        // After uploads so stacks registered by new materials are in this frame's table.
+        self.vt.update(device, queue);
+        result
+    }
+
+    pub fn set_svt_settings(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, settings: crate::vt::SvtSettings) {
+        self.vt.set_settings(device, queue, settings);
+    }
+
+    pub fn svt_stats(&self) -> crate::vt::SvtStats {
+        self.vt.stats()
+    }
+
+    /// Visible virtualized draws, with the scene group they need (viewmodels use their own camera).
+    fn vt_draws(&self, camera: Vec3, draw_radius: f32) -> impl Iterator<Item = (bool, &Draw, &Material)> {
+        self.instances
+            .iter()
+            .filter(move |i| !i.shadow_only && (i.layer == crate::ModelLayer::Viewmodel
+                || i.asset.impostor().is_some()
+                || crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius)))
+            .flat_map(|i| i.draws.iter().map(move |d| (i, d)))
+            .filter_map(|(i, d)| {
+                let m = i.materials[d.material].as_ref()?;
+                (m.virtual_texture && !m.blend).then_some((i.layer == crate::ModelLayer::Viewmodel, d, m))
+            })
+    }
+
+    /// Reserves the SVT feedback pass of this frame; `false` when nothing virtualized is visible,
+    /// feedback is unsupported or paused, or every readback slot is still busy.
+    pub(crate) fn prepare_vt_feedback(&mut self, device: &wgpu::Device, internal: (u32, u32), camera: Vec3, draw_radius: f32) -> bool {
+        self.vt_feedback.is_some() && self.vt_draws(camera, draw_radius).next().is_some() && self.vt.begin_feedback(device, internal)
+    }
+
+    /// Records the feedback pass reserved by `prepare_vt_feedback`. Returns its draw calls.
+    pub(crate) fn encode_vt_feedback(&mut self, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::BindGroup, viewmodel_scene: &wgpu::BindGroup,
+        camera: Vec3, draw_radius: f32, timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>) -> u32 {
+        let Some(pipeline) = &self.vt_feedback else { return 0 };
+        let Some((depth, group)) = self.vt.feedback_targets() else { return 0 };
+        self.vt.clear_feedback(encoder);
+        let mut count = 0;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("SVT feedback"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: timestamps,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(3, group, &[]);
+            let mut bound = Bound::default();
+            let mut scene_bound = None;
+            for (viewmodel, draw, material) in self.vt_draws(camera, draw_radius) {
+                if scene_bound != Some(viewmodel) {
+                    pass.set_bind_group(0, if viewmodel { viewmodel_scene } else { scene }, &[]);
+                    scene_bound = Some(viewmodel);
+                }
+                Self::bind(&mut pass, &mut bound, draw, material, false);
+                pass.draw_indexed(0..draw.mesh.count, 0, 0..1);
+                count += 1;
+            }
+        }
+        self.vt.finish_feedback(encoder);
+        count
     }
 
     pub fn set_settings(&mut self, queue: &wgpu::Queue, settings: crate::ModelPbrSettings) {
@@ -643,6 +733,9 @@ impl ModelRenderer {
             uv.iter().all(|&i| i <= 1),
             "glTF PBR supports TEXCOORD_0 and TEXCOORD_1"
         );
+        // Virtualized materials bind 1×1 defaults: their maps stream into the SVT atlases instead.
+        let vt_stack = asset.vt.as_ref().and_then(|set| Some((set, set.stack_for_material(m.index()?)?)));
+        let vt_registration = vt_stack.map(|(set, _)| self.vt.register(device, queue, set));
         let alpha = match m.alpha_mode() {
             gltf::material::AlphaMode::Opaque => 0.0,
             gltf::material::AlphaMode::Mask => 1.0,
@@ -674,6 +767,11 @@ impl ModelRenderer {
             switches: [0; 4],
         };
         apply_settings(&mut uniform, self.settings);
+        if let (Some((set, stack)), Some(registration)) = (vt_stack, &vt_registration) {
+            let meta = &set.meta.stacks[stack];
+            uniform.switches[2] = registration.header(stack);
+            uniform.switches[3] = meta.layers as u32 | (meta.uv_set as u32) << 5;
+        }
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("glTF material"),
             contents: bytemuck::bytes_of(&uniform),
@@ -689,6 +787,7 @@ impl ModelRenderer {
         let mut views = Vec::new();
         let mut samplers = Vec::new();
         for (i, texture) in textures.iter().enumerate() {
+            let texture = texture.as_ref().filter(|_| vt_stack.is_none());
             let (width, height, pixels) = if let Some(t) = texture {
                 rgba8(&asset.images[t.source().index()])?
             } else {
@@ -776,6 +875,8 @@ impl ModelRenderer {
         Ok(Material {
             group,
             _textures: views,
+            virtual_texture: vt_registration.as_ref().is_some_and(|r| r.header(vt_stack.unwrap().1) != 0),
+            _vt: vt_registration,
             blend: alpha == 2.0,
             uniform,
             buffer,
@@ -841,6 +942,7 @@ impl ModelRenderer {
 
     pub fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, exclude_player: bool) -> u32 {
         pass.set_pipeline(&self.shadow);
+        pass.set_bind_group(3, self.vt.sample_group(), &[]);
         let mut bound = Bound::default();
         let mut count = 0;
         for instance in &self.instances {
@@ -863,6 +965,7 @@ impl ModelRenderer {
         let mut blended = Vec::new();
         let mut stats = ModelDrawStats::default();
         if !wire && !viewmodel { let (instances, calls) = self.impostors.draw(pass); stats.drawn += instances; stats.draw_calls += calls; }
+        pass.set_bind_group(3, self.vt.sample_group(), &[]);
         let mut bound = Bound::default();
         for i in self.instances.iter().filter(|i| !i.shadow_only && (i.layer == crate::ModelLayer::Viewmodel) == viewmodel) {
             if !viewmodel && i.asset.impostor().is_none() && !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
@@ -940,8 +1043,9 @@ pub(crate) fn apply_settings(m: &mut MaterialUniform, s: crate::ModelPbrSettings
             .enumerate()
             .fold(0, |a, (i, &b)| a | ((b as u32) << i)),
         s.debug_view,
-        0,
-        0,
+        // Virtual texture stack header and layer flags belong to the material.
+        m.switches[2],
+        m.switches[3],
     ];
 }
 

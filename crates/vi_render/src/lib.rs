@@ -29,6 +29,8 @@ mod shader_cache;
 mod startup_preview;
 mod svo;
 mod voxel_buffers;
+pub mod vt;
+pub use vt::{SvtDebugView, SvtSettings, SvtStats, VirtualTextureSet};
 
 pub use gpu::{read_texture_rgba8, Gpu, GraphicsBackend};
 pub use rt::{RenderMode, RtStatus};

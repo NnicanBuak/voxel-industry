@@ -43,11 +43,22 @@ struct ModelOut {
 fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_set == 1u); }
 @fragment fn fs_model(v: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     if (impostor_dither(v.position.xy, node.lod.y) < node.lod.x) { discard; }
-    let base = select(vec4f(1.0),textureSample(base_map, base_sampler, model_uv(v, material.uv.x)), (material.switches.x & 1u) != 0u) * material.base * v.color;
-    let mr = select(vec4f(1.0),textureSample(mr_map, mr_sampler, model_uv(v, material.uv.y)), (material.switches.x & 2u) != 0u);
-    let nm = select(vec3f(0.0,0.0,1.0),textureSample(normal_map, normal_sampler, model_uv(v, material.uv.z)).xyz * 2.0 - 1.0, (material.switches.x & 4u) != 0u);
-    let occlusion = select(1.0,textureSample(ao_map, ao_sampler, model_uv(v, material.uv.w)).r, (material.switches.x & 8u) != 0u);
-    let emission = select(vec3f(0.0),textureSample(emission_map, emission_sampler, model_uv(v, u32(material.flags.x))).rgb * material.emission.rgb * material.controls.w, (material.switches.x & 16u) != 0u);
+    // Virtualized materials: switches.z = stack header, switches.w = layer mask | uv set << 5.
+    let vt_uv = model_uv(v, (material.switches.w >> 5u) & 1u);
+    let vt_dx = dpdx(vt_uv); let vt_dy = dpdy(vt_uv);
+    var vt: VtLookup;
+    if (material.switches.z != 0u) { vt = vt_lookup(material.switches.z, vt_uv, vt_dx, vt_dy); }
+    let vt_layers = select(0u, material.switches.w & 31u, vt.ok);
+    let base_texel = select(textureSample(base_map, base_sampler, model_uv(v, material.uv.x)), vt_fetch(vt_atlas_base, vt), (vt_layers & 1u) != 0u);
+    let mr_texel = select(textureSample(mr_map, mr_sampler, model_uv(v, material.uv.y)), vt_fetch(vt_atlas_mr, vt), (vt_layers & 2u) != 0u);
+    let normal_texel = select(textureSample(normal_map, normal_sampler, model_uv(v, material.uv.z)), vt_fetch(vt_atlas_normal, vt), (vt_layers & 4u) != 0u);
+    let ao_texel = select(textureSample(ao_map, ao_sampler, model_uv(v, material.uv.w)), vt_fetch(vt_atlas_ao, vt), (vt_layers & 8u) != 0u);
+    let emission_texel = select(textureSample(emission_map, emission_sampler, model_uv(v, u32(material.flags.x))), vt_fetch(vt_atlas_emission, vt), (vt_layers & 16u) != 0u);
+    let base = select(vec4f(1.0),base_texel, (material.switches.x & 1u) != 0u) * material.base * v.color;
+    let mr = select(vec4f(1.0),mr_texel, (material.switches.x & 2u) != 0u);
+    let nm = select(vec3f(0.0,0.0,1.0),normal_texel.xyz * 2.0 - 1.0, (material.switches.x & 4u) != 0u);
+    let occlusion = select(1.0,ao_texel.r, (material.switches.x & 8u) != 0u);
+    let emission = select(vec3f(0.0),emission_texel.rgb * material.emission.rgb * material.controls.w, (material.switches.x & 16u) != 0u);
     let is_front = front == (v.handedness > 0.0);
     let geometric_normal = normalize(v.normal) * select(-1.0, 1.0, is_front);
     var n = geometric_normal;
@@ -77,7 +88,9 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
     }
     let metallic = select(clamp(material.factors.x * mr.b,0.0,1.0),material.controls.x,material.controls.x >= 0.0);
     let roughness = select(clamp(material.factors.y * mr.g,0.045,1.0),material.controls.y,material.controls.y >= 0.0);
-    return shade_model_surface(base, alpha, n, geometric_normal, metallic, roughness, occlusion, emission, v.world, material);
+    let shaded = shade_model_surface(base, alpha, n, geometric_normal, metallic, roughness, occlusion, emission, v.world, material);
+    if (vt_params.debug != 0u && material.switches.z != 0u) { return vec4f(vt_debug(vt, shaded.rgb), shaded.a); }
+    return shaded;
 }
 
 // Edges use the same posed vertices as PBR, including skinning and node animation.

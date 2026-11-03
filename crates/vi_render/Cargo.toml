@@ -21,6 +21,10 @@ bincode.workspace = true
 zstd.workspace = true
 sha2.workspace = true
 
+[[bin]]
+name = "vt-bake"
+path = "src/bin/vt_bake.rs"
+
 [features]
 impostor-bake = []
 
