@@ -3276,7 +3276,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vi_core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "glam",
@@ -3287,7 +3287,7 @@ dependencies = [
 
 [[package]]
 name = "vi_game"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3319,7 +3319,7 @@ dependencies = [
 
 [[package]]
 name = "vi_machines"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "glam",
@@ -3334,7 +3334,7 @@ dependencies = [
 
 [[package]]
 name = "vi_moon"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "glam",
  "serde",
@@ -3343,7 +3343,7 @@ dependencies = [
 
 [[package]]
 name = "vi_physics"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "glam",
  "vi_core",
@@ -3352,7 +3352,7 @@ dependencies = [
 
 [[package]]
 name = "vi_render"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3374,7 +3374,7 @@ dependencies = [
 
 [[package]]
 name = "vi_sim"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "glam",
  "rayon",
@@ -3385,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "vi_world"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "glam",
