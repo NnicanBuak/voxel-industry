@@ -374,7 +374,8 @@ struct FrameUniforms {
     /// Fog start, extinction per voxel, outer radius, scale height (world voxels).
     fog: [f32; 4],
     fog_color: [f32; 4],
-    /// x = first-person helmet visibility, y = radius beyond which no region holds explicit voxels.
+    /// x = first-person helmet visibility, y = radius beyond which no region holds explicit voxels,
+    /// z = reflections enabled, w = Lipschitz constant of the height above the terrain field.
     helmet: [f32; 4],
 }
 
@@ -927,6 +928,8 @@ pub struct VoxelRenderer {
     flag_words: Vec<u32>,
     height_view: wgpu::TextureView,
     terrain: [f32; 4],
+    /// Lipschitz constant of the height above the terrain field, for safe empty-space leaps.
+    terrain_lipschitz: f32,
     feedback: wgpu::Buffer,
     feedback_readback: wgpu::Buffer,
     feedback_map: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
@@ -1054,6 +1057,9 @@ impl VoxelRenderer {
             gpu_world_started.elapsed().as_secs_f32()
         );
         let (height_view, terrain) = create_height_texture(device, queue, world);
+        let slope = world.generator().terrain_slope_bound();
+        let terrain_lipschitz = (1.0 + slope * slope).sqrt();
+        log::info!("terrain slope bound {slope:.2}, height Lipschitz constant {terrain_lipschitz:.2}");
         let feedback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("visible chunks"),
             size: (FEEDBACK_WORDS * 4) as u64,
@@ -1510,6 +1516,7 @@ impl VoxelRenderer {
             flag_words,
             height_view,
             terrain,
+            terrain_lipschitz,
             feedback,
             feedback_readback,
             feedback_map: None,
@@ -2764,7 +2771,7 @@ impl VoxelRenderer {
                 (self.radius * 0.03).clamp(24.0, 128.0),
             ],
             fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], 0.0],
-            helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), self.reflections as u8 as f32, 0.0],
+            helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), self.reflections as u8 as f32, self.terrain_lipschitz],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         note_upload(std::mem::size_of_val(&uniforms));
@@ -3439,12 +3446,14 @@ fn create_height_texture(
 ) -> (wgpu::TextureView, [f32; 4]) {
     let (res, data) = world.generator().height_data();
     let levels = max_mips(res, data);
+    let materials = world.generator().surface_material_map();
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("procedural moon silhouette"),
+        // Layers 0..6: surface radius of the six cube faces. Layers 6..12: surface material ids.
         size: wgpu::Extent3d {
             width: res,
             height: res,
-            depth_or_array_layers: 6,
+            depth_or_array_layers: 12,
         },
         mip_level_count: levels.len() as u32 + 1,
         sample_count: 1,
@@ -3453,9 +3462,10 @@ fn create_height_texture(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    write_height_level(queue, &texture, 0, res, data);
+    write_height_level(queue, &texture, 0, 0, res, data);
+    write_height_level(queue, &texture, 0, 6, res, materials.data().1);
     for (m, (size, level)) in levels.iter().enumerate() {
-        write_height_level(queue, &texture, m as u32 + 1, *size, level);
+        write_height_level(queue, &texture, m as u32 + 1, 0, *size, level);
     }
     let (min, max) = world.generator().height_range_global();
     let terrain = [
@@ -3484,7 +3494,7 @@ fn faces_misaligned_in_one_write(size: u32) -> bool {
 
 /// Uploads one mip level of the six-face `R32Float` height map; `texels` holds the faces back to back.
 /// NOTE: a misaligned level is written face by face; each write then starts at offset 0.
-fn write_height_level(queue: &wgpu::Queue, texture: &wgpu::Texture, mip_level: u32, size: u32, texels: &[f32]) {
+fn write_height_level(queue: &wgpu::Queue, texture: &wgpu::Texture, mip_level: u32, first_layer: u32, size: u32, texels: &[f32]) {
     let layout = wgpu::TexelCopyBufferLayout {
         offset: 0,
         bytes_per_row: Some(size * 4),
@@ -3499,7 +3509,7 @@ fn write_height_level(queue: &wgpu::Queue, texture: &wgpu::Texture, mip_level: u
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level,
-                origin: wgpu::Origin3d { x: 0, y: 0, z: if faces_at_once { 0 } else { write as u32 } },
+                origin: wgpu::Origin3d { x: 0, y: 0, z: first_layer + if faces_at_once { 0 } else { write as u32 } },
                 aspect: wgpu::TextureAspect::All,
             },
             bytemuck::cast_slice(&texels[range]),

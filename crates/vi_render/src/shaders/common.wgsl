@@ -36,7 +36,7 @@ struct Frame {
     history_state: vec4u, // temporal motion/change, first still frame, reserved
     fog: vec4f, // start distance, extinction per voxel, outer sphere radius, scale height
     fog_color: vec4f, // linear RGB scattering tint
-    helmet: vec4f, // x: camera-attached suit helmet visible
+    helmet: vec4f, // x: camera-attached suit helmet visible, y: radius beyond which no region holds explicit voxels, z: reflections enabled, w: Lipschitz constant of the height above the terrain field
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -266,6 +266,15 @@ fn surface_height(d: vec3f) -> f32 {
         mix(textureLoad(height_map, vec2i(lo.x, hi.y), face, 0).x, textureLoad(height_map, hi, face, 0).x, f.x), f.y);
 }
 
+// Material of the top voxel of the generator's surface in direction `d`: regolith where its blanket
+// holds, bedrock where it is thin or absent. Layers 6..12 of `height_map`, nearest texel.
+fn surface_top_material(d: vec3f) -> u32 {
+    let texel = cube_texel(d);
+    let limit = i32(frame.terrain.z) - 1;
+    let q = clamp(vec2i(round(texel.p)), vec2i(0), vec2i(limit));
+    return u32(textureLoad(height_map, q, texel.face + 6, 0).x + 0.5);
+}
+
 fn procedural_material(p: vec3f) -> u32 {
     let d = p - frame.world.xyz;
     let r = length(d);
@@ -321,15 +330,6 @@ fn analytic_density(p: vec3f) -> f32 {
 // ---------------------------------------------------------------- empty space skipping
 // Mip m of `height_map` holds the highest surface radius over 2^m x 2^m base texels.
 
-// First clipmap level the height map replaces entirely, and every coarser one with it;
-// 8 when there is none. Beyond the finer windows the density field is purely analytic.
-fn first_analytic_level() -> u32 {
-    for (var level = 0u; level < 8u; level++) {
-        if (clip_analytic_weight(level) >= 1.0) { return level; }
-    }
-    return 8u;
-}
-
 // Highest surface radius in the cone of directions the segment p0..p1 spans (world voxels);
 // the global maximum where the cone leaves its cube face.
 fn max_surface_radius(p0: vec3f, p1: vec3f) -> f32 {
@@ -367,15 +367,6 @@ fn segment_min_radius(p0: vec3f, p1: vec3f) -> f32 {
     let d = p1 - p0;
     let s = clamp(dot(frame.world.xyz - p0, d) / max(dot(d, d), 1e-6), 0.0, 1.0);
     return distance(p0 + d * s, frame.world.xyz);
-}
-
-fn segment_hits_box(p0: vec3f, p1: vec3f, lo: vec3f, hi: vec3f) -> bool {
-    let inv = 1.0 / safe_dir(p1 - p0);
-    let ta = (lo - p0) * inv;
-    let tb = (hi - p0) * inv;
-    let enter = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), min(ta.z, tb.z));
-    let leave = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
-    return leave >= max(enter, 0.0) && enter <= 1.0;
 }
 
 fn clip_contains(p: vec3f, level: u32) -> bool {
@@ -443,18 +434,6 @@ fn clip_field(p: vec3f) -> ClipField {
     field.gradient = vec3f(0.0);
     field.level = 8u;
     return field;
-}
-
-// A trilinear field is a convex combination of its corners. All-negative corners
-// prove this entire interpolation cell empty, independently of its stored normals.
-fn clip_cell_empty(p: vec3f, level: u32) -> bool {
-    let step = f32(frame.clip_levels[level].w);
-    let c = vec3i(floor(p / step - 0.5));
-    for (var i = 0u; i < 8u; i++) {
-        let q = c + vec3i(i32(i & 1u), i32((i >> 1u) & 1u), i32(i >> 2u));
-        if (textureLoad(clip_samples, q.xy & vec2i(63), i32(level) * 64 + (q.z & 63), 0).x >= 0.0) { return false; }
-    }
-    return true;
 }
 
 fn request_detail(cell: vec3i, distance: f32) {
@@ -570,38 +549,6 @@ fn resident_at(p: vec3f) -> bool {
     return all(v >= vec3i(0)) && all(v < vec3i(world_size())) && chunk_entry(v >> vec3u(5u)) != PROCEDURAL_FLAG;
 }
 
-fn terrain_field(p: vec3f, resident: bool) -> ClipField {
-    if (!resident) { return clip_field(p); }
-    var field: ClipField;
-    field.density = resident_field(p);
-    field.gradient = vec3f(0.0);
-    field.level = 0u;
-    return field;
-}
-
-fn far_material(p: vec3f) -> u32 {
-    let b = vec3i(floor(p / 8.0 - 0.5));
-    var best = 0.0;
-    var material = u32(frame.terrain.w);
-    for (var i = 0; i < 8; i++) {
-        let q = b + vec3i(i & 1, (i >> 1) & 1, i >> 2);
-        let m = field_material(q);
-        let fill = brick_fill(q);
-        if (fill > best && stops(m, true)) { best = fill; material = m; }
-    }
-    return material;
-}
-
-// Surface normal of the brick-fill density field at `p`. Far away, voxel faces alternate
-// between lit tops and dark sides faster than pixels can resolve, which shows up as contour
-// ripples; this normal shades the generalized surface. Gradients are taken by central
-// differences at the eight surrounding brick centres and interpolated, so the normal is
-// continuous across 8³ chunk borders (the plain trilinear gradient jumps there and shades
-// curved ground as flat panels).
-fn smooth_normal(p: vec3f) -> vec3f {
-    return smooth_field(p).xyz;
-}
-
 // Smooth normal (xyz, zero where the field is flat) and the fill of the fullest chunk the
 // gradient reads, up to one chunk outside the surrounding 2³ (w, 0..1). A low w means the field
 // has no solid mass here: thin sand on a raised belt or grains in the air are smaller than a
@@ -706,6 +653,26 @@ fn rt_hybrid() -> bool {
 }
 
 // Angle covered by one pixel, radians.
+// Voxel LOD cells cover at most this many pixels.
+const LOD_PIXELS: f32 = 1.0;
+const LOD_MAX_LEVEL: i32 = 5;
+
+// Cell size exponent of the voxel LOD at `footprint` voxels per pixel: the largest power of two
+// that keeps a cell within LOD_PIXELS, capped so a cell never spans two 32³ regions.
+fn lod_level(footprint: f32) -> i32 {
+    return clamp(i32(floor(log2(max(footprint / LOD_PIXELS, 1.0)))), 0, LOD_MAX_LEVEL);
+}
+
+// Material of a resident voxel LOD cell, or air. Small cells read the voxel at their centre; from
+// 8 voxels up the fill of the brick under the centre decides, so thin structures do not flicker.
+fn lod_resident_material(cmin: vec3i, level: i32) -> u32 {
+    let c = cmin + vec3i((1 << u32(level)) >> 1u);
+    if (level < 3) { return voxel_at(c); }
+    let b = c >> vec3u(3u);
+    if (brick_fill(b) < 0.5) { return 0u; }
+    return field_material(b);
+}
+
 fn pixel_angle() -> f32 {
     return frame.cam_pos.w;
 }
@@ -730,15 +697,27 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
     let tb = (vec3f(size) - ro) * inv;
     let tlo = min(ta, tb);
     let thi = max(ta, tb);
-    let t_enter = max(max(tlo.x, tlo.y), tlo.z);
-    let t_exit = min(min(thi.x, thi.y), thi.z);
+    let box_enter = max(max(tlo.x, tlo.y), tlo.z);
+    var t_exit = min(min(thi.x, thi.y), thi.z);
+    // Nothing exists beyond the larger of the surface and the farthest explicit voxels, so a ray
+    // is only traced inside that sphere; rays that miss it end here and the rest stop on leaving.
+    let bound = max(frame.terrain.y, frame.helmet.y);
+    let to_centre = ro - frame.world.xyz;
+    let half_chord = dot(to_centre, rd);
+    let sphere_disc = half_chord * half_chord - (dot(to_centre, to_centre) - bound * bound);
+    if (sphere_disc < 0.0) {
+        return hit;
+    }
+    let sphere_root = sqrt(sphere_disc);
+    let t_enter = max(box_enter, -half_chord - sphere_root);
+    t_exit = min(t_exit, -half_chord + sphere_root);
     if (t_exit < max(t_enter, 0.0)) {
         return hit;
     }
     var t = max(t_enter, 0.0);
     var axis = -1;
     var vox = clamp(vec3i(floor(ro + rd * t)), vec3i(0), vec3i(size_i - 1));
-    if (t_enter > 0.0) {
+    if (t_enter > 0.0 && t_enter <= box_enter) {
         axis = select(select(2, 1, tlo.y >= tlo.z), 0, tlo.x >= tlo.y && tlo.x >= tlo.z);
         let entered = select(size_i - 1, 0, rd[axis] > 0.0);
         vox = select(vox, vec3i(entered), vec3i(0, 1, 2) == vec3i(axis));
@@ -751,32 +730,13 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
     }
     let t_end = min(t_exit, tmax);
     var steps = 0;
-    // Field at the current `t` when the previous iteration ended a procedural interval here.
-    var carried = false;
-    var carry: ClipField;
-    // Outside the window of the last cache-blended level, the field is the height map alone.
-    let analytic_from = first_analytic_level();
     // Last coarse proxy region that requested its detail, so each crossing asks only once.
     var requested_region = vec3i(-1);
-    var window_lo = vec3f(0.0);
-    var window_hi = vec3f(0.0);
-    // How far a cached sample can reach beyond the solid that fills it: a box filter of half a
-    // step plus one trilinear cell, at the finest level the height map does not replace.
-    var cache_swell = 0.0;
-    if (analytic_from > 0u && analytic_from < 8u) {
-        let info = frame.clip_levels[analytic_from - 1u];
-        let spacing = f32(info.w);
-        cache_swell = 1.5 * spacing + 8.0;
-        window_lo = (vec3f(info.xyz) + 1.0) * spacing;
-        window_hi = (vec3f(info.xyz) + 62.0) * spacing;
-    }
 
     loop {
         if (t > t_end || steps > max_steps) { break; }
         if (any(vox < vec3i(0)) || any(vox >= vec3i(size_i))) { break; }
         steps++;
-        let use_carry = carried;
-        carried = false;
         let cc = vox >> vec3u(5u);
         let e = chunk_entry(cc);
         let exact = exact_voxels();
@@ -834,8 +794,27 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // Only the analytic field applies there, so no surface is skipped. While detail is
             // requested, the margin keeps every skipped region at least 68 voxels from the
             // surface, beyond the 48-voxel request band.
-            if (!resident_far && analytic_from < 8u) {
+            if (!resident_far) {
                 let margin = select(1.0, 96.0, requesting);
+                // The height above ground changes by at most `lipschitz` per unit of distance, so a
+                // ray that clears the margin here stays clear for that far; the leap ends at the
+                // unedited cell (region or macro cell) the ray is in.
+                let radial = ro + rd * t - frame.world.xyz;
+                let free = (length(radial) - surface_height(radial) - margin) / frame.helmet.w;
+                if (free > 16.0) {
+                    var leap_vox = vox;
+                    var leap_axis = axis;
+                    let cap_size = select(32, 256, root == PROCEDURAL_FLAG);
+                    let cap_t = advance(ro, rd, inv, vox & vec3i(-cap_size), cap_size, &leap_vox, &leap_axis);
+                    seeking_air = false;
+                    if (t + free >= cap_t) {
+                        t = cap_t; vox = leap_vox; axis = leap_axis;
+                    } else {
+                        t += free;
+                        vox = clamp(vec3i(floor(ro + rd * t)), vec3i(0), vec3i(size_i - 1));
+                    }
+                    continue;
+                }
                 var size = select(32, 256, root == PROCEDURAL_FLAG);
                 var skipped = false;
                 loop {
@@ -844,20 +823,14 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     let exit_t = advance(ro, rd, inv, vox & vec3i(-size), size, &skip_vox, &skip_axis);
                     let p0 = ro + rd * t;
                     let p1 = ro + rd * exit_t;
-                    // Cheap rejections first: no longer than a normal interval, inside a cache
-                    // window, or below the lowest surface. Above the highest one no fetch is needed.
-                    // A region that ends inside the exact zone is walked voxel by voxel from the
-                    // height map alone, never from the cache, so the window cannot matter there.
-                    // Beyond every region holding explicit voxels (`helmet.y`) the cache differs
-                    // from the height map only within `cache_swell` of the procedural surface.
-                    let exact_exit = (exit_t + t_base) * pixel_angle() <= EXACT_DETAIL_LIMIT;
+                    // Cheap rejections first: no longer than a normal interval, or below the lowest
+                    // surface. Above the highest one no fetch is needed. The voxel LOD below reads
+                    // the height map alone, so the bound holds for every cell it would visit.
                     let min_radius = segment_min_radius(p0, p1);
-                    let windowed = analytic_from > 0u && !exact_exit && segment_hits_box(p0, p1, window_lo, window_hi);
-                    let cache_free = windowed && min_radius > frame.helmet.y + cache_swell;
-                    var clear = exit_t > t + 16.0 && (cache_free || !windowed);
+                    var clear = exit_t > t + 16.0;
                     var lowest = 0.0;
                     if (clear) {
-                        lowest = min_radius - select(margin, max(margin, cache_swell), cache_free);
+                        lowest = min_radius - margin;
                         clear = lowest > frame.terrain.x;
                     }
                     if (clear && lowest <= frame.terrain.y) {
@@ -876,98 +849,56 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                 }
                 if (skipped) { continue; }
             }
-            // A missing region inside the near zone is not a far-field surface. Filtered
-            // density can swell into that gap from its resident neighbours and briefly
-            // occlude LOD0 while asynchronous streaming catches up. Traverse the generator's
-            // voxel silhouette here, requesting full detail above, until that data arrives.
-            if (!resident_far && (t + t_base) * pixel_angle() <= EXACT_DETAIL_LIMIT) {
-                loop {
-                    if (t > t_end || steps > max_steps || any((vox >> vec3u(5u)) != cc)) { break; }
-                    if ((t + t_base) * pixel_angle() > EXACT_DETAIL_LIMIT) { break; }
-                    steps++;
-                    let m = procedural_material(vec3f(vox) + 0.5);
-                    if (!stops(m, skip_hidden)) { seeking_air = false; }
-                    if (stops(m, skip_hidden) && !seeking_air) {
-                        hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox;
-                        hit.axis = axis; hit.lod = 1; hit.steps = steps;
-                        return hit;
+            // Voxel LOD: the world sampled at a power-of-two stride that keeps one cell at most a
+            // pixel wide, so a distant ray crosses a bounded number of cells whatever its range.
+            // Cells never span two regions (level <= 5) and the grids are aligned to the origin.
+            // Inside the exact-voxel distance the cells are single voxels: a region that has not
+            // streamed in yet shows the generator's own silhouette until its data arrives.
+            var region_vox = vox;
+            var region_axis = axis;
+            let region_exit = advance(ro, rd, inv, cc * 32, 32, &region_vox, &region_axis);
+            loop {
+                if (t > t_end || steps > max_steps || any((vox >> vec3u(5u)) != cc)) { break; }
+                steps++;
+                let footprint = (t + t_base) * pixel_angle();
+                let level = lod_level(footprint);
+                let size = 1 << u32(level);
+                let cmin = vox & vec3i(-size);
+                var m = 0u;
+                if (resident_far) {
+                    m = lod_resident_material(cmin, level);
+                } else {
+                    // Height of the cell centre above the generator's surface; a cell this far
+                    // above it can be passed in one leap, like the region-scale leap above.
+                    let centre = vec3f(cmin) + 0.5 * f32(size) - frame.world.xyz;
+                    let radius = length(centre);
+                    var above = 1e9;
+                    if (radius < frame.terrain.x) { above = -1.0; }
+                    else if (radius <= frame.terrain.y) { above = radius - surface_height(centre); }
+                    if (above < 0.0) { m = select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x); }
+                    else {
+                        let free = above / frame.helmet.w - 0.87 * f32(size);
+                        if (free > f32(size)) {
+                            seeking_air = false;
+                            if (t + free >= region_exit) {
+                                t = region_exit; vox = region_vox; axis = region_axis;
+                            } else {
+                                t += free;
+                                vox = clamp(vec3i(floor(ro + rd * t)), cc * 32, cc * 32 + vec3i(31));
+                            }
+                            continue;
+                        }
                     }
-                    t = advance(ro, rd, inv, vox, 1, &vox, &axis);
                 }
-                continue;
-            }
-            var field: ClipField;
-            if (use_carry && !resident_far) { field = carry; } else { field = terrain_field(ro + rd * t, resident_far); }
-            let level = field.level;
-            // Empty-cell proofs come from cache samples, so they hold only while the cache,
-            // not the height map, defines both blended levels.
-            if (!resident_far && level >= 3u && level < 7u && clip_analytic_weight(level + 1u) <= 0.0) {
-                let step = frame.clip_levels[level].w;
-                let point = ro + rd * t;
-                if (field.density < -f32(step) * 0.75 && clip_cell_empty(point, level) && clip_cell_empty(point, level + 1u)) {
-                    // Both levels are empty, so every weight in their overlap is safe.
-                    // Bound by both interpolation cells and the current unedited region
-                    // or macro cell: a cache skip must never jump over explicit edits.
-                    var next_vox = vox;
-                    var next_axis = axis;
-                    let cap_size = select(32, 256, root == PROCEDURAL_FLAG);
-                    var next_t = advance(ro, rd, inv, vox & vec3i(-cap_size), cap_size, &next_vox, &next_axis);
-                    for (var k = 0; k < 2; k++) {
-                        let s = step << u32(k);
-                        let cell = vec3i(floor(point / f32(s) - 0.5)) * s + vec3i(s / 2);
-                        var candidate_vox = vox;
-                        var candidate_axis = axis;
-                        let candidate_t = advance(ro, rd, inv, cell, s, &candidate_vox, &candidate_axis);
-                        if (candidate_t < next_t) { next_t = candidate_t; next_vox = candidate_vox; next_axis = candidate_axis; }
-                    }
-                    if (next_t > t) { seeking_air = false; t = next_t; vox = next_vox; axis = next_axis; continue; }
+                if (!stops(m, true)) { seeking_air = false; }
+                else if (!seeking_air) {
+                    hit.hit = true; hit.t = t; hit.mat = m; hit.cell = cmin + vec3i(size >> 1u);
+                    hit.axis = axis; hit.steps = steps;
+                    hit.lod = select(select(16, 1, footprint <= EXACT_DETAIL_LIMIT), 32, resident_far);
+                    return hit;
                 }
+                t = advance(ro, rd, inv, cmin, size, &vox, &axis);
             }
-            // Reconstruct a continuous isosurface. Bound each interval by its current
-            // region, so a step cannot skip an edited cave or an explicit building.
-            let interval = select(16, 4, resident_far);
-            let coarse = vox & vec3i(-interval);
-            let previous_axis = axis;
-            let next_t = min(advance(ro, rd, inv, coarse, interval, &vox, &axis), t_end);
-            let d0 = field.density;
-            let mid_t = (t + next_t) * 0.5;
-            let dm = terrain_field(ro + rd * mid_t, resident_far).density;
-            let end_field = terrain_field(ro + rd * next_t, resident_far);
-            let d1 = end_field.density;
-            if (seeking_air) {
-                // Exit surfaces face away from the camera. Continue from an air sample,
-                // so a later entrance is still visible, including across field regions.
-                if (d0 < 0.0) { seeking_air = false; }
-                else {
-                    if (dm < 0.0) {
-                        t = mid_t;
-                        vox = vec3i(floor(ro + rd * t));
-                    } else {
-                        t = next_t;
-                        if (t >= t_end) { break; }
-                    }
-                    continue;
-                }
-            }
-            if (d0 >= 0.0 || dm >= 0.0 || d1 >= 0.0) {
-                var lo = t;
-                var hi = select(next_t, mid_t, dm >= 0.0);
-                if (d0 >= 0.0) { hi = t; }
-                for (var refine = 0; refine < 8; refine++) {
-                    let middle = (lo + hi) * 0.5;
-                    if (terrain_field(ro + rd * middle, resident_far).density >= 0.0) { hi = middle; }
-                    else { lo = middle; }
-                }
-                hit.hit = true; hit.t = hi; hit.mat = u32(frame.terrain.w);
-                if (resident_far) { hit.mat = far_material(ro + rd * hi); }
-                hit.cell = clamp(vec3i(floor(ro + rd * hi)), cc * 32, cc * 32 + vec3i(31));
-                hit.axis = previous_axis; hit.lod = select(16, 32, resident_far); hit.steps = steps;
-                return hit;
-            }
-            if (next_t >= t_end) { break; }
-            t = next_t;
-            carry = end_field;
-            carried = !resident_far;
             continue;
         }
         if ((e & UNIFORM_FLAG) != 0u) {

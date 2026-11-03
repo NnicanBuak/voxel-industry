@@ -140,7 +140,7 @@ fn hit_shading_normal(hit: Hit, p: vec3f, n: vec3f, footprint: f32, natural: boo
             // (filtered to the pixel) is the same surface without the moiré; edits and
             // boulders depart from it and keep their voxel normal.
             let agree = (1.0 - smoothstep(1.0, 3.0, abs(analytic_density(p))))
-                * smoothstep(0.5, 1.5, footprint);
+                * smoothstep(0.15, EXACT_DETAIL_LIMIT, footprint);
             if (agree > 0.0) { sn = normalize(mix(sn, procedural_normal(p, footprint), agree)); }
         }
         if (natural && hit.lod < 16 && mass < NATURAL_MASS_FULL) {
@@ -187,7 +187,9 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     // `cell_fine` detail at the size of the cell that was hit.
     let footprint = hit.t * pixel_angle();
     let lod = f32(hit.lod);
-    let fine = 1.0 - smoothstep(0.35, 1.0, footprint);
+    // Natural ground hands over to the voxel-LOD far field at EXACT_DETAIL_LIMIT, which draws no
+    // per-voxel AO: its detail must be gone by then, or the handover shows as a seam.
+    let fine = select(1.0 - smoothstep(0.35, 1.0, footprint), 1.0 - smoothstep(0.1, EXACT_DETAIL_LIMIT, footprint), natural);
     let cell_fine = 1.0 - smoothstep(0.35, 1.0, footprint / lod);
 
     let ns = hit_shading_normal(hit, p, n, footprint, natural);
