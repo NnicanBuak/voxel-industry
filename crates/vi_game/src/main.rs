@@ -60,7 +60,7 @@ fn main() -> Result<()> {
 fn run() -> Result<()> {
     let args = Args::parse()?;
 
-    let assets = vi_core::assets::find_assets_dir()?;
+    let assets = vi_core::assets::find_assets_dir(env!("VI_ASSET_BUILD_ID"))?;
     // Saves and player preferences live in the per-user data directory, not beside the game.
     let user_data = vi_core::assets::user_data_dir()?;
     let graphics_path = user_data.join(graphics::USER_GRAPHICS_FILE);

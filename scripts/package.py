@@ -2,7 +2,8 @@
 """Build the host release and package it into dist/vX.Y.Z/<platform>/.
 
 The folder holds the executable, the default assets (also embedded in the executable, which
-restores missing ones at launch). Windows builds render through Vulkan only; DirectX 12 is not
+restores them on the first launch of a new build, then preserves edits until the next build).
+Windows builds render through Vulkan only; DirectX 12 is not
 supported, so no shader compiler DLLs ship. An archive of the folder is written next to it for
 transfer and CI artifacts.
 Build natively or with a configured cross-toolchain; macOS packaging requires macOS.

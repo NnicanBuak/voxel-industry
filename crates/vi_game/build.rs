@@ -7,6 +7,8 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    let build_id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    println!("cargo:rustc-env=VI_ASSET_BUILD_ID={build_id}");
     println!("cargo:rerun-if-env-changed=VI_IMPOSTOR_BAKER");
     println!("cargo:rerun-if-changed=../../assets/impostors.ron");
     let backend=std::env::var("VI_IMPOSTOR_BAKER").unwrap_or_else(|_| "auto".into());

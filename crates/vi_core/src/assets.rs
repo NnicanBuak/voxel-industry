@@ -42,15 +42,17 @@ fn user_data_path(exe: Option<&Path>) -> PathBuf {
 }
 
 /// Prepares assets beside the executable, or in the explicit `VI_ASSETS` directory.
-/// Missing defaults are extracted from the binary; existing files are never overwritten here.
+/// A new build restores embedded defaults; edits survive subsequent launches of that build.
+/// The `.build-id` marker lives in the selected assets folder, including a `VI_ASSETS` override.
+/// An unmarked folder is treated as the first launch of a new build.
 /// Loading an older materials list may subsequently append missing compression entries.
-pub fn find_assets_dir() -> Result<PathBuf> {
+pub fn find_assets_dir(build_id: &str) -> Result<PathBuf> {
     let exe = std::env::current_exe().context("locating executable for assets")?;
     let override_dir = std::env::var_os("VI_ASSETS").filter(|path| !path.is_empty());
-    prepare_assets_dir(&exe, override_dir.as_deref())
+    prepare_assets_dir_for_build(&exe, override_dir.as_deref(), build_id)
 }
 
-fn prepare_assets_dir(exe: &Path, override_dir: Option<&OsStr>) -> Result<PathBuf> {
+fn prepare_assets_dir_for_build(exe: &Path, override_dir: Option<&OsStr>, build_id: &str) -> Result<PathBuf> {
     let path = match override_dir {
         Some(path) => PathBuf::from(path),
         None => exe
@@ -60,8 +62,20 @@ fn prepare_assets_dir(exe: &Path, override_dir: Option<&OsStr>) -> Result<PathBu
     };
     std::fs::create_dir_all(&path)
         .with_context(|| format!("creating assets directory {}", path.display()))?;
+    let marker = path.join(".build-id");
+    let previous = match std::fs::read_to_string(&marker) {
+        Ok(value) => Some(value),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("reading assets build identifier"),
+    };
+    let reset = previous.as_deref() != Some(build_id);
     for (name, data) in DEFAULT_ASSETS {
         let destination = path.join(name);
+        if reset {
+            std::fs::write(&destination, data)
+                .with_context(|| format!("restoring build default {}", destination.display()))?;
+            continue;
+        }
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -79,6 +93,9 @@ fn prepare_assets_dir(exe: &Path, override_dir: Option<&OsStr>) -> Result<PathBu
             }
         }
     }
+    if reset {
+        std::fs::write(&marker, build_id).context("writing assets build identifier")?;
+    }
     Ok(path)
 }
 
@@ -92,6 +109,23 @@ pub fn load_ron<T: DeserializeOwned>(path: &Path) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepare_assets_dir(exe: &Path, override_dir: Option<&OsStr>) -> Result<PathBuf> {
+        prepare_assets_dir_for_build(exe, override_dir, "build-a")
+    }
+
+    #[test]
+    fn edits_survive_relaunch_but_new_build_restores_defaults() {
+        let directory = TestDir::new();
+        let assets = prepare_assets_dir(&directory.exe(), None).unwrap();
+        let materials = assets.join("materials.ron");
+        std::fs::write(&materials, "custom materials").unwrap();
+        prepare_assets_dir(&directory.exe(), None).unwrap();
+        assert_eq!(std::fs::read_to_string(&materials).unwrap(), "custom materials");
+        prepare_assets_dir_for_build(&directory.exe(), None, "build-b").unwrap();
+        assert_eq!(std::fs::read(&materials).unwrap(), DEFAULT_ASSETS[0].1);
+        assert_eq!(std::fs::read_to_string(assets.join(".build-id")).unwrap(), "build-b");
+    }
 
     struct TestDir(PathBuf);
 
