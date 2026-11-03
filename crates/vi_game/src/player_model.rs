@@ -57,13 +57,16 @@ impl PlayerModel {
     /// game `time` (seconds). Crouching squashes it vertically like the first-person hands.
     pub fn body_instance(&self, player: &Player, world: &World, time: f32, shadow_only: bool) -> ModelInstance {
         let (frame, up) = self.body_frame(player, world);
+        let (sin, cos) = player.jet_dash_pitch().sin_cos();
+        let forward = frame.forward * cos + up * sin;
+        let tilted_up = up * cos - frame.forward * sin;
         let scale = player.config.height / BODY_HEIGHT_M * VPM;
         // glTF faces +Z with +X on the character's left.
         let left = -frame.right;
         let transform = Mat4::from_cols(
             (left * scale).extend(0.0),
-            (up * scale * frame.squash).extend(0.0),
-            (frame.forward * scale).extend(0.0),
+            (tilted_up * scale * frame.squash).extend(0.0),
+            (forward * scale).extend(0.0),
             frame.origin.extend(1.0),
         );
         ModelInstance { asset: self.body.clone(), transform, animation: Some(0), time, looping: true, shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly }

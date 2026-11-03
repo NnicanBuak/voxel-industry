@@ -241,6 +241,11 @@ impl Player {
         self.jetting
     }
 
+    /// Downward pitch applied to the camera and body while jet-dashing, radians.
+    pub fn jet_dash_pitch(&self) -> f32 {
+        -self.jet_dash * JET_DASH_TILT
+    }
+
     fn vox(&self, metres: f32) -> f32 {
         metres * vi_core::units::VOXELS_PER_METRE
     }
@@ -278,7 +283,7 @@ impl Player {
 
     pub fn view_dir(&self, world: &World) -> Vec3 {
         let up = self.up(world);
-        let pitch = (self.pitch - self.jet_dash * JET_DASH_TILT).max(-1.55);
+        let pitch = (self.pitch + self.jet_dash_pitch()).max(-1.55);
         (self.heading * pitch.cos() + up * pitch.sin()).normalize()
     }
 
