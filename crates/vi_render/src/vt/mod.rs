@@ -8,6 +8,7 @@
 //! The voxel world, its LOD and ray tracing never touch this module.
 pub mod asset;
 pub mod baker;
+mod compression;
 mod feedback;
 mod page_table;
 mod physical_cache;
@@ -39,6 +40,8 @@ pub const SLOT_TEXELS: u32 = PAGE_TEXELS + 2 * PAGE_BORDER;
 pub(crate) const SLOT_BYTES: usize = (SLOT_TEXELS * SLOT_TEXELS * 4) as usize;
 /// Hardware mips of the atlases, used only to filter below the mip tail.
 pub const ATLAS_MIPS: u32 = 3;
+/// Hardware mips kept in BC7 atlases (the third would be 34², not a multiple of the block size).
+pub(crate) const COMPRESSED_MIPS: u32 = 2;
 /// Base color, metallic/roughness, normal, occlusion, emission.
 pub const LAYERS: usize = 5;
 pub(crate) const LAYER_SRGB: [bool; LAYERS] = [true, false, false, false, true];
@@ -201,11 +204,15 @@ pub(crate) struct VirtualTextureManager {
     frame: u64,
     next_id: u64,
     max_texture: u32,
+    /// Atlases hold BC7 instead of RGBA8 (device support, `VI_SVT_FORMAT` not `rgba8`).
+    compressed: bool,
     stats: SvtStats,
 }
 
 impl VirtualTextureManager {
     pub fn new(device: &wgpu::Device) -> Self {
+        let compressed = device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+            && std::env::var("VI_SVT_FORMAT").map_or(true, |v| !v.eq_ignore_ascii_case("rgba8"));
         let storage = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -260,7 +267,7 @@ impl VirtualTextureManager {
             ..Default::default()
         });
         // A tiny atlas until the first texture set registers.
-        let atlas = PhysicalAtlas::new(device, 2);
+        let atlas = PhysicalAtlas::new(device, 2, compressed);
         let slot_frames_buffer = Self::slot_frames_buffer(device, 4);
         let sample_group = Self::create_sample_group(device, &sample_layout, &table_buffer, &params, &atlas, &sampler, &slot_frames_buffer);
         let feedback = feedback_layout.as_ref().map(|layout| feedback::Feedback::new(device, layout, &table_buffer, &params, table_capacity, 0));
@@ -291,6 +298,7 @@ impl VirtualTextureManager {
             frame: 0,
             next_id: 1,
             max_texture: device.limits().max_texture_dimension_2d,
+            compressed,
             stats,
         }
     }
@@ -355,14 +363,20 @@ impl VirtualTextureManager {
         }
     }
 
+    /// Hardware mips of a decoded tail page in the atlas format.
+    fn tail_mips(compressed: bool, layer: usize, data: &[u8]) -> Vec<Vec<u8>> {
+        let mips = baker::page_mips(baker::LAYER_KINDS[layer], data.to_vec());
+        if compressed { compression::compress_mips(&mips) } else { mips.into() }
+    }
+
     fn budget_bytes(&self) -> u64 {
         self.settings.budget_mib as u64 * 1024 * 1024
     }
 
     /// Recreates the atlas for the current budget, dropping every page but the pinned tails.
     fn reset_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let side = side_for_budget(self.budget_bytes(), self.max_texture);
-        self.atlas = PhysicalAtlas::new(device, side);
+        let side = side_for_budget(self.budget_bytes(), self.max_texture, self.compressed);
+        self.atlas = PhysicalAtlas::new(device, side, self.compressed);
         self.cache = PhysicalCache::new(side * side);
         self.slot_frames = vec![0; (side * side) as usize];
         self.slot_frames_buffer = Self::slot_frames_buffer(device, side * side);
@@ -381,7 +395,7 @@ impl VirtualTextureManager {
             self.upload_tails(queue, r);
         }
         self.rebuild_groups(device);
-        log::info!("SVT atlas: {side}×{side} pages, {} MiB", atlas_bytes(side) >> 20);
+        log::info!("SVT atlas: {side}×{side} pages, {} MiB", atlas_bytes(side, self.compressed) >> 20);
     }
 
     /// Registers every stack of `set` once per pack; later assets loaded from the same pack share
@@ -413,7 +427,7 @@ impl VirtualTextureManager {
         let handle = Arc::new(VtRegistration { headers });
         self.registrations.push(RegistrationState { id, handle: Arc::downgrade(&handle), set: set.clone(), stacks });
         self.by_pack.insert(set.pack.id, Arc::downgrade(&handle));
-        let wanted = side_for_budget(self.budget_bytes(), self.max_texture);
+        let wanted = side_for_budget(self.budget_bytes(), self.max_texture, self.compressed);
         if self.atlas.side != wanted {
             // First registration: allocate the real atlas, which also uploads every tail.
             self.reset_atlas(device, queue);
@@ -425,6 +439,7 @@ impl VirtualTextureManager {
 
     /// Uploads and pins the mip tail of every tile of registration `r`.
     fn upload_tails(&mut self, queue: &wgpu::Queue, r: usize) {
+        let compressed = self.compressed;
         let reg = &mut self.registrations[r];
         for (s, stack) in reg.stacks.iter_mut().enumerate() {
             for (t, tile) in stack.tiles.iter_mut().enumerate() {
@@ -436,7 +451,7 @@ impl VirtualTextureManager {
                 };
                 for (layer, data) in reg.set.tails[s][t].iter().enumerate() {
                     if !data.is_empty() {
-                        self.atlas.upload(queue, slot, layer, &baker::page_mips(baker::LAYER_KINDS[layer], data.clone()));
+                        self.atlas.upload(queue, slot, layer, &Self::tail_mips(compressed, layer, data));
                     }
                 }
                 tile.resident[tile.layout.local(entry)] = slot.0 + 1;
@@ -474,7 +489,7 @@ impl VirtualTextureManager {
         self.stats.queued = self.queue.len() as u32;
         self.stats.in_flight = self.streamer.in_flight() as u32;
         self.stats.budget_bytes = self.budget_bytes();
-        self.stats.vram_bytes = atlas_bytes(self.atlas.side)
+        self.stats.vram_bytes = atlas_bytes(self.atlas.side, self.compressed)
             + self.table_capacity as u64 * 4
             + self.slot_frames.len() as u64 * 4
             + self.feedback.as_ref().map_or(0, |f| f.bytes());
@@ -584,7 +599,7 @@ impl VirtualTextureManager {
             let meta = &reg.set.meta.stacks[s].tiles[t].levels[level as usize];
             let first = ((y * meta.pages_x + x) as usize) * LAYERS;
             let records: [PageRecord; LAYERS] = meta.records[first..first + LAYERS].try_into().unwrap();
-            self.streamer.submit(Job { key, pack: reg.set.pack.clone(), records });
+            self.streamer.submit(Job { key, pack: reg.set.pack.clone(), records, compressed: self.compressed });
         }
     }
 

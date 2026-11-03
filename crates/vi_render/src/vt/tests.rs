@@ -257,8 +257,8 @@ fn streamer_loads_pages_off_thread() {
     let level = &set.meta.stacks[0].tiles[0].levels[0];
     for page in 0..4u32 {
         let records = level.records[page as usize * LAYERS..][..LAYERS].try_into().unwrap();
-        streamer.submit(streamer::Job { key: (1, page), pack: set.pack.clone(), records });
-        streamer.submit(streamer::Job { key: (1, page), pack: set.pack.clone(), records });
+        streamer.submit(streamer::Job { key: (1, page), pack: set.pack.clone(), records, compressed: false });
+        streamer.submit(streamer::Job { key: (1, page), pack: set.pack.clone(), records, compressed: false });
     }
     assert_eq!(streamer.in_flight(), 4, "duplicate requests are merged");
     let mut loaded = Vec::new();
@@ -549,14 +549,14 @@ fn svt_matches_regular_pbr_after_streaming() {
     }
     renderer.svt.debug_view = SvtDebugView::Off;
 
-    // 8 MiB holds 16 pages: the view needs more, so pages are evicted, nothing breaks and the
+    // 8 MiB holds 16 RGBA8 pages (64 as BC7): the view needs more, so pages are evicted, nothing breaks and the
     // image stays close (coarser mips at worst).
     renderer.svt.budget_mib = 8;
     settle(&mut renderer, &mut world);
     renderer.set_models(&gpu.device, &gpu.queue, &[scaled(&virtualized, 20.0)]).unwrap();
     let small = settle(&mut renderer, &mut world);
     let stats = renderer.svt_stats();
-    assert!(stats.capacity_pages <= 16 && stats.evictions_total > 0, "{stats:?}");
+    assert!(stats.capacity_pages <= 64 && stats.evictions_total > 0, "{stats:?}");
     assert!(stats.vram_bytes <= 9 * 1024 * 1024, "{stats:?}");
     assert!(stats.in_flight as u32 <= stats.capacity_pages, "loads are bounded by evictable slots: {stats:?}");
     assert!(diff(&small, &close_reference, 60) * 20 < close_pixels, "tiny cache broke the image");

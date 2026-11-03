@@ -2,7 +2,7 @@
 //! them and build the atlas mips; the render thread only receives finished pages.
 use super::asset::{read_record, PackFile, PageRecord};
 use super::baker::{page_mips, LAYER_KINDS};
-use super::{ATLAS_MIPS, LAYERS};
+use super::{compression, LAYERS};
 use anyhow::Result;
 use std::{
     collections::{HashMap, HashSet},
@@ -22,9 +22,12 @@ pub(crate) struct Job {
     pub key: PageKey,
     pub pack: Arc<PackFile>,
     pub records: [PageRecord; LAYERS],
+    /// Encode the mips as BC7 instead of keeping RGBA8.
+    pub compressed: bool,
 }
 
-pub(crate) type PageLayers = [Option<[Vec<u8>; ATLAS_MIPS as usize]>; LAYERS];
+/// Hardware mips of each layer, in the atlas format.
+pub(crate) type PageLayers = [Option<Vec<Vec<u8>>>; LAYERS];
 
 pub(crate) struct Loaded {
     pub key: PageKey,
@@ -114,7 +117,8 @@ fn load(files: &mut HashMap<PathBuf, File>, job: &Job) -> Result<PageLayers> {
     let mut layers: PageLayers = Default::default();
     for (layer, record) in job.records.iter().enumerate() {
         if record.len > 0 {
-            layers[layer] = Some(page_mips(LAYER_KINDS[layer], read_record(file, *record)?));
+            let mips = page_mips(LAYER_KINDS[layer], read_record(file, *record)?);
+            layers[layer] = Some(if job.compressed { compression::compress_mips(&mips) } else { mips.into() });
         }
     }
     Ok(layers)
