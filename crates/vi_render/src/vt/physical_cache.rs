@@ -2,7 +2,7 @@
 //!
 //! Every layer of a stack lives at the same slot of its own atlas, so one page table entry serves
 //! all PBR maps. Atlases carry `ATLAS_MIPS` hardware mips used only below the mip tail.
-use super::{PhysicalPageId, ATLAS_MIPS, LAYERS, LAYER_SRGB, SLOT_TEXELS};
+use super::{PhysicalPageId, ATLAS_MIPS, COMPRESSED_MIPS, LAYERS, LAYER_SRGB, SLOT_TEXELS};
 use std::collections::BTreeSet;
 
 /// Who occupies a slot: a registration and the absolute page table entry of its page.
@@ -100,46 +100,57 @@ impl PhysicalCache {
 }
 
 /// Atlas side in slots for a VRAM budget, clamped to the device texture size.
-pub(crate) fn side_for_budget(budget_bytes: u64, max_texture: u32) -> u32 {
-    let side = ((budget_bytes / atlas_bytes(1)) as f64).sqrt() as u32;
+pub(crate) fn side_for_budget(budget_bytes: u64, max_texture: u32, compressed: bool) -> u32 {
+    let side = ((budget_bytes / atlas_bytes(1, compressed)) as f64).sqrt() as u32;
     side.clamp(2, (max_texture / SLOT_TEXELS).max(2))
 }
 
+pub(crate) fn mip_count(compressed: bool) -> u32 {
+    if compressed { COMPRESSED_MIPS } else { ATLAS_MIPS }
+}
+
 /// Bytes of all layer atlases with mips for a `side × side` slot grid.
-pub(crate) fn atlas_bytes(side: u32) -> u64 {
+pub(crate) fn atlas_bytes(side: u32, compressed: bool) -> u64 {
     let texels = (side * SLOT_TEXELS) as u64;
-    (0..ATLAS_MIPS).map(|m| (texels >> m).pow(2) * 4).sum::<u64>() * LAYERS as u64
+    // BC7 stores one byte per texel.
+    (0..mip_count(compressed)).map(|m| (texels >> m).pow(2) * if compressed { 1 } else { 4 }).sum::<u64>() * LAYERS as u64
 }
 
 /// GPU atlases, one per PBR layer; base color and emission are sRGB so filtering is linear-light.
 pub(crate) struct PhysicalAtlas {
     pub side: u32,
+    compressed: bool,
     textures: Vec<wgpu::Texture>,
     pub views: Vec<wgpu::TextureView>,
 }
 
 impl PhysicalAtlas {
-    pub fn new(device: &wgpu::Device, side: u32) -> Self {
+    pub fn new(device: &wgpu::Device, side: u32, compressed: bool) -> Self {
         let textures: Vec<_> = (0..LAYERS)
             .map(|layer| {
                 device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("SVT physical atlas"),
                     size: wgpu::Extent3d { width: side * SLOT_TEXELS, height: side * SLOT_TEXELS, depth_or_array_layers: 1 },
-                    mip_level_count: ATLAS_MIPS,
+                    mip_level_count: mip_count(compressed),
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: if LAYER_SRGB[layer] { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
+                    format: match (compressed, LAYER_SRGB[layer]) {
+                        (true, true) => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+                        (true, false) => wgpu::TextureFormat::Bc7RgbaUnorm,
+                        (false, true) => wgpu::TextureFormat::Rgba8UnormSrgb,
+                        (false, false) => wgpu::TextureFormat::Rgba8Unorm,
+                    },
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 })
             })
             .collect();
         let views = textures.iter().map(|t| t.create_view(&Default::default())).collect();
-        Self { side, textures, views }
+        Self { side, compressed, textures, views }
     }
 
     /// Writes one layer of a page with its hardware mips into `slot`.
-    pub fn upload(&self, queue: &wgpu::Queue, slot: PhysicalPageId, layer: usize, mips: &[Vec<u8>; ATLAS_MIPS as usize]) {
+    pub fn upload(&self, queue: &wgpu::Queue, slot: PhysicalPageId, layer: usize, mips: &[Vec<u8>]) {
         let (sx, sy) = (slot.0 % self.side * SLOT_TEXELS, slot.0 / self.side * SLOT_TEXELS);
         for (mip, data) in mips.iter().enumerate() {
             let size = SLOT_TEXELS >> mip;
@@ -151,7 +162,11 @@ impl PhysicalAtlas {
                     aspect: wgpu::TextureAspect::All,
                 },
                 data,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 4), rows_per_image: Some(size) },
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(if self.compressed { size / 4 * 16 } else { size * 4 }),
+                    rows_per_image: Some(if self.compressed { size / 4 } else { size }),
+                },
                 wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
             );
             crate::renderer::note_upload(data.len());
