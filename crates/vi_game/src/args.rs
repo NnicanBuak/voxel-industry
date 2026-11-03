@@ -123,13 +123,17 @@ pub struct Args {
     /// `--object-shadows off|hard|pixelated`.
     pub object_shadows: Option<crate::graphics::ObjectShadows>,
     pub fog_density: Option<f32>,
+    /// Streaming virtual textures for models with baked packs; `None` follows `VI_SVT`.
+    pub svt: Option<bool>,
+    pub svt_budget_mib: Option<u32>,
+    pub svt_debug: vi_render::SvtDebugView,
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|cave|mass-destruction] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--svo|--no-svo] [--reflections|--no-reflections] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|cave|mass-destruction] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--svo|--no-svo] [--reflections|--no-reflections] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
 
 #[cfg(not(any(debug_assertions, test)))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--svo|--no-svo] [--reflections|--no-reflections] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--svo|--no-svo] [--reflections|--no-reflections] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -153,6 +157,15 @@ impl Args {
         { self.scenario.is_some() }
         #[cfg(not(any(debug_assertions, test)))]
         { false }
+    }
+
+    /// Renderer SVT settings from `--svt-budget` and `--svt-debug`.
+    pub fn svt_settings(&self) -> vi_render::SvtSettings {
+        let mut settings = vi_render::SvtSettings { debug_view: self.svt_debug, ..Default::default() };
+        if let Some(mib) = self.svt_budget_mib {
+            settings.budget_mib = mib;
+        }
+        settings
     }
 
     pub fn parse() -> Result<Self> {
@@ -222,6 +235,9 @@ impl Args {
             shadows: None,
             dust: None,
             model_shadows: None,
+            svt: None,
+            svt_budget_mib: None,
+            svt_debug: vi_render::SvtDebugView::Off,
             object_shadows: None,
             quality: None,
             fog_density: None,
@@ -365,6 +381,22 @@ impl Args {
                         "pixelated" => ObjectShadows::Pixelated,
                         other => bail!("unknown --object-shadows '{other}' (off, hard, pixelated)"),
                     });
+                }
+                "--svt" => args.svt = Some(match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => bail!("unknown --svt '{other}' (on, off)"),
+                }),
+                "--svt-budget" => {
+                    let mib: u32 = value()?.parse()?;
+                    if !(8..=4096).contains(&mib) { bail!("--svt-budget must be 8..4096 MiB"); }
+                    args.svt_budget_mib = Some(mib);
+                }
+                "--svt-debug" => {
+                    let name = value()?;
+                    args.svt_debug = vi_render::SvtDebugView::ALL.into_iter()
+                        .find(|view| view.label().replace([' ', '/'], "") == name.replace(['-', '_', '/'], ""))
+                        .with_context(|| format!("unknown --svt-debug '{name}' (off, virtual-pages, physical-pages, resident-missing, mip-level, streaming-activity, page-faults)"))?;
                 }
                 "--model-shadows" => args.model_shadows = Some(true),
                 "--no-model-shadows" => args.model_shadows = Some(false),

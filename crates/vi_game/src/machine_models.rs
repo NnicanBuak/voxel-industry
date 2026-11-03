@@ -25,12 +25,16 @@ struct ModelPart {
 impl ModelPart {
     fn load_baked(bytes: &[u8], name: &str) -> Result<Self> {
         let mut asset=ModelAsset::from_slice(bytes)?;
+        crate::svt::attach(&mut asset, name);
         asset.attach_impostor(baked_impostor(name).ok_or_else(||anyhow::anyhow!("missing compiled impostor {name}"))?)?;
         Ok(Self {asset:Arc::new(asset),animation:None})
     }
 
-    fn load(bytes: &[u8], roots: &[&str], animation: Option<&str>) -> Result<Self> {
+    /// `name` selects the virtual texture pack; parts of one file share its registration.
+    fn load(bytes: &[u8], name: &str, roots: &[&str], animation: Option<&str>) -> Result<Self> {
         let mut asset = ModelAsset::from_slice(bytes)?;
+        // Before `select_roots`: the pack is bound to the whole file's content hash.
+        crate::svt::attach(&mut asset, name);
         let animation = match animation {
             Some(name) => Some(asset.combine_animations(name)?),
             None => None,
@@ -80,11 +84,11 @@ pub struct MachineModels {
 impl MachineModels {
     pub fn new() -> Result<Self> {
         let drill = MachineModel {
-            body: ModelPart::load(DRILL, &["Drill_Top", "Drill_Own", "Drill_Middle", "Куб.003", "Куб.004", "Куб.005"], Some("drill_loop"))?,
+            body: ModelPart::load(DRILL, "drill", &["Drill_Top", "Drill_Own", "Drill_Middle", "Куб.003", "Куб.004", "Куб.005"], Some("drill_loop"))?,
             offset: Vec3::new(0.359_363, -0.000_8, 0.333_954),
             drill: Some(DrillAttachments {
-                segment: ModelPart::load(DRILL, &["Drill_Segment"], Some("drill_loop"))?,
-                tip: ModelPart::load(DRILL, &["Drill_Down"], Some("drill_loop"))?,
+                segment: ModelPart::load(DRILL, "drill", &["Drill_Segment"], Some("drill_loop"))?,
+                tip: ModelPart::load(DRILL, "drill", &["Drill_Down"], Some("drill_loop"))?,
             }),
         };
         let compressor = MachineModel {

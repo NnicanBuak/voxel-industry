@@ -18,13 +18,21 @@ pub(crate) struct Vertex {
     pub color: [f32; 4],
     pub tangent: [f32; 4],
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Primitive {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub material: usize,
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
+    /// Index into `ModelAsset::udim_sources` when this primitive is one UDIM tile of a split.
+    pub udim_source: Option<usize>,
+}
+/// Unsplit primitive with its original UVs, kept so virtualized materials can draw it whole.
+pub(crate) struct UdimSource {
+    pub primitive: Primitive,
+    /// `(UDIM number, material)` of every tile the primitive touches.
+    pub tiles: Vec<(u32, usize)>,
 }
 pub(crate) struct Node {
     pub children: Vec<usize>,
@@ -79,7 +87,8 @@ fn udim_material(names: &HashMap<&str, usize>, base: &str, tile: u32) -> Option<
 /// shifted into 0..1. A triangle belongs to the tile of its UV centroid, so edges on a tile border stay
 /// put. `tile_material` maps a tile number (1001 = first) to a material index; tile 1001 keeps the
 /// primitive's own material. Primitives confined to tile 1001 are returned untouched.
-fn split_udim(p: Primitive, uv_set: usize, tile_material: impl Fn(u32) -> usize) -> Vec<Primitive> {
+/// Returns each part with its UDIM number.
+fn split_udim(p: &Primitive, uv_set: usize, tile_material: impl Fn(u32) -> usize) -> Vec<(u32, Primitive)> {
     let uv = |v: &Vertex| if uv_set == 0 { v.uv0 } else { v.uv1 };
     let cells: Vec<[u32; 2]> = p
         .indices
@@ -93,7 +102,7 @@ fn split_udim(p: Primitive, uv_set: usize, tile_material: impl Fn(u32) -> usize)
         })
         .collect();
     if cells.iter().all(|&c| c == [0, 0]) {
-        return vec![p];
+        return vec![(UDIM_FIRST_TILE, p.clone())];
     }
     #[derive(Default)]
     struct Group {
@@ -127,7 +136,7 @@ fn split_udim(p: Primitive, uv_set: usize, tile_material: impl Fn(u32) -> usize)
             group.out.indices.push(index);
         }
     }
-    groups.into_values().map(|g| g.out).collect()
+    groups.into_iter().map(|(offset, g)| (UDIM_FIRST_TILE + offset, g.out)).collect()
 }
 
 /// CPU asset shared by independently animated instances. Supports glTF JSON and binary GLB.
@@ -141,11 +150,18 @@ pub struct ModelAsset {
     pub(crate) document: gltf::Document,
     pub(crate) images: Vec<gltf::image::Data>,
     pub animations: Vec<AnimationClip>,
+    pub(crate) udim_sources: Vec<UdimSource>,
+    pub(crate) vt: Option<Arc<crate::vt::VirtualTextureSet>>,
+    /// Hash of the asset as loaded; frozen before virtual textures rewrite meshes and images.
+    source_hash: Option<[u8; 32]>,
 }
 
 impl ModelAsset {
     pub fn content_hash(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
+        if let Some(hash) = self.source_hash {
+            return hash;
+        }
         let mut h = Sha256::new();
         h.update(format!("{:?}", self.document.as_json()).as_bytes());
         for root in &self.roots { h.update((*root as u64).to_le_bytes()); }
@@ -163,6 +179,63 @@ impl ModelAsset {
         ensure!(min.abs_diff_eq(data.bounds_min,1e-4) && max.abs_diff_eq(data.bounds_max,1e-4), "impostor bounds do not match model");
         ensure!(self.content_hash() == data.source_hash, "impostor source does not match model");
         self.impostor = Some(Arc::new(data));
+        Ok(())
+    }
+
+    /// Virtual textures attached by [`Self::attach_virtual_textures`].
+    pub fn virtual_textures(&self) -> Option<&Arc<crate::vt::VirtualTextureSet>> { self.vt.as_ref() }
+
+    /// Switches the materials baked into `set` to streamed virtual textures. UDIM primitives of
+    /// those materials are drawn whole again with their original UVs (one draw instead of one per
+    /// tile), and source images used only by them are freed from CPU memory. Loading the asset
+    /// without this call keeps regular textures, which is how SVT is turned off.
+    pub fn attach_virtual_textures(&mut self, set: Arc<crate::vt::VirtualTextureSet>) -> Result<()> {
+        ensure!(self.vt.is_none(), "virtual textures already attached");
+        let hash = self.content_hash();
+        ensure!(set.meta.source_hash == hash, "virtual texture pack was baked from a different model; re-bake");
+        let material_count = self.document.materials().len();
+        ensure!(set.meta.stacks.iter().all(|s| (s.material as usize) < material_count),
+            "virtual texture stack names a missing material");
+        self.source_hash = Some(hash);
+        let virtual_material = |m: usize| set.stack_for_material(m).is_some();
+        let mut restored = vec![false; self.udim_sources.len()];
+        for mesh in &mut self.meshes {
+            let mut out = Vec::with_capacity(mesh.len());
+            for p in mesh.drain(..) {
+                match p.udim_source {
+                    Some(s) if virtual_material(self.udim_sources[s].primitive.material) => {
+                        if !std::mem::replace(&mut restored[s], true) {
+                            out.push(self.udim_sources[s].primitive.clone());
+                        }
+                    }
+                    _ => out.push(p),
+                }
+            }
+            *mesh = out;
+        }
+        // Images still sampled by a material drawn without SVT stay; the rest are freed.
+        let used: std::collections::HashSet<usize> = self.meshes.iter().flatten().map(|p| p.material).collect();
+        let mut keep = vec![false; self.images.len()];
+        for m in self.document.materials() {
+            let Some(index) = m.index() else { continue };
+            if !used.contains(&index) || virtual_material(index) {
+                continue;
+            }
+            let pbr = m.pbr_metallic_roughness();
+            for texture in [pbr.base_color_texture().map(|t| t.texture()), pbr.metallic_roughness_texture().map(|t| t.texture()),
+                m.normal_texture().map(|t| t.texture()), m.occlusion_texture().map(|t| t.texture()), m.emissive_texture().map(|t| t.texture())]
+                .into_iter()
+                .flatten()
+            {
+                keep[texture.source().index()] = true;
+            }
+        }
+        for (image, keep) in self.images.iter_mut().zip(keep) {
+            if !keep {
+                image.pixels = Vec::new();
+            }
+        }
+        self.vt = Some(set);
         Ok(())
     }
 
@@ -191,10 +264,11 @@ impl ModelAsset {
         Ok(Self {
             impostor: None,
             meshes: vec![vec![Primitive { vertices, indices: (0..positions.len() as u32).collect(),
-                material: 0, joints: Vec::new(), weights: Vec::new() }]],
+                material: 0, joints: Vec::new(), weights: Vec::new(), udim_source: None }]],
             nodes: vec![Node { children: Vec::new(), mesh: Some(0), skin: None, matrix: Mat4::IDENTITY,
                 translation: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE }],
             roots: vec![0], skins: Vec::new(), document, images: Vec::new(), animations: Vec::new(),
+            udim_sources: Vec::new(), vt: None, source_hash: None,
         })
     }
 
@@ -259,6 +333,7 @@ impl ModelAsset {
             .filter_map(|m| Some((m.name()?, m.index()?)))
             .collect();
         let mut meshes = Vec::new();
+        let mut udim_sources = Vec::new();
         for mesh in document.meshes() {
             let mut primitives = Vec::new();
             for p in mesh.primitives() {
@@ -368,9 +443,10 @@ impl ModelAsset {
                     joints,
                     weights,
                     material: base_material,
+                    udim_source: None,
                 };
                 let base_name = material.name();
-                primitives.extend(split_udim(primitive, uv_set, |tile| {
+                let parts = split_udim(&primitive, uv_set, |tile| {
                     base_name
                         .and_then(|name| udim_material(&material_names, name, tile))
                         .unwrap_or_else(|| {
@@ -379,7 +455,17 @@ impl ModelAsset {
                             );
                             base_material
                         })
-                }));
+                });
+                if parts.len() == 1 && parts[0].0 == UDIM_FIRST_TILE {
+                    primitives.extend(parts.into_iter().map(|(_, p)| p));
+                } else {
+                    // Regular rendering draws one part per tile material; virtual textures restore
+                    // the source and its UVs (see `attach_virtual_textures`).
+                    let source = udim_sources.len();
+                    let tiles = parts.iter().map(|(tile, p)| (*tile, p.material)).collect();
+                    primitives.extend(parts.into_iter().map(|(_, p)| Primitive { udim_source: Some(source), ..p }));
+                    udim_sources.push(UdimSource { primitive, tiles });
+                }
             }
             meshes.push(primitives);
         }
@@ -532,6 +618,9 @@ impl ModelAsset {
             document,
             images,
             animations,
+            udim_sources,
+            vt: None,
+            source_hash: None,
         })
     }
 
@@ -902,8 +991,10 @@ mod tests {
         ];
         let weights = vec![[1.0, 0.0, 0.0, 0.0]; 9];
         let joints = (0..9).map(|i| [i as u16, 0, 0, 0]).collect();
-        let p = Primitive { vertices, indices: (0..9).collect(), material: 3, joints, weights };
-        let parts = split_udim(p, 0, |tile| tile as usize);
+        let p = Primitive { vertices, indices: (0..9).collect(), material: 3, joints, weights, udim_source: None };
+        let parts = split_udim(&p, 0, |tile| tile as usize);
+        assert_eq!(parts.iter().map(|(tile, _)| *tile).collect::<Vec<_>>(), [1001, 1002, 1011]);
+        let parts: Vec<_> = parts.into_iter().map(|(_, p)| p).collect();
         let materials: Vec<_> = parts.iter().map(|p| p.material).collect();
         assert_eq!(materials, [3, 1002, 1011]);
         for part in &parts {
@@ -920,10 +1011,11 @@ mod tests {
     fn single_tile_primitive_is_left_alone() {
         let p = Primitive { vertices: vec![vertex(0.0, 0.0), vertex(1.0, 0.0), vertex(0.0, 1.0)],
             indices: vec![0, 1, 2], material: 7, ..Primitive::default() };
-        let parts = split_udim(p, 0, |_| unreachable!());
+        let parts = split_udim(&p, 0, |_| unreachable!());
         assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].material, 7);
-        assert_eq!(parts[0].vertices[1].uv0, [1.0, 0.0]);
+        assert_eq!(parts[0].0, 1001);
+        assert_eq!(parts[0].1.material, 7);
+        assert_eq!(parts[0].1.vertices[1].uv0, [1.0, 0.0]);
     }
 
     #[test]

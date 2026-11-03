@@ -47,7 +47,8 @@ impl Frame {
 
 impl PlayerModel {
     pub fn new(_materials: &MaterialRegistry) -> Result<Self> {
-        let body = ModelAsset::from_slice(BODY_GLB)?;
+        let mut body = ModelAsset::from_slice(BODY_GLB)?;
+        crate::svt::attach(&mut body, "human");
         anyhow::ensure!(!body.animations.is_empty(), "player body model has no idle clip");
         Ok(Self { body: Arc::new(body) })
     }

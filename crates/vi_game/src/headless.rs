@@ -58,7 +58,9 @@ pub fn bench_preset(name: &str) -> Result<BenchPreset> {
 /// Places `count` copies of one glTF model in a grid in front of the player.
 pub fn add_model_grid(game: &mut Game, count: u32) -> Result<()> {
     let path = Path::new("assets/models/drill.glb");
-    let asset = std::sync::Arc::new(vi_render::ModelAsset::load(path).with_context(|| format!("loading {}", path.display()))?);
+    let mut asset = vi_render::ModelAsset::load(path).with_context(|| format!("loading {}", path.display()))?;
+    crate::svt::attach_file(&mut asset, path);
+    let asset = std::sync::Arc::new(asset);
     let frame = game.spawn.frame;
     let vpm = vi_core::units::VOXELS_PER_METRE;
     let columns = (count as f32).sqrt().ceil().max(1.0) as u32;
@@ -266,6 +268,7 @@ pub fn benchmark_render(
     let gpu = open_gpu(game)?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
+    renderer.svt = crate::svt::settings();
     configure_bench_renderer(game, &mut renderer, opts, size);
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.set_focus(camera_for(game, view).position);
@@ -417,6 +420,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let gpu = open_gpu(game)?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
+    renderer.svt = crate::svt::settings();
     configure_bench_renderer(game, &mut renderer, opts, size);
     renderer.wait_for_active_pipelines(&gpu.device);
     wait_for_rt(&gpu, &mut renderer, game)?;
@@ -642,6 +646,7 @@ pub fn capture(
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let started = Instant::now();
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
+    renderer.svt = crate::svt::settings();
     game.graphics.scale_in_use = game.graphics.effective_scale(size.1);
     renderer.render_scale = game.graphics.scale_in_use;
     renderer.progressive = game.graphics.progressive;

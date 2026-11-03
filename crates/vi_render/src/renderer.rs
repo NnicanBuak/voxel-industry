@@ -533,6 +533,8 @@ pub struct PassTimes {
     pub model_shadows: f32,
     /// Smoke/dust pass (profiling only).
     pub smoke: f32,
+    /// Reduced-resolution SVT feedback pass over virtualized glTF materials (profiling only).
+    pub svt_feedback: f32,
     /// Flying voxel cubes (profiling splits them from the legacy boxes).
     pub particles: f32,
     /// Legacy box objects (profiling splits them from the voxel particles).
@@ -542,7 +544,7 @@ pub struct PassTimes {
 impl PassTimes {
     /// Everything the GPU spent on the frame, without the diagnostic split passes.
     pub fn total(&self) -> f32 {
-        self.world + self.cache + self.rt_trace + self.rt_shadow + self.models + self.model_shadows
+        self.world + self.cache + self.rt_trace + self.rt_shadow + self.models + self.model_shadows + self.svt_feedback
             + self.particles + self.smoke + self.boxes + self.clipmaps + self.gi + self.vortex + self.composite
     }
 
@@ -562,6 +564,7 @@ impl PassTimes {
             models: ms(SLOT_MODELS),
             model_shadows: ms(SLOT_MODEL_SHADOWS),
             smoke: ms(SLOT_SMOKE),
+            svt_feedback: ms(SLOT_SVT_FEEDBACK),
             particles: ms(SLOT_PARTICLES),
             boxes: ms(SLOT_BOXES),
         }
@@ -599,6 +602,8 @@ pub struct RenderFrameStats {
     pub legacy_boxes: u32,
     /// Bytes written with `queue.write_*` since the previous frame.
     pub upload_bytes: u64,
+    /// Streaming virtual texture counters of glTF materials.
+    pub svt: crate::SvtStats,
 }
 
 static UPLOAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -657,7 +662,8 @@ const SLOT_MODEL_SHADOWS: usize = 16;
 const SLOT_SURFACE: usize = 17;
 const SLOT_RT_TRACE: usize = 18;
 const SLOT_RT_SHADOW: usize = 19;
-const TIMESTAMPS: u32 = 40;
+const SLOT_SVT_FEEDBACK: usize = 20;
+const TIMESTAMPS: u32 = 42;
 const TIMED_PASSES: u32 = TIMESTAMPS / 2;
 const TIMER_PAIR_BYTES: u64 = 2 * wgpu::QUERY_SIZE as u64;
 
@@ -970,6 +976,8 @@ pub struct VoxelRenderer {
     pub object_draw_radius: f32,
     pub impostor_lod: crate::ImpostorLodSettings,
     pub model_pbr: crate::ModelPbrSettings,
+    /// Streaming virtual texture budget, feedback and debug view for glTF materials.
+    pub svt: crate::SvtSettings,
     objects_dirty: bool,
     object_view: Option<[f32; 20]>,
     feedback_frame: u32,
@@ -1572,6 +1580,7 @@ impl VoxelRenderer {
             vortex_settings: Default::default(),
             impostor_lod: Default::default(),
             model_pbr: Default::default(),
+            svt: Default::default(),
             object_draw_radius: 64.0 * vi_core::units::VOXELS_PER_METRE,
             objects_dirty: true,
             object_view: None,
@@ -2659,6 +2668,7 @@ impl VoxelRenderer {
         let view_proj = proj * view_matrix;
         if let Some(models) = &mut self.models {
             models.set_settings(queue,self.model_pbr);
+            models.set_svt_settings(device, queue, self.svt);
             if let Err(error)=models.prepare_lod(device,queue,&camera,internal,self.impostor_lod,self.object_draw_radius,self.wireframe) {
                 log::error!("preparing model LOD: {error:#}");
             }
@@ -3162,6 +3172,15 @@ impl VoxelRenderer {
                 }
             }
         }
+        if !self.ray_cost && !self.wireframe {
+            if let Some(models) = &mut self.models {
+                if models.prepare_vt_feedback(device, internal, camera.position, self.object_draw_radius) {
+                    let writes = diag.and_then(|t| t.writes(SLOT_SVT_FEEDBACK as u32));
+                    draws += models.encode_vt_feedback(encoder, &self.bind_group, &self.viewmodel_group,
+                        camera.position, self.object_draw_radius, writes);
+                }
+            }
+        }
         if !self.ray_cost {
             if let Some(models) = &self.models {
                 let mut pass = scene_pass(encoder, targets, diag, "glTF PBR models", false, SLOT_MODELS as u32);
@@ -3294,6 +3313,7 @@ impl VoxelRenderer {
             smoke_puffs: if self.dust { self.dust_puffs.len() as u32 } else { 0 },
             legacy_boxes: self.instance_count,
             upload_bytes: UPLOAD_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed),
+            svt: self.models.as_ref().map(|m| m.svt_stats()).unwrap_or_default(),
         };
         if let Some(t) = timer {
             t.resolve_written(encoder, diag.is_some() && !self.blocking_timer_readback, diag.is_some() && self.blocking_timer_readback);
@@ -3455,6 +3475,11 @@ impl VoxelRenderer {
 
     pub fn profiling(&self) -> bool {
         self.profiling
+    }
+
+    /// Streaming virtual texture counters of the last frame; default before any model is set.
+    pub fn svt_stats(&self) -> crate::SvtStats {
+        self.models.as_ref().map(|m| m.svt_stats()).unwrap_or_default()
     }
 
     /// Newest non-blocking GPU timings. `supported` is false without timestamp queries.
