@@ -58,6 +58,7 @@ fn gltf_pbr_gpu_regression() {
         tick_alpha: 0.0,
     };
     let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World| {
+        renderer.set_focus(camera.position);
         for _ in 0..4 {
             renderer.sync(&gpu.device, &gpu.queue, world);
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -75,6 +76,8 @@ fn gltf_pbr_gpu_regression() {
         }
         crate::read_texture_rgba8(&gpu, &texture).unwrap()
     };
+    // Settle terrain feedback before comparing exact model-only changes.
+    for _ in 0..16 { draw(&mut renderer, &mut world); }
     let baseline = draw(&mut renderer, &mut world);
     let asset = Arc::new(
         ModelAsset::from_slice(include_bytes!("../../../assets/models/animated_cube.glb")).unwrap(),
@@ -87,7 +90,7 @@ fn gltf_pbr_gpu_regression() {
         animation: Some(0),
         time: 0.0,
         looping: false,
-        shadow_only: false,
+        shadow_only: false, lod: crate::ModelLodPolicy::MeshOnly,
     };
     renderer
         .set_models(&gpu.device, &gpu.queue, &[instance.clone()])
@@ -117,7 +120,7 @@ fn gltf_pbr_gpu_regression() {
     );
     let draw_radius = renderer.object_draw_radius;
     renderer.object_draw_radius = 0.0;
-    assert_eq!(draw(&mut renderer, &mut world), baseline, "distant glTF must be culled");
+    assert!(draw(&mut renderer, &mut world) == baseline, "distant glTF must be culled");
     renderer.object_draw_radius = draw_radius;
     assert_eq!(draw(&mut renderer, &mut world), start, "changing radius must restore PBR");
 

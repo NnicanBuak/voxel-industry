@@ -51,7 +51,12 @@ impl Preset {
             Self::High => (1080, ShadowMode::Hard, false, 128, true, true),
             Self::Ultra => (0, ShadowMode::Hard, true, 256, true, true),
         };
-        QualityOptions { render_height, render_scale: 1.0, shadows, gi, object_draw_radius_m, dust, reflections }
+        let impostor_quality = match self {
+            Self::Low => vi_render::ImpostorQuality::Low,
+            Self::Medium => vi_render::ImpostorQuality::Medium,
+            _ => vi_render::ImpostorQuality::High,
+        };
+        QualityOptions { impostor_quality, render_height, render_scale: 1.0, shadows, gi, object_draw_radius_m, dust, reflections }
     }
 
     /// Preset used before any measurement, from the kind of adapter alone.
@@ -76,6 +81,7 @@ pub enum Quality {
 /// The settings a preset sets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QualityOptions {
+    pub impostor_quality: vi_render::ImpostorQuality,
     /// Internal render height in pixels; zero renders at the window size.
     pub render_height: u32,
     /// Fraction of the window used when `render_height` is zero (command line, old save files).
@@ -91,6 +97,7 @@ pub struct QualityOptions {
 impl QualityOptions {
     pub fn of(settings: &GraphicsSettings) -> Self {
         Self {
+            impostor_quality: settings.impostor_lod.quality,
             render_height: settings.render_height,
             render_scale: settings.render_scale,
             shadows: settings.shadows,
@@ -102,6 +109,7 @@ impl QualityOptions {
     }
 
     pub fn apply(self, settings: &mut GraphicsSettings) {
+        settings.impostor_lod.quality = self.impostor_quality;
         settings.render_height = self.render_height;
         settings.render_scale = self.render_scale;
         settings.shadows = self.shadows;

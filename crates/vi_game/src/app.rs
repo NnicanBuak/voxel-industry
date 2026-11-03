@@ -400,6 +400,7 @@ impl Gfx {
             renderer.model_shadows = game.graphics.object_shadows.triangle_map();
             renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
             renderer.reflections = game.graphics.reflections;
+            renderer.impostor_lod = game.graphics.impostor_lod.validated();
             renderer.fog_density = game.graphics.fog_density;
             renderer.fog_color = game.graphics.fog_color;
             renderer.prepare_active_pipelines(&gpu.device);
@@ -799,6 +800,7 @@ impl App {
                 renderer.model_shadows = graphics.object_shadows.triangle_map();
                 renderer.voxel_object_shadows = graphics.object_shadows.voxel_hulls();
                 renderer.reflections = graphics.reflections;
+                renderer.impostor_lod = graphics.impostor_lod.validated();
                 renderer.fog_density = graphics.fog_density;
                 renderer.fog_color = graphics.fog_color;
                 #[cfg(any(debug_assertions, test))]
@@ -1050,6 +1052,7 @@ impl App {
             renderer.model_shadows = self.game.graphics.object_shadows.triangle_map();
             renderer.voxel_object_shadows = self.game.graphics.object_shadows.voxel_hulls();
             renderer.reflections = self.game.graphics.reflections;
+            renderer.impostor_lod = self.game.graphics.impostor_lod.validated();
             renderer.fog_density = self.game.graphics.fog_density;
             renderer.fog_color = self.game.graphics.fog_color;
             #[cfg(any(debug_assertions, test))]

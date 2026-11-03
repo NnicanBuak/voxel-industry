@@ -14,7 +14,7 @@ pub(crate) struct ModelDrawStats {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct MaterialUniform {
+pub(crate) struct MaterialUniform {
     base: [f32; 4],
     emission: [f32; 4], // xyz emission, w unlit
     factors: [f32; 4],  // metallic, roughness, normal scale, AO strength
@@ -22,13 +22,14 @@ struct MaterialUniform {
     flags: [f32; 4],    // emissive UV, alpha mode, cutoff, double sided
     controls: [f32; 4],
     lighting: [f32; 4],
-    switches: [u32; 4],
+    pub(crate) switches: [u32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct DrawUniform {
     model: [[f32; 4]; 4],
     normal: [[f32; 4]; 4],
+    lod: [f32;4],
 }
 
 struct CachedTexture {
@@ -71,6 +72,7 @@ struct Draw {
     group: wgpu::BindGroup,
     center: Vec3,
     uploaded_world: Option<Mat4>,
+    lod: [f32;4],
 }
 
 impl Draw {
@@ -136,6 +138,10 @@ pub(crate) struct ModelRenderer {
     geometry: Vec<(Arc<ModelAsset>, Arc<HashMap<MeshKey, Arc<Mesh>>>)>,
     textures: HashMap<TextureKey, Vec<Weak<CachedTexture>>>,
     settings: crate::ModelPbrSettings,
+    pub(crate) pending: Vec<ModelInstance>,
+    pub(crate) impostors: crate::impostor_gpu::ImpostorRenderer,
+    lod_weights: HashMap<u64,f32>,
+    card_shadow_key: u64,
 }
 
 impl ModelRenderer {
@@ -175,7 +181,7 @@ impl ModelRenderer {
         });
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("glTF node"),
-            entries: &[uniform(0, wgpu::ShaderStages::VERTEX)],
+            entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glTF PBR"),
@@ -186,7 +192,7 @@ impl ModelRenderer {
             "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}",
             vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
             include_str!("shaders/common.wgsl"),
-            include_str!("shaders/model.wgsl")
+            format!("{}\n{}\n{}", include_str!("shaders/impostor_dither.wgsl"), include_str!("shaders/model_lighting.wgsl"), include_str!("shaders/model.wgsl"))
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("glTF PBR"),
@@ -241,7 +247,7 @@ impl ModelRenderer {
         };
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("glTF triangle shadow"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/model_shadow.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}",include_str!("shaders/impostor_dither.wgsl"),include_str!("shaders/model_shadow.wgsl")).into()),
         });
         let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glTF triangle shadow"),
@@ -279,7 +285,40 @@ impl ModelRenderer {
             geometry: Vec::new(),
             textures: HashMap::new(),
             settings: Default::default(),
+            pending: Vec::new(),
+            impostors: crate::impostor_gpu::ImpostorRenderer::new(device, scene_layout, shadow_layout),
+            lod_weights: HashMap::new(),
+            card_shadow_key: 0,
         }
+    }
+
+    pub(crate) fn prepare_lod(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, camera: &crate::Camera,
+        size: (u32,u32), settings: crate::ImpostorLodSettings, radius: f32, wire: bool) -> Result<()> {
+        let inputs=self.pending.clone(); let mut meshes=Vec::new(); let mut cards=Vec::new(); let mut weights=HashMap::new();
+        for instance in inputs {
+            let mut weight=0.0;
+            if let (crate::ModelLodPolicy::Auto {id}, Some(asset))=(instance.lod,instance.asset.impostor()) {
+                if !wire && self.settings.maps == [true;5] && self.settings.normal_scale == 1.0 && instance.animation.is_none() && instance.transform.determinant().abs()>1e-12 {
+                    let px=crate::impostor::projected_pixels(asset.bounds_min,asset.bounds_max,instance.transform,camera,size);
+                    let quality_px=crate::impostor::quality_pixels(px,asset.bounds_min,asset.bounds_max,instance.transform);
+                    weight=asset.lod_weight(settings,quality_px,self.lod_weights.get(&id).copied()); weights.insert(id,weight);
+                }
+            }
+            if weight>0.0 {cards.push((instance.clone(),weight));}
+            if weight<1.0 {meshes.push(instance);}
+        }
+        if self.lod_weights != weights { self.shadow_revision = self.shadow_revision.wrapping_add(1); }
+        let mut shadow_key = std::collections::hash_map::DefaultHasher::new();
+        for (card, weight) in &cards {
+            (Arc::as_ptr(&card.asset) as usize).hash(&mut shadow_key);
+            for v in card.transform.to_cols_array() { v.to_bits().hash(&mut shadow_key); }
+            weight.to_bits().hash(&mut shadow_key);
+        }
+        let key = shadow_key.finish();
+        if self.card_shadow_key != key { self.card_shadow_key = key; self.shadow_revision = self.shadow_revision.wrapping_add(1); }
+        self.lod_weights=weights;
+        self.impostors.prepare(device,queue,&cards,camera,size,radius,settings,self.settings)?;
+        self.set_instances(device,queue,&meshes)
     }
 
     pub fn set_settings(&mut self, queue: &wgpu::Queue, settings: crate::ModelPbrSettings) {
@@ -297,18 +336,7 @@ impl ModelRenderer {
         }
     }
 
-    pub fn set_instances(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        instances: &[ModelInstance],
-    ) -> Result<()> {
-        self.materials.retain(|(asset, _)| std::sync::Arc::strong_count(asset) > 1);
-        self.geometry.retain(|(asset, _)| Arc::strong_count(asset) > 1);
-        self.textures.retain(|_, entries| {
-            entries.retain(|entry| entry.strong_count() > 0);
-            !entries.is_empty()
-        });
+    pub(crate) fn validate_instances(instances: &[ModelInstance]) -> Result<()> {
         for instance in instances {
             ensure!(
                 instance.transform.is_finite() && instance.time.is_finite(),
@@ -321,6 +349,22 @@ impl ModelRenderer {
                 "model animation index is out of range"
             );
         }
+        Ok(())
+    }
+
+    pub fn set_instances(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[ModelInstance],
+    ) -> Result<()> {
+        self.materials.retain(|(asset, _)| std::sync::Arc::strong_count(asset) > 1);
+        self.geometry.retain(|(asset, _)| Arc::strong_count(asset) > 1);
+        self.textures.retain(|_, entries| {
+            entries.retain(|entry| entry.strong_count() > 0);
+            !entries.is_empty()
+        });
+        Self::validate_instances(instances)?;
         let mut shadow_changed = false;
         // Reuse immutable GPU meshes and textures when only pose/placement changes.
         if self.instances.len() != instances.len()
@@ -345,7 +389,8 @@ impl ModelRenderer {
         for (gpu, instance) in self.instances.iter_mut().zip(instances) {
             gpu.shadow_only = instance.shadow_only;
             let state = InstanceState::new(instance);
-            if gpu.state == Some(state) {
+            let fade = match instance.lod { crate::ModelLodPolicy::Auto { id } => [self.lod_weights.get(&id).copied().unwrap_or(0.0), (id & 65535) as f32,0.0,0.0], _ => [0.0;4] };
+            if gpu.state == Some(state) && gpu.draws.first().is_none_or(|d| d.lod == fade) {
                 continue;
             }
             let pose = instance
@@ -419,7 +464,7 @@ impl ModelRenderer {
                 // Animated assets often contain rigid nodes. Keep their GPU uniforms and
                 // inverse matrices until the node transform actually changes. Skinned bounds
                 // and vertices above still update even when the mesh node itself stays put.
-                if draw.uploaded_world != Some(world) {
+                if draw.uploaded_world != Some(world) || draw.lod != fade {
                     shadow_changed = true;
                     // Zero-scale animation keys are valid; hide degenerate geometry without NaNs.
                     let normal = if world.determinant().abs() > 1e-12 {
@@ -431,12 +476,14 @@ impl ModelRenderer {
                         &draw.uniform,
                         0,
                         bytemuck::bytes_of(&DrawUniform {
+                            lod: fade,
                             model: world.to_cols_array_2d(),
                             normal: normal.to_cols_array_2d(),
                         }),
                     );
                     crate::renderer::note_upload(std::mem::size_of::<DrawUniform>());
                     draw.uploaded_world = Some(world);
+                    draw.lod = fade;
                 }
             }
             gpu.center = (bounds_min + bounds_max) * 0.5;
@@ -514,6 +561,7 @@ impl ModelRenderer {
                         group,
                         center: Vec3::ZERO,
                         uploaded_world: None,
+                        lod: [0.0;4],
                     });
                 }
             }
@@ -791,7 +839,7 @@ impl ModelRenderer {
         let mut bound = Bound::default();
         let mut count = 0;
         for instance in &self.instances {
-            if !crate::renderer::within_object_radius(instance.center - camera, instance.radius, draw_radius) {
+            if instance.asset.impostor().is_none() && !crate::renderer::within_object_radius(instance.center - camera, instance.radius, draw_radius) {
                 continue;
             }
             for draw in &instance.draws {
@@ -802,19 +850,20 @@ impl ModelRenderer {
                 count += 1;
             }
         }
-        count
+        count + self.impostors.draw_shadows(pass)
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool) -> ModelDrawStats {
         let mut blended = Vec::new();
         let mut stats = ModelDrawStats::default();
+        if !wire { let (instances, calls) = self.impostors.draw(pass); stats.drawn += instances; stats.draw_calls += calls; }
         let mut bound = Bound::default();
         for i in self.instances.iter().filter(|i| !i.shadow_only) {
-            if !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
+            if i.asset.impostor().is_none() && !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
                 stats.culled += 1;
                 continue;
             }
-            stats.drawn += 1;
+            if i.draws.first().is_none_or(|d| d.lod[0] == 0.0) { stats.drawn += 1; }
             stats.draw_calls += i.draws.len() as u32;
             for d in &i.draws {
                 let m = i.materials[d.material].as_ref().expect("visible material uploaded");
@@ -865,7 +914,13 @@ impl ModelRenderer {
     }
 }
 
-fn apply_settings(m: &mut MaterialUniform, s: crate::ModelPbrSettings) {
+pub(crate) fn impostor_material(settings: crate::ModelPbrSettings) -> MaterialUniform {
+    use bytemuck::Zeroable;
+    let mut material=MaterialUniform::zeroed();material.factors[3]=1.0;
+    apply_settings(&mut material,settings);material
+}
+
+pub(crate) fn apply_settings(m: &mut MaterialUniform, s: crate::ModelPbrSettings) {
     m.controls = [
         s.metallic_override.map_or(-1.0, |v| v.clamp(0.0, 1.0)),
         s.roughness_override.map_or(-1.0, |v| v.clamp(0.045, 1.0)),
@@ -884,7 +939,7 @@ fn apply_settings(m: &mut MaterialUniform, s: crate::ModelPbrSettings) {
     ];
 }
 
-fn rgba8(image: &gltf::image::Data) -> Result<(u32, u32, Vec<u8>)> {
+pub(crate) fn rgba8(image: &gltf::image::Data) -> Result<(u32, u32, Vec<u8>)> {
     use gltf::image::Format::*;
     let (channels, bytes) = match image.format {
         R8 => (1, 1),
@@ -941,7 +996,7 @@ mod tests {
             animation: None,
             time: 0.0,
             looping: false,
-            shadow_only: false,
+            shadow_only: false, lod: crate::ModelLodPolicy::MeshOnly,
         }
     }
 

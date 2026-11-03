@@ -589,6 +589,9 @@ pub struct RenderFrameStats {
     pub models_drawn: u32,
     pub models_culled: u32,
     pub model_draw_calls: u32,
+    pub impostors_drawn: u32,
+    pub impostor_draw_calls: u32,
+    pub impostor_gpu_bytes: u64,
     /// Airborne draw instances; one coherent sphere may contain multiple voxels.
     pub flying_voxels: u32,
     /// Smoke/dust puffs drawn.
@@ -954,6 +957,7 @@ pub struct VoxelRenderer {
     vortex_settings: crate::VortexSettings,
     /// Maximum distance to object bounds, in world voxels.
     pub object_draw_radius: f32,
+    pub impostor_lod: crate::ImpostorLodSettings,
     pub model_pbr: crate::ModelPbrSettings,
     objects_dirty: bool,
     object_view: Option<[f32; 20]>,
@@ -1536,6 +1540,7 @@ impl VoxelRenderer {
             vortices: None,
             vortex_inputs: Vec::new(),
             vortex_settings: Default::default(),
+            impostor_lod: Default::default(),
             model_pbr: Default::default(),
             object_draw_radius: 64.0 * vi_core::units::VOXELS_PER_METRE,
             objects_dirty: true,
@@ -2450,12 +2455,13 @@ impl VoxelRenderer {
 
     /// Uploads glTF instances, reusing meshes/textures when only the animation pose changes.
     pub fn set_models(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[crate::ModelInstance]) -> anyhow::Result<()> {
+        crate::model_gpu::ModelRenderer::validate_instances(instances)?;
         if self.models.is_none() && !instances.is_empty() {
             self.models = Some(crate::model_gpu::ModelRenderer::new(device, &self.layout, &self.scene_shadows.layout));
         }
         if let Some(models) = &mut self.models {
             models.set_settings(queue, self.model_pbr);
-            models.set_instances(device, queue, instances)?;
+            models.pending = instances.to_vec();
         }
         Ok(())
     }
@@ -2610,6 +2616,12 @@ impl VoxelRenderer {
         let view_matrix = Mat4::look_to_rh(Vec3::ZERO, forward, up);
         let proj = Mat4::perspective_infinite_reverse_rh(camera.fov_y, aspect, NEAR);
         let view_proj = proj * view_matrix;
+        if let Some(models) = &mut self.models {
+            models.set_settings(queue,self.model_pbr);
+            if let Err(error)=models.prepare_lod(device,queue,&camera,internal,self.impostor_lod,self.object_draw_radius,self.wireframe) {
+                log::error!("preparing model LOD: {error:#}");
+            }
+        }
         self.prepare_objects(device, queue, camera.position, view_proj);
         let (preview_center, preview_axes) = match scene.preview {
             Some(b) => {
@@ -3193,11 +3205,15 @@ impl VoxelRenderer {
             encoder.clear_buffer(&self.feedback, 0, None);
             self.feedback_pending = true;
         }
+        let impostor_stats=self.models.as_ref().map_or((0,0,0),|m|m.impostors.stats());
         self.frame_stats = RenderFrameStats {
             draw_calls: draws,
             models_drawn: model_stats.drawn,
             models_culled: model_stats.culled,
             model_draw_calls: model_stats.draw_calls,
+            impostors_drawn: impostor_stats.0,
+            impostor_draw_calls: impostor_stats.1,
+            impostor_gpu_bytes: impostor_stats.2,
             flying_voxels: self.particle_count,
             smoke_puffs: if self.dust { self.dust_puffs.len() as u32 } else { 0 },
             legacy_boxes: self.instance_count,

@@ -7,6 +7,15 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=VI_IMPOSTOR_BAKER");
+    println!("cargo:rerun-if-changed=../../assets/impostors.ron");
+    let backend=std::env::var("VI_IMPOSTOR_BAKER").unwrap_or_else(|_| "auto".into());
+    let manifest=std::fs::read_to_string("../../assets/impostors.ron").expect("reading impostor manifest");
+    let entries:Vec<vi_render::impostor_bake::BakeEntry>=ron::from_str(&manifest).expect("parsing impostor manifest");
+    let out=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let registry=vi_render::impostor_bake::bake_manifest(&entries,std::path::Path::new("../.."),&out,&backend).expect("generating build-time impostors");
+    std::fs::write(out.join("impostor_registry.rs"),registry).expect("writing embedded impostor registry");
+
     let commit = git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
     // Uncommitted edits make the commit alone ambiguous; the executable hash tells builds apart.
     let dirty = git(&["status", "--porcelain"]).is_some_and(|status| !status.is_empty());

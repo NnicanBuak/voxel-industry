@@ -3355,6 +3355,7 @@ name = "vi_render"
 version = "0.1.2"
 dependencies = [
  "anyhow",
+ "bincode",
  "bytemuck",
  "glam",
  "gltf",
@@ -3364,9 +3365,11 @@ dependencies = [
  "pollster",
  "rayon",
  "serde",
+ "sha2",
  "vi_core",
  "vi_world",
  "wgpu",
+ "zstd",
 ]
 
 [[package]]

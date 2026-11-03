@@ -1,14 +1,4 @@
 // glTF metallic/roughness: color/emission textures are sRGB, data maps are linear.
-struct ModelMaterial {
-    base: vec4f,
-    emission: vec4f,
-    factors: vec4f,
-    uv: vec4u,
-    flags: vec4f,
-    controls: vec4f,
-    lighting: vec4f,
-    switches: vec4u,
-};
 @group(1) @binding(0) var<uniform> material: ModelMaterial;
 @group(1) @binding(1) var base_map: texture_2d<f32>;
 @group(1) @binding(2) var base_sampler: sampler;
@@ -20,7 +10,7 @@ struct ModelMaterial {
 @group(1) @binding(8) var ao_sampler: sampler;
 @group(1) @binding(9) var emission_map: texture_2d<f32>;
 @group(1) @binding(10) var emission_sampler: sampler;
-struct ModelTransform { model: mat4x4f, normal: mat4x4f };
+struct ModelTransform { model: mat4x4f, normal: mat4x4f, lod: vec4f };
 @group(2) @binding(0) var<uniform> node: ModelTransform;
 struct ModelVertex {
     @location(0) position: vec3f,
@@ -51,9 +41,8 @@ struct ModelOut {
     return out;
 }
 fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_set == 1u); }
-// Reflections below this share of the surface colour are not worth a ray.
-const REFLECTION_MIN_SHARE: f32 = 0.06;
 @fragment fn fs_model(v: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    if (impostor_dither(v.position.xy, node.lod.y) < node.lod.x) { discard; }
     let base = select(vec4f(1.0),textureSample(base_map, base_sampler, model_uv(v, material.uv.x)), (material.switches.x & 1u) != 0u) * material.base * v.color;
     let mr = select(vec4f(1.0),textureSample(mr_map, mr_sampler, model_uv(v, material.uv.y)), (material.switches.x & 2u) != 0u);
     let nm = select(vec3f(0.0,0.0,1.0),textureSample(normal_map, normal_sampler, model_uv(v, material.uv.z)).xyz * 2.0 - 1.0, (material.switches.x & 4u) != 0u);
@@ -83,63 +72,7 @@ const REFLECTION_MIN_SHARE: f32 = 0.06;
     if (material.flags.y == 2.0) { alpha = base.a; }
     let metallic = select(clamp(material.factors.x * mr.b,0.0,1.0),material.controls.x,material.controls.x >= 0.0);
     let roughness = select(clamp(material.factors.y * mr.g,0.045,1.0),material.controls.y,material.controls.y >= 0.0);
-    switch material.switches.y {
-        case 1u: { return vec4f(base.rgb,alpha); }
-        case 2u: { return vec4f(n*0.5+0.5,alpha); }
-        case 3u: { return vec4f(vec3f(metallic),alpha); }
-        case 4u: { return vec4f(vec3f(roughness),alpha); }
-        case 5u: { return vec4f(emission*material.lighting.y,alpha); }
-        default: {}
-    }
-    if (material.emission.w > 0.5) { return vec4f(base.rgb*material.lighting.y, alpha); }
-    let view = normalize(frame.cam_pos.xyz - v.world);
-    let light = normalize(frame.sun_dir.xyz);
-    let half_dir = normalize(view + light);
-    let nv = max(dot(n,view), 0.0001);
-    let nl = max(dot(n,light), 0.0);
-    let nh = max(dot(n,half_dir), 0.0);
-    let vh = max(dot(view,half_dir), 0.0);
-    let f0 = mix(vec3f(0.04), base.rgb, metallic);
-    let fresnel = f0 + (vec3f(1.0)-f0) * pow(1.0-vh,5.0);
-    let a = roughness * roughness;
-    let a2 = a*a;
-    let denom = nh*nh*(a2-1.0)+1.0;
-    let distribution = a2 / max(3.14159265*denom*denom, 1e-7);
-    // Height-correlated Smith GGX visibility.
-    let gv = nl * sqrt(nv*nv*(1.0-a2)+a2);
-    let gl = nv * sqrt(nl*nl*(1.0-a2)+a2);
-    let visibility = 0.5 / max(gv+gl,1e-5);
-    let specular = distribution * visibility * fresnel;
-    let diffuse = (vec3f(1.0)-fresnel) * (1.0-metallic) * base.rgb / 3.14159265;
-    var shadow = 1.0;
-    if (nl > 0.0 && frame.params.w >= 0.0) {
-        // Box models share the legacy object's voxel hull: a triangle-sized bias can
-        // remain inside its stair steps. Normal maps must not steer this offset.
-        // Geometry shadows skip hulls and retain their small receiver bias.
-        let voxel_bias = select(1.5, 0.05, hulls_hidden());
-        shadow = sun_shadow_surface(v.world + geometric_normal * 0.05,
-            v.world + geometric_normal * voxel_bias, length(v.world-frame.cam_pos.xyz));
-    }
-    let direct = (diffuse+specular) * nl * frame.sun_dir.w * shadow * mix(1.0, occlusion, AO_DIRECT);
-    // Mirror of the surroundings. One sharp ray: jittering it inside the GGX lobe speckles without a
-    // temporal filter, so rough surfaces fade the reflection out instead of blurring it. The sun
-    // glint above already covers the brightest reflection.
-    var mirror = vec3f(0.0);
-    let reflect_weight = 1.0 - smoothstep(0.45, 0.85, roughness);
-    // Split-sum style Fresnel: grazing angles reflect more, rough ones less.
-    let fr = f0 + (max(vec3f(1.0 - roughness), f0) - f0) * pow(1.0 - nv, 5.0);
-    // A ray costs as much as a shadow ray: skip faint reflections (face-on dielectrics).
-    if (frame.helmet.z > 0.5 && reflect_weight * max(fr.r, max(fr.g, fr.b)) > REFLECTION_MIN_SHARE) {
-        var dir = reflect(-view, n);
-        // A normal map can bend the mirror direction into the surface: use the geometric one.
-        if (dot(dir, geometric_normal) <= 0.02) { dir = reflect(-view, geometric_normal); }
-        let origin = v.world + geometric_normal * 0.35;
-        let env = reflection_radiance(origin, dir, length(v.world - frame.cam_pos.xyz));
-        mirror = env * fr * reflect_weight * mix(1.0, occlusion, material.factors.w);
-    }
-    // Low diffuse ambient; reflections of the world come from the mirror ray above.
-    let ambient = base.rgb * (1.0-metallic) * material.lighting.x * mix(1.0,occlusion,material.factors.w);
-    return vec4f((direct + ambient + mirror + emission)*material.lighting.y, alpha);
+    return shade_model_surface(base, alpha, n, geometric_normal, metallic, roughness, occlusion, emission, v.world, material);
 }
 
 // Edges use the same posed vertices as PBR, including skinning and node animation.

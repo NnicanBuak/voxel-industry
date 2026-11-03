@@ -77,7 +77,7 @@ impl BoxModels {
             let asset = self.cubes.get(b.material as usize & 255)?.clone()?;
             let transform = Mat4::from_scale_rotation_translation(
                 Vec3::from_array(b.half_extents) * 2.0, Quat::from_array(b.rotation), Vec3::from_array(b.center));
-            Some(ModelInstance { asset, transform, animation: None, time: 0.0, looping: false, shadow_only: false })
+            Some(ModelInstance { asset, transform, animation: None, time: 0.0, looping: false, shadow_only: false, lod: crate::ModelLodPolicy::MeshOnly })
         }).collect()
     }
 }

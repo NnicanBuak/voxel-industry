@@ -10,6 +10,8 @@ use glam::{Mat4, Vec3};
 use vi_machines::{MachineKind, MachineModelPlacement, Placement, SiteModelPose, BLOCK_M, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M};
 use vi_render::{ModelAsset, ModelInstance};
 
+include!(concat!(env!("OUT_DIR"), "/impostor_registry.rs"));
+
 const DRILL: &[u8] = include_bytes!("../../../assets/models/drill.glb");
 const COMPRESSOR: &[u8] = include_bytes!("../../../assets/models/compressor.glb");
 const ROCKET: &[u8] = include_bytes!("../../../assets/models/rocket.glb");
@@ -21,6 +23,12 @@ struct ModelPart {
 }
 
 impl ModelPart {
+    fn load_baked(bytes: &[u8], name: &str) -> Result<Self> {
+        let mut asset=ModelAsset::from_slice(bytes)?;
+        asset.attach_impostor(baked_impostor(name).ok_or_else(||anyhow::anyhow!("missing compiled impostor {name}"))?)?;
+        Ok(Self {asset:Arc::new(asset),animation:None})
+    }
+
     fn load(bytes: &[u8], roots: &[&str], animation: Option<&str>) -> Result<Self> {
         let mut asset = ModelAsset::from_slice(bytes)?;
         let animation = match animation {
@@ -33,6 +41,11 @@ impl ModelPart {
 
     fn instance(&self, placement: Placement, scale: f32, offset_m: Vec3, time: f32) -> ModelInstance {
         let voxels_per_metre = vi_core::units::VOXELS_PER_METRE;
+        use std::hash::{Hash,Hasher};
+        let mut key=std::collections::hash_map::DefaultHasher::new();
+        placement.origin.to_array().map(f32::to_bits).hash(&mut key);
+        (Arc::as_ptr(&self.asset) as usize).hash(&mut key);
+        let lod=if self.asset.impostor().is_some() {vi_render::ModelLodPolicy::Auto {id:key.finish()}} else {vi_render::ModelLodPolicy::MeshOnly};
         ModelInstance {
             asset: self.asset.clone(),
             transform: Mat4::from_scale_rotation_translation(
@@ -43,7 +56,7 @@ impl ModelPart {
             animation: self.animation,
             time,
             looping: self.animation.is_some(),
-            shadow_only: false,
+            shadow_only: false, lod,
         }
     }
 }
@@ -75,15 +88,15 @@ impl MachineModels {
             }),
         };
         let compressor = MachineModel {
-            body: ModelPart::load(COMPRESSOR, &[], None)?,
+            body: ModelPart::load_baked(COMPRESSOR, "compressor")?,
             // The removed platform ended 0.407 m below the body. Rest the body on the ground.
             offset: Vec3::new(0.0, 0.004_24, 0.0723),
             drill: None,
         };
         Ok(Self {
             models: HashMap::from([(MachineKind::Drill, drill), (MachineKind::Compressor, compressor)]),
-            rocket: ModelPart::load(ROCKET, &[], None)?,
-            launch_pad: ModelPart::load(LAUNCH_PAD, &[], None)?,
+            rocket: ModelPart::load_baked(ROCKET, "rocket")?,
+            launch_pad: ModelPart::load_baked(LAUNCH_PAD, "launch_pad")?,
         })
     }
 

@@ -21,7 +21,7 @@ fn foundation_models_do_not_shadow_their_own_voxel_hulls() {
     let receiver = ModelInstance {
         asset: Arc::new(ModelAsset::from_slice(&crate::unit_box_glb([0.7, 0.4, 0.1], false)).unwrap()),
         transform: Mat4::from_scale_rotation_translation(half * 2.0, rotation, base),
-        animation: None, time: 0.0, looping: false, shadow_only: false,
+        animation: None, time: 0.0, looping: false, shadow_only: false, lod: crate::ModelLodPolicy::MeshOnly,
     };
     renderer.set_models(&gpu.device, &gpu.queue, &[receiver]).unwrap();
     let size = 192;
@@ -98,7 +98,7 @@ fn rectangle(out: &mut Vec<[f32; 3]>, x0: f32, x1: f32, z0: f32, z1: f32, y: f32
 
 fn mesh(points: &[[f32; 3]], at: Vec3) -> ModelInstance {
     ModelInstance { asset: Arc::new(ModelAsset::colored_triangles(points, &vec![[0.8,0.8,0.8,1.0]; points.len()], false).unwrap()),
-        transform: Mat4::from_translation(at), animation: None, time: 0.0, looping: false, shadow_only: false }
+        transform: Mat4::from_translation(at), animation: None, time: 0.0, looping: false, shadow_only: false, lod: crate::ModelLodPolicy::MeshOnly }
 }
 
 #[test]
@@ -129,6 +129,7 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
         highlight:None, preview:None, show_flagged_chunks:false, time:0.0, tick_alpha:0.0 };
     let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World, models: &[ModelInstance]| {
         renderer.set_models(&gpu.device, &gpu.queue, models).unwrap();
+        renderer.set_focus(camera.position);
         for _ in 0..4 {
             renderer.sync(&gpu.device,&gpu.queue,world);
             let mut encoder=gpu.device.create_command_encoder(&Default::default());
@@ -158,8 +159,8 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
     rectangle(&mut ring_points,-3.0,3.0,-6.0,-3.0,12.0);
     rectangle(&mut ring_points,-3.0,3.0,3.0,6.0,12.0);
     let ring=mesh(&ring_points,base);
-    // Terrain detail streams in over the first frames; settle it so the images below compare shadows only.
-    draw(&mut renderer,&mut world,&[receiver.clone()]);
+    // Terrain streaming must settle before exact shadow-only image comparisons.
+    for _ in 0..16 { draw(&mut renderer,&mut world,&[receiver.clone()]); }
     let empty=draw(&mut renderer,&mut world,&[receiver.clone()]);
     let with_ring=draw(&mut renderer,&mut world,&[receiver.clone(),ring.clone()]);
     let hole=base+Vec3::new(-12.0,0.0,0.0);
@@ -167,7 +168,7 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
     assert!((sample(&with_ring,hole)-sample(&empty,hole)).abs()<3.0,"triangle aperture became opaque");
     assert!(sample(&empty,rim)-sample(&with_ring,rim)>20.0,"glTF does not shadow glTF");
     let removed=draw(&mut renderer,&mut world,&[receiver.clone()]);
-    assert_eq!(empty,removed,"removed caster left a stale shadow");
+    assert!(empty==removed,"removed caster left a stale shadow");
     let mut moved=ring.clone(); moved.transform*=Mat4::from_translation(Vec3::new(12.0,0.0,0.0));
     let moved_image=draw(&mut renderer,&mut world,&[receiver.clone(),moved]);
     assert!((sample(&moved_image,rim)-sample(&empty,rim)).abs()<3.0,"moved caster left a stale shadow");
@@ -200,7 +201,7 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
     let mut animated=ModelInstance {
         asset:Arc::new(ModelAsset::from_slice(include_bytes!("../../../assets/models/animated_cube.glb")).unwrap()),
         transform:Mat4::from_translation(base+Vec3::Y*12.0)*Mat4::from_scale(Vec3::splat(8.0)),
-        animation:Some(0),time:0.0,looping:false,shadow_only:false,
+        animation:Some(0),time:0.0,looping:false,shadow_only: false, lod: crate::ModelLodPolicy::MeshOnly,
     };
     let old_shadow=base+Vec3::new(-20.0,0.0,0.0);
     let animation_start=draw(&mut renderer,&mut world,&[receiver.clone(),animated.clone()]);
