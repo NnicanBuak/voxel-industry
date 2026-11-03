@@ -45,7 +45,7 @@ pub struct GraphicsSettings {
     /// Scale applied to the last frame, for the HUD; recomputed every frame, never saved.
     #[serde(skip)]
     pub scale_in_use: f32,
-    /// One traces every pixel; two/four update one pixel per block each frame.
+    /// One traces every frame; two reuses geometry through Cached Progressive.
     #[serde(deserialize_with = "read_render_mode")]
     pub progressive: u32,
     pub gi: bool,
@@ -105,7 +105,7 @@ impl Default for GraphicsSettings {
             render_height: 0,
             render_scale: 1.0,
             scale_in_use: 1.0,
-            progressive: 1,
+            progressive: 2,
             gi: false,
             shadows: ShadowMode::Hard,
             ray_cost: false,
@@ -868,6 +868,17 @@ mod tests {
         assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().render_height, 1440);
         let old: GraphicsSettings = ron::from_str("(render_scale: 0.5, shadows: Off)").unwrap();
         assert_eq!((old.render_height, old.render_scale, old.quality), (0, 0.5, Quality::Custom));
+    }
+
+    #[test]
+    fn cached_progressive_is_the_default_and_explicit_standard_is_preserved() {
+        assert_eq!(GraphicsSettings::default().progressive, 2);
+        let missing: GraphicsSettings = ron::from_str("(vsync: false)").unwrap();
+        assert_eq!(missing.progressive, 2);
+        let explicit: GraphicsSettings = ron::from_str("(progressive: 1)").unwrap();
+        assert_eq!(explicit.progressive, 1);
+        let saved = ron::to_string(&GraphicsSettings::default()).unwrap();
+        assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().progressive, 2);
     }
 
     #[test]
