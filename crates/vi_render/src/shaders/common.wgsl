@@ -439,9 +439,14 @@ fn clip_field(p: vec3f) -> ClipField {
 fn request_detail(cell: vec3i, distance: f32) {
     // Exact-voxels mode shows resident data only, so nothing is ever streamed in for it.
     if (exact_voxels()) { return; }
-    if (distance * pixel_angle() > DETAIL_REQUEST_LIMIT) { return; }
+    if (distance * pixel_angle() > EXPLICIT_REQUEST_LIMIT) { return; }
     if (any(cell < vec3i(0)) || any(cell >= vec3i(world_size()))) { return; }
     let c = cell >> vec3u(5u);
+    // Untouched ground is exact from the generator at any LOD. Edited regions are only a coarse
+    // proxy (one material per 8³ chunk) until loaded, which shows as steps while a chunk spans
+    // more than a pixel, so they are requested (and kept resident) that much farther.
+    let limit = select(DETAIL_REQUEST_LIMIT, EXPLICIT_REQUEST_LIMIT, chunk_entry(c) != PROCEDURAL_FLAG);
+    if (distance * pixel_angle() > limit) { return; }
     let n = frame.dims.x;
     let id = u32(c.x) + u32(c.y) * n + u32(c.z) * n * n + 1u;
     var candidate = id;
@@ -639,6 +644,8 @@ fn safe_dir(rd: vec3f) -> vec3f {
 // Detail requests reach twice as far, so data is resident before the switch.
 const EXACT_DETAIL_LIMIT: f32 = 0.5;
 const DETAIL_REQUEST_LIMIT: f32 = 2.0;
+// Edited regions: requested until an 8³ chunk of their coarse proxy is under a pixel.
+const EXPLICIT_REQUEST_LIMIT: f32 = 8.0;
 
 // Benchmark mode: only resident voxels exist. Regions without GPU data are empty, and the far
 // field, clipmaps, detail requests and smoothed shading are off, so another tracer sees the same geometry.
@@ -671,29 +678,6 @@ fn lod_resident_material(cmin: vec3i, level: i32) -> u32 {
     let b = c >> vec3u(3u);
     if (brick_fill(b) < 0.5) { return 0u; }
     return field_material(b);
-}
-
-// Material of a voxel LOD cell in a coarse proxy region (entry `e`). The proxy's 8³ chunk under
-// the cell centre is compared with the generator at that chunk's centre: where they agree the
-// chunk is untouched terrain and the cell follows the generator's surface (`below`: the cell centre
-// is under it), so the proxy looks like the unedited moon; where they differ (an edit or a
-// building) the chunk's own material fills the cell until the exact data streams in.
-fn coarse_cell_material(e: u32, cmin: vec3i, size: i32, below: bool, centre: vec3f, radius: f32) -> u32 {
-    let cell = cmin + vec3i(size >> 1);
-    let b = cell >> vec3u(3u);
-    var proxy = e & 0xFFu;
-    if ((e & UNIFORM_FLAG) == 0u) {
-        let lb = b & vec3i(3);
-        let be = tables[(e & ~COARSE_FLAG) * 64u + u32(lb.x + lb.y * 4 + lb.z * 16)];
-        proxy = select(brick_voxel(be, vec3i(4)), be & 0xFFu, (be & UNIFORM_FLAG) != 0u);
-    }
-    let brick_centre = vec3f(b * 8) + 4.0 - frame.world.xyz;
-    let brick_radius = length(brick_centre);
-    let generated = brick_radius < frame.terrain.x
-        || (brick_radius <= frame.terrain.y && brick_radius < surface_height(brick_centre));
-    if (stops(proxy, true) != generated) { return proxy; }
-    if (!below) { return 0u; }
-    return select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x);
 }
 
 fn pixel_angle() -> f32 {
@@ -794,11 +778,13 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             requested_region = cc;
             request_detail(vox, t + t_base);
         }
-        // A coarse proxy holds one material per 8³ chunk; drawn as is it shows 0.8 m cubes. Its
-        // cells follow the generator's surface instead, except chunks that differ from it (edits).
+        // Explicit data is drawn from that data alone at every distance: edited ground no longer
+        // matches the generator, and guessing which chunks still do drew contour rings over the
+        // spawn crater. A coarse proxy (one material per 8³ chunk) shows chunk-sized steps until
+        // its exact voxels stream in.
         let coarse = !exact && e != PROCEDURAL_FLAG && (e & COARSE_FLAG) != 0u;
-        let resident_far = !exact && e != PROCEDURAL_FLAG && !coarse && (t + t_base) * pixel_angle() > EXACT_DETAIL_LIMIT;
-        if (e == PROCEDURAL_FLAG || resident_far || coarse) {
+        let resident_far = !exact && e != PROCEDURAL_FLAG && (coarse || (t + t_base) * pixel_angle() > EXACT_DETAIL_LIMIT);
+        if (e == PROCEDURAL_FLAG || resident_far) {
             // Only the analytic field exists in a procedural region, so empty space can be leapt.
             let analytic_only = e == PROCEDURAL_FLAG;
             // Skip a whole unallocated macro cell if it cannot intersect the moon.
@@ -909,9 +895,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     var above = 1e9;
                     if (radius < frame.terrain.x) { above = -1.0; }
                     else if (radius <= frame.terrain.y) { above = radius - surface_height(centre); }
-                    if (coarse) {
-                        m = coarse_cell_material(e, cmin, size, above < 0.0, centre, radius);
-                    } else if (above < 0.0) { m = select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x); }
+                    if (above < 0.0) { m = select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x); }
                     else {
                         let free = above / frame.helmet.w - 0.87 * f32(size);
                         if (free > f32(size)) {

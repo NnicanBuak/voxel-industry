@@ -66,6 +66,8 @@ fn mass_block_shift(radius_voxels: u32) -> u32 {
 }
 /// Directions sampled to measure the intact moon's radial density.
 const PROFILE_DIRECTIONS: usize = 192;
+/// Archived regions restored per streaming frame, on the calling thread.
+const RESTORES_PER_FRAME: usize = 16;
 
 /// Startup statistics.
 #[derive(Clone, Debug, Default)]
@@ -466,19 +468,26 @@ impl World {
                 |i| (self.chunk_coord(i).as_vec3() * CHUNK_SIZE as f32 - focus).length_squared();
             distance(a).total_cmp(&distance(b))
         });
+        // Archived edits restore on this thread from their own budget: queued behind generation
+        // they waited while new ground kept the queue full, and a loaded save showed coarse
+        // proxies for seconds.
+        let mut restored = 0;
         for i in requested
             .into_iter()
             .filter(|i| !self.pending.contains(i))
             .collect::<Vec<_>>()
         {
-            if self.pending.len() >= 32 {
-                break;
-            }
             if !matches!(self.chunk(i), Chunk::Procedural | Chunk::Coarse(_)) {
                 continue;
             }
             if self.archives.contains_key(&i) {
-                self.materialize(i);
+                if restored < RESTORES_PER_FRAME {
+                    self.materialize(i);
+                    restored += 1;
+                }
+                continue;
+            }
+            if self.pending.len() >= 32 {
                 continue;
             }
             self.pending.insert(i);
