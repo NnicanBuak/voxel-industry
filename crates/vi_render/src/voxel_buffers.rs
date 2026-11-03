@@ -101,7 +101,22 @@ fn group_hidden(dims: u32, cells: impl IntoIterator<Item = IVec3>) -> HiddenCell
         let index = (r.x + r.y * n + r.z * n * n) as usize;
         grouped.entry(index).or_default().push((brick_index(l.x, l.y, l.z) as u8, voxel_index(l.x, l.y, l.z) as u16));
     }
+    for cells in grouped.values_mut() { cells.sort_unstable(); cells.dedup(); }
     grouped
+}
+
+fn hidden_changes(previous: &HiddenCells, next: &HiddenCells) -> Vec<(usize,u64)> {
+    let indices: std::collections::HashSet<_> = previous.keys().chain(next.keys()).copied().collect();
+    let mut changes=Vec::new();
+    for index in indices {
+        let old=previous.get(&index).map_or(&[][..],Vec::as_slice);
+        let new=next.get(&index).map_or(&[][..],Vec::as_slice);
+        let mut mask=0;
+        for &(b,v) in old { if new.binary_search(&(b,v)).is_err() { mask |= 1u64<<b; } }
+        for &(b,v) in new { if old.binary_search(&(b,v)).is_err() { mask |= 1u64<<b; } }
+        if mask!=0 { changes.push((index,mask)); }
+    }
+    changes
 }
 
 /// GPU entry of one 8³ chunk with `hidden` voxel indices replaced by air. Without hidden cells
@@ -154,6 +169,8 @@ pub struct GpuWorld {
     first_upload: bool,
     /// Occupancy of every updated region for the ray tracing mirror, while tracking is enabled.
     rt_track: bool,
+    lod_cache: HashMap<usize, Vec<LodCell>>,
+    lod_pending: HashMap<usize, u64>,
     rt_changes: Vec<(usize, Vec<crate::rt::Prim>)>,
     pub grid_buf: wgpu::Buffer,
     pub table_buf: wgpu::Buffer,
@@ -185,57 +202,81 @@ struct LodCell {
     material: u32,
 }
 
-// All levels are built once per changed region, never by the pixel shader.
-fn region_lod(data: &[MaterialId], registry: &vi_core::MaterialRegistry) -> Vec<u32> {
-    let solid = |x: i32, y: i32, z: i32| -> bool {
-        let m = data[((x + 1) + (y + 1) * 34 + (z + 1) * 34 * 34) as usize];
-        m != AIR && !registry.get(m).invisible
-    };
-    let mut cells = Vec::with_capacity(32768);
-    for z in 0..32 { for y in 0..32 { for x in 0..32 {
-        let m = data[((x+1)+(y+1)*34+(z+1)*34*34) as usize];
+fn pack_lod(cell: LodCell) -> [u32; 4] {
+    let rgb = (cell.color / cell.count.max(1) as f32).clamp(Vec3::ZERO,Vec3::ONE)*255.0;
+    let n = cell.normal / cell.area.max(1) as f32;
+    let enc = |v: f32| ((v.clamp(-1.0,1.0)*511.0).round() as i32 as u32)&1023;
+    [cell.count | cell.material<<16,
+     rgb.x.round() as u32 | (rgb.y.round() as u32)<<8 | (rgb.z.round() as u32)<<16,
+     enc(n.x) | enc(n.y)<<10 | enc(n.z)<<20, cell.area]
+}
+
+// Exact, unpacked sums prevent quantization drift during incremental updates.
+// Recompute touched 2³ cells and their ancestors, not the entire region.
+fn update_lod(cache: &mut Vec<LodCell>, mask: u64, sample: impl Fn(IVec3)->MaterialId,
+    registry: &vi_core::MaterialRegistry) -> Vec<usize> {
+    let fresh = cache.is_empty();
+    cache.resize(4681,LodCell::default());
+    let mask = if fresh { u64::MAX } else { mask };
+    let mut dirty = vec![false;4096];
+    for b in 0..64 {
+        if mask & (1u64<<b)==0 { continue; }
+        let origin = IVec3::new(b%4,b/4%4,b/16)*4;
+        for z in 0..4 { for y in 0..4 { for x in 0..4 {
+            let q = origin+IVec3::new(x,y,z);
+            dirty[(q.x+q.y*16+q.z*256) as usize]=true;
+        } } }
+    }
+    let mut changed = Vec::new();
+    for i in 0..4096 {
+        if !dirty[i] { continue; }
+        let origin = IVec3::new(i as i32%16,i as i32/16%16,i as i32/256)*2;
         let mut cell = LodCell::default();
-        if solid(x,y,z) {
-            cell.count = 1;
-            cell.color = Vec3::from_array(registry.get(m).color);
-            cell.material = m as u32;
-            for axis in [IVec3::X, IVec3::Y, IVec3::Z, IVec3::NEG_X, IVec3::NEG_Y, IVec3::NEG_Z] {
-                if !solid(x+axis.x,y+axis.y,z+axis.z) {
-                    cell.normal += axis.as_vec3(); cell.area += 1;
+        for z in 0..2 { for y in 0..2 { for x in 0..2 {
+            let p = origin+IVec3::new(x,y,z);
+            let m = sample(p);
+            if m==AIR || registry.get(m).invisible { continue; }
+            cell.count+=1; cell.material=m as u32;
+            cell.color+=Vec3::from_array(registry.get(m).color);
+            for d in [IVec3::X,IVec3::Y,IVec3::Z,IVec3::NEG_X,IVec3::NEG_Y,IVec3::NEG_Z] {
+                let neighbor=sample(p+d);
+                if neighbor==AIR || registry.get(neighbor).invisible {
+                    cell.normal+=d.as_vec3(); cell.area+=1;
                 }
             }
-        }
-        cells.push(cell);
-    } } }
-    let mut words = Vec::with_capacity(4681*4);
-    let mut side = 32;
-    while side > 1 {
-        let n = side / 2;
-        let mut next = Vec::with_capacity(n*n*n);
-        for z in 0..n { for y in 0..n { for x in 0..n {
-            let mut cell = LodCell::default();
-            let mut largest = 0;
-            for dz in 0..2 { for dy in 0..2 { for dx in 0..2 {
-                let child = cells[(2*x+dx)+(2*y+dy)*side+(2*z+dz)*side*side];
-                cell.count += child.count; cell.color += child.color;
-                cell.normal += child.normal; cell.area += child.area;
-                if child.count > largest { largest = child.count; cell.material = child.material; }
-            } } }
-            let color = cell.color / cell.count.max(1) as f32;
-            let rgb = color.clamp(Vec3::ZERO,Vec3::ONE) * 255.0;
-            let normal = cell.normal / cell.area.max(1) as f32;
-            let enc = |v: f32| ((v.clamp(-1.0,1.0)*511.0).round() as i32 as u32) & 1023;
-            words.extend_from_slice(&[
-                cell.count | (cell.material << 16),
-                (rgb.x.round() as u32) | ((rgb.y.round() as u32)<<8) | ((rgb.z.round() as u32)<<16),
-                enc(normal.x) | (enc(normal.y)<<10) | (enc(normal.z)<<20),
-                cell.area,
-            ]);
-            next.push(cell);
         } } }
-        cells = next; side = n;
+        cache[i]=cell; changed.push(i);
     }
-    words
+    let mut offset=0;
+    let mut side=16;
+    while side>1 {
+        let n=side/2;
+        let next_offset=offset+side*side*side;
+        let mut next_dirty=vec![false;n*n*n];
+        for z in 0..n { for y in 0..n { for x in 0..n {
+            let i=x+y*n+z*n*n;
+            let mut cell=LodCell::default();
+            let mut largest=0;
+            for dz in 0..2 { for dy in 0..2 { for dx in 0..2 {
+                let j=(2*x+dx)+(2*y+dy)*side+(2*z+dz)*side*side;
+                next_dirty[i] |= dirty[j];
+                let child=cache[offset+j];
+                cell.count+=child.count; cell.color+=child.color;
+                cell.normal+=child.normal; cell.area+=child.area;
+                if child.count>largest { largest=child.count; cell.material=child.material; }
+            } } }
+            if next_dirty[i] { cache[next_offset+i]=cell; changed.push(next_offset+i); }
+        } } }
+        offset=next_offset; side=n; dirty=next_dirty;
+    }
+    changed
+}
+
+#[cfg(test)]
+fn region_lod(data: &[MaterialId], registry: &vi_core::MaterialRegistry) -> Vec<u32> {
+    let mut cache=Vec::new();
+    update_lod(&mut cache,u64::MAX,|p| data[((p.x+1)+(p.y+1)*34+(p.z+1)*34*34) as usize],registry);
+    cache.into_iter().flat_map(pack_lod).collect()
 }
 
 /// Level-of-detail summary of a dense brick, read by the shader for distant rays:
@@ -295,6 +336,7 @@ impl GpuWorld {
         let tables = vec![UNIFORM_FLAG; 1024 * TABLE_WORDS];
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let mut result = Self {
+            lod_cache: HashMap::new(), lod_pending: HashMap::new(),
             dims, grid_used: root_count, free_pages: Vec::new(), chunk_slot: std::collections::HashMap::new(),
             pending: world.resident_chunks().map(|(i, _)| (i, u64::MAX)).collect(),
             grid_writes: Vec::new(), table_writes: Vec::new(), brick_writes: Vec::new(), first_upload: true,
@@ -351,8 +393,7 @@ impl GpuWorld {
     /// [`Self::sync`], so a grain that landed reappears in the same upload as the new flights.
     pub fn set_hidden(&mut self, cells: impl IntoIterator<Item = IVec3>) {
         let next = group_hidden(self.dims, cells);
-        for (&index, cells) in self.hidden.iter().chain(next.iter()) {
-            let mask = cells.iter().fold(0u64, |m, &(b, _)| m | 1 << b);
+        for (index, mask) in hidden_changes(&self.hidden,&next) {
             *self.pending.entry(index).or_default() |= mask;
             self.edited_chunks.push((index, mask));
         }
@@ -377,16 +418,23 @@ impl GpuWorld {
                 self.edited_chunks.push((index as usize, mask));
             }
         }
-        // Surface normals depend on a one-voxel halo, including edits across region borders.
-        let dirty: Vec<_> = self.pending.keys().copied().collect();
-        let n = world.dims();
-        for index in dirty {
-            let c = IVec3::new(index as i32 % n,index as i32/n % n,index as i32/(n*n));
-            for d in [IVec3::X,IVec3::Y,IVec3::Z,IVec3::NEG_X,IVec3::NEG_Y,IVec3::NEG_Z] {
-                let q = c+d;
-                if q.cmpge(IVec3::ZERO).all() && q.cmplt(IVec3::splat(n)).all() {
-                    let neighbor = (q.x+q.y*n+q.z*n*n) as usize;
-                    if self.chunk_slot.contains_key(&neighbor) { self.pending.entry(neighbor).or_insert(0); }
+        // Only dirty chunks and face-adjacent chunks can change the surface sums.
+        let dirty: Vec<_> = self.pending.iter().map(|(&i,&m)|(i,m)).collect();
+        let n=world.dims();
+        for (index,mask) in dirty {
+            let region=IVec3::new(index as i32%n,index as i32/n%n,index as i32/(n*n));
+            for b in 0..64 {
+                if mask & (1u64<<b)==0 { continue; }
+                let q=region*4+IVec3::new(b%4,b/4%4,b/16);
+                for d in [IVec3::ZERO,IVec3::X,IVec3::Y,IVec3::Z,IVec3::NEG_X,IVec3::NEG_Y,IVec3::NEG_Z] {
+                    let p=q+d;
+                    if p.cmplt(IVec3::ZERO).any() || p.cmpge(IVec3::splat(n*4)).any() { continue; }
+                    let r=p/4;
+                    let i=(r.x+r.y*n+r.z*n*n) as usize;
+                    if i!=index && !self.chunk_slot.contains_key(&i) { continue; }
+                    let l=p & IVec3::splat(3);
+                    *self.lod_pending.entry(i).or_default() |= 1u64<<(l.x+l.y*4+l.z*16);
+                    self.pending.entry(i).or_insert(0);
                 }
             }
         }
@@ -500,8 +548,8 @@ impl GpuWorld {
     }
 
     fn update_chunk(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, index: usize, mask: u64) {
-        self.changed_regions.push(index);
-        self.stats.chunks += 1;
+        let lod_mask=self.lod_pending.remove(&index).unwrap_or(mask);
+        if mask != 0 { self.changed_regions.push(index); self.stats.chunks += 1; }
         let hidden = self.hidden.get(&index).cloned().unwrap_or_default();
         // A solid uniform region can only hide a cell as explicit chunks.
         let expanded;
@@ -512,10 +560,11 @@ impl GpuWorld {
             }
             chunk => chunk,
         };
-        if self.rt_track { self.rt_changes.push((index, crate::rt::region_prims(chunk, &hidden))); }
+        if self.rt_track && mask != 0 { self.rt_changes.push((index, crate::rt::region_prims(chunk, &hidden))); }
         let entry = match chunk {
             Chunk::Uniform(m) => { self.release_chunk(index); UNIFORM_FLAG | *m as u32 }
             Chunk::Procedural => { self.release_chunk(index); PROCEDURAL_FLAG }
+            Chunk::Coarse(_) if mask == 0 => self.grid_entry(index),
             Chunk::Coarse(data) => {
                 self.release_chunk(index);
                 let Some(slot) = self.table_slot(device, queue, index) else { return };
@@ -550,37 +599,47 @@ impl GpuWorld {
                         }
                     };
                 }
-                self.table_writes.push(base..base + BRICKS_PER_CHUNK);
+                if mask != 0 || was_new { self.table_writes.push(base..base + BRICKS_PER_CHUNK); }
                 slot
             }
         };
         if entry != PROCEDURAL_FLAG && entry & UNIFORM_FLAG == 0 {
             let n = world.dims();
             let origin = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n*n)) * 32;
-            let mut data = Vec::with_capacity(34*34*34);
-            for z in -1..33 { for y in -1..33 { for x in -1..33 {
-                let p = origin + IVec3::new(x,y,z);
-                let mut m = if x>=0 && x<32 && y>=0 && y<32 && z>=0 && z<32 {
+            let sample = |local: IVec3| {
+                let p=origin+local;
+                let mut m=if local.cmpge(IVec3::ZERO).all() && local.cmplt(IVec3::splat(32)).all() {
                     match chunk {
-                        Chunk::Bricked(b) => match &b[brick_index(x,y,z)] {
+                        Chunk::Bricked(b) => match &b[brick_index(local.x,local.y,local.z)] {
                             Brick::Uniform(m) => *m,
-                            Brick::Dense(d) => d[voxel_index(x,y,z)],
+                            Brick::Dense(d) => d[voxel_index(local.x,local.y,local.z)],
                         },
-                        Chunk::Coarse(b) => b[brick_index(x,y,z)],
+                        Chunk::Coarse(b) => b[brick_index(local.x,local.y,local.z)],
                         _ => world.get(p),
                     }
                 } else { world.get(p) };
-                if hidden.iter().any(|&(b,v)| {
-                    x >= 0 && x < 32 && y >= 0 && y < 32 && z >= 0 && z < 32
-                        && b as usize == brick_index(x,y,z) && v as usize == voxel_index(x,y,z)
-                }) { m = AIR; }
-                data.push(m);
-            } } }
-            let lod = region_lod(&data, world.materials());
-            let base = (entry & !COARSE_FLAG) as usize * TABLE_WORDS + BRICKS_PER_CHUNK;
-            self.tables[base..base+lod.len()].copy_from_slice(&lod);
-            self.table_writes.push(base..base+lod.len());
+                // The same hidden-cell set is used on both sides of region borders.
+                if let Some(r)=world.chunk_index(World::chunk_of(p)) {
+                    if let Some(hidden)=self.hidden.get(&r) {
+                        let l=p-World::chunk_of(p)*32;
+                        if hidden.contains(&(brick_index(l.x,l.y,l.z) as u8,voxel_index(l.x,l.y,l.z) as u16)) { m=AIR; }
+                    }
+                }
+                m
+            };
+            let cache=self.lod_cache.entry(index).or_default();
+            let changed=update_lod(cache,lod_mask,sample,world.materials());
+            let base=(entry & !COARSE_FLAG) as usize*TABLE_WORDS+BRICKS_PER_CHUNK;
+            for i in changed {
+                let words=pack_lod(cache[i]);
+                let start=base+i*4;
+                if self.tables[start..start+4] != words {
+                    self.tables[start..start+4].copy_from_slice(&words);
+                    self.table_writes.push(start..start+4);
+                }
+            }
         }
+
         let address = self.grid_address(device, queue, index);
         if self.grid[address] != entry {
             let holds = |e: u32| e != PROCEDURAL_FLAG && (e & UNIFORM_FLAG == 0 || e & 0xFF != AIR as u32);
@@ -609,6 +668,7 @@ impl GpuWorld {
     }
 
     fn release_chunk(&mut self, index: usize) {
+        self.lod_cache.remove(&index);
         let Some(slot) = self.chunk_slot.remove(&index) else { return };
         let base = slot as usize * TABLE_WORDS;
         for &e in &self.tables[base..base + BRICKS_PER_CHUNK] {
@@ -672,6 +732,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hidden_updates_ignore_order_duplicates_and_unchanged_cells() {
+        let a=IVec3::new(1,1,1);
+        let b=IVec3::new(9,1,1);
+        let previous=group_hidden(2,[a,b]);
+        assert!(hidden_changes(&previous,&group_hidden(2,[b,a,a])).is_empty());
+        let removed=hidden_changes(&previous,&group_hidden(2,[a]));
+        assert_eq!(removed,vec![(0,2)],"only the changed chunk is dirty");
+        assert_eq!(hidden_changes(&group_hidden(2,[a]),&previous),vec![(0,2)]);
+        let moved=hidden_changes(&previous,&group_hidden(2,[a,b+IVec3::X]));
+        assert_eq!(moved,vec![(0,2)],"moving inside a chunk still refreshes it");
+    }
+
+    #[test]
+    fn incremental_lod_matches_rebuild_and_skips_unchanged_work() {
+        let registry=vi_core::MaterialRegistry::from_ron_str(include_str!("../../../assets/materials.ron")).unwrap();
+        let material=registry.require("regolith").unwrap();
+        let mut data=vec![AIR;34*34*34];
+        for z in -1i32..33 { for y in -1i32..16 { for x in -1i32..33 {
+            data[((x+1)+(y+1)*34+(z+1)*34*34) as usize]=material;
+        } } }
+        let mut cache=Vec::new();
+        let sample=|p:IVec3| data[((p.x+1)+(p.y+1)*34+(p.z+1)*34*34) as usize];
+        update_lod(&mut cache,u64::MAX,sample,&registry);
+        let count=std::cell::Cell::new(0usize);
+        let changed=update_lod(&mut cache,0,|p| { count.set(count.get()+1); sample(p) },&registry);
+        assert!(changed.is_empty()); assert_eq!(count.get(),0);
+        // Repeated edits cross chunk boundaries. Include their one-chunk face halo.
+        let mask=(1u64<<0)|(1u64<<1)|(1u64<<4)|(1u64<<16)|(1u64<<5)|(1u64<<17);
+        let start=std::time::Instant::now();
+        for step in 0..16 {
+            let x=7+step%2;
+            let i=(x+1)+(7+1)*34+(7+1)*34*34;
+            data[i]=if step%3==0 { AIR } else { material };
+            let changed=update_lod(&mut cache,mask,|p| {
+                count.set(count.get()+1);
+                data[((p.x+1)+(p.y+1)*34+(p.z+1)*34*34) as usize]
+            },&registry);
+            assert!(changed.len()<4681/8);
+            let expected=region_lod(&data,&registry);
+            let actual:Vec<_>=cache.iter().copied().flat_map(pack_lod).collect();
+            for (i,(a,b)) in actual.iter().zip(&expected).enumerate() { assert_eq!(a,b,"edit {step}, word {i}"); }
+        }
+        assert!(count.get()<16*32768,"bounded work for four touched chunks");
+        eprintln!("16 incremental edits + full-reference comparisons: {:?}; incremental sample calls: {}",start.elapsed(),count.get());
+    }
+
+    #[test]
     fn region_pyramid_averages_all_colors_and_excludes_internal_faces() {
         let registry = vi_core::MaterialRegistry::from_ron_str(include_str!("../../../assets/materials.ron")).unwrap();
         let a = registry.require("regolith").unwrap();
@@ -707,6 +814,38 @@ mod tests {
         // A page clear overlaps its later cell writes; another table is independent.
         let ranges = vec![200..201, 100..612, 613..620, 612..613, 900..910, 110..111];
         assert_eq!(merged_ranges(ranges), vec![100..620, 900..910]);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; validates sparse LOD uploads and RT invalidation"]
+    fn unchanged_lod_refresh_uploads_nothing_and_does_not_rebuild_rt() {
+        let gpu=pollster::block_on(crate::Gpu::new(crate::Gpu::default_instance(),None)).unwrap();
+        let mut world=vi_world::test_util::small_world(64);
+        let mut p=world.center().as_ivec3()+IVec3::new(37,5,-70);
+        p.x=(p.x & !31)+31;
+        let material=world.materials().require("regolith").unwrap();
+        world.set(p,AIR);
+        world.set(p+IVec3::X,material);
+        world.set(p,material);
+        let mut mirror=GpuWorld::new(&gpu.device,&gpu.queue,&world);
+        mirror.enable_rt_tracking(&world);
+        mirror.sync(&gpu.device,&gpu.queue,&mut world);
+        mirror.take_rt_changes();
+        let index=world.chunk_index(World::chunk_of(p)).unwrap();
+        mirror.stats.upload_bytes=0;
+        mirror.update_chunk(&gpu.device,&gpu.queue,&world,index,0);
+        mirror.flush_uploads(&gpu.queue);
+        assert_eq!(mirror.stats.upload_bytes,0);
+        assert!(mirror.take_rt_changes().is_empty());
+        let neighbor=world.chunk_index(World::chunk_of(p+IVec3::X)).unwrap();
+        let normal=mirror.lod_cache[&neighbor].last().unwrap().normal;
+        world.set(p,AIR);
+        mirror.sync(&gpu.device,&gpu.queue,&mut world);
+        assert_ne!(normal,mirror.lod_cache[&neighbor].last().unwrap().normal,"adjacent region normal must refresh");
+        let changes=mirror.take_rt_changes();
+        assert!(changes.iter().all(|(i,_)| *i != neighbor),"normal-only change must not rebuild neighbor RT");
+        assert!(mirror.stats.upload_bytes<20_000,"one edit uploaded {} bytes",mirror.stats.upload_bytes);
+        eprintln!("one voxel edit: {} bytes uploaded",mirror.stats.upload_bytes);
     }
 
     #[test]
