@@ -16,6 +16,9 @@ pub const USER_GRAPHICS_FILE: &str = "graphics.user.ron";
 #[serde(default)]
 pub struct GraphicsSettings {
     pub impostor_lod: vi_render::ImpostorLodSettings,
+    pub normal_strength: f32,
+    pub normal_filter_radius: u32,
+    pub normal_interpolation: bool,
     /// Native graphics API. Unlike the other options it is read at start-up only, so
     /// changing it in the menu restarts the game.
     pub backend: GraphicsBackend,
@@ -88,6 +91,9 @@ impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
             impostor_lod: Default::default(),
+            normal_strength: 1.0,
+            normal_filter_radius: 1,
+            normal_interpolation: false,
             backend: GraphicsBackend::Auto,
             quality: Quality::Auto,
             auto_adapter: 0,
@@ -350,7 +356,17 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, env: &MenuEnv)
                 let grid = egui::Grid::new(("settings grid", tab.label())).num_columns(2).spacing([20.0, 12.0]);
                 match tab {
                     Tab::Display => display_tab(ui, grid, settings, env),
-                    Tab::Graphics => graphics_tab(ui, grid, settings, env),
+                    Tab::Graphics => {
+                        graphics_tab(ui, grid, settings, env);
+                        ui.separator();
+                        ui.label("Нормали природных поверхностей");
+                        ui.add(egui::Slider::new(&mut settings.normal_strength, 0.0..=1.0).text("Сила"));
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut settings.normal_filter_radius, 1, "3×3×3");
+                            ui.selectable_value(&mut settings.normal_filter_radius, 2, "5×5×5");
+                        });
+                        ui.checkbox(&mut settings.normal_interpolation, "Интерполяция локального поля");
+                    },
                     Tab::Game => game_tab(ui, grid, settings),
                     Tab::Controls => controls_tab(ui, grid, settings),
                     Tab::Sound => sound_tab(ui, grid, settings),

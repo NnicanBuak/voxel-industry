@@ -908,6 +908,12 @@ pub struct VoxelRenderer {
     pub wireframe: bool,
     /// Blue grid on the visible voxel faces, independent of triangle wireframe.
     pub surface_grid: bool,
+    pub normals_debug: bool,
+    pub geometric_normals_debug: bool,
+    /// Local natural-surface filter: 1 = 3 cubed, 2 = 5 cubed.
+    pub normal_filter_radius: u32,
+    pub normal_interpolation: bool,
+    pub normal_strength: f32,
     object_pipeline: wgpu::RenderPipeline,
     object_inside_pipeline: wgpu::RenderPipeline,
     marker_visible_pipeline: wgpu::RenderPipeline,
@@ -1502,6 +1508,11 @@ impl VoxelRenderer {
             wire_pipelines: None,
             wireframe: false,
             surface_grid: false,
+            normals_debug: false,
+            geometric_normals_debug: false,
+            normal_filter_radius: 1,
+            normal_interpolation: false,
+            normal_strength: 1.0,
             object_pipeline,
             object_inside_pipeline,
             marker_visible_pipeline,
@@ -2590,7 +2601,7 @@ impl VoxelRenderer {
         let trace_world = self.world_visible && !self.camera_in_solid;
         let rt_active = self.render_mode != crate::rt::RenderMode::Standard
             && !self.wireframe
-            && !self.ray_cost
+            && !self.ray_cost && !self.normals_debug
             && trace_world
             && crate::rt::RtFrame::supported(device, internal)
             && self.rt.ready();
@@ -2646,7 +2657,7 @@ impl VoxelRenderer {
             }
             None => ([0.0; 4], [[0.0; 4]; 3]),
         };
-        let wants_cache = (self.progressive != 1 || self.gi) && !self.wireframe && !self.ray_cost && trace_world && !rt_active;
+        let wants_cache = (self.progressive != 1 || self.gi) && !self.wireframe && !self.ray_cost && !self.normals_debug && trace_world && !rt_active;
         if wants_cache && crate::cached::CachedRenderer::supported(device, internal) {
             if self.cached_renderer.as_ref().is_none_or(|c| c.size()!=internal) {
                 self.cached_renderer=Some(crate::cached::CachedRenderer::new(device,internal,&self.layout,self.pipeline_cache.clone()));
@@ -2657,7 +2668,7 @@ impl VoxelRenderer {
         let progressive = 1;
         let split = progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting;
         let accumulate = progressive == PROGRESSIVE_SAMPLES && !split;
-        if (accumulate || split) && !self.ray_cost && (self.sample_object_reference.len() != self.objects.len()
+        if (accumulate || split) && !self.ray_cost && !self.normals_debug && (self.sample_object_reference.len() != self.objects.len()
             || self.sample_object_reference.iter().zip(&self.objects).any(|(a, b)| {
                 a.material != b.material || a.block != b.block
                     || !Vec3::from(a.center).abs_diff_eq(Vec3::from(b.center), VIEW_POSITION_EPS)
@@ -2672,6 +2683,11 @@ impl VoxelRenderer {
         }
         let debug_flags = scene.show_flagged_chunks as u32
             | if self.surface_grid { 32 } else { 0 }
+            | if self.normals_debug { 64 } else { 0 }
+            | if self.geometric_normals_debug { 128 } else { 0 }
+            | if self.normal_filter_radius >= 2 { 256 } else { 0 }
+            | if self.normal_interpolation { 512 } else { 0 }
+            | ((self.normal_strength.clamp(0.0, 1.0) * 255.0).round() as u32) << 16
             | (self.ray_cost as u32) << 1
             | if self.wireframe { WIREFRAME_FLAG } else { 0 }
             | if accumulate { ACCUMULATE_FLAG } else { 0 };
@@ -2798,7 +2814,7 @@ impl VoxelRenderer {
         // diagnostic timers (and the extra passes that isolate categories) only while profiling.
         let control = if self.profiling || cache_active { self.timer.as_ref() } else { None };
         let diag = if self.profiling { self.timer.as_ref() } else { None };
-        let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !self.ray_cost;
+        let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !self.ray_cost && !self.normals_debug;
         let shadow_dirty = self.scene_shadows.prepare(queue, camera.position, scene.sun_dir, self.object_draw_radius,
             shadow_enabled, self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
         let mut draws = if shadow_dirty {
@@ -3052,7 +3068,7 @@ impl VoxelRenderer {
             pass.set_pipeline(self.world_fill_pipeline.as_ref().expect("progressive fill pipeline prepared"));
             pass.draw(0..3, 0..1);
         } else {
-            if diag.is_some() && trace_world && !self.ray_cost && !rt_active && self.full_world_pipeline.is_some() {
+            if diag.is_some() && trace_world && !self.ray_cost && !self.normals_debug && !rt_active && self.full_world_pipeline.is_some() {
                 // Profiling only: the same primary rays with cheap lighting, to split the world pass
                 // into surface search and lighting. The real pass below clears what this draws.
                 let mut pass = scene_pass(encoder, targets, diag, "world surface search (profiling)", true, SLOT_SURFACE as u32);
@@ -3124,7 +3140,7 @@ impl VoxelRenderer {
                 model_stats = drawn;
             }
         }
-        if self.world_visible && !self.ray_cost && self.dust && !self.dust_puffs.is_empty() {
+        if self.world_visible && !self.ray_cost && !self.normals_debug && self.dust && !self.dust_puffs.is_empty() {
             if let Some(pipeline) = &self.smoke_pipeline {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     multiview_mask: None,
@@ -3167,7 +3183,7 @@ impl VoxelRenderer {
         }
         // Draw the marker after all 3D geometry. Reversed depth selects a muted tint
         // where another surface is closer, without modifying the scene depth.
-        if self.world_visible && !self.ray_cost && self.marker_count > 0 {
+        if self.world_visible && !self.ray_cost && !self.normals_debug && self.marker_count > 0 {
             let mut pass = scene_pass(encoder, targets, None, "dig marker overlay", false, 1);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_vertex_buffer(0, self.instances.slice(..));
@@ -3763,7 +3779,7 @@ mod tests {
             for z in -8..=8 { world.set(ground + IVec3::new(x, 0, z), material); }
         }
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("surface grid regression"),
+            label: Some("surface diagnostic regression"),
             size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -3803,6 +3819,87 @@ mod tests {
             renderer.surface_grid = false;
             let restored = draw(&mut renderer, &mut world);
             assert!(blue_pixels(&restored) < blue_pixels(&grid) - 100, "grid remains after disabling it");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; validates world-space normal colours and postprocessing bypass"]
+    fn normal_debug_preserves_world_space_normals_without_lighting() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(32);
+        let ground = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 4.0)).floor().as_ivec3();
+        let material = world.materials().require("regolith").unwrap();
+        for x in -8..=8 {
+            for z in -8..=8 { world.set(ground + IVec3::new(x, 0, z), material); }
+        }
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("surface diagnostic regression"),
+            size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, texture.format(), &world);
+        renderer.progressive = 1;
+        renderer.fog_density = 0.0;
+        renderer.wait_for_active_pipelines(&gpu.device);
+        let camera = Camera { position: ground.as_vec3() + Vec3::new(0.3, 12.0, 8.0),
+            forward: Vec3::new(0.0, -12.0, -8.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, highlight: None, preview: None,
+            show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
+        let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
+            for _ in 0..4 {
+                renderer.sync(&gpu.device, &gpu.queue, world);
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (128, 128), camera, &scene);
+                gpu.queue.submit([encoder.finish()]);
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            }
+            crate::read_texture_rgba8(&gpu, &texture).unwrap()
+        };
+        renderer.normals_debug = true;
+        renderer.geometric_normals_debug = true;
+        let geometric = draw(&mut renderer, &mut world, &camera);
+        let pixel = |image: &[u8]| image[(64*128+64)*4..(64*128+64)*4+3].to_vec();
+        let center = pixel(&geometric);
+        assert!(center[1] > 250 && (180..=195).contains(&center[0]) && (180..=195).contains(&center[2]), "expected world +Y, got {center:?}");
+        renderer.geometric_normals_debug = false;
+        for radius in [1,2] {
+            renderer.normal_filter_radius = radius;
+            for interpolate in [false,true] {
+                renderer.normal_interpolation = interpolate;
+                let shading = draw(&mut renderer, &mut world, &camera);
+                assert_eq!(pixel(&shading), center, "flat field tilted");
+            }
+        }
+        let rotated = Camera { position: camera.position + Vec3::new(0.2,0.0,0.0),
+            forward: (camera.forward + Vec3::new(-0.01,0.0,0.0)).normalize(), ..camera };
+        let moved = draw(&mut renderer, &mut world, &rotated);
+        assert_eq!(pixel(&moved),center,"camera rotated world normals");
+        renderer.fog_density = 0.5;
+        let fogged = draw(&mut renderer, &mut world, &camera);
+        assert_eq!(pixel(&fogged), center, "fog affected normal RGB");
+        let edit = ground + IVec3::new(1,1,0);
+        world.set(edit, material);
+        let changed = draw(&mut renderer, &mut world, &camera);
+        assert!(pixel(&changed)[0] < center[0]-5, "local edit did not tilt the field: {:?}",pixel(&changed));
+        world.set(edit, 0);
+        let restored = draw(&mut renderer, &mut world, &camera);
+        assert_eq!(pixel(&restored),center,"removed voxel left a stale normal");
+        renderer.set_objects(&gpu.device, &gpu.queue, &[ObjectInstance {
+            center: (ground.as_vec3()+Vec3::new(0.0,4.0,0.0)).to_array(),
+            block: 0.0, half_extents: [3.0;3], material: material as u32,
+            rotation: Quat::IDENTITY.to_array(),
+        }]);
+        let object = draw(&mut renderer, &mut world, &camera);
+        let object_center = pixel(&object);
+        assert!(object_center[2] > object_center[1]+40,"box missing or lit instead of normal RGB: {object_center:?}");
+        renderer.set_objects(&gpu.device,&gpu.queue,&[]);
+
+        if let Ok(path) = std::env::var("VI_NORMALS_CAPTURE") {
+            image::save_buffer(path, &fogged, 128, 128, image::ColorType::Rgba8).unwrap();
         }
     }
 

@@ -91,6 +91,13 @@ const DEBUG_ACTIVE_CHUNKS: u32 = 1u;
 // Shows the class and traversal cost of every primary ray instead of the shaded world.
 const DEBUG_RAY_COST: u32 = 2u;
 const DEBUG_WIREFRAME: u32 = 16u;
+const DEBUG_NORMALS: u32 = 64u;
+const DEBUG_GEOMETRIC_NORMALS: u32 = 128u;
+fn normals_debug() -> bool { return (frame.dims.y & DEBUG_NORMALS) != 0u; }
+fn normal_color(shading: vec3f, geometric: vec3f) -> vec4f {
+    let n = select(shading, geometric, (frame.dims.y & DEBUG_GEOMETRIC_NORMALS) != 0u);
+    return vec4f(normalize(n) * 0.5 + 0.5, 1.0);
+}
 // Frames are accumulated samples: shadow taps move to a new low-discrepancy position each frame
 // (`frame.anim.z` is the sample index) and the history averages them.
 const ACCUMULATE_SAMPLES: u32 = 4u;
@@ -483,6 +490,49 @@ fn voxel_at(p: vec3i) -> u32 {
 // Voxels drawn as moving cubes are already air in the GPU copy (see `GpuWorld::set_hidden`).
 fn solid_at(p: vec3i) -> f32 {
     return select(0.0, 1.0, voxel_at(p) != 0u);
+}
+
+// Local derivative of a separable binomial occupancy filter. Queries use world
+// coordinates, so edits and neighbouring storage chunks share the same field.
+fn local_voxel_normal(cell: vec3i) -> vec3f {
+    var gradient = vec3f(0.0);
+    let radius = select(1, 2, (frame.dims.y & 256u) != 0u);
+    for (var z = -radius; z <= radius; z++) {
+        for (var y = -radius; y <= radius; y++) {
+            for (var x = -radius; x <= radius; x++) {
+                let d = vec3f(f32(x), f32(y), f32(z));
+                var w = vec3f(2.0) - abs(d);
+                if (radius == 2) {
+                    // [1,4,6,4,1] smoothing, [-1,-2,0,2,1] derivative.
+                    w = select(vec3f(4.0),vec3f(1.0),abs(d)>vec3f(1.0));
+                    w = select(w,vec3f(6.0),d==vec3f(0.0));
+                }
+                var derivative = d;
+                if (radius == 2) { derivative = sign(d) * select(vec3f(2.0),vec3f(1.0),abs(d)>vec3f(1.0)); }
+                gradient -= solid_at(cell+vec3i(x,y,z)) * derivative * vec3f(w.y*w.z,w.x*w.z,w.x*w.y);
+            }
+        }
+    }
+    return gradient;
+}
+fn local_surface_normal(p: vec3f, geometric: vec3f) -> vec3f {
+    let inside = p - geometric * 0.001;
+    var gradient = local_voxel_normal(vec3i(floor(inside)));
+    if ((frame.dims.y & 512u) != 0u) {
+        let q = inside - 0.5;
+        let base = vec3i(floor(q));
+        let f = fract(q);
+        gradient = vec3f(0.0);
+        for (var z=0; z<2; z++) { for (var y=0; y<2; y++) { for (var x=0; x<2; x++) {
+            let w = select(vec3f(1.0)-f,f,vec3i(x,y,z)==vec3i(1));
+            gradient += local_voxel_normal(base+vec3i(x,y,z))*w.x*w.y*w.z;
+        } } }
+    }
+    if (dot(gradient,gradient)<1e-6) { return geometric; }
+    let n = normalize(gradient);
+    if (dot(n,geometric)<=0.0) { return geometric; }
+    let strength = f32((frame.dims.y >> 16u) & 255u)/255.0;
+    return normalize(mix(geometric,n,strength));
 }
 
 // Fraction of non-air voxels in the 8³ brick with brick coordinate `b`.

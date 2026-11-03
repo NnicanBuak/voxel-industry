@@ -108,11 +108,19 @@ fn particle_surface(in: ParticleOut) -> ParticleSurface {
 
 @fragment
 fn fs_particle_fast(in: ParticleOut) -> ParticleColor {
+    if (normals_debug()) {
+        let surface = particle_surface(in);
+        var out: ParticleColor; out.color = shade_particle(in,surface,in.pos.xy).color;
+        return out;
+    }
     let surface = particle_surface(in);
     let mat = materials[in.material];
     var out: ParticleColor;
     let ao = 0.85;
-    out.color = vec4f(mat.rgb * lighting(surface.world, surface.normal, 1.0, ao), 1.0);
+    var ns = surface.normal;
+    if (mat.w < -0.5 && in.radius == 0.0) { ns = local_surface_normal(in.center,surface.normal); }
+    let visible = select(0.0,1.0,dot(surface.normal,frame.sun_dir.xyz)>0.0);
+    out.color = vec4f(mat.rgb * lighting(surface.world, ns, visible, ao), 1.0);
     return out;
 }
 
@@ -138,20 +146,24 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
     // away from solid mass that is the radial up vector.
     var ns = surface.normal;
     if (natural && in.radius == 0.0) {
-        let sf = smooth_field(in.center);
-        let sn = natural_mass_normal(sf.xyz, in.center, sf.w);
-        ns = normalize(mix(in.normal, sn, NATURAL_SMOOTH_NORMAL));
+        let sn = local_surface_normal(in.center, surface.normal);
+        ns = sn;
     }
 
+    if (normals_debug()) {
+        var out: SurfaceShade; out.color = normal_color(ns,surface.normal); out.normal = ns; out.ao = 1.0;
+        return out;
+    }
     var shadow = 0.0;
     if (!EVALUATE_SHADOWS) {
         shadow = 1.0;
-    } else if (dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
+    } else if (dot(surface.normal, frame.sun_dir.xyz) > 0.0 && dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
         // The grain's own cell is hidden from shadow rays; start just off its face.
         var start = surface.world + surface.normal * 0.05 + up * 0.5;
         if (natural) { start = natural_shadow_start(start); }
         shadow = sun_shadow_surface(surface.world + surface.normal * 0.05, start, dist);
     }
+    shadow *= select(0.0,1.0,dot(surface.normal,frame.sun_dir.xyz)>0.0);
     var col = albedo * lighting(surface.world, ns, shadow * mix(1.0, ao, AO_DIRECT), ao);
     var emission = vec3f(0.0);
     if (mat.w > 0.5 && mat.w < 1.5) {
