@@ -193,7 +193,7 @@ impl ProgressiveView {
 /// Screen tile edge for the full-resolution trace of edited voxels, internal pixels.
 const EDIT_TILE: u32 = 32;
 
-/// Scissor rects (x, y, width, height) in internal pixels covering the edited 8Р В РІР‚в„ўР РЋРІР‚вЂњ chunks of
+/// Scissor rects (x, y, width, height) in internal pixels covering the edited 8Р В Р’В Р Р†Р вЂљРІвЂћСћР В Р Р‹Р Р†Р вЂљРІР‚Сљ chunks of
 /// each (region, chunk mask), grown by one voxel for smoothed normals and AO. Rows of marked
 /// tiles become runs, so the draw count stays bounded by the screen size, not the edit count.
 fn edit_rects(
@@ -1074,7 +1074,7 @@ pub struct VoxelRenderer {
     /// Raymarching cost scales with pixel count; composite upsamples to the output size.
     pub render_scale: f32,
     /// Progressive world tracing: block edge 2 or 4 traces one pixel per block each frame;
-    /// 1 traces every pixel. A still view converges to the full image after edgeР В РІР‚в„ўР В РІР‚В  frames.
+    /// 1 traces every pixel. A still view converges to the full image after edgeР В Р’В Р Р†Р вЂљРІвЂћСћР В Р’В Р Р†Р вЂљР’В  frames.
     /// [`PROGRESSIVE_SAMPLES`] traces a GPU-budgeted batch of pixels each frame and averages
     /// successive sweeps while the view stays still.
     pub progressive: u32,
@@ -1097,7 +1097,7 @@ pub struct VoxelRenderer {
     pub render_mode: crate::rt::RenderMode,
     /// Regions the ray tracing mirror may rebuild per frame; `usize::MAX` removes the limit.
     pub rt_build_budget: usize,
-    /// Blocks per region axis in the acceleration structure: 1 (a BLAS per 32Р В РІР‚в„ўР РЋРІР‚вЂњ region), 2 or 4.
+    /// Blocks per region axis in the acceleration structure: 1 (a BLAS per 32Р В Р’В Р Р†Р вЂљРІвЂћСћР В Р Р‹Р Р†Р вЂљРІР‚Сљ region), 2 or 4.
     /// Read when the ray tracing path starts.
     pub rt_split: u32,
     rt: crate::rt::RtSlot,
@@ -3814,7 +3814,7 @@ fn write_height_level(queue: &wgpu::Queue, texture: &wgpu::Texture, mip_level: u
     }
 }
 
-/// Maximum pyramid of the six `res`Р В РІР‚в„ўР В РІР‚В  height-map faces, mip 1 upwards: (edge, texels). Each
+/// Maximum pyramid of the six `res`Р В Р’В Р Р†Р вЂљРІвЂћСћР В Р’В Р Р†Р вЂљР’В  height-map faces, mip 1 upwards: (edge, texels). Each
 /// texel covers its 2 x 2 children; the last row and column of an odd level also take the
 /// leftover child, so every base texel is covered. Lets rays skip empty space.
 fn max_mips(res: u32, base: &[f32]) -> Vec<(u32, Vec<f32>)> {
@@ -5189,6 +5189,54 @@ mod tests {
         Flight { from: Vec3::ZERO, to: Vec3::ZERO, material: 1, age: 0,
             duration: 1, hides_destination: false, tag: 0, radius }
     }
+    #[test]
+    #[ignore = "requires Vulkan; compares particle overdraw orders with unchanged visible geometry"]
+    fn overlapping_particle_depth_order_keeps_the_image_and_bounds_gpu_work() {
+        let gpu=pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(),None)).unwrap();
+        let mut world=vi_world::test_util::small_world(64);
+        let material=world.materials().require("regolith").unwrap();
+        let eye=world.center()+Vec3::Y*(world.generator().surface_radius(Vec3::Y)+20.0);
+        let camera=Camera { position:eye, forward:Vec3::Z, up:Vec3::Y, fov_y:60f32.to_radians() };
+        let texture=gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label:Some("particle overdraw regression"),size:wgpu::Extent3d {width:256,height:256,depth_or_array_layers:1},
+            mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::COPY_SRC,view_formats:&[],
+        });
+        let target=texture.create_view(&Default::default());
+        let mut renderer=VoxelRenderer::new(&gpu.device,&gpu.queue,texture.format(),&world);
+        renderer.progressive=1;
+        renderer.dust=false;
+        renderer.set_profiling(true);
+        renderer.blocking_timer_readback=true;
+        renderer.wait_for_active_pipelines(&gpu.device);
+        let scene=SceneParams {helmet_visible:false,flashlight:false,sun_dir:Vec3::new(0.0,1.0,-1.0).normalize(),
+            sun_intensity:1.0,sun_visibility:0.0,earth_dir:Vec3::Z,earth_radius:0.02,earth_rotation:0.0,
+            highlight:None,preview:None,show_flagged_chunks:false,time:0.0,tick_alpha:0.5};
+        let mut images=Vec::new();
+        for reverse in [true,false] {
+            let mut flights:Vec<_>=(0..256).map(|i| {
+                let from=eye+Vec3::new(-0.5,-0.5,2.0+i as f32/256.0);
+                Flight {from,to:from,material,age:0,duration:1,hides_destination:false,tag:0,radius:0.0}
+            }).collect();
+            if reverse {flights.reverse();}
+            world.set_flights(flights);
+            let mut times=Vec::new();
+            for frame in 0..16 {
+                renderer.sync(&gpu.device,&gpu.queue,&mut world);
+                let mut encoder=gpu.device.create_command_encoder(&Default::default());
+                renderer.render(&gpu.device,&gpu.queue,&mut encoder,&target,(256,256),&camera,&scene);
+                gpu.queue.submit([encoder.finish()]);
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let time=renderer.read_pass_times(&gpu.device).unwrap().particles;
+                if frame>=4 {times.push(time);}
+            }
+            times.sort_by(f32::total_cmp);
+            println!("particle order far_first={reverse}: 256 overlapping grains, Vulkan offscreen 256x256, GPU p50={:.3} ms, p99={:.3} ms",times[6],times[11]);
+            images.push(crate::read_texture_rgba8(&gpu,&texture).unwrap());
+        }
+        assert_eq!(images[0],images[1],"particle ordering changed the visible geometry or lighting");
+    }
+
     #[test]
     #[ignore = "requires native GPU; voxel shell geometry and CPU instance culling"]
     fn coherent_voxel_ball_renders_and_small_distant_voxel_is_not_submitted() {

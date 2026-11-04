@@ -35,7 +35,7 @@ const HAMMER_IMPACT_TICK: u32 = 27;
 const SHOVEL_CYCLE_TICKS: u32 = 54;
 const SHOVEL_SCOOP_TICKS: std::ops::Range<u32> = 16..30;
 /// Suction beams: radius at the nozzle (m), growth per metre of range, reach (m), intake and
-/// outflow (m³/s), speed of blown grains (m/s) and edge of the blown ball (voxels).
+/// outflow (mВі/s), speed of blown grains (m/s) and edge of the blown ball (voxels).
 const VACUUM_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.25, spread: 0.1, reach_m: 3.0, m3_s: 0.3, eject_m_s: 4.0 };
 /// The shovel scoops and pours loose matter in discrete swings.
 const SHOVEL_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.2, spread: 0.0, reach_m: 2.2, m3_s: 0.06, eject_m_s: 1.5 };
@@ -55,7 +55,7 @@ const VACUUM_PARTICLES_PER_TICK: usize = 4;
 const TOOL_UNLOAD_VOXELS_PER_TICK: usize = 16;
 /// Blown grains leave this far in front of the eye, past the held tool, metres.
 const VACUUM_EJECT_OFFSET_M: f32 = 0.7;
-/// Backpack volume, m³.
+/// Backpack volume, mВі.
 const BACKPACK_M3: f32 = 75.0;
 /// Debris count scales with the cube of this radius.
 const EXPLOSION_RADIUS_M: f32 = 1.0;
@@ -2039,6 +2039,36 @@ mod tests {
         tools.collect(&mut world, tools.sizes.vacuum, false);
         let promised = tools.backpack.get(&basalt).copied().unwrap_or(0) + tools.reserved.get(&basalt).copied().unwrap_or(0);
         assert!(promised <= 100, "{promised} voxels promised into a 100 voxel limit");
+    }
+
+    #[test]
+    fn ejection_cadence_batches_material_and_rapid_clicks_do_not_bypass_it() {
+        for (tool, period) in [(Tool::Vacuum,30u32),(Tool::Shovel,SHOVEL_CYCLE_TICKS)] {
+            for rapid_clicks in [false,true] {
+                let mut world=vi_world::test_util::small_world(64);
+                let mut machines=MachineSystem::new(world.materials()).unwrap();
+                let material=world.materials().require("regolith").unwrap();
+                let (eye,_) = stand(&world);
+                let eye=eye+Vec3::Y*100.0;
+                let mut tools=full_kit();
+                tools.tool=tool;
+                let initial=1_000_000;
+                if tool==Tool::Vacuum { tools.backpack.insert(material,initial); }
+                else { tools.shovel_load.insert(material,initial); }
+                let mut emitted_at=Vec::new();
+                for tick in 0..period*2+1 {
+                    let held=!rapid_clicks || tick%2==0;
+                    let input=ToolInput { secondary:held, secondary_pressed:held && (rapid_clicks || tick==0), ..Default::default() };
+                    let before=tools.backpack_total()+tools.shovel_total();
+                    tools.apply(&mut world,&mut machines,None,eye,Vec3::X,input,1.0/SIM_HZ);
+                    let emitted=before-tools.backpack_total()-tools.shovel_total();
+                    if emitted>0 { emitted_at.push(tick); }
+                    if tick%period!=0 { assert_eq!(emitted,0,"{tool:?} emitted between portions at tick {tick}"); }
+                    assert_eq!(tools.backpack_total()+tools.shovel_total()+world.grain_count() as u32,initial);
+                }
+                assert_eq!(emitted_at,vec![0,period,period*2],"{tool:?}, rapid={rapid_clicks}");
+            }
+        }
     }
 
     #[test]
