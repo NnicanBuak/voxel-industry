@@ -123,7 +123,7 @@ pub enum MachineKind {
     /// Bores a square shaft under itself, shattering rock and sucking up the loose matter;
     /// lays it out through its front face onto the block in front, and stops when that is full.
     Drill,
-    /// Cargo rocket on its launch pad: takes loose matter through bays at its foot and flies
+    /// Cargo rocket on its launch pad: accepts cargo through its inventory UI and flies
     /// it off for sale once the quota is aboard. Built with the world, not by the player, and
     /// cannot be removed.
     Rocket,
@@ -463,7 +463,7 @@ enum Function {
         port: CellSet,
     },
 
-    Rocket(rocket::RocketLayout),
+    Rocket,
     /// Nothing to do: a plain block.
     Passive,
 }
@@ -1280,7 +1280,7 @@ impl MachineSystem {
                 let port = outlet(0.0);
                 (Function::Drill { bore, port: CellSet::new(port.clone()) }, port)
             }
-            MachineKind::Rocket => (Function::Rocket(rocket::layout(x, &hull)), Vec::new()),
+            MachineKind::Rocket => (Function::Rocket, Vec::new()),
             MachineKind::Container | MachineKind::Compressor | MachineKind::Platform => (Function::Passive, Vec::new()),
         };
         Layout { hull: hull_cells, clear, visuals, function }
@@ -1738,7 +1738,7 @@ impl MachineSystem {
                 clock: 0,
                 turning: false,
             },
-            Function::Rocket(_) => State::Rocket(rocket::Rocket::new(self.tick)),
+            Function::Rocket => State::Rocket(rocket::Rocket::new(self.tick)),
             Function::Passive if placement.kind == MachineKind::Platform => State::Platform { supports: supports.unwrap_or([0.0; 4]) },
             Function::Passive if placement.kind == MachineKind::Compressor => State::Compressor { input: BTreeMap::new(), output: BTreeMap::new(), progress: 0 },
             Function::Passive if placement.kind == MachineKind::Container => State::Storage(BTreeMap::new()),
@@ -2053,18 +2053,12 @@ impl MachineSystem {
     pub fn ports(&self) -> Vec<Port> {
         let mut ports = Vec::new();
         for m in &self.machines {
-            let x = Xform::new(&m.placement, self.rates.voxel_m);
             match m.placement.kind {
                 MachineKind::Drill => {
                     if let Some((origin, rotation)) = self.output_block(m.id) {
                         ports.push(Port { machine: m.id, kind: PortKind::Output, pose: PortPose { origin, rotation } });
                     }
 
-                }
-                MachineKind::Rocket => {
-                    for (origin, rotation) in rocket::input_poses(x) {
-                        ports.push(Port { machine: m.id, kind: PortKind::Input, pose: PortPose { origin, rotation } });
-                    }
                 }
                 _ => {}
             }
@@ -2338,11 +2332,11 @@ impl MachineSystem {
             })
     }
 
+    /// Visual endpoint for explicitly created cargo effects; never collects world material.
     pub fn rocket_receiver_at(&self, cell: IVec3, from: Vec3) -> Option<Vec3> {
         let id = self.occupied.get(&cell)?;
-        let machine = self.machines.iter().find(|m| m.id == *id)?;
-        let Function::Rocket(layout) = machine.function.as_ref() else { return None };
-        Some(layout.receiver_near(from))
+        let machine = self.machines.iter().find(|m| m.id == *id && m.placement.kind == MachineKind::Rocket)?;
+        Some(rocket::receiver_near(Xform::new(&machine.placement, self.rates.voxel_m), from))
     }
 
     /// Sets the first-quota size of every required resource, voxels; a test and debugging aid.
@@ -2463,7 +2457,6 @@ impl MachineSystem {
         // Casing walls of finished bore layers, stamped after the pass (ownership is read
         // during it).
         let mut casings: Vec<(usize, Vec<IVec3>)> = Vec::new();
-        let occupied = &self.occupied;
         for index in order {
             let machine = &mut self.machines[index];
             let output_tick = tick % OUTPUT_SPAWN_INTERVAL_TICKS == machine.id as u64 % OUTPUT_SPAWN_INTERVAL_TICKS;
@@ -2570,21 +2563,16 @@ impl MachineSystem {
                         }
                     }
                 }
-                (State::Rocket(rocket), Function::Rocket(layout)) => {
-                    let id = machine.id;
+                (State::Rocket(rocket), Function::Rocket) => {
                     let flights_before = rocket.flights;
                     earned += rocket.step(
-                        layout,
                         world,
                         tick,
-                        rates.voxel_m,
                         machine.placement.origin,
                         &quota_requirements,
                         &self.compressed_for,
                         &self.campaign.offers,
                         &self.campaign.selected_offers,
-                        |c| occupied.get(&c) == Some(&id),
-                        &mut scratch,
                     );
                     quota_returned |= rocket.flights > flights_before;
                 }
