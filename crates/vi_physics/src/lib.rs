@@ -119,13 +119,16 @@ pub struct Player {
     jump_was_held: bool,
     /// Space was pressed anew in the air and has not been released since.
     jet_pressed: bool,
-    /// Eased 0..1 forward-dash strength; tilts the view down by `JET_DASH_TILT`.
+    /// Eased 0..1 dash strength; leans the body toward `jet_dir` without moving the camera.
     jet_dash: f32,
+    /// Unit direction of the dash acceleration in world space, eased while dashing.
+    jet_dir: Vec3,
     building_colliders: Vec<OrientedBox>,
 }
 
-/// View pitch added downwards at full dash, radians (45°).
-const JET_DASH_TILT: f32 = std::f32::consts::FRAC_PI_4;
+/// Share of the way the body's up axis leans toward the dash acceleration at full dash
+/// (0.5 leans a horizontal dash by 45°).
+const JET_DASH_LEAN: f32 = 0.5;
 /// Forward dash acceleration and top speed relative to the jetpack's lift and rise rate.
 const JET_DASH_ACCEL_SCALE: f32 = 2.0;
 const JET_DASH_SPEED_SCALE: f32 = 2.0;
@@ -201,6 +204,7 @@ impl Player {
             jump_was_held: false,
             jet_pressed: false,
             jet_dash: 0.0,
+            jet_dir: Vec3::ZERO,
             building_colliders: Vec::new(),
         }
     }
@@ -241,9 +245,14 @@ impl Player {
         self.jetting
     }
 
-    /// Downward pitch applied to the camera and body while jet-dashing, radians.
-    pub fn jet_dash_pitch(&self) -> f32 {
-        -self.jet_dash * JET_DASH_TILT
+    /// Up axis of the visible body: leans toward the dash acceleration while jet-dashing.
+    /// The camera is unaffected.
+    pub fn body_up(&self, world: &World) -> Vec3 {
+        let up = self.up(world);
+        if self.jet_dash <= 0.0 || self.jet_dir == Vec3::ZERO {
+            return up;
+        }
+        (up + (self.jet_dir - up) * (self.jet_dash * JET_DASH_LEAN)).normalize_or(up)
     }
 
     fn vox(&self, metres: f32) -> f32 {
@@ -283,7 +292,7 @@ impl Player {
 
     pub fn view_dir(&self, world: &World) -> Vec3 {
         let up = self.up(world);
-        let pitch = (self.pitch + self.jet_dash_pitch()).max(-1.55);
+        let pitch = self.pitch.max(-1.55);
         (self.heading * pitch.cos() + up * pitch.sin()).normalize()
     }
 
@@ -432,6 +441,7 @@ impl Player {
             self.jump_was_held = input.jump;
             self.jet_pressed = false;
             self.jet_dash = 0.0;
+            self.jet_dir = Vec3::ZERO;
             return;
         }
 
@@ -485,6 +495,13 @@ impl Player {
         self.jetting = can_burn && (lifting || dashing || input.crouch);
         let dash_target = if dashing { 1.0 } else { 0.0 };
         self.jet_dash += (dash_target - self.jet_dash) * (dt * JET_DASH_EASE).min(1.0);
+        // Shift thrusts along the view; Shift+Space adds the vertical axis to it.
+        let look = heading * self.pitch.cos() + up * self.pitch.sin();
+        let thrust_dir = if lifting { look + up } else { look }.normalize_or(heading);
+        if dashing {
+            let eased = if self.jet_dir == Vec3::ZERO { thrust_dir } else { self.jet_dir + (thrust_dir - self.jet_dir) * (dt * JET_DASH_EASE).min(1.0) };
+            self.jet_dir = eased.normalize_or(thrust_dir);
+        }
         if self.grounded && !(input.jump && !self.crouching && dt > 0.0) {
             self.jet_recharging = true;
         }
@@ -500,20 +517,22 @@ impl Player {
                 if v_up > limit {
                     v_up = (v_up - self.vox(jet.lift_m_s2) * dt).max(limit);
                 }
+            } else if dashing {
+                // The dash holds altitude: the thrust only cancels the local pull; the
+                // view-aligned thrust below does the rest.
+                v_up += self.vox(local_g) * dt;
             } else if lifting {
                 if v_up < self.vox(jet.max_rise_m_s) {
                     v_up = (v_up + self.vox(local_g + jet.lift_m_s2) * dt).min(self.vox(jet.max_rise_m_s).max(v_up));
                 }
-            } else if dashing {
-                // The dash holds altitude: the thrust only cancels the local pull.
-                v_up += self.vox(local_g) * dt;
             }
             if dashing {
                 let top = self.vox(jet.max_rise_m_s * JET_DASH_SPEED_SCALE);
-                let forward_speed = v_h.dot(heading);
-                if forward_speed < top {
-                    let step = self.vox(jet.lift_m_s2 * JET_DASH_ACCEL_SCALE) * dt;
-                    v_h += heading * step.min(top - forward_speed);
+                let speed_along = (v_h + up * v_up).dot(thrust_dir);
+                if speed_along < top {
+                    let push = thrust_dir * (self.vox(jet.lift_m_s2 * JET_DASH_ACCEL_SCALE) * dt).min(top - speed_along);
+                    v_up += push.dot(up);
+                    v_h += push - up * push.dot(up);
                 }
             }
         } else if self.jet_recharging {
@@ -1375,31 +1394,56 @@ mod tests {
     }
 
     #[test]
-    fn shift_in_the_air_dashes_forward_with_the_view_tilted_down_forty_five_degrees() {
+    fn shift_thrusts_along_the_view_and_leans_only_the_body() {
         let world = moon_world(640);
-        let mut player = grounded_player(&world);
-        player.jetpack = Some(Jetpack { fill_s: 3.5, lift_m_s2: 3.0, max_rise_m_s: 4.5 });
+        let jet = Jetpack { fill_s: 3.5, lift_m_s2: 3.0, max_rise_m_s: 4.5 };
         let dt = 1.0 / 60.0;
-        let up = player.up(&world);
-        player.pitch = 0.0;
+        let mpv = vi_core::units::VOXELS_PER_METRE;
         // On the ground Shift only sprints.
+        let mut player = grounded_player(&world);
+        player.jetpack = Some(jet);
         player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
         assert!(!player.jetting() && player.jet_dash == 0.0);
-        player.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
-        let forward = |p: &Player| p.velocity.dot(p.heading) / vi_core::units::VOXELS_PER_METRE;
-        let before = forward(&player);
+        // Looking 30 degrees up, Shift gains speed along the view, not along the heading only.
+        let mut dash = grounded_player(&world);
+        dash.jetpack = Some(jet);
+        dash.pitch = 0.5;
+        dash.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+        let up = dash.up(&world);
+        let view = dash.view_dir(&world);
+        let before = dash.velocity.dot(view) / mpv;
         for _ in 0..60 {
-            player.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
-            assert!(player.jetting() || player.grounded);
+            dash.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
         }
-        assert!(forward(&player) > before + 2.0, "dash gained only {} m/s", forward(&player) - before);
-        let tilt = player.view_dir(&world).dot(up).asin();
-        assert!((tilt + std::f32::consts::FRAC_PI_4).abs() < 0.05, "view tilt {tilt} rad");
-        // Releasing Shift eases the view back level.
+        assert!(dash.jetting());
+        assert!(dash.velocity.dot(view) / mpv > before + 2.0, "dash gained only {} m/s", dash.velocity.dot(view) / mpv - before);
+        assert!(dash.velocity.dot(up) > 0.0, "looking up must climb");
+        // The camera never tilts; the body leans toward the acceleration.
+        assert!((dash.view_dir(&world).dot(dash.up(&world)).asin() - 0.5).abs() < 0.01);
+        assert!(dash.body_up(&world).dot(up) < 0.999);
+        let lean_dir = dash.body_up(&world) - up * dash.body_up(&world).dot(up);
+        assert!(lean_dir.dot(dash.heading) > 0.0, "body must lean forward");
+        // Shift+Space adds the vertical axis: more climb than Shift alone.
+        let mut both = grounded_player(&world);
+        both.jetpack = Some(jet);
+        both.pitch = 0.0;
+        let mut flat = grounded_player(&world);
+        flat.jetpack = Some(jet);
+        flat.pitch = 0.0;
+        for p in [&mut both, &mut flat] {
+            p.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+            p.update(&world, &PlayerInput::default(), dt);
+        }
         for _ in 0..30 {
-            player.update(&world, &PlayerInput::default(), dt);
+            both.update(&world, &PlayerInput { sprint: true, jump: true, ..Default::default() }, dt);
+            flat.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
         }
-        assert!(player.view_dir(&world).dot(up).asin().abs() < 0.05);
+        assert!(both.velocity.dot(up) > flat.velocity.dot(up) + 0.5 * mpv);
+        // Releasing Shift levels the body.
+        for _ in 0..60 {
+            dash.update(&world, &PlayerInput::default(), dt);
+        }
+        assert!(dash.body_up(&world).dot(up) > 0.999);
     }
 
     #[test]
