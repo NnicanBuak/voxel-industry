@@ -35,6 +35,7 @@ fn fs_cached_gi(in: FullscreenOut) -> @location(0) vec4f {
             var normal=normalize(q-frame.world.xyz);
             if (hit.axis>=0) { normal=vec3f(axis_vec(hit.axis))*select(1.0,-1.0,direction[hit.axis]>0.0); }
             let mat=materials[hit.mat];
+            normal=hit_shading_normal(hit,q,normal,distance(q,frame.cam_pos.xyz)*pixel_angle(),mat.w < -0.5);
             let visibility=sun_shadow(q+normal*0.35,distance(q,frame.cam_pos.xyz));
             incoming=mat.rgb*(vec3f(0.025)+frame.sun_dir.w*max(dot(normal,frame.sun_dir.xyz),0.0)*visibility);
             if (mat.w>0.5 && mat.w<1.5) { incoming+=mat.rgb*0.8; }
