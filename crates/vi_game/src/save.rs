@@ -1,12 +1,10 @@
 //! Whole-game save files: edited regions, the moon's body, machines, campaign, player and
 //! backpack. Untouched terrain is not stored: the generator rebuilds it from the seed.
 //!
-//! A save lives in `saves/<seed>/` next to the user settings: `state.bin` (zstd-compressed
-//! bincode, version-prefixed) and a readable `meta.ron` copy of its header. Writes go to a
-//! temporary file that replaces the old one by rename; the previous save is kept as `.bak`.
-//! Matter in transit is not stored: before a capture, voxels flying into a hand tool are let
-//! go and individual grains settle onto the ground below. Coherent sand portions retain their
-//! position, velocity and voxel count until an actual collision.
+//! A playthrough lives in saves/<Save ID>/world.sav under the user data directory.
+//! The file contains the full generation configuration, material SVDAG and separated
+//! machines/world/player state. Legacy v4/v5 codecs are retained only for import.
+//! In-flight grains, coherent portions and meteors retain their positions and velocities.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,20 +25,30 @@ use vi_world::World;
 use crate::game::Game;
 use crate::tools::{Tool, ToolInput, Toolbelt};
 
-/// Version 4 removes transport building tags and states: older saves are refused.
-pub const FORMAT_VERSION: u32 = 4;
+/// Version 6 is the self-contained world.sav container.
+pub const FORMAT_VERSION: u32 = 6;
+const LEGACY_FORMAT_VERSION: u32 = 5;
+#[path = "save_file.rs"]
+mod file;
+pub use file::{list_saves, load_game, SaveEntry, SaveHeader, SaveId};
+pub(crate) fn file_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 /// Time between automatic saves.
 pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(300);
-/// Saves directory inside the assets folder, beside the user settings.
+/// Saves directory in per-user AppData.
 pub const SAVES_DIR: &str = "saves";
 /// Below this fraction of the intact moon's surface gravity the player is adrift: the save puts
 /// them back at the rocket instead.
 pub const RETURN_GRAVITY_FRACTION: f32 = 0.01;
-const STATE_FILE: &str = "state.bin";
+pub const STATE_FILE: &str = "world.sav";
+const LEGACY_STATE_FILE: &str = "state.bin";
 const META_FILE: &str = "meta.ron";
-const ZSTD_LEVEL: i32 = 3;
 
-/// Header of a save, also written as `meta.ron` for people.
+/// v4/v5 metadata ABI, also embedded as the common fields of the new header.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SaveMeta {
     pub version: u32,
@@ -238,7 +246,11 @@ impl From<CampaignSave> for CampaignProgress {
 pub struct SaveState {
     /// Edited 32³ regions: (region index, cells in x-fastest order).
     edits: Vec<(u32, Vec<MaterialId>)>,
-    /// Grains that found no ground or room to settle: (centre, voxels/s, material).
+    #[serde(skip)]
+    svdag: Option<std::sync::Arc<vi_world::svdag::Svdag>>,
+    #[serde(skip)]
+    meteors: Option<crate::meteors::MeteorSystem>,
+    /// Active grains: (centre, voxels/s, material), preserved without forcing a collision.
     grains: Vec<(Vec3, Vec3, MaterialId)>,
     body: BodyState,
     machines: MachinesSave,
@@ -254,6 +266,7 @@ pub struct SaveState {
 /// The part of a save taken where the world is simulated (the worker thread, or the game
 /// itself without one).
 pub struct WorldCapture {
+    meteors: crate::meteors::MeteorSystem,
     sand_balls: Vec<(Vec3, Vec3, MaterialId, u32)>,
     edits: Vec<(u32, Vec<MaterialId>)>,
     grains: Vec<(Vec3, Vec3, MaterialId)>,
@@ -264,25 +277,23 @@ pub struct WorldCapture {
     shovel_load: BTreeMap<MaterialId, u32>,
 }
 
-/// Captures the simulated state. Matter in transit is put down first, which changes the live
-/// world: voxels streaming into a hand tool are let go, then every grain in the air settles.
+/// Captures state between simulation ticks. Tool transit is released first; active physical
+/// grains and coherent portions retain their positions and velocities.
 pub(crate) fn capture_world(
     world: &mut World,
     machines: &mut MachineSystem,
     tools: &mut Toolbelt,
     eye: Vec3,
     look: Vec3,
+    meteors: &crate::meteors::MeteorSystem,
 ) -> WorldCapture {
     // Only a suction tool keeps voxels in transit: switching tools already lets them go. With
     // the button up, one tool step credits what arrived and drops the rest as loose grains.
     if matches!(tools.tool, Tool::Vacuum | Tool::Shovel) {
         tools.apply(world, machines, None, eye, look, ToolInput::default(), 1.0 / crate::game::SIM_HZ);
     }
-    let settled = world.settle_grains_now();
-    if settled > 0 {
-        log::info!("save: settled {settled} grains in flight");
-    }
     WorldCapture {
+        meteors: meteors.clone(),
         sand_balls: world.export_sand_balls(),
         edits: world.export_edits(),
         grains: world.export_individual_grains(),
@@ -297,7 +308,7 @@ pub(crate) fn capture_world(
 /// A save whose world part may still be on its way from the simulation thread.
 pub struct PendingSave {
     dir: PathBuf,
-    meta: SaveMeta,
+    meta: SaveHeader,
     capture: CaptureSource,
     player: PlayerSave,
     tools: ToolsSave,
@@ -312,7 +323,7 @@ enum CaptureSource {
 impl PendingSave {
     pub(crate) fn new(
         dir: PathBuf,
-        meta: SaveMeta,
+        meta: SaveHeader,
         capture: Result<WorldCapture, Receiver<WorldCapture>>,
         player: PlayerSave,
         tools: &Toolbelt,
@@ -333,12 +344,14 @@ impl PendingSave {
         Self { dir, meta, capture, player, tools, time_s }
     }
 
-    fn assemble(dir: PathBuf, meta: SaveMeta, player: PlayerSave, mut tools: ToolsSave, time_s: f32, capture: WorldCapture) -> (PathBuf, SaveMeta, SaveState) {
+    fn assemble(dir: PathBuf, meta: SaveHeader, player: PlayerSave, mut tools: ToolsSave, time_s: f32, capture: WorldCapture) -> (PathBuf, SaveHeader, SaveState) {
         tools.backpack = capture.backpack.into_iter().collect();
         tools.shovel_load = capture.shovel_load.into_iter().collect();
         let state = SaveState {
             sand_balls: capture.sand_balls,
             edits: capture.edits,
+            svdag: None,
+            meteors: Some(capture.meteors),
             grains: capture.grains,
             body: capture.body,
             machines: capture.machines,
@@ -351,7 +364,7 @@ impl PendingSave {
     }
 
     /// The finished save once the simulation thread has answered; `self` back otherwise.
-    pub fn try_finish(self) -> Result<std::result::Result<(PathBuf, SaveMeta, SaveState), Self>> {
+    pub fn try_finish(self) -> Result<std::result::Result<(PathBuf, SaveHeader, SaveState), Self>> {
         let capture = match self.capture {
             CaptureSource::Ready(capture) => *capture,
             CaptureSource::Waiting(receiver) => match receiver.try_recv() {
@@ -364,106 +377,134 @@ impl PendingSave {
     }
 }
 
-/// Writes a save atomically: the new file replaces the old one only once it is complete.
-pub fn write(dir: &Path, meta: &SaveMeta, state: &SaveState) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let bytes = encode(meta, state)?;
-    let packed = zstd::encode_all(&bytes[..], ZSTD_LEVEL).context("compressing the save")?;
-    let path = dir.join(STATE_FILE);
-    let tmp = dir.join(format!("{STATE_FILE}.tmp"));
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        file.write_all(&packed)?;
-        file.sync_all()?;
-    }
-    if path.is_file() {
-        let _ = std::fs::rename(&path, dir.join(format!("{STATE_FILE}.bak")));
-    }
-    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-    let pretty = ron::ser::to_string_pretty(meta, ron::ser::PrettyConfig::default())?;
-    let meta_tmp = dir.join(format!("{META_FILE}.tmp"));
-    std::fs::write(&meta_tmp, pretty)?;
-    std::fs::rename(&meta_tmp, dir.join(META_FILE))?;
-    log::info!("saved {} ({} KiB, {} edited regions)", path.display(), packed.len() / 1024, state.edits.len());
-    Ok(())
+pub fn write(dir: &Path, header: &SaveHeader, state: &SaveState) -> Result<()> {
+    file::write(dir, header, state)
+}
+#[cfg(test)]
+pub(crate) fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
+    file::encode(header, state)
+}
+#[cfg(test)]
+pub(crate) fn decode(bytes: &[u8]) -> Result<(SaveHeader, SaveState)> {
+    file::decode(bytes)
 }
 
-/// Directory of the save for a moon.
-pub fn dir_for(root: &Path, config: &WorldConfig) -> PathBuf {
+/// Legacy seed directory, used only when importing old files.
+#[cfg(test)]
+fn dir_for(root: &Path, config: &WorldConfig) -> PathBuf {
     root.join(config.seed.to_string())
 }
-
-/// Reads the save for `config`. `None` without a save, for another moon of the same seed, or
-/// when the file cannot be used; an unreadable or outdated file is renamed to `.bak` so it is
-/// neither lost nor overwritten.
-pub fn load(dir: &Path, config: &WorldConfig) -> Option<(SaveMeta, SaveState)> {
-    let path = dir.join(STATE_FILE);
-    if !path.is_file() {
-        return None;
-    }
-    match read(&path) {
-        Ok((meta, state)) if meta.matches(config) => Some((meta, state)),
-        Ok((meta, _)) => {
-            log::info!(
-                "save {} is for a different moon (radius {} vs {}); starting a new one",
-                path.display(), meta.radius_voxels, config.radius_voxels
-            );
-            None
-        }
-        Err(error) => {
-            let aside = dir.join(format!("{STATE_FILE}.bak"));
-            log::warn!("cannot load {}: {error:#}; moved to {} and starting a new moon", path.display(), aside.display());
-            let _ = std::fs::rename(&path, aside);
-            None
-        }
-    }
+#[cfg(test)]
+fn load(dir: &Path, config: &WorldConfig) -> Option<(SaveHeader, SaveState)> {
+    file::read(&dir.join(STATE_FILE))
+        .ok()
+        .filter(|(h, _)| h.matches(config))
 }
-
-fn read(path: &Path) -> Result<(SaveMeta, SaveState)> {
-    let packed = std::fs::read(path)?;
-    let bytes = zstd::decode_all(&packed[..]).context("decompressing")?;
-    decode(&bytes)
-}
-
-pub(crate) fn encode(meta: &SaveMeta, state: &SaveState) -> Result<Vec<u8>> {
-    let mut bytes = bincode::serialize(&(meta.version, meta, state)).context("encoding the save")?;
+#[cfg(test)]
+fn encode_legacy(meta: &SaveMeta, state: &SaveState) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        state.svdag.is_none() || state.edits.is_empty(),
+        "ambiguous saved geometry"
+    );
+    // Same Game State layout as v4, borrowing every field to avoid cloning dense edited regions.
+    #[derive(Serialize)]
+    struct GameState<'a> {
+        edits: &'a [(u32, Vec<MaterialId>)],
+        grains: &'a [(Vec3, Vec3, MaterialId)],
+        body: &'a BodyState,
+        machines: &'a MachinesSave,
+        campaign: &'a CampaignSave,
+        player: &'a PlayerSave,
+        tools: &'a ToolsSave,
+        time_s: f32,
+    }
+    let mut meta = meta.clone();
+    meta.version = LEGACY_FORMAT_VERSION;
+    let game = GameState {
+        edits: &[],
+        grains: &state.grains,
+        body: &state.body,
+        machines: &state.machines,
+        campaign: &state.campaign,
+        player: &state.player,
+        tools: &state.tools,
+        time_s: state.time_s,
+    };
+    let mut bytes = bincode::serialize(&(LEGACY_FORMAT_VERSION, &meta, game)).context("encoding the save")?;
+    let generated;
+    let dag = if let Some(dag) = &state.svdag {
+        dag.as_ref()
+    } else {
+        generated = vi_world::svdag::Svdag::encode(&state.edits)?;
+        &generated
+    };
+    bytes.extend(bincode::serialize(dag).context("encoding SVDAG")?);
     bytes.extend(bincode::serialize(&state.campaign.parcels).context("encoding delivered rewards")?);
     bytes.extend(bincode::serialize(&state.campaign.building_levels)?);
     bytes.extend(bincode::serialize(&state.sand_balls)?);
+    use sha2::Digest;
+    let checksum = sha2::Sha256::digest(&bytes);
+    bytes.extend_from_slice(&checksum);
     Ok(bytes)
 }
 
-pub(crate) fn decode(bytes: &[u8]) -> Result<(SaveMeta, SaveState)> {
+fn decode_legacy(bytes: &[u8]) -> Result<(SaveMeta, SaveState)> {
     let version: u32 = bincode::deserialize(&bytes).context("reading the version")?;
-    if version != FORMAT_VERSION {
-        bail!("format version {version}, expected {FORMAT_VERSION}");
+    if version != 4 && version != LEGACY_FORMAT_VERSION {
+        bail!("format version {version}, expected 4 or {LEGACY_FORMAT_VERSION}");
     }
+    let bytes = if version == LEGACY_FORMAT_VERSION {
+        use sha2::Digest;
+        anyhow::ensure!(bytes.len() >= 36, "truncated v5 save");
+        let (payload, checksum) = bytes.split_at(bytes.len() - 32);
+        anyhow::ensure!(
+            &sha2::Sha256::digest(payload)[..] == checksum,
+            "save checksum mismatch"
+        );
+        payload
+    } else {
+        bytes
+    };
     let mut cursor = std::io::Cursor::new(&bytes);
     let (_, mut meta, mut state): (u32, SaveMeta, SaveState) = bincode::deserialize_from(&mut cursor).context("decoding")?;
+    anyhow::ensure!(meta.version == version, "inconsistent save header");
+    if version == LEGACY_FORMAT_VERSION {
+        anyhow::ensure!(state.edits.is_empty(), "v5 geometry must use SVDAG");
+        let dag: vi_world::svdag::Svdag =
+            bincode::deserialize_from(&mut cursor).context("decoding SVDAG")?;
+        dag.validate(i32::MAX as usize)?;
+        state.svdag = Some(std::sync::Arc::new(dag));
+    }
     state.campaign.parcels = bincode::deserialize_from(&mut cursor).context("decoding delivered rewards")?;
-    if (cursor.position() as usize) < bytes.len() {
+    if version == LEGACY_FORMAT_VERSION || (cursor.position() as usize) < bytes.len() {
         state.campaign.building_levels = bincode::deserialize_from(&mut cursor).context("decoding building levels")?;
     }
-    if (cursor.position() as usize) < bytes.len() {
+    if version == LEGACY_FORMAT_VERSION || (cursor.position() as usize) < bytes.len() {
         state.sand_balls = bincode::deserialize_from(&mut cursor).context("decoding coherent sand portions")?;
     }
-    meta.version = FORMAT_VERSION;
+    anyhow::ensure!(
+        cursor.position() as usize == bytes.len(),
+        "trailing save data"
+    );
+    meta.version = LEGACY_FORMAT_VERSION;
     Ok((meta, state))
 }
 
 /// New game for `config`: restored from its save under `root` when one fits, otherwise a fresh
 /// moon with the launch site.
 pub fn new_or_loaded(config: WorldConfig, materials: std::sync::Arc<vi_core::MaterialRegistry>, root: Option<&Path>) -> Result<Game> {
-    let mut game = Game::new(config.clone(), materials)?;
-    let loaded = root.and_then(|root| load(&dir_for(root, &config), &config));
-    match loaded {
-        Some((meta, state)) => {
-            game.apply_save(state);
-            log::info!("loaded the save of moon {} ({} ticks, {:.0} s of play)", meta.seed, meta.ticks, meta.time_s);
+    if let Some(root) = root {
+        // Compatibility entry point for old callers: resume only an unambiguous matching save.
+        let matches: Vec<_> = list_saves(root)?
+            .into_iter()
+            .filter(|entry| entry.config.as_ref() == Some(&config) && entry.error.is_none())
+            .collect();
+        if matches.len() == 1 {
+            return load_game(&matches[0], materials);
         }
-        None => game.install_launch_site(),
     }
+    let mut game = Game::new(config, materials)?;
+    game.install_launch_site();
     Ok(game)
 }
 
@@ -471,17 +512,11 @@ impl Game {
     /// Starts a save of the current state into `root`; the world part comes from the
     /// simulation thread, see [`PendingSave::try_finish`].
     pub fn begin_save(&mut self, root: &Path) -> Result<PendingSave> {
-        let meta = SaveMeta {
-            version: FORMAT_VERSION,
-            seed: self.config.seed,
-            radius_voxels: self.config.radius_voxels,
-            voxel_m: vi_core::units::WORLD_VOXEL_SIZE_M,
-            ticks: self.completed_ticks(),
-            time_s: self.time,
-        };
+        let meta = SaveHeader::for_game(self);
         let capture = self.capture_world()?;
         let player = self.player_save();
-        Ok(PendingSave::new(dir_for(root, &self.config), meta, capture, player, &self.tools, self.time))
+        Ok(PendingSave::new(
+            root.join(self.save_id.as_str()), meta, capture, player, &self.tools, self.time))
     }
 
     /// Where the player is saved: here, or at the rocket while adrift in near-zero gravity.
@@ -505,8 +540,15 @@ impl Game {
     }
 
     /// Restores a loaded save into a freshly generated game, before its simulation starts.
-    pub fn apply_save(&mut self, state: SaveState) {
+    pub fn apply_save(&mut self, state: SaveState) -> Result<()> {
+        if let Some(dag) = state.svdag {
+            self.world.import_svdag(dag)?;
+        } else {
         self.world.import_edits(state.edits);
+        }
+        if let Some(meteors) = state.meteors {
+            self.meteors = meteors;
+        }
         self.world.import_grains(&state.grains);
         self.world.import_sand_balls(&state.sand_balls);
         self.world.body_mut().restore_state(&state.body);
@@ -544,6 +586,7 @@ impl Game {
         if self.moon_report().gravity_fraction < RETURN_GRAVITY_FRACTION {
             self.stand_at_rocket();
         }
+        Ok(())
     }
 }
 
@@ -650,12 +693,14 @@ mod tests {
         let bytes = encode(&meta, &state).unwrap();
         let (_, restored_state) = decode(&bytes).unwrap();
         let mut restored = Game::new(game.config.clone(), game.materials.clone()).unwrap();
-        restored.apply_save(restored_state);
+        restored.apply_save(restored_state).unwrap();
         assert_eq!(restored.world.sand_ball_count(), 1);
         assert_eq!(restored.world.grain_count(), 77);
         assert_eq!(restored.world.export_sand_balls(), game.world.export_sand_balls());
         // Version-4 files written before the optional coherent-portion extension.
-        let mut legacy = bincode::serialize(&(meta.version, &meta, &state)).unwrap();
+        let mut legacy_meta = meta.meta.clone();
+        legacy_meta.version = 4;
+        let mut legacy = bincode::serialize(&(4u32, &legacy_meta, &state)).unwrap();
         legacy.extend(bincode::serialize(&state.campaign.parcels).unwrap());
         legacy.extend(bincode::serialize(&state.campaign.building_levels).unwrap());
         assert!(decode(&legacy).unwrap().1.sand_balls.is_empty());
@@ -681,11 +726,83 @@ mod tests {
         let (loaded_meta, loaded_state) = decode(&bytes).unwrap();
         assert!(loaded_meta.matches(&game.config));
         let mut restored = Game::new(game.config.clone(), game.materials.clone()).unwrap();
-        restored.apply_save(loaded_state);
+        restored.apply_save(loaded_state).unwrap();
         assert_eq!(restored.world.get(cell), material);
         assert_eq!(restored.player.pitch, 0.42);
         assert_eq!(restored.time, 123.0);
         assert!(decode(&bytes[..bytes.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn v4_geometry_migrates_without_overwriting_and_new_saves_stay_compact() {
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        let cell = game.world.center().as_ivec3() + IVec3::new(11, 7, 3);
+        let material = game.materials.require("regolith").unwrap();
+        game.world.set(cell, material);
+        let (_, mut meta, state) = game
+            .begin_save(Path::new("unused"))
+            .unwrap()
+            .try_finish()
+            .unwrap()
+            .ok()
+            .unwrap();
+        meta.version = 4;
+        let mut legacy = bincode::serialize(&(4u32, &meta.meta, &state)).unwrap();
+        legacy.extend(bincode::serialize(&state.campaign.parcels).unwrap());
+        let preserved = legacy.clone();
+        let (mut meta, loaded) = decode(&legacy).unwrap();
+        meta.config = Some(game.config.clone());
+        assert_eq!(meta.version, FORMAT_VERSION);
+        assert!(!loaded.edits.is_empty());
+        let bytes = encode(&meta, &loaded).unwrap();
+        let (meta, loaded) = decode(&bytes).unwrap();
+        assert!(loaded.edits.is_empty());
+        assert!(loaded.svdag.as_ref().unwrap().roots().len() > 0);
+        assert_eq!(
+            encode(&meta, &loaded).unwrap(),
+            bytes,
+            "re-saving must preserve compact geometry"
+        );
+        assert_eq!(legacy, preserved, "migration must not change the input");
+        let mut restored = Game::new(game.config.clone(), game.materials.clone()).unwrap();
+        restored.apply_save(loaded).unwrap();
+        assert_eq!(restored.world.get(cell), material);
+        let mut trailing = bytes.clone();
+        trailing.push(123);
+        assert!(decode(&trailing).is_err());
+        assert!(
+            decode(&bytes[..bytes.len() - 8]).is_err(),
+            "v5 extensions are mandatory"
+        );
+        let mut corrupt = bytes.clone();
+        corrupt[80] ^= 1;
+        assert!(
+            decode(&corrupt).is_err(),
+            "corrupted payload must fail checksum validation"
+        );
+    }
+
+    #[test]
+    fn a_different_world_config_keeps_the_self_contained_save() {
+        let root = scratch("different-config");
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        let (dir, meta, state) = game
+            .begin_save(&root)
+            .unwrap()
+            .try_finish()
+            .unwrap()
+            .ok()
+            .unwrap();
+        write(&dir, &meta, &state).unwrap();
+        let stored = file::read_header(&dir.join(STATE_FILE)).unwrap();
+        assert_eq!(stored.version, FORMAT_VERSION);
+        let before = std::fs::read(dir.join(STATE_FILE)).unwrap();
+        let mut different = game.config.clone();
+        different.radius_voxels = 64;
+        assert!(load(&dir, &different).is_none());
+        assert_eq!(std::fs::read(dir.join(STATE_FILE)).unwrap(), before);
+        assert!(!dir.join(format!("{STATE_FILE}.bak")).exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Unique scratch root per test, removed afterwards.
@@ -742,7 +859,10 @@ mod tests {
         let before = material_total(&game, sand);
 
         let (state, loaded) = round_trip(&mut game, &root);
-        assert!(state.grains.is_empty(), "the falling grain settles before the save");
+        assert!(
+            !state.grains.is_empty(),
+            "flying grains retain their physics state"
+        );
         for &cell in &cells {
             assert_eq!(loaded.world.get(cell), game.world.get(cell), "cell {cell} differs after loading");
         }
@@ -782,9 +902,9 @@ mod tests {
         // A save written while adrift (an older format) is corrected on loading too.
         let mut adrift = state;
         adrift.player.feet = game.player.feet;
-        let meta = SaveMeta { version: FORMAT_VERSION, seed: game.config.seed, radius_voxels: game.config.radius_voxels,
-            voxel_m: vi_core::units::WORLD_VOXEL_SIZE_M, ticks: 0, time_s: 0.0 };
-        write(&dir_for(&root, &game.config), &meta, &adrift).unwrap();
+        let mut meta = SaveHeader::for_game(&game);
+        meta.time_s = adrift.time_s;
+        write(&root.join(game.save_id.as_str()), &meta, &adrift).unwrap();
         let loaded = new_or_loaded(game.config.clone(), game.materials.clone(), Some(&root)).unwrap();
         assert_eq!(loaded.player.feet, stand);
         let _ = std::fs::remove_dir_all(&root);
@@ -809,15 +929,14 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_save_is_set_aside_and_a_new_moon_starts() {
+    fn an_unreadable_save_stays_intact_for_explicit_recovery() {
         let root = scratch("broken");
         let config = load_config(96);
         let dir = dir_for(&root, &config);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(STATE_FILE), b"not a save").unwrap();
         assert!(load(&dir, &config).is_none());
-        assert!(dir.join(format!("{STATE_FILE}.bak")).is_file());
-        assert!(!dir.join(STATE_FILE).exists());
+        assert_eq!(std::fs::read(dir.join(STATE_FILE)).unwrap(), b"not a save");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

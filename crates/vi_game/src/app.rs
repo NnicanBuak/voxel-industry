@@ -156,10 +156,14 @@ struct Handover {
 /// With `stand_in` the window shows the sky while the real moon is generated and uploaded.
 /// `saves` is the save root for autosaves and the save on exit; `None` turns saving off.
 pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, stand_in: bool, saves: Option<PathBuf>) -> Result<()> {
-    if stand_in {
+    let main_menu = saves
+        .as_ref()
+        .filter(|_| stand_in)
+        .map(|root| crate::main_menu::MainMenu::new(root.clone(), worldgen.current_config()));
+    if stand_in && main_menu.is_none() {
         // Started before the window exists, so generation overlaps window and GPU set-up.
         worldgen.generate_now();
-    } else {
+    } else if !stand_in {
         game.start_background_simulation()?;
     }
     let event_loop = EventLoop::new()?;
@@ -203,6 +207,10 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         started: Instant::now(),
         first_frame_logged: false,
         autosave: saves.map(AutoSaver::new),
+        main_menu,
+        menu_job: None,
+        menu_paused: false,
+        quit_requested: false,
     };
     event_loop.run_app(&mut app)?;
     // Closing saves already; a restart for the graphics API or a fatal error still has to.
@@ -291,6 +299,10 @@ fn current_monitor_label(window: &Window) -> Option<String> {
 }
 
 struct App {
+    main_menu: Option<crate::main_menu::MainMenu>,
+    menu_job: Option<Receiver<Result<Game>>>,
+    menu_paused: bool,
+    quit_requested: bool,
     audio: Option<crate::audio::SuitAudio>,
     game: Game,
     gfx: Option<Gfx>,
@@ -481,6 +493,70 @@ impl Gfx {
 }
 
 impl App {
+    fn menu_action(&mut self, action: crate::main_menu::Action) {
+        use crate::main_menu::Action;
+        match action {
+            Action::Resume => {
+                if let Some(menu) = &mut self.main_menu {
+                    menu.enter_game();
+                }
+                self.game.paused = self.menu_paused;
+                self.reset_frame_input();
+                self.set_grab(self.focused);
+            }
+            Action::Settings => self.toggle_graphics_menu(),
+            Action::Exit => self.quit_requested = true,
+            action => {
+                if self.menu_job.is_some() || self.handover.is_some() {
+                    return;
+                }
+                if self.main_menu.as_ref().is_some_and(|m| m.in_game) {
+                    if let Some(saver) = &mut self.autosave {
+                        if let Err(e) = saver.save_now(&mut self.game) {
+                            if let Some(menu) = &mut self.main_menu {
+                                menu.error =
+                                    Some(format!("Не удалось сохранить текущую игру: {e:#}"));
+                            }
+                            return;
+                        }
+                    }
+                }
+                let materials = self.game.materials.clone();
+                let (sender, receiver) = mpsc::channel();
+                let task = std::thread::Builder::new()
+                    .name("save-selection".into())
+                    .spawn(move || {
+                        let result = background::run(|| -> Result<Game> {
+                            match action {
+                                Action::Load(entry) => crate::save::load_game(&entry, materials),
+                                Action::Create { name, config } => {
+                                    let mut game = Game::new(config, materials)?;
+                                    game.save_name = name;
+                                    game.install_launch_site();
+                                    Ok(game)
+                                }
+                                _ => unreachable!(),
+                            }
+                        });
+                        let _ = sender.send(result);
+                    });
+                match task {
+                    Ok(_) => {
+                        self.menu_job = Some(receiver);
+                        if let Some(menu) = &mut self.main_menu {
+                            menu.error = None;
+                            menu.loading = Some("Подготавливаем мир…".into());
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(menu) = &mut self.main_menu {
+                            menu.error = Some(format!("Не удалось начать загрузку: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
     /// Single switch for diagnostics: Off stops GPU timestamp work, the hardware monitor and
     /// CPU timers at once. Rendering and simulation parameters never depend on it.
     fn set_profiling(&mut self, mode: ProfilingMode) {
@@ -504,7 +580,8 @@ impl App {
         }
     }
     fn set_grab(&mut self, grab: bool) {
-        let grab = grab && !self.graphics_menu_open && !self.worldgen.open;
+        let grab = grab && !self.graphics_menu_open && !self.worldgen.open
+            && !self.main_menu.as_ref().is_some_and(|m| m.active);
         let Some(gfx) = &self.gfx else { return };
         if grab {
             // Lock first (Wayland requires it), then place the locked pointer at the window center.
@@ -572,6 +649,27 @@ impl App {
     }
 
     fn on_key_pressed(&mut self, code: KeyCode) {
+        if self.main_menu.as_ref().is_some_and(|m| m.active) && !self.graphics_menu_open {
+            if code == KeyCode::Escape {
+                let action = self.main_menu.as_mut().and_then(|m| m.back());
+                if let Some(action) = action {
+                    self.menu_action(action);
+                }
+            }
+            return;
+        }
+        if code == KeyCode::Escape
+            && !self.graphics_menu_open
+            && self.main_menu.is_some()
+            && !self.game.menu_open()
+        {
+            self.menu_paused = self.game.paused;
+            self.game.paused = true;
+            self.main_menu.as_mut().unwrap().open();
+            self.reset_frame_input();
+            self.set_grab(false);
+            return;
+        }
         if code == KeyCode::Escape {
             if self.game.menu_open() {
                 self.game.rocket_menu_open = false;
@@ -823,7 +921,40 @@ impl App {
 
     /// Picks up a finished moon and swaps in a prepared one; cheap enough to call every frame.
     fn poll_background(&mut self) {
+        if let Some(job) = &self.menu_job {
+            let result = match job.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err(anyhow::anyhow!("Подготовка мира прервана")))
+                }
+            };
+            if let Some(result) = result {
+                self.menu_job = None;
+                match result {
+                    Ok(game) => {
+                        if let Some(menu) = &mut self.main_menu {
+                            menu.loading = Some("Готовим графику…".into());
+                        }
+                        self.begin_handover(game);
+                    }
+                    Err(error) => {
+                        if let Some(menu) = &mut self.main_menu {
+                            menu.loading = None;
+                            menu.error = Some(format!("Не удалось открыть мир: {error:#}"));
+                        }
+                    }
+                }
+            }
+        }
         if let Some(game) = self.worldgen.take_generated() {
+            let mut game = game;
+            // In-game regeneration replaces the selected playthrough, rather than creating seed folders.
+            if !self.stand_in {
+                game.save_id = self.game.save_id.clone();
+                game.save_name = self.game.save_name.clone();
+                game.save_created_unix = self.game.save_created_unix;
+            }
             self.begin_handover(game);
         }
         self.finish_handover();
@@ -843,40 +974,61 @@ impl App {
             Ok((mut game, renderer)) => {
                 // These can change while the new moon is being prepared.
                 game.graphics = self.game.graphics;
-                if let Some(gfx) = &mut self.gfx {
-                    gfx.renderer = Some(renderer);
-                }
                 self.loading_preview = None;
-                // A generated moon must replace any save with the same seed before its
-                // settings are remembered for the next launch.
-                if !self.stand_in || !self.worldgen.has_saved_moon() {
-                    if let Some(autosave) = &mut self.autosave {
+                // Publish the playthrough before replacing the currently displayed world.
+                if let Some(autosave) = &mut self.autosave {
                         if let Err(error) = self.worldgen.persist_generated(&mut game, autosave) {
                             log::error!("could not save generated moon: {error:#}");
-                            self.hud.notify(format!("Could not save generated moon: {error:#}"), game.time);
+                        if let Some(menu) = &mut self.main_menu {
+                            menu.active = true;
+                            menu.loading = None;
+                            menu.error = Some(format!("Не удалось сохранить мир: {error:#}"));
+                        } else {
+                            self.hud.notify(format!("Не удалось сохранить мир: {error:#}"),
+                                self.game.time);
                         }
+                        self.set_grab(false);
+                        std::thread::spawn(move || drop((game, renderer)));
+                        return;
                     }
+                }
+                if let Some(gfx) = &mut self.gfx {
+                    gfx.renderer = Some(renderer);
                 }
                 // Dropping a game joins its simulation worker; keep that wait off the frame.
                 let old = std::mem::replace(&mut self.game, game);
                 std::thread::spawn(move || drop(old));
                 self.stand_in = false;
+                if let Some(menu) = &mut self.main_menu {
+                    menu.enter_game();
+                }
+                self.worldgen.set_current(self.game.config.clone());
                 if let Some(autosave) = &mut self.autosave {
                     autosave.reset();
                 }
                 self.reset_frame_input();
+                self.set_grab(self.focused);
                 log::info!(
                     "moon on screen {:.0} ms after the window loop started (renderer and upload took {seconds:.2} s in the background)",
                     self.started.elapsed().as_secs_f32() * 1000.0
                 );
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                if let Some(menu) = &mut self.main_menu {
+                    menu.loading = None;
+                    menu.active = true;
+                    menu.error = Some(format!("Не удалось подготовить графику: {error:#}"));
+                } else {
+                    self.error = Some(error);
+                }
+            }
         }
     }
 
     /// Runs the periodic save while a real moon is being played.
     fn update_autosave(&mut self) {
-        if self.stand_in || self.handover.is_some() {
+        if self.stand_in || self.handover.is_some()
+            || self.main_menu.as_ref().is_some_and(|m| m.active) {
             return;
         }
         let Some(autosave) = &mut self.autosave else { return };
@@ -975,7 +1127,7 @@ impl App {
         let timing = self.profiling.gpu_timers();
         let mut frame_cpu = FrameCpu::default();
         let started = timing.then(Instant::now);
-        if self.focused {
+        if self.focused && !self.stand_in && !self.main_menu.as_ref().is_some_and(|m| m.active) {
             if let Err(error) = self.game.update(dt, &input) {
                 self.error = Some(error);
                 return;
@@ -1138,6 +1290,8 @@ impl App {
         let game = &mut self.game;
         let hud_state = &mut self.hud;
         let worldgen = &mut self.worldgen;
+        let main_menu = &mut self.main_menu;
+        let mut menu_action = None;
         let grabbed = self.grabbed;
         let show_debug = self.profiling == ProfilingMode::F3;
         let frametimes_ms = &self.frametimes_ms;
@@ -1176,9 +1330,12 @@ impl App {
             }
         });
         let mut output = gfx.egui_ctx.run_ui(raw_input, |ui| {
-            let ctx = ui.ctx();
-            actions = hud::draw(
-                ctx,
+            let ctx = ui.ctx().clone();
+            if let Some(menu) = main_menu.as_mut().filter(|m| m.active) {
+                menu_action = menu.draw(ui);
+            } else {
+                actions = hud::draw(
+                    &ctx,
                 game,
                 hud_state,
                 upload,
@@ -1187,9 +1344,11 @@ impl App {
                 show_debug,
                 frametimes_ms,
             );
-            worldgen.draw(ctx);
+            worldgen.draw(&ctx);
+            }
             if show_graphics {
-                close_graphics = graphics::draw(ctx, &mut game.graphics, &graphics::MenuEnv {
+                close_graphics = graphics::draw(
+                    &ctx, &mut game.graphics, &graphics::MenuEnv {
                     calibration_status: calibration_status.as_deref(),
                     window: size,
                     monitors: &monitors,
@@ -1312,6 +1471,9 @@ impl App {
         if self.frame_interval != interval {
             self.frame_interval = interval;
             self.next_frame = Instant::now();
+        }
+        if let Some(action) = menu_action {
+            self.menu_action(action);
         }
         self.poll_background();
         self.update_autosave();
@@ -1469,7 +1631,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.error.is_some() || self.restart {
+        if self.error.is_some() || self.restart || self.quit_requested {
             event_loop.exit();
             return;
         }

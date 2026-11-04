@@ -7,6 +7,7 @@ pub mod debris;
 mod sand_ball;
 pub mod generator;
 pub mod raycast;
+pub mod svdag;
 mod world;
 mod archive;
 
