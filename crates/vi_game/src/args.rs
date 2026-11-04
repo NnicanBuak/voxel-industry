@@ -330,6 +330,7 @@ impl Args {
                 }
                 #[cfg(any(debug_assertions, test))]
                 "--bench-out" => args.bench_out = Some(PathBuf::from(value()?)),
+                #[cfg(any(debug_assertions, test))]
                 "--bench-isolate" => args.bench_isolate = Some(crate::headless::Isolation::parse(&value()?)?),
                 #[cfg(any(debug_assertions, test))]
                 "--profiling" => args.profiling = match value()?.as_str() {

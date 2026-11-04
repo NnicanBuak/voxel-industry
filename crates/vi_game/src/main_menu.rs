@@ -116,7 +116,7 @@ impl MainMenu {
             .min_width(width)
             .max_width(width)
             .max_height((viewport.height() - 48.0).max(120.0))
-            .vscroll(true)
+            .vscroll(self.screen != Screen::Saves)
             .frame(egui::Frame::NONE)
             .show(&ctx, |ui| {
                 ui.visuals_mut().override_text_color = Some(egui::Color32::from_rgb(224, 230, 238));
@@ -174,7 +174,7 @@ impl MainMenu {
                                     ui.label("Сохранений пока нет. Создайте новую Луну.");
                                 }
                                 egui::ScrollArea::vertical()
-                                    .max_height((viewport.height() - 360.0).clamp(180.0, 640.0))
+                                    .max_height((viewport.height() - 400.0).clamp(40.0, 640.0))
                                     .show(ui, |ui| {
                                         for (i, entry) in self.entries.iter().enumerate() {
                                             let detail = entry
