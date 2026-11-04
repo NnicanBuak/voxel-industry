@@ -56,10 +56,9 @@ impl PlayerModel {
     /// Body standing on the player's feet and facing their heading, looping its idle clip on
     /// game `time` (seconds). Crouching squashes it vertically like the first-person hands.
     pub fn body_instance(&self, player: &Player, world: &World, time: f32, shadow_only: bool) -> ModelInstance {
-        let (frame, up) = self.body_frame(player, world);
-        let (sin, cos) = player.jet_dash_pitch().sin_cos();
-        let forward = frame.forward * cos + up * sin;
-        let tilted_up = up * cos - frame.forward * sin;
+        let (frame, _) = self.body_frame(player, world);
+        let tilted_up = player.body_up(world);
+        let forward = (frame.forward - tilted_up * frame.forward.dot(tilted_up)).normalize_or(frame.forward);
         let scale = player.config.height / BODY_HEIGHT_M * VPM;
         // glTF faces +Z with +X on the character's left.
         let left = -frame.right;

@@ -33,8 +33,8 @@ const HAMMER_IMPACT_TICK: u32 = 27;
 /// One shovelful: thrust into the pile, scoop, lift. Matter is taken only during the scoop
 /// ticks (a fraction of the cycle) at a boosted rate, so the average stays the shovel's intake.
 const SHOVEL_CYCLE_TICKS: u32 = 54;
-/// One coherent vacuum portion every half second at the fixed 30 Hz simulation rate.
-const VACUUM_EJECT_TICKS: u32 = 15;
+/// One coherent vacuum portion every second at the fixed 30 Hz simulation rate.
+const VACUUM_EJECT_TICKS: u32 = 30;
 const SHOVEL_SCOOP_TICKS: std::ops::Range<u32> = 16..30;
 /// Suction beams: radius at the nozzle (m), growth per metre of range, reach (m), intake and
 /// outflow (mВі/s), speed of blown grains (m/s) and edge of the blown ball (voxels).
@@ -2077,7 +2077,7 @@ mod tests {
                 if tool == Tool::Vacuum { tools.backpack.insert(material, initial); }
                 else { tools.shovel_load.insert(material, initial); }
                 let interval = if tool == Tool::Vacuum { VACUUM_EJECT_TICKS } else { SHOVEL_CYCLE_TICKS };
-                let portion = if tool == Tool::Vacuum { vi_machines::progression::VACUUM_RATES[tier as usize - 1] / 2 }
+                let portion = if tool == Tool::Vacuum { vi_machines::progression::VACUUM_RATES[tier as usize - 1] * VACUUM_EJECT_TICKS / SIM_HZ as u32 }
                     else { vi_machines::progression::SHOVEL_PORTIONS[tier as usize - 1] };
                 for tick in 0..interval * 3 {
                     tools.apply(&mut world, &mut machines, None, eye, Vec3::X, blow(false, true), 1.0 / SIM_HZ);
