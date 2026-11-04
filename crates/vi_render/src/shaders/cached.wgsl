@@ -149,8 +149,11 @@ fn fs_cached(in: FullscreenOut) -> WorldOut {
         atomicAdd(&cache_work[1],1u);
         var normal = vec3f(0.0);
         if (h.hit) {
-            if (h.axis >= 0) { normal=vec3f(axis_vec(h.axis))*select(1.0,-1.0,pixel_ray(in.pos.xy)[h.axis]>0.0); }
-            else { normal=normalize(frame.cam_pos.xyz+pixel_ray(in.pos.xy)*h.t-frame.world.xyz); }
+            let ray = pixel_ray(in.pos.xy);
+            let point = frame.cam_pos.xyz + ray * h.t;
+            if (h.axis >= 0) { normal=vec3f(axis_vec(h.axis))*select(1.0,-1.0,ray[h.axis]>0.0); }
+            else { normal=normalize(point-frame.world.xyz); }
+            normal = hit_shading_normal(h, point, normal, h.t * pixel_angle(), materials[h.mat].w < -0.5);
         }
         record.point_age = vec4f(select(pixel_ray(in.pos.xy),frame.cam_pos.xyz+pixel_ray(in.pos.xy)*h.t,h.hit),f32(cache.state.x));
         record.normal_lod = vec4f(normal,f32(h.lod));
