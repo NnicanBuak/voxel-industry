@@ -19,7 +19,7 @@ fn fs_world_rt(in: FullscreenOut) -> WorldOut {
     // Far terrain and coarse proxies are outside the GI pass and keep the plain ambient.
     let indirect = frame.lod_distances.x > 0.5 && rt_unpack(g).lod < 16;
     gi_share = select(0.0, 1.0, indirect);
-    let shade = shade_hit(in.pos.xy, rt_unpack(g));
+    let shade = shade_hit_with_normal(in.pos.xy, rt_unpack(g),vec4f(unpack_shading_normal(g.shading_normal),1.0));
     var out: WorldOut;
     out.color = shade.color;
     if (indirect) {

@@ -2,7 +2,7 @@
 // rasterized buildings composite against it. Building hulls are skipped by primary rays.
 // Progressive mode traces one pixel per block each frame into a compact target, merges
 // it into a persistent history and fills the scene targets from that; a still camera
-// converges to the full image after block² frames.
+// converges to the full image after blockР’Р† frames.
 
 struct WorldOut {
     @location(0) color: vec4f,
@@ -93,7 +93,7 @@ fn structure_color(hit: Hit, rd: vec3f) -> vec3f {
             color = tree_color(size);
         }
     } else {
-        // Residency: exact green, far tier / coarse orange, 32³ fallback magenta, analytic blue.
+        // Residency: exact green, far tier / coarse orange, 32Р’С– fallback magenta, analytic blue.
         // Bright with a level-1 page, dim without; HashDAG tints by root so shared roots match.
         if (e == PROCEDURAL_FLAG) {
             color = vec3f(0.2, 0.45, 1.0);
@@ -168,72 +168,8 @@ fn shade_world(pos: vec2f) -> WorldShade {
     return shade_hit(pos, world_hit(pos));
 }
 
-// Shading normal of a hit: the voxel face `n` up close, blended to the smooth surface normal as
-// voxels shrink below a pixel. Shared with the G-buffer shadow pass, which starts its rays from it.
-fn hit_shading_normal(hit: Hit, p: vec3f, n: vec3f, footprint: f32, natural: bool) -> vec3f {
-    if (flat_shading()) { return n; }
-    if (hit.lod == 32 && natural && !exact_voxels()) { return lod_normal(hit,n); }
-    if (!natural || exact_voxels() || !normals_enabled()) { return n; }
-    if (hit.lod == 1 && footprint <= 0.15) { return local_surface_normal(p,n); }
-    // Shading normal: the voxel face up close, the smooth brick-density normal once voxels
-    // shrink below a pixel (shadow rays also start above sub-pixel steps).
-    var ns = n;
-    // Natural ground is lit mostly by the smooth normal at every distance: lighting each 2.5 cm
-    // step by its own face made bright treads, black risers and a visible border where the
-    // smooth far shading begins. Voxel shapes stay readable through the corner AO. Coarse
-    // clipmap hits have no voxels to show and are shaded entirely from the density field.
-    var smooth_w = select(smoothstep(0.15, 0.65, footprint), 1.0, natural && hit.lod >= 16);
-    if (natural) { smooth_w = max(smooth_w, NATURAL_SMOOTH_NORMAL); }
-    if (exact_voxels()) { smooth_w = 0.0; }
-
-    if (smooth_w > 0.0) {
-        var sn = vec3f(0.0);
-        var mass = 1.0;
-        if (hit.lod == 16) { sn = procedural_normal(p, footprint); }
-        else {
-            let sf = smooth_field(p);
-            sn = sf.xyz;
-            mass = sf.w;
-        }
-        if (natural && hit.lod != 32) {
-            let field = clip_field(p);
-            let strength = length(field.gradient);
-            if (strength > 3e-3) {
-                // Continuous overlap between clipmap levels; exact nearby geometry keeps
-                // its existing normal until the density cache's footprint is appropriate.
-                // The cache normal fades where the height map replaces coarse levels.
-                let weight = select(smoothstep(0.25, 1.0, footprint), 1.0, hit.lod >= 16) * min(strength, 1.0);
-                let cached = -field.gradient / strength;
-                if (dot(sn, sn) < 0.5) { sn = cached; }
-                else { sn = normalize(mix(sn, cached, weight)); }
-            }
-        }
-        if (natural && hit.lod < 16 && dot(sn, sn) > 0.5) {
-            // Far exact terraces alias with the 8³ fill grid and shade as contour rings.
-            // Where the voxels still follow the generator's surface, its height-map normal
-            // (filtered to the pixel) is the same surface without the moiré; edits and
-            // boulders depart from it and keep their voxel normal.
-            let agree = (1.0 - smoothstep(1.0, 3.0, abs(analytic_density(p))))
-                * smoothstep(0.15, EXACT_DETAIL_LIMIT, footprint);
-            if (agree > 0.0) { sn = normalize(mix(sn, procedural_normal(p, footprint), agree)); }
-        }
-        if (natural && hit.lod < 16 && mass < NATURAL_MASS_FULL) {
-            sn = natural_mass_normal(sn, p, mass);
-        }
-        if (dot(sn, sn) > 0.5) {
-            ns = normalize(mix(n, sn, smooth_w));
-        }
-    }
-    if (hit.lod == 1 && footprint < 0.65) {
-        let local = local_surface_normal(p,n);
-        if (dot(ns,n) <= 0.0) { return local; }
-        return normalize(mix(local,ns,smoothstep(0.15,0.65,footprint)));
-    }
-    return ns;
-}
-
 // Shades the primary hit of the ray through `pos`.
-fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
+fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldShade {
     let ro = frame.cam_pos.xyz;
     let rd = pixel_ray(pos);
     var out: WorldShade;
@@ -271,7 +207,8 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     let fine = select(1.0 - smoothstep(0.35, 1.0, footprint), 1.0 - smoothstep(0.1, EXACT_DETAIL_LIMIT, footprint), natural);
     let cell_fine = 1.0 - smoothstep(0.35, 1.0, footprint / lod);
 
-    let ns = hit_shading_normal(hit, p, n, footprint, natural);
+    var ns = prepared_normal.xyz;
+    if (prepared_normal.w == 0.0) { ns = hit_shading_normal(hit, p, n, footprint, natural); }
     if (normals_debug()) {
         out.hit = true; out.color = normal_color(ns);
         out.depth = depth_of(hit.t,rd); out.normal = ns; out.ao = 1.0;
@@ -382,6 +319,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
 
 @fragment
 fn fs_world(in: FullscreenOut) -> WorldOut {
+    normal_pixel_touch(vec2u(in.pos.xy));
     let shade = shade_world(in.pos.xy);
     if (!shade.hit) {
         discard;
@@ -396,6 +334,7 @@ fn fs_world(in: FullscreenOut) -> WorldOut {
 // the selected shadow/sampling pipeline compiles. No stand-in sphere or world-detail loss.
 @fragment
 fn fs_world_fast(in: FullscreenOut) -> WorldOut {
+    normal_pixel_touch(vec2u(in.pos.xy));
     if (normals_debug()) {
         let shade = shade_world(in.pos.xy);
         if (!shade.hit) { discard; }
@@ -568,6 +507,7 @@ fn fs_world_fill(in: FullscreenOut) -> WorldOut {
 
 @fragment
 fn fs_world_geometry(in: FullscreenOut) -> GBufferOut {
+    normal_pixel_touch(vec2u(in.pos.xy));
     let hit = world_hit(in.pos.xy);
     let shade = shade_hit(in.pos.xy, hit);
     if (!shade.hit) { discard; }
@@ -577,4 +517,8 @@ fn fs_world_geometry(in: FullscreenOut) -> GBufferOut {
     surface.ao = shade.ao;
     surface.emission = shade.emission;
     return surface_buffer(surface, hit.mat, 0u, u32(max(hit.axis, 0)), false, shade.depth);
+}
+
+fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
+    return shade_hit_with_normal(pos,hit,vec4f(0.0));
 }

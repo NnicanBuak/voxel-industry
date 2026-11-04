@@ -193,7 +193,7 @@ impl ProgressiveView {
 /// Screen tile edge for the full-resolution trace of edited voxels, internal pixels.
 const EDIT_TILE: u32 = 32;
 
-/// Scissor rects (x, y, width, height) in internal pixels covering the edited 8³ chunks of
+/// Scissor rects (x, y, width, height) in internal pixels covering the edited 8Р В РІР‚в„ўР РЋРІР‚вЂњ chunks of
 /// each (region, chunk mask), grown by one voxel for smoothed normals and AO. Rows of marked
 /// tiles become runs, so the draw count stays bounded by the screen size, not the edit count.
 fn edit_rects(
@@ -523,6 +523,8 @@ pub(crate) fn within_object_radius(relative_center: Vec3, bounds_radius: f32, dr
 /// GPU time spent in each pass of the last measured frame, milliseconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PassTimes {
+    /// Normal-page invalidation and bounded GPU precomputation.
+    pub normals: f32,
     pub cache: f32,
     /// Ray tracing path: primary rays into the G-buffer, then sun shadows (profiling only);
     /// its lighting is part of `world`.
@@ -563,7 +565,7 @@ pub struct PassTimes {
 impl PassTimes {
     /// Everything the GPU spent on the frame, without the diagnostic split passes.
     pub fn total(&self) -> f32 {
-        self.world + self.cache + self.rt_trace + self.rt_shadow + self.models + self.model_shadows + self.svt_feedback
+        self.normals + self.world + self.cache + self.rt_trace + self.rt_shadow + self.models + self.model_shadows + self.svt_feedback
             + self.particles + self.smoke + self.boxes + self.clipmaps + self.gi + self.vortex + self.composite
             + self.viewmodel_shadows + self.viewmodels + self.impostors
     }
@@ -571,6 +573,7 @@ impl PassTimes {
     fn from_ticks(ticks: &[u64], period: f32) -> Self {
         let ms = |i: usize| ticks[i * 2 + 1].saturating_sub(ticks[i * 2]) as f32 * period / 1e6;
         Self {
+            normals: ms(SLOT_NORMALS),
             clipmaps: ms(SLOT_CLIPMAPS),
             world: ms(SLOT_WORLD),
             surface: ms(SLOT_SURFACE),
@@ -694,7 +697,8 @@ const SLOT_IMPOSTORS: usize = 22;
 /// Encoder timestamps around the whole frame (see [`GpuTimer::frame_writes`]).
 const SLOT_FRAME: usize = 23;
 const SLOT_SVT_FEEDBACK: usize = 24;
-const TIMESTAMPS: u32 = 50;
+const SLOT_NORMALS: usize = 25;
+const TIMESTAMPS: u32 = 52;
 const TIMED_PASSES: u32 = TIMESTAMPS / 2;
 const TIMER_PAIR_BYTES: u64 = 2 * wgpu::QUERY_SIZE as u64;
 
@@ -979,7 +983,7 @@ pub struct VoxelRenderer {
     pub structure_debug: u32,
     /// HVIC cell view in place of the shaded image (Cached mode; forces GI with HVIC).
     pub hvic_debug: bool,
-    /// Per-voxel normals of natural ground: options now, the precomputed cache later.
+    /// Per-voxel normals of natural ground: settings and bounded GPU page cache.
     pub normals: crate::voxel_normals::VoxelNormalCache,
     object_pipeline: wgpu::RenderPipeline,
     object_inside_pipeline: wgpu::RenderPipeline,
@@ -1070,7 +1074,7 @@ pub struct VoxelRenderer {
     /// Raymarching cost scales with pixel count; composite upsamples to the output size.
     pub render_scale: f32,
     /// Progressive world tracing: block edge 2 or 4 traces one pixel per block each frame;
-    /// 1 traces every pixel. A still view converges to the full image after edge² frames.
+    /// 1 traces every pixel. A still view converges to the full image after edgeР В РІР‚в„ўР В РІР‚В  frames.
     /// [`PROGRESSIVE_SAMPLES`] traces a GPU-budgeted batch of pixels each frame and averages
     /// successive sweeps while the view stays still.
     pub progressive: u32,
@@ -1093,7 +1097,7 @@ pub struct VoxelRenderer {
     pub render_mode: crate::rt::RenderMode,
     /// Regions the ray tracing mirror may rebuild per frame; `usize::MAX` removes the limit.
     pub rt_build_budget: usize,
-    /// Blocks per region axis in the acceleration structure: 1 (a BLAS per 32³ region), 2 or 4.
+    /// Blocks per region axis in the acceleration structure: 1 (a BLAS per 32Р В РІР‚в„ўР РЋРІР‚вЂњ region), 2 or 4.
     /// Read when the ray tracing path starts.
     pub rt_split: u32,
     rt: crate::rt::RtSlot,
@@ -1250,10 +1254,22 @@ impl VoxelRenderer {
                 count: None,
             },
         ];
+        for binding in [15, 16] {
+            layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding, visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false, min_binding_size: None }, count: None,
+            });
+        }
         let source_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("clipmap source world"),
             entries: &layout_entries,
         });
+        // Lighting reads immutable pages; the source layout writes them during precomputation.
+        layout_entries.iter_mut().find(|entry| entry.binding == 15).unwrap().ty = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None,
+        };
+
         layout_entries.extend([
             wgpu::BindGroupLayoutEntry {
                 binding: 9,
@@ -1537,6 +1553,7 @@ impl VoxelRenderer {
 
         let scene_shadows = crate::scene_shadows::SceneShadows::new(device);
         let viewmodel_shadows = crate::scene_shadows::SceneShadows::new(device);
+        let normals = crate::voxel_normals::VoxelNormalCache::new(device, &source_layout);
         let source_group = Self::make_bind_group(
             device,
             &source_layout,
@@ -1549,7 +1566,7 @@ impl VoxelRenderer {
             None,
             None,
             None,
-        );
+         &normals);
         let bind_group = Self::make_bind_group(
             device,
             &layout,
@@ -1562,9 +1579,9 @@ impl VoxelRenderer {
             Some(&particles),
             Some(&clipmaps),
             Some(&scene_shadows),
-        );
+         &normals);
         let viewmodel_group = Self::make_bind_group(device, &layout, &uniforms, &gpu_world,
-            &materials, &flags, &feedback, &height_view, Some(&particles), Some(&clipmaps), Some(&viewmodel_shadows));
+            &materials, &flags, &feedback, &height_view, Some(&particles), Some(&clipmaps), Some(&viewmodel_shadows), &normals);
         log::info!(
             "renderer startup: renderer construction took {:.2}s",
             renderer_startup.elapsed().as_secs_f32()
@@ -1604,7 +1621,7 @@ impl VoxelRenderer {
             normals_debug: false,
             structure_debug: 0,
             hvic_debug: false,
-            normals: Default::default(),
+            normals,
             object_pipeline,
             object_inside_pipeline,
             marker_visible_pipeline,
@@ -2106,8 +2123,11 @@ impl VoxelRenderer {
         particles: Option<&wgpu::Buffer>,
         clipmaps: Option<&Clipmaps>,
         scene_shadows: Option<&crate::scene_shadows::SceneShadows>,
+        normals: &crate::voxel_normals::VoxelNormalCache,
     ) -> wgpu::BindGroup {
         let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 15, resource: normals.buffer().as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 16, resource: normals.control().as_entire_binding() },
             wgpu::BindGroupEntry {
                 binding: 0,
                 resource: uniforms.as_entire_binding(),
@@ -2379,13 +2399,14 @@ impl VoxelRenderer {
             log::info!("camera inside a solid voxel: {inside} (cell {cell}, material {})", world.get(cell));
         }
         self.camera_in_solid = inside;
+        let normals_resized = self.normals.resize(device);
         self.scene_shadows.resize(device, self.object_shadow_map_size);
         self.viewmodel_shadows.resize(device, self.object_shadow_map_size);
-        if self.gpu_world.generation != self.bound_generation || self.scene_shadows.generation != self.bound_shadow_generation {
+        if self.gpu_world.generation != self.bound_generation || self.scene_shadows.generation != self.bound_shadow_generation || normals_resized {
             self.bound_shadow_generation = self.scene_shadows.generation;
             self.viewmodel_group = Self::make_bind_group(device, &self.layout, &self.uniforms, &self.gpu_world,
                 &self.materials, &self.flags, &self.feedback, &self.height_view, Some(&self.particles),
-                Some(&self.clipmaps), Some(&self.viewmodel_shadows));
+                Some(&self.clipmaps), Some(&self.viewmodel_shadows), &self.normals);
             self.bind_group = Self::make_bind_group(
                 device,
                 &self.layout,
@@ -2398,7 +2419,7 @@ impl VoxelRenderer {
                 Some(&self.particles),
                 Some(&self.clipmaps),
                 Some(&self.scene_shadows),
-            );
+             &self.normals);
             self.source_group = Self::make_bind_group(
                 device,
                 &self.source_layout,
@@ -2411,7 +2432,7 @@ impl VoxelRenderer {
                 None,
                 None,
                 None,
-            );
+             &self.normals);
             self.bound_generation = self.gpu_world.generation;
         }
     }
@@ -2675,6 +2696,7 @@ impl VoxelRenderer {
             + self.feedback.size()
             + self.feedback_readback.size()
             + self.flags.size()
+            + self.normals.gpu_bytes()
             + self.clipmaps.bytes()
             + self.scene_shadows.bytes() + self.viewmodel_shadows.bytes();
         stats
@@ -2876,6 +2898,7 @@ impl VoxelRenderer {
                 self.hvic || self.hvic_debug,&boxes);
         }
 
+        self.normals.prepare(queue, &changed, &edits, self.gpu_world.dims());
         self.clipmaps.prepare(queue, camera.position, &changed, self.gpu_world.dims());
         // Indirect light of the G-buffer path replaces the cached GI there; its history follows the camera.
         let gi_active = rt_active && self.rt.runtime().and_then(|rt| rt.frame.as_ref()).is_some_and(|f| f.gi_ready());
@@ -2977,6 +3000,7 @@ impl VoxelRenderer {
                 self.object_draw_radius, diag.and_then(|timer| timer.writes(SLOT_VIEWMODEL_SHADOWS as u32)), true);
         }
         let mut model_stats = crate::model_gpu::ModelDrawStats::default();
+        self.normals.encode(encoder, &self.source_group, diag.map(|timer| timer.compute_writes(SLOT_NORMALS as u32)));
         self.clipmaps.encode(
             encoder,
             &self.source_group,
@@ -3449,6 +3473,11 @@ impl VoxelRenderer {
             upload_bytes: UPLOAD_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed),
             svt: self.models.as_ref().map(|m| m.svt_stats()).unwrap_or_default(),
         };
+        self.normals.finish(encoder);
+        if self.profiling {
+            let timings = self.gpu_timings();
+            self.normals.log_stats(timings.latest.map(|times| (timings.measured, times.normals)));
+        }
         if let Some(t) = diag {
             t.frame_writes(encoder, true);
         }
@@ -3785,7 +3814,7 @@ fn write_height_level(queue: &wgpu::Queue, texture: &wgpu::Texture, mip_level: u
     }
 }
 
-/// Maximum pyramid of the six `res`² height-map faces, mip 1 upwards: (edge, texels). Each
+/// Maximum pyramid of the six `res`Р В РІР‚в„ўР В РІР‚В  height-map faces, mip 1 upwards: (edge, texels). Each
 /// texel covers its 2 x 2 children; the last row and column of an odd level also take the
 /// leftover child, so every base texel is covered. Lets rays skip empty space.
 fn max_mips(res: u32, base: &[f32]) -> Vec<(u32, Vec<f32>)> {
@@ -5260,3 +5289,7 @@ mod tests {
 #[cfg(test)]
 #[path = "dag_gpu_tests.rs"]
 mod dag_gpu_tests;
+
+#[cfg(test)]
+#[path = "voxel_normal_tests.rs"]
+mod voxel_normal_tests;
