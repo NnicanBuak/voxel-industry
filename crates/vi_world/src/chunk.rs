@@ -97,6 +97,36 @@ pub fn voxel_index(x: i32, y: i32, z: i32) -> usize {
 }
 
 impl Chunk {
+    /// Coarse silhouette: per 8³ chunk, its dominant non-air material when at least half of
+    /// it is filled, otherwise air. A single centre sample flipped between air and a full
+    /// block on every surface chunk, which showed as missing chunks in the distance.
+    /// Procedural and coarse regions have no exact data and yield air.
+    pub fn coarse_proxy(&self) -> Box<[MaterialId; BRICKS_PER_CHUNK]> {
+        Box::new(std::array::from_fn(|b| self.coarse_sample(b)))
+    }
+
+    fn coarse_sample(&self, brick: usize) -> MaterialId {
+        match self {
+            Chunk::Uniform(m) => *m,
+            Chunk::Bricked(bricks) => match &bricks[brick] {
+                Brick::Uniform(m) => *m,
+                Brick::Dense(data) => {
+                    let mut counts = [0u16; 256];
+                    for &m in data.iter() {
+                        counts[m as usize] += 1;
+                    }
+                    let solid = data.len() as u16 - counts[vi_core::AIR as usize];
+                    if solid * 2 < data.len() as u16 {
+                        return vi_core::AIR;
+                    }
+                    counts[vi_core::AIR as usize] = 0;
+                    (0..256).max_by_key(|&m| counts[m]).unwrap_or(0) as MaterialId
+                }
+            },
+            Chunk::Procedural | Chunk::Coarse(_) => vi_core::AIR,
+        }
+    }
+
     /// Reads a chunk-local voxel. `None` for procedural chunks.
     #[inline]
     pub fn get(&self, x: i32, y: i32, z: i32) -> Option<MaterialId> {

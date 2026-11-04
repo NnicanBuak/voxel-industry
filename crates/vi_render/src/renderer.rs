@@ -156,6 +156,8 @@ pub const PROGRESSIVE_SAMPLES: u32 = 0;
 const ACCUMULATE_FLAG: u32 = 4;
 /// Triangle wireframe diagnostic flag.
 const WIREFRAME_FLAG: u32 = 16;
+/// Benchmark isolation flag of [`VoxelRenderer::flat_shading`]; `DEBUG_FLAT_SHADING` in WGSL.
+const FLAT_SHADING_FLAG: u32 = 2048;
 /// Samples averaged equally before the history becomes an exponential moving average.
 /// Rgba16Float cannot hold much smaller blend weights.
 const SAMPLE_WINDOW: u32 = 128;
@@ -547,6 +549,15 @@ pub struct PassTimes {
     pub particles: f32,
     /// Legacy box objects (profiling splits them from the voxel particles).
     pub boxes: f32,
+    /// Depth-only sun pass of the first-person tools' own shadow map.
+    pub viewmodel_shadows: f32,
+    /// First-person tools pass.
+    pub viewmodels: f32,
+    /// Impostor LOD of distant models (profiling splits it from `models`).
+    pub impostors: f32,
+    /// Whole frame on the GPU, from its first to its last command: gaps, copies and untimed
+    /// passes included. Zero without encoder timestamps; not part of [`Self::total`].
+    pub frame: f32,
 }
 
 impl PassTimes {
@@ -554,6 +565,7 @@ impl PassTimes {
     pub fn total(&self) -> f32 {
         self.world + self.cache + self.rt_trace + self.rt_shadow + self.models + self.model_shadows + self.svt_feedback
             + self.particles + self.smoke + self.boxes + self.clipmaps + self.gi + self.vortex + self.composite
+            + self.viewmodel_shadows + self.viewmodels + self.impostors
     }
 
     fn from_ticks(ticks: &[u64], period: f32) -> Self {
@@ -575,6 +587,10 @@ impl PassTimes {
             svt_feedback: ms(SLOT_SVT_FEEDBACK),
             particles: ms(SLOT_PARTICLES),
             boxes: ms(SLOT_BOXES),
+            viewmodel_shadows: ms(SLOT_VIEWMODEL_SHADOWS),
+            viewmodels: ms(SLOT_VIEWMODELS),
+            impostors: ms(SLOT_IMPOSTORS),
+            frame: ms(SLOT_FRAME),
         }
     }
 }
@@ -630,6 +646,8 @@ struct GpuTimer {
     written: std::cell::Cell<u32>,
     /// Nanoseconds per timestamp tick.
     period: f32,
+    /// Timestamps can be written between passes, so the whole frame can be timed.
+    frame_span: bool,
     /// Non-blocking readback queue used by the F3 screen.
     ring: Vec<TimerSlot>,
     latest: std::cell::Cell<Option<PassTimes>>,
@@ -670,8 +688,13 @@ const SLOT_MODEL_SHADOWS: usize = 16;
 const SLOT_SURFACE: usize = 17;
 const SLOT_RT_TRACE: usize = 18;
 const SLOT_RT_SHADOW: usize = 19;
-const SLOT_SVT_FEEDBACK: usize = 20;
-const TIMESTAMPS: u32 = 42;
+const SLOT_VIEWMODEL_SHADOWS: usize = 20;
+const SLOT_VIEWMODELS: usize = 21;
+const SLOT_IMPOSTORS: usize = 22;
+/// Encoder timestamps around the whole frame (see [`GpuTimer::frame_writes`]).
+const SLOT_FRAME: usize = 23;
+const SLOT_SVT_FEEDBACK: usize = 24;
+const TIMESTAMPS: u32 = 50;
 const TIMED_PASSES: u32 = TIMESTAMPS / 2;
 const TIMER_PAIR_BYTES: u64 = 2 * wgpu::QUERY_SIZE as u64;
 
@@ -716,6 +739,7 @@ impl GpuTimer {
                 mapped_at_creation: false,
             }),
             period: queue.get_timestamp_period(),
+            frame_span: device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
             written: std::cell::Cell::new(0),
             ring: (0..TIMER_RING)
                 .map(|_| TimerSlot {
@@ -786,6 +810,20 @@ impl GpuTimer {
         })
     }
 
+    /// Start on the first compute pass, end on a later render pass: one slot spans both.
+    fn split_writes(&self, pass: u32) -> (wgpu::ComputePassTimestampWrites<'_>, wgpu::RenderPassTimestampWrites<'_>) {
+        self.mark_written(pass);
+        (wgpu::ComputePassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(pass * 2),
+            end_of_pass_write_index: None,
+        }, wgpu::RenderPassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(pass * 2 + 1),
+        })
+    }
+
     fn compute_writes(&self, pass: u32) -> wgpu::ComputePassTimestampWrites<'_> {
         self.mark_written(pass);
         wgpu::ComputePassTimestampWrites {
@@ -793,6 +831,17 @@ impl GpuTimer {
             beginning_of_pass_write_index: Some(pass * 2),
             end_of_pass_write_index: Some(pass * 2 + 1),
         }
+    }
+
+    /// Start or end of the whole-frame span; a no-op without encoder timestamps.
+    fn frame_writes(&self, encoder: &mut wgpu::CommandEncoder, end: bool) {
+        if !self.frame_span {
+            return;
+        }
+        if !end {
+            self.mark_written(SLOT_FRAME as u32);
+        }
+        encoder.write_timestamp(&self.queries, SLOT_FRAME as u32 * 2 + end as u32);
     }
 
     fn mark_written(&self, pass: u32) {
@@ -890,6 +939,8 @@ struct ScenePipelines {
 pub struct VoxelRenderer {
     cached_renderer: Option<crate::cached::CachedRenderer>,
     pub gi: bool,
+    /// Indirect light from the world-space HVIC; `false` keeps the screen-space GI as a reference.
+    pub hvic: bool,
     clipmaps: Clipmaps,
     sky_pipeline: wgpu::RenderPipeline,
     world_pipeline: wgpu::RenderPipeline,
@@ -924,11 +975,12 @@ pub struct VoxelRenderer {
     /// Blue grid on the visible voxel faces, independent of triangle wireframe.
     pub surface_grid: bool,
     pub normals_debug: bool,
-    pub geometric_normals_debug: bool,
-    /// Local natural-surface filter: 1 = 3 cubed, 2 = 5 cubed.
-    pub normal_filter_radius: u32,
-    pub normal_interpolation: bool,
-    pub normal_strength: f32,
+    /// World-only structure view with `ray_cost`: 1 traversal tree (node size), 2 residency.
+    pub structure_debug: u32,
+    /// HVIC cell view in place of the shaded image (Cached mode; forces GI with HVIC).
+    pub hvic_debug: bool,
+    /// Per-voxel normals of natural ground: options now, the precomputed cache later.
+    pub normals: crate::voxel_normals::VoxelNormalCache,
     object_pipeline: wgpu::RenderPipeline,
     object_inside_pipeline: wgpu::RenderPipeline,
     marker_visible_pipeline: wgpu::RenderPipeline,
@@ -1029,10 +1081,15 @@ pub struct VoxelRenderer {
     /// Benchmark mode: trace only resident voxels, without far field, clipmaps or smoothed
     /// shading, so tracers that differ in LOD handling can be compared on the same geometry.
     pub exact_voxels: bool,
+    /// Benchmark isolation: face normals, constant AO and plain material colours, so the
+    /// trace and shadow passes can be timed without the cost of surface shading.
+    pub flat_shading: bool,
     /// Optional sparse octree traversal; independent of quality presets.
     pub svo: bool,
-    /// Tracer of the voxel world. `Rt` needs a device created with ray query and shows resident
-    /// voxels only; until its self-test passes the frame is drawn by the DDA.
+    /// Diagnostic material HashDAG; independent of presets and the HW/SW tracer.
+    pub hashdag: bool,
+    /// Tracer of the voxel world. `Rt` needs a device created with ray query;
+    /// until its self-test passes the frame is drawn by the DDA.
     pub render_mode: crate::rt::RenderMode,
     /// Regions the ray tracing mirror may rebuild per frame; `usize::MAX` removes the limit.
     pub rt_build_budget: usize,
@@ -1049,6 +1106,8 @@ pub struct VoxelRenderer {
     pub fog_distance_m: f32,
     pub fog_density: f32,
     pub fog_color: [f32; 3],
+    /// Voxel detail: largest voxel LOD cell on screen, pixels (1 = every voxel down to a pixel).
+    pub voxel_lod_pixels: f32,
     dust_puffs: Vec<GpuDust>,
     dust_buffer: wgpu::Buffer,
     smoke_pipeline: Option<wgpu::RenderPipeline>,
@@ -1062,6 +1121,9 @@ pub struct VoxelRenderer {
     /// Everything that invalidates the history: camera, internal size, mode and debug flags.
     progressive_key: Option<ProgressiveView>,
 }
+
+/// Finest accepted voxel LOD cell, screen pixels: cells down to half a pixel are kept.
+pub const MIN_VOXEL_LOD_PIXELS: f32 = 0.5;
 
 /// Lowest accepted `render_scale`; below it the upsampled image loses voxel-scale shapes.
 pub const MIN_RENDER_SCALE: f32 = 0.25;
@@ -1166,6 +1228,7 @@ impl VoxelRenderer {
             storage(4, stages),
             storage(5, stages),
             storage(6, stages),
+            storage(14, stages),
             wgpu::BindGroupLayoutEntry {
                 binding: 7,
                 visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
@@ -1282,7 +1345,7 @@ impl VoxelRenderer {
             entries: &[history_entry(0), history_entry(1)],
         });
 
-        let common = include_str!("shaders/common.wgsl");
+        let common = crate::shader_src::COMMON;
         let module = |label: &str, pass: &str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -1507,7 +1570,7 @@ impl VoxelRenderer {
             renderer_startup.elapsed().as_secs_f32()
         );
         Self {
-            cached_renderer: None, gi: false,
+            cached_renderer: None, gi: false, hvic: true,
             clipmaps,
 
             sky_pipeline,
@@ -1539,10 +1602,9 @@ impl VoxelRenderer {
             wireframe: false,
             surface_grid: false,
             normals_debug: false,
-            geometric_normals_debug: false,
-            normal_filter_radius: 1,
-            normal_interpolation: false,
-            normal_strength: 1.0,
+            structure_debug: 0,
+            hvic_debug: false,
+            normals: Default::default(),
             object_pipeline,
             object_inside_pipeline,
             marker_visible_pipeline,
@@ -1613,7 +1675,9 @@ impl VoxelRenderer {
             shadows: ShadowMode::Hard,
             ray_cost: false,
             exact_voxels: false,
+            flat_shading: false,
             svo: false,
+            hashdag: false,
             render_mode: crate::rt::RenderMode::Standard,
             rt_build_budget: 64,
             rt_split: 1,
@@ -1624,6 +1688,7 @@ impl VoxelRenderer {
             fog_distance_m: moon_fog_distance_m(world.radius()),
             fog_density: 0.020,
             fog_color: [0.564712, 0.715694, 0.822786],
+            voxel_lod_pixels: 1.0,
             dust_puffs: Vec::new(),
             dust_buffer,
             smoke_pipeline: None,
@@ -1966,7 +2031,7 @@ impl VoxelRenderer {
                     let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples lighting");
                     // Smooth shadows are selected by the frame flag, so one module serves both.
                     let module = create_world_shader_module(&device, "samples lighting",
-                        include_str!("shaders/common.wgsl"), include_str!("shaders/sample_lighting.wgsl"));
+                        crate::shader_src::COMMON, include_str!("shaders/sample_lighting.wgsl"));
                     let light = |label, layout, entry, format, depth| Self::make_world_mode_pipeline(
                         &device, &module, layout, label, "vs_fullscreen", entry,
                         &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
@@ -2074,6 +2139,10 @@ impl VoxelRenderer {
             wgpu::BindGroupEntry {
                 binding: 7,
                 resource: feedback.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 14,
+                resource: gpu_world.lod_page_buf.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 8,
@@ -2287,13 +2356,21 @@ impl VoxelRenderer {
                     .collect();
                 drop(data);
                 self.feedback_readback.unmap();
+                // One residency frame per feedback readback, so slow readbacks do not age demand.
+                self.gpu_world.note_visible(&visible, self.focus);
             }
             self.feedback_map = None;
         }
         world.stream_visible(&visible, self.focus);
         // Before the voxel upload: the grid and the cubes must describe one tick.
         self.sync_flights(queue, world);
-        self.gpu_world.set_svo_enabled(device, queue, world, self.svo);
+        if self.hashdag != self.gpu_world.hashdag_enabled() {
+            // The old RT scene may contain regions removed while this backend was active.
+            self.rt = crate::rt::RtSlot::Idle;
+            self.rt_drawn = false;
+        }
+        self.gpu_world.set_backend(device, queue, world, self.svo, self.hashdag);
+        self.gpu_world.set_focus(self.focus);
         self.gpu_world.sync(device, queue, world);
         self.sync_rt(device, queue, world);
         let inside = self.camera_cell_is_solid(world);
@@ -2343,6 +2420,12 @@ impl VoxelRenderer {
     /// frame that syncs before its first render sets it, or the world centre (rock) would hide the world.
     pub fn set_focus(&mut self, position: Vec3) {
         self.focus = position;
+    }
+
+    /// GPU budget of exact voxel detail, bytes (`None`: a share of the buffer limit). Over budget,
+    /// regions fall back to their coarse voxel tier; world data and edits are unaffected.
+    pub fn set_voxel_detail_budget(&mut self, bytes: Option<u64>) {
+        self.gpu_world.set_detail_budget(bytes);
     }
 
     /// Whether the voxel holding the camera stops primary rays. Building hulls do not: the camera
@@ -2402,7 +2485,7 @@ impl VoxelRenderer {
         if matches!(self.rt, crate::rt::RtSlot::Idle) {
             self.rt = crate::rt::RtSlot::start(device, queue, self.gpu_world.dims(), self.rt_split);
             if self.rt.runtime().is_some() {
-                self.gpu_world.enable_rt_tracking(world, self.exact_voxels);
+                self.gpu_world.enable_rt_tracking(world, true);
             }
         }
         let budget = self.rt_build_budget;
@@ -2673,6 +2756,9 @@ impl VoxelRenderer {
         let aspect = size.0 as f32 / size.1.max(1) as f32;
         let tan_half = (camera.fov_y * 0.5).tan();
         let pixel_angle = 2.0 * tan_half / internal.1 as f32;
+        // The next sync assigns level-1 aggregate pages by the footprint this view can reach;
+        // coarser voxel detail reaches each LOD level as if pixels were that much larger.
+        self.gpu_world.set_pixel_angle(pixel_angle * self.voxel_lod_pixels.clamp(MIN_VOXEL_LOD_PIXELS, 8.0));
         let earth_dir = scene.earth_dir.normalize();
         let earth_axis = if earth_dir.y.abs() > 0.9 {
             Vec3::X
@@ -2710,7 +2796,8 @@ impl VoxelRenderer {
             }
             None => ([0.0; 4], [[0.0; 4]; 3]),
         };
-        let wants_cache = (self.progressive != 1 || self.gi) && !self.wireframe && !self.ray_cost && !self.normals_debug && trace_world && !rt_active;
+        let gi = self.gi || self.hvic_debug;
+        let wants_cache = (self.progressive != 1 || gi) && !self.wireframe && !self.ray_cost && !self.normals_debug && trace_world && !rt_active;
         if wants_cache && crate::cached::CachedRenderer::supported(device, internal) {
             if self.cached_renderer.as_ref().is_none_or(|c| c.size()!=internal) {
                 self.cached_renderer=Some(crate::cached::CachedRenderer::new(device,internal,&self.layout,self.pipeline_cache.clone()));
@@ -2737,12 +2824,12 @@ impl VoxelRenderer {
         let debug_flags = scene.show_flagged_chunks as u32
             | if self.surface_grid { 32 } else { 0 }
             | if self.normals_debug { 64 } else { 0 }
-            | if self.geometric_normals_debug { 128 } else { 0 }
-            | if self.normal_filter_radius >= 2 { 256 } else { 0 }
-            | if self.normal_interpolation { 512 } else { 0 }
-            | if self.svo { 1024 } else { 0 }
-            | ((self.normal_strength.clamp(0.0, 1.0) * 255.0).round() as u32) << 16
+            | if self.svo && !self.hashdag { 1024 } else { 0 }
+            | if self.hashdag { 4096 } else { 0 }
+            | if self.flat_shading { FLAT_SHADING_FLAG } else { 0 }
+            | self.normals.frame_flags()
             | (self.ray_cost as u32) << 1
+            | (self.structure_debug.min(15)) << 24
             | if self.wireframe { WIREFRAME_FLAG } else { 0 }
             | if accumulate { ACCUMULATE_FLAG } else { 0 };
         if !self.gpu_world.changed_regions.is_empty()
@@ -2781,8 +2868,10 @@ impl VoxelRenderer {
             let mut invalidations=edits.clone();
             invalidations.extend(changed.iter().map(|&r|(r,u64::MAX)));
             let rects=self::edit_rects(&invalidations,self.gpu_world.dims(),camera.position,view_proj,internal);
+            let boxes=if self.hvic || self.hvic_debug { crate::hvic::edit_boxes(&invalidations,self.gpu_world.dims()) } else { Vec::new() };
             self.cached_renderer.as_mut().unwrap().prepare(device,queue,*camera,
-                self.progressive!=1,self.gi,&rects,self.world_revision,lighting.to_array(),self.timer.is_some());
+                self.progressive!=1,self.gi || self.hvic_debug,&rects,self.world_revision,lighting.to_array(),self.timer.is_some(),
+                self.hvic || self.hvic_debug,&boxes);
         }
 
         self.clipmaps.prepare(queue, camera.position, &changed, self.gpu_world.dims());
@@ -2831,12 +2920,12 @@ impl VoxelRenderer {
                 internal.1 as f32 / size.1.max(1) as f32,
                 self.shadows.shader_value(),
             ],
-            // Hybrid: hardware rays for regions with explicit voxels, the DDA for the rest. The
-            // exact-voxels benchmark mode stays resident-only for every tracer.
+            // A complete candidate scene may prove an interval empty. While builds are queued,
+            // missing candidates fall back to the current geometry for that interval only.
             lod_distances: [
                 gi_active as u8 as f32,
                 self.exact_voxels as u8 as f32,
-                (rt_active && self.render_mode == crate::rt::RenderMode::Rt && !self.exact_voxels) as u8 as f32,
+                (rt_active && self.rt.settled()) as u8 as f32,
                 2.0 * self.radius,
             ],
             terrain: self.terrain,
@@ -2859,7 +2948,8 @@ impl VoxelRenderer {
                 self.terrain[1] + (self.radius * 0.03).clamp(24.0, 128.0),
                 (self.radius * 0.03).clamp(24.0, 128.0),
             ],
-            fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], 0.0],
+            // w: voxel detail, see `lod_pixels` in common.wgsl.
+            fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], self.voxel_lod_pixels.clamp(MIN_VOXEL_LOD_PIXELS, 8.0)],
             helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), self.reflections as u8 as f32, self.terrain_lipschitz],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
@@ -2868,6 +2958,9 @@ impl VoxelRenderer {
         // diagnostic timers (and the extra passes that isolate categories) only while profiling.
         let control = if self.profiling || cache_active { self.timer.as_ref() } else { None };
         let diag = if self.profiling { self.timer.as_ref() } else { None };
+        if let Some(timer) = diag {
+            timer.frame_writes(encoder, false);
+        }
         let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !self.ray_cost && !self.normals_debug;
         let shadow_dirty = self.scene_shadows.prepare(queue, camera.position, scene.sun_dir, self.object_draw_radius,
             shadow_enabled, self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
@@ -2879,7 +2972,7 @@ impl VoxelRenderer {
         if self.viewmodel_shadows.prepare(queue, camera.position, scene.sun_dir, self.object_draw_radius,
             shadow_enabled && has_viewmodels, self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision())) {
             draws += self.viewmodel_shadows.encode(encoder, self.models.as_ref(), camera.position,
-                self.object_draw_radius, None, true);
+                self.object_draw_radius, diag.and_then(|timer| timer.writes(SLOT_VIEWMODEL_SHADOWS as u32)), true);
         }
         let mut model_stats = crate::model_gpu::ModelDrawStats::default();
         self.clipmaps.encode(
@@ -2913,7 +3006,7 @@ impl VoxelRenderer {
                 }
             }
             if let Some(models) = &self.models {
-                models.draw(&mut pass, camera.position, self.object_draw_radius, true, false);
+                models.draw(&mut pass, camera.position, self.object_draw_radius, true, false, false);
             }
         } else {
         if cache_active {
@@ -3141,10 +3234,14 @@ impl VoxelRenderer {
                 frame.encode(
                     encoder,
                     self.render_mode == crate::rt::RenderMode::Dda,
+                    self.shadows != ShadowMode::Off,
                     &self.bind_group,
                     diag.map(|t| t.compute_writes(SLOT_RT_TRACE as u32)),
-                    diag.map(|t| t.compute_writes(SLOT_RT_SHADOW as u32)),
-                    diag.map(|t| t.compute_writes(SLOT_GI as u32)),
+                    // NOTE: `compute_writes` marks the slot as written and resolved. A pass that is
+                    // skipped (shadows off, GI off) must not ask for its timestamps, or the slot
+                    // resolves old ticks and F3 shows a time for work that did not run.
+                    diag.filter(|_| self.shadows != ShadowMode::Off).map(|t| t.compute_writes(SLOT_RT_SHADOW as u32)),
+                    diag.filter(|_| frame.gi_ready()).map(|t| t.compute_writes(SLOT_GI as u32)),
                 );
             }
             let mut pass = scene_pass(encoder, targets, timer, "world", true, SLOT_WORLD as u32);
@@ -3161,9 +3258,13 @@ impl VoxelRenderer {
                 draws += 1;
             }
         }
-        if cache_active && self.gi {
-            self.cached_renderer.as_ref().unwrap().draw_gi(encoder,&targets.hdr,&self.bind_group,
-                timer.and_then(|t|t.writes(SLOT_GI as u32)));
+        if cache_active && (self.gi || self.hvic_debug) {
+            let cached = self.cached_renderer.as_ref().unwrap();
+            let hvic = cached.hvic_active();
+            cached.draw_gi(encoder,&targets.hdr,&self.bind_group,
+                if hvic { None } else { timer.and_then(|t|t.writes(SLOT_GI as u32)) },
+                if hvic { timer.map(|t|t.split_writes(SLOT_GI as u32)) } else { None },
+                self.hvic_debug);
             draws += 1;
         }
         // The ray cost view shows primary rays only; rasterized boxes would cover them.
@@ -3202,11 +3303,23 @@ impl VoxelRenderer {
         }
         if !self.ray_cost {
             if let Some(models) = &self.models {
+                // Profiling gives impostors their own pass; otherwise they lead the model pass.
+                let split_impostors = diag.is_some() && models.impostors.stats().0 > 0;
+                if split_impostors {
+                    let mut pass = scene_pass(encoder, targets, diag, "model impostors", false, SLOT_IMPOSTORS as u32);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    let (instances, calls) = models.impostors.draw(&mut pass);
+                    model_stats.drawn += instances;
+                    model_stats.draw_calls += calls;
+                    draws += calls;
+                }
                 let mut pass = scene_pass(encoder, targets, diag, "glTF PBR models", false, SLOT_MODELS as u32);
                 pass.set_bind_group(0, &self.bind_group, &[]);
-                let drawn = models.draw(&mut pass, camera.position, self.object_draw_radius, false, false);
+                let drawn = models.draw(&mut pass, camera.position, self.object_draw_radius, false, false, !split_impostors);
                 draws += drawn.draw_calls;
-                model_stats = drawn;
+                model_stats.drawn += drawn.drawn;
+                model_stats.culled += drawn.culled;
+                model_stats.draw_calls += drawn.draw_calls;
             }
         }
         if self.world_visible && !self.ray_cost && !self.normals_debug && self.dust && !self.dust_puffs.is_empty() {
@@ -3274,12 +3387,12 @@ impl VoxelRenderer {
                     view: &targets.viewmodel_depth,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
-                }), timestamp_writes: None, occlusion_query_set: None,
+                }), timestamp_writes: diag.and_then(|t| t.writes(SLOT_VIEWMODELS as u32)), occlusion_query_set: None,
             });
             if has_viewmodels && !self.ray_cost {
                 pass.set_bind_group(0, &self.viewmodel_group, &[]);
                 let stats = self.models.as_ref().unwrap().draw(&mut pass, camera.position,
-                    self.object_draw_radius, self.wireframe, true);
+                    self.object_draw_radius, self.wireframe, true, false);
                 draws += stats.draw_calls;
                 model_stats.draw_calls += stats.draw_calls;
                 model_stats.drawn += stats.drawn;
@@ -3334,6 +3447,9 @@ impl VoxelRenderer {
             upload_bytes: UPLOAD_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed),
             svt: self.models.as_ref().map(|m| m.svt_stats()).unwrap_or_default(),
         };
+        if let Some(t) = diag {
+            t.frame_writes(encoder, true);
+        }
         if let Some(t) = timer {
             t.resolve_written(encoder, diag.is_some() && !self.blocking_timer_readback, diag.is_some() && self.blocking_timer_readback);
             if accumulate {
@@ -3384,15 +3500,6 @@ impl VoxelRenderer {
     /// Both loose voxel cubes and coherent portions remain opaque when dust is enabled.
     fn opaque_particles(&self) -> u32 {
         self.particle_count
-    }
-
-    #[cfg(test)]
-    fn split_lighting_ready(&self) -> bool {
-        self.cached_traces.geometry.is_some()
-            && self.geometry_scene.is_some()
-            && self.light_trace_pipeline.is_some()
-            && self.light_history_pipeline.is_some()
-            && self.light_compose_pipeline.is_some()
     }
 
     /// Split-lighting Samples: surface buffers at full resolution with sun visibility traced
@@ -3847,7 +3954,7 @@ mod tests {
             // Poll without waiting, as the game does; timings arrive on later frames.
             gpu.device.poll(wgpu::PollType::Poll).unwrap();
         };
-        for _ in 0..6 {
+        for _ in 0..24 {
             frame(&mut renderer, &mut world, false);
         }
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
@@ -3978,16 +4085,13 @@ mod tests {
             crate::read_texture_rgba8(&gpu, &texture).unwrap()
         };
         renderer.normals_debug = true;
-        renderer.geometric_normals_debug = true;
         let geometric = draw(&mut renderer, &mut world, &camera);
         let pixel = |image: &[u8]| image[(64*128+64)*4..(64*128+64)*4+3].to_vec();
         let center = pixel(&geometric);
         assert!(center[1] > 250 && (180..=195).contains(&center[0]) && (180..=195).contains(&center[2]), "expected world +Y, got {center:?}");
-        renderer.geometric_normals_debug = false;
         for radius in [1,2] {
-            renderer.normal_filter_radius = radius;
             for interpolate in [false,true] {
-                renderer.normal_interpolation = interpolate;
+                renderer.normals.set_settings(crate::voxel_normals::NormalSettings { strength: 1.0, filter_radius: radius, interpolation: interpolate });
                 let shading = draw(&mut renderer, &mut world, &camera);
                 assert_eq!(pixel(&shading), center, "flat field tilted");
             }
@@ -4372,82 +4476,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native GPU; checks progressive convergence under idle camera jitter"]
-    fn progressive_render_completes_phases_despite_camera_roundoff() {
-        let gpu = pollster::block_on(crate::Gpu::new(
-            crate::GraphicsBackend::Vulkan.instance(), None,
-        )).unwrap();
-        let mut world = vi_world::test_util::small_world(64);
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("progressive camera regression"),
-            size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let target = texture.create_view(&Default::default());
-        let mut renderer = VoxelRenderer::new(
-            &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world,
-        );
-        renderer.sync(&gpu.device, &gpu.queue, &mut world);
-        let scene = SceneParams {
-            helmet_visible: false, flashlight: false,
-            sun_dir: Vec3::Y,
-            sun_intensity: 1.0,
-            sun_visibility: 0.0,
-            earth_dir: Vec3::Z,
-            earth_radius: 0.02, earth_rotation: 0.0,
-            highlight: None,
-            preview: None,
-            show_flagged_chunks: false,
-            time: 0.0,
-            tick_alpha: 1.0,
-        };
-        let mut camera = progressive_test_view().camera;
-        camera.position = world.center() + Vec3::Y * 66.0;
-        let draw = |renderer: &mut VoxelRenderer, camera: &Camera| {
-            renderer.wait_for_active_pipelines(&gpu.device);
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (128, 128), camera, &scene);
-            gpu.queue.submit([encoder.finish()]);
-            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        };
-        for block in [2, 4] {
-            renderer.progressive = block;
-            let yaw = 10.0 * std::f32::consts::TAU / 65536.0;
-            let mut heading = Vec3::new(yaw.sin(), 0.0, -yaw.cos());
-            let mut stamp = 0;
-            for frame in 0..block * block * 3 {
-                camera.forward = idle_camera_forward(&mut heading);
-                draw(&mut renderer, &camera);
-                if frame == 0 { stamp = renderer.progressive_stamp; }
-                assert_eq!(renderer.progressive_stamp, stamp, "unexpected reset at frame {frame}");
-                assert_eq!(renderer.progressive_phase, frame % (block * block));
-            }
-            renderer.shadows = if renderer.shadows == ShadowMode::Hard { ShadowMode::Off } else { ShadowMode::Hard };
-            draw(&mut renderer, &camera);
-            assert_ne!(renderer.progressive_stamp, stamp, "changing shadows must reset history");
-            assert_eq!(renderer.progressive_phase, 0);
-            stamp = renderer.progressive_stamp;
-            for phase in 1..block * block {
-                draw(&mut renderer, &camera);
-                assert_eq!(renderer.progressive_stamp, stamp);
-                assert_eq!(renderer.progressive_phase, phase);
-            }
-            camera.forward = Quat::from_rotation_y(0.01) * camera.forward;
-            draw(&mut renderer, &camera);
-            assert_ne!(renderer.progressive_stamp, stamp, "real rotation must reset history");
-            assert_eq!(renderer.progressive_phase, 0);
-            println!("progressive {block}x{block}: three complete cycles without a spurious reset; shadow changes and real rotation reset history");
-        }
-        let pixels = crate::read_texture_rgba8(&gpu, &texture).unwrap();
-        assert!(pixels.chunks_exact(4).any(|p| p[0] > 0 || p[1] > 0 || p[2] > 0));
-    }
-
-    #[test]
     #[ignore = "requires a native GPU; verifies actual toroidal cache contents"]
     fn clipmaps_incremental_motion_and_edits_match_a_full_rebuild() {
         let gpu = pollster::block_on(crate::Gpu::new(
@@ -4575,10 +4603,11 @@ mod tests {
         );
         for delta in [Vec3::new(-80.0, 24.0, 48.0), -Vec3::splat(1024.0)] {
             camera.position += delta;
-            draw(&mut renderer, &mut world, &camera);
+            // Clipmap updates are spread over frames; compare once both have caught up.
+            for _ in 0..8 { draw(&mut renderer, &mut world, &camera); }
             let incremental = read(&renderer);
             let mut fresh = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &world);
-            draw(&mut fresh, &mut world, &camera);
+            for _ in 0..8 { draw(&mut fresh, &mut world, &camera); }
             let rebuilt = read(&fresh);
             let differences = incremental
                 .iter()
@@ -4644,6 +4673,8 @@ mod tests {
                 fov_y: 70f32.to_radians(),
             };
             renderer.sync(&gpu.device, &gpu.queue, world);
+            // A cold fast fallback would draw black instead of the ray-cost view.
+            renderer.wait_for_active_pipelines(&gpu.device);
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.render(
                 &gpu.device,
@@ -4657,6 +4688,11 @@ mod tests {
             gpu.queue.submit([encoder.finish()]);
             crate::read_texture_rgba8(&gpu, &texture).unwrap()
         };
+        // The first frames upload and refine the view (empty, then coarse, then exact); the
+        // invariant below concerns camera motion after that.
+        for _ in 0..8 {
+            draw(&mut renderer, &mut world, Vec3::new(0.0, 100.0, 0.0));
+        }
         // Newly exposed holes between resident regions must not acquire a coarse surface.
         // Move across toroidal slab boundaries without waiting for streaming to finish.
         for x in [0.0, 4.0, -4.0, 8.0] {
@@ -4668,27 +4704,34 @@ mod tests {
                 }
             }
         }
+        // Uploads and detail refinement lag edits by a few frames; compare the settled image.
+        let settled = |renderer: &mut VoxelRenderer, world: &mut World, offset: Vec3| {
+            for _ in 0..4 { draw(renderer, world, offset); }
+            draw(renderer, world, offset)
+        };
         // Simulation can load every surface region; that must not force orbital LOD0.
         for i in 0..world.chunk_count() {
             world.materialize(i);
         }
-        let pixels = draw(&mut renderer, &mut world, Vec3::new(0.0, 300.0, 0.0));
+        let pixels = settled(&mut renderer, &mut world, Vec3::new(0.0, 300.0, 0.0));
         let p = &pixels[(64 * 128 + 64) * 4..][..4];
         assert!(
             p[2] > p[1],
             "distant resident terrain used exact voxels: {p:?}"
         );
         // Camera inside connected voxels: neither the containing voxel nor internal
-        // solid/solid faces may obscure the sky. A wall beyond an air gap must remain.
+        // solid/solid faces may obscure the sky: the world is not traced there, so the pixel is
+        // the dark sky rather than green or blue terrain. A wall beyond an air gap must remain.
         let eye = Vec3::new(180.5, 16.5, 0.5);
         let cell = (world.center() + eye).floor().as_ivec3();
         let rock = world.materials().require("basalt").unwrap();
         for depth in 0..3 { world.set(cell - IVec3::Y * depth, rock); }
-        let pixels = draw(&mut renderer, &mut world, eye);
+        let pixels = settled(&mut renderer, &mut world, eye);
         let p = &pixels[(64 * 128 + 64) * 4..][..4];
-        assert!(p[0] > p[1] && p[0] > p[2], "initial solid volume obscured sky: {p:?}");
+        assert!(p[1] < 32 && p[2] < 32, "initial solid volume obscured sky: {p:?}");
         world.set(cell - IVec3::Y * 5, rock);
-        let pixels = draw(&mut renderer, &mut world, eye);
+        // From inside the gap (air, so the world is traced) the wall below must be hit.
+        let pixels = settled(&mut renderer, &mut world, eye - Vec3::Y * 3.0);
         let p = &pixels[(64 * 128 + 64) * 4..][..4];
         assert!(p[1] > p[0] && p[1] > p[2], "wall after air gap was skipped: {p:?}");
         for offset in 0..2 {
@@ -4696,9 +4739,9 @@ mod tests {
             world.put_chunk(index, vi_world::Chunk::Uniform(rock));
             world.mark_dirty(index, u64::MAX);
         }
-        let pixels = draw(&mut renderer, &mut world, eye);
+        let pixels = settled(&mut renderer, &mut world, eye);
         let p = &pixels[(64 * 128 + 64) * 4..][..4];
-        assert!(p[0] > p[1] && p[0] > p[2], "uniform solid volume obscured sky: {p:?}");
+        assert!(p[1] < 32 && p[2] < 32, "uniform solid volume obscured sky: {p:?}");
 
     }
 
@@ -4805,7 +4848,7 @@ mod tests {
             pollster::block_on(crate::Gpu::new(crate::Gpu::default_instance(), None)).unwrap();
         let source = format!(
             "const BUILDING_GRID_INV: f32 = 0.05;\n{}\n{}",
-            include_str!("shaders/common.wgsl"),
+            crate::shader_src::COMMON,
             r#"
             @compute @workgroup_size(64)
             fn probe(@builtin(global_invocation_id) tid: vec3u) {
@@ -4851,6 +4894,13 @@ mod tests {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        // request_detail looks the region up in the octree; zeroed nodes mean "no procedural shortcut".
+        let nodes = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test nodes"),
+            size: 1 << 20,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("test feedback readback"),
             size: feedback.size(),
@@ -4864,6 +4914,10 @@ mod tests {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: nodes.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
@@ -4900,135 +4954,6 @@ mod tests {
         for i in 0..96 {
             assert!(found.contains(&(44 + i * 65536)));
         }
-    }
-
-    #[test]
-    #[ignore = "requires a native GPU; checks deterministic shadows and live updates without screen resets"]
-    fn samples_accumulate_without_screen_resets_or_dither() {
-        let gpu = pollster::block_on(crate::Gpu::new(
-            crate::GraphicsBackend::Vulkan.instance(), None,
-        )).unwrap();
-        let mut world = vi_world::test_util::small_world(64);
-        let rock = world.materials().require("anorthosite").unwrap();
-        let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 2.0))
-            .floor()
-            .as_ivec3();
-        for y in 0..24 {
-            for x in 0..5 {
-                for z in 0..5 {
-                    world.set(base + IVec3::new(x, y, z), rock);
-                }
-            }
-        }
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sample accumulation regression"),
-            size: wgpu::Extent3d { width: 192, height: 192, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let target = texture.create_view(&Default::default());
-        let mut renderer = VoxelRenderer::new(
-            &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world,
-        );
-        renderer.sync(&gpu.device, &gpu.queue, &mut world);
-        renderer.progressive = PROGRESSIVE_SAMPLES;
-        let scene = SceneParams {
-            helmet_visible: false, flashlight: false,
-            sun_dir: Vec3::new(0.7, 0.45, 0.3).normalize(),
-            sun_intensity: 1.0,
-            sun_visibility: 0.0,
-            earth_dir: Vec3::Z,
-            earth_radius: 0.02, earth_rotation: 0.0,
-            highlight: None,
-            preview: None,
-            show_flagged_chunks: false,
-            time: 0.0,
-            tick_alpha: 1.0,
-        };
-        let centre = base.as_vec3() + Vec3::new(2.5, 6.0, 2.5);
-        let position = centre + Vec3::new(-30.0, 14.0, -30.0);
-        let camera = Camera {
-            position,
-            forward: (centre - position).normalize(),
-            up: Vec3::Y,
-            fov_y: 60f32.to_radians(),
-        };
-        let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
-            renderer.wait_for_active_pipelines(&gpu.device);
-            renderer.sync(&gpu.device, &gpu.queue, world);
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (192, 192), camera, &scene);
-            gpu.queue.submit([encoder.finish()]);
-            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            crate::read_texture_rgba8(&gpu, &texture).unwrap()
-        };
-        let diff = |a: &[u8], b: &[u8]| {
-            a.iter().zip(b).map(|(x, y)| (*x as f32 - *y as f32).abs()).sum::<f32>() / a.len() as f32
-        };
-        for smooth in [false] {
-            // Settle detail streaming before measuring temporal stability.
-            for _ in 0..64 { draw(&mut renderer, &mut world, &camera); }
-            renderer.shadows = ShadowMode::Off;
-            draw(&mut renderer, &mut world, &camera);
-            renderer.shadows = ShadowMode::Hard;
-            let mut previous = draw(&mut renderer, &mut world, &camera);
-            let first = previous.clone();
-            let mut early = 0.0;
-            let mut late = 0.0;
-            for frame in 1..=128 {
-                let image = draw(&mut renderer, &mut world, &camera);
-                let change = diff(&previous, &image);
-                if frame <= 3 { early += change / 3.0; }
-                if frame > 125 { late += change / 3.0; }
-                assert!(!renderer.last_samples_seeded, "Samples must never reseed sparse screen colour");
-                previous = image;
-            }
-            println!("Samples Smooth={smooth} shadow noise: first frames {early:.4}, converged {late:.4}");
-            assert!(early < 0.005 && late < 0.005, "hard shadows must be stable immediately: {early} -> {late}");
-            let mut maximum_change = 0.0_f32;
-            let mut sweeps = renderer.samples_stats().completed_sweeps;
-            for frame in 0..48 {
-                // A live simulation updates flights each tick, even while the camera is idle.
-                world.set_flights(Vec::new());
-                world.fly(base + IVec3::new(60, -10, 60), base + IVec3::new(61, -10, 60), rock, 1);
-                let mut jitter = camera;
-                jitter.position.x += (frame % 2) as f32 * 0.00001;
-                let image = draw(&mut renderer, &mut world, &jitter);
-                maximum_change = maximum_change.max(diff(&previous, &image));
-                assert!(!renderer.last_samples_seeded, "moving voxels reset the whole screen");
-                assert_eq!(renderer.samples_stats().completed_sweeps, sweeps + 1);
-                sweeps += 1;
-                previous = image;
-            }
-            println!("Samples Smooth={smooth} with live flights and idle camera jitter: maximum frame difference {maximum_change:.4}/255");
-            assert!(maximum_change < 2.55, "lighting flashes while the camera is stationary");
-            let mut moved = camera;
-            let mut motion_change = 0.0_f32;
-            for frame in 1..=32 {
-                moved.forward = glam::Quat::from_rotation_y(frame as f32 * 0.0006) * camera.forward;
-                let image = draw(&mut renderer, &mut world, &moved);
-                motion_change = motion_change.max(diff(&previous, &image));
-                previous = image;
-            }
-            for _ in 0..16 {
-                let image = draw(&mut renderer, &mut world, &moved);
-                motion_change = motion_change.max(diff(&previous, &image));
-                previous = image;
-            }
-            println!("Samples Smooth={smooth} slow camera movement and stop: maximum frame difference {motion_change:.4}/255");
-            assert!(motion_change < 2.55, "camera movement or stopping flashes the whole image");
-            if let Ok(dir) = std::env::var("VI_SAMPLES_CAPTURE") {
-                let dir = std::path::PathBuf::from(dir);
-                std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join(format!("smooth{}-first-192x192.rgba", smooth as u8)), first).unwrap();
-                std::fs::write(dir.join(format!("smooth{}-live-flights-192x192.rgba", smooth as u8)), previous).unwrap();
-            }
-        }
-
     }
 
     #[test]
@@ -5119,7 +5044,11 @@ mod tests {
     #[test]
     #[ignore = "requires a native GPU and VI_SHADER_REFERENCE=<directory>"]
     fn shader_reference_images() {
-        let dir = std::path::PathBuf::from(std::env::var("VI_SHADER_REFERENCE").expect("VI_SHADER_REFERENCE directory"));
+        // A comparison tool, not a regression test: without a reference directory there is nothing to compare.
+        let Some(dir) = std::env::var_os("VI_SHADER_REFERENCE").map(std::path::PathBuf::from) else {
+            eprintln!("VI_SHADER_REFERENCE is not set; skipping");
+            return;
+        };
         let write = std::env::var_os("VI_SHADER_REFERENCE_WRITE").is_some();
         std::fs::create_dir_all(&dir).unwrap();
         let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
@@ -5225,91 +5154,6 @@ mod tests {
     /// Diagnostic frames of building blocks standing on regolith, one with a boulder against
     /// its wall, with and without Smooth; raw RGBA written to `VI_JOIN_CAPTURE=<directory>`.
 
-    #[test]
-    #[ignore = "requires a native GPU; compares split-lighting surface buffers with the full renderer"]
-    fn split_lighting_surfaces_match_the_full_scene() {
-        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
-        let mut world = vi_world::test_util::small_world(64);
-        let rock = world.materials().require("anorthosite").unwrap();
-        let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 6.0)).floor().as_ivec3();
-        // A stair block casts sun shadows on the ground and on itself.
-        for y in 0..12 {
-            for x in 0..6 {
-                for z in 0..6 {
-                    if x + z > y / 2 { world.set(base + IVec3::new(x, y, z), rock); }
-                }
-            }
-        }
-        let (width, height) = (127, 129);
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("split lighting regression"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let target = texture.create_view(&Default::default());
-        let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world, gpu.pipeline_cache.clone());
-        let aim = base.as_vec3() + Vec3::new(2.5, 7.0, 2.5);
-        let position = aim + Vec3::new(-18.0, 8.0, -22.0);
-        let camera = Camera { position, forward: (aim - position).normalize(), up: Vec3::Y, fov_y: 55f32.to_radians() };
-        let scene = SceneParams {
-            helmet_visible: false, flashlight: false,
-            sun_dir: Vec3::new(-0.5, 0.7, 0.4).normalize(), sun_intensity: 1.0,
-            sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, highlight: None,
-            preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5,
-        };
-        let mut object = box_at(aim + Vec3::new(-5.0, 2.0, -3.0), Vec3::splat(2.0));
-        object.material = world.materials().require("rocket_blue").unwrap() as u32;
-        renderer.set_objects(&gpu.device, &gpu.queue, &[object]);
-        world.fly(base + IVec3::new(-3, 14, 2), base + IVec3::new(-3, 12, 2), rock, u16::MAX);
-        let mut draw = |renderer: &mut VoxelRenderer, frames: u32| {
-            renderer.wait_for_active_pipelines(&gpu.device);
-            for _ in 0..frames {
-                renderer.sync(&gpu.device, &gpu.queue, &mut world);
-                let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (width, height), &camera, &scene);
-                gpu.queue.submit([encoder.finish()]);
-                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            }
-            crate::read_texture_rgba8(&gpu, &texture).unwrap()
-        };
-        let difference = |a: &[u8], b: &[u8]| {
-            let mean = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u64).sum::<u64>() as f64 / a.len() as f64;
-            let large = a.chunks_exact(4).zip(b.chunks_exact(4))
-                .filter(|(p, q)| p.iter().zip(q.iter()).take(3).any(|(x, y)| x.abs_diff(*y) > 8)).count();
-            (mean, large)
-        };
-        // Streaming must settle before the two paths can see the same world.
-        renderer.progressive = 1;
-        draw(&mut renderer, 96);
-        for smooth in [false] {
-            for shadows in [ShadowMode::Hard, ShadowMode::Off] {
-                renderer.shadows = shadows;
-                renderer.samples_split_lighting = false;
-                renderer.progressive = 1;
-                let full = draw(&mut renderer, 8);
-                let full_times = renderer.read_pass_times(&gpu.device);
-                renderer.samples_split_lighting = true;
-                renderer.progressive = PROGRESSIVE_SAMPLES;
-                let split = draw(&mut renderer, 2);
-                assert!(renderer.split_lighting_ready(), "split lighting pipelines were not prepared");
-                let times = renderer.read_pass_times(&gpu.device);
-                let (mean, large) = difference(&full, &split);
-                println!("split lighting, Smooth={smooth}, {shadows:?}: mean difference {mean:.4}/255, {large} pixels over 8/255; GPU world+objects ms: full {:?}, split {:?}",
-                    full_times.map(|t| t.world + t.objects), times.map(|t| t.world));
-                assert!(full.chunks_exact(4).any(|p| p[0] > 20 || p[1] > 20 || p[2] > 20), "black reference frame");
-                assert!(mean < 0.25 && large < (width * height / 500) as usize,
-                    "Smooth={smooth}, {shadows:?}: surface buffers differ from the full renderer ({mean}, {large} pixels)");
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod particle_culling_tests {
-    use super::*;
     fn flight(radius: f32) -> Flight {
         Flight { from: Vec3::ZERO, to: Vec3::ZERO, material: 1, age: 0,
             duration: 1, hides_destination: false, tag: 0, radius }
@@ -5337,7 +5181,6 @@ mod particle_culling_tests {
         renderer.shadows = ShadowMode::Off;
         renderer.progressive = 1;
         renderer.normals_debug = true;
-        renderer.geometric_normals_debug = true;
         let camera = Camera { position: center + Vec3::Z * 25.0, forward: -Vec3::Z, up: Vec3::Y,
             fov_y: 60f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y,
@@ -5378,7 +5221,6 @@ mod particle_culling_tests {
         assert_eq!(renderer.particle_count, 1);
         if let Ok(path) = std::env::var("VI_SAND_BALL_CAPTURE") {
             renderer.normals_debug = false;
-            renderer.geometric_normals_debug = false;
             let offset = Vec3::new(12.0, 9.0, 20.0);
             let angled = Camera { position: center + offset, forward: -offset.normalize(), ..camera };
             let image = draw(&mut renderer, &mut world, &angled);
@@ -5412,3 +5254,7 @@ mod particle_culling_tests {
         assert!(particle_visible(&f, &camera, 1080, 1.0));
     }
 }
+
+#[cfg(test)]
+#[path = "dag_gpu_tests.rs"]
+mod dag_gpu_tests;

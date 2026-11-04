@@ -5,7 +5,8 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
         std::fs::read_to_string(path).unwrap()
     };
-    let common = read("common");
+    let common = format!("{}\n{}", read("common"), read("voxel_normals"));
+    let rt_common = common.replace("// HW_RESIDENT_BODY", &read("rt_resident"));
     let world = read("world");
     let cached = format!(
         "const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{world}\n{}",
@@ -15,10 +16,11 @@ fn main() {
 {common}
 {world}
 {}", read("rt_gbuffer"));
+    let rt_trace = format!("enable wgpu_ray_query;\n{rt}\n{}", read("rt_trace"))
+        .replace(&common, &rt_common);
     for (name, source) in [
-        ("RT trace", format!("enable wgpu_ray_query;
-{rt}
-{}", read("rt_trace"))),
+        ("RT trace", rt_trace.clone()),
+        ("RT GI", format!("{rt_trace}\n{}", read("rt_gi"))),
         ("RT light", format!("{rt}
 {}", read("rt_light"))),
         ("impostor bake",read("impostor_bake")),
@@ -30,6 +32,7 @@ fn main() {
         ("glTF PBR and SVT feedback", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", format!("{}\n{}\n{}\n{}\n{}\n{}", read("impostor_dither"),read("model_lighting"),read("virtual_texture"),read("virtual_texture_sample"),read("model"),read("vt_feedback")))),
         ("cached", cached.clone()),
         ("GI", format!("{cached}\n{}", read("cached_gi"))),
+        ("HVIC", format!("{cached}\n{}", read("hvic"))),
         ("clipmaps", format!("{common}\n{}", read("clipmaps"))),
         ("composite", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("composite"))),
     ] {

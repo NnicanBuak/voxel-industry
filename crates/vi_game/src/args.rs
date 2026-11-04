@@ -79,6 +79,9 @@ pub struct Args {
     /// Write the benchmark record to this file: `.csv` as CSV, anything else as JSON.
     #[cfg(any(debug_assertions, test))]
     pub bench_out: Option<PathBuf>,
+    /// Renderer work measured by the benchmark, A-F (see `headless::Isolation`).
+    #[cfg(any(debug_assertions, test))]
+    pub bench_isolate: Option<crate::headless::Isolation>,
     /// Instrumentation during a benchmark: off, f3 or benchmark (default).
     #[cfg(any(debug_assertions, test))]
     pub profiling: crate::profiling::ProfilingMode,
@@ -103,16 +106,26 @@ pub struct Args {
     /// Quality preset: `auto`, `low`, `medium`, `high` or `ultra`.
     pub quality: Option<crate::quality::Quality>,
     pub gi: Option<bool>,
+    /// `--no-hvic`: screen-space GI instead of the world-space irradiance cache (reference).
+    pub hvic: Option<bool>,
     /// `--reflections` / `--no-reflections`.
     pub reflections: Option<bool>,
     /// Render the ray cost debug view.
     pub ray_cost: bool,
+    /// `--debug-view normals|cost|tree|residency|hvic`: Alt+F3 view for offscreen captures.
+    pub debug_view: Option<String>,
+    /// `--bench-fly M/S`: the `--bench-frames` camera flies along the surface and turns.
+    pub bench_fly: f32,
     /// Trace only resident voxels (no far field, clipmaps or smooth shading), for benchmarks.
     pub exact_voxels: bool,
     /// Tracer of the voxel world: the software DDA or hardware ray tracing (`--render-mode rt`).
     pub tracer: Option<vi_render::RenderMode>,
     /// Explicit sparse-octree opt-in, independent of quality presets.
     pub svo: Option<bool>,
+    /// Diagnostic HashDAG geometry with software tracing.
+    pub hashdag: bool,
+    /// `--voxel-budget MIB`: GPU budget of exact voxel detail before regions use their coarse tier.
+    pub voxel_budget_mib: Option<u32>,
     /// Blocks per region axis of the RT acceleration structure: 1, 2 or 4.
     pub rt_split: Option<u32>,
     /// Sun shadow quality override.
@@ -123,6 +136,12 @@ pub struct Args {
     /// `--object-shadows off|hard|pixelated`.
     pub object_shadows: Option<crate::graphics::ObjectShadows>,
     pub fog_density: Option<f32>,
+    /// `--voxel-lod-pixels N`: diagnostic override of the LOD cell size, 0.5..8 pixels.
+    pub voxel_lod_pixels: Option<f32>,
+    /// `--voxel-detail low|medium|high|ultra`.
+    pub voxel_detail: Option<crate::graphics::VoxelDetail>,
+    /// `--normals off|standard|high`.
+    pub normals: Option<crate::graphics::NormalQuality>,
     /// Streaming virtual textures for models with baked packs; `None` follows `VI_SVT`.
     pub svt: Option<bool>,
     pub svt_budget_mib: Option<u32>,
@@ -130,10 +149,10 @@ pub struct Args {
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|cave|mass-destruction] [--bench-out FILE.json|FILE.csv] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--svo|--no-svo] [--reflections|--no-reflections] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-fly M/S] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|horizon|cave|underground|space|mass-destruction] [--bench-out FILE.json|FILE.csv] [--bench-isolate a|b|c|d|e|f] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--debug-view normals|cost|tree|residency|hvic] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--normals off|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
 
 #[cfg(not(any(debug_assertions, test)))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--svo|--no-svo] [--reflections|--no-reflections] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--normals off|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -214,6 +233,8 @@ impl Args {
             #[cfg(any(debug_assertions, test))]
             bench_out: None,
             #[cfg(any(debug_assertions, test))]
+            bench_isolate: None,
+            #[cfg(any(debug_assertions, test))]
             profiling: crate::profiling::ProfilingMode::Benchmark,
             backend: None,
             #[cfg(any(debug_assertions, test))]
@@ -226,11 +247,16 @@ impl Args {
             vsync: None,
             progressive: None,
             gi: None,
+            hvic: None,
             reflections: None,
             ray_cost: false,
+            debug_view: None,
+            bench_fly: 0.0,
             exact_voxels: false,
             tracer: None,
             svo: None,
+            hashdag: false,
+            voxel_budget_mib: None,
             rt_split: None,
             shadows: None,
             dust: None,
@@ -241,6 +267,9 @@ impl Args {
             object_shadows: None,
             quality: None,
             fog_density: None,
+            voxel_lod_pixels: None,
+            voxel_detail: None,
+            normals: None,
         };
         while let Some(arg) = it.next() {
             let mut value = || it.next().with_context(|| format!("{arg} needs a value\n{USAGE}"));
@@ -301,6 +330,7 @@ impl Args {
                 }
                 #[cfg(any(debug_assertions, test))]
                 "--bench-out" => args.bench_out = Some(PathBuf::from(value()?)),
+                "--bench-isolate" => args.bench_isolate = Some(crate::headless::Isolation::parse(&value()?)?),
                 #[cfg(any(debug_assertions, test))]
                 "--profiling" => args.profiling = match value()?.as_str() {
                     "off" => crate::profiling::ProfilingMode::Off,
@@ -323,7 +353,15 @@ impl Args {
                 "--vsync" => args.vsync = Some(true),
                 "--no-vsync" => args.vsync = Some(false),
                 "--gi" => args.gi = Some(true),
+                "--hvic" => args.hvic = Some(true),
+                "--no-hvic" => args.hvic = Some(false),
                 "--no-gi" => args.gi = Some(false),
+                "--hashdag" => args.hashdag = true,
+                "--voxel-budget" => {
+                    let mib: u32 = value()?.parse()?;
+                    if !(1..=65536).contains(&mib) { bail!("--voxel-budget must be 1..65536 MiB"); }
+                    args.voxel_budget_mib = Some(mib);
+                }
                 "--svo" => args.svo = Some(true),
                 "--no-svo" => args.svo = Some(false),
                 "--reflections" => args.reflections = Some(true),
@@ -347,6 +385,14 @@ impl Args {
                     args.progressive = Some(block);
                 }
                 "--ray-cost" => args.ray_cost = true,
+                "--bench-fly" => args.bench_fly = value()?.parse()?,
+                "--debug-view" => {
+                    let view = value()?;
+                    if !["normals", "cost", "tree", "residency", "hvic"].contains(&view.as_str()) {
+                        bail!("--debug-view must be normals, cost, tree, residency or hvic");
+                    }
+                    args.debug_view = Some(view);
+                }
                 "--exact-voxels" => args.exact_voxels = true,
                 "--rt-split" => {
                     let split: u32 = value()?.parse()?;
@@ -402,6 +448,30 @@ impl Args {
                 "--no-model-shadows" => args.model_shadows = Some(false),
                 "--dust" => args.dust = Some(true),
                 "--no-dust" => args.dust = Some(false),
+                "--voxel-lod-pixels" => {
+                    let pixels: f32 = value()?.parse()?;
+                    if !pixels.is_finite() || !(0.5..=8.0).contains(&pixels) { bail!("--voxel-lod-pixels must be in 0.5..8"); }
+                    args.voxel_lod_pixels = Some(pixels);
+                }
+                "--voxel-detail" => {
+                    use crate::graphics::VoxelDetail;
+                    args.voxel_detail = Some(match value()?.as_str() {
+                        "low" => VoxelDetail::Low,
+                        "medium" => VoxelDetail::Medium,
+                        "high" => VoxelDetail::High,
+                        "ultra" => VoxelDetail::Ultra,
+                        other => bail!("unknown --voxel-detail '{other}' (low, medium, high, ultra)"),
+                    });
+                }
+                "--normals" => {
+                    use crate::graphics::NormalQuality;
+                    args.normals = Some(match value()?.as_str() {
+                        "off" => NormalQuality::Off,
+                        "standard" => NormalQuality::Standard,
+                        "high" => NormalQuality::High,
+                        other => bail!("unknown --normals '{other}' (off, standard, high)"),
+                    });
+                }
                 "--fog-density" => {
                     let density: f32 = value()?.parse()?;
                     if !density.is_finite() || !(0.0..=1.0).contains(&density) { bail!("--fog-density must be in 0..1 per metre"); }
@@ -429,6 +499,24 @@ mod tests {
 
     fn parse(args: &[&str]) -> Args {
         Args::parse_from(args.iter().map(|s| s.to_string())).unwrap()
+    }
+
+    #[test]
+    fn hashdag_is_independent_of_tracer_and_presets() {
+        assert!(!parse(&[]).hashdag);
+        let args = parse(&["--hashdag", "--svo", "--render-mode", "rt"]);
+        let mut settings = crate::graphics::GraphicsSettings::default();
+        settings.apply_args(&args);
+        assert!(settings.hashdag);
+        assert_eq!(settings.resolve_tracer(true), vi_render::RenderMode::Rt);
+        settings.choose_preset(crate::quality::Preset::Low);
+        assert!(settings.hashdag);
+        let saved = ron::to_string(&settings).unwrap();
+        assert!(!saved.contains("hashdag"));
+        assert!(Args::parse_from(["--hashdag", "--bench-isolate", "e"].into_iter().map(str::to_owned)).is_ok());
+        let args = parse(&["--hashdag", "--render-mode", "dda"]);
+        settings.apply_args(&args);
+        assert_eq!(settings.resolve_tracer(true), vi_render::RenderMode::Dda);
     }
 
     #[test]

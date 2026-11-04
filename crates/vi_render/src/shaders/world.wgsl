@@ -60,6 +60,75 @@ fn ray_cost_color(hit: Hit) -> vec3f {
     return c * (0.04 + 0.9 * level * level);
 }
 
+// Debug colour of the traversal node a ray stopped in, by edge length: 1 green, 2-4 yellow,
+// 8 orange, 16 red, 32 magenta; analytic surface blue.
+fn tree_color(size: i32) -> vec3f {
+    let colors = array<vec3f, 6>(vec3f(0.1, 0.85, 0.2), vec3f(0.75, 0.9, 0.1), vec3f(0.95, 0.8, 0.1),
+        vec3f(1.0, 0.5, 0.05), vec3f(0.95, 0.15, 0.1), vec3f(0.85, 0.2, 0.9));
+    return colors[clamp(i32(round(log2(f32(size)))), 0, 5)];
+}
+
+// Traversal tree and residency views. The tree view outlines the node (cell) the ray stopped
+// in and every region border, so the hierarchy depth is visible in place.
+fn structure_color(hit: Hit, rd: vec3f) -> vec3f {
+    if (!hit.hit) { return vec3f(0.02, 0.02, 0.03); }
+    let p = frame.cam_pos.xyz + rd * hit.t;
+    let footprint = max((hit.t) * pixel_angle(), 1e-3);
+    let e = chunk_entry(hit.cell >> vec3u(5u));
+    var color = vec3f(0.5);
+    var size = 1;
+    if (structure_mode() == 1u) {
+        if (hit.lod == 16) {
+            size = 1 << u32(lod_level(footprint));
+            color = vec3f(0.2, 0.45, 1.0);
+        } else if (hit.lod == 32) {
+            size = 1 << u32(region_lod_level(e, footprint));
+            color = tree_color(size);
+        } else if ((e & UNIFORM_FLAG) != 0u) {
+            size = 32;
+            color = tree_color(size);
+        } else if (e != PROCEDURAL_FLAG) {
+            let chunk = region_chunk(e, hit.cell);
+            size = select(1, chunk.size, (chunk.word & UNIFORM_FLAG) != 0u);
+            color = tree_color(size);
+        }
+    } else {
+        // Residency: exact green, far tier / coarse orange, 32³ fallback magenta, analytic blue.
+        // Bright with a level-1 page, dim without; HashDAG tints by root so shared roots match.
+        if (e == PROCEDURAL_FLAG) {
+            color = vec3f(0.2, 0.45, 1.0);
+        } else if ((e & UNIFORM_FLAG) != 0u) {
+            color = select(vec3f(0.6), vec3f(0.9, 0.2, 0.9), (e & COARSE_FLAG) != 0u);
+        } else {
+            color = select(vec3f(0.15, 0.9, 0.25), vec3f(1.0, 0.55, 0.1), (e & COARSE_FLAG) != 0u);
+            let slot = lod_slot(e);
+            if (tables[slot * LOD_TABLE_WORDS + LOD_HEADER] == NO_LOD_PAGE) { color *= 0.5; }
+            if (hashdag_enabled() && (e & COARSE_FLAG) == 0u) {
+                let root = tables[(e & NODE_MASK) * LOD_TABLE_WORDS];
+                let h = vec3f(pcg3(vec3u(root, 7u, 11u))) / 4294967296.0;
+                color = mix(color, h, 0.45);
+            }
+        }
+        size = 32;
+    }
+    // Outline the node and the region on the two axes along the face.
+    let n = select(vec3f(0.0), vec3f(axis_vec(hit.axis)), hit.axis >= 0);
+    let local = p - floor(p / f32(size)) * f32(size);
+    let edge = min(local, f32(size) - local);
+    let region = min(p - floor(p / 32.0) * 32.0, 32.0 - (p - floor(p / 32.0) * 32.0));
+    let width = max(footprint * 1.2, 0.03);
+    var line = 1.0;
+    var border = false;
+    for (var a = 0; a < 3; a++) {
+        if (abs(n[a]) > 0.5) { continue; }
+        if (edge[a] < width) { line = 0.35; }
+        if (region[a] < width * 1.5) { border = true; }
+    }
+    let shade = 0.6 + 0.4 * abs(dot(n, normalize(vec3f(0.4, 0.8, 0.45))));
+    if (border) { return vec3f(1.0); }
+    return color * shade * line;
+}
+
 const DEBUG_SURFACE_GRID: u32 = 32u;
 
 // The G-buffer path computes sun visibility in its own pass; shade_hit then reads it from
@@ -102,8 +171,9 @@ fn shade_world(pos: vec2f) -> WorldShade {
 // Shading normal of a hit: the voxel face `n` up close, blended to the smooth surface normal as
 // voxels shrink below a pixel. Shared with the G-buffer shadow pass, which starts its rays from it.
 fn hit_shading_normal(hit: Hit, p: vec3f, n: vec3f, footprint: f32, natural: bool) -> vec3f {
+    if (flat_shading()) { return n; }
     if (hit.lod == 32 && natural && !exact_voxels()) { return lod_normal(hit,n); }
-    if (!natural || exact_voxels() || ((frame.dims.y >> 16u) & 255u) == 0u) { return n; }
+    if (!natural || exact_voxels() || !normals_enabled()) { return n; }
     if (hit.lod == 1 && footprint <= 0.15) { return local_surface_normal(p,n); }
     // Shading normal: the voxel face up close, the smooth brick-density normal once voxels
     // shrink below a pixel (shadow rays also start above sub-pixel steps).
@@ -171,7 +241,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     if ((frame.dims.y & DEBUG_RAY_COST) != 0u) {
         if (hit.hit) { request_detail(hit.cell, hit.t); }
         out.hit = true;
-        out.color = vec4f(ray_cost_color(hit), 1.0);
+        out.color = vec4f(select(ray_cost_color(hit), structure_color(hit, rd), structure_mode() != 0u), 1.0);
         // Misses get a tiny depth so the composite does not paint Earth or the sun over them.
         out.depth = select(1e-9, depth_of(hit.t, rd), hit.hit);
         return out;
@@ -203,7 +273,7 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
 
     let ns = hit_shading_normal(hit, p, n, footprint, natural);
     if (normals_debug()) {
-        out.hit = true; out.color = normal_color(ns,n);
+        out.hit = true; out.color = normal_color(ns);
         out.depth = depth_of(hit.t,rd); out.normal = ns; out.ao = 1.0;
         return out;
     }
@@ -218,8 +288,9 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
     // Two-scale ambient occlusion replaces per-voxel random tints: corner AO gives every
     // face a gradient towards its occluded edges, the density cache darkens larger hollows.
     var near_ao = 0.85;
+    let detailed = !flat_shading();
 
-    if (fine > 0.0) {
+    if (fine > 0.0 && detailed) {
         let front = hit.cell + n_i;
         let s_u0 = solid_at(front - u_v);
         let s_u1 = solid_at(front + u_v);
@@ -235,19 +306,22 @@ fn shade_hit(pos: vec2f, hit: Hit) -> WorldShade {
         near_ao = mix(0.85, select(0.4 + 0.6 * ao, 0.5 + 0.5 * ao, natural), fine);
     }
     var ao_term = near_ao;
-    ao_term *= wide_ao(p, ns, footprint);
+    if (detailed) { ao_term *= wide_ao(p, ns, footprint); }
 
     // Low-frequency patches only, as on real regolith; no per-voxel noise that would
     // sparkle when grains move.
     let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
-    var albedo = lod_color(hit, mat.rgb);
-    if (natural) {
-        albedo *= natural_blotch(hit.cell, footprint);
-    } else {
-        let blotch = fbm3(vec3f(hit.cell) * 0.045, 3);
-        let blotch_fine = 1.0 - smoothstep(6.0, 20.0, footprint);
-        albedo *= mix(0.93, 0.72 + 0.45 * smoothstep(0.25, 0.65, blotch), blotch_fine);
-        albedo *= mix(1.0, mix(0.84, 1.0, smoothstep(0.0, 0.07, edge)), cell_fine);
+    var albedo = mat.rgb;
+    if (detailed) {
+        albedo = lod_color(hit, mat.rgb);
+        if (natural) {
+            albedo *= natural_blotch(hit.cell, footprint);
+        } else {
+            let blotch = fbm3(vec3f(hit.cell) * 0.045, 3);
+            let blotch_fine = 1.0 - smoothstep(6.0, 20.0, footprint);
+            albedo *= mix(0.93, 0.72 + 0.45 * smoothstep(0.25, 0.65, blotch), blotch_fine);
+            albedo *= mix(1.0, mix(0.84, 1.0, smoothstep(0.0, 0.07, edge)), cell_fine);
+        }
     }
 
     var shadow = 0.0;
@@ -334,7 +408,7 @@ fn fs_world_fast(in: FullscreenOut) -> WorldOut {
     if (!hit.hit && !debug) { discard; }
     var out: WorldOut;
     if (debug) {
-        out.color = vec4f(ray_cost_color(hit), 1.0);
+        out.color = vec4f(select(ray_cost_color(hit), structure_color(hit, rd), structure_mode() != 0u), 1.0);
         out.depth = select(1e-9, depth_of(hit.t, rd), hit.hit);
         return out;
     }

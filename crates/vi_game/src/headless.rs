@@ -21,6 +21,72 @@ pub struct BenchOptions {
     /// Name of the scenario preset, for the record.
     pub scenario: String,
     pub scale: u32,
+    /// `--bench-isolate`: which part of the frame the run measures.
+    pub isolation: Option<Isolation>,
+    /// Camera flight speed of the frame loop, m/s (`--bench-fly`); 0 keeps it still.
+    pub fly: f32,
+}
+
+/// Renderer work of `--bench-isolate`. Every mode traces the same scene from the same camera and
+/// adds one cost to its predecessor (B swaps the tracer instead), so the step from one mode to
+/// the next shows where the GPU time goes. Images of A-E are diagnostic and intentionally plain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Isolation {
+    /// Hardware primary rays over resident voxels only; no shadows, flat shading.
+    A,
+    /// Software DDA primary rays into the same G-buffer; no shadows, flat shading.
+    B,
+    /// Hybrid: hardware rays near the camera, DDA far field; no shadows, flat shading.
+    C,
+    /// Hybrid with sun shadow rays; flat shading.
+    D,
+    /// Hybrid with shadows and the full voxel surface shading (normals, AO, colour LOD).
+    E,
+    /// The game frame as configured: models, particles, smoke, GI, model shadows.
+    F,
+}
+
+impl Isolation {
+    pub fn parse(name: &str) -> Result<Self> {
+        Ok(match name.to_ascii_lowercase().as_str() {
+            "a" => Self::A,
+            "b" => Self::B,
+            "c" => Self::C,
+            "d" => Self::D,
+            "e" => Self::E,
+            "f" => Self::F,
+            other => anyhow::bail!("--bench-isolate must be a, b, c, d, e or f, not '{other}'"),
+        })
+    }
+
+    /// Whether models, boxes, particles and smoke are drawn.
+    fn draws_scene(self) -> bool {
+        self == Self::F
+    }
+
+    fn apply(self, renderer: &mut VoxelRenderer) {
+        if self == Self::F {
+            return;
+        }
+        renderer.render_mode = if self == Self::B { vi_render::RenderMode::Dda } else { vi_render::RenderMode::Rt };
+        renderer.exact_voxels = matches!(self, Self::A | Self::B);
+        renderer.shadows = if matches!(self, Self::D | Self::E) { vi_render::ShadowMode::Hard } else { vi_render::ShadowMode::Off };
+        renderer.flat_shading = self != Self::E;
+        renderer.gi = false;
+        renderer.progressive = 1;
+        renderer.dust = false;
+        renderer.model_shadows = false;
+        renderer.voxel_object_shadows = false;
+    }
+}
+
+/// Box objects and glTF models of the frame; none while an isolation mode leaves them out.
+fn scene_content(game: &Game, opts: &BenchOptions) -> (Vec<vi_render::ObjectInstance>, Vec<vi_render::ModelInstance>) {
+    if opts.isolation.is_none_or(Isolation::draws_scene) {
+        (game.overlay_instances(), game.model_instances())
+    } else {
+        (Vec::new(), Vec::new())
+    }
 }
 
 /// Scenario presets of `--bench-scenario`. The names describe the load, not the scenario code.
@@ -33,12 +99,14 @@ pub struct BenchPreset {
     pub dust: Option<bool>,
     /// glTF models placed around the player, per `--scale` step.
     pub models_per_scale: u32,
+    /// Fixed benchmark camera; overrides `--view` so a scene name alone pins the composition.
+    pub view: Option<View>,
 }
 
-pub const BENCH_SCENARIOS: &str = "static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|cave|mass-destruction";
+pub const BENCH_SCENARIOS: &str = "static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|horizon|cave|underground|space|mass-destruction";
 
 pub fn bench_preset(name: &str) -> Result<BenchPreset> {
-    let none = BenchPreset { scenario: None, ticks: 0, sim_unlimited: false, dust: None, models_per_scale: 0 };
+    let none = BenchPreset { scenario: None, ticks: 0, sim_unlimited: false, dust: None, models_per_scale: 0, view: None };
     Ok(match name {
         "static-world" => none,
         "factory" => BenchPreset { scenario: Some("factory"), ..none },
@@ -46,10 +114,14 @@ pub fn bench_preset(name: &str) -> Result<BenchPreset> {
         "voxel-flow" => BenchPreset { scenario: Some("explode"), ticks: 4, dust: Some(false), ..none },
         "smoke" => BenchPreset { scenario: Some("explode"), ticks: 4, dust: Some(true), ..none },
         "full-simulation" => BenchPreset { scenario: Some("factory"), sim_unlimited: true, ..none },
-        // Renderer comparison scenes: the first two are frozen-frame scenes (`--bench-render`), the
-        // last needs the frame loop (`--bench-frames`) because its geometry keeps changing.
+        // Renderer comparison scenes: all but the last are frozen-frame scenes (`--bench-render`);
+        // mass-destruction needs the frame loop (`--bench-frames`) because its geometry keeps
+        // changing. Each pins its camera, so repeated runs see the same pixels.
         "moon-surface" => BenchPreset { scenario: Some("rt-surface"), ..none },
+        "horizon" => BenchPreset { scenario: Some("rt-horizon"), ..none },
         "cave" => BenchPreset { scenario: Some("rt-cave"), ..none },
+        "underground" => BenchPreset { scenario: Some("rt-underground"), ..none },
+        "space" => BenchPreset { view: Some(View::Space), ..none },
         "mass-destruction" => BenchPreset { scenario: Some("rt-destruction"), sim_unlimited: true, dust: Some(false), ..none },
         other => anyhow::bail!("unknown --bench-scenario '{other}': {BENCH_SCENARIOS}"),
     })
@@ -84,10 +156,12 @@ pub fn add_model_grid(game: &mut Game, count: u32) -> Result<()> {
     Ok(())
 }
 
-/// Opens the GPU; the device gets ray query when the RT tracer was requested.
-fn open_gpu(game: &Game) -> Result<Gpu> {
+/// Opens the GPU; the device gets ray query when the RT tracer was requested, by the settings or
+/// by an isolation mode.
+fn open_gpu(game: &Game, opts: Option<&BenchOptions>) -> Result<Gpu> {
     let instance = game.graphics_backend.instance();
-    Ok(if game.graphics.tracer != vi_render::RenderMode::Standard {
+    let isolated = opts.and_then(|o| o.isolation).is_some_and(|i| i != Isolation::F);
+    Ok(if game.graphics.tracer != vi_render::RenderMode::Standard || isolated {
         pollster::block_on(Gpu::with_ray_tracing(instance, None))?
     } else {
         pollster::block_on(Gpu::new(instance, None))?
@@ -97,29 +171,17 @@ fn open_gpu(game: &Game) -> Result<Gpu> {
 fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts: &BenchOptions, size: (u32, u32)) {
     game.graphics.scale_in_use = game.graphics.effective_scale(size.1);
     renderer.render_scale = game.graphics.scale_in_use;
-    renderer.progressive = game.graphics.progressive;
-    renderer.gi = game.graphics.gi;
-    renderer.shadows = game.graphics.shadows;
-    renderer.normal_strength = game.graphics.normal_strength;
-    renderer.normal_filter_radius = game.graphics.normal_filter_radius;
-    renderer.normal_interpolation = game.graphics.normal_interpolation;
+    game.graphics.apply_to_renderer(renderer);
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.exact_voxels = game.graphics.exact_voxels;
-    renderer.svo = game.graphics.svo;
     renderer.render_mode = game.graphics.tracer;
     renderer.rt_split = game.graphics.rt_split;
     // Benchmarks measure the finished mirror, not the build-up of it.
     renderer.rt_build_budget = usize::MAX;
-    renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
-    renderer.dust = game.graphics.dust;
-    renderer.model_shadows = game.graphics.object_shadows.triangle_map();
-    renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
-    renderer.object_shadow_map_size = game.graphics.object_shadow_resolution;
-    renderer.reflections = game.graphics.reflections;
-    renderer.impostor_lod = game.graphics.impostor_lod.validated();
-    renderer.fog_density = game.graphics.fog_density;
-    renderer.fog_color = game.graphics.fog_color;
     game.configure_scenario_renderer(renderer);
+    if let Some(isolation) = opts.isolation {
+        isolation.apply(renderer);
+    }
     renderer.set_profiling(opts.profiling.gpu_timers());
 }
 
@@ -161,8 +223,10 @@ fn base_report(
     size: (u32, u32),
     frames: u32,
     warmup: u32,
+    camera: &Camera,
 ) {
     let info = gpu.adapter.get_info();
+    let vec = |v: glam::Vec3| format!("{:.3} {:.3} {:.3}", v.x, v.y, v.z);
     report
         .text("benchmark", kind)
         .text("commit", git_revision())
@@ -175,15 +239,23 @@ fn base_report(
         .text("render_mode", if renderer.progressive == 1 { "standard" } else { "cached" })
         .flag("gi", renderer.gi)
         .flag("exact_voxels", renderer.exact_voxels)
-        .flag("svo", renderer.svo)
+        .flag("svo", renderer.svo && !renderer.hashdag)
+        .flag("hashdag", renderer.hashdag)
         .text("tracer", format!("{:?}", renderer.render_mode))
         .num("rt_blas_split", renderer.rt_split)
         .text("shadows", format!("{:?}", renderer.shadows))
         .flag("dust", renderer.dust)
         .num("fog_density", renderer.fog_density)
         .num("object_draw_radius_m", game.graphics.object_draw_radius_m as f64)
+        .text("isolation", opts.isolation.map_or_else(|| "none".to_owned(), |i| format!("{i:?}")))
+        .flag("flat_shading", renderer.flat_shading)
         .text("scenario", opts.scenario.clone())
         .num("scale", opts.scale)
+        // World-space camera and sun, so a changed composition shows up in the record.
+        .text("camera_position", vec(camera.position))
+        .text("camera_forward", vec(camera.forward))
+        .num("camera_fov_y_deg", camera.fov_y.to_degrees())
+        .text("sun_dir", vec(game.sky().sun_dir))
         .num("radius_voxels", game.world.radius())
         .num("voxel_size_m", vi_core::units::WORLD_VOXEL_SIZE_M)
         .text("gpu_lighting_scope", "surface lighting included in world/models/particles; GI timed separately")
@@ -221,6 +293,9 @@ fn render_counter_fields(report: &mut Report, renderer: &VoxelRenderer, uploaded
         .num("draw_calls", stats.draw_calls)
         .text("draw_calls_scope", "last measured frame; upload bytes are averaged")
         .num("gpu_world_cache_bytes", renderer.upload_stats().gpu_bytes as f64)
+        .num("hashdag_live_nodes", renderer.upload_stats().dag_nodes)
+        .num("hashdag_allocated_slots", renderer.upload_stats().dag_slots)
+        .num("hashdag_revision", renderer.upload_stats().dag_revision as f64)
         .missing("gpu_process_resident_bytes")
         .num("gltf_drawn", stats.models_drawn)
         .num("gltf_culled", stats.models_culled)
@@ -251,6 +326,15 @@ fn render_counter_fields(report: &mut Report, renderer: &VoxelRenderer, uploaded
         .num("cache_primary_rays", cache.primary_rays)
         .num("cache_reused", cache.reused)
         .num("cache_max_age_frames", cache.max_age)
+        .flag("hvic", cache.hvic.enabled)
+        .num("hvic_rays", cache.hvic.rays)
+        .num("hvic_ray_budget", cache.hvic.budget)
+        .num("hvic_queued_urgent", cache.hvic.urgent)
+        .num("hvic_queued_refresh", cache.hvic.refresh)
+        .num("hvic_deferred", cache.hvic.deferred)
+        .num("hvic_invalidated", cache.hvic.invalidated)
+        .num("hvic_oldest_wait_frames", cache.hvic.oldest_wait)
+        .num("hvic_pixels_without_light", cache.hvic.missed)
         .num("cache_geometry_ms", cache.geometry_ms)
         .num("cache_gi_ms", cache.gi_ms);
 }
@@ -265,7 +349,7 @@ pub fn benchmark_render(
     path: Option<&Path>,
     opts: &BenchOptions,
 ) -> Result<()> {
-    let gpu = open_gpu(game)?;
+    let gpu = open_gpu(game, Some(opts))?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
     renderer.svt = crate::svt::settings();
@@ -274,8 +358,9 @@ pub fn benchmark_render(
     renderer.set_focus(camera_for(game, view).position);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     wait_for_rt(&gpu, &mut renderer, game)?;
-    renderer.set_objects(&gpu.device, &gpu.queue, &game.overlay_instances());
-    renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
+    let (objects, models) = scene_content(game, opts);
+    renderer.set_objects(&gpu.device, &gpu.queue, &objects);
+    renderer.set_models(&gpu.device, &gpu.queue, &models)?;
     renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
     let upload = renderer.upload_stats();
     log::info!(
@@ -380,12 +465,17 @@ pub fn benchmark_render(
     let cached=renderer.cache_stats();
     log::info!("cache: primary rays {} / {}, reused {}, coverage {}, maximum age {} frames, updated clipmap texels {}, GI rays {} age {} frames",
         cached.primary_rays,cached.pixels,cached.reused,cached.coverage,cached.max_age,cached.clipmap_texels,cached.gi_rays,cached.gi_age);
+    if cached.hvic.enabled {
+        let h=cached.hvic;
+        log::info!("HVIC: rays {} of budget {}, queued urgent {} refresh {}, deferred {}, inserted {}, evicted {}, invalidated {}, oldest served wait {} frames, pixels without light {}",
+            h.rays,h.budget,h.urgent,h.refresh,h.deferred,h.inserted,h.evicted,h.invalidated,h.oldest_wait,h.missed);
+    }
     let p = percentiles(times.iter().copied());
     log::info!("frozen render: {}x{} at render scale {:.2}, {frames} frames after {warmup} warmup, {:.1} FPS | frame p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms | {} machines, {} resident regions, {} voxels in flight (no simulation, no streaming, no UI/vsync) | profiling {:?}",
         size.0, size.1, renderer.render_scale, frames as f32 / elapsed, p.p50, p.p99, p.max,
         game.machines.count(), game.world.resident_chunks().count(), game.world.flights().len(), opts.profiling);
     let mut report = Report::default();
-    base_report(&mut report, "render", game, &gpu, &renderer, opts, size, frames, warmup);
+    base_report(&mut report, "render", game, &gpu, &renderer, opts, size, frames, warmup, &camera);
     frame_fields(&mut report, &times, elapsed, frames);
     report.num("cpu_render_encode_ms", encode_ms / frames as f64);
     render_counter_fields(&mut report, &renderer, uploaded_bytes, frames);
@@ -417,7 +507,7 @@ fn log_gpu_categories(report: &Report) {
 
 /// Offscreen CPU + GPU frame-loop measurement; simulation runs concurrently on its worker.
 pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u32, opts: &BenchOptions) -> Result<()> {
-    let gpu = open_gpu(game)?;
+    let gpu = open_gpu(game, Some(opts))?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
     renderer.svt = crate::svt::settings();
@@ -457,6 +547,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let mut apply_ms = 0.0f64;
     let mut uploaded_bytes = 0u64;
     let mut rt_builds = Vec::new();
+    let mut upload_times = Vec::new();
     for frame in 0..warmup + frames {
         let started = Instant::now();
         let dt = started.duration_since(previous).as_secs_f32();
@@ -487,13 +578,14 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         }
         let updated = Instant::now();
         renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
-        renderer.set_objects(&gpu.device, &gpu.queue, &game.overlay_instances());
+        let (objects, models) = scene_content(game, opts);
+        renderer.set_objects(&gpu.device, &gpu.queue, &objects);
         let model_started = Instant::now();
-        renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
+        renderer.set_models(&gpu.device, &gpu.queue, &models)?;
         let model_elapsed = model_started.elapsed().as_secs_f64() * 1000.0;
         renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
         let uploaded = Instant::now();
-        let camera = camera_for(game, view);
+        let camera = fly(camera_for(game, view), frame, opts.fly);
         let scene = game.scene_params_for_camera(false, &camera);
         let scene_ready = Instant::now();
         let mut encoder = gpu
@@ -519,6 +611,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
             model_prepare_ms += model_elapsed;
             stages[0] += updated.duration_since(started).as_secs_f64() * 1000.0;
             stages[1] += uploaded.duration_since(updated).as_secs_f64() * 1000.0;
+            upload_times.push(uploaded.duration_since(updated).as_secs_f32() * 1000.0);
             stages[2] += scene_ready.duration_since(uploaded).as_secs_f64() * 1000.0;
             stages[3] += scene_ready.elapsed().as_secs_f64() * 1000.0;
             apply_ms += std::mem::take(&mut game.world_apply_ms) as f64;
@@ -543,10 +636,15 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     );
     log::info!("frame stages avg: update {:.2} ms, upload {:.2} ms, scene {:.2} ms, encode/GPU wait {:.2} ms",
         stages[0] / frames as f64, stages[1] / frames as f64, stages[2] / frames as f64, stages[3] / frames as f64);
+    let upload = percentiles(upload_times.iter().copied());
+    let resident = game.world.resident_chunks().count();
+    let explicit = game.world.resident_chunks().filter(|(_, c)| matches!(c, vi_world::Chunk::Bricked(_))).count();
+    log::info!("upload prep: p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms; camera flight {:.1} m/s; resident regions {resident} ({explicit} with exact chunks), GPU detail {} MiB",
+        upload.p50, upload.p99, upload.max, opts.fly, renderer.upload_stats().gpu_bytes / (1024 * 1024));
     sim.publish(Default::default(), Default::default());
     let tick = sim.snapshot.sim;
     let mut report = Report::default();
-    base_report(&mut report, "frames", game, &gpu, &renderer, opts, size, frames, warmup);
+    base_report(&mut report, "frames", game, &gpu, &renderer, opts, size, frames, warmup, &camera_for(game, view));
     if !rt_builds.is_empty() {
         // Per frame: the mirror's rebuild of the regions the simulation changed.
         let cpu = percentiles(rt_builds.iter().map(|b| b.cpu_ms));
@@ -564,6 +662,11 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         .num("cpu_game_update_ms", (stages[0] - apply_ms) / frames as f64)
         .num("cpu_world_apply_ms", apply_ms / frames as f64)
         .num("cpu_gpu_upload_prep_ms", stages[1] / frames as f64)
+        .num("cpu_gpu_upload_prep_p99_ms", upload.p99)
+        .num("cpu_gpu_upload_prep_max_ms", upload.max)
+        .num("resident_regions", resident as f64)
+        .num("resident_exact_regions", explicit as f64)
+        .num("bench_fly_mps", opts.fly)
         .num("cpu_scene_params_ms", stages[2] / frames as f64)
         .num("cpu_encode_and_gpu_wait_ms", stages[3] / frames as f64)
         .num("cpu_model_prepare_ms", model_prepare_ms / frames as f64)
@@ -611,6 +714,18 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     Ok(())
 }
 
+/// Camera of frame `frame` on a straight flight at `speed` m/s (60 frames per second) along the
+/// local horizon, turning 0.4 degrees per frame: new regions keep entering the view.
+fn fly(camera: Camera, frame: u32, speed: f32) -> Camera {
+    if speed <= 0.0 { return camera; }
+    let t = frame as f32 / 60.0;
+    let side = camera.forward.cross(camera.up).normalize_or_zero();
+    let ahead = camera.up.cross(side).normalize_or_zero();
+    let distance = speed * t / vi_core::units::WORLD_VOXEL_SIZE_M;
+    let turn = glam::Quat::from_axis_angle(camera.up, (frame as f32 * 0.4).to_radians());
+    Camera { position: camera.position + ahead * distance, forward: turn * camera.forward, ..camera }
+}
+
 /// Lets the player settle on the ground, then walks forward for `walk_seconds` and sets the look
 /// pitch, so captures show the first-person body in a known pose.
 pub fn pose_player(game: &mut Game, pitch_deg: Option<f32>, walk_seconds: f32) -> Result<()> {
@@ -642,33 +757,27 @@ pub fn capture(
     hud: bool,
     path: &Path,
 ) -> Result<()> {
-    let gpu = open_gpu(game)?;
+    let gpu = open_gpu(game, None)?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let started = Instant::now();
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
     renderer.svt = crate::svt::settings();
     game.graphics.scale_in_use = game.graphics.effective_scale(size.1);
     renderer.render_scale = game.graphics.scale_in_use;
-    renderer.progressive = game.graphics.progressive;
-            renderer.gi = game.graphics.gi;
-    renderer.shadows = game.graphics.shadows;
-    renderer.normal_strength = game.graphics.normal_strength;
-    renderer.normal_filter_radius = game.graphics.normal_filter_radius;
-    renderer.normal_interpolation = game.graphics.normal_interpolation;
+    game.graphics.apply_to_renderer(&mut renderer);
     renderer.ray_cost = game.graphics.ray_cost;
     renderer.exact_voxels = game.graphics.exact_voxels;
-    renderer.svo = game.graphics.svo;
     renderer.render_mode = game.graphics.tracer;
     renderer.rt_build_budget = usize::MAX;
-    renderer.dust = game.graphics.dust;
-    renderer.model_shadows = game.graphics.object_shadows.triangle_map();
-    renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
-    renderer.object_shadow_map_size = game.graphics.object_shadow_resolution;
-    renderer.reflections = game.graphics.reflections;
-    renderer.impostor_lod = game.graphics.impostor_lod.validated();
-    renderer.fog_density = game.graphics.fog_density;
-    renderer.fog_color = game.graphics.fog_color;
     game.configure_scenario_renderer(&mut renderer);
+    match game.graphics.debug_view {
+        1 => renderer.normals_debug = true,
+        2 => renderer.ray_cost = true,
+        3 => { renderer.ray_cost = true; renderer.structure_debug = 1; }
+        4 => { renderer.ray_cost = true; renderer.structure_debug = 2; }
+        5 => renderer.hvic_debug = true,
+        _ => {}
+    }
     // Captures read the last frame's pass times after waiting, which only offscreen tools may do.
     renderer.set_profiling(true);
     renderer.blocking_timer_readback = true;
@@ -895,7 +1004,11 @@ fn draw_hud(
         state.gpu_api = "Vulkan · DiscreteGpu".into();
         state.gpu_driver = "Intel Corporation 101.8864".into();
     }
-    let frametimes: VecDeque<f32> = if show_f3 { (0..120).map(|i| 16.0 + 4.0 * (i as f32 * 0.3).sin() + if i % 37 == 0 { 12.0 } else { 0.0 }).collect() } else { VecDeque::new() };
+    let frametimes: VecDeque<crate::profiling::FrameSample> = if show_f3 { (0..120).map(|i| crate::profiling::FrameSample {
+        frame_ms: 16.0 + 4.0 * (i as f32 * 0.3).sin() + if i % 37 == 0 { 12.0 } else { 0.0 },
+        cpu_ms: Some(6.7 + (i as f32 * 0.2).sin()),
+        gpu_ms: Some(15.2 + 2.0 * (i as f32 * 0.15).sin()),
+    }).collect() } else { VecDeque::new() };
     let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0 as f32, size.1 as f32));
     // The first pass sizes the windows and builds the font atlas; the second is drawn.
     let mut deltas = Vec::new();

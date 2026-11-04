@@ -109,12 +109,13 @@ impl RtGi {
             immediate_size: 0,
         });
         let pipeline = |entry: &'static str| {
+            let constants = [("HARDWARE_TRAVERSAL", if entry == "gi_trace_rt" { 1.0 } else { 0.0 })];
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
                 cache,
             })
         };

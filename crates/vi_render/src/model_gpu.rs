@@ -200,7 +200,7 @@ impl ModelRenderer {
         let source = format!(
             "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}",
             vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
-            include_str!("shaders/common.wgsl"),
+            crate::shader_src::COMMON,
             [include_str!("shaders/impostor_dither.wgsl"), include_str!("shaders/model_lighting.wgsl"),
                 include_str!("shaders/virtual_texture.wgsl"), include_str!("shaders/virtual_texture_sample.wgsl"),
                 include_str!("shaders/model.wgsl"), include_str!("shaders/vt_feedback.wgsl")].join("\n")
@@ -961,10 +961,11 @@ impl ModelRenderer {
         count
     }
 
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool, viewmodel: bool) -> ModelDrawStats {
+    /// `impostors` draws the impostor LOD first; the profiler passes false to time it separately.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool, viewmodel: bool, impostors: bool) -> ModelDrawStats {
         let mut blended = Vec::new();
         let mut stats = ModelDrawStats::default();
-        if !wire && !viewmodel { let (instances, calls) = self.impostors.draw(pass); stats.drawn += instances; stats.draw_calls += calls; }
+        if impostors && !wire && !viewmodel { let (instances, calls) = self.impostors.draw(pass); stats.drawn += instances; stats.draw_calls += calls; }
         pass.set_bind_group(3, self.vt.sample_group(), &[]);
         let mut bound = Bound::default();
         for i in self.instances.iter().filter(|i| !i.shadow_only && (i.layer == crate::ModelLayer::Viewmodel) == viewmodel) {

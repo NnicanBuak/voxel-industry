@@ -176,13 +176,15 @@ fn run() -> Result<()> {
             out: args.bench_out.clone(),
             scenario: args.bench_scenario.clone().or_else(|| args.scenario.clone()).unwrap_or_else(|| "none".into()),
             scale: args.scale,
+            isolation: args.bench_isolate,
+            fly: args.bench_fly,
         };
+        let view = preset.as_ref().and_then(|p| p.view).unwrap_or(args.view);
         if args.bench_render > 0 {
-            return headless::benchmark_render(&mut game, args.view, args.size, args.bench_render, args.screenshot.as_deref(), &bench,
-            );
+            return headless::benchmark_render(&mut game, view, args.size, args.bench_render, args.screenshot.as_deref(), &bench);
         }
         if args.bench_frames > 0 {
-            headless::benchmark_frames(&mut game, args.view, args.size, args.bench_frames, &bench)?;
+            headless::benchmark_frames(&mut game, view, args.size, args.bench_frames, &bench)?;
         }
         if let Some(path) = &args.screenshot {
             return headless::capture(&mut game, args.view, args.yaw, args.height, args.tilt, args.size, args.hud, path,

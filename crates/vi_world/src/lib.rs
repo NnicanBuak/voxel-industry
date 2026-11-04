@@ -1,6 +1,7 @@
 //! Voxel storage, moon generation and ray picking.
 
 pub mod chunk;
+pub mod dag;
 pub mod cubemap;
 mod flight;
 pub mod debris;

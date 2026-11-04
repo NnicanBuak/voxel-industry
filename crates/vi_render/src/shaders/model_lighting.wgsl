@@ -12,7 +12,7 @@ struct ModelMaterial {
 const REFLECTION_MIN_SHARE: f32 = 0.06;
 fn shade_model_surface(base: vec4f, alpha: f32, n: vec3f, geometric_normal: vec3f,
     metallic: f32, roughness: f32, occlusion: f32, emission: vec3f, world: vec3f, settings: ModelMaterial) -> vec4f {
-    if (normals_debug()) { return vec4f(normal_color(n, geometric_normal).rgb, alpha); }
+    if (normals_debug()) { return vec4f(normal_color(n).rgb, alpha); }
     switch settings.switches.y {
         case 1u: { return vec4f(base.rgb,alpha); }
         case 2u: { return vec4f(n*0.5+0.5,alpha); }

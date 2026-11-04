@@ -13,7 +13,8 @@ const HIT_STRIDE: u64 = 16;
 pub fn trace_source(building_grid_inv: f32) -> String {
     format!(
         "enable wgpu_ray_query;\nconst BUILDING_GRID_INV: f32 = {building_grid_inv:?};\n{}\n{}\n{}\n{}",
-        include_str!("../shaders/common.wgsl"),
+        crate::shader_src::COMMON.replace(
+            "// HW_RESIDENT_BODY", include_str!("../shaders/rt_resident.wgsl")),
         include_str!("../shaders/world.wgsl"),
         include_str!("../shaders/rt_gbuffer.wgsl"),
         include_str!("../shaders/rt_trace.wgsl"),
@@ -24,7 +25,7 @@ pub fn trace_source(building_grid_inv: f32) -> String {
 pub fn light_source(building_grid_inv: f32) -> String {
     format!(
         "const BUILDING_GRID_INV: f32 = {building_grid_inv:?};\n{}\n{}\n{}\n{}",
-        include_str!("../shaders/common.wgsl"),
+        crate::shader_src::COMMON,
         include_str!("../shaders/world.wgsl"),
         include_str!("../shaders/rt_gbuffer.wgsl"),
         include_str!("../shaders/rt_light.wgsl"),
@@ -139,12 +140,13 @@ impl RtFrame {
             immediate_size: 0,
         });
         let compute_pipeline = |entry: &'static str| {
+            let constants = [("HARDWARE_TRAVERSAL", if entry.starts_with("rt_") { 1.0 } else { 0.0 })];
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&trace_pipeline_layout),
                 module: &trace_module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
                 cache,
             })
         };
@@ -327,6 +329,7 @@ impl RtFrame {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         software: bool,
+        shadows: bool,
         scene_group: &wgpu::BindGroup,
         trace_timing: Option<wgpu::ComputePassTimestampWrites<'_>>,
         shadow_timing: Option<wgpu::ComputePassTimestampWrites<'_>>,
@@ -335,6 +338,8 @@ impl RtFrame {
         let groups = (self.size.0.div_ceil(8), self.size.1.div_ceil(8));
         let (primary, shadow) = if software { (&self.dda_primary, &self.dda_shadow) } else { (&self.primary, &self.shadow) };
         for (label, pipeline, timestamp_writes) in [("g-buffer trace", primary, trace_timing), ("g-buffer shadows", shadow, shadow_timing)] {
+            // With shadows off the lighting pass treats every hit as lit; no shadow job is needed.
+            if !shadows && label == "g-buffer shadows" { continue; }
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, scene_group, &[]);

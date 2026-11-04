@@ -94,7 +94,7 @@ impl ImpostorRenderer {
         let color_source = format!(
             "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}\n{shared}\n{}",
             vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
-            include_str!("shaders/common.wgsl"),
+            crate::shader_src::COMMON,
             include_str!("shaders/model_lighting.wgsl"),
             include_str!("shaders/impostor.wgsl")
         );

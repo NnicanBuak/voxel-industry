@@ -145,15 +145,20 @@ impl GpuLog {
         report.flag("gpu_timestamps_supported", timings.supported);
         report.num("gpu_samples", self.samples.len() as f64);
         report.num("gpu_samples_skipped", timings.skipped as f64);
-        let categories: [(&str, fn(&PassTimes) -> f32); 17] = [
+        // Every pass is in exactly one category; `pass_sum` adds them once. `frame_span` is the
+        // whole GPU frame between encoder timestamps, so `untimed` is what no pass timer covers.
+        let categories: [(&str, fn(&PassTimes) -> f32); 22] = [
             ("voxel_world", |t| t.world + t.cache),
             ("rt_trace", |t| t.rt_trace),
             ("rt_shadow", |t| t.rt_shadow),
             ("voxel_world_surface", |t| t.surface),
             ("voxel_world_lighting", |t| if t.surface > 0.0 { (t.world + t.cache - t.surface).max(0.0) } else { 0.0 }),
             ("gltf_models", |t| t.models),
+            ("impostors", |t| t.impostors),
             ("model_shadows", |t| t.model_shadows),
             ("svt_feedback", |t| t.svt_feedback),
+            ("viewmodel_shadows", |t| t.viewmodel_shadows),
+            ("viewmodels", |t| t.viewmodels),
             ("voxel_particles", |t| t.particles),
             ("smoke_particles", |t| t.smoke),
             ("legacy_boxes", |t| t.boxes),
@@ -163,6 +168,8 @@ impl GpuLog {
             ("composite", |t| t.composite),
             ("objects_unsplit", |t| t.objects),
             ("pass_sum", PassTimes::total),
+            ("frame_span", |t| t.frame),
+            ("untimed", |t| if t.frame > 0.0 { (t.frame - t.total()).max(0.0) } else { f32::NAN }),
         ];
         for (name, pick) in categories {
             if !profiling || !timings.supported || self.samples.is_empty() {
@@ -170,7 +177,12 @@ impl GpuLog {
                 report.missing(&format!("gpu_{name}_p99_ms"));
                 continue;
             }
-            let values: Vec<f32> = self.samples.iter().map(pick).collect();
+            let values: Vec<f32> = self.samples.iter().map(pick).filter(|v| v.is_finite()).collect();
+            if values.is_empty() {
+                report.missing(&format!("gpu_{name}_mean_ms"));
+                report.missing(&format!("gpu_{name}_p99_ms"));
+                continue;
+            }
             report.num(&format!("gpu_{name}_mean_ms"), values.iter().sum::<f32>() as f64 / values.len() as f64);
             report.num(&format!("gpu_{name}_p99_ms"), percentiles(values.iter().copied()).p99 as f64);
         }

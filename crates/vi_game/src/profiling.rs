@@ -59,6 +59,16 @@ pub struct SimTimings {
     pub wait_ms: f32,
 }
 
+/// One graph sample. GPU timestamps arrive asynchronously; this is the latest available
+/// measurement, not necessarily the GPU work submitted by this CPU frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameSample {
+    pub frame_ms: f32,
+    /// Window-thread work from swapchain acquisition to submission, excluding presentation.
+    pub cpu_ms: Option<f32>,
+    pub gpu_ms: Option<f32>,
+}
+
 /// Window-thread CPU milliseconds of one frame.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameCpu {

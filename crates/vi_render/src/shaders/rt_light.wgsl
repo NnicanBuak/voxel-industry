@@ -14,7 +14,8 @@ fn fs_world_rt(in: FullscreenOut) -> WorldOut {
     let g = rt_hits[i];
     // The sky pass has already drawn the misses.
     if (!rt_is_hit(g)) { discard; }
-    shadow_in = f32((g.tags & RT_SHADOW_MASK) >> RT_SHADOW_SHIFT) / 255.0;
+    // With shadows off the shadow pass is not dispatched, so its bits stay zero.
+    shadow_in = select(f32((g.tags & RT_SHADOW_MASK) >> RT_SHADOW_SHIFT) / 255.0, 1.0, frame.params.w < 0.0);
     // Far terrain and coarse proxies are outside the GI pass and keep the plain ambient.
     let indirect = frame.lod_distances.x > 0.5 && rt_unpack(g).lod < 16;
     gi_share = select(0.0, 1.0, indirect);

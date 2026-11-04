@@ -290,7 +290,8 @@ fn terrain_build_cost() {
     h.gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let first_ms = t.elapsed().as_secs_f64() * 1e3;
     if let (Some(a), Some(b)) = (before_build, allocated(&h)) {
-        println!("device memory grew by {:.2} MiB with the first build (BLAS, TLAS, scratch)", (b - a) as f64 / 1048576.0);
+        // Scratch freed after the build can leave the total below the starting point: use a signed delta.
+        println!("device memory changed by {:.2} MiB with the first build (BLAS, TLAS, scratch)", (b as f64 - a as f64) / 1048576.0);
     }
     let stats = h.scene.stats();
     println!("resident regions {resident}; GpuWorld sync (with occupancy) {sync_ms:.0} ms");

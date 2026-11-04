@@ -11,5 +11,4 @@ glam.workspace = true
 rayon.workspace = true
 anyhow.workspace = true
 log.workspace = true
-
 serde.workspace = true

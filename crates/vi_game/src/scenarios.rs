@@ -306,7 +306,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let c = c.as_vec3();
             game.camera_override = Some(look_at(c + up * m(7.0) - north * m(8.0), c, up));
         }
-        // Renderer comparison scenes (`--bench-scenario moon-surface|cave|mass-destruction`).
+        // Renderer comparison scenes (`--bench-scenario moon-surface|horizon|cave|underground|mass-destruction`).
         "rt-surface" => {
             // Open ground seen from standing height; the launch pad stays behind the camera.
             let at = ground_point(game, game.spawn.feet - north * m(20.0) + east * m(5.0)) + up * m(1.7);
@@ -322,6 +322,26 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             }
             let eye = centre - up * m(6.0);
             game.camera_override = Some(look_at(eye, centre + north * m(7.0) + up * m(1.0), up));
+        }
+        "rt-horizon" => {
+            // Eye 1.5 m above the basin floor looking level east at the crater rim and the sky:
+            // most primary rays graze the ground and end in the far field or the sky, the worst
+            // case for the hand-over between tracers. The launch pad stays out of the frame.
+            let at = game.spawn.feet - north * m(20.0) + east * m(5.0) + up * m(1.5);
+            game.camera_override = Some(look_at(at, game.spawn.feet + east * m(400.0) + up * m(4.0), up));
+        }
+        "rt-underground" => {
+            // A long, narrow tunnel 14 m under the ground: the camera sits inside solid rock with
+            // every ray ending on a close wall, plus a few side chambers along the bore.
+            let entry = ground_point(game, site - east * m(30.0)) - up * m(14.0);
+            for step in 0..40 {
+                carve_ball(game, entry + north * m(step as f32), m(1.6));
+            }
+            for k in 1..4 {
+                carve_ball(game, entry + north * m(10.0 * k as f32) + east * m(3.0), m(3.0));
+            }
+            let eye = entry + up * m(0.4);
+            game.camera_override = Some(look_at(eye, eye + north * m(30.0), up));
         }
         "rt-destruction" => {
             // Ten blasts in a ring while sand rains onto it: the geometry keeps changing as the
@@ -553,7 +573,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
                 game.debug_send_rocket();
             }
         }
-        other => bail!("unknown scenario '{other}' (cataclysm, explode, dig, chain, pit, factory, visual, dismantle, rocket, launch, rt-surface, rt-cave, rt-destruction)"),
+        other => bail!("unknown scenario '{other}' (cataclysm, explode, dig, chain, pit, factory, visual, dismantle, rocket, launch, rt-surface, rt-horizon, rt-cave, rt-underground, rt-destruction)"),
     }
 
     if game.cataclysm.is_some() {

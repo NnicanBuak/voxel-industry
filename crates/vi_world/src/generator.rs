@@ -369,27 +369,33 @@ impl Generator {
         ChunkClass::Surface
     }
 
+    /// Conservative homogeneous 8³ classification, shared with full generation.
+    pub fn uniform_brick(&self, p: IVec3) -> Option<MaterialId> {
+        let bmin = p & IVec3::splat(-BRICK_SIZE);
+        let min = bmin.as_vec3();
+        let max = min + Vec3::splat(BRICK_SIZE as f32);
+        let (dmin, dmax) = self.distance_range(min, max);
+        let (hmin, hmax) = self.surface_range(min, max, 2);
+
+        if dmin > hmax + BRICK_HEIGHT_PAD {
+            return Some(AIR);
+        }
+        if dmax < hmin - BRICK_HEIGHT_PAD - self.regolith_max() {
+            if let Some(m) = self.uniform_layer(dmin, dmax) {
+                return Some(m);
+            }
+        }
+        None
+    }
+
     /// Fully materializes a chunk. Bricks that are provably homogeneous skip per-voxel work.
     pub fn generate_chunk(&self, coord: IVec3) -> Chunk {
         let origin = coord * CHUNK_SIZE;
-        let regolith_max = self.regolith_max();
         let bricks: Box<[Brick; BRICKS_PER_CHUNK]> = Box::new(std::array::from_fn(|i| {
             let i = i as i32;
             let b = IVec3::new(i % BRICKS_PER_AXIS, (i / BRICKS_PER_AXIS) % BRICKS_PER_AXIS, i / (BRICKS_PER_AXIS * BRICKS_PER_AXIS));
             let bmin = origin + b * BRICK_SIZE;
-            let min = bmin.as_vec3();
-            let max = min + Vec3::splat(BRICK_SIZE as f32);
-            let (dmin, dmax) = self.distance_range(min, max);
-            let (hmin, hmax) = self.surface_range(min, max, 2);
-
-            if dmin > hmax + BRICK_HEIGHT_PAD {
-                return Brick::Uniform(AIR);
-            }
-            if dmax < hmin - BRICK_HEIGHT_PAD - regolith_max {
-                if let Some(m) = self.uniform_layer(dmin, dmax) {
-                    return Brick::Uniform(m);
-                }
-            }
+            if let Some(m) = self.uniform_brick(bmin) { return Brick::Uniform(m); }
             let mut data = Box::new([AIR; BRICK_VOLUME]);
             let mut n = 0;
             for z in 0..BRICK_SIZE {

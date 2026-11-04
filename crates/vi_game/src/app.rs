@@ -24,7 +24,7 @@ use crate::background;
 use crate::game::{FrameInput, Game, MovementTiming};
 use crate::graphics::{self, GraphicsSettings};
 use crate::hud::{self, HudState};
-use crate::profiling::{FrameCpu, PerfCollector, PerfSnapshot, ProfilingMode};
+use crate::profiling::{FrameCpu, FrameSample, PerfCollector, PerfSnapshot, ProfilingMode};
 use crate::save::AutoSaver;
 use crate::tools::Tool;
 use crate::worldgen::WorldGenPanel;
@@ -48,9 +48,11 @@ enum DebugView {
     ActiveChunks,
     SurfaceGrid,
     Normals,
-    GeometricNormals,
     Wireframe,
     RayTraversal,
+    TraversalTree,
+    Residency,
+    Hvic,
 }
 
 impl DebugView {
@@ -59,10 +61,12 @@ impl DebugView {
             Self::Normal => Self::ActiveChunks,
             Self::ActiveChunks => Self::SurfaceGrid,
             Self::SurfaceGrid => Self::Normals,
-            Self::Normals => Self::GeometricNormals,
-            Self::GeometricNormals => Self::Wireframe,
+            Self::Normals => Self::Wireframe,
             Self::Wireframe => Self::RayTraversal,
-            Self::RayTraversal => Self::Normal,
+            Self::RayTraversal => Self::TraversalTree,
+            Self::TraversalTree => Self::Residency,
+            Self::Residency => Self::Hvic,
+            Self::Hvic => Self::Normal,
         }
     }
 }
@@ -329,7 +333,7 @@ struct App {
     /// Exit the loop and start a new process (graphics API changed).
     restart: bool,
     graphics_path: PathBuf,
-    frametimes_ms: VecDeque<f32>,
+    frametimes_ms: VecDeque<FrameSample>,
     last_frame: Instant,
     /// Software pacing without VSync; `None` relies on presentation or runs uncapped.
     frame_interval: Option<Duration>,
@@ -410,17 +414,7 @@ impl Gfx {
             let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
             renderer.svt = crate::svt::settings();
             renderer.set_world_visible(true);
-            renderer.progressive = game.graphics.progressive;
-            renderer.gi = game.graphics.gi;
-            renderer.object_draw_radius = game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
-            renderer.dust = game.graphics.dust;
-            renderer.model_shadows = game.graphics.object_shadows.triangle_map();
-            renderer.voxel_object_shadows = game.graphics.object_shadows.voxel_hulls();
-            renderer.object_shadow_map_size = game.graphics.object_shadow_resolution;
-            renderer.reflections = game.graphics.reflections;
-            renderer.impostor_lod = game.graphics.impostor_lod.validated();
-            renderer.fog_density = game.graphics.fog_density;
-            renderer.fog_color = game.graphics.fog_color;
+            game.graphics.apply_to_renderer(&mut renderer);
             renderer.prepare_active_pipelines(&gpu.device);
             log::info!("renderer built in {:.0} ms", built.elapsed().as_secs_f32() * 1000.0);
             Some(renderer)
@@ -808,10 +802,12 @@ impl App {
                     DebugView::Normal => "Debug view: normal",
                     DebugView::ActiveChunks => "Debug view: active chunks",
                     DebugView::SurfaceGrid => "Поверхность вокселей: синяя сетка",
-                    DebugView::Normals => "Shading normals (world XYZ = RGB)",
-                    DebugView::GeometricNormals => "Geometric normals (world XYZ = RGB)",
+                    DebugView::Normals => "Normals (world XYZ = RGB)",
                     DebugView::Wireframe => "Debug view: wireframe (transparent faces)",
                     DebugView::RayTraversal => "Debug view: ray traversal cost",
+                    DebugView::TraversalTree => "Traversal tree: node size 1 green, 2-4 yellow, 8 orange, 16 red, 32 magenta, analytic blue; white = region border",
+                    DebugView::Residency => "Residency: exact green, far tier orange, 32³ fallback magenta, analytic blue; dim = no level-1 page; HashDAG tint = shared root",
+                    DebugView::Hvic => "HVIC: cell irradiance, yellow = rays this frame, red = no light yet (Cached mode)",
                 }.into());
             }
             KeyCode::F3 => {
@@ -892,17 +888,7 @@ impl App {
                 game.start_background_simulation()?;
                 let mut renderer = VoxelRenderer::new_cached(&device, &queue, format, &game.world, pipeline_cache);
                 renderer.svt = crate::svt::settings();
-                renderer.progressive = graphics.progressive;
-                renderer.gi = graphics.gi;
-                renderer.object_draw_radius = graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
-                renderer.dust = graphics.dust;
-                renderer.model_shadows = graphics.object_shadows.triangle_map();
-                renderer.voxel_object_shadows = graphics.object_shadows.voxel_hulls();
-                renderer.object_shadow_map_size = graphics.object_shadow_resolution;
-                renderer.reflections = graphics.reflections;
-                renderer.impostor_lod = graphics.impostor_lod.validated();
-                renderer.fog_density = graphics.fog_density;
-                renderer.fog_color = graphics.fog_color;
+                graphics.apply_to_renderer(&mut renderer);
                 #[cfg(any(debug_assertions, test))]
                 if game.cataclysm.is_some() {
                     game.configure_scenario_renderer(&mut renderer);
@@ -1084,10 +1070,6 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
-        if self.frametimes_ms.len() == FRAMETIME_HISTORY {
-            self.frametimes_ms.pop_front();
-        }
-        self.frametimes_ms.push_back(dt * 1000.0);
         self.fps_timer.1 += 1;
         let elapsed = (now - self.fps_timer.0).as_secs_f32();
         if elapsed > 0.5 {
@@ -1167,15 +1149,21 @@ impl App {
         if let Some(renderer) = gfx.renderer.as_mut() {
             renderer.set_profiling(timing || self.calibration.is_some());
             let lap = timing.then(Instant::now);
-            renderer.svo = self.game.graphics.svo;
+            // Before `sync`: backend, budget and LOD cell size decide what the sync keeps resident.
+            self.game.graphics.apply_to_renderer(renderer);
             renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
             if let Some(lap) = lap {
                 frame_cpu.gpu_upload_prep_ms = elapsed_ms(lap);
             }
             renderer.wireframe = self.debug_view == DebugView::Wireframe;
             renderer.surface_grid = self.debug_view == DebugView::SurfaceGrid;
-            renderer.normals_debug = matches!(self.debug_view, DebugView::Normals | DebugView::GeometricNormals);
-            renderer.geometric_normals_debug = self.debug_view == DebugView::GeometricNormals;
+            renderer.normals_debug = self.debug_view == DebugView::Normals;
+            renderer.structure_debug = match self.debug_view {
+                DebugView::TraversalTree => 1,
+                DebugView::Residency => 2,
+                _ => 0,
+            };
+            renderer.hvic_debug = self.debug_view == DebugView::Hvic;
             if self.debug_view == DebugView::ActiveChunks {
                 renderer.set_flagged_chunks(
                     &gfx.gpu.queue,
@@ -1198,25 +1186,10 @@ impl App {
             renderer.set_vortices(self.game.suction_funnels(), crate::suction::settings());
             self.game.graphics.scale_in_use = self.game.graphics.effective_scale(size.1);
             renderer.render_scale = self.game.graphics.scale_in_use;
-            renderer.progressive = self.game.graphics.progressive;
-            renderer.gi = self.game.graphics.gi;
-            renderer.shadows = self.game.graphics.shadows;
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
             renderer.exact_voxels = self.game.graphics.exact_voxels;
             renderer.render_mode = self.game.graphics.resolve_tracer(gfx.gpu.ray_tracing);
             renderer.rt_split = self.game.graphics.rt_split;
-            renderer.object_draw_radius = self.game.graphics.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
-            renderer.dust = self.game.graphics.dust;
-            renderer.model_shadows = self.game.graphics.object_shadows.triangle_map();
-            renderer.voxel_object_shadows = self.game.graphics.object_shadows.voxel_hulls();
-            renderer.object_shadow_map_size = self.game.graphics.object_shadow_resolution;
-            renderer.reflections = self.game.graphics.reflections;
-            renderer.impostor_lod = self.game.graphics.impostor_lod.validated();
-            renderer.normal_strength = self.game.graphics.normal_strength;
-            renderer.normal_filter_radius = self.game.graphics.normal_filter_radius;
-            renderer.normal_interpolation = self.game.graphics.normal_interpolation;
-            renderer.fog_density = self.game.graphics.fog_density;
-            renderer.fog_color = self.game.graphics.fog_color;
             #[cfg(any(debug_assertions, test))]
             self.game.configure_scenario_renderer(renderer);
             let lap = timing.then(Instant::now);
@@ -1430,6 +1403,21 @@ impl App {
         }
         // Every delta is applied above; egui asserts that none is dropped unhandled.
         output.textures_delta.clear();
+        // Keep all curves on the same history axis. CPU excludes acquire/present waits;
+        // GPU is the latest asynchronous timestamp result, never a sum of pass timers.
+        let gpu_ms = if timing {
+            gfx.renderer.as_ref().and_then(|renderer| renderer.gpu_timings().latest)
+                .map(|times| times.frame).filter(|ms| *ms > 0.0)
+        } else { None };
+        let sample = FrameSample {
+            frame_ms: dt * 1000.0,
+            cpu_ms: timing.then(|| now.elapsed().as_secs_f32() * 1000.0),
+            gpu_ms,
+        };
+        if self.frametimes_ms.len() == FRAMETIME_HISTORY {
+            self.frametimes_ms.pop_front();
+        }
+        self.frametimes_ms.push_back(sample);
         gfx.frame_done.store(false, Ordering::Release);
         gfx.gpu
             .queue

@@ -30,6 +30,15 @@ fn class_of(count: u32) -> usize {
     CLASSES.iter().position(|&c| count <= c).expect("a region holds at most 64 chunks")
 }
 
+fn candidate_bounds(split: usize) -> Vec<Prim> {
+    (0..split.pow(3)).map(|i| {
+        let p=[i%split,i/split%split,i/(split*split)];
+        let min=p.map(|c| (c*32/split) as u8);
+        Prim { chunk:(p[0]*4/split+p[1]*16/split+p[2]*64/split) as u8,
+            min,max:min.map(|v| v+(32/split) as u8),lod:32,mask:[0;16] }
+    }).collect()
+}
+
 /// Counters for the debug overlay and benchmarks.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RtStats {
@@ -89,6 +98,8 @@ impl Pool {
 
 pub struct RtScene {
     dims: u32,
+    /// Rendering uses conservative region bounds; the independent occupancy probe stays exact.
+    region_candidates: bool,
     /// Blocks per region axis: 1 (one BLAS per region), 2 (16³ blocks) or 4 (one BLAS per chunk).
     split: usize,
     aabbs: wgpu::Buffer,
@@ -148,6 +159,7 @@ impl RtScene {
         assert!(matches!(split, 1 | 2 | 4), "BLAS split must be 1, 2 or 4");
         Self {
             dims,
+            region_candidates: false,
             split: split as usize,
             aabbs: pool_buffer(device, "rt aabbs", INITIAL_POOL as u64 * AABB_STRIDE, AABB_USAGE),
             masks: pool_buffer(device, "rt masks", INITIAL_POOL as u64 * MASK_STRIDE, MASK_USAGE),
@@ -162,6 +174,14 @@ impl RtScene {
             tlas_dirty: false,
             generation: 0,
         }
+    }
+
+    /// Spatial candidates enclose every resident LOD cell, including cells outside tight fine
+    /// occupancy bounds. Material/LOD intersection reads the current geometry, never these masks.
+    pub fn new_candidates(device: &wgpu::Device, dims: u32, split: u32) -> Self {
+        let mut scene = Self::new(device, dims, split);
+        scene.region_candidates = true;
+        scene
     }
 
     /// AABB records of all chunks (32 bytes: min, max, lod, spare), in voxel coordinates.
@@ -198,6 +218,9 @@ impl RtScene {
     /// Queues region occupancy from `GpuWorld::take_rt_changes`. A newer entry replaces an older one.
     pub fn queue_changes(&mut self, changes: Vec<(usize, Vec<Prim>)>) {
         for (index, prims) in changes {
+            let prims = if self.region_candidates && !prims.is_empty() {
+                candidate_bounds(self.split)
+            } else { prims };
             if self.pending.insert(index, prims).is_none() {
                 self.queue.push_back(index);
             }
@@ -357,6 +380,26 @@ impl RtScene {
             self.masks = masks;
             self.pool.capacity = capacity;
             self.generation += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+    #[test]
+    fn split_bounds_cover_every_possible_lod_cell_without_holes() {
+        for split in [1,2,4] {
+            let bounds=candidate_bounds(split);
+            let mut cells=[0u8;32*32*32];
+            for p in &bounds {
+                let chunk=[p.chunk%4,p.chunk/4%4,p.chunk/16];
+                assert_eq!(chunk.map(|v| v*8),p.min);
+                for z in p.min[2]..p.max[2] { for y in p.min[1]..p.max[1] { for x in p.min[0]..p.max[0] {
+                    cells[x as usize+y as usize*32+z as usize*1024]+=1;
+                } } }
+            }
+            assert!(cells.iter().all(|&count| count==1),"split {split}");
         }
     }
 }

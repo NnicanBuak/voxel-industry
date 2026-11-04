@@ -95,8 +95,8 @@ pub fn region_prims(region: &Chunk, hidden: &[(u8, u16)]) -> Vec<Prim> {
     region_prims_with(region, hidden, true)
 }
 
-/// [`region_prims`] with a choice about coarse proxies. The hybrid tracer leaves them to the DDA
-/// (`rt_chunk` rejects `lod > 1`), so without `coarse` they cost neither build time nor ray steps.
+/// [`region_prims`] with a choice about coarse proxies for standalone exact-occupancy probes.
+/// Rendering includes coarse proxies: their conservative bounds must enclose every resident LOD.
 pub fn region_prims_with(region: &Chunk, hidden: &[(u8, u16)], coarse: bool) -> Vec<Prim> {
     match region {
         Chunk::Coarse(_) if !coarse => Vec::new(),
