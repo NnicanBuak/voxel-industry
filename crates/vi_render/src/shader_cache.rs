@@ -14,7 +14,7 @@ const SHADER_SOURCES: [&str; 11] = [
     include_str!("shaders/clipmaps.wgsl"),
     include_str!("shaders/cached.wgsl"),
     include_str!("shaders/cached_gi.wgsl"),
-    include_str!("shaders/common.wgsl"),
+    crate::shader_src::COMMON,
     include_str!("shaders/composite.wgsl"),
     include_str!("shaders/history_seed.wgsl"),
     include_str!("shaders/objects.wgsl"),

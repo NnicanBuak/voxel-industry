@@ -175,7 +175,7 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
     }
 
     if (normals_debug()) {
-        var out: SurfaceShade; out.color = normal_color(ns,surface.normal); out.normal = ns; out.ao = 1.0;
+        var out: SurfaceShade; out.color = normal_color(ns); out.normal = ns; out.ao = 1.0;
         return out;
     }
     var shadow = 0.0;

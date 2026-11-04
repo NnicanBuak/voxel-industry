@@ -23,31 +23,6 @@ pub enum BrickView<'a> {
     Unknown,
 }
 
-/// Silhouette material of one 8³ chunk in a coarse proxy: its dominant non-air material when
-/// at least half of it is filled, otherwise air. A single centre sample flipped between air and
-/// a full block on every surface chunk, which showed as missing chunks in the distance.
-fn coarse_sample(chunk: &Chunk, brick: usize) -> MaterialId {
-    match chunk {
-        Chunk::Uniform(m) => *m,
-        Chunk::Bricked(bricks) => match &bricks[brick] {
-            Brick::Uniform(m) => *m,
-            Brick::Dense(data) => {
-                let mut counts = [0u16; 256];
-                for &m in data.iter() {
-                    counts[m as usize] += 1;
-                }
-                let solid = data.len() as u16 - counts[AIR as usize];
-                if solid * 2 < data.len() as u16 {
-                    return AIR;
-                }
-                counts[AIR as usize] = 0;
-                (0..256).max_by_key(|&m| counts[m]).unwrap_or(0) as MaterialId
-            }
-        },
-        Chunk::Procedural | Chunk::Coarse(_) => AIR,
-    }
-}
-
 /// Six face-neighbour offsets.
 pub const FACE_NEIGHBORS: [IVec3; 6] = [
     IVec3::new(1, 0, 0),
@@ -388,6 +363,11 @@ impl World {
         }
     }
 
+    /// Whether region `index` differs from the generator (edited, possibly archived).
+    pub fn is_modified(&self, index: usize) -> bool {
+        self.modified.contains(&index)
+    }
+
     pub fn mark_modified(&mut self, index: usize) {
         self.modified.insert(index);
     }
@@ -526,7 +506,7 @@ impl World {
             }
             let chunk = self.chunks.remove(&i).unwrap();
             if self.modified.contains(&i) {
-                let coarse = Box::new(std::array::from_fn(|b| coarse_sample(&chunk, b)));
+                let coarse = chunk.coarse_proxy();
                 self.archives.insert(i, Archive::new(&chunk));
                 self.chunks.insert(i, Chunk::Coarse(coarse));
             }
@@ -580,8 +560,9 @@ impl World {
     }
 
     /// Storage of the 8³ brick containing `p`, for scans that read many voxels of one brick.
-    /// Outside the world is uniform air; procedural and coarse chunks are [`BrickView::Unknown`]
-    /// and must be read through [`Self::get`].
+    /// Outside the world is uniform air. Unedited procedural chunks reuse the generator
+    /// classifier; mixed and archived chunks are Unknown. Cold archives support bulk reads
+    /// through `copy_archived_brick`; other unknown cells are read through `get`.
     #[inline]
     pub fn brick_view(&self, p: IVec3) -> BrickView<'_> {
         if !self.in_bounds(p) {
@@ -598,7 +579,10 @@ impl World {
                     Brick::Dense(data) => BrickView::Dense(data),
                 }
             }
-            Chunk::Procedural | Chunk::Coarse(_) => BrickView::Unknown,
+            Chunk::Procedural | Chunk::Coarse(_) => {
+                if self.archives.contains_key(&index) { BrickView::Unknown }
+                else { self.generator.uniform_brick(p).map_or(BrickView::Unknown, BrickView::Uniform) }
+            },
         }
     }
 
@@ -1033,7 +1017,7 @@ impl World {
             let raw: Box<[MaterialId; 32 * 32 * 32]> = raw.into_boxed_slice().try_into().expect("checked length");
             let archive = Archive::from_raw(raw);
             let restored = archive.restore();
-            let coarse = Box::new(std::array::from_fn(|b| coarse_sample(&restored, b)));
+            let coarse = restored.coarse_proxy();
             self.chunks.insert(index, Chunk::Coarse(coarse));
             self.archives.insert(index, archive);
             self.modified.insert(index);

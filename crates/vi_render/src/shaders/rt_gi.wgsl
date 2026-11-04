@@ -90,18 +90,12 @@ fn gi_surface(px: vec2u) -> GiSurface {
 // Radiance arriving along `rd` from `ro`: the lit surface it hits, or the dark sky. `hw` traces
 // with hardware rays, otherwise with the software DDA; `dist` is the camera distance of `ro`.
 fn gi_radiance(hw: bool, ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
-    var found = false;
-    var t = 0.0;
-    var cell = vec3i(0);
-    var axis = -1;
-    var mat = 0u;
-    if (hw) {
-        let r = rt_trace(ro, rd, GI_REACH, true, false);
-        found = r.found; t = r.t; cell = r.cell; axis = r.axis; mat = r.mat;
-    } else {
-        let h = trace(ro, rd, GI_REACH, GI_STEPS, dist, true, false);
-        found = h.hit; t = h.t; cell = h.cell; axis = h.axis; mat = h.mat;
-    }
+    let h = trace(ro, rd, GI_REACH, GI_STEPS, dist, true, false);
+    let found = h.hit;
+    let t = h.t;
+    let cell = h.cell;
+    let axis = h.axis;
+    let mat = h.mat;
     if (!found) { return sky(rd) * 0.12; }
     let q = ro + rd * t;
     let n = secondary_normal(rd, axis, q, t);
@@ -114,11 +108,7 @@ fn gi_radiance(hw: bool, ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
         let model = model_shadow_visibility(surface);
         if (model > 0.0) {
             let start = select(surface, natural_shadow_start(surface), natural);
-            if (hw) {
-                shadow = model * select(1.0, 0.0, rt_trace(start, frame.sun_dir.xyz, frame.lod_distances.w, true, true).found);
-            } else {
-                shadow = model * sun_shadow_surface(surface, start, dist + t);
-            }
+            shadow = sun_shadow_surface(surface, start, dist + t);
         }
     }
     return secondary_lit(mat, cell, q, n, shadow, dist + t);

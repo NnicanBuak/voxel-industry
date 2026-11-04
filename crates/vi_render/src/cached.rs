@@ -16,6 +16,8 @@ pub struct CacheStats {
     pub clipmap_texels: u32,
     pub gi_age: u32,
     pub timestamps: bool,
+    /// World-space irradiance cache, when it provides the indirect light.
+    pub hvic: crate::hvic::HvicStats,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -56,6 +58,7 @@ pub(crate) struct CachedRenderer {
     pipelines: Option<Pipelines>,
     pending: Option<Receiver<Pipelines>>,
     gi: Option<Gi>,
+    hvic: Option<crate::hvic::Hvic>,
     readbacks: Vec<Readback>,
     previous: Option<Camera>,
     frame: u32,
@@ -182,7 +185,7 @@ impl CachedRenderer {
         let source = format!(
             "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}\n{}",
             vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
-            include_str!("shaders/common.wgsl"),
+            crate::shader_src::COMMON,
             include_str!("shaders/world.wgsl"),
             include_str!("shaders/cached.wgsl")
         );
@@ -227,7 +230,8 @@ impl CachedRenderer {
             .map(|_| Readback {
                 buffer: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("cache asynchronous statistics"),
-                    size: 240,
+                    // Cache counters, pass timings, then HVIC counters.
+                    size: 304,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 }),
@@ -250,6 +254,7 @@ impl CachedRenderer {
             pipelines: None,
             pending: Some(rx),
             gi: None,
+            hvic: None,
             readbacks,
             previous: None,
             frame: 0,
@@ -266,6 +271,9 @@ impl CachedRenderer {
         if let Some(Ok(p)) = self.pending.as_ref().map(|r| r.try_recv()) {
             self.pipelines = Some(p);
             self.pending = None;
+        }
+        if let Some(hvic) = &mut self.hvic {
+            hvic.poll();
         }
         if let Some(gi) = &mut self.gi {
             if let Some(Ok(p)) = gi.pending.as_ref().map(|r| r.try_recv()) {
@@ -311,6 +319,14 @@ impl CachedRenderer {
                             * (2.0 / self.stats.gi_ms).clamp(0.5, 1.5))
                         .clamp(1.0 / 256.0, 0.25);
                     }
+                    if let Some(hvic) = &mut self.hvic {
+                        hvic.read_counters(bytemuck::cast_slice(&data[240..304]));
+                        // The GI slot spans every HVIC pass, update and gather.
+                        if self.stats.timestamps { hvic.adapt(self.stats.gi_ms); }
+                        self.stats.hvic = hvic.stats;
+                    } else {
+                        self.stats.hvic = Default::default();
+                    }
                     drop(data);
                     slot.buffer.unmap();
                 }
@@ -323,6 +339,7 @@ impl CachedRenderer {
     }
     pub fn preparing(&self) -> bool {
         !self.ready() || self.gi.as_ref().is_some_and(|g| g.pipeline.is_none())
+            || self.hvic.as_ref().is_some_and(|h| !h.ready())
     }
     pub fn prepare(
         &mut self,
@@ -335,6 +352,8 @@ impl CachedRenderer {
         revision: u32,
         light: [f32; 4],
         timestamps: bool,
+        hvic: bool,
+        edits: &[(glam::IVec3, glam::IVec3)],
     ) {
         self.stats.timestamps = timestamps;
         let moving = self.previous.is_some_and(|p| {
@@ -353,10 +372,10 @@ impl CachedRenderer {
             self.frame = 0;
         }
         self.frame += 1;
-        let history = self
+        let light_steady = self
             .old_light
-            .is_some_and(|old| old.iter().zip(light).all(|(a, b)| (*a - b).abs() < 0.001))
-            && !reset;
+            .is_some_and(|old| old.iter().zip(light).all(|(a, b)| (*a - b).abs() < 0.001));
+        let history = light_steady && !reset;
         let changed = self.revision != revision;
         let tiles_x = self.size.0.div_ceil(8);
         let tiles_y = self.size.1.div_ceil(8);
@@ -394,9 +413,30 @@ impl CachedRenderer {
         self.old_light = Some(light);
         if !gi {
             self.gi = None;
-        } else if self.gi.is_none() {
-            self.create_gi(device);
+            self.hvic = None;
+        } else if hvic {
+            // HVIC is world-space: camera cuts and resets keep its light.
+            self.gi = None;
+            if self.hvic.is_none() { self.create_hvic(device); }
+            self.hvic.as_mut().unwrap().prepare(queue, edits, !light_steady, timestamps);
+        } else {
+            self.hvic = None;
+            if self.gi.is_none() { self.create_gi(device); }
         }
+    }
+
+    pub fn hvic_active(&self) -> bool {
+        self.hvic.is_some()
+    }
+
+    fn create_hvic(&mut self, device: &wgpu::Device) {
+        self.hvic = Some(crate::hvic::Hvic::new(
+            device,
+            [&self.scene_layout, &self.empty_layout, &self.layout],
+            &self.source,
+            self.size,
+            |d, pl, m, entry, add| overlay_pipeline(d, pl, m, entry, true, add, None),
+        ));
     }
     fn create_gi(&mut self, device: &wgpu::Device) {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -522,13 +562,37 @@ impl CachedRenderer {
         pass.set_bind_group(2, &self.groups[self.index], &[]);
         pass.draw(0..3, 0..1);
     }
+    /// HVIC passes use `split` (start on its first compute pass, end on the gather) so the GI
+    /// slot covers the whole cache; the screen-space GI uses `timestamps`.
     pub fn draw_gi(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         hdr: &wgpu::TextureView,
         scene: &wgpu::BindGroup,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        split: Option<(wgpu::ComputePassTimestampWrites<'_>, wgpu::RenderPassTimestampWrites<'_>)>,
+        hvic_debug: bool,
     ) {
+        if let Some(hvic) = &self.hvic {
+            if !hvic.ready() { return; }
+            let groups = [scene, &self.empty, &self.groups[self.index]];
+            let (begin, end) = split.map_or((None, None), |(b, e)| (Some(b), Some(e)));
+            hvic.encode(encoder, groups, begin, self.size.0 * self.size.1);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                multiview_mask: None,
+                label: Some("HVIC gather"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None,
+                    view: hdr,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: end,
+                occlusion_query_set: None,
+            });
+            hvic.gather(&mut pass, groups, hvic_debug);
+            return;
+        }
         let Some(gi) = &self.gi else {
             return;
         };
@@ -569,6 +633,11 @@ impl CachedRenderer {
             } else {
                 encoder.clear_buffer(&slot.buffer, 64, Some(176));
             }
+            if let Some(hvic) = &self.hvic {
+                encoder.copy_buffer_to_buffer(&hvic.counters, 0, &slot.buffer, 240, 64);
+            } else {
+                encoder.clear_buffer(&slot.buffer, 240, Some(64));
+            }
             slot.recorded = true;
         }
         self.index = 1 - self.index;
@@ -581,6 +650,19 @@ fn render_pipeline(
     module: &wgpu::ShaderModule,
     fragment: &str,
     gi: bool,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
+    overlay_pipeline(device, layout, module, fragment, gi, gi, cache)
+}
+
+/// `overlay`: a full-screen pass over the finished image, without depth; `additive` blends.
+fn overlay_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    fragment: &str,
+    overlay: bool,
+    additive: bool,
     cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     let constants = [];
@@ -599,7 +681,7 @@ fn render_pipeline(
             entry_point: Some(fragment),
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba16Float,
-                blend: if gi {
+                blend: if additive {
                     Some(wgpu::BlendState {
                         color: wgpu::BlendComponent {
                             src_factor: wgpu::BlendFactor::One,
@@ -619,7 +701,7 @@ fn render_pipeline(
             },
         }),
         primitive: Default::default(),
-        depth_stencil: if gi {
+        depth_stencil: if overlay {
             None
         } else {
             Some(wgpu::DepthStencilState {

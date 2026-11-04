@@ -1,7 +1,8 @@
 //! Hardware ray tracing mirror of the voxel world.
 //!
-//! One AABB per non-empty 8³ chunk with a 512-bit occupancy mask, one BLAS per 32³ region and
-//! a single TLAS over the regions. Code names differ from the UI: a 32³ region is `vi_world::Chunk`,
+//! Rendering uses conservative region AABBs and the shared material/LOD intersection contract.
+//! The independent diagnostic probe uses tight 8³ chunk AABBs with 512-bit occupancy masks.
+//! A single TLAS indexes the BLAS blocks. A 32³ region is `vi_world::Chunk`,
 //! an 8³ chunk is `vi_world::Brick`.
 
 pub mod accel;

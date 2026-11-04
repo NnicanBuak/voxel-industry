@@ -1,6 +1,9 @@
 // Shared by every pass: frame uniforms, the voxel world, ray traversal, sky and sun.
 // World layout (see voxel_buffers.rs): grid (per 32³ chunk) -> tables (64 entries per dense
 // chunk, one per 8³ brick) -> bricks (512 u8 voxels packed into 128 u32).
+// HashDAG mode keeps the same region/LOD directory; table word 0 holds a material DAG root
+// and `bricks` contains eight-u32 nodes instead of packed dense voxels. Chunk summaries
+// remain separate so a point lookup cannot replace volume occupancy used by AO.
 // An entry with UNIFORM_FLAG stores a material for the whole cell, otherwise a slot index.
 // All positions and ray distances use world voxels: one voxel is exactly one unit.
 // Frame-wide conversions and camera/sky constants are prepared on the CPU.
@@ -24,7 +27,7 @@ struct Frame {
     preview_z: vec4f,
     preview_parts: array<vec4f, 64>,
     params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow mode (-1 off, 0 hard)
-    lod_distances: vec4f, // x indirect light from the G-buffer GI pass, y exact voxels, z hybrid ray tracing, w shadow reach (world voxels)
+    lod_distances: vec4f, // x G-buffer GI, y exact voxels, z complete RT candidates, w shadow reach (world voxels)
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
     anim: vec4f,         // x = progress through the current simulation tick (0..1),
@@ -50,6 +53,8 @@ struct Frame {
 @group(0) @binding(6) var<storage, read> brick_lod: array<vec4u>;
 @group(0) @binding(7) var<storage, read_write> visible_chunks: array<atomic<u32>>;
 @group(0) @binding(8) var height_map: texture_2d_array<f32>;
+// Level-1 aggregate pages (16³ four-word records), owned by regions that need 2-voxel cells.
+@group(0) @binding(14) var<storage, read> lod_pages: array<u32>;
 @group(0) @binding(9) var clip_samples: texture_2d_array<f32>;
 @group(0) @binding(10) var clip_sampler: sampler;
 struct SceneShadowProjection { matrix: mat4x4f, origin: vec4f, params: vec4f };
@@ -89,9 +94,15 @@ const COARSE_FLAG: u32 = 0x20000000u;
 const PTR_FLAG: u32 = 0x10000000u;
 const NODE_MASK: u32 = 0x0FFFFFFFu;
 const NODE_WORDS: u32 = 9u;
-// Table words of one region slot: 64 chunk words, then 16³ + 8³ + 4³ + 2³ + 1 four-word LODs.
-const LOD_TABLE_WORDS: u32 = 18788u;
+// Table words of one region slot: 64 chunk words, a four-word header (word 0: level-1 page or
+// NO_LOD_PAGE), then 8³ + 4³ + 2³ + 1 four-word LODs. Level 1 lives in `lod_pages`.
+const LOD_TABLE_WORDS: u32 = 2408u;
+const LOD_HEADER: u32 = 64u;
+const LOD_RECORDS: u32 = 68u;
+const LOD_PAGE_WORDS: u32 = 16384u;
+const NO_LOD_PAGE: u32 = 0xFFFFFFFFu;
 fn svo_enabled() -> bool { return (frame.dims.y & 1024u) != 0u; }
+fn hashdag_enabled() -> bool { return (frame.dims.y & 4096u) != 0u; }
 const MAX_STEPS: i32 = 2400;
 const SHADOW_STEPS: i32 = 600;
 const DEBUG_ACTIVE_CHUNKS: u32 = 1u;
@@ -99,12 +110,16 @@ const DEBUG_ACTIVE_CHUNKS: u32 = 1u;
 const DEBUG_RAY_COST: u32 = 2u;
 const DEBUG_WIREFRAME: u32 = 16u;
 const DEBUG_NORMALS: u32 = 64u;
-const DEBUG_GEOMETRIC_NORMALS: u32 = 128u;
 fn normals_debug() -> bool { return (frame.dims.y & DEBUG_NORMALS) != 0u; }
-fn normal_color(shading: vec3f, geometric: vec3f) -> vec4f {
-    let n = select(shading, geometric, (frame.dims.y & DEBUG_GEOMETRIC_NORMALS) != 0u);
+// Benchmark isolation: face normals, constant AO and plain material colours (see renderer.rs).
+const DEBUG_FLAT_SHADING: u32 = 2048u;
+fn flat_shading() -> bool { return (frame.dims.y & DEBUG_FLAT_SHADING) != 0u; }
+// Normals view: the shading normal, the one lighting uses.
+fn normal_color(n: vec3f) -> vec4f {
     return vec4f(normalize(n) * 0.5 + 0.5, 1.0);
 }
+// Structure views share the ray cost path (world only): 1 traversal tree, 2 residency.
+fn structure_mode() -> u32 { return (frame.dims.y >> 24u) & 15u; }
 // Frames are accumulated samples: shadow taps move to a new low-discrepancy position each frame
 // (`frame.anim.z` is the sample index) and the history averages them.
 const ACCUMULATE_SAMPLES: u32 = 4u;
@@ -283,6 +298,18 @@ struct ChunkCell {
 // Chunk word at voxel `p` of a region pointer `e`: UNIFORM_FLAG | material or a dense brick slot.
 // Equal uniform chunks merge into 16-voxel cells, which a ray crosses in one step.
 fn region_chunk(e: u32, p: vec3i) -> ChunkCell {
+    if (hashdag_enabled() && (e & COARSE_FLAG) == 0u) {
+        // Roots identify occurrences; shared nodes carry no spatial or LOD state.
+        var word = tables[(e & NODE_MASK) * LOD_TABLE_WORDS];
+        var size = 32;
+        for (var h = 5u; h > 0u; h--) {
+            if ((word & UNIFORM_FLAG) != 0u) { break; }
+            let q = (p >> vec3u(h - 1u)) & vec3i(1);
+            word = bricks[word * 8u + u32(q.x + q.y * 2 + q.z * 4)];
+            size >>= 1;
+        }
+        return ChunkCell(word, p & vec3i(-size), size);
+    }
     if (!svo_enabled()) {
         let b = (p >> vec3u(3u)) & vec3i(3);
         return ChunkCell(tables[(e & NODE_MASK) * LOD_TABLE_WORDS + u32(b.x + b.y * 4 + b.z * 16)], p & vec3i(-8), 8);
@@ -527,8 +554,14 @@ fn request_detail(cell: vec3i, distance: f32) {
     let c = cell >> vec3u(5u);
     // Untouched ground is exact from the generator at any LOD. Edited regions are only a coarse
     // proxy (one material per 8³ chunk) until loaded, which shows as steps while a chunk spans
-    // more than a pixel, so they are requested (and kept resident) that much farther.
-    let limit = select(DETAIL_REQUEST_LIMIT, EXPLICIT_REQUEST_LIMIT, chunk_entry(c) != PROCEDURAL_FLAG);
+    // more than a pixel, so they are requested (and kept resident) that much farther. A streamed
+    // but untouched region is not edited: it keeps the ground limit (header word 1 of its table).
+    let e = chunk_entry(c);
+    var edited = (e & COARSE_FLAG) != 0u;
+    if (!edited && (e & (PTR_FLAG | UNIFORM_FLAG)) == PTR_FLAG) {
+        edited = tables[lod_slot(e) * LOD_TABLE_WORDS + LOD_HEADER + 1u] != 0u;
+    }
+    let limit = select(DETAIL_REQUEST_LIMIT, EXPLICIT_REQUEST_LIMIT, edited);
     if (distance * pixel_angle() > limit) { return; }
     let n = frame.dims.x;
     let id = u32(c.x) + u32(c.y) * n + u32(c.z) * n * n + 1u;
@@ -579,49 +612,6 @@ fn solid_at(p: vec3i) -> f32 {
     return select(0.0, 1.0, voxel_at(p) != 0u);
 }
 
-// Local derivative of a separable binomial occupancy filter. Queries use world
-// coordinates, so edits and neighbouring storage chunks share the same field.
-fn local_voxel_normal(cell: vec3i) -> vec3f {
-    var gradient = vec3f(0.0);
-    let radius = select(1, 2, (frame.dims.y & 256u) != 0u);
-    for (var z = -radius; z <= radius; z++) {
-        for (var y = -radius; y <= radius; y++) {
-            for (var x = -radius; x <= radius; x++) {
-                let d = vec3f(f32(x), f32(y), f32(z));
-                var w = vec3f(2.0) - abs(d);
-                if (radius == 2) {
-                    // [1,4,6,4,1] smoothing, [-1,-2,0,2,1] derivative.
-                    w = select(vec3f(4.0),vec3f(1.0),abs(d)>vec3f(1.0));
-                    w = select(w,vec3f(6.0),d==vec3f(0.0));
-                }
-                var derivative = d;
-                if (radius == 2) { derivative = sign(d) * select(vec3f(2.0),vec3f(1.0),abs(d)>vec3f(1.0)); }
-                gradient -= solid_at(cell+vec3i(x,y,z)) * derivative * vec3f(w.y*w.z,w.x*w.z,w.x*w.y);
-            }
-        }
-    }
-    return gradient;
-}
-fn local_surface_normal(p: vec3f, geometric: vec3f) -> vec3f {
-    let inside = p - geometric * 0.001;
-    var gradient = local_voxel_normal(vec3i(floor(inside)));
-    if ((frame.dims.y & 512u) != 0u) {
-        let q = inside - 0.5;
-        let base = vec3i(floor(q));
-        let f = fract(q);
-        gradient = vec3f(0.0);
-        for (var z=0; z<2; z++) { for (var y=0; y<2; y++) { for (var x=0; x<2; x++) {
-            let w = select(vec3f(1.0)-f,f,vec3i(x,y,z)==vec3i(1));
-            gradient += local_voxel_normal(base+vec3i(x,y,z))*w.x*w.y*w.z;
-        } } }
-    }
-    if (dot(gradient,gradient)<1e-6) { return geometric; }
-    let n = normalize(gradient);
-    if (dot(n,geometric)<=0.0) { return geometric; }
-    let strength = f32((frame.dims.y >> 16u) & 255u)/255.0;
-    return normalize(mix(geometric,n,strength));
-}
-
 // Fraction of non-air voxels in the 8³ brick with brick coordinate `b`.
 fn brick_fill(b: vec3i) -> f32 {
     let p = b * 8;
@@ -632,6 +622,10 @@ fn brick_fill(b: vec3i) -> f32 {
     if (e == PROCEDURAL_FLAG) { return select(0.0, 1.0, procedural_material(vec3f(p) + 4.0) != 0u); }
     if ((e & UNIFORM_FLAG) != 0u) {
         return select(0.0, 1.0, (e & 0xFFu) != 0u);
+    }
+    if (hashdag_enabled() && (e & COARSE_FLAG) == 0u) {
+        let q = (p >> vec3u(3u)) & vec3i(3);
+        return f32(brick_lod[(e & NODE_MASK) * 64u + u32(q.x + q.y * 4 + q.z * 16)].w) / 512.0;
     }
     let be = region_chunk(e, p).word;
     if ((be & UNIFORM_FLAG) != 0u) {
@@ -647,6 +641,10 @@ fn field_material(b: vec3i) -> u32 {
     let e = chunk_entry(p >> vec3u(5u));
     if (e == PROCEDURAL_FLAG) { return procedural_material(vec3f(p) + 4.0); }
     if ((e & UNIFORM_FLAG) != 0u) { return e & 255u; }
+    if (hashdag_enabled() && (e & COARSE_FLAG) == 0u) {
+        let q = (p >> vec3u(3u)) & vec3i(3);
+        return (brick_lod[(e & NODE_MASK) * 64u + u32(q.x + q.y * 4 + q.z * 16)].z >> 8u) & 255u;
+    }
     let be = region_chunk(e, p).word;
     if ((be & UNIFORM_FLAG) != 0u) { return be & 255u; }
     return (brick_lod[be].z >> 8u) & 255u;
@@ -763,9 +761,11 @@ fn safe_dir(rd: vec3f) -> vec3f {
 
 // Exact voxels are traced while a voxel covers at least 1 / EXACT_DETAIL_LIMIT pixels (2 px
 // here, about 40 m at 1080p / 75 degrees); farther resident terrain uses the far field.
-// Detail requests reach twice as far, so data is resident before the switch.
+// Detail requests reach twice as far, so data is resident before the switch. Untouched
+// ground beyond that is drawn from the generator's voxel LOD and needs no exact region:
+// 2.0 kept 4x the distance (16x the surface) of full regions alive around the camera.
 const EXACT_DETAIL_LIMIT: f32 = 0.5;
-const DETAIL_REQUEST_LIMIT: f32 = 2.0;
+const DETAIL_REQUEST_LIMIT: f32 = 1.0;
 // Edited regions: requested until an 8³ chunk of their coarse proxy is under a pixel.
 const EXPLICIT_REQUEST_LIMIT: f32 = 8.0;
 
@@ -775,21 +775,32 @@ fn exact_voxels() -> bool {
     return frame.lod_distances.y > 0.5;
 }
 
-// Hybrid ray tracing: hardware rays find the voxels of regions that hold explicit data, and this
-// DDA only handles the rest (coarse proxies, procedural far field), asking the world for detail.
-fn rt_hybrid() -> bool {
-    return frame.lod_distances.z > 0.5;
-}
-
-// Angle covered by one pixel, radians.
-// Voxel LOD cells cover at most this many pixels.
-const LOD_PIXELS: f32 = 1.0;
 const LOD_MAX_LEVEL: i32 = 5;
 
+// Voxel detail setting: voxel LOD cells cover at most this many pixels (fog_color.w, 1..8).
+// 1 keeps every visible voxel until it is under a pixel; larger values simplify distant
+// ground sooner, with fewer traversal steps.
+fn lod_pixels() -> f32 { return clamp(frame.fog_color.w, 0.5, 8.0); }
+
 // Cell size exponent of the voxel LOD at `footprint` voxels per pixel: the largest power of two
-// that keeps a cell within LOD_PIXELS, capped so a cell never spans two 32³ regions.
+// that keeps a cell within lod_pixels(), capped so a cell never spans two 32³ regions.
 fn lod_level(footprint: f32) -> i32 {
-    return clamp(i32(floor(log2(max(footprint / LOD_PIXELS, 1.0)))), 0, LOD_MAX_LEVEL);
+    return clamp(i32(floor(log2(max(footprint * lod_pixels(), 1.0)))), 0, LOD_MAX_LEVEL);
+}
+
+// Table slot of a region pointer entry.
+fn lod_slot(e: u32) -> u32 {
+    var slot = e & NODE_MASK;
+    if (svo_enabled()) { slot = nodes[slot * NODE_WORDS + 8u]; }
+    return slot;
+}
+
+// Level for `footprint` in the region of entry `e`: without a level-1 page, 2-voxel cells give
+// way to 4-voxel cells, a valid coarser voxel level of the same data (never a hole).
+fn region_lod_level(e: u32, footprint: f32) -> i32 {
+    let level = lod_level(footprint);
+    if (level != 1 || (e & UNIFORM_FLAG) != 0u || (e & PTR_FLAG) == 0u) { return level; }
+    return select(1, 2, tables[lod_slot(e) * LOD_TABLE_WORDS + LOD_HEADER] == NO_LOD_PAGE);
 }
 
 // Material of a resident voxel LOD cell, or air. Small cells read the voxel at their centre; from
@@ -798,13 +809,18 @@ fn lod_level(footprint: f32) -> i32 {
 fn resident_lod(cmin: vec3i, level: i32) -> vec4u {
     let e = chunk_entry(cmin >> vec3u(5u));
     if (e == PROCEDURAL_FLAG || (e & UNIFORM_FLAG) != 0u) { return vec4u(0u); }
-    var offset = 0u;
-    var side = 16u;
-    for (var l = 1; l < level; l++) { offset += side*side*side*4u; side >>= 1u; }
     let c = vec3u(cmin & vec3i(31)) >> vec3u(u32(level));
-    var slot = e & NODE_MASK;
-    if (svo_enabled()) { slot = nodes[slot * NODE_WORDS + 8u]; }
-    let i = slot * LOD_TABLE_WORDS + 64u + offset + (c.x+c.y*side+c.z*side*side)*4u;
+    let slot = lod_slot(e);
+    if (level == 1) {
+        let page = tables[slot * LOD_TABLE_WORDS + LOD_HEADER];
+        if (page == NO_LOD_PAGE) { return vec4u(0u); }
+        let i = page * LOD_PAGE_WORDS + (c.x + c.y * 16u + c.z * 256u) * 4u;
+        return vec4u(lod_pages[i], lod_pages[i+1u], lod_pages[i+2u], lod_pages[i+3u]);
+    }
+    var offset = 0u;
+    var side = 8u;
+    for (var l = 2; l < level; l++) { offset += side*side*side*4u; side >>= 1u; }
+    let i = slot * LOD_TABLE_WORDS + LOD_RECORDS + offset + (c.x+c.y*side+c.z*side*side)*4u;
     return vec4u(tables[i],tables[i+1u],tables[i+2u],tables[i+3u]);
 }
 fn lod_resident_material(cmin: vec3i, level: i32) -> u32 {
@@ -844,15 +860,16 @@ fn lod_color(hit: Hit, fallback: vec3f) -> vec3f {
         return color;
     }
     if (hit.lod != 32) { return fallback; }
-    let level = lod_level(hit.t*pixel_angle());
+    let level = region_lod_level(chunk_entry(hit.cell >> vec3u(5u)), hit.t*pixel_angle());
     if (level == 0) { return fallback; }
     let a = resident_lod(hit.cell,level);
     if ((a.x & 65535u) == 0u) { return fallback; }
     return vec3f(f32(a.y & 255u),f32((a.y>>8u)&255u),f32((a.y>>16u)&255u))/255.0;
 }
 fn lod_normal(hit: Hit, fallback: vec3f) -> vec3f {
-    let level = lod_level(hit.t*pixel_angle());
-    if (hit.lod != 32 || level == 0) { return fallback; }
+    if (hit.lod != 32) { return fallback; }
+    let level = region_lod_level(chunk_entry(hit.cell >> vec3u(5u)), hit.t*pixel_angle());
+    if (level == 0) { return fallback; }
     let a = resident_lod(hit.cell,level);
     let n = vec3f(vec3i(vec3u(a.z<<22u,a.z<<12u,a.z<<2u))>>vec3u(22u));
     if (dot(n,n)<1.0 || dot(n,fallback)<=0.0) { return fallback; }
@@ -861,6 +878,102 @@ fn lod_normal(hit: Hit, fallback: vec3f) -> vec3f {
 
 fn pixel_angle() -> f32 {
     return frame.cam_pos.w;
+}
+
+// Local resident-region contract. It owns no world search and never restarts a ray.
+// The continuation carries inside-solid state, entry face and the remaining step budget.
+struct ResidentTrace {
+    hit: Hit,
+    t: f32,
+    vox: vec3i,
+    axis: i32,
+    seeking_air: bool,
+    steps: i32,
+};
+
+fn trace_resident(ro: vec3f, rd: vec3f, inv: vec3f, cell: SvoCell,
+    t_end: f32, max_steps: i32, t_base: f32, skip_hidden: bool,
+    resident_far: bool, start: ResidentTrace) -> ResidentTrace {
+    var hit = start.hit;
+    var t = start.t;
+    var vox = start.vox;
+    var axis = start.axis;
+    var seeking_air = start.seeking_air;
+    var steps = start.steps;
+    let e = cell.word;
+    let cc = vox >> vec3u(5u);
+    if (resident_far) {
+        loop {
+            if (t > t_end || steps > max_steps || any((vox >> vec3u(5u)) != cc)) { break; }
+            steps++;
+            let footprint = (t + t_base) * pixel_angle();
+            let level = region_lod_level(e, footprint);
+            let size = 1 << u32(level);
+            let cmin = vox & vec3i(-size);
+            let m = lod_resident_material(cmin, level);
+            if (!stops(m, true)) { seeking_air = false; }
+            else if (!seeking_air) {
+                hit.hit = true; hit.t = t; hit.mat = m; hit.cell = cmin + vec3i(size >> 1u);
+                hit.axis = axis; hit.steps = steps;
+                hit.lod = 32;
+                return ResidentTrace(hit, t, vox, axis, seeking_air, steps);
+            }
+            t = advance(ro, rd, inv, cmin, size, &vox, &axis);
+        }
+    } else {
+        if ((e & UNIFORM_FLAG) != 0u) {
+            let m = e & 0xFFu;
+            if (!stops(m, skip_hidden)) { seeking_air = false; }
+            if (stops(m, skip_hidden) && !seeking_air) {
+                hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1; hit.steps = steps;
+                return ResidentTrace(hit, t, vox, axis, seeking_air, steps);
+            }
+            t = advance(ro, rd, inv, cell.min, cell.size, &vox, &axis);
+            return ResidentTrace(hit, t, vox, axis, seeking_air, steps);
+        }
+        loop {
+            if (t > t_end || steps > max_steps) { break; }
+            if (any((vox >> vec3u(5u)) != cc)) { break; }
+            steps++;
+            let bc = vox >> vec3u(3u);
+            let chunk = region_chunk(e, vox);
+            let be = chunk.word;
+            if ((be & UNIFORM_FLAG) != 0u) {
+                let m = be & 0xFFu;
+                if (!stops(m, skip_hidden)) { seeking_air = false; }
+                if (stops(m, skip_hidden) && !seeking_air) {
+                    hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis;
+                    hit.lod = select(1, 8, (e & COARSE_FLAG) != 0u); hit.steps = steps;
+                    return ResidentTrace(hit, t, vox, axis, seeking_air, steps);
+                }
+                t = advance(ro, rd, inv, chunk.min, chunk.size, &vox, &axis);
+                continue;
+            }
+            // Only nearby surfaces descend to exact voxels, regardless of machine activity.
+            loop {
+                if (t > t_end || steps > max_steps || any((vox >> vec3u(3u)) != bc)) { break; }
+                steps++;
+                let m = brick_voxel(be, vox & vec3i(7));
+                if (!stops(m, skip_hidden)) { seeking_air = false; }
+                if (stops(m, skip_hidden) && !seeking_air) {
+                    hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1; hit.steps = steps;
+                    return ResidentTrace(hit, t, vox, axis, seeking_air, steps);
+                }
+                t = advance(ro, rd, inv, vox, 1, &vox, &axis);
+            }
+        }
+    }
+    return ResidentTrace(hit, t, vox, axis, seeking_air, steps);
+}
+
+override HARDWARE_TRAVERSAL: bool = false;
+
+// Normal modules use the software implementation. RT assembly injects the query body here.
+fn trace_resident_hw(ro: vec3f, rd: vec3f, inv: vec3f, cell: SvoCell,
+    t_end: f32, max_steps: i32, t_base: f32, skip_hidden: bool,
+    resident_far: bool, start: ResidentTrace) -> ResidentTrace {
+    // HW_RESIDENT_BODY
+    return trace_resident(ro, rd, inv, cell, t_end, max_steps, t_base, skip_hidden, resident_far, start);
 }
 
 // Hierarchical DDA: region (32) -> chunk (8) -> exact voxel (1). `vox` is the current
@@ -927,18 +1040,6 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         let cell = svo_cell(vox);
         let e = cell.word;
         let exact = exact_voxels();
-        if (rt_hybrid() && e != PROCEDURAL_FLAG && (e & COARSE_FLAG) == 0u && (t + t_base) * pixel_angle() <= EXACT_DETAIL_LIMIT) {
-            // Explicit voxels within the exact-voxel distance belong to the hardware-traced pass,
-            // whose rays end at that distance. A region is left to it only when the ray leaves the
-            // region before then; otherwise its far part would be drawn by neither pass (holes).
-            var skip_vox = vox;
-            var skip_axis = axis;
-            let exit_t = advance(ro, rd, inv, cc * 32, 32, &skip_vox, &skip_axis);
-            if ((exit_t + t_base) * pixel_angle() <= EXACT_DETAIL_LIMIT) {
-                t = exit_t; vox = skip_vox; axis = skip_axis;
-                continue;
-            }
-        }
         if (exact && e == PROCEDURAL_FLAG) {
             // No data means empty; the octree leaf leaves all of it in one step.
             seeking_air = false;
@@ -948,7 +1049,8 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         // A coarse proxy keeps one sample per chunk, so grates, thin decks and small rocks can
         // be missing and the ray crosses the region without a hit. Visibility of the crossing
         // itself requests the exact data; otherwise lost detail could never be loaded again.
-        if (!exact && primary && (e & (COARSE_FLAG | UNIFORM_FLAG)) == COARSE_FLAG && any(cc != requested_region)) {
+        // A coarse 32³ fallback (UNIFORM | COARSE, no table slot) requests detail the same way.
+        if (!exact && primary && (e & COARSE_FLAG) != 0u && any(cc != requested_region)) {
             requested_region = cc;
             request_detail(vox, t + t_base);
         }
@@ -958,7 +1060,20 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         // its exact voxels stream in.
         let coarse = !exact && e != PROCEDURAL_FLAG && (e & COARSE_FLAG) != 0u;
         let resident_far = !exact && e != PROCEDURAL_FLAG && (coarse || (t + t_base) * pixel_angle() > EXACT_DETAIL_LIMIT);
-        if (e == PROCEDURAL_FLAG || resident_far) {
+        if (e != PROCEDURAL_FLAG) {
+            let start = ResidentTrace(hit, t, vox, axis, seeking_air, steps);
+            var result: ResidentTrace;
+            if (HARDWARE_TRAVERSAL && !seeking_air && (e & UNIFORM_FLAG) == 0u) {
+                result = trace_resident_hw(ro, rd, inv, cell, t_end, max_steps, t_base, skip_hidden, resident_far, start);
+            } else {
+                result = trace_resident(ro, rd, inv, cell, t_end, max_steps, t_base, skip_hidden, resident_far, start);
+            }
+            if (result.hit.hit) { return result.hit; }
+            t = result.t; vox = result.vox; axis = result.axis;
+            seeking_air = result.seeking_air; steps = result.steps;
+            continue;
+        }
+        if (e == PROCEDURAL_FLAG) {
             // Only the analytic field exists in a procedural region, so empty space can be leapt.
             let analytic_only = e == PROCEDURAL_FLAG;
             // Skip a whole procedural octree leaf if it cannot intersect the moon.
@@ -1055,9 +1170,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                 let size = 1 << u32(level);
                 let cmin = vox & vec3i(-size);
                 var m = 0u;
-                if (resident_far) {
-                    m = lod_resident_material(cmin, level);
-                } else {
+                {
                     // Height of the cell centre above the generator's surface; a cell this far
                     // above it can be passed in one leap, like the region-scale leap above.
                     let centre = vec3f(cmin) + 0.5 * f32(size) - frame.world.xyz;
@@ -1084,54 +1197,14 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                 else if (!seeking_air) {
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = cmin + vec3i(size >> 1u);
                     hit.axis = axis; hit.steps = steps;
-                    hit.lod = select(select(16, 1, footprint <= EXACT_DETAIL_LIMIT), 32, resident_far);
+                    hit.lod = select(16, 1, footprint <= EXACT_DETAIL_LIMIT);
                     return hit;
                 }
                 t = advance(ro, rd, inv, cmin, size, &vox, &axis);
             }
             continue;
         }
-        if ((e & UNIFORM_FLAG) != 0u) {
-            let m = e & 0xFFu;
-            if (!stops(m, skip_hidden)) { seeking_air = false; }
-            if (stops(m, skip_hidden) && !seeking_air) {
-                hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1; hit.steps = steps;
-                return hit;
-            }
-            t = advance(ro, rd, inv, cell.min, cell.size, &vox, &axis);
-            continue;
-        }
-        loop {
-            if (t > t_end || steps > max_steps) { break; }
-            if (any((vox >> vec3u(5u)) != cc)) { break; }
-            steps++;
-            let bc = vox >> vec3u(3u);
-            let chunk = region_chunk(e, vox);
-            let be = chunk.word;
-            if ((be & UNIFORM_FLAG) != 0u) {
-                let m = be & 0xFFu;
-                if (!stops(m, skip_hidden)) { seeking_air = false; }
-                if (stops(m, skip_hidden) && !seeking_air) {
-                    hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis;
-                    hit.lod = select(1, 8, (e & COARSE_FLAG) != 0u); hit.steps = steps;
-                    return hit;
-                }
-                t = advance(ro, rd, inv, chunk.min, chunk.size, &vox, &axis);
-                continue;
-            }
-            // Only nearby surfaces descend to exact voxels, regardless of machine activity.
-            loop {
-                if (t > t_end || steps > max_steps || any((vox >> vec3u(3u)) != bc)) { break; }
-                steps++;
-                let m = brick_voxel(be, vox & vec3i(7));
-                if (!stops(m, skip_hidden)) { seeking_air = false; }
-                if (stops(m, skip_hidden) && !seeking_air) {
-                    hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1; hit.steps = steps;
-                    return hit;
-                }
-                t = advance(ro, rd, inv, vox, 1, &vox, &axis);
-            }
-        }
+
     }
     hit.steps = steps;
     return hit;

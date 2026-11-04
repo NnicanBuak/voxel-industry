@@ -61,6 +61,7 @@
 | Размер и параметры мира, рельеф, слои | `vi_core/src/config.rs` (`WorldConfig`, `TerrainConfig`); генерация — `vi_world/src/generator.rs`; панель в игре — `vi_game/src/worldgen.rs` |
 | Материалы (цвет, твёрдость, цена, продукт разлома) | `assets/materials.ron` + `vi_core/src/material.rs` (`Material`, `MaterialRegistry`) |
 | Хранение вокселей, чтение/запись, пробуждение симуляции | `vi_world/src/world.rs` (`World::get/set/wake_*/drain_*`), `chunk.rs` (`Brick` = чанк 8³, `Chunk` = регион 32³) |
+| Материальное ядро DAG, общие узлы и инкрементальные маски | `vi_world/src/dag.rs` (`MaterialDag`, `DagSnapshot`, `DagDelta`); GPU-подключение — `vi_render/src/voxel_buffers.rs` |
 | Луч по миру (прицел, выбор блока) | `vi_world/src/raycast.rs` |
 | Летящие вокселя (выбросы, поток при полёте) | `vi_world/src/debris.rs`, `flight.rs`, `sand_ball.rs` |
 | Правила сыпучего материала, гравитация клеточного автомата | `vi_sim/src/lib.rs`, `gravity.rs` (таблица соседей) |
@@ -94,9 +95,11 @@
 
 | Тема | Rust | WGSL |
 |---|---|---|
-| Хранение мира на GPU, раскладка чанков/регионов | `voxel_buffers.rs` | `common.wgsl` (обход лучом, небо, солнце) |
+| Хранение мира на GPU, раскладка чанков/регионов, диагностический HashDAG (`--hashdag`) | `voxel_buffers.rs` | `common.wgsl` (обход лучом, небо, солнце) |
 | Основной проход мира, режимы Standard/Progressive/Samples | `renderer.rs` | `world.wgsl` |
-| Cached Progressive: переиспользование пересечений, GI | `cached.rs` | `cached.wgsl`, `cached_gi.wgsl`, `history_seed.wgsl` |
+| Cached Progressive: переиспользование пересечений, экранный GI (эталон `--no-hvic`) | `cached.rs` | `cached.wgsl`, `cached_gi.wgsl`, `history_seed.wgsl` |
+| HVIC: мировой кэш непрямого света, бюджет лучей, отладочный вид | `hvic.rs` (`Hvic`, `HvicStats`) | `hvic.wgsl` |
+| Отладочные виды Alt+F3 (нормали, стоимость лучей, дерево обхода, резидентность, HVIC), `--debug-view` | `vi_game/src/app.rs` (`DebugView`), `renderer.rs` (`structure_debug`, `hvic_debug`) | `world.wgsl` (`structure_color`), `hvic.wgsl` (`fs_hvic_debug`) |
 | Samples: бюджет лучей, освещение | `sample_budget.rs`, `sample_lighting.rs` | `sample_lighting.wgsl` |
 | Дальнее поле и LOD мира | `clipmaps.rs`, `meshing.rs` | `clipmaps.wgsl`, `common.wgsl` (`lod_level`) |
 | Аппаратная трассировка (RT) | `rt/` (`accel.rs` BLAS/TLAS, `occupancy.rs`, `caps.rs`, `frame.rs`, `gi.rs`, `runtime.rs`, `probe.rs`) | `rt_gbuffer.wgsl`, `rt_trace.wgsl`, `rt_light.wgsl`, `rt_gi.wgsl`, `rt/probe.wgsl` |
@@ -154,6 +157,8 @@ vi_game     → все крейты (приложение, бинарник voxe
 | `CACHED_RENDERING.md`, `PROGRESSIVE_RENDERING_PLAN.md`, `SAMPLES_PLAN.md` | режимы Cached Progressive, Progressive, Samples |
 | `GRAPHICS_PRESETS.md` | пресеты качества, модель стоимости, автоподбор |
 | `SAVES.md` | главное меню, Save ID, world.sav, SVDAG, импорт и восстановление сохранений |
+| `VOXEL_ARCHITECTURE.md` | целевая архитектура HashDAG/SVDAG/HVIC, этапы миграции и статус реализации |
+| `HASHDAG_GPU_STAGE2.md` | программный GPU HashDAG, формат данных, сравнения Grid/SVO и ограничения этапа 2 |
 | `VOXEL_LOD.md`, `IMPOSTOR_LOD.md` | LOD мира и LOD моделей-импостеров |
 | `RT_*.md` (`ACCELERATION_STRUCTURES`, `FRAME_PIPELINE`, `BENCHMARK_BASELINE`, `BACKEND_COMPARISON`, `VS_DDA_RESULTS`) | аппаратная трассировка; порядок фаз 3→5 |
 | `RENDER_GVOX_COMPARISON.md` | сравнение с gvox_engine |

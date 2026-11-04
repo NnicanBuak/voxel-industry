@@ -998,7 +998,7 @@ fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
     ui.label(format!("Grains in flight: {}", compact_number(moon.grains as f64)));
 }
 
-fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
+fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<crate::profiling::FrameSample>) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 72.0), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, Color32::from_gray(24));
@@ -1024,22 +1024,33 @@ fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<f32>) {
         egui::FontId::monospace(11.0),
         PERF_DIM,
     );
-    if history_ms.len() < 2 {
-        return;
+    let curves: [(&str, Color32, fn(&crate::profiling::FrameSample) -> Option<f32>); 3] = [
+        ("Frame", Color32::from_rgb(110, 195, 255), |s| Some(s.frame_ms)),
+        ("CPU Frame", Color32::from_rgb(255, 194, 100), |s| s.cpu_ms),
+        ("GPU Frame", Color32::from_rgb(130, 225, 160), |s| s.gpu_ms),
+    ];
+    for (_, color, value) in &curves {
+        let mut points = Vec::new();
+        for (index, sample) in history_ms.iter().enumerate() {
+            if let Some(ms) = value(sample).filter(|ms| ms.is_finite()) {
+                let x = rect.left() + index as f32 / history_ms.len().saturating_sub(1).max(1) as f32 * rect.width();
+                let y = rect.bottom() - (ms / FRAMETIME_GRAPH_MS).clamp(0.0, 1.0) * rect.height();
+                points.push(egui::pos2(x, y));
+            } else if !points.is_empty() {
+                painter.add(egui::Shape::line(std::mem::take(&mut points), egui::Stroke::new(1.5, *color)));
+            }
+        }
+        if !points.is_empty() {
+            painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, *color)));
+        }
     }
-    let points: Vec<_> = history_ms
-        .iter()
-        .enumerate()
-        .map(|(index, &ms)| {
-            let x = rect.left() + index as f32 / (history_ms.len() - 1) as f32 * rect.width();
-            let y = rect.bottom() - (ms / FRAMETIME_GRAPH_MS).clamp(0.0, 1.0) * rect.height();
-            egui::pos2(x, y)
-        })
-        .collect();
-    painter.add(egui::Shape::line(
-        points,
-        egui::Stroke::new(1.5_f32, Color32::from_rgb(110, 195, 255)),
-    ));
+    ui.horizontal(|ui| {
+        for (name, color, value) in &curves {
+            let latest = history_ms.back().and_then(value);
+            ui.label(RichText::new(format!("{name}: {}", latest.map_or("N/A".to_owned(), ms_label)))
+                .size(13.0).color(*color).monospace());
+        }
+    }).response.on_hover_text("Frame: interval between frames, including waits.\nCPU Frame: main-thread work after image acquisition and before submission; excludes presentation and the simulation worker.\nGPU Frame: latest available whole-frame GPU timestamp measurement; results arrive asynchronously.");
 }
 
 const PERF_WINDOW_WIDTH: f32 = 560.0;
@@ -1119,7 +1130,7 @@ fn info_row(ui: &mut egui::Ui, name: &str, value: String) {
 
 /// Performance window for F3: load cards, frame time graph, GPU and CPU timings, system lists.
 /// Values come from the published snapshot, refreshed only a few times per second.
-fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: &VecDeque<f32>) {
+fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: &VecDeque<crate::profiling::FrameSample>) {
     let perf = &hud.perf;
     egui::Window::new("performance [F3]")
         .title_bar(false)
@@ -1188,7 +1199,11 @@ fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: 
                     } else {
                         vec![("Voxel World", world)]
                     };
-                    rows.extend([("glTF Models", t.models), ("SVT Feedback", t.svt_feedback), ("Voxel Particles", t.particles), ("Smoke Particles", t.smoke)]);
+                    rows.extend([("glTF Models", t.models), ("SVT Feedback", t.svt_feedback), ("Impostors", t.impostors), ("Model Shadows", t.model_shadows),
+                        ("Tool Shadows", t.viewmodel_shadows), ("First-Person Tools", t.viewmodels), ("GI", t.gi),
+                        ("Clipmaps", t.clipmaps), ("Composite", t.composite),
+                        ("Voxel Particles", t.particles), ("Smoke Particles", t.smoke)]);
+                    rows.retain(|row| row.1 > 0.0);
                     let rows = ranked(rows);
                     let scale = rows.iter().map(|r| r.1).fold(0.0_f32, f32::max);
                     for (name, ms) in &rows {
@@ -1321,7 +1336,7 @@ pub fn draw(
     grabbed: bool,
     generating: Option<&str>,
     show_debug: bool,
-    frametimes_ms: &VecDeque<f32>,
+    frametimes_ms: &VecDeque<crate::profiling::FrameSample>,
 ) -> HudActions {
     if !game.paused && generating.is_none() {
         hud.sound_captions.draw(ctx, game);

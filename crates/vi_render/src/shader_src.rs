@@ -1,0 +1,9 @@
+//! WGSL sources shared by every pipeline.
+
+/// `common.wgsl` plus the modules it depends on and that depend on it (WGSL module scope is
+/// order-independent). Every pipeline that included `common.wgsl` includes this instead.
+pub(crate) const COMMON: &str = concat!(
+    include_str!("shaders/common.wgsl"),
+    "\n",
+    include_str!("shaders/voxel_normals.wgsl"),
+);

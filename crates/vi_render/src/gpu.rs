@@ -141,8 +141,10 @@ impl Gpu {
         log::info!("GPU features: {:?}; limits: {:?}; downlevel: {:?}",
             adapter.features(), adapter.limits(), adapter.get_downlevel_capabilities());
 
-        // Per-pass GPU timers when the hardware has them; rendering works without.
-        let optional = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_CACHE | wgpu::Features::TEXTURE_COMPRESSION_BC;
+        // Per-pass GPU timers when the hardware has them; rendering works without. Timestamps
+        // between passes measure the whole frame, gaps and untimed work included.
+        let optional = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+            | wgpu::Features::PIPELINE_CACHE | wgpu::Features::TEXTURE_COMPRESSION_BC;
         let mut required_features = adapter.features() & optional;
         let want_ray_tracing = wanted(&info);
         let ray_tracing = want_ray_tracing && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);

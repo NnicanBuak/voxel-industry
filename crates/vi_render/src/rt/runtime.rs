@@ -14,12 +14,12 @@ pub enum RenderMode {
     #[default]
     Standard,
     /// Diagnostic: the DDA fills the same G-buffer as [`RenderMode::Rt`] and the later passes are
-    /// shared, so the two tracers differ in the trace and shadow stages only. Resident voxels
-    /// only; needs a device with ray query.
+    /// shared, so the two tracers differ in the trace and shadow stages only.
+    /// Needs a device with ray query for the shared diagnostic pipeline.
     Dda,
     /// Hardware ray tracing: G-buffer, shadows and lighting passes over a BLAS/TLAS of the chunks.
     /// Needs ray query support; falls back to [`RenderMode::Standard`] until the self-test passes.
-    /// Shows resident voxels only (no far field), like `--exact-voxels`.
+    /// Uses the same resident LOD and procedural far field as the software path.
     Rt,
 }
 
@@ -82,7 +82,7 @@ impl RtSlot {
         }
         log::info!("ray tracing: running the startup self-test");
         Self::Running(Box::new(RtRuntime {
-            scene: RtScene::new(device, regions_per_axis, split),
+            scene: RtScene::new_candidates(device, regions_per_axis, split),
             frame: None,
             build: RtBuildStats::default(),
             phase: Phase::Testing(caps::spawn_self_test(device.clone(), queue.clone())),

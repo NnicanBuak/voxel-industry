@@ -202,7 +202,7 @@ impl Clipmaps {
             source: wgpu::ShaderSource::Wgsl(
                 format!(
                     "{}\n{}",
-                    include_str!("shaders/common.wgsl"),
+                    crate::shader_src::COMMON,
                     include_str!("shaders/clipmaps.wgsl")
                 )
                 .into(),

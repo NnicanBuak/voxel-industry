@@ -102,6 +102,9 @@ impl Rig {
     /// Draws until the G-buffer passes take over (the RT self-test runs in the background).
     fn draw_mode(&mut self, mode: RenderMode) -> Vec<u8> {
         self.renderer.render_mode = mode;
+        // Let the driver's cold BLAS/probe compilation finish without competing frame work.
+        assert!(self.renderer.wait_for_rt(&self.gpu.device, &self.gpu.queue, &mut self.world,
+            std::time::Duration::from_secs(120)), "{:?}", self.renderer.rt_status());
         for _ in 0..1200 {
             self.draw(1);
             if self.renderer.rt_status().active {

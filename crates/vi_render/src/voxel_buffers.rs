@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use glam::{IVec3, Vec3};
@@ -11,8 +11,24 @@ pub use crate::svo::{COARSE_FLAG, PROCEDURAL_FLAG, UNIFORM_FLAG};
 
 /// Radial bucket width of the explicit-region histogram, voxels.
 const SHELL_VOXELS: f32 = 32.0;
-// 64 chunk words followed by 16³ + 8³ + 4³ + 2³ + 1 four-word LOD records per region.
-const TABLE_WORDS: usize = BRICKS_PER_CHUNK + 4681 * 4;
+// 64 chunk words, a four-word header (word 0: level-1 page, word 1: edited region), then 8³ + 4³ + 2³ + 1 four-word
+// LOD records. The 16³ level-1 records (87 % of the pyramid) live in separate pages.
+const TABLE_WORDS: usize = BRICKS_PER_CHUNK + 4 + LOD_TABLE_CELLS * 4;
+const LOD_HEADER: usize = BRICKS_PER_CHUNK;
+const LOD_RECORDS: usize = BRICKS_PER_CHUNK + 4;
+/// Pyramid cells kept in the table: levels 2..=5.
+const LOD_TABLE_CELLS: usize = 585;
+/// Level-1 cells (16³) per region: one aggregate page.
+const LOD_PAGE_CELLS: usize = 4096;
+const LOD_PAGE_WORDS: usize = LOD_PAGE_CELLS * 4;
+const NO_LOD_PAGE: u32 = u32::MAX;
+/// A region gets its level-1 page while its nearest point is within this footprint (voxels
+/// per pixel) of the camera, and keeps it up to the release footprint. Level 1 is drawn below
+/// 4; the margins cover camera motion until the page is uploaded.
+const LOD_PAGE_GRANT_FOOTPRINT: f32 = 8.0;
+const LOD_PAGE_RELEASE_FOOTPRINT: f32 = 12.0;
+/// Page grants per sync: 64 KiB each, which bounds the upload burst.
+const LOD_PAGE_GRANTS_PER_SYNC: usize = 64;
 const TABLE_STRIDE: u64 = (TABLE_WORDS * 4) as u64;
 const BRICK_STRIDE: u64 = BRICK_VOLUME as u64;
 
@@ -20,6 +36,43 @@ const BRICK_STRIDE: u64 = BRICK_VOLUME as u64;
 const LOD_STRIDE: u64 = 16;
 /// Bound temporary staging during the first upload of a large scene.
 const UPLOAD_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Feedback frames after which a region no longer counts as visible.
+const VISIBLE_FRAMES: u64 = 8;
+/// Feedback frames a demoted region waits before it may be promoted again (anti-thrashing).
+pub(crate) const PROMOTE_COOLDOWN: u64 = 30;
+/// Promotions per sync; bounds the upload burst when the camera turns.
+const PROMOTIONS_PER_SYNC: usize = 8;
+/// Share of the hard buffer limit used as the default exact-detail budget.
+const DEFAULT_BUDGET_SHARE: f64 = 0.75;
+/// CPU time per sync for streamed regions with explicit data, milliseconds. They are uploaded
+/// nearest the camera first; the rest wait and keep their previous valid voxel level. Uniform
+/// and procedural regions are cheap and never wait; edits are never deferred. Bounds the CPU
+/// spikes of a camera flight (each new region rebuilds its LOD pyramid and chunk data).
+const STREAM_BUDGET_MS: f32 = 6.0;
+const STREAM_MIN_REGIONS: usize = 4;
+const STREAM_MAX_REGIONS: usize = 128;
+
+/// Exact-detail residency of the GPU mirror (architecture stage 4).
+///
+/// The world keeps exact voxels; the GPU holds a region either exactly or as its far tier:
+/// the coarse 8³-chunk silhouette with the pyramid of the exact data. Both are valid voxel
+/// LODs, so memory pressure shows no holes, never falls back to the generator and loses no
+/// edit. Without a table slot the region becomes one coarse 32³ cell (see [`region_fallback`]).
+#[derive(Default)]
+struct Residency {
+    /// Exact-detail budget, bytes; `None` uses [`DEFAULT_BUDGET_SHARE`] of the buffer limit.
+    budget: Option<u64>,
+    /// Regions with exact world data mirrored as the far tier.
+    far: HashSet<usize>,
+    last_visible: HashMap<usize, u64>,
+    demoted_at: HashMap<usize, u64>,
+    frame: u64,
+    focus: Vec3,
+    /// Pixel angle of the last rendered view, radians; 0 until a frame was rendered, when
+    /// every region keeps its level-1 page.
+    pixel_angle: f32,
+}
 
 /// Upload counters for the debug overlay.
 #[derive(Clone, Copy, Debug, Default)]
@@ -29,8 +82,24 @@ pub struct UploadStats {
     pub bricks_in_use: u32,
     pub brick_capacity: u32,
     pub gpu_bytes: u64,
+    pub dag_nodes: u32,
+    pub dag_slots: u32,
+    pub dag_revision: u64,
     pub writes: u32,
     pub upload_bytes: u64,
+    /// Exact detail on the GPU (dense chunks or live DAG nodes) and its budget, bytes.
+    pub detail_bytes: u64,
+    pub detail_budget: u64,
+    /// Regions with exact world data that the GPU holds only as the far tier.
+    pub far_regions: u32,
+    /// Residency changes during the last sync.
+    pub demotions: u32,
+    pub promotions: u32,
+    /// Streamed regions waiting for a later sync (see `STREAM_REGIONS_PER_SYNC`).
+    pub deferred_regions: u32,
+    /// Level-1 aggregate pages in use and their bytes.
+    pub lod_pages: u32,
+    pub lod_page_bytes: u64,
 }
 
 struct BrickUpload {
@@ -39,14 +108,21 @@ struct BrickUpload {
     lod: [u32; 4],
 }
 
+/// Elements of unchanged mirror data an upload may include to join two ranges. Each
+/// `write_buffer` costs far more than a few hundred bytes: pyramid edits under thousands of
+/// moving voxels produced ~8000 calls per frame before ranges were joined across gaps.
+const UPLOAD_JOIN_GAP: usize = 256;
+
 /// Merge ranges against the final CPU mirror, so overlapping writes and reused pages keep
-/// their last value rather than depending on the order of many small queue writes.
+/// their last value rather than depending on the order of many small queue writes. Ranges
+/// closer than [`UPLOAD_JOIN_GAP`] join: the mirror is authoritative, so the gap re-uploads
+/// values the GPU already holds.
 fn merged_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     ranges.sort_unstable_by_key(|r| r.start);
     let mut result: Vec<Range<usize>> = Vec::new();
     for range in ranges {
         if let Some(last) = result.last_mut() {
-            if range.start <= last.end {
+            if range.start <= last.end + UPLOAD_JOIN_GAP {
                 last.end = last.end.max(range.end);
                 continue;
             }
@@ -137,8 +213,8 @@ fn masked_brick_entry(brick: &Brick, hidden: &[u16]) -> Result<u32, Box<[Materia
     }
 }
 
-/// Sparse GPU mirror: a two-level grid or optional region octree ([`Svo`]), then chunk words
-/// and dense voxel data, plus LOD tables. Missing cells use the procedural silhouette.
+/// Sparse GPU mirror: Grid/SVO with dense chunks, or Grid with material HashDAG
+/// payloads. LOD context stays per region. Missing cells use the procedural silhouette.
 pub struct GpuWorld {
     /// Regions whose GPU representation changed since the last clipmap update.
     pub changed_regions: Vec<usize>,
@@ -148,6 +224,9 @@ pub struct GpuWorld {
     dims: u32,
     svo: Svo,
     svo_enabled: bool,
+    dag: Option<vi_world::dag::MaterialDag>,
+    dag_lod: Vec<[u32; 4]>,
+    dag_lod_writes: Vec<Range<usize>>,
     grid: Vec<u32>,
     grid_used: usize,
     free_pages: Vec<usize>,
@@ -171,18 +250,34 @@ pub struct GpuWorld {
     first_upload: bool,
     /// Occupancy of every updated region for the ray tracing mirror, while tracking is enabled.
     rt_track: bool,
-    /// Coarse proxies get primitives too; only the resident-only (`exact_voxels`) mode draws them with rays.
+    /// Include coarse proxies; required by rendering to cover every resident voxel LOD.
     rt_coarse: bool,
     lod_cache: HashMap<usize, Vec<LodCell>>,
     lod_pending: HashMap<usize, u64>,
+    /// Pyramid cells changed by the parallel pre-pass of this sync, per region; the caches in
+    /// `lod_cache` are already updated. Valid only while the region keeps its cache.
+    lod_precomputed: HashMap<usize, Vec<usize>>,
+    /// Streamed regions waiting for upload. Kept apart from `pending`: their neighbours were
+    /// already queued for LOD sums on arrival and must not be re-queued every frame.
+    deferred_stream: HashMap<usize, u64>,
+    /// Measured CPU cost of one streamed region with explicit data, ms (moving average).
+    stream_cost_ms: f32,
     rt_changes: Vec<(usize, Vec<crate::rt::Prim>)>,
+    residency: Residency,
     /// Two-level grid pages, or octree nodes with node 0 as the root when SVO is enabled.
     pub node_buf: wgpu::Buffer,
     /// Per explicit region: 64 chunk words and the LOD aggregate pyramid.
     pub table_buf: wgpu::Buffer,
+    /// Dense voxels, or eight-u32 material DAG nodes in HashDAG mode.
     pub brick_buf: wgpu::Buffer,
-    /// Per brick slot: coarse occupancy and dominant material for distant rendering.
+    /// Chunk occupancy/material summaries: per dense slot, or per region/chunk in HashDAG.
     pub brick_lod_buf: wgpu::Buffer,
+    /// Level-1 aggregate pages; a table header names the page of its region.
+    pub lod_page_buf: wgpu::Buffer,
+    lod_pages: Vec<u32>,
+    lod_page_alloc: SlotAlloc,
+    lod_page_writes: Vec<Range<usize>>,
+    region_page: HashMap<usize, u32>,
     /// Bumped whenever a buffer is reallocated so bind groups get rebuilt.
     pub generation: u64,
     pub stats: UploadStats,
@@ -233,6 +328,14 @@ fn update_lod(cache: &mut Vec<LodCell>, mask: u64, sample: impl Fn(IVec3)->Mater
             dirty[(q.x+q.y*16+q.z*256) as usize]=true;
         } } }
     }
+    // One registry lookup per material id, not per sample: a fresh region reads 230k samples.
+    let mut opaque = [false; 256];
+    let mut colors = [Vec3::ZERO; 256];
+    for m in 1..256 {
+        let material = registry.get(m as MaterialId);
+        opaque[m] = !material.invisible;
+        colors[m] = Vec3::from_array(material.color);
+    }
     let mut changed = Vec::new();
     for i in 0..4096 {
         if !dirty[i] { continue; }
@@ -241,12 +344,12 @@ fn update_lod(cache: &mut Vec<LodCell>, mask: u64, sample: impl Fn(IVec3)->Mater
         for z in 0..2 { for y in 0..2 { for x in 0..2 {
             let p = origin+IVec3::new(x,y,z);
             let m = sample(p);
-            if m==AIR || registry.get(m).invisible { continue; }
+            if !opaque[m as usize] { continue; }
             cell.count+=1; cell.material=m as u32;
-            cell.color+=Vec3::from_array(registry.get(m).color);
+            cell.color+=colors[m as usize];
             for d in [IVec3::X,IVec3::Y,IVec3::Z,IVec3::NEG_X,IVec3::NEG_Y,IVec3::NEG_Z] {
                 let neighbor=sample(p+d);
-                if neighbor==AIR || registry.get(neighbor).invisible {
+                if !opaque[neighbor as usize] {
                     cell.normal+=d.as_vec3(); cell.area+=1;
                 }
             }
@@ -337,6 +440,11 @@ impl GpuWorld {
     }
 
     fn new_with_svo(device: &wgpu::Device, _queue: &wgpu::Queue, world: &World, svo_enabled: bool) -> Self {
+        Self::new_with_backend(device, _queue, world, svo_enabled, false)
+    }
+
+    fn new_with_backend(device: &wgpu::Device, _queue: &wgpu::Queue, world: &World, svo_enabled: bool, hashdag: bool) -> Self {
+        let svo_enabled = svo_enabled && !hashdag;
         let dims = world.dims() as u32;
         let limits = device.limits();
         let max_buffer_bytes = (limits.max_storage_buffer_binding_size as u64 & !0xff).min(limits.max_buffer_size);
@@ -346,21 +454,30 @@ impl GpuWorld {
         let tables = vec![0; 1024 * TABLE_WORDS];
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let mut result = Self {
-            lod_cache: HashMap::new(), lod_pending: HashMap::new(),
+            lod_cache: HashMap::new(), lod_pending: HashMap::new(), lod_precomputed: HashMap::new(), deferred_stream: HashMap::new(), stream_cost_ms: 0.5,
+            dag: hashdag.then(vi_world::dag::MaterialDag::new),
+            dag_lod: if hashdag { vec![[0; 4]; 1024 * 64] } else { Vec::new() },
+            dag_lod_writes: Vec::new(),
             svo_enabled, grid_used: roots, free_pages: Vec::new(), grid_writes: Vec::new(),
             dims, chunk_words: vec![[UNIFORM_FLAG; BRICKS_PER_CHUNK]; 1024], chunk_slot: std::collections::HashMap::new(),
             pending: world.resident_chunks().map(|(i, _)| (i, u64::MAX)).collect(),
             table_writes: Vec::new(), brick_writes: Vec::new(), first_upload: true,
             rt_track: false, rt_coarse: false, rt_changes: Vec::new(),
+            residency: Residency::default(),
             hidden: HiddenCells::new(),
             explicit_shells: Vec::new(),
             table_alloc: SlotAlloc { next: 0, capacity: 1024, free: Vec::new() },
-            brick_alloc: SlotAlloc { next: 0, capacity: 16_384, free: Vec::new() },
+            brick_alloc: SlotAlloc { next: 0, capacity: if hashdag { 0 } else { 16_384 }, free: Vec::new() },
             max_buffer_bytes,
             node_buf: create_init(device, "octree nodes", bytemuck::cast_slice(if svo_enabled { &svo.nodes } else { &grid }), usage),
             table_buf: create_init(device, "region tables", bytemuck::cast_slice(&tables), usage),
-            brick_buf: create_init(device, "voxel chunks", &vec![0; 16_384 * BRICK_VOLUME], usage),
-            brick_lod_buf: create_init(device, "chunk lod", &vec![0; 16_384 * LOD_STRIDE as usize], usage),
+            brick_buf: create_init(device, "voxel chunks", &vec![0; if hashdag { 32 * 1024 } else { 16_384 * BRICK_VOLUME }], usage),
+            brick_lod_buf: create_init(device, "chunk lod", &vec![0; if hashdag { 1024 * 64 * 16 } else { 16_384 * LOD_STRIDE as usize }], usage),
+            lod_page_buf: create_init(device, "level-1 LOD pages", &vec![0; 64 * LOD_PAGE_WORDS * 4], usage),
+            lod_pages: vec![0; 64 * LOD_PAGE_WORDS],
+            lod_page_alloc: SlotAlloc { next: 0, capacity: 64, free: Vec::new() },
+            lod_page_writes: Vec::new(),
+            region_page: HashMap::new(),
             svo, grid, tables, generation: 0, stats: UploadStats::default(), changed_regions: Vec::new(), edited_chunks: Vec::new(),
         };
         result.refresh_stats();
@@ -369,15 +486,29 @@ impl GpuWorld {
 
     pub fn dims(&self) -> u32 { self.dims }
 
+    pub fn hashdag_enabled(&self) -> bool { self.dag.is_some() }
+
     /// Octree root height, or root-grid width for the two-level lookup.
     pub fn root_height(&self) -> u32 {
         if self.svo_enabled { self.svo.height() } else { self.dims.div_ceil(8) }
     }
 
+    #[cfg(test)]
     pub fn set_svo_enabled(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, enabled: bool) {
-        if enabled == self.svo_enabled { return; }
-        let mut replacement = Self::new_with_svo(device, queue, world, enabled);
+        self.set_backend(device, queue, world, enabled, false);
+    }
+
+    pub fn set_backend(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, svo: bool, hashdag: bool) {
+        let svo = svo && !hashdag;
+        if svo == self.svo_enabled && hashdag == self.dag.is_some() { return; }
+        let mut replacement = Self::new_with_backend(device, queue, world, svo, hashdag);
         replacement.hidden = std::mem::take(&mut self.hidden);
+        // Demand and budget survive a backend switch; the tiers are rebuilt from scratch.
+        replacement.residency.budget = self.residency.budget;
+        replacement.residency.last_visible = std::mem::take(&mut self.residency.last_visible);
+        replacement.residency.frame = self.residency.frame;
+        replacement.residency.focus = self.residency.focus;
+        replacement.residency.pixel_angle = self.residency.pixel_angle;
         replacement.generation = self.generation + 1;
         if self.rt_track { replacement.enable_rt_tracking(world, self.rt_coarse); }
         *self = replacement;
@@ -426,17 +557,243 @@ impl GpuWorld {
         self.hidden = next;
     }
 
-    fn refresh_stats(&mut self) {
-        self.stats.bricks_in_use = self.brick_alloc.in_use();
-        self.stats.brick_capacity = self.brick_alloc.capacity;
-        self.stats.gpu_bytes = self.node_buf.size() + self.table_buf.size() + self.brick_buf.size() + self.brick_lod_buf.size();
+    /// Exact-detail budget in bytes; `None` restores the default share of the buffer limit.
+    /// Lowering it demotes regions on the next [`Self::sync`]; their world data is unchanged.
+    pub fn set_detail_budget(&mut self, bytes: Option<u64>) {
+        self.residency.budget = bytes;
     }
 
+    /// Records one frame of GPU feedback: regions whose detail the camera requested.
+    /// Visible far-tier regions are promoted by the next [`Self::sync`] while budget allows.
+    pub fn note_visible(&mut self, regions: &[u32], focus: Vec3) {
+        let r = &mut self.residency;
+        r.frame += 1;
+        r.focus = focus;
+        for &i in regions { r.last_visible.insert(i as usize, r.frame); }
+        let frame = r.frame;
+        r.last_visible.retain(|_, seen| frame - *seen <= VISIBLE_FRAMES);
+        r.demoted_at.retain(|_, at| frame - *at < PROMOTE_COOLDOWN);
+    }
+
+    /// Updates the LOD pyramids of pending regions on all cores before the sequential upload.
+    /// A pyramid depends only on world data and hidden cells, never on the GPU tier, so the
+    /// result equals the sequential one; a region whose cache `update_chunk` drops recomputes.
+    fn precompute_pyramids(&mut self, world: &World, pending: &[(usize, u64)]) {
+        use rayon::prelude::*;
+        let mut jobs = Vec::new();
+        for &(index, mask) in pending {
+            let pointer = match world.chunk(index) {
+                Chunk::Bricked(_) | Chunk::Coarse(_) => true,
+                Chunk::Uniform(m) => *m != AIR && self.hidden.contains_key(&index),
+                Chunk::Procedural => false,
+            };
+            if !pointer { continue; }
+            let lod_mask = self.lod_pending.get(&index).copied().unwrap_or(mask);
+            let cache = self.lod_cache.remove(&index).unwrap_or_default();
+            if lod_mask == 0 && !cache.is_empty() {
+                self.lod_cache.insert(index, cache);
+                continue;
+            }
+            jobs.push((index, lod_mask, cache));
+        }
+        if jobs.is_empty() { return; }
+        let hidden = &self.hidden;
+        let n = world.dims();
+        let done: Vec<_> = jobs.into_par_iter().map(|(index, lod_mask, mut cache)| {
+            let origin = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n * n)) * 32;
+            let fresh = cache.is_empty();
+            let block = region_block(world.chunk(index), origin, world, hidden, index, if fresh { u64::MAX } else { lod_mask });
+            let changed = update_lod(&mut cache, lod_mask, |l| block[pad_index(l)], world.materials());
+            (index, cache, changed)
+        }).collect();
+        for (index, cache, changed) in done {
+            self.lod_cache.insert(index, cache);
+            self.lod_precomputed.insert(index, changed);
+        }
+    }
+
+    /// Camera position for residency and streaming order, voxels.
+    pub fn set_focus(&mut self, focus: Vec3) {
+        self.residency.focus = focus;
+    }
+
+    /// Pixel angle of the view being rendered, radians; drives level-1 page residency.
+    pub fn set_pixel_angle(&mut self, angle: f32) {
+        self.residency.pixel_angle = angle;
+    }
+
+    /// Whether region `index` has its level-1 aggregate page.
+    #[cfg(test)]
+    pub fn has_lod_page(&self, index: usize) -> bool {
+        self.region_page.contains_key(&index)
+    }
+
+    /// Smallest footprint (voxels per pixel) any ray can have in region `index`: rays reach it
+    /// from at least the camera distance of its nearest point (`t + t_base` is never less).
+    fn min_footprint(&self, index: usize) -> f32 {
+        // A region's corner lies at most 16 * sqrt(3) < 27.8 voxels from its middle.
+        (self.focus_distance(index) - 27.8).max(0.0) * self.residency.pixel_angle
+    }
+
+    /// Grants and releases level-1 pages. Without a page the shader uses level 2 for that
+    /// region; both are aggregates of the same exact data, so this changes detail, not content.
+    fn update_lod_pages(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let mut grants: Vec<(f32, usize)> = Vec::new();
+        let mut releases = Vec::new();
+        for &index in self.chunk_slot.keys() {
+            if !self.lod_cache.contains_key(&index) { continue; }
+            let footprint = self.min_footprint(index);
+            let has = self.region_page.contains_key(&index);
+            if !has && footprint < LOD_PAGE_GRANT_FOOTPRINT { grants.push((footprint, index)); }
+            if has && footprint > LOD_PAGE_RELEASE_FOOTPRINT { releases.push(index); }
+        }
+        for index in releases { self.release_page(index); }
+        grants.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, index) in grants.into_iter().take(LOD_PAGE_GRANTS_PER_SYNC) {
+            if !self.grant_page(device, queue, index) { break; }
+        }
+    }
+
+    fn grant_page(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> bool {
+        if self.lod_page_alloc.next == self.lod_page_alloc.capacity && self.lod_page_alloc.free.is_empty() {
+            self.grow_lod_pages(device, queue);
+        }
+        // At the buffer limit the region keeps level 2: coarser, never empty.
+        let Some(page) = self.lod_page_alloc.alloc() else { return false };
+        let slot = self.chunk_slot[&index];
+        let cache = &self.lod_cache[&index];
+        let base = page as usize * LOD_PAGE_WORDS;
+        for (i, cell) in cache[..LOD_PAGE_CELLS].iter().enumerate() {
+            self.lod_pages[base + i * 4..base + i * 4 + 4].copy_from_slice(&pack_lod(*cell));
+        }
+        self.lod_page_writes.push(base..base + LOD_PAGE_WORDS);
+        self.region_page.insert(index, page);
+        self.set_lod_header(slot, page);
+        true
+    }
+
+    fn release_page(&mut self, index: usize) {
+        let Some(page) = self.region_page.remove(&index) else { return };
+        self.lod_page_alloc.release(page);
+        if let Some(&slot) = self.chunk_slot.get(&index) { self.set_lod_header(slot, NO_LOD_PAGE); }
+    }
+
+    fn set_lod_header(&mut self, slot: u32, page: u32) {
+        let i = slot as usize * TABLE_WORDS + LOD_HEADER;
+        if self.tables[i] != page {
+            self.tables[i] = page;
+            self.table_writes.push(i..i + 1);
+        }
+    }
+
+    fn grow_lod_pages(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let stride = LOD_PAGE_WORDS as u64 * 4;
+        let old = self.lod_page_alloc.capacity as u64;
+        let new = ((old * 3 / 2 + 64) * stride).min(self.max_buffer_bytes) / stride;
+        if new <= old { return; }
+        self.flush_uploads(queue);
+        self.lod_page_buf = grow_buffer(device, queue, &self.lod_page_buf, new * stride, "level-1 LOD pages");
+        self.lod_pages.resize(new as usize * LOD_PAGE_WORDS, 0);
+        self.lod_page_alloc.capacity = new as u32;
+        self.generation += 1;
+    }
+
+    /// Whether the GPU holds region `index` as its far tier.
+    #[cfg(test)]
+    pub fn is_far(&self, index: usize) -> bool {
+        self.residency.far.contains(&index)
+    }
+
+    fn budget(&self) -> u64 {
+        let limit = (self.max_buffer_bytes as f64 * DEFAULT_BUDGET_SHARE) as u64;
+        self.residency.budget.map_or(limit, |b| b.min(limit))
+    }
+
+    /// GPU bytes of exact detail; shared DAG nodes count once.
+    fn detail_bytes(&self) -> u64 {
+        match &self.dag {
+            Some(dag) => dag.stats().live_nodes as u64 * 32,
+            None => self.brick_alloc.in_use() as u64 * (BRICK_STRIDE + LOD_STRIDE),
+        }
+    }
+
+    fn recently_visible(&self, index: usize) -> bool {
+        let r = &self.residency;
+        r.last_visible.get(&index).is_some_and(|&seen| r.frame - seen <= VISIBLE_FRAMES)
+    }
+
+    fn focus_distance(&self, index: usize) -> f32 {
+        (self.region_coords(index).as_vec3() * 32.0 + Vec3::splat(16.0)).distance(self.residency.focus)
+    }
+
+    /// Queues visible far-tier regions for exact upload, nearest first, below 7/8 of the budget.
+    /// The gap to the budget and the cooldown keep a region from alternating every frame.
+    fn promote_visible(&mut self, world: &World) {
+        if self.residency.far.is_empty() { return; }
+        self.residency.far.retain(|&i| matches!(world.chunk(i), Chunk::Bricked(_)));
+        if self.detail_bytes() >= self.budget() / 8 * 7 { return; }
+        let mut wanted: Vec<usize> = self.residency.far.iter().copied()
+            .filter(|&i| self.recently_visible(i) && !self.residency.demoted_at.contains_key(&i))
+            .collect();
+        wanted.sort_by(|&a, &b| self.focus_distance(a).total_cmp(&self.focus_distance(b)).then(a.cmp(&b)));
+        for i in wanted.into_iter().take(PROMOTIONS_PER_SYNC) {
+            self.residency.far.remove(&i);
+            *self.pending.entry(i).or_default() |= u64::MAX;
+            self.stats.promotions += 1;
+        }
+    }
+
+    /// Demotes exact regions to the far tier until detail fits the budget: regions the camera
+    /// has not requested go first, then the farthest from the focus.
+    fn enforce_budget(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
+        let budget = self.budget();
+        if self.detail_bytes() <= budget { return; }
+        let mut candidates: Vec<(bool, f32, usize)> = self.chunk_slot.keys().copied()
+            .filter(|&i| !self.residency.far.contains(&i) && matches!(world.chunk(i), Chunk::Bricked(_)))
+            .map(|i| (self.recently_visible(i), -self.focus_distance(i), i))
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (_, _, index) in candidates {
+            if self.detail_bytes() <= budget { break; }
+            self.demote(device, queue, world, index);
+        }
+    }
+
+    fn demote(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, index: usize) {
+        self.residency.far.insert(index);
+        self.residency.demoted_at.insert(index, self.residency.frame);
+        self.stats.demotions += 1;
+        self.update_chunk(device, queue, world, index, u64::MAX);
+    }
+
+    fn refresh_stats(&mut self) {
+        self.stats.detail_bytes = self.detail_bytes();
+        self.stats.detail_budget = self.budget();
+        self.stats.far_regions = self.residency.far.len() as u32;
+        self.stats.lod_pages = self.lod_page_alloc.in_use();
+        self.stats.lod_page_bytes = self.lod_page_alloc.in_use() as u64 * LOD_PAGE_WORDS as u64 * 4;
+        if let Some(dag) = &self.dag {
+            self.stats.dag_nodes = dag.stats().live_nodes as u32;
+            self.stats.dag_slots = dag.stats().allocated_slots as u32;
+        }
+        self.stats.bricks_in_use = self.brick_alloc.in_use();
+        self.stats.brick_capacity = self.brick_alloc.capacity;
+        self.stats.gpu_bytes = self.node_buf.size() + self.table_buf.size() + self.brick_buf.size()
+            + self.brick_lod_buf.size() + self.lod_page_buf.size();
+    }
+
+    /// Submit encoders using the previous revision before calling sync again.
+    /// Queue order protects already-submitted work; on growth wgpu retains the old
+    /// buffers until their submitted commands finish. Roots and node deltas are
+    /// uploaded before the next dispatch, never exposed as independent revisions.
     pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World) {
         self.stats.chunks = 0;
         self.stats.bricks = 0;
         self.stats.writes = 0;
         self.stats.upload_bytes = 0;
+        self.stats.demotions = 0;
+        self.stats.promotions = 0;
+        self.stats.deferred_regions = 0;
         for (index, mask) in world.drain_dirty() {
             *self.pending.entry(index as usize).or_default() |= mask;
             // NOTE: streaming always replaces whole regions; edits mark only touched chunks.
@@ -444,6 +801,7 @@ impl GpuWorld {
                 self.edited_chunks.push((index as usize, mask));
             }
         }
+        self.promote_visible(world);
         // Only dirty chunks and face-adjacent chunks can change the surface sums.
         let dirty: Vec<_> = self.pending.iter().map(|(&i,&m)|(i,m)).collect();
         let n=world.dims();
@@ -465,9 +823,34 @@ impl GpuWorld {
             }
         }
         let mut pending: Vec<_> = self.pending.drain().collect();
+        for (index, mask) in self.deferred_stream.drain() {
+            match pending.iter_mut().find(|(i, _)| *i == index) {
+                Some(entry) => entry.1 |= mask,
+                None => pending.push((index, mask)),
+            }
+        }
+        let mut explicit_streamed = 0;
+        if !self.first_upload {
+            let explicit = |index: usize| matches!(world.chunk(index), Chunk::Bricked(_) | Chunk::Coarse(_));
+            let (mut streamed, rest): (Vec<_>, Vec<_>) = pending.into_iter()
+                .partition(|&(index, mask)| mask == u64::MAX && explicit(index));
+            let limit = ((STREAM_BUDGET_MS / self.stream_cost_ms.max(0.01)) as usize)
+                .clamp(STREAM_MIN_REGIONS, STREAM_MAX_REGIONS);
+            if streamed.len() > limit {
+                streamed.sort_by(|a, b| self.focus_distance(a.0).total_cmp(&self.focus_distance(b.0)).then(a.0.cmp(&b.0)));
+                self.deferred_stream.extend(streamed.split_off(limit));
+            }
+            explicit_streamed = streamed.len();
+            pending = rest;
+            pending.extend(streamed);
+        }
+        let upload_started = std::time::Instant::now();
         pending.sort_unstable_by_key(|&(index, _)| index);
+        self.precompute_pyramids(world, &pending);
         for (index, mask) in pending {
             self.update_chunk(device, queue, world, index, mask);
+            // Inside the loop: a burst of new regions must not reach the hard buffer limit.
+            self.enforce_budget(device, queue, world);
             if self.brick_writes.len() * (BRICK_VOLUME + LOD_STRIDE as usize) >= UPLOAD_BATCH_BYTES {
                 self.flush_uploads(queue);
                 if self.first_upload {
@@ -476,6 +859,16 @@ impl GpuWorld {
                 }
             }
         }
+        self.lod_precomputed.clear();
+        self.stats.deferred_regions = self.deferred_stream.len() as u32;
+        if explicit_streamed > 0 {
+            // Includes edits of the same sync: conservative, it only lowers the next limit.
+            let cost = upload_started.elapsed().as_secs_f32() * 1000.0 / explicit_streamed as f32;
+            self.stream_cost_ms = self.stream_cost_ms * 0.8 + cost * 0.2;
+        }
+        // Also without pending work: a lowered budget must take effect on the next sync.
+        self.enforce_budget(device, queue, world);
+        self.update_lod_pages(device, queue);
         self.flush_uploads(queue);
         self.first_upload = false;
         self.refresh_stats();
@@ -483,11 +876,42 @@ impl GpuWorld {
 
     fn flush_uploads(&mut self, queue: &wgpu::Queue) {
         let uploaded_before = self.stats.upload_bytes;
+        if let Some(dag) = &mut self.dag {
+            let delta = dag.take_delta();
+            self.stats.dag_revision = delta.revision;
+            // Slots are unique and sorted; upload each contiguous run once.
+            let mut start = 0;
+            let mut packed = Vec::new();
+            for (slot, words) in delta.nodes {
+                if !packed.is_empty() && slot != start + packed.len() {
+                    queue.write_buffer(&self.brick_buf, start as u64 * 32, bytemuck::cast_slice(&packed));
+                    self.stats.writes += 1; self.stats.upload_bytes += packed.len() as u64 * 32;
+                    packed.clear();
+                }
+                if packed.is_empty() { start = slot; }
+                packed.push(words);
+            }
+            if !packed.is_empty() {
+                queue.write_buffer(&self.brick_buf, start as u64 * 32, bytemuck::cast_slice(&packed));
+                self.stats.writes += 1; self.stats.upload_bytes += packed.len() as u64 * 32;
+            }
+            for range in merged_ranges(std::mem::take(&mut self.dag_lod_writes)) {
+                let data = bytemuck::cast_slice(&self.dag_lod[range.clone()]);
+                queue.write_buffer(&self.brick_lod_buf, range.start as u64 * 16, data);
+                self.stats.writes += 1; self.stats.upload_bytes += data.len() as u64;
+            }
+        }
         let ranges = if self.svo_enabled { self.svo.take_writes() } else { std::mem::take(&mut self.grid_writes) };
         for range in merged_ranges(ranges) {
             let words = if self.svo_enabled { &self.svo.nodes } else { &self.grid };
             let data = bytemuck::cast_slice(&words[range.clone()]);
             queue.write_buffer(&self.node_buf, range.start as u64 * 4, data);
+            self.stats.writes += 1;
+            self.stats.upload_bytes += data.len() as u64;
+        }
+        for range in merged_ranges(std::mem::take(&mut self.lod_page_writes)) {
+            let data = bytemuck::cast_slice(&self.lod_pages[range.clone()]);
+            queue.write_buffer(&self.lod_page_buf, range.start as u64 * 4, data);
             self.stats.writes += 1;
             self.stats.upload_bytes += data.len() as u64;
         }
@@ -605,6 +1029,8 @@ impl GpuWorld {
         if self.table_alloc.next == self.table_alloc.capacity && self.table_alloc.free.is_empty() { self.grow_tables(device, queue); }
         let slot = self.table_alloc.alloc()?;
         self.chunk_slot.insert(index, slot);
+        // A reused slot may still name the page of its previous region.
+        self.set_lod_header(slot, NO_LOD_PAGE);
         Some(slot)
     }
 
@@ -613,28 +1039,113 @@ impl GpuWorld {
         let lod_mask=self.lod_pending.remove(&index).unwrap_or(mask);
         if mask != 0 { self.changed_regions.push(index); self.stats.chunks += 1; }
         let hidden = self.hidden.get(&index).cloned().unwrap_or_default();
+        let source = world.chunk(index);
+        if !matches!(source, Chunk::Bricked(_)) { self.residency.far.remove(&index); }
+        let far = self.residency.far.contains(&index);
         // A solid uniform region can only hide a cell as explicit chunks.
         let expanded;
-        let chunk = match world.chunk(index) {
+        let proxy;
+        let chunk = match source {
+            // Far tier: the GPU sees the coarse silhouette; the pyramid still reads `source`.
+            Chunk::Bricked(_) if far => {
+                proxy = Chunk::Coarse(source.coarse_proxy());
+                &proxy
+            }
             Chunk::Uniform(m) if !hidden.is_empty() && *m != AIR => {
                 expanded = Chunk::Bricked(Box::new(std::array::from_fn(|_| Brick::Uniform(*m))));
                 &expanded
             }
             chunk => chunk,
         };
-        if self.rt_track && mask != 0 { self.rt_changes.push((index, crate::rt::region_prims(chunk, &hidden))); }
+        if self.rt_track && mask != 0 { self.rt_changes.push((index, crate::rt::region_prims_with(chunk, &hidden, self.rt_coarse))); }
         let coords = self.region_coords(index);
         let previous = self.region_entry(index);
+        // A root is spatial; only immutable material nodes are shared. Hidden flight
+        // destinations are part of the same exact mirror as in Grid/SVO.
+        let dag_root = if let Some(dag) = &mut self.dag {
+            match chunk {
+                Chunk::Uniform(_) | Chunk::Bricked(_) => {
+                    let read_mask = if dag.packed_root(index as u32).is_some() { mask } else { u64::MAX };
+                    let mut masked;
+                    let exact = if hidden.is_empty() || read_mask == 0 { chunk } else {
+                        // The DAG only reads selected chunks. Do not clone every dense
+                        // chunk just to hide a single moving voxel; clean subtrees retain
+                        // their previous (already masked) references.
+                        masked = match chunk {
+                            Chunk::Bricked(bricks) => Chunk::Bricked(Box::new(std::array::from_fn(|b| {
+                                if read_mask & (1u64 << b) != 0 { bricks[b].clone() } else { Brick::Uniform(AIR) }
+                            }))),
+                            Chunk::Uniform(m) => Chunk::Uniform(*m),
+                            _ => unreachable!(),
+                        };
+                        for &(b, v) in &hidden {
+                            if read_mask & (1u64 << b) == 0 { continue; }
+                            let p = IVec3::new((b % 4) as i32, (b / 4 % 4) as i32, (b / 16) as i32) * 8
+                                + IVec3::new((v % 8) as i32, (v / 8 % 8) as i32, (v / 64) as i32);
+                            masked.set(p.x, p.y, p.z, AIR);
+                        }
+                        &masked
+                    };
+                    dag.update_region(index as u32, exact, mask).expect("exact DAG region");
+                    dag.packed_root(index as u32)
+                }
+                _ => { dag.remove_region(index as u32); None }
+            }
+        } else { None };
+        if let Some(dag) = &self.dag {
+            let bytes = (dag.stats().allocated_slots.max(1) as u64 * 32).next_multiple_of(32 * 1024);
+            // NOTE: unreachable while `enforce_budget` keeps live nodes under a share of the
+            // limit: freed slots are reused first, so the high-water mark follows the live count.
+            assert!(bytes <= self.max_buffer_bytes, "HashDAG exceeds GPU node limit");
+            if bytes > self.brick_buf.size() {
+                self.brick_buf = grow_buffer(device, queue, &self.brick_buf, bytes, "HashDAG nodes");
+                self.generation += 1;
+            }
+        }
         let entry = match chunk {
             Chunk::Uniform(m) => { self.release_chunk(index); UNIFORM_FLAG | *m as u32 }
             Chunk::Procedural => { self.release_chunk(index); PROCEDURAL_FLAG }
             Chunk::Coarse(_) if mask == 0 => previous,
             Chunk::Coarse(data) => {
                 self.release_chunk(index);
-                let Some(slot) = self.table_slot(device, queue, index) else { return };
-                let words = std::array::from_fn(|b| UNIFORM_FLAG | data[b] as u32);
-                self.chunk_words[slot as usize] = words;
-                self.build_region(coords, &words, true, slot)
+                match self.table_slot(device, queue, index) {
+                    None => region_fallback(data),
+                    Some(slot) => {
+                        let words = std::array::from_fn(|b| UNIFORM_FLAG | data[b] as u32);
+                        self.chunk_words[slot as usize] = words;
+                        self.build_region(coords, &words, true, slot)
+                    }
+                }
+            }
+            Chunk::Bricked(bricks) if self.dag.is_some() => {
+                let root = dag_root.expect("resident DAG root");
+                if root & UNIFORM_FLAG != 0 {
+                    self.release_chunk(index);
+                    root
+                } else {
+                    let new = !self.chunk_slot.contains_key(&index) || previous & COARSE_FLAG != 0;
+                    if previous & COARSE_FLAG != 0 { self.release_chunk(index); }
+                    let Some(slot) = self.table_slot(device, queue, index) else {
+                        self.residency.far.insert(index);
+                        return self.update_chunk(device, queue, world, index, u64::MAX);
+                    };
+                    let mask = if new { u64::MAX } else { mask };
+                    for b in 0..64 {
+                        if mask & (1u64 << b) == 0 { continue; }
+                        let cells: Vec<_> = hidden.iter().filter(|&&(hb, _)| hb as usize == b).map(|&(_, v)| v).collect();
+                        let summary = match masked_brick_entry(&bricks[b], &cells) {
+                            Ok(word) => {
+                                if word & 255 == 0 { [0; 4] } else { [u32::MAX, u32::MAX, 255 | ((word & 255) << 8) | (1 << 16), 512] }
+                            }
+                            Err(data) => brick_lod(&data),
+                        };
+                        self.dag_lod[slot as usize * 64 + b] = summary;
+                        self.dag_lod_writes.push(slot as usize * 64 + b..slot as usize * 64 + b + 1);
+                    }
+                    let mut words = [UNIFORM_FLAG; 64]; words[0] = root;
+                    self.chunk_words[slot as usize] = words;
+                    self.build_region(coords, &words, false, slot)
+                }
             }
             Chunk::Bricked(bricks) => {
                 // NOTE: a coarse proxy's chunk words are silhouette samples, not bricks.
@@ -642,10 +1153,14 @@ impl GpuWorld {
                 // and show 8³ holes (air samples) or blocks, so the whole region is rebuilt.
                 if previous & COARSE_FLAG != 0 { self.release_chunk(index); }
                 let was_new = !self.chunk_slot.contains_key(&index);
-                let Some(slot) = self.table_slot(device, queue, index) else { return };
+                let Some(slot) = self.table_slot(device, queue, index) else {
+                    self.residency.far.insert(index);
+                    return self.update_chunk(device, queue, world, index, u64::MAX);
+                };
                 let mut words = self.chunk_words[slot as usize];
                 if was_new { words = [UNIFORM_FLAG; BRICKS_PER_CHUNK]; }
                 let mut cells = Vec::new();
+                let mut overflow = false;
                 for (b, brick) in bricks.iter().enumerate() {
                     if !was_new && mask & (1u64 << b) == 0 { continue; }
                     cells.clear();
@@ -655,7 +1170,7 @@ impl GpuWorld {
                         Ok(uniform) => { if old & UNIFORM_FLAG == 0 { self.brick_alloc.release(old); } uniform }
                         Err(data) => {
                             let target = if old & UNIFORM_FLAG == 0 { Some(old) } else { self.alloc_brick(device, queue) };
-                            let Some(t) = target else { panic!("resident detail exceeds GPU chunk budget"); };
+                            let Some(t) = target else { overflow = true; break; };
                             self.brick_writes.push(BrickUpload { slot: t, data: *data, lod: brick_lod(&data) });
                             self.stats.bricks += 1;
                             t
@@ -663,6 +1178,12 @@ impl GpuWorld {
                     };
                 }
                 self.chunk_words[slot as usize] = words;
+                if overflow {
+                    // Hard buffer limit: the stored words own every allocated chunk, so the far
+                    // tier releases them; the world keeps the exact voxels.
+                    self.residency.far.insert(index);
+                    return self.update_chunk(device, queue, world, index, u64::MAX);
+                }
                 let word = self.build_region(coords, &words, false, slot);
                 // Equal uniform chunks collapse the region into a leaf with no dense bricks left.
                 if word & svo::PTR_FLAG == 0 { self.release_chunk(index); }
@@ -671,38 +1192,45 @@ impl GpuWorld {
         };
         if entry & svo::PTR_FLAG != 0 {
             let slot = self.chunk_slot[&index];
+            // Edited regions stay requested farther (shader `request_detail`).
+            let edited = slot as usize * TABLE_WORDS + LOD_HEADER + 1;
+            let flag = world.is_modified(index) as u32;
+            if self.tables[edited] != flag {
+                self.tables[edited] = flag;
+                self.table_writes.push(edited..edited + 1);
+            }
             let n = world.dims();
             let origin = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n*n)) * 32;
-            let sample = |local: IVec3| {
-                let p=origin+local;
-                let mut m=if local.cmpge(IVec3::ZERO).all() && local.cmplt(IVec3::splat(32)).all() {
-                    match chunk {
-                        Chunk::Bricked(b) => match &b[brick_index(local.x,local.y,local.z)] {
-                            Brick::Uniform(m) => *m,
-                            Brick::Dense(d) => d[voxel_index(local.x,local.y,local.z)],
-                        },
-                        Chunk::Coarse(b) => b[brick_index(local.x,local.y,local.z)],
-                        _ => world.get(p),
-                    }
-                } else { world.get(p) };
-                // The same hidden-cell set is used on both sides of region borders.
-                if let Some(r)=world.chunk_index(World::chunk_of(p)) {
-                    if let Some(hidden)=self.hidden.get(&r) {
-                        let l=p-World::chunk_of(p)*32;
-                        if hidden.contains(&(brick_index(l.x,l.y,l.z) as u8,voxel_index(l.x,l.y,l.z) as u16)) { m=AIR; }
-                    }
+            let pyramid = if far { source } else { chunk };
+            // Each voxel is read up to seven times by the face-normal sums; a padded block read
+            // once per update replaces per-sample region lookups and hidden-cell searches.
+            let fresh = !self.lod_cache.contains_key(&index);
+            let precomputed = self.lod_precomputed.remove(&index).filter(|_| !fresh);
+            let changed = match precomputed {
+                Some(changed) => changed,
+                None => {
+                    let block = if lod_mask != 0 || fresh {
+                        region_block(pyramid, origin, world, &self.hidden, index, if fresh { u64::MAX } else { lod_mask })
+                    } else { Vec::new() };
+                    let sample = |local: IVec3| block[pad_index(local)];
+                    update_lod(self.lod_cache.entry(index).or_default(),lod_mask,sample,world.materials())
                 }
-                m
             };
-            let cache=self.lod_cache.entry(index).or_default();
-            let changed=update_lod(cache,lod_mask,sample,world.materials());
+            let cache=&self.lod_cache[&index];
             let base=slot as usize*TABLE_WORDS;
+            let page=self.region_page.get(&index).map(|&p| p as usize*LOD_PAGE_WORDS);
             for i in changed {
                 let words=pack_lod(cache[i]);
-                let start=base+BRICKS_PER_CHUNK+i*4;
-                if self.tables[start..start+4] != words {
-                    self.tables[start..start+4].copy_from_slice(&words);
-                    self.table_writes.push(start..start+4);
+                let (store, writes, start) = if i < LOD_PAGE_CELLS {
+                    // Level 1 without a page is rebuilt from the cache when one is granted.
+                    let Some(page) = page else { continue };
+                    (&mut self.lod_pages, &mut self.lod_page_writes, page+i*4)
+                } else {
+                    (&mut self.tables, &mut self.table_writes, base+LOD_RECORDS+(i-LOD_PAGE_CELLS)*4)
+                };
+                if store[start..start+4] != words {
+                    store[start..start+4].copy_from_slice(&words);
+                    writes.push(start..start+4);
                 }
             }
         }
@@ -739,10 +1267,13 @@ impl GpuWorld {
     }
 
     fn release_chunk(&mut self, index: usize) {
+        self.release_page(index);
         self.lod_cache.remove(&index);
         let Some(slot) = self.chunk_slot.remove(&index) else { return };
-        for &e in &self.chunk_words[slot as usize] {
-            if e & UNIFORM_FLAG == 0 { self.brick_alloc.release(e); }
+        if self.dag.is_none() {
+            for &e in &self.chunk_words[slot as usize] {
+                if e & UNIFORM_FLAG == 0 { self.brick_alloc.release(e); }
+            }
         }
         self.chunk_words[slot as usize] = [UNIFORM_FLAG; BRICKS_PER_CHUNK];
         self.table_alloc.release(slot);
@@ -768,11 +1299,101 @@ impl GpuWorld {
         self.flush_uploads(queue);
         self.table_buf = grow_buffer(device, queue, &self.table_buf, new * TABLE_STRIDE, "region tables");
         self.tables.resize(new as usize * TABLE_WORDS, 0);
+        if self.dag.is_some() {
+            self.brick_lod_buf = grow_buffer(device, queue, &self.brick_lod_buf, new * 64 * 16, "HashDAG chunk summaries");
+            self.dag_lod.resize(new as usize * 64, [0; 4]);
+        }
         self.chunk_words.resize(new as usize, [UNIFORM_FLAG; BRICKS_PER_CHUNK]);
         self.table_alloc.capacity = new as u32;
         self.generation += 1;
     }
 }
+const PAD: usize = CHUNK_SIZE as usize + 2;
+
+/// Index of region-local `l` (each axis in -1..=32) in a [`region_block`].
+#[inline]
+fn pad_index(l: IVec3) -> usize {
+    (l.x + 1) as usize + (l.y + 1) as usize * PAD + (l.z + 1) as usize * PAD * PAD
+}
+
+/// Region-local voxel of a (chunk, voxel) pair of [`HiddenCells`].
+fn hidden_local(b: u8, v: u16) -> IVec3 {
+    let (b, v) = (b as i32, v as i32);
+    IVec3::new(b % 4, b / 4 % 4, b / 16) * 8 + IVec3::new(v % 8, v / 8 % 8, v / 64)
+}
+
+/// Materials of region `index` with a one-voxel face halo (34³), hidden cells as air on both
+/// sides of the border. `interior` supplies the region itself: exact chunks, or the exact source
+/// of a far-tier region. Only what [`update_lod`] reads for the 8³ chunks in `mask` is filled:
+/// those chunks, their face neighbours and the halo faces they touch; the rest stays air.
+fn region_block(interior: &Chunk, origin: IVec3, world: &World, hidden: &HiddenCells, index: usize, mask: u64) -> Vec<MaterialId> {
+    let mut block = vec![AIR; PAD * PAD * PAD];
+    let brick = |b: i32| IVec3::new(b % 4, b / 4 % 4, b / 16);
+    let mut needed = mask;
+    for b in 0..64 {
+        if mask & (1u64 << b) == 0 { continue; }
+        for d in [IVec3::X, IVec3::Y, IVec3::Z, IVec3::NEG_X, IVec3::NEG_Y, IVec3::NEG_Z] {
+            let q = brick(b) + d;
+            if q.cmpge(IVec3::ZERO).all() && q.cmplt(IVec3::splat(4)).all() { needed |= 1u64 << (q.x + q.y * 4 + q.z * 16); }
+        }
+    }
+    for b in 0..64 {
+        if needed & (1u64 << b) == 0 { continue; }
+        let o = brick(b) * 8;
+        for z in o.z..o.z + 8 { for y in o.y..o.y + 8 { for x in o.x..o.x + 8 {
+            let m = match interior {
+                Chunk::Bricked(b) => match &b[brick_index(x, y, z)] {
+                    Brick::Uniform(m) => *m,
+                    Brick::Dense(d) => d[voxel_index(x, y, z)],
+                },
+                Chunk::Coarse(b) => b[brick_index(x, y, z)],
+                Chunk::Uniform(m) => *m,
+                Chunk::Procedural => world.get(origin + IVec3::new(x, y, z)),
+            };
+            block[pad_index(IVec3::new(x, y, z))] = m;
+        } } }
+    }
+    let region = origin / CHUNK_SIZE;
+    for axis in 0..3 {
+        for side in [-1, CHUNK_SIZE] {
+            for v in 0..CHUNK_SIZE { for u in 0..CHUNK_SIZE {
+                let mut l = IVec3::ZERO;
+                l[axis] = side;
+                l[(axis + 1) % 3] = u;
+                l[(axis + 2) % 3] = v;
+                // Only halo cells next to a dirty chunk are read.
+                let inside = l.clamp(IVec3::ZERO, IVec3::splat(CHUNK_SIZE - 1)) / 8;
+                if mask & (1u64 << (inside.x + inside.y * 4 + inside.z * 16)) == 0 { continue; }
+                block[pad_index(l)] = world.get(origin + l);
+            } }
+            let mut offset = IVec3::ZERO;
+            offset[axis] = if side < 0 { -1 } else { 1 };
+            let Some(neighbor) = world.chunk_index(region + offset) else { continue };
+            for &(b, v) in hidden.get(&neighbor).map_or(&[][..], Vec::as_slice) {
+                let l = hidden_local(b, v) + offset * CHUNK_SIZE;
+                if l.cmpge(IVec3::NEG_ONE).all() && l.cmple(IVec3::splat(CHUNK_SIZE)).all() {
+                    block[pad_index(l)] = AIR;
+                }
+            }
+        }
+    }
+    for &(b, v) in hidden.get(&index).map_or(&[][..], Vec::as_slice) {
+        block[pad_index(hidden_local(b, v))] = AIR;
+    }
+    block
+}
+
+/// Last-resort entry without a table slot: one coarse 32³ cell with the dominant material of
+/// a half-filled silhouette. COARSE keeps requesting detail, so the entry is never final.
+fn region_fallback(samples: &[MaterialId; BRICKS_PER_CHUNK]) -> u32 {
+    let mut counts = [0u8; 256];
+    for &m in samples.iter() { counts[m as usize] += 1; }
+    let solid = BRICKS_PER_CHUNK - counts[AIR as usize] as usize;
+    counts[AIR as usize] = 0;
+    let dominant = (0..256).max_by_key(|&m| counts[m]).unwrap_or(0) as u32;
+    UNIFORM_FLAG | COARSE_FLAG | if solid * 2 >= BRICKS_PER_CHUNK { dominant } else { AIR as u32 }
+}
+
 fn create_init(device: &wgpu::Device, label: &str, data: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -802,6 +1423,48 @@ fn grow_buffer(device: &wgpu::Device, queue: &wgpu::Queue, old: &wgpu::Buffer, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn region_block_matches_world_reads_with_hidden_cells_on_both_sides() {
+        let mut world = vi_world::test_util::small_world(64);
+        let center = world.center().as_ivec3();
+        let origin = (center + IVec3::Y * (world.radius() as i32 - 8)) & IVec3::splat(-32);
+        let index = world.chunk_index(origin / 32).unwrap();
+        world.prepare_region(origin.as_vec3() - Vec3::splat(2.0), origin.as_vec3() + Vec3::splat(34.0));
+        let rock = world.materials().require("anorthosite").unwrap();
+        for i in 0..64 { world.set(origin + IVec3::new(i % 32, 3 + i % 5, i / 2 % 32), rock); }
+        // Hidden cells inside the region and just across its +X and -Y faces.
+        let cells = [origin + IVec3::new(5, 4, 6), origin + IVec3::new(32, 7, 9), origin + IVec3::new(3, -1, 30)];
+        let hidden = group_hidden(world.dims() as u32, cells);
+        let hidden_at = |p: IVec3| cells.contains(&p);
+        let chunk = world.chunk(index).clone();
+        for mask in [u64::MAX, 1u64 << 3 | 1u64 << 60, 1u64 << 0] {
+            let block = region_block(&chunk, origin, &world, &hidden, index, mask);
+            for b in 0..64i32 {
+                if mask & (1u64 << b) == 0 { continue; }
+                let o = IVec3::new(b % 4, b / 4 % 4, b / 16) * 8;
+                for z in -1..9 { for y in -1..9 { for x in -1..9 {
+                    let l = o + IVec3::new(x, y, z);
+                    // update_lod reads face neighbours only: skip edges and corners of the shell.
+                    let outside = (IVec3::new(x, y, z).cmplt(IVec3::ZERO) | IVec3::new(x, y, z).cmpgt(IVec3::splat(7))).bitmask().count_ones();
+                    if outside > 1 || l.cmplt(IVec3::NEG_ONE).any() || l.cmpgt(IVec3::splat(32)).any() { continue; }
+                    let p = origin + l;
+                    let expected = if hidden_at(p) { AIR } else { world.get(p) };
+                    assert_eq!(block[pad_index(l)], expected, "mask {mask:#x}, local {l}");
+                } } }
+            }
+        }
+    }
+
+    #[test]
+    fn region_fallback_is_a_coarse_cell_that_keeps_requesting_detail() {
+        let mut half = [AIR; BRICKS_PER_CHUNK];
+        for (i, m) in half.iter_mut().enumerate().take(32) { *m = if i % 3 == 0 { 7 } else { 4 }; }
+        assert_eq!(region_fallback(&half), UNIFORM_FLAG | COARSE_FLAG | 4, "dominant material of a half fill");
+        half[31] = AIR;
+        assert_eq!(region_fallback(&half), UNIFORM_FLAG | COARSE_FLAG | AIR as u32, "under half is a coarse air cell");
+        assert_ne!(region_fallback(&half), PROCEDURAL_FLAG, "never the generator");
+    }
 
     #[test]
     fn hidden_updates_ignore_order_duplicates_and_unchanged_cells() {
@@ -886,6 +1549,9 @@ mod tests {
         // A page clear overlaps its later cell writes; another table is independent.
         let ranges = vec![200..201, 100..612, 613..620, 612..613, 900..910, 110..111];
         assert_eq!(merged_ranges(ranges), vec![100..620, 900..910]);
+        // Nearby edits join into one upload across unchanged mirror words.
+        let near = vec![1000..1004, 1100..1104, 1300..1304];
+        assert_eq!(merged_ranges(near), vec![1000..1304]);
     }
 
     #[test]

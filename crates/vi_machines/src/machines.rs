@@ -419,7 +419,12 @@ impl CellSet {
                     out.extend(members.iter().filter(|&&(v, _)| pred(data[v as usize])).map(|&(_, i)| i));
                 }
                 BrickView::Unknown => {
-                    out.extend(members.iter().filter(|&&(_, i)| pred(world.get(self.cells[i as usize]))).map(|&(_, i)| i));
+                    let mut data = [AIR; 512];
+                    if world.copy_archived_brick(*probe, &mut data) {
+                        out.extend(members.iter().filter(|&&(v, _)| pred(data[v as usize])).map(|&(_, i)| i));
+                    } else {
+                        out.extend(members.iter().filter(|&&(_, i)| pred(world.get(self.cells[i as usize]))).map(|&(_, i)| i));
+                    }
                 }
             }
         }
@@ -2720,6 +2725,30 @@ fn drill_dig(
 mod drill_save_size_tests {
     use super::*;
     use vi_world::test_util::small_world;
+
+    #[test]
+    fn cold_cell_scan_matches_direct_reads_and_observes_later_edits() {
+        let mut world = small_world(64);
+        let granular = world.materials().require("regolith").unwrap();
+        let mut cells: Vec<_> = (0..70).map(|i| IVec3::new(i, 127, 63)).collect();
+        cells.reverse(); // Preserve caller order across regions and chunks.
+        for &p in cells.iter().step_by(3) { world.set(p, granular); }
+        let edits = world.export_edits();
+        world = small_world(64);
+        world.import_edits(edits);
+        let set = CellSet::new(cells);
+        let check = |world: &World| {
+            let expected: Vec<_> = set.cells.iter().enumerate().filter_map(|(i,&p)|
+                (world.get(p) == granular).then_some(i as u32)).collect();
+            let mut actual = vec![];
+            set.matching(world, |m| m == granular, &mut actual);
+            assert_eq!(actual, expected);
+        };
+        check(&world);
+        world.set(set.cells[0], AIR);
+        world.set(set.cells[1], granular);
+        check(&world);
+    }
 
     #[test]
     fn restored_launch_models_rebuild_ownership_at_source_size() {

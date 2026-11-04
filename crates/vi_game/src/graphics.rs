@@ -16,11 +16,25 @@ pub const USER_GRAPHICS_FILE: &str = "graphics.user.ron";
 #[serde(default)]
 pub struct GraphicsSettings {
     pub impostor_lod: vi_render::ImpostorLodSettings,
-    pub normal_strength: f32,
-    pub normal_filter_radius: u32,
-    pub normal_interpolation: bool,
-    /// Manual opt-in, deliberately excluded from quality presets and auto calibration.
+    /// Surface normals of natural ground; one choice instead of separate filter switches.
+    pub normals: NormalQuality,
+    /// Largest voxel LOD cell on screen. Changes how sparse the far world is, never its geometry.
+    pub voxel_detail: VoxelDetail,
+    /// GPU memory for exact voxel detail, MiB; `None` lets the renderer take its default share.
+    /// Not a quality option: presets and auto calibration leave it alone.
+    pub voxel_budget_mib: Option<u32>,
+    /// Diagnostic backend selection (`--svo`); the engine picks the backend, so it is never saved.
+    #[serde(skip)]
     pub svo: bool,
+    /// Diagnostic backend selection; excluded from persisted preferences and presets.
+    #[serde(skip)]
+    pub hashdag: bool,
+    /// Diagnostic: `false` uses the screen-space GI reference instead of HVIC.
+    #[serde(skip, default = "enabled")]
+    pub hvic: bool,
+    /// Diagnostic override of the LOD cell size in pixels (`--voxel-lod-pixels`); never saved.
+    #[serde(skip)]
+    pub voxel_lod_pixels_override: Option<f32>,
     /// Native graphics API. Unlike the other options it is read at start-up only, so
     /// changing it in the menu restarts the game.
     pub backend: GraphicsBackend,
@@ -47,13 +61,20 @@ pub struct GraphicsSettings {
     /// Scale applied to the last frame, for the HUD; recomputed every frame, never saved.
     #[serde(skip)]
     pub scale_in_use: f32,
-    /// One traces every frame; two reuses geometry through Cached Progressive.
-    #[serde(deserialize_with = "read_render_mode")]
+    /// Diagnostic render mode (`--render-mode`): one traces every frame, two reuses geometry
+    /// through Cached Progressive. Not a user option; older files that saved it are ignored.
+    #[serde(skip)]
     pub progressive: u32,
     pub gi: bool,
     /// Sun shadow quality, independent of render resolution.
     pub shadows: ShadowMode,
+    /// Diagnostic ray-cost view (`--ray-cost`, F3); never saved.
+    #[serde(skip)]
     pub ray_cost: bool,
+    /// Offscreen debug view (`--debug-view`): 0 none, 1 normals, 2 cost, 3 tree, 4 residency,
+    /// 5 HVIC; never saved.
+    #[serde(skip)]
+    pub debug_view: u8,
     /// Command-line only, never saved: see `--exact-voxels`.
     #[serde(skip)]
     pub exact_voxels: bool,
@@ -93,10 +114,13 @@ impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
             impostor_lod: Default::default(),
-            normal_strength: 0.5,
-            normal_filter_radius: 1,
-            normal_interpolation: false,
+            normals: NormalQuality::Standard,
+            voxel_detail: VoxelDetail::High,
+            voxel_budget_mib: None,
             svo: false,
+            hashdag: false,
+            hvic: true,
+            voxel_lod_pixels_override: None,
             backend: GraphicsBackend::Auto,
             quality: Quality::Auto,
             auto_adapter: 0,
@@ -112,6 +136,7 @@ impl Default for GraphicsSettings {
             gi: false,
             shadows: ShadowMode::Hard,
             ray_cost: false,
+            debug_view: 0,
             exact_voxels: false,
             ray_tracing: RayTracing::Auto,
             tracer: vi_render::RenderMode::Standard,
@@ -136,7 +161,16 @@ impl GraphicsSettings {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let mut settings: Self = vi_core::assets::load_ron(path)?;
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::from_ron(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// Reads a settings file of any age. Options that no longer exist are ignored or converted into
+    /// their replacement, so resolution, VSync and the other independent preferences survive.
+    pub fn from_ron(text: &str) -> Result<Self> {
+        let mut settings: Self = ron::from_str(text).context("graphics settings")?;
+        let legacy: LegacyFields = ron::from_str(text).context("graphics settings")?;
+        legacy.migrate(&mut settings);
         settings.impostor_lod = settings.impostor_lod.validated();
         if !(MIN_RENDER_SCALE..=1.0).contains(&settings.render_scale) {
             bail!("render scale must be in {MIN_RENDER_SCALE}..1");
@@ -144,8 +178,8 @@ impl GraphicsSettings {
         if settings.render_height != 0 && !(120..=4320).contains(&settings.render_height) {
             bail!("render height must be 0 (window size) or 120..4320 pixels");
         }
-        if ![1, 2].contains(&settings.progressive) {
-            bail!("render mode must be standard or cached");
+        if settings.voxel_budget_mib.is_some_and(|mib| !VOXEL_BUDGET_MIB_RANGE.contains(&mib)) {
+            bail!("voxel memory budget must be {}..{} MiB", VOXEL_BUDGET_MIB_RANGE.start(), VOXEL_BUDGET_MIB_RANGE.end());
         }
         if !settings.fog_density.is_finite() || !(0.0..=1.0).contains(&settings.fog_density)
             || settings.fog_color.iter().any(|c| !c.is_finite() || !(0.0..=1.0).contains(c)) {
@@ -156,6 +190,11 @@ impl GraphicsSettings {
         }
         if !settings.sound_volume.is_finite() || !(0.0..=1.0).contains(&settings.sound_volume) {
             bail!("sound volume must be in 0..1");
+        }
+        // A preset stands for fixed options; re-applying it also converts files saved by an older
+        // preset table. Auto re-resolves from the adapter key, Custom keeps the converted values.
+        if let Quality::Preset(preset) = settings.quality {
+            preset.options().apply(&mut settings);
         }
         Ok(settings)
     }
@@ -198,7 +237,16 @@ impl GraphicsSettings {
             self.progressive = if block==1 {1} else {2};
         }
         if let Some(gi) = args.gi { self.gi = gi; }
+        if let Some(hvic) = args.hvic { self.hvic = hvic; }
+        self.debug_view = match args.debug_view.as_deref() {
+            Some("normals") => 1, Some("cost") => 2, Some("tree") => 3, Some("residency") => 4, Some("hvic") => 5,
+            _ => 0,
+        };
         if let Some(svo) = args.svo { self.svo = svo; }
+        self.hashdag = args.hashdag;
+        if let Some(mib) = args.voxel_budget_mib {
+            self.voxel_budget_mib = Some(mib);
+        }
         if let Some(reflections) = args.reflections { self.reflections = reflections; }
         if let Some(shadows) = args.shadows {
             self.shadows = shadows;
@@ -230,6 +278,9 @@ impl GraphicsSettings {
             self.dust = dust;
         }
         if let Some(density) = args.fog_density { self.fog_density = density; }
+        if let Some(detail) = args.voxel_detail { self.voxel_detail = detail; }
+        if let Some(normals) = args.normals { self.normals = normals; }
+        self.voxel_lod_pixels_override = args.voxel_lod_pixels;
     }
 
     /// Fraction of a window `window_height` pixels tall that is rendered, within the supported range.
@@ -240,6 +291,51 @@ impl GraphicsSettings {
             self.render_height as f32 / window_height.max(1) as f32
         };
         scale.clamp(MIN_RENDER_SCALE, 1.0)
+    }
+
+    /// LOD cell size in pixels that the renderer enforces for every region.
+    pub fn voxel_lod_pixels(&self) -> f32 {
+        self.voxel_lod_pixels_override.unwrap_or_else(|| self.voxel_detail.lod_pixels())
+    }
+
+    /// Exact-detail memory budget in bytes; `None` is the renderer's default share of the buffer limit.
+    pub fn voxel_budget_bytes(&self) -> Option<u64> {
+        self.voxel_budget_mib.map(|mib| u64::from(mib) * 1024 * 1024)
+    }
+
+    pub fn shadow_quality(&self) -> ShadowQuality {
+        ShadowQuality::of(self)
+    }
+
+    pub fn model_quality(&self) -> ModelQuality {
+        ModelQuality::of(self)
+    }
+
+    /// Copies the options that every renderer instance needs, from the window, the handover thread
+    /// and offscreen tools alike. Per-frame state (resolution, tracer, debug views) stays with the caller.
+    pub fn apply_to_renderer(&self, renderer: &mut vi_render::VoxelRenderer) {
+        renderer.progressive = self.progressive;
+        renderer.gi = self.gi;
+        renderer.hvic = self.hvic;
+        renderer.shadows = self.shadows;
+        renderer.svo = self.svo;
+        renderer.hashdag = self.hashdag;
+        renderer.set_voxel_detail_budget(self.voxel_budget_bytes());
+        renderer.voxel_lod_pixels = self.voxel_lod_pixels();
+        renderer.normals.set_settings(vi_render::NormalSettings {
+            strength: self.normals.strength(),
+            filter_radius: self.normals.filter_radius(),
+            interpolation: self.normals.interpolation(),
+        });
+        renderer.object_draw_radius = self.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
+        renderer.dust = self.dust;
+        renderer.model_shadows = self.object_shadows.triangle_map();
+        renderer.voxel_object_shadows = self.object_shadows.voxel_hulls();
+        renderer.object_shadow_map_size = self.object_shadow_resolution;
+        renderer.reflections = self.reflections;
+        renderer.impostor_lod = self.impostor_lod.validated();
+        renderer.fog_density = self.fog_density;
+        renderer.fog_color = self.fog_color;
     }
 
     /// The tracer to draw with. The diagnostic DDA mode and the command-line choice win; otherwise
@@ -359,25 +455,7 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, env: &MenuEnv)
                 let grid = egui::Grid::new(("settings grid", tab.label())).num_columns(2).spacing([20.0, 12.0]);
                 match tab {
                     Tab::Display => display_tab(ui, grid, settings, env),
-                    Tab::Graphics => {
-                        graphics_tab(ui, grid, settings, env);
-                        ui.checkbox(&mut settings.svo, "Разреженное дерево вокселей (SVO)")
-                            .on_hover_text("Экспериментальный обход вокселей. Может ускорить или замедлить рендер в зависимости от сцены.");
-                        ui.separator();
-                        ui.label("Нормали природных поверхностей");
-                        let mut enabled = settings.normal_strength > 0.0;
-                        if ui.checkbox(&mut enabled, "Локальные нормали").changed() {
-                            settings.normal_strength = if enabled { 0.5 } else { 0.0 };
-                        }
-                        ui.add_enabled_ui(enabled, |ui| {
-                            ui.add(egui::Slider::new(&mut settings.normal_strength, 0.0..=1.0).text("Сила"));
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(&mut settings.normal_filter_radius, 1, "3×3×3");
-                                ui.selectable_value(&mut settings.normal_filter_radius, 2, "5×5×5");
-                            });
-                            ui.checkbox(&mut settings.normal_interpolation, "Интерполяция локального поля");
-                        });
-                    },
+                    Tab::Graphics => graphics_tab(ui, grid, settings, env),
                     Tab::Game => game_tab(ui, grid, settings),
                     Tab::Controls => controls_tab(ui, grid, settings),
                     Tab::Sound => sound_tab(ui, grid, settings),
@@ -502,21 +580,85 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
                 }
             })
             .response
-            .on_hover_text("Auto measures this GPU once and settles on the highest preset that keeps the GPU frame within 14 ms (about 60 FPS). Presets also change render resolution and distant model quality, shown below. Editing any quality option switches to Custom.");
+            .on_hover_text("Auto measures this GPU while you play and settles on the highest preset that keeps the GPU frame within 14 ms (about 60 FPS). A preset sets the quality options below, never the resolution; editing any of them switches to Custom.");
         ui.end_row();
 
         render_resolution_row(ui, settings, env);
 
-        ui.label("Качество дальних моделей");
-        egui::ComboBox::from_id_salt("impostor quality")
-            .selected_text(format!("{:?}", settings.impostor_lod.quality))
+        ui.label("Voxel detail");
+        egui::ComboBox::from_id_salt("voxel detail")
+            .selected_text(voxel_detail_name(settings.voxel_detail))
             .show_ui(ui, |ui| {
-                for quality in [vi_render::ImpostorQuality::Low, vi_render::ImpostorQuality::Medium, vi_render::ImpostorQuality::High] {
-                    ui.selectable_value(&mut settings.impostor_lod.quality, quality, format!("{quality:?}"));
+                for detail in VoxelDetail::ALL {
+                    ui.selectable_value(&mut settings.voxel_detail, detail, voxel_detail_name(detail));
                 }
             })
             .response
-            .on_hover_text("Качество упрощённых изображений дальних моделей (импостеров). Пресеты Low/Medium используют соответствующее качество, High/Ultra — High.");
+            .on_hover_text("Largest voxel LOD cell allowed on screen. Lower levels make the distant world sparser; the terrain itself and its physics do not change, and no holes appear. Measured today: Low is not faster than High (up to 1.5x slower), Ultra costs about the same as High.");
+        ui.end_row();
+
+        ui.label("Voxel memory");
+        ui.horizontal(|ui| {
+            let mut auto = settings.voxel_budget_mib.is_none();
+            if ui.checkbox(&mut auto, "Auto").changed() {
+                settings.voxel_budget_mib = if auto { None } else { Some(DEFAULT_MANUAL_BUDGET_MIB) };
+            }
+            if let Some(mib) = settings.voxel_budget_mib.as_mut() {
+                ui.add(egui::DragValue::new(mib).range(VOXEL_BUDGET_MIB_RANGE).speed(16.0).suffix(" MiB"));
+            }
+        })
+        .response
+        .on_hover_text("GPU memory for exact voxels. Over the budget, distant regions keep only their coarse LOD; the world data is not lost. Auto takes a share of the GPU's buffer limit.");
+        ui.end_row();
+
+        ui.label("Global illumination");
+        ui.checkbox(&mut settings.gi, "One diffuse bounce")
+            .on_hover_text("Indirect diffuse light accumulated over time. Quality levels arrive together with the renderer stage that scales it; today it is on or off.");
+        ui.end_row();
+
+        ui.label("Shadows");
+        egui::ComboBox::from_id_salt("shadow quality")
+            .selected_text(settings.shadow_quality().label())
+            .show_ui(ui, |ui| {
+                for quality in ShadowQuality::ALL {
+                    if ui.selectable_label(settings.shadow_quality() == quality, quality.label()).clicked() {
+                        quality.apply(settings);
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Sun shadows of the world and of models. Higher levels sharpen the shadow map of buildings and models; Off turns every shadow off.");
+        ui.end_row();
+
+        ui.label("Reflections");
+        ui.checkbox(&mut settings.reflections, "Enable")
+            .on_hover_text("Shiny glTF models mirror the terrain and buildings around them. Quality levels arrive with the reflection rays; today it is on or off.");
+        ui.end_row();
+
+        ui.label("Model quality");
+        egui::ComboBox::from_id_salt("model quality")
+            .selected_text(settings.model_quality().label())
+            .show_ui(ui, |ui| {
+                for quality in ModelQuality::ALL {
+                    if ui.selectable_label(settings.model_quality() == quality, quality.label()).clicked() {
+                        quality.apply(settings);
+                    }
+                }
+            })
+            .response
+            .on_hover_text("How far buildings and models are drawn and how good their distant imposters look.");
+        ui.end_row();
+
+        ui.label("Surface normals");
+        egui::ComboBox::from_id_salt("normal quality")
+            .selected_text(settings.normals.label())
+            .show_ui(ui, |ui| {
+                for quality in NormalQuality::ALL {
+                    ui.selectable_value(&mut settings.normals, quality, quality.label());
+                }
+            })
+            .response
+            .on_hover_text("Smoothing of natural ground shading. Off keeps flat voxel faces. Standard costs about 1 ms at 1080p; High is very expensive (about 70 ms at 1080p) and no preset uses it.");
         ui.end_row();
 
         ui.label("Hardware Ray Tracing");
@@ -529,70 +671,13 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
                     }
                 })
                 .response
-                .on_hover_text("Auto enables hardware ray tracing when supported. Nearby terrain uses hardware rays; distant terrain uses the shared terrain renderer.");
+                .on_hover_text("Auto uses hardware rays when the GPU supports them. Hardware and software tracing draw the same geometry; only the traversal differs.");
         });
-        ui.end_row();
-
-        ui.label("Render mode");
-        egui::ComboBox::from_id_salt("progressive rendering")
-            .selected_text(progressive_name(settings.progressive))
-            .show_ui(ui, |ui| {
-                for block in [1, 2] {
-                    ui.selectable_value(&mut settings.progressive, block, progressive_name(block));
-                }
-            });
-        ui.end_row();
-
-        ui.label("Global illumination");
-        ui.checkbox(&mut settings.gi, "One diffuse bounce")
-            .on_hover_text("Indirect diffuse light: one ray per four pixels each frame, accumulated over time and smoothed. Runs on the ray tracing path of GPUs that support it (Auto switches to it); other GPUs keep the older screen cache. Off releases its buffers.");
-        ui.end_row();
-
-        ui.label("Voxel shadows");
-        egui::ComboBox::from_id_salt("shadow mode")
-            .selected_text(shadow_name(settings.shadows))
-            .show_ui(ui, |ui| {
-                for mode in [ShadowMode::Hard, ShadowMode::Off] {
-                    ui.selectable_value(&mut settings.shadows, mode, shadow_name(mode));
-                }
-            });
-        ui.end_row();
-
-        ui.label("Object shadows");
-        egui::ComboBox::from_id_salt("object shadows")
-            .selected_text(settings.object_shadows.label())
-            .show_ui(ui, |ui| {
-                for mode in ObjectShadows::ALL {
-                    ui.selectable_value(&mut settings.object_shadows, mode, mode.label());
-                }
-            })
-            .response
-            .on_hover_text("Shadows of buildings and glTF models. Hard Shadows follow the real triangles of the models. Pixelated draws the same shadow map but reads it per voxel cell, so shadows follow the voxel grid. Off casts none. Voxel shadows Off turns every shadow off.");
-        ui.end_row();
-
-        ui.label("Object shadow quality")
-            .on_hover_text("Resolution of the sun depth map of object shadows. Higher is sharper but costs GPU memory and time when objects move. The map covers the object draw radius.");
-        egui::ComboBox::from_id_salt("object shadow resolution")
-            .selected_text(format!("{0}x{0}", settings.object_shadow_resolution))
-            .show_ui(ui, |ui| {
-                for size in OBJECT_SHADOW_RESOLUTIONS {
-                    ui.selectable_value(&mut settings.object_shadow_resolution, size, format!("{size}x{size}"));
-                }
-            });
-        ui.end_row();
-
-        ui.label("Reflections");
-        ui.checkbox(&mut settings.reflections, "Enable")
-            .on_hover_text("Shiny glTF models mirror the terrain and buildings around them. One switch for models and voxels.");
-        ui.end_row();
-
-        ui.label("Object draw radius").on_hover_text("Hides building blocks and glTF models beyond this distance from their bounds.");
-        ui.add(egui::Slider::new(&mut settings.object_draw_radius_m, 16..=256).suffix(" m"));
         ui.end_row();
 
         ui.label("Dust");
         ui.checkbox(&mut settings.dust, "Enable")
-            .on_hover_text("Light rising dust accompanies moving voxel particles. Independent of terrain meshing.");
+            .on_hover_text("Light rising dust accompanies moving voxel particles.");
         ui.end_row();
 
         ui.label("Fog color");
@@ -603,10 +688,6 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
     if env.ray_tracing_support == Some(false) {
         ui.add_space(8.0);
         ui.small("This GPU has no hardware ray tracing; the software tracer is used.");
-    }
-    if settings.progressive != 1 {
-        ui.add_space(8.0);
-        ui.small("Full-resolution geometry reuse. Moving views refresh within four frames; scene edits update immediately.");
     }
 }
 
@@ -642,9 +723,6 @@ fn sound_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSetting
     });
 }
 
-/// Selectable sides of the object shadow depth map, texels.
-pub const OBJECT_SHADOW_RESOLUTIONS: [u32; 4] = [1024, 2048, 4096, 8192];
-
 /// Shadows cast by models and buildings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObjectShadows {
@@ -659,16 +737,6 @@ pub enum ObjectShadows {
 }
 
 impl ObjectShadows {
-    pub const ALL: [ObjectShadows; 3] = [ObjectShadows::Off, ObjectShadows::Hard, ObjectShadows::Pixelated];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Hard => "Hard Shadows",
-            Self::Pixelated => "Pixelated",
-        }
-    }
-
     /// Whether the sun depth map of model triangles is drawn and read.
     pub fn triangle_map(self) -> bool {
         self != Self::Off
@@ -698,6 +766,225 @@ impl RayTracing {
             Self::Auto => "Auto",
             Self::Off => "Off",
             Self::On => "On",
+        }
+    }
+}
+
+/// Accepted range of a manual voxel memory budget, MiB. The renderer still caps it at its share of
+/// the device's buffer limit.
+pub const VOXEL_BUDGET_MIB_RANGE: std::ops::RangeInclusive<u32> = 64..=65536;
+
+/// Largest voxel LOD cell the renderer may show, in screen pixels. Lower is finer and costs more
+/// GPU time and memory; the physical world is the same at every level.
+///
+/// NOTE: the pixel values are starting points for tests, not tuned optima; see `quality::reference`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoxelDetail {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Ultra,
+}
+
+impl VoxelDetail {
+    pub const ALL: [VoxelDetail; 4] = [VoxelDetail::Low, VoxelDetail::Medium, VoxelDetail::High, VoxelDetail::Ultra];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Ultra => "Ultra",
+        }
+    }
+
+    /// Largest LOD cell on screen, pixels.
+    pub fn lod_pixels(self) -> f32 {
+        match self {
+            Self::Low => 4.0,
+            Self::Medium => 2.0,
+            Self::High => 1.0,
+            Self::Ultra => 0.5,
+        }
+    }
+
+    /// The level closest to a cell size saved by the old pixel slider.
+    pub fn from_pixels(pixels: f32) -> Self {
+        match pixels {
+            p if !p.is_finite() || p <= 0.75 => Self::Ultra,
+            p if p <= 1.5 => Self::High,
+            p if p <= 3.0 => Self::Medium,
+            _ => Self::Low,
+        }
+    }
+}
+
+/// Local normals of natural ground. The filter size and interpolation are implementation details
+/// of each level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NormalQuality {
+    /// Flat voxel faces.
+    Off,
+    /// 3×3×3 filter.
+    #[default]
+    Standard,
+    /// 5×5×5 filter with an interpolated field.
+    High,
+}
+
+impl NormalQuality {
+    pub const ALL: [NormalQuality; 3] = [NormalQuality::Off, NormalQuality::Standard, NormalQuality::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Standard => "Standard",
+            Self::High => "High",
+        }
+    }
+
+    pub fn strength(self) -> f32 {
+        if self == Self::Off { 0.0 } else { 0.5 }
+    }
+
+    /// Filter radius for the renderer: 1 = 3 cubed, 2 = 5 cubed.
+    pub fn filter_radius(self) -> u32 {
+        if self == Self::High { 2 } else { 1 }
+    }
+
+    pub fn interpolation(self) -> bool {
+        self == Self::High
+    }
+}
+
+/// Sun shadows of the world and of models as one choice. Derived from the stored shadow options,
+/// so there is nothing extra to save: the level sets the object depth map size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowQuality {
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl ShadowQuality {
+    pub const ALL: [ShadowQuality; 4] = [ShadowQuality::Off, ShadowQuality::Low, ShadowQuality::Medium, ShadowQuality::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
+    pub fn of(settings: &GraphicsSettings) -> Self {
+        if settings.shadows == ShadowMode::Off {
+            return Self::Off;
+        }
+        match settings.object_shadow_resolution {
+            ..=1024 => Self::Low,
+            ..=2048 => Self::Medium,
+            _ => Self::High,
+        }
+    }
+
+    /// Side of the sun depth map of models and buildings, texels.
+    fn object_resolution(self) -> u32 {
+        match self {
+            Self::Off | Self::Low => 1024,
+            Self::Medium => 2048,
+            Self::High => 4096,
+        }
+    }
+
+    pub fn apply(self, settings: &mut GraphicsSettings) {
+        settings.shadows = if self == Self::Off { ShadowMode::Off } else { ShadowMode::Hard };
+        settings.object_shadow_resolution = self.object_resolution();
+    }
+}
+
+/// Distance and detail of separate models and buildings: how far they are drawn and how good their
+/// distant imposters look. Derived from the imposter quality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelQuality {
+    Low,
+    Medium,
+    High,
+}
+
+impl ModelQuality {
+    pub const ALL: [ModelQuality; 3] = [ModelQuality::Low, ModelQuality::Medium, ModelQuality::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
+    pub fn of(settings: &GraphicsSettings) -> Self {
+        match settings.impostor_lod.quality {
+            vi_render::ImpostorQuality::Low => Self::Low,
+            vi_render::ImpostorQuality::Medium => Self::Medium,
+            vi_render::ImpostorQuality::High => Self::High,
+        }
+    }
+
+    /// Draw radius of separate objects, metres.
+    fn draw_radius_m(self) -> u32 {
+        match self {
+            Self::Low => 48,
+            Self::Medium => 96,
+            Self::High => 192,
+        }
+    }
+
+    pub fn apply(self, settings: &mut GraphicsSettings) {
+        settings.impostor_lod.quality = match self {
+            Self::Low => vi_render::ImpostorQuality::Low,
+            Self::Medium => vi_render::ImpostorQuality::Medium,
+            Self::High => vi_render::ImpostorQuality::High,
+        };
+        settings.object_draw_radius_m = self.draw_radius_m();
+    }
+}
+
+/// Keys of earlier settings files that were replaced; see [`GraphicsSettings::from_ron`]. A missing
+/// key leaves the default (NaN marks "absent" for the numbers).
+#[derive(Deserialize)]
+#[serde(default)]
+struct LegacyFields {
+    voxel_lod_pixels: f32,
+    normal_strength: f32,
+    normal_filter_radius: u32,
+    normal_interpolation: bool,
+}
+
+impl Default for LegacyFields {
+    fn default() -> Self {
+        Self { voxel_lod_pixels: f32::NAN, normal_strength: f32::NAN, normal_filter_radius: 1, normal_interpolation: false }
+    }
+}
+
+impl LegacyFields {
+    fn migrate(&self, settings: &mut GraphicsSettings) {
+        if self.voxel_lod_pixels.is_finite() {
+            settings.voxel_detail = VoxelDetail::from_pixels(self.voxel_lod_pixels);
+        }
+        let strength_saved = self.normal_strength.is_finite();
+        if strength_saved || self.normal_filter_radius != 1 || self.normal_interpolation {
+            let strength = if strength_saved { self.normal_strength } else { 0.5 };
+            settings.normals = if strength <= 0.0 {
+                NormalQuality::Off
+            } else if self.normal_filter_radius >= 2 || self.normal_interpolation {
+                NormalQuality::High
+            } else {
+                NormalQuality::Standard
+            };
         }
     }
 }
@@ -766,6 +1053,13 @@ fn legacy_quality() -> Quality {
     Quality::Custom
 }
 
+/// Default size when the voxel memory switches from Auto to a manual value, MiB.
+const DEFAULT_MANUAL_BUDGET_MIB: u32 = 1024;
+
+fn voxel_detail_name(detail: VoxelDetail) -> String {
+    format!("{} ({} px)", detail.label(), detail.lod_pixels())
+}
+
 fn quality_name(settings: &GraphicsSettings) -> String {
     match (settings.quality, settings.auto_preset) {
         (Quality::Auto, Some(preset)) => format!("Auto ({})", preset.label()),
@@ -780,15 +1074,6 @@ pub fn shadow_name(mode: ShadowMode) -> &'static str {
         ShadowMode::Hard => "Hard Shadows",
         ShadowMode::Off => "Off",
     }
-}
-
-fn progressive_name(block: u32) -> &'static str {
-    if block==1 { "Standard" } else { "Cached Progressive" }
-}
-
-fn read_render_mode<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32,D::Error> {
-    let old=u32::deserialize(deserializer)?;
-    match old { 1=>Ok(1), 0|2|4=>Ok(2), _=>Err(serde::de::Error::custom("unknown render mode")) }
 }
 
 #[cfg(test)]
@@ -847,13 +1132,13 @@ mod tests {
     }
 
     #[test]
-    fn svo_requires_explicit_opt_in_and_presets_preserve_the_choice() {
+    fn svo_is_a_diagnostic_choice_that_is_never_saved_and_presets_preserve_it() {
         assert!(!GraphicsSettings::default().svo);
-        assert!(!ron::from_str::<GraphicsSettings>("(vsync: false)").unwrap().svo);
+        assert!(!GraphicsSettings::from_ron("(vsync: false, svo: true)").unwrap().svo, "files cannot opt in");
         for enabled in [false, true] {
             let mut settings = GraphicsSettings { svo: enabled, ..Default::default() };
             let saved = ron::to_string(&settings).unwrap();
-            assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().svo, enabled);
+            assert!(!saved.contains("svo"));
             for preset in Preset::ALL {
                 settings.choose_preset(preset);
                 assert_eq!(settings.svo, enabled);
@@ -892,14 +1177,13 @@ mod tests {
     }
 
     #[test]
-    fn cached_progressive_is_the_default_and_explicit_standard_is_preserved() {
+    fn render_mode_is_diagnostic_and_old_files_cannot_select_it() {
         assert_eq!(GraphicsSettings::default().progressive, 2);
-        let missing: GraphicsSettings = ron::from_str("(vsync: false)").unwrap();
-        assert_eq!(missing.progressive, 2);
-        let explicit: GraphicsSettings = ron::from_str("(progressive: 1)").unwrap();
-        assert_eq!(explicit.progressive, 1);
+        for text in ["(vsync: false)", "(progressive: 1)", "(progressive: 4)", "(progressive: 0)"] {
+            assert_eq!(GraphicsSettings::from_ron(text).unwrap().progressive, 2, "{text}");
+        }
         let saved = ron::to_string(&GraphicsSettings::default()).unwrap();
-        assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().progressive, 2);
+        assert!(!saved.contains("progressive") && !saved.contains("ray_cost"));
     }
 
     #[test]
@@ -1006,12 +1290,12 @@ mod tests {
         settings.choose_preset(Preset::High);
         let before = QualityOptions::of(&settings);
         let quality = settings.quality;
-        settings.normal_strength = 0.0;
+        settings.normals = NormalQuality::Off;
         settings.note_manual_edit(before, quality);
         assert_eq!(settings.quality, Quality::Custom);
         let saved = ron::to_string(&settings).unwrap();
         let loaded: GraphicsSettings = ron::from_str(&saved).unwrap();
-        assert_eq!(loaded.normal_strength, 0.0);
+        assert_eq!(loaded.normals, NormalQuality::Off);
         assert_eq!(loaded.quality, Quality::Custom);
     }
 
@@ -1032,9 +1316,78 @@ mod tests {
         auto.note_manual_edit(before, quality);
         assert_eq!(auto.quality, Quality::Preset(Preset::Low));
         auto.choose_auto_quality();
-        auto.render_height = 720;
+        auto.reflections = !auto.reflections;
         auto.note_manual_edit(QualityOptions::of(&GraphicsSettings::default()), Quality::Auto);
         assert_eq!(auto.quality, Quality::Custom);
+    }
+
+    #[test]
+    fn old_files_are_converted_without_resetting_independent_preferences() {
+        let old = GraphicsSettings::from_ron(
+            "(vsync: false, render_height: 720, fps_limit: 144, quality: Custom, svo: true, progressive: 1, ray_cost: true, \
+              voxel_lod_pixels: 3.0, normal_strength: 0.5, normal_filter_radius: 2, normal_interpolation: true)",
+        ).unwrap();
+        assert_eq!((old.vsync, old.render_height, old.fps_limit), (false, 720, 144));
+        assert_eq!((old.voxel_detail, old.normals), (VoxelDetail::Medium, NormalQuality::High));
+        assert_eq!((old.svo, old.progressive, old.ray_cost), (false, 2, false));
+        let saved = old.clone();
+        let text = ron::to_string(&saved).unwrap();
+        for gone in ["voxel_lod_pixels", "normal_strength", "normal_filter_radius", "normal_interpolation"] {
+            assert!(!text.contains(gone), "{gone}");
+        }
+        assert_eq!(GraphicsSettings::from_ron(&text).unwrap(), saved);
+        // Disabled normals and the old default cell size map to their levels.
+        let flat = GraphicsSettings::from_ron("(voxel_lod_pixels: 1.0, normal_strength: 0.0)").unwrap();
+        assert_eq!((flat.voxel_detail, flat.normals), (VoxelDetail::High, NormalQuality::Off));
+        let plain = GraphicsSettings::from_ron("(normal_strength: 0.5, normal_filter_radius: 1)").unwrap();
+        assert_eq!(plain.normals, NormalQuality::Standard);
+    }
+
+    #[test]
+    fn a_saved_preset_is_reapplied_so_old_preset_tables_do_not_linger() {
+        let high = GraphicsSettings::from_ron("(quality: Preset(High), voxel_lod_pixels: 8.0, normal_strength: 0.0)").unwrap();
+        assert_eq!(QualityOptions::of(&high), Preset::High.options());
+    }
+
+    #[test]
+    fn voxel_detail_levels_map_to_lod_cell_sizes_and_budget_is_saved() {
+        let pixels: Vec<f32> = VoxelDetail::ALL.iter().map(|d| d.lod_pixels()).collect();
+        assert_eq!(pixels, [4.0, 2.0, 1.0, 0.5]);
+        for detail in VoxelDetail::ALL {
+            assert_eq!(VoxelDetail::from_pixels(detail.lod_pixels()), detail);
+        }
+        let mut settings = GraphicsSettings::default();
+        assert_eq!((settings.voxel_lod_pixels(), settings.voxel_budget_bytes()), (1.0, None));
+        settings.voxel_lod_pixels_override = Some(6.0);
+        assert_eq!(settings.voxel_lod_pixels(), 6.0);
+        let settings = GraphicsSettings { voxel_budget_mib: Some(512), voxel_detail: VoxelDetail::Ultra, ..Default::default() };
+        let loaded = GraphicsSettings::from_ron(&ron::to_string(&settings).unwrap()).unwrap();
+        assert_eq!((loaded.voxel_budget_mib, loaded.voxel_detail), (Some(512), VoxelDetail::Ultra));
+        assert_eq!(loaded.voxel_budget_bytes(), Some(512 * 1024 * 1024));
+        assert!(GraphicsSettings::from_ron("(voxel_budget_mib: Some(1))").is_err());
+        // Detail and memory are not quality options: presets leave the manual budget alone.
+        let mut kept = settings;
+        kept.choose_preset(Preset::Low);
+        assert_eq!(kept.voxel_budget_mib, Some(512));
+    }
+
+    #[test]
+    fn shadow_and_model_quality_are_views_of_the_stored_options() {
+        let mut settings = GraphicsSettings::default();
+        for quality in ShadowQuality::ALL {
+            quality.apply(&mut settings);
+            assert_eq!(settings.shadow_quality(), quality);
+        }
+        ShadowQuality::Off.apply(&mut settings);
+        assert_eq!(settings.shadows, ShadowMode::Off);
+        ShadowQuality::Medium.apply(&mut settings);
+        assert_eq!((settings.shadows, settings.object_shadow_resolution), (ShadowMode::Hard, 2048));
+        for quality in ModelQuality::ALL {
+            quality.apply(&mut settings);
+            assert_eq!(settings.model_quality(), quality);
+        }
+        // An old file with an uncommon depth map still shows a level instead of failing.
+        assert_eq!(GraphicsSettings::from_ron("(object_shadow_resolution: 8192)").unwrap().shadow_quality(), ShadowQuality::High);
     }
 
     #[test]
@@ -1053,4 +1406,8 @@ mod tests {
             egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), &MenuEnv { calibration_status: None, window: (1920, 1080), monitors: &["one".to_owned()], can_disable_vsync: true, ray_tracing_support: Some(true), backend: "Vulkan", current_monitor: Some("one") }); }).drop_without_applying_deltas();
         }
     }
+}
+
+fn enabled() -> bool {
+    true
 }
