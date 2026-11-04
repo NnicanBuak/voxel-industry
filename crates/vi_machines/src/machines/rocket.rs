@@ -1,15 +1,9 @@
 //! Cargo rocket on its launch pad: the only buyer of what the moon gives up.
 //!
-//! Loose matter reaches the rocket over the marked circle of the deck: machines
-//! dump onto the intake at the circle's edge, matter lying on the circle is pulled up into
-//! the rocket's belly, and grains blown by the vacuum or poured from the bucket are caught
-//! while they fly past a mouth. Once the quota is aboard the engines light and the rocket
-//! leaves for [`FLIGHT_S`] seconds. The cargo leaves the moon at lift-off; its price is paid
-//! on touchdown, together with a larger quota.
+//! Cargo is transferred only by the rocket inventory UI. World voxels and flying grains
+//! are never collected by the rocket. Cargo leaves the moon at lift-off and is paid
+//! on touchdown; the next quota opens after the return.
 //!
-//! The rocket and the deck are polygon models (`rocket.glb`, `launch_pad.glb`) drawn by the
-//! game; this module keeps their solid stand-in, the loading geometry and the exhaust.
-
 use std::collections::{BTreeMap, HashSet};
 use std::f32::consts::PI;
 
@@ -20,7 +14,7 @@ use vi_moon::{Cargo, MassProfile};
 use vi_world::World;
 
 // The rocket and its pad keep their own 0.5 m lattice, independent of the rail cell size.
-use super::{obb_cells, CellSet, Obb, Palette, Visual, Xform, PAD_PLATFORM_M, PLATFORM_HEIGHT_M, TICK_HZ};
+use super::{obb_cells, Obb, Palette, Visual, Xform, PAD_PLATFORM_M, PLATFORM_HEIGHT_M, TICK_HZ};
 use crate::progression::Reward;
 
 /// Scale of the rocket and deck models relative to their glTF sources. Both share it: the
@@ -44,16 +38,6 @@ pub const PLANET_PROJECTOR_LOCAL: Vec3 = Vec3::new(3.33, 0.0, 3.33);
 /// Lift-off to touchdown, seconds.
 pub const FLIGHT_S: f32 = 30.0;
 
-/// Radius of the circular material-collection zone, metres: the circle marked on the deck
-/// model (3.78 m in the source).
-const EXTRACTION_RADIUS_M: f32 = 3.78 * LAUNCH_MODEL_SCALE;
-/// Height above the deck searched for loose matter, metres. The search reaches down to the
-/// crater floor as well: the deck carries no voxels, so matter on the circle falls there.
-const EXTRACTION_HEIGHT_M: f32 = 5.5;
-/// Loose voxels moved into the rocket's receivers per machine tick.
-const EXTRACTION_PER_TICK: usize = 16;
-/// Speed of the visible stream into a rocket receiver, metres per second.
-const EXTRACTION_SPEED_M_S: f32 = 2.5;
 /// Crater floor depth below the deck, metres: the deck model and the foundation's legs stand
 /// on it. The floor is a sphere about the moon's centre, so it is level for gravity
 /// everywhere instead of a plane that would climb the curvature away from the pad.
@@ -65,23 +49,6 @@ const CRATER_FLOOR_RADIUS_M: f32 = 16.7 * LAUNCH_MODEL_SCALE;
 const CRATER_WALL_SLOPE: f32 = 0.4;
 /// Relief above the deck level that the wall still cuts through at its outer edge, metres.
 const CRATER_RELIEF_M: f32 = 2.0;
-
-/// Where the four feeds meet the circle, metres from the axis: a belt pointing at the rocket
-/// ends here, its front edge at the circle's rim. Feeds face the rocket's four sides.
-const FEED_R_M: f32 = 3.7 * LAUNCH_MODEL_SCALE;
-/// Intake at each feed, metres: half width, top, and how far it reaches out from the rim. It
-/// covers the last block of a belt that points at the rocket.
-const INTAKE_HALF_W: f32 = 0.45;
-const INTAKE_TOP_M: f32 = 1.1;
-const INTAKE_REACH_M: f32 = 0.6;
-/// Height of a feed's mouth over the deck, metres.
-const MOUTH_Y_M: f32 = 0.6;
-/// Grains in flight within this distance of a mouth are pulled in, metres.
-const CATCH_RADIUS_M: f32 = 0.7;
-/// The four receivers cargo flies into sit under the rocket's body (3.3 m up), this far
-/// from its axis along each side, metres.
-const RECEIVER_Y_M: f32 = 3.3 * LAUNCH_MODEL_SCALE;
-const RECEIVER_R_M: f32 = 0.75 * LAUNCH_MODEL_SCALE;
 
 /// First quota, kg, and its growth per flight.
 const FIRST_QUOTA_KG: f64 = 5000.0;
@@ -168,23 +135,6 @@ pub(super) struct Rocket {
     compartments: [BTreeMap<MaterialId, u32>; 4],
     compartment_mass_kg: [f64; 4],
     next_compartment: usize,
-}
-
-/// Fixed cells of a rocket.
-pub(super) struct RocketLayout {
-    /// Cells in front of the bays, taken while loading.
-    intake: CellSet,
-    /// Bay mouths, world voxels: grains flying near one are pulled in.
-    mouths: Vec<Vec3>,
-    /// Hull cells; air while the rocket is away.
-    hull: Vec<IVec3>,
-    extractor: ExtractorLayout,
-}
-
-/// Pickup area and the four receiver mouths built into the rocket.
-struct ExtractorLayout {
-    pickup: CellSet,
-    receivers: [Vec3; 4],
 }
 
 impl Rocket {
@@ -360,63 +310,22 @@ impl Rocket {
         }
     }
 
-    /// One machine tick. `owns` tells hull cells the rocket owns from seam cells of neighbours.
+    /// One machine tick; cargo changes only through the inventory interface.
     /// Returns credits paid on touchdown.
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
-        layout: &RocketLayout,
         world: &mut World,
         tick: u64,
-        voxel_m: f32,
         origin: Vec3,
         requirements: &BTreeMap<MaterialId, u32>,
         compressed: &[MaterialId; 256],
         offers: &[Reward],
         selected_offers: &[usize],
-        owns: impl Fn(IVec3) -> bool,
-        scratch: &mut Vec<u32>,
     ) -> f64 {
         let t = self.elapsed_s(tick, 0.0);
-        if self.phase == RocketPhase::Loading {
-            self.extract(layout, world, voxel_m, scratch, requirements, compressed);
-        }
-        let materials = world.materials().clone();
-        let voxel_m3 = (voxel_m as f64).powi(3);
         match self.phase {
             RocketPhase::Loading => {
-                layout.intake.matching(world, |m| materials.is_granular(m), scratch);
-                for &i in scratch.iter() {
-                    let c = layout.intake.cells[i as usize];
-                    let m = world.get(c);
-                    if materials.is_granular(m) && self.remaining(m, requirements, compressed) > 0 {
-                        world.set(c, AIR);
-                        let compartment = nearest_receiver(&layout.extractor.receivers, c.as_vec3());
-                        self.load(&materials, voxel_m3, m, compartment);
-                    }
-                }
-                // Flying grains are cargo already, outside the voxel ledger.
-                for (compartment, &mouth) in layout.mouths.iter().enumerate() {
-                    let receiver = layout.extractor.receivers[compartment];
-                    let mut accepted = BTreeMap::<MaterialId, u32>::new();
-                    let mut needed: u64 = requirements.iter().map(|(m, n)| n.saturating_sub(self.loaded_equivalent(*m, compressed)) as u64).sum();
-                    let caught = world.catch_grains_matching(usize::MAX, |position, material| {
-                        if needed == 0 { return false; }
-                        if position.distance_squared(mouth) > (CATCH_RADIUS_M / voxel_m).powi(2) { return false; }
-                        let taken = accepted.entry(material).or_default();
-                        if *taken >= self.remaining(material, requirements, compressed) { return false; }
-                        *taken += 1;
-                        if requirements.contains_key(&material) { needed -= 1; }
-                        true
-                    });
-                    for (position, m) in caught
-                    {
-                        let start = position.floor().as_ivec3();
-                        let duration = receiver_flight_ticks(position, receiver, voxel_m);
-                        world.fly_rocket_intake(start.as_vec3(), receiver - Vec3::splat(0.5), m, duration);
-                        self.load(&materials, voxel_m3, m, compartment);
-                    }
-                }
                 let quota_met = requirements.iter().all(|(material, required)| self.loaded_equivalent(*material, compressed) >= *required);
                 let choices_needed = offers.len().min(1);
                 let choices_done = selected_offers.len() >= choices_needed;
@@ -426,13 +335,6 @@ impl Rocket {
             }
             RocketPhase::Closing if t >= CLOSING_S => self.enter(RocketPhase::Countdown, tick),
             RocketPhase::Countdown if t >= COUNTDOWN_S => {
-                // Lift-off: the hull leaves the grid; the cells stay reserved so nothing is
-                // built where the rocket lands.
-                for &c in &layout.hull {
-                    if owns(c) {
-                        world.set(c, AIR);
-                    }
-                }
                 if self.mass_kg > 0.0 {
                     world.body_mut().ship(Cargo { position: origin, mass_kg: self.mass_kg }, Vec3::ZERO);
                 }
@@ -441,18 +343,6 @@ impl Rocket {
                 self.enter(RocketPhase::Flight, tick);
             }
             RocketPhase::Flight if t >= FLIGHT_S => {
-                // Touchdown: matter that slid onto the pad meanwhile goes aboard.
-                for &c in &layout.hull {
-                    if !owns(c) {
-                        continue;
-                    }
-                    let m = world.get(c);
-                    if materials.is_granular(m) {
-                        let compartment = nearest_receiver(&layout.extractor.receivers, c.as_vec3());
-                        self.load(&materials, voxel_m3, m, compartment);
-                        world.set(c, AIR);
-                    }
-                }
                 let paid = std::mem::take(&mut self.payment);
                 self.last_payment = paid;
                 self.flights += 1;
@@ -466,54 +356,6 @@ impl Rocket {
         0.0
     }
 
-    /// Pulls loose voxels from the marked deck circle into one of the rocket's open receivers.
-    fn extract(
-        &mut self,
-        layout: &RocketLayout,
-        world: &mut World,
-        voxel_m: f32,
-        scratch: &mut Vec<u32>,
-        requirements: &BTreeMap<MaterialId, u32>,
-        compressed: &[MaterialId; 256],
-    ) {
-        let materials = world.materials().clone();
-        let voxel_m3 = (voxel_m as f64).powi(3);
-        layout.extractor.pickup.matching(world, |m| materials.is_granular(m), scratch);
-        let mut moved = 0;
-        for &index in scratch.iter() {
-            if moved >= EXTRACTION_PER_TICK {
-                break;
-            }
-            let source = layout.extractor.pickup.cells[index as usize];
-            let material = world.get(source);
-            if self.remaining(material, requirements, compressed) == 0 || !world.set(source, AIR) {
-                continue;
-            }
-            let compartment = nearest_receiver(&layout.extractor.receivers, source.as_vec3());
-            let destination = layout.extractor.receivers[compartment];
-            let start = source.as_vec3() + Vec3::splat(0.5);
-            let duration = receiver_flight_ticks(start, destination, voxel_m);
-            world.fly_rocket_intake(source.as_vec3(), destination - Vec3::splat(0.5), material, duration);
-            self.load(&materials, voxel_m3, material, compartment);
-            moved += 1;
-        }
-    }
-}
-
-impl RocketLayout {
-    pub(super) fn receiver_near(&self, from: Vec3) -> Vec3 {
-        self.extractor.receivers[nearest_receiver(&self.extractor.receivers, from)]
-    }
-}
-
-fn nearest_receiver(receivers: &[Vec3; 4], source: Vec3) -> usize {
-    (0..4).min_by(|&a, &b| receivers[a].distance_squared(source).total_cmp(&receivers[b].distance_squared(source))).unwrap()
-}
-
-fn receiver_flight_ticks(from: Vec3, to: Vec3, voxel_m: f32) -> u16 {
-    ((to - from).length() * voxel_m / EXTRACTION_SPEED_M_S * TICK_HZ)
-        .ceil()
-        .clamp(4.0, 40.0) as u16
 }
 
 /// Box collider fitted to a model, in the model's own metres: centre, half extents and a
@@ -589,57 +431,13 @@ pub(super) fn hull_cells(x: Xform) -> Vec<IVec3> {
 }
 
 /// Frame of the feed facing local direction `k` × 90° about up.
-fn face(x: Xform, k: usize) -> Xform {
-    Xform { rotation: x.rotation * Quat::from_rotation_y(k as f32 * PI * 0.5), ..x }
+/// End point for explicit cargo effects, without a spatial collection zone.
+pub(super) fn receiver_near(x: Xform, from: Vec3) -> Vec3 {
+    [Vec3::Z, Vec3::X, Vec3::NEG_Z, Vec3::NEG_X].map(|side|
+        x.to_world(side * (0.75 * LAUNCH_MODEL_SCALE) + Vec3::Y * (3.3 * LAUNCH_MODEL_SCALE)))
+        .into_iter().min_by(|a, b| a.distance_squared(from).total_cmp(&b.distance_squared(from))).unwrap()
 }
 
-/// Input connection poses at the circle's rim, inside each side's intake.
-pub(super) fn input_poses(x: Xform) -> [(Vec3, Quat); 4] {
-    std::array::from_fn(|k| {
-        let f = face(x, k);
-        (f.to_world(Vec3::new(0.0, 0.0, FEED_R_M + 0.25)), f.rotation * Quat::from_rotation_y(PI))
-    })
-}
-
-pub(super) fn layout(x: Xform, hull: &HashSet<IVec3>) -> RocketLayout {
-    let mut intake = Vec::new();
-    let mut mouths = Vec::new();
-    for k in 0..4 {
-        let f = face(x, k);
-        intake.extend(f.cells(
-            Vec3::new(-INTAKE_HALF_W, -DECK_HEIGHT_M, FEED_R_M - 0.3),
-            Vec3::new(INTAKE_HALF_W, INTAKE_TOP_M, FEED_R_M + INTAKE_REACH_M),
-            &HashSet::new(),
-            |l| l.y,
-        ));
-        mouths.push(f.to_world(Vec3::new(0.0, MOUTH_Y_M, FEED_R_M + 0.25)));
-    }
-    let pickup = x
-        .cells(
-            Vec3::new(-EXTRACTION_RADIUS_M, -DECK_HEIGHT_M, -EXTRACTION_RADIUS_M),
-            Vec3::new(EXTRACTION_RADIUS_M, EXTRACTION_HEIGHT_M, EXTRACTION_RADIUS_M),
-            &HashSet::new(),
-            |l| l.y,
-        )
-        .into_iter()
-        .filter(|&c| {
-            let l = x.to_local(c.as_vec3() + Vec3::splat(0.5));
-            l.x * l.x + l.z * l.z <= EXTRACTION_RADIUS_M * EXTRACTION_RADIUS_M && l.y >= -DECK_HEIGHT_M
-        })
-        .collect();
-    let receivers = std::array::from_fn(|k| face(x, k).to_world(Vec3::new(0.0, RECEIVER_Y_M, RECEIVER_R_M)));
-    let mut hull: Vec<IVec3> = hull.iter().copied().collect();
-    hull.sort_by_key(|c| (c.y, c.z, c.x));
-    RocketLayout {
-        intake: CellSet::new(intake),
-        mouths,
-        hull,
-        extractor: ExtractorLayout { pickup: CellSet::new(pickup), receivers },
-    }
-}
-
-/// Bottom-centre origin (world voxels) of the launch deck foundation, with its top plane at
-/// the rocket's foot. Its legs reach down to the crater floor.
 pub(super) fn pad_foundations(x: Xform) -> Vec<Vec3> {
     vec![x.to_world(Vec3::new(0.0, -PLATFORM_HEIGHT_M, 0.0))]
 }

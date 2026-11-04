@@ -43,8 +43,6 @@ const SHOVEL_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.2, spread: 0.0, reach_m: 2.
 const VACUUM_REACH_M: [f32; 4] = [3.0, 4.0, 5.0, 6.0];
 const VACUUM_RADIUS_M: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
 const SHOVEL_RADIUS_M: [f32; 4] = [0.2, 0.3, 0.4, 1.5];
-/// Pouring into an open rocket empties a full backpack in about this long, seconds.
-const ROCKET_UNLOAD_S: f32 = 3.0;
 /// Fixed reach of the hammer and the hand drill, metres, close to the vacuum's base reach.
 const HAMMER_REACH_M: f32 = 3.0;
 /// Depth below the surface the suction zone reaches, metres.
@@ -1006,7 +1004,7 @@ impl Toolbelt {
                 self.blowing = !input.primary && secondary;
                 if input.primary {
                     self.collect(world, beam, false);
-                } else if secondary && !self.unload_into_rocket(world, machines, hit.as_ref(), beam, false) {
+                } else if secondary {
                     self.blow(world, beam, false, input.secondary_pressed);
                 } else {
                     self.vacuum_carry = 0.0;
@@ -1018,9 +1016,7 @@ impl Toolbelt {
                 let secondary = input.secondary || input.secondary_pressed;
                 self.blowing = !input.primary && secondary && self.swing.is_none();
                 if self.blowing {
-                    if !self.unload_into_rocket(world, machines, hit.as_ref(), beam, true) {
-                        self.blow(world, beam, true, input.secondary_pressed);
-                    }
+                    self.blow(world, beam, true, input.secondary_pressed);
                     return;
                 }
                 // A click commits the whole scoop, including grains still flying to the blade.
@@ -1324,43 +1320,6 @@ impl Toolbelt {
         }
         // Don't bank suction while nothing is in the beam.
         self.vacuum_carry = (self.vacuum_carry - taken as f32).min(1.0);
-    }
-
-    /// Aimed at an open rocket, unload the full capacity in about three seconds,
-    /// independent of the normal ejection rate. Only accepted material leaves the tool.
-    fn unload_into_rocket(&mut self, world: &mut World, machines: &mut MachineSystem, hit: Option<&RayHit>, beam: Beam, from_shovel: bool) -> bool {
-        let Some(hit) = hit.filter(|hit| hit.distance <= beam.reach) else { return false };
-        if !machines.is_rocket_cell(hit.cell) {
-            return false;
-        }
-        let material = if from_shovel { self.shovel_load.keys().next().copied() } else { self.selected_material() };
-        let Some(material) = material else { return false };
-        let source = if from_shovel { &self.shovel_load } else { &self.backpack };
-        let available = source.get(&material).copied().unwrap_or(0);
-        let total = if from_shovel { self.shovel_total() } else { self.backpack_total() };
-        let capacity = if from_shovel { self.shovel_capacity() } else { self.backpack_capacity() };
-        let per_tick = ((capacity.max(total) as f32 / (ROCKET_UNLOAD_S * SIM_HZ)).ceil() as u32).max(1);
-        let accepted = machines.load_rocket_at(world.materials(), hit.cell, material, per_tick.min(available));
-        if accepted == 0 {
-            if from_shovel {
-                self.message = Some("Rocket cannot accept this resource now".into());
-                return true;
-            }
-            return false;
-        }
-        let source = if from_shovel { &mut self.shovel_load } else { &mut self.backpack };
-        if let Some(count) = source.get_mut(&material) {
-            *count -= accepted;
-            if *count == 0 {
-                source.remove(&material);
-            }
-        }
-        let (origin, _) = self.muzzle;
-        if let Some(receiver) = machines.rocket_receiver_at(hit.cell, origin) {
-            world.fly_rocket_intake(origin - Vec3::splat(0.5), receiver - Vec3::splat(0.5), material, 8);
-        }
-        self.vacuum_carry = 0.0;
-        true
     }
 
     /// A short click emits one tick of the stream.
@@ -1732,58 +1691,24 @@ mod tests {
     }
 
     #[test]
-    fn rocket_unloading_full_tools_takes_three_seconds() {
+    fn tools_aimed_at_rocket_eject_without_loading_cargo() {
         for tool in [Tool::Vacuum, Tool::Shovel] {
             let mut world = moon_world(640);
             let mut machines = MachineSystem::new(world.materials()).unwrap();
             let origin = world.center() + Vec3::Y * world.generator().surface_radius(Vec3::Y);
             machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
-            machines.set_quota_voxels(1_000_000);
             let material = world.materials().require("regolith").unwrap();
             let eye = origin + Vec3::new(0.0, 15.0, 25.0);
-            let mut hit = machines.raycast_model(eye, -Vec3::Z, 60.0).expect("rocket model under the crosshair");
+            let mut hit = machines.raycast_model(eye, -Vec3::Z, 60.0).unwrap();
             hit.distance = 1.0;
             let mut tools = full_kit();
             tools.tool = tool;
-            let capacity = if tool == Tool::Vacuum { tools.backpack_capacity() } else { tools.shovel_capacity() };
-            if tool == Tool::Vacuum { tools.backpack.insert(material, capacity); }
-            else { tools.shovel_load.insert(material, capacity); }
-            for _ in 0..(ROCKET_UNLOAD_S * SIM_HZ) as u32 {
-                tools.apply(&mut world, &mut machines, Some(hit), eye, -Vec3::Z, blow(false, true), 1.0 / SIM_HZ);
-                assert_eq!(tools.recoil_m_s, Vec3::ZERO, "{tool:?} remaining {} loaded {:?}", tools.backpack_total() + tools.shovel_total(), machines.rocket().unwrap().requirements);
-            }
-            assert_eq!(tools.backpack_total() + tools.shovel_total(), 0, "{tool:?} did not unload in three seconds");
-            assert_eq!(machines.rocket().unwrap().requirements[0].loaded, capacity);
-            assert_eq!(world.grain_count(), 0);
+            if tool == Tool::Vacuum { tools.backpack.insert(material, 100); }
+            else { tools.shovel_load.insert(material, 100); }
+            tools.apply(&mut world, &mut machines, Some(hit), eye, -Vec3::Z, blow(false, true), 1.0 / SIM_HZ);
+            assert!(tools.backpack_total() + tools.shovel_total() < 100);
+            assert!(machines.rocket_contents().is_empty(), "tool ejection bypassed the UI");
         }
-    }
-
-    #[test]
-    fn vacuum_aimed_at_full_rocket_blows_unaccepted_resource() {
-        let mut world = moon_world(640);
-        let mut machines = MachineSystem::new(world.materials()).unwrap();
-        let origin = world.center() + Vec3::Y * world.generator().surface_radius(Vec3::Y);
-        machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
-        machines.set_quota_voxels(2);
-        let material = world.materials().require("regolith").unwrap();
-        let eye = origin + Vec3::new(0.0, 15.0, 25.0);
-        let hit = machines.raycast_model(eye, -Vec3::Z, 60.0).expect("rocket must be under the crosshair");
-        assert!(machines.is_rocket_cell(hit.cell));
-        let mut tools = full_kit();
-        tools.tool = Tool::Vacuum;
-
-        tools.backpack.insert(material, 10);
-        let input = ToolInput { secondary: true, secondary_pressed: true, ..Default::default() };
-        tools.apply(&mut world, &mut machines, Some(hit), eye, -Vec3::Z, input, 1.0 / SIM_HZ);
-        assert_eq!(tools.backpack_total(), 8);
-        assert_eq!(machines.rocket().unwrap().requirements[0].loaded, 2);
-        assert_eq!(world.grain_count(), 0);
-        tools.apply(&mut world, &mut machines, Some(hit), eye, -Vec3::Z, input, 1.0 / SIM_HZ);
-        let remaining = tools.backpack_total();
-        let emitted = 8 - remaining;
-        assert!(emitted > 0, "a full rocket must let the vacuum blow the resource out");
-        assert_eq!(machines.rocket().unwrap().requirements[0].loaded, 2);
-        assert_eq!(world.grain_count() as u32, emitted, "the rejected resource must be conserved");
     }
 
     /// Fills the cube of cells ahead of the player with `material`.
@@ -1800,6 +1725,30 @@ mod tests {
             }
         }
         cells
+    }
+
+    #[test]
+    fn rocket_inventory_action_transfers_only_accepted_cargo() {
+        let mut world = moon_world(640);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let origin = world.center() + Vec3::Y * world.generator().surface_radius(Vec3::Y);
+        machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+        machines.set_quota_voxels(5);
+        let loose = world.materials().require("regolith").unwrap();
+        let dense = world.materials().compressed(loose).unwrap();
+        let cell = (origin + Vec3::Y * 15.0).floor().as_ivec3();
+        let mut tools = full_kit();
+        tools.backpack.insert(dense, 10);
+        tools.backpack.insert(loose, 4);
+        tools.transfer_inventory(InventoryAction::Rocket { cell, material: loose, count: 4 }, &mut machines, world.materials());
+        assert!(machines.rocket_contents().is_empty(), "the menu accepts compressed cargo only");
+        let action = InventoryAction::Rocket { cell, material: dense, count: 100 };
+        tools.transfer_inventory(action, &mut machines, world.materials());
+        assert_eq!(machines.rocket_contents().get(&dense), Some(&2));
+        assert_eq!(tools.backpack.get(&dense), Some(&8));
+        tools.transfer_inventory(action, &mut machines, world.materials());
+        assert_eq!(tools.backpack.get(&dense), Some(&8), "a full quota must not consume inventory");
+        assert_eq!(tools.backpack.get(&loose), Some(&4));
     }
 
     #[test]
