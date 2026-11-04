@@ -2704,6 +2704,8 @@ impl VoxelRenderer {
         camera: &Camera,
         scene: &SceneParams,
     ) {
+        // Structure views use the same world-only diagnostic path as ray cost.
+        let ray_cost = self.ray_cost || self.structure_debug != 0;
         self.focus = camera.position;
         for puff in &mut self.dust_puffs {
             if puff.born < 0.0 { puff.born = scene.time; }
@@ -2736,7 +2738,7 @@ impl VoxelRenderer {
         let trace_world = self.world_visible && !self.camera_in_solid;
         let rt_active = self.render_mode != crate::rt::RenderMode::Standard
             && !self.wireframe
-            && !self.ray_cost && !self.normals_debug
+            && !ray_cost && !self.normals_debug && !self.hvic_debug
             && trace_world
             && crate::rt::RtFrame::supported(device, internal)
             && self.rt.ready();
@@ -2797,7 +2799,7 @@ impl VoxelRenderer {
             None => ([0.0; 4], [[0.0; 4]; 3]),
         };
         let gi = self.gi || self.hvic_debug;
-        let wants_cache = (self.progressive != 1 || gi) && !self.wireframe && !self.ray_cost && !self.normals_debug && trace_world && !rt_active;
+        let wants_cache = (self.progressive != 1 || gi) && !self.wireframe && !ray_cost && !self.normals_debug && trace_world && !rt_active;
         if wants_cache && crate::cached::CachedRenderer::supported(device, internal) {
             if self.cached_renderer.as_ref().is_none_or(|c| c.size()!=internal) {
                 self.cached_renderer=Some(crate::cached::CachedRenderer::new(device,internal,&self.layout,self.pipeline_cache.clone()));
@@ -2808,7 +2810,7 @@ impl VoxelRenderer {
         let progressive = 1;
         let split = progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting;
         let accumulate = progressive == PROGRESSIVE_SAMPLES && !split;
-        if (accumulate || split) && !self.ray_cost && !self.normals_debug && (self.sample_object_reference.len() != self.objects.len()
+        if (accumulate || split) && !ray_cost && !self.normals_debug && (self.sample_object_reference.len() != self.objects.len()
             || self.sample_object_reference.iter().zip(&self.objects).any(|(a, b)| {
                 a.material != b.material || a.block != b.block
                     || !Vec3::from(a.center).abs_diff_eq(Vec3::from(b.center), VIEW_POSITION_EPS)
@@ -2828,7 +2830,7 @@ impl VoxelRenderer {
             | if self.hashdag { 4096 } else { 0 }
             | if self.flat_shading { FLAT_SHADING_FLAG } else { 0 }
             | self.normals.frame_flags()
-            | (self.ray_cost as u32) << 1
+            | (ray_cost as u32) << 1
             | (self.structure_debug.min(15)) << 24
             | if self.wireframe { WIREFRAME_FLAG } else { 0 }
             | if accumulate { ACCUMULATE_FLAG } else { 0 };
@@ -2961,7 +2963,7 @@ impl VoxelRenderer {
         if let Some(timer) = diag {
             timer.frame_writes(encoder, false);
         }
-        let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !self.ray_cost && !self.normals_debug;
+        let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !ray_cost && !self.normals_debug;
         let shadow_dirty = self.scene_shadows.prepare(queue, camera.position, scene.sun_dir, self.object_draw_radius,
             shadow_enabled, self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
         let mut draws = if shadow_dirty {
@@ -3028,7 +3030,7 @@ impl VoxelRenderer {
                     pass.draw(0..3, 0..1);
                     pass.set_pipeline(&self.world_pipeline);
                     pass.draw(0..3, 0..1);
-                    if !self.ray_cost {
+                    if !ray_cost {
                         if self.opaque_particles() > 0 {
                             pass.set_pipeline(&self.particle_pipeline);
                             self.draw_particle_instances(&mut pass, 0);
@@ -3118,7 +3120,7 @@ impl VoxelRenderer {
                 pass.set_vertex_buffer(0, self.instances.slice(..));
                 let pipelines = self.sample_scene.as_ref().expect("sample scene pipelines prepared");
                 let tiles_y = tiles / tiles_x;
-                if !self.ray_cost {
+                if !ray_cost {
                     for batch_phase in 0..sample_count / tiles {
                         pass.set_viewport((batch_phase % 8 * tiles_x) as f32, (batch_phase / 8 * tiles_y) as f32,
                             tiles_x as f32, tiles_y as f32, 0.0, 1.0);
@@ -3221,7 +3223,7 @@ impl VoxelRenderer {
             pass.set_pipeline(self.world_fill_pipeline.as_ref().expect("progressive fill pipeline prepared"));
             pass.draw(0..3, 0..1);
         } else {
-            if diag.is_some() && trace_world && !self.ray_cost && !self.normals_debug && !rt_active && self.full_world_pipeline.is_some() {
+            if diag.is_some() && trace_world && !ray_cost && !self.normals_debug && !rt_active && self.full_world_pipeline.is_some() {
                 // Profiling only: the same primary rays with cheap lighting, to split the world pass
                 // into surface search and lighting. The real pass below clears what this draws.
                 let mut pass = scene_pass(encoder, targets, diag, "world surface search (profiling)", true, SLOT_SURFACE as u32);
@@ -3268,7 +3270,7 @@ impl VoxelRenderer {
             draws += 1;
         }
         // The ray cost view shows primary rays only; rasterized boxes would cover them.
-        if (self.world_visible || self.instance_count > 0) && !self.ray_cost && !accumulate && !split {
+        if (self.world_visible || self.instance_count > 0) && !ray_cost && !accumulate && !split {
             let particles = self.opaque_particles() > 0;
             let boxes = self.instance_count > 0;
             if diag.is_some() {
@@ -3292,7 +3294,7 @@ impl VoxelRenderer {
                 }
             }
         }
-        if !self.ray_cost && !self.wireframe {
+        if !ray_cost && !self.wireframe {
             if let Some(models) = &mut self.models {
                 if models.prepare_vt_feedback(device, internal, camera.position, self.object_draw_radius) {
                     let writes = diag.and_then(|t| t.writes(SLOT_SVT_FEEDBACK as u32));
@@ -3301,7 +3303,7 @@ impl VoxelRenderer {
                 }
             }
         }
-        if !self.ray_cost {
+        if !ray_cost {
             if let Some(models) = &self.models {
                 // Profiling gives impostors their own pass; otherwise they lead the model pass.
                 let split_impostors = diag.is_some() && models.impostors.stats().0 > 0;
@@ -3322,7 +3324,7 @@ impl VoxelRenderer {
                 model_stats.draw_calls += drawn.draw_calls;
             }
         }
-        if self.world_visible && !self.ray_cost && !self.normals_debug && self.dust && !self.dust_puffs.is_empty() {
+        if self.world_visible && !ray_cost && !self.normals_debug && self.dust && !self.dust_puffs.is_empty() {
             if let Some(pipeline) = &self.smoke_pipeline {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     multiview_mask: None,
@@ -3344,7 +3346,7 @@ impl VoxelRenderer {
             }
         }
         }
-        if !self.ray_cost && !self.wireframe && !self.vortex_inputs.is_empty() {
+        if !ray_cost && !self.wireframe && !self.vortex_inputs.is_empty() {
             if let Some(vortices) = &self.vortices {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     multiview_mask: None,
@@ -3365,7 +3367,7 @@ impl VoxelRenderer {
         }
         // Draw the marker after all 3D geometry. Reversed depth selects a muted tint
         // where another surface is closer, without modifying the scene depth.
-        if self.world_visible && !self.ray_cost && !self.normals_debug && self.marker_count > 0 {
+        if self.world_visible && !ray_cost && !self.normals_debug && self.marker_count > 0 {
             let mut pass = scene_pass(encoder, targets, None, "dig marker overlay", false, 1);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_vertex_buffer(0, self.instances.slice(..));
@@ -3389,7 +3391,7 @@ impl VoxelRenderer {
                     stencil_ops: None,
                 }), timestamp_writes: diag.and_then(|t| t.writes(SLOT_VIEWMODELS as u32)), occlusion_query_set: None,
             });
-            if has_viewmodels && !self.ray_cost {
+            if has_viewmodels && !ray_cost {
                 pass.set_bind_group(0, &self.viewmodel_group, &[]);
                 let stats = self.models.as_ref().unwrap().draw(&mut pass, camera.position,
                     self.object_draw_radius, self.wireframe, true, false);

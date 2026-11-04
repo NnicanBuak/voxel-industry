@@ -56,6 +56,20 @@ enum DebugView {
 }
 
 impl DebugView {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "default",
+            Self::ActiveChunks => "Active Chunks",
+            Self::SurfaceGrid => "Surface Grid",
+            Self::Normals => "Normals",
+            Self::Wireframe => "Wireframe",
+            Self::RayTraversal => "Ray Traversal Cost",
+            Self::TraversalTree => "Traversal Tree",
+            Self::Residency => "Residency",
+            Self::Hvic => "HVIC",
+        }
+    }
+
     fn next(self) -> Self {
         match self {
             Self::Normal => Self::ActiveChunks,
@@ -843,17 +857,6 @@ impl App {
             #[cfg(any(debug_assertions, test))]
             KeyCode::F3 if self.keys.alt_pressed() => {
                 self.debug_view = self.debug_view.next();
-                self.game.tools.message = Some(match self.debug_view {
-                    DebugView::Normal => "Debug view: normal",
-                    DebugView::ActiveChunks => "Debug view: active chunks",
-                    DebugView::SurfaceGrid => "Поверхность вокселей: синяя сетка",
-                    DebugView::Normals => "Normals (world XYZ = RGB)",
-                    DebugView::Wireframe => "Debug view: wireframe (transparent faces)",
-                    DebugView::RayTraversal => "Debug view: ray traversal cost",
-                    DebugView::TraversalTree => "Traversal tree: node size 1 green, 2-4 yellow, 8 orange, 16 red, 32 magenta, analytic blue; white = region border",
-                    DebugView::Residency => "Residency: exact green, far tier orange, 32³ fallback magenta, analytic blue; dim = no level-1 page; HashDAG tint = shared root",
-                    DebugView::Hvic => "HVIC: cell irradiance, yellow = rays this frame, red = no light yet (Cached mode)",
-                }.into());
             }
             KeyCode::F3 => {
                 self.set_profiling(self.profiling.toggled_f3());
@@ -1314,6 +1317,7 @@ impl App {
                 self.hud.gpu_driver = format!("{} {}", info.driver, info.driver_info).trim().to_owned();
             }
         }
+        self.hud.debug_view = self.debug_view.name();
         self.hud.cache = gfx.renderer.as_ref().map(VoxelRenderer::cache_stats).unwrap_or_default();
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let upload = gfx.renderer.as_ref().map(VoxelRenderer::upload_stats).unwrap_or_default();

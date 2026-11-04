@@ -70,6 +70,7 @@ fn compact_text(text: &str) -> String {
 
 /// UI-only state.
 pub struct HudState {
+    pub debug_view: &'static str,
     pub fps: f32,
     pub sound_captions: crate::sound_captions::Captions,
     /// Measured simulation ticks per second.
@@ -111,6 +112,7 @@ pub struct HudActions {
 impl HudState {
     pub fn new() -> Self {
         Self {
+            debug_view: "default",
             fps: 0.0,
             sound_captions: Default::default(),
             tps: 0.0,
@@ -1145,6 +1147,7 @@ fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: 
         .show(ctx, |ui| {
             ui.visuals_mut().override_text_color = Some(Color32::WHITE);
             ui.set_width(PERF_WINDOW_WIDTH);
+            ui.label(hud.debug_view);
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
                 let p = |x: f32, y: f32| rect.min + egui::vec2(x, y) * 18.0;
