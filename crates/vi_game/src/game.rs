@@ -426,7 +426,11 @@ mod input_tests {
 
 /// Window-independent game state shared by the interactive app and offscreen captures.
 pub struct Game {
-    /// Settings the moon was generated from; a save is tied to its seed and size.
+    /// Independent playthrough identity and display name, unrelated to the generation seed.
+    pub save_id: crate::save::SaveId,
+    pub save_name: String,
+    pub save_created_unix: u64,
+    pub legacy_save_source: Option<std::path::PathBuf>,
     pub config: WorldConfig,
     pub graphics_backend: GraphicsBackend,
     pub graphics: crate::graphics::GraphicsSettings,
@@ -540,6 +544,10 @@ impl Game {
         let tool_palette = ToolPalette::new(&materials);
         let box_models = vi_render::BoxModels::new(&materials)?;
         Ok(Self {
+            save_id: crate::save::SaveId::new()?,
+            save_name: "Новая Луна".into(),
+            save_created_unix: crate::save::file_time(),
+            legacy_save_source: None,
             config: world_config,
             graphics_backend: GraphicsBackend::Auto,
             graphics: crate::graphics::GraphicsSettings::default(),
@@ -906,7 +914,9 @@ impl Game {
         let look = self.player.view_dir(&self.world);
         match &mut self.worker {
             Some(worker) => Ok(Err(worker.request_save(eye, look)?)),
-            None => Ok(Ok(crate::save::capture_world(&mut self.world, &mut self.machines, &mut self.tools, eye, look))),
+            None => Ok(Ok(crate::save::capture_world(&mut self.world, &mut self.machines, &mut self.tools, eye, look,
+                &self.meteors,
+            ))),
         }
     }
 

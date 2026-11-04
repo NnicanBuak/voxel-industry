@@ -20,6 +20,8 @@ image.workspace = true
 bincode.workspace = true
 zstd.workspace = true
 sha2.workspace = true
+# Keep JSON float decoding identical in build-time glTF baking and runtime model loading.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 
 [[bin]]
 name = "vt-bake"

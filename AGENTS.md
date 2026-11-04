@@ -75,12 +75,12 @@
 | Метеоры | `vi_game/src/meteors.rs` |
 | Катаклизм (удар астероида) | `vi_game/src/cataclysm.rs` + `cataclysm/{geometry,physics,sand}.rs` (**только debug-сборка**) |
 | Тик симуляции в рабочем потоке, снимки | `vi_game/src/sim_worker.rs`, `game.rs` (`Game::tick`, `poll_simulation`) |
-| Главный цикл, окно, ввод, меню Esc | `vi_game/src/app.rs`; точка входа — `main.rs` |
+| Главный цикл, окно, ввод, меню Esc | `vi_game/src/app.rs`; главное меню и выбор сохранения — `main_menu.rs`; точка входа — `main.rs` |
 | Параметры командной строки | `vi_game/src/args.rs` |
 | HUD, меню зданий и ракеты, F3, график кадров | `vi_game/src/hud.rs` |
 | Настройки графики и их сохранение | `vi_game/src/graphics.rs` (`GraphicsSettings`, файл `graphics.user.ron`) |
 | Пресеты качества, автоподбор по железу | `vi_game/src/quality.rs`; описание — `docs/GRAPHICS_PRESETS.md` |
-| Сохранения (формат, автосохранение) | `vi_game/src/save.rs` (`FORMAT_VERSION`, `state.bin` + `meta.ron`) |
+| Сохранения (формат, автосохранение) | `vi_game/src/save.rs`, `save_file.rs`, `save_container.rs` (`world.sav`); SVDAG — `vi_world/src/svdag.rs`; описание — `docs/SAVES.md` |
 | Звук, субтитры звуков, вибрации | `vi_game/src/audio.rs`, `vibrations.rs`, `sound_captions.rs`; модели звука — `assets/audio/` |
 | Модели инструментов, игрока, машин | `vi_game/src/tool_model.rs`, `player_model.rs`, `machine_models.rs` |
 | Воронка пылесоса | `vi_game/src/suction.rs` → `vi_render/src/vortex.rs` + `shaders/vortex.wgsl` |
@@ -153,6 +153,7 @@ vi_game     → все крейты (приложение, бинарник voxe
 | `RENDERING.md` | общий рендер; **много устаревших записей** (ближний растр и старое дальнее поле удалены), смотреть пометки в начале |
 | `CACHED_RENDERING.md`, `PROGRESSIVE_RENDERING_PLAN.md`, `SAMPLES_PLAN.md` | режимы Cached Progressive, Progressive, Samples |
 | `GRAPHICS_PRESETS.md` | пресеты качества, модель стоимости, автоподбор |
+| `SAVES.md` | главное меню, Save ID, world.sav, SVDAG, импорт и восстановление сохранений |
 | `VOXEL_LOD.md`, `IMPOSTOR_LOD.md` | LOD мира и LOD моделей-импостеров |
 | `RT_*.md` (`ACCELERATION_STRUCTURES`, `FRAME_PIPELINE`, `BENCHMARK_BASELINE`, `BACKEND_COMPARISON`, `VS_DDA_RESULTS`) | аппаратная трассировка; порядок фаз 3→5 |
 | `RENDER_GVOX_COMPARISON.md` | сравнение с gvox_engine |

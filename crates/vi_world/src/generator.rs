@@ -7,6 +7,9 @@ use vi_core::{MaterialId, MaterialRegistry, AIR};
 use crate::chunk::{Brick, Chunk, BRICKS_PER_AXIS, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_VOLUME, CHUNK_SIZE};
 use crate::cubemap::CubeMap;
 
+/// Increment whenever WorldConfig/position produce different terrain materials.
+pub const GENERATOR_VERSION: u32 = 1;
+
 /// Safety margin for height-range estimates from sparse samples, voxels.
 const CHUNK_HEIGHT_PAD: f32 = 12.0;
 const BRICK_HEIGHT_PAD: f32 = 6.0;

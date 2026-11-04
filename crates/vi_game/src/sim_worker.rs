@@ -123,9 +123,9 @@ impl SimWorker {
                     let request = match job {
                         Job::Tick(request) => request,
                         Job::Save { eye, look, reply } => {
-                            // Settled grains and released tool matter reach the render
+                            // Released tool matter reaches the render
                             // world with the next tick's updates.
-                            let _ = reply.send(capture_world(&mut world, &mut machines, &mut tools, eye, look));
+                            let _ = reply.send(capture_world(&mut world, &mut machines, &mut tools, eye, look, &meteors));
                             idle_since = Instant::now();
                             continue;
                         }

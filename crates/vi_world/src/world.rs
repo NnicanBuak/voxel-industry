@@ -751,6 +751,22 @@ impl World {
         true
     }
 
+    /// Copies an exact 8³ chunk from a cold archive when its region is not resident.
+    /// `false` leaves `out` untouched; callers retain their procedural fallback.
+    pub fn copy_archived_brick(&self, p: IVec3, out: &mut [MaterialId; 512]) -> bool {
+        let Some(index) = self.chunk_index(Self::chunk_of(p)) else {
+            return false;
+        };
+        if !matches!(self.chunk(index), Chunk::Procedural | Chunk::Coarse(_)) {
+            return false;
+        }
+        let Some(archive) = self.archives.get(&index) else {
+            return false;
+        };
+        archive.copy_brick(p.to_array(), out);
+        true
+    }
+
     /// Converts a procedural chunk to explicit storage. No-op otherwise.
     pub fn materialize(&mut self, index: usize) {
         if matches!(self.chunk(index), Chunk::Procedural | Chunk::Coarse(_)) {
@@ -1024,6 +1040,28 @@ impl World {
             self.mark_resident(index);
             self.mark_dirty(index, u64::MAX);
         }
+    }
+
+    /// Install validated, shared disk DAG roots as cold storage. Exact Brickmap regions are
+    /// restored only on demand. Spatial archives own independent roots and never mutate the DAG.
+    pub fn import_svdag(&mut self, data: Arc<crate::svdag::Svdag>) -> Result<()> {
+        data.validate(self.chunk_count())?;
+        for &(id, root) in data.roots() {
+            let index = id as usize;
+            let coarse = Box::new(data.coarse(root));
+            self.chunks.insert(index, Chunk::Coarse(coarse));
+            self.archives.insert(
+                index,
+                Archive::Dag {
+                    data: data.clone(),
+                    root,
+                },
+            );
+            self.modified.insert(index);
+            self.mark_resident(index);
+            self.mark_dirty(index, u64::MAX);
+        }
+        Ok(())
     }
 
     /// Approximate memory held by chunk storage, bytes.

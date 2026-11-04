@@ -1,0 +1,385 @@
+//! Main menu and explicit save selection. Creating a preview never writes a save.
+use crate::save::{self, SaveEntry};
+use std::path::PathBuf;
+use vi_core::config::WorldConfig;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Screen {
+    Main,
+    Saves,
+    New,
+}
+pub enum Action {
+    Resume,
+    Settings,
+    Exit,
+    Load(SaveEntry),
+    Create { name: String, config: WorldConfig },
+}
+pub struct MainMenu {
+    pub active: bool,
+    pub in_game: bool,
+    pub loading: Option<String>,
+    pub error: Option<String>,
+    screen: Screen,
+    root: PathBuf,
+    entries: Vec<SaveEntry>,
+    selected: Option<usize>,
+    name: String,
+    seed: String,
+    config: WorldConfig,
+}
+impl MainMenu {
+    pub fn new(root: PathBuf, config: WorldConfig) -> Self {
+        Self {
+            active: true,
+            in_game: false,
+            loading: None,
+            error: None,
+            screen: Screen::Main,
+            root,
+            entries: Vec::new(),
+            selected: None,
+            name: "Новая Луна".into(),
+            seed: config.seed.to_string(),
+            config,
+        }
+    }
+    pub fn enter_game(&mut self) {
+        self.active = false;
+        self.in_game = true;
+        self.loading = None;
+        self.error = None;
+    }
+    pub fn open(&mut self) {
+        self.active = true;
+        self.screen = Screen::Main;
+        self.error = None;
+    }
+    pub fn back(&mut self) -> Option<Action> {
+        if self.loading.is_some() {
+            return None;
+        }
+        if self.screen != Screen::Main {
+            self.screen = Screen::Main;
+            None
+        } else {
+            self.in_game.then_some(Action::Resume)
+        }
+    }
+    fn refresh(&mut self) {
+        match save::list_saves(&self.root) {
+            Ok(entries) => {
+                self.entries = entries;
+                self.selected = None;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("Не удалось прочитать сохранения: {e:#}")),
+        }
+    }
+    pub fn draw(&mut self, root: &mut egui::Ui) -> Option<Action> {
+        if !self.active {
+            return None;
+        }
+        let mut action = None;
+        let ctx = root.ctx().clone();
+        let viewport = ctx.content_rect();
+        let width = match self.screen {
+            Screen::Main => 360.0_f32,
+            Screen::Saves => 800.0,
+            Screen::New => 520.0,
+        }
+        .min((viewport.width() - 48.0).max(160.0));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(egui::Color32::from_rgb(10, 15, 24)))
+            .show(root, |_| {});
+        egui::Window::new("Главное меню")
+            .id(egui::Id::new("main_menu_content"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .default_width(width)
+            .min_width(width)
+            .max_width(width)
+            .max_height((viewport.height() - 48.0).max(120.0))
+            .vscroll(true)
+            .frame(egui::Frame::NONE)
+            .show(&ctx, |ui| {
+                ui.visuals_mut().override_text_color = Some(egui::Color32::from_rgb(224, 230, 238));
+                ui.set_width(width);
+                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                    ui.heading(
+                        egui::RichText::new("VOXEL INDUSTRY")
+                            .size(34.0)
+                            .color(egui::Color32::from_rgb(238, 184, 84)),
+                    );
+                    ui.label("Промышленность на Луне");
+                    ui.add_space(30.0);
+                    if let Some(loading) = &self.loading {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 32.0),
+                            egui::Layout::left_to_right(egui::Align::Center)
+                                .with_main_align(egui::Align::Center),
+                            |ui| {
+                                ui.spinner();
+                                ui.label(egui::RichText::new(loading).size(21.0));
+                            },
+                        );
+                        ui.label("Подготовка мира выполняется в фоне.");
+                    } else {
+                        match self.screen {
+                            Screen::Main => {
+                                let button = |ui: &mut egui::Ui, text: &str| {
+                                    ui.add_sized(
+                                        [ui.available_width().min(300.0), 44.0],
+                                        egui::Button::new(text),
+                                    )
+                                    .clicked()
+                                };
+                                if self.in_game && button(ui, "Продолжить") {
+                                    action = Some(Action::Resume);
+                                }
+                                if button(ui, "Новая игра") {
+                                    self.screen = Screen::New;
+                                    self.seed = crate::worldgen::random_seed().to_string();
+                                }
+                                if button(ui, "Загрузить игру") {
+                                    self.refresh();
+                                    self.screen = Screen::Saves;
+                                }
+                                if button(ui, "Настройки") {
+                                    action = Some(Action::Settings);
+                                }
+                                if button(ui, "Выйти из игры") {
+                                    action = Some(Action::Exit);
+                                }
+                            }
+                            Screen::Saves => {
+                                ui.heading("Сохранения");
+                                ui.add_space(12.0);
+                                if self.entries.is_empty() {
+                                    ui.label("Сохранений пока нет. Создайте новую Луну.");
+                                }
+                                egui::ScrollArea::vertical()
+                                    .max_height((ui.available_height() - 130.0).max(100.0))
+                                    .show(ui, |ui| {
+                                        for (i, entry) in self.entries.iter().enumerate() {
+                                            let detail = entry
+                                                .config
+                                                .as_ref()
+                                                .map(|c| {
+                                                    format!(
+                                                        "Seed {} · радиус {:.1} м",
+                                                        c.seed,
+                                                        c.radius_voxels as f32
+                                                            * vi_core::units::WORLD_VOXEL_SIZE_M
+                                                    )
+                                                })
+                                                .unwrap_or_default();
+                                            let time = entry
+                                                .header
+                                                .as_ref()
+                                                .map(|h| {
+                                                    format!(
+                                                        " · {:.0} мин · {}",
+                                                        h.time_s / 60.0,
+                                                        &h.save_id.as_str()[..8]
+                                                    )
+                                                })
+                                                .unwrap_or_default();
+                                            let label = format!(
+                                                "{}\n{detail}{time}{}",
+                                                entry.name,
+                                                if entry.legacy {
+                                                    " · прежний формат"
+                                                } else {
+                                                    ""
+                                                }
+                                            );
+                                            if ui
+                                                .add_sized(
+                                                    [ui.available_width().min(760.0), 62.0],
+                                                    egui::Button::new(label)
+                                                        .selected(self.selected == Some(i)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.selected = Some(i);
+                                            }
+                                            if let Some(error) = &entry.error {
+                                                ui.colored_label(egui::Color32::LIGHT_RED, error);
+                                            }
+                                            ui.add_space(6.0);
+                                        }
+                                    });
+                                ui.add_space(14.0);
+                                let selected = self.selected.and_then(|i| self.entries.get(i));
+                                if ui
+                                    .add_enabled(
+                                        selected.is_some_and(|e| e.error.is_none()),
+                                        egui::Button::new("Загрузить выбранное")
+                                            .min_size(egui::vec2(240.0, 40.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = selected.cloned().map(Action::Load);
+                                }
+                                if ui.button("Обновить список").clicked() {
+                                    self.refresh();
+                                }
+                                if ui.button("Назад").clicked() {
+                                    self.screen = Screen::Main;
+                                }
+                            }
+                            Screen::New => {
+                                ui.heading("Новое прохождение");
+                                ui.add_space(12.0);
+                                ui.label("Название");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.name)
+                                        .char_limit(80)
+                                        .desired_width(width.min(400.0))
+                                        .horizontal_align(egui::Align::Center),
+                                );
+                                ui.label("Seed");
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center)
+                                        .with_main_align(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.seed)
+                                                .char_limit(10)
+                                                .desired_width((width - 130.0).min(250.0))
+                                                .horizontal_align(egui::Align::Center),
+                                        );
+                                        if ui.button("Случайный").clicked() {
+                                            self.seed = crate::worldgen::random_seed().to_string();
+                                        }
+                                    },
+                                );
+                                ui.add_space(10.0);
+                                let mut radius = self.config.radius_voxels as f32
+                                    * vi_core::units::WORLD_VOXEL_SIZE_M;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut radius, 12.8..=819.2)
+                                            .text("Радиус Луны, м"),
+                                    )
+                                    .changed()
+                                {
+                                    self.config.radius_voxels =
+                                        (radius / vi_core::units::WORLD_VOXEL_SIZE_M).round()
+                                            as u32;
+                                    self.config.heightmap_resolution =
+                                        Some((self.config.radius_voxels / 3).clamp(64, 1365));
+                                }
+                                ui.collapsing("Параметры поверхности", |ui| {
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.config.terrain.hills_amplitude,
+                                            0.0..=0.05,
+                                        )
+                                        .text("Высота холмов"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.config.terrain.mountain_height,
+                                            0.0..=0.15,
+                                        )
+                                        .text("Высота гор"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.config.regolith.thickness_m,
+                                            0.0..=20.0,
+                                        )
+                                        .text("Реголит, м"),
+                                    );
+                                });
+                                ui.add_space(16.0);
+                                let seed = self.seed.parse::<u32>().ok();
+                                let valid = seed.is_some() && !self.name.trim().is_empty();
+                                if ui
+                                    .add_enabled(
+                                        valid,
+                                        egui::Button::new("Создать и начать")
+                                            .min_size(egui::vec2(240.0, 44.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    let mut config = self.config.clone();
+                                    config.seed = seed.unwrap();
+                                    action = Some(Action::Create {
+                                        name: self.name.trim().to_string(),
+                                        config,
+                                    });
+                                }
+                                if seed.is_none() {
+                                    ui.colored_label(
+                                        egui::Color32::LIGHT_RED,
+                                        "Seed должен быть целым числом от 0 до 4294967295",
+                                    );
+                                }
+                                if ui.button("Назад").clicked() {
+                                    self.screen = Screen::Main;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(error) = &self.error {
+                        ui.add_space(16.0);
+                        ui.colored_label(egui::Color32::LIGHT_RED, error);
+                    }
+                });
+            });
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn startup_and_back_do_not_enter_or_create_a_world() {
+        let mut menu = MainMenu::new(
+            std::env::temp_dir().join("vi-menu-no-save"),
+            WorldConfig::default(),
+        );
+        assert!(menu.active && !menu.in_game);
+        assert!(menu.back().is_none());
+        menu.screen = Screen::New;
+        assert!(menu.back().is_none());
+        assert_eq!(menu.screen, Screen::Main);
+        menu.enter_game();
+        menu.open();
+        assert!(matches!(menu.back(), Some(Action::Resume)));
+    }
+    #[test]
+    fn every_screen_draws_without_a_game_or_save_files() {
+        let mut menu = MainMenu::new(
+            std::env::temp_dir().join("vi-menu-ui"),
+            WorldConfig::default(),
+        );
+        let ctx = egui::Context::default();
+        for screen in [Screen::Main, Screen::Saves, Screen::New] {
+            menu.screen = screen;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    menu.draw(ui);
+                },
+            );
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+        }
+    }
+}

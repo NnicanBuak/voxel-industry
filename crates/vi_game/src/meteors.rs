@@ -21,7 +21,7 @@ const ENTRY_DISTANCE_M: f32 = 120.0;
 const MAX_ZENITH_RAD: f32 = 1.05;
 
 /// A meteor in flight.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Meteor {
     /// World voxel coordinates.
     pub position: Vec3,
@@ -55,7 +55,7 @@ pub fn strike_message(strike: &Strike) -> String {
 }
 
 /// Small deterministic generator: the same seed replays the same sky.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct SplitMix(u64);
 
 impl SplitMix {
@@ -74,7 +74,7 @@ impl SplitMix {
 }
 
 /// Scheduler and flight of all meteors.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MeteorSystem {
     config: MeteorConfig,
     rng: SplitMix,

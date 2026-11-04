@@ -1,10 +1,9 @@
 //! World generator panel: edit the moon's settings with sliders, preview the surface, build a
 //! new moon from them.
 //!
-//! Defaults come from `WorldConfig::default()`. The settings of the moon being played are
-//! remembered in the user data directory so that a restart returns to the same moon.
+//! Defaults come from WorldConfig::default(); each world.sav stores its complete configuration.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,8 +18,6 @@ use vi_core::{MaterialRegistry, MaterialState};
 
 use crate::game::Game;
 
-pub const CURRENT_MOON_FILE: &str = "moon.ron";
-
 /// Preview edge, pixels.
 const PREVIEW_SIZE: usize = 256;
 /// Quiet time after the last slider change before the preview is rebuilt.
@@ -29,44 +26,6 @@ const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 const PREVIEW_RELIEF: f32 = 4.0;
 const MAX_CRATER_OCTAVES: usize = 8;
 const MAX_LAYERS: usize = 12;
-
-/// Where the settings of the moon being played are remembered between runs.
-pub struct WorldFiles {
-    current: PathBuf,
-}
-
-impl WorldFiles {
-    pub fn new(user_data: &Path) -> Self {
-        Self { current: user_data.join(CURRENT_MOON_FILE) }
-    }
-
-    /// Settings of the moon played last, `None` before the first start or when unreadable.
-    pub fn load(&self) -> Option<WorldConfig> {
-        if !self.current.is_file() {
-            return None;
-        }
-        match vi_core::assets::load_ron(&self.current) {
-            Ok(config) => Some(config),
-            Err(error) => {
-                log::warn!("ignoring {}: {error:#}", self.current.display());
-                None
-            }
-        }
-    }
-
-    pub fn exists(&self) -> bool {
-        self.current.is_file()
-    }
-
-    pub fn save(&self, config: &WorldConfig) -> Result<()> {
-        let pretty = ron::ser::PrettyConfig::new().depth_limit(3).struct_names(false);
-        let text = ron::ser::to_string_pretty(config, pretty).context("serializing world settings")?;
-        let header = "// Settings of the moon being played; written by the game, not a place for defaults.
-";
-        std::fs::write(&self.current, format!("{header}{text}
-")).with_context(|| format!("writing {}", self.current.display()))
-    }
-}
 
 /// Shaded globe seen from the spawn direction.
 struct PreviewImage {
@@ -83,7 +42,6 @@ struct Status {
 
 pub struct WorldGenPanel {
     pub open: bool,
-    files: WorldFiles,
     materials: Arc<MaterialRegistry>,
     /// Settings being edited.
     draft: WorldConfig,
@@ -201,21 +159,25 @@ fn log_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::
 }
 
 impl WorldGenPanel {
-    pub fn has_saved_moon(&self) -> bool {
-        self.files.exists()
+    pub fn current_config(&self) -> WorldConfig {
+        self.current.clone()
+    }
+    pub fn set_current(&mut self, config: WorldConfig) {
+        self.current = config.clone();
+        self.draft = config;
+        self.open = false;
     }
     /// Persist the world that actually reached the screen, including its generator settings.
     pub fn persist_generated(&mut self, game: &mut Game, saver: &mut crate::save::AutoSaver) -> Result<()> {
         saver.save_now(game).context("saving the generated moon")?;
-        self.files.save(&game.config).context("saving the generated moon's settings")?;
         Ok(())
     }
 
     /// `saves` is the save root; the first moon is loaded from there when its save fits.
-    pub fn new(files: WorldFiles, materials: Arc<MaterialRegistry>, current: WorldConfig, saves: Option<PathBuf>) -> Self {
+    pub fn new(
+        materials: Arc<MaterialRegistry>, current: WorldConfig, saves: Option<PathBuf>) -> Self {
         Self {
             open: false,
-            files,
             materials,
             draft: current.clone(),
             current,
@@ -244,18 +206,17 @@ impl WorldGenPanel {
 
     /// A finished moon, ready to replace the one being played.
     pub fn take_generated(&mut self) -> Option<Game> {
-        let (receiver, started, config) = self.generation.as_ref()?;
+        let (receiver, started, _config) = self.generation.as_ref()?;
         let result = match receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("world generation stopped unexpectedly")),
         };
         let seconds = started.elapsed().as_secs_f32();
-        let config = config.clone();
         self.generation = None;
         match result {
             Ok(game) => {
-                self.current = config;
+                self.current = game.config.clone();
                 self.status = Some(Status { text: format!("New moon generated in {seconds:.1} s"), error: false });
                 Some(game)
             }
@@ -383,7 +344,7 @@ impl WorldGenPanel {
         let mut changed = false;
         egui::Window::new("World generator")
             .open(&mut open)
-            .default_pos([ctx.content_rect().right() - 440.0, 60.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .default_width(420.0)
             .resizable(true)
             .show(ctx, |ui| {
@@ -642,22 +603,6 @@ mod tests {
     }
 
     #[test]
-    fn remembered_moon_loads_back_unchanged() {
-        let dir = std::env::temp_dir().join(format!("vi-worldgen-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let files = WorldFiles::new(&dir);
-        assert!(files.load().is_none());
-        let mut config = WorldConfig::default();
-        config.seed = 4242;
-        config.terrain.craters.pop();
-        config.heightmap_resolution = None;
-        files.save(&config).unwrap();
-        assert_eq!(files.load().unwrap(), config);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-
-    #[test]
     fn default_moon_starts_on_the_pad_inside_the_spawn_crater() {
         let materials = vi_world::test_util::load_materials();
         let config = WorldConfig::default();
@@ -675,10 +620,8 @@ mod tests {
     }
     #[test]
     fn generated_moon_replaces_old_save_and_is_selected_on_restart() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target").join(format!("vi-generated-moon-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("vi-generated-moon-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let files = WorldFiles::new(&dir);
         let materials = vi_world::test_util::load_materials();
         let mut old_config = vi_world::test_util::load_config(640);
         old_config.seed = 4242;
@@ -691,12 +634,15 @@ mod tests {
         config.terrain.craters.pop();
         let mut generated = Game::new(config.clone(), materials.clone()).unwrap();
         generated.time = 42.0;
-        let mut panel = WorldGenPanel::new(files, materials.clone(), old_config, Some(dir.join("saves")));
+        let mut panel = WorldGenPanel::new(materials.clone(), old_config, Some(dir.join("saves")));
         panel.persist_generated(&mut generated, &mut saver).unwrap();
 
-        let selected = panel.files.load().unwrap();
-        assert_eq!(selected, config);
-        let restored = crate::save::new_or_loaded(selected, materials, Some(&dir.join("saves"))).unwrap();
+        let entries = crate::save::list_saves(&dir.join("saves")).unwrap();
+        let selected = entries
+            .iter()
+            .find(|e| e.config.as_ref() == Some(&config))
+            .unwrap();
+        let restored = crate::save::load_game(selected, materials).unwrap();
         assert_eq!(restored.time, 42.0, "the old save with the same seed must not return");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -717,7 +663,7 @@ mod tests {
         let materials = Arc::new(MaterialRegistry::load(&assets().join("materials.ron")).unwrap());
         let mut config = WorldConfig::default();
         config.radius_voxels = 1024;
-        let mut panel = WorldGenPanel::new(WorldFiles::new(&std::env::temp_dir()), materials, config, None);
+        let mut panel = WorldGenPanel::new(materials, config, None);
         panel.open = true;
         let ctx = egui::Context::default();
         let deadline = Instant::now() + Duration::from_secs(20);

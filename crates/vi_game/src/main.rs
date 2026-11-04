@@ -23,9 +23,11 @@ mod profiling;
 mod quality;
 mod meteors;
 mod machine_models;
+mod main_menu;
 mod moon_step;
 mod player_model;
 mod save;
+mod save_container;
 mod svt;
 #[cfg(any(debug_assertions, test))]
 mod scenarios;
@@ -77,16 +79,12 @@ fn run() -> Result<()> {
         GraphicsSettings::default()
     };
     let materials = Arc::new(MaterialRegistry::load(&assets.join("materials.ron"))?);
-    let files = worldgen::WorldFiles::new(&user_data);
     // Only interactive play reads and writes saves; captures and scenarios stay reproducible.
     let saves = (args.opens_window() && !args.has_scenario()).then(|| user_data.join(save::SAVES_DIR));
-    // Captures and scenarios always start from the built-in settings.
-    let remembered = if saves.is_some() { files.load() } else { None };
-    let mut config: WorldConfig = remembered.clone().unwrap_or_default();
-    log::info!("world settings: {}", if remembered.is_some() { "the moon played last" } else { "built-in defaults" });
-    if saves.is_some() && remembered.is_none() {
+    // Interactive startup opens the catalog. Each chosen file supplies its complete World Config.
+    let mut config = WorldConfig::default();
+    if saves.is_some() {
         config.seed = worldgen::random_seed();
-        log::info!("new moon seed: {}", config.seed);
     }
     let radius = args.radius;
     #[cfg(any(debug_assertions, test))]
@@ -101,7 +99,7 @@ fn run() -> Result<()> {
     graphics.apply_args(&args);
 
     if args.opens_before_world() {
-        return open_window_first(&args, files, materials, config, graphics, graphics_path, saves);
+        return open_window_first(&args, materials, config, graphics, graphics_path, saves);
     }
 
     // Scenarios measure their own layouts; play starts from the save or at the launch site.
@@ -180,13 +178,15 @@ fn run() -> Result<()> {
             scale: args.scale,
         };
         if args.bench_render > 0 {
-            return headless::benchmark_render(&mut game, args.view, args.size, args.bench_render, args.screenshot.as_deref(), &bench);
+            return headless::benchmark_render(&mut game, args.view, args.size, args.bench_render, args.screenshot.as_deref(), &bench,
+            );
         }
         if args.bench_frames > 0 {
             headless::benchmark_frames(&mut game, args.view, args.size, args.bench_frames, &bench)?;
         }
         if let Some(path) = &args.screenshot {
-            return headless::capture(&mut game, args.view, args.yaw, args.height, args.tilt, args.size, args.hud, path);
+            return headless::capture(&mut game, args.view, args.yaw, args.height, args.tilt, args.size, args.hud, path,
+            );
         }
         if args.bench_sim || args.bench_frames > 0 {
             return Ok(());
@@ -195,7 +195,7 @@ fn run() -> Result<()> {
     // Scenarios may provide a fixed composition for captures. Interactive play should
     // always use the player camera so movement and mouse look remain visible.
     game.camera_override = None;
-    let worldgen = worldgen::WorldGenPanel::new(files, materials, config, saves.clone());
+    let worldgen = worldgen::WorldGenPanel::new(materials, config, saves.clone());
     app::run(game, worldgen, graphics_path, false, saves)
 }
 
@@ -206,7 +206,6 @@ const STAND_IN_RADIUS_VOXELS: u32 = 128;
 /// generated and uploaded in the background and replaces the stand-in when ready.
 fn open_window_first(
     _args: &Args,
-    files: worldgen::WorldFiles,
     materials: Arc<MaterialRegistry>,
     config: WorldConfig,
     graphics: GraphicsSettings,
@@ -225,7 +224,7 @@ fn open_window_first(
         game.sim_budget = None;
     }
     #[allow(unused_mut)]
-    let mut worldgen = worldgen::WorldGenPanel::new(files, materials, config, saves.clone());
+    let mut worldgen = worldgen::WorldGenPanel::new(materials, config, saves.clone());
     #[cfg(any(debug_assertions, test))]
     if _args.has_scenario() { worldgen.set_startup_scenario(_args.clone()); }
     app::run(game, worldgen, graphics_path, true, saves)

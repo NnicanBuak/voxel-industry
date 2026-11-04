@@ -45,7 +45,7 @@ pub struct BuildingPrice {
     pub credits: f64,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize)]
 pub struct MeteorConfig {
     /// Mean time between falls of each class over the whole planet, simulated seconds.
     pub mean_interval_s: [f32; 3],
