@@ -389,6 +389,26 @@ pub fn list_saves(root: &Path) -> Result<Vec<SaveEntry>> {
     Ok(entries)
 }
 
+/// Removes one catalog entry without allowing its path to escape the save root.
+pub fn delete_save(root: &Path, entry: &SaveEntry) -> Result<()> {
+    let file_name = entry.path.file_name().and_then(|name| name.to_str());
+    anyhow::ensure!(
+        matches!(file_name, Some(STATE_FILE | LEGACY_STATE_FILE)),
+        "Некорректный путь сохранения"
+    );
+    let expected_root = std::fs::canonicalize(root).context("opening the save directory")?;
+    let save_dir = entry
+        .path
+        .parent()
+        .context("save file has no parent directory")?;
+    let save_dir = std::fs::canonicalize(save_dir).context("opening the save folder")?;
+    anyhow::ensure!(
+        save_dir.parent() == Some(expected_root.as_path()) && save_dir.is_dir(),
+        "Сохранение находится вне каталога сохранений"
+    );
+    std::fs::remove_dir_all(&save_dir).context("removing the save folder")
+}
+
 pub fn load_game(
     entry: &SaveEntry,
     materials: std::sync::Arc<vi_core::MaterialRegistry>,
