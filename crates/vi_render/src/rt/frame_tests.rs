@@ -128,6 +128,71 @@ fn difference(a: &[u8], b: &[u8]) -> (f64, usize) {
 }
 
 #[test]
+#[ignore = "requires Vulkan ray query; validates cached local normals in actual RT and GI passes"]
+fn rt_frame_local_normal_cache_matches_standard_after_edits() {
+    let mut rig = Rig::new();
+    rig.renderer.exact_voxels = false;
+    rig.renderer.hashdag = true;
+    rig.renderer.normals.set_settings(crate::NormalSettings {
+        strength: 1.0, filter_radius: 2, interpolation: true,
+    });
+    let standard = rig.draw(40);
+    let rt = rig.draw_mode(RenderMode::Rt);
+    let (mean, large) = difference(&standard, &rt);
+    println!("cached local normals: standard vs RT mean {mean:.4}/255, {large} pixels over 8/255");
+    assert!(rig.renderer.rt_status().active);
+    assert!(mean < 1.0 && large * 100 < (SIZE.0 * SIZE.1) as usize);
+    let base = (rig.world.center() + Vec3::Y * (rig.world.generator().surface_radius(Vec3::Y) + 6.0)).floor().as_ivec3();
+    for y in 0..14 { for z in 0..6 {
+        rig.world.set(base + IVec3::new(2, y, z), vi_core::AIR);
+    } }
+    let rt = rig.draw(8);
+    rig.renderer.render_mode = RenderMode::Standard;
+    let standard = rig.draw(8);
+    let (mean, large) = difference(&standard, &rt);
+    println!("cached local normals after trench: standard vs RT mean {mean:.4}/255, {large} pixels over 8/255");
+    assert!(mean < 1.0 && large * 100 < (SIZE.0 * SIZE.1) as usize);
+    assert_eq!(rig.renderer.normals.stats().pending_pages, 0);
+
+    // The secondary-hit GI shaders use the same cache and bind-group layout.
+    rig.renderer.gi = true;
+    rig.renderer.render_mode = RenderMode::Rt;
+    rig.renderer.set_profiling(true);
+    rig.renderer.blocking_timer_readback = true;
+    let gi = rig.draw(16);
+    if let Some(times) = rig.renderer.read_pass_times(&rig.gpu.device) {
+        println!("RT GI GPU ms: gi={}, normal precomputation={}", times.gi, times.normals);
+        assert!(times.gi>0.0 && times.normals>0.0);
+    }
+    rig.renderer.set_profiling(false);
+    rig.renderer.blocking_timer_readback = false;
+    assert!(rig.renderer.rt_status().active);
+    assert!(gi.chunks_exact(4).any(|p| p[0] > 20 || p[1] > 20 || p[2] > 20));
+    rig.renderer.render_mode = RenderMode::Standard;
+    rig.renderer.progressive = 2;
+    rig.renderer.hvic = true;
+    rig.draw(1); // Cached/HVIC pipelines are independently prepared in the background.
+    let ready_started = std::time::Instant::now();
+    while rig.renderer.preparing() {
+        assert!(ready_started.elapsed() < std::time::Duration::from_secs(60), "cached pipelines did not finish");
+        rig.draw(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    rig.draw(32);
+    println!("warmed cache stats: {:?}", rig.renderer.cache_stats());
+    assert!(rig.renderer.cache_stats().reused > 0, "warmed cached geometry did not reuse intersections");
+    rig.renderer.normals.set_settings(crate::NormalSettings { strength: 0.0, ..Default::default() });
+    rig.draw(4);
+    assert_eq!(rig.renderer.normals.gpu_bytes(), 4352);
+    rig.renderer.normals.set_settings(crate::NormalSettings {
+        strength: 1.0, filter_radius: 2, interpolation: true,
+    });
+    rig.draw(16);
+    assert!(rig.renderer.normals.stats().ready_pages > 0);
+    assert!(rig.renderer.normals.stats().updated_pages <= 32);
+}
+
+#[test]
 #[ignore = "requires a native GPU with Vulkan ray query"]
 fn rt_frame_matches_the_dda_frame_in_exact_mode() {
     let mut rig = Rig::new();

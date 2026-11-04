@@ -80,8 +80,7 @@ fn gi_surface(px: vec2u) -> GiSurface {
     var axis = hit.axis;
     if (axis < 0) { axis = 1; }
     s.n = vec3f(axis_vec(axis)) * select(1.0, -1.0, rd[axis] > 0.0);
-    let natural = materials[hit.mat].w < -0.5;
-    s.ns = hit_shading_normal(hit, s.p, s.n, hit.t * pixel_angle(), natural);
+    s.ns = unpack_shading_normal(g.shading_normal);
     s.t = hit.t;
     s.ok = true;
     return s;
@@ -98,7 +97,9 @@ fn gi_radiance(hw: bool, ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
     let mat = h.mat;
     if (!found) { return sky(rd) * 0.12; }
     let q = ro + rd * t;
-    let n = secondary_normal(rd, axis, q, t);
+    var n = normalize(q-frame.world.xyz);
+    if (axis>=0) { n=vec3f(axis_vec(axis))*select(1.0,-1.0,rd[axis]>0.0); }
+    let ns = hit_shading_normal(h,q,n,(dist+t)*pixel_angle(),materials[mat].w < -0.5);
     let surface = q + n * 0.35;
     let natural = materials[mat].w < -0.5;
     var shadow = 0.0;
@@ -111,10 +112,11 @@ fn gi_radiance(hw: bool, ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
             shadow = sun_shadow_surface(surface, start, dist + t);
         }
     }
-    return secondary_lit(mat, cell, q, n, shadow, dist + t);
+    return secondary_lit_with_normal(mat, cell, q, ns, shadow, dist + t);
 }
 
 fn gi_trace_impl(hw: bool, gid: vec3u) {
+    normal_pixel_touch(gid.xy);
     if (any(gid.xy >= gi_params.half_size.xy)) { return; }
     let px = min(gid.xy * 2u + gi_quad_offset(gi_params.info.x), rt_size.xy - vec2u(1u));
     let s = gi_surface(px);

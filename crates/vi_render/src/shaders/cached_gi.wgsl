@@ -25,8 +25,11 @@ fn fs_cached_gi(in: FullscreenOut) -> @location(0) vec4f {
         let axis=select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(n.y)>0.9);
         let x=normalize(cross(n,axis)); let y=cross(n,x);
         let radius=sqrt(gi_random(seed+1u)); let angle=6.2831853*gi_random(seed+2u);
-        let direction=normalize(x*(radius*cos(angle))+y*(radius*sin(angle))+n*sqrt(1.0-radius*radius));
-        let origin=r.point_age.xyz+n*0.35;
+        var direction=normalize(x*(radius*cos(angle))+y*(radius*sin(angle))+n*sqrt(1.0-radius*radius));
+        let geometric=cached_geometric_normal(r);
+        let below=dot(direction,geometric);
+        if (below<0.05) { direction=normalize(direction+geometric*(0.05-below)); }
+        let origin=r.point_age.xyz+geometric*0.35;
         let hit=trace(origin,direction, min(frame.lod_distances.w,320.0),SHADOW_STEPS,
             distance(origin,frame.cam_pos.xyz),false,false);
         var incoming=sky(direction)*0.12;
@@ -35,8 +38,9 @@ fn fs_cached_gi(in: FullscreenOut) -> @location(0) vec4f {
             var normal=normalize(q-frame.world.xyz);
             if (hit.axis>=0) { normal=vec3f(axis_vec(hit.axis))*select(1.0,-1.0,direction[hit.axis]>0.0); }
             let mat=materials[hit.mat];
+            let geometric_hit=normal;
             normal=hit_shading_normal(hit,q,normal,distance(q,frame.cam_pos.xyz)*pixel_angle(),mat.w < -0.5);
-            let visibility=sun_shadow(q+normal*0.35,distance(q,frame.cam_pos.xyz));
+            let visibility=sun_shadow(q+geometric_hit*0.35,distance(q,frame.cam_pos.xyz));
             incoming=mat.rgb*(vec3f(0.025)+frame.sun_dir.w*max(dot(normal,frame.sun_dir.xyz),0.0)*visibility);
             if (mat.w>0.5 && mat.w<1.5) { incoming+=mat.rgb*0.8; }
         }

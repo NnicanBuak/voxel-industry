@@ -15,6 +15,21 @@ fn cached_tags(r: CachedHit) -> u32 { return bitcast<u32>(r.cell_tags.w); }
 fn cached_valid(r: CachedHit) -> bool { return (cached_tags(r) & 0x1000000u) != 0u; }
 fn cached_surface(r: CachedHit) -> bool { return (cached_tags(r) & 0x2000000u) != 0u; }
 
+// Three axis bits (axis 3 = radial) plus a sign bit. The shading normal never biases geometry.
+fn cached_geometry_tag(r: CachedHit) -> u32 {
+    let axis = (cached_tags(r) >> 8u) & 3u;
+    if (axis == 3u) { return axis; }
+    return axis | select(0u,4u,r.point_age[axis] > frame.cam_pos[axis]);
+}
+fn tagged_geometric_normal(tag: u32, point: vec3f) -> vec3f {
+    let axis = tag & 3u;
+    if (axis == 3u) { return normalize(point-frame.world.xyz); }
+    return vec3f(axis_vec(i32(axis)))*select(1.0,-1.0,(tag & 4u)!=0u);
+}
+fn cached_geometric_normal(r: CachedHit) -> vec3f {
+    return tagged_geometric_normal(cached_geometry_tag(r),r.point_age.xyz);
+}
+
 @compute @workgroup_size(64)
 fn cache_clear(@builtin(global_invocation_id) tid: vec3u) {
     let i = cache_linear(tid); let n = cache_pixels();
@@ -107,7 +122,8 @@ fn unpack_cached(r: CachedHit, pixel: vec2f) -> Hit {
     h.lod = i32((tags >> 10u) & 63u);
     h.cell = r.cell_tags.xyz;
     let rd = pixel_ray(pixel);
-    let n = r.normal_lod.xyz;
+    // Shading normals cannot tilt the plane of a cubic face.
+    let n = cached_geometric_normal(r);
     let denom = dot(rd,n);
     if (abs(denom) < 1e-5) { h.hit = false; return h; }
     h.t = dot(r.point_age.xyz-frame.cam_pos.xyz,n) / denom;
@@ -127,6 +143,7 @@ fn unpack_cached(r: CachedHit, pixel: vec2f) -> Hit {
 
 @fragment
 fn fs_cached(in: FullscreenOut) -> WorldOut {
+    normal_pixel_touch(vec2u(in.pos.xy));
     let p = vec2u(in.pos.xy); let i = cache_index(p);
     let owner = atomicLoad(&cache_work[16u+cache_pixels()+i]);
     var record: CachedHit; var h: Hit;
@@ -162,7 +179,16 @@ fn fs_cached(in: FullscreenOut) -> WorldOut {
         record.cell_tags = vec4i(h.cell,bitcast<i32>(tags));
     } else {
         atomicAdd(&cache_work[2],1u);
-        if (h.hit) { record.point_age=vec4f(frame.cam_pos.xyz+pixel_ray(in.pos.xy)*h.t,record.point_age.w); }
+        if (h.hit) {
+            let ray = pixel_ray(in.pos.xy);
+            let point = frame.cam_pos.xyz+ray*h.t;
+            record.point_age=vec4f(point,record.point_age.w);
+            if (normal_pages_updated()) {
+                var geometric = normalize(point-frame.world.xyz);
+                if (h.axis>=0) { geometric=vec3f(axis_vec(h.axis))*select(1.0,-1.0,ray[h.axis]>0.0); }
+                record.normal_lod=vec4f(hit_shading_normal(h,point,geometric,h.t*pixel_angle(),materials[h.mat].w < -0.5),record.normal_lod.w);
+            }
+        }
     }
     atomicMax(&cache_work[5],cache.state.x-u32(record.point_age.w));
     new_hits[i]=record;
@@ -170,7 +196,7 @@ fn fs_cached(in: FullscreenOut) -> WorldOut {
     if (!h.hit && (frame.dims.y & DEBUG_RAY_COST)==0u) {
         out.color=vec4f(sky(pixel_ray(in.pos.xy)),1.0); out.depth=0.0; return out;
     }
-    let shade=shade_hit(in.pos.xy,h);
+    let shade=shade_hit_with_normal(in.pos.xy,h,vec4f(record.normal_lod.xyz,1.0));
     out.color=shade.color; out.depth=shade.depth;
     return out;
 }

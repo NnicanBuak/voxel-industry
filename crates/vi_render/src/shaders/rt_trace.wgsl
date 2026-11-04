@@ -1,4 +1,4 @@
-// Trace and shadow passes of the ray tracing path. One AABB per non-empty 8³ chunk sits in a
+// Trace and shadow passes of the ray tracing path. One AABB per non-empty 8Р’С– chunk sits in a
 // per-region BLAS under a single TLAS; hardware traversal finds the chunks along the ray and a
 // short DDA over the chunk's 512-bit occupancy mask finds the voxel (see rt/accel.rs). Only
 // resident voxels exist here, the same geometry as the DDA in exact-voxels mode.
@@ -13,16 +13,26 @@
 @group(1) @binding(4) var<uniform> rt_size: vec4u;
 
 fn rt_store(gid: vec3u, found: bool, t: f32, cell: vec3i, axis: i32, mat: u32, lod: i32) {
+    normal_pixel_touch(gid.xy);
     var h: RtHit;
     h.t = t;
     h.tags = 0u;
     h.cell_lo = 0u;
     h.cell_hi = 0u;
+    h.shading_normal = 0u;
     if (found) {
         h.tags = mat | (u32(axis + 1) << 8u) | (u32(lod) << 10u);
         let packed = rt_pack_cell(cell);
         h.cell_lo = packed.x;
         h.cell_hi = packed.y;
+        let rd = pixel_ray(vec2f(gid.xy)+0.5);
+        let p = frame.cam_pos.xyz+rd*t;
+        let face_axis = max(axis,0);
+        // Match shade_hit's no-entry-face fallback exactly.
+        let a = select(face_axis,1,axis<0);
+        let n = vec3f(axis_vec(a))*select(1.0,-1.0,rd[a]>0.0);
+        let hit = rt_unpack(h);
+        h.shading_normal = pack_shading_normal(hit_shading_normal(hit,p,n,t*pixel_angle(),materials[mat].w < -0.5));
     }
     rt_hits[gid.y * rt_size.x + gid.x] = h;
 }
@@ -69,7 +79,7 @@ fn shadow_job(gid: vec3u) -> ShadowJob {
     let natural = materials[hit.mat].w < -0.5;
     // The same shading normal as shade_hit, so far smooth terrain does not shadow itself.
     let footprint = hit.t * pixel_angle();
-    let ns = hit_shading_normal(hit, p, n, footprint, natural);
+    let ns = unpack_shading_normal(g.shading_normal);
     let setup = hit_shadow_setup(p, n, ns, footprint, natural);
     job.kind = select(1u, 2u, setup.needed);
     job.surface = setup.surface;

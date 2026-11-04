@@ -1,7 +1,7 @@
 // G-buffer of the ray tracing path: the first hit of every primary ray, as written by the trace
 // pass and read by the shadow and lighting passes. Position and normal follow from the distance,
 // the entry face and the pixel ray; the cell and material feed `shade_hit` unchanged. One record
-// is 16 bytes, so a pass reads it with a single load.
+// is 20 bytes; the final shading normal is computed once and reused by shadows, lighting and GI.
 
 struct RtHit {
     t: f32,
@@ -11,6 +11,7 @@ struct RtHit {
     // The cell as three 21-bit coordinates: x and the low 11 bits of y, then the rest of y and z.
     cell_lo: u32,
     cell_hi: u32,
+    shading_normal: u32,
 };
 
 const RT_SHADOW_SHIFT: u32 = 16u;

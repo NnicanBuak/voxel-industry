@@ -5,7 +5,7 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
         std::fs::read_to_string(path).unwrap()
     };
-    let common = format!("{}\n{}", read("common"), read("voxel_normals"));
+    let common = format!("{}\n{}\n{}", read("common"), read("voxel_normal_cache"), read("voxel_normals"));
     let rt_common = common.replace("// HW_RESIDENT_BODY", &read("rt_resident"));
     let world = read("world");
     let cached = format!(
@@ -19,6 +19,7 @@ fn main() {
     let rt_trace = format!("enable wgpu_ray_query;\n{rt}\n{}", read("rt_trace"))
         .replace(&common, &rt_common);
     for (name, source) in [
+        ("voxel normal pages", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{}\n{}", common.replace("var<storage, read> voxel_normal_data:", "var<storage, read_write> voxel_normal_data:"), read("voxel_normal_update"))),
         ("RT trace", rt_trace.clone()),
         ("RT GI", format!("{rt_trace}\n{}", read("rt_gi"))),
         ("RT light", format!("{rt}

@@ -10,7 +10,13 @@ use std::time::Instant;
 /// Cache files kept per adapter, newest first; other worktrees may run other shader versions.
 const KEPT_VERSIONS: usize = 4;
 
-const SHADER_SOURCES: [&str; 11] = [
+const SHADER_SOURCES: [&str; 17] = [
+    include_str!("shaders/voxel_normal_update.wgsl"),
+    include_str!("shaders/hvic.wgsl"),
+    include_str!("shaders/rt_gbuffer.wgsl"),
+    include_str!("shaders/rt_trace.wgsl"),
+    include_str!("shaders/rt_light.wgsl"),
+    include_str!("shaders/rt_gi.wgsl"),
     include_str!("shaders/clipmaps.wgsl"),
     include_str!("shaders/cached.wgsl"),
     include_str!("shaders/cached_gi.wgsl"),

@@ -1,6 +1,6 @@
 // Shared by every pass: frame uniforms, the voxel world, ray traversal, sky and sun.
-// World layout (see voxel_buffers.rs): grid (per 32³ chunk) -> tables (64 entries per dense
-// chunk, one per 8³ brick) -> bricks (512 u8 voxels packed into 128 u32).
+// World layout (see voxel_buffers.rs): grid (per 32Р’С– chunk) -> tables (64 entries per dense
+// chunk, one per 8Р’С– brick) -> bricks (512 u8 voxels packed into 128 u32).
 // HashDAG mode keeps the same region/LOD directory; table word 0 holds a material DAG root
 // and `bricks` contains eight-u32 nodes instead of packed dense voxels. Chunk summaries
 // remain separate so a point lookup cannot replace volume occupancy used by AO.
@@ -53,7 +53,7 @@ struct Frame {
 @group(0) @binding(6) var<storage, read> brick_lod: array<vec4u>;
 @group(0) @binding(7) var<storage, read_write> visible_chunks: array<atomic<u32>>;
 @group(0) @binding(8) var height_map: texture_2d_array<f32>;
-// Level-1 aggregate pages (16³ four-word records), owned by regions that need 2-voxel cells.
+// Level-1 aggregate pages (16Р’С– four-word records), owned by regions that need 2-voxel cells.
 @group(0) @binding(14) var<storage, read> lod_pages: array<u32>;
 @group(0) @binding(9) var clip_samples: texture_2d_array<f32>;
 @group(0) @binding(10) var clip_sampler: sampler;
@@ -95,7 +95,7 @@ const PTR_FLAG: u32 = 0x10000000u;
 const NODE_MASK: u32 = 0x0FFFFFFFu;
 const NODE_WORDS: u32 = 9u;
 // Table words of one region slot: 64 chunk words, a four-word header (word 0: level-1 page or
-// NO_LOD_PAGE), then 8³ + 4³ + 2³ + 1 four-word LODs. Level 1 lives in `lod_pages`.
+// NO_LOD_PAGE), then 8Р’С– + 4Р’С– + 2Р’С– + 1 four-word LODs. Level 1 lives in `lod_pages`.
 const LOD_TABLE_WORDS: u32 = 2408u;
 const LOD_HEADER: u32 = 64u;
 const LOD_RECORDS: u32 = 68u;
@@ -135,12 +135,6 @@ const SHADOW_MAX_SKIP: f32 = 16.0;
 // Share of ambient occlusion also applied to direct sunlight, so the gradient stays visible
 // on lit ground instead of only in shade.
 const AO_DIRECT: f32 = 0.70;
-// Minimum weight of the smooth density normal in natural-surface shading (0 = voxel faces).
-const NATURAL_SMOOTH_NORMAL: f32 = 0.8;
-// Fill of the fullest neighbouring chunk (0..1) below which the smooth normal of natural
-// material gives way to the radial up vector, and above which it is used unchanged.
-const NATURAL_MASS_MIN: f32 = 0.55;
-const NATURAL_MASS_FULL: f32 = 0.9;
 
 struct FullscreenOut {
     @builtin(position) pos: vec4f,
@@ -393,22 +387,8 @@ fn procedural_material(p: vec3f) -> u32 {
     return select(0u, u32(frame.terrain.w), r < surface_height(d));
 }
 
-// A pixel-sized derivative of the coarse height field avoids shading subpixel voxel faces
-// from orbit. Edited chunks continue to use their own brick-density normals.
-fn procedural_normal(p: vec3f, footprint: f32) -> vec3f {
-    let radial = p - frame.world.xyz;
-    let up = normalize(radial);
-    let axis = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(up.y) > 0.9);
-    let x = normalize(cross(up, axis));
-    let y = cross(up, x);
-    let step = max(2.0 * heightmap_texel(), footprint * 2.0);
-    let dx = (surface_height(radial + x * step) - surface_height(radial - x * step)) / (2.0 * step);
-    let dy = (surface_height(radial + y * step) - surface_height(radial - y * step)) / (2.0 * step);
-    return normalize(up - x * dx - y * dy);
-}
-
 // ---------------------------------------------------------------- 3D clipmaps
-// Eight fixed 64³ windows, spacing 4..512 voxels. World-aligned toroidal addresses keep
+// Eight fixed 64Р’С– windows, spacing 4..512 voxels. World-aligned toroidal addresses keep
 // retained samples unchanged when a window moves; only entering slabs are regenerated.
 struct ClipField {
     density: f32, // positive inside; world-voxel scale, not a safe sphere-tracing distance
@@ -553,7 +533,7 @@ fn request_detail(cell: vec3i, distance: f32) {
     if (any(cell < vec3i(0)) || any(cell >= vec3i(world_size()))) { return; }
     let c = cell >> vec3u(5u);
     // Untouched ground is exact from the generator at any LOD. Edited regions are only a coarse
-    // proxy (one material per 8³ chunk) until loaded, which shows as steps while a chunk spans
+    // proxy (one material per 8Р’С– chunk) until loaded, which shows as steps while a chunk spans
     // more than a pixel, so they are requested (and kept resident) that much farther. A streamed
     // but untouched region is not edited: it keeps the ground limit (header word 1 of its table).
     let e = chunk_entry(c);
@@ -612,7 +592,7 @@ fn solid_at(p: vec3i) -> f32 {
     return select(0.0, 1.0, voxel_at(p) != 0u);
 }
 
-// Fraction of non-air voxels in the 8³ brick with brick coordinate `b`.
+// Fraction of non-air voxels in the 8Р’С– brick with brick coordinate `b`.
 fn brick_fill(b: vec3i) -> f32 {
     let p = b * 8;
     if (any(p < vec3i(0)) || any(p >= vec3i(world_size()))) {
@@ -674,52 +654,6 @@ fn resident_at(p: vec3f) -> bool {
     return all(v >= vec3i(0)) && all(v < vec3i(world_size())) && chunk_entry(v >> vec3u(5u)) != PROCEDURAL_FLAG;
 }
 
-// Smooth normal (xyz, zero where the field is flat) and the fill of the fullest chunk the
-// gradient reads, up to one chunk outside the surrounding 2³ (w, 0..1). A low w means the field
-// has no solid mass here: thin sand on a raised belt or grains in the air are smaller than a
-// chunk, and their gradient direction is meaningless. Ground always has a full chunk in reach.
-fn smooth_field(p: vec3f) -> vec4f {
-    let g = p / 8.0 - 0.5;
-    let b = vec3i(floor(g));
-    let f = g - floor(g);
-    var c: array<f32, 8>;
-    var mass = 0.0;
-    for (var i = 0; i < 8; i++) {
-        c[i] = brick_fill(b + vec3i(i & 1, (i >> 1) & 1, i >> 2));
-        mass = max(mass, c[i]);
-    }
-    var grad = vec3f(0.0);
-    for (var i = 0; i < 8; i++) {
-        let o = vec3i(i & 1, (i >> 1) & 1, i >> 2);
-        // Opposite corner along each axis, and the brick one step outside the 2³ block.
-        let side = select(vec3i(-1), vec3i(1), o == vec3i(1));
-        let ox = brick_fill(b + o + vec3i(side.x, 0, 0));
-        let oy = brick_fill(b + o + vec3i(0, side.y, 0));
-        let oz = brick_fill(b + o + vec3i(0, 0, side.z));
-        mass = max(mass, max(ox, max(oy, oz)));
-        let gx = select(c[i ^ 1] - ox, ox - c[i ^ 1], o.x == 1);
-        let gy = select(c[i ^ 2] - oy, oy - c[i ^ 2], o.y == 1);
-        let gz = select(c[i ^ 4] - oz, oz - c[i ^ 4], o.z == 1);
-        let w = select(1.0 - f, f, o == vec3i(1));
-        grad += vec3f(gx, gy, gz) * (w.x * w.y * w.z);
-    }
-    if (dot(grad, grad) < 1e-6) {
-        return vec4f(0.0, 0.0, 0.0, mass);
-    }
-    return vec4f(-normalize(grad), mass);
-}
-
-// Natural shading normal `sn` faded to the radial up vector where the density field has no solid
-// mass (`mass` from smooth_field): such sand is lit like the ground it came from instead of by a
-// sideways or downward gradient that left it nearly black. Bulky piles and the ground keep `sn`.
-fn natural_mass_normal(sn: vec3f, p: vec3f, mass: f32) -> vec3f {
-    let up = normalize(p - frame.world.xyz);
-    let w = smoothstep(NATURAL_MASS_MIN, NATURAL_MASS_FULL, mass);
-    if (dot(sn, sn) < 0.5) { return up; }
-    let m = mix(up, sn, w);
-    return select(up, normalize(m), dot(m, m) > 1e-4);
-}
-
 // ---------------------------------------------------------------- traversal
 
 struct Hit {
@@ -766,7 +700,7 @@ fn safe_dir(rd: vec3f) -> vec3f {
 // 2.0 kept 4x the distance (16x the surface) of full regions alive around the camera.
 const EXACT_DETAIL_LIMIT: f32 = 0.5;
 const DETAIL_REQUEST_LIMIT: f32 = 1.0;
-// Edited regions: requested until an 8³ chunk of their coarse proxy is under a pixel.
+// Edited regions: requested until an 8Р’С– chunk of their coarse proxy is under a pixel.
 const EXPLICIT_REQUEST_LIMIT: f32 = 8.0;
 
 // Benchmark mode: only resident voxels exist. Regions without GPU data are empty, and the far
@@ -783,7 +717,7 @@ const LOD_MAX_LEVEL: i32 = 5;
 fn lod_pixels() -> f32 { return clamp(frame.fog_color.w, 0.5, 8.0); }
 
 // Cell size exponent of the voxel LOD at `footprint` voxels per pixel: the largest power of two
-// that keeps a cell within lod_pixels(), capped so a cell never spans two 32³ regions.
+// that keeps a cell within lod_pixels(), capped so a cell never spans two 32Р’С– regions.
 fn lod_level(footprint: f32) -> i32 {
     return clamp(i32(floor(log2(max(footprint * lod_pixels(), 1.0)))), 0, LOD_MAX_LEVEL);
 }
@@ -865,15 +799,6 @@ fn lod_color(hit: Hit, fallback: vec3f) -> vec3f {
     let a = resident_lod(hit.cell,level);
     if ((a.x & 65535u) == 0u) { return fallback; }
     return vec3f(f32(a.y & 255u),f32((a.y>>8u)&255u),f32((a.y>>16u)&255u))/255.0;
-}
-fn lod_normal(hit: Hit, fallback: vec3f) -> vec3f {
-    if (hit.lod != 32) { return fallback; }
-    let level = region_lod_level(chunk_entry(hit.cell >> vec3u(5u)), hit.t*pixel_angle());
-    if (level == 0) { return fallback; }
-    let a = resident_lod(hit.cell,level);
-    let n = vec3f(vec3i(vec3u(a.z<<22u,a.z<<12u,a.z<<2u))>>vec3u(22u));
-    if (dot(n,n)<1.0 || dot(n,fallback)<=0.0) { return fallback; }
-    return normalize(n);
 }
 
 fn pixel_angle() -> f32 {
@@ -1049,14 +974,14 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         // A coarse proxy keeps one sample per chunk, so grates, thin decks and small rocks can
         // be missing and the ray crosses the region without a hit. Visibility of the crossing
         // itself requests the exact data; otherwise lost detail could never be loaded again.
-        // A coarse 32³ fallback (UNIFORM | COARSE, no table slot) requests detail the same way.
+        // A coarse 32Р’С– fallback (UNIFORM | COARSE, no table slot) requests detail the same way.
         if (!exact && primary && (e & COARSE_FLAG) != 0u && any(cc != requested_region)) {
             requested_region = cc;
             request_detail(vox, t + t_base);
         }
         // Explicit data is drawn from that data alone at every distance: edited ground no longer
         // matches the generator, and guessing which chunks still do drew contour rings over the
-        // spawn crater. A coarse proxy (one material per 8³ chunk) shows chunk-sized steps until
+        // spawn crater. A coarse proxy (one material per 8Р’С– chunk) shows chunk-sized steps until
         // its exact voxels stream in.
         let coarse = !exact && e != PROCEDURAL_FLAG && (e & COARSE_FLAG) != 0u;
         let resident_far = !exact && e != PROCEDURAL_FLAG && (coarse || (t + t_base) * pixel_angle() > EXACT_DETAIL_LIMIT);
@@ -1490,15 +1415,11 @@ fn secondary_normal(rd: vec3f, axis: i32, q: vec3f, t: f32) -> vec3f {
 
 // Radiance leaving a secondary hit: albedo times sun (with the caller's `shadow`) and the full
 // ambient, plus the glow of indicator voxels. `dist` is the distance from the camera, for detail.
-fn secondary_lit(mat_id: u32, cell: vec3i, q: vec3f, n: vec3f, shadow: f32, dist: f32) -> vec3f {
+fn secondary_lit_with_normal(mat_id: u32, cell: vec3i, q: vec3f, n: vec3f, shadow: f32, dist: f32) -> vec3f {
     let mat = materials[mat_id];
     var albedo = mat.rgb;
     if (mat.w < -0.5) {
         albedo *= natural_blotch(cell, dist * pixel_angle());
-        // Natural ground is lit mostly by its smooth normal, like the primary view.
-        let up = normalize(q - frame.world.xyz);
-        var col = albedo * lighting_with(q, normalize(mix(n, up, 0.7)), shadow, 0.8, 1.0);
-        return col;
     }
     var col = albedo * lighting_with(q, n, shadow, 0.8, 1.0);
     if (mat.w > 0.5 && mat.w < 1.5) { col += mat.rgb * 0.8; }
@@ -1606,4 +1527,11 @@ fn triangle_wire_color(bary: vec3f) -> vec4f {
 fn triangle_bary(vertex: u32) -> vec3f {
     return vec3f(select(0.0, 1.0, vertex % 3u == 0u),
         select(0.0, 1.0, vertex % 3u == 1u), select(0.0, 1.0, vertex % 3u == 2u));
+}
+
+// The cheap reflection path retains its radial approximation. GI passes a prepared local normal.
+fn secondary_lit(mat_id: u32, cell: vec3i, q: vec3f, n: vec3f, shadow: f32, dist: f32) -> vec3f {
+    var normal = n;
+    if (materials[mat_id].w < -0.5) { normal=normalize(mix(n,normalize(q-frame.world.xyz),0.7)); }
+    return secondary_lit_with_normal(mat_id,cell,q,normal,shadow,dist);
 }

@@ -1,4 +1,4 @@
-//! Passes of the ray tracing path: trace → G-buffer, sun shadows → mask, then a fullscreen
+//! Passes of the ray tracing path: trace в†’ G-buffer, sun shadows в†’ mask, then a fullscreen
 //! lighting pass that runs the shared `shade_hit` on both. The scene bind group (group 0) is the
 //! one every other voxel pass uses; group 1 holds the acceleration structure and the buffers.
 
@@ -7,7 +7,7 @@ use wgpu::util::DeviceExt;
 use super::{RtGi, RtScene};
 
 /// Bytes of one G-buffer texel (`RtHit` in rt_gbuffer.wgsl); it also holds the sun visibility.
-const HIT_STRIDE: u64 = 16;
+const HIT_STRIDE: u64 = 20;
 
 /// Shader source of the compute passes. `building_grid_inv` is prepended like for every voxel shader.
 pub fn trace_source(building_grid_inv: f32) -> String {

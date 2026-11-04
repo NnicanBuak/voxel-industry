@@ -157,7 +157,7 @@ fn hvic_invalidate(@builtin(global_invocation_id) tid: vec3u) {
     }
 }
 
-fn hv_enqueue(s: u32, point: vec3f, normal: vec3f, level: i32) {
+fn hv_enqueue(s: u32, point: vec3f, normal: vec3f, level: i32, geometric_tag: u32) {
     let now = hvic.counts.z;
     atomicStore(&hv[hv_used() + s], now);
     let light = hdata[hd_light(s)];
@@ -166,7 +166,7 @@ fn hv_enqueue(s: u32, point: vec3f, normal: vec3f, level: i32) {
     let stale = light.w < HV_REFINE_SAMPLES || now - last > hvic.work.y;
     if (light.w <= 0.0 || hv_random(s, now) < 0.25) {
         // Requesting pixels take turns supplying the representative surface sample.
-        hdata[hd_point(s)] = vec4f(point, f32(level));
+        hdata[hd_point(s)] = vec4f(point, f32(level)+f32(geometric_tag)/16.0);
         hdata[hd_normal(s)] = vec4f(normal, hdata[hd_normal(s)].w);
     }
     if (!(urgent || stale) || atomicExchange(&hv[hv_queued() + s], now) == now) { return; }
@@ -199,11 +199,11 @@ fn hvic_request(@builtin(global_invocation_id) tid: vec3u) {
     for (var c = 0u; c < 8u; c++) {
         let cell = base + vec3i(i32(c & 1u), i32((c >> 1u) & 1u), i32(c >> 2u));
         let s = hv_find(hv_key(cell, level, face), true);
-        if (s != HV_NONE) { hv_enqueue(s, point, normal, level); }
+        if (s != HV_NONE) { hv_enqueue(s, point, normal, level, cached_geometry_tag(r)); }
     }
     let parent = min(level + 1, HV_MAX_LEVEL);
     let s = hv_find(hv_key(vec3i(floor(point / f32(1 << u32(parent)))), parent, face), true);
-    if (s != HV_NONE) { hv_enqueue(s, point, normal, parent); }
+    if (s != HV_NONE) { hv_enqueue(s, point, normal, parent, cached_geometry_tag(r)); }
 }
 
 struct HvSample { light: vec3f, weight: f32 };
@@ -258,13 +258,13 @@ fn hv_irradiance(point: vec3f, normal: vec3f, level: i32) -> HvSample {
 
 // Adds one sample to an ancestor, creating it if needed; it keeps a representative surface
 // so the debug view and later direct requests can use it.
-fn hv_propagate(cell: vec3i, level: i32, face: u32, sample: vec3f, surface: vec3f, normal: vec3f, limit: f32) {
+fn hv_propagate(cell: vec3i, level: i32, face: u32, sample: vec3f, surface: vec3f, normal: vec3f, geometric_tag: u32, limit: f32) {
     let p = hv_find(hv_key(cell, level, face), true);
     if (p == HV_NONE) { return; }
     atomicStore(&hv[hv_used() + p], hvic.counts.z);
     let old = hdata[hd_light(p)];
     if (old.w <= 0.0) {
-        hdata[hd_point(p)] = vec4f(surface, f32(level));
+        hdata[hd_point(p)] = vec4f(surface, f32(level)+f32(geometric_tag)/16.0);
         hdata[hd_normal(p)] = vec4f(normal, hdata[hd_normal(p)].w);
     }
     // NOTE: concurrent rays into one ancestor may lose a sample (no atomic float add); the
@@ -304,11 +304,15 @@ fn hvic_update(@builtin(global_invocation_id) tid: vec3u) {
     let surface = hdata[hd_point(s)];
     let n = normalize(hdata[hd_normal(s)].xyz);
     let level = i32(surface.w);
+    let geometric_tag = u32(fract(surface.w)*16.0+0.5);
+    let geometric = tagged_geometric_normal(geometric_tag,surface.xyz);
     let size = f32(1 << u32(level));
     // Jitter across the cell plane: the entry integrates its whole cell, not one point.
     let jitter = (vec3f(hv_random(s, now * 5u + 1u), hv_random(s, now * 5u + 2u), hv_random(s, now * 5u + 3u)) - 0.5) * size;
-    let origin = surface.xyz + (jitter - n * dot(jitter, n)) * 0.5 + n * 0.35;
-    let direction = hv_direction(n, hv_random(s, now * 7u + 4u), hv_random(s, now * 7u + 5u));
+    let origin = surface.xyz + (jitter - geometric * dot(jitter, geometric)) * 0.5 + geometric * 0.35;
+    var direction = hv_direction(n, hv_random(s, now * 7u + 4u), hv_random(s, now * 7u + 5u));
+    let below = dot(direction,geometric);
+    if (below < 0.05) { direction = normalize(direction+geometric*(0.05-below)); }
     let camera_distance = distance(origin, frame_camera());
     let hit = trace(origin, direction, min(frame.lod_distances.w, 320.0), SHADOW_STEPS, camera_distance, false, false);
     var incoming = sky(direction) * hvic.tuning.z;
@@ -318,8 +322,9 @@ fn hvic_update(@builtin(global_invocation_id) tid: vec3u) {
         if (hit.axis >= 0) { normal = vec3f(axis_vec(hit.axis)) * select(1.0, -1.0, direction[hit.axis] > 0.0); }
         let mat = materials[hit.mat];
         let hit_distance = distance(q, frame_camera());
+        let geometric_hit = normal;
         normal = hit_shading_normal(hit, q, normal, hit_distance * pixel_angle(), mat.w < -0.5);
-        let visibility = sun_shadow(q + normal * 0.35, hit_distance);
+        let visibility = sun_shadow(q + geometric_hit * 0.35, hit_distance);
         incoming = mat.rgb * (vec3f(hvic.tuning.w) + frame.sun_dir.w * max(dot(normal, frame.sun_dir.xyz), 0.0) * visibility);
         if (mat.w > 0.5 && mat.w < 1.5) { incoming += mat.rgb * 0.8; }
         // Final gather through the cache: the hit's own irradiance at a coarser level adds the
@@ -343,7 +348,7 @@ fn hvic_update(@builtin(global_invocation_id) tid: vec3u) {
     for (var up = 1; up <= HV_ANCESTORS; up++) {
         if (key_level + up > HV_MAX_LEVEL) { break; }
         cell = cell >> vec3u(1u);
-        hv_propagate(cell, key_level + up, face, sample, surface.xyz, n, ancestor_limit);
+        hv_propagate(cell, key_level + up, face, sample, surface.xyz, n, geometric_tag, ancestor_limit);
     }
     let waited = now - u32(max(hdata[hd_normal(s)].w, 0.0));
     hdata[hd_normal(s)] = vec4f(n, f32(now));
