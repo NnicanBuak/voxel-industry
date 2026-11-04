@@ -14,6 +14,7 @@ pub enum Action {
     Settings,
     Exit,
     Load(SaveEntry),
+    Delete { root: PathBuf, entry: SaveEntry },
     Create { name: String, config: WorldConfig },
 }
 pub struct MainMenu {
@@ -25,6 +26,7 @@ pub struct MainMenu {
     root: PathBuf,
     entries: Vec<SaveEntry>,
     selected: Option<usize>,
+    delete_target: Option<PathBuf>,
     name: String,
     seed: String,
     config: WorldConfig,
@@ -40,6 +42,7 @@ impl MainMenu {
             root,
             entries: Vec::new(),
             selected: None,
+            delete_target: None,
             name: "Новая Луна".into(),
             seed: config.seed.to_string(),
             config,
@@ -77,6 +80,13 @@ impl MainMenu {
             Err(e) => self.error = Some(format!("Не удалось прочитать сохранения: {e:#}")),
         }
     }
+    pub fn delete_finished(&mut self, result: anyhow::Result<()>) {
+        self.loading = None;
+        match result {
+            Ok(()) => self.refresh(),
+            Err(error) => self.error = Some(format!("Не удалось удалить сохранение: {error:#}")),
+        }
+    }
     pub fn draw(&mut self, root: &mut egui::Ui) -> Option<Action> {
         if !self.active {
             return None;
@@ -90,6 +100,8 @@ impl MainMenu {
             Screen::New => 520.0,
         }
         .min((viewport.width() - 48.0).max(160.0));
+        let mut delete_confirmed = false;
+        let mut delete_cancelled = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(egui::Color32::from_rgb(10, 15, 24)))
             .show(root, |_| {});
@@ -119,15 +131,14 @@ impl MainMenu {
                     ui.add_space(30.0);
                     if let Some(loading) = &self.loading {
                         ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width(), 32.0),
-                            egui::Layout::left_to_right(egui::Align::Center)
-                                .with_main_align(egui::Align::Center),
+                            egui::vec2(ui.available_width(), 76.0),
+                            egui::Layout::top_down(egui::Align::Center),
                             |ui| {
                                 ui.spinner();
                                 ui.label(egui::RichText::new(loading).size(21.0));
+                                ui.label("Подготовка выполняется в фоне.");
                             },
                         );
-                        ui.label("Подготовка мира выполняется в фоне.");
                     } else {
                         match self.screen {
                             Screen::Main => {
@@ -163,7 +174,7 @@ impl MainMenu {
                                     ui.label("Сохранений пока нет. Создайте новую Луну.");
                                 }
                                 egui::ScrollArea::vertical()
-                                    .max_height((ui.available_height() - 130.0).max(100.0))
+                                    .max_height((viewport.height() - 360.0).clamp(180.0, 640.0))
                                     .show(ui, |ui| {
                                         for (i, entry) in self.entries.iter().enumerate() {
                                             let detail = entry
@@ -214,67 +225,126 @@ impl MainMenu {
                                             ui.add_space(6.0);
                                         }
                                     });
-                                ui.add_space(14.0);
+                                ui.add_space(10.0);
                                 let selected = self.selected.and_then(|i| self.entries.get(i));
                                 if ui
                                     .add_enabled(
                                         selected.is_some_and(|e| e.error.is_none()),
                                         egui::Button::new("Загрузить выбранное")
-                                            .min_size(egui::vec2(240.0, 40.0)),
+                                            .min_size(egui::vec2(300.0, 40.0)),
                                     )
                                     .clicked()
                                 {
                                     action = selected.cloned().map(Action::Load);
                                 }
-                                if ui.button("Обновить список").clicked() {
+                                if ui
+                                    .add_enabled(
+                                        selected.is_some(),
+                                        egui::Button::new("Удалить выбранное")
+                                            .min_size(egui::vec2(300.0, 32.0))
+                                            .fill(egui::Color32::from_rgb(116, 43, 43)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.delete_target = selected.map(|entry| entry.path.clone());
+                                }
+                                if ui
+                                    .add_sized(
+                                        [300.0, 32.0],
+                                        egui::Button::new("Обновить список"),
+                                    )
+                                    .clicked()
+                                {
                                     self.refresh();
                                 }
-                                if ui.button("Назад").clicked() {
+                                if ui
+                                    .add_sized([300.0, 32.0], egui::Button::new("Назад"))
+                                    .clicked()
+                                {
                                     self.screen = Screen::Main;
                                 }
                             }
                             Screen::New => {
                                 ui.heading("Новое прохождение");
                                 ui.add_space(12.0);
+                                let form_width = width.min(400.0);
                                 ui.label("Название");
-                                ui.add(
+                                ui.add_sized(
+                                    [form_width, 24.0],
                                     egui::TextEdit::singleline(&mut self.name)
                                         .char_limit(80)
-                                        .desired_width(width.min(400.0))
                                         .horizontal_align(egui::Align::Center),
                                 );
                                 ui.label("Seed");
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(ui.available_width(), 24.0),
+                                    egui::vec2(form_width, 28.0),
                                     egui::Layout::left_to_right(egui::Align::Center)
                                         .with_main_align(egui::Align::Center),
                                     |ui| {
-                                        ui.add(
+                                        ui.add_sized(
+                                            [form_width - 108.0, 24.0],
                                             egui::TextEdit::singleline(&mut self.seed)
                                                 .char_limit(10)
-                                                .desired_width((width - 130.0).min(250.0))
                                                 .horizontal_align(egui::Align::Center),
                                         );
-                                        if ui.button("Случайный").clicked() {
+                                        if ui
+                                            .add_sized(
+                                                [100.0, 24.0],
+                                                egui::Button::new("Случайный"),
+                                            )
+                                            .clicked()
+                                        {
                                             self.seed = crate::worldgen::random_seed().to_string();
                                         }
                                     },
                                 );
                                 ui.add_space(10.0);
-                                let mut radius = self.config.radius_voxels as f32
-                                    * vi_core::units::WORLD_VOXEL_SIZE_M;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut radius, 12.8..=819.2)
-                                            .text("Радиус Луны, м"),
-                                    )
-                                    .changed()
-                                {
-                                    self.config.radius_voxels =
-                                        (radius / vi_core::units::WORLD_VOXEL_SIZE_M).round()
-                                            as u32;
+                                let mut radius_voxels =
+                                    self.config.radius_voxels.clamp(1024, 10_000);
+                                ui.label("Радиус Луны, воксели");
+                                let radius_changed = ui.allocate_ui_with_layout(
+                                    egui::vec2(form_width, 28.0),
+                                    egui::Layout::left_to_right(egui::Align::Center)
+                                        .with_main_align(egui::Align::Center),
+                                    |ui| {
+                                        let changed = ui
+                                            .add_sized(
+                                                [form_width - 72.0, 24.0],
+                                                egui::Slider::new(
+                                                    &mut radius_voxels,
+                                                    1024..=10_000,
+                                                ),
+                                            )
+                                            .changed();
+                                        ui.add_sized(
+                                            [64.0, 24.0],
+                                            egui::Label::new(radius_voxels.to_string()),
+                                        );
+                                        changed
+                                    },
+                                )
+                                .inner;
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.1} м",
+                                        radius_voxels as f32
+                                            * vi_core::units::WORLD_VOXEL_SIZE_M,
+                                    ))
+                                    .weak(),
+                                );
+                                if radius_changed || self.config.radius_voxels != radius_voxels {
+                                    self.config.radius_voxels = radius_voxels;
                                     self.config.heightmap_resolution =
                                         Some((self.config.radius_voxels / 3).clamp(64, 1365));
+                                }
+                                if radius_voxels > 5000 {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new("Радиус больше 5000 вокселей увеличивает объём мира: генерация и подгрузка регионов потребуют больше процессорного времени и оперативной памяти. Видеопамять зависит от дальности прорисовки.")
+                                                .color(egui::Color32::from_rgb(245, 190, 92)),
+                                        )
+                                        .wrap(),
+                                    );
                                 }
                                 ui.collapsing("Параметры поверхности", |ui| {
                                     ui.add(
@@ -306,7 +376,7 @@ impl MainMenu {
                                     .add_enabled(
                                         valid,
                                         egui::Button::new("Создать и начать")
-                                            .min_size(egui::vec2(240.0, 44.0)),
+                                            .min_size(egui::vec2(form_width, 44.0)),
                                     )
                                     .clicked()
                                 {
@@ -323,7 +393,13 @@ impl MainMenu {
                                         "Seed должен быть целым числом от 0 до 4294967295",
                                     );
                                 }
-                                if ui.button("Назад").clicked() {
+                                if ui
+                                    .add_sized(
+                                        [form_width, 32.0],
+                                        egui::Button::new("Назад"),
+                                    )
+                                    .clicked()
+                                {
                                     self.screen = Screen::Main;
                                 }
                             }
@@ -335,6 +411,47 @@ impl MainMenu {
                     }
                 });
             });
+        if let Some(target) = &self.delete_target {
+            let name = self
+                .entries
+                .iter()
+                .find(|entry| &entry.path == target)
+                .map(|entry| entry.name.as_str()).unwrap_or("выбранное сохранение");
+            egui::Modal::new(egui::Id::new("delete save confirmation")).show(&ctx, |ui| {
+                ui.set_width(360.0_f32.min((viewport.width() - 40.0).max(100.0)));
+                ui.heading("Удалить сохранение?");
+                ui.label(format!(
+                    "Сохранение «{name}» будет удалено без возможности восстановления."
+                ));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new("Удалить")
+                                .fill(egui::Color32::from_rgb(150, 48, 48)),
+                        )
+                        .clicked()
+                    {
+                        delete_confirmed = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        delete_cancelled = true;
+                    }
+                });
+            });
+        }
+        if delete_cancelled {
+            self.delete_target = None;
+        } else if delete_confirmed {
+            if let Some(target) = self.delete_target.take() {
+                if let Some(entry) = self.entries.iter().find(|entry| entry.path == target) {
+                    action = Some(Action::Delete {
+                        root: self.root.clone(),
+                        entry: entry.clone(),
+                    });
+                }
+            }
+        }
         action
     }
 }

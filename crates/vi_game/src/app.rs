@@ -304,7 +304,7 @@ fn current_monitor_label(window: &Window) -> Option<String> {
 
 struct App {
     main_menu: Option<crate::main_menu::MainMenu>,
-    menu_job: Option<Receiver<Result<Game>>>,
+    menu_job: Option<MenuJob>,
     menu_paused: bool,
     quit_requested: bool,
     audio: Option<crate::audio::SuitAudio>,
@@ -355,6 +355,16 @@ struct App {
     started: Instant,
     first_frame_logged: bool,
     autosave: Option<AutoSaver>,
+}
+
+enum MenuJob {
+    Open(Receiver<Result<Game>>),
+    Delete(Receiver<Result<()>>),
+}
+
+enum MenuJobResult {
+    Opened(Result<Game>),
+    Deleted(Result<()>),
 }
 
 impl Gfx {
@@ -500,6 +510,41 @@ impl App {
             }
             Action::Settings => self.toggle_graphics_menu(),
             Action::Exit => self.quit_requested = true,
+            Action::Delete { root, entry } => {
+                if self.menu_job.is_some() || self.handover.is_some() {
+                    return;
+                }
+                if entry
+                    .header
+                    .as_ref()
+                    .is_some_and(|header| header.save_id == self.game.save_id)
+                {
+                    if let Some(menu) = &mut self.main_menu {
+                        menu.error = Some("Нельзя удалить сохранение текущего прохождения.".into());
+                    }
+                    return;
+                }
+                let (sender, receiver) = mpsc::channel();
+                let task = std::thread::Builder::new()
+                    .name("save-delete".into())
+                    .spawn(move || {
+                        let _ = sender.send(crate::save::delete_save(&root, &entry));
+                    });
+                match task {
+                    Ok(_) => {
+                        self.menu_job = Some(MenuJob::Delete(receiver));
+                        if let Some(menu) = &mut self.main_menu {
+                            menu.error = None;
+                            menu.loading = Some("Удаляем сохранение…".into());
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(menu) = &mut self.main_menu {
+                            menu.error = Some(format!("Не удалось начать удаление: {error}"));
+                        }
+                    }
+                }
+            }
             action => {
                 if self.menu_job.is_some() || self.handover.is_some() {
                     return;
@@ -536,7 +581,7 @@ impl App {
                     });
                 match task {
                     Ok(_) => {
-                        self.menu_job = Some(receiver);
+                        self.menu_job = Some(MenuJob::Open(receiver));
                         if let Some(menu) = &mut self.main_menu {
                             menu.error = None;
                             menu.loading = Some("Подготавливаем мир…".into());
@@ -908,26 +953,40 @@ impl App {
     /// Picks up a finished moon and swaps in a prepared one; cheap enough to call every frame.
     fn poll_background(&mut self) {
         if let Some(job) = &self.menu_job {
-            let result = match job.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err(anyhow::anyhow!("Подготовка мира прервана")))
-                }
+            let result = match job {
+                MenuJob::Open(receiver) => match receiver.try_recv() {
+                    Ok(result) => Some(MenuJobResult::Opened(result)),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some(MenuJobResult::Opened(Err(
+                        anyhow::anyhow!("Подготовка мира прервана"),
+                    ))),
+                },
+                MenuJob::Delete(receiver) => match receiver.try_recv() {
+                    Ok(result) => Some(MenuJobResult::Deleted(result)),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some(MenuJobResult::Deleted(Err(
+                        anyhow::anyhow!("Удаление сохранения прервано"),
+                    ))),
+                },
             };
             if let Some(result) = result {
                 self.menu_job = None;
                 match result {
-                    Ok(game) => {
+                    MenuJobResult::Opened(Ok(game)) => {
                         if let Some(menu) = &mut self.main_menu {
                             menu.loading = Some("Готовим графику…".into());
                         }
                         self.begin_handover(game);
                     }
-                    Err(error) => {
+                    MenuJobResult::Opened(Err(error)) => {
                         if let Some(menu) = &mut self.main_menu {
                             menu.loading = None;
                             menu.error = Some(format!("Не удалось открыть мир: {error:#}"));
+                        }
+                    }
+                    MenuJobResult::Deleted(result) => {
+                        if let Some(menu) = &mut self.main_menu {
+                            menu.delete_finished(result);
                         }
                     }
                 }
