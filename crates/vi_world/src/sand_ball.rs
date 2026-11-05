@@ -1,6 +1,6 @@
 //! Coherent portions of loose material: one ballistic body until first contact.
 use glam::{IVec3, Vec3};
-use vi_core::{CollisionShape, MaterialId, AIR};
+use vi_core::{CollisionShape, MaterialId, OrientedCapsule, AIR};
 use vi_moon::{Cargo, MassProfile};
 use crate::{Flight, World};
 
@@ -46,6 +46,15 @@ fn touches(world: &World, center: Vec3, radius: f32, obstacles: &[CollisionShape
     false
 }
 
+/// Exact sphere/capsule contact for the player's single movement collider.
+fn touches_player(center: Vec3, radius: f32, player: Option<OrientedCapsule>) -> bool {
+    let Some(capsule) = player else { return false; };
+    let axis = capsule.axis.normalize_or_zero();
+    let along = (center - capsule.center).dot(axis).clamp(-capsule.half_segment, capsule.half_segment);
+    let closest = capsule.center + axis * along;
+    center.distance_squared(closest) <= (radius + capsule.radius).powi(2)
+}
+
 impl World {
     pub fn sand_ball_radius(&self, count: u32) -> f32 { radius(count) }
     pub fn sand_ball_count(&self) -> usize { self.sand_balls.len() }
@@ -62,34 +71,31 @@ impl World {
         true
     }
 
-    pub(crate) fn step_sand_balls(&mut self, dt: f32, player: &[CollisionShape], buildings: &[CollisionShape]) {
+    pub(crate) fn step_sand_balls(&mut self, dt: f32, player: Option<OrientedCapsule>,
+        ball_obstacles: &[CollisionShape], buildings: &[CollisionShape]) {
         let balls = std::mem::take(&mut self.sand_balls);
         for mut ball in balls {
             let before = ball.pos;
             let reach = Vec3::splat(ball.radius() + ball.vel.length() * dt + 1.0);
-            let colliders: Vec<_> = player.iter().chain(buildings).copied().filter(|s|
+            let colliders: Vec<_> = ball_obstacles.iter().chain(buildings).copied().filter(|s|
                 (s.center() - ball.pos).abs().cmple(s.aabb_half() + reach).all()).collect();
             let obstacles = colliders.as_slice();
             ball.vel += self.gravity_at(ball.pos) / self.body.voxel_m() * dt;
             let travel = ball.vel * dt;
             let steps = (travel.length() / 0.5).ceil().max(1.0) as u32;
             let step = travel / steps as f32;
-            let mut hit = touches(self, ball.pos, ball.radius(), obstacles);
+            let radius = ball.radius();
+            let mut hit = touches_player(ball.pos, radius, player)
+                || touches(self, ball.pos, radius, obstacles);
             for _ in 0..steps {
                 if hit { break; }
                 let next = ball.pos + step;
-                hit = touches(self, next, ball.radius(), obstacles);
+                hit = touches_player(next, radius, player)
+                    || touches(self, next, radius, obstacles);
                 if !hit { ball.pos = next; }
             }
             if hit {
-                // Preserve velocity, momentum and every voxel. Ordinary grain collisions
-                // handle the subsequent scattering and settling.
-                let grains: Vec<_> = ball.grains().collect();
-                self.record_flights(grains.iter().map(|(pos, _, m)| {
-                    let corner = *pos - Vec3::splat(0.5);
-                    (corner, corner, *m)
-                }));
-                self.import_grains(&grains);
+                self.fragment_ball(ball, dt);
                 continue;
             }
             if !self.in_bounds(ball.pos.floor().as_ivec3()) {
@@ -104,6 +110,25 @@ impl World {
             self.flights_version += 1;
             self.sand_balls.push(ball);
         }
+    }
+
+    /// Breaks the body into independently integrated voxels. The radial kick is balanced around
+    /// its mean so the fragment cloud retains the sphere's incoming linear momentum.
+    fn fragment_ball(&mut self, ball: SandBall, dt: f32) {
+        const FRAGMENT_SPREAD_M_S: f32 = 1.5;
+        let grains: Vec<_> = ball.grains().collect();
+        let mean_direction = grains.iter().map(|(pos, _, _)|
+            (*pos - ball.pos).normalize_or_zero()).sum::<Vec3>() / grains.len().max(1) as f32;
+        let spread = FRAGMENT_SPREAD_M_S / self.body.voxel_m();
+        let fragments: Vec<_> = grains.into_iter().map(|(pos, _, material)| {
+            let direction = (pos - ball.pos).normalize_or_zero();
+            let velocity = ball.vel + (direction - mean_direction) * spread;
+            let corner = pos - Vec3::splat(0.5);
+            (corner, corner + velocity * dt, material, pos, velocity)
+        }).collect();
+        self.record_flights(fragments.iter().map(|(from, to, material, _, _)| (*from, *to, *material)));
+        let grains: Vec<_> = fragments.into_iter().map(|(_, _, material, pos, velocity)| (pos, velocity, material)).collect();
+        self.import_grains(&grains);
     }
 
     fn ball_mass(&self, ball: &SandBall) -> f64 {
@@ -236,6 +261,6 @@ mod tests {
             axes: [Vec3::X, Vec3::Y, Vec3::Z] };
         world.step_debris_with_obstacles(1.0 / 30.0, &[CollisionShape::Box(collider)]);
         assert_eq!(world.sand_ball_count(), 0);
-        assert_eq!(world.grain_count(), 20);
+        assert_eq!(world.grain_count(), 20, "the full portion becomes independently simulated voxels");
     }
 }
