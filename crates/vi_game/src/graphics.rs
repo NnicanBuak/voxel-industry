@@ -12,6 +12,9 @@ use crate::quality::{Preset, Quality, QualityOptions};
 
 pub const USER_GRAPHICS_FILE: &str = "graphics.user.ron";
 
+/// Accepted range of [`GraphicsSettings::voxel_distance`].
+pub const VOXEL_DISTANCE_RANGE: (f32, f32) = (0.25, 4.0);
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GraphicsSettings {
@@ -20,6 +23,11 @@ pub struct GraphicsSettings {
     pub normals: NormalQuality,
     /// Largest voxel LOD cell on screen. Changes how sparse the far world is, never its geometry.
     pub voxel_detail: VoxelDetail,
+    /// Multiplier of every voxel LOD distance (exact voxels and all coarser levels alike), applied on
+    /// top of `voxel_detail`: 2 doubles each level's range, 0.5 halves it. The renderer still caps
+    /// the exact-voxel range by planet size, so large values only help up to that ceiling.
+    /// Not a quality option: presets and auto calibration leave it alone.
+    pub voxel_distance: f32,
     /// GPU memory for exact voxel detail, MiB; `None` lets the renderer take its default share.
     /// Not a quality option: presets and auto calibration leave it alone.
     pub voxel_budget_mib: Option<u32>,
@@ -116,6 +124,7 @@ impl Default for GraphicsSettings {
             impostor_lod: Default::default(),
             normals: NormalQuality::Standard,
             voxel_detail: VoxelDetail::High,
+            voxel_distance: 1.0,
             voxel_budget_mib: None,
             svo: false,
             hashdag: false,
@@ -295,7 +304,10 @@ impl GraphicsSettings {
 
     /// LOD cell size in pixels that the renderer enforces for every region.
     pub fn voxel_lod_pixels(&self) -> f32 {
-        self.voxel_lod_pixels_override.unwrap_or_else(|| self.voxel_detail.lod_pixels())
+        self.voxel_lod_pixels_override.unwrap_or_else(|| {
+            let scale = if self.voxel_distance.is_finite() { self.voxel_distance } else { 1.0 };
+            self.voxel_detail.lod_pixels() / scale.clamp(VOXEL_DISTANCE_RANGE.0, VOXEL_DISTANCE_RANGE.1)
+        })
     }
 
     /// Exact-detail memory budget in bytes; `None` is the renderer's default share of the buffer limit.
@@ -595,6 +607,13 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
             })
             .response
             .on_hover_text("Largest voxel LOD cell allowed on screen. Lower levels make the distant world sparser; the terrain itself and its physics do not change, and no holes appear. Measured today: Low is not faster than High (up to 1.5x slower), Ultra costs about the same as High.");
+        ui.end_row();
+
+        ui.label("Voxel distance");
+        ui.add(egui::Slider::new(&mut settings.voxel_distance, VOXEL_DISTANCE_RANGE.0..=VOXEL_DISTANCE_RANGE.1)
+            .logarithmic(true)
+            .custom_formatter(|v, _| format!("×{v:.2}")))
+            .on_hover_text("Scales the distance of every voxel LOD level together, not only the exact voxels. Lower is cheaper. The renderer also cuts detail beyond a fixed range for the planet size, so values above that range change nothing.");
         ui.end_row();
 
         ui.label("Voxel memory");
