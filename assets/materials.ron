@@ -120,7 +120,7 @@
      density: 5.0, color: (0.48, 0.52, 0.56)),
     // Appended to preserve IDs in existing saves. One voxel contains three loose voxels.
     (name: "compressed_regolith", display_name: "Regolith", state: Solid,
-     density: 4.5, hardness: 1.0, color: (0.25, 0.25, 0.25),
+     density: 4.5, hardness: 1.0, color: (0.20, 0.20, 0.20),
      fracture_product: Some("regolith"), compressed_from: Some("regolith"), price: 3.0),
     (name: "compressed_breccia_rubble", display_name: "Compressed Breccia", state: Solid,
      density: 7.2, hardness: 1.0, color: (0.13, 0.15, 0.13),
