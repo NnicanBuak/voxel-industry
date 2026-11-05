@@ -74,8 +74,7 @@ fn gi_surface(px: vec2u) -> GiSurface {
     if (!rt_is_hit(g)) { return s; }
     let rd = pixel_ray(vec2f(px) + 0.5);
     let hit = rt_unpack(g);
-    // Far terrain and coarse proxies (lod 16 and up) keep the plain ambient; see rt_light.wgsl.
-    if (hit.lod >= 16) { return s; }
+    if (rt_gi_weight(hit.t) <= 0.0) { return s; }
     s.p = frame.cam_pos.xyz + rd * hit.t;
     var axis = hit.axis;
     if (axis < 0) { axis = 1; }

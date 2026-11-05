@@ -128,6 +128,48 @@ fn difference(a: &[u8], b: &[u8]) -> (f64, usize) {
 }
 
 #[test]
+#[ignore = "requires a native GPU with Vulkan ray query"]
+fn edited_lod_recovers_after_archive_restore() {
+    let mut rig = Rig::new();
+    rig.renderer.exact_voxels = false;
+    rig.renderer.render_scale = 0.5;
+    rig.renderer.voxel_lod_pixels = 4.0;
+    let edits = rig.world.export_edits();
+    assert!(!edits.is_empty());
+    let indices: Vec<u32> = edits.iter().map(|(index, _)| *index).collect();
+
+    for distance in [0.0, 64.0] {
+        let original_camera = rig.camera;
+        rig.camera.position -= rig.camera.forward * distance;
+        rig.renderer.render_mode = RenderMode::Standard;
+        let before = rig.draw(32);
+        rig.world.import_edits(edits.clone());
+        assert!(indices.iter().all(|&index| matches!(
+            rig.world.chunk(index as usize),
+            vi_world::Chunk::Coarse(_)
+        )));
+        for _ in &indices {
+            rig.world.stream_visible(&indices, rig.camera.position);
+        }
+        assert!(indices.iter().all(|&index| !matches!(
+            rig.world.chunk(index as usize),
+            vi_world::Chunk::Coarse(_)
+        )));
+        assert!(rig.world.export_edits() == edits);
+        let dda = rig.draw(32);
+        let rt = rig.draw_mode(RenderMode::Rt);
+        for (mode, image) in [("DDA", dda), ("RT", rt)] {
+            let (mean, large) = difference(&before, &image);
+            assert!(
+                mean < 1.0 && large * 100 < (SIZE.0 * SIZE.1) as usize,
+                "{mode} after archive restore at offset {distance}: {mean:.4}/255, {large} pixels"
+            );
+        }
+        rig.camera = original_camera;
+    }
+}
+
+#[test]
 #[ignore = "requires Vulkan ray query; validates cached local normals in actual RT and GI passes"]
 fn rt_frame_local_normal_cache_matches_standard_after_edits() {
     let mut rig = Rig::new();

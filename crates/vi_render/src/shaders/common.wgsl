@@ -526,6 +526,12 @@ fn clip_field(p: vec3f) -> ClipField {
     return field;
 }
 
+fn region_has_edits(e: u32) -> bool {
+    if ((e & COARSE_FLAG) != 0u) { return true; }
+    if ((e & (PTR_FLAG | UNIFORM_FLAG)) != PTR_FLAG) { return false; }
+    return tables[lod_slot(e) * LOD_TABLE_WORDS + LOD_HEADER + 1u] != 0u;
+}
+
 fn request_detail(cell: vec3i, distance: f32) {
     // Exact-voxels mode shows resident data only, so nothing is ever streamed in for it.
     if (exact_voxels()) { return; }
@@ -537,11 +543,7 @@ fn request_detail(cell: vec3i, distance: f32) {
     // more than a pixel, so they are requested (and kept resident) that much farther. A streamed
     // but untouched region is not edited: it keeps the ground limit (header word 1 of its table).
     let e = chunk_entry(c);
-    var edited = (e & COARSE_FLAG) != 0u;
-    if (!edited && (e & (PTR_FLAG | UNIFORM_FLAG)) == PTR_FLAG) {
-        edited = tables[lod_slot(e) * LOD_TABLE_WORDS + LOD_HEADER + 1u] != 0u;
-    }
-    let limit = select(DETAIL_REQUEST_LIMIT, EXPLICIT_REQUEST_LIMIT, edited);
+    let limit = select(DETAIL_REQUEST_LIMIT, EXPLICIT_REQUEST_LIMIT, region_has_edits(e));
     if (distance * pixel_angle() > limit) { return; }
     let n = frame.dims.x;
     let id = u32(c.x) + u32(c.y) * n + u32(c.z) * n * n + 1u;
@@ -662,7 +664,7 @@ struct Hit {
     mat: u32,
     cell: vec3i,
     axis: i32,
-    // 1/8: voxel cells; 16: procedural field; 32: resident edited field.
+    // 1: exact voxel; 16 + level: procedural LOD; 32 + level: resident LOD.
     lod: i32,
     // Traversal iterations spent by the ray, for the ray cost view.
     steps: i32,
@@ -693,12 +695,8 @@ fn safe_dir(rd: vec3f) -> vec3f {
     return select(rd, select(-tiny, tiny, rd >= vec3f(0.0)), abs(rd) < tiny);
 }
 
-// Exact voxels are traced while a voxel covers at least 1 / EXACT_DETAIL_LIMIT pixels (2 px
-// here, about 40 m at 1080p / 75 degrees); farther resident terrain uses the far field.
-// Detail requests reach twice as far, so data is resident before the switch. Untouched
-// ground beyond that is drawn from the generator's voxel LOD and needs no exact region:
-// 2.0 kept 4x the distance (16x the surface) of full regions alive around the camera.
-const EXACT_DETAIL_LIMIT: f32 = 0.5;
+// Shading fades independently of the selected geometry level.
+const DETAIL_SHADING_FADE: f32 = 0.5;
 const DETAIL_REQUEST_LIMIT: f32 = 1.0;
 // Edited regions: requested until an 8Р’С– chunk of their coarse proxy is under a pixel.
 const EXPLICIT_REQUEST_LIMIT: f32 = 8.0;
@@ -710,16 +708,38 @@ fn exact_voxels() -> bool {
 }
 
 const LOD_MAX_LEVEL: i32 = 5;
+const MAX_LOD_CELL_RADIUS: f32 = 28.0; // ceil(sqrt(3) * 16)
 
 // Voxel detail setting: voxel LOD cells cover at most this many pixels (fog_color.w, 1..8).
 // 1 keeps every visible voxel until it is under a pixel; larger values simplify distant
 // ground sooner, with fewer traversal steps.
 fn lod_pixels() -> f32 { return clamp(frame.fog_color.w, 0.5, 8.0); }
 
-// Cell size exponent of the voxel LOD at `footprint` voxels per pixel: the largest power of two
-// that keeps a cell within lod_pixels(), capped so a cell never spans two 32Р’С– regions.
-fn lod_level(footprint: f32) -> i32 {
-    return clamp(i32(floor(log2(max(footprint * lod_pixels(), 1.0)))), 0, LOD_MAX_LEVEL);
+// Select a whole cube using its nearest point to the camera. Every ray visiting
+// the cube (including a sun ray) makes the same decision, even at its edges.
+fn voxel_lod_level(vox: vec3i, minimum: i32) -> i32 {
+    let camera = frame.cam_pos.xyz;
+    let scale = pixel_angle() * lod_pixels();
+    let from_camera = (vec3f(vox) + 0.5 - camera) * scale;
+    let upper_squared = max(dot(from_camera, from_camera), 1.0);
+    // The base-two exponent gives floor(log2(upper_squared)) without a logarithm.
+    let exponent = i32((bitcast<u32>(upper_squared) >> 23u) & 255u) - 127;
+    var level = clamp(exponent / 2, minimum, LOD_MAX_LEVEL);
+    loop {
+        if (level <= minimum) { break; }
+        let size = 1 << u32(level);
+        let lo = vec3f(vox & vec3i(-size));
+        let nearest = (clamp(camera, lo, lo + f32(size)) - camera) * scale;
+        if (dot(nearest, nearest) >= f32(size * size)) { return level; }
+        level--;
+    }
+    return minimum;
+}
+
+fn region_is_exact(cc: vec3i) -> bool {
+    let lo = vec3f(cc * 32) - frame.cam_pos.xyz;
+    let farthest = max(abs(lo), abs(lo + 32.0)) * (pixel_angle() * lod_pixels());
+    return dot(farthest, farthest) < 4.0;
 }
 
 // Table slot of a region pointer entry.
@@ -729,12 +749,12 @@ fn lod_slot(e: u32) -> u32 {
     return slot;
 }
 
-// Level for `footprint` in the region of entry `e`: without a level-1 page, 2-voxel cells give
-// way to 4-voxel cells, a valid coarser voxel level of the same data (never a hole).
-fn region_lod_level(e: u32, footprint: f32) -> i32 {
-    let level = lod_level(footprint);
+// A missing level-one aggregate is handled by traversing its exact children.
+fn resident_cell_level(e: u32, vox: vec3i) -> i32 {
+    let minimum = select(0, 3, (e & COARSE_FLAG) != 0u);
+    let level = voxel_lod_level(vox, minimum);
     if (level != 1 || (e & UNIFORM_FLAG) != 0u || (e & PTR_FLAG) == 0u) { return level; }
-    return select(1, 2, tables[lod_slot(e) * LOD_TABLE_WORDS + LOD_HEADER] == NO_LOD_PAGE);
+    return select(1, 0, tables[lod_slot(e) * LOD_TABLE_WORDS + LOD_HEADER] == NO_LOD_PAGE);
 }
 
 // Material of a resident voxel LOD cell, or air. Small cells read the voxel at their centre; from
@@ -766,7 +786,7 @@ fn lod_resident_material(cmin: vec3i, level: i32) -> u32 {
     return select(0u, (a.x >> 16u) & 255u, (a.x & 65535u)*2u >= volume);
 }
 fn lod_color(hit: Hit, fallback: vec3f) -> vec3f {
-    if (hit.lod == 16) {
+    if (hit.lod >= 16 && hit.lod < 32) {
         let radial = vec3f(hit.cell) - frame.world.xyz;
         let texel = cube_texel(radial);
         let footprint = max(hit.t*pixel_angle(),1.0);
@@ -793,9 +813,8 @@ fn lod_color(hit: Hit, fallback: vec3f) -> vec3f {
         }
         return color;
     }
-    if (hit.lod != 32) { return fallback; }
-    let level = region_lod_level(chunk_entry(hit.cell >> vec3u(5u)), hit.t*pixel_angle());
-    if (level == 0) { return fallback; }
+    if (hit.lod < 32) { return fallback; }
+    let level = hit.lod - 32;
     let a = resident_lod(hit.cell,level);
     if ((a.x & 65535u) == 0u) { return fallback; }
     return vec3f(f32(a.y & 255u),f32((a.y>>8u)&255u),f32((a.y>>16u)&255u))/255.0;
@@ -827,35 +846,37 @@ fn trace_resident(ro: vec3f, rd: vec3f, inv: vec3f, cell: SvoCell,
     var steps = start.steps;
     let e = cell.word;
     let cc = vox >> vec3u(5u);
+    if ((e & UNIFORM_FLAG) != 0u) {
+        let m = e & 255u;
+        if (!stops(m, skip_hidden)) { seeking_air = false; }
+        else if (!seeking_air) {
+            var level = 0;
+            if (resident_far) { level = resident_cell_level(e, vox); }
+            hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.steps = steps;
+            hit.lod = select(32 + level, 1, level == 0);
+            return ResidentTrace(hit, t, vox, axis, seeking_air, steps);
+        }
+        t = advance(ro, rd, inv, cell.min, cell.size, &vox, &axis);
+        return ResidentTrace(hit, t, vox, axis, seeking_air, steps);
+    }
     if (resident_far) {
         loop {
             if (t > t_end || steps > max_steps || any((vox >> vec3u(5u)) != cc)) { break; }
             steps++;
-            let footprint = (t + t_base) * pixel_angle();
-            let level = region_lod_level(e, footprint);
+            let level = resident_cell_level(e, vox);
             let size = 1 << u32(level);
             let cmin = vox & vec3i(-size);
             let m = lod_resident_material(cmin, level);
-            if (!stops(m, true)) { seeking_air = false; }
+            if (!stops(m, skip_hidden)) { seeking_air = false; }
             else if (!seeking_air) {
                 hit.hit = true; hit.t = t; hit.mat = m; hit.cell = cmin + vec3i(size >> 1u);
                 hit.axis = axis; hit.steps = steps;
-                hit.lod = 32;
+                hit.lod = select(32 + level, 1, level == 0);
                 return ResidentTrace(hit, t, vox, axis, seeking_air, steps);
             }
             t = advance(ro, rd, inv, cmin, size, &vox, &axis);
         }
     } else {
-        if ((e & UNIFORM_FLAG) != 0u) {
-            let m = e & 0xFFu;
-            if (!stops(m, skip_hidden)) { seeking_air = false; }
-            if (stops(m, skip_hidden) && !seeking_air) {
-                hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis; hit.lod = 1; hit.steps = steps;
-                return ResidentTrace(hit, t, vox, axis, seeking_air, steps);
-            }
-            t = advance(ro, rd, inv, cell.min, cell.size, &vox, &axis);
-            return ResidentTrace(hit, t, vox, axis, seeking_air, steps);
-        }
         loop {
             if (t > t_end || steps > max_steps) { break; }
             if (any((vox >> vec3u(5u)) != cc)) { break; }
@@ -868,7 +889,7 @@ fn trace_resident(ro: vec3f, rd: vec3f, inv: vec3f, cell: SvoCell,
                 if (!stops(m, skip_hidden)) { seeking_air = false; }
                 if (stops(m, skip_hidden) && !seeking_air) {
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = vox; hit.axis = axis;
-                    hit.lod = select(1, 8, (e & COARSE_FLAG) != 0u); hit.steps = steps;
+                    hit.lod = 1; hit.steps = steps;
                     return ResidentTrace(hit, t, vox, axis, seeking_air, steps);
                 }
                 t = advance(ro, rd, inv, chunk.min, chunk.size, &vox, &axis);
@@ -903,7 +924,7 @@ fn trace_resident_hw(ro: vec3f, rd: vec3f, inv: vec3f, cell: SvoCell,
 
 // Hierarchical DDA: region (32) -> chunk (8) -> exact voxel (1). `vox` is the current
 // voxel; each level derives its cell from it, so leaving an inner loop resumes the outer one.
-// `t_base` is the camera distance of the ray origin, so secondary rays use the same LOD.
+// LOD is camera-relative for all rays. Detail requests remain primary-only.
 // `skip_hidden` passes through building hulls. Only `primary` rays (from the camera) leave a solid
 // start volume unseen and request detail; secondary rays always stop at terrain, even when they
 // start inside it, so shadows never leak through steps.
@@ -923,9 +944,10 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
     let thi = max(ta, tb);
     let box_enter = max(max(tlo.x, tlo.y), tlo.z);
     var t_exit = min(min(thi.x, thi.y), thi.z);
-    // Nothing exists beyond the larger of the surface and the farthest explicit voxels, so a ray
-    // is only traced inside that sphere; rays that miss it end here and the rest stop on leaving.
-    let bound = max(frame.terrain.y, frame.helmet.y);
+    // This is a conservative traversal bound. A coarse cube may extend beyond the
+    // outermost occupied sample, so pad the sphere instead of clipping the cube.
+    let bound = max(frame.terrain.y, frame.helmet.y)
+        + select(MAX_LOD_CELL_RADIUS * 2.0, 0.0, exact_voxels());
     let to_centre = ro - frame.world.xyz;
     let half_chord = dot(to_centre, rd);
     let sphere_disc = half_chord * half_chord - (dot(to_centre, to_centre) - bound * bound);
@@ -984,11 +1006,11 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         // spawn crater. A coarse proxy (one material per 8Р’С– chunk) shows chunk-sized steps until
         // its exact voxels stream in.
         let coarse = !exact && e != PROCEDURAL_FLAG && (e & COARSE_FLAG) != 0u;
-        let resident_far = !exact && e != PROCEDURAL_FLAG && (coarse || (t + t_base) * pixel_angle() > EXACT_DETAIL_LIMIT);
+        let resident_far = !exact && (coarse || !region_is_exact(cc));
         if (e != PROCEDURAL_FLAG) {
             let start = ResidentTrace(hit, t, vox, axis, seeking_air, steps);
             var result: ResidentTrace;
-            if (HARDWARE_TRAVERSAL && !seeking_air && (e & UNIFORM_FLAG) == 0u) {
+            if (HARDWARE_TRAVERSAL && !resident_far && !seeking_air && (e & UNIFORM_FLAG) == 0u) {
                 result = trace_resident_hw(ro, rd, inv, cell, t_end, max_steps, t_base, skip_hidden, resident_far, start);
             } else {
                 result = trace_resident(ro, rd, inv, cell, t_end, max_steps, t_base, skip_hidden, resident_far, start);
@@ -1026,7 +1048,8 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // requested, the margin keeps every skipped region at least 68 voxels from the
             // surface, beyond the 48-voxel request band.
             if (analytic_only) {
-                let margin = select(1.0, 96.0, requesting);
+                let cell_radius = select(MAX_LOD_CELL_RADIUS, 0.87, cell.size <= 32 && region_is_exact(cc));
+                let margin = max(cell_radius * frame.helmet.w, select(0.0, 96.0, requesting));
                 // The height above ground changes by at most `lipschitz` per unit of distance, so a
                 // ray that clears the margin here stays clear for that far; the leap ends at the
                 // unedited cell (region or macro cell) the ray is in.
@@ -1082,16 +1105,18 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // Voxel LOD: the world sampled at a power-of-two stride that keeps one cell at most a
             // pixel wide, so a distant ray crosses a bounded number of cells whatever its range.
             // Cells never span two regions (level <= 5) and the grids are aligned to the origin.
-            // Inside the exact-voxel distance the cells are single voxels: a region that has not
-            // streamed in yet shows the generator's own silhouette until its data arrives.
+            // A region that has not streamed in yet shows the generator's silhouette at
+            // the same levels that will be used when its voxel data arrives.
+            let exact_region = region_is_exact(cc);
+            let max_cell_radius = select(MAX_LOD_CELL_RADIUS, 0.87, exact_region);
             var region_vox = vox;
             var region_axis = axis;
             let region_exit = advance(ro, rd, inv, cc * 32, 32, &region_vox, &region_axis);
             loop {
                 if (t > t_end || steps > max_steps || any((vox >> vec3u(5u)) != cc)) { break; }
                 steps++;
-                let footprint = (t + t_base) * pixel_angle();
-                let level = lod_level(footprint);
+                var level = 0;
+                if (!exact_region) { level = voxel_lod_level(vox, 0); }
                 let size = 1 << u32(level);
                 let cmin = vox & vec3i(-size);
                 var m = 0u;
@@ -1100,12 +1125,12 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     // above it can be passed in one leap, like the region-scale leap above.
                     let centre = vec3f(cmin) + 0.5 * f32(size) - frame.world.xyz;
                     let radius = length(centre);
-                    var above = 1e9;
+                    var above = radius - frame.terrain.y;
                     if (radius < frame.terrain.x) { above = -1.0; }
                     else if (radius <= frame.terrain.y) { above = radius - surface_height(centre); }
                     if (above < 0.0) { m = select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x); }
                     else {
-                        let free = above / frame.helmet.w - 0.87 * f32(size);
+                        let free = above / frame.helmet.w - max_cell_radius - 0.87 * f32(size);
                         if (free > f32(size)) {
                             seeking_air = false;
                             if (t + free >= region_exit) {
@@ -1118,11 +1143,11 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                         }
                     }
                 }
-                if (!stops(m, true)) { seeking_air = false; }
+                if (!stops(m, skip_hidden)) { seeking_air = false; }
                 else if (!seeking_air) {
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = cmin + vec3i(size >> 1u);
                     hit.axis = axis; hit.steps = steps;
-                    hit.lod = select(16, 1, footprint <= EXACT_DETAIL_LIMIT);
+                    hit.lod = select(16 + level, 1, level == 0);
                     return hit;
                 }
                 t = advance(ro, rd, inv, cmin, size, &vox, &axis);

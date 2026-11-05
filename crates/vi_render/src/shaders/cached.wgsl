@@ -132,11 +132,24 @@ fn unpack_cached(r: CachedHit, pixel: vec2f) -> Hit {
     let error = length(p-r.point_age.xyz);
     let reach = select(1.5, max(1.5,h.t*pixel_angle()*1.5), h.lod >= 16);
     if (h.t < 0.0 || error > reach) { h.hit = false; }
-    if (h.lod < 16) {
-        let lo = vec3f(h.cell); let hi = lo + 1.0;
-        for (var a=0; a<3; a++) {
-            if (a != h.axis && (p[a] < lo[a]-0.001 || p[a] > hi[a]+0.001)) { h.hit=false; }
+    let level = select(0, h.lod & 7, h.lod >= 16);
+    let size = 1 << u32(level);
+    let lo = vec3f(h.cell & vec3i(-size));
+    let hi = lo + f32(size);
+    if (!exact_voxels()) {
+        let e = chunk_entry(h.cell >> vec3u(5u));
+        var expected = 1;
+        if (e == PROCEDURAL_FLAG) {
+            let current = voxel_lod_level(h.cell, 0);
+            if (current > 0) { expected = 16 + current; }
+        } else {
+            let current = resident_cell_level(e, h.cell);
+            if (current > 0) { expected = 32 + current; }
         }
+        if (h.lod != expected) { h.hit = false; }
+    }
+    for (var a=0; a<3; a++) {
+        if (a != h.axis && (p[a] < lo[a]-0.001 || p[a] > hi[a]+0.001)) { h.hit=false; }
     }
     return h;
 }

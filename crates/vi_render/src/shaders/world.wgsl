@@ -73,16 +73,15 @@ fn tree_color(size: i32) -> vec3f {
 fn structure_color(hit: Hit, rd: vec3f) -> vec3f {
     if (!hit.hit) { return vec3f(0.02, 0.02, 0.03); }
     let p = frame.cam_pos.xyz + rd * hit.t;
-    let footprint = max((hit.t) * pixel_angle(), 1e-3);
     let e = chunk_entry(hit.cell >> vec3u(5u));
     var color = vec3f(0.5);
     var size = 1;
     if (structure_mode() == 1u) {
-        if (hit.lod == 16) {
-            size = 1 << u32(lod_level(footprint));
+        if (hit.lod >= 16 && hit.lod < 32) {
+            size = 1 << u32(hit.lod - 16);
             color = vec3f(0.2, 0.45, 1.0);
-        } else if (hit.lod == 32) {
-            size = 1 << u32(region_lod_level(e, footprint));
+        } else if (hit.lod >= 32) {
+            size = 1 << u32(hit.lod - 32);
             color = tree_color(size);
         } else if ((e & UNIFORM_FLAG) != 0u) {
             size = 32;
@@ -116,7 +115,7 @@ fn structure_color(hit: Hit, rd: vec3f) -> vec3f {
     let local = p - floor(p / f32(size)) * f32(size);
     let edge = min(local, f32(size) - local);
     let region = min(p - floor(p / 32.0) * 32.0, 32.0 - (p - floor(p / 32.0) * 32.0));
-    let width = max(footprint * 1.2, 0.03);
+    let width = max(hit.t * pixel_angle() * 1.2, 0.03);
     var line = 1.0;
     var border = false;
     for (var a = 0; a < 3; a++) {
@@ -144,9 +143,16 @@ struct ShadowSetup {
     start: vec3f,
 };
 
+fn terrain_sun_uses_shading_normal(natural: bool) -> bool {
+    return natural && !exact_voxels() && !flat_shading() && normals_enabled();
+}
+
 fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool) -> ShadowSetup {
     var s: ShadowSetup;
-    s.needed = dot(n, frame.sun_dir.xyz) > 0.0 && dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP;
+    // Terrain uses the same normal for the solar terminator and the lighting lobe.
+    // Gating it by the cube face would light every tread and cut out every riser.
+    s.needed = (terrain_sun_uses_shading_normal(natural) || dot(n, frame.sun_dir.xyz) > 0.0)
+        && dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP;
     if (!s.needed) { return s; }
     // Exclude voxel-scale self-shadow acne while retaining larger occluders and
     // cast shadows. This changes shading only, never geometry or simulation.
@@ -201,10 +207,8 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
     // Detail that would alias at this distance fades out: `fine` is per-voxel detail,
     // `cell_fine` detail at the size of the cell that was hit.
     let footprint = hit.t * pixel_angle();
-    let lod = f32(hit.lod);
-    // Natural ground hands over to the voxel-LOD far field at EXACT_DETAIL_LIMIT, which draws no
-    // per-voxel AO: its detail must be gone by then, or the handover shows as a seam.
-    let fine = select(1.0 - smoothstep(0.35, 1.0, footprint), 1.0 - smoothstep(0.1, EXACT_DETAIL_LIMIT, footprint), natural);
+    let lod = select(1.0, exp2(f32(hit.lod & 7)), hit.lod >= 16);
+    let fine = select(1.0 - smoothstep(0.35, 1.0, footprint), 1.0 - smoothstep(0.1, DETAIL_SHADING_FADE, footprint), natural);
     let cell_fine = 1.0 - smoothstep(0.35, 1.0, footprint / lod);
 
     var ns = prepared_normal.xyz;
@@ -227,7 +231,7 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
     var near_ao = 0.85;
     let detailed = !flat_shading();
 
-    if (fine > 0.0 && detailed) {
+    if (fine > 0.0 && detailed && hit.lod == 1) {
         let front = hit.cell + n_i;
         let s_u0 = solid_at(front - u_v);
         let s_u1 = solid_at(front + u_v);
@@ -272,7 +276,9 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
             shadow = sun_shadow_surface(setup.surface, setup.start, hit.t);
         }
     }
-    shadow *= select(0.0, 1.0, dot(n,frame.sun_dir.xyz)>0.0);
+    if (!terrain_sun_uses_shading_normal(natural)) {
+        shadow *= select(0.0, 1.0, dot(n, frame.sun_dir.xyz) > 0.0);
+    }
     var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
     var emission = vec3f(0.0);
 
