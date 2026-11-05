@@ -16,7 +16,17 @@ const IMPACT_MAX_HARDNESS: f32 = 99.0;
 /// Meteors in the air at once; further arrivals are dropped.
 const MAX_ACTIVE: usize = 32;
 /// Distance from the impact site at which a meteor appears, metres, when the world allows.
-const ENTRY_DISTANCE_M: f32 = 120.0;
+/// Far enough that the slow fall stays in the sky for tens of seconds.
+const ENTRY_DISTANCE_M: f32 = 300.0;
+/// Impact sites are drawn from the cap of the planet nearest the observer. Its area is a third of
+/// the sphere, so the far two thirds never receive a fall: cos of the cap's half-angle is
+/// `1 - 2 * share`.
+const NEAR_CAP_COS: f32 = 1.0 - 2.0 / 3.0;
+/// Attempts to find an entry point the observer can see before a fall is dropped.
+const VISIBLE_ATTEMPTS: u32 = 24;
+/// The planet's silhouette is taken slightly inside the mean surface so ridges do not hide
+/// a meteor that is plainly above the horizon.
+const HORIZON_SLACK: f32 = 0.98;
 /// Widest angle between the approach path and the local vertical, radians.
 const MAX_ZENITH_RAD: f32 = 1.05;
 
@@ -33,6 +43,11 @@ pub struct Meteor {
 }
 
 impl Meteor {
+    /// Unit vector of flight, world axes.
+    pub fn direction(&self) -> Vec3 {
+        self.velocity_m_s.normalize_or_zero()
+    }
+
     /// Kinetic energy on impact, joules.
     pub fn energy_j(&self) -> f32 {
         0.5 * self.mass_kg * self.velocity_m_s.length_squared()
@@ -82,11 +97,21 @@ pub struct MeteorSystem {
     /// Impacts so far.
     pub impacts: u64,
     pub last_impact: Option<(Vec3, f32)>,
+    /// Player position, world voxels. Falls aim at the near third of the planet and start above
+    /// the observer's horizon. `None` spreads them over the whole sphere. Set every frame, so
+    /// it is not saved.
+    #[serde(skip)]
+    observer: Option<Vec3>,
 }
 
 impl MeteorSystem {
     pub fn new(config: MeteorConfig, seed: u64) -> Self {
-        Self { config, rng: SplitMix(seed), active: Vec::new(), impacts: 0, last_impact: None }
+        Self { config, rng: SplitMix(seed), active: Vec::new(), impacts: 0, last_impact: None, observer: None }
+    }
+
+    /// Tells the scheduler where the player stands so new falls happen in their sky.
+    pub fn set_observer(&mut self, position: Vec3) {
+        self.observer = Some(position);
     }
 
     /// A sky with no falls; for tests of other systems.
@@ -137,18 +162,29 @@ impl MeteorSystem {
 
     /// A meteor of `class` aimed at a uniformly random point of the planet.
     pub fn spawn_random(&mut self, world: &World, class: usize) {
-        let (site, up) = self.random_site(world);
-        let tangent = up.any_orthonormal_vector();
-        let bitangent = up.cross(tangent);
-        let turn = self.rng.unit() * std::f32::consts::TAU;
-        let zenith = self.rng.unit() * MAX_ZENITH_RAD;
-        let away = up * zenith.cos() + (tangent * turn.cos() + bitangent * turn.sin()) * zenith.sin();
-        let voxel_m = world.body().voxel_m();
-        let mut distance = ENTRY_DISTANCE_M / voxel_m;
-        while distance > 4.0 && !world.in_bounds((site + away * distance).floor().as_ivec3()) {
-            distance *= 0.8;
+        let attempts = if self.observer.is_some() { VISIBLE_ATTEMPTS } else { 1 };
+        for _ in 0..attempts {
+            let (site, up) = self.random_site(world);
+            let tangent = up.any_orthonormal_vector();
+            let bitangent = up.cross(tangent);
+            let turn = self.rng.unit() * std::f32::consts::TAU;
+            let zenith = self.rng.unit() * MAX_ZENITH_RAD;
+            let away = up * zenith.cos() + (tangent * turn.cos() + bitangent * turn.sin()) * zenith.sin();
+            let voxel_m = world.body().voxel_m();
+            let mut distance = ENTRY_DISTANCE_M / voxel_m;
+            while distance > 4.0 && !world.in_bounds((site + away * distance).floor().as_ivec3()) {
+                distance *= 0.8;
+            }
+            let start = site + away * distance;
+            if let Some(eye) = self.observer {
+                let radius = world.generator().surface_radius((eye - world.center()).normalize_or_zero()) * HORIZON_SLACK;
+                if !above_horizon(eye, start, world.center(), radius) {
+                    continue;
+                }
+            }
+            self.spawn_towards(class, start, -away, world);
+            return;
         }
-        self.spawn_towards(class, site + away * distance, -away, world);
     }
 
     /// Starts a meteor of `class` at `position` flying along `direction`; scenarios use it to
@@ -187,14 +223,36 @@ impl MeteorSystem {
         });
     }
 
-    /// Uniform point of the surface and the local vertical there.
+    /// Uniform point of the surface (of the observer's near cap, when there is one) and the
+    /// local vertical there.
     fn random_site(&mut self, world: &World) -> (Vec3, Vec3) {
         let z = 2.0 * self.rng.unit() - 1.0;
         let phi = self.rng.unit() * std::f32::consts::TAU;
         let ring = (1.0 - z * z).sqrt();
-        let dir = Vec3::new(ring * phi.cos(), z, ring * phi.sin());
+        let mut dir = Vec3::new(ring * phi.cos(), z, ring * phi.sin());
+        let axis = self.observer.map(|eye| (eye - world.center()).normalize_or_zero()).filter(|a| *a != Vec3::ZERO);
+        if let Some(axis) = axis {
+            // Archimedes: area is uniform in height along the axis, so a uniform height in
+            // [NEAR_CAP_COS, 1] covers the cap evenly.
+            let height = NEAR_CAP_COS + (1.0 - NEAR_CAP_COS) * ((z + 1.0) * 0.5);
+            let side = axis.any_orthonormal_vector();
+            let side2 = axis.cross(side);
+            let radial = (1.0 - height * height).max(0.0).sqrt();
+            dir = axis * height + (side * phi.cos() + side2 * phi.sin()) * radial;
+        }
         (world.center() + dir * world.generator().surface_radius(dir), dir)
     }
+}
+
+/// Whether the straight line from `eye` to `point` clears the planet, taken as a sphere.
+fn above_horizon(eye: Vec3, point: Vec3, center: Vec3, radius: f32) -> bool {
+    let segment = point - eye;
+    let length_sq = segment.length_squared();
+    if length_sq <= f32::EPSILON {
+        return true;
+    }
+    let t = ((center - eye).dot(segment) / length_sq).clamp(0.0, 1.0);
+    (eye + segment * t - center).length() > radius
 }
 
 /// First grid cell the ball of `radius` voxels touches while moving along `travel` from
@@ -259,6 +317,50 @@ mod tests {
             let share = count as f32 / draws as f32;
             assert!((share - 0.125).abs() < 0.02, "uneven sky: {octants:?}");
         }
+    }
+
+    #[test]
+    fn with_an_observer_sites_stay_in_the_near_third_of_the_planet() {
+        let world = small_world(96);
+        let mut system = MeteorSystem::new(config(), 7);
+        let eye = world.center() + Vec3::new(0.3, 0.8, 0.5).normalize() * 40.0;
+        system.set_observer(eye);
+        let axis = (eye - world.center()).normalize();
+        let mut inside = 0;
+        for _ in 0..2000 {
+            let (_, up) = system.random_site(&world);
+            assert!(up.dot(axis) >= NEAR_CAP_COS - 1e-4, "site outside the near cap");
+            inside += (up.dot(axis) > 0.9) as u32;
+        }
+        assert!(inside > 0, "the cap centre is reachable");
+    }
+
+    #[test]
+    fn observed_falls_start_above_the_horizon() {
+        let world = small_world(96);
+        let mut system = MeteorSystem::new(config(), 11);
+        let eye = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 1.7);
+        system.set_observer(eye);
+        for class in 0..3 {
+            for _ in 0..40 { system.spawn_random(&world, class); system.active.clear(); }
+        }
+        let mut seen = 0;
+        for _ in 0..60 {
+            system.spawn_random(&world, 0);
+            if let Some(meteor) = system.active.pop() {
+                seen += 1;
+                let radius = world.generator().surface_radius(Vec3::Y) * HORIZON_SLACK;
+                assert!(above_horizon(eye, meteor.position, world.center(), radius));
+            }
+        }
+        assert!(seen > 0, "no fall was ever visible");
+    }
+
+    #[test]
+    fn the_planet_hides_points_behind_it() {
+        let center = Vec3::ZERO;
+        assert!(!above_horizon(Vec3::new(0.0, 101.7, 0.0), Vec3::new(0.0, -150.0, 0.0), center, 100.0));
+        assert!(above_horizon(Vec3::new(0.0, 101.7, 0.0), Vec3::new(50.0, 160.0, 0.0), center, 100.0));
     }
 
     #[test]
@@ -327,7 +429,10 @@ mod tests {
     fn a_flight_over_cold_terrain_hits_the_ground_and_keeps_the_matter() {
         for class in 0..3 {
             let mut world = moon_world(1200);
-            let mut system = MeteorSystem::new(config(), 1);
+            // No random arrivals: only the forced fall is in the sky.
+            let mut quiet = config();
+            quiet.mean_interval_s = [0.0; 3];
+            let mut system = MeteorSystem::new(quiet, 1);
             let up = Vec3::new(0.3, 0.8, 0.52).normalize();
             let r = world.generator().surface_radius(up);
             let start = world.center() + up * (r + 40.0 / world.body().voxel_m() * 0.25);

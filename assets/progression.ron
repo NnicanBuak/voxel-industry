@@ -28,7 +28,7 @@
     ],
     meteors: (
         mean_interval_s: (120.0, 600.0, 2400.0),
-        speed_m_s: 14.142136,
+        speed_m_s: 6.0,
         lifetime_s: 120.0,
     ),
 )
