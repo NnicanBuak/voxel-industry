@@ -747,6 +747,70 @@ fn rocket_bearing(screen: egui::Rect, camera: &vi_render::Camera, target: glam::
     (screen.center() + direction * factor, true)
 }
 
+fn tutorial_overlay(ctx: &egui::Context, game: &Game) {
+    use crate::tutorial::Step;
+    let step = game.tutorial.step;
+    if step == Step::Complete { return; }
+    let screen = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("tutorial_marks")));
+    let accent = Color32::from_rgb(255, 205, 55);
+    if step == Step::Deliver {
+        draw_receiver_zones(ctx, game, &painter, accent);
+    }
+    let outline = |rect: egui::Rect| painter.rect_stroke(rect, 6.0, egui::Stroke::new(3.0, accent), egui::StrokeKind::Outside);
+    if step == Step::FindResource {
+        outline(egui::Rect::from_min_size(egui::pos2(screen.right() - 285.0, screen.top() + 6.0), egui::vec2(275.0, 125.0)));
+    }
+    if step == Step::Inspector {
+        outline(egui::Rect::from_center_size(egui::pos2(screen.center().x, screen.top() + 52.0), egui::vec2(260.0, 95.0)));
+    }
+    if step == Step::Shovel {
+        outline(egui::Rect::from_center_size(egui::pos2(screen.center().x, screen.bottom() - 44.0), egui::vec2(400.0, 70.0)));
+    }
+    let target = match step {
+        Step::Deliver => game.machines.rocket_receivers().into_iter().min_by(|a, b|
+            a.distance_squared(game.player.feet).total_cmp(&b.distance_squared(game.player.feet))),
+        Step::Rocket => game.machines.rocket_placement().map(|(origin, rotation)| origin + rotation * glam::Vec3::Y * 3.0 * vi_core::units::VOXELS_PER_METRE),
+        _ => None,
+    };
+    if let Some(target) = target {
+        let (point, _) = rocket_bearing(screen, &game.view_camera(), target);
+        painter.circle_stroke(point, 20.0, egui::Stroke::new(3.0, accent));
+        painter.line_segment([point + egui::vec2(0.0, -46.0), point + egui::vec2(0.0, -25.0)], egui::Stroke::new(3.0, accent));
+        painter.add(egui::Shape::convex_polygon(vec![point + egui::vec2(-7.0, -29.0), point + egui::vec2(7.0, -29.0), point + egui::vec2(0.0, -20.0)], accent, egui::Stroke::NONE));
+    }
+    let text = match step {
+        Step::Descent if game.tutorial.elapsed < 3.0 => "Welcome. Deliver resources to complete the rocket quota.",
+        Step::Descent if game.tutorial.elapsed < 6.0 => "Find the required resource, then collect it with your shovel.",
+        Step::Descent => "Throw the resource into a pad intake and choose an upgrade.",
+        Step::FindResource => "Find the required resource and aim at it.",
+        Step::Inspector => "The top panel identifies the resource under your crosshair.",
+        Step::Shovel => "Select the shovel with its number key.",
+        Step::Gather => "Aim at the resource and hold LMB to fill the shovel.",
+        Step::Deliver => "Aim at a highlighted intake and press RMB to throw. Fill the quota.",
+        Step::Rocket => "Approach the rocket, aim at it and press E.",
+        Step::Upgrade => "Choose an upgrade in the rocket panel.",
+        Step::Complete => return,
+    };
+    egui::Area::new("tutorial_instruction".into()).order(egui::Order::Tooltip)
+        .anchor(Align2::CENTER_BOTTOM, [0.0, -145.0]).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).fill(Color32::from_black_alpha(225)).stroke(egui::Stroke::new(2.0, accent))
+                .inner_margin(12.0).show(ui, |ui| { ui.label(RichText::new(text).strong().size(18.0).color(Color32::WHITE)); });
+        });
+}
+
+fn draw_receiver_zones(ctx: &egui::Context, game: &Game, painter: &egui::Painter, color: Color32) {
+    let camera = game.view_camera();
+    let stroke = egui::Stroke::new(2.0, color);
+    for zone in game.machines.rocket_receiver_zones() {
+        for (a, b) in [(0,1), (0,2), (1,3), (2,3), (4,5), (4,6), (5,7), (6,7), (0,4), (1,5), (2,6), (3,7)] {
+            if let (Some((a, _)), Some((b, _))) = (project(ctx, &camera, zone[a]), project(ctx, &camera, zone[b]) ) {
+                painter.line_segment([a, b], stroke);
+            }
+        }
+    }
+}
+
 /// Navigation stays anchored to the launch pad, including while the rocket is away.
 fn rocket_beacon(ctx: &egui::Context, game: &Game) {
     let Some((origin, rotation)) = game.machines.rocket_placement() else { return };
@@ -1384,6 +1448,14 @@ pub fn draw(
     show_debug: bool,
     frametimes_ms: &VecDeque<crate::profiling::FrameSample>,
 ) -> HudActions {
+    #[cfg(debug_assertions)]
+    let receiver_debug = show_debug || std::env::var_os("VI_SHOW_RECEIVER_ZONES").is_some();
+    #[cfg(not(debug_assertions))]
+    let receiver_debug = show_debug;
+    if receiver_debug {
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("receiver_zones")));
+        draw_receiver_zones(ctx, game, &painter, Color32::from_rgb(255, 205, 55));
+    }
     if !game.paused && generating.is_none() {
         hud.sound_captions.draw(ctx, game);
     }
@@ -1795,7 +1867,6 @@ pub fn draw(
         }
         hud.rocket_flights = Some(rocket.flights);
         if !game.rocket_menu_open {
-            planet_hologram(ctx, game);
             rocket_hologram(ctx, game, &rocket);
             rocket_beacon(ctx, game);
         }
@@ -1849,6 +1920,7 @@ pub fn draw(
         painter.line_segment([c - egui::vec2(0.0, 8.0), c + egui::vec2(0.0, 8.0)], stroke);
     }
 
+    tutorial_overlay(ctx, game);
     actions
 }
 

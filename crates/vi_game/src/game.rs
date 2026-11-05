@@ -211,7 +211,44 @@ mod input_tests {
         let funnels = game.suction_funnels();
         let funnel = &funnels[0];
         assert!((funnel.mouth - receiver).length() < 1e-5);
-        assert!(funnel.axis.dot(rotation * Vec3::Z) > 0.99);
+        let local = rotation.conjugate() * (receiver - origin);
+        let expected = if local.x.abs() > local.z.abs() { Vec3::X * local.x.signum() } else { Vec3::Z * local.z.signum() };
+        assert!(funnel.axis.dot(rotation * expected) > 0.99);
+    }
+
+    #[test]
+    fn first_quota_tutorial_advances_on_player_actions() {
+        use crate::tutorial::{Step, Tutorial};
+        let mut game = Game::new(load_config(640), load_materials()).unwrap();
+        game.install_launch_site();
+        game.tutorial = Tutorial::start();
+        game.tools.select(Tool::Empty);
+        game.update_tutorial(10.0);
+        assert_eq!(game.tutorial.step, Step::FindResource);
+        let material = game.machines.rocket().unwrap().requirements[0].material;
+        game.target = Some(RayHit { cell: glam::IVec3::ZERO, normal: glam::IVec3::Y, distance: 1.0, point: Vec3::ZERO, material });
+        game.update_tutorial(0.1);
+        assert_eq!(game.tutorial.step, Step::Inspector);
+        game.update_tutorial(4.0);
+        assert_eq!(game.tutorial.step, Step::Shovel);
+        game.tools.select(Tool::Shovel);
+        game.update_tutorial(1.0);
+        assert_eq!(game.tutorial.step, Step::Gather);
+        game.tools.shovel_load.insert(material, 1);
+        game.update_tutorial(0.1);
+        assert_eq!(game.tutorial.step, Step::Deliver);
+        game.machines.set_quota_voxels(1);
+        let (origin, rotation) = game.machines.rocket_placement().unwrap();
+        let hull = (origin + rotation * Vec3::Y * 15.0).floor().as_ivec3();
+        assert_eq!(game.machines.load_rocket_at(game.world.materials(), hull, material, 1), 1);
+        game.update_tutorial(0.1);
+        assert_eq!(game.tutorial.step, Step::Rocket);
+        game.rocket_menu_open = true;
+        game.update_tutorial(0.1);
+        assert_eq!(game.tutorial.step, Step::Upgrade);
+        assert!(game.machines.toggle_reward(0));
+        game.update_tutorial(0.1);
+        assert_eq!(game.tutorial.step, Step::Complete);
     }
 
     fn flying_game() -> Game {
@@ -433,6 +470,7 @@ pub struct Game {
     machine_models: crate::machine_models::MachineModels,
     /// Seconds since start.
     pub time: f32,
+    pub tutorial: crate::tutorial::Tutorial,
     /// Simulation ticks executed since start; the HUD derives TPS from its growth.
     pub tick_count: u64,
     physics_acc: f32,
@@ -545,6 +583,7 @@ impl Game {
             imported_models: Vec::new(),
             machine_models: crate::machine_models::MachineModels::new()?,
             time: 0.0,
+            tutorial: crate::tutorial::Tutorial::default(),
             tick_count: 0,
             physics_acc: 0.0,
             sim_acc: 0.0,
@@ -663,6 +702,8 @@ impl Game {
         self.poll_simulation()?;
         self.player.jetpack = self.jetpack();
         let dt = dt.min(0.1);
+        let locked_input = FrameInput::default();
+        let input = if self.tutorial.step == crate::tutorial::Step::Descent { &locked_input } else { input };
         if let Some((id, bounds, elapsed)) = self.remove_zone {
             let aimed = self.structure_hit().and_then(|hit| self.machines.target_machine(hit.cell)).map(|(id, _)| id);
             if aimed != Some(id) {
@@ -742,6 +783,7 @@ impl Game {
         self.update_space_death();
 
         self.refresh_target();
+        self.update_tutorial(dt);
 
         let sim_dt = 1.0 / SIM_HZ;
         self.sim_acc += dt;
@@ -1211,13 +1253,42 @@ impl Game {
         if let Some(camera) = self.camera_override {
             return camera;
         }
+        let descent = if self.tutorial.step == crate::tutorial::Step::Descent {
+            let t = (self.tutorial.elapsed / 8.0).clamp(0.0, 1.0);
+            (1.0 - t).powi(2) * 35.0 * VPM
+        } else { 0.0 };
         Camera {
             // Aiming starts at the eyes, or at the shoulder line in third person.
-            position: self.third_person_rig().map_or_else(|| self.player.eye(&self.world), |(aim, _)| aim),
+            position: self.third_person_rig().map_or_else(|| self.player.eye(&self.world), |(aim, _)| aim) + self.player.up(&self.world) * descent,
             forward: self.player.view_dir(&self.world),
             up: self.player.up(&self.world),
             fov_y: 75f32.to_radians(),
         }
+    }
+
+    fn update_tutorial(&mut self, dt: f32) {
+        use crate::tutorial::Step;
+        if self.paused || self.tutorial.step == Step::Complete { return; }
+        self.tutorial.elapsed += dt;
+        let Some(status) = self.machines.rocket() else { return };
+        let full = status.requirements.iter().all(|r| r.loaded >= r.required);
+        if full && matches!(self.tutorial.step, Step::FindResource | Step::Inspector | Step::Shovel | Step::Gather | Step::Deliver) {
+            self.tutorial.enter(Step::Rocket);
+            return;
+        }
+        let next = match self.tutorial.step {
+            Step::Descent if self.tutorial.elapsed >= 10.0 => Some(Step::FindResource),
+            Step::FindResource if self.target.is_some_and(|hit| status.requirements.iter().any(|r| r.material == hit.material)) => Some(Step::Inspector),
+            Step::Inspector if self.tutorial.elapsed >= 4.0 => Some(Step::Shovel),
+            Step::Shovel if self.tools.tool == Tool::Shovel && self.tutorial.elapsed >= 1.0 => Some(Step::Gather),
+            Step::Gather if self.tools.shovel_total() > 0 => Some(Step::Deliver),
+            Step::Deliver if full => Some(Step::Rocket),
+            Step::Rocket if self.rocket_menu_open => Some(Step::Upgrade),
+            Step::Upgrade if !status.selected_offers.is_empty() || status.offers.is_empty() => Some(Step::Complete),
+            Step::Upgrade if !self.rocket_menu_open => Some(Step::Rocket),
+            _ => None,
+        };
+        if let Some(step) = next { self.tutorial.enter(step); }
     }
 
     pub fn toggle_third_person(&mut self) {
@@ -1391,6 +1462,32 @@ impl Game {
         self.tool_palette.append_held(objects, hand, held);
     }
 
+    /// Temporary, non-colliding cabin around the first-person camera. After touchdown its
+    /// separate panels fly apart; no persistent building or material is created.
+    fn append_landing_capsule(&self, objects: &mut Vec<ObjectInstance>) {
+        if self.tutorial.step != crate::tutorial::Step::Descent || self.camera_override.is_some() { return; }
+        let camera = self.camera();
+        let forward = camera.forward.normalize();
+        let right = forward.cross(camera.up).normalize();
+        let up = right.cross(forward).normalize();
+        let rotation = glam::Quat::from_mat3(&glam::Mat3::from_cols(right, up, -forward));
+        let split = ((self.tutorial.elapsed - 8.0) / 2.0).clamp(0.0, 1.0).powi(2);
+        let panel = self.materials.require("machine_light").unwrap_or(0) as u32;
+        let trim = self.materials.require("machine_frame").unwrap_or(0) as u32;
+        let dark = self.materials.require("machine_dark").unwrap_or(0) as u32;
+        let mut part = |center: Vec3, half: Vec3, material| objects.push(ObjectInstance {
+            center: (camera.position + (right * center.x + up * center.y + forward * center.z) * VPM).to_array(),
+            half_extents: (half * VPM).to_array(), rotation: rotation.to_array(), material, block: 0.0,
+        });
+        for sign in [-1.0, 1.0] {
+            let x = sign * (1.42 + split * 4.0);
+            part(Vec3::new(x, 0.0, 1.4), Vec3::new(1.05, 1.8, 0.08), panel);
+            part(Vec3::new(sign * (0.36 + split * 4.0), 0.0, 1.30), Vec3::new(0.08, 1.1, 0.10), trim);
+            part(Vec3::new(sign * (1.8 + split * 4.0), 0.0, 0.0), Vec3::new(0.08, 1.8, 1.35), dark);
+            part(Vec3::new(0.0, sign * (1.02 + split * 3.0), 1.4), Vec3::new(0.42, 0.60, 0.08), trim);
+        }
+    }
+
     fn object_instances_with_held(&self, include_held: bool) -> Vec<ObjectInstance> {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &self.cataclysm { return scene.sand_instances(); }
@@ -1406,6 +1503,7 @@ impl Game {
                 rotation: v.obb.rotation.to_array(),
             })
             .collect();
+        self.append_landing_capsule(&mut objects);
         if include_held && self.camera_override.is_none() {
             self.append_held_tool(&mut objects);
         }
@@ -1506,8 +1604,8 @@ impl Game {
                     funnels.len() - 1
                 });
                 let t = ((f.age as f32 + self.tick_alpha()) / f.duration.max(1) as f32).clamp(0.0, 1.0);
-                let position = f.from.lerp(f.to, t) + Vec3::splat(0.5);
-                let velocity = (f.to - f.from) / f.duration.max(1) as f32 * SIM_HZ;
+                let position = f.from.lerp(f.to, t * t) + Vec3::splat(0.5);
+                let velocity = (f.to - f.from) / f.duration.max(1) as f32 * SIM_HZ * (2.0 * t);
                 funnels[index].add_influence(position, velocity);
             }
         }
@@ -1660,6 +1758,9 @@ impl Game {
             earth_dir: sky.earth_dir,
             earth_radius: sky.earth_radius,
             earth_rotation: (self.world.body().spin().time() * std::f64::consts::TAU / 86_400.0).rem_euclid(std::f64::consts::TAU) as f32,
+            resource_highlight: if matches!(self.tutorial.step, crate::tutorial::Step::FindResource | crate::tutorial::Step::Inspector | crate::tutorial::Step::Shovel | crate::tutorial::Step::Gather) {
+                self.machines.rocket().and_then(|r| r.requirements.first().map(|r| r.material))
+            } else { None },
             highlight: if build || dig_area || self.remove_zone.is_some() {
                 None
             } else {

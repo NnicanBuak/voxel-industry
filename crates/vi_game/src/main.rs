@@ -35,6 +35,7 @@ mod scene;
 mod sim_worker;
 mod tool_model;
 mod tools;
+mod tutorial;
 mod suction;
 mod worldgen;
 

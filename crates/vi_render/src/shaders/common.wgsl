@@ -20,7 +20,7 @@ struct Frame {
     earth_y: vec4f,
     world: vec4f,        // moon centre xyz, w = radius (voxels)
     resolution: vec4f,   // 2/width, 2/height, time (s), sun visibility 0..1
-    highlight: vec4i,    // cell xyz, w = 1 when shown
+    highlight: vec4i,    // cell xyz; w = 1 for cell, or material id + 2
     preview_center: vec4f, // oriented ghost box centre, w = 0 hidden; otherwise 1 + 2 * kind + blocked
     preview_x: vec4f,      // unit box axis xyz, half extent w (voxels)
     preview_y: vec4f,

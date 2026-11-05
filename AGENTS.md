@@ -73,6 +73,8 @@
 | Правила постановки зданий, автоподъём | `vi_machines/src/machines/ground.rs`, `flat.rs`, `placement.rs`; режим строительства — `vi_game/src/build.rs`, `build_pose.rs` |
 | Цены, квоты, награды, уровни ранца | `assets/progression.ron` + `vi_machines/src/progression.rs` |
 | Ракета и продажа материала | `vi_machines/src/machines/rocket.rs`, меню — `vi_game/src/hud.rs` (`rocket_menu`) |
+| Приёмники квоты на платформе, зоны захвата и их отображение | `vi_machines/src/machines/rocket.rs` (`PAD_INTAKES`), `machines.rs` (`rocket_receiver_zones`, `advance`); отладочные контуры — `vi_game/src/hud.rs` |
+| Первое прибытие и обучение | `vi_game/src/tutorial.rs`, `game.rs` (`update_tutorial`, `append_landing_capsule`), `hud.rs` (`tutorial_overlay`); сохранение этапа — `save.rs`, `save_file.rs` |
 | Метеоры | `vi_game/src/meteors.rs` |
 | Катаклизм (удар астероида) | `vi_game/src/cataclysm.rs` + `cataclysm/{geometry,physics,sand}.rs` (**только debug-сборка**) |
 | Тик симуляции в рабочем потоке, снимки | `vi_game/src/sim_worker.rs`, `game.rs` (`Game::tick`, `poll_simulation`) |
@@ -167,6 +169,23 @@ vi_game     → все крейты (приложение, бинарник voxe
 | `assets/models/README.md` | экспорт моделей Blockbench/glTF, требования |
 
 ### Проверка
+
+Для интерактивной проверки запускай копию debug-приложения из отдельной временной папки: это позволяет пересобрать `target/debug/voxel-industry.exe`, пока копия работает. Каждый запуск получает собственные ресурсы и сохранения: игра создаёт в папке ресурсов служебный маркер и может восстанавливать встроенные файлы.
+
+```powershell
+cargo build -p vi_game
+if ($LASTEXITCODE -ne 0) { return }
+$viRunDir = Join-Path $env:TEMP ("voxel-industry\debug-run-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $viRunDir | Out-Null
+Copy-Item -LiteralPath (Join-Path $PWD 'target\debug\voxel-industry.exe') -Destination (Join-Path $viRunDir 'voxel-industry.exe')
+Copy-Item -LiteralPath (Join-Path $PWD 'assets') -Destination (Join-Path $viRunDir 'assets') -Recurse
+$env:VI_ASSETS = Join-Path $viRunDir 'assets'
+$env:VI_DATA = Join-Path $viRunDir 'data'
+$env:VI_LOG_DIR = Join-Path $viRunDir 'logs'
+& (Join-Path $viRunDir 'voxel-industry.exe')
+```
+
+Переменные действуют в текущем PowerShell: для запуска с обычными сохранениями не задавай `VI_DATA` или используй существующую папку данных только намеренно. После закрытия копии временный каталог можно удалить.
 
 ```powershell
 cargo build -p vi_game                 # сборка (debug, opt-level = 2)

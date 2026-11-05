@@ -258,6 +258,8 @@ pub struct SaveState {
     pub player: PlayerSave,
     tools: ToolsSave,
     time_s: f32,
+    #[serde(skip)]
+    tutorial: crate::tutorial::Tutorial,
     /// Optional extension, appended after the existing version-4 payload.
     #[serde(skip)]
     sand_balls: Vec<(Vec3, Vec3, MaterialId, u32)>,
@@ -313,6 +315,7 @@ pub struct PendingSave {
     player: PlayerSave,
     tools: ToolsSave,
     time_s: f32,
+    tutorial: crate::tutorial::Tutorial,
 }
 
 enum CaptureSource {
@@ -328,6 +331,7 @@ impl PendingSave {
         player: PlayerSave,
         tools: &Toolbelt,
         time_s: f32,
+        tutorial: crate::tutorial::Tutorial,
     ) -> Self {
         let capture = match capture {
             Ok(capture) => CaptureSource::Ready(Box::new(capture)),
@@ -341,10 +345,10 @@ impl PendingSave {
             backpack: Vec::new(),
             shovel_load: Vec::new(),
         };
-        Self { dir, meta, capture, player, tools, time_s }
+        Self { dir, meta, capture, player, tools, time_s, tutorial }
     }
 
-    fn assemble(dir: PathBuf, meta: SaveHeader, player: PlayerSave, mut tools: ToolsSave, time_s: f32, capture: WorldCapture) -> (PathBuf, SaveHeader, SaveState) {
+    fn assemble(dir: PathBuf, meta: SaveHeader, player: PlayerSave, mut tools: ToolsSave, time_s: f32, tutorial: crate::tutorial::Tutorial, capture: WorldCapture) -> (PathBuf, SaveHeader, SaveState) {
         tools.backpack = capture.backpack.into_iter().collect();
         tools.shovel_load = capture.shovel_load.into_iter().collect();
         let state = SaveState {
@@ -359,6 +363,7 @@ impl PendingSave {
             player,
             tools,
             time_s,
+            tutorial,
         };
         (dir, meta, state)
     }
@@ -373,7 +378,7 @@ impl PendingSave {
                 Err(TryRecvError::Disconnected) => bail!("simulation stopped before the save was captured"),
             },
         };
-        Ok(Ok(Self::assemble(self.dir, self.meta, self.player, self.tools, self.time_s, capture)))
+        Ok(Ok(Self::assemble(self.dir, self.meta, self.player, self.tools, self.time_s, self.tutorial, capture)))
     }
 }
 
@@ -505,6 +510,10 @@ pub fn new_or_loaded(config: WorldConfig, materials: std::sync::Arc<vi_core::Mat
     }
     let mut game = Game::new(config, materials)?;
     game.install_launch_site();
+    if game.machines.rocket_placement().is_some() {
+        game.tutorial = crate::tutorial::Tutorial::start();
+        game.tools.select(Tool::Empty);
+    }
     Ok(game)
 }
 
@@ -516,7 +525,7 @@ impl Game {
         let capture = self.capture_world()?;
         let player = self.player_save();
         Ok(PendingSave::new(
-            root.join(self.save_id.as_str()), meta, capture, player, &self.tools, self.time))
+            root.join(self.save_id.as_str()), meta, capture, player, &self.tools, self.time, self.tutorial.clone()))
     }
 
     /// Where the player is saved: here, or at the rocket while adrift in near-zero gravity.
@@ -582,6 +591,7 @@ impl Game {
         self.player.noclip = p.noclip;
         self.player.restore_jet(p.jet_heat, p.jet_locked);
         self.time = state.time_s;
+        self.tutorial = state.tutorial;
         // An older save may still have the player adrift.
         if self.moon_report().gravity_fraction < RETURN_GRAVITY_FRACTION {
             self.stand_at_rocket();
@@ -720,6 +730,8 @@ mod tests {
         game.world.set(cell, material);
         game.player.pitch = 0.42;
         game.time = 123.0;
+        game.tutorial.enter(crate::tutorial::Step::Deliver);
+        game.tutorial.elapsed = 2.5;
         let pending = game.begin_save(Path::new("unused")).unwrap();
         let (_, meta, state) = pending.try_finish().unwrap().ok().unwrap();
         let bytes = encode(&meta, &state).unwrap();
@@ -730,6 +742,8 @@ mod tests {
         assert_eq!(restored.world.get(cell), material);
         assert_eq!(restored.player.pitch, 0.42);
         assert_eq!(restored.time, 123.0);
+        assert_eq!(restored.tutorial.step, crate::tutorial::Step::Deliver);
+        assert_eq!(restored.tutorial.elapsed, 2.5);
         assert!(decode(&bytes[..bytes.len() / 2]).is_err());
     }
 

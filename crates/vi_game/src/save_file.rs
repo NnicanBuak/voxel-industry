@@ -141,6 +141,8 @@ struct PlayerState {
     campaign: CampaignSave,
     parcels: Vec<RewardParcel>,
     building_levels: Vec<(MachineKind, u8)>,
+    #[serde(default)]
+    tutorial: crate::tutorial::Tutorial,
 }
 
 pub fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
@@ -177,6 +179,7 @@ pub fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
         campaign: &'a CampaignSave,
         parcels: &'a [RewardParcel],
         building_levels: Vec<(MachineKind, u8)>,
+        tutorial: &'a crate::tutorial::Tutorial,
     }
     let mut levels: Vec<_> = state
         .campaign
@@ -204,6 +207,7 @@ pub fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
                 campaign: &state.campaign,
                 parcels: &state.campaign.parcels,
                 building_levels: levels,
+                tutorial: &state.tutorial,
             })?,
         ],
     )
@@ -246,6 +250,7 @@ pub fn decode(bytes: &[u8]) -> Result<(SaveHeader, SaveState)> {
             player: player.player,
             tools: player.tools,
             time_s: world.time_s,
+            tutorial: player.tutorial,
         },
     ))
 }

@@ -175,6 +175,18 @@ fn shade_world(pos: vec2f) -> WorldShade {
 }
 
 // Shades the primary hit of the ray through `pos`.
+fn same_resource_surface(cell: vec3i, normal: vec3i, material: u32) -> bool {
+    let center = voxel_at(cell);
+    if (center != 0u) { return center == material; }
+    for (var offset = 1; offset <= 4; offset += 1) {
+        let above = voxel_at(cell + normal * offset);
+        if (above != 0u) { return above == material; }
+        let below = voxel_at(cell - normal * offset);
+        if (below != 0u) { return below == material; }
+    }
+    return false;
+}
+
 fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldShade {
     let ro = frame.cam_pos.xyz;
     let rd = pixel_ray(pos);
@@ -293,10 +305,25 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
         emission = mix(emission, vec3f(1.0, 0.15, 0.1), 0.35);
     }
 
-    if (frame.highlight.w == 1 && all(hit.cell == frame.highlight.xyz)) {
+    if (frame.highlight.w >= 1 && all(hit.cell == frame.highlight.xyz)) {
         let outline = 1.0 - smoothstep(0.04, 0.09, edge);
         col = mix(col * 1.25 + vec3f(0.03), vec3f(1.0), outline * 0.8);
         emission = mix(emission * 1.25 + vec3f(0.03), vec3f(1.0), outline * 0.8);
+    }
+
+    // Mark the perimeter of each connected material patch on the voxel face. Interior
+    // edges remain unmarked; depth testing and occlusion come from the actual ray hit.
+    if (frame.highlight.w >= 2 && hit.mat == u32(frame.highlight.w - 2) && hit.lod == 1) {
+        let material = hit.mat;
+        let width = clamp(footprint, 0.05, 0.18);
+        var boundary = 0.0;
+        if (f.x < width * 1.6 && !same_resource_surface(hit.cell - u_v, n_i, material)) { boundary = max(boundary, 1.0 - smoothstep(width, width * 1.6, f.x)); }
+        if (1.0 - f.x < width * 1.6 && !same_resource_surface(hit.cell + u_v, n_i, material)) { boundary = max(boundary, 1.0 - smoothstep(width, width * 1.6, 1.0 - f.x)); }
+        if (f.y < width * 1.6 && !same_resource_surface(hit.cell - v_v, n_i, material)) { boundary = max(boundary, 1.0 - smoothstep(width, width * 1.6, f.y)); }
+        if (1.0 - f.y < width * 1.6 && !same_resource_surface(hit.cell + v_v, n_i, material)) { boundary = max(boundary, 1.0 - smoothstep(width, width * 1.6, 1.0 - f.y)); }
+        let gold = vec3f(1.0, 0.65, 0.04);
+        col = mix(col, gold, boundary);
+        emission = mix(emission, gold, boundary);
     }
 
     // Follow the exposed voxel faces rather than the mesh's merged triangles. Fade out

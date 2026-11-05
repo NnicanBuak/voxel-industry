@@ -326,6 +326,8 @@ pub struct SceneParams {
     pub earth_rotation: f32,
     /// Voxel to outline under the crosshair.
     pub highlight: Option<IVec3>,
+    /// Material whose exposed voxel boundaries are highlighted during onboarding.
+    pub resource_highlight: Option<u8>,
     /// Placement ghost.
     pub preview: Option<PreviewBox>,
     /// Tint chunks flagged via [`VoxelRenderer::set_flagged_chunks`].
@@ -419,7 +421,8 @@ impl ParticleView {
         let size = if f.radius > 0.0 { 2.0 * f.radius } else { 1.0 };
         let radius = if f.radius > 0.0 { f.radius + 0.5 * 3.0_f32.sqrt() } else { 0.5 * 3.0_f32.sqrt() };
         let t = ((f.age as f32 + alpha.clamp(0.0, 1.0)) / f.duration.max(1) as f32).clamp(0.0, 1.0);
-        let center = f.from.lerp(f.to, t) + Vec3::splat(size * 0.5);
+        let progress = if f.tag == vi_world::FLIGHT_TAG_ROCKET { t * t } else { t };
+        let center = f.from.lerp(f.to, progress) + Vec3::splat(size * 0.5);
         let depth = (center - self.position).dot(self.forward);
         if depth + radius <= NEAR { return false; }
         2.0 * radius * self.focal >= MIN_PARTICLE_PIXELS * (depth - radius).max(NEAR)
@@ -2959,9 +2962,9 @@ impl VoxelRenderer {
                 scene.time,
                 scene.sun_visibility.clamp(0.0, 1.0),
             ],
-            highlight: match scene.highlight {
-                Some(c) => [c.x, c.y, c.z, 1],
-                None => [0; 4],
+            highlight: {
+                let c = scene.highlight.unwrap_or(IVec3::splat(-1));
+                [c.x, c.y, c.z, scene.resource_highlight.map_or(if scene.highlight.is_some() { 1 } else { 0 }, |m| i32::from(m) + 2)]
             },
             preview_center,
             preview_x: preview_axes[0],
@@ -4003,7 +4006,7 @@ mod tests {
         let camera = Camera { position: aim + Vec3::new(12.0, 10.0, 18.0),
             forward: Vec3::new(-12.0, -10.0, -18.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
-            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, highlight: None, preview: None,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let frame = |renderer: &mut VoxelRenderer, world: &mut World, profiling: bool| {
             renderer.set_profiling(profiling);
@@ -4078,7 +4081,7 @@ mod tests {
         let camera = Camera { position: ground.as_vec3() + Vec3::new(0.3, 12.0, 8.0),
             forward: Vec3::new(0.0, -12.0, -8.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
-            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, highlight: None, preview: None,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World| {
             for _ in 0..4 {
@@ -4132,7 +4135,7 @@ mod tests {
         let camera = Camera { position: ground.as_vec3() + Vec3::new(0.3, 12.0, 8.0),
             forward: Vec3::new(0.0, -12.0, -8.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
-            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, highlight: None, preview: None,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
             for _ in 0..4 {
@@ -4203,7 +4206,7 @@ mod tests {
         let camera = Camera { position: aim + Vec3::new(10.0, 10.0, 20.0),
             forward: Vec3::new(-10.0, -10.0, -20.0).normalize(), up: Vec3::Y, fov_y: 70f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
-            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, highlight: None, preview: None,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         renderer.set_objects(&gpu.device, &gpu.queue, &[ObjectInstance {
             center: aim.to_array(), block: 0.0, half_extents: [4.0; 3],
@@ -4309,7 +4312,7 @@ mod tests {
         let scene = SceneParams {
             helmet_visible: false, flashlight: false,
             sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z,
-            earth_radius: 0.02, earth_rotation: 0.0, highlight: None, preview: None, show_flagged_chunks: false,
+            earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5,
         };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World, frames: u32| {
@@ -4384,7 +4387,7 @@ mod tests {
         let mut scene = SceneParams {
             helmet_visible: false, flashlight: false,
             sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z,
-            earth_radius: 0.02, earth_rotation: 0.0, highlight: None, preview: None, show_flagged_chunks: false,
+            earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5,
         };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World, scene: &SceneParams| {
@@ -4573,7 +4576,7 @@ mod tests {
             sun_visibility: 0.0,
             earth_dir: Vec3::Z,
             earth_radius: 0.02, earth_rotation: 0.0,
-            highlight: None,
+            resource_highlight: None, highlight: None,
             preview: None,
             show_flagged_chunks: false,
             time: 0.0,
@@ -4719,7 +4722,7 @@ mod tests {
             sun_visibility: 0.0,
             earth_dir: Vec3::Z,
             earth_radius: 0.02, earth_rotation: 0.0,
-            highlight: None,
+            resource_highlight: None, highlight: None,
             preview: None,
             show_flagged_chunks: false,
             time: 0.0,
@@ -5037,7 +5040,7 @@ mod tests {
         let camera = Camera { position: world.center() + Vec3::Y * 80.0, forward: Vec3::Z, up: Vec3::Y, fov_y: 70f32.to_radians() };
         let mut scene = SceneParams {
             helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0,
-            earth_dir: -Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, highlight: None, preview: None,
+            earth_dir: -Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
         };
         let draw = |renderer: &mut VoxelRenderer, scene: &SceneParams| {
@@ -5140,7 +5143,7 @@ mod tests {
         let scene = SceneParams {
             helmet_visible: false, flashlight: false,
             sun_dir: Vec3::new(-0.5, 0.7, 0.4).normalize(), sun_intensity: 1.0,
-            sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, highlight: None,
+            sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None,
             preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5,
         };
         let mut object = box_at(aim + Vec3::new(-5.0, 2.0, -3.0), Vec3::splat(2.0));
@@ -5240,7 +5243,7 @@ mod tests {
         renderer.wait_for_active_pipelines(&gpu.device);
         let scene=SceneParams {helmet_visible:false,flashlight:false,sun_dir:Vec3::new(0.0,1.0,-1.0).normalize(),
             sun_intensity:1.0,sun_visibility:0.0,earth_dir:Vec3::Z,earth_radius:0.02,earth_rotation:0.0,
-            highlight:None,preview:None,show_flagged_chunks:false,time:0.0,tick_alpha:0.5};
+            resource_highlight:None,highlight:None,preview:None,show_flagged_chunks:false,time:0.0,tick_alpha:0.5};
         let mut images=Vec::new();
         for reverse in [true,false] {
             let mut flights:Vec<_>=(0..256).map(|i| {
@@ -5293,7 +5296,7 @@ mod tests {
             fov_y: 60f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y,
             sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02,
-            earth_rotation: 0.0, highlight: None, preview: None, show_flagged_chunks: false,
+            earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5 };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
             renderer.sync(&gpu.device, &gpu.queue, world);

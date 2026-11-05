@@ -1,8 +1,7 @@
 //! Cargo rocket on its launch pad: the only buyer of what the moon gives up.
 //!
-//! Cargo is transferred only by the rocket inventory UI. World voxels and flying grains
-//! are never collected by the rocket. Cargo leaves the moon at lift-off and is paid
-//! on touchdown; the next quota opens after the return.
+//! The launch pad collects flying cargo through its three square intakes. Cargo leaves the
+//! moon at lift-off and is paid on touchdown; the next quota opens after the return.
 //!
 use std::collections::{BTreeMap, HashSet};
 use std::f32::consts::PI;
@@ -312,7 +311,7 @@ impl Rocket {
         }
     }
 
-    /// One machine tick; cargo changes only through the inventory interface.
+    /// One machine tick after the pad intake and inventory have delivered cargo.
     /// Returns credits paid on touchdown.
     #[allow(clippy::too_many_arguments)]
     pub fn step(
@@ -486,12 +485,35 @@ pub(super) fn hull_cells(x: Xform) -> Vec<IVec3> {
     cells
 }
 
-/// Frame of the feed facing local direction `k` × 90° about up.
-/// End point for explicit cargo effects, without a spatial collection zone.
+/// Intake centres and outward directions in the rocket frame, metres. The fourth side is
+/// reserved for the ramp. The same positions drive visuals, collection and navigation.
+pub(super) const PAD_INTAKES: [(Vec3, Vec3); 3] = [
+    (Vec3::new(-8.1, -1.2, 0.0), Vec3::NEG_X),
+    (Vec3::new(7.6, -1.2, 0.0), Vec3::X),
+    (Vec3::new(0.0, -1.2, -7.0), Vec3::NEG_Z),
+];
+pub(super) const INTAKE_NEAR: f32 = -0.2;
+pub(super) const INTAKE_FAR: f32 = 3.0;
+pub(super) fn intake_half_width(depth: f32) -> f32 { 1.1 + depth.max(0.0) * 0.35 }
+
 pub(super) fn receiver_near(x: Xform, from: Vec3) -> Vec3 {
-    [Vec3::Z, Vec3::X, Vec3::NEG_Z, Vec3::NEG_X].map(|side|
-        x.to_world(side * (0.75 * LAUNCH_MODEL_SCALE) + Vec3::Y * (3.3 * LAUNCH_MODEL_SCALE)))
+    PAD_INTAKES.map(|(center, _)| x.to_world(center))
         .into_iter().min_by(|a, b| a.distance_squared(from).total_cmp(&b.distance_squared(from))).unwrap()
+}
+
+/// The visible square rims sit on the pad, independent of the rocket's flight phase.
+pub(super) fn intake_visuals(x: Xform, pal: &Palette, out: &mut Vec<Visual>) {
+    for (center, outward) in PAD_INTAKES {
+        let side = Vec3::Y.cross(outward);
+        let rotation = Quat::from_mat3(&glam::Mat3::from_cols(side, Vec3::Y, outward));
+        let frame = Xform { origin: x.to_world(center), rotation: x.rotation * rotation, scale: x.scale };
+        let mut add = |lo, hi, material| out.push(Visual { obb: frame.obb(lo, hi), material, block: 0.0 });
+        add(Vec3::new(-1.1, -1.1, 0.0), Vec3::new(1.1, 1.1, 0.08), pal.dark);
+        for sign in [-1.0, 1.0] {
+            add(Vec3::new(sign * 1.0 - 0.1, -1.2, 0.06), Vec3::new(sign * 1.0 + 0.1, 1.2, 0.23), pal.frame);
+            add(Vec3::new(-0.9, sign * 1.0 - 0.1, 0.06), Vec3::new(0.9, sign * 1.0 + 0.1, 0.23), pal.frame);
+        }
+    }
 }
 
 /// Draws boxes in a frame of local metres raised by `lift` world voxels.

@@ -39,7 +39,7 @@ fn foundation_models_do_not_shadow_their_own_voxel_hulls() {
         helmet_visible: false, flashlight: false,
         sun_dir: rotation * Vec3::new(1.0, 0.3, 0.0).normalize(), sun_intensity: 3.0,
         sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.01, earth_rotation: 0.0,
-        highlight: None, preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
+        resource_highlight: None, highlight: None, preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
     };
     let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World| {
         for _ in 0..4 {
@@ -126,7 +126,7 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
         forward:(aim - base - Vec3::new(-25.0,30.0,46.0)).normalize(), up:Vec3::Y, fov_y:55f32.to_radians() };
     let scene = SceneParams { helmet_visible:false, flashlight:false, sun_dir:Vec3::new(1.0,1.0,0.0).normalize(),
         sun_intensity:3.0, sun_visibility:0.0, earth_dir:Vec3::Z, earth_radius:0.01, earth_rotation:0.0,
-        highlight:None, preview:None, show_flagged_chunks:false, time:0.0, tick_alpha:0.0 };
+        resource_highlight:None,highlight:None, preview:None, show_flagged_chunks:false, time:0.0, tick_alpha:0.0 };
     let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World, models: &[ModelInstance]| {
         renderer.set_models(&gpu.device, &gpu.queue, models).unwrap();
         renderer.set_focus(camera.position);
@@ -267,7 +267,7 @@ fn viewmodel_overlays_world_and_receives_only_environment_shadows() {
         forward:Vec3::new(0.0,-1.0,-1.0).normalize(), up:Vec3::Y, fov_y:55f32.to_radians() };
     let scene = SceneParams { helmet_visible:false, flashlight:false, sun_dir:Vec3::new(1.0,1.0,0.0).normalize(),
         sun_intensity:3.0, sun_visibility:0.0, earth_dir:Vec3::Z, earth_radius:0.01, earth_rotation:0.0,
-        highlight:None, preview:None, show_flagged_chunks:false, time:0.0, tick_alpha:0.0 };
+        resource_highlight:None,highlight:None, preview:None, show_flagged_chunks:false, time:0.0, tick_alpha:0.0 };
     let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World, models: &[ModelInstance]| {
         renderer.set_models(&gpu.device, &gpu.queue, models).unwrap();
         renderer.set_focus(camera.position);
