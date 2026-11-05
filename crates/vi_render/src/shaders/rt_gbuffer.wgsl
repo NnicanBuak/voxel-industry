@@ -45,3 +45,9 @@ fn rt_unpack(h: RtHit) -> Hit {
     hit.steps = 1;
     return hit;
 }
+
+// The diffuse bounce has a bounded screen-space range independent of geometry LOD.
+fn rt_gi_weight(t: f32) -> f32 {
+    if (exact_voxels()) { return 1.0; }
+    return 1.0 - smoothstep(0.25, DETAIL_SHADING_FADE, t * pixel_angle());
+}

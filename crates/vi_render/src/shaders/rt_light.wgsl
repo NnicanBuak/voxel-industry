@@ -16,17 +16,16 @@ fn fs_world_rt(in: FullscreenOut) -> WorldOut {
     if (!rt_is_hit(g)) { discard; }
     // With shadows off the shadow pass is not dispatched, so its bits stay zero.
     shadow_in = select(f32((g.tags & RT_SHADOW_MASK) >> RT_SHADOW_SHIFT) / 255.0, 1.0, frame.params.w < 0.0);
-    // Far terrain and coarse proxies are outside the GI pass and keep the plain ambient.
-    let indirect = frame.lod_distances.x > 0.5 && rt_unpack(g).lod < 16;
-    gi_share = select(0.0, 1.0, indirect);
+    let weight = select(0.0, rt_gi_weight(g.t), frame.lod_distances.x > 0.5);
+    gi_share = weight;
     let shade = shade_hit_with_normal(in.pos.xy, rt_unpack(g),vec4f(unpack_shading_normal(g.shading_normal),1.0));
     var out: WorldOut;
     out.color = shade.color;
-    if (indirect) {
+    if (weight > 0.0) {
         let a = unpack2x16float(gi_data[gi_layout.x + i].x);
         let b = unpack2x16float(gi_data[gi_layout.x + i].y);
         // Indirect light reaches the surface through its own colour, and corners block it.
-        out.color = vec4f(out.color.rgb + vec3f(a.x, a.y, b.x) * shade.albedo * shade.ao, out.color.a);
+        out.color = vec4f(out.color.rgb + vec3f(a.x, a.y, b.x) * shade.albedo * shade.ao * weight, out.color.a);
     }
     out.depth = shade.depth;
     return out;
