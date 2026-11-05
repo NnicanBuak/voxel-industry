@@ -99,8 +99,17 @@ pub struct RocketStatus {
 
 #[derive(Clone, Copy, Debug)]
 pub struct QuotaRequirement {
+    /// Loose (sand) form of the required resource; the quota is always counted in it.
     pub material: MaterialId,
+    /// Compressed form, if the resource has one.
+    pub dense_material: Option<MaterialId>,
+    /// Loose-equivalent voxels aboard: `loose + 3 * dense`.
     pub loaded: u32,
+    /// Loose voxels aboard.
+    pub loose: u32,
+    /// Compressed voxels aboard; each counts as three loose voxels and weighs the same.
+    pub dense: u32,
+    /// Required loose-equivalent voxels.
     pub required: u32,
 }
 
@@ -285,10 +294,16 @@ impl Rocket {
             flights: self.flights,
             last_payment: self.last_payment,
             quota,
-            requirements: requirements.iter().map(|(&material, &required)| QuotaRequirement {
-                material: if compressed[material as usize] == AIR { material } else { compressed[material as usize] },
-                loaded: self.loaded_equivalent(material, compressed),
-                required,
+            requirements: requirements.iter().map(|(&material, &required)| {
+                let dense_material = (compressed[material as usize] != AIR).then_some(compressed[material as usize]);
+                QuotaRequirement {
+                    material,
+                    dense_material,
+                    loaded: self.loaded_equivalent(material, compressed),
+                    loose: self.contents.get(&material).copied().unwrap_or(0),
+                    dense: dense_material.map_or(0, |id| self.contents.get(&id).copied().unwrap_or(0)),
+                    required,
+                }
             }).collect(),
             offers: offers.to_vec(),
             selected_offers: selected_offers.to_vec(),

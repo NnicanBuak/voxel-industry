@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use glam::{IVec3, Quat, Vec3};
-use vi_core::{MaterialId, MaterialRegistry, AIR};
+use vi_core::{MaterialId, MaterialRegistry, OrientedCapsule, AIR};
 use vi_machines::{
     blast_energy_j, explode_energy, rotate_local, BuildSurface, CampaignProgress, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, ProgressionConfig, RotateAxis,
 };
@@ -33,8 +33,8 @@ const HAMMER_IMPACT_TICK: u32 = 27;
 /// One shovelful: thrust into the pile, scoop, lift. Matter is taken only during the scoop
 /// ticks (a fraction of the cycle) at a boosted rate, so the average stays the shovel's intake.
 const SHOVEL_CYCLE_TICKS: u32 = 54;
-/// One coherent vacuum portion every second at the fixed 30 Hz simulation rate.
-const VACUUM_EJECT_TICKS: u32 = 30;
+/// One coherent vacuum portion every half-second at the fixed 30 Hz simulation rate.
+const VACUUM_EJECT_TICKS: u32 = 15;
 const SHOVEL_SCOOP_TICKS: std::ops::Range<u32> = 16..30;
 /// Suction beams: radius at the nozzle (m), growth per metre of range, reach (m), intake and
 /// outflow (mВі/s), speed of blown grains (m/s) and edge of the blown ball (voxels).
@@ -80,6 +80,14 @@ const BUILD_SURFACE_MARGIN_M: f32 = 5.0;
 pub const ROTATE_STEP_DEG: f32 = 15.0;
 pub const ROTATE_FINE_STEP_DEG: f32 = 5.0;
 const SIM_HZ: f32 = 30.0;
+
+/// The sphere and player use the same single capsule as the movement physics.
+fn vacuum_ball_clears_player(center: Vec3, ball_radius: f32, capsule: OrientedCapsule) -> bool {
+    let axis = capsule.axis.normalize_or_zero();
+    let along = (center - capsule.center).dot(axis).clamp(-capsule.half_segment, capsule.half_segment);
+    let closest = capsule.center + axis * along;
+    center.distance_squared(closest) > (ball_radius + capsule.radius + 0.25).powi(2)
+}
 
 /// Chips leave the contacted face, with a slight lift even when mining a vertical wall.
 fn chip_velocity(world: &World, hit: &RayHit, look: Vec3, speed_m_s: f32) -> Vec3 {
@@ -229,6 +237,9 @@ pub struct ToolInput {
     pub secondary_pressed: bool,
     /// Frame of the tool in the player's hand, from the suit model; `None` for scripted ticks.
     pub anchor: Option<Basis>,
+    /// The single player movement capsule for excluding the player from a spawned vacuum sphere.
+    /// `None` means the player has no physical collider (flight mode or scripted tool use).
+    pub player_capsule: Option<OrientedCapsule>,
 }
 
 /// Physical parameters of a suction tool, SI units.
@@ -398,7 +409,7 @@ impl Toolbelt {
                 if moved > 0 { *self.backpack.entry(material).or_default() += moved; }
             }
             InventoryAction::Rocket { cell, material, count } => {
-                if materials.compressed_from(material).is_none() { return; }
+                if material == AIR || materials.is_machine(material) { return; }
                 let available = self.backpack.get(&material).copied().unwrap_or(0).min(count);
                 let moved = machines.load_rocket_at(materials, cell, material, available);
                 if let Some(n) = self.backpack.get_mut(&material) { *n -= moved; if *n == 0 { self.backpack.remove(&material); } }
@@ -1021,7 +1032,7 @@ impl Toolbelt {
                 if input.primary {
                     self.collect(world, beam, false);
                 } else if secondary {
-                    self.blow(world, beam, false);
+                    self.blow(world, eye, beam, false, input.player_capsule);
                 } else {
                     self.vacuum_carry = 0.0;
                 }
@@ -1032,7 +1043,7 @@ impl Toolbelt {
                 let secondary = input.secondary || input.secondary_pressed;
                 self.blowing = !input.primary && secondary && self.swing.is_none();
                 if self.blowing {
-                    self.blow(world, beam, true);
+                    self.blow(world, eye, beam, true, input.player_capsule);
                     return;
                 }
                 // A click commits the whole scoop, including grains still flying to the blade.
@@ -1339,7 +1350,8 @@ impl Toolbelt {
     }
 
     /// A click launches a full portion immediately; subsequent portions follow the tool's cadence.
-    fn blow(&mut self, world: &mut World, beam: Beam, from_shovel: bool) {
+    fn blow(&mut self, world: &mut World, eye: Vec3, beam: Beam, from_shovel: bool,
+        player_capsule: Option<OrientedCapsule>) {
         let interval = if from_shovel { SHOVEL_CYCLE_TICKS } else { VACUUM_EJECT_TICKS };
         let cycle = if from_shovel { &self.shovel_eject } else { &self.vacuum_eject };
         if cycle.cooldown > 0 { return; }
@@ -1370,16 +1382,34 @@ impl Toolbelt {
         // One physical body and one rendered voxel shell until its first collision.
         let count = need.min(u32::MAX as usize) as u32;
         let radius = world.sand_ball_radius(count);
-        // Retreat toward the open mouth if the full portion would overlap nearby soil.
-        // Never teleport through a wall or consume material on a blocked launch.
-        let reach = radius + 0.5;
+        // Start at the muzzle and move forward until the entire sphere clears the player.
+        // Stop at solid terrain; a second search places it in open air near the camera.
         let mut blown = 0;
-        for i in 0..=(2.0 * reach / 0.5).ceil() as u32 {
-            let center = origin + look * (reach - i as f32 * 0.5);
-            if open_path(world, origin, center)
-                && world.launch_sand_ball(center, material, count, look * beam.eject_m_s) {
+        let step = 0.5;
+        let max_forward = radius + 2.0 * vi_core::units::VOXELS_PER_METRE + 4.0;
+        for i in 0..=(max_forward / step).ceil() as u32 {
+            let center = origin + look * (i as f32 * step);
+            if player_capsule.is_some_and(|capsule| !vacuum_ball_clears_player(center, radius, capsule)) { continue; }
+            if !open_path(world, origin, center) { break; }
+            if world.launch_sand_ball(center, material, count, look * beam.eject_m_s) {
                 blown = count;
                 break;
+            }
+            // A clear aim segment with a blocked sphere means its edge reaches terrain.
+            break;
+        }
+        if blown == 0 {
+            let up = world.up_at(eye);
+            let forward = radius + 0.35 * vi_core::units::VOXELS_PER_METRE + 1.0;
+            let max_lift = forward * (-look.dot(up)).max(0.0)
+                + radius + 1.15 * vi_core::units::VOXELS_PER_METRE + 2.0;
+            for lift_step in 0..=(max_lift / step).ceil() as u32 {
+                let center = eye + look * forward + up * (lift_step as f32 * step);
+                if player_capsule.is_some_and(|capsule| !vacuum_ball_clears_player(center, radius, capsule)) { continue; }
+                if world.launch_sand_ball(center, material, count, look * beam.eject_m_s) {
+                    blown = count;
+                    break;
+                }
             }
         }
         let source = if from_shovel { &mut self.shovel_load } else { &mut self.backpack };
@@ -1760,14 +1790,14 @@ mod tests {
         tools.backpack.insert(dense, 10);
         tools.backpack.insert(loose, 4);
         tools.transfer_inventory(InventoryAction::Rocket { cell, material: loose, count: 4 }, &mut machines, world.materials());
-        assert!(machines.rocket_contents().is_empty(), "the menu accepts compressed cargo only");
+        assert_eq!(machines.rocket_contents().get(&loose), Some(&4), "loose sand counts toward the quota");
         let action = InventoryAction::Rocket { cell, material: dense, count: 100 };
         tools.transfer_inventory(action, &mut machines, world.materials());
-        assert_eq!(machines.rocket_contents().get(&dense), Some(&2));
-        assert_eq!(tools.backpack.get(&dense), Some(&8));
+        assert_eq!(machines.rocket_contents().get(&dense), Some(&1), "4 loose + 3 per compressed fills 5");
+        assert_eq!(tools.backpack.get(&dense), Some(&9));
         tools.transfer_inventory(action, &mut machines, world.materials());
-        assert_eq!(tools.backpack.get(&dense), Some(&8), "a full quota must not consume inventory");
-        assert_eq!(tools.backpack.get(&loose), Some(&4));
+        assert_eq!(tools.backpack.get(&dense), Some(&9), "a full quota must not consume inventory");
+        assert_eq!(tools.backpack.get(&loose), None);
     }
 
     #[test]
@@ -2130,13 +2160,13 @@ mod tests {
         beam.per_tick = 10.5 / VACUUM_EJECT_TICKS as f32;
         for expected in [10, 21, 31, 42] {
             tools.vacuum_eject.cooldown = 0;
-            tools.blow(&mut world, beam, false);
+            tools.blow(&mut world, eye, beam, false, None);
             assert_eq!(world.grain_count(), expected);
         }
         tools.vacuum_eject.cooldown = 0;
         tools.backpack.insert(material, 3);
         let before = world.grain_count();
-        tools.blow(&mut world, beam, false);
+        tools.blow(&mut world, eye, beam, false, None);
         assert_eq!(world.grain_count() - before, 3);
         assert_eq!(tools.backpack_total(), 0);
     }

@@ -44,8 +44,8 @@ const SPAWN_PITCH_RAD: f32 = 0.28;
 const MAX_SIM_TICKS_PER_FRAME: u32 = 3;
 const SIM_TIMING_LOG_CAP: usize = 64;
 const MAX_PHYSICS_STEPS_PER_FRAME: u32 = 6;
-const COMET_DELAY_S: f32 = 10.0;
-const COMET_GRAVITY_FRACTION: f32 = 0.10;
+/// Below this fraction of surface gravity the player is in open space and dies.
+const SPACE_DEATH_GRAVITY_FRACTION: f32 = 0.10;
 /// Third-person camera: behind the eyes and to the right of the head, metres. The crosshair
 /// stays on the aim ray, which is shifted sideways with the camera and keeps its direction.
 const THIRD_PERSON_BACK_M: f32 = 3.0;
@@ -133,7 +133,7 @@ mod input_tests {
     use vi_world::test_util::{load_config, load_materials};
 
     #[test]
-    fn weak_gravity_comet_returns_player_to_an_unoccupied_pad() {
+    fn dying_in_open_space_returns_player_to_an_unoccupied_pad() {
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
         game.install_launch_site();
         assert!(game.stand_at_free_pad());
@@ -144,55 +144,24 @@ mod input_tests {
         assert!(!game.player.can_stand_at(&game.world, blocked));
         let away = (game.spawn.feet - game.world.center()).normalize();
         game.player.feet = game.world.center() + away * game.world.boundary_radius() * 0.9;
-        assert!(game.moon_report().gravity_fraction < COMET_GRAVITY_FRACTION);
-        game.update_comet(9.9);
-        assert!(game.weak_gravity_s > 0.0);
+        assert!(game.moon_report().gravity_fraction < SPACE_DEATH_GRAVITY_FRACTION);
         assert!(!game.player.can_stand_at(&game.world, game.player.feet));
         game.paused = true;
-        game.update_comet(1.0);
-        assert!(game.weak_gravity_s < COMET_DELAY_S);
+        game.update_space_death();
+        assert!(!game.player.can_stand_at(&game.world, game.player.feet), "a paused game does not kill");
         game.paused = false;
-        game.update_comet(0.11);
-        assert_eq!(game.weak_gravity_s, 0.0);
+        game.update_space_death();
         assert_ne!(game.player.feet, blocked);
         assert!(game.player.can_stand_at(&game.world, game.player.feet));
         assert_eq!(game.player.velocity, Vec3::ZERO);
     }
 
     #[test]
-    fn comet_timer_resets_when_gravity_recovers() {
+    fn the_player_survives_while_gravity_holds() {
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
         let spawn = game.player.feet;
-        let away = (spawn - game.world.center()).normalize();
-        game.player.feet = game.world.center() + away * game.world.boundary_radius() * 0.9;
-        game.update_comet(5.0);
-        assert_eq!(game.weak_gravity_s, 5.0);
-        game.player.feet = spawn;
-        game.update_comet(0.1);
-        assert_eq!(game.weak_gravity_s, 0.0);
-    }
-
-    #[test]
-    fn comet_shakes_only_the_render_camera_and_stops_afterwards() {
-        let mut game = Game::new(load_config(96), load_materials()).unwrap();
-        let camera = game.camera();
-        assert_eq!(game.render_camera().position, camera.position);
-        game.weak_gravity_s = 1.0;
-        let early = game.render_camera().position.distance(camera.position);
-        game.weak_gravity_s = 1.0 + std::f32::consts::TAU;
-        let late = game.render_camera().position.distance(camera.position);
-        assert!(late > early * 10.0, "shake should grow as the comet approaches");
-        game.weak_gravity_s = 7.5;
-        let shaken = game.render_camera();
-        assert_ne!(shaken.position, camera.position);
-        assert_eq!(shaken.forward, camera.forward);
-        assert_eq!(game.camera().position, camera.position);
-        assert!(shaken.position.distance(camera.position) < 0.05 * vi_core::units::VOXELS_PER_METRE);
-        game.weak_gravity_s = 0.0;
-        assert_eq!(game.render_camera().position, camera.position);
-        game.weak_gravity_s = 7.5;
-        game.camera_override = Some(camera);
-        assert_eq!(game.render_camera().position, camera.position);
+        game.update_space_death();
+        assert_eq!(game.player.feet, spawn);
     }
 
     #[test]
@@ -497,8 +466,6 @@ pub struct Game {
     pub reward_reveal_started: std::time::Instant,
     /// Random meteor falls; advances with the simulation.
     pub meteors: MeteorSystem,
-    weak_gravity_s: f32,
-    comet_direction: Vec3,
     pub background_tick_ms: f32,
     /// Simulation tick timings not yet consumed by the profiler; capped so an idle profiler
     /// cannot grow it.
@@ -599,8 +566,6 @@ impl Game {
             inventory_actions_pending: Vec::new(),
             flashlight: false, reward_reveal: Vec::new(), reward_reveal_started: std::time::Instant::now(),
             meteors: MeteorSystem::new(progression.meteors, METEOR_SEED),
-            weak_gravity_s: 0.0,
-            comet_direction: Vec3::ZERO,
             background_tick_ms: 0.0,
             sim_timing_log: Vec::new(),
             world_apply_ms: 0.0,
@@ -774,7 +739,7 @@ impl Game {
         if let Some(started) = physics_started {
             self.physics_ms = started.elapsed().as_secs_f32() * 1000.0;
         }
-        self.update_comet(dt);
+        self.update_space_death();
 
         self.refresh_target();
 
@@ -794,12 +759,14 @@ impl Game {
                         primary_pressed: self.primary_latched,
                         secondary_pressed: self.secondary_latched,
                         anchor,
+                        player_capsule: (!self.player.noclip).then(|| self.player.collider(&self.world)),
                     },
                     target: self.target,
                     eye: self.player.eye(&self.world),
                     look: self.player.view_dir(&self.world),
                     focus: self.player.feet,
                     collision_shapes,
+                    player_noclip: self.player.noclip,
                     player_mass_kg: self.player.config.mass_kg,
                     foot_shapes,
                     foot_pressure: if self.paused {
@@ -839,6 +806,8 @@ impl Game {
                 primary_pressed: self.primary_latched,
                 secondary_pressed: self.secondary_latched,
                 anchor: self.tool_anchor(),
+                player_capsule: (!self.player.noclip)
+                    .then(|| self.player.collider(&self.world)),
             };
             self.primary_latched = false;
             self.secondary_latched = false;
@@ -939,7 +908,7 @@ impl Game {
 
     /// One simulation tick: tools, flying debris, granular automaton, machines, then the moon
     /// itself (gravity sources, cargo mass, rotation).
-    pub fn tick(&mut self, tool_input: ToolInput) {
+    pub fn tick(&mut self, mut tool_input: ToolInput) {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &mut self.cataclysm {
             scene.update(1.0 / SIM_HZ, &FrameInput::default(), self.paused);
@@ -959,6 +928,8 @@ impl Game {
         for id in self.reward_pickups_pending.drain(..) { self.machines.collect_reward(id, self.player.eye(&self.world), self.player.view_dir(&self.world)); }
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);
+        tool_input.player_capsule = (!self.player.noclip)
+            .then(|| self.player.collider(&self.world));
         for action in self.inventory_actions_pending.drain(..) { self.tools.transfer_inventory(action, &mut self.machines, self.world.materials()); }
         self.world.advance_flights();
         self.tools.apply(
@@ -972,25 +943,29 @@ impl Game {
         );
         timings.tools_ms = tick_started.elapsed().as_secs_f32() * 1000.0;
         if !self.paused {
-            let impulse = crate::blast::player_impulse(
-                &self.tools.blast_events, self.player.collision_shapes(&self.world)[0].center(),
-                self.player.up(&self.world), self.world.body().voxel_m(), self.player.config.mass_kg,
-            );
+            let impulse = if self.player.noclip { Vec3::ZERO } else {
+                crate::blast::player_impulse(
+                    &self.tools.blast_events, self.player.collision_shapes(&self.world)[0].center(),
+                    self.player.up(&self.world), self.world.body().voxel_m(), self.player.config.mass_kg,
+                )
+            };
             self.player.apply_impulse_m_s(impulse + self.tools.recoil_m_s);
             let dt = 1.0 / SIM_HZ;
             let collision_shapes = self.player.collision_shapes(&self.world);
             let foot_shapes = self.player.foot_colliders(&self.world);
             let pressure = self.player.take_foot_pressure();
-            if pressure.feet != 0 {
+            if !self.player.noclip && pressure.feet != 0 {
                 self.sim.apply_foot_pressure(
                     &mut self.world,
                     &foot_shapes,
                     pressure,
                 );
             }
-            self.sim.wake_player_contacts(&mut self.world, &collision_shapes);
+            if !self.player.noclip {
+                self.sim.wake_player_contacts(&mut self.world, &collision_shapes);
+            }
             configure_simulation_area(&mut self.sim, &self.world, &self.machines, self.player.feet);
-            let obstacles = crate::sim_worker::granular_obstacles(&self.machines, &collision_shapes);
+            let obstacles = crate::sim_worker::granular_obstacles(&self.machines);
             let granular_started = Instant::now();
             if let Some(budget) = self.sim_budget {
                 self.sim.step_budgeted_with_obstacles(
@@ -1018,11 +993,13 @@ impl Game {
                 self.machines.tick(&mut self.world);
                 timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
             }
+            self.meteors.set_observer(self.player.feet);
             if let Some(strike) = self.meteors.step(&mut self.world, dt).last() {
                 self.tools.message = Some(crate::meteors::strike_message(strike));
             }
             let debris_started = Instant::now();
-            let hit_energy = crate::sim_worker::step_loose_matter(&mut self.world, &self.machines, dt, &collision_shapes);
+            let player_capsule = (!self.player.noclip).then(|| self.player.collider(&self.world));
+            let hit_energy = crate::sim_worker::step_loose_matter(&mut self.world, &self.machines, dt, player_capsule);
             timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
             if hit_energy > 0.0 {
                 self.tools.suit_hit_count += 1;
@@ -1277,18 +1254,9 @@ impl Game {
         camera
     }
 
-    /// A visual-only shake: aiming and player physics use the unmodified camera.
+    /// The camera the frame is rendered from.
     pub fn render_camera(&self) -> Camera {
-        let mut camera = self.view_camera();
-        if self.weak_gravity_s <= 0.0 || self.camera_override.is_some() || self.scenario_camera_active() {
-            return camera;
-        }
-        let progress = (self.weak_gravity_s / COMET_DELAY_S).clamp(0.0, 1.0);
-        let amplitude = 0.035 * vi_core::units::VOXELS_PER_METRE * progress * progress;
-        let right = camera.forward.cross(camera.up).normalize_or_zero();
-        let time = self.weak_gravity_s;
-        camera.position += amplitude * (right * (time * 23.0).sin() + camera.up * (time * 31.0).sin() * 0.6);
-        camera
+        self.view_camera()
     }
 
     /// Placement ghost for the current build tool.
@@ -1479,11 +1447,6 @@ impl Game {
             }
         }
         self.tool_palette.append_meteors(&mut objects, &self.meteors.active);
-        if self.weak_gravity_s > 0.0 {
-            let remaining = (1.0 - self.weak_gravity_s / COMET_DELAY_S).max(0.0);
-            let center = self.player.feet + self.player.up(&self.world) * (0.9 * vi_core::units::VOXELS_PER_METRE);
-            self.tool_palette.append_comet(&mut objects, center + self.comet_direction * (remaining * 20.0 + 0.6) * vi_core::units::VOXELS_PER_METRE, 0.6);
-        }
         objects
     }
 
@@ -1629,19 +1592,15 @@ impl Game {
         false
     }
 
-    fn update_comet(&mut self, dt: f32) {
-        if self.paused { return; }
-        if self.moon_report().gravity_fraction >= COMET_GRAVITY_FRACTION {
-            self.weak_gravity_s = 0.0;
+    /// The player dies on leaving the planet's pull and respawns on the launch pad. Retries
+    /// every frame while no pad spot is free.
+    fn update_space_death(&mut self) {
+        if self.paused || self.player.noclip
+            || self.moon_report().gravity_fraction >= SPACE_DEATH_GRAVITY_FRACTION {
             return;
         }
-        if self.weak_gravity_s == 0.0 {
-            self.comet_direction = (self.player.view_dir(&self.world) + self.player.up(&self.world) * 0.35).normalize_or_zero();
-        }
-        self.weak_gravity_s += dt;
-        if self.weak_gravity_s >= COMET_DELAY_S && self.stand_at_free_pad() {
-            self.weak_gravity_s = 0.0;
-            self.tools.message = Some("Комета сбила вас. Возрождение на платформе.".into());
+        if self.stand_at_free_pad() {
+            self.tools.message = Some("Вы погибли в открытом космосе. Возрождение на платформе.".into());
         }
     }
 

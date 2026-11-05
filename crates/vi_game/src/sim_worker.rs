@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use glam::Vec3;
-use vi_core::{CollisionShape, FootPressure, OrientedBox};
+use vi_core::{CollisionShape, FootPressure, OrientedBox, OrientedCapsule};
 use vi_machines::{MachineBudget, MachineSystem};
 use vi_moon::MoonBody;
 use vi_sim::{GranularSim, SimBudget, SimStats};
@@ -41,16 +41,17 @@ fn obstacle(bounds: vi_machines::Obb) -> CollisionShape {
     })
 }
 
-pub(crate) fn granular_obstacles(machines: &MachineSystem, player: &[CollisionShape]) -> Vec<CollisionShape> {
-    player.iter().copied().chain(machines.launch_site_colliders().map(obstacle)).collect()
+/// Granular voxels collide with terrain/buildings only; player collision is reserved for whole balls.
+pub(crate) fn granular_obstacles(machines: &MachineSystem) -> Vec<CollisionShape> {
+    machines.launch_site_colliders().map(obstacle).collect()
 }
 
 /// Model collision geometry is independent of terrain and never wakes granular activity.
 pub(crate) fn step_loose_matter(world: &mut World, machines: &MachineSystem, dt: f32,
-    player: &[CollisionShape]) -> f32 {
+    player_capsule: Option<OrientedCapsule>) -> f32 {
     if world.grain_count() == 0 { return 0.0; }
     let buildings: Vec<_> = machines.model_colliders().map(obstacle).collect();
-    world.step_debris_with_contacts(dt, player, &buildings)
+    world.step_debris_with_ball_contacts(dt, player_capsule, &buildings)
 }
 
 pub struct TickRequest {
@@ -61,6 +62,7 @@ pub struct TickRequest {
     pub look: Vec3,
     pub focus: Vec3,
     pub collision_shapes: [CollisionShape; 5],
+    pub player_noclip: bool,
     pub player_mass_kg: f32,
     pub foot_shapes: [OrientedBox; 2],
     pub foot_pressure: FootPressure,
@@ -167,10 +169,13 @@ impl SimWorker {
                         1.0 / SIM_HZ,
                     );
                     let player_impulse_m_s = if request.paused { Vec3::ZERO } else {
-                        crate::blast::player_impulse(
-                            &tools.blast_events, request.collision_shapes[0].center(),
-                            world.up_at(request.focus), world.body().voxel_m(), request.player_mass_kg,
-                        ) + tools.recoil_m_s
+                        let blast = if request.player_noclip { Vec3::ZERO } else {
+                            crate::blast::player_impulse(
+                                &tools.blast_events, request.collision_shapes[0].center(),
+                                world.up_at(request.focus), world.body().voxel_m(), request.player_mass_kg,
+                            )
+                        };
+                        blast + tools.recoil_m_s
                     };
                     if let Some(fraction) = request.ship_fraction {
                         ship_fraction(&mut world, fraction);
@@ -180,16 +185,18 @@ impl SimWorker {
                     }
                     timings.tools_ms = started.elapsed().as_secs_f32() * 1000.0;
                     if !request.paused {
-                        if request.foot_pressure.feet != 0 {
+                        if !request.player_noclip && request.foot_pressure.feet != 0 {
                             sim.apply_foot_pressure(
                                 &mut world,
                                 &request.foot_shapes,
                                 request.foot_pressure,
                             );
                         }
-                        sim.wake_player_contacts(&mut world, &request.collision_shapes);
+                        if !request.player_noclip {
+                            sim.wake_player_contacts(&mut world, &request.collision_shapes);
+                        }
                         configure_simulation_area(&mut sim, &world, &machines, request.focus);
-                        let obstacles = granular_obstacles(&machines, &request.collision_shapes);
+                        let obstacles = granular_obstacles(&machines);
                         let granular_started = Instant::now();
                         if let Some(budget) = request.budget {
                             sim.step_budgeted_with_obstacles(
@@ -216,11 +223,12 @@ impl SimWorker {
                             machines.tick(&mut world);
                             timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
                         }
+                        meteors.set_observer(request.focus);
                         if let Some(strike) = meteors.step(&mut world, 1.0 / SIM_HZ).last() {
                             tools.message = Some(crate::meteors::strike_message(strike));
                         }
                         let debris_started = Instant::now();
-                        let hit_energy = step_loose_matter(&mut world, &machines, 1.0 / SIM_HZ, &request.collision_shapes);
+                        let hit_energy = step_loose_matter(&mut world, &machines, 1.0 / SIM_HZ, request.input.player_capsule);
                         timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
                         if hit_energy > 0.0 {
                             tools.suit_hit_count += 1;
@@ -357,13 +365,13 @@ mod tests {
         assert_eq!(world.get(landing), AIR);
         world.launch_grain(landing + IVec3::Y * 4, sand, -Vec3::Y * 100.0);
         for _ in 0..8 {
-            step_loose_matter(&mut world, &machines, 1.0 / SIM_HZ, &[]);
+            step_loose_matter(&mut world, &machines, 1.0 / SIM_HZ, None);
         }
         assert_eq!(world.grain_count(), 0);
         assert_eq!(world.get(landing), sand);
 
         let mut sim = GranularSim::new(&world);
-        let obstacles = granular_obstacles(&machines, &[]);
+        let obstacles = granular_obstacles(&machines);
         for _ in 0..4 {
             sim.step_with_obstacles(&mut world, &obstacles);
         }
@@ -385,6 +393,7 @@ mod tests {
                 axes: [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z],
                 half: Vec3::ONE,
             }); 5],
+            player_noclip: false,
             foot_shapes: [
                 OrientedBox {
                     center: Vec3::ZERO,

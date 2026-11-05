@@ -965,7 +965,9 @@ fn compressed_rocket_cargo_counts_as_three_and_keeps_boundary_value() {
     assert_eq!(machines.load_rocket_at(&materials, cell, dense, 100), 2);
     assert_eq!(machines.load_rocket_at(&materials, cell, dense, 1), 0);
     let status = machines.rocket().unwrap();
-    assert_eq!(status.requirements[0].material, dense);
+    assert_eq!(status.requirements[0].material, loose);
+    assert_eq!(status.requirements[0].dense_material, Some(dense));
+    assert_eq!((status.requirements[0].loose, status.requirements[0].dense), (1, 2));
     assert_eq!(status.requirements[0].loaded, 7);
     assert_eq!(status.requirements[0].required, 5);
     assert_eq!(status.value, 7.0);

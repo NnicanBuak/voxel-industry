@@ -276,15 +276,10 @@ impl Generator {
             regolith_depth = 0.0;
         }
         if depth < regolith_depth {
-            if self.version == LEGACY_GENERATOR_VERSION
-                || (self.regolith_cover.is_none() && crater_relief == 0.0)
-                || self.has_grain_support(v, dir)
-            {
-                return self.regolith;
-            }
-            // A height field can still leave a voxel step with an open downhill cell.
-            // Keep the surface shape and expose consolidated material on such steps.
-            return self.dense_regolith.unwrap_or(self.layers[0].1);
+            // NOTE: the loose layer is always sand. A voxel step with an open downhill cell
+            // settles when the simulation first touches it; solid stand-ins on top of the sand
+            // read as fake terrain (aimable, vacuumed with the sand, never falling).
+            return self.regolith;
         }
 
         // Mountain uplift and raised crater rims carry a layer of consolidated material.
@@ -301,29 +296,6 @@ impl Generator {
         // Mountains push the strata up with them instead of sitting on flat layers.
         let lift = self.mountain.sample(dir) * self.uplift / self.radius;
         self.layer_material(rn - lift + self.warp.sample(dir) * LAYER_WARP)
-    }
-
-    /// Check the inward neighbours that a gravity fall or slide can reach. The geometry
-    /// check needs no material recursion: every unsupported grain becomes solid in place.
-    fn has_grain_support(&self, v: Vec3, up: Vec3) -> bool {
-        for z in -1..=1 {
-            for y in -1..=1 {
-                for x in -1..=1 {
-                    let step = Vec3::new(x as f32, y as f32, z as f32);
-                    if step.dot(up) >= 0.0 {
-                        continue;
-                    }
-                    let below = v + step;
-                    let r = below.length();
-                    if r > 1e-3 && (r > self.height.sample(below / r)
-                        || (r < self.radius * self.core_radius && self.cheese_hole(below)))
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
     }
 
     /// Rock layer for a warped normalized radius.
@@ -825,17 +797,7 @@ mod spawn_crater_tests {
                     assert_eq!(material, rebuilt.voxel(p));
                     if !materials.is_granular(material) { continue; }
                     loose += 1;
-                    let up = p.as_vec3() + Vec3::splat(0.5) - g.center;
-                    for z in -1..=1 {
-                        for y in -1..=1 {
-                            for x in -1..=1 {
-                                let step = IVec3::new(x, y, z);
-                                if step.as_vec3().dot(up) < -0.01 {
-                                    assert_ne!(g.voxel(p + step), AIR, "unsupported regolith at {p}");
-                                }
-                            }
-                        }
-                    }
+                    assert_eq!(material, g.regolith, "the loose layer is sand, never a solid stand-in");
                 }
             }
         }

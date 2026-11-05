@@ -551,11 +551,39 @@ impl ToolPalette {
     /// Jagged rock blocks for the meteors in flight.
     pub fn append_meteors(&self, out: &mut Vec<ObjectInstance>, meteors: &[Meteor]) {
         for meteor in meteors {
-            self.append_comet(out, meteor.position, meteor.radius_m);
+            self.append_rock(out, meteor.position, meteor.radius_m);
+            self.append_beacon(out, meteor.position, meteor.direction(), meteor.radius_m);
         }
     }
 
-    pub fn append_comet(&self, out: &mut Vec<ObjectInstance>, position: Vec3, radius_m: f32) {
+    /// A cool glowing streak behind the rock and a small cross-shaped glint around it, so the
+    /// fall catches the eye like a shooting star. Nothing burns: no flame colours, no debris.
+    fn append_beacon(&self, out: &mut Vec<ObjectInstance>, position: Vec3, direction: Vec3, radius_m: f32) {
+        // The glint stays readable at range: never thinner than a small block of the sky.
+        let r = radius_m.max(0.5) * vi_core::units::VOXELS_PER_METRE;
+        for half in [Vec3::new(2.4, 0.18, 0.18), Vec3::new(0.18, 2.4, 0.18), Vec3::new(0.18, 0.18, 2.4)] {
+            out.push(ObjectInstance {
+                center: position.to_array(),
+                half_extents: (half * r).to_array(),
+                material: self.glow,
+                block: 0.0,
+                rotation: Quat::IDENTITY.to_array(),
+            });
+        }
+        const TAIL_SEGMENTS: u32 = 8;
+        for i in 1..=TAIL_SEGMENTS {
+            let fade = 1.0 - i as f32 / (TAIL_SEGMENTS + 1) as f32;
+            out.push(ObjectInstance {
+                center: (position - direction * (i as f32 * 1.6 * r)).to_array(),
+                half_extents: Vec3::splat(0.45 * r * fade).to_array(),
+                material: self.glow,
+                block: 0.0,
+                rotation: Quat::IDENTITY.to_array(),
+            });
+        }
+    }
+
+    pub fn append_rock(&self, out: &mut Vec<ObjectInstance>, position: Vec3, radius_m: f32) {
         let r = radius_m * vi_core::units::VOXELS_PER_METRE;
         for (offset, half, material) in [
             (Vec3::ZERO, Vec3::new(0.8, 0.7, 0.8), self.rock),

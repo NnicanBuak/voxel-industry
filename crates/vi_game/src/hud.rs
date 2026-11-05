@@ -436,6 +436,48 @@ fn machine_menu(ui: &mut egui::Ui, game: &Game, inventory: &vi_machines::Machine
     if ui.button("Close [E]").clicked() { actions.close_rocket_menu = true; }
 }
 
+/// Kilograms as `1.2 t` or `850 kg`.
+fn format_kg(kg: f64) -> String {
+    if kg >= 1000.0 { format!("{} t", compact_number(kg / 1000.0)) } else { format!("{} kg", compact_number(kg)) }
+}
+
+/// One quota line: a bar in kilograms whose loose and compressed shares have their own colours.
+/// The tooltip gives each share's voxels, mass and percentage of the quota.
+fn quota_row(ui: &mut egui::Ui, line: &vi_machines::QuotaRequirement, materials: &MaterialRegistry, voxel_m3: f64, split: bool) {
+    let material = materials.get(line.material);
+    // A compressed voxel is three loose voxels of the same material: equal mass per quota unit.
+    let unit_kg = vi_moon::MassProfile::kg(voxel_m3, material.density);
+    let required = line.required.max(1) as f64;
+    let loose_equiv = line.loose as f64;
+    let dense_equiv = line.dense as f64 * 3.0;
+    let color = |c: [f32; 3], k: f32| Color32::from_rgb((c[0].clamp(0.0, 1.0) * k * 255.0) as u8, (c[1].clamp(0.0, 1.0) * k * 255.0) as u8, (c[2].clamp(0.0, 1.0) * k * 255.0) as u8);
+    let loose_color = color(material.color, 1.0);
+    let dense_color = line.dense_material.map_or(loose_color, |id| color(materials.get(id).color, 0.6));
+    ui.horizontal(|ui| {
+        swatch(ui, material.color);
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(520.0, 20.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+        let loose_w = (loose_equiv / required).clamp(0.0, 1.0) as f32;
+        let dense_w = (dense_equiv / required).clamp(0.0, 1.0 - loose_w as f64) as f32;
+        let loose_rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * loose_w, rect.height()));
+        let dense_rect = egui::Rect::from_min_size(loose_rect.right_top(), egui::vec2(rect.width() * dense_w, rect.height()));
+        painter.rect_filled(loose_rect, 3.0, loose_color);
+        if split { painter.rect_filled(dense_rect, 3.0, dense_color); }
+        let loaded_kg = (loose_equiv + dense_equiv) * unit_kg;
+        painter.text(rect.center(), Align2::CENTER_CENTER,
+            format!("{} — {} / {}", material.display_name, format_kg(loaded_kg), format_kg(required * unit_kg)),
+            egui::FontId::proportional(14.0), Color32::WHITE);
+        let pct = |equiv: f64| compact_number(equiv / required * 100.0);
+        let mut tip = format!("Loose: {} units, {} ({}% of the quota)", compact_number(line.loose as f64), format_kg(loose_equiv * unit_kg), pct(loose_equiv));
+        if split {
+            tip += &format!("\nCompressed: {} units, {} ({}% of the quota)\nOne compressed unit takes 1/3 of the quota space of loose material (x = compressed, 3x = loose) and weighs as much as 3 loose units.",
+                compact_number(line.dense as f64), format_kg(dense_equiv * unit_kg), pct(dense_equiv));
+        }
+        response.on_hover_text(tip);
+    });
+}
+
 fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, step: &mut u32, player_sort: &mut bool, object_sort: &mut bool, actions: &mut HudActions) {
     let campaign = game.machines.campaign();
     let cfg = game.machines.progression();
@@ -469,19 +511,16 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     }
     ui.separator();
     ui.label(RichText::new("Load the required resources below and choose upgrades to launch.").weak());
+    let compressor_unlocked = campaign.building_level(vi_machines::MachineKind::Compressor) > 0;
+    let voxel_m3 = (vi_core::units::WORLD_VOXEL_SIZE_M as f64).powi(3);
     for requirement in &rocket.requirements {
-        let material = materials.get(requirement.material);
-        ui.horizontal(|ui| {
-            swatch(ui, material.color);
-            let fill = (requirement.loaded as f32 / requirement.required.max(1) as f32).clamp(0.0, 1.0);
-            ui.add(
-                egui::ProgressBar::new(fill)
-                    .desired_width(520.0)
-                    .text(format!("{} — {} / {}", material.display_name, compact_number(requirement.loaded as f64), compact_number(requirement.required as f64))),
-            );
-        });
+        quota_row(ui, requirement, materials, voxel_m3, compressor_unlocked);
     }
-    ui.label("Quota amounts are loose-resource equivalents; one compressed unit counts as 3.");
+    ui.label(if compressor_unlocked {
+        "Quota is counted in kilograms. A compressed unit weighs the same as 3 loose units but takes a third of the quota space."
+    } else {
+        "Quota is counted in kilograms of loose material."
+    });
     ui.separator();
     transfer_step_selector(ui, step);
     ui.label("Shift + click an arrow to transfer all of that resource.");
@@ -490,7 +529,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
         let ui = &mut columns[0];
         inventory_column_header(ui, "Backpack", player_sort);
         for (id, held) in sorted_inventory(&game.tools.backpack, materials, *player_sort) {
-            let enabled = materials.compressed_from(id).is_some() && rocket.phase == RocketPhase::Loading;
+            let enabled = rocket.phase == RocketPhase::Loading;
             if let Some(all) = inventory_row(ui, materials.get(id), held, game.tools.backpack_capacity(), "", ">", enabled) {
                 if let Some(hit) = game.target { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material: id, count: if all { u32::MAX } else { *step } }); }
             }
@@ -498,14 +537,18 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
         let ui = &mut columns[1];
         inventory_column_header(ui, "Rocket cargo", object_sort);
         for (id, held) in sorted_inventory(&cargo, materials, *object_sort) {
-            let capacity = rocket.requirements.iter().find(|r| r.material == id).map_or(held.max(1), |r| r.required.div_ceil(3).max(1));
+            let capacity = rocket.requirements.iter().find_map(|r| {
+                if r.material == id { Some(r.required.max(1)) }
+                else if r.dense_material == Some(id) { Some(r.required.div_ceil(3).max(1)) }
+                else { None }
+            }).unwrap_or(held.max(1));
             inventory_row(ui, materials.get(id), held, capacity, "", "<", false);
         }
     });
     ui.horizontal(|ui| {
         if ui.add_enabled(rocket.phase == RocketPhase::Loading, egui::Button::new("Put all ->").min_size(egui::vec2(210.0, 32.0))).clicked() {
             if let Some(hit) = game.target {
-                for &material in game.tools.backpack.keys() { if materials.compressed_from(material).is_some() { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material, count: u32::MAX }); } }
+                for &material in game.tools.backpack.keys() { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material, count: u32::MAX }); }
             }
         }
         ui.add_enabled(false, egui::Button::new("<- Take all").min_size(egui::vec2(210.0, 32.0)));
