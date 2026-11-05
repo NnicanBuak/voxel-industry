@@ -8,7 +8,8 @@ use crate::chunk::{Brick, Chunk, BRICKS_PER_AXIS, BRICKS_PER_CHUNK, BRICK_SIZE, 
 use crate::cubemap::CubeMap;
 
 /// Increment whenever WorldConfig/position produce different terrain materials.
-pub const GENERATOR_VERSION: u32 = 1;
+pub const LEGACY_GENERATOR_VERSION: u32 = 1;
+pub const GENERATOR_VERSION: u32 = 2;
 
 /// Safety margin for height-range estimates from sparse samples, voxels.
 const CHUNK_HEIGHT_PAD: f32 = 12.0;
@@ -29,7 +30,9 @@ pub enum ChunkClass {
 /// Everything depends on the seed only, so procedural chunks can be re-evaluated on demand
 /// and must give the same answer as a materialized chunk would.
 pub struct Generator {
+    version: u32,
     seed: u32,
+    spawn_direction: Vec3,
     crater_octaves: Vec<CraterOctave>,
     radius: f32,
     center: Vec3,
@@ -45,9 +48,9 @@ pub struct Generator {
     mountain_peak: f32,
     /// Regolith thickness multiplier by slope; `None` covers every slope.
     regolith_cover: Option<CubeMap>,
-    /// Depth to which impacts dug through the loose layer, voxels: bedrock shows where a crater
-    /// is deeper than the regolith blanket.
-    excavation: CubeMap,
+    /// Signed impact relief, voxels. Bowls remove loose cover and raised rims add solid ejecta.
+    crater_relief: CubeMap,
+    consolidated_max: f32,
     warp: CubeMap,
     regolith_noise: CubeMap,
     height_min: f32,
@@ -66,6 +69,11 @@ pub struct Generator {
 
 impl Generator {
     pub fn new(cfg: &WorldConfig, materials: &MaterialRegistry) -> Result<Self> {
+        Self::with_version(cfg, materials, GENERATOR_VERSION)
+    }
+
+    pub(crate) fn with_version(cfg: &WorldConfig, materials: &MaterialRegistry, version: u32) -> Result<Self> {
+        ensure!([LEGACY_GENERATOR_VERSION, GENERATOR_VERSION].contains(&version), "unknown generator version {version}");
         ensure!(cfg.radius_voxels >= 32, "radius_voxels must be at least 32");
         ensure!(!cfg.layers.is_empty(), "at least one rock layer is required");
 
@@ -76,24 +84,34 @@ impl Generator {
 
         let res = cfg.heightmap_resolution.unwrap_or(cfg.radius_voxels).clamp(64, 4096);
         let terrain = cfg.terrain.clone();
-        let spawn_crater = SpawnCrater::new(cfg, radius);
-        let mountain = build_mountains(res, radius, seed, &terrain, spawn_crater.as_ref());
-        // Plains are flattened to what regolith can hold; mountain relief is added afterwards and
-        // may be as steep as rock.
-        // Around the spawn point the hills and scatter craters fade out smoothly, so the spawn
-        // crater sits in calm ground the way an impact into a plain would.
-        let calm = |dir: Vec3| spawn_crater.as_ref().map_or(1.0, |c| c.calm(dir));
+        let legacy = version == LEGACY_GENERATOR_VERSION;
+        let configured_spawn = Vec3::from_array(cfg.spawn_direction);
+        let spawn_direction = if legacy { configured_spawn } else { select_spawn_direction(cfg) };
+        let spawn_crater = SpawnCrater::new(cfg, radius, spawn_direction);
+        let legacy_crater = spawn_crater.as_ref().filter(|_| legacy);
+        let mountain = build_mountains(res, radius, seed, &terrain, legacy_crater);
         let craters = |dir: Vec3| {
-            crater_height(dir, radius, seed, &terrain) * calm(dir)
-                + spawn_crater.as_ref().map_or(0.0, |c| c.profile(dir))
+            let scattered = crater_height(dir, radius, seed, &terrain);
+            match (&spawn_crater, legacy) {
+                (Some(c), true) => scattered * c.calm(dir) + c.legacy_profile(dir),
+                (Some(c), false) => scattered + c.profile(dir),
+                (None, _) => scattered,
+            }
         };
-        let mut height = CubeMap::build(res, |dir| radius + (plain_height(dir, radius, seed, &terrain) - radius) * calm(dir));
+        let mut height = CubeMap::build(res, |dir| {
+            let plain = plain_height(dir, radius, seed, &terrain);
+            legacy_crater.map_or(plain, |c| radius + (plain - radius) * c.calm(dir))
+        });
         if terrain.max_slope > 0.0 {
             height.limit_slope(radius, terrain.max_slope * PLAIN_SLOPE_SHARE);
         }
-        // Craters and mountains keep their own steepness.
         height.add_with(|dir| mountain.sample(dir) + craters(dir));
-        let excavation = CubeMap::build((res / 2).clamp(32, 768), |dir| (-craters(dir)).max(0.0));
+        let crater_relief = CubeMap::build((res / 2).clamp(32, 768), |dir| {
+            let relief = craters(dir);
+            if legacy { relief.min(0.0) } else { relief }
+        });
+        let mountain_peak = mountain.min_max().1.max(0.0);
+        let consolidated_max = mountain_peak + crater_relief.min_max().1.max(0.0);
         let regolith_cover = (terrain.max_slope > 0.0).then(|| {
             CubeMap::build((res / 2).clamp(32, 512), |dir| regolith_cover(&height, dir, terrain.max_slope, radius, radius * 2.0 / (res / 2).clamp(32, 512) as f32))
         });
@@ -109,17 +127,20 @@ impl Generator {
         layers.sort_by(|a, b| b.0.total_cmp(&a.0));
 
         Ok(Self {
+            version,
             seed,
+            spawn_direction,
             crater_octaves: cfg.terrain.craters.clone(),
             radius,
             center,
             dims_chunks,
             uplift: terrain.mountain_uplift.clamp(0.0, 1.0),
-            lift_max_n: terrain.mountain_uplift.clamp(0.0, 1.0) * mountain.min_max().1.max(0.0) / radius,
-            mountain_peak: mountain.min_max().1.max(0.0),
+            lift_max_n: terrain.mountain_uplift.clamp(0.0, 1.0) * mountain_peak / radius,
+            mountain_peak,
             mountain,
             regolith_cover,
-            excavation,
+            crater_relief,
+            consolidated_max,
             height,
             warp,
             regolith_noise,
@@ -145,6 +166,14 @@ impl Generator {
     /// Crater populations used to generate this world.
     pub fn crater_octaves(&self) -> &[CraterOctave] {
         &self.crater_octaves
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub fn spawn_direction(&self) -> Vec3 {
+        self.spawn_direction
     }
 
     /// Mean surface radius, voxels.
@@ -241,18 +270,26 @@ impl Generator {
                 regolith_depth = 0.0;
             }
         }
-        regolith_depth -= self.excavation.sample(dir);
+        let crater_relief = self.crater_relief.sample(dir);
+        regolith_depth += crater_relief.min(0.0);
         if regolith_depth < 1.0 {
             regolith_depth = 0.0;
         }
         if depth < regolith_depth {
-            return self.regolith;
+            if self.version == LEGACY_GENERATOR_VERSION
+                || (self.regolith_cover.is_none() && crater_relief == 0.0)
+                || self.has_grain_support(v, dir)
+            {
+                return self.regolith;
+            }
+            // A height field can still leave a voxel step with an open downhill cell.
+            // Keep the surface shape and expose consolidated material on such steps.
+            return self.dense_regolith.unwrap_or(self.layers[0].1);
         }
 
-        // The added mountain volume is consolidated surface material. Digging through it
-        // reaches the original strata; exposed peaks stay solid instead of shedding sand.
+        // Mountain uplift and raised crater rims carry a layer of consolidated material.
         if let Some(dense) = self.dense_regolith {
-            if depth < self.mountain.sample(dir) {
+            if depth < self.mountain.sample(dir) + crater_relief.max(0.0) {
                 return dense;
             }
         }
@@ -264,6 +301,29 @@ impl Generator {
         // Mountains push the strata up with them instead of sitting on flat layers.
         let lift = self.mountain.sample(dir) * self.uplift / self.radius;
         self.layer_material(rn - lift + self.warp.sample(dir) * LAYER_WARP)
+    }
+
+    /// Check the inward neighbours that a gravity fall or slide can reach. The geometry
+    /// check needs no material recursion: every unsupported grain becomes solid in place.
+    fn has_grain_support(&self, v: Vec3, up: Vec3) -> bool {
+        for z in -1..=1 {
+            for y in -1..=1 {
+                for x in -1..=1 {
+                    let step = Vec3::new(x as f32, y as f32, z as f32);
+                    if step.dot(up) >= 0.0 {
+                        continue;
+                    }
+                    let below = v + step;
+                    let r = below.length();
+                    if r > 1e-3 && (r > self.height.sample(below / r)
+                        || (r < self.radius * self.core_radius && self.cheese_hole(below)))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Rock layer for a warped normalized radius.
@@ -331,9 +391,9 @@ impl Generator {
 
     /// Material if a buried distance band lies within one rock layer, else `None`.
     fn uniform_layer(&self, dmin: f32, dmax: f32) -> Option<MaterialId> {
-        // Mountain bases vary with direction; this global lower bound keeps uniform storage
-        // from replacing consolidated mountain material with the underlying rock layer.
-        if self.dense_regolith.is_some() && dmax >= self.height_min - self.mountain_peak {
+        // Keep uniform storage from replacing consolidated mountain and rim material
+        // with the underlying rock layer.
+        if self.dense_regolith.is_some() && dmax >= self.height_min - self.consolidated_max {
             return None;
         }
         let lo = dmin / self.radius;
@@ -426,11 +486,51 @@ impl Generator {
     }
 }
 
-/// Surface radius for a unit direction: hills, plateaus and craters on top of the mean radius.
 /// Surface radius along unit `dir` before cube-map sampling, voxels. Pure in its inputs, so
 /// previews can evaluate it without building a whole [`Generator`].
-pub fn surface_height(dir: Vec3, radius: f32, seed: u32, t: &vi_core::config::TerrainConfig) -> f32 {
+pub fn surface_height(dir: Vec3, cfg: &WorldConfig, spawn: Vec3) -> f32 {
+    let radius = cfg.radius_voxels as f32;
+    let seed = cfg.seed;
+    let t = &cfg.terrain;
     terrain_height(dir, radius, seed, t, mountain_noise(dir * radius, radius, seed, t))
+        + SpawnCrater::new(cfg, radius, spawn).map_or(0.0, |c| c.profile(dir))
+}
+
+/// Choose a nearby impact site with little pre-existing relief across the launch deck.
+pub fn select_spawn_direction(cfg: &WorldConfig) -> Vec3 {
+    let configured = Vec3::from_array(cfg.spawn_direction);
+    let Some(up) = configured.try_normalize() else { return configured };
+    let radius = cfg.radius_voxels as f32;
+    let Some(crater) = SpawnCrater::new(cfg, radius, up) else { return configured };
+    let tangent = up.cross(if up.y.abs() < 0.9 { Vec3::Y } else { Vec3::X }).normalize();
+    let across = up.cross(tangent);
+    let ground = |dir| terrain_height(dir, radius, cfg.seed, &cfg.terrain,
+        mountain_noise(dir * radius, radius, cfg.seed, &cfg.terrain));
+    let reach = cfg.voxels(11.0).min(crater.radius * 0.4) / radius;
+    let search = (crater.radius / radius).min(0.15);
+    let mut best = (f32::INFINITY, up);
+    for z in -4..=4 {
+        for x in -4..=4 {
+            let offset = Vec3::new(x as f32, 0.0, z as f32) / 4.0;
+            if offset.length_squared() > 1.0 { continue; }
+            let candidate = (up + (tangent * offset.x + across * offset.z) * search).normalize();
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for j in -2..=2 {
+                for i in -2..=2 {
+                    let dir = (candidate + (tangent * i as f32 + across * j as f32) * (reach * 0.5)).normalize();
+                    let height = ground(dir);
+                    lo = lo.min(height);
+                    hi = hi.max(height);
+                }
+            }
+            let score = hi - lo + offset.length() * cfg.voxels(0.5);
+            if score < best.0 {
+                best = (score, candidate);
+            }
+        }
+    }
+    best.1
 }
 
 /// Mountain relief map: raw noise weathered by slope-driven mass wasting. Heights, voxels.
@@ -553,6 +653,9 @@ fn crater_octave(p: Vec3, radius: f32, octave: &CraterOctave, seed: u32) -> f32 
 /// Crater cross-section in units of depth; `d` is distance over crater radius.
 #[inline]
 fn crater_profile(d: f32) -> f32 {
+    if d >= 2.0 {
+        return 0.0;
+    }
     let bowl = if d < 1.0 { (d * d - 1.0).max(-0.85) } else { 0.0 };
     let x = (d - 1.0) / 0.3;
     let rim = 0.3 * (-x * x).exp();
@@ -560,8 +663,7 @@ fn crater_profile(d: f32) -> f32 {
 }
 
 /// An ordinary impact crater centred on the spawn direction: a round bowl with a raised rim.
-/// Hills and scatter craters fade out around it and mountains keep away; the loose layer is
-/// dug through wherever the bowl is deeper than the regolith, so a deep floor is bare bedrock.
+/// Its centre and dimensions are fixed by the world configuration.
 struct SpawnCrater {
     dir: Vec3,
     /// Crater radius, voxels.
@@ -577,13 +679,13 @@ struct SpawnCrater {
 const SPAWN_FLOOR_ROUGHNESS: f32 = 4.0;
 
 impl SpawnCrater {
-    fn new(cfg: &WorldConfig, moon: f32) -> Option<Self> {
+    fn new(cfg: &WorldConfig, moon: f32, dir: Vec3) -> Option<Self> {
         let t = &cfg.terrain;
         if t.spawn_crater_radius_m <= 0.0 || t.spawn_crater_depth_m <= 0.0 {
             return None;
         }
         Some(Self {
-            dir: Vec3::from_array(cfg.spawn_direction).try_normalize()?,
+            dir: dir.try_normalize()?,
             radius: cfg.voxels(t.spawn_crater_radius_m),
             moon,
             depth: cfg.voxels(t.spawn_crater_depth_m),
@@ -608,6 +710,12 @@ impl SpawnCrater {
 
     /// Height added by the bowl and its rim, voxels.
     fn profile(&self, dir: Vec3) -> f32 {
+        let d = (dir - self.dir).length() * self.moon / self.radius;
+        crater_profile(d) * (self.depth / -crater_profile(0.0))
+    }
+
+    // Version 1 is retained so saved voxel overrides keep their original base terrain.
+    fn legacy_profile(&self, dir: Vec3) -> f32 {
         let d = self.distance(dir);
         if d >= 2.0 {
             return 0.0;
@@ -644,7 +752,8 @@ mod spawn_crater_tests {
         g.height_max = 192.0;
         g.mountain_peak = 64.0;
         g.regolith_cover = None;
-        g.excavation = CubeMap::build(32, |_| 0.0);
+        g.crater_relief = CubeMap::build(32, |_| 0.0);
+        g.consolidated_max = 64.0;
         let center = g.center();
         let at = |radius: f32| (center + Vec3::Y * radius).floor().as_ivec3();
         let sand = materials.require("regolith").unwrap();
@@ -670,37 +779,66 @@ mod spawn_crater_tests {
     }
 
     #[test]
-    fn spawn_sits_in_a_natural_crater_with_bare_rock_floor_and_mountains_kept_away() {
+    fn spawn_crater_uses_the_shared_profile_and_geology() {
         let mut cfg = load_config(1024);
+        cfg.heightmap_resolution = Some(256);
         cfg.spawn_direction = [0.3, 0.8, 0.5];
-        cfg.terrain.mountain_height = 0.08;
-        cfg.terrain.mountain_scale = 0.2;
-        cfg.terrain.mountain_coverage = 1.0;
-        cfg.terrain.max_slope = 0.35;
         cfg.terrain.spawn_crater_radius_m = 12.0;
         cfg.terrain.spawn_crater_depth_m = 6.0;
-        let g = Generator::new(&cfg, &load_materials()).unwrap();
-        let spawn = Vec3::from_array(cfg.spawn_direction).normalize();
-        let floor = g.surface_radius(spawn);
-        let crater = 120.0;
-        // The floor is bedrock all over, not regolith.
-        let down = |dir: Vec3, voxels: f32| {
-            let p = g.center() + dir.normalize() * (g.surface_radius(dir) - voxels);
-            g.voxel(p.floor().as_ivec3())
-        };
-        assert_ne!(down(spawn, 1.0), g.surface_material(), "regolith on the crater floor");
-        assert_ne!(down(spawn, 4.0), g.surface_material());
-        assert!((1024.0 - floor - 60.0).abs() < 4.0, "floor must sit 6 m (60 voxels) down, at {floor}");
-
-        // The floor stays roughly level around the spawn and no mountain rises within the crater.
-        let side = spawn.cross(Vec3::Y).normalize();
-        for k in 0..8 {
-            let angle = k as f32 / 8.0 * std::f32::consts::TAU;
-            let tangent = side * angle.cos() + side.cross(spawn) * angle.sin();
-            let near = (spawn + tangent * (0.2 * crater / 1024.0)).normalize();
-            assert!((g.surface_radius(near) - floor).abs() < 10.0, "uneven floor toward {k}");
-            let wall = (spawn + tangent * (1.2 * crater / 1024.0)).normalize();
-            assert!(g.surface_radius(wall) < 1024.0 + 25.0, "mountain on the rim toward {k}");
+        cfg.regolith.thickness_m = 0.2;
+        cfg.regolith.thickness_variation_m = 0.0;
+        let materials = load_materials();
+        let g = Generator::new(&cfg, &materials).unwrap();
+        let rebuilt = Generator::new(&cfg, &materials).unwrap();
+        assert_eq!(g.height_data(), rebuilt.height_data());
+        let crater = SpawnCrater::new(&cfg, g.radius, g.spawn_direction()).unwrap();
+        cfg.terrain.spawn_crater_depth_m = 0.0;
+        let base = Generator::new(&cfg, &materials).unwrap();
+        let tangent = crater.dir.cross(Vec3::Y).normalize();
+        for d in [0.0, 0.5, 1.05, 1.3, 2.5] {
+            let dir = (crater.dir + tangent * (d * crater.radius / g.radius)).normalize();
+            let actual = g.surface_radius(dir) - base.surface_radius(dir);
+            assert!((actual - crater.profile(dir)).abs() < 2.0, "relief at {d}: {actual}");
+            let surface = g.center + dir * (g.surface_radius(dir) - 1.0);
+            let p = surface.floor().as_ivec3();
+            if d == 0.0 {
+                let material = g.voxel(p);
+                assert_ne!(material, AIR);
+                assert!(!materials.is_granular(material));
+            }
+            if d == 1.05 {
+                let rock = g.center + dir * (g.surface_radius(dir) - 8.0);
+                assert_eq!(g.voxel(rock.floor().as_ivec3()), g.dense_regolith.unwrap());
+            }
         }
+        // Include the wall and rim. Test the discretized terrain, where a smooth slope
+        // can still leave a downhill step open.
+        let mut loose = 0;
+        for y in -140..=140 {
+            let across = crater.dir.cross(tangent);
+            for x in -140..=140 {
+                let dir = (crater.dir + (tangent * x as f32 + across * y as f32) / g.radius).normalize();
+                let surface = g.center + dir * g.surface_radius(dir);
+                for depth in [0.5, 1.5, 2.5] {
+                    let p = (surface - dir * depth).floor().as_ivec3();
+                    let material = g.voxel(p);
+                    assert_eq!(material, rebuilt.voxel(p));
+                    if !materials.is_granular(material) { continue; }
+                    loose += 1;
+                    let up = p.as_vec3() + Vec3::splat(0.5) - g.center;
+                    for z in -1..=1 {
+                        for y in -1..=1 {
+                            for x in -1..=1 {
+                                let step = IVec3::new(x, y, z);
+                                if step.as_vec3().dot(up) < -0.01 {
+                                    assert_ne!(g.voxel(p + step), AIR, "unsupported regolith at {p}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(loose > 0, "the crater neighbourhood still has loose cover");
     }
 }

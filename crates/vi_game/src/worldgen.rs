@@ -73,9 +73,8 @@ fn linear_to_srgb(c: f32) -> u8 {
 
 fn render_preview(config: WorldConfig, color: [f32; 3]) -> PreviewImage {
     let radius = config.radius_voxels as f32;
-    let seed = config.seed;
-    let terrain = &config.terrain;
-    let view = Vec3::from_array(config.spawn_direction).normalize_or(Vec3::Y);
+    let spawn = vi_world::generator::select_spawn_direction(&config);
+    let view = spawn.normalize_or(Vec3::Y);
     let right = Vec3::Z.cross(view).normalize_or(Vec3::X);
     let up = view.cross(right);
     let light = (view * 0.45 - right * 0.65 + up * 0.6).normalize();
@@ -96,9 +95,9 @@ fn render_preview(config: WorldConfig, color: [f32; 3]) -> PreviewImage {
                 let dir = (view * (1.0 - d2).sqrt() + right * u + up * v).normalize();
                 let tangent_u = (right - dir * right.dot(dir)).normalize_or(right);
                 let tangent_v = dir.cross(tangent_u);
-                let h = vi_world::generator::surface_height(dir, radius, seed, terrain);
-                let hu = vi_world::generator::surface_height((dir + tangent_u * delta).normalize(), radius, seed, terrain);
-                let hv = vi_world::generator::surface_height((dir + tangent_v * delta).normalize(), radius, seed, terrain);
+                let h = vi_world::generator::surface_height(dir, &config, spawn);
+                let hu = vi_world::generator::surface_height((dir + tangent_u * delta).normalize(), &config, spawn);
+                let hv = vi_world::generator::surface_height((dir + tangent_v * delta).normalize(), &config, spawn);
                 lo = lo.min(h);
                 hi = hi.max(h);
                 let slope = PREVIEW_RELIEF / (radius * delta);
@@ -458,7 +457,7 @@ impl WorldGenPanel {
                 t.mountain_erosion = steps as u32;
                 changed = true;
             }
-            changed |= slider(ui, "spawn crater radius, m", &mut t.spawn_crater_radius_m, 0.0..=60.0, "Radius of the crater cut exactly at the spawn point; 0 = none");
+            changed |= slider(ui, "spawn crater radius, m", &mut t.spawn_crater_radius_m, 0.0..=60.0, "Radius of the crater generated near the spawn point; 0 = none");
             changed |= slider(ui, "spawn crater depth, m", &mut t.spawn_crater_depth_m, 0.0..=20.0, "Depth of the spawn crater floor below the surrounding ground");
             changed |= slider(ui, "layer uplift", &mut t.mountain_uplift, 0.0..=1.0, "How much of a mountain's height the rock layers beneath it rise");
             changed |= slider(ui, "regolith max slope", &mut t.max_slope, 0.0..=1.5, "Steepest slope (rise/run) regolith covers; it thins from half of this and leaves bare rock above, so loose grains do not slide after generation. 0 = every slope");
@@ -613,10 +612,11 @@ mod tests {
         let ground = |p: Vec3| game.world.generator().surface_radius(p - center);
         let pad = (origin - center).length();
         let floor = ground(game.spawn.feet);
-        let rim = game.world.generator().radius();
-        assert!((pad - floor).abs() < 8.0, "pad at {pad}, crater floor at {floor}");
-        let depth_m = (rim - floor) * vi_core::units::WORLD_VOXEL_SIZE_M;
-        assert!((depth_m - 6.5).abs() < 0.5, "crater floor {depth_m} m below the mean surface");
+        let clearance_m = (pad - floor) * vi_core::units::WORLD_VOXEL_SIZE_M;
+        assert!((0.8..2.5).contains(&clearance_m), "deck {clearance_m} m above the floor");
+        assert!(game.world.export_edits().is_empty(), "installing the site changed terrain");
+        assert_eq!(game.machines.count(), 2);
+        assert_eq!(game.player.feet, game.rocket_stand().unwrap().0);
     }
     #[test]
     fn generated_moon_replaces_old_save_and_is_selected_on_restart() {

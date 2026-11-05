@@ -515,8 +515,12 @@ pub struct Game {
 
 impl Game {
     pub fn new(config: WorldConfig, materials: Arc<MaterialRegistry>) -> Result<Self> {
+        Self::new_with_generator(config, materials, vi_world::generator::GENERATOR_VERSION)
+    }
+
+    pub(crate) fn new_with_generator(config: WorldConfig, materials: Arc<MaterialRegistry>, version: u32) -> Result<Self> {
         let world_config = config.clone();
-        let (mut world, stats) = World::generate(&config, materials.clone())?;
+        let (mut world, stats) = World::generate_with_version(&config, materials.clone(), version)?;
         log::info!(
             "moon R={} generated in {:.2}s: {} surface / {} procedural / {} uniform regions, {} MiB",
             config.radius_voxels,
@@ -526,7 +530,7 @@ impl Game {
             stats.uniform_chunks,
             world.heap_bytes() / (1024 * 1024)
         );
-        let spawn = Spawn::new(&world, Vec3::from_array(config.spawn_direction));
+        let spawn = Spawn::new(&world, world.generator().spawn_direction());
         world
             .body_mut()
             .set_initial_sky(spawn.sky.earth_dir, spawn.sky.sun_dir);
@@ -986,13 +990,14 @@ impl Game {
             }
             self.sim.wake_player_contacts(&mut self.world, &collision_shapes);
             configure_simulation_area(&mut self.sim, &self.world, &self.machines, self.player.feet);
+            let obstacles = crate::sim_worker::granular_obstacles(&self.machines, &collision_shapes);
             let granular_started = Instant::now();
             if let Some(budget) = self.sim_budget {
                 self.sim.step_budgeted_with_obstacles(
                     &mut self.world,
                     self.player.feet,
                     budget,
-                    &collision_shapes,
+                    &obstacles,
                 );
                 timings.granular_ms = granular_started.elapsed().as_secs_f32() * 1000.0;
                 let machines_started = Instant::now();
@@ -1007,7 +1012,7 @@ impl Game {
                 timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
             } else {
                 self.sim
-                    .step_with_obstacles(&mut self.world, &collision_shapes);
+                    .step_with_obstacles(&mut self.world, &obstacles);
                 timings.granular_ms = granular_started.elapsed().as_secs_f32() * 1000.0;
                 let machines_started = Instant::now();
                 self.machines.tick(&mut self.world);
@@ -1553,10 +1558,11 @@ impl Game {
         let north = self.spawn.frame.north;
         let ahead = self.spawn.feet + north * m(LAUNCH_SITE_AHEAD_M);
         let dir = (ahead - self.world.center()).normalize();
-        let origin = self.world.center() + dir * top_solid_radius(&self.world, dir);
-        let up = self.world.up_at(origin);
+        let anchor = self.world.center() + dir * top_solid_radius(&self.world, dir);
+        let up = self.world.up_at(anchor);
         // A bay faces the player.
         let rotation = basis_rotation(up, -north);
+        let origin = self.machines.launch_site_origin(&self.world, anchor, rotation);
         match self.machines.place_launch_site(&mut self.world, origin, rotation) {
             Ok(_) => {
                 self.stand_at_rocket();

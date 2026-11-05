@@ -79,9 +79,9 @@ impl Default for TerrainConfig {
             mountain_coverage: 0.45,
             mountain_erosion: 120,
             mountain_uplift: 0.85,
-            // An ordinary 20 m crater cut exactly at the spawn point; mountains keep off it.
+            // A crater with a floor wide enough to fit the launch deck.
             // Regolith is 5 to 6 m thick (5.5 m +- 0.5 m), so 6.5 m reaches bedrock.
-            spawn_crater_radius_m: 20.0,
+            spawn_crater_radius_m: 34.0,
             spawn_crater_depth_m: 6.5,
             // Regolith thins out on slopes from 0.85 * max_slope and leaves bare rock above it.
             // Weathered mountains rest at about 0.45, so only crags and peak tips go bare.
@@ -161,7 +161,7 @@ pub struct TerrainConfig {
     /// How much of a mountain's height the rock layers beneath it rise, 0..1.
     #[serde(default)]
     pub mountain_uplift: f32,
-    /// Radius of the crater generated exactly at the spawn point, metres. 0 disables it.
+    /// Radius of the crater generated near the configured spawn point, metres. 0 disables it.
     #[serde(default)]
     pub spawn_crater_radius_m: f32,
     /// Depth of the spawn crater floor below the surrounding ground, metres. Deeper than the
