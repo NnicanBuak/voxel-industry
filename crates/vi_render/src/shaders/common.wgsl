@@ -1125,8 +1125,13 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // 256 top-level block) is coarser than a pixel budget allows to resolve, so it is read
             // as one 64..256-voxel cell instead of dozens of region-sized ones. Only blocks without
             // explicit data qualify, so edits are never swallowed. Sampled like the cells below.
-            let block_level = i32(firstTrailingBit(u32(cell.size)));
-            let super_level = voxel_lod_level_capped(vox, 0, min(block_level, LOD_SUPER_MAX_LEVEL));
+            // Level 6 needs distance * scale >= 64, so nearer steps skip the selection entirely.
+            let to_camera = (vec3f(vox) + 0.5 - frame.cam_pos.xyz) * (pixel_angle() * lod_pixels());
+            var super_level = 0;
+            if (cell.size > 32 && dot(to_camera, to_camera) >= 4096.0) {
+                let block_level = i32(firstTrailingBit(u32(cell.size)));
+                super_level = voxel_lod_level_capped(vox, 0, min(block_level, LOD_SUPER_MAX_LEVEL));
+            }
             if (super_level > LOD_MAX_LEVEL) {
                 let size = 1 << u32(super_level);
                 let cmin = vox & vec3i(-size);
