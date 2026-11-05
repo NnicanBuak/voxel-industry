@@ -33,14 +33,23 @@ pub(crate) fn configure_simulation_area(
     sim.set_simulation_area(world, focus, PLAYER_SIM_RADIUS_M * vi_core::units::VOXELS_PER_METRE);
 }
 
+fn obstacle(bounds: vi_machines::Obb) -> CollisionShape {
+    CollisionShape::Box(OrientedBox {
+        center: bounds.center,
+        half: bounds.half_extents,
+        axes: [bounds.rotation * Vec3::X, bounds.rotation * Vec3::Y, bounds.rotation * Vec3::Z],
+    })
+}
+
+pub(crate) fn granular_obstacles(machines: &MachineSystem, player: &[CollisionShape]) -> Vec<CollisionShape> {
+    player.iter().copied().chain(machines.launch_site_colliders().map(obstacle)).collect()
+}
+
 /// Model collision geometry is independent of terrain and never wakes granular activity.
 pub(crate) fn step_loose_matter(world: &mut World, machines: &MachineSystem, dt: f32,
     player: &[CollisionShape]) -> f32 {
     if world.grain_count() == 0 { return 0.0; }
-    let buildings: Vec<_> = machines.model_colliders().map(|b| CollisionShape::Box(OrientedBox {
-        center: b.center, half: b.half_extents,
-        axes: [b.rotation * Vec3::X, b.rotation * Vec3::Y, b.rotation * Vec3::Z],
-    })).collect();
+    let buildings: Vec<_> = machines.model_colliders().map(obstacle).collect();
     world.step_debris_with_contacts(dt, player, &buildings)
 }
 
@@ -180,13 +189,14 @@ impl SimWorker {
                         }
                         sim.wake_player_contacts(&mut world, &request.collision_shapes);
                         configure_simulation_area(&mut sim, &world, &machines, request.focus);
+                        let obstacles = granular_obstacles(&machines, &request.collision_shapes);
                         let granular_started = Instant::now();
                         if let Some(budget) = request.budget {
                             sim.step_budgeted_with_obstacles(
                                 &mut world,
                                 request.focus,
                                 budget,
-                                &request.collision_shapes,
+                                &obstacles,
                             );
                             timings.granular_ms = granular_started.elapsed().as_secs_f32() * 1000.0;
                             let machines_started = Instant::now();
@@ -200,7 +210,7 @@ impl SimWorker {
                             );
                             timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
                         } else {
-                            sim.step_with_obstacles(&mut world, &request.collision_shapes);
+                            sim.step_with_obstacles(&mut world, &obstacles);
                             timings.granular_ms = granular_started.elapsed().as_secs_f32() * 1000.0;
                             let machines_started = Instant::now();
                             machines.tick(&mut world);
@@ -333,6 +343,33 @@ mod tests {
     use vi_world::test_util::small_world;
 
     use super::*;
+
+    #[test]
+    fn falling_and_settled_voxels_stay_on_the_model_deck() {
+        let mut world = small_world(640);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let top = world.generator().surface_radius(Vec3::Y);
+        let deck = (world.center() + Vec3::Y * (top + 30.0)).ceil();
+        machines.place_launch_site(&mut world, deck, Quat::IDENTITY).unwrap();
+
+        let sand = world.materials().require("regolith").unwrap();
+        let landing = deck.as_ivec3() + IVec3::X * 45;
+        assert_eq!(world.get(landing), AIR);
+        world.launch_grain(landing + IVec3::Y * 4, sand, -Vec3::Y * 100.0);
+        for _ in 0..8 {
+            step_loose_matter(&mut world, &machines, 1.0 / SIM_HZ, &[]);
+        }
+        assert_eq!(world.grain_count(), 0);
+        assert_eq!(world.get(landing), sand);
+
+        let mut sim = GranularSim::new(&world);
+        let obstacles = granular_obstacles(&machines, &[]);
+        for _ in 0..4 {
+            sim.step_with_obstacles(&mut world, &obstacles);
+        }
+        assert_eq!(world.get(landing), sand);
+        assert_eq!(world.get(landing - IVec3::Y), AIR);
+    }
 
     fn request(focus: Vec3, paused: bool) -> TickRequest {
         TickRequest {

@@ -57,7 +57,7 @@ impl SaveHeader {
             },
             save_id: game.save_id.clone(),
             name: game.save_name.clone(),
-            generator_version: vi_world::generator::GENERATOR_VERSION,
+            generator_version: game.world.generator().version(),
             created_unix: game.save_created_unix,
             updated_unix: file_time(),
             config: Some(game.config.clone()),
@@ -70,7 +70,7 @@ impl SaveHeader {
             meta,
             save_id: SaveId::new()?,
             name: "Прежняя Луна".into(),
-            generator_version: vi_world::generator::GENERATOR_VERSION,
+            generator_version: vi_world::generator::LEGACY_GENERATOR_VERSION,
             created_unix: file_time(),
             updated_unix: file_time(),
             config: None,
@@ -83,7 +83,8 @@ impl SaveHeader {
     }
     fn validate(&self) -> Result<()> {
         if self.version != FORMAT_VERSION
-            || self.generator_version != vi_world::generator::GENERATOR_VERSION
+            || ![vi_world::generator::LEGACY_GENERATOR_VERSION, vi_world::generator::GENERATOR_VERSION]
+                .contains(&self.generator_version)
         {
             return Err(crate::save_container::Incompatible(format!(
                 "Несовместимые версии: формат {}, генератор {}",
@@ -432,7 +433,7 @@ pub fn load_game(
         .config
         .clone()
         .context("Нет параметров генерации мира")?;
-    let mut game = Game::new(config, materials)?;
+    let mut game = Game::new_with_generator(config, materials, header.generator_version)?;
     game.save_id = header.save_id;
     game.save_name = header.name;
     game.save_created_unix = header.created_unix;
@@ -548,6 +549,34 @@ mod tests {
         save(&mut recovered, &root);
         assert_eq!(std::fs::read(&backup).unwrap(), preserved);
         assert_eq!(read(&path).unwrap().0.time_s, 12.0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_crater_edits_keep_their_original_generator_on_resave() {
+        use vi_world::generator::LEGACY_GENERATOR_VERSION;
+
+        let root = std::env::temp_dir().join(format!("vi-old-crater-{}", SaveId::new().unwrap().as_str()));
+        let materials = load_materials();
+        let mut cfg = load_config(128);
+        cfg.terrain.spawn_crater_radius_m = 5.0;
+        cfg.terrain.spawn_crater_depth_m = 2.0;
+        let mut game = Game::new_with_generator(cfg.clone(), materials.clone(), LEGACY_GENERATOR_VERSION).unwrap();
+        let up = glam::Vec3::from_array(cfg.spawn_direction).normalize();
+        let ground = game.world.generator().surface_radius(up);
+        let carved = (game.world.center() + up * (ground - 4.0)).floor().as_ivec3();
+        assert_ne!(game.world.get(carved), vi_core::AIR);
+        game.world.set(carved, vi_core::AIR);
+        let path = save(&mut game, &root);
+
+        let entry = list_saves(&root).unwrap().remove(0);
+        let mut restored = load_game(&entry, materials.clone()).unwrap();
+        assert_eq!(restored.world.get(carved), vi_core::AIR);
+        assert_eq!(restored.world.generator().surface_radius(up), ground);
+        let modern = Game::new(cfg, materials).unwrap();
+        assert_ne!(modern.world.generator().surface_radius(up), ground);
+        assert_eq!(save(&mut restored, &root), path);
+        assert_eq!(read(&path).unwrap().0.generator_version, LEGACY_GENERATOR_VERSION);
         std::fs::remove_dir_all(root).unwrap();
     }
 
