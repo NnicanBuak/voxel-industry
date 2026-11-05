@@ -463,42 +463,24 @@ fn tick_until(machines: &mut MachineSystem, world: &mut World, phase: RocketPhas
 }
 
 #[test]
-fn launch_site_stands_in_a_level_crater() {
+fn launch_site_preserves_the_procedural_ground() {
     let mut world = moon_world(640);
     let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO);
-    let started = std::time::Instant::now();
+    let anchor = ground_point(&world, IVec3::ZERO);
+    let origin = machines.launch_site_origin(&world, anchor, Quat::IDENTITY);
+    let before = world.resident_chunks().count();
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
-    eprintln!("launch site built in {:.2} s", started.elapsed().as_secs_f32());
-    let center = world.center();
-    let floor_r = (origin - center).length() - vox(DECK_HEIGHT_M);
-    // Highest solid radius along a ray from the moon centre, scanning down from above the deck.
-    let top = |dir: Vec3| {
-        let mut r = floor_r + vox(6.0);
-        while world.get((center + dir * r).floor().as_ivec3()) == AIR {
-            r -= 0.25;
-        }
-        r
-    };
-    // The floor is level for gravity: the same radius beside the deck and near the wall,
-    // although the moon curves away from the deck plane by over a metre there.
-    for (angle, arc_m) in [(0.8, 8.5), (2.4, 8.5), (3.9, 9.5), (5.5, 9.0)] {
-        let t = Vec3::new((angle as f32).cos(), 0.0, (angle as f32).sin());
-        let a = vox(arc_m) / floor_r;
-        let dir = Vec3::Y * a.cos() + t * a.sin();
-        let r = top(dir);
-        assert!((r - floor_r).abs() < 1.5, "floor at {arc_m} m, angle {angle}: {:.1} voxels off", r - floor_r);
-    }
-    // The wall rises outward and meets the original surface.
-    let wall = top((Vec3::Y + Vec3::X * (vox(16.7 + 3.0) / floor_r).tan()).normalize());
-    assert!(wall > floor_r + vox(0.8) && wall < floor_r + vox(1.6), "wall {:.1} m over the floor", (wall - floor_r) * voxel_m());
+    assert_eq!(machines.count(), 2);
+    assert_eq!(world.resident_chunks().count(), before);
+    assert!(world.export_edits().is_empty());
 }
 
 #[test]
 fn launch_deck_uses_model_collision_without_voxel_hulls() {
     let mut world = moon_world(640);
     let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO);
+    let anchor = ground_point(&world, IVec3::ZERO);
+    let origin = machines.launch_site_origin(&world, anchor, Quat::IDENTITY);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
     assert_eq!(machines.count() - 1, 1, "the deck is one foundation");
     // Foundations are never ticked and never take a budgeted machine slot from the rocket.

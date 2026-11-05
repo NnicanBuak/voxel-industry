@@ -582,14 +582,10 @@ impl GranularSim {
             .get(&(index as u32))
             .map_or(Vec3::ZERO, |a| a.deviation);
         let here = origin.as_vec3() + Vec3::splat(CHUNK_SIZE as f32 * 0.5);
-        // Reads reach one cell past the region boundary (falling, sliding and diagonal
-        // clearance). Distant player shapes cannot affect any of those cells; keep the
-        // exact narrow phase unchanged for regions whose padded bounds touch a shape.
-        let obstacles = if obstacles.iter().any(|shape| obstacle_reaches_chunk(*shape, here)) {
-            obstacles
-        } else {
-            &[]
-        };
+        // Falls and diagonal clearance read one cell past the region boundary.
+        let obstacles: Vec<_> = obstacles.iter().copied()
+            .filter(|shape| obstacle_reaches_chunk(*shape, here))
+            .collect();
         let generators: Vec<GravityGenerator> = body
             .generators()
             .iter()
@@ -631,7 +627,7 @@ impl GranularSim {
             center,
             deviation,
             generators,
-            obstacles,
+            obstacles: &obstacles,
             fall_line: FallLine::new(g),
             moved: [0u64; 512],
             pending: FastSet::default(),
@@ -759,7 +755,7 @@ struct ChunkCtx<'a> {
     deviation: Vec3,
     /// Artificial gravity sources that reach this chunk.
     generators: Vec<GravityGenerator>,
-    /// Player collision shapes sampled at the start of this simulation tick.
+    /// Collision shapes that can affect reads in this region.
     obstacles: &'a [CollisionShape],
     /// Straight-down step pattern for this chunk's gravity.
     fall_line: FallLine,

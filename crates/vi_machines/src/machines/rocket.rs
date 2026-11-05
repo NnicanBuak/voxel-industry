@@ -24,8 +24,7 @@ pub const LAUNCH_MODEL_SCALE: f32 = 1.0;
 pub const ROCKET_HEIGHT_M: f32 = 16.1;
 /// Half the rocket's footprint, metres: the outer edge of the boosters (3.77 m in the source).
 pub const ROCKET_HALF_M: f32 = 3.8;
-/// Deck plate above the deck model's base, metres (2.8 m in the source). The crater floor is
-/// this far below the deck, so the model's base rests on it.
+/// Deck plate above the deck model's base, metres (2.8 m in the source).
 pub const DECK_HEIGHT_M: f32 = 2.8 * LAUNCH_MODEL_SCALE;
 /// Where the deck model's origin lies in the pad foundation's frame, metres: the marked
 /// circle (centred at (0.45, -0.9) in the source) lies under the rocket's axis and the deck
@@ -37,18 +36,6 @@ pub const PAD_RADIUS_M: f32 = PAD_PLATFORM_M * 0.5;
 pub const PLANET_PROJECTOR_LOCAL: Vec3 = Vec3::new(3.33, 0.0, 3.33);
 /// Lift-off to touchdown, seconds.
 pub const FLIGHT_S: f32 = 30.0;
-
-/// Crater floor depth below the deck, metres: the deck model and the foundation's legs stand
-/// on it. The floor is a sphere about the moon's centre, so it is level for gravity
-/// everywhere instead of a plane that would climb the curvature away from the pad.
-pub(crate) const CRATER_DEPTH_M: f32 = DECK_HEIGHT_M;
-/// Arc radius of the level crater floor, metres; it leaves room around the deck.
-const CRATER_FLOOR_RADIUS_M: f32 = 16.7 * LAUNCH_MODEL_SCALE;
-/// Rise of the crater wall per metre outward. Gentler than one voxel up per voxel across,
-/// so no exposed wall grain has a free cell diagonally below it and the slope does not slide.
-const CRATER_WALL_SLOPE: f32 = 0.4;
-/// Relief above the deck level that the wall still cuts through at its outer edge, metres.
-const CRATER_RELIEF_M: f32 = 2.0;
 
 /// First quota, kg, and its growth per flight.
 const FIRST_QUOTA_KG: f64 = 5000.0;
@@ -360,6 +347,7 @@ impl Rocket {
 
 /// Box collider fitted to a model, in the model's own metres: centre, half extents and a
 /// turn about the x axis (radians, used by the ramp).
+#[derive(Clone, Copy)]
 struct ModelBox {
     center: [f32; 3],
     half: [f32; 3],
@@ -385,19 +373,70 @@ const ROCKET_BOXES: [ModelBox; 10] = [
     model_box([2.42, 11.75, 0.0], [0.5, 0.75, 0.5]),
 ];
 
-/// Deck model in the model's own metres: the deck plate, then every part standing out of it
-/// by more than a metre, then the ramp, which runs down to the ground along +z.
-const PAD_BOXES: [ModelBox; 8] = [
-    model_box([0.0, 1.4, -0.25], [8.2, 1.4, 8.35]),
-    model_box([-5.8, 4.3, -4.7], [0.8, 1.5, 1.1]),
-    model_box([-7.5, 3.75, -0.9], [1.0, 0.95, 1.3]),
-    model_box([-7.2, 7.8, -0.9], [0.6, 3.1, 0.8]),
-    model_box([6.63, 5.11, 3.68], [0.75, 2.6, 0.8]),
-    model_box([4.59, 8.11, 3.58], [3.06, 0.8, 1.14]),
-    ModelBox { center: [2.97, 1.3, 8.5], half: [1.0, 0.15, 2.7], tilt: 0.546 },
-    // Cabin on the far deck edge.
-    model_box([-1.25, 3.45, -7.7], [1.25, 0.65, 1.1]),
+/// Bounds measured in launch_pad.glb, in source metres.
+const fn bounds(lo: [f32; 3], hi: [f32; 3]) -> ModelBox {
+    model_box(
+        [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5],
+        [(hi[0] - lo[0]) * 0.5, (hi[1] - lo[1]) * 0.5, (hi[2] - lo[2]) * 0.5],
+    )
+}
+
+const PAD_DETAILS: &[ModelBox] = &[
+    // Antenna pedestal, shaft and head.
+    bounds([-8.81, 4.101, -2.13], [-6.3, 4.784, 0.353]),
+    bounds([-7.947, 4.133, -1.633], [-6.486, 7.778, -0.176]),
+    bounds([-7.744, 7.778, -1.43], [-6.689, 10.935, -0.379]),
+    // Equipment cluster and pipes on the deck.
+    bounds([-6.858, 2.701, -5.088], [-4.657, 3.385, -2.4]),
+    bounds([-6.572, 3.385, -4.453], [-5.173, 3.905, -3.054]),
+    bounds([-6.513, 3.385, -6.404], [-5.114, 3.905, -5.006]),
+    bounds([-6.377, 3.905, -4.335], [-5.402, 5.663, -3.437]),
+    bounds([-6.315, 3.905, -5.989], [-5.341, 5.663, -5.09]),
+    bounds([-6.445, 5.142, -5.298], [-5.273, 5.858, -4.127]),
+    bounds([-7.946, 2.766, -6.957], [-3.319, 3.743, -6.687]),
+    bounds([-5.65, 2.766, 1.122], [-5.289, 3.775, 7.872]),
+    bounds([-4.928, 2.734, 6.247], [-3.471, 3.775, 7.776]),
+    bounds([0.231, 2.701, -7.146], [6.626, 3.678, -4.991]),
+    bounds([8.296, 0.0, -5.291], [9.759, 3.092, -2.194]),
+    // Crane column, arm and suspended head.
+    bounds([5.611, 2.799, 2.437], [7.643, 8.904, 4.732]),
+    bounds([2.572, 7.705, 2.616], [5.611, 8.682, 3.213]),
+    bounds([2.556, 7.705, 3.391], [5.575, 8.727, 4.325]),
+    bounds([1.53, 7.306, 2.606], [2.314, 8.216, 3.957]),
+    // Ramp landing and sloping surface, fitted separately so there is no vertical lip.
+    bounds([1.971, 2.601, 6.177], [3.971, 2.701, 6.944]),
+    ModelBox { center: [2.971, 1.310, 8.841], half: [1.0, 0.05, 2.351], tilt: 0.612 },
 ];
+
+/// Outline of the deck's top face (x, z), with the bevels split at their corners.
+const PAD_OUTLINE: &[(f32, f32)] = &[
+    (-8.146, -4.456), (-8.069, -6.994), (-8.001, -7.089), (-5.548, -7.471),
+    (6.699, -7.622), (6.795, -7.554), (8.263, -4.416), (7.817, 7.096),
+    (7.750, 7.159), (-3.117, 7.970), (-5.593, 8.026), (-5.656, 7.959),
+];
+
+/// Box strips follow the irregular outline instead of blocking air at the corners.
+fn pad_deck_boxes() -> impl Iterator<Item = ModelBox> {
+    let low = -7.622;
+    let high = 8.026;
+    let count = 64;
+    let width = (high - low) / count as f32;
+    (0..count).map(move |i| {
+        let z0 = low + i as f32 * width;
+        let z1 = z0 + width;
+        let z = (z0 + z1) * 0.5;
+        let mut left = f32::INFINITY;
+        let mut right = f32::NEG_INFINITY;
+        for (&(ax, az), &(bx, bz)) in PAD_OUTLINE.iter().zip(PAD_OUTLINE.iter().cycle().skip(1)) {
+            if az.min(bz) <= z && z < az.max(bz) {
+                let x = ax + (bx - ax) * ((z - az) / (bz - az));
+                left = left.min(x);
+                right = right.max(x);
+            }
+        }
+        bounds([left, 0.0, z0], [right, 2.799, z1])
+    })
+}
 
 /// Boxes of a model as oriented boxes: model metres are scaled and moved by `offset` (metres,
 /// in the machine's frame) and then placed by `x`.
@@ -416,7 +455,9 @@ pub(super) fn rocket_colliders(x: Xform) -> Vec<Obb> {
 
 /// Box colliders of the deck model in the pad foundation's frame.
 pub(super) fn pad_colliders(x: Xform) -> Vec<Obb> {
-    model_obbs(x, &PAD_BOXES, PAD_MODEL_OFFSET_M)
+    static BOXES: std::sync::OnceLock<Vec<ModelBox>> = std::sync::OnceLock::new();
+    let boxes = BOXES.get_or_init(|| pad_deck_boxes().chain(PAD_DETAILS.iter().copied()).collect());
+    model_obbs(x, boxes, PAD_MODEL_OFFSET_M)
 }
 
 /// Cells the rocket owns: those of its box colliders. They carry no voxels.
@@ -436,79 +477,6 @@ pub(super) fn receiver_near(x: Xform, from: Vec3) -> Vec3 {
     [Vec3::Z, Vec3::X, Vec3::NEG_Z, Vec3::NEG_X].map(|side|
         x.to_world(side * (0.75 * LAUNCH_MODEL_SCALE) + Vec3::Y * (3.3 * LAUNCH_MODEL_SCALE)))
         .into_iter().min_by(|a, b| a.distance_squared(from).total_cmp(&b.distance_squared(from))).unwrap()
-}
-
-pub(super) fn pad_foundations(x: Xform) -> Vec<Vec3> {
-    vec![x.to_world(Vec3::new(0.0, -PLATFORM_HEIGHT_M, 0.0))]
-}
-
-/// Level crater around the pad, in world voxels. Distances along the floor are arcs on the
-/// floor sphere, so the floor and the wall follow the moon's curvature.
-pub(super) struct Crater {
-    center: Vec3,
-    /// Outward unit vector through the pad.
-    axis: Vec3,
-    floor_r: f32,
-    floor_arc: f32,
-    /// Arc distance where the wall stops cutting.
-    outer_arc: f32,
-}
-
-impl Crater {
-    pub(super) fn new(x: Xform, world: &World) -> Self {
-        let center = world.center();
-        let deck_r = (x.origin - center).length();
-        let floor_r = deck_r - CRATER_DEPTH_M * x.scale;
-        let floor_arc = CRATER_FLOOR_RADIUS_M * x.scale;
-        let outer_arc = floor_arc + (CRATER_DEPTH_M + CRATER_RELIEF_M) / CRATER_WALL_SLOPE * x.scale;
-        Self { center, axis: (x.origin - center) / deck_r, floor_r, floor_arc, outer_arc }
-    }
-
-    /// Distance from the moon centre and arc distance from the pad axis of `p`.
-    fn polar(&self, p: Vec3) -> (f32, f32) {
-        let v = p - self.center;
-        let r = v.length();
-        let angle = v.cross(self.axis).length().atan2(v.dot(self.axis));
-        (r, angle * self.floor_r)
-    }
-
-    /// Radius of the carved surface at arc distance `s`: the floor, then the rising wall.
-    fn surface_r(&self, s: f32) -> f32 {
-        self.floor_r + (s - self.floor_arc).max(0.0) * CRATER_WALL_SLOPE
-    }
-}
-
-/// Removes natural matter above the crater surface. Buildings are left in place; nothing is
-/// woken, the carved slopes stay as cut until something disturbs them.
-pub(super) fn carve_crater(crater: &Crater, world: &mut World) {
-    let materials = world.materials().clone();
-    let generator = world.generator().clone();
-    let reach = Vec3::splat(crater.outer_arc * 1.1 + 64.0);
-    let pad = crater.center + crater.axis * crater.floor_r;
-    let may_edit = |centre: Vec3, radius: f32| {
-        let (r, s) = crater.polar(centre);
-        if r <= radius {
-            return true;
-        }
-        let spread = (radius / r).min(1.0).asin() * crater.floor_r;
-        let s_near = (s - spread).max(0.0);
-        // Beyond the wall, entirely under the carved surface, or entirely in the sky.
-        s_near <= crater.outer_arc
-            && r + radius >= crater.surface_r(s_near)
-            && r - radius <= generator.surface_radius(centre - crater.center) + 2.0 * radius + 16.0
-    };
-    world.rewrite_quiet(
-        (pad - reach).floor().as_ivec3(),
-        (pad + reach).ceil().as_ivec3(),
-        may_edit,
-        |c, old| {
-            if old == AIR || materials.is_machine(old) {
-                return None;
-            }
-            let (r, s) = crater.polar(c.as_vec3() + Vec3::splat(0.5));
-            (s <= crater.outer_arc && r >= crater.surface_r(s)).then_some(AIR)
-        },
-    );
 }
 
 /// Draws boxes in a frame of local metres raised by `lift` world voxels.
@@ -628,6 +596,26 @@ mod voxel_model_tests {
                 assert!(!hull.contains(&cell(point)), "collision in free air at {point:?}, rotation {rotation:?}");
             }
         }
+    }
+
+    #[test]
+    fn pad_colliders_follow_the_deck_ramp_and_protrusions() {
+        let x = Xform { origin: Vec3::splat(100.0), rotation: Quat::from_rotation_z(0.31), scale: 10.0 };
+        let boxes = pad_colliders(x);
+        let blocked = |model_point: Vec3| {
+            let point = x.to_world(model_point + PAD_MODEL_OFFSET_M);
+            boxes.iter().any(|b| {
+                let local = b.rotation.inverse() * (point - b.center);
+                local.abs().cmple(b.half_extents).all()
+            })
+        };
+        assert!(blocked(Vec3::new(0.0, 2.798, 0.0)));
+        assert!(!blocked(Vec3::new(0.0, 2.810, 0.0)));
+        assert!(!blocked(Vec3::new(7.9, 2.7, -7.5)), "bevel corner is open");
+        assert!(blocked(Vec3::new(2.97, 1.32, 8.87)), "ramp surface");
+        assert!(!blocked(Vec3::new(2.97, 1.44, 8.87)), "air above the ramp");
+        assert!(blocked(Vec3::new(-7.2, 9.5, -0.9)), "antenna head");
+        assert!(!blocked(Vec3::new(3.5, 6.0, 2.9)), "air below the crane arm");
     }
 
     #[test]
