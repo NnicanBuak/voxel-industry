@@ -193,6 +193,8 @@ fn hvic_request(@builtin(global_invocation_id) tid: vec3u) {
     let point = r.point_age.xyz;
     let normal = normalize(r.normal_lod.xyz);
     let face = hv_face(normal);
+    // Far surfaces take no cache entries: no rays, no queue slots; the ambient term covers them.
+    if (is_far(distance(point, frame.cam_pos.xyz))) { return; }
     let level = hv_level(distance(point, frame.cam_pos.xyz));
     let size = f32(1 << u32(level));
     let base = vec3i(floor(point / size - 0.5));
@@ -381,6 +383,7 @@ fn hvic_resolve(@builtin(global_invocation_id) tid: vec3u) {
     if (!found) { hdata[b] = vec4f(0.0); return; }
     let point = r.point_age.xyz;
     let normal = normalize(r.normal_lod.xyz);
+    if (is_far(distance(point, frame.cam_pos.xyz))) { hdata[b] = vec4f(0.0); return; }
     let e = hv_irradiance(point, normal, hv_level(distance(point, frame.cam_pos.xyz)));
     // Any light makes the tile usable: convergence only weighs cells against each other inside
     // `hv_irradiance`. Scaling the tile by it sent most pixels to the per-pixel fallback.
@@ -398,6 +401,7 @@ fn fs_hvic_gather(in: FullscreenOut) -> @location(0) vec4f {
     let point = r.point_age.xyz;
     let normal = normalize(r.normal_lod.xyz);
     let distance_to_camera = distance(point, frame.cam_pos.xyz);
+    if (is_far(distance_to_camera)) { return vec4f(0.0); }
     // Plane tolerance: a few pixels of depth at this distance, at least half a voxel.
     let tolerance = max(0.5, distance_to_camera * pixel_angle() * 3.0);
     let tiles = vec2i(hvic.screen.xy);

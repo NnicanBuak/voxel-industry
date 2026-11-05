@@ -8,6 +8,8 @@ fn gi_random(v: u32) -> f32 {
 fn fs_cached_gi(in: FullscreenOut) -> @location(0) vec4f {
     let p=vec2u(in.pos.xy); let i=cache_index(p); let r=new_hits[i];
     if (!cached_surface(r)) { new_gi[i]=vec4f(0.0); return vec4f(0.0); }
+    // Far surfaces keep the plain ambient: no bounce rays for detail the LOD cells hide.
+    if (is_far(distance(r.point_age.xyz, frame.cam_pos.xyz))) { new_gi[i]=vec4f(0.0); return vec4f(0.0); }
     let owner=atomicLoad(&cache_work[16u+cache_pixels()+i]);
     var history=vec4f(0.0);
     if (owner!=0xffffffffu && cache.budget.z>0.0) {
