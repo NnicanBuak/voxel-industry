@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use glam::{IVec3, Vec3};
 use rayon::prelude::*;
-use vi_core::{MaterialId, AIR};
+use vi_core::{MaterialId, OrientedCapsule, AIR};
 use vi_moon::{Cargo, MassProfile, Orbit};
 
 use crate::{BrickView, World, BRICK_SIZE};
@@ -332,8 +332,22 @@ impl World {
     /// Machine colliders stop matter without producing a suit-hit sound.
     pub fn step_debris_with_contacts(&mut self, dt: f32, obstacles: &[vi_core::CollisionShape],
         buildings: &[vi_core::CollisionShape]) -> f32 {
+        self.step_debris_with_collision_sets(dt, obstacles, obstacles, None, buildings)
+    }
+
+    /// Only the whole ball uses the player's single capsule; after impact, grains collide with
+    /// terrain and buildings independently and never test against one another or the player.
+    pub fn step_debris_with_ball_contacts(&mut self, dt: f32, player: Option<OrientedCapsule>,
+        buildings: &[vi_core::CollisionShape]) -> f32 {
+        self.step_debris_with_collision_sets(dt, &[], &[], player, buildings)
+    }
+
+    fn step_debris_with_collision_sets(&mut self, dt: f32,
+        grain_obstacles: &[vi_core::CollisionShape], ball_obstacles: &[vi_core::CollisionShape],
+        ball_player: Option<OrientedCapsule>,
+        buildings: &[vi_core::CollisionShape]) -> f32 {
         if self.grains.is_empty() {
-            self.step_sand_balls(dt, obstacles, buildings);
+            self.step_sand_balls(dt, ball_player, ball_obstacles, buildings);
             self.debris_stats.flying = self.grain_count();
             return 0.0;
         }
@@ -366,6 +380,8 @@ impl World {
         }).collect();
         let before: Vec<Vec3> = grains.iter().map(|g| g.pos).collect();
         let world: &World = self;
+        // Integrate grains independently: collisions are against world/buildings only, never
+        // against every other fragment, so the fragment pass stays linear in voxel count.
         let results: Vec<(Grain, Fate)> = grains
             .par_iter_mut()
             .map(|grain| {
@@ -384,7 +400,7 @@ impl World {
                     if !world.in_bounds(cell) {
                         return (*grain, Fate::Escape);
                     }
-                    if obstacles.iter().any(|shape| shape.overlaps_cell(cell)
+                    if grain_obstacles.iter().any(|shape| shape.overlaps_cell(cell)
                         && !shape.overlaps_cell(grain.pos.floor().as_ivec3())) {
                         let mass = world.materials().get(grain.material).density * 1000.0 * voxel_m.powi(3);
                         let speed_squared = (grain.vel * voxel_m).length_squared();
@@ -457,7 +473,7 @@ impl World {
         self.grains = flying;
         // A grain's position is its centre; the cube is drawn from its corner.
         self.record_flights(trail.into_iter().map(|(from, to, m)| (from - Vec3::splat(0.5), to - Vec3::splat(0.5), m)));
-        self.step_sand_balls(dt, obstacles, buildings);
+        self.step_sand_balls(dt, ball_player, ball_obstacles, buildings);
         self.debris_stats.flying = self.grain_count();
         impact_energy
     }
