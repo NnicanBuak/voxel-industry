@@ -67,7 +67,7 @@ impl Rig {
             earth_dir: Vec3::Z,
             earth_radius: 0.01,
             earth_rotation: 0.0,
-            highlight: None,
+            resource_highlight: None, highlight: None,
             preview: None,
             show_flagged_chunks: false,
             time: 0.0,

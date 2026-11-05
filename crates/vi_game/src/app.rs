@@ -586,6 +586,10 @@ impl App {
                                     let mut game = Game::new(config, materials)?;
                                     game.save_name = name;
                                     game.install_launch_site();
+                                    if game.machines.rocket_placement().is_some() {
+                                        game.tutorial = crate::tutorial::Tutorial::start();
+                                        game.tools.select(Tool::Empty);
+                                    }
                                     Ok(game)
                                 }
                                 _ => unreachable!(),

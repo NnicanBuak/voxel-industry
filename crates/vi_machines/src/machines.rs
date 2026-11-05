@@ -2177,7 +2177,10 @@ impl MachineSystem {
                     }
                 }
 
-                (State::Rocket(rocket), _) => rocket::rocket_visuals(x, rocket, self.tick, alpha, &self.palette, &mut out),
+                (State::Rocket(rocket), _) => {
+                    rocket::intake_visuals(x, &self.palette, &mut out);
+                    rocket::rocket_visuals(x, rocket, self.tick, alpha, &self.palette, &mut out);
+                }
                 _ => {}
             }
         }
@@ -2352,6 +2355,29 @@ impl MachineSystem {
         let id = self.occupied.get(&cell)?;
         let machine = self.machines.iter().find(|m| m.id == *id && m.placement.kind == MachineKind::Rocket)?;
         Some(rocket::receiver_near(Xform::new(&machine.placement, self.rates.voxel_m), from))
+    }
+
+    /// Positions of the three collection mouths, in world voxel coordinates.
+    pub fn rocket_receivers(&self) -> Vec<Vec3> {
+        let Some(machine) = self.machines.iter().find(|m| m.placement.kind == MachineKind::Rocket) else { return Vec::new() };
+        let x = Xform::new(&machine.placement, self.rates.voxel_m);
+        rocket::PAD_INTAKES.iter().map(|(center, _)| x.to_world(*center)).collect()
+    }
+
+    /// Eight corners per collection zone, for diagnostics. This is a trigger, not a solid collider.
+    pub fn rocket_receiver_zones(&self) -> Vec<[Vec3; 8]> {
+        let Some(machine) = self.machines.iter().find(|m| m.placement.kind == MachineKind::Rocket) else { return Vec::new() };
+        let x = Xform::new(&machine.placement, self.rates.voxel_m);
+        rocket::PAD_INTAKES.iter().map(|&(center, outward)| {
+            let across = Vec3::Y.cross(outward);
+            std::array::from_fn(|i| {
+                let depth = if i < 4 { rocket::INTAKE_NEAR } else { rocket::INTAKE_FAR };
+                let half = rocket::intake_half_width(depth);
+                let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+                let height = if i % 4 < 2 { -1.0 } else { 1.0 };
+                x.to_world(center + outward * depth + across * side * half + Vec3::Y * height * half)
+            })
+        }).collect()
     }
 
     /// Sets the first-quota size of every required resource, voxels; a test and debugging aid.
@@ -2605,6 +2631,35 @@ impl MachineSystem {
                     }
                 }
                 (State::Rocket(rocket), Function::Rocket) => {
+                    if rocket.phase == RocketPhase::Loading {
+                        let x = Xform::new(&machine.placement, rates.voxel_m);
+                        // Reserve quota as grains are accepted, including mixed compressed and
+                        // loose material, so excess stays in the world even within one tick.
+                        let mut remaining: BTreeMap<_, _> = quota_requirements.keys().map(|&source|
+                            (source, rocket.remaining(source, &quota_requirements, &self.compressed_for))).collect();
+                        let caught = world.catch_grains_matching(256, |position, material| {
+                            let p = x.to_local(position);
+                            let in_intake = rocket::PAD_INTAKES.iter().any(|&(center, outward)| {
+                                let delta = p - center;
+                                let depth = delta.dot(outward);
+                                let across = delta.dot(Vec3::Y.cross(outward)).abs();
+                                (rocket::INTAKE_NEAR..=rocket::INTAKE_FAR).contains(&depth) && across <= rocket::intake_half_width(depth)
+                                    && delta.y.abs() <= rocket::intake_half_width(depth)
+                            });
+                            if !in_intake { return false; }
+                            let source = self.compressed_for.iter().position(|&id| id != AIR && id == material)
+                                .map(|i| i as MaterialId).unwrap_or(material);
+                            let Some(left) = remaining.get_mut(&source) else { return false };
+                            if *left == 0 { return false; }
+                            *left = left.saturating_sub(if source == material { 1 } else { 3 });
+                            true
+                        });
+                        for (position, material) in caught {
+                            let mouth = rocket::receiver_near(x, position);
+                            rocket.load_from_hand(world.materials(), (rates.voxel_m as f64).powi(3), material, 1);
+                            world.fly_rocket_intake(position - Vec3::splat(0.5), mouth - Vec3::splat(0.5), material, 15);
+                        }
+                    }
                     let flights_before = rocket.flights;
                     earned += rocket.step(
                         world,
@@ -2761,6 +2816,28 @@ fn drill_dig(
 mod drill_save_size_tests {
     use super::*;
     use vi_world::test_util::small_world;
+
+    #[test]
+    fn pad_intakes_accept_only_needed_cargo_and_preserve_excess() {
+        for (center, outward) in rocket::PAD_INTAKES {
+            let mut world = small_world(640);
+            let mut machines = MachineSystem::new(world.materials()).unwrap();
+            let origin = world.center() + Vec3::Y * (world.generator().radius() + 10.0);
+            let rotation = Quat::from_rotation_y(0.7);
+            machines.place_launch_site(&mut world, origin, rotation).unwrap();
+            machines.set_quota_voxels(5);
+            let required = machines.rocket().unwrap().requirements[0].material;
+            let x = Xform::new(&Placement::new(MachineKind::Rocket, origin, rotation), machines.rates.voxel_m);
+            let pos = x.to_world(center + outward);
+            world.import_sand_balls(&[(pos, Vec3::ZERO, required, 8)]);
+            machines.tick(&mut world);
+            assert_eq!(machines.rocket_contents().get(&required), Some(&5));
+            assert_eq!(world.grain_count(), 3);
+            assert_eq!(world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_ROCKET).count(), 5);
+            machines.tick(&mut world);
+            assert_eq!(world.grain_count(), 3);
+        }
+    }
 
     #[test]
     fn cold_cell_scan_matches_direct_reads_and_observes_later_edits() {

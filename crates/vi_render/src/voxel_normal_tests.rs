@@ -42,7 +42,7 @@ fn gpu_normal_pages_match_world_queries_after_edits_and_filter_changes() {
         forward: Vec3::new(-12.0,-16.0,-18.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
     let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y,
         sun_intensity: 1.0, sun_visibility: 1.0, earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0,
-        highlight: None, preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
+        resource_highlight: None, highlight: None, preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
     let points: Vec<[i32; 4]> = (-3..=3).flat_map(|y| (-17..=17).flat_map(move |z|
         (-17..=17).map(move |x| [base.x+x, base.y+y, base.z+z, 0]))).collect();
     let inputs = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

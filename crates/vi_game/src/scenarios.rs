@@ -399,6 +399,37 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let middle = base + east * m(1.4) + north * m(2.3);
             game.camera_override = Some(look_at(middle - north * m(2.6) + up * m(3.2), middle, up));
         }
+        "tutorial-resource" => {
+            game.install_launch_site();
+            game.tutorial.enter(crate::tutorial::Step::Gather);
+            let (origin, rotation) = game.machines.rocket_placement().unwrap();
+            let v = vi_core::units::VOXELS_PER_METRE;
+            let center = (origin + rotation * Vec3::new(20.0, 10.0, 0.0) * v).round().as_ivec3();
+            let rock = game.materials.require("anorthosite")?;
+            let sand = game.materials.require("regolith")?;
+            for y in -12..=12 { for x in -18..=18 {
+                game.world.set(center + IVec3::new(x, y, 0), rock);
+                if ((-14..=-4).contains(&x) && (-6..=7).contains(&y))
+                    || ((4..=13).contains(&x) && (-8..=4).contains(&y)) {
+                    game.world.set(center + IVec3::new(x, y, -1), sand);
+                }
+            } }
+            game.camera_override = Some(look_at(center.as_vec3() - Vec3::Z * 45.0,
+                center.as_vec3(), Vec3::Y));
+        }
+        "landing-intro" => {
+            game.install_launch_site();
+            game.tutorial = crate::tutorial::Tutorial::start();
+            game.tutorial.elapsed = 4.0;
+            game.tools.select(Tool::Empty);
+        }
+        "receiver-zones" => {
+            game.install_launch_site();
+            let (origin, rotation) = game.machines.rocket_placement().unwrap();
+            let v = vi_core::units::VOXELS_PER_METRE;
+            game.camera_override = Some(look_at(origin + rotation * Vec3::new(21.0, 12.0, -22.0) * v,
+                origin + rotation * Vec3::new(0.0, 0.0, 0.0) * v, rotation * Vec3::Y));
+        }
         "intake-funnel" => {
             game.install_launch_site();
             let (origin, rotation) = game.machines.rocket_placement().unwrap();
