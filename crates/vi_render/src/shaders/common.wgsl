@@ -535,7 +535,10 @@ fn region_has_edits(e: u32) -> bool {
 fn request_detail(cell: vec3i, distance: f32) {
     // Exact-voxels mode shows resident data only, so nothing is ever streamed in for it.
     if (exact_voxels()) { return; }
-    if (distance * pixel_angle() > EXPLICIT_REQUEST_LIMIT) { return; }
+    // LOD-scaled footprint: detail is requested only while the exact data differs from what the
+    // coarse proxy shows at the configured voxel detail.
+    let footprint = distance * pixel_angle() * lod_pixels();
+    if (footprint > EXPLICIT_REQUEST_LIMIT) { return; }
     if (any(cell < vec3i(0)) || any(cell >= vec3i(world_size()))) { return; }
     let c = cell >> vec3u(5u);
     // Untouched ground is exact from the generator at any LOD. Edited regions are only a coarse
@@ -544,7 +547,7 @@ fn request_detail(cell: vec3i, distance: f32) {
     // but untouched region is not edited: it keeps the ground limit (header word 1 of its table).
     let e = chunk_entry(c);
     let limit = select(DETAIL_REQUEST_LIMIT, EXPLICIT_REQUEST_LIMIT, region_has_edits(e));
-    if (distance * pixel_angle() > limit) { return; }
+    if (footprint > limit) { return; }
     let n = frame.dims.x;
     let id = u32(c.x) + u32(c.y) * n + u32(c.z) * n * n + 1u;
     var candidate = id;
@@ -708,23 +711,39 @@ fn exact_voxels() -> bool {
 }
 
 const LOD_MAX_LEVEL: i32 = 5;
+// Largest procedural super cell: 2^8 = 256 voxels, the size of one top-level block.
+const LOD_SUPER_MAX_LEVEL: i32 = 8;
 const MAX_LOD_CELL_RADIUS: f32 = 28.0; // ceil(sqrt(3) * 16)
 
 // Voxel detail setting: voxel LOD cells cover at most this many pixels (fog_color.w, 1..8).
 // 1 keeps every visible voxel until it is under a pixel; larger values simplify distant
 // ground sooner, with fewer traversal steps.
-fn lod_pixels() -> f32 { return clamp(frame.fog_color.w, 0.5, 8.0); }
+fn lod_pixels() -> f32 { return clamp(frame.fog_color.w, 0.25, 16.0); }
+
+// Beyond this footprint (voxels per pixel, LOD-scaled) a surface is "far": about 100 m at the
+// High voxel detail. Far surfaces get no cached indirect light updates and no shadow rays, only
+// the sun term and the ambient stand-in, because the LOD cells there hide those details.
+const FAR_FOOTPRINT: f32 = 1.4;
+fn is_far(distance_voxels: f32) -> bool {
+    return distance_voxels * pixel_angle() * lod_pixels() > FAR_FOOTPRINT;
+}
 
 // Select a whole cube using its nearest point to the camera. Every ray visiting
 // the cube (including a sun ray) makes the same decision, even at its edges.
 fn voxel_lod_level(vox: vec3i, minimum: i32) -> i32 {
+    return voxel_lod_level_capped(vox, minimum, LOD_MAX_LEVEL);
+}
+
+// Same selection with a larger ceiling; only procedural blocks may exceed LOD_MAX_LEVEL
+// (explicit regions keep their per-region pyramid, which ends at 32 voxels).
+fn voxel_lod_level_capped(vox: vec3i, minimum: i32, cap: i32) -> i32 {
     let camera = frame.cam_pos.xyz;
     let scale = pixel_angle() * lod_pixels();
     let from_camera = (vec3f(vox) + 0.5 - camera) * scale;
     let upper_squared = max(dot(from_camera, from_camera), 1.0);
     // The base-two exponent gives floor(log2(upper_squared)) without a logarithm.
     let exponent = i32((bitcast<u32>(upper_squared) >> 23u) & 255u) - 127;
-    var level = clamp(exponent / 2, minimum, LOD_MAX_LEVEL);
+    var level = clamp(exponent / 2, minimum, cap);
     loop {
         if (level <= minimum) { break; }
         let size = 1 << u32(level);
@@ -1034,7 +1053,7 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             // A coarse cell can be empty where the exact surface is slightly higher.
             // Request the crossed surface region as well as the final hit, otherwise
             // that hole never asks for its own data. Shadow rays do not enqueue work.
-            let requesting = analytic_only && primary && (t + t_base) * pixel_angle() <= DETAIL_REQUEST_LIMIT;
+            let requesting = analytic_only && primary && (t + t_base) * pixel_angle() * lod_pixels() <= DETAIL_REQUEST_LIMIT;
             if (requesting) {
                 let region_center = vec3f(cc * 32) + 16.0;
                 let radial = region_center - frame.world.xyz;
@@ -1101,6 +1120,32 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     size = 32;
                 }
                 if (skipped) { continue; }
+            }
+            // Super cells: far from the camera a whole procedural block (`cell.size` voxels, up to a
+            // 256 top-level block) is coarser than a pixel budget allows to resolve, so it is read
+            // as one 64..256-voxel cell instead of dozens of region-sized ones. Only blocks without
+            // explicit data qualify, so edits are never swallowed. Sampled like the cells below.
+            let block_level = i32(firstTrailingBit(u32(cell.size)));
+            let super_level = voxel_lod_level_capped(vox, 0, min(block_level, LOD_SUPER_MAX_LEVEL));
+            if (super_level > LOD_MAX_LEVEL) {
+                let size = 1 << u32(super_level);
+                let cmin = vox & vec3i(-size);
+                let centre = vec3f(cmin) + 0.5 * f32(size) - frame.world.xyz;
+                let radius = length(centre);
+                var above = radius - frame.terrain.y;
+                if (radius < frame.terrain.x) { above = -1.0; }
+                else if (radius <= frame.terrain.y) { above = radius - surface_height(centre); }
+                var m = 0u;
+                if (above < 0.0) { m = select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x); }
+                if (!stops(m, skip_hidden)) { seeking_air = false; }
+                else if (!seeking_air) {
+                    hit.hit = true; hit.t = t; hit.mat = m; hit.cell = cmin + vec3i(size >> 1u);
+                    hit.axis = axis; hit.steps = steps;
+                    hit.lod = 16 + super_level;
+                    return hit;
+                }
+                t = advance(ro, rd, inv, cmin, size, &vox, &axis);
+                continue;
             }
             // Voxel LOD: the world sampled at a power-of-two stride that keeps one cell at most a
             // pixel wide, so a distant ray crosses a bounded number of cells whatever its range.
@@ -1180,6 +1225,8 @@ fn sun_shadow_surface(surface: vec3f, voxel_start: vec3f, t_base: f32) -> f32 {
     // at the real receiver, so a low panel or the rim of an aperture is never skipped.
     let model = model_shadow_visibility(surface);
     if (model <= 0.0) { return 0.0; }
+    // Far surfaces: LOD cells hide cast shadows, so no sun ray is traced; the sun term alone shows.
+    if (is_far(t_base)) { return model; }
     return model * select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
         SHADOW_STEPS, t_base, hulls_hidden(), false).hit);
 }
@@ -1469,7 +1516,8 @@ fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -
     let ndl = clamp((dot(n, sun) + TERMINATOR_WRAP) / (1.0 + TERMINATOR_WRAP), 0.0, 1.0);
     let day = smoothstep(-0.15, 0.25, dot(up, sun));
     let hemi = 0.55 + 0.45 * dot(n, up);
-    let ambient = vec3f(0.24, 0.25, 0.27) * hemi * day * ambient_scale + vec3f(0.02, 0.03, 0.05);
+    // Shadow-side fill: raised so unlit ground keeps readable relief.
+    let ambient = vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale + vec3f(0.045, 0.055, 0.075);
     let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
     let delta = frame.cam_pos.xyz - p;
     let distance_m = length(delta) * 0.1;

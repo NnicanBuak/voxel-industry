@@ -1127,7 +1127,19 @@ pub struct VoxelRenderer {
 }
 
 /// Finest accepted voxel LOD cell, screen pixels: cells down to half a pixel are kept.
-pub const MIN_VOXEL_LOD_PIXELS: f32 = 0.5;
+pub const MIN_VOXEL_LOD_PIXELS: f32 = 0.25;
+/// Coarsest accepted voxel LOD cell, screen pixels (also the shader clamp in `lod_pixels`).
+pub const MAX_VOXEL_LOD_PIXELS: f32 = 16.0;
+/// Static detail ceiling: exact 1-voxel cells end at this share of the planet radius, whatever the
+/// Voxel Detail setting says. Clamped to `EXACT_RANGE_MIN..=EXACT_RANGE_MAX` voxels (0.1 m each).
+const EXACT_RANGE_RADIUS_FRACTION: f32 = 0.2;
+const EXACT_RANGE_MIN: f32 = 1200.0;
+const EXACT_RANGE_MAX: f32 = 3000.0;
+/// Camera height above the surface, in planet radii, where the orbital coarsening starts and
+/// where it reaches `ORBIT_COARSEN` times the cell size.
+const ORBIT_START_RADII: f32 = 0.25;
+const ORBIT_FULL_RADII: f32 = 1.5;
+const ORBIT_COARSEN: f32 = 4.0;
 
 /// Lowest accepted `render_scale`; below it the upsampled image loses voxel-scale shapes.
 pub const MIN_RENDER_SCALE: f32 = 0.25;
@@ -2443,6 +2455,22 @@ impl VoxelRenderer {
         self.focus = position;
     }
 
+    /// Voxel LOD cell size the shaders use, screen pixels. The setting can only coarsen the planet's
+    /// static ceiling (exact voxels end at a fixed range for the planet size, so extra detail
+    /// beyond it is never drawn), and a view from far above the surface coarsens further: a
+    /// whole planet in frame needs no region-scale detail.
+    fn effective_lod_pixels(&self, camera: Vec3, pixel_angle: f32) -> f32 {
+        let exact_range = (self.radius * EXACT_RANGE_RADIUS_FRACTION).clamp(EXACT_RANGE_MIN, EXACT_RANGE_MAX);
+        // Level 0 ends where distance * pixel_angle * lod_pixels reaches 2 (see voxel_lod_level).
+        let ceiling = 2.0 / (pixel_angle.max(1e-6) * exact_range);
+        let base = self.voxel_lod_pixels.max(ceiling);
+        let altitude = camera.distance(self.center) - self.terrain[1];
+        let radius = self.radius.max(1.0);
+        let t = ((altitude / radius - ORBIT_START_RADII) / (ORBIT_FULL_RADII - ORBIT_START_RADII)).clamp(0.0, 1.0);
+        let orbit = t * t * (3.0 - 2.0 * t);
+        (base * (1.0 + (ORBIT_COARSEN - 1.0) * orbit)).clamp(MIN_VOXEL_LOD_PIXELS, MAX_VOXEL_LOD_PIXELS)
+    }
+
     /// GPU budget of exact voxel detail, bytes (`None`: a share of the buffer limit). Over budget,
     /// regions fall back to their coarse voxel tier; world data and edits are unaffected.
     pub fn set_voxel_detail_budget(&mut self, bytes: Option<u64>) {
@@ -2782,7 +2810,8 @@ impl VoxelRenderer {
         let pixel_angle = 2.0 * tan_half / internal.1 as f32;
         // The next sync assigns level-1 aggregate pages by the footprint this view can reach;
         // coarser voxel detail reaches each LOD level as if pixels were that much larger.
-        self.gpu_world.set_pixel_angle(pixel_angle * self.voxel_lod_pixels.clamp(MIN_VOXEL_LOD_PIXELS, 8.0));
+        let lod_pixels = self.effective_lod_pixels(camera.position, pixel_angle);
+        self.gpu_world.set_pixel_angle(pixel_angle * lod_pixels);
         let earth_dir = scene.earth_dir.normalize();
         let earth_axis = if earth_dir.y.abs() > 0.9 {
             Vec3::X
@@ -2974,7 +3003,7 @@ impl VoxelRenderer {
                 (self.radius * 0.03).clamp(24.0, 128.0),
             ],
             // w: voxel detail, see `lod_pixels` in common.wgsl.
-            fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], self.voxel_lod_pixels.clamp(MIN_VOXEL_LOD_PIXELS, 8.0)],
+            fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], lod_pixels],
             helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), self.reflections as u8 as f32, self.terrain_lipschitz],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
