@@ -3015,11 +3015,17 @@ impl VoxelRenderer {
         let wants_cache = (self.progressive != 1 || gi) && !self.wireframe && !ray_cost && !self.normals_debug && trace_world && !rt_active;
         if wants_cache && crate::cached::CachedRenderer::supported(device, internal) {
             if self.cached_renderer.as_ref().is_none_or(|c| c.size()!=internal) {
-                self.cached_renderer=Some(crate::cached::CachedRenderer::new(device,internal,&self.layout,self.pipeline_cache.clone()));
+                let pipelines = match &self.pipeline_cache {
+                    Some(cache) => cache.request_cached(device, &self.layout),
+                    None => Some(crate::cached::CachedRenderer::compile(device, &self.layout, None)),
+                };
+                self.cached_renderer = pipelines.map(|pipelines| crate::cached::CachedRenderer::new(
+                    device, internal, &self.layout, self.pipeline_cache.clone(), pipelines,
+                ));
             }
             if let Some(c)=&mut self.cached_renderer {c.poll(device,queue.get_timestamp_period());}
         } else { self.cached_renderer=None; }
-        let cache_active=wants_cache && self.cached_renderer.as_ref().is_some_and(|c|c.ready());
+        let cache_active = wants_cache && self.cached_renderer.is_some();
         let progressive = 1;
         let split = progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting;
         let accumulate = progressive == PROGRESSIVE_SAMPLES && !split;
@@ -3851,6 +3857,7 @@ impl VoxelRenderer {
     pub fn preparing(&self) -> bool {
         self.pending_scene_pipelines.is_some() || (self.dust && self.smoke_pipeline.is_none())
             || self.pending_mode_pipelines.is_some()
+            || self.pipeline_cache.as_ref().is_some_and(|cache| cache.cached_pending())
             || self.cached_renderer.as_ref().is_some_and(|c|c.preparing())
             || self.full_world_pipeline.is_none()
     }

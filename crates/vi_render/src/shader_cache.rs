@@ -12,9 +12,12 @@ pub struct ShaderCache {
     pub(crate) pipeline: Option<wgpu::PipelineCache>,
     path: Option<PathBuf>,
     save_lock: Mutex<()>,
+    write_denied: AtomicBool,
     base: Mutex<HashMap<wgpu::TextureFormat, BasePipelines>>,
     rt: OnceLock<crate::rt::RtPipelines>,
     rt_started: AtomicBool,
+    cached: OnceLock<crate::cached::CachedPipelines>,
+    cached_started: AtomicBool,
 }
 
 fn cache_dir() -> Option<PathBuf> {
@@ -72,9 +75,12 @@ impl ShaderCache {
             pipeline,
             path,
             save_lock: Mutex::new(()),
+            write_denied: AtomicBool::new(false),
             base: Mutex::new(HashMap::new()),
             rt: OnceLock::new(),
             rt_started: AtomicBool::new(false),
+            cached: OnceLock::new(),
+            cached_started: AtomicBool::new(false),
         }))
     }
 
@@ -87,12 +93,16 @@ impl ShaderCache {
         }).clone()
     }
 
-    pub fn warm_up(self: &Arc<Self>, device: &wgpu::Device, format: wgpu::TextureFormat, rt: bool) {
+    pub fn warm_up(self: &Arc<Self>, device: &wgpu::Device, format: wgpu::TextureFormat, rt: bool, cached: bool) {
         let cache = self.clone();
         let device = device.clone();
         if let Err(error) = crate::spawn_pipeline("menu-pipelines", move || {
             let base = cache.base_pipelines(&device, format);
-            if rt { cache.request_rt(&device, &base.layout); }
+            if rt {
+                cache.request_rt(&device, &base.layout);
+            } else if cached && crate::cached::CachedRenderer::supported(&device, (1, 1)) {
+                cache.request_cached(&device, &base.layout);
+            }
         }) {
             log::warn!("could not start menu pipeline compilation: {error}");
         }
@@ -122,8 +132,37 @@ impl ShaderCache {
         None
     }
 
+    pub(crate) fn request_cached(
+        self: &Arc<Self>,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+    ) -> Option<crate::cached::CachedPipelines> {
+        if let Some(pipelines) = self.cached.get() { return Some(pipelines.clone()); }
+        if !self.cached_started.swap(true, Ordering::AcqRel) {
+            let cache = self.clone();
+            let worker_device = device.clone();
+            let worker_layout = layout.clone();
+            if let Err(error) = crate::spawn_pipeline("cached-geometry-pipelines", move || {
+                let persistent = Some(cache.clone());
+                let _stage = Self::stage(&persistent, "cached geometry");
+                let pipelines = crate::cached::CachedRenderer::compile(&worker_device, &worker_layout, cache.pipeline.as_ref());
+                let _ = cache.cached.set(pipelines);
+            }) {
+                log::warn!("could not start cached pipeline compilation: {error}");
+                return Some(self.cached.get_or_init(|| {
+                    crate::cached::CachedRenderer::compile(device, layout, self.pipeline.as_ref())
+                }).clone());
+            }
+        }
+        None
+    }
+
+    pub(crate) fn cached_pending(&self) -> bool {
+        self.cached_started.load(Ordering::Acquire) && self.cached.get().is_none()
+    }
+
     pub(crate) fn save_background(self: &Arc<Self>) {
-        if self.path.is_none() { return; }
+        if self.path.is_none() || self.write_denied.load(Ordering::Relaxed) { return; }
         let cache = self.clone();
         if let Err(error) = crate::spawn_pipeline("save-pipeline-cache", move || cache.save()) {
             log::warn!("could not start shader cache save: {error}");
@@ -134,6 +173,7 @@ impl ShaderCache {
     pub(crate) fn save(&self) {
         let (Some(path), Some(pipeline)) = (&self.path, &self.pipeline) else { return };
         let Ok(_guard) = self.save_lock.lock() else { return };
+        if self.write_denied.load(Ordering::Relaxed) { return; }
         let Some(data) = pipeline.get_data() else { return };
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let temp = path.with_extension(format!("{}.{}.{}.tmp", std::process::id(),
@@ -151,6 +191,9 @@ impl ShaderCache {
             Ok(()) => log::info!("shader cache saved {} bytes to {}", data.len(), path.display()),
             Err(error) => {
                 let _ = std::fs::remove_file(&temp);
+                if error.kind() == io::ErrorKind::PermissionDenied {
+                    self.write_denied.store(true, Ordering::Relaxed);
+                }
                 log::warn!("shader cache write failed at {}: {error}", path.display());
             }
         }

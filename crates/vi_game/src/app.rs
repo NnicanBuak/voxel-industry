@@ -444,7 +444,8 @@ impl Gfx {
             Some(renderer)
         } else {
             if let Some(cache) = &gpu.pipeline_cache {
-                cache.warm_up(&gpu.device, format, game.graphics.resolve_tracer(gpu.ray_tracing) != vi_render::RenderMode::Standard);
+                let rt = game.graphics.resolve_tracer(gpu.ray_tracing) != vi_render::RenderMode::Standard;
+                cache.warm_up(&gpu.device, format, rt, game.graphics.progressive != 1 || game.graphics.gi);
             }
             log::info!("deferring hidden stand-in renderer until the generated moon is ready");
             None
