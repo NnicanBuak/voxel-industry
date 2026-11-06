@@ -399,6 +399,25 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let middle = base + east * m(1.4) + north * m(2.3);
             game.camera_override = Some(look_at(middle - north * m(2.6) + up * m(3.2), middle, up));
         }
+        "tutorial-resource-natural" => {
+            game.install_launch_site();
+            game.tutorial.enter(crate::tutorial::Step::Gather);
+            let (origin, rotation) = game.machines.rocket_placement().unwrap();
+            let v = vi_core::units::VOXELS_PER_METRE;
+            let rock = game.materials.require("breccia")?;
+            for center_x in [-3.0, 3.0] {
+                for dx in -16_i32..=16 { for dz in -16_i32..=16 {
+                    if dx * dx + dz * dz > 16 * 16 { continue; }
+                    let local = Vec3::new(center_x + dx as f32 / v, 12.0, 17.0 + dz as f32 / v);
+                    let from = origin + rotation * local * v;
+                    if let Some(hit) = vi_world::raycast(&game.world, from, rotation * Vec3::NEG_Y, 30.0 * v) {
+                        game.world.set(hit.cell, rock);
+                    }
+                } }
+            }
+            game.camera_override = Some(look_at(origin + rotation * Vec3::new(0.0, 2.0, 6.0) * v,
+                origin + rotation * Vec3::new(0.0, -0.7, 20.0) * v, rotation * Vec3::Y));
+        }
         "tutorial-resource" => {
             game.install_launch_site();
             game.tutorial.enter(crate::tutorial::Step::Gather);

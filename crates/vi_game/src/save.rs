@@ -592,6 +592,7 @@ impl Game {
         self.player.restore_jet(p.jet_heat, p.jet_locked);
         self.time = state.time_s;
         self.tutorial = state.tutorial;
+        self.highlight_voxels(None);
         // An older save may still have the player adrift.
         if self.moon_report().gravity_fraction < RETURN_GRAVITY_FRACTION {
             self.stand_at_rocket();

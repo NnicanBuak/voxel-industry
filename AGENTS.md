@@ -75,6 +75,7 @@
 | Ракета и продажа материала | `vi_machines/src/machines/rocket.rs`, меню — `vi_game/src/hud.rs` (`rocket_menu`) |
 | Приёмники квоты на платформе, зоны захвата и их отображение | `vi_machines/src/machines/rocket.rs` (`PAD_INTAKES`), `machines.rs` (`rocket_receiver_zones`, `advance`); отладочные контуры — `vi_game/src/hud.rs` |
 | Первое прибытие и обучение | `vi_game/src/tutorial.rs`, `game.rs` (`update_tutorial`, `append_landing_capsule`), `hud.rs` (`tutorial_overlay`); сохранение этапа — `save.rs`, `save_file.rs` |
+| Пульсирующая обводка материала | `vi_game/src/game.rs` (`highlight_voxels`), `vi_render/src/shaders/world.wgsl` (`same_resource_surface`, `shade_hit_with_normal`) |
 | Метеоры | `vi_game/src/meteors.rs` |
 | Катаклизм (удар астероида) | `vi_game/src/cataclysm.rs` + `cataclysm/{geometry,physics,sand}.rs` (**только debug-сборка**) |
 | Тик симуляции в рабочем потоке, снимки | `vi_game/src/sim_worker.rs`, `game.rs` (`Game::tick`, `poll_simulation`) |

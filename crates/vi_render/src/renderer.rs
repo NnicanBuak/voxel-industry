@@ -326,8 +326,8 @@ pub struct SceneParams {
     pub earth_rotation: f32,
     /// Voxel to outline under the crosshair.
     pub highlight: Option<IVec3>,
-    /// Material whose exposed voxel boundaries are highlighted during onboarding.
-    pub resource_highlight: Option<u8>,
+    /// Material whose exposed voxel groups are highlighted.
+    pub voxel_highlight: Option<u8>,
     /// Placement ghost.
     pub preview: Option<PreviewBox>,
     /// Tint chunks flagged via [`VoxelRenderer::set_flagged_chunks`].
@@ -2964,7 +2964,7 @@ impl VoxelRenderer {
             ],
             highlight: {
                 let c = scene.highlight.unwrap_or(IVec3::splat(-1));
-                [c.x, c.y, c.z, scene.resource_highlight.map_or(if scene.highlight.is_some() { 1 } else { 0 }, |m| i32::from(m) + 2)]
+                [c.x, c.y, c.z, scene.voxel_highlight.map_or(if scene.highlight.is_some() { 1 } else { 0 }, |m| i32::from(m) + 2)]
             },
             preview_center,
             preview_x: preview_axes[0],
@@ -3934,6 +3934,67 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a native GPU; checks outlines across stepped terrain and chunk boundaries"]
+    fn resource_outline_follows_patch_not_its_steps() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(64);
+        let sand = world.materials().require("regolith").unwrap();
+        let rock = world.materials().require("anorthosite").unwrap();
+        let mut origin = (world.center() + Vec3::Y * (world.radius() + 12.0)).as_ivec3();
+        origin.x &= !7; // The middle of the patch crosses a small-chunk boundary.
+        for x in -14_i32..=14 { for z in -14_i32..=14 {
+            let y = -z.div_euclid(4); // Risers face the camera, as on the reported slope.
+            world.set(origin + IVec3::new(x, y - 1, z), rock);
+            world.set(origin + IVec3::new(x, y, z), sand);
+        } }
+        let size = 256;
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("stepped resource outline"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, texture.format(), &world);
+        renderer.shadows = ShadowMode::Off;
+        renderer.dust = false;
+        renderer.wait_for_active_pipelines(&gpu.device);
+        let camera = Camera { position: origin.as_vec3() + Vec3::new(0.0, 50.0, 50.0),
+            forward: Vec3::new(0.0, -1.0, -1.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
+        let mut scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y,
+            sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02,
+            earth_rotation: 0.0, highlight: None, voxel_highlight: Some(sand), preview: None,
+            show_flagged_chunks: false, time: 0.5, tick_alpha: 0.5 };
+        for _ in 0..4 {
+            renderer.sync(&gpu.device, &gpu.queue, &mut world);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (size, size), &camera, &scene);
+            gpu.queue.submit([encoder.finish()]);
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        }
+        let pixels = crate::read_texture_rgba8(&gpu, &texture).unwrap();
+        let is_gold = |p: &[u8]| p[0] > 150 && p[0] > p[2].saturating_add(55) && p[1] > p[2].saturating_add(30);
+        let total = pixels.chunks_exact(4).filter(|p| is_gold(p)).count();
+        let mut inside = 0;
+        // The patch's top edge projects near y=103 at this angle; sample its interior.
+        for y in 115..150 { for x in 96..160 {
+            let i = ((y * size + x) * 4) as usize;
+            inside += usize::from(is_gold(&pixels[i..i + 4]));
+        } }
+        assert!(total > 20, "the patch perimeter must be visible: {total}");
+        assert!(inside < 8, "internal steps or chunk boundaries were outlined: {inside} pixels");
+        scene.time = 1.5; // Minimum of the two-second pulse.
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (size, size), &camera, &scene);
+        gpu.queue.submit([encoder.finish()]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let dim = crate::read_texture_rgba8(&gpu, &texture).unwrap();
+        let thin = dim.chunks_exact(4).filter(|p| is_gold(p)).count();
+        assert!(thin < total, "the outline width must pulse: thick {total}, thin {thin}");
+    }
+
+    #[test]
     fn timer_resolve_excludes_unwritten_queries_and_aligns_destinations() {
         assert_eq!(timer_resolves(0).count(), 0);
         // Startup omits raster/mesh, progressive merge/fill and Samples passes.
@@ -4006,7 +4067,7 @@ mod tests {
         let camera = Camera { position: aim + Vec3::new(12.0, 10.0, 18.0),
             forward: Vec3::new(-12.0, -10.0, -18.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
-            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let frame = |renderer: &mut VoxelRenderer, world: &mut World, profiling: bool| {
             renderer.set_profiling(profiling);
@@ -4081,7 +4142,7 @@ mod tests {
         let camera = Camera { position: ground.as_vec3() + Vec3::new(0.3, 12.0, 8.0),
             forward: Vec3::new(0.0, -12.0, -8.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
-            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World| {
             for _ in 0..4 {
@@ -4135,7 +4196,7 @@ mod tests {
         let camera = Camera { position: ground.as_vec3() + Vec3::new(0.3, 12.0, 8.0),
             forward: Vec3::new(0.0, -12.0, -8.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
-            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
             for _ in 0..4 {
@@ -4206,7 +4267,7 @@ mod tests {
         let camera = Camera { position: aim + Vec3::new(10.0, 10.0, 20.0),
             forward: Vec3::new(-10.0, -10.0, -20.0).normalize(), up: Vec3::Y, fov_y: 70f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
-            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         renderer.set_objects(&gpu.device, &gpu.queue, &[ObjectInstance {
             center: aim.to_array(), block: 0.0, half_extents: [4.0; 3],
@@ -4312,7 +4373,7 @@ mod tests {
         let scene = SceneParams {
             helmet_visible: false, flashlight: false,
             sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z,
-            earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
+            earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5,
         };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World, frames: u32| {
@@ -4387,7 +4448,7 @@ mod tests {
         let mut scene = SceneParams {
             helmet_visible: false, flashlight: false,
             sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z,
-            earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
+            earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5,
         };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World, scene: &SceneParams| {
@@ -4576,7 +4637,7 @@ mod tests {
             sun_visibility: 0.0,
             earth_dir: Vec3::Z,
             earth_radius: 0.02, earth_rotation: 0.0,
-            resource_highlight: None, highlight: None,
+            voxel_highlight: None, highlight: None,
             preview: None,
             show_flagged_chunks: false,
             time: 0.0,
@@ -4722,7 +4783,7 @@ mod tests {
             sun_visibility: 0.0,
             earth_dir: Vec3::Z,
             earth_radius: 0.02, earth_rotation: 0.0,
-            resource_highlight: None, highlight: None,
+            voxel_highlight: None, highlight: None,
             preview: None,
             show_flagged_chunks: false,
             time: 0.0,
@@ -5040,7 +5101,7 @@ mod tests {
         let camera = Camera { position: world.center() + Vec3::Y * 80.0, forward: Vec3::Z, up: Vec3::Y, fov_y: 70f32.to_radians() };
         let mut scene = SceneParams {
             helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0,
-            earth_dir: -Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None,
+            earth_dir: -Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
         };
         let draw = |renderer: &mut VoxelRenderer, scene: &SceneParams| {
@@ -5143,7 +5204,7 @@ mod tests {
         let scene = SceneParams {
             helmet_visible: false, flashlight: false,
             sun_dir: Vec3::new(-0.5, 0.7, 0.4).normalize(), sun_intensity: 1.0,
-            sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, resource_highlight: None, highlight: None,
+            sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None,
             preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5,
         };
         let mut object = box_at(aim + Vec3::new(-5.0, 2.0, -3.0), Vec3::splat(2.0));
@@ -5243,7 +5304,7 @@ mod tests {
         renderer.wait_for_active_pipelines(&gpu.device);
         let scene=SceneParams {helmet_visible:false,flashlight:false,sun_dir:Vec3::new(0.0,1.0,-1.0).normalize(),
             sun_intensity:1.0,sun_visibility:0.0,earth_dir:Vec3::Z,earth_radius:0.02,earth_rotation:0.0,
-            resource_highlight:None,highlight:None,preview:None,show_flagged_chunks:false,time:0.0,tick_alpha:0.5};
+            voxel_highlight:None,highlight:None,preview:None,show_flagged_chunks:false,time:0.0,tick_alpha:0.5};
         let mut images=Vec::new();
         for reverse in [true,false] {
             let mut flights:Vec<_>=(0..256).map(|i| {
@@ -5296,7 +5357,7 @@ mod tests {
             fov_y: 60f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y,
             sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02,
-            earth_rotation: 0.0, resource_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
+            earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5 };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
             renderer.sync(&gpu.device, &gpu.queue, world);

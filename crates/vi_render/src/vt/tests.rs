@@ -464,7 +464,7 @@ fn svt_matches_regular_pbr_after_streaming() {
         helmet_visible: false, flashlight: false,
         sun_dir: Vec3::new(0.2, 0.5, 1.0).normalize(), sun_intensity: 3.0, sun_visibility: 0.0,
         earth_dir: Vec3::Z, earth_radius: 0.01, earth_rotation: 0.0,
-        resource_highlight: None, highlight: None, preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
+        voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
     };
     let frame = |renderer: &mut VoxelRenderer, world: &mut vi_world::World| {
         renderer.set_focus(camera.position);
