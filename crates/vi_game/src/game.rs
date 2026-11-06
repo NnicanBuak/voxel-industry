@@ -34,11 +34,8 @@ pub const SIM_HZ: f32 = 30.0;
 pub const PHYSICS_HZ: f32 = 60.0;
 /// Tool reach, metres.
 pub const REACH_M: f32 = 20.0;
-/// The rocket stands this far north of the spawn point, metres; the player starts
-/// [`PLAYER_BEHIND_M`] south of the spawn point, on the pad. Scenarios build 9 m north of it,
-/// beyond the pad.
-const LAUNCH_SITE_AHEAD_M: f32 = 1.5;
-const PLAYER_BEHIND_M: f32 = 2.1;
+/// Distance from the rocket to the player's starting position on the pad, metres.
+const PLAYER_BEHIND_M: f32 = 3.6;
 /// View pitch at the launch site, radians (positive looks up).
 const SPAWN_PITCH_RAD: f32 = 0.28;
 const MAX_SIM_TICKS_PER_FRAME: u32 = 3;
@@ -1649,16 +1646,11 @@ impl Game {
     /// Lays the launch pad with the cargo rocket just ahead of the spawn point and stands the
     /// player on the pad, facing the rocket. Call before the background simulation starts.
     pub fn install_launch_site(&mut self) {
-        let m = |metres: f32| metres / vi_core::units::WORLD_VOXEL_SIZE_M;
-        let north = self.spawn.frame.north;
-        let ahead = self.spawn.feet + north * m(LAUNCH_SITE_AHEAD_M);
-        let dir = (ahead - self.world.center()).normalize();
-        let anchor = self.world.center() + dir * top_solid_radius(&self.world, dir);
-        let up = self.world.up_at(anchor);
+        let up = self.spawn.frame.up;
+        let floor = self.world.center() + up * top_solid_radius(&self.world, up);
         // A bay faces the player.
-        let rotation = basis_rotation(up, -north);
-        let origin = self.machines.launch_site_origin(&self.world, anchor, rotation);
-        match self.machines.place_launch_site(&mut self.world, origin, rotation) {
+        let rotation = basis_rotation(up, -self.spawn.frame.north);
+        match self.machines.place_crater_launch_site(&mut self.world, floor, rotation, self.player.config.jump_height) {
             Ok(_) => {
                 self.stand_at_rocket();
             }
@@ -1673,7 +1665,7 @@ impl Game {
         let (origin, rotation) = self.machines.rocket_placement()?;
         // The rocket's own axes: in near-zero gravity the local up is no guide.
         let back = rotation * Vec3::Z;
-        let feet = origin + back * m(LAUNCH_SITE_AHEAD_M + PLAYER_BEHIND_M) + rotation * Vec3::Y * m(0.05);
+        let feet = origin + back * m(PLAYER_BEHIND_M) + rotation * Vec3::Y * m(0.05);
         // Look up enough to see the hologram over the rocket.
         Some((feet, -back, SPAWN_PITCH_RAD))
     }

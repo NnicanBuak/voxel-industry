@@ -143,4 +143,6 @@
     (name: "compressed_cheese_crumbs", display_name: "Compressed Lunar cheese", state: Solid,
      density: 33.0, hardness: 1.0, color: (0.95, 0.74, 0.22),
      fracture_product: Some("cheese_crumbs"), compressed_from: Some("cheese_crumbs"), price: 3000.0),
+    (name: "launch_foundation", display_name: "Launch foundation", state: Machine,
+     density: 5.0, color: (0.055, 0.055, 0.055)),
 ]

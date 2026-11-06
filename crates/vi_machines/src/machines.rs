@@ -1609,9 +1609,13 @@ impl MachineSystem {
             }
         }
         let mut shared = 0;
+        let foundation = world.materials().id("launch_foundation");
         for c in hull {
             if !world.in_bounds(*c) {
                 return Err(PlaceError::OutOfWorld);
+            }
+            if foundation.is_some_and(|material| world.get(*c) == material) {
+                return Err(PlaceError::Overlap);
             }
             if !self.occupied.contains_key(c) {
                 continue;
@@ -1716,11 +1720,12 @@ impl MachineSystem {
 
     fn install_layout(&mut self, world: &mut World, placement: Placement, fixed: bool, layout: Layout, supports: Option<[f32; 4]>) -> u32 {
         let preserve_terrain = placement.kind == MachineKind::Rocket || (fixed && placement.kind == MachineKind::Platform);
+        let foundation = world.materials().id("launch_foundation");
         let id = self.next_id;
         self.next_id += 1;
         for &c in layout.clear.iter().filter(|_| !preserve_terrain) {
             let m = world.get(c);
-            if m != AIR && !self.occupied.contains_key(&c) && !world.materials().is_granular(m) {
+            if m != AIR && Some(m) != foundation && !self.occupied.contains_key(&c) && !world.materials().is_granular(m) {
                 world.set(c, AIR);
             }
         }
@@ -2424,6 +2429,17 @@ impl MachineSystem {
 
     /// Installs the pad and rocket at a prepared deck elevation without changing world voxels.
     pub fn place_launch_site(&mut self, world: &mut World, origin: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
+        self.install_launch_site(world, origin, rotation, false)
+    }
+
+    /// Sets the main deck collider at half the configured jump height above the crater floor.
+    pub fn place_crater_launch_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat, jump_height_m: f32) -> Result<u32, PlaceError> {
+        let deck_offset = DECK_HEIGHT_M - rocket::DECK_COLLIDER_TOP_M * LAUNCH_MODEL_SCALE;
+        let origin = floor + rotation * Vec3::Y * ((jump_height_m * 0.5 + deck_offset) / self.rates.voxel_m);
+        self.install_launch_site(world, origin, rotation, true)
+    }
+
+    fn install_launch_site(&mut self, world: &mut World, origin: Vec3, rotation: Quat, buried: bool) -> Result<u32, PlaceError> {
         let rocket = Placement::new(MachineKind::Rocket, origin, rotation);
         let rocket_layout = self.layout(&rocket);
         self.check_cells(world, &rocket, &rocket_layout.hull)?;
@@ -2431,11 +2447,39 @@ impl MachineSystem {
         let pad_origin = origin - rotation * Vec3::Y * (PLATFORM_HEIGHT_M / self.rates.voxel_m);
         let mut pad = Placement::new(MachineKind::Platform, pad_origin, rotation);
         pad.length_m = PAD_PLATFORM_M;
-        let supports = self.platform_supports(world, &pad)?;
+        let supports = if buried { [0.0; 4] } else { self.platform_supports(world, &pad)? };
         let mut pad_layout = self.layout(&pad);
         self.add_platform_supports(world, &pad, supports, &mut pad_layout);
         self.add_pad_cells(&pad, &mut pad_layout);
         self.check_cells(world, &pad, &pad_layout.hull)?;
+
+        if buried {
+            let x = Xform::new(&pad, self.rates.voxel_m);
+            // The square covers the full underside, including the deck's overhangs.
+            let base = PAD_MODEL_OFFSET_M;
+            let half = Vec3::new(11.0, 0.5, 11.0);
+            let slab = base - Vec3::Y * half.y;
+            let foundation = obb_cells(&x.obb(slab - half, slab + half));
+            self.check_cells_with(world, &pad, &foundation, false)?;
+            let material = world.materials().id("launch_foundation")
+                .or_else(|| world.materials().id("asteroid_rock"))
+                .unwrap_or(self.palette.hull);
+            // Trim terrain sticking through the walkable deck while keeping its base buried.
+            let deck = base.y + rocket::DECK_COLLIDER_TOP_M * LAUNCH_MODEL_SCALE;
+            let clearance = obb_cells(&x.obb(
+                Vec3::new(base.x - half.x, deck, base.z - half.z),
+                Vec3::new(base.x + half.x, deck + 2.0, base.z + half.z),
+            ));
+            for cell in clearance {
+                let material = world.get(cell);
+                if material != AIR && !self.occupied.contains_key(&cell) && !world.materials().is_machine(material) {
+                    world.set(cell, AIR);
+                }
+            }
+            for cell in foundation {
+                world.set_quiet(cell, material);
+            }
+        }
 
         // The models touch at the deck. Give the rocket first claim to their shared cells.
         let id = self.install_layout(world, rocket, false, rocket_layout, None);
