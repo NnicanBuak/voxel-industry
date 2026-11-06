@@ -1466,7 +1466,8 @@ const REFLECTION_REACH: f32 = 160.0;
 const REFLECTION_STEPS: i32 = 160;
 fn reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f {
     // Building hulls are invisible: with a triangle model drawn over them they are skipped, as for shadows.
-    let hit = trace(ro, rd, min(frame.lod_distances.w, REFLECTION_REACH), REFLECTION_STEPS, t_base,
+    let scale = select(0.5, select(1.0, 1.5, frame.helmet.z >= 3.0), frame.helmet.z >= 2.0);
+    let hit = trace(ro, rd, min(frame.lod_distances.w, REFLECTION_REACH * scale), i32(f32(REFLECTION_STEPS) * scale), t_base,
         hulls_hidden(), false);
     if (!hit.hit) { return sky(rd); }
     let q = ro + rd * hit.t;

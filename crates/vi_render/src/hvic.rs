@@ -212,9 +212,9 @@ impl Hvic {
 
     /// Writes this frame's parameters. `edits` are (min, max) voxel boxes of changed geometry;
     /// `light_changing` shortens the averaging window so moving sunlight is followed.
-    pub fn prepare(&mut self, queue: &wgpu::Queue, edits: &[(IVec3, IVec3)], light_changing: bool, timestamps: bool) {
+    pub fn prepare(&mut self, queue: &wgpu::Queue, edits: &[(IVec3, IVec3)], light_changing: bool, timestamps: bool, quality: crate::LightingQuality) {
         self.frame = self.frame.wrapping_add(1).max(1_000);
-        if !timestamps { self.budget = FIXED_RAY_BUDGET as f32; }
+        if !timestamps { self.budget = FIXED_RAY_BUDGET as f32 * quality.budget_scale(); }
         let boxes = invalidation_boxes(edits);
         self.box_count = boxes.len() as u32 / 2;
         if !boxes.is_empty() {

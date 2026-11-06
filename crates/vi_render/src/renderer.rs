@@ -965,6 +965,20 @@ pub(crate) struct BasePipelines {
     history_seed_pipeline: wgpu::RenderPipeline,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LightingQuality {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl LightingQuality {
+    pub(crate) fn budget_scale(self) -> f32 {
+        match self { Self::Low => 0.5, Self::Medium => 1.0, Self::High => 2.0 }
+    }
+}
+
 #[cfg(windows)]
 fn current_thread_cpu_ms() -> Option<f64> {
     #[link(name = "kernel32")]
@@ -1098,6 +1112,8 @@ pub struct VoxelRenderer {
     pub object_shadow_map_size: u32,
     /// Models reflect the voxel world (frame.helmet.z); off keeps the plain direct + ambient shading.
     pub reflections: bool,
+    pub reflection_quality: LightingQuality,
+    pub indirect_quality: LightingQuality,
     vortices: Option<crate::vortex::VortexRenderer>,
     vortex_inputs: Vec<crate::VacuumVortex>,
     vortex_settings: crate::VortexSettings,
@@ -1757,6 +1773,8 @@ impl VoxelRenderer {
             voxel_object_shadows: false,
             object_shadow_map_size: crate::scene_shadows::DEFAULT_MAP_SIZE,
             reflections: false,
+            reflection_quality: LightingQuality::default(),
+            indirect_quality: LightingQuality::default(),
             vortices: None,
             vortex_inputs: Vec::new(),
             vortex_settings: Default::default(),
@@ -2645,6 +2663,7 @@ impl VoxelRenderer {
             log::info!("ray tracing: frame passes for {}x{} ready in {:.2}s", internal.0, internal.1, started.elapsed().as_secs_f32());
         }
         if let Some(frame) = rt.frame.as_mut() {
+            frame.indirect_quality = self.indirect_quality;
             frame.sync(device, &rt.scene);
             let had_gi = frame.gi_ready();
             if frame.set_gi(device, queue, &self.layout, want_gi, self.pipeline_cache.as_ref().and_then(|c| c.pipeline.as_ref())) && !had_gi {
@@ -3065,6 +3084,7 @@ impl VoxelRenderer {
             invalidations.extend(changed.iter().map(|&r|(r,u64::MAX)));
             let rects=self::edit_rects(&invalidations,self.gpu_world.dims(),camera.position,view_proj,internal);
             let boxes=if self.hvic || self.hvic_debug { crate::hvic::edit_boxes(&invalidations,self.gpu_world.dims()) } else { Vec::new() };
+            self.cached_renderer.as_mut().unwrap().indirect_quality = self.indirect_quality;
             self.cached_renderer.as_mut().unwrap().prepare(device,queue,*camera,
                 self.progressive!=1,self.gi || self.hvic_debug,&rects,self.world_revision,lighting.to_array(),self.timer.is_some(),
                 self.hvic || self.hvic_debug,&boxes);
@@ -3147,7 +3167,7 @@ impl VoxelRenderer {
             ],
             // w: voxel detail, see `lod_pixels` in common.wgsl.
             fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], lod_pixels],
-            helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), self.reflections as u8 as f32, self.terrain_lipschitz],
+            helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), if self.reflections { self.reflection_quality as u8 as f32 + 1.0 } else { 0.0 }, self.terrain_lipschitz],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         note_upload(std::mem::size_of_val(&uniforms));

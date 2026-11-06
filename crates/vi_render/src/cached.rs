@@ -43,6 +43,7 @@ struct Readback {
 }
 
 pub(crate) struct CachedRenderer {
+    pub indirect_quality: crate::LightingQuality,
     pipeline_cache: Option<std::sync::Arc<crate::ShaderCache>>,
     size: (u32, u32),
     groups: [wgpu::BindGroup; 2],
@@ -263,6 +264,7 @@ impl CachedRenderer {
             index: 0,
             enabled: false,
             refresh: 0.0,
+            indirect_quality: crate::LightingQuality::default(),
             pipeline_cache,
             gi_fraction: 1.0 / 16.0,
             old_light: None,
@@ -319,13 +321,13 @@ impl CachedRenderer {
                     }
                     if self.stats.timestamps && self.stats.gi_ms > 0.0 {
                         self.gi_fraction = (self.gi_fraction
-                            * (2.0 / self.stats.gi_ms).clamp(0.5, 1.5))
+                            * (2.0 * self.indirect_quality.budget_scale() / self.stats.gi_ms).clamp(0.5, 1.5))
                         .clamp(1.0 / 256.0, 0.25);
                     }
                     if let Some(hvic) = &mut self.hvic {
                         hvic.read_counters(bytemuck::cast_slice(&data[240..304]));
                         // The GI slot spans every HVIC pass, update and gather.
-                        if self.stats.timestamps { hvic.adapt(self.stats.gi_ms); }
+                        if self.stats.timestamps { hvic.adapt(self.stats.gi_ms / self.indirect_quality.budget_scale()); }
                         self.stats.hvic = hvic.stats;
                     } else {
                         self.stats.hvic = Default::default();
@@ -404,7 +406,7 @@ impl CachedRenderer {
                 .map_or([0.; 4], |p| p.position.extend(0.).to_array()),
             budget: [
                 if timestamps { self.refresh } else { 0.0 },
-                self.gi_fraction,
+                if timestamps { self.gi_fraction } else { self.gi_fraction * self.indirect_quality.budget_scale() },
                 history as u32 as f32,
                 0.,
             ],
@@ -421,7 +423,7 @@ impl CachedRenderer {
             // HVIC is world-space: camera cuts and resets keep its light.
             self.gi = None;
             if self.hvic.is_none() { self.create_hvic(device); }
-            self.hvic.as_mut().unwrap().prepare(queue, edits, !light_steady, timestamps);
+            self.hvic.as_mut().unwrap().prepare(queue, edits, !light_steady, timestamps, self.indirect_quality);
         } else {
             self.hvic = None;
             if self.gi.is_none() { self.create_gi(device); }

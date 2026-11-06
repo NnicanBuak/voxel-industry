@@ -45,6 +45,7 @@ pub(crate) struct RtPipelines {
 
 /// Pipelines and per-resolution buffers of the RT path.
 pub struct RtFrame {
+    pub indirect_quality: crate::LightingQuality,
     size: (u32, u32),
     hits: wgpu::Buffer,
     params: wgpu::Buffer,
@@ -197,6 +198,7 @@ impl RtFrame {
             size,
             hits,
             params,
+            indirect_quality: crate::LightingQuality::default(),
             trace_layout,
             light_layout,
             trace_group,
@@ -328,7 +330,7 @@ impl RtFrame {
     /// Advances the indirect light history to the current camera; call once per frame, before `encode`.
     pub fn gi_begin(&mut self, queue: &wgpu::Queue, view_proj: [[f32; 4]; 4], cam_pos: [f32; 4]) {
         if let Some(gi) = self.gi.as_mut() {
-            gi.begin_frame(queue, view_proj, cam_pos);
+            gi.begin_frame(queue, view_proj, cam_pos, self.indirect_quality);
         }
     }
 

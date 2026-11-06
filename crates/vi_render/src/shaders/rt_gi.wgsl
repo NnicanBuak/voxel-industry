@@ -13,7 +13,7 @@ struct GiParams {
     prev_cam: vec4f,
     // frame index, history parity, pixel count, half-resolution pixel count
     info: vec4u,
-    // half width, half height
+    // trace width, trace height, sample spacing, rays per sample
     half_size: vec4u,
 };
 @group(2) @binding(0) var<uniform> gi_params: GiParams;
@@ -52,10 +52,12 @@ fn oct_decode(e: vec2f) -> vec3f {
     return normalize(n);
 }
 
-// Pixel of a 2x2 quad that is traced in this frame.
+// Pixel of the sample tile that is traced in this frame.
 fn gi_quad_offset(frame_index: u32) -> vec2u {
-    let k = frame_index & 3u;
-    return vec2u(k & 1u, ((k >> 1u) ^ (k & 1u)) & 1u);
+    let stride = gi_params.half_size.z;
+    let sample_index = frame_index % (stride * stride);
+    let x = sample_index % stride;
+    return vec2u(x, (sample_index / stride) ^ (x & 1u));
 }
 
 struct GiSurface {
@@ -117,27 +119,31 @@ fn gi_radiance(hw: bool, ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
 fn gi_trace_impl(hw: bool, gid: vec3u) {
     normal_pixel_touch(gid.xy);
     if (any(gid.xy >= gi_params.half_size.xy)) { return; }
-    let px = min(gid.xy * 2u + gi_quad_offset(gi_params.info.x), rt_size.xy - vec2u(1u));
+    let px = min(gid.xy * gi_params.half_size.z + gi_quad_offset(gi_params.info.x), rt_size.xy - vec2u(1u));
     let s = gi_surface(px);
     var out_a = vec2u(0u);
     var out_b = vec2u(0u);
     if (s.ok) {
-        let r = vec2f(pcg3(vec3u(px, gi_params.info.x)).xy) * (1.0 / 4294967296.0);
-        // Cosine-weighted hemisphere around the shading normal.
-        let radius = sqrt(r.x);
-        let phi = 6.2831853 * r.y;
-        let up = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(s.ns.y) > 0.9);
-        let tx = normalize(cross(up, s.ns));
-        let ty = cross(s.ns, tx);
-        var dir = normalize(tx * (radius * cos(phi)) + ty * (radius * sin(phi)) + s.ns * sqrt(max(1.0 - r.x, 0.0)));
-        // A smooth normal can point the ray into the voxel face: fold it back above the face.
-        let below = dot(dir, s.n);
-        if (below < 0.05) { dir = normalize(dir + s.n * (0.05 - below)); }
-        var light = gi_radiance(hw, s.p + s.n * 0.3, dir, s.t);
-        // Keeps a single firefly from lingering in the history.
-        let peak = max(light.r, max(light.g, light.b));
-        if (peak > GI_CLAMP) { light *= GI_CLAMP / peak; }
-        out_a = gi_pack(light, 1.0);
+        var sum = vec3f(0.0);
+        for (var ray = 0u; ray < gi_params.half_size.w; ray++) {
+            let r = vec2f(pcg3(vec3u(px, gi_params.info.x ^ (ray * 0x9e3779b9u))).xy) * (1.0 / 4294967296.0);
+            // Cosine-weighted hemisphere around the shading normal.
+            let radius = sqrt(r.x);
+            let phi = 6.2831853 * r.y;
+            let up = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(s.ns.y) > 0.9);
+            let tx = normalize(cross(up, s.ns));
+            let ty = cross(s.ns, tx);
+            var dir = normalize(tx * (radius * cos(phi)) + ty * (radius * sin(phi)) + s.ns * sqrt(max(1.0 - r.x, 0.0)));
+            // A smooth normal can point the ray into the voxel face: fold it back above the face.
+            let below = dot(dir, s.n);
+            if (below < 0.05) { dir = normalize(dir + s.n * (0.05 - below)); }
+            var light = gi_radiance(hw, s.p + s.n * 0.3, dir, s.t);
+            // Keeps a single firefly from lingering in the history.
+            let peak = max(light.r, max(light.g, light.b));
+            if (peak > GI_CLAMP) { light *= GI_CLAMP / peak; }
+            sum += light;
+        }
+        out_a = gi_pack(sum / f32(gi_params.half_size.w), 1.0);
         out_b = vec2u(pack2x16snorm(oct_encode(s.ns)), bitcast<u32>(s.t));
     }
     let base = gi_raw_base(gid.xy);
@@ -167,11 +173,12 @@ fn gi_resolve(@builtin(global_invocation_id) gid: vec3u) {
     }
     let tolerance = max(0.4, s.t * pixel_angle() * 3.0);
 
-    // Raw samples of the 3x3 half-resolution cells around the pixel.
+    // Raw samples of the 3x3 trace tiles around the pixel.
     var sum = vec3f(0.0);
     var weight_sum = 0.0;
-    let centre = vec2i(gid.xy >> vec2u(1u));
+    let centre = vec2i(gid.xy / gi_params.half_size.z);
     let quad = gi_quad_offset(gi_params.info.x);
+    let distance_scale = 2.0 / f32(gi_params.half_size.z);
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             let h = centre + vec2i(dx, dy);
@@ -182,11 +189,11 @@ fn gi_resolve(@builtin(global_invocation_id) gid: vec3u) {
             let b = gi_data[base + 1u];
             let sn = oct_decode(unpack2x16snorm(b.x));
             let st = bitcast<f32>(b.y);
-            let src = min(vec2u(h) * 2u + quad, rt_size.xy - vec2u(1u));
+            let src = min(vec2u(h) * gi_params.half_size.z + quad, rt_size.xy - vec2u(1u));
             let sp = frame.cam_pos.xyz + pixel_ray(vec2f(src) + 0.5) * st;
             let off = vec2f(src) - vec2f(gid.xy);
             let plane = abs(dot(sp - s.p, s.ns)) / tolerance;
-            let w = exp(-dot(off, off) * 0.18) * exp(-plane * plane) * pow(max(dot(sn, s.ns), 0.0), 8.0);
+            let w = exp(-dot(off, off) * 0.18 * distance_scale * distance_scale) * exp(-plane * plane) * pow(max(dot(sn, s.ns), 0.0), 8.0);
             sum += gi_rgb(a) * w;
             weight_sum += w;
         }

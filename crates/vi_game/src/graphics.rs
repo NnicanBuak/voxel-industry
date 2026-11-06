@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use vi_render::{wgpu::PresentMode, GraphicsBackend, ShadowMode, MIN_RENDER_SCALE};
+use vi_render::{wgpu::PresentMode, GraphicsBackend, LightingQuality, ShadowMode, MIN_RENDER_SCALE};
 
 use crate::args::Args;
 use crate::quality::{Preset, Quality, QualityOptions};
@@ -74,6 +74,7 @@ pub struct GraphicsSettings {
     #[serde(skip)]
     pub progressive: u32,
     pub gi: bool,
+    pub indirect_quality: LightingQuality,
     /// Sun shadow quality, independent of render resolution.
     pub shadows: ShadowMode,
     /// Diagnostic ray-cost view (`--ray-cost`, F3); never saved.
@@ -103,6 +104,7 @@ pub struct GraphicsSettings {
     pub dust: bool,
     /// Specular reflections of the voxel world in glTF models, and the voxel material model.
     pub reflections: bool,
+    pub reflection_quality: LightingQuality,
     /// Shadows cast by buildings and glTF models.
     pub object_shadows: ObjectShadows,
     /// Side of the sun depth map of object shadows, texels (one of `OBJECT_SHADOW_RESOLUTIONS`).
@@ -143,6 +145,7 @@ impl Default for GraphicsSettings {
             scale_in_use: 1.0,
             progressive: 2,
             gi: false,
+            indirect_quality: LightingQuality::default(),
             shadows: ShadowMode::Hard,
             ray_cost: false,
             debug_view: 0,
@@ -154,6 +157,7 @@ impl Default for GraphicsSettings {
             object_draw_radius_m: 64,
             dust: true,
             reflections: true,
+            reflection_quality: LightingQuality::default(),
             object_shadows: ObjectShadows::Hard,
             object_shadow_resolution: 4096,
             fog_density: 0.020,
@@ -345,6 +349,8 @@ impl GraphicsSettings {
         renderer.voxel_object_shadows = self.object_shadows.voxel_hulls();
         renderer.object_shadow_map_size = self.object_shadow_resolution;
         renderer.reflections = self.reflections;
+        renderer.reflection_quality = self.reflection_quality;
+        renderer.indirect_quality = self.indirect_quality;
         renderer.impostor_lod = self.impostor_lod.validated();
         renderer.fog_density = self.fog_density;
         renderer.fog_color = self.fog_color;
@@ -630,9 +636,9 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         .on_hover_text("GPU memory for exact voxels. Over the budget, distant regions keep only their coarse LOD; the world data is not lost. Auto takes a share of the GPU's buffer limit.");
         ui.end_row();
 
-        ui.label("Global illumination");
-        ui.checkbox(&mut settings.gi, "One diffuse bounce")
-            .on_hover_text("Indirect diffuse light accumulated over time. Quality levels arrive together with the renderer stage that scales it; today it is on or off.");
+        ui.label("Indirect light quality");
+        lighting_quality_row(ui, "indirect light", &mut settings.gi, &mut settings.indirect_quality)
+            .on_hover_text("Higher levels trace more indirect light samples.");
         ui.end_row();
 
         ui.label("Shadows");
@@ -649,9 +655,9 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
             .on_hover_text("Sun shadows of the world and of models. Higher levels sharpen the shadow map of buildings and models; Off turns every shadow off.");
         ui.end_row();
 
-        ui.label("Reflections");
-        ui.checkbox(&mut settings.reflections, "Enable")
-            .on_hover_text("Shiny glTF models mirror the terrain and buildings around them. Quality levels arrive with the reflection rays; today it is on or off.");
+        ui.label("Reflection quality");
+        lighting_quality_row(ui, "reflections", &mut settings.reflections, &mut settings.reflection_quality)
+            .on_hover_text("Higher levels trace more surfaces and reach farther.");
         ui.end_row();
 
         ui.label("Model quality");
@@ -1095,9 +1101,42 @@ pub fn shadow_name(mode: ShadowMode) -> &'static str {
     }
 }
 
+
+fn lighting_quality_row(
+    ui: &mut egui::Ui, id: &str, enabled: &mut bool, quality: &mut LightingQuality,
+) -> egui::Response {
+    let label = |choice| match choice {
+        None => "Off",
+        Some(LightingQuality::Low) => "Low",
+        Some(LightingQuality::Medium) => "Medium",
+        Some(LightingQuality::High) => "High",
+    };
+    let current = enabled.then_some(*quality);
+    egui::ComboBox::from_id_salt(id).selected_text(label(current)).show_ui(ui, |ui| {
+        for choice in [None, Some(LightingQuality::Low), Some(LightingQuality::Medium), Some(LightingQuality::High)] {
+            if ui.selectable_label(current == choice, label(choice)).clicked() {
+                *enabled = choice.is_some();
+                if let Some(choice) = choice { *quality = choice; }
+            }
+        }
+    }).response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lighting_quality_preserves_legacy_switches_and_round_trips() {
+        let mut settings: GraphicsSettings = ron::from_str("(gi:true,reflections:false)").unwrap();
+        assert!(settings.gi && !settings.reflections);
+        assert_eq!(settings.indirect_quality, LightingQuality::Medium);
+        assert_eq!(settings.reflection_quality, LightingQuality::Medium);
+        settings.indirect_quality = LightingQuality::Low;
+        settings.reflection_quality = LightingQuality::High;
+        let restored: GraphicsSettings = ron::from_str(&ron::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored, settings);
+    }
 
     #[test]
     fn sound_volume_defaults_and_round_trips() {
