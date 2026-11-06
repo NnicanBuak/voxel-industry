@@ -1220,6 +1220,10 @@ impl App {
             let lap = timing.then(Instant::now);
             // Before `sync`: backend, budget and LOD cell size decide what the sync keeps resident.
             self.game.graphics.apply_to_renderer(renderer);
+            renderer.render_mode = self.game.graphics.resolve_tracer(gfx.gpu.ray_tracing);
+            renderer.rt_split = self.game.graphics.rt_split;
+            renderer.exact_voxels = self.game.graphics.exact_voxels;
+            renderer.set_focus(camera.position);
             renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
             if let Some(lap) = lap {
                 frame_cpu.gpu_upload_prep_ms = elapsed_ms(lap);
@@ -1256,9 +1260,6 @@ impl App {
             self.game.graphics.scale_in_use = self.game.graphics.effective_scale(size.1);
             renderer.render_scale = self.game.graphics.scale_in_use;
             renderer.ray_cost = self.debug_view == DebugView::RayTraversal;
-            renderer.exact_voxels = self.game.graphics.exact_voxels;
-            renderer.render_mode = self.game.graphics.resolve_tracer(gfx.gpu.ray_tracing);
-            renderer.rt_split = self.game.graphics.rt_split;
             #[cfg(any(debug_assertions, test))]
             self.game.configure_scenario_renderer(renderer);
             let lap = timing.then(Instant::now);

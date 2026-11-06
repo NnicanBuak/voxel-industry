@@ -6,7 +6,7 @@
 //! TLAS holds one instance per block; its custom data is the first primitive of the range, so a
 //! shader finds the chunk of a hit at `custom_data + primitive_index`.
 //!
-//! Edits are queued and applied in [`RtScene::build`] with a per-call region budget, so a burst of
+//! Edits are queued and applied in [`RtScene::build`] with a per-call build budget, so a burst of
 //! digging cannot stall a frame. The AABBs, masks and BLAS of a region change together, which keeps
 //! a region consistent for the whole time it is visible.
 
@@ -227,17 +227,53 @@ impl RtScene {
         }
     }
 
-    /// Applies up to `max_regions` queued regions and rebuilds what changed.
+    /// The conservative bounds only depend on whether a region has resident geometry.
+    pub fn queue_candidates(&mut self, changes: Vec<(usize, bool)>) {
+        debug_assert!(self.region_candidates);
+        for (index, occupied) in changes {
+            if self.pending.get(&index).is_some_and(|prims| !prims.is_empty() == occupied) {
+                continue;
+            }
+            if !self.pending.contains_key(&index)
+                && self.regions.contains_key(&(index * self.split.pow(3))) == occupied
+            {
+                continue;
+            }
+            let prims = if occupied { candidate_bounds(self.split) } else { Vec::new() };
+            if self.pending.insert(index, prims).is_none() { self.queue.push_back(index); }
+        }
+    }
+
+    /// Reconcile an occupied snapshot after tracking was suspended or the mirror changed backend.
+    pub fn replace_candidates(&mut self, mut occupied: Vec<(usize, bool)>) {
+        let live: std::collections::HashSet<_> = occupied.iter().map(|&(index, _)| index).collect();
+        let blocks = self.split.pow(3);
+        let removed: std::collections::HashSet<_> = self.regions.keys().map(|key| key / blocks)
+            .chain(self.pending.keys().copied()).filter(|index| !live.contains(index)).collect();
+        occupied.extend(removed.into_iter().map(|index| (index, false)));
+        self.queue_candidates(occupied);
+    }
+
+    /// Rebuilds changed regions within the budget. Candidate scenes budget by split BLAS count.
     pub fn build(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, max_regions: usize) -> RtBuildStats {
         let started = Instant::now();
         let mut stats = RtBuildStats::default();
         let mut built = Vec::new();
         let blocks = self.split.pow(3);
         let mut taken = 0;
+        // A split region is applied atomically, so allow at least one when the budget is nonzero.
+        let max_regions = if self.region_candidates && max_regions > 0 {
+            (max_regions / blocks).max(1)
+        } else { max_regions };
         while taken < max_regions {
             let Some(index) = self.queue.pop_front() else { break };
             taken += 1;
             let prims = self.pending.remove(&index).expect("queued region has data");
+            if self.region_candidates
+                && self.regions.contains_key(&(index * blocks)) == !prims.is_empty()
+            {
+                continue;
+            }
             for (block, prims) in self.split_prims(prims).into_iter().enumerate() {
                 let key = index * blocks + block;
                 if prims.is_empty() {

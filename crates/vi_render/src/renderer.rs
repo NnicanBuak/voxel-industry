@@ -1125,6 +1125,8 @@ pub struct VoxelRenderer {
     pub render_mode: crate::rt::RenderMode,
     /// Regions the ray tracing mirror may rebuild per frame; `usize::MAX` removes the limit.
     pub rt_build_budget: usize,
+    synced_rt_mode: crate::rt::RenderMode,
+    parked_rt: crate::rt::RtSlot,
     /// Blocks per region axis in the acceleration structure: 1 (a BLAS per 32Р В Р’В Р Р†Р вЂљРІвЂћСћР В Р Р‹Р Р†Р вЂљРІР‚Сљ region), 2 or 4.
     /// Read when the ray tracing path starts.
     pub rt_split: u32,
@@ -1751,6 +1753,8 @@ impl VoxelRenderer {
             hashdag: false,
             render_mode: crate::rt::RenderMode::Standard,
             rt_build_budget: 64,
+            synced_rt_mode: crate::rt::RenderMode::Standard,
+            parked_rt: crate::rt::RtSlot::Idle,
             rt_split: 1,
             rt: crate::rt::RtSlot::Idle,
             rt_drawn: false,
@@ -2438,15 +2442,33 @@ impl VoxelRenderer {
         world.stream_visible(&visible, self.focus);
         // Before the voxel upload: the grid and the cubes must describe one tick.
         self.sync_flights(queue, world);
-        if self.hashdag != self.gpu_world.hashdag_enabled() {
-            // The old RT scene may contain regions removed while this backend was active.
-            self.rt = crate::rt::RtSlot::Idle;
+        let backend_changed = self.hashdag != self.gpu_world.hashdag_enabled()
+            || (self.svo && !self.hashdag) != self.gpu_world.svo_enabled();
+        let mode_changed = self.synced_rt_mode != self.render_mode;
+        if mode_changed {
+            let previous = std::mem::replace(&mut self.rt, crate::rt::RtSlot::Idle);
+            if self.synced_rt_mode == crate::rt::RenderMode::Rt {
+                self.parked_rt = previous;
+            }
+            if self.render_mode == crate::rt::RenderMode::Rt {
+                self.rt = std::mem::replace(&mut self.parked_rt, crate::rt::RtSlot::Idle);
+            }
+            self.synced_rt_mode = self.render_mode;
             self.rt_drawn = false;
+        }
+        if mode_changed || backend_changed {
+            self.gpu_world.disable_rt_candidates();
         }
         self.gpu_world.set_backend(device, queue, world, self.svo, self.hashdag);
         self.gpu_world.set_focus(self.focus);
         self.gpu_world.sync(device, queue, world);
-        self.sync_rt(device, queue, world);
+        match self.render_mode {
+            crate::rt::RenderMode::Rt => self.sync_rt(device, queue, world),
+            crate::rt::RenderMode::Dda if matches!(self.rt, crate::rt::RtSlot::Idle) => {
+                self.rt = crate::rt::RtSlot::start_dda(device, queue, self.gpu_world.dims());
+            }
+            _ => {}
+        }
         let inside = self.camera_cell_is_solid(world);
         if inside != self.camera_in_solid {
             let cell = self.focus.floor().as_ivec3();
@@ -2577,26 +2599,28 @@ impl VoxelRenderer {
         }
     }
 
-    /// Feeds the ray tracing mirror with the world changes of this sync and builds up to
-    /// `rt_build_budget` regions of it. Starts the runtime on first use.
+    /// Feeds the ray tracing mirror with the world changes of this sync and builds within
+    /// `rt_build_budget` candidate BLAS. Starts the runtime on first use.
     fn sync_rt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
-        if self.render_mode == crate::rt::RenderMode::Standard {
+        if self.render_mode != crate::rt::RenderMode::Rt {
             return;
         }
         if matches!(self.rt, crate::rt::RtSlot::Idle) {
             self.rt = crate::rt::RtSlot::start(device, queue, self.gpu_world.dims(), self.rt_split);
-            if self.rt.runtime().is_some() {
-                self.gpu_world.enable_rt_tracking(world, true);
-            }
         }
         let budget = self.rt_build_budget;
+        let rescan = self.rt.runtime().is_some() && !self.rt.failed() && !self.gpu_world.rt_candidates_enabled();
         if let Some(rt) = self.rt.runtime_mut() {
-            // Changes are queued even during the self-test (a later entry replaces an earlier one
-            // for the same region), so nothing is lost and nothing piles up.
-            rt.scene.queue_changes(self.gpu_world.take_rt_changes());
+            if rescan {
+                self.gpu_world.enable_rt_candidates(world);
+                rt.scene.replace_candidates(self.gpu_world.take_rt_candidates());
+            } else {
+                rt.scene.queue_candidates(self.gpu_world.take_rt_candidates());
+            }
             if rt.poll() {
                 rt.build = rt.scene.build(device, queue, budget);
             }
+            if self.rt.failed() { self.gpu_world.disable_rt_candidates(); }
         }
     }
 
@@ -2842,7 +2866,8 @@ impl VoxelRenderer {
         // Inside a solid voxel every ray would first have to leave it: skip the world and draw the
         // rest (sky, objects, particles) instead of spending GPU time on the inside.
         let trace_world = self.world_visible && !self.camera_in_solid;
-        let mut rt_active = self.render_mode != crate::rt::RenderMode::Standard
+        let mut rt_active = self.render_mode == self.synced_rt_mode
+            && self.render_mode != crate::rt::RenderMode::Standard
             && !self.wireframe
             && !ray_cost && !self.normals_debug && !self.hvic_debug
             && trace_world

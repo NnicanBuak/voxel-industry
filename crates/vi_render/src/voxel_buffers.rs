@@ -250,6 +250,8 @@ pub struct GpuWorld {
     first_upload: bool,
     /// Occupancy of every updated region for the ray tracing mirror, while tracking is enabled.
     rt_track: bool,
+    rt_candidates: Option<HashSet<usize>>,
+    rt_candidate_changes: Vec<(usize, bool)>,
     /// Include coarse proxies; required by rendering to cover every resident voxel LOD.
     rt_coarse: bool,
     lod_cache: HashMap<usize, Vec<LodCell>>,
@@ -462,7 +464,7 @@ impl GpuWorld {
             dims, chunk_words: vec![[UNIFORM_FLAG; BRICKS_PER_CHUNK]; 1024], chunk_slot: std::collections::HashMap::new(),
             pending: world.resident_chunks().map(|(i, _)| (i, u64::MAX)).collect(),
             table_writes: Vec::new(), brick_writes: Vec::new(), first_upload: true,
-            rt_track: false, rt_coarse: false, rt_changes: Vec::new(),
+            rt_track: false, rt_candidates: None, rt_candidate_changes: Vec::new(), rt_coarse: false, rt_changes: Vec::new(),
             residency: Residency::default(),
             hidden: HiddenCells::new(),
             explicit_shells: Vec::new(),
@@ -493,6 +495,8 @@ impl GpuWorld {
         if self.svo_enabled { self.svo.height() } else { self.dims.div_ceil(8) }
     }
 
+    pub fn svo_enabled(&self) -> bool { self.svo_enabled }
+
     #[cfg(test)]
     pub fn set_svo_enabled(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, enabled: bool) {
         self.set_backend(device, queue, world, enabled, false);
@@ -516,6 +520,54 @@ impl GpuWorld {
 
     /// Starts collecting per-region occupancy for [`crate::rt::RtScene`]. Regions already resident
     /// are queued at once; later updates arrive with the regular [`Self::sync`].
+    pub fn enable_rt_candidates(&mut self, world: &World) {
+        let occupied: HashSet<_> = world.resident_chunks()
+            .filter_map(|(index, _)| self.rt_entry_has_geometry(index, self.region_entry(index)).then_some(index))
+            .collect();
+        self.rt_candidate_changes.extend(occupied.iter().map(|&index| (index, true)));
+        self.rt_candidates = Some(occupied);
+    }
+
+    pub fn rt_candidates_enabled(&self) -> bool {
+        self.rt_candidates.is_some()
+    }
+
+    pub fn disable_rt_candidates(&mut self) {
+        self.rt_candidates = None;
+        self.rt_candidate_changes.clear();
+    }
+
+    pub fn take_rt_candidates(&mut self) -> Vec<(usize, bool)> {
+        std::mem::take(&mut self.rt_candidate_changes)
+    }
+
+    fn entry_has_geometry(entry: u32) -> bool {
+        entry != PROCEDURAL_FLAG && (entry & UNIFORM_FLAG == 0 || entry & 0xFF != AIR as u32)
+    }
+
+    fn rt_entry_has_geometry(&self, index: usize, entry: u32) -> bool {
+        if entry & svo::PTR_FLAG != 0 {
+            // LOD aggregates omit invisible hulls. The packed chunk table still includes
+            // them when models are disabled, and coarse regions can use either source.
+            self.lod_cache.get(&index).and_then(|levels| levels.last()).is_some_and(|root| root.count > 0)
+                || self.chunk_slot.get(&index).is_none_or(|&slot| {
+                    self.chunk_words[slot as usize].iter().copied().any(Self::entry_has_geometry)
+                })
+        } else {
+            Self::entry_has_geometry(entry)
+        }
+    }
+
+    fn record_rt_candidate(&mut self, index: usize, occupied: bool) {
+        let Some(state) = &mut self.rt_candidates else { return };
+        let changed = if occupied {
+            state.insert(index)
+        } else {
+            state.remove(&index)
+        };
+        if changed { self.rt_candidate_changes.push((index, occupied)); }
+    }
+
     pub fn enable_rt_tracking(&mut self, world: &World, coarse: bool) {
         if std::mem::replace(&mut self.rt_track, true) { return; }
         self.rt_coarse = coarse;
@@ -526,6 +578,7 @@ impl GpuWorld {
     }
 
     /// Occupancy changes since the last call, oldest first; a later entry for a region replaces an earlier one.
+    #[cfg(test)]
     pub fn take_rt_changes(&mut self) -> Vec<(usize, Vec<crate::rt::Prim>)> {
         std::mem::take(&mut self.rt_changes)
     }
@@ -1057,7 +1110,9 @@ impl GpuWorld {
             }
             chunk => chunk,
         };
-        if self.rt_track && mask != 0 { self.rt_changes.push((index, crate::rt::region_prims_with(chunk, &hidden, self.rt_coarse))); }
+        if self.rt_track && mask != 0 {
+            self.rt_changes.push((index, crate::rt::region_prims_with(chunk, &hidden, self.rt_coarse)));
+        }
         let coords = self.region_coords(index);
         let previous = self.region_entry(index);
         // A root is spatial; only immutable material nodes are shared. Hidden flight
@@ -1235,9 +1290,11 @@ impl GpuWorld {
             }
         }
 
+        if mask != 0 && self.rt_candidates.is_some() {
+            self.record_rt_candidate(index, self.rt_entry_has_geometry(index, entry));
+        }
         if previous != entry {
-            let holds = |e: u32| e != PROCEDURAL_FLAG && (e & UNIFORM_FLAG == 0 || e & 0xFF != AIR as u32);
-            let (was, is) = (holds(previous), holds(entry));
+            let (was, is) = (Self::entry_has_geometry(previous), Self::entry_has_geometry(entry));
             if was || is {
                 let shell = self.shell_of(index, world.center());
                 if self.explicit_shells.len() <= shell { self.explicit_shells.resize(shell + 1, 0); }
