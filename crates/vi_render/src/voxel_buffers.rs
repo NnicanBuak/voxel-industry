@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use glam::{IVec3, Vec3};
@@ -104,6 +104,7 @@ pub struct UploadStats {
     pub update_ms: f32,
     pub residency_ms: f32,
     pub lod_pages_ms: f32,
+    pub lod_page_candidates: u32,
     pub flush_ms: f32,
     pub device_wait_ms: f32,
     pub rt_occupancy_ms: f32,
@@ -262,6 +263,7 @@ pub struct GpuWorld {
     rt_track: bool,
     rt_candidates: Option<HashSet<usize>>,
     rt_candidate_changes: Vec<(usize, bool)>,
+    rt_candidate_dirty: HashSet<usize>,
     /// Include coarse proxies; required by rendering to cover every resident voxel LOD.
     rt_coarse: bool,
     lod_cache: HashMap<usize, Vec<LodCell>>,
@@ -290,6 +292,10 @@ pub struct GpuWorld {
     lod_page_alloc: SlotAlloc,
     lod_page_writes: Vec<Range<usize>>,
     region_page: HashMap<usize, u32>,
+    lod_slot_bins: BTreeMap<(i32, i32, i32), HashSet<usize>>,
+    lod_slots_added: Vec<usize>,
+    lod_grants: BTreeSet<(u32, usize)>,
+    lod_view: Option<(Vec3, f32)>,
     /// Bumped whenever a buffer is reallocated so bind groups get rebuilt.
     pub generation: u64,
     pub stats: UploadStats,
@@ -474,7 +480,7 @@ impl GpuWorld {
             dims, chunk_words: vec![[UNIFORM_FLAG; BRICKS_PER_CHUNK]; 1024], chunk_slot: std::collections::HashMap::new(),
             pending: world.resident_chunks().map(|(i, _)| (i, u64::MAX)).collect(),
             table_writes: Vec::new(), brick_writes: Vec::new(), first_upload: true,
-            rt_track: false, rt_candidates: None, rt_candidate_changes: Vec::new(), rt_coarse: false, rt_changes: Vec::new(),
+            rt_track: false, rt_candidates: None, rt_candidate_changes: Vec::new(), rt_candidate_dirty: HashSet::new(), rt_coarse: false, rt_changes: Vec::new(),
             residency: Residency::default(),
             hidden: HiddenCells::new(),
             explicit_shells: Vec::new(),
@@ -490,6 +496,10 @@ impl GpuWorld {
             lod_page_alloc: SlotAlloc { next: 0, capacity: 64, free: Vec::new() },
             lod_page_writes: Vec::new(),
             region_page: HashMap::new(),
+            lod_slot_bins: BTreeMap::new(),
+            lod_slots_added: Vec::new(),
+            lod_grants: BTreeSet::new(),
+            lod_view: None,
             svo, grid, tables, generation: 0, stats: UploadStats::default(), changed_regions: Vec::new(), edited_chunks: Vec::new(),
         };
         result.refresh_stats();
@@ -531,11 +541,34 @@ impl GpuWorld {
     /// Starts collecting per-region occupancy for [`crate::rt::RtScene`]. Regions already resident
     /// are queued at once; later updates arrive with the regular [`Self::sync`].
     pub fn enable_rt_candidates(&mut self, world: &World) {
-        let occupied: HashSet<_> = world.resident_chunks()
-            .filter_map(|(index, _)| self.rt_entry_has_geometry(index, self.region_entry(index)).then_some(index))
-            .collect();
+        let started = std::time::Instant::now();
+        let indices = world.resident_chunks().map(|(index, _)| index).collect();
+        let occupied: HashSet<_> = self.rt_occupancy(indices).into_iter()
+            .filter_map(|(index, occupied)| occupied.then_some(index)).collect();
         self.rt_candidate_changes.extend(occupied.iter().map(|&index| (index, true)));
         self.rt_candidates = Some(occupied);
+        self.stats.rt_occupancy_ms += started.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    fn rt_occupancy(&self, mut indices: Vec<usize>) -> Vec<(usize, bool)> {
+        use rayon::prelude::*;
+        indices.sort_unstable();
+        let measure = |index| (index, self.rt_entry_has_geometry(index, self.region_entry(index)));
+        if indices.len() >= 64 {
+            indices.into_par_iter().with_min_len(16).map(measure).collect()
+        } else {
+            indices.into_iter().map(measure).collect()
+        }
+    }
+
+    fn update_rt_candidates(&mut self) {
+        if self.rt_candidate_dirty.is_empty() { return; }
+        let started = std::time::Instant::now();
+        let indices = self.rt_candidate_dirty.drain().collect();
+        for (index, occupied) in self.rt_occupancy(indices) {
+            self.record_rt_candidate(index, occupied);
+        }
+        self.stats.rt_occupancy_ms += started.elapsed().as_secs_f32() * 1000.0;
     }
 
     pub fn rt_candidates_enabled(&self) -> bool {
@@ -545,6 +578,7 @@ impl GpuWorld {
     pub fn disable_rt_candidates(&mut self) {
         self.rt_candidates = None;
         self.rt_candidate_changes.clear();
+        self.rt_candidate_dirty.clear();
     }
 
     pub fn take_rt_candidates(&mut self) -> Vec<(usize, bool)> {
@@ -695,25 +729,70 @@ impl GpuWorld {
     /// from at least the camera distance of its nearest point (`t + t_base` is never less).
     fn min_footprint(&self, index: usize) -> f32 {
         // A region's corner lies at most 16 * sqrt(3) < 27.8 voxels from its middle.
-        (self.focus_distance(index) - 27.8).max(0.0) * self.residency.pixel_angle
+        self.lod_footprint(index, (self.residency.focus, self.residency.pixel_angle))
     }
 
-    /// Grants and releases level-1 pages. Without a page the shader uses level 2 for that
-    /// region; both are aggregates of the same exact data, so this changes detail, not content.
-    fn update_lod_pages(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let mut grants: Vec<(f32, usize)> = Vec::new();
-        let mut releases = Vec::new();
-        for &index in self.chunk_slot.keys() {
-            if !self.lod_cache.contains_key(&index) { continue; }
-            let footprint = self.min_footprint(index);
-            let has = self.region_page.contains_key(&index);
-            if !has && footprint < LOD_PAGE_GRANT_FOOTPRINT { grants.push((footprint, index)); }
-            if has && footprint > LOD_PAGE_RELEASE_FOOTPRINT { releases.push(index); }
+    fn lod_footprint(&self, index: usize, (focus, angle): (Vec3, f32)) -> f32 {
+        let centre = self.region_coords(index).as_vec3() * 32.0 + Vec3::splat(16.0);
+        (centre.distance(focus) - 27.8).max(0.0) * angle
+    }
+
+    fn lod_bin(&self, index: usize) -> (i32, i32, i32) {
+        let coord = self.region_coords(index) / 8;
+        (coord.z, coord.y, coord.x)
+    }
+
+    fn lod_grant(&self, index: usize) -> Option<(u32, usize)> {
+        if self.region_page.contains_key(&index) || !self.lod_cache.contains_key(&index) {
+            return None;
         }
-        for index in releases { self.release_page(index); }
-        grants.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        for (_, index) in grants.into_iter().take(LOD_PAGE_GRANTS_PER_SYNC) {
+        let footprint = self.min_footprint(index);
+        // Nonnegative float bits preserve numeric order, then the region index breaks ties.
+        (footprint < LOD_PAGE_GRANT_FOOTPRINT).then(|| (footprint.to_bits(), index))
+    }
+
+    /// Reevaluate the nearby spatial bins and the already allocated pages when the view moves.
+    /// With a fixed view, only new slots and the bounded queue of grants need attention.
+    fn update_lod_pages(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.stats.lod_page_candidates = 0;
+        let view = (self.residency.focus, self.residency.pixel_angle);
+        if self.lod_view != Some(view) {
+            self.lod_view = Some(view);
+            let releases: Vec<_> = self.region_page.keys().copied()
+                .filter(|&index| self.min_footprint(index) > LOD_PAGE_RELEASE_FOOTPRINT)
+                .collect();
+            for index in releases { self.release_page(index); }
+
+            // Bins cover 8 regions (256 voxels) per axis. Use the same conservative
+            // centre distance as min_footprint, then test each candidate exactly.
+            let radius = LOD_PAGE_GRANT_FOOTPRINT / view.1 + 27.8;
+            let max_bin = (self.dims as i32 - 1) / 8;
+            let bin = |position: Vec3| (position / 256.0).floor().as_ivec3().clamp(IVec3::ZERO, IVec3::splat(max_bin));
+            let (lo, hi) = if radius.is_finite() {
+                (bin(view.0 - Vec3::splat(radius)), bin(view.0 + Vec3::splat(radius)))
+            } else {
+                (IVec3::ZERO, IVec3::splat(max_bin))
+            };
+            let mut candidates = 0;
+            self.lod_grants = self.lod_slot_bins.range((lo.z, 0, 0)..=(hi.z, max_bin, max_bin))
+                .filter(|&(&(_, y, x), _)| (lo.y..=hi.y).contains(&y) && (lo.x..=hi.x).contains(&x))
+                .flat_map(|(_, indices)| indices.iter().copied())
+                .inspect(|_| candidates += 1)
+                .filter_map(|index| self.lod_grant(index))
+                .collect();
+            self.stats.lod_page_candidates = candidates;
+            self.lod_slots_added.clear();
+        } else {
+            for index in std::mem::take(&mut self.lod_slots_added) {
+                self.stats.lod_page_candidates += 1;
+                if let Some(grant) = self.lod_grant(index) { self.lod_grants.insert(grant); }
+            }
+        }
+
+        for _ in 0..LOD_PAGE_GRANTS_PER_SYNC {
+            let Some(&(priority, index)) = self.lod_grants.first() else { break };
             if !self.grant_page(device, queue, index) { break; }
+            self.lod_grants.remove(&(priority, index));
         }
     }
 
@@ -721,7 +800,7 @@ impl GpuWorld {
         if self.lod_page_alloc.next == self.lod_page_alloc.capacity && self.lod_page_alloc.free.is_empty() {
             self.grow_lod_pages(device, queue);
         }
-        // At the buffer limit the region keeps level 2: coarser, never empty.
+        // At the buffer limit the shader can still traverse the exact children.
         let Some(page) = self.lod_page_alloc.alloc() else { return false };
         let slot = self.chunk_slot[&index];
         let cache = &self.lod_cache[&index];
@@ -960,6 +1039,7 @@ impl GpuWorld {
         let lod = Instant::now();
         self.update_lod_pages(device, queue);
         self.stats.lod_pages_ms = ms(lod);
+        self.update_rt_candidates();
         self.flush_uploads(queue);
         self.first_upload = false;
         self.refresh_stats();
@@ -1129,6 +1209,9 @@ impl GpuWorld {
         if self.table_alloc.next == self.table_alloc.capacity && self.table_alloc.free.is_empty() { self.grow_tables(device, queue); }
         let slot = self.table_alloc.alloc()?;
         self.chunk_slot.insert(index, slot);
+        let bin = self.lod_bin(index);
+        self.lod_slot_bins.entry(bin).or_default().insert(index);
+        self.lod_slots_added.push(index);
         // A reused slot may still name the page of its previous region.
         self.set_lod_header(slot, NO_LOD_PAGE);
         Some(slot)
@@ -1338,9 +1421,7 @@ impl GpuWorld {
         }
 
         if mask != 0 && self.rt_candidates.is_some() {
-            let started = std::time::Instant::now();
-            self.record_rt_candidate(index, self.rt_entry_has_geometry(index, entry));
-            self.stats.rt_occupancy_ms += started.elapsed().as_secs_f32() * 1000.0;
+            self.rt_candidate_dirty.insert(index);
         }
         if previous != entry {
             let (was, is) = (Self::entry_has_geometry(previous), Self::entry_has_geometry(entry));
@@ -1376,6 +1457,14 @@ impl GpuWorld {
         self.release_page(index);
         self.lod_cache.remove(&index);
         let Some(slot) = self.chunk_slot.remove(&index) else { return };
+        let bin = self.lod_bin(index);
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = self.lod_slot_bins.entry(bin) {
+            entry.get_mut().remove(&index);
+            if entry.get().is_empty() { entry.remove(); }
+        }
+        if let Some(view) = self.lod_view {
+            self.lod_grants.remove(&(self.lod_footprint(index, view).to_bits(), index));
+        }
         if self.dag.is_none() {
             for &e in &self.chunk_words[slot as usize] {
                 if e & UNIFORM_FLAG == 0 { self.brick_alloc.release(e); }

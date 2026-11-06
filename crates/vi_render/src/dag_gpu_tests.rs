@@ -8,6 +8,7 @@ struct Probe {
     count: usize,
     hardware: bool,
     lod_pixels: f32,
+    camera_position: Option<Vec3>,
 }
 impl Probe {
     fn new(gpu: &crate::Gpu, renderer: &VoxelRenderer, queries: &[[f32; 8]]) -> Self {
@@ -103,6 +104,7 @@ impl Probe {
             count: queries.len(),
             hardware,
             lod_pixels: 0.25,
+            camera_position: None,
         }
     }
 
@@ -121,8 +123,7 @@ impl Probe {
     ) -> wgpu::Buffer {
         let mut frame = FrameUniforms::zeroed();
         frame.world = world.center().extend(world.radius()).to_array();
-        frame.cam_pos = world
-            .center()
+        frame.cam_pos = self.camera_position.unwrap_or_else(|| world.center())
             .extend(if exact { 0.0001 } else { 0.04 })
             .to_array();
         frame.dims = [
@@ -705,7 +706,7 @@ fn hardware_resident_contract_matches_all_geometry_backends() {
 
 #[test]
 #[ignore = "requires native GPU; level-1 aggregate pages follow the reachable footprint"]
-fn level_one_pages_follow_footprint_and_fall_back_to_level_two() {
+fn level_one_pages_follow_footprint_and_fall_back_to_exact_children() {
     let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
     let mut world = vi_world::test_util::small_world(64);
     let clear: Vec<_> = world.resident_chunks()
@@ -718,7 +719,7 @@ fn level_one_pages_follow_footprint_and_fall_back_to_level_two() {
     // A closed floor (every downward ray hits) with a relief that 2-voxel cells resolve.
     for z in 0..32 { for x in 0..32 { for y in 0..(4 + (x * 3 + z * 5) % 7) { region.set(x, y, z, rock); } } }
     world.apply_simulation_updates(vec![(id as u32, u64::MAX, region, true)]);
-    // Footprint (t + t_base) * 0.04 stays in [2, 4): level 1 where a page exists.
+    // The probe's camera and pixel angle place the floor inside the level-1 footprint.
     let mut queries = Vec::new();
     for z in 0..32 { for x in 0..32 {
         let o = base.as_vec3() + Vec3::new(x as f32 + 0.37, 20.5, z as f32 + 0.61);
@@ -728,7 +729,9 @@ fn level_one_pages_follow_footprint_and_fall_back_to_level_two() {
         &world, gpu.pipeline_cache.clone());
     let near = base.as_vec3() + Vec3::new(16.0, 40.0, 16.0);
     renderer.set_focus(near);
-    let probe = Probe::new(&gpu, &renderer, &queries);
+    let mut probe = Probe::new(&gpu, &renderer, &queries);
+    probe.camera_position = Some(near);
+    probe.lod_pixels = 2.0;
     for (svo, hashdag) in [(false, false), (true, false), (false, true)] {
         renderer.svo = svo;
         renderer.hashdag = hashdag;
@@ -736,6 +739,8 @@ fn level_one_pages_follow_footprint_and_fall_back_to_level_two() {
         renderer.set_focus(near);
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
         assert!(renderer.gpu_world.has_lod_page(id), "a nearby region holds level 1");
+        renderer.gpu_world.sync(&gpu.device, &gpu.queue, &mut world);
+        assert_eq!(renderer.upload_stats().lod_page_candidates, 0, "a fixed view does not revisit existing slots");
         let paged = read(&gpu, &probe.submit(&gpu, &renderer, &world, false));
         // Far focus: the minimum footprint exceeds the release limit, so the page is freed.
         renderer.set_focus(near + Vec3::Y * 2000.0);
@@ -746,10 +751,8 @@ fn level_one_pages_follow_footprint_and_fall_back_to_level_two() {
         let mut fine = 0;
         for (i, (a, b)) in paged.iter().zip(&coarse).enumerate() {
             assert!(f32::from_bits(a[7]) > 0.0 && f32::from_bits(b[7]) > 0.0, "ray {i}: no hole with or without the page");
-            assert_eq!(f32::from_bits(b[5]) as i32, 32, "ray {i}: resident LOD hit");
-            let cell = IVec3::new(b[0] as i32, b[1] as i32, b[2] as i32);
-            assert_eq!(cell & IVec3::splat(3), IVec3::splat(2), "ray {i}: 4-voxel cell centre without a page");
-            fine += (IVec3::new(a[0] as i32, a[1] as i32, a[2] as i32) & IVec3::splat(1) == IVec3::ONE) as u32;
+            assert_eq!(f32::from_bits(b[5]) as i32, 1, "ray {i}: exact child without the page");
+            fine += (f32::from_bits(a[5]) as i32 == 33) as u32;
         }
         assert!(fine > 0, "with its page the region shows 2-voxel cells");
         println!("svo={svo} hashdag={hashdag}: {fine} of {} rays used level 1 with the page", queries.len());

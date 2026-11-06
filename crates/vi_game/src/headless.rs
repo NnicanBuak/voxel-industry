@@ -537,6 +537,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let mut stages = [0.0f64; 4];
     let mut upload_phases = [0.0f64; 15];
     let mut upload_cpu_samples = Vec::new();
+    let mut lod_page_candidates = 0u64;
     let mut physics_ms = 0.0f64;
     let mut model_prepare_ms = 0.0f64;
     let mut sim_tick_samples = Vec::new();
@@ -626,6 +627,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
                 *sum += f64::from(ms);
             }
             upload_cpu_samples.extend(p.render_thread_cpu_ms);
+            lod_page_candidates += u64::from(u.lod_page_candidates);
             stages[2] += scene_ready.duration_since(uploaded).as_secs_f64() * 1000.0;
             stages[3] += scene_ready.elapsed().as_secs_f64() * 1000.0;
             apply_ms += std::mem::take(&mut game.world_apply_ms) as f64;
@@ -666,6 +668,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         report
             .num("rt_build_frame_cpu_mean_ms", rt_builds.iter().map(|b| b.cpu_ms as f64).sum::<f64>() / n)
             .num("rt_build_frame_cpu_p99_ms", cpu.p99)
+            .num("rt_geometry_pack_mean_ms", rt_builds.iter().map(|b| f64::from(b.pack_ms)).sum::<f64>() / n)
             .num("rt_build_regions_per_frame_mean", rt_builds.iter().map(|b| b.regions as f64).sum::<f64>() / n)
             .num("rt_blas_created_total", rt_builds.iter().map(|b| b.blas_created as f64).sum::<f64>())
             .num("rt_removed_regions_total", rt_builds.iter().map(|b| b.removed as f64).sum::<f64>())
@@ -678,6 +681,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     ].into_iter().zip(upload_phases) {
         report.num(&format!("upload_prep_{phase}_mean_ms"), sum / frames as f64);
     }
+    report.num("lod_page_candidates_per_frame_mean", lod_page_candidates as f64 / frames as f64);
     if !upload_cpu_samples.is_empty() {
         let mean = upload_cpu_samples.iter().copied().map(f64::from).sum::<f64>() / upload_cpu_samples.len() as f64;
         report.num("upload_prep_render_thread_cpu_mean_ms", mean);

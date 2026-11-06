@@ -1251,15 +1251,17 @@ fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: 
                     ("Feedback / device poll", p.feedback_ms), ("World streaming", p.world_stream_ms),
                     ("GPU mirror total", p.mirror_ms), ("Dirty merge and prioritization", u.dirty_prep_ms),
                     ("GPU residency", u.residency_ms), ("LOD pyramids", u.pyramid_ms),
-                    ("Region updates", u.update_ms), ("RT occupancy (inside updates)", u.rt_occupancy_ms),
+                    ("Region updates", u.update_ms), ("RT occupancy", u.rt_occupancy_ms),
                     ("LOD pages", u.lod_pages_ms), ("Upload batches", u.flush_ms),
                     ("Chunk LOD (inside batches)", u.chunk_lod_ms),
                     ("Explicit device wait", u.device_wait_ms), ("RT total", p.rt_ms),
                     ("RT queue", p.rt_queue_ms), ("BLAS / TLAS preparation", rt.cpu_ms),
+                    ("RT geometry packing (inside build)", rt.pack_ms),
                     ("Bindings and remaining work", p.bindings_ms),
                 ] {
                     timing_row(ui, name, Some(ms), 10.0, 202.0, 62.0);
                 }
+                ui.label(format!("LOD page candidates checked: {}", u.lod_page_candidates));
                 timing_row(ui, "Render thread CPU time", p.render_thread_cpu_ms, 10.0, 202.0, 62.0);
                 ui.label(format!("Dirty {} · merged {} · deferred {}", u.dirty_regions, u.merged_regions, u.deferred_regions));
                 ui.label(format!("Uploads {} · {:.1} KiB · promotions {} · demotions {}",
