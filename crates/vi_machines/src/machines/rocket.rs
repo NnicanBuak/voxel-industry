@@ -25,6 +25,7 @@ pub const ROCKET_HEIGHT_M: f32 = 16.1;
 pub const ROCKET_HALF_M: f32 = 3.8;
 /// Deck plate above the deck model's base, metres (2.8 m in the source).
 pub const DECK_HEIGHT_M: f32 = 2.8 * LAUNCH_MODEL_SCALE;
+pub(super) const DECK_COLLIDER_TOP_M: f32 = 2.799;
 /// Where the deck model's origin lies in the pad foundation's frame, metres: the marked
 /// circle (centred at (0.45, -0.9) in the source) lies under the rocket's axis and the deck
 /// plate in the foundation's top plane.
@@ -480,7 +481,7 @@ fn pad_deck_boxes() -> impl Iterator<Item = ModelBox> {
                 right = right.max(x);
             }
         }
-        bounds([left, 0.0, z0], [right, 2.799, z1])
+        bounds([left, 0.0, z0], [right, DECK_COLLIDER_TOP_M, z1])
     })
 }
 

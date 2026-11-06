@@ -606,15 +606,14 @@ mod tests {
         let materials = vi_world::test_util::load_materials();
         let config = WorldConfig::default();
         let mut game = Game::new(config.clone(), materials).unwrap();
+        let up = game.spawn.frame.up;
+        let floor = crate::scene::top_solid_radius(&game.world, up);
         game.install_launch_site();
         let (origin, _) = game.machines.rocket_placement().expect("the launch pad must fit in the crater");
-        let center = game.world.center();
-        let ground = |p: Vec3| game.world.generator().surface_radius(p - center);
-        let pad = (origin - center).length();
-        let floor = ground(game.spawn.feet);
-        let clearance_m = (pad - floor) * vi_core::units::WORLD_VOXEL_SIZE_M;
-        assert!((0.8..2.5).contains(&clearance_m), "deck {clearance_m} m above the floor");
-        assert!(game.world.export_edits().is_empty(), "installing the site changed terrain");
+        let radial = origin - game.world.center();
+        assert!(radial.normalize().abs_diff_eq(up, 0.00001));
+        let clearance_m = (radial.dot(up) - floor) * vi_core::units::WORLD_VOXEL_SIZE_M;
+        assert!((clearance_m - game.player.config.jump_height * 0.5).abs() < 0.002);
         assert_eq!(game.machines.count(), 2);
         assert_eq!(game.player.feet, game.rocket_stand().unwrap().0);
     }

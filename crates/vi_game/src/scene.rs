@@ -53,17 +53,11 @@ impl Spawn {
     }
 }
 
-/// Radius just above the highest solid voxel along `dir`, scanning down from the height field
+/// Radius of the first solid voxel face along `dir`, tracing down from above the height field
 /// (boulders can stick out above it).
 pub fn top_solid_radius(world: &World, dir: Vec3) -> f32 {
     let center = world.center();
-    let mut r = world.generator().surface_radius(dir) + 8.0;
-    while r > 0.0 {
-        let p = (center + dir * r).floor().as_ivec3();
-        if world.get(p) != vi_core::AIR {
-            return r.floor() + 1.0;
-        }
-        r -= 0.5;
-    }
-    0.0
+    let start = world.generator().surface_radius(dir) + 8.0;
+    vi_world::raycast(world, center + dir * start, -dir, start)
+        .map_or(0.0, |hit| start - hit.distance)
 }

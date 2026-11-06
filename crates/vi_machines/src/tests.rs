@@ -476,6 +476,29 @@ fn launch_site_preserves_the_procedural_ground() {
 }
 
 #[test]
+fn crater_launch_site_sets_deck_height_and_builds_a_metre_thick_foundation() {
+    let mut world = moon_world(640);
+    let mut machines = system(&world);
+    let floor = ground_point(&world, IVec3::ZERO);
+    machines.place_crater_launch_site(&mut world, floor, Quat::IDENTITY, 1.4).unwrap();
+
+    let deck_top = floor.y + vox(0.7);
+    assert!(machines.launch_site_colliders().any(|obb| {
+        obb.half_extents.x > vox(5.0)
+            && (obb.center.y + obb.half_extents.y - deck_top).abs() < 0.001
+    }));
+    let foundation = world.materials().require("launch_foundation").unwrap();
+    assert!(world.materials().is_machine(foundation));
+    let (origin, _) = machines.rocket_placement().unwrap();
+    let base = origin - Vec3::Y * vox(PLATFORM_HEIGHT_M) + PAD_MODEL_OFFSET_M * vox(1.0);
+    let bottom = (base - Vec3::Y * vox(1.0)).floor().as_ivec3();
+    for offset in [IVec3::ZERO, IVec3::new(105, 0, 105), IVec3::new(-105, 0, -105)] {
+        let cells = (0..12).map(|dy| world.get(bottom + offset + IVec3::Y * dy));
+        assert_eq!(cells.filter(|&material| material == foundation).count(), 10);
+    }
+}
+
+#[test]
 fn launch_deck_uses_model_collision_without_voxel_hulls() {
     let mut world = moon_world(640);
     let mut machines = system(&world);
