@@ -84,6 +84,9 @@ pub struct HudState {
     /// Refresh rate of the monitor showing the window, sampled while F3 is open.
     pub display_hz: Option<f32>,
     pub cache: vi_render::CacheStats,
+    pub upload_prep: vi_render::UploadPrepTimes,
+    pub upload_detail: UploadStats,
+    pub rt_build: vi_render::RtBuildStats,
     /// Averages published a few times per second while F3 is open.
     pub perf: crate::profiling::PerfSnapshot,
     /// Camera, rendering and moon details next to the performance window.
@@ -121,6 +124,9 @@ impl HudState {
             gpu_api: String::new(),
             gpu_driver: String::new(),
             display_hz: None,
+            upload_detail: Default::default(),
+            upload_prep: Default::default(),
+            rt_build: Default::default(),
             cache: Default::default(),
             perf: Default::default(),
             show_details: false,
@@ -1356,6 +1362,30 @@ fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: 
                 ui.label(RichText::new("Collecting…").size(PERF_TEXT));
             }
             ui.add_space(8.0);
+            egui::CollapsingHeader::new("GPU Upload Prep · last frame").show(ui, |ui| {
+                let p = hud.upload_prep;
+                let u = hud.upload_detail;
+                let rt = hud.rt_build;
+                for (name, ms) in [
+                    ("Feedback / device poll", p.feedback_ms), ("World streaming", p.world_stream_ms),
+                    ("GPU mirror total", p.mirror_ms), ("Dirty merge and prioritization", u.dirty_prep_ms),
+                    ("GPU residency", u.residency_ms), ("LOD pyramids", u.pyramid_ms),
+                    ("Region updates", u.update_ms), ("RT occupancy (inside updates)", u.rt_occupancy_ms),
+                    ("LOD pages", u.lod_pages_ms), ("Upload batches", u.flush_ms),
+                    ("Chunk LOD (inside batches)", u.chunk_lod_ms),
+                    ("Explicit device wait", u.device_wait_ms), ("RT total", p.rt_ms),
+                    ("RT queue", p.rt_queue_ms), ("BLAS / TLAS preparation", rt.cpu_ms),
+                    ("Bindings and remaining work", p.bindings_ms),
+                ] {
+                    timing_row(ui, name, Some(ms), 10.0, 202.0, 62.0);
+                }
+                timing_row(ui, "Render thread CPU time", p.render_thread_cpu_ms, 10.0, 202.0, 62.0);
+                ui.label(format!("Dirty {} · merged {} · deferred {}", u.dirty_regions, u.merged_regions, u.deferred_regions));
+                ui.label(format!("Uploads {} · {:.1} KiB · promotions {} · demotions {}",
+                    u.writes, u.upload_bytes as f64 / 1024.0, u.promotions, u.demotions));
+                ui.label(format!("BLAS built {} · allocated {} · TLAS {} · queued {}",
+                    rt.regions, rt.blas_created, u8::from(rt.tlas_built), rt.queued_left));
+            });
             ui.label(RichText::new("System").heading().strong());
             egui::Grid::new("system_info").num_columns(2).spacing([18.0, 4.0]).min_col_width(130.0).show(ui, |ui| {
                 let pending = |text: &str| if text.is_empty() { "…".to_owned() } else { text.to_owned() };
