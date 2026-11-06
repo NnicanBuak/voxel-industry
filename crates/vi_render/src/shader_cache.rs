@@ -107,27 +107,69 @@ impl ShaderCache {
     }
 
     pub(crate) fn base_pipelines(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> BasePipelines {
+        self.base_pipelines_with_progress(device, format, |_| {})
+    }
+
+    fn base_pipelines_with_progress(
+        &self, device: &wgpu::Device, format: wgpu::TextureFormat, stage_done: impl Fn(u8),
+    ) -> BasePipelines {
         let mut base = self.base.lock().unwrap();
         base.entry(format).or_insert_with(|| {
-            let pipelines = VoxelRenderer::compile_base_pipelines(device, format, self.pipeline.as_ref());
+            let pipelines = VoxelRenderer::compile_base_pipelines(device, format, self.pipeline.as_ref(), stage_done);
             self.save();
             pipelines
         }).clone()
     }
 
-    pub fn warm_up(self: &Arc<Self>, device: &wgpu::Device, format: wgpu::TextureFormat, rt: bool, cached: bool) {
+    /// Reports completed startup stages as a percentage. The driver may serve a pipeline
+    /// from its disk cache, so this is progress through preparation, not elapsed compile time.
+    pub fn warm_up(
+        self: &Arc<Self>, device: &wgpu::Device, format: wgpu::TextureFormat, rt: bool, cached: bool,
+    ) -> Option<std::sync::mpsc::Receiver<u8>> {
+        let (progress, receiver) = std::sync::mpsc::channel();
         let cache = self.clone();
         let device = device.clone();
+        let cached = !rt && cached && crate::cached::CachedRenderer::supported(&device, (1, 1));
         if let Err(error) = crate::spawn_pipeline("menu-pipelines", move || {
-            let base = cache.base_pipelines(&device, format);
+            const BASE_STAGES: u8 = 5;
+            let total = u16::from(BASE_STAGES) + u16::from(rt || cached);
+            let report = |completed: u8| {
+                let _ = progress.send((u16::from(completed) * 100 / total) as u8);
+            };
+            let base = cache.base_pipelines_with_progress(&device, format, report);
+            report(BASE_STAGES);
             if rt {
-                cache.request_rt(&device, &base.layout);
-            } else if cached && crate::cached::CachedRenderer::supported(&device, (1, 1)) {
-                cache.request_cached(&device, &base.layout);
+                cache.rt_started.store(true, Ordering::Release);
+                cache.compile_rt_once(&device, &base.layout);
+            } else if cached {
+                cache.cached_started.store(true, Ordering::Release);
+                cache.compile_cached_once(&device, &base.layout);
             }
+            if rt || cached { report(BASE_STAGES + 1); }
+            log::info!("menu shader warm-up complete");
         }) {
             log::warn!("could not start menu pipeline compilation: {error}");
+            return None;
         }
+        Some(receiver)
+    }
+
+    fn compile_rt_once(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> &crate::rt::RtPipelines {
+        self.rt.get_or_init(|| {
+            let pipelines = VoxelRenderer::compile_rt_pipelines(device, layout, self.pipeline.as_ref());
+            self.save();
+            pipelines
+        })
+    }
+
+    fn compile_cached_once(
+        self: &Arc<Self>, device: &wgpu::Device, layout: &wgpu::BindGroupLayout,
+    ) -> &crate::cached::CachedPipelines {
+        self.cached.get_or_init(|| {
+            let persistent = Some(self.clone());
+            let _stage = Self::stage(&persistent, "cached geometry");
+            crate::cached::CachedRenderer::compile(device, layout, self.pipeline.as_ref())
+        })
     }
 
     pub(crate) fn request_rt(
@@ -141,14 +183,10 @@ impl ShaderCache {
             let worker_device = device.clone();
             let worker_layout = layout.clone();
             if let Err(error) = crate::spawn_pipeline("rt-pipelines", move || {
-                let pipelines = VoxelRenderer::compile_rt_pipelines(&worker_device, &worker_layout, cache.pipeline.as_ref());
-                let _ = cache.rt.set(pipelines);
-                cache.save();
+                cache.compile_rt_once(&worker_device, &worker_layout);
             }) {
                 log::warn!("could not start RT pipeline compilation: {error}");
-                return Some(self.rt.get_or_init(|| {
-                    VoxelRenderer::compile_rt_pipelines(device, layout, self.pipeline.as_ref())
-                }).clone());
+                return Some(self.compile_rt_once(device, layout).clone());
             }
         }
         None
@@ -191,15 +229,10 @@ impl ShaderCache {
             let worker_device = device.clone();
             let worker_layout = layout.clone();
             if let Err(error) = crate::spawn_pipeline("cached-geometry-pipelines", move || {
-                let persistent = Some(cache.clone());
-                let _stage = Self::stage(&persistent, "cached geometry");
-                let pipelines = crate::cached::CachedRenderer::compile(&worker_device, &worker_layout, cache.pipeline.as_ref());
-                let _ = cache.cached.set(pipelines);
+                cache.compile_cached_once(&worker_device, &worker_layout);
             }) {
                 log::warn!("could not start cached pipeline compilation: {error}");
-                return Some(self.cached.get_or_init(|| {
-                    crate::cached::CachedRenderer::compile(device, layout, self.pipeline.as_ref())
-                }).clone());
+                return Some(self.compile_cached_once(device, layout).clone());
             }
         }
         None
@@ -267,5 +300,31 @@ impl Drop for CompileStage<'_> {
             cache.save();
         }
         log::info!("render pipelines: {} compiled in {compiled:.2}s", self.name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "requires Vulkan ray query; verifies the menu warm-up worker"]
+    fn menu_warmup_finishes_after_selected_pipelines_are_ready() {
+        let gpu = pollster::block_on(crate::Gpu::with_ray_tracing(
+            crate::GraphicsBackend::Vulkan.instance(), None,
+        )).unwrap();
+        assert!(gpu.ray_tracing);
+        let cache = gpu.pipeline_cache.unwrap();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        for rt in [false, true] {
+            let updates = cache.warm_up(&gpu.device, format, rt, true).unwrap();
+            let mut previous = 0;
+            loop {
+                let percent = updates.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
+                assert!((previous..=100).contains(&percent));
+                previous = percent;
+                if percent == 100 { break; }
+            }
+            assert!(if rt { cache.rt.get().is_some() } else { cache.cached.get().is_some() });
+            assert!(cache.rt_self_test.get().is_none());
+        }
     }
 }

@@ -1245,6 +1245,7 @@ impl VoxelRenderer {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         cache_ref: Option<&wgpu::PipelineCache>,
+        stage_done: impl Fn(u8),
     ) -> BasePipelines {
         let stages =
             wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
@@ -1424,6 +1425,7 @@ impl VoxelRenderer {
             shader_modules_started.elapsed().as_secs_f32()
         );
 
+        stage_done(1);
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene layout"),
             bind_group_layouts: &[Some(&layout)],
@@ -1499,6 +1501,7 @@ impl VoxelRenderer {
             world_pipeline_started.elapsed().as_secs_f32()
         );
 
+        stage_done(2);
         let fill_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("progressive fill layout"),
             bind_group_layouts: &[Some(&layout), Some(&fill_layout)],
@@ -1564,7 +1567,9 @@ impl VoxelRenderer {
             "vs_fullscreen", "fs_history_seed", &Self::history_targets(None), None, cache_ref,
         );
 
+        stage_done(3);
         let clipmap_pipeline = Clipmaps::compile(device, &source_layout, cache_ref);
+        stage_done(4);
         let normal_pipelines = crate::voxel_normals::VoxelNormalCache::compile(device, &source_layout, cache_ref);
         BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline }
     }
@@ -1631,7 +1636,7 @@ impl VoxelRenderer {
 
         let BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline } = match &pipeline_cache {
             Some(cache) => cache.base_pipelines(device, format),
-            None => Self::compile_base_pipelines(device, format, None),
+            None => Self::compile_base_pipelines(device, format, None, |_| {}),
         };
         let lighting_layouts = LightLayouts::new(device, &layout);
         let object_shader = scene_object_shader.clone();
