@@ -27,7 +27,11 @@ struct Params {
     camera: [f32; 4],
     budget: [f32; 4],
 }
-struct Pipelines {
+#[derive(Clone)]
+pub(crate) struct CachedPipelines {
+    layout: wgpu::BindGroupLayout,
+    empty_layout: wgpu::BindGroupLayout,
+    source: String,
     compute: Vec<wgpu::ComputePipeline>,
     render: wgpu::RenderPipeline,
 }
@@ -57,8 +61,7 @@ pub(crate) struct CachedRenderer {
     empty: wgpu::BindGroup,
     scene_layout: wgpu::BindGroupLayout,
     source: String,
-    pipelines: Option<Pipelines>,
-    pending: Option<Receiver<Pipelines>>,
+    pipelines: CachedPipelines,
     gi: Option<Gi>,
     hvic: Option<crate::hvic::Hvic>,
     readbacks: Vec<Readback>,
@@ -82,12 +85,11 @@ impl CachedRenderer {
     pub fn size(&self) -> (u32, u32) {
         self.size
     }
-    pub fn new(
+    pub(crate) fn compile(
         device: &wgpu::Device,
-        size: (u32, u32),
         scene: &wgpu::BindGroupLayout,
-        cache: Option<std::sync::Arc<ShaderCache>>,
-    ) -> Self {
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> CachedPipelines {
         let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT,
@@ -117,6 +119,65 @@ impl CachedRenderer {
                 storage(4, true),
             ],
         });
+        let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unused cached group"),
+            entries: &[],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("cached voxel pipeline"),
+        bind_group_layouts: &[Some(scene), Some(&empty_layout), Some(&layout)],
+        immediate_size: 0,
+        });
+        let source = format!(
+        "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}\n{}",
+        vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
+        crate::shader_src::COMMON,
+        include_str!("shaders/world.wgsl"),
+        include_str!("shaders/cached.wgsl")
+        );
+        let m = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cached geometry"),
+            source: wgpu::ShaderSource::Wgsl(source.clone().into()),
+        });
+        let compute = [
+            "cache_clear",
+            "cache_depth",
+            "cache_owner",
+            "cache_coverage",
+            "cache_classify",
+        ]
+        .map(|entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module: &m,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: cache,
+            })
+        })
+        .to_vec();
+        let render = render_pipeline(
+            device,
+            &pipeline_layout,
+            &m,
+            "fs_cached",
+            false,
+            cache,
+        );
+        CachedPipelines { layout, empty_layout, source, compute, render }
+    }
+
+    pub fn new(
+        device: &wgpu::Device,
+        size: (u32, u32),
+        scene: &wgpu::BindGroupLayout,
+        pipeline_cache: Option<std::sync::Arc<ShaderCache>>,
+        pipelines: CachedPipelines,
+    ) -> Self {
+        let layout = pipelines.layout.clone();
+        let empty_layout = pipelines.empty_layout.clone();
+        let source = pipelines.source.clone();
         let buffer = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -170,64 +231,10 @@ impl CachedRenderer {
                 ],
             })
         });
-        let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("unused cached group"),
-            entries: &[],
-        });
         let empty = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("unused cached group"),
             layout: &empty_layout,
             entries: &[],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cached voxel pipeline"),
-            bind_group_layouts: &[Some(scene), Some(&empty_layout), Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline_cache = cache.clone();
-        let source = format!(
-            "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}\n{}",
-            vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
-            crate::shader_src::COMMON,
-            include_str!("shaders/world.wgsl"),
-            include_str!("shaders/cached.wgsl")
-        );
-        let (tx, rx) = mpsc::channel();
-        let d = device.clone();
-        let l = pipeline_layout.clone();
-        let s = source.clone();
-        let _ = crate::spawn_pipeline("cached-geometry-pipelines", move || {
-            let m = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("cached geometry"),
-                source: wgpu::ShaderSource::Wgsl(s.into()),
-            });
-            let compute = [
-                "cache_clear",
-                "cache_depth",
-                "cache_owner",
-                "cache_coverage",
-                "cache_classify",
-            ]
-            .map(|entry| {
-                d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&l),
-                    module: &m,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: cache.as_ref().and_then(|c| c.pipeline.as_ref()),
-                })
-            })
-            .to_vec();
-            let render = render_pipeline(
-                &d,
-                &l,
-                &m,
-                "fs_cached",
-                false,
-                cache.as_ref().and_then(|c| c.pipeline.as_ref()),
-            );
-            let _ = tx.send(Pipelines { compute, render });
         });
         let readbacks = (0..3)
             .map(|_| Readback {
@@ -254,8 +261,7 @@ impl CachedRenderer {
             empty,
             scene_layout: scene.clone(),
             source,
-            pipelines: None,
-            pending: Some(rx),
+            pipelines,
             gi: None,
             hvic: None,
             readbacks,
@@ -273,10 +279,6 @@ impl CachedRenderer {
         }
     }
     pub fn poll(&mut self, device: &wgpu::Device, period: f32) {
-        if let Some(Ok(p)) = self.pending.as_ref().map(|r| r.try_recv()) {
-            self.pipelines = Some(p);
-            self.pending = None;
-        }
         if let Some(hvic) = &mut self.hvic {
             hvic.poll();
         }
@@ -339,11 +341,8 @@ impl CachedRenderer {
             }
         }
     }
-    pub fn ready(&self) -> bool {
-        self.pipelines.is_some()
-    }
     pub fn preparing(&self) -> bool {
-        !self.ready() || self.gi.as_ref().is_some_and(|g| g.pipeline.is_none())
+        self.gi.as_ref().is_some_and(|g| g.pipeline.is_none())
             || self.hvic.as_ref().is_some_and(|h| !h.ready())
     }
     pub fn prepare(
@@ -522,9 +521,7 @@ impl CachedRenderer {
         scene: &wgpu::BindGroup,
         timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
-        let Some(p) = &self.pipelines else {
-            return;
-        };
+        let p = &self.pipelines;
         for (i, pipeline) in p.compute.iter().enumerate() {
             let writes = timestamps
                 .as_ref()
@@ -564,7 +561,7 @@ impl CachedRenderer {
         pass: &mut wgpu::RenderPass<'a>,
         scene: &'a wgpu::BindGroup,
     ) {
-        pass.set_pipeline(&self.pipelines.as_ref().unwrap().render);
+        pass.set_pipeline(&self.pipelines.render);
         pass.set_bind_group(0, scene, &[]);
         pass.set_bind_group(1, &self.empty, &[]);
         pass.set_bind_group(2, &self.groups[self.index], &[]);
