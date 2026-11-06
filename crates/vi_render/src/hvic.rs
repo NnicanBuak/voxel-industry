@@ -96,7 +96,8 @@ impl Hvic {
         layouts: [&wgpu::BindGroupLayout; 3],
         source: &str,
         size: (u32, u32),
-        gather_pipeline: impl Fn(&wgpu::Device, &wgpu::PipelineLayout, &wgpu::ShaderModule, &str, bool) -> wgpu::RenderPipeline + Send + 'static,
+        shader_cache: Option<std::sync::Arc<crate::ShaderCache>>,
+        gather_pipeline: impl Fn(&wgpu::Device, &wgpu::PipelineLayout, &wgpu::ShaderModule, &str, bool, Option<&wgpu::PipelineCache>) -> wgpu::RenderPipeline + Send + 'static,
     ) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -160,13 +161,15 @@ impl Hvic {
                 label: Some("HVIC"),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
+            let stage = crate::ShaderCache::stage(&shader_cache, "HVIC");
+            let pipeline_cache = shader_cache.as_ref().and_then(|c| c.pipeline.as_ref());
             let compute = |entry: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pl),
                 module: &m,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: pipeline_cache,
             });
             let pipelines = Pipelines {
                 begin: compute("hvic_begin"),
@@ -174,10 +177,11 @@ impl Hvic {
                 request: compute("hvic_request"),
                 update: compute("hvic_update"),
                 resolve: compute("hvic_resolve"),
-                gather: gather_pipeline(&d, &pl, &m, "fs_hvic_gather", true),
-                debug: gather_pipeline(&d, &pl, &m, "fs_hvic_debug", false),
+                gather: gather_pipeline(&d, &pl, &m, "fs_hvic_gather", true, pipeline_cache),
+                debug: gather_pipeline(&d, &pl, &m, "fs_hvic_debug", false, pipeline_cache),
             };
             let _ = tx.send(pipelines);
+            drop(stage);
         });
         Self {
             group,

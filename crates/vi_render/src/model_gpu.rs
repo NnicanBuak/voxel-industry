@@ -153,7 +153,7 @@ pub(crate) struct ModelRenderer {
 }
 
 impl ModelRenderer {
-    pub fn new(device: &wgpu::Device, scene_layout: &wgpu::BindGroupLayout, shadow_layout: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(device: &wgpu::Device, scene_layout: &wgpu::BindGroupLayout, shadow_layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> Self {
         let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -253,7 +253,7 @@ impl ModelRenderer {
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
-                cache: None,
+                cache,
             })
         };
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -282,7 +282,7 @@ impl ModelRenderer {
                 depth_compare: Some(wgpu::CompareFunction::Less), stencil: Default::default(),
                 bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
             }),
-            multisample: Default::default(), cache: None,
+            multisample: Default::default(), cache,
         });
         let vt_feedback = vt.feedback_layout.as_ref().map(|feedback_layout| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -290,7 +290,7 @@ impl ModelRenderer {
                 bind_group_layouts: &[Some(scene_layout), Some(&material_layout), Some(&draw_layout), Some(feedback_layout)],
                 immediate_size: 0,
             });
-            crate::vt::feedback_pipeline(device, &shader, &layout, &attributes)
+            crate::vt::feedback_pipeline(device, &shader, &layout, &attributes, cache)
         });
         Self {
             vt,
@@ -308,7 +308,7 @@ impl ModelRenderer {
             textures: HashMap::new(),
             settings: Default::default(),
             pending: Vec::new(),
-            impostors: crate::impostor_gpu::ImpostorRenderer::new(device, scene_layout, shadow_layout),
+            impostors: crate::impostor_gpu::ImpostorRenderer::new(device, scene_layout, shadow_layout, cache),
             lod_weights: HashMap::new(),
             card_shadow_key: 0,
         }

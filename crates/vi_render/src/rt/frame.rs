@@ -32,6 +32,17 @@ pub fn light_source(building_grid_inv: f32) -> String {
     )
 }
 
+#[derive(Clone)]
+pub(crate) struct RtPipelines {
+    trace_layout: wgpu::BindGroupLayout,
+    light_layout: wgpu::BindGroupLayout,
+    primary: wgpu::ComputePipeline,
+    shadow: wgpu::ComputePipeline,
+    dda_primary: wgpu::ComputePipeline,
+    dda_shadow: wgpu::ComputePipeline,
+    light: wgpu::RenderPipeline,
+}
+
 /// Pipelines and per-resolution buffers of the RT path.
 pub struct RtFrame {
     size: (u32, u32),
@@ -88,17 +99,13 @@ impl RtFrame {
         u64::from(size.0) * u64::from(size.1) * HIT_STRIDE <= u64::from(device.limits().max_storage_buffer_binding_size)
     }
 
-    /// `scene_layout` is the voxel scene bind group layout; `targets` and `depth` describe the HDR
-    /// scene pass the lighting draws into.
-    pub fn new(
+    pub(crate) fn compile(
         device: &wgpu::Device,
         scene_layout: &wgpu::BindGroupLayout,
-        scene: &RtScene,
-        size: (u32, u32),
         targets: &[Option<wgpu::ColorTargetState>],
         depth: Option<wgpu::DepthStencilState>,
         cache: Option<&wgpu::PipelineCache>,
-    ) -> Self {
+    ) -> RtPipelines {
         let compute = wgpu::ShaderStages::COMPUTE;
         let trace_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rt trace"),
@@ -168,6 +175,16 @@ impl RtFrame {
             cache,
         });
 
+        RtPipelines { trace_layout, light_layout, primary, shadow, dda_primary, dda_shadow, light }
+    }
+
+    pub(crate) fn from_pipelines(
+        device: &wgpu::Device,
+        scene: &RtScene,
+        size: (u32, u32),
+        pipelines: RtPipelines,
+    ) -> Self {
+        let RtPipelines { trace_layout, light_layout, primary, shadow, dda_primary, dda_shadow, light } = pipelines;
         let gi_dummy = buffer(device, "rt gi placeholder", 16);
         let gi_offsets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("rt gi offsets"),
