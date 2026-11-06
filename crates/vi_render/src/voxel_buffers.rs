@@ -784,12 +784,15 @@ impl GpuWorld {
     fn promote_visible(&mut self, world: &World) {
         if self.residency.far.is_empty() { return; }
         self.residency.far.retain(|&i| matches!(world.chunk(i), Chunk::Bricked(_)));
-        if self.detail_bytes() >= self.budget() / 8 * 7 { return; }
-        let mut wanted: Vec<usize> = self.residency.far.iter().copied()
-            .filter(|&i| self.recently_visible(i) && !self.residency.demoted_at.contains_key(&i))
+        let room = self.detail_bytes() < self.budget() / 8 * 7;
+        let mut wanted: Vec<_> = self.residency.far.iter().copied().filter_map(|i| {
+            let near = world.is_near_stream_focus(i, self.residency.focus);
+            (near || (room && self.recently_visible(i) && !self.residency.demoted_at.contains_key(&i)))
+                .then(|| (!near, self.focus_distance(i), i))
+        })
             .collect();
-        wanted.sort_by(|&a, &b| self.focus_distance(a).total_cmp(&self.focus_distance(b)).then(a.cmp(&b)));
-        for i in wanted.into_iter().take(PROMOTIONS_PER_SYNC) {
+        wanted.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (_, _, i) in wanted.into_iter().take(PROMOTIONS_PER_SYNC) {
             self.residency.far.remove(&i);
             *self.pending.entry(i).or_default() |= u64::MAX;
             self.stats.promotions += 1;
@@ -802,7 +805,8 @@ impl GpuWorld {
         let budget = self.budget();
         if self.detail_bytes() <= budget { return; }
         let mut candidates: Vec<(bool, f32, usize)> = self.chunk_slot.keys().copied()
-            .filter(|&i| !self.residency.far.contains(&i) && matches!(world.chunk(i), Chunk::Bricked(_)))
+            .filter(|&i| !self.residency.far.contains(&i) && matches!(world.chunk(i), Chunk::Bricked(_))
+                && !world.is_near_stream_focus(i, self.residency.focus))
             .map(|i| (self.recently_visible(i), -self.focus_distance(i), i))
             .collect();
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));

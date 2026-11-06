@@ -59,6 +59,21 @@ mod cache_tests {
     use super::*;
 
     #[test]
+    fn nearby_exact_region_survives_without_camera_feedback() {
+        let mut world = crate::test_util::small_world(256);
+        let focus = Vec3::splat(112.0);
+        let near = world.chunk_index(IVec3::splat(3)).unwrap();
+        let far = world.chunk_index(IVec3::splat(6)).unwrap();
+        world.put_chunk(near, Chunk::Uniform(AIR));
+        world.put_chunk(far, Chunk::Uniform(AIR));
+        for _ in 0..250 {
+            world.stream_visible(&[], focus);
+        }
+        assert!(matches!(world.chunk(near), Chunk::Uniform(AIR)));
+        assert!(!matches!(world.chunk(far), Chunk::Uniform(AIR)));
+    }
+
+    #[test]
     fn cache_pressure_does_not_evict_visible_regions() {
         let mut world = crate::test_util::small_world(256);
         let visible: Vec<u32> = (0..4097).collect();
@@ -426,6 +441,12 @@ impl World {
         }
     }
 
+    /// The region containing the focus and its immediate neighbors retain exact detail.
+    pub fn is_near_stream_focus(&self, index: usize, focus: Vec3) -> bool {
+        let center = focus.floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE));
+        (self.chunk_coord(index) - center).abs().max_element() <= 1
+    }
+
     /// GPU feedback drives an asynchronous, bounded detail cache. Sleeping edits are archived
     /// losslessly and retain a tiny silhouette; untouched chunks return to procedural storage.
     pub fn stream_visible(&mut self, visible: &[u32], focus: Vec3) {
@@ -446,25 +467,30 @@ impl World {
             .map(|&i| i as usize)
             .filter(|&i| i < self.chunk_count())
             .collect();
+        let center = focus.floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE));
+        for z in -1..=1 {
+            for y in -1..=1 {
+                for x in -1..=1 {
+                    requested.extend(self.chunk_index(center + IVec3::new(x, y, z)));
+                }
+            }
+        }
         requested.sort_unstable();
         requested.dedup();
         for &i in &requested {
             self.last_seen.insert(i, self.stream_frame);
         }
-        requested.sort_by(|&a, &b| {
-            let distance =
-                |i| (self.chunk_coord(i).as_vec3() * CHUNK_SIZE as f32 - focus).length_squared();
-            distance(a).total_cmp(&distance(b))
-        });
+        let mut requested: Vec<_> = requested.into_iter().map(|i| {
+            let center = (self.chunk_coord(i).as_vec3() + Vec3::splat(0.5)) * CHUNK_SIZE as f32;
+            (!self.is_near_stream_focus(i, focus), center.distance_squared(focus), i)
+        }).collect();
+        requested.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
         // Archived edits restore on this thread from their own budget: queued behind generation
         // they waited while new ground kept the queue full, and a loaded save showed coarse
         // proxies for seconds.
         let mut restored = 0;
-        for i in requested
-            .into_iter()
-            .filter(|i| !self.pending.contains(i))
-            .collect::<Vec<_>>()
-        {
+        for (_, _, i) in requested {
+            if self.pending.contains(&i) { continue; }
             if !matches!(self.chunk(i), Chunk::Procedural | Chunk::Coarse(_)) {
                 continue;
             }
@@ -487,6 +513,7 @@ impl World {
             };
             rayon::spawn(generate);
         }
+        let mut protected_near = 0;
         let mut cold: Vec<_> = self
             .chunks
             .iter()
@@ -496,13 +523,21 @@ impl World {
                     || self.wake_bricks.contains_key(&(i as u32))
                 {
                     None
+                } else if self.is_near_stream_focus(i, focus) {
+                    protected_near += 1;
+                    None
                 } else {
                     Some((i, self.last_seen.get(&i).copied().unwrap_or(0)))
                 }
             })
             .collect();
-        cold.sort_unstable_by_key(|&(_, seen)| seen);
-        let excess = cold.len().saturating_sub(4096);
+        let excess = (cold.len() + protected_near).saturating_sub(4096);
+        let oldest = |&(index, seen): &(usize, u64)| (seen, index);
+        if cold.len() > 32 {
+            cold.select_nth_unstable_by_key(32, oldest);
+            cold.truncate(32);
+        }
+        cold.sort_unstable_by_key(oldest);
         for (rank, (i, seen)) in cold.into_iter().enumerate().take(32) {
             // The cache target is soft: never exchange details still visible to the camera
             // for their fallback proxy. GPU feedback arrives asynchronously, with gaps.
