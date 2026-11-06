@@ -320,6 +320,28 @@ fn viewmodel_overlays_world_and_receives_only_environment_shadows() {
     for x in -4..=4 { for y in -4..=4 { for z in -4..=4 {
         world.set(center+IVec3::new(x,y,z),opaque);
     }}}
-    let voxel=sample(&draw(&mut renderer,&mut world,&[receiver]));
+    let voxel = sample(&draw(&mut renderer, &mut world, std::slice::from_ref(&receiver)));
     assert!(clear-voxel>20.0,"voxel environment shadow missing: {clear} / {voxel}");
+
+    // The same smooth dielectric is below the Low reflection threshold at the centre
+    // of the plate and above the High threshold. Put a lit surface in the mirror ray.
+    renderer.shadows = ShadowMode::Off;
+    renderer.model_pbr.roughness_override = Some(0.15);
+    receiver.layer = crate::ModelLayer::World;
+    let glow = world.materials().require("glow").unwrap();
+    let mirror_target = (base + Vec3::new(0.0, 12.0, -12.0)).floor().as_ivec3();
+    for z in -4..=4 {
+        for x in -4..=4 {
+            world.set(mirror_target + IVec3::new(x, 0, z), glow);
+        }
+    }
+    let models = std::slice::from_ref(&receiver);
+    let off = sample(&draw(&mut renderer, &mut world, models));
+    renderer.reflections = true;
+    renderer.reflection_quality = crate::LightingQuality::Low;
+    let low = sample(&draw(&mut renderer, &mut world, models));
+    renderer.reflection_quality = crate::LightingQuality::High;
+    let high = sample(&draw(&mut renderer, &mut world, models));
+    assert_eq!(off, low, "low quality should skip the faint reflection");
+    assert!(high > low, "high quality should draw the reflection: {high} / {low}");
 }

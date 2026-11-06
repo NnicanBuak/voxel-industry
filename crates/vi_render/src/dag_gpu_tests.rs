@@ -7,6 +7,7 @@ struct Probe {
     queries: wgpu::Buffer,
     count: usize,
     hardware: bool,
+    lod_pixels: f32,
 }
 impl Probe {
     fn new(gpu: &crate::Gpu, renderer: &VoxelRenderer, queries: &[[f32; 8]]) -> Self {
@@ -101,6 +102,7 @@ impl Probe {
             queries: buffer,
             count: queries.len(),
             hardware,
+            lod_pixels: 0.25,
         }
     }
 
@@ -135,6 +137,7 @@ impl Probe {
             0,
             renderer.gpu_world.root_height(),
         ];
+        frame.fog_color[3] = self.lod_pixels;
         frame.terrain = renderer.terrain;
         frame.helmet = [
             0.0,
@@ -552,7 +555,7 @@ fn detail_budget_demotes_to_coarse_voxels_without_holes_or_lost_edits() {
     let mut queries: Vec<[f32; 8]> = cells.iter()
         .map(|p| { let c = p.as_vec3() + Vec3::splat(0.5); [c.x, c.y, c.z, 0.0, 0.0, 0.0, 0.0, 0.0] }).collect();
     let materials = queries.len();
-    // Far rays: every footprint selects a pyramid level >= 1, which both tiers must share.
+    // Both tiers must select the same level, at least as coarse as the far tier's minimum.
     for z in 0..32 { for x in 0..128 {
         let o = base.as_vec3() + Vec3::new(x as f32 + 0.5, 40.5, z as f32 + 0.5);
         queries.push([o.x, o.y, o.z, 800.0, 0.0, -1.0, 0.0, 64.0]);
@@ -563,7 +566,8 @@ fn detail_budget_demotes_to_coarse_voxels_without_holes_or_lost_edits() {
     // Use a focus outside the protected neighborhood to exercise all far-tier transitions.
     let far_focus = focus + Vec3::Y * 96.0;
     renderer.set_focus(far_focus);
-    let probe = Probe::new(&gpu, &renderer, &queries);
+    let mut probe = Probe::new(&gpu, &renderer, &queries);
+    probe.lod_pixels = 8.0;
     let check_materials = |rows: &[[u32; 8]], world: &World, far: &dyn Fn(usize) -> bool| {
         for (i, (p, row)) in cells.iter().zip(rows).enumerate() {
             let id = world.chunk_index(World::chunk_of(*p)).unwrap();
@@ -597,7 +601,7 @@ fn detail_budget_demotes_to_coarse_voxels_without_holes_or_lost_edits() {
         assert!(ids.iter().all(|&id| renderer.gpu_world.is_far(id as usize)));
         let far = read(&gpu, &probe.submit(&gpu, &renderer, &world, false));
         check_materials(&far[..materials], &world, &|_| true);
-        assert_eq!(&exact[materials..], &far[materials..], "far tier keeps the exact pyramid for coarse LODs");
+        assert!(exact[materials..] == far[materials..], "far tier keeps the exact pyramid for coarse LODs");
 
         // An edit under pressure reaches the world and the far tier; nothing is dropped.
         let mut edited = regions[0].2.clone();
