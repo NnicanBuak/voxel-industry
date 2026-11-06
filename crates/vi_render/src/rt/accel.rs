@@ -64,6 +64,7 @@ pub struct RtBuildStats {
     pub tlas_built: bool,
     /// CPU time of the call, ms: allocation, buffer writes and command recording.
     pub cpu_ms: f32,
+    pub pack_ms: f32,
     pub queued_left: u32,
 }
 
@@ -96,6 +97,40 @@ impl Pool {
     }
 }
 
+enum PendingRegion {
+    Exact(Vec<Prim>),
+    Candidate(bool),
+}
+
+enum BlockData {
+    Empty,
+    Candidate([f32; 8]),
+    Exact { aabbs: Vec<[f32; 8]>, masks: Vec<[u32; 16]> },
+}
+
+struct PreparedBlock {
+    index: usize,
+    data: BlockData,
+}
+
+fn pack_aabb(origin: [f32; 3], prim: &Prim) -> [f32; 8] {
+    let [x, y, z] = std::array::from_fn(|axis| origin[axis] + prim.min[axis] as f32);
+    let [ex, ey, ez] = std::array::from_fn(|axis| origin[axis] + prim.max[axis] as f32);
+    [x, y, z, ex, ey, ez, prim.lod as f32, 0.0]
+}
+
+impl PreparedBlock {
+    fn exact(index: usize, origin: [f32; 3], prims: Vec<Prim>) -> Self {
+        let data = if prims.is_empty() {
+            BlockData::Empty
+        } else {
+            let (aabbs, masks) = prims.into_iter().map(|prim| (pack_aabb(origin, &prim), prim.mask)).unzip();
+            BlockData::Exact { aabbs, masks }
+        };
+        Self { index, data }
+    }
+}
+
 pub struct RtScene {
     dims: u32,
     /// Rendering uses conservative region bounds; the independent occupancy probe stays exact.
@@ -106,7 +141,8 @@ pub struct RtScene {
     masks: wgpu::Buffer,
     pool: Pool,
     regions: HashMap<usize, Region>,
-    pending: HashMap<usize, Vec<Prim>>,
+    pending: HashMap<usize, PendingRegion>,
+    candidate_bounds: Vec<Prim>,
     queue: VecDeque<usize>,
     tlas: wgpu::Tlas,
     tlas_capacity: u32,
@@ -166,6 +202,7 @@ impl RtScene {
             pool: Pool { next: 0, capacity: INITIAL_POOL, free: Default::default() },
             regions: HashMap::new(),
             pending: HashMap::new(),
+            candidate_bounds: Vec::new(),
             queue: VecDeque::new(),
             tlas: new_tlas(device, INITIAL_INSTANCES),
             tlas_capacity: INITIAL_INSTANCES,
@@ -181,6 +218,7 @@ impl RtScene {
     pub fn new_candidates(device: &wgpu::Device, dims: u32, split: u32) -> Self {
         let mut scene = Self::new(device, dims, split);
         scene.region_candidates = true;
+        scene.candidate_bounds = candidate_bounds(scene.split);
         scene
     }
 
@@ -218,9 +256,11 @@ impl RtScene {
     /// Queues region occupancy from `GpuWorld::take_rt_changes`. A newer entry replaces an older one.
     pub fn queue_changes(&mut self, changes: Vec<(usize, Vec<Prim>)>) {
         for (index, prims) in changes {
-            let prims = if self.region_candidates && !prims.is_empty() {
-                candidate_bounds(self.split)
-            } else { prims };
+            let prims = if self.region_candidates {
+                PendingRegion::Candidate(!prims.is_empty())
+            } else {
+                PendingRegion::Exact(prims)
+            };
             if self.pending.insert(index, prims).is_none() {
                 self.queue.push_back(index);
             }
@@ -231,7 +271,7 @@ impl RtScene {
     pub fn queue_candidates(&mut self, changes: Vec<(usize, bool)>) {
         debug_assert!(self.region_candidates);
         for (index, occupied) in changes {
-            if self.pending.get(&index).is_some_and(|prims| !prims.is_empty() == occupied) {
+            if matches!(self.pending.get(&index), Some(PendingRegion::Candidate(state)) if *state == occupied) {
                 continue;
             }
             if !self.pending.contains_key(&index)
@@ -239,8 +279,7 @@ impl RtScene {
             {
                 continue;
             }
-            let prims = if occupied { candidate_bounds(self.split) } else { Vec::new() };
-            if self.pending.insert(index, prims).is_none() { self.queue.push_back(index); }
+            if self.pending.insert(index, PendingRegion::Candidate(occupied)).is_none() { self.queue.push_back(index); }
         }
     }
 
@@ -265,24 +304,56 @@ impl RtScene {
         let max_regions = if self.region_candidates && max_regions > 0 {
             (max_regions / blocks).max(1)
         } else { max_regions };
+        let mut jobs = Vec::new();
         while taken < max_regions {
             let Some(index) = self.queue.pop_front() else { break };
             taken += 1;
-            let prims = self.pending.remove(&index).expect("queued region has data");
-            if self.region_candidates
-                && self.regions.contains_key(&(index * blocks)) == !prims.is_empty()
-            {
-                continue;
+            let pending = self.pending.remove(&index).expect("queued region has data");
+            if let PendingRegion::Candidate(occupied) = &pending {
+                if self.regions.contains_key(&(index * blocks)) == *occupied { continue; }
             }
-            for (block, prims) in self.split_prims(prims).into_iter().enumerate() {
-                let key = index * blocks + block;
-                if prims.is_empty() {
-                    stats.removed += self.remove(key) as u32;
-                } else {
-                    stats.blas_created += self.place(device, queue, key, &prims) as u32;
-                    built.push(key);
+            jobs.push((index, pending));
+        }
+
+        let dims = self.dims as usize;
+        let split = self.split;
+        let bounds = &self.candidate_bounds;
+        let prepare = |(index, pending)| {
+            let origin = [index % dims, index / dims % dims, index / (dims * dims)].map(|c| (c * 32) as f32);
+            match pending {
+                PendingRegion::Candidate(true) => bounds.iter().enumerate()
+                    .map(|(block, prim)| PreparedBlock { index: index * blocks + block, data: BlockData::Candidate(pack_aabb(origin, prim)) })
+                    .collect::<Vec<_>>(),
+                PendingRegion::Candidate(false) => (0..blocks)
+                    .map(|block| PreparedBlock { index: index * blocks + block, data: BlockData::Empty })
+                    .collect(),
+                PendingRegion::Exact(prims) => Self::split_prims(split, prims).into_iter().enumerate()
+                    .map(|(block, prims)| PreparedBlock::exact(index * blocks + block, origin, prims))
+                    .collect(),
+            }
+        };
+        // Collect in queue order. Only the packed CPU data is parallel; allocation,
+        // uploads and TLAS mutations still run in submission order.
+        let packing = Instant::now();
+        let prepared: Vec<_> = if jobs.len() >= 8 {
+            use rayon::prelude::*;
+            jobs.into_par_iter().map(prepare).collect()
+        } else {
+            jobs.into_iter().map(prepare).collect()
+        };
+        if !prepared.is_empty() { stats.pack_ms = packing.elapsed().as_secs_f32() * 1e3; }
+        for PreparedBlock { index, data } in prepared.into_iter().flatten() {
+            let (aabbs, masks) = match &data {
+                BlockData::Empty => {
+                    stats.removed += self.remove(index) as u32;
+                    continue;
                 }
-            }
+                // The live tracer reads voxel data directly. Only the exact probe needs masks.
+                BlockData::Candidate(aabb) => (std::slice::from_ref(aabb), &[][..]),
+                BlockData::Exact { aabbs, masks } => (aabbs.as_slice(), masks.as_slice()),
+            };
+            stats.blas_created += self.place(device, queue, index, aabbs, masks) as u32;
+            built.push(index);
         }
         stats.regions = built.len() as u32;
         if !built.is_empty() || self.tlas_dirty {
@@ -316,8 +387,7 @@ impl RtScene {
     }
 
     /// Sorts the chunks of a region into its blocks.
-    fn split_prims(&self, prims: Vec<Prim>) -> Vec<Vec<Prim>> {
-        let split = self.split;
+    fn split_prims(split: usize, prims: Vec<Prim>) -> Vec<Vec<Prim>> {
         let mut blocks = vec![Vec::new(); split.pow(3)];
         let per = 4 / split;
         for p in prims {
@@ -338,8 +408,12 @@ impl RtScene {
     }
 
     /// Writes AABBs and masks of a region, creating or resizing its BLAS. Returns whether a BLAS was created.
-    fn place(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize, prims: &[Prim]) -> bool {
-        let class = class_of(prims.len() as u32);
+    fn place(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+        index: usize, aabbs: &[[f32; 8]], masks: &[[u32; 16]],
+    ) -> bool {
+        let count = aabbs.len() as u32;
+        let class = class_of(count);
         let old = self.regions.get(&index).map(|r| (r.base, r.class));
         let resized = old.is_none_or(|(_, c)| c != class);
         let base = if resized {
@@ -348,19 +422,10 @@ impl RtScene {
         } else {
             old.unwrap().0
         };
-        let n = self.dims as usize;
-        let region = index / self.split.pow(3);
-        let origin = [region % n, region / n % n, region / (n * n)].map(|c| (c * 32) as f32);
-        let mut aabbs = Vec::<f32>::with_capacity(prims.len() * 8);
-        let mut masks = Vec::<u32>::with_capacity(prims.len() * 16);
-        for p in prims {
-            aabbs.extend((0..3).map(|k| origin[k] + p.min[k] as f32));
-            aabbs.extend((0..3).map(|k| origin[k] + p.max[k] as f32));
-            aabbs.extend([p.lod as f32, 0.0]);
-            masks.extend_from_slice(&p.mask);
+        queue.write_buffer(&self.aabbs, base as u64 * AABB_STRIDE, bytemuck::cast_slice(aabbs));
+        if !masks.is_empty() {
+            queue.write_buffer(&self.masks, base as u64 * MASK_STRIDE, bytemuck::cast_slice(masks));
         }
-        queue.write_buffer(&self.aabbs, base as u64 * AABB_STRIDE, bytemuck::cast_slice(&aabbs));
-        queue.write_buffer(&self.masks, base as u64 * MASK_STRIDE, bytemuck::cast_slice(&masks));
 
         let instance = match self.regions.get(&index) {
             Some(region) => region.instance,
@@ -377,7 +442,7 @@ impl RtScene {
             }
         };
         self.tlas[instance as usize] = Some(wgpu::TlasInstance::new(&blas, IDENTITY, base, 0xFF));
-        self.regions.insert(index, Region { base, class, count: prims.len() as u32, blas, instance });
+        self.regions.insert(index, Region { base, class, count, blas, instance });
         self.tlas_dirty = true;
         resized
     }
