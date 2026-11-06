@@ -560,7 +560,9 @@ fn detail_budget_demotes_to_coarse_voxels_without_holes_or_lost_edits() {
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb,
         &world, gpu.pipeline_cache.clone());
     let focus = base.as_vec3() + Vec3::new(16.0, 40.0, 16.0);
-    renderer.set_focus(focus);
+    // Use a focus outside the protected neighborhood to exercise all far-tier transitions.
+    let far_focus = focus + Vec3::Y * 96.0;
+    renderer.set_focus(far_focus);
     let probe = Probe::new(&gpu, &renderer, &queries);
     let check_materials = |rows: &[[u32; 8]], world: &World, far: &dyn Fn(usize) -> bool| {
         for (i, (p, row)) in cells.iter().zip(rows).enumerate() {
@@ -577,6 +579,13 @@ fn detail_budget_demotes_to_coarse_voxels_without_holes_or_lost_edits() {
         assert_eq!(renderer.upload_stats().far_regions, 0, "default budget keeps a small scene exact");
         let exact = read(&gpu, &probe.submit(&gpu, &renderer, &world, false));
         check_materials(&exact[..materials], &world, &|_| false);
+
+        // A region in the position-based neighborhood keeps exact data even with no feedback.
+        renderer.set_focus(focus);
+        renderer.set_voxel_detail_budget(Some(1));
+        renderer.sync(&gpu.device, &gpu.queue, &mut world);
+        assert!(!renderer.gpu_world.is_far(ids[0] as usize));
+        renderer.set_focus(far_focus);
 
         // Pressure: no exact detail fits. Every edited region keeps a voxel tier, never the generator.
         renderer.set_voxel_detail_budget(Some(1));
@@ -601,7 +610,7 @@ fn detail_budget_demotes_to_coarse_voxels_without_holes_or_lost_edits() {
         // Budget restored: visible regions return to exact data after the anti-thrash cooldown.
         renderer.set_voxel_detail_budget(None);
         for _ in 0..=crate::voxel_buffers::PROMOTE_COOLDOWN {
-            renderer.gpu_world.note_visible(&ids, focus);
+            renderer.gpu_world.note_visible(&ids, far_focus);
         }
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
         assert_eq!(renderer.upload_stats().promotions, ids.len() as u32);
