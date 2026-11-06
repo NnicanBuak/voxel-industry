@@ -419,7 +419,8 @@ impl ParticleView {
     }
     fn visible(&self, f: &Flight, alpha: f32) -> bool {
         let size = if f.radius > 0.0 { 2.0 * f.radius } else { 1.0 };
-        let radius = if f.radius > 0.0 { f.radius + 0.5 * 3.0_f32.sqrt() } else { 0.5 * 3.0_f32.sqrt() };
+        let radius = (if f.radius > 0.0 { f.radius + 0.5 * 3.0_f32.sqrt() } else { 0.5 * 3.0_f32.sqrt() })
+            + if f.tag == vi_world::FLIGHT_TAG_ROCKET { 1.5 } else { 0.0 };
         let t = ((f.age as f32 + alpha.clamp(0.0, 1.0)) / f.duration.max(1) as f32).clamp(0.0, 1.0);
         let progress = if f.tag == vi_world::FLIGHT_TAG_ROCKET { t * t } else { t };
         let center = f.from.lerp(f.to, progress) + Vec3::splat(size * 0.5);
@@ -2618,7 +2619,7 @@ impl VoxelRenderer {
         }
         let instances: Vec<GpuFlight> = selected.into_iter().map(|f| GpuFlight {
             from: f.from.to_array(), material: f.material as u32, to: f.to.to_array(),
-            age: f.age as f32, radius: f.radius, vertices: sand_ball_vertices(f.radius), _pad: 0.0, duration: f.duration.max(1) as f32,
+            age: f.age as f32, radius: f.radius, vertices: sand_ball_vertices(f.radius), _pad: f.tag as f32, duration: f.duration.max(1) as f32,
         }).collect();
         if bytemuck::cast_slice::<_, u8>(&instances) != bytemuck::cast_slice::<_, u8>(&self.drawn_flights) {
             if !instances.is_empty() {

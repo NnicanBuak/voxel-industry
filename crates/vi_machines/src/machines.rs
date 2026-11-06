@@ -2357,7 +2357,7 @@ impl MachineSystem {
         Some(rocket::receiver_near(Xform::new(&machine.placement, self.rates.voxel_m), from))
     }
 
-    /// Positions of the three collection mouths, in world voxel coordinates.
+    /// Positions of the four collection mouths, in world voxel coordinates.
     pub fn rocket_receivers(&self) -> Vec<Vec3> {
         let Some(machine) = self.machines.iter().find(|m| m.placement.kind == MachineKind::Rocket) else { return Vec::new() };
         let x = Xform::new(&machine.placement, self.rates.voxel_m);
@@ -2657,7 +2657,44 @@ impl MachineSystem {
                         for (position, material) in caught {
                             let mouth = rocket::receiver_near(x, position);
                             rocket.load_from_hand(world.materials(), (rates.voxel_m as f64).powi(3), material, 1);
-                            world.fly_rocket_intake(position - Vec3::splat(0.5), mouth - Vec3::splat(0.5), material, 15);
+                            world.fly_rocket_intake(position - Vec3::splat(0.5), mouth - Vec3::splat(0.5), material, receiver_flight_ticks(position));
+                        }
+                        // Sample the exposed surface in the intake volumes in bounded rotating
+                        // batches. This removes only granular cells, waking their neighbours;
+                        // excess and materials outside the quota remain in the world.
+                        let depth_count = (rocket::INTAKE_FAR / rates.voxel_m).ceil() as usize;
+                        let max_half = rocket::intake_half_width(rocket::INTAKE_FAR);
+                        let width_count = (2.0 * max_half / rates.voxel_m).ceil() as usize;
+                        let per_side = depth_count * width_count;
+                        let columns = per_side * rocket::PAD_INTAKES.len();
+                        let first = (tick as usize).wrapping_mul(512) % columns;
+                        let mut taken = 0;
+                        for offset in 0..512.min(columns) {
+                            if taken >= 64 || remaining.values().all(|&n| n == 0) { break; }
+                            let i = (first + offset) % columns;
+                            let (center, outward) = rocket::PAD_INTAKES[i / per_side];
+                            let local = i % per_side;
+                            let depth = (local / width_count) as f32 * rates.voxel_m + rates.voxel_m * 0.5;
+                            let across = (local % width_count) as f32 * rates.voxel_m + rates.voxel_m * 0.5 - max_half;
+                            let half = rocket::intake_half_width(depth);
+                            if across.abs() > half { continue; }
+                            let top = center + outward * depth + Vec3::Y.cross(outward) * across + Vec3::Y * (half + rates.voxel_m);
+                            let Some(hit) = vi_world::raycast(world, x.to_world(top), x.rotation * Vec3::NEG_Y,
+                                2.0 * (half + rates.voxel_m) * x.scale) else { continue };
+                            let position = hit.cell.as_vec3() + Vec3::splat(0.5);
+                            let local_position = x.to_local(position) - center;
+                            if local_position.y.abs() > half || !world.materials().is_granular(hit.material) { continue; }
+                            let source = self.compressed_for.iter().position(|&id| id != AIR && id == hit.material)
+                                .map(|i| i as MaterialId).unwrap_or(hit.material);
+                            let Some(left) = remaining.get_mut(&source) else { continue };
+                            if *left == 0 { continue; }
+                            if world.set(hit.cell, AIR) {
+                                *left = left.saturating_sub(if source == hit.material { 1 } else { 3 });
+                                rocket.load_from_hand(world.materials(), (rates.voxel_m as f64).powi(3), hit.material, 1);
+                                let mouth = rocket::receiver_near(x, position);
+                                world.fly_rocket_intake(position - Vec3::splat(0.5), mouth - Vec3::splat(0.5), hit.material, receiver_flight_ticks(position));
+                                taken += 1;
+                            }
                         }
                     }
                     let flights_before = rocket.flights;
@@ -2699,6 +2736,14 @@ impl MachineSystem {
         }
         self.stats = MachineStats { processed, deferred: active - processed, tick_ms: started.elapsed().as_secs_f32() * 1000.0 };
     }
+}
+
+/// Stagger fragments of a caught portion into a stream rather than collapsing together.
+fn receiver_flight_ticks(position: Vec3) -> u16 {
+    let p = position.floor().as_ivec3();
+    let hash = (p.x as u32).wrapping_mul(73856093) ^ (p.y as u32).wrapping_mul(19349663)
+        ^ (p.z as u32).wrapping_mul(83492791);
+    12 + (hash % 13) as u16
 }
 
 /// Auger ticks from bore layer `layer` up through the rig to its spout.
@@ -2834,8 +2879,33 @@ mod drill_save_size_tests {
             assert_eq!(machines.rocket_contents().get(&required), Some(&5));
             assert_eq!(world.grain_count(), 3);
             assert_eq!(world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_ROCKET).count(), 5);
+            let positions: Vec<_> = world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_ROCKET).map(|f| f.from).collect();
+            assert!(positions.iter().any(|p| p.distance_squared(positions[0]) > 0.01), "the caught ball must unfold into spatially distinct grains");
             machines.tick(&mut world);
             assert_eq!(world.grain_count(), 3);
+        }
+    }
+
+    #[test]
+    fn all_four_intakes_collect_exposed_grounded_sand_without_touching_other_material() {
+        for (center, outward) in rocket::PAD_INTAKES {
+            let mut world = small_world(640);
+            let mut machines = MachineSystem::new(world.materials()).unwrap();
+            let origin = world.center() + Vec3::Y * (world.generator().radius() + 10.0);
+            machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+            let sand = world.materials().require("anorthosite_sand").unwrap();
+            let rock = world.materials().require("anorthosite").unwrap();
+            machines.quota_materials = vec![(1, sand, 1)];
+            let x = Xform::new(&Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY), machines.rates.voxel_m);
+            let cell = x.to_world(center + outward * 1.05).floor().as_ivec3();
+            for y in 1..=24 { world.set(cell + IVec3::Y * y, AIR); }
+            world.set(cell, sand);
+            let other = cell + IVec3::Y * -2;
+            world.set(other, rock);
+            for _ in 0..24 { machines.tick(&mut world); }
+            assert_eq!(world.get(cell), AIR, "grounded sand at {center:?} was not collected");
+            assert_eq!(world.get(other), rock, "solid matter must stay in place");
+            assert_eq!(machines.rocket_contents().get(&sand), Some(&1));
         }
     }
 

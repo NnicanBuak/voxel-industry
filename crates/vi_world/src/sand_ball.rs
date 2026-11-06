@@ -161,10 +161,14 @@ impl World {
         accepts: &mut impl FnMut(Vec3, MaterialId) -> bool) -> Vec<(Vec3, MaterialId)> {
         let mut caught = Vec::new();
         for ball in &mut self.sand_balls {
-            while ball.count > 0 && caught.len() < limit && accepts(ball.pos, ball.material) {
-                caught.push((ball.pos, ball.material));
-                ball.count -= 1;
+            let before = caught.len();
+            // Keep the portion's spatial distribution: a receiver animates the individual
+            // grains from the ball instead of collapsing every visible voxel to its centre.
+            for (position, _, material) in ball.grains() {
+                if caught.len() >= limit || !accepts(ball.pos, material) { break; }
+                caught.push((position, material));
             }
+            ball.count -= (caught.len() - before) as u32;
         }
         self.sand_balls.retain(|b| b.count != 0);
         caught
@@ -212,7 +216,10 @@ mod tests {
         assert!(world.launch_sand_ball(pos, material, 75, Vec3::X));
         assert_eq!(world.simulation_snapshot().grain_count(), 75);
         assert_eq!(world.export_grains().len(), 75);
-        assert_eq!(world.catch_grains_where(12, |_| true).len(), 12);
+        let caught = world.catch_grains_where(12, |_| true);
+        assert_eq!(caught.len(), 12);
+        assert!(caught.iter().any(|(position, _)| position.distance_squared(caught[0].0) > 0.01),
+            "the intake animation must start from distinct grains of the ball");
         assert_eq!(world.grain_count(), 63);
         assert_eq!(world.sand_ball_count(), 1);
         let landed = world.settle_grains_now();
