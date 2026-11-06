@@ -248,7 +248,10 @@ fn viewmodel_overlays_world_and_receives_only_environment_shadows() {
     let gpu = pollster::block_on(crate::Gpu::new(GraphicsBackend::Vulkan.instance(), None)).unwrap();
     let mut world = vi_world::test_util::small_world(32);
     let base = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 60.0);
-    let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world);
+    let make_renderer = |world: &vi_world::World| VoxelRenderer::new_cached(
+        &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, world, gpu.pipeline_cache.clone(),
+    );
+    let mut renderer = make_renderer(&world);
     renderer.fog_density = 0.0;
     renderer.reflections = false;
     renderer.model_shadows = true;
@@ -344,4 +347,15 @@ fn viewmodel_overlays_world_and_receives_only_environment_shadows() {
     let high = sample(&draw(&mut renderer, &mut world, models));
     assert_eq!(off, low, "low quality should skip the faint reflection");
     assert!(high > low, "high quality should draw the reflection: {high} / {low}");
+
+    let mut second = make_renderer(&world);
+    second.fog_density = renderer.fog_density;
+    second.shadows = renderer.shadows;
+    second.object_draw_radius = renderer.object_draw_radius;
+    second.model_pbr = renderer.model_pbr;
+    second.reflections = true;
+    second.reflection_quality = renderer.reflection_quality;
+    second.wait_for_active_pipelines(&gpu.device);
+    let reused = sample(&draw(&mut second, &mut world, models));
+    assert_eq!(high, reused, "registered pipelines must work with a second renderer's bind groups");
 }

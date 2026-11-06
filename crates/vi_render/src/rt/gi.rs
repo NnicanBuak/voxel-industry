@@ -41,6 +41,15 @@ fn result_offset(size: (u32, u32)) -> u32 {
     2 * quarter + 4 * pixels
 }
 
+#[derive(Clone)]
+pub(crate) struct GiPipelines {
+    layout: wgpu::BindGroupLayout,
+    trace_rt: wgpu::ComputePipeline,
+    trace_dda: wgpu::ComputePipeline,
+    resolve: wgpu::ComputePipeline,
+    spatial: wgpu::ComputePipeline,
+}
+
 pub struct RtGi {
     size: (u32, u32),
     trace_size: (u32, u32),
@@ -91,13 +100,12 @@ impl RtGi {
     }
 
     /// `scene_layout` and `trace_layout` are the groups 0 and 1 of the trace passes.
-    pub fn new(
+    pub(crate) fn compile(
         device: &wgpu::Device,
         scene_layout: &wgpu::BindGroupLayout,
         trace_layout: &wgpu::BindGroupLayout,
-        size: (u32, u32),
         cache: Option<&wgpu::PipelineCache>,
-    ) -> Self {
+    ) -> GiPipelines {
         let layout = Self::layout(device);
         let building_grid_inv = vi_core::units::BUILDING_BLOCK_VOXELS.recip();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -120,6 +128,17 @@ impl RtGi {
                 cache,
             })
         };
+        GiPipelines {
+            layout,
+            trace_rt: pipeline("gi_trace_rt"),
+            trace_dda: pipeline("gi_trace_dda"),
+            resolve: pipeline("gi_resolve"),
+            spatial: pipeline("gi_spatial"),
+        }
+    }
+
+    pub(crate) fn new(device: &wgpu::Device, size: (u32, u32), pipelines: GiPipelines) -> Self {
+        let GiPipelines { layout, trace_rt, trace_dda, resolve, spatial } = pipelines;
         let data = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rt gi state"),
             size: Self::bytes(size),
@@ -145,10 +164,10 @@ impl RtGi {
             data,
             params,
             group,
-            trace_rt: pipeline("gi_trace_rt"),
-            trace_dda: pipeline("gi_trace_dda"),
-            resolve: pipeline("gi_resolve"),
-            spatial: pipeline("gi_spatial"),
+            trace_rt,
+            trace_dda,
+            resolve,
+            spatial,
             frame_index: 0,
             previous: ([[0.0; 4]; 4], [0.0; 4]),
             started: false,

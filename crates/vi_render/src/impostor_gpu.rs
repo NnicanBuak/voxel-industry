@@ -49,8 +49,7 @@ impl ImpostorRenderer {
     pub fn new(
         device: &wgpu::Device,
         scene_layout: &wgpu::BindGroupLayout,
-        _shadow_layout: &wgpu::BindGroupLayout,
-        cache: Option<&wgpu::PipelineCache>,
+        registry: Option<std::sync::Arc<crate::ShaderCache>>,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("impostor atlas and instances"),
@@ -105,54 +104,67 @@ impl ImpostorRenderer {
         });
         let scene_layout = scene_layout.clone();
         let batch_layout = layout.clone();
-        let cache = cache.cloned();
+        let cache = registry.as_ref().and_then(|registry| registry.pipeline.as_ref()).cloned();
         let pipeline = move |device: &wgpu::Device, quality, planes| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("impostor"),
-                bind_group_layouts: &[Some(&scene_layout), Some(&batch_layout)],
-                immediate_size: 0,
-            });
-            let constants = [("QUALITY", quality as f64), ("PLANES", planes as f64)];
-            let options = wgpu::PipelineCompilationOptions {
-                constants: &constants,
-                ..Default::default()
-            };
-            let shader = &color_shader;
-            let targets = [Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("impostor cards"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: shader,
-                    entry_point: Some("vs_card"),
-                    buffers: &[],
-                    compilation_options: options.clone(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some("fs_card"),
-                    targets: &targets,
-                    compilation_options: options,
-                }),
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: None,
+            let compile = || {
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("impostor"),
+                    bind_group_layouts: &[Some(&scene_layout), Some(&batch_layout)],
+                    immediate_size: 0,
+                });
+                let constants = [("QUALITY", quality as f64), ("PLANES", planes as f64)];
+                let options = wgpu::PipelineCompilationOptions {
+                    constants: &constants,
                     ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: cache.as_ref(),
-            })
+                };
+                let shader = &color_shader;
+                let targets = [Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })];
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("impostor cards"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some("vs_card"),
+                        buffers: &[],
+                        compilation_options: options.clone(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some("fs_card"),
+                        targets: &targets,
+                        compilation_options: options,
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: cache.as_ref(),
+                })
+            };
+            match &registry {
+                Some(registry) => {
+                    let index = ((quality - 1) * 3 + planes - 1) as usize;
+                    registry.impostors[index].get_or_init(|| {
+                        let pipeline = compile();
+                        registry.save_background();
+                        pipeline
+                    }).clone()
+                }
+                None => compile(),
+            }
         };
         let color = (0..9).map(|_| None).collect();
         Self {

@@ -85,18 +85,16 @@ pub struct VoxelNormalCache {
     last_timing: u32,
 }
 
+#[derive(Clone)]
+pub(crate) struct NormalPipelines {
+    prepare: wgpu::ComputePipeline,
+    update: wgpu::ComputePipeline,
+}
+
 impl VoxelNormalCache {
-    pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> Self {
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("voxel normal pages (bounded 8.19 MiB)"),
-            size: CONTROL_BYTES,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let data = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("compact voxel normal data (read-only during lighting)"), size: DATA_BYTES,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
-        });
+    pub(crate) fn compile(
+        device: &wgpu::Device, layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>,
+    ) -> NormalPipelines {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("voxel normal precomputation"),
             source: wgpu::ShaderSource::Wgsl(format!("const BUILDING_GRID_INV: f32 = 0.2;\n{}\n{}",
@@ -109,12 +107,27 @@ impl VoxelNormalCache {
             label: Some(entry), layout: Some(&pipeline_layout), module: &module, entry_point: Some(entry),
             compilation_options: Default::default(), cache,
         });
+        NormalPipelines { prepare: pipeline("prepare_normal_pages"), update: pipeline("update_normal_pages") }
+    }
+
+    pub(crate) fn new(device: &wgpu::Device, pipelines: NormalPipelines) -> Self {
+        let NormalPipelines { prepare, update } = pipelines;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel normal pages (bounded 8.19 MiB)"),
+            size: CONTROL_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let data = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compact voxel normal data (read-only during lighting)"), size: DATA_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+        });
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("normal cache asynchronous counters"), size: 32,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        Self { gpu: Some(GpuCache { buffer, data, pages: PAGE_COUNT as u32, prepare: pipeline("prepare_normal_pages"),
-            update: pipeline("update_normal_pages"), frame: 0, radius: 0, settings_flags: 0, readback, recorded: false, pending: None, read_enabled: false, resource_epoch: 0, read_epoch: 0 }), stats: NormalCacheStats { gpu_bytes: CACHE_BYTES + 32, ..Default::default() }, ..Self::default() }
+        Self { gpu: Some(GpuCache { buffer, data, pages: PAGE_COUNT as u32, prepare,
+            update, frame: 0, radius: 0, settings_flags: 0, readback, recorded: false, pending: None, read_enabled: false, resource_epoch: 0, read_epoch: 0 }), stats: NormalCacheStats { gpu_bytes: CACHE_BYTES + 32, ..Default::default() }, ..Self::default() }
     }
 
     /// Shrink disabled/standard quality without changing the visual options. Data allocations

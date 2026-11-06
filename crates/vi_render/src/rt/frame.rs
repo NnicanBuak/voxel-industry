@@ -297,13 +297,19 @@ impl RtFrame {
         queue: &wgpu::Queue,
         scene_layout: &wgpu::BindGroupLayout,
         wanted: bool,
-        cache: Option<&wgpu::PipelineCache>,
+        cache: Option<&crate::ShaderCache>,
     ) -> bool {
         let wanted = wanted && RtGi::supported(device, self.size);
         if wanted == self.gi.is_some() {
             return wanted;
         }
-        self.gi = wanted.then(|| RtGi::new(device, scene_layout, &self.trace_layout, self.size, cache));
+        self.gi = wanted.then(|| {
+            let pipelines = match cache {
+                Some(cache) => cache.rt_gi_pipelines(device, scene_layout, &self.trace_layout),
+                None => RtGi::compile(device, scene_layout, &self.trace_layout, None),
+            };
+            RtGi::new(device, self.size, pipelines)
+        });
         let (data, offsets) = match &self.gi {
             Some(gi) => gi.result(),
             None => (&self.gi_dummy, [0; 4]),

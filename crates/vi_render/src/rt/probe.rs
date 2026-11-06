@@ -8,7 +8,12 @@ pub struct Probe {
 }
 
 impl Probe {
+    #[cfg(test)]
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::new_cached(device, None)
+    }
+
+    pub(crate) fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rt probe"),
             source: wgpu::ShaderSource::Wgsl(include_str!("probe.wgsl").into()),
@@ -19,7 +24,7 @@ impl Probe {
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         Self { pipeline }
     }

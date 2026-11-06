@@ -905,8 +905,8 @@ struct Targets {
     smoke_group: wgpu::BindGroup,
 }
 
-#[derive(Default)]
-struct PreparedModePipelines {
+#[derive(Clone, Default)]
+pub(crate) struct PreparedModePipelines {
     full_world: Option<wgpu::RenderPipeline>,
     progressive: Option<wgpu::RenderPipeline>,
     direct: Option<wgpu::RenderPipeline>,
@@ -931,11 +931,13 @@ struct CachedTraces {
     geometry: Option<wgpu::RenderPipeline>,
 }
 
-struct WireframePipelines {
+#[derive(Clone)]
+pub(crate) struct WireframePipelines {
     scene: ScenePipelines,
 }
 
-struct ScenePipelines {
+#[derive(Clone)]
+pub(crate) struct ScenePipelines {
     objects: wgpu::RenderPipeline,
     inside: wgpu::RenderPipeline,
     particles: wgpu::RenderPipeline,
@@ -944,6 +946,8 @@ struct ScenePipelines {
 #[derive(Clone)]
 pub(crate) struct BasePipelines {
     source_layout: wgpu::BindGroupLayout,
+    clipmap_pipeline: crate::clipmaps::ClipmapPipeline,
+    normal_pipelines: crate::voxel_normals::NormalPipelines,
     pub(crate) layout: wgpu::BindGroupLayout,
     composite_layout: wgpu::BindGroupLayout,
     fill_layout: wgpu::BindGroupLayout,
@@ -1560,7 +1564,9 @@ impl VoxelRenderer {
             "vs_fullscreen", "fs_history_seed", &Self::history_targets(None), None, cache_ref,
         );
 
-        BasePipelines { source_layout, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline }
+        let clipmap_pipeline = Clipmaps::compile(device, &source_layout, cache_ref);
+        let normal_pipelines = crate::voxel_normals::VoxelNormalCache::compile(device, &source_layout, cache_ref);
+        BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline }
     }
 
     pub fn new_cached(
@@ -1570,7 +1576,6 @@ impl VoxelRenderer {
         world: &World,
         pipeline_cache: Option<std::sync::Arc<crate::ShaderCache>>,
     ) -> Self {
-        let cache_ref = pipeline_cache.as_ref().and_then(|cache| cache.pipeline.as_ref());
         let renderer_startup = std::time::Instant::now();
         let gpu_world_started = std::time::Instant::now();
         let gpu_world = GpuWorld::new(device, queue, world);
@@ -1624,7 +1629,7 @@ impl VoxelRenderer {
             mapped_at_creation: false,
         });
 
-        let BasePipelines { source_layout, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline } = match &pipeline_cache {
+        let BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline } = match &pipeline_cache {
             Some(cache) => cache.base_pipelines(device, format),
             None => Self::compile_base_pipelines(device, format, None),
         };
@@ -1632,7 +1637,7 @@ impl VoxelRenderer {
         let object_shader = scene_object_shader.clone();
         let particle_shader = scene_particle_shader.clone();
         let clipmaps_started = std::time::Instant::now();
-        let clipmaps = Clipmaps::new(device, &source_layout, cache_ref);
+        let clipmaps = Clipmaps::new(device, clipmap_pipeline);
         log::info!(
             "renderer startup: clipmap resources ready in {:.2}s",
             clipmaps_started.elapsed().as_secs_f32()
@@ -1643,16 +1648,21 @@ impl VoxelRenderer {
             let scene_layout = scene_layout.clone();
             let (sender, receiver) = std::sync::mpsc::channel();
             match crate::spawn_pipeline("scene-shadow-pipelines", move || {
-                let cache_ref = pipeline_cache.as_ref().and_then(|cache| cache.pipeline.as_ref());
-                let stage = crate::ShaderCache::stage(&pipeline_cache, "shadowed buildings and flights");
-                let pipelines = ScenePipelines {
-                    inside: make_object_pipeline(&device, &object_shader, &scene_layout,
-                        "vs_object_inside", "fs_object", None, cache_ref),
-                    objects: make_object_pipeline(&device, &object_shader, &scene_layout,
-                        "vs_object", "fs_object", Some(wgpu::Face::Back), cache_ref),
-                    particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle", cache_ref),
+                let compile = || {
+                    let cache_ref = pipeline_cache.as_ref().and_then(|cache| cache.pipeline.as_ref());
+                    let _stage = crate::ShaderCache::stage(&pipeline_cache, "shadowed buildings and flights");
+                    ScenePipelines {
+                        inside: make_object_pipeline(&device, &object_shader, &scene_layout,
+                            "vs_object_inside", "fs_object", None, cache_ref),
+                        objects: make_object_pipeline(&device, &object_shader, &scene_layout,
+                            "vs_object", "fs_object", Some(wgpu::Face::Back), cache_ref),
+                        particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle", cache_ref),
+                    }
                 };
-                drop(stage);
+                let pipelines = match &pipeline_cache {
+                    Some(cache) => cache.shadowed_scene.get_or_init(compile).clone(),
+                    None => compile(),
+                };
                 let _ = sender.send(pipelines);
             }) {
                 Ok(_) => Some(receiver),
@@ -1662,7 +1672,7 @@ impl VoxelRenderer {
 
         let scene_shadows = crate::scene_shadows::SceneShadows::new(device);
         let viewmodel_shadows = crate::scene_shadows::SceneShadows::new(device);
-        let normals = crate::voxel_normals::VoxelNormalCache::new(device, &source_layout, cache_ref);
+        let normals = crate::voxel_normals::VoxelNormalCache::new(device, normal_pipelines);
         let source_group = Self::make_bind_group(
             device,
             &source_layout,
@@ -1843,7 +1853,7 @@ impl VoxelRenderer {
     fn prepare_wireframe(&mut self, device: &wgpu::Device) {
         if !self.wireframe || self.wire_pipelines.is_some() { return; }
         let cache = self.pipeline_cache.as_ref().and_then(|c| c.pipeline.as_ref());
-        self.wire_pipelines = Some(WireframePipelines {
+        let compile = || WireframePipelines {
             scene: ScenePipelines {
                 objects: make_object_pipeline(device, &self.object_shader, &self.scene_pipeline_layout,
                     "vs_object", "fs_object_wire", Some(wgpu::Face::Back), cache),
@@ -1852,6 +1862,10 @@ impl VoxelRenderer {
                 particles: make_particle_pipeline(device, &self.particle_shader, &self.scene_pipeline_layout,
                     "fs_particle_wire", cache),
             },
+        };
+        self.wire_pipelines = Some(match &self.pipeline_cache {
+            Some(registry) => registry.wireframe.get_or_init(compile).clone(),
+            None => compile(),
         });
     }
 
@@ -2035,187 +2049,196 @@ impl VoxelRenderer {
         let smoke_layout = self.smoke_pipeline_layout.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         self.pending_mode_pipelines = Some(receiver);
+        let variant = [full_world, samples, progressive, sample_scene, split_world, split_lighting, geometry_scene, smoke]
+            .into_iter().enumerate().fold(0, |key, (index, enabled)| key | (u8::from(enabled) << index));
         let spawned = crate::spawn_pipeline("optional-render-pipelines", move || {
-                let cache_ref = pipeline_cache.as_ref().and_then(|cache| cache.pipeline.as_ref());
-                let shader = base_shader.clone();
-                let mut pipelines = PreparedModePipelines {
-                    ..Default::default()
+                let compile = || {
+                    let cache_ref = pipeline_cache.as_ref().and_then(|cache| cache.pipeline.as_ref());
+                    let shader = base_shader.clone();
+                    let mut pipelines = PreparedModePipelines {
+                        ..Default::default()
+                    };
+
+                    if full_world {
+                        let _stage = crate::ShaderCache::stage(&pipeline_cache, "full world");
+                        pipelines.full_world = Some(Self::make_world_mode_pipeline(
+                            &device, &base_shader, &scene_layout, "full world pass",
+                            "vs_fullscreen", "fs_world", &Self::hdr_targets(),
+                            Some(depth_state(wgpu::CompareFunction::Always)),
+                            cache_ref,
+                        ));
+                    }
+
+                    if samples {
+                        let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples world");
+                        let blend = wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Constant,
+                                dst_factor: wgpu::BlendFactor::OneMinusConstant,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Constant,
+                                dst_factor: wgpu::BlendFactor::OneMinusConstant,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        };
+                        let targets = Self::history_targets(None);
+                        pipelines.samples = Some(Self::make_world_mode_pipeline(
+                            &device,
+                            &shader,
+                            &scene_layout,
+                            "sample accumulation world trace",
+                            "vs_fullscreen",
+                            "fs_world_samples",
+                            &targets,
+                            Some(depth_state(wgpu::CompareFunction::Always)),
+                                cache_ref,
+                        ));
+                        let targets = Self::history_targets(Some(blend));
+                        pipelines.samples_merge = Some(Self::make_world_mode_pipeline(
+                            &device,
+                            &base_shader,
+                            &fill_layout,
+                            "sample accumulation merge",
+                            "vs_fullscreen",
+                            "fs_world_samples_merge",
+                            &targets,
+                            None,
+                            cache_ref,
+                        ));
+                        let targets = Self::hdr_targets();
+                        pipelines.fill = Some(Self::make_world_mode_pipeline(
+                            &device,
+                            &shader,
+                            &fill_layout,
+                            "progressive world fill",
+                            "vs_fullscreen",
+                            "fs_world_fill",
+                            &targets,
+                            Some(depth_state(wgpu::CompareFunction::Always)),
+                                cache_ref,
+                        ));
+                    }
+                    if sample_scene {
+                        let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples buildings and flights");
+                        pipelines.sample_scene = Some(ScenePipelines {
+                            inside: make_object_pipeline(&device, &object_shader, &scene_layout,
+                                "vs_object_inside_samples", "fs_object_samples", None, cache_ref),
+                            objects: make_object_pipeline(&device, &object_shader, &scene_layout,
+                                "vs_object_samples", "fs_object_samples", Some(wgpu::Face::Back), cache_ref),
+                            particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle_samples", cache_ref),
+                        });
+                    }
+                    if smoke {
+                        let _stage = crate::ShaderCache::stage(&pipeline_cache, "smoke");
+                        // Premultiplied colour over the scene; the HDR alpha channel is kept.
+                        let blend = wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Zero,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        };
+                        pipelines.smoke = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                            multiview_mask: None,
+                            label: Some("smoke"), layout: Some(&smoke_layout),
+                            vertex: wgpu::VertexState { module: &particle_shader, entry_point: Some("vs_smoke"), buffers: &[],
+                                compilation_options: Default::default() },
+                            fragment: Some(wgpu::FragmentState { module: &particle_shader, entry_point: Some("fs_smoke"),
+                                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
+                                compilation_options: Default::default() }),
+                            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Front), ..Default::default() },
+                            depth_stencil: None, multisample: Default::default(), cache: cache_ref,
+                        }));
+                    }
+                    if split_world {
+                        let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples surface buffers");
+                        pipelines.geometry_world = Some(Self::make_world_mode_pipeline(
+                            &device, &shader, &scene_layout, "samples surface buffers",
+                            "vs_fullscreen", "fs_world_geometry", &sample_lighting::geometry_targets(),
+                            Some(depth_state(wgpu::CompareFunction::Always)), cache_ref,
+                        ));
+                    }
+                    if geometry_scene {
+                        let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples surface buildings and flights");
+                        pipelines.geometry_scene = Some(ScenePipelines {
+                            inside: make_object_pipeline(&device, &object_shader, &scene_layout,
+                                "vs_object_inside", "fs_object_geometry", None, cache_ref),
+                            objects: make_object_pipeline(&device, &object_shader, &scene_layout,
+                                "vs_object", "fs_object_geometry", Some(wgpu::Face::Back), cache_ref),
+                            particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle_geometry", cache_ref),
+                        });
+                    }
+                    if split_lighting {
+                        let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples lighting");
+                        // Smooth shadows are selected by the frame flag, so one module serves both.
+                        let module = create_world_shader_module(&device, "samples lighting",
+                            crate::shader_src::COMMON, include_str!("shaders/sample_lighting.wgsl"));
+                        let light = |label, layout, entry, format, depth| Self::make_world_mode_pipeline(
+                            &device, &module, layout, label, "vs_fullscreen", entry,
+                            &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                            depth, cache_ref,
+                        );
+                        pipelines.light_trace = Some(light("samples sun visibility trace", &lighting_layouts.trace_pipeline,
+                            "fs_light_trace", HDR_FORMAT, None));
+                        pipelines.light_history = Some(light("samples lighting history", &lighting_layouts.history_pipeline,
+                            "fs_light_history", sample_lighting::LIGHT_FORMAT, None));
+                        pipelines.light_compose = Some(light("samples lighting compose", &lighting_layouts.compose_pipeline,
+                            "fs_light_compose", HDR_FORMAT, Some(depth_state(wgpu::CompareFunction::Always))));
+                    }
+                    if progressive {
+                        let _stage = crate::ShaderCache::stage(&pipeline_cache, "progressive 2x2/4x4");
+                        let targets = Self::history_targets(None);
+                        pipelines.progressive = Some(Self::make_world_mode_pipeline(
+                            &device,
+                            &shader,
+                            &scene_layout,
+                            "progressive world trace",
+                            "vs_progressive",
+                            "fs_world_progressive",
+                            &targets,
+                            None,
+                                cache_ref,
+                        ));
+                        // Edited tiles reuse the trace pipeline (instance 1): a second copy of
+                        // the shading code cost as much cold compile time as the first.
+                        pipelines.direct = pipelines.progressive.clone();
+                        pipelines.merge = Some(Self::make_world_mode_pipeline(
+                            &device,
+                            &shader,
+                            &fill_layout,
+                            "progressive world merge",
+                            "vs_fullscreen",
+                            "fs_world_merge",
+                            &targets,
+                            None,
+                                cache_ref,
+                        ));
+                        let targets = Self::hdr_targets();
+                        pipelines.fill = Some(Self::make_world_mode_pipeline(
+                            &device,
+                            &shader,
+                            &fill_layout,
+                            "progressive world fill",
+                            "vs_fullscreen",
+                            "fs_world_fill",
+                            &targets,
+                            Some(depth_state(wgpu::CompareFunction::Always)),
+                                cache_ref,
+                        ));
+                    }
+                    pipelines
                 };
-
-                if full_world {
-                    let _stage = crate::ShaderCache::stage(&pipeline_cache, "full world");
-                    pipelines.full_world = Some(Self::make_world_mode_pipeline(
-                        &device, &base_shader, &scene_layout, "full world pass",
-                        "vs_fullscreen", "fs_world", &Self::hdr_targets(),
-                        Some(depth_state(wgpu::CompareFunction::Always)),
-                        cache_ref,
-                    ));
-                }
-
-                if samples {
-                    let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples world");
-                    let blend = wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Constant,
-                            dst_factor: wgpu::BlendFactor::OneMinusConstant,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Constant,
-                            dst_factor: wgpu::BlendFactor::OneMinusConstant,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    };
-                    let targets = Self::history_targets(None);
-                    pipelines.samples = Some(Self::make_world_mode_pipeline(
-                        &device,
-                        &shader,
-                        &scene_layout,
-                        "sample accumulation world trace",
-                        "vs_fullscreen",
-                        "fs_world_samples",
-                        &targets,
-                        Some(depth_state(wgpu::CompareFunction::Always)),
-                            cache_ref,
-                    ));
-                    let targets = Self::history_targets(Some(blend));
-                    pipelines.samples_merge = Some(Self::make_world_mode_pipeline(
-                        &device,
-                        &base_shader,
-                        &fill_layout,
-                        "sample accumulation merge",
-                        "vs_fullscreen",
-                        "fs_world_samples_merge",
-                        &targets,
-                        None,
-                        cache_ref,
-                    ));
-                    let targets = Self::hdr_targets();
-                    pipelines.fill = Some(Self::make_world_mode_pipeline(
-                        &device,
-                        &shader,
-                        &fill_layout,
-                        "progressive world fill",
-                        "vs_fullscreen",
-                        "fs_world_fill",
-                        &targets,
-                        Some(depth_state(wgpu::CompareFunction::Always)),
-                            cache_ref,
-                    ));
-                }
-                if sample_scene {
-                    let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples buildings and flights");
-                    pipelines.sample_scene = Some(ScenePipelines {
-                        inside: make_object_pipeline(&device, &object_shader, &scene_layout,
-                            "vs_object_inside_samples", "fs_object_samples", None, cache_ref),
-                        objects: make_object_pipeline(&device, &object_shader, &scene_layout,
-                            "vs_object_samples", "fs_object_samples", Some(wgpu::Face::Back), cache_ref),
-                        particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle_samples", cache_ref),
-                    });
-                }
-                if smoke {
-                    let _stage = crate::ShaderCache::stage(&pipeline_cache, "smoke");
-                    // Premultiplied colour over the scene; the HDR alpha channel is kept.
-                    let blend = wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    };
-                    pipelines.smoke = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        multiview_mask: None,
-                        label: Some("smoke"), layout: Some(&smoke_layout),
-                        vertex: wgpu::VertexState { module: &particle_shader, entry_point: Some("vs_smoke"), buffers: &[],
-                            compilation_options: Default::default() },
-                        fragment: Some(wgpu::FragmentState { module: &particle_shader, entry_point: Some("fs_smoke"),
-                            targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
-                            compilation_options: Default::default() }),
-                        primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Front), ..Default::default() },
-                        depth_stencil: None, multisample: Default::default(), cache: cache_ref,
-                    }));
-                }
-                if split_world {
-                    let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples surface buffers");
-                    pipelines.geometry_world = Some(Self::make_world_mode_pipeline(
-                        &device, &shader, &scene_layout, "samples surface buffers",
-                        "vs_fullscreen", "fs_world_geometry", &sample_lighting::geometry_targets(),
-                        Some(depth_state(wgpu::CompareFunction::Always)), cache_ref,
-                    ));
-                }
-                if geometry_scene {
-                    let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples surface buildings and flights");
-                    pipelines.geometry_scene = Some(ScenePipelines {
-                        inside: make_object_pipeline(&device, &object_shader, &scene_layout,
-                            "vs_object_inside", "fs_object_geometry", None, cache_ref),
-                        objects: make_object_pipeline(&device, &object_shader, &scene_layout,
-                            "vs_object", "fs_object_geometry", Some(wgpu::Face::Back), cache_ref),
-                        particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle_geometry", cache_ref),
-                    });
-                }
-                if split_lighting {
-                    let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples lighting");
-                    // Smooth shadows are selected by the frame flag, so one module serves both.
-                    let module = create_world_shader_module(&device, "samples lighting",
-                        crate::shader_src::COMMON, include_str!("shaders/sample_lighting.wgsl"));
-                    let light = |label, layout, entry, format, depth| Self::make_world_mode_pipeline(
-                        &device, &module, layout, label, "vs_fullscreen", entry,
-                        &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                        depth, cache_ref,
-                    );
-                    pipelines.light_trace = Some(light("samples sun visibility trace", &lighting_layouts.trace_pipeline,
-                        "fs_light_trace", HDR_FORMAT, None));
-                    pipelines.light_history = Some(light("samples lighting history", &lighting_layouts.history_pipeline,
-                        "fs_light_history", sample_lighting::LIGHT_FORMAT, None));
-                    pipelines.light_compose = Some(light("samples lighting compose", &lighting_layouts.compose_pipeline,
-                        "fs_light_compose", HDR_FORMAT, Some(depth_state(wgpu::CompareFunction::Always))));
-                }
-                if progressive {
-                    let _stage = crate::ShaderCache::stage(&pipeline_cache, "progressive 2x2/4x4");
-                    let targets = Self::history_targets(None);
-                    pipelines.progressive = Some(Self::make_world_mode_pipeline(
-                        &device,
-                        &shader,
-                        &scene_layout,
-                        "progressive world trace",
-                        "vs_progressive",
-                        "fs_world_progressive",
-                        &targets,
-                        None,
-                            cache_ref,
-                    ));
-                    // Edited tiles reuse the trace pipeline (instance 1): a second copy of
-                    // the shading code cost as much cold compile time as the first.
-                    pipelines.direct = pipelines.progressive.clone();
-                    pipelines.merge = Some(Self::make_world_mode_pipeline(
-                        &device,
-                        &shader,
-                        &fill_layout,
-                        "progressive world merge",
-                        "vs_fullscreen",
-                        "fs_world_merge",
-                        &targets,
-                        None,
-                            cache_ref,
-                    ));
-                    let targets = Self::hdr_targets();
-                    pipelines.fill = Some(Self::make_world_mode_pipeline(
-                        &device,
-                        &shader,
-                        &fill_layout,
-                        "progressive world fill",
-                        "vs_fullscreen",
-                        "fs_world_fill",
-                        &targets,
-                        Some(depth_state(wgpu::CompareFunction::Always)),
-                            cache_ref,
-                    ));
-                }
+                let pipelines = match &pipeline_cache {
+                    Some(cache) => cache.mode_pipelines(variant, compile),
+                    None => compile(),
+                };
                 let _ = sender.send(pipelines);
             });
         if let Err(error) = spawned {
@@ -2666,7 +2689,7 @@ impl VoxelRenderer {
             frame.indirect_quality = self.indirect_quality;
             frame.sync(device, &rt.scene);
             let had_gi = frame.gi_ready();
-            if frame.set_gi(device, queue, &self.layout, want_gi, self.pipeline_cache.as_ref().and_then(|c| c.pipeline.as_ref())) && !had_gi {
+            if frame.set_gi(device, queue, &self.layout, want_gi, self.pipeline_cache.as_deref()) && !had_gi {
                 if let Some(cache) = &self.pipeline_cache { cache.save_background(); }
             }
         }
@@ -2680,7 +2703,7 @@ impl VoxelRenderer {
             return;
         }
         if matches!(self.rt, crate::rt::RtSlot::Idle) {
-            self.rt = crate::rt::RtSlot::start(device, queue, self.gpu_world.dims(), self.rt_split);
+            self.rt = crate::rt::RtSlot::start(device, queue, self.gpu_world.dims(), self.rt_split, self.pipeline_cache.clone());
         }
         let budget = self.rt_build_budget;
         let rescan = self.rt.runtime().is_some() && !self.rt.failed() && !self.gpu_world.rt_candidates_enabled();
@@ -2817,7 +2840,7 @@ impl VoxelRenderer {
         crate::model_gpu::ModelRenderer::validate_instances(instances)?;
         if self.models.is_none() && !instances.is_empty() {
             self.models = Some(crate::model_gpu::ModelRenderer::new(device, &self.layout, &self.scene_shadows.layout,
-                self.pipeline_cache.as_ref().and_then(|c| c.pipeline.as_ref())));
+                self.pipeline_cache.as_ref()));
             if let Some(cache) = &self.pipeline_cache { cache.save_background(); }
         }
         if let Some(models) = &mut self.models {
@@ -3205,8 +3228,7 @@ impl VoxelRenderer {
             control.map(|timer| timer.compute_writes(SLOT_CLIPMAPS as u32)),
         );
         if self.vortices.is_none() && !self.vortex_inputs.is_empty() {
-            self.vortices = Some(crate::vortex::VortexRenderer::new(device,
-                self.pipeline_cache.as_ref().and_then(|c| c.pipeline.as_ref())));
+            self.vortices = Some(crate::vortex::VortexRenderer::new(device, self.pipeline_cache.as_deref()));
             if let Some(cache) = &self.pipeline_cache { cache.save_background(); }
         }
         if let Some(vortices) = &mut self.vortices {

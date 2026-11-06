@@ -75,19 +75,29 @@ pub struct RtStatus {
 
 impl RtSlot {
     /// Starts the runtime on `device`, which must have been created with ray query for it to run.
-    pub fn start(device: &wgpu::Device, queue: &wgpu::Queue, regions_per_axis: u32, split: u32) -> Self {
+    pub fn start(
+        device: &wgpu::Device, queue: &wgpu::Queue, regions_per_axis: u32, split: u32,
+        registry: Option<std::sync::Arc<crate::ShaderCache>>,
+    ) -> Self {
         let regions = regions_per_axis.saturating_pow(3);
         if let Err(reason) = caps::check_device(device, regions) {
             log::warn!("ray tracing unavailable: {reason}");
             return Self::Unavailable(reason);
         }
-        log::info!("ray tracing: running the startup self-test");
+        let phase = match registry.as_ref().and_then(|registry| registry.rt_self_test.get()) {
+            Some(Ok(test)) => Phase::Passed(test.clone()),
+            Some(Err(reason)) => return Self::Unavailable(reason.clone()),
+            None => {
+                log::info!("ray tracing: running the startup self-test");
+                Phase::Testing(caps::spawn_self_test(device.clone(), queue.clone(), registry))
+            }
+        };
         Self::Running(Box::new(RtRuntime {
             scene: RtScene::new_candidates(device, regions_per_axis, split),
             frame: None,
             build: RtBuildStats::default(),
             software: false,
-            phase: Phase::Testing(caps::spawn_self_test(device.clone(), queue.clone())),
+            phase,
         }))
     }
 

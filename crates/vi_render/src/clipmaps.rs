@@ -118,8 +118,70 @@ pub struct Clipmaps {
     pending: Vec<Update>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ClipmapPipeline {
+    update_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
 impl Clipmaps {
-    pub fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> Self {
+    pub(crate) fn compile(
+        device: &wgpu::Device, layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>,
+    ) -> ClipmapPipeline {
+        let update_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("clipmap update bounds"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("3D clipmap generation"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!(
+                    "{}\n{}",
+                    crate::shader_src::COMMON,
+                    include_str!("shaders/clipmaps.wgsl")
+                )
+                .into(),
+            ),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("clipmap generation"),
+            bind_group_layouts: &[Some(layout), Some(&update_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("3D density clipmaps"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("update_clipmaps"),
+            compilation_options: Default::default(),
+            cache,
+        });
+        ClipmapPipeline { update_layout, pipeline }
+    }
+
+    pub fn new(device: &wgpu::Device, compiled: ClipmapPipeline) -> Self {
+        let ClipmapPipeline { update_layout, pipeline } = compiled;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("3D density/normal clipmaps (16 MiB)"),
             size: wgpu::Extent3d {
@@ -148,31 +210,6 @@ impl Clipmaps {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let update_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("clipmap update bounds"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                    },
-                    count: None,
-                },
-            ],
-        });
         let updates = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("clipmap incremental slabs"),
             size: (UPDATE_STRIDE * MAX_UPDATES) as u64,
@@ -196,30 +233,6 @@ impl Clipmaps {
                     resource: wgpu::BindingResource::TextureView(&view),
                 },
             ],
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("3D clipmap generation"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "{}\n{}",
-                    crate::shader_src::COMMON,
-                    include_str!("shaders/clipmaps.wgsl")
-                )
-                .into(),
-            ),
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("clipmap generation"),
-            bind_group_layouts: &[Some(layout), Some(&update_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("3D density clipmaps"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("update_clipmaps"),
-            compilation_options: Default::default(),
-            cache,
         });
         Self {
             texture,

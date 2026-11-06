@@ -65,7 +65,8 @@ pub struct HvicStats {
     pub deferred: u32,
 }
 
-struct Pipelines {
+#[derive(Clone)]
+pub(crate) struct HvicPipelines {
     begin: wgpu::ComputePipeline,
     invalidate: wgpu::ComputePipeline,
     request: wgpu::ComputePipeline,
@@ -80,8 +81,8 @@ pub(crate) struct Hvic {
     pub(crate) counters: wgpu::Buffer,
     boxes: wgpu::Buffer,
     params: wgpu::Buffer,
-    pipelines: Option<Pipelines>,
-    pending: Option<Receiver<Pipelines>>,
+    pipelines: Option<HvicPipelines>,
+    pending: Option<Receiver<HvicPipelines>>,
     frame: u32,
     box_count: u32,
     /// Resolve tiles (4x4 pixels) of the cache resolution.
@@ -152,36 +153,41 @@ impl Hvic {
         let [scene, empty, cache] = layouts.map(Clone::clone);
         let source = format!("{source}\n{}", include_str!("shaders/hvic.wgsl"));
         let _ = crate::spawn_pipeline("hvic-pipelines", move || {
-            let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("HVIC"),
-                bind_group_layouts: &[Some(&scene), Some(&empty), Some(&cache), Some(&layout)],
-                immediate_size: 0,
-            });
-            let m = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("HVIC"),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-            let stage = crate::ShaderCache::stage(&shader_cache, "HVIC");
-            let pipeline_cache = shader_cache.as_ref().and_then(|c| c.pipeline.as_ref());
-            let compute = |entry: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pl),
-                module: &m,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: pipeline_cache,
-            });
-            let pipelines = Pipelines {
-                begin: compute("hvic_begin"),
-                invalidate: compute("hvic_invalidate"),
-                request: compute("hvic_request"),
-                update: compute("hvic_update"),
-                resolve: compute("hvic_resolve"),
-                gather: gather_pipeline(&d, &pl, &m, "fs_hvic_gather", true, pipeline_cache),
-                debug: gather_pipeline(&d, &pl, &m, "fs_hvic_debug", false, pipeline_cache),
+            let compile = || {
+                let _stage = crate::ShaderCache::stage(&shader_cache, "HVIC");
+                let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("HVIC"),
+                    bind_group_layouts: &[Some(&scene), Some(&empty), Some(&cache), Some(&layout)],
+                    immediate_size: 0,
+                });
+                let m = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("HVIC"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+                let pipeline_cache = shader_cache.as_ref().and_then(|c| c.pipeline.as_ref());
+                let compute = |entry: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&pl),
+                    module: &m,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: pipeline_cache,
+                });
+                HvicPipelines {
+                    begin: compute("hvic_begin"),
+                    invalidate: compute("hvic_invalidate"),
+                    request: compute("hvic_request"),
+                    update: compute("hvic_update"),
+                    resolve: compute("hvic_resolve"),
+                    gather: gather_pipeline(&d, &pl, &m, "fs_hvic_gather", true, pipeline_cache),
+                    debug: gather_pipeline(&d, &pl, &m, "fs_hvic_debug", false, pipeline_cache),
+                }
+            };
+            let pipelines = match &shader_cache {
+                Some(cache) => cache.hvic.get_or_init(compile).clone(),
+                None => compile(),
             };
             let _ = tx.send(pipelines);
-            drop(stage);
         });
         Self {
             group,
