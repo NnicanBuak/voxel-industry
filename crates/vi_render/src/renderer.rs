@@ -941,6 +941,30 @@ struct ScenePipelines {
     particles: wgpu::RenderPipeline,
 }
 
+#[derive(Clone)]
+pub(crate) struct BasePipelines {
+    source_layout: wgpu::BindGroupLayout,
+    pub(crate) layout: wgpu::BindGroupLayout,
+    composite_layout: wgpu::BindGroupLayout,
+    fill_layout: wgpu::BindGroupLayout,
+    scene_layout: wgpu::PipelineLayout,
+    fill_pipeline_layout: wgpu::PipelineLayout,
+    smoke_layout: wgpu::BindGroupLayout,
+    smoke_pipeline_layout: wgpu::PipelineLayout,
+    world_shader: wgpu::ShaderModule,
+    scene_object_shader: wgpu::ShaderModule,
+    scene_particle_shader: wgpu::ShaderModule,
+    sky_pipeline: wgpu::RenderPipeline,
+    world_pipeline: wgpu::RenderPipeline,
+    object_inside_pipeline: wgpu::RenderPipeline,
+    object_pipeline: wgpu::RenderPipeline,
+    marker_visible_pipeline: wgpu::RenderPipeline,
+    marker_occluded_pipeline: wgpu::RenderPipeline,
+    particle_pipeline: wgpu::RenderPipeline,
+    composite_pipeline: wgpu::RenderPipeline,
+    history_seed_pipeline: wgpu::RenderPipeline,
+}
+
 /// Renders a frame in three passes: the voxel world raymarched into an HDR target with depth,
 /// buildings rasterized on top with depth testing, and a composite pass that tone maps and
 /// adds display-space effects into the output view.
@@ -1158,67 +1182,11 @@ impl VoxelRenderer {
         Self::new_cached(device, queue, format, world, None)
     }
 
-    pub fn new_cached(
+    pub(crate) fn compile_base_pipelines(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
-        world: &World,
-        pipeline_cache: Option<std::sync::Arc<crate::ShaderCache>>,
-    ) -> Self {
-        let cache_ref = pipeline_cache.as_ref().map(|cache| &cache.pipeline);
-        let renderer_startup = std::time::Instant::now();
-        let gpu_world_started = std::time::Instant::now();
-        let gpu_world = GpuWorld::new(device, queue, world);
-        log::info!(
-            "renderer startup: voxel GPU buffers ready in {:.2}s",
-            gpu_world_started.elapsed().as_secs_f32()
-        );
-        let (height_view, terrain) = create_height_texture(device, queue, world);
-        let slope = world.generator().terrain_slope_bound();
-        let terrain_lipschitz = (1.0 + slope * slope).sqrt();
-        log::info!("terrain slope bound {slope:.2}, height Lipschitz constant {terrain_lipschitz:.2}");
-        let feedback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("visible chunks"),
-            size: (FEEDBACK_WORDS * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let feedback_readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("visible chunk readback"),
-            size: feedback.size(),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("frame uniforms"),
-            size: std::mem::size_of::<FrameUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let materials = create_material_buffer(device, world.materials());
-        let flag_words = vec![0u32; FEEDBACK_WORDS];
-        let flags = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("chunk flags"),
-            size: (flag_words.len() * 4).max(16) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let instances = create_instance_buffer(device, 256);
-        let particles = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("flights"),
-            size: (MAX_PARTICLES * std::mem::size_of::<GpuFlight>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dust_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("dust puffs"),
-            size: (MAX_DUST_PUFFS * std::mem::size_of::<GpuDust>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
+        cache_ref: Option<&wgpu::PipelineCache>,
+    ) -> BasePipelines {
         let stages =
             wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
         let storage = |binding, visibility| wgpu::BindGroupLayoutEntry {
@@ -1319,12 +1287,6 @@ impl VoxelRenderer {
             label: Some("voxel layout"),
             entries: &layout_entries,
         });
-        let clipmaps_started = std::time::Instant::now();
-        let clipmaps = Clipmaps::new(device, &source_layout, cache_ref);
-        log::info!(
-            "renderer startup: clipmap resources ready in {:.2}s",
-            clipmaps_started.elapsed().as_secs_f32()
-        );
         let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("composite layout"),
             entries: &[
@@ -1408,7 +1370,6 @@ impl VoxelRenderer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let lighting_layouts = LightLayouts::new(device, &layout);
         let composite_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("composite pipeline layout"),
@@ -1511,31 +1472,8 @@ impl VoxelRenderer {
         let marker_visible_pipeline = make_object_pipeline(device, &object_shader, &scene_layout, "vs_object_inside", "fs_marker_visible", None, cache_ref);
         let marker_occluded_pipeline = make_object_pipeline(device, &object_shader, &scene_layout, "vs_object_inside", "fs_marker_occluded", None, cache_ref);
         let particle_pipeline = make_particle_pipeline(device, &particle_shader, &scene_layout, "fs_particle_fast", cache_ref);
-        let scene_object_shader = object_shader.clone();
-        let scene_particle_shader = particle_shader.clone();
-        let pending_scene_pipelines = {
-            let pipeline_cache = pipeline_cache.clone();
-            let device = device.clone();
-            let scene_layout = scene_layout.clone();
-            let (sender, receiver) = std::sync::mpsc::channel();
-            match crate::spawn_pipeline("scene-shadow-pipelines", move || {
-                let cache_ref = pipeline_cache.as_ref().map(|cache| &cache.pipeline);
-                let stage = crate::ShaderCache::stage(&pipeline_cache, "shadowed buildings and flights");
-                let pipelines = ScenePipelines {
-                    inside: make_object_pipeline(&device, &object_shader, &scene_layout,
-                        "vs_object_inside", "fs_object", None, cache_ref),
-                    objects: make_object_pipeline(&device, &object_shader, &scene_layout,
-                        "vs_object", "fs_object", Some(wgpu::Face::Back), cache_ref),
-                    particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle", cache_ref),
-                };
-                drop(stage);
-                let _ = sender.send(pipelines);
-            }) {
-                Ok(_) => Some(receiver),
-                Err(error) => { log::warn!("could not prepare scene shadows: {error}"); None }
-            }
-        };
-
+        let scene_object_shader = object_shader;
+        let scene_particle_shader = particle_shader;
         let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             multiview_mask: None,
             label: Some("composite pass"),
@@ -1567,9 +1505,109 @@ impl VoxelRenderer {
             "vs_fullscreen", "fs_history_seed", &Self::history_targets(None), None, cache_ref,
         );
 
+        BasePipelines { source_layout, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline }
+    }
+
+    pub fn new_cached(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        world: &World,
+        pipeline_cache: Option<std::sync::Arc<crate::ShaderCache>>,
+    ) -> Self {
+        let cache_ref = pipeline_cache.as_ref().and_then(|cache| cache.pipeline.as_ref());
+        let renderer_startup = std::time::Instant::now();
+        let gpu_world_started = std::time::Instant::now();
+        let gpu_world = GpuWorld::new(device, queue, world);
+        log::info!(
+            "renderer startup: voxel GPU buffers ready in {:.2}s",
+            gpu_world_started.elapsed().as_secs_f32()
+        );
+        let (height_view, terrain) = create_height_texture(device, queue, world);
+        let slope = world.generator().terrain_slope_bound();
+        let terrain_lipschitz = (1.0 + slope * slope).sqrt();
+        log::info!("terrain slope bound {slope:.2}, height Lipschitz constant {terrain_lipschitz:.2}");
+        let feedback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("visible chunks"),
+            size: (FEEDBACK_WORDS * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let feedback_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("visible chunk readback"),
+            size: feedback.size(),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame uniforms"),
+            size: std::mem::size_of::<FrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let materials = create_material_buffer(device, world.materials());
+        let flag_words = vec![0u32; FEEDBACK_WORDS];
+        let flags = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chunk flags"),
+            size: (flag_words.len() * 4).max(16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let instances = create_instance_buffer(device, 256);
+        let particles = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("flights"),
+            size: (MAX_PARTICLES * std::mem::size_of::<GpuFlight>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dust_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dust puffs"),
+            size: (MAX_DUST_PUFFS * std::mem::size_of::<GpuDust>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let BasePipelines { source_layout, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline } = match &pipeline_cache {
+            Some(cache) => cache.base_pipelines(device, format),
+            None => Self::compile_base_pipelines(device, format, None),
+        };
+        let lighting_layouts = LightLayouts::new(device, &layout);
+        let object_shader = scene_object_shader.clone();
+        let particle_shader = scene_particle_shader.clone();
+        let clipmaps_started = std::time::Instant::now();
+        let clipmaps = Clipmaps::new(device, &source_layout, cache_ref);
+        log::info!(
+            "renderer startup: clipmap resources ready in {:.2}s",
+            clipmaps_started.elapsed().as_secs_f32()
+        );
+        let pending_scene_pipelines = {
+            let pipeline_cache = pipeline_cache.clone();
+            let device = device.clone();
+            let scene_layout = scene_layout.clone();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            match crate::spawn_pipeline("scene-shadow-pipelines", move || {
+                let cache_ref = pipeline_cache.as_ref().and_then(|cache| cache.pipeline.as_ref());
+                let stage = crate::ShaderCache::stage(&pipeline_cache, "shadowed buildings and flights");
+                let pipelines = ScenePipelines {
+                    inside: make_object_pipeline(&device, &object_shader, &scene_layout,
+                        "vs_object_inside", "fs_object", None, cache_ref),
+                    objects: make_object_pipeline(&device, &object_shader, &scene_layout,
+                        "vs_object", "fs_object", Some(wgpu::Face::Back), cache_ref),
+                    particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle", cache_ref),
+                };
+                drop(stage);
+                let _ = sender.send(pipelines);
+            }) {
+                Ok(_) => Some(receiver),
+                Err(error) => { log::warn!("could not prepare scene shadows: {error}"); None }
+            }
+        };
+
         let scene_shadows = crate::scene_shadows::SceneShadows::new(device);
         let viewmodel_shadows = crate::scene_shadows::SceneShadows::new(device);
-        let normals = crate::voxel_normals::VoxelNormalCache::new(device, &source_layout);
+        let normals = crate::voxel_normals::VoxelNormalCache::new(device, &source_layout, cache_ref);
         let source_group = Self::make_bind_group(
             device,
             &source_layout,
@@ -1744,7 +1782,7 @@ impl VoxelRenderer {
 
     fn prepare_wireframe(&mut self, device: &wgpu::Device) {
         if !self.wireframe || self.wire_pipelines.is_some() { return; }
-        let cache = self.pipeline_cache.as_ref().map(|c| &c.pipeline);
+        let cache = self.pipeline_cache.as_ref().and_then(|c| c.pipeline.as_ref());
         self.wire_pipelines = Some(WireframePipelines {
             scene: ScenePipelines {
                 objects: make_object_pipeline(device, &self.object_shader, &self.scene_pipeline_layout,
@@ -1938,7 +1976,7 @@ impl VoxelRenderer {
         let (sender, receiver) = std::sync::mpsc::channel();
         self.pending_mode_pipelines = Some(receiver);
         let spawned = crate::spawn_pipeline("optional-render-pipelines", move || {
-                let cache_ref = pipeline_cache.as_ref().map(|cache| &cache.pipeline);
+                let cache_ref = pipeline_cache.as_ref().and_then(|cache| cache.pipeline.as_ref());
                 let shader = base_shader.clone();
                 let mut pipelines = PreparedModePipelines {
                     ..Default::default()
@@ -2497,6 +2535,21 @@ impl VoxelRenderer {
         material != vi_core::AIR && !world.materials().get(material).invisible
     }
 
+    pub(crate) fn compile_rt_pipelines(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> crate::rt::RtPipelines {
+        let depth = wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        };
+        crate::rt::RtFrame::compile(device, layout, &Self::hdr_targets(), Some(depth), cache)
+    }
+
     /// Creates or resizes the G-buffer of the RT path and rebinds reallocated acceleration structures.
     fn prepare_rt_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, internal: (u32, u32), want_gi: bool) {
         let Some(rt) = self.rt.runtime_mut() else { return };
@@ -2504,28 +2557,23 @@ impl VoxelRenderer {
             frame.resize(device, &rt.scene, internal);
         }
         if rt.frame.is_none() {
-            let depth = wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            };
             let started = std::time::Instant::now();
-            rt.frame = Some(crate::rt::RtFrame::new(
-                device,
-                &self.layout,
-                &rt.scene,
-                internal,
-                &Self::hdr_targets(),
-                Some(depth),
-                self.pipeline_cache.as_ref().map(|c| &c.pipeline),
-            ));
+            let pipelines = match &self.pipeline_cache {
+                Some(cache) => {
+                    let Some(pipelines) = cache.request_rt(device, &self.layout) else { return };
+                    pipelines
+                }
+                None => Self::compile_rt_pipelines(device, &self.layout, None),
+            };
+            rt.frame = Some(crate::rt::RtFrame::from_pipelines(device, &rt.scene, internal, pipelines));
             log::info!("ray tracing: frame passes for {}x{} ready in {:.2}s", internal.0, internal.1, started.elapsed().as_secs_f32());
         }
         if let Some(frame) = rt.frame.as_mut() {
             frame.sync(device, &rt.scene);
-            frame.set_gi(device, queue, &self.layout, want_gi, self.pipeline_cache.as_ref().map(|c| &c.pipeline));
+            let had_gi = frame.gi_ready();
+            if frame.set_gi(device, queue, &self.layout, want_gi, self.pipeline_cache.as_ref().and_then(|c| c.pipeline.as_ref())) && !had_gi {
+                if let Some(cache) = &self.pipeline_cache { cache.save_background(); }
+            }
         }
     }
 
@@ -2561,7 +2609,9 @@ impl VoxelRenderer {
         self.sync(device, queue, world);
         loop {
             self.sync_rt(device, queue, world);
-            if self.rt.settled() {
+            if self.rt.settled() && self.pipeline_cache.as_ref()
+                .is_none_or(|cache| cache.request_rt(device, &self.layout).is_some())
+            {
                 return true;
             }
             if self.render_mode == crate::rt::RenderMode::Standard || self.rt.failed() || started.elapsed() >= timeout {
@@ -2662,7 +2712,9 @@ impl VoxelRenderer {
     pub fn set_models(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[crate::ModelInstance]) -> anyhow::Result<()> {
         crate::model_gpu::ModelRenderer::validate_instances(instances)?;
         if self.models.is_none() && !instances.is_empty() {
-            self.models = Some(crate::model_gpu::ModelRenderer::new(device, &self.layout, &self.scene_shadows.layout));
+            self.models = Some(crate::model_gpu::ModelRenderer::new(device, &self.layout, &self.scene_shadows.layout,
+                self.pipeline_cache.as_ref().and_then(|c| c.pipeline.as_ref())));
+            if let Some(cache) = &self.pipeline_cache { cache.save_background(); }
         }
         if let Some(models) = &mut self.models {
             models.set_settings(queue, self.model_pbr);
@@ -2790,7 +2842,7 @@ impl VoxelRenderer {
         // Inside a solid voxel every ray would first have to leave it: skip the world and draw the
         // rest (sky, objects, particles) instead of spending GPU time on the inside.
         let trace_world = self.world_visible && !self.camera_in_solid;
-        let rt_active = self.render_mode != crate::rt::RenderMode::Standard
+        let mut rt_active = self.render_mode != crate::rt::RenderMode::Standard
             && !self.wireframe
             && !ray_cost && !self.normals_debug && !self.hvic_debug
             && trace_world
@@ -2798,6 +2850,7 @@ impl VoxelRenderer {
             && self.rt.ready();
         if rt_active {
             self.prepare_rt_frame(device, queue, internal, self.gi);
+            rt_active = self.rt.runtime().is_some_and(|rt| rt.frame.is_some());
         }
         self.rt_drawn = rt_active;
         if self.progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting
@@ -3040,7 +3093,9 @@ impl VoxelRenderer {
             control.map(|timer| timer.compute_writes(SLOT_CLIPMAPS as u32)),
         );
         if self.vortices.is_none() && !self.vortex_inputs.is_empty() {
-            self.vortices = Some(crate::vortex::VortexRenderer::new(device));
+            self.vortices = Some(crate::vortex::VortexRenderer::new(device,
+                self.pipeline_cache.as_ref().and_then(|c| c.pipeline.as_ref())));
+            if let Some(cache) = &self.pipeline_cache { cache.save_background(); }
         }
         if let Some(vortices) = &mut self.vortices {
             vortices.prepare(device, queue, &self.vortex_inputs, self.vortex_settings, camera,

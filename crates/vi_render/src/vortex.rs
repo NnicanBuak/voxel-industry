@@ -316,7 +316,7 @@ pub(crate) struct VortexRenderer {
     last_time: Option<f32>,
 }
 impl VortexRenderer {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vortex camera"),
             size: std::mem::size_of::<CameraUniform>() as u64,
@@ -422,7 +422,7 @@ impl VortexRenderer {
                 bias: Default::default(),
             }),
             multisample: Default::default(),
-            cache: None,
+            cache,
         });
         let indices: Vec<u16> = (0..MAX_SEGMENTS as u16)
             .flat_map(|s| {

@@ -50,6 +50,7 @@ impl ImpostorRenderer {
         device: &wgpu::Device,
         scene_layout: &wgpu::BindGroupLayout,
         _shadow_layout: &wgpu::BindGroupLayout,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("impostor atlas and instances"),
@@ -104,6 +105,7 @@ impl ImpostorRenderer {
         });
         let scene_layout = scene_layout.clone();
         let batch_layout = layout.clone();
+        let cache = cache.cloned();
         let pipeline = move |device: &wgpu::Device, quality, planes| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("impostor"),
@@ -149,7 +151,7 @@ impl ImpostorRenderer {
                 }),
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: cache.as_ref(),
             })
         };
         let color = (0..9).map(|_| None).collect();

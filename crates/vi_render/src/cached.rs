@@ -43,6 +43,7 @@ struct Readback {
 }
 
 pub(crate) struct CachedRenderer {
+    pipeline_cache: Option<std::sync::Arc<crate::ShaderCache>>,
     size: (u32, u32),
     groups: [wgpu::BindGroup; 2],
     params: wgpu::Buffer,
@@ -182,6 +183,7 @@ impl CachedRenderer {
             bind_group_layouts: &[Some(scene), Some(&empty_layout), Some(&layout)],
             immediate_size: 0,
         });
+        let pipeline_cache = cache.clone();
         let source = format!(
             "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}\n{}",
             vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
@@ -212,7 +214,7 @@ impl CachedRenderer {
                     module: &m,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    cache: cache.as_ref().map(|c| &c.pipeline),
+                    cache: cache.as_ref().and_then(|c| c.pipeline.as_ref()),
                 })
             })
             .to_vec();
@@ -222,7 +224,7 @@ impl CachedRenderer {
                 &m,
                 "fs_cached",
                 false,
-                cache.as_ref().map(|c| &c.pipeline),
+                cache.as_ref().and_then(|c| c.pipeline.as_ref()),
             );
             let _ = tx.send(Pipelines { compute, render });
         });
@@ -261,6 +263,7 @@ impl CachedRenderer {
             index: 0,
             enabled: false,
             refresh: 0.0,
+            pipeline_cache,
             gi_fraction: 1.0 / 16.0,
             old_light: None,
             revision: 0,
@@ -435,7 +438,8 @@ impl CachedRenderer {
             [&self.scene_layout, &self.empty_layout, &self.layout],
             &self.source,
             self.size,
-            |d, pl, m, entry, add| overlay_pipeline(d, pl, m, entry, true, add, None),
+            self.pipeline_cache.clone(),
+            |d, pl, m, entry, add, cache| overlay_pipeline(d, pl, m, entry, true, add, cache),
         ));
     }
     fn create_gi(&mut self, device: &wgpu::Device) {
@@ -489,7 +493,9 @@ impl CachedRenderer {
         let scene = self.scene_layout.clone();
         let empty_layout = self.empty_layout.clone();
         let cache_layout = self.layout.clone();
+        let cache = self.pipeline_cache.clone();
         let _ = crate::spawn_pipeline("optional-diffuse-GI", move || {
+            let _stage = crate::ShaderCache::stage(&cache, "cached indirect light");
             let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("diffuse GI"),
                 bind_group_layouts: &[Some(&scene), Some(&empty_layout), Some(&cache_layout), Some(&layout)],
@@ -499,7 +505,7 @@ impl CachedRenderer {
                 label: Some("single bounce diffuse GI"),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
-            let p = render_pipeline(&d, &pl, &m, "fs_cached_gi", true, None);
+            let p = render_pipeline(&d, &pl, &m, "fs_cached_gi", true, cache.as_ref().and_then(|c| c.pipeline.as_ref()));
             let _ = tx.send(p);
         });
         self.gi = Some(Gi {

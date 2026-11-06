@@ -25,6 +25,10 @@ pub struct StartupPreview {
 
 impl StartupPreview {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        Self::new_cached(device, format, None)
+    }
+
+    pub fn new_cached(device: &wgpu::Device, format: wgpu::TextureFormat, cache: Option<&crate::ShaderCache>) -> Self {
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("startup preview uniforms"),
             size: std::mem::size_of::<PreviewUniforms>() as u64,
@@ -84,7 +88,7 @@ impl StartupPreview {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            cache: None,
+            cache: cache.and_then(|c| c.pipeline.as_ref()),
         });
         Self {
             pipeline,

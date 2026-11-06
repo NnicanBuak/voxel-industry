@@ -431,7 +431,7 @@ impl Gfx {
         };
         surface.configure(&gpu.device, &config);
         log::info!("presentation mode: {:?}, render resolution: {:.0}%", config.present_mode, game.graphics.effective_scale(config.height) * 100.0);
-        let preview = StartupPreview::new(&gpu.device, format);
+        let preview = StartupPreview::new_cached(&gpu.device, format, gpu.pipeline_cache.as_deref());
 
         let renderer = if world_visible {
             let built = Instant::now();
@@ -443,6 +443,9 @@ impl Gfx {
             log::info!("renderer built in {:.0} ms", built.elapsed().as_secs_f32() * 1000.0);
             Some(renderer)
         } else {
+            if let Some(cache) = &gpu.pipeline_cache {
+                cache.warm_up(&gpu.device, format, game.graphics.resolve_tracer(gpu.ray_tracing) != vi_render::RenderMode::Standard);
+            }
             log::info!("deferring hidden stand-in renderer until the generated moon is ready");
             None
         };

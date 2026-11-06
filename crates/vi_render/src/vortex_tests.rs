@@ -149,7 +149,7 @@ fn gpu_depth_hides_only_occluded_ribbons_and_preserves_side_and_front_flow() {
     let near = 0.1;
     let view_proj = Mat4::perspective_infinite_reverse_rh(camera.fov_y, 1.0, near)
         * Mat4::look_to_rh(Vec3::ZERO, camera.forward, camera.up);
-    let mut renderer = VortexRenderer::new(device);
+    let mut renderer = VortexRenderer::new(device, None);
     let input = VacuumVortex::new(Vec3::ZERO, Vec3::Z, 0.8, 12.0, 5.0);
     let settings = VortexSettings::default();
     let blocker_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

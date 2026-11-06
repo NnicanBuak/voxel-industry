@@ -58,7 +58,7 @@ pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 }
 
 /// Depth-only pipeline running `fs_vt_feedback` over the regular glTF vertex stream.
-pub(crate) fn pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, attributes: &[wgpu::VertexAttribute]) -> wgpu::RenderPipeline {
+pub(crate) fn pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, attributes: &[wgpu::VertexAttribute], cache: Option<&wgpu::PipelineCache>) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("SVT feedback"),
         layout: Some(layout),
@@ -83,7 +83,7 @@ pub(crate) fn pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layou
         }),
         multisample: Default::default(),
         multiview_mask: None,
-        cache: None,
+        cache,
     })
 }
 

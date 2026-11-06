@@ -86,7 +86,7 @@ pub struct VoxelNormalCache {
 }
 
 impl VoxelNormalCache {
-    pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> Self {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("voxel normal pages (bounded 8.19 MiB)"),
             size: CONTROL_BYTES,
@@ -107,7 +107,7 @@ impl VoxelNormalCache {
         });
         let pipeline = |entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(entry), layout: Some(&pipeline_layout), module: &module, entry_point: Some(entry),
-            compilation_options: Default::default(), cache: None,
+            compilation_options: Default::default(), cache,
         });
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("normal cache asynchronous counters"), size: 32,

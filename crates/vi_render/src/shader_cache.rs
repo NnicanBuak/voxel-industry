@@ -1,122 +1,158 @@
-//! Driver pipeline cache reused across launches. The cache is specific to a GPU/driver;
-//! wgpu rejects incompatible data and starts a fresh cache.
-//!
-//! One file per shader-source version, shared by debug and release builds. A changed shader
-//! starts a new file instead of growing the old one with entries no build will ask for again.
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+//! Device-level pipeline registry and persistent driver cache.
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-/// Cache files kept per adapter, newest first; other worktrees may run other shader versions.
-const KEPT_VERSIONS: usize = 4;
-
-const SHADER_SOURCES: [&str; 17] = [
-    include_str!("shaders/voxel_normal_update.wgsl"),
-    include_str!("shaders/hvic.wgsl"),
-    include_str!("shaders/rt_gbuffer.wgsl"),
-    include_str!("shaders/rt_trace.wgsl"),
-    include_str!("shaders/rt_light.wgsl"),
-    include_str!("shaders/rt_gi.wgsl"),
-    include_str!("shaders/clipmaps.wgsl"),
-    include_str!("shaders/cached.wgsl"),
-    include_str!("shaders/cached_gi.wgsl"),
-    crate::shader_src::COMMON,
-    include_str!("shaders/composite.wgsl"),
-    include_str!("shaders/history_seed.wgsl"),
-    include_str!("shaders/objects.wgsl"),
-    include_str!("shaders/particles.wgsl"),
-    include_str!("shaders/sample_lighting.wgsl"),
-    include_str!("shaders/startup_preview.wgsl"),
-    include_str!("shaders/world.wgsl"),
-];
+use crate::renderer::{BasePipelines, VoxelRenderer};
 
 pub struct ShaderCache {
-    pub(crate) pipeline: wgpu::PipelineCache,
-    path: PathBuf,
+    pub(crate) pipeline: Option<wgpu::PipelineCache>,
+    path: Option<PathBuf>,
     save_lock: Mutex<()>,
-}
-
-/// FNV-1a: stable across Rust releases, unlike `DefaultHasher`.
-fn source_hash() -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for source in SHADER_SOURCES {
-        for byte in source.bytes().chain([0]) {
-            hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    hash
+    base: Mutex<HashMap<wgpu::TextureFormat, BasePipelines>>,
+    rt: OnceLock<crate::rt::RtPipelines>,
+    rt_started: AtomicBool,
 }
 
 fn cache_dir() -> Option<PathBuf> {
-    match std::env::var_os("LOCALAPPDATA") {
-        Some(base) => Some(PathBuf::from(base).join("voxel-industry").join("gpu-cache")),
-        None => Some(std::env::current_exe().ok()?.parent()?.join("gpu-cache")),
-    }
-}
-
-/// Removes all but the newest [`KEPT_VERSIONS`] cache files of this adapter.
-fn prune(dir: &Path, adapter: &str, current: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<_> = entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(adapter))
-        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
-        .filter(|(_, path)| path != current)
-        .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in files.into_iter().skip(KEPT_VERSIONS - 1) {
-        let _ = std::fs::remove_file(path);
-    }
+    #[cfg(target_os = "windows")]
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from(std::env::var_os("HOME")?).join("Library").join("Caches");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")))?;
+    base.is_absolute().then(|| base.join("VoxelIndustry").join("Cache").join("Shaders"))
 }
 
 impl ShaderCache {
     pub(crate) fn load(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Option<Arc<Self>> {
-        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
-            return None;
-        }
-        let key = wgpu::util::pipeline_cache_key(info)?;
-        let dir = cache_dir()?;
-        let path = dir.join(format!("{key}-{:016x}", source_hash()));
-        prune(&dir, &key, &path);
-        let data = std::fs::read(&path).ok();
-        // SAFETY: this private cache file is written exclusively from get_data below.
-        // The adapter key and wgpu's header validation reject other devices/drivers.
-        let pipeline = unsafe {
+        let supported = device.features().contains(wgpu::Features::PIPELINE_CACHE);
+        let key = wgpu::util::pipeline_cache_key(info);
+        let path = if let (true, Some(key), Some(dir)) = (supported, key, cache_dir()) {
+            match std::fs::create_dir_all(&dir) {
+                Ok(()) => Some(dir.join(format!("{key}-wgpu30-v1.bin"))),
+                Err(error) => {
+                    log::warn!("shader cache disabled at {}: {error}", dir.display());
+                    None
+                }
+            }
+        } else {
+            log::info!("persistent shader cache unavailable on {:?} or cache directory unset", info.backend);
+            None
+        };
+        let data = path.as_ref().and_then(|path| match std::fs::read(path) {
+            Ok(data) => {
+                log::info!("shader cache read {} bytes from {}", data.len(), path.display());
+                Some(data)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                log::info!("shader cache cold at {}", path.display());
+                None
+            }
+            Err(error) => {
+                log::warn!("shader cache read failed at {}: {error}", path.display());
+                None
+            }
+        });
+        // The driver keys individual descriptors. wgpu checks binary compatibility and
+        // falls back to an empty cache. Only get_data() blobs are written to this file.
+        let pipeline = path.as_ref().map(|_| unsafe {
             device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
                 label: Some("persistent renderer shaders"),
                 data: data.as_deref(),
                 fallback: true,
             })
-        };
-        log::info!(
-            "shader cache: {} {}",
-            if data.is_some() { "loaded" } else { "new" },
-            path.display()
-        );
+        });
         Some(Arc::new(Self {
             pipeline,
             path,
             save_lock: Mutex::new(()),
+            base: Mutex::new(HashMap::new()),
+            rt: OnceLock::new(),
+            rt_started: AtomicBool::new(false),
         }))
     }
 
-    /// Called by compilation workers, never by the frame loop.
+    pub(crate) fn base_pipelines(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> BasePipelines {
+        let mut base = self.base.lock().unwrap();
+        base.entry(format).or_insert_with(|| {
+            let pipelines = VoxelRenderer::compile_base_pipelines(device, format, self.pipeline.as_ref());
+            self.save();
+            pipelines
+        }).clone()
+    }
+
+    pub fn warm_up(self: &Arc<Self>, device: &wgpu::Device, format: wgpu::TextureFormat, rt: bool) {
+        let cache = self.clone();
+        let device = device.clone();
+        if let Err(error) = crate::spawn_pipeline("menu-pipelines", move || {
+            let base = cache.base_pipelines(&device, format);
+            if rt { cache.request_rt(&device, &base.layout); }
+        }) {
+            log::warn!("could not start menu pipeline compilation: {error}");
+        }
+    }
+
+    pub(crate) fn request_rt(
+        self: &Arc<Self>,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+    ) -> Option<crate::rt::RtPipelines> {
+        if let Some(pipelines) = self.rt.get() { return Some(pipelines.clone()); }
+        if !self.rt_started.swap(true, Ordering::AcqRel) {
+            let cache = self.clone();
+            let worker_device = device.clone();
+            let worker_layout = layout.clone();
+            if let Err(error) = crate::spawn_pipeline("rt-pipelines", move || {
+                let pipelines = VoxelRenderer::compile_rt_pipelines(&worker_device, &worker_layout, cache.pipeline.as_ref());
+                let _ = cache.rt.set(pipelines);
+                cache.save();
+            }) {
+                log::warn!("could not start RT pipeline compilation: {error}");
+                return Some(self.rt.get_or_init(|| {
+                    VoxelRenderer::compile_rt_pipelines(device, layout, self.pipeline.as_ref())
+                }).clone());
+            }
+        }
+        None
+    }
+
+    pub(crate) fn save_background(self: &Arc<Self>) {
+        if self.path.is_none() { return; }
+        let cache = self.clone();
+        if let Err(error) = crate::spawn_pipeline("save-pipeline-cache", move || cache.save()) {
+            log::warn!("could not start shader cache save: {error}");
+        }
+    }
+
+    /// Called by compilation workers; keep the previous file on a failed write.
     pub(crate) fn save(&self) {
-        let Ok(_guard) = self.save_lock.lock() else {
-            return;
-        };
-        let Some(data) = self.pipeline.get_data() else {
-            return;
-        };
-        let result = (|| -> std::io::Result<()> {
-            std::fs::create_dir_all(self.path.parent().expect("cache parent"))?;
-            // Per process: a debug and a release build may save the same version at once.
-            let temp = self.path.with_extension(format!("{}.temp", std::process::id()));
-            std::fs::write(&temp, &data)?;
-            std::fs::rename(temp, &self.path)
+        let (Some(path), Some(pipeline)) = (&self.path, &self.pipeline) else { return };
+        let Ok(_guard) = self.save_lock.lock() else { return };
+        let Some(data) = pipeline.get_data() else { return };
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let temp = path.with_extension(format!("{}.{}.{}.tmp", std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        let result = (|| -> io::Result<()> {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+            file.write_all(&data)?;
+            file.sync_all()?;
+            drop(file);
+            // std::fs::rename replaces an existing file on Windows as well as Unix.
+            std::fs::rename(&temp, path)
         })();
-        if let Err(error) = result {
-            log::warn!("could not save shader cache: {error}");
+        match result {
+            Ok(()) => log::info!("shader cache saved {} bytes to {}", data.len(), path.display()),
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp);
+                log::warn!("shader cache write failed at {}: {error}", path.display());
+            }
         }
     }
 
