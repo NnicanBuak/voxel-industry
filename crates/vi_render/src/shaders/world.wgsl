@@ -175,16 +175,25 @@ fn shade_world(pos: vec2f) -> WorldShade {
 }
 
 // Shades the primary hit of the ray through `pos`.
-fn same_resource_surface(cell: vec3i, normal: vec3i, material: u32) -> bool {
-    let center = voxel_at(cell);
-    if (center != 0u) { return center == material; }
-    for (var offset = 1; offset <= 4; offset += 1) {
-        let above = voxel_at(cell + normal * offset);
-        if (above != 0u) { return above == material; }
-        let below = voxel_at(cell - normal * offset);
-        if (below != 0u) { return below == material; }
+fn same_resource_surface(cell: vec3i, up: vec3i, material: u32) -> bool {
+    // Follow the nearest surface in the neighbouring column. A face-relative search
+    // mistakes the rock under a stair step for a change of surface material. The span
+    // is one small chunk in either direction, including across chunk boundaries.
+    var surface = voxel_at(cell);
+    if (voxel_at(cell + up) == 0u) {
+        if (surface != 0u) { return surface == material; }
+        for (var offset = 1; offset <= 8; offset += 1) {
+            let below = voxel_at(cell - up * offset);
+            if (below != 0u) { return below == material; }
+        }
+        return false;
     }
-    return false;
+    for (var offset = 1; offset <= 8; offset += 1) {
+        let above = voxel_at(cell + up * offset);
+        if (above == 0u) { return surface == material; }
+        surface = above;
+    }
+    return surface == material;
 }
 
 fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldShade {
@@ -311,19 +320,42 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
         emission = mix(emission * 1.25 + vec3f(0.03), vec3f(1.0), outline * 0.8);
     }
 
-    // Mark the perimeter of each connected material patch on the voxel face. Interior
-    // edges remain unmarked; depth testing and occlusion come from the actual ray hit.
-    if (frame.highlight.w >= 2 && hit.mat == u32(frame.highlight.w - 2) && hit.lod == 1) {
+    // Compare terrain columns in the local tangent plane, independently of the face
+    // hit by the camera. Stair risers are internal geometry, not patch boundaries.
+    if (frame.highlight.w >= 2 && hit.mat == u32(frame.highlight.w - 2)) {
         let material = hit.mat;
-        let width = clamp(footprint, 0.05, 0.18);
-        var boundary = 0.0;
-        if (f.x < width * 1.6 && !same_resource_surface(hit.cell - u_v, n_i, material)) { boundary = max(boundary, 1.0 - smoothstep(width, width * 1.6, f.x)); }
-        if (1.0 - f.x < width * 1.6 && !same_resource_surface(hit.cell + u_v, n_i, material)) { boundary = max(boundary, 1.0 - smoothstep(width, width * 1.6, 1.0 - f.x)); }
-        if (f.y < width * 1.6 && !same_resource_surface(hit.cell - v_v, n_i, material)) { boundary = max(boundary, 1.0 - smoothstep(width, width * 1.6, f.y)); }
-        if (1.0 - f.y < width * 1.6 && !same_resource_surface(hit.cell + v_v, n_i, material)) { boundary = max(boundary, 1.0 - smoothstep(width, width * 1.6, 1.0 - f.y)); }
-        let gold = vec3f(1.0, 0.65, 0.04);
-        col = mix(col, gold, boundary);
-        emission = mix(emission, gold, boundary);
+        // LOD hits may represent an entire block rather than one voxel. Recover the
+        // intersected cell from the surface point; never use the block origin as a voxel.
+        let cell = select(hit.cell, vec3i(floor(p - n * 0.05)), hit.lod != 1);
+        let radial = vec3f(cell) + 0.5 - frame.world.xyz;
+        let ar = abs(radial);
+        let up_axis = select(select(2, 1, ar.y >= ar.z), 0, ar.x >= max(ar.y, ar.z));
+        let up = axis_vec(up_axis) * select(-1, 1, radial[up_axis] >= 0.0);
+        {
+            let ta = (up_axis + 1) % 3;
+            let tb = (up_axis + 2) % 3;
+            let t_u = axis_vec(ta);
+            let t_v = axis_vec(tb);
+            // Unlike fract(p), this also gives 1 on the positive face of a voxel.
+            let local = clamp(p - vec3f(cell), vec3f(0.0), vec3f(1.0));
+            let uv = vec2f(local[ta], local[tb]);
+            // Give the perimeter a substantial world-space width. At a distance, allow it
+            // to extend into a second voxel so it does not collapse to a single pixel.
+            let pulse = 1.5 + 0.5 * sin(frame.resolution.z * 3.14159265);
+            let width = clamp(footprint, 0.65, 0.9) * pulse;
+            var boundary = 0.0;
+            if (uv.x < width && !same_resource_surface(cell - t_u, up, material)) { boundary = 1.0; }
+            if (1.0 - uv.x < width && !same_resource_surface(cell + t_u, up, material)) { boundary = 1.0; }
+            if (uv.y < width && !same_resource_surface(cell - t_v, up, material)) { boundary = 1.0; }
+            if (1.0 - uv.y < width && !same_resource_surface(cell + t_v, up, material)) { boundary = 1.0; }
+            if (1.0 + uv.x < width && !same_resource_surface(cell - t_u * 2, up, material)) { boundary = 1.0; }
+            if (2.0 - uv.x < width && !same_resource_surface(cell + t_u * 2, up, material)) { boundary = 1.0; }
+            if (1.0 + uv.y < width && !same_resource_surface(cell - t_v * 2, up, material)) { boundary = 1.0; }
+            if (2.0 - uv.y < width && !same_resource_surface(cell + t_v * 2, up, material)) { boundary = 1.0; }
+            let gold = vec3f(1.0, 0.65, 0.04);
+            col = mix(col, gold, boundary);
+            emission = mix(emission, gold, boundary);
+        }
     }
 
     // Follow the exposed voxel faces rather than the mesh's merged triangles. Fade out

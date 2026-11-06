@@ -217,6 +217,37 @@ mod input_tests {
     }
 
     #[test]
+    fn voxel_highlight_accepts_any_material_and_can_be_cleared() {
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        let material = game.materials.require("anorthosite").unwrap();
+        assert_eq!(game.scene_params(false).voxel_highlight, None);
+        game.highlight_voxels(Some(material));
+        assert_eq!(game.scene_params(false).voxel_highlight, Some(material));
+        game.highlight_voxels(None);
+        assert_eq!(game.scene_params(false).voxel_highlight, None);
+    }
+
+    #[test]
+    fn tutorial_surface_fixture_contains_both_resource_and_exposed_rock() {
+        let mut game = Game::new(load_config(640), load_materials()).unwrap();
+        crate::scenarios::run(&mut game, "tutorial-resource-natural", 0, 1).unwrap();
+        let camera = game.camera();
+        let right = camera.forward.cross(camera.up).normalize();
+        let up = right.cross(camera.forward).normalize();
+        let mut counts = std::collections::BTreeMap::new();
+        for y in 0..36 { for x in 0..64 {
+            let sx = (2.0 * (x as f32 + 0.5) / 64.0 - 1.0) * (camera.fov_y * 0.5).tan() * (16.0 / 9.0);
+            let sy = (1.0 - 2.0 * (y as f32 + 0.5) / 36.0) * (camera.fov_y * 0.5).tan();
+            let ray = (camera.forward + right * sx + up * sy).normalize();
+            if let Some(hit) = raycast(&game.world, camera.position, ray, 1000.0) {
+                *counts.entry(game.materials.get(hit.material).display_name.clone()).or_insert(0) += 1;
+            }
+        } }
+        assert!(counts.get("Regolith sand").copied().unwrap_or(0) > 0, "{counts:?}");
+        assert!(counts.get("Breccia").copied().unwrap_or(0) > 0, "{counts:?}");
+    }
+
+    #[test]
     fn first_quota_tutorial_advances_on_player_actions() {
         use crate::tutorial::{Step, Tutorial};
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
@@ -471,6 +502,8 @@ pub struct Game {
     /// Seconds since start.
     pub time: f32,
     pub tutorial: crate::tutorial::Tutorial,
+    /// Optional material outline requested by a game system outside the tutorial.
+    voxel_highlight: Option<vi_core::MaterialId>,
     /// Simulation ticks executed since start; the HUD derives TPS from its growth.
     pub tick_count: u64,
     physics_acc: f32,
@@ -584,6 +617,7 @@ impl Game {
             machine_models: crate::machine_models::MachineModels::new()?,
             time: 0.0,
             tutorial: crate::tutorial::Tutorial::default(),
+            voxel_highlight: None,
             tick_count: 0,
             physics_acc: 0.0,
             sim_acc: 0.0,
@@ -1745,6 +1779,18 @@ impl Game {
         self.scene_params_for_camera(show_active, &self.camera())
     }
 
+    /// Highlight visible groups of any material, or clear the explicit highlight with `None`.
+    /// When cleared, an active tutorial can still request its own material.
+    pub fn highlight_voxels(&mut self, material: Option<vi_core::MaterialId>) {
+        self.voxel_highlight = material;
+    }
+
+    pub fn highlighted_voxels(&self) -> Option<vi_core::MaterialId> {
+        self.voxel_highlight.or_else(|| if matches!(self.tutorial.step, crate::tutorial::Step::FindResource | crate::tutorial::Step::Inspector | crate::tutorial::Step::Shovel | crate::tutorial::Step::Gather) {
+            self.machines.rocket().and_then(|r| r.requirements.first().map(|r| r.material))
+        } else { None })
+    }
+
     pub fn scene_params_for_camera(&self, show_active: bool, camera: &Camera) -> SceneParams {
         let sky = self.sky();
         let build = matches!(self.tools.tool, Tool::Build(_));
@@ -1758,9 +1804,7 @@ impl Game {
             earth_dir: sky.earth_dir,
             earth_radius: sky.earth_radius,
             earth_rotation: (self.world.body().spin().time() * std::f64::consts::TAU / 86_400.0).rem_euclid(std::f64::consts::TAU) as f32,
-            resource_highlight: if matches!(self.tutorial.step, crate::tutorial::Step::FindResource | crate::tutorial::Step::Inspector | crate::tutorial::Step::Shovel | crate::tutorial::Step::Gather) {
-                self.machines.rocket().and_then(|r| r.requirements.first().map(|r| r.material))
-            } else { None },
+            voxel_highlight: self.highlighted_voxels(),
             highlight: if build || dig_area || self.remove_zone.is_some() {
                 None
             } else {
