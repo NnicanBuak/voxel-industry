@@ -280,6 +280,7 @@ struct Gfx {
     gpu: Gpu,
     renderer: Option<VoxelRenderer>,
     preview: StartupPreview,
+    shader_warmup: Option<crate::main_menu::ShaderWarmup>,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -438,6 +439,7 @@ impl Gfx {
         log::info!("presentation mode: {:?}, render resolution: {:.0}%", config.present_mode, game.graphics.effective_scale(config.height) * 100.0);
         let preview = StartupPreview::new_cached(&gpu.device, format, gpu.pipeline_cache.as_deref());
 
+        let mut shader_warmup = None;
         let renderer = if world_visible {
             let built = Instant::now();
             let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
@@ -450,7 +452,8 @@ impl Gfx {
         } else {
             if let Some(cache) = &gpu.pipeline_cache {
                 let rt = game.graphics.resolve_tracer(gpu.ray_tracing) != vi_render::RenderMode::Standard;
-                cache.warm_up(&gpu.device, format, rt, game.graphics.progressive != 1 || game.graphics.gi);
+                shader_warmup = cache.warm_up(&gpu.device, format, rt, game.graphics.progressive != 1 || game.graphics.gi)
+                    .map(crate::main_menu::ShaderWarmup::new);
             }
             log::info!("deferring hidden stand-in renderer until the generated moon is ready");
             None
@@ -472,6 +475,7 @@ impl Gfx {
             gpu,
             renderer,
             preview,
+            shader_warmup,
             egui_ctx,
             egui_state,
             egui_renderer,
@@ -1384,10 +1388,15 @@ impl App {
                 calibration.progress()
             }
         });
+        let shader_progress = gfx.shader_warmup.as_mut().and_then(crate::main_menu::ShaderWarmup::progress);
+        if shader_progress.is_none() { gfx.shader_warmup = None; }
         let mut output = gfx.egui_ctx.run_ui(raw_input, |ui| {
             let ctx = ui.ctx().clone();
             if let Some(menu) = main_menu.as_mut().filter(|m| m.active) {
                 menu_action = menu.draw(ui);
+                if let Some(percent) = shader_progress {
+                    crate::main_menu::ShaderWarmup::draw(&ctx, percent);
+                }
             } else {
                 actions = hud::draw(
                     &ctx,

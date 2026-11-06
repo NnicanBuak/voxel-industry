@@ -17,6 +17,48 @@ pub enum Action {
     Delete { root: PathBuf, entry: SaveEntry },
     Create { name: String, config: WorldConfig },
 }
+pub(crate) struct ShaderWarmup {
+    updates: std::sync::mpsc::Receiver<u8>,
+    percent: u8,
+    finished: Option<std::time::Instant>,
+}
+
+impl ShaderWarmup {
+    pub fn new(updates: std::sync::mpsc::Receiver<u8>) -> Self {
+        Self { updates, percent: 0, finished: None }
+    }
+
+    pub fn progress(&mut self) -> Option<u8> {
+        loop {
+            match self.updates.try_recv() {
+                Ok(percent) => self.percent = percent,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.percent != 100 { return None; }
+                    self.finished.get_or_insert_with(std::time::Instant::now);
+                    break;
+                }
+            }
+        }
+        (!self.finished.is_some_and(|time| time.elapsed() >= std::time::Duration::from_secs(1)))
+            .then_some(self.percent)
+    }
+
+    pub fn draw(ctx: &egui::Context, percent: u8) {
+        egui::Area::new(egui::Id::new("shader_warmup"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label("Подготовка шейдеров");
+                    ui.add(egui::ProgressBar::new(f32::from(percent) / 100.0)
+                        .desired_width(180.0).text(format!("{percent}%")));
+                });
+            });
+    }
+}
+
 pub struct MainMenu {
     pub active: bool,
     pub in_game: bool,
@@ -459,6 +501,35 @@ impl MainMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shader_warmup_draws_reported_percentage_at_bottom_right() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut warmup = ShaderWarmup::new(rx);
+        assert_eq!(warmup.progress(), Some(0));
+        tx.send(33).unwrap();
+        tx.send(83).unwrap();
+        let percent = warmup.progress().unwrap();
+        assert_eq!(percent, 83);
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let render = || ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |_| ShaderWarmup::draw(&ctx, percent),
+        );
+        render().textures_delta.clear(); // Let egui measure the anchored area.
+        let mut output = render();
+        output.textures_delta.clear();
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.text() == "83%" && text.pos.x > 600.0 && text.pos.y > 500.0)
+        }));
+
+        tx.send(100).unwrap();
+        drop(tx);
+        assert_eq!(warmup.progress(), Some(100));
+    }
+
     #[test]
     fn startup_and_back_do_not_enter_or_create_a_world() {
         let mut menu = MainMenu::new(
