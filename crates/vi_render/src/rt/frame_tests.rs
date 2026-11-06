@@ -320,6 +320,18 @@ fn rt_frame_matches_the_dda_frame_in_exact_mode() {
     rig.renderer.render_scale = 1.0;
     let after = rig.draw(3);
     assert_eq!(difference(&before, &after).1, 0, "the image changed after a resolution round trip");
+
+    let self_test_ms = rig.renderer.rt_status().self_test_ms.unwrap();
+    let mut second = VoxelRenderer::new_cached(
+        &rig.gpu.device, &rig.gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb,
+        &rig.world, rig.gpu.pipeline_cache.clone(),
+    );
+    second.set_focus(rig.camera.position);
+    second.render_mode = RenderMode::Rt;
+    assert!(second.wait_for_rt(
+        &rig.gpu.device, &rig.gpu.queue, &mut rig.world, std::time::Duration::from_secs(10),
+    ));
+    assert_eq!(second.rt_status().self_test_ms, Some(self_test_ms));
 }
 
 #[test]

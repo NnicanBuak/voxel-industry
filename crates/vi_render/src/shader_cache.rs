@@ -14,10 +14,21 @@ pub struct ShaderCache {
     save_lock: Mutex<()>,
     write_denied: AtomicBool,
     base: Mutex<HashMap<wgpu::TextureFormat, BasePipelines>>,
+    previews: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
     rt: OnceLock<crate::rt::RtPipelines>,
     rt_started: AtomicBool,
+    pub(crate) rt_self_test: OnceLock<Result<crate::rt::caps::SelfTest, String>>,
+    rt_gi: OnceLock<crate::rt::GiPipelines>,
     cached: OnceLock<crate::cached::CachedPipelines>,
     cached_started: AtomicBool,
+    pub(crate) hvic: OnceLock<crate::hvic::HvicPipelines>,
+    pub(crate) cached_gi: OnceLock<wgpu::RenderPipeline>,
+    pub(crate) models: OnceLock<crate::model_gpu::ModelPipelines>,
+    pub(crate) impostors: [OnceLock<wgpu::RenderPipeline>; 9],
+    pub(crate) wireframe: OnceLock<crate::renderer::WireframePipelines>,
+    pub(crate) vortex: OnceLock<wgpu::RenderPipeline>,
+    modes: Mutex<HashMap<u8, Arc<OnceLock<crate::renderer::PreparedModePipelines>>>>,
+    pub(crate) shadowed_scene: OnceLock<crate::renderer::ScenePipelines>,
 }
 
 fn cache_dir() -> Option<PathBuf> {
@@ -77,10 +88,21 @@ impl ShaderCache {
             save_lock: Mutex::new(()),
             write_denied: AtomicBool::new(false),
             base: Mutex::new(HashMap::new()),
+            previews: Mutex::new(HashMap::new()),
             rt: OnceLock::new(),
             rt_started: AtomicBool::new(false),
+            rt_self_test: OnceLock::new(),
+            rt_gi: OnceLock::new(),
             cached: OnceLock::new(),
             cached_started: AtomicBool::new(false),
+            hvic: OnceLock::new(),
+            cached_gi: OnceLock::new(),
+            models: OnceLock::new(),
+            impostors: Default::default(),
+            wireframe: OnceLock::new(),
+            vortex: OnceLock::new(),
+            modes: Mutex::new(HashMap::new()),
+            shadowed_scene: OnceLock::new(),
         }))
     }
 
@@ -130,6 +152,32 @@ impl ShaderCache {
             }
         }
         None
+    }
+
+    pub(crate) fn preview_pipeline(
+        &self,
+        format: wgpu::TextureFormat,
+        compile: impl FnOnce() -> wgpu::RenderPipeline,
+    ) -> wgpu::RenderPipeline {
+        self.previews.lock().unwrap().entry(format).or_insert_with(compile).clone()
+    }
+
+    pub(crate) fn mode_pipelines(
+        &self,
+        variant: u8,
+        compile: impl FnOnce() -> crate::renderer::PreparedModePipelines,
+    ) -> crate::renderer::PreparedModePipelines {
+        let entry = self.modes.lock().unwrap().entry(variant).or_default().clone();
+        entry.get_or_init(compile).clone()
+    }
+
+    pub(crate) fn rt_gi_pipelines(
+        &self,
+        device: &wgpu::Device,
+        scene: &wgpu::BindGroupLayout,
+        trace: &wgpu::BindGroupLayout,
+    ) -> crate::rt::GiPipelines {
+        self.rt_gi.get_or_init(|| crate::rt::RtGi::compile(device, scene, trace, self.pipeline.as_ref())).clone()
     }
 
     pub(crate) fn request_cached(

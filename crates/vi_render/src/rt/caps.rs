@@ -58,7 +58,7 @@ fn probe_prims() -> Vec<Prim> {
 }
 
 /// Builds the probe scene, traces rays with known answers and compares.
-pub fn self_test(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<SelfTest, String> {
+fn self_test(device: &wgpu::Device, queue: &wgpu::Queue, cache: Option<&wgpu::PipelineCache>) -> Result<SelfTest, String> {
     check_device(device, 1)?;
     let started = Instant::now();
     let mut scene = RtScene::new(device, 1, 1);
@@ -81,7 +81,7 @@ pub fn self_test(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<SelfTest,
         ([15.5, 7.5, 20.0], [0.0, 0.0, -1.0]),
     ];
     let expected = [Some([3, 4, 5]), None, None, Some([8, 0, 0]), Some([15, 7, 7])];
-    let got = Probe::new(device).trace(device, queue, &scene, &rays)?;
+    let got = Probe::new_cached(device, cache).trace(device, queue, &scene, &rays)?;
     if got != expected {
         return Err(format!("probe rays returned {got:?}, expected {expected:?}"));
     }
@@ -89,12 +89,24 @@ pub fn self_test(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<SelfTest,
 }
 
 /// Runs [`self_test`] on a worker thread so the first build does not stall the game.
-pub fn spawn_self_test(device: wgpu::Device, queue: wgpu::Queue) -> Receiver<Result<SelfTest, String>> {
+pub fn spawn_self_test(
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    registry: Option<std::sync::Arc<crate::ShaderCache>>,
+) -> Receiver<Result<SelfTest, String>> {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("rt-self-test".into()).spawn({
         let tx = tx.clone();
         move || {
-            let _ = tx.send(self_test(&device, &queue));
+            let result = match &registry {
+                Some(registry) => registry.rt_self_test.get_or_init(|| {
+                    let result = self_test(&device, &queue, registry.pipeline.as_ref());
+                    if result.is_ok() { registry.save(); }
+                    result
+                }).clone(),
+                None => self_test(&device, &queue, None),
+            };
+            let _ = tx.send(result);
         }
     });
     if let Err(e) = spawned {

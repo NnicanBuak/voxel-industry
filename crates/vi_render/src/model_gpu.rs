@@ -130,6 +130,17 @@ struct Instance {
     shadow_only: bool,
     layer: crate::ModelLayer,
 }
+#[derive(Clone)]
+pub(crate) struct ModelPipelines {
+    opaque: wgpu::RenderPipeline,
+    blended: wgpu::RenderPipeline,
+    wire: wgpu::RenderPipeline,
+    shadow: wgpu::RenderPipeline,
+    material_layout: wgpu::BindGroupLayout,
+    draw_layout: wgpu::BindGroupLayout,
+    vt_feedback: Option<wgpu::RenderPipeline>,
+}
+
 pub(crate) struct ModelRenderer {
     opaque: wgpu::RenderPipeline,
     blended: wgpu::RenderPipeline,
@@ -153,7 +164,13 @@ pub(crate) struct ModelRenderer {
 }
 
 impl ModelRenderer {
-    pub fn new(device: &wgpu::Device, scene_layout: &wgpu::BindGroupLayout, shadow_layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> Self {
+    fn compile(
+        device: &wgpu::Device,
+        scene_layout: &wgpu::BindGroupLayout,
+        shadow_layout: &wgpu::BindGroupLayout,
+        vt: &crate::vt::VirtualTextureManager,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> ModelPipelines {
         let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -191,7 +208,6 @@ impl ModelRenderer {
             label: Some("glTF node"),
             entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
         });
-        let vt = crate::vt::VirtualTextureManager::new(device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glTF PBR"),
             bind_group_layouts: &[Some(scene_layout), Some(&material_layout), Some(&draw_layout), Some(&vt.sample_layout)],
@@ -292,14 +308,38 @@ impl ModelRenderer {
             });
             crate::vt::feedback_pipeline(device, &shader, &layout, &attributes, cache)
         });
+        ModelPipelines {
+            opaque: pipeline(false, false),
+            blended: pipeline(true, false),
+            wire: pipeline(true, true),
+            shadow,
+            material_layout,
+            draw_layout,
+            vt_feedback,
+        }
+    }
+
+    pub fn new(
+        device: &wgpu::Device,
+        scene_layout: &wgpu::BindGroupLayout,
+        shadow_layout: &wgpu::BindGroupLayout,
+        registry: Option<&Arc<crate::ShaderCache>>,
+    ) -> Self {
+        let vt = crate::vt::VirtualTextureManager::new(device);
+        let cache = registry.and_then(|registry| registry.pipeline.as_ref());
+        let compile = || Self::compile(device, scene_layout, shadow_layout, &vt, cache);
+        let ModelPipelines { opaque, blended, wire, shadow, material_layout, draw_layout, vt_feedback } = match registry {
+            Some(registry) => registry.models.get_or_init(compile).clone(),
+            None => compile(),
+        };
         Self {
             vt,
             vt_feedback,
             shadow,
             shadow_revision: 0,
-            opaque: pipeline(false, false),
-            blended: pipeline(true, false),
-            wire: pipeline(true, true),
+            opaque,
+            blended,
+            wire,
             material_layout,
             draw_layout,
             instances: Vec::new(),
@@ -308,7 +348,7 @@ impl ModelRenderer {
             textures: HashMap::new(),
             settings: Default::default(),
             pending: Vec::new(),
-            impostors: crate::impostor_gpu::ImpostorRenderer::new(device, scene_layout, shadow_layout, cache),
+            impostors: crate::impostor_gpu::ImpostorRenderer::new(device, scene_layout, registry.cloned()),
             lod_weights: HashMap::new(),
             card_shadow_key: 0,
         }

@@ -496,17 +496,23 @@ impl CachedRenderer {
         let cache_layout = self.layout.clone();
         let cache = self.pipeline_cache.clone();
         let _ = crate::spawn_pipeline("optional-diffuse-GI", move || {
-            let _stage = crate::ShaderCache::stage(&cache, "cached indirect light");
-            let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("diffuse GI"),
-                bind_group_layouts: &[Some(&scene), Some(&empty_layout), Some(&cache_layout), Some(&layout)],
-                immediate_size: 0,
-            });
-            let m = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("single bounce diffuse GI"),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-            let p = render_pipeline(&d, &pl, &m, "fs_cached_gi", true, cache.as_ref().and_then(|c| c.pipeline.as_ref()));
+            let compile = || {
+                let _stage = crate::ShaderCache::stage(&cache, "cached indirect light");
+                let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("diffuse GI"),
+                    bind_group_layouts: &[Some(&scene), Some(&empty_layout), Some(&cache_layout), Some(&layout)],
+                    immediate_size: 0,
+                });
+                let m = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("single bounce diffuse GI"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+                render_pipeline(&d, &pl, &m, "fs_cached_gi", true, cache.as_ref().and_then(|c| c.pipeline.as_ref()))
+            };
+            let p = match &cache {
+                Some(cache) => cache.cached_gi.get_or_init(compile).clone(),
+                None => compile(),
+            };
             let _ = tx.send(p);
         });
         self.gi = Some(Gi {
