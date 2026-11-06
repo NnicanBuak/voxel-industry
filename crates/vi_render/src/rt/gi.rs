@@ -43,6 +43,7 @@ fn result_offset(size: (u32, u32)) -> u32 {
 
 pub struct RtGi {
     size: (u32, u32),
+    trace_size: (u32, u32),
     data: wgpu::Buffer,
     params: wgpu::Buffer,
     group: wgpu::BindGroup,
@@ -140,6 +141,7 @@ impl RtGi {
         });
         Self {
             size,
+            trace_size: half(size),
             data,
             params,
             group,
@@ -164,7 +166,7 @@ impl RtGi {
 
     /// Advances to a new frame. `view_proj` and `cam_pos` are the current camera (camera-relative
     /// projection, position in voxels); the previous ones reproject the history.
-    pub fn begin_frame(&mut self, queue: &wgpu::Queue, view_proj: [[f32; 4]; 4], cam_pos: [f32; 4]) {
+    pub fn begin_frame(&mut self, queue: &wgpu::Queue, view_proj: [[f32; 4]; 4], cam_pos: [f32; 4], quality: crate::LightingQuality) {
         if !self.started {
             self.previous = (view_proj, cam_pos);
             self.started = true;
@@ -172,11 +174,14 @@ impl RtGi {
         self.frame_index = self.frame_index.wrapping_add(1);
         let pixels = self.size.0 * self.size.1;
         let quarter = half(self.size).0 * half(self.size).1;
+        let stride = if quality == crate::LightingQuality::Low { 4 } else { 2 };
+        let rays = if quality == crate::LightingQuality::High { 2 } else { 1 };
+        self.trace_size = (self.size.0.div_ceil(stride), self.size.1.div_ceil(stride));
         let params = GiParams {
             prev_view_proj: self.previous.0,
             prev_cam: self.previous.1,
             info: [self.frame_index, self.frame_index & 1, pixels, quarter],
-            half_size: [half(self.size).0, half(self.size).1, 0, 0],
+            half_size: [self.trace_size.0, self.trace_size.1, stride, rays],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         self.previous = (view_proj, cam_pos);
@@ -193,7 +198,7 @@ impl RtGi {
         timing: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         let full = (self.size.0.div_ceil(8), self.size.1.div_ceil(8));
-        let quarter = (half(self.size).0.div_ceil(8), half(self.size).1.div_ceil(8));
+        let quarter = (self.trace_size.0.div_ceil(8), self.trace_size.1.div_ceil(8));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("rt gi"), timestamp_writes: timing });
         pass.set_bind_group(0, scene_group, &[]);
         pass.set_bind_group(1, trace_group, &[]);

@@ -62,7 +62,13 @@ impl Preset {
             Self::High => (VoxelDetail::High, NormalQuality::Standard, ShadowQuality::High, false, true, ModelQuality::High, true),
             Self::Ultra => (VoxelDetail::Ultra, NormalQuality::Standard, ShadowQuality::High, true, true, ModelQuality::High, true),
         };
-        QualityOptions { voxel_detail, normals, shadows, gi, reflections, models, dust }
+        let lighting = match self {
+            Self::Low | Self::Medium => vi_render::LightingQuality::Low,
+            Self::High => vi_render::LightingQuality::Medium,
+            Self::Ultra => vi_render::LightingQuality::High,
+        };
+        QualityOptions { voxel_detail, normals, shadows, gi, reflections, models, dust,
+            reflection_quality: lighting, indirect_quality: lighting }
     }
 
     /// Preset used before any measurement, from the kind of adapter alone.
@@ -91,6 +97,8 @@ pub struct QualityOptions {
     pub normals: NormalQuality,
     pub shadows: ShadowQuality,
     pub gi: bool,
+    pub indirect_quality: vi_render::LightingQuality,
+    pub reflection_quality: vi_render::LightingQuality,
     /// Reflections of the world in models (one ray per shiny pixel, +15 ms in the spawn scene).
     pub reflections: bool,
     pub models: ModelQuality,
@@ -104,6 +112,8 @@ impl QualityOptions {
             normals: settings.normals,
             shadows: settings.shadow_quality(),
             gi: settings.gi,
+            indirect_quality: settings.indirect_quality,
+            reflection_quality: settings.reflection_quality,
             reflections: settings.reflections,
             models: settings.model_quality(),
             dust: settings.dust,
@@ -115,6 +125,8 @@ impl QualityOptions {
         settings.normals = self.normals;
         self.shadows.apply(settings);
         settings.gi = self.gi;
+        settings.indirect_quality = self.indirect_quality;
+        settings.reflection_quality = self.reflection_quality;
         settings.reflections = self.reflections;
         self.models.apply(settings);
         settings.dust = self.dust;
