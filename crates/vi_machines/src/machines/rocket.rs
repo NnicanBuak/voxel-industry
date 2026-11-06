@@ -422,6 +422,38 @@ const PAD_DETAILS: &[ModelBox] = &[
     ModelBox { center: [2.971, 1.310, 8.841], half: [1.0, 0.05, 2.351], tilt: 0.612 },
 ];
 
+/// Openings cut into launch_pad.glb, in the source model's metres. The same volumes
+/// split the model-fitted colliders so the recess is not blocked by an invisible wall.
+const PAD_CUTOUTS: [(Vec3, Vec3); 4] = [
+    (Vec3::new(-10.2, 0.45, -2.05), Vec3::new(-7.40, 2.75, 0.25)),
+    (Vec3::new(7.20, 0.45, -2.05), Vec3::new(10.8, 2.75, 0.25)),
+    (Vec3::new(-0.70, 0.45, -10.0), Vec3::new(1.60, 2.75, -6.90)),
+    (Vec3::new(-2.50, 0.45, 7.22), Vec3::new(-0.20, 2.75, 10.8)),
+];
+
+fn cut_pad_box(part: ModelBox) -> Vec<ModelBox> {
+    if part.tilt != 0.0 { return vec![part]; }
+    let mut pieces = vec![(Vec3::from(part.center) - Vec3::from(part.half), Vec3::from(part.center) + Vec3::from(part.half))];
+    for (cut_min, cut_max) in PAD_CUTOUTS {
+        let mut next = Vec::new();
+        for (lo, hi) in pieces {
+            let a = lo.max(cut_min);
+            let b = hi.min(cut_max);
+            if !a.cmplt(b).all() { next.push((lo, hi)); continue; }
+            for (min, max) in [
+                (lo, Vec3::new(a.x, hi.y, hi.z)),
+                (Vec3::new(b.x, lo.y, lo.z), hi),
+                (Vec3::new(a.x, lo.y, lo.z), Vec3::new(b.x, a.y, hi.z)),
+                (Vec3::new(a.x, b.y, lo.z), Vec3::new(b.x, hi.y, hi.z)),
+                (Vec3::new(a.x, a.y, lo.z), Vec3::new(b.x, b.y, a.z)),
+                (Vec3::new(a.x, a.y, b.z), Vec3::new(b.x, b.y, hi.z)),
+            ] { if min.cmplt(max).all() { next.push((min, max)); } }
+        }
+        pieces = next;
+    }
+    pieces.into_iter().map(|(lo, hi)| bounds(lo.to_array(), hi.to_array())).collect()
+}
+
 /// Outline of the deck's top face (x, z), with the bevels split at their corners.
 const PAD_OUTLINE: &[(f32, f32)] = &[
     (-8.146, -4.456), (-8.069, -6.994), (-8.001, -7.089), (-5.548, -7.471),
@@ -470,7 +502,7 @@ pub(super) fn rocket_colliders(x: Xform) -> Vec<Obb> {
 /// Box colliders of the deck model in the pad foundation's frame.
 pub(super) fn pad_colliders(x: Xform) -> Vec<Obb> {
     static BOXES: std::sync::OnceLock<Vec<ModelBox>> = std::sync::OnceLock::new();
-    let boxes = BOXES.get_or_init(|| pad_deck_boxes().chain(PAD_DETAILS.iter().copied()).collect());
+    let boxes = BOXES.get_or_init(|| pad_deck_boxes().chain(PAD_DETAILS.iter().copied()).flat_map(cut_pad_box).collect());
     model_obbs(x, boxes, PAD_MODEL_OFFSET_M)
 }
 
@@ -485,12 +517,13 @@ pub(super) fn hull_cells(x: Xform) -> Vec<IVec3> {
     cells
 }
 
-/// Intake centres and outward directions in the rocket frame, metres. The fourth side is
-/// reserved for the ramp. The same positions drive visuals, collection and navigation.
-pub(super) const PAD_INTAKES: [(Vec3, Vec3); 3] = [
+/// Intake centres and outward directions in the rocket frame, metres. The fourth intake
+/// sits to the left of the ramp. The same positions drive visuals, collection and navigation.
+pub(super) const PAD_INTAKES: [(Vec3, Vec3); 4] = [
     (Vec3::new(-8.1, -1.2, 0.0), Vec3::NEG_X),
-    (Vec3::new(7.6, -1.2, 0.0), Vec3::X),
-    (Vec3::new(0.0, -1.2, -7.0), Vec3::NEG_Z),
+    (Vec3::new(7.1, -1.2, 0.0), Vec3::X),
+    (Vec3::new(0.0, -1.2, -6.3), Vec3::NEG_Z),
+    (Vec3::new(-1.8, -1.2, 8.4), Vec3::Z),
 ];
 pub(super) const INTAKE_NEAR: f32 = -0.2;
 pub(super) const INTAKE_FAR: f32 = 3.0;
@@ -508,10 +541,11 @@ pub(super) fn intake_visuals(x: Xform, pal: &Palette, out: &mut Vec<Visual>) {
         let rotation = Quat::from_mat3(&glam::Mat3::from_cols(side, Vec3::Y, outward));
         let frame = Xform { origin: x.to_world(center), rotation: x.rotation * rotation, scale: x.scale };
         let mut add = |lo, hi, material| out.push(Visual { obb: frame.obb(lo, hi), material, block: 0.0 });
-        add(Vec3::new(-1.1, -1.1, 0.0), Vec3::new(1.1, 1.1, 0.08), pal.dark);
+        // Dark back and deep rim make the opening read as a recessed funnel.
+        add(Vec3::new(-1.1, -1.1, -0.22), Vec3::new(1.1, 1.1, -0.16), pal.dark);
         for sign in [-1.0, 1.0] {
-            add(Vec3::new(sign * 1.0 - 0.1, -1.2, 0.06), Vec3::new(sign * 1.0 + 0.1, 1.2, 0.23), pal.frame);
-            add(Vec3::new(-0.9, sign * 1.0 - 0.1, 0.06), Vec3::new(0.9, sign * 1.0 + 0.1, 0.23), pal.frame);
+            add(Vec3::new(sign * 1.0 - 0.1, -1.1, -0.16), Vec3::new(sign * 1.0 + 0.1, 1.1, 0.48), pal.frame);
+            add(Vec3::new(-0.9, sign * 1.0 - 0.1, -0.16), Vec3::new(0.9, sign * 1.0 + 0.1, 0.48), pal.frame);
         }
     }
 }

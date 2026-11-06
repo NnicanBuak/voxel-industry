@@ -32,8 +32,24 @@ const QUAD: array<u32, 6> = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
 
 fn particle_vertex(vi: u32, ii: u32) -> ParticleOut {
     let fl = flights[ii];
-    let p = clamp((fl.age + frame.anim.x) / fl.duration, 0.0, 1.0);
-    let origin = mix(fl.start, fl.to, p);
+    let t = clamp((fl.age + frame.anim.x) / fl.duration, 0.0, 1.0);
+    // Receiver flights accelerate toward the mouth, as do the vortex influences.
+    let p = select(t, t * t, fl.pad1 == 2.0);
+    var origin = mix(fl.start, fl.to, p);
+    if (fl.pad1 == 2.0) {
+        let path = fl.to - fl.start;
+        let distance = length(path);
+        if (distance > 0.01) {
+            let direction = path / distance;
+            let helper = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(direction.y) > 0.9);
+            let side = normalize(cross(direction, helper));
+            let other = cross(direction, side);
+            let seed = fract(sin(dot(fl.start, vec3f(12.9898, 78.233, 37.719))) * 43758.5453);
+            let angle = seed * 6.2831853 + t * 4.712389;
+            let radius = min(distance * 0.08, 1.5) * sin(t * 3.14159265);
+            origin += (side * cos(angle) + other * sin(angle)) * radius;
+        }
+    }
     // One face per axis, the one on the camera's side. The opposite face is back-facing and
     // culled anyway; with the camera between both planes neither is visible.
     let axis = (vi % 18u) / 6u;

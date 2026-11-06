@@ -612,7 +612,7 @@ fn quotas_follow_the_schedule_and_grow_quadratically() {
 fn rocket_ignores_loose_material_on_the_old_pickup_circle() {
     let mut world = moon_world(640);
     let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(5.0);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
     let material = world.materials().require("regolith").unwrap();
     // A pile on the marked circle, at the +z rim.
@@ -661,7 +661,8 @@ fn cheese_is_accepted_without_limit_sold_and_never_counted_towards_the_quota() {
     let regolith = world.materials().require("regolith").unwrap();
     let cheese = world.materials().require("cheese_crumbs").unwrap();
     let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO);
+    // Keep natural sand out of the receivers while testing direct loading.
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(5.0);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
     machines.set_quota_voxels(9);
     let cell = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
@@ -689,7 +690,8 @@ fn several_trips_pay_and_grant_once_and_cards_stay_fixed_within_a_quota() {
     let mut world = moon_world(640);
     let regolith = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO);
+    // Keep natural sand out of the receivers while testing rewards and direct loading.
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(5.0);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
     machines.set_quota_voxels(9);
     let cell = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
