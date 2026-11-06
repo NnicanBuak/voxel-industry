@@ -45,6 +45,7 @@ enum Phase {
 /// Resources that exist only while the RT path is in use.
 pub struct RtRuntime {
     pub scene: RtScene,
+    software: bool,
     pub frame: Option<RtFrame>,
     pub build: RtBuildStats,
     phase: Phase,
@@ -85,7 +86,28 @@ impl RtSlot {
             scene: RtScene::new_candidates(device, regions_per_axis, split),
             frame: None,
             build: RtBuildStats::default(),
+            software: false,
             phase: Phase::Testing(caps::spawn_self_test(device.clone(), queue.clone())),
+        }))
+    }
+
+    /// The DDA comparison uses the shared bindings with an empty TLAS.
+    pub fn start_dda(device: &wgpu::Device, queue: &wgpu::Queue, regions_per_axis: u32) -> Self {
+        if let Err(reason) = caps::check_device(device, 0) {
+            return Self::Unavailable(reason);
+        }
+        let scene = RtScene::new(device, regions_per_axis, 1);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("DDA empty TLAS"),
+        });
+        encoder.build_acceleration_structures(std::iter::empty(), Some(scene.tlas()));
+        queue.submit([encoder.finish()]);
+        Self::Running(Box::new(RtRuntime {
+            scene,
+            frame: None,
+            build: RtBuildStats::default(),
+            phase: Phase::Passed(caps::SelfTest { ms: 0.0 }),
+            software: true,
         }))
     }
 
@@ -119,7 +141,7 @@ impl RtSlot {
 
     /// The self-test passed and the TLAS holds geometry, so the RT passes may run.
     pub fn ready(&self) -> bool {
-        self.runtime().is_some_and(|rt| matches!(rt.phase, Phase::Passed(_)) && rt.scene.ready())
+        self.runtime().is_some_and(|rt| matches!(rt.phase, Phase::Passed(_)) && (rt.software || rt.scene.ready()))
     }
 }
 

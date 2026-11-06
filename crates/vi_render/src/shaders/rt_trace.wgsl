@@ -1,7 +1,5 @@
-// Trace and shadow passes of the ray tracing path. One AABB per non-empty 8Р’С– chunk sits in a
-// per-region BLAS under a single TLAS; hardware traversal finds the chunks along the ray and a
-// short DDA over the chunk's 512-bit occupancy mask finds the voxel (see rt/accel.rs). Only
-// resident voxels exist here, the same geometry as the DDA in exact-voxels mode.
+// The hardware tracer finds conservative region bounds, then reads the current voxel and LOD
+// mirror inside each candidate. The software comparison writes the same G-buffer.
 
 @group(1) @binding(0) var rt_tlas: acceleration_structure;
 // Per chunk: vec3 min, vec3 max (voxel coordinates), lod, spare.
