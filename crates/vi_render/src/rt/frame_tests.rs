@@ -206,6 +206,23 @@ fn rt_frame_local_normal_cache_matches_standard_after_edits() {
         println!("RT GI GPU ms: gi={}, normal precomputation={}", times.gi, times.normals);
         assert!(times.gi>0.0 && times.normals>0.0);
     }
+    // Quality switches reach the same live RT frame without resetting the scene or its BLAS.
+    let mut captures = Vec::new();
+    for quality in [crate::LightingQuality::Low, crate::LightingQuality::Medium, crate::LightingQuality::High] {
+        rig.renderer.gi = false;
+        rig.draw(1);
+        rig.renderer.gi = true;
+        rig.renderer.indirect_quality = quality;
+        captures.push(rig.draw(4));
+        let status = rig.renderer.rt_status();
+        assert!(status.active);
+        assert_eq!(status.build.regions, 0);
+        assert!(!status.build.tlas_built);
+    }
+    for pair in captures.windows(2) {
+        assert!(difference(&pair[0], &pair[1]).0 > 0.0, "changing indirect light quality did not affect the image");
+    }
+    rig.renderer.indirect_quality = crate::LightingQuality::Medium;
     rig.renderer.set_profiling(false);
     rig.renderer.blocking_timer_readback = false;
     assert!(rig.renderer.rt_status().active);
