@@ -50,6 +50,7 @@ impl PhysicalCache {
         self.free.len() as u32 + self.lru.range(..(protect_from, 0)).count() as u32
     }
 
+    #[cfg(test)]
     pub fn owner(&self, slot: PhysicalPageId) -> Option<SlotOwner> {
         self.owners[slot.0 as usize]
     }

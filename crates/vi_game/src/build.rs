@@ -90,6 +90,7 @@ pub struct BuildPlan {
     /// Height added by autolift over terrain, metres along local up; zero when it is off.
     pub lift_m: f32,
     /// Autolift was allowed for this pose.
+    #[cfg(test)]
     pub autolift: bool,
     /// The hologram is frozen with H.
     pub held: bool,

@@ -787,7 +787,7 @@ pub fn bake_manifest(
             let temporary = target.with_extension("tmp");
             std::fs::write(&temporary, baked.to_bytes()?)?;
             std::fs::rename(&temporary, &target)?;
-            println!("cargo:warning=impostor {} baked with {used}", e.name);
+            eprintln!("impostor {} baked with {used}", e.name);
         }
         registry.push_str(&format!(
             "{:?} => Some(include_bytes!({:?})),\n",

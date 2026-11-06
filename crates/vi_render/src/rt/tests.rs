@@ -74,10 +74,6 @@ struct Harness {
 }
 
 impl Harness {
-    fn new() -> Self {
-        Self::new_sized(64)
-    }
-
     fn new_sized(radius: u32) -> Self {
         Self::new_split(radius, 1)
     }

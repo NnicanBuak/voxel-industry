@@ -9,6 +9,7 @@ mod blast;
 mod sound_captions;
 mod audio;
 mod background;
+#[cfg(any(debug_assertions, test))]
 mod bench_report;
 mod build;
 mod build_pose;
