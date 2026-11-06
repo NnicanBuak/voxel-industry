@@ -965,10 +965,47 @@ pub(crate) struct BasePipelines {
     history_seed_pipeline: wgpu::RenderPipeline,
 }
 
+#[cfg(windows)]
+fn current_thread_cpu_ms() -> Option<f64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn GetThreadTimes(
+            thread: *mut std::ffi::c_void,
+            creation: *mut [u32; 2],
+            exit: *mut [u32; 2],
+            kernel: *mut [u32; 2],
+            user: *mut [u32; 2],
+        ) -> i32;
+    }
+    let (mut creation, mut exit, mut kernel, mut user) = ([0; 2], [0; 2], [0; 2], [0; 2]);
+    // GetCurrentThread is a pseudo-handle and needs no cleanup. FILETIME is two u32 words.
+    let success = unsafe {
+        GetThreadTimes(GetCurrentThread(), &mut creation, &mut exit, &mut kernel, &mut user)
+    };
+    let ticks = |[low, high]: [u32; 2]| (u64::from(high) << 32) | u64::from(low);
+    (success != 0).then(|| (ticks(kernel) + ticks(user)) as f64 / 10_000.0)
+}
+
+#[cfg(not(windows))]
+fn current_thread_cpu_ms() -> Option<f64> { None }
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UploadPrepTimes {
+    pub feedback_ms: f32,
+    pub world_stream_ms: f32,
+    pub mirror_ms: f32,
+    pub rt_ms: f32,
+    pub rt_queue_ms: f32,
+    pub bindings_ms: f32,
+    pub render_thread_cpu_ms: Option<f32>,
+}
+
 /// Renders a frame in three passes: the voxel world raymarched into an HDR target with depth,
 /// buildings rasterized on top with depth testing, and a composite pass that tone maps and
 /// adds display-space effects into the output view.
 pub struct VoxelRenderer {
+    pub upload_prep: UploadPrepTimes,
     cached_renderer: Option<crate::cached::CachedRenderer>,
     pub gi: bool,
     /// Indirect light from the world-space HVIC; `false` keeps the screen-space GI as a reference.
@@ -1666,6 +1703,7 @@ impl VoxelRenderer {
             world_fill_pipeline: None,
             world_shader,
             pipeline_cache,
+            upload_prep: UploadPrepTimes::default(),
             scene_pipeline_layout: scene_layout,
             fill_pipeline_layout,
             cached_traces: Default::default(),
@@ -2413,6 +2451,13 @@ impl VoxelRenderer {
 
     /// Uploads world changes made since the last call.
     pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World) {
+        let cpu_start = self.profiling.then(current_thread_cpu_ms).flatten();
+        let mut lap = std::time::Instant::now();
+        let mut mark = || {
+            let elapsed = lap.elapsed().as_secs_f32() * 1000.0;
+            lap = std::time::Instant::now();
+            elapsed
+        };
         if self.feedback_pending {
             let (tx, rx) = std::sync::mpsc::channel();
             self.feedback_readback
@@ -2439,7 +2484,9 @@ impl VoxelRenderer {
             }
             self.feedback_map = None;
         }
+        self.upload_prep.feedback_ms = mark();
         world.stream_visible(&visible, self.focus);
+        self.upload_prep.world_stream_ms = mark();
         // Before the voxel upload: the grid and the cubes must describe one tick.
         self.sync_flights(queue, world);
         let backend_changed = self.hashdag != self.gpu_world.hashdag_enabled()
@@ -2462,6 +2509,8 @@ impl VoxelRenderer {
         self.gpu_world.set_backend(device, queue, world, self.svo, self.hashdag);
         self.gpu_world.set_focus(self.focus);
         self.gpu_world.sync(device, queue, world);
+        self.upload_prep.mirror_ms = mark();
+        self.upload_prep.rt_queue_ms = 0.0;
         match self.render_mode {
             crate::rt::RenderMode::Rt => self.sync_rt(device, queue, world),
             crate::rt::RenderMode::Dda if matches!(self.rt, crate::rt::RtSlot::Idle) => {
@@ -2469,6 +2518,7 @@ impl VoxelRenderer {
             }
             _ => {}
         }
+        self.upload_prep.rt_ms = mark();
         let inside = self.camera_cell_is_solid(world);
         if inside != self.camera_in_solid {
             let cell = self.focus.floor().as_ivec3();
@@ -2511,6 +2561,10 @@ impl VoxelRenderer {
              &self.normals);
             self.bound_generation = self.gpu_world.generation;
         }
+        self.upload_prep.bindings_ms = mark();
+        self.upload_prep.render_thread_cpu_ms = cpu_start
+            .zip(cpu_start.and_then(|_| current_thread_cpu_ms()))
+            .map(|(start, end)| (end - start) as f32);
     }
 
     /// Where streaming and the camera-inside-a-voxel test look until the next `render` call. A frozen
@@ -2602,6 +2656,7 @@ impl VoxelRenderer {
     /// Feeds the ray tracing mirror with the world changes of this sync and builds within
     /// `rt_build_budget` candidate BLAS. Starts the runtime on first use.
     fn sync_rt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
+        self.upload_prep.rt_queue_ms = 0.0;
         if self.render_mode != crate::rt::RenderMode::Rt {
             return;
         }
@@ -2611,12 +2666,14 @@ impl VoxelRenderer {
         let budget = self.rt_build_budget;
         let rescan = self.rt.runtime().is_some() && !self.rt.failed() && !self.gpu_world.rt_candidates_enabled();
         if let Some(rt) = self.rt.runtime_mut() {
+            let started = std::time::Instant::now();
             if rescan {
                 self.gpu_world.enable_rt_candidates(world);
                 rt.scene.replace_candidates(self.gpu_world.take_rt_candidates());
             } else {
                 rt.scene.queue_candidates(self.gpu_world.take_rt_candidates());
             }
+            self.upload_prep.rt_queue_ms = started.elapsed().as_secs_f32() * 1000.0;
             if rt.poll() {
                 rt.build = rt.scene.build(device, queue, budget);
             }
@@ -2652,6 +2709,10 @@ impl VoxelRenderer {
     }
 
     /// State of the ray tracing path for the debug screen and benchmark reports.
+    pub fn rt_build_stats(&self) -> crate::rt::RtBuildStats {
+        self.rt.runtime().map_or_else(Default::default, |rt| rt.build)
+    }
+
     pub fn rt_status(&self) -> crate::rt::RtStatus {
         self.rt.status(self.render_mode != crate::rt::RenderMode::Standard, self.rt_drawn)
     }

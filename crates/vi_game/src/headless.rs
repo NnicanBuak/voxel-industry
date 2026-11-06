@@ -535,6 +535,8 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let warmup = 60;
     let mut times = Vec::with_capacity(frames as usize);
     let mut stages = [0.0f64; 4];
+    let mut upload_phases = [0.0f64; 15];
+    let mut upload_cpu_samples = Vec::new();
     let mut physics_ms = 0.0f64;
     let mut model_prepare_ms = 0.0f64;
     let mut sim_tick_samples = Vec::new();
@@ -577,7 +579,10 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
             }
         }
         let updated = Instant::now();
+        let camera = fly(camera_for(game, view), frame, opts.fly);
+        renderer.set_focus(camera.position);
         renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
+        let synced = Instant::now();
         let (objects, models) = scene_content(game, opts);
         renderer.set_objects(&gpu.device, &gpu.queue, &objects);
         let model_started = Instant::now();
@@ -585,7 +590,6 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         let model_elapsed = model_started.elapsed().as_secs_f64() * 1000.0;
         renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
         let uploaded = Instant::now();
-        let camera = fly(camera_for(game, view), frame, opts.fly);
         let scene = game.scene_params_for_camera(false, &camera);
         let scene_ready = Instant::now();
         let mut encoder = gpu
@@ -610,8 +614,18 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
             physics_ms += game.physics_ms as f64;
             model_prepare_ms += model_elapsed;
             stages[0] += updated.duration_since(started).as_secs_f64() * 1000.0;
-            stages[1] += uploaded.duration_since(updated).as_secs_f64() * 1000.0;
-            upload_times.push(uploaded.duration_since(updated).as_secs_f32() * 1000.0);
+            stages[1] += synced.duration_since(updated).as_secs_f64() * 1000.0;
+            upload_times.push(synced.duration_since(updated).as_secs_f32() * 1000.0);
+            let p = renderer.upload_prep;
+            let u = renderer.upload_stats();
+            for (sum, ms) in upload_phases.iter_mut().zip([
+                p.feedback_ms, p.world_stream_ms, p.mirror_ms, u.dirty_prep_ms, u.residency_ms,
+                u.pyramid_ms, u.update_ms, u.rt_occupancy_ms, u.lod_pages_ms, u.flush_ms,
+                u.device_wait_ms, p.rt_queue_ms, u.chunk_lod_ms, p.rt_ms, p.bindings_ms,
+            ]) {
+                *sum += f64::from(ms);
+            }
+            upload_cpu_samples.extend(p.render_thread_cpu_ms);
             stages[2] += scene_ready.duration_since(uploaded).as_secs_f64() * 1000.0;
             stages[3] += scene_ready.elapsed().as_secs_f64() * 1000.0;
             apply_ms += std::mem::take(&mut game.world_apply_ms) as f64;
@@ -656,6 +670,17 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
             .num("rt_blas_created_total", rt_builds.iter().map(|b| b.blas_created as f64).sum::<f64>())
             .num("rt_removed_regions_total", rt_builds.iter().map(|b| b.removed as f64).sum::<f64>())
             .num("rt_queued_left_max", rt_builds.iter().map(|b| b.queued_left).max().unwrap_or(0));
+    }
+    for (phase, sum) in [
+        "feedback", "world_stream", "gpu_mirror", "dirty_prep", "residency", "lod_pyramids",
+        "region_updates", "rt_occupancy", "lod_pages", "flush", "device_wait", "rt_queue",
+        "chunk_lod", "rt_total", "bindings",
+    ].into_iter().zip(upload_phases) {
+        report.num(&format!("upload_prep_{phase}_mean_ms"), sum / frames as f64);
+    }
+    if !upload_cpu_samples.is_empty() {
+        let mean = upload_cpu_samples.iter().copied().map(f64::from).sum::<f64>() / upload_cpu_samples.len() as f64;
+        report.num("upload_prep_render_thread_cpu_mean_ms", mean);
     }
     frame_fields(&mut report, &times, elapsed, frames);
     report

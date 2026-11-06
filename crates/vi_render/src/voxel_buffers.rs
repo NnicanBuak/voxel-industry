@@ -97,6 +97,17 @@ pub struct UploadStats {
     pub promotions: u32,
     /// Streamed regions waiting for a later sync (see `STREAM_REGIONS_PER_SYNC`).
     pub deferred_regions: u32,
+    pub dirty_regions: u32,
+    pub merged_regions: u32,
+    pub dirty_prep_ms: f32,
+    pub pyramid_ms: f32,
+    pub update_ms: f32,
+    pub residency_ms: f32,
+    pub lod_pages_ms: f32,
+    pub flush_ms: f32,
+    pub device_wait_ms: f32,
+    pub rt_occupancy_ms: f32,
+    pub chunk_lod_ms: f32,
     /// Level-1 aggregate pages in use and their bytes.
     pub lod_pages: u32,
     pub lod_page_bytes: u64,
@@ -105,7 +116,6 @@ pub struct UploadStats {
 struct BrickUpload {
     slot: u32,
     data: [MaterialId; BRICK_VOLUME],
-    lod: [u32; 4],
 }
 
 /// Elements of unchanged mirror data an upload may include to join two ranges. Each
@@ -844,6 +854,15 @@ impl GpuWorld {
     /// buffers until their submitted commands finish. Roots and node deltas are
     /// uploaded before the next dispatch, never exposed as independent revisions.
     pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World) {
+        use std::time::Instant;
+        let started = Instant::now();
+        let ms = |t: Instant| t.elapsed().as_secs_f32() * 1000.0;
+        self.stats.dirty_regions = 0;
+        self.stats.flush_ms = 0.0;
+        self.stats.residency_ms = 0.0;
+        self.stats.device_wait_ms = 0.0;
+        self.stats.rt_occupancy_ms = 0.0;
+        self.stats.chunk_lod_ms = 0.0;
         self.stats.chunks = 0;
         self.stats.bricks = 0;
         self.stats.writes = 0;
@@ -852,13 +871,16 @@ impl GpuWorld {
         self.stats.promotions = 0;
         self.stats.deferred_regions = 0;
         for (index, mask) in world.drain_dirty() {
+            self.stats.dirty_regions += 1;
             *self.pending.entry(index as usize).or_default() |= mask;
             // NOTE: streaming always replaces whole regions; edits mark only touched chunks.
             if mask != u64::MAX {
                 self.edited_chunks.push((index as usize, mask));
             }
         }
+        let residency = Instant::now();
         self.promote_visible(world);
+        self.stats.residency_ms += ms(residency);
         // Only dirty chunks and face-adjacent chunks can change the surface sums.
         let dirty: Vec<_> = self.pending.iter().map(|(&i,&m)|(i,m)).collect();
         let n=world.dims();
@@ -879,13 +901,11 @@ impl GpuWorld {
                 }
             }
         }
-        let mut pending: Vec<_> = self.pending.drain().collect();
         for (index, mask) in self.deferred_stream.drain() {
-            match pending.iter_mut().find(|(i, _)| *i == index) {
-                Some(entry) => entry.1 |= mask,
-                None => pending.push((index, mask)),
-            }
+            *self.pending.entry(index).or_default() |= mask;
         }
+        let mut pending: Vec<_> = self.pending.drain().collect();
+        self.stats.merged_regions = pending.len() as u32;
         let mut explicit_streamed = 0;
         if !self.first_upload {
             let explicit = |index: usize| matches!(world.chunk(index), Chunk::Bricked(_) | Chunk::Coarse(_));
@@ -903,16 +923,26 @@ impl GpuWorld {
         }
         let upload_started = std::time::Instant::now();
         pending.sort_unstable_by_key(|&(index, _)| index);
+        self.stats.dirty_prep_ms = ms(started) - self.stats.residency_ms;
+        let pyramid = Instant::now();
         self.precompute_pyramids(world, &pending);
+        self.stats.pyramid_ms = ms(pyramid);
+        self.stats.update_ms = 0.0;
         for (index, mask) in pending {
+            let update = Instant::now();
             self.update_chunk(device, queue, world, index, mask);
+            self.stats.update_ms += ms(update);
             // Inside the loop: a burst of new regions must not reach the hard buffer limit.
+            let residency = Instant::now();
             self.enforce_budget(device, queue, world);
+            self.stats.residency_ms += ms(residency);
             if self.brick_writes.len() * (BRICK_VOLUME + LOD_STRIDE as usize) >= UPLOAD_BATCH_BYTES {
                 self.flush_uploads(queue);
                 if self.first_upload {
+                    let wait = Instant::now();
                     queue.submit([]);
                     device.poll(wgpu::PollType::wait_indefinitely()).expect("initial voxel upload failed");
+                    self.stats.device_wait_ms += ms(wait);
                 }
             }
         }
@@ -924,14 +954,20 @@ impl GpuWorld {
             self.stream_cost_ms = self.stream_cost_ms * 0.8 + cost * 0.2;
         }
         // Also without pending work: a lowered budget must take effect on the next sync.
+        let residency = Instant::now();
         self.enforce_budget(device, queue, world);
+        self.stats.residency_ms += ms(residency);
+        let lod = Instant::now();
         self.update_lod_pages(device, queue);
+        self.stats.lod_pages_ms = ms(lod);
         self.flush_uploads(queue);
         self.first_upload = false;
         self.refresh_stats();
     }
 
     fn flush_uploads(&mut self, queue: &wgpu::Queue) {
+        use rayon::prelude::*;
+        let started = std::time::Instant::now();
         let uploaded_before = self.stats.upload_bytes;
         if let Some(dag) = &mut self.dag {
             let delta = dag.take_delta();
@@ -979,29 +1015,35 @@ impl GpuWorld {
             self.stats.upload_bytes += data.len() as u64;
         }
         let mut order: Vec<_> = (0..self.brick_writes.len()).collect();
-        // Keep chronological order within a slot: the latest write wins after slot reuse.
-        order.sort_unstable_by_key(|&i| (self.brick_writes[i].slot, i));
+        // Only the latest write for a slot reaches the GPU, including after slot reuse.
+        order.sort_unstable_by_key(|&i| (self.brick_writes[i].slot, std::cmp::Reverse(i)));
+        order.dedup_by_key(|i| self.brick_writes[*i].slot);
+        let lod_started = std::time::Instant::now();
+        let summarize = |&i: &usize| brick_lod(&self.brick_writes[i].data);
+        let summaries: Vec<_> = if order.len() >= 64 {
+            order.par_iter().with_min_len(16).map(summarize).collect()
+        } else {
+            order.iter().map(summarize).collect()
+        };
+        self.stats.chunk_lod_ms += lod_started.elapsed().as_secs_f32() * 1000.0;
         let mut data = Vec::new();
         let mut lod = Vec::<[u32; 4]>::new();
         let mut start = 0u32;
         let mut end = 0u32;
-        for i in order {
+        for (i, summary) in order.into_iter().zip(summaries) {
             let write = &self.brick_writes[i];
             if !data.is_empty() && write.slot > end {
                 queue.write_buffer(&self.brick_buf, start as u64 * BRICK_STRIDE, &data);
                 queue.write_buffer(&self.brick_lod_buf, start as u64 * LOD_STRIDE, bytemuck::cast_slice(&lod));
                 self.stats.writes += 2;
                 self.stats.upload_bytes += data.len() as u64 + (lod.len() as u64 * LOD_STRIDE);
-                data.clear(); lod.clear();
+                data.clear();
+                lod.clear();
             }
-            if data.is_empty() { start = write.slot; end = write.slot; }
-            if write.slot == end {
-                data.extend_from_slice(&write.data); lod.push(write.lod); end += 1;
-            } else {
-                let offset = (write.slot - start) as usize;
-                data[offset * BRICK_VOLUME..(offset + 1) * BRICK_VOLUME].copy_from_slice(&write.data);
-                lod[offset] = write.lod;
-            }
+            if data.is_empty() { start = write.slot; }
+            data.extend_from_slice(&write.data);
+            lod.push(summary);
+            end = write.slot + 1;
         }
         if !data.is_empty() {
             queue.write_buffer(&self.brick_buf, start as u64 * BRICK_STRIDE, &data);
@@ -1011,6 +1053,7 @@ impl GpuWorld {
         }
         self.brick_writes.clear();
         crate::renderer::note_upload((self.stats.upload_bytes - uploaded_before) as usize);
+        self.stats.flush_ms += started.elapsed().as_secs_f32() * 1000.0;
     }
 
     fn region_coords(&self, index: usize) -> IVec3 {
@@ -1230,7 +1273,7 @@ impl GpuWorld {
                         Err(data) => {
                             let target = if old & UNIFORM_FLAG == 0 { Some(old) } else { self.alloc_brick(device, queue) };
                             let Some(t) = target else { overflow = true; break; };
-                            self.brick_writes.push(BrickUpload { slot: t, data: *data, lod: brick_lod(&data) });
+                            self.brick_writes.push(BrickUpload { slot: t, data: *data });
                             self.stats.bricks += 1;
                             t
                         }
@@ -1295,7 +1338,9 @@ impl GpuWorld {
         }
 
         if mask != 0 && self.rt_candidates.is_some() {
+            let started = std::time::Instant::now();
             self.record_rt_candidate(index, self.rt_entry_has_geometry(index, entry));
+            self.stats.rt_occupancy_ms += started.elapsed().as_secs_f32() * 1000.0;
         }
         if previous != entry {
             let (was, is) = (Self::entry_has_geometry(previous), Self::entry_has_geometry(entry));
