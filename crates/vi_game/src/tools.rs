@@ -833,7 +833,16 @@ impl Toolbelt {
             line.origin += line.rotation * Vec3::Y * (self.pose.height_m / self.voxel_m);
         }
         let in_air = held.is_none() && hit.is_none();
-        Some(BuildPlan { line, grid_aligned: aim.grid_aligned, snapped_to_building, lift_m, autolift, held: held.is_some(), in_air })
+        Some(BuildPlan {
+            line,
+            grid_aligned: aim.grid_aligned,
+            snapped_to_building,
+            lift_m,
+            #[cfg(test)]
+            autolift,
+            held: held.is_some(),
+            in_air,
+        })
     }
 
     /// Lift against the local ground: a regional average can cross cliffs and float above it.
@@ -865,7 +874,16 @@ impl Toolbelt {
             count: stage.count,
             height_m: MachineKind::Platform.default_length_m(),
         };
-        BuildPlan { line, grid_aligned: true, snapped_to_building: true, lift_m: 0.0, autolift: false, held: false, in_air: false }
+        BuildPlan {
+            line,
+            grid_aligned: true,
+            snapped_to_building: true,
+            lift_m: 0.0,
+            #[cfg(test)]
+            autolift: false,
+            held: false,
+            in_air: false,
+        }
     }
 
     /// H: freeze the hologram at the pose it shows now, or release it.

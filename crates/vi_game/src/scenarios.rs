@@ -5,9 +5,9 @@ use std::time::Instant;
 use anyhow::{bail, Result};
 use glam::{IVec3, Quat, Vec3};
 use vi_core::AIR;
-use vi_machines::{explode, gravity_rotation, MachineKind, Placement};
+use vi_machines::{explode, gravity_rotation, MachineKind};
 #[cfg(any())] // Imports for retained transport stress scenarios.
-use vi_machines::{LineSpec, BLOCK_M};
+use vi_machines::{LineSpec, Placement, BLOCK_M};
 #[cfg(any())]
 use anyhow::Context;
 use vi_render::Camera;
@@ -37,6 +37,7 @@ fn look_at(position: Vec3, target: Vec3, up: Vec3) -> Camera {
     Camera { position, forward: (target - position).normalize(), up, fov_y: 70f32.to_radians() }
 }
 
+#[cfg(any())] // Used by the retained transport scenarios.
 fn place(game: &mut Game, placement: Placement) -> Result<u32> {
     match game.machines.place(&mut game.world, placement) {
         Ok(id) => Ok(id),

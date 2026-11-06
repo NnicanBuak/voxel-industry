@@ -120,6 +120,7 @@ pub struct PerfSnapshot {
 
 impl PerfSnapshot {
     /// Fixed numbers for layout captures; not a measurement.
+    #[cfg(any(debug_assertions, test))]
     pub fn demo() -> Self {
         Self {
             frame_ms: Percentiles { p50: 16.0, p95: 18.1, p99: 19.2, max: 24.0 },

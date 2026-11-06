@@ -27,7 +27,8 @@ pub const NUDGE_STEP_M: f32 = 1.0;
 /// Most foundations Zoop lays along one side.
 pub const ZOOP_MAX: usize = 10;
 /// Rate at which the ghost glides to a new autolift height, 1/s.
-pub const LIFT_GLIDE_RATE: f32 = 16.0;
+#[cfg(test)]
+const LIFT_GLIDE_RATE: f32 = 16.0;
 
 /// What the hologram tells the player about the pose it shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +74,8 @@ pub fn lift_on_grid(lift_m: f32, vertical: f32) -> f32 {
 }
 
 /// Ease `shown` towards `target` over `dt` seconds without overshooting.
-pub fn glide(shown: f32, target: f32, dt: f32) -> f32 {
+#[cfg(test)]
+fn glide(shown: f32, target: f32, dt: f32) -> f32 {
     let k = 1.0 - (-LIFT_GLIDE_RATE * dt.max(0.0)).exp();
     shown + (target - shown) * k
 }

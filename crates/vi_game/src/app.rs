@@ -50,7 +50,9 @@ enum DebugView {
     Normals,
     Wireframe,
     RayTraversal,
+    #[cfg(any(debug_assertions, test))]
     TraversalTree,
+    #[cfg(any(debug_assertions, test))]
     Residency,
     Hvic,
 }
@@ -64,12 +66,15 @@ impl DebugView {
             Self::Normals => "Normals",
             Self::Wireframe => "Wireframe",
             Self::RayTraversal => "Ray Traversal Cost",
+            #[cfg(any(debug_assertions, test))]
             Self::TraversalTree => "Traversal Tree",
+            #[cfg(any(debug_assertions, test))]
             Self::Residency => "Residency",
             Self::Hvic => "HVIC",
         }
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn next(self) -> Self {
         match self {
             Self::Normal => Self::ActiveChunks,
@@ -1233,7 +1238,9 @@ impl App {
             renderer.surface_grid = self.debug_view == DebugView::SurfaceGrid;
             renderer.normals_debug = self.debug_view == DebugView::Normals;
             renderer.structure_debug = match self.debug_view {
+                #[cfg(any(debug_assertions, test))]
                 DebugView::TraversalTree => 1,
+                #[cfg(any(debug_assertions, test))]
                 DebugView::Residency => 2,
                 _ => 0,
             };
