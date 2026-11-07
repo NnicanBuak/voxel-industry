@@ -112,6 +112,8 @@ pub struct HudActions {
     pub reward_toggles: Vec<usize>,
     /// Close the contextual rocket menu.
     pub close_rocket_menu: bool,
+    /// The player asked to end the active tutorial.
+    pub skip_tutorial: bool,
     pub(crate) inventory_actions: Vec<crate::tools::InventoryAction>,
 }
 
@@ -1854,7 +1856,23 @@ pub fn draw(
     }
 
     tutorial_overlay(ctx, game);
+    if generating.is_none() && game.tutorial.step != crate::tutorial::Step::Complete {
+        actions.skip_tutorial = tutorial_skip_button(ctx);
+    }
     actions
+}
+
+/// Top-left button that ends the tutorial. Clickable while the cursor is free (Esc menu).
+fn tutorial_skip_button(ctx: &egui::Context) -> bool {
+    let mut clicked = false;
+    egui::Area::new("tutorial_skip".into()).order(egui::Order::Foreground)
+        .anchor(Align2::LEFT_TOP, [10.0, 10.0]).show(ctx, |ui| {
+            let label = RichText::new("Skip tutorial").strong().size(15.0).color(Color32::WHITE);
+            let button = egui::Button::new(label).fill(Color32::from_black_alpha(190))
+                .stroke(egui::Stroke::new(1.5, Color32::from_rgb(255, 205, 55))).corner_radius(6.0);
+            clicked = ui.add(button).clicked();
+        });
+    clicked
 }
 
 #[cfg(test)]
