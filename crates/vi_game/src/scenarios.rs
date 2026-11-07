@@ -438,10 +438,8 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
                 center.as_vec3(), Vec3::Y));
         }
         "landing-intro" => {
-            game.install_launch_site();
-            game.tutorial = crate::tutorial::Tutorial::start();
+            game.install_starting_capsule();
             game.tutorial.elapsed = 4.0;
-            game.tools.select(Tool::Empty);
         }
         "receiver-zones" => {
             game.install_launch_site();

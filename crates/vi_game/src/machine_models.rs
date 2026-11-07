@@ -10,6 +10,8 @@ use glam::{Mat4, Vec3};
 use vi_machines::{platform_edge_m, MachineKind, MachineModelPlacement, Placement, SiteModelPose, BLOCK_M, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M, PLATFORM_HEIGHT_M};
 use vi_render::{ModelAsset, ModelInstance};
 
+use crate::tutorial::LandingCapsule;
+
 include!(concat!(env!("OUT_DIR"), "/impostor_registry.rs"));
 
 const DRILL: &[u8] = include_bytes!("../../../assets/models/drill.glb");
@@ -87,6 +89,7 @@ pub struct MachineModels {
     models: HashMap<MachineKind, MachineModel>,
     /// The launch site: the rocket standing on the pad's circle, and the pad's deck.
     rocket: ModelPart,
+    pub(crate) capsule: LandingCapsule,
     launch_pad: ModelPart,
     platform_deck: ModelPart,
     platform_piston: ModelPart,
@@ -111,6 +114,7 @@ impl MachineModels {
         Ok(Self {
             models: HashMap::from([(MachineKind::Drill, drill), (MachineKind::Compressor, compressor)]),
             rocket: ModelPart::load_baked(ROCKET, "rocket")?,
+            capsule: LandingCapsule::new()?,
             launch_pad: ModelPart::load_baked(LAUNCH_PAD, "launch_pad")?,
             platform_deck: ModelPart::load(PLATFORM, "platform", &["Platform_5x5"], None)?,
             platform_piston: ModelPart::load(PLATFORM, "platform", &["Opora_Top", "Opora_Middle", "Opora_Down"], None)?,
@@ -129,6 +133,14 @@ impl MachineModels {
                     // Out of sight in flight: only the exhaust is drawn then.
                     if let Some(altitude_m) = altitude_m {
                         out.push(self.rocket.instance(pose.placement, LAUNCH_MODEL_SCALE, Vec3::Y * altitude_m, time));
+                    }
+                    continue;
+                }
+                Some(SiteModelPose::Capsule { altitude_m, openness }) => {
+                    if let Some(altitude_m) = altitude_m {
+                        let rotation = pose.placement.rotation;
+                        let origin = pose.placement.origin + rotation * Vec3::Y * (altitude_m * vi_core::units::VOXELS_PER_METRE);
+                        out.push(self.capsule.instance(origin, rotation, openness));
                     }
                     continue;
                 }

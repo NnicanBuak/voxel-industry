@@ -65,6 +65,8 @@ pub enum RocketPhase {
     Flight,
     /// Landed and paid; bays opening for the next quota.
     Opening,
+    /// The player is still arriving in the starting capsule.
+    Arrival,
 }
 
 /// Rocket state for the HUD and its hologram.
@@ -158,6 +160,22 @@ impl Rocket {
         }
     }
 
+    pub(super) fn finish_descent(&mut self, tick: u64) {
+        if self.phase == RocketPhase::Arrival {
+            self.enter(RocketPhase::Loading, tick);
+        }
+    }
+
+    pub(super) fn openness_at(&self, tick: u64, alpha: f32) -> f32 {
+        let time = self.elapsed_s(tick, alpha);
+        match self.phase {
+            RocketPhase::Loading => 1.0,
+            RocketPhase::Closing => 1.0 - (time / CLOSING_S).min(1.0),
+            RocketPhase::Opening => (time / OPENING_S).min(1.0),
+            _ => 0.0,
+        }
+    }
+
     fn elapsed_s(&self, tick: u64, alpha: f32) -> f32 {
         (tick.saturating_sub(self.since) as f32 + alpha) / TICK_HZ
     }
@@ -238,7 +256,7 @@ impl Rocket {
             RocketPhase::Loading => 1.0,
             RocketPhase::Closing | RocketPhase::Countdown => 1.0,
             RocketPhase::Opening => (t / OPENING_S).min(1.0),
-            RocketPhase::Flight => 0.0,
+            RocketPhase::Flight | RocketPhase::Arrival => 0.0,
         }
     }
 
@@ -278,7 +296,7 @@ impl Rocket {
     ) -> RocketStatus {
         let t = self.elapsed_s(tick, 0.0);
         let length = match self.phase {
-            RocketPhase::Loading => t,
+            RocketPhase::Loading | RocketPhase::Arrival => t,
             RocketPhase::Closing => CLOSING_S,
             RocketPhase::Countdown => COUNTDOWN_S,
             RocketPhase::Flight => FLIGHT_S,
@@ -500,6 +518,17 @@ pub(super) fn rocket_colliders(x: Xform) -> Vec<Obb> {
     model_obbs(x, &ROCKET_BOXES, Vec3::ZERO)
 }
 
+/// Stacked hull sections follow the capsule's broad base and tapered roof.
+pub(super) fn capsule_colliders(x: Xform) -> Vec<Obb> {
+    let boxes = [
+        bounds([-1.30, 0.0, -1.50], [1.30, 0.70, 1.50]),
+        bounds([-1.14, 0.70, -1.22], [1.14, 1.75, 1.00]),
+        bounds([-0.85, 1.75, -1.06], [0.85, 2.55, 0.70]),
+        bounds([-0.56, 2.55, -0.60], [0.56, 2.78, 0.40]),
+    ];
+    model_obbs(x, &boxes, Vec3::ZERO)
+}
+
 /// Box colliders of the deck model in the pad foundation's frame.
 pub(super) fn pad_colliders(x: Xform) -> Vec<Obb> {
     static BOXES: std::sync::OnceLock<Vec<ModelBox>> = std::sync::OnceLock::new();
@@ -508,9 +537,9 @@ pub(super) fn pad_colliders(x: Xform) -> Vec<Obb> {
 }
 
 /// Cells the rocket owns: those of its box colliders. They carry no voxels.
-pub(super) fn hull_cells(x: Xform) -> Vec<IVec3> {
+pub(super) fn ship_hull_cells(x: Xform, capsule: bool) -> Vec<IVec3> {
     let mut cells = HashSet::new();
-    for obb in rocket_colliders(x) {
+    for obb in if capsule { capsule_colliders(x) } else { rocket_colliders(x) } {
         cells.extend(obb_cells(&obb));
     }
     let mut cells: Vec<IVec3> = cells.into_iter().collect();
@@ -645,7 +674,7 @@ mod voxel_model_tests {
     fn box_colliders_cover_the_core_boosters_bells_and_nose() {
         for rotation in [Quat::IDENTITY, Quat::from_rotation_z(0.4)] {
             let x = Xform { origin: Vec3::splat(100.5), rotation, scale: 10.0 };
-            let hull: HashSet<_> = hull_cells(x).into_iter().collect();
+            let hull: HashSet<_> = ship_hull_cells(x, false).into_iter().collect();
             let cell = |point: Vec3| x.to_world(point * LAUNCH_MODEL_SCALE).floor().as_ivec3();
             for point in [
                 Vec3::new(0.0, 15.6, 0.0),
@@ -738,7 +767,7 @@ mod voxel_model_tests {
 
 /// The rocket's exhaust for the current tick plus `alpha` of the next. The body itself is the
 /// rocket model; the flames and the splash on the pad belong to the machine's own visuals.
-pub(super) fn rocket_visuals(x: Xform, rocket: &Rocket, tick: u64, alpha: f32, pal: &Palette, out: &mut Vec<Visual>) {
+pub(super) fn rocket_visuals(x: Xform, rocket: &Rocket, tick: u64, alpha: f32, capsule: bool, pal: &Palette, out: &mut Vec<Visual>) {
     let t = rocket.elapsed_s(tick, alpha);
     let Some(altitude) = rocket.altitude_m(t) else { return };
     let flame = rocket.flame_m(t);
@@ -747,7 +776,8 @@ pub(super) fn rocket_visuals(x: Xform, rocket: &Rocket, tick: u64, alpha: f32, p
     }
     let up = x.rotation * Vec3::Y;
     let mut p = Painter { x, lift: up * (altitude * x.scale), out, cells: BTreeMap::new(), model_scale: Vec3::ONE };
-    for (cx, radius) in ENGINES {
+    let engines: &[(f32, f32)] = if capsule { &[(0.0, 0.65)] } else { &ENGINES };
+    for &(cx, radius) in engines {
         if rocket.phase == RocketPhase::Countdown {
             // A glowing splash on the pad under each nozzle.
             p.column(cx, radius * (1.0 + flame * 0.3), 0.0, 0.03 + flame * 0.1, pal.spark);

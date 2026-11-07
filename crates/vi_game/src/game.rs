@@ -246,14 +246,37 @@ mod input_tests {
 
     #[test]
     fn first_quota_tutorial_advances_on_player_actions() {
-        use crate::tutorial::{Step, Tutorial};
+        use crate::tutorial::Step;
+        use vi_machines::{RocketPhase, SiteModelPose};
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
-        game.install_launch_site();
-        game.tutorial = Tutorial::start();
-        game.tools.select(Tool::Empty);
-        game.update_tutorial(10.0);
+        game.install_starting_capsule();
+        let ship = game.machines.rocket().unwrap();
+        assert_eq!(ship.phase, RocketPhase::Arrival);
+        assert!(game.machines.model_placements(0.0).all(|m| !matches!(m.site, Some(SiteModelPose::Rocket { .. }))));
+        let (origin, rotation) = game.machines.cargo_capsule_placement().unwrap();
+        let hull = (origin + rotation * Vec3::Y * (1.5 * VPM)).floor().as_ivec3();
+        let material = ship.requirements[0].material;
+        assert!(game.machines.is_rocket_cell(hull));
+        assert_eq!(game.machines.load_rocket_at(game.world.materials(), hull, material, 1), 0);
+        let models = game.model_instances();
+        let capsule = models.iter().find(|m| m.asset.animation_index("landing_open").is_some()).unwrap();
+        let body = models.iter().find(|m| m.layer == vi_render::ModelLayer::Player).unwrap();
+        let feet_on_floor = capsule.transform.transform_point3(Vec3::Y * crate::tutorial::CAPSULE_FLOOR_M);
+        assert!(feet_on_floor.abs_diff_eq(body.transform.transform_point3(Vec3::ZERO), 1e-3));
+        assert!(feet_on_floor.distance(game.player.feet) > 30.0 * VPM);
+        let closed = capsule.asset.pose(capsule.animation, capsule.time, capsule.looping);
+        game.update_tutorial(9.0);
+        assert_eq!(game.machines.rocket().unwrap().phase, RocketPhase::Loading);
+        let models = game.model_instances();
+        let opened = models.iter().find(|m| std::sync::Arc::ptr_eq(&m.asset, &capsule.asset)).unwrap();
+        let open = opened.asset.pose(opened.animation, opened.time, opened.looping);
+        assert_ne!(closed, open);
+        assert_eq!(open, opened.asset.pose(opened.animation, 2.0, false));
+        game.update_tutorial(1.0);
         assert_eq!(game.tutorial.step, Step::FindResource);
-        let material = game.machines.rocket().unwrap().requirements[0].material;
+        let models = game.model_instances();
+        let landed = models.iter().find(|m| std::sync::Arc::ptr_eq(&m.asset, &capsule.asset)).unwrap();
+        assert!(landed.transform.transform_point3(Vec3::ZERO).abs_diff_eq(origin, 1e-3));
         game.target = Some(RayHit { cell: glam::IVec3::ZERO, normal: glam::IVec3::Y, distance: 1.0, point: Vec3::ZERO, material });
         game.update_tutorial(0.1);
         assert_eq!(game.tutorial.step, Step::Inspector);
@@ -266,17 +289,18 @@ mod input_tests {
         game.update_tutorial(0.1);
         assert_eq!(game.tutorial.step, Step::Deliver);
         game.machines.set_quota_voxels(1);
-        let (origin, rotation) = game.machines.rocket_placement().unwrap();
-        let hull = (origin + rotation * Vec3::Y * 15.0).floor().as_ivec3();
         assert_eq!(game.machines.load_rocket_at(game.world.materials(), hull, material, 1), 1);
         game.update_tutorial(0.1);
         assert_eq!(game.tutorial.step, Step::Rocket);
-        game.rocket_menu_open = true;
+        game.refresh_target();
+        assert!(game.toggle_rocket_menu());
         game.update_tutorial(0.1);
         assert_eq!(game.tutorial.step, Step::Upgrade);
         assert!(game.machines.toggle_reward(0));
         game.update_tutorial(0.1);
         assert_eq!(game.tutorial.step, Step::Complete);
+        game.machines.tick(&mut game.world);
+        assert_eq!(game.machines.rocket().unwrap().phase, RocketPhase::Closing);
     }
 
     fn flying_game() -> Game {
@@ -653,8 +677,20 @@ impl Game {
         if let Some(scene) = &self.cataclysm { return scene.models(); }
         let mut models = self.authored_model_instances();
         // Always present so the body's shadow exists in first person, where it is not drawn.
-        let body_visible = self.third_person_rig().is_some_and(|(_, back)| back >= THIRD_PERSON_MIN_BACK_M * VPM);
-        models.push(self.player_model.body_instance(&self.player, &self.world, self.time, !body_visible));
+        let intro_player = self.intro_player();
+        let player = intro_player.as_ref().unwrap_or(&self.player);
+        let body_visible = self.third_person_rig(player).is_some_and(|(_, back)| back >= THIRD_PERSON_MIN_BACK_M * VPM);
+        let mut body = self.player_model.body_instance(player, &self.world, self.time, !body_visible);
+        if let Some(height) = self.tutorial.descent_height().filter(|_| intro_player.is_none() && self.camera_override.is_none()) {
+            // Legacy saves can still be in the intro with a separate cargo rocket on the pad.
+            let up = self.player.up(&self.world);
+            let lift = up * height;
+            body.transform.w_axis += lift.extend(0.0);
+            models.push(self.machine_models.capsule.instance(
+                self.player.feet + lift - up * (0.10 * VPM), basis_rotation(up, self.player.heading), self.tutorial.capsule_openness(),
+            ));
+        }
+        models.push(body);
         let first_person = self.camera_override.is_none() && !body_visible;
         models.extend(self.box_models.instances(self.object_instances_with_held(!first_person).into_iter().filter(|o| o.block >= 0.0)));
         if first_person {
@@ -671,7 +707,16 @@ impl Game {
     /// Models that come from glTF assets and procedural meshes, without the box bridge.
     fn authored_model_instances(&self) -> Vec<vi_render::ModelInstance> {
         let mut models: Vec<_> = self.imported_models.iter().cloned().map(|mut m| { m.time += self.time; m }).collect();
-        models.extend(self.machine_models.instances(self.machines.model_placements(self.tick_alpha()), self.time));
+        let placements = self.machines.model_placements(self.tick_alpha()).map(|mut pose| {
+            if let (Some(vi_machines::SiteModelPose::Capsule { .. }), Some(height)) = (pose.site, self.tutorial.descent_height()) {
+                pose.site = Some(vi_machines::SiteModelPose::Capsule {
+                    altitude_m: Some(height / VPM),
+                    openness: self.tutorial.capsule_openness(),
+                });
+            }
+            pose
+        });
+        models.extend(self.machine_models.instances(placements, self.time));
         models
     }
 
@@ -848,6 +893,7 @@ impl Game {
                         self.player.pending_foot_pressure()
                     },
                     paused: self.paused,
+                    capsule_landed: self.tutorial.capsule_has_landed(),
                     day_night_cycle: self.graphics.day_night_cycle,
                     ship_fraction: self.debug_ship_pending.take(),
                     send_rocket: std::mem::take(&mut self.debug_send_rocket),
@@ -1155,7 +1201,7 @@ impl Game {
 
     /// The crosshair is on the rocket hull within three metres, close enough to open its panel.
     pub fn rocket_in_reach(&self) -> bool {
-        self.target.is_some_and(|hit| {
+        self.tutorial.step != crate::tutorial::Step::Descent && self.target.is_some_and(|hit| {
             self.machines.is_rocket_cell(hit.cell) && hit.distance * vi_core::units::WORLD_VOXEL_SIZE_M <= 3.0
         })
     }
@@ -1284,15 +1330,14 @@ impl Game {
         if let Some(camera) = self.camera_override {
             return camera;
         }
-        let descent = if self.tutorial.step == crate::tutorial::Step::Descent {
-            let t = (self.tutorial.elapsed / 8.0).clamp(0.0, 1.0);
-            (1.0 - t).powi(2) * 35.0 * VPM
-        } else { 0.0 };
+        let intro_player = self.intro_player();
+        let player = intro_player.as_ref().unwrap_or(&self.player);
+        let descent = if intro_player.is_none() { self.tutorial.descent_height().unwrap_or(0.0) } else { 0.0 };
         Camera {
             // Aiming starts at the eyes, or at the shoulder line in third person.
-            position: self.third_person_rig().map_or_else(|| self.player.eye(&self.world), |(aim, _)| aim) + self.player.up(&self.world) * descent,
-            forward: self.player.view_dir(&self.world),
-            up: self.player.up(&self.world),
+            position: self.third_person_rig(player).map_or_else(|| player.eye(&self.world), |(aim, _)| aim) + player.up(&self.world) * descent,
+            forward: player.view_dir(&self.world),
+            up: player.up(&self.world),
             fov_y: 75f32.to_radians(),
         }
     }
@@ -1301,6 +1346,9 @@ impl Game {
         use crate::tutorial::Step;
         if self.paused || self.tutorial.step == Step::Complete { return; }
         self.tutorial.elapsed += dt;
+        if self.worker.is_none() && self.tutorial.capsule_has_landed() {
+            self.machines.finish_capsule_descent();
+        }
         let Some(status) = self.machines.rocket() else { return };
         let full = status.requirements.iter().all(|r| r.loaded >= r.required);
         if full && matches!(self.tutorial.step, Step::FindResource | Step::Inspector | Step::Shovel | Step::Gather | Step::Deliver) {
@@ -1308,7 +1356,7 @@ impl Game {
             return;
         }
         let next = match self.tutorial.step {
-            Step::Descent if self.tutorial.elapsed >= 10.0 => Some(Step::FindResource),
+            Step::Descent if self.tutorial.elapsed >= crate::tutorial::LANDING_END_S => Some(Step::FindResource),
             Step::FindResource if self.target.is_some_and(|hit| status.requirements.iter().any(|r| r.material == hit.material)) => Some(Step::Inspector),
             Step::Inspector if self.tutorial.elapsed >= 4.0 => Some(Step::Shovel),
             Step::Shovel if self.tools.tool == Tool::Shovel && self.tutorial.elapsed >= 1.0 => Some(Step::Gather),
@@ -1320,6 +1368,24 @@ impl Game {
             _ => None,
         };
         if let Some(step) = next { self.tutorial.enter(step); }
+    }
+
+    /// A visual passenger exits through the open front door. Physics already has the player
+    /// standing at the end of that path, outside the hull and clear of the returning ship.
+    fn intro_player(&self) -> Option<Player> {
+        let descent = self.tutorial.descent_height()?;
+        let (origin, rotation) = self.machines.cargo_capsule_placement()?;
+        let up = rotation * Vec3::Y;
+        let inside = origin + up * (descent + crate::tutorial::CAPSULE_FLOOR_M * VPM);
+        let exit = self.tutorial.capsule_exit_progress();
+        let walk = (exit / 0.75).min(1.0);
+        let walk = walk * walk * (3.0 - 2.0 * walk);
+        let turn = ((exit - 0.6) / 0.4).clamp(0.0, 1.0);
+        let turn = turn * turn * (3.0 - 2.0 * turn);
+        let heading = rotation * glam::Quat::from_rotation_y(turn * std::f32::consts::PI) * Vec3::Z;
+        let mut player = Player::new(inside.lerp(self.player.feet, walk), heading, self.player.config);
+        player.pitch = SPAWN_PITCH_RAD * (1.0 - exit);
+        Some(player)
     }
 
     pub fn toggle_third_person(&mut self) {
@@ -1335,13 +1401,13 @@ impl Game {
 
     /// Third-person rig as `(aim origin, distance behind it)` in voxels; `None` in first person
     /// and whenever a scripted camera is in charge.
-    fn third_person_rig(&self) -> Option<(Vec3, f32)> {
+    fn third_person_rig(&self, player: &Player) -> Option<(Vec3, f32)> {
         if !self.third_person || self.camera_override.is_some() || self.scenario_camera_active() {
             return None;
         }
-        let eye = self.player.eye(&self.world);
-        let forward = self.player.view_dir(&self.world);
-        let right = forward.cross(self.player.up(&self.world)).normalize_or_zero();
+        let eye = player.eye(&self.world);
+        let forward = player.view_dir(&self.world);
+        let right = forward.cross(player.up(&self.world)).normalize_or_zero();
         let aim = eye + right * self.clear_distance(eye, right, THIRD_PERSON_SIDE_M * VPM);
         Some((aim, self.clear_distance(aim, -forward, THIRD_PERSON_BACK_M * VPM)))
     }
@@ -1350,7 +1416,8 @@ impl Game {
     /// projects world points onto the screen uses this; aiming uses `camera()`.
     pub fn view_camera(&self) -> Camera {
         let mut camera = self.camera();
-        if let Some((_, back)) = self.third_person_rig() {
+        let intro_player = self.intro_player();
+        if let Some((_, back)) = self.third_person_rig(intro_player.as_ref().unwrap_or(&self.player)) {
             camera.position -= camera.forward * back;
         }
         camera
@@ -1404,7 +1471,7 @@ impl Game {
             valid: verdict != BuildVerdict::Forbidden,
             warning: verdict == BuildVerdict::Warning,
             kind: match spec.kind {
-                vi_machines::MachineKind::Rocket | vi_machines::MachineKind::Container | vi_machines::MachineKind::Compressor => PreviewKind::Block,
+                vi_machines::MachineKind::Rocket | vi_machines::MachineKind::CargoCapsule | vi_machines::MachineKind::Container | vi_machines::MachineKind::Compressor => PreviewKind::Block,
                 vi_machines::MachineKind::Platform => PreviewKind::Platform,
                 vi_machines::MachineKind::Drill => PreviewKind::Drill,
             },
@@ -1493,32 +1560,6 @@ impl Game {
         self.tool_palette.append_held(objects, hand, held);
     }
 
-    /// Temporary, non-colliding cabin around the first-person camera. After touchdown its
-    /// separate panels fly apart; no persistent building or material is created.
-    fn append_landing_capsule(&self, objects: &mut Vec<ObjectInstance>) {
-        if self.tutorial.step != crate::tutorial::Step::Descent || self.camera_override.is_some() { return; }
-        let camera = self.camera();
-        let forward = camera.forward.normalize();
-        let right = forward.cross(camera.up).normalize();
-        let up = right.cross(forward).normalize();
-        let rotation = glam::Quat::from_mat3(&glam::Mat3::from_cols(right, up, -forward));
-        let split = ((self.tutorial.elapsed - 8.0) / 2.0).clamp(0.0, 1.0).powi(2);
-        let panel = self.materials.require("machine_light").unwrap_or(0) as u32;
-        let trim = self.materials.require("machine_frame").unwrap_or(0) as u32;
-        let dark = self.materials.require("machine_dark").unwrap_or(0) as u32;
-        let mut part = |center: Vec3, half: Vec3, material| objects.push(ObjectInstance {
-            center: (camera.position + (right * center.x + up * center.y + forward * center.z) * VPM).to_array(),
-            half_extents: (half * VPM).to_array(), rotation: rotation.to_array(), material, block: 0.0,
-        });
-        for sign in [-1.0, 1.0] {
-            let x = sign * (1.42 + split * 4.0);
-            part(Vec3::new(x, 0.0, 1.4), Vec3::new(1.05, 1.8, 0.08), panel);
-            part(Vec3::new(sign * (0.36 + split * 4.0), 0.0, 1.30), Vec3::new(0.08, 1.1, 0.10), trim);
-            part(Vec3::new(sign * (1.8 + split * 4.0), 0.0, 0.0), Vec3::new(0.08, 1.8, 1.35), dark);
-            part(Vec3::new(0.0, sign * (1.02 + split * 3.0), 1.4), Vec3::new(0.42, 0.60, 0.08), trim);
-        }
-    }
-
     fn object_instances_with_held(&self, include_held: bool) -> Vec<ObjectInstance> {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &self.cataclysm { return scene.sand_instances(); }
@@ -1534,7 +1575,6 @@ impl Game {
                 rotation: v.obb.rotation.to_array(),
             })
             .collect();
-        self.append_landing_capsule(&mut objects);
         if include_held && self.camera_override.is_none() {
             self.append_held_tool(&mut objects);
         }
@@ -1645,16 +1685,35 @@ impl Game {
 
     /// Lays the launch pad with the cargo rocket just ahead of the spawn point and stands the
     /// player on the pad, facing the rocket. Call before the background simulation starts.
+    #[cfg(any(debug_assertions, test))]
     pub fn install_launch_site(&mut self) {
+        self.install_site(false);
+    }
+
+    pub fn install_starting_capsule(&mut self) {
+        if self.install_site(true) {
+            self.tutorial = crate::tutorial::Tutorial::start();
+            self.tools.select(Tool::Empty);
+        }
+    }
+
+    fn install_site(&mut self, capsule: bool) -> bool {
         let up = self.spawn.frame.up;
         let floor = self.world.center() + up * top_solid_radius(&self.world, up);
         // A bay faces the player.
         let rotation = basis_rotation(up, -self.spawn.frame.north);
-        match self.machines.place_crater_launch_site(&mut self.world, floor, rotation, self.player.config.jump_height) {
-            Ok(_) => {
-                self.stand_at_rocket();
+        let jump = self.player.config.jump_height;
+        let result = if capsule {
+            self.machines.place_crater_capsule_site(&mut self.world, floor, rotation, jump)
+        } else {
+            self.machines.place_crater_launch_site(&mut self.world, floor, rotation, jump)
+        };
+        match result {
+            Ok(_) => self.stand_at_rocket(),
+            Err(e) => {
+                log::warn!("no room for the launch site: {e:?}");
+                false
             }
-            Err(e) => log::warn!("no room for the launch site: {e:?}"),
         }
     }
 
@@ -1663,11 +1722,11 @@ impl Game {
     pub fn rocket_stand(&self) -> Option<(Vec3, Vec3, f32)> {
         let m = |metres: f32| metres / vi_core::units::WORLD_VOXEL_SIZE_M;
         let (origin, rotation) = self.machines.rocket_placement()?;
+        let (distance, pitch) = if self.machines.cargo_capsule_placement().is_some() { (2.6, 0.0) } else { (PLAYER_BEHIND_M, SPAWN_PITCH_RAD) };
         // The rocket's own axes: in near-zero gravity the local up is no guide.
         let back = rotation * Vec3::Z;
-        let feet = origin + back * m(PLAYER_BEHIND_M) + rotation * Vec3::Y * m(0.05);
-        // Look up enough to see the hologram over the rocket.
-        Some((feet, -back, SPAWN_PITCH_RAD))
+        let feet = origin + back * m(distance) + rotation * Vec3::Y * m(0.05);
+        Some((feet, -back, pitch))
     }
 
     /// Puts the player on the pad facing the rocket, at rest. Returns `false` without a rocket.
@@ -1693,6 +1752,7 @@ impl Game {
     fn stand_at_free_pad(&mut self) -> bool {
         self.refresh_player_colliders();
         let Some((origin, rotation)) = self.machines.rocket_placement() else { return false };
+        let (preferred_z, pitch) = if self.machines.cargo_capsule_placement().is_some() { (3, 0.0) } else { (4, SPAWN_PITCH_RAD) };
         let scale = vi_core::units::VOXELS_PER_METRE;
         let mut candidates = Vec::new();
         for x in -6_i32..=6 {
@@ -1701,13 +1761,13 @@ impl Game {
                 candidates.push((x, z));
             }
         }
-        candidates.sort_by_key(|&(x, z)| x * x + (z - 4) * (z - 4));
+        candidates.sort_by_key(|&(x, z)| x * x + (z - preferred_z) * (z - preferred_z));
         for (x, z) in candidates {
             for height in [0.05, 0.15, 0.25] {
                 let feet = origin + rotation * Vec3::new(x as f32, height, z as f32) * scale;
                 if self.player.can_stand_at(&self.world, feet) {
                     self.player = Player::new(feet, -(rotation * Vec3::Z), self.player.config);
-                    self.player.pitch = SPAWN_PITCH_RAD;
+                    self.player.pitch = pitch;
                     self.refresh_player_colliders();
                     return true;
                 }
