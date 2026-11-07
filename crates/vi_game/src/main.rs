@@ -96,7 +96,7 @@ fn run() -> Result<()> {
     if let Some(radius) = radius {
         config.radius_voxels = radius;
     }
-    // Keep atmospheric depth consistent across planet sizes (4096 voxels -> 0.002 / m).
+    // Keep atmospheric depth consistent across planet sizes.
     graphics.fog_density = 8.192 / config.radius_voxels.max(1) as f32;
     graphics.apply_args(&args);
 

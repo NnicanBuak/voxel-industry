@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// Moon generation parameters. The defaults live in this file's `Default` impls; the in-game
-/// generator (F2) edits a copy and the moon being played remembers its own settings.
+/// Moon generation parameters. New worlds use these defaults; the in-game generator (F2) lets
+/// the player choose a seed, while each saved moon keeps its full configuration.
 ///
 /// Sizes marked "fraction" are relative to `radius_voxels`, so presets with a different
 /// radius keep the same overall look. Fields ending in `_m` are metres and are converted with
@@ -33,11 +33,11 @@ impl Default for WorldConfig {
     fn default() -> Self {
         Self {
             seed: 1969,
-            // 4096 voxels * 0.1 m: a moon of about 820 m across.
-            radius_voxels: 4096,
+            // 1024 voxels * 0.1 m: a moon of about 205 m across.
+            radius_voxels: 1024,
             // 512 voxels = 51.2 m of airspace above the surface for structures.
             margin_voxels: 512,
-            heightmap_resolution: Some(1365),
+            heightmap_resolution: Some(341),
             terrain: TerrainConfig::default(),
             regolith: RegolithConfig::default(),
             // Shell volume (not depth) shrinks with depth: breccia 38%, anorthosite 25%,

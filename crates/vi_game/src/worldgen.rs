@@ -1,5 +1,4 @@
-//! World generator panel: edit the moon's settings with sliders, preview the surface, build a
-//! new moon from them.
+//! World generator panel: choose a seed, preview the surface, and build a new moon with defaults.
 //!
 //! Defaults come from WorldConfig::default(); each world.sav stores its complete configuration.
 
@@ -12,9 +11,9 @@ use anyhow::{Context, Result};
 use egui::{Color32, RichText};
 use glam::Vec3;
 use rayon::prelude::*;
-use vi_core::config::{CraterOctave, LayerConfig, WorldConfig};
+use vi_core::config::{LayerConfig, WorldConfig};
 use vi_core::units::WORLD_VOXEL_SIZE_M;
-use vi_core::{MaterialRegistry, MaterialState};
+use vi_core::MaterialRegistry;
 
 use crate::game::Game;
 
@@ -24,8 +23,6 @@ const PREVIEW_SIZE: usize = 256;
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Relief exaggeration in the preview; real hills are a fraction of a percent of the radius.
 const PREVIEW_RELIEF: f32 = 4.0;
-const MAX_CRATER_OCTAVES: usize = 8;
-const MAX_LAYERS: usize = 12;
 
 /// Shaded globe seen from the spawn direction.
 struct PreviewImage {
@@ -129,32 +126,12 @@ pub fn random_seed() -> u32 {
     vi_core::noise::hash3(glam::IVec3::new(nanos as i32, (nanos >> 32) as i32, 0x5eed), 0x9e37_79b9)
 }
 
-fn material_combo(ui: &mut egui::Ui, id: &str, materials: &MaterialRegistry, value: &mut String, granular: bool) -> bool {
-    let current = materials.id(value).map_or(value.clone(), |m| materials.get(m).display_name.clone());
-    let mut changed = false;
-    egui::ComboBox::from_id_salt(id).selected_text(current).show_ui(ui, |ui| {
-        for mat in materials.iter() {
-            let fits = match mat.state {
-                MaterialState::Granular => granular,
-                MaterialState::Solid => !granular,
-                _ => false,
-            };
-            if fits && !mat.invisible && ui.selectable_label(*value == mat.name, &mat.display_name).clicked() {
-                *value = mat.name.clone();
-                changed = true;
-            }
-        }
-    });
-    changed
-}
-
-fn slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, hint: &str) -> bool {
-    let response = ui.add(egui::Slider::new(value, range).text(label));
-    if hint.is_empty() { response.changed() } else { response.on_hover_text(hint).changed() }
-}
-
-fn log_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, hint: &str) -> bool {
-    ui.add(egui::Slider::new(value, range).logarithmic(true).text(label)).on_hover_text(hint).changed()
+/// Standard new-world settings with the only user-selected generation input.
+pub fn config_for_seed(seed: u32) -> WorldConfig {
+    WorldConfig {
+        seed,
+        ..WorldConfig::default()
+    }
 }
 
 impl WorldGenPanel {
@@ -163,7 +140,7 @@ impl WorldGenPanel {
     }
     pub fn set_current(&mut self, config: WorldConfig) {
         self.current = config.clone();
-        self.draft = config;
+        self.draft = config_for_seed(config.seed);
         self.open = false;
     }
     /// Persist the world that actually reached the screen, including its generator settings.
@@ -178,7 +155,7 @@ impl WorldGenPanel {
         Self {
             open: false,
             materials,
-            draft: current.clone(),
+            draft: config_for_seed(current.seed),
             current,
             status: None,
             texture: None,
@@ -216,12 +193,12 @@ impl WorldGenPanel {
         match result {
             Ok(game) => {
                 self.current = game.config.clone();
-                self.status = Some(Status { text: format!("New moon generated in {seconds:.1} s"), error: false });
+                self.status = Some(Status { text: format!("Новая Луна создана за {seconds:.1} с"), error: false });
                 Some(game)
             }
             Err(e) => {
                 log::error!("world preparation failed: {e:#}");
-                self.status = Some(Status { text: format!("Generation failed: {e:#}"), error: true });
+                self.status = Some(Status { text: format!("Ошибка генерации: {e:#}"), error: true });
                 None
             }
         }
@@ -287,7 +264,11 @@ impl WorldGenPanel {
 
     /// `resume` loads the moon's save if one fits; a moon generated from the panel is new.
     fn start_generation(&mut self, resume: bool) {
-        let config = self.draft.clone();
+        let config = if resume {
+            self.draft.clone()
+        } else {
+            config_for_seed(self.draft.seed)
+        };
         let saves = self.saves.clone().filter(|_| resume);
         let materials = self.materials.clone();
         let (sender, receiver) = mpsc::channel();
@@ -299,7 +280,7 @@ impl WorldGenPanel {
         });
         match spawned {
             Ok(_) => self.generation = Some((receiver, Instant::now(), config)),
-            Err(e) => self.status = Some(Status { text: format!("Cannot start generation: {e}"), error: true }),
+            Err(e) => self.status = Some(Status { text: format!("Не удалось начать генерацию: {e}"), error: true }),
         }
     }
 
@@ -341,7 +322,7 @@ impl WorldGenPanel {
         self.update_preview(ctx);
         let mut open = self.open;
         let mut changed = false;
-        egui::Window::new("World generator")
+        egui::Window::new("Генератор мира")
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .default_width(420.0)
@@ -349,9 +330,7 @@ impl WorldGenPanel {
             .show(ctx, |ui| {
                 self.preview_ui(ui);
                 ui.separator();
-                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 480.0).show(ui, |ui| {
-                    changed |= self.settings_ui(ui);
-                });
+                changed |= self.settings_ui(ui);
                 ui.separator();
                 self.actions_ui(ui);
             });
@@ -366,7 +345,7 @@ impl WorldGenPanel {
             let size = egui::vec2(PREVIEW_SIZE as f32 * 0.75, PREVIEW_SIZE as f32 * 0.75);
             match &self.texture {
                 Some(texture) => {
-                    ui.add(egui::Image::new((texture.id(), size))).on_hover_text("Surface seen from the spawn point (relief ×4)");
+                    ui.add(egui::Image::new((texture.id(), size))).on_hover_text("Поверхность от точки высадки, рельеф ×4");
                 }
                 None => {
                     ui.allocate_ui(size, |ui| ui.spinner());
@@ -376,9 +355,9 @@ impl WorldGenPanel {
             self.cross_section(ui, rect);
         });
         let r = self.draft.radius_voxels as f32 * WORLD_VOXEL_SIZE_M;
-        let mut line = format!("Radius {r:.0} m   relief {:+.1}…{:+.1} m", self.relief_m.0, self.relief_m.1);
+        let mut line = format!("Радиус {r:.0} м · рельеф {:+.1}…{:+.1} м", self.relief_m.0, self.relief_m.1);
         if self.preview_job.is_some() || preview_key(&self.draft) != self.shown_key {
-            line += "   (updating)";
+            line += " · обновляется";
         }
         ui.label(RichText::new(line).weak());
     }
@@ -402,189 +381,46 @@ impl WorldGenPanel {
             painter.circle_filled(centre, r.max(0.0), color(&layer.material));
         }
         painter.circle_filled(centre, d.core.radius.min(1.0) * radius, color(&d.core.material));
-        painter.text(rect.left_top(), egui::Align2::LEFT_TOP, "cross-section", egui::FontId::proportional(11.0), Color32::from_white_alpha(160));
+        painter.text(rect.left_top(), egui::Align2::LEFT_TOP, "разрез", egui::FontId::proportional(11.0), Color32::from_white_alpha(160));
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) -> bool {
-        let materials = self.materials.clone();
-        let d = &mut self.draft;
         let mut changed = false;
-
-        egui::CollapsingHeader::new("Size and seed").default_open(true).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Seed");
-                changed |= ui.add(egui::DragValue::new(&mut d.seed)).changed();
-                if ui.button("🎲 Random").clicked() {
-                    d.seed = random_seed();
-                    changed = true;
-                }
-            });
-            let metres = |v: u32| v as f32 * WORLD_VOXEL_SIZE_M;
-            changed |= ui
-                .add(egui::Slider::new(&mut d.radius_voxels, 512..=16384).logarithmic(true).text("radius, voxels"))
-                .on_hover_text("Mean surface radius. Generation time and memory grow with the surface area.")
-                .changed();
-            ui.label(RichText::new(format!("= {:.0} m radius, moon {:.0} m across", metres(d.radius_voxels), 2.0 * metres(d.radius_voxels))).weak());
-            changed |= ui
-                .add(egui::Slider::new(&mut d.margin_voxels, 256..=8192).logarithmic(true).text("build airspace, voxels"))
-                .on_hover_text("How far the world box extends above the mean surface: the build limit.")
-                .changed();
-            ui.label(RichText::new(format!("= {:.0} m above the surface", metres(d.margin_voxels))).weak());
-            let mut auto = d.heightmap_resolution.is_none();
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut auto, "height map = radius").changed() {
-                    d.heightmap_resolution = if auto { None } else { Some(2048) };
-                    changed = true;
-                }
-                if let Some(res) = &mut d.heightmap_resolution {
-                    changed |= ui.add(egui::Slider::new(res, 64..=4096).logarithmic(true).text("cube face, px")).changed();
-                }
-            });
-        });
-
-        egui::CollapsingHeader::new("Terrain").default_open(true).show(ui, |ui| {
-            let t = &mut d.terrain;
-            changed |= slider(ui, "hills height", &mut t.hills_amplitude, 0.0..=0.03, "Rolling hills amplitude, fraction of the radius");
-            changed |= log_slider(ui, "hills size", &mut t.hills_scale, 0.02..=1.0, "Rolling hills feature size, fraction of the radius");
-            changed |= slider(ui, "plateau height", &mut t.mesa_height, 0.0..=0.03, "Flat-topped plateaus, fraction of the radius");
-            changed |= log_slider(ui, "plateau size", &mut t.mesa_scale, 0.02..=0.5, "Plateau feature size, fraction of the radius");
-            ui.label(RichText::new("Mountains").strong());
-            changed |= slider(ui, "height", &mut t.mountain_height, 0.0..=0.15, "Peak height, fraction of the radius");
-            changed |= log_slider(ui, "size", &mut t.mountain_scale, 0.05..=0.6, "Massif size, fraction of the radius");
-            changed |= slider(ui, "coverage", &mut t.mountain_coverage, 0.0..=1.0, "Share of the surface covered by mountain belts");
-            let mut steps = t.mountain_erosion as f32;
-            if slider(ui, "weathering", &mut steps, 0.0..=200.0, "Steps of slope-driven weathering applied to the mountain noise") {
-                t.mountain_erosion = steps as u32;
-                changed = true;
-            }
-            changed |= slider(ui, "spawn crater radius, m", &mut t.spawn_crater_radius_m, 0.0..=60.0, "Radius of the crater generated near the spawn point; 0 = none");
-            changed |= slider(ui, "spawn crater depth, m", &mut t.spawn_crater_depth_m, 0.0..=20.0, "Depth of the spawn crater floor below the surrounding ground");
-            changed |= slider(ui, "layer uplift", &mut t.mountain_uplift, 0.0..=1.0, "How much of a mountain's height the rock layers beneath it rise");
-            changed |= slider(ui, "regolith max slope", &mut t.max_slope, 0.0..=1.5, "Steepest slope (rise/run) regolith covers; it thins from half of this and leaves bare rock above, so loose grains do not slide after generation. 0 = every slope");
-            ui.label(RichText::new("Craters, largest first").strong());
-            let mut remove = None;
-            for (i, octave) in t.craters.iter_mut().enumerate() {
-                ui.push_id(i, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("#{}", i + 1));
-                        changed |= ui.add(egui::DragValue::new(&mut octave.cell).range(0.004..=0.8).speed(0.002).prefix("cell ")).on_hover_text("Scatter cell, fraction of the radius; craters are 25–50% of it").changed();
-                        changed |= ui.add(egui::DragValue::new(&mut octave.depth_ratio).range(0.0..=0.8).speed(0.005).prefix("depth ")).on_hover_text("Bowl depth over crater radius").changed();
-                        changed |= ui.add(egui::DragValue::new(&mut octave.probability).range(0.0..=1.0).speed(0.005).prefix("chance ")).on_hover_text("Chance that a cell holds a crater").changed();
-                        if ui.small_button("✕").clicked() {
-                            remove = Some(i);
-                        }
-                    });
-                });
-            }
-            if let Some(i) = remove {
-                t.craters.remove(i);
-                changed = true;
-            }
-            if t.craters.len() < MAX_CRATER_OCTAVES && ui.small_button("+ crater size").clicked() {
-                let cell = t.craters.last().map_or(0.3, |o| o.cell * 0.4);
-                t.craters.push(CraterOctave { cell, depth_ratio: 0.3, probability: 0.5 });
+        ui.horizontal(|ui| {
+            ui.label("Seed");
+            changed |= ui.add(egui::DragValue::new(&mut self.draft.seed)).changed();
+            if ui.button("🎲 Случайный").clicked() {
+                self.draft.seed = random_seed();
                 changed = true;
             }
         });
-
-        egui::CollapsingHeader::new("Regolith and layers").default_open(false).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Regolith");
-                changed |= material_combo(ui, "regolith", &materials, &mut d.regolith.material, true);
-            });
-            changed |= slider(ui, "thickness, m", &mut d.regolith.thickness_m, 0.0..=10.0, "Mean loose-layer thickness");
-            changed |= slider(ui, "variation, m", &mut d.regolith.thickness_variation_m, 0.0..=5.0, "Thickness variation amplitude");
-            ui.label(RichText::new("Rock layers: where each starts, as a fraction of the radius").strong());
-            let mut remove = None;
-            // The generator needs at least one rock layer.
-            let removable = d.layers.len() > 1;
-            for (i, layer) in d.layers.iter_mut().enumerate() {
-                ui.push_id(i, |ui| {
-                    ui.horizontal(|ui| {
-                        changed |= material_combo(ui, "layer", &materials, &mut layer.material, false);
-                        changed |= ui.add(egui::Slider::new(&mut layer.top, 0.0..=2.0).text("top")).changed();
-                        if removable && ui.small_button("✕").clicked() {
-                            remove = Some(i);
-                        }
-                    });
-                });
-            }
-            if let Some(i) = remove {
-                d.layers.remove(i);
-                changed = true;
-            }
-            if d.layers.len() < MAX_LAYERS && ui.small_button("+ layer").clicked() {
-                let top = d.layers.iter().map(|l| l.top).fold(1.0f32, f32::min) * 0.8;
-                let material = d.layers.last().map_or_else(|| "basalt".to_string(), |l| l.material.clone());
-                d.layers.push(LayerConfig { material, top });
-                changed = true;
-            }
-            ui.label(RichText::new("Core").strong());
-            ui.horizontal(|ui| {
-                ui.label("material");
-                changed |= material_combo(ui, "core", &materials, &mut d.core.material, false);
-            });
-            changed |= slider(ui, "radius", &mut d.core.radius, 0.0..=0.6, "Core radius, fraction of the moon radius");
-            changed |= slider(ui, "hole cell, m", &mut d.core.hole_cell_m, 0.5..=20.0, "Cheese hole grid cell");
-            changed |= slider(ui, "hole chance", &mut d.core.hole_probability, 0.0..=1.0, "Chance that a hole cell contains a bubble");
-        });
-
-        egui::CollapsingHeader::new("Spawn and physics").default_open(false).show(ui, |ui| {
-            let dir = Vec3::from_array(d.spawn_direction).normalize_or(Vec3::Y);
-            let mut lat = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
-            let mut lon = dir.x.atan2(dir.z).to_degrees();
-            let a = ui.add(egui::Slider::new(&mut lat, -90.0..=90.0).text("spawn latitude, °")).on_hover_text("Near a pole of the voxel grid the ground lies flat; near ±45° every voxel is a step");
-            let b = ui.add(egui::Slider::new(&mut lon, -180.0..=180.0).text("spawn longitude, °"));
-            if a.changed() || b.changed() {
-                let (lat, lon) = (lat.to_radians(), lon.to_radians());
-                d.spawn_direction = [lat.cos() * lon.sin(), lat.sin(), lat.cos() * lon.cos()];
-                changed = true;
-            }
-            let p = &mut d.physics;
-            changed |= slider(ui, "surface gravity, m/s²", &mut p.surface_gravity, 0.1..=10.0, "Gravity of the intact moon at its mean surface");
-            let mut days = p.orbit_period_s / 86_400.0;
-            if log_slider(ui, "orbit, days", &mut days, 0.1..=100.0, "Orbital period; the intact moon spins once per orbit") {
-                p.orbit_period_s = days * 86_400.0;
-                changed = true;
-            }
-            changed |= log_slider(ui, "sky clock ×", &mut p.time_scale, 1.0..=100_000.0, "Speeds up spin and orbit to watch the sky drift");
-            changed |= slider(ui, "full flow gravity", &mut p.flow_gravity_fraction, 0.0..=1.0, "Fraction of surface gravity above which rubble flows at full speed");
-            changed |= slider(ui, "float gravity", &mut p.float_gravity_fraction, 0.0..=0.5, "Below this fraction rubble hangs in place");
-            if p.float_gravity_fraction > p.flow_gravity_fraction {
-                p.float_gravity_fraction = p.flow_gravity_fraction;
-            }
-        });
+        let radius_m = self.draft.radius_voxels as f32 * WORLD_VOXEL_SIZE_M;
+        ui.label(RichText::new(format!(
+            "Радиус {} вокселей ({radius_m:.1} м); остальные параметры фиксированы.",
+            self.draft.radius_voxels,
+        )).weak());
         changed
     }
-
     fn actions_ui(&mut self, ui: &mut egui::Ui) {
         let generating = self.generation.is_some();
         ui.horizontal(|ui| {
-            let label = if self.draft == self.current { "Regenerate moon" } else { "Generate moon" };
+            let label = if self.draft.seed == self.current.seed { "Создать заново" } else { "Сгенерировать" };
             if ui
                 .add_enabled(!generating, egui::Button::new(RichText::new(label).strong()))
-                .on_hover_text("Replaces the current moon, its machines and your progress")
+                .on_hover_text("Заменяет текущий мир новым")
                 .clicked()
             {
                 self.start_generation(false);
-            }
-            if ui.add_enabled(self.draft != self.current, egui::Button::new("Undo edits")).on_hover_text("Back to the settings of the moon being played").clicked() {
-                self.draft = self.current.clone();
-                self.changed_at = Some(Instant::now());
-            }
-            if ui.button("Defaults").on_hover_text("Built-in settings with a new random seed").clicked() {
-                self.draft = WorldConfig { seed: random_seed(), ..WorldConfig::default() };
-                self.changed_at = Some(Instant::now());
             }
         });
         if let Some((_, started, _)) = &self.generation {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(format!("Generating… {:.0} s (you can keep playing)", started.elapsed().as_secs_f32()));
+                ui.label(format!("Генерация… {:.0} с", started.elapsed().as_secs_f32()));
             });
             ui.ctx().request_repaint();
-        } else if self.draft != self.current {
-            ui.label(RichText::new("Edited settings take effect when the moon is generated").weak());
+        } else if self.draft.seed != self.current.seed {
+            ui.label(RichText::new("Новый seed применится после генерации").weak());
         }
         if let Some(status) = &self.status {
             let color = if status.error { Color32::from_rgb(255, 120, 100) } else { Color32::from_rgb(150, 220, 150) };
