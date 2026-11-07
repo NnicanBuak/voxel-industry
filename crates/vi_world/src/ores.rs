@@ -116,8 +116,8 @@ pub struct OreField {
 }
 
 impl OreField {
-    /// Generates all bodies. `scale` is the moon radius over the reference radius of 1024, so that
-    /// small test worlds get proportionally small bodies.
+    /// Generates all bodies. `scale` is the moon radius over the reference radius of 1024: bodies
+    /// grow with the moon and their number stays the same, so larger moons cost no more.
     pub fn build(
         seed: u32,
         radius: f32,
@@ -127,7 +127,7 @@ impl OreField {
         chambers: &[ChamberHint],
         kinds: [bool; 5],
     ) -> Option<Self> {
-        let scale = (radius / 1024.0).clamp(0.1, 2.0);
+        let scale = (radius / 1024.0).max(0.1);
         let mut bodies = Vec::new();
         for kind in OreKind::ALL.into_iter().filter(|k| kinds[k.index()]) {
             let (edge, chance) = kind.lattice();

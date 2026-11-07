@@ -1,4 +1,5 @@
-//! World generator panel: choose a seed, preview the surface, and build a new moon with defaults.
+//! World generator panel (F2): edit the moon's settings, preview the surface and the geology,
+//! build a new moon from them. The new-game menu only picks a seed; the full settings live here.
 //!
 //! Defaults come from WorldConfig::default(); each world.sav stores its complete configuration.
 
@@ -11,9 +12,9 @@ use anyhow::{Context, Result};
 use egui::{Color32, RichText};
 use glam::Vec3;
 use rayon::prelude::*;
-use vi_core::config::{LayerConfig, WorldConfig};
+use vi_core::config::{CraterOctave, LayerConfig, WorldConfig};
 use vi_core::units::WORLD_VOXEL_SIZE_M;
-use vi_core::MaterialRegistry;
+use vi_core::{MaterialRegistry, MaterialState};
 
 use crate::game::Game;
 
@@ -23,6 +24,8 @@ const PREVIEW_SIZE: usize = 256;
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Relief exaggeration in the preview; real hills are a fraction of a percent of the radius.
 const PREVIEW_RELIEF: f32 = 4.0;
+const MAX_CRATER_OCTAVES: usize = 8;
+const MAX_LAYERS: usize = 12;
 
 /// Shaded globe seen from the spawn direction.
 struct PreviewImage {
@@ -57,10 +60,20 @@ pub struct WorldGenPanel {
     scenario_progress: Arc<std::sync::atomic::AtomicU32>,
     /// Save root, `None` where saves are off.
     saves: Option<PathBuf>,
-    /// Ice basin profile along a great circle through the poles, cached per (seed, radius):
-    /// one `(angle, top, bottom)` entry per ice-bearing sample, depths in voxels.
-    ice_section: std::cell::RefCell<Option<((u32, u32), Vec<(f32, f32, f32)>)>>,
+    /// Geological cut through the spawn point, built by the real generator in the background.
+    section: Option<egui::TextureHandle>,
+    section_key: String,
+    section_job: Option<Receiver<Option<SectionImage>>>,
 }
+
+/// Cut through the moon centre and the spawn point, one colour per pixel.
+struct SectionImage {
+    key: String,
+    image: egui::ColorImage,
+}
+
+/// Section edge, pixels.
+const SECTION_SIZE: usize = 192;
 
 /// Terrain inputs of the preview; any change in them needs a new image.
 fn preview_key(c: &WorldConfig) -> String {
@@ -123,13 +136,125 @@ fn render_preview(config: WorldConfig, color: [f32; 3]) -> PreviewImage {
     }
 }
 
+/// Every setting shapes the geology, so the whole configuration is the key.
+fn section_key(c: &WorldConfig) -> String {
+    ron::to_string(c).unwrap_or_default()
+}
+
+/// Cuts the moon through its centre and the spawn point with the real generator. Thin features
+/// (sand, ice, tunnels) would vanish between pixel centres, so each pixel takes four samples
+/// and keeps the most telling one: cave air, then ice, then ore, then sand, then rock.
+fn render_section(config: WorldConfig, materials: Arc<MaterialRegistry>) -> Option<SectionImage> {
+    let generator = match vi_world::Generator::new(&config, &materials) {
+        Ok(g) => g,
+        Err(e) => {
+            log::warn!("geology preview failed: {e:#}");
+            return None;
+        }
+    };
+    let up = generator.spawn_direction().normalize_or(Vec3::Y);
+    let right = up.cross(if up.y.abs() < 0.9 { Vec3::Y } else { Vec3::X }).normalize();
+    let radius = generator.radius();
+    let span = radius * 2.1 / SECTION_SIZE as f32;
+    let centre = generator.center();
+    let ice = materials.id("ice");
+    let sand = materials.id(&config.regolith.material);
+    let ores: Vec<_> = ["ilmenite_ore", "olivine_ore", "chromite_ore", "meteoritic_iron", "kreep_ore"].iter().filter_map(|n| materials.id(n)).collect();
+    let colour = |m: vi_core::MaterialId| {
+        let c = materials.get(m).color;
+        Color32::from_rgb(linear_to_srgb(c[0]), linear_to_srgb(c[1]), linear_to_srgb(c[2]))
+    };
+    let half = SECTION_SIZE as f32 / 2.0;
+    let rows: Vec<Vec<Color32>> = (0..SECTION_SIZE)
+        .into_par_iter()
+        .map(|y| {
+            (0..SECTION_SIZE)
+                .map(|x| {
+                    // Rank of what a sample shows; higher wins.
+                    let mut best: (u8, Color32) = (0, Color32::TRANSPARENT);
+                    for (sx, sy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                        let v = (right * (x as f32 + sx - half) + up * (half - y as f32 - sy)) * span;
+                        let Some(dir) = v.try_normalize() else { continue };
+                        let surface = generator.surface_radius(dir);
+                        let r = v.length();
+                        let sample = if r > surface {
+                            // Space; a pixel the surface crosses shows the sand blanket.
+                            if r - surface < span { sand.map(|m| (3, colour(m))) } else { None }
+                        } else {
+                            let m = generator.voxel((centre + v).floor().as_ivec3());
+                            Some(if m == vi_core::AIR {
+                                (6, Color32::from_rgb(12, 12, 14))
+                            } else if Some(m) == ice {
+                                (5, colour(m))
+                            } else if ores.contains(&m) {
+                                (4, colour(m))
+                            } else if Some(m) == sand {
+                                (3, colour(m))
+                            } else {
+                                (1, colour(m))
+                            })
+                        };
+                        if let Some(sample) = sample {
+                            if sample.0 > best.0 {
+                                best = sample;
+                            }
+                        }
+                    }
+                    best.1
+                })
+                .collect()
+        })
+        .collect();
+    Some(SectionImage {
+        key: section_key(&config),
+        image: egui::ColorImage {
+            size: [SECTION_SIZE, SECTION_SIZE],
+            source_size: egui::vec2(SECTION_SIZE as f32, SECTION_SIZE as f32),
+            pixels: rows.concat(),
+        },
+    })
+}
+
 /// Seed from the clock, for new default worlds and the dice button.
 pub fn random_seed() -> u32 {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     vi_core::noise::hash3(glam::IVec3::new(nanos as i32, (nanos >> 32) as i32, 0x5eed), 0x9e37_79b9)
 }
 
-/// Standard new-world settings with the only user-selected generation input.
+fn material_combo(ui: &mut egui::Ui, id: &str, materials: &MaterialRegistry, value: &mut String, granular: bool) -> bool {
+    let current = materials.id(value).map_or(value.clone(), |m| materials.get(m).display_name.clone());
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id).selected_text(current).show_ui(ui, |ui| {
+        for mat in materials.iter() {
+            let fits = match mat.state {
+                MaterialState::Granular => granular,
+                MaterialState::Solid => !granular,
+                _ => false,
+            };
+            if fits && !mat.invisible && ui.selectable_label(*value == mat.name, &mat.display_name).clicked() {
+                *value = mat.name.clone();
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, hint: &str) -> bool {
+    let response = ui.add(egui::Slider::new(value, range).text(label));
+    if hint.is_empty() { response.changed() } else { response.on_hover_text(hint).changed() }
+}
+
+fn log_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, hint: &str) -> bool {
+    ui.add(egui::Slider::new(value, range).logarithmic(true).text(label)).on_hover_text(hint).changed()
+}
+
+/// Height map edge that keeps about three voxels per texel, as new worlds use.
+pub fn heightmap_for_radius(radius_voxels: u32) -> u32 {
+    (radius_voxels / 3).clamp(64, 1365)
+}
+
+/// Standard new-world settings with the only input the new-game menu offers.
 pub fn config_for_seed(seed: u32) -> WorldConfig {
     WorldConfig {
         seed,
@@ -143,7 +268,7 @@ impl WorldGenPanel {
     }
     pub fn set_current(&mut self, config: WorldConfig) {
         self.current = config.clone();
-        self.draft = config_for_seed(config.seed);
+        self.draft = config;
         self.open = false;
     }
     /// Persist the world that actually reached the screen, including its generator settings.
@@ -158,7 +283,7 @@ impl WorldGenPanel {
         Self {
             open: false,
             materials,
-            draft: config_for_seed(current.seed),
+            draft: current.clone(),
             current,
             status: None,
             texture: None,
@@ -172,7 +297,9 @@ impl WorldGenPanel {
             #[cfg(any(debug_assertions, test))]
             scenario_progress: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             saves,
-            ice_section: std::cell::RefCell::new(None),
+            section: None,
+            section_key: String::new(),
+            section_job: None,
         }
     }
 
@@ -268,11 +395,7 @@ impl WorldGenPanel {
 
     /// `resume` loads the moon's save if one fits; a moon generated from the panel is new.
     fn start_generation(&mut self, resume: bool) {
-        let config = if resume {
-            self.draft.clone()
-        } else {
-            config_for_seed(self.draft.seed)
-        };
+        let config = self.draft.clone();
         let saves = self.saves.clone().filter(|_| resume);
         let materials = self.materials.clone();
         let (sender, receiver) = mpsc::channel();
@@ -314,7 +437,34 @@ impl WorldGenPanel {
             });
             self.preview_job = Some(receiver);
         }
-        if self.preview_job.is_some() || !quiet {
+        if let Some(job) = &self.section_job {
+            match job.try_recv() {
+                Ok(Some(image)) => {
+                    self.section_key = image.key;
+                    match &mut self.section {
+                        Some(texture) => texture.set(image.image, egui::TextureOptions::NEAREST),
+                        None => self.section = Some(ctx.load_texture("world-section", image.image, egui::TextureOptions::NEAREST)),
+                    }
+                    self.section_job = None;
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => {
+                    // A failed cut is not retried until the settings change again.
+                    self.section_key = section_key(&self.draft);
+                    self.section_job = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        // The cut costs a whole generator; it waits for the surface preview and quiet sliders.
+        if self.section_job.is_none() && self.preview_job.is_none() && quiet && section_key(&self.draft) != self.section_key {
+            let (config, materials) = (self.draft.clone(), self.materials.clone());
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(crate::background::run(|| render_section(config, materials)));
+            });
+            self.section_job = Some(receiver);
+        }
+        if self.preview_job.is_some() || self.section_job.is_some() || !quiet {
             ctx.request_repaint();
         }
     }
@@ -334,7 +484,9 @@ impl WorldGenPanel {
             .show(ctx, |ui| {
                 self.preview_ui(ui);
                 ui.separator();
-                changed |= self.settings_ui(ui);
+                egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 480.0).max(160.0)).show(ui, |ui| {
+                    changed |= self.settings_ui(ui);
+                });
                 ui.separator();
                 self.actions_ui(ui);
             });
@@ -366,9 +518,26 @@ impl WorldGenPanel {
         ui.label(RichText::new(line).weak());
     }
 
-    /// Layers to scale; the regolith blanket is drawn at least two pixels thick.
+    /// The generated cut when it is ready, schematic rings meanwhile.
     fn cross_section(&self, ui: &egui::Ui, rect: egui::Rect) {
         let painter = ui.painter_at(rect);
+        let stale = section_key(&self.draft) != self.section_key;
+        if let Some(texture) = &self.section {
+            let tint = if stale { Color32::from_white_alpha(140) } else { Color32::WHITE };
+            let side = rect.width().min(rect.height());
+            let square = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
+            painter.image(texture.id(), square, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), tint);
+        } else {
+            self.schematic_section(&painter, rect);
+        }
+        let label = if stale { "геологический разрез · обновляется" } else { "геологический разрез" };
+        painter.text(rect.left_top(), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(11.0), Color32::from_white_alpha(160));
+        ui.interact(rect, ui.id().with("section"), egui::Sense::hover())
+            .on_hover_text("Срез через центр и точку высадки: слои, пещеры (тёмные), лёд и руды");
+    }
+
+    /// Layers to scale; the regolith blanket is drawn at least two pixels thick.
+    fn schematic_section(&self, painter: &egui::Painter, rect: egui::Rect) {
         let centre = rect.center();
         let radius = rect.width().min(rect.height()) * 0.48;
         let color = |name: &str| {
@@ -385,85 +554,228 @@ impl WorldGenPanel {
             painter.circle_filled(centre, r.max(0.0), color(&layer.material));
         }
         painter.circle_filled(centre, d.core.radius.min(1.0) * radius, color(&d.core.material));
-        self.paint_ice_basins(&painter, centre, radius, color("ice"));
-        painter.text(rect.left_top(), egui::Align2::LEFT_TOP, "геологический разрез", egui::FontId::proportional(11.0), Color32::from_white_alpha(160));
-    }
-
-    /// Subsurface ice basins are thin, wide lenses under the sand; drawn as arcs along the cut.
-    fn paint_ice_basins(&self, painter: &egui::Painter, centre: egui::Pos2, radius: f32, fill: Color32) {
-        let d = &self.draft;
-        if !d.ice.enabled {
-            return;
-        }
-        let key = (d.seed, d.radius_voxels);
-        let mut cache = self.ice_section.borrow_mut();
-        if cache.as_ref().is_none_or(|(k, _)| *k != key) {
-            let spawn = vi_world::generator::select_spawn_direction(d);
-            let mut samples = Vec::new();
-            if let Some(ice) = vi_world::ice_oceans::IceOceanGenerator::new(d, spawn, 128) {
-                let cover = d.voxels(d.regolith.thickness_m);
-                for i in 0..360 {
-                    let angle = i as f32 * std::f32::consts::TAU / 360.0;
-                    let dir = Vec3::new(angle.sin(), angle.cos(), 0.0);
-                    if let Some((top, bottom)) = ice.span_at(dir, cover) {
-                        samples.push((angle, top, bottom));
-                    }
-                }
-            }
-            *cache = Some((key, samples));
-        }
-        let Some((_, samples)) = cache.as_ref() else { return };
-        let scale = radius / d.radius_voxels as f32;
-        let point = |angle: f32, depth: f32| {
-            let r = (d.radius_voxels as f32 - depth) * scale;
-            centre + egui::vec2(angle.sin(), -angle.cos()) * r
-        };
-        let step = std::f32::consts::TAU / 360.0;
-        for &(angle, top, bottom) in samples {
-            // Never thinner than two pixels, so shallow lenses stay visible.
-            let bottom = bottom.max(top + 2.0 / scale);
-            let quad = vec![point(angle, top), point(angle + step, top), point(angle + step, bottom), point(angle, bottom)];
-            painter.add(egui::Shape::convex_polygon(quad, fill, egui::Stroke::NONE));
-        }
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let materials = self.materials.clone();
+        let d = &mut self.draft;
         let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.label("Seed");
-            changed |= ui.add(egui::DragValue::new(&mut self.draft.seed)).changed();
-            if ui.button("🎲 Случайный").clicked() {
-                self.draft.seed = random_seed();
+        let metres = |v: u32| v as f32 * WORLD_VOXEL_SIZE_M;
+
+        egui::CollapsingHeader::new("Размер и seed").default_open(true).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Seed");
+                changed |= ui.add(egui::DragValue::new(&mut d.seed)).changed();
+                if ui.button("🎲 Случайный").clicked() {
+                    d.seed = random_seed();
+                    changed = true;
+                }
+            });
+            let radius = ui
+                .add(egui::Slider::new(&mut d.radius_voxels, 512..=16384).logarithmic(true).text("радиус, воксели"))
+                .on_hover_text("Средний радиус поверхности. Время генерации и память растут с площадью поверхности; рельеф, слои и пещеры масштабируются вместе с радиусом.");
+            if radius.changed() {
+                if d.heightmap_resolution.is_some() {
+                    d.heightmap_resolution = Some(heightmap_for_radius(d.radius_voxels));
+                }
+                changed = true;
+            }
+            ui.label(RichText::new(format!("= радиус {:.0} м, Луна {:.0} м в поперечнике", metres(d.radius_voxels), 2.0 * metres(d.radius_voxels))).weak());
+            if d.radius_voxels > 5000 {
+                ui.label(RichText::new("Большой радиус: генерация и подгрузка регионов потребуют больше процессорного времени и памяти.").color(Color32::from_rgb(245, 190, 92)));
+            }
+            changed |= ui
+                .add(egui::Slider::new(&mut d.margin_voxels, 256..=8192).logarithmic(true).text("высота стройки, воксели"))
+                .on_hover_text("Насколько мир простирается над средней поверхностью: предел строительства.")
+                .changed();
+            ui.label(RichText::new(format!("= {:.0} м над поверхностью", metres(d.margin_voxels))).weak());
+            let mut auto = d.heightmap_resolution.is_none();
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut auto, "карта высот = радиус").changed() {
+                    d.heightmap_resolution = if auto { None } else { Some(heightmap_for_radius(d.radius_voxels)) };
+                    changed = true;
+                }
+                if let Some(res) = &mut d.heightmap_resolution {
+                    changed |= ui.add(egui::Slider::new(res, 64..=4096).logarithmic(true).text("грань куба, px")).changed();
+                }
+            });
+        });
+
+        egui::CollapsingHeader::new("Рельеф").default_open(false).show(ui, |ui| {
+            let t = &mut d.terrain;
+            changed |= slider(ui, "высота холмов", &mut t.hills_amplitude, 0.0..=0.03, "Амплитуда холмов, доля радиуса");
+            changed |= log_slider(ui, "размер холмов", &mut t.hills_scale, 0.02..=1.0, "Размер холмов, доля радиуса");
+            changed |= slider(ui, "высота плато", &mut t.mesa_height, 0.0..=0.03, "Плато с плоскими вершинами, доля радиуса");
+            changed |= log_slider(ui, "размер плато", &mut t.mesa_scale, 0.02..=0.5, "Размер плато, доля радиуса");
+            ui.label(RichText::new("Горы").strong());
+            changed |= slider(ui, "высота", &mut t.mountain_height, 0.0..=0.15, "Высота пиков, доля радиуса");
+            changed |= log_slider(ui, "размер", &mut t.mountain_scale, 0.05..=0.6, "Размер массивов, доля радиуса");
+            changed |= slider(ui, "покрытие", &mut t.mountain_coverage, 0.0..=1.0, "Доля поверхности под горными поясами");
+            let mut steps = t.mountain_erosion as f32;
+            if slider(ui, "выветривание", &mut steps, 0.0..=200.0, "Шаги выветривания склонов, применяемые к горному шуму") {
+                t.mountain_erosion = steps as u32;
+                changed = true;
+            }
+            changed |= slider(ui, "радиус стартового кратера, м", &mut t.spawn_crater_radius_m, 0.0..=60.0, "Кратер у точки высадки; 0 — без кратера");
+            changed |= slider(ui, "глубина стартового кратера, м", &mut t.spawn_crater_depth_m, 0.0..=20.0, "Глубина дна стартового кратера относительно окрестностей");
+            changed |= slider(ui, "подъём слоёв", &mut t.mountain_uplift, 0.0..=1.0, "Какую часть высоты горы повторяют слои пород под ней");
+            changed |= slider(ui, "уклон реголита", &mut t.max_slope, 0.0..=1.5, "Самый крутой склон (подъём/пролёт), который покрывает реголит; круче остаётся голая порода. 0 — любой склон");
+            ui.label(RichText::new("Кратеры, от крупных к мелким").strong());
+            let mut remove = None;
+            for (i, octave) in t.craters.iter_mut().enumerate() {
+                ui.push_id(i, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("#{}", i + 1));
+                        changed |= ui.add(egui::DragValue::new(&mut octave.cell).range(0.004..=0.8).speed(0.002).prefix("ячейка ")).on_hover_text("Ячейка разброса, доля радиуса; кратеры занимают 25–50% её").changed();
+                        changed |= ui.add(egui::DragValue::new(&mut octave.depth_ratio).range(0.0..=0.8).speed(0.005).prefix("глубина ")).on_hover_text("Глубина чаши к радиусу кратера").changed();
+                        changed |= ui.add(egui::DragValue::new(&mut octave.probability).range(0.0..=1.0).speed(0.005).prefix("шанс ")).on_hover_text("Вероятность кратера в ячейке").changed();
+                        if ui.small_button("✕").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                });
+            }
+            if let Some(i) = remove {
+                t.craters.remove(i);
+                changed = true;
+            }
+            if t.craters.len() < MAX_CRATER_OCTAVES && ui.small_button("+ размер кратеров").clicked() {
+                let cell = t.craters.last().map_or(0.3, |o| o.cell * 0.4);
+                t.craters.push(CraterOctave { cell, depth_ratio: 0.3, probability: 0.5 });
                 changed = true;
             }
         });
-        let radius_m = self.draft.radius_voxels as f32 * WORLD_VOXEL_SIZE_M;
-        ui.label(RichText::new(format!(
-            "Радиус {} вокселей ({radius_m:.1} м); остальные параметры фиксированы.",
-            self.draft.radius_voxels,
-        )).weak());
+
+        egui::CollapsingHeader::new("Реголит и слои").default_open(false).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Реголит");
+                changed |= material_combo(ui, "regolith", &materials, &mut d.regolith.material, true);
+            });
+            changed |= slider(ui, "толщина, м", &mut d.regolith.thickness_m, 0.0..=10.0, "Средняя толщина рыхлого слоя");
+            changed |= slider(ui, "разброс, м", &mut d.regolith.thickness_variation_m, 0.0..=5.0, "Амплитуда колебаний толщины");
+            ui.label(RichText::new("Слои пород: где начинается каждый, доля радиуса").strong());
+            let mut remove = None;
+            // The generator needs at least one rock layer.
+            let removable = d.layers.len() > 1;
+            for (i, layer) in d.layers.iter_mut().enumerate() {
+                ui.push_id(i, |ui| {
+                    ui.horizontal(|ui| {
+                        changed |= material_combo(ui, "layer", &materials, &mut layer.material, false);
+                        changed |= ui.add(egui::Slider::new(&mut layer.top, 0.0..=2.0).text("верх")).changed();
+                        if removable && ui.small_button("✕").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                });
+            }
+            if let Some(i) = remove {
+                d.layers.remove(i);
+                changed = true;
+            }
+            if d.layers.len() < MAX_LAYERS && ui.small_button("+ слой").clicked() {
+                let top = d.layers.iter().map(|l| l.top).fold(1.0f32, f32::min) * 0.8;
+                let material = d.layers.last().map_or_else(|| "basalt".to_string(), |l| l.material.clone());
+                d.layers.push(LayerConfig { material, top });
+                changed = true;
+            }
+            ui.label(RichText::new("Ядро").strong());
+            ui.horizontal(|ui| {
+                ui.label("материал");
+                changed |= material_combo(ui, "core", &materials, &mut d.core.material, false);
+            });
+            changed |= slider(ui, "радиус", &mut d.core.radius, 0.0..=0.6, "Радиус ядра, доля радиуса Луны");
+            changed |= slider(ui, "ячейка пустот, м", &mut d.core.hole_cell_m, 0.5..=20.0, "Шаг сетки пустот в ядре");
+            changed |= slider(ui, "шанс пустоты", &mut d.core.hole_probability, 0.0..=1.0, "Вероятность пузыря в ячейке");
+        });
+
+        egui::CollapsingHeader::new("Пещеры").default_open(true).show(ui, |ui| {
+            let c = &mut d.caves;
+            changed |= ui.checkbox(&mut c.enabled, "пещеры").changed();
+            ui.add_enabled_ui(c.enabled, |ui| {
+                changed |= slider(ui, "плотность", &mut c.density, 0.0..=3.0, "Множитель числа залов, куполов, разломов и гротов");
+                changed |= slider(ui, "размер", &mut c.size, 0.25..=3.0, "Множитель размеров полостей и ходов. Размеры — доли радиуса: на Луне в 10 000 вокселей залы шириной 70–150 м");
+                changed |= slider(ui, "доля входов", &mut c.entrance_chance, 0.0..=1.0, "Доля верхних залов с выходом на поверхность (не меньше трёх)");
+                changed |= slider(ui, "радиус входа, м", &mut c.entrance_radius_m, 0.5..=10.0, "Радиус шахты входа на Луне в 10 000 вокселей; меньшие Луны уменьшают его, но не меньше 1,2 м");
+            });
+        });
+
+        egui::CollapsingHeader::new("Ледяные бассейны").default_open(false).show(ui, |ui| {
+            let ice = &mut d.ice;
+            changed |= ui.checkbox(&mut ice.enabled, "лёд под реголитом").changed();
+            ui.add_enabled_ui(ice.enabled, |ui| {
+                let mut count = ice.basin_count as f32;
+                if slider(ui, "число бассейнов", &mut count, 0.0..=24.0, "Сколько бассейнов пытаемся разместить; у точки высадки часть отбрасывается") {
+                    ice.basin_count = count as u32;
+                    changed = true;
+                }
+                changed |= slider(ui, "радиус от, рад", &mut ice.radius_min, 0.02..=0.6, "Наименьший угловой радиус бассейна");
+                changed |= slider(ui, "радиус до, рад", &mut ice.radius_max, 0.02..=0.8, "Наибольший угловой радиус бассейна");
+                changed |= slider(ui, "толщина от, м", &mut ice.thickness_min_m, 0.2..=10.0, "Толщина льда внутри бассейна");
+                changed |= slider(ui, "толщина до, м", &mut ice.thickness_max_m, 0.2..=15.0, "Толщина льда внутри бассейна");
+                changed |= slider(ui, "кровля, м", &mut ice.roof_gap_max_m, 0.0..=10.0, "Наибольший слой породы между реголитом и льдом");
+                changed |= slider(ui, "к полюсам", &mut ice.polar_bias, 0.0..=1.0, "0 — где угодно, 1 — у полюсов");
+                changed |= slider(ui, "пологость берега", &mut ice.shore_taper, 0.05..=1.0, "Доля радиуса, на которой лёд истончается к берегу");
+                ice.radius_max = ice.radius_max.max(ice.radius_min);
+                ice.thickness_max_m = ice.thickness_max_m.max(ice.thickness_min_m);
+            });
+        });
+
+        egui::CollapsingHeader::new("Высадка и физика").default_open(false).show(ui, |ui| {
+            let dir = Vec3::from_array(d.spawn_direction).normalize_or(Vec3::Y);
+            let mut lat = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
+            let mut lon = dir.x.atan2(dir.z).to_degrees();
+            let a = ui.add(egui::Slider::new(&mut lat, -90.0..=90.0).text("широта высадки, °")).on_hover_text("У полюса сетки вокселей земля лежит ровно; около ±45° каждый воксель — ступенька");
+            let b = ui.add(egui::Slider::new(&mut lon, -180.0..=180.0).text("долгота высадки, °"));
+            if a.changed() || b.changed() {
+                let (lat, lon) = (lat.to_radians(), lon.to_radians());
+                d.spawn_direction = [lat.cos() * lon.sin(), lat.sin(), lat.cos() * lon.cos()];
+                changed = true;
+            }
+            let p = &mut d.physics;
+            changed |= slider(ui, "тяжесть, м/с²", &mut p.surface_gravity, 0.1..=10.0, "Тяжесть целой Луны на средней поверхности");
+            let mut days = p.orbit_period_s / 86_400.0;
+            if log_slider(ui, "орбита, сутки", &mut days, 0.1..=100.0, "Период обращения; целая Луна делает один оборот за орбиту") {
+                p.orbit_period_s = days * 86_400.0;
+                changed = true;
+            }
+            changed |= log_slider(ui, "ускорение неба ×", &mut p.time_scale, 1.0..=100_000.0, "Ускоряет вращение и орбиту, чтобы видеть движение неба");
+            changed |= slider(ui, "полный поток", &mut p.flow_gravity_fraction, 0.0..=1.0, "Доля тяжести, выше которой обломки текут с полной скоростью");
+            changed |= slider(ui, "парение", &mut p.float_gravity_fraction, 0.0..=0.5, "Ниже этой доли обломки зависают");
+            if p.float_gravity_fraction > p.flow_gravity_fraction {
+                p.float_gravity_fraction = p.flow_gravity_fraction;
+            }
+        });
         changed
     }
+
     fn actions_ui(&mut self, ui: &mut egui::Ui) {
         let generating = self.generation.is_some();
         ui.horizontal(|ui| {
-            let label = if self.draft.seed == self.current.seed { "Создать заново" } else { "Сгенерировать" };
+            let label = if self.draft == self.current { "Создать заново" } else { "Сгенерировать" };
             if ui
                 .add_enabled(!generating, egui::Button::new(RichText::new(label).strong()))
-                .on_hover_text("Заменяет текущий мир новым")
+                .on_hover_text("Заменяет текущую Луну, её постройки и прогресс")
                 .clicked()
             {
                 self.start_generation(false);
+            }
+            if ui.add_enabled(self.draft != self.current, egui::Button::new("Отменить правки")).on_hover_text("Вернуть настройки текущей Луны").clicked() {
+                self.draft = self.current.clone();
+                self.changed_at = Some(Instant::now());
+            }
+            if ui.button("По умолчанию").on_hover_text("Встроенные настройки с новым случайным seed").clicked() {
+                self.draft = config_for_seed(random_seed());
+                self.changed_at = Some(Instant::now());
             }
         });
         if let Some((_, started, _)) = &self.generation {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(format!("Генерация… {:.0} с", started.elapsed().as_secs_f32()));
+                ui.label(format!("Генерация… {:.0} с (можно играть дальше)", started.elapsed().as_secs_f32()));
             });
             ui.ctx().request_repaint();
-        } else if self.draft.seed != self.current.seed {
-            ui.label(RichText::new("Новый seed применится после генерации").weak());
+        } else if self.draft != self.current {
+            ui.label(RichText::new("Изменённые настройки применятся после генерации").weak());
         }
         if let Some(status) = &self.status {
             let color = if status.error { Color32::from_rgb(255, 120, 100) } else { Color32::from_rgb(150, 220, 150) };
@@ -545,11 +857,13 @@ mod tests {
         panel.open = true;
         let ctx = egui::Context::default();
         let deadline = Instant::now() + Duration::from_secs(20);
-        while panel.texture.is_none() && Instant::now() < deadline {
+        while (panel.texture.is_none() || panel.section.is_none()) && Instant::now() < deadline {
             ctx.run_ui(egui::RawInput::default(), |ui| panel.draw(ui.ctx())).drop_without_applying_deltas();
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(panel.texture.is_some(), "preview never arrived");
         assert_eq!(panel.shown_key, preview_key(&panel.draft));
+        assert!(panel.section.is_some(), "geology cut never arrived");
+        assert_eq!(panel.section_key, section_key(&panel.draft));
     }
 }

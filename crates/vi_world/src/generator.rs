@@ -238,11 +238,13 @@ impl Generator {
             let surface = |d: Vec3| height.sample(d);
             let offset = |d: Vec3| mountain.sample(d) * lift / radius - warp.sample(d) * LAYER_WARP;
             let roof = |d: Vec3| regolith_max + CAVE_ROOF_MARGIN + mountain.sample(d).max(0.0) + crater_relief.sample(d).max(0.0);
+            // Relief grows with the moon, so the flatness limits do too.
+            let relief = radius / 1024.0;
             let gentle = |d: Vec3| {
                 regolith_cover.as_ref().is_none_or(|c| c.sample(d) > 0.95)
                     && outcrop.as_ref().is_none_or(|o| o.sample(d) < 0.02)
-                    && mountain.sample(d) < 2.0
-                    && crater_relief.sample(d).abs() < 3.0
+                    && mountain.sample(d) < 2.0 * relief
+                    && crater_relief.sample(d).abs() < 3.0 * relief
             };
             let half = (cfg.radius_voxels + cfg.margin_voxels) as f32;
             CaveNetwork::build(&cfg.caves, seed, radius, vi_core::units::VOXELS_PER_METRE, half, &cave_layers,
@@ -1217,6 +1219,7 @@ mod spawn_crater_tests {
 mod modern_surface_tests {
     use super::*;
     use crate::test_util::{load_config, load_materials};
+    use rayon::prelude::*;
 
     fn fibonacci(n: usize) -> impl Iterator<Item = Vec3> {
         (0..n).map(move |i| {
@@ -1601,34 +1604,91 @@ mod modern_surface_tests {
     #[ignore]
     fn dump_slices() {
         let Ok(dir) = std::env::var("VI_SLICE_DIR") else { return };
+        // VI_SLICE_RADIUS picks the moon radius (production defaults); unset = test fixture.
+        let radius: Option<u32> = std::env::var("VI_SLICE_RADIUS").ok().and_then(|r| r.parse().ok());
         let materials = load_materials();
-        let cfg = world_config();
+        let cfg = match radius {
+            Some(r) => WorldConfig {
+                radius_voxels: r,
+                heightmap_resolution: Some((r / 3).clamp(64, 1365)),
+                ..WorldConfig::default()
+            },
+            None => world_config(),
+        };
+        let started = std::time::Instant::now();
         let g = Generator::new(&cfg, &materials).unwrap();
+        let build = started.elapsed().as_secs_f32();
+        let caves = g.caves().unwrap();
+        let mut kinds = std::collections::BTreeMap::new();
+        for (_, layer, kind, _) in caves.rooms() {
+            *kinds.entry(format!("{kind:?}/{layer}")).or_insert(0) += 1;
+        }
+        eprintln!(
+            "radius {}: generator {build:.2} s, {} rooms {kinds:?}, {} primitives, {} lava segments, {} entrances ({} skylights), {} ore bodies, heap {:.1} MB",
+            cfg.radius_voxels,
+            caves.chamber_count(),
+            caves.primitive_count(),
+            caves.lava_tube_points().count(),
+            caves.entrances().len(),
+            caves.entrances().iter().filter(|e| e.skylight).count(),
+            g.ores().map_or(0, |o| o.bodies().len()),
+            g.heap_bytes() as f32 / 1e6,
+        );
         let srgb = |c: f32| (c.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
-        let paint = |plane: &dyn Fn(f32, f32) -> Vec3, w: usize, h: usize, name: &str| {
+        let paint = |plane: &(dyn Fn(f32, f32) -> Vec3 + Sync), w: usize, h: usize, name: &str| {
+            let rows: Vec<Vec<u8>> = (0..h)
+                .into_par_iter()
+                .map(|y| {
+                    let mut row = Vec::with_capacity(w * 3);
+                    for x in 0..w {
+                        let v = plane(x as f32, (h - 1 - y) as f32);
+                        let m = g.voxel((g.center + v).floor().as_ivec3());
+                        let c = if m == AIR { [0.0; 3] } else { materials.get(m).color };
+                        row.extend([srgb(c[0]), srgb(c[1]), srgb(c[2])]);
+                    }
+                    row
+                })
+                .collect();
             let mut data = format!("P6
 {w} {h}
 255
 ").into_bytes();
-            for y in 0..h {
-                for x in 0..w {
-                    let v = plane(x as f32, (h - 1 - y) as f32);
-                    let m = g.voxel((g.center + v).floor().as_ivec3());
-                    let c = if m == AIR { [0.0; 3] } else { materials.get(m).color };
-                    data.extend([srgb(c[0]), srgb(c[1]), srgb(c[2])]);
-                }
-            }
+            data.extend(rows.concat());
             std::fs::write(std::path::Path::new(&dir).join(name), data).unwrap();
         };
-        // Whole moon through the poles, two voxels per pixel.
         let r = g.radius;
-        paint(&|x, y| Vec3::new((x - 512.0) * 2.0 * (r / 1024.0) * 1.05, (y - 512.0) * 2.0 * (r / 1024.0) * 1.05, 0.0), 1024, 1024, "moon.ppm");
+        // Voxels per pixel of the close-ups: as many pixels as on the 1024 moon.
+        let k = r / 1024.0;
+        // Whole moon through the poles.
+        paint(&|x, y| Vec3::new((x - 512.0) * 2.0 * k * 1.05, (y - 512.0) * 2.0 * k * 1.05, 0.0), 1024, 1024, "moon.ppm");
         // Crust close-up through the first entrance: shaft, collar, strata, caves, ice, ores.
-        let e = g.caves().unwrap().entrances()[0].dir;
+        let e = caves.entrances()[0].dir;
         let t = e.cross(Vec3::Y).normalize();
-        paint(&|x, y| e * (r - 420.0 + y) + t * (x - 450.0), 900, 460, "entrance.ppm");
+        paint(&|x, y| e * (r - (420.0 - y) * k) + t * (x - 450.0) * k, 900, 460, "entrance.ppm");
         // A deeper window under the same spot, where the caves and ore bodies are.
-        paint(&|x, y| e * (r - 760.0 + y) + t * (x - 450.0), 900, 460, "deep.ppm");
+        paint(&|x, y| e * (r - (760.0 - y) * k) + t * (x - 450.0) * k, 900, 460, "deep.ppm");
+        // Plan view (a horizontal cut) and an upright cut through the largest hall with columns.
+        let hall = caves
+            .rooms()
+            .filter(|room| room.2 == crate::caves::ChamberKind::Hall)
+            .filter(|room| caves.pillars().any(|(bottom, _, _)| (bottom - room.0).length() < room.3 * 1.2))
+            .max_by(|a, b| a.3.total_cmp(&b.3));
+        if let Some((centre, _, _, reach)) = hall {
+            let w = centre.normalize();
+            let u = w.cross(Vec3::Y).normalize();
+            let v = w.cross(u);
+            let span = reach * 2.6 / 600.0;
+            paint(&|x, y| centre + (u * (x - 300.0) + v * (y - 300.0)) * span, 600, 600, "hall-plan.ppm");
+            paint(&|x, y| centre + (u * (x - 300.0) + w * (y - 150.0)) * span, 600, 300, "hall-side.ppm");
+        }
+        // Plan view along a lava tube.
+        if let Some((point, _)) = caves.lava_tube_points().nth(4) {
+            let w = point.normalize();
+            let u = w.cross(Vec3::Y).normalize();
+            let v = w.cross(u);
+            let span = 0.25 * r / 600.0;
+            paint(&|x, y| point + (u * (x - 300.0) + v * (y - 300.0)) * span, 600, 600, "lava-plan.ppm");
+        };
     }
 
     #[test]
