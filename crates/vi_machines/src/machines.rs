@@ -15,6 +15,7 @@ use crate::progression::{CampaignProgress, ProgressionConfig};
 
 mod rocket;
 mod flat;
+mod displace;
 mod ground;
 
 pub use flat::BuildSurface;
@@ -1770,9 +1771,12 @@ impl MachineSystem {
         let foundation = world.materials().id("launch_foundation");
         let id = self.next_id;
         self.next_id += 1;
+        // Terrain under the building is pushed aside, not deleted.
+        let mut displaced: Vec<(IVec3, MaterialId)> = Vec::new();
         for &c in layout.clear.iter().filter(|_| !preserve_terrain) {
             let m = world.get(c);
             if m != AIR && Some(m) != foundation && !self.occupied.contains_key(&c) && !world.materials().is_granular(m) {
+                displaced.push((c, m));
                 world.set(c, AIR);
             }
         }
@@ -1783,6 +1787,10 @@ impl MachineSystem {
             }
             // Modelled bodies and the launch site keep ownership but write no voxel geometry.
             if !preserve_terrain {
+                let m = world.get(c);
+                if m != AIR && Some(m) != foundation {
+                    displaced.push((c, m));
+                }
                 world.set(c, if voxel_hull(placement.kind, fixed) { self.palette.hull } else { AIR });
             }
             Arc::make_mut(&mut self.occupied).insert(c, id);
@@ -1790,6 +1798,10 @@ impl MachineSystem {
         }
         for &brick in &bricks {
             Arc::make_mut(&mut self.occupied).compact(brick);
+        }
+        if !displaced.is_empty() {
+            let footprint: HashSet<IVec3> = layout.hull.iter().chain(&layout.clear).copied().collect();
+            self.displace_voxels(world, &footprint, &displaced);
         }
 
         let state = match &layout.function {

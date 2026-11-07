@@ -1462,6 +1462,7 @@ impl Game {
                 valid: false,
                 warning: false,
                 kind: PreviewKind::Block,
+                part_half_extents: Vec3::ZERO,
                 parts: [[0.0; 4]; 64],
             });
         }
@@ -1491,6 +1492,8 @@ impl Game {
             center: obb.center,
             half_extents: obb.half_extents,
             rotation,
+            // The collider the placement check and the built hull use, not a drawn stand-in.
+            part_half_extents: placements.first().map_or(obb.half_extents, |p| self.machines.bounds(p).half_extents),
             parts,
             valid: verdict != BuildVerdict::Forbidden,
             warning: verdict == BuildVerdict::Warning,

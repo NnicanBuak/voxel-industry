@@ -212,18 +212,19 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
             let item = frame.preview_parts[i];
             if (item.w <= 0.0) { break; }
             let lo = origin - item.xyz;
-            let h = select(vec3f(b * 0.5, item.w, b * 0.5), vec3f(b * 1.8, item.w, b * 2.7), kind == 2u);
+            // Housing: the building's real collider, as the placement check and the hull use it.
+            let h = vec3f(frame.preview_part.x, item.w, frame.preview_part.z);
             let broad = box_hit(lo, 1.0 / safe_dir(ld), -h - vec3f(b), h + vec3f(b));
             if (broad.x >= broad.y || broad.y <= 0.0 || broad.x >= scene_t) { continue; }
-        let x = min(h.x, b * 0.5);
-        let z = min(h.z, b * 0.5);
-        let bottom = -h.y;
-        if (kind == 2u) {
-            // Housing, downward shaft and forward outlet.
-            col = ghost_part(col, lo, ld, -h, h, scene_t, tint, 0.14);
-            col = ghost_part(col, lo, ld, vec3f(-x*0.25, bottom-b*0.75, -z*0.25), vec3f(x*0.25, bottom, z*0.25), scene_t, tint, 0.42);
-            col = ghost_part(col, lo, ld, vec3f(-x*0.55, bottom+b*0.08, h.z), vec3f(x*0.55, bottom+b*0.38, h.z+b*0.32), scene_t, tint, 0.48);
-        }
+            let bottom = -h.y;
+            if (kind == 2u) {
+                // Housing, the square bore below it (half a block wide) and the outlet layer
+                // through the front face, one voxel above the floor.
+                let bore = b * 0.5;
+                col = ghost_part(col, lo, ld, -h, h, scene_t, tint, 0.14);
+                col = ghost_part(col, lo, ld, vec3f(-bore, bottom - b * 1.5, -bore), vec3f(bore, bottom, bore), scene_t, tint, 0.42);
+                col = ghost_part(col, lo, ld, vec3f(-(bore - 1.0), bottom + 1.0, h.z), vec3f(bore - 1.0, bottom + 2.5, h.z + b), scene_t, tint, 0.48);
+            }
           }
         }
     }

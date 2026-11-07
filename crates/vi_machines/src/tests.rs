@@ -1321,3 +1321,43 @@ fn a_building_on_a_foundation_counts_as_supported() {
     let beside = single(MachineKind::Container, deck_at + Vec3::new(vox(8.0), vox(PLATFORM_HEIGHT_M), 0.0));
     assert_eq!(machines.check_line_exact(&world, &beside), Err(PlaceError::TooMuchAir));
 }
+
+/// Solid and loose voxels in a box around `centre`; the box is large enough to catch displaced matter.
+fn matter_around(world: &World, centre: Vec3) -> (usize, usize) {
+    let (cx, cy, cz) = (centre.x as i32, centre.y as i32, centre.z as i32);
+    let (mut solid, mut loose) = (0, 0);
+    for z in cz - 200..=cz + 200 {
+        for y in cy - 40..=cy + 60 {
+            for x in cx - 200..=cx + 200 {
+                let material = world.get(IVec3::new(x, y, z));
+                if material == AIR { continue; }
+                if world.materials().is_granular(material) { loose += 1 } else { solid += 1 }
+            }
+        }
+    }
+    (solid, loose)
+}
+
+#[test]
+fn a_building_pushes_terrain_aside_instead_of_deleting_it() {
+    let (mut world, mut machines, ground) = level_scene();
+    let rock = world.materials().id("basalt").expect("basalt material");
+    let (gx, gy, gz) = (ground.x.floor() as i32, ground.y.floor() as i32, ground.z.floor() as i32);
+    for z in gz - 30..=gz + 30 {
+        for x in gx - 30..=gx + 30 {
+            for y in gy - 10..gy {
+                world.set(IVec3::new(x, y, z), rock);
+            }
+        }
+    }
+    // A drill writes no hull voxels, so every voxel that is not air afterwards was there before.
+    let spec = single(MachineKind::Drill, ground - Vec3::Y * vox(0.5));
+    assert_eq!(machines.check_line_exact(&world, &spec), Ok(()));
+    let (solid_before, loose_before) = matter_around(&world, ground);
+    let placed = machines.place_line_exact(&mut world, &spec);
+    assert_eq!((placed.0.len(), placed.1), (1, None));
+    let (solid_after, loose_after) = matter_around(&world, ground);
+    assert!(solid_after < solid_before, "buried rock has to leave the footprint");
+    assert!(loose_after > loose_before, "crushed rock lies beside the building");
+    assert_eq!(solid_after + loose_after, solid_before + loose_before, "no voxel may vanish");
+}
