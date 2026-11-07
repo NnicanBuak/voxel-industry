@@ -57,6 +57,9 @@ pub struct WorldGenPanel {
     scenario_progress: Arc<std::sync::atomic::AtomicU32>,
     /// Save root, `None` where saves are off.
     saves: Option<PathBuf>,
+    /// Ice basin profile along a great circle through the poles, cached per (seed, radius):
+    /// one `(angle, top, bottom)` entry per ice-bearing sample, depths in voxels.
+    ice_section: std::cell::RefCell<Option<((u32, u32), Vec<(f32, f32, f32)>)>>,
 }
 
 /// Terrain inputs of the preview; any change in them needs a new image.
@@ -169,6 +172,7 @@ impl WorldGenPanel {
             #[cfg(any(debug_assertions, test))]
             scenario_progress: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             saves,
+            ice_section: std::cell::RefCell::new(None),
         }
     }
 
@@ -381,7 +385,46 @@ impl WorldGenPanel {
             painter.circle_filled(centre, r.max(0.0), color(&layer.material));
         }
         painter.circle_filled(centre, d.core.radius.min(1.0) * radius, color(&d.core.material));
-        painter.text(rect.left_top(), egui::Align2::LEFT_TOP, "разрез", egui::FontId::proportional(11.0), Color32::from_white_alpha(160));
+        self.paint_ice_basins(&painter, centre, radius, color("ice"));
+        painter.text(rect.left_top(), egui::Align2::LEFT_TOP, "геологический разрез", egui::FontId::proportional(11.0), Color32::from_white_alpha(160));
+    }
+
+    /// Subsurface ice basins are thin, wide lenses under the sand; drawn as arcs along the cut.
+    fn paint_ice_basins(&self, painter: &egui::Painter, centre: egui::Pos2, radius: f32, fill: Color32) {
+        let d = &self.draft;
+        if !d.ice.enabled {
+            return;
+        }
+        let key = (d.seed, d.radius_voxels);
+        let mut cache = self.ice_section.borrow_mut();
+        if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            let spawn = vi_world::generator::select_spawn_direction(d);
+            let mut samples = Vec::new();
+            if let Some(ice) = vi_world::ice_oceans::IceOceanGenerator::new(d, spawn, 128) {
+                let cover = d.voxels(d.regolith.thickness_m);
+                for i in 0..360 {
+                    let angle = i as f32 * std::f32::consts::TAU / 360.0;
+                    let dir = Vec3::new(angle.sin(), angle.cos(), 0.0);
+                    if let Some((top, bottom)) = ice.span_at(dir, cover) {
+                        samples.push((angle, top, bottom));
+                    }
+                }
+            }
+            *cache = Some((key, samples));
+        }
+        let Some((_, samples)) = cache.as_ref() else { return };
+        let scale = radius / d.radius_voxels as f32;
+        let point = |angle: f32, depth: f32| {
+            let r = (d.radius_voxels as f32 - depth) * scale;
+            centre + egui::vec2(angle.sin(), -angle.cos()) * r
+        };
+        let step = std::f32::consts::TAU / 360.0;
+        for &(angle, top, bottom) in samples {
+            // Never thinner than two pixels, so shallow lenses stay visible.
+            let bottom = bottom.max(top + 2.0 / scale);
+            let quad = vec![point(angle, top), point(angle + step, top), point(angle + step, bottom), point(angle, bottom)];
+            painter.add(egui::Shape::convex_polygon(quad, fill, egui::Stroke::NONE));
+        }
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) -> bool {

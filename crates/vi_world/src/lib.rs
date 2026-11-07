@@ -6,7 +6,11 @@ pub mod cubemap;
 mod flight;
 pub mod debris;
 mod sand_ball;
+pub mod caves;
 pub mod generator;
+pub mod ores;
+pub mod spatial;
+pub mod ice_oceans;
 pub mod raycast;
 pub mod svdag;
 mod world;
@@ -87,6 +91,9 @@ pub mod test_util {
         // Leave room for the full-size launch vehicle and raised factory fixtures.
         cfg.margin_voxels = (24.0 * vi_core::units::VOXELS_PER_METRE) as u32;
         cfg.heightmap_resolution = Some(radius.min(256));
+        // Terrain-sensitive fixtures expect the pre-ice crust; ice tests enable it explicitly.
+        cfg.ice.enabled = false;
+        cfg.caves.enabled = false;
         // Preserve the original small fixtures' layer thickness in voxels. Production worlds
         // retain their metre-based settings; a tiny test moon must still expose every layer.
         let scale = vi_core::units::WORLD_VOXEL_SIZE_M * 6.0;
