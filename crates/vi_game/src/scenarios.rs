@@ -324,6 +324,76 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let eye = centre - up * m(6.0);
             game.camera_override = Some(look_at(eye, centre + north * m(7.0) + up * m(1.0), up));
         }
+        // Generation checks (`--scenario gen-hall|gen-entrance|gen-ore-wall|gen-ice`): the camera
+        // is placed from the generated world, not from the launch site.
+        "gen-hall" => {
+            let generator = game.world.generator().clone();
+            let caves = generator.caves().ok_or_else(|| anyhow::anyhow!("world has no caves"))?;
+            let (centre, _, _) = caves
+                .chambers_detailed()
+                .filter(|c| c.1 == 2)
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+                .ok_or_else(|| anyhow::anyhow!("no chamber"))?;
+            let up = centre.normalize();
+            let side = up.cross(Vec3::Y).normalize_or(Vec3::X);
+            let eye = game.world.center() + centre - up * m(1.0);
+            game.player.noclip = true;
+            game.flashlight = true;
+            game.camera_override = Some(look_at(eye, eye + side * m(10.0) + up * m(0.5), up));
+        }
+        "gen-entrance" => {
+            let generator = game.world.generator().clone();
+            let caves = generator.caves().ok_or_else(|| anyhow::anyhow!("world has no caves"))?;
+            let entrance = *caves.entrances().first().ok_or_else(|| anyhow::anyhow!("no entrance"))?;
+            let top = game.world.center() + entrance.dir * generator.surface_radius(entrance.dir);
+            let side = entrance.dir.cross(Vec3::Y).normalize_or(Vec3::X);
+            game.player.noclip = true;
+            game.camera_override = Some(look_at(top + side * m(5.0) + entrance.dir * m(3.0), top - entrance.dir * m(1.0), entrance.dir));
+        }
+        "gen-ore-wall" => {
+            let generator = game.world.generator().clone();
+            let (caves, ores) = (generator.caves(), generator.ores());
+            let (Some(caves), Some(ores)) = (caves, ores) else { bail!("world has no caves or ores") };
+            let mut target = None;
+            for (centre, _, radius) in caves.chambers_detailed() {
+                if let Some(b) = ores.bodies().iter().find(|b| b.wall && b.centre.distance(centre) < radius) {
+                    target = Some((centre, b.centre));
+                    break;
+                }
+            }
+            let (from, at) = target.ok_or_else(|| anyhow::anyhow!("no wall deposit"))?;
+            let up = from.normalize();
+            game.player.noclip = true;
+            game.flashlight = true;
+            let c = game.world.center();
+            game.camera_override = Some(look_at(c + from - (at - from).normalize() * m(2.0), c + at, up));
+        }
+        "gen-ice" => {
+            let generator = game.world.generator().clone();
+            let ice = generator.ice().ok_or_else(|| anyhow::anyhow!("world has no ice"))?;
+            let mut best = (0.0, Vec3::Y);
+            for i in 0..40_000 {
+                let y = 1.0 - 2.0 * (i as f32 + 0.5) / 40_000.0;
+                let ring = (1.0 - y * y).sqrt();
+                let d = Vec3::new(ring * (i as f32 * 2.399_963).cos(), y, ring * (i as f32 * 2.399_963).sin());
+                let t = ice.thickness_at(d);
+                if t > best.0 && generator.spawn_direction().dot(d) < 0.5 {
+                    best = (t, d);
+                }
+            }
+            let dir = best.1;
+            let surface = game.world.center() + dir * generator.surface_radius(dir);
+            // A wide funnel from the surface through the sand into the ice.
+            let (top, _) = ice.span_at(dir, generator.radius() * 0.0 + 55.0).unwrap_or((60.0, 90.0));
+            for step in 0..=((top + 8.0) as i32 / 3) {
+                let depth = step as f32 * 3.0;
+                carve_ball(game, surface - dir * depth, 14.0 + (top - depth).max(0.0) * 0.55);
+            }
+            let side = dir.cross(Vec3::Y).normalize_or(Vec3::X);
+            game.player.noclip = true;
+            game.flashlight = true;
+            game.camera_override = Some(look_at(surface + side * m(4.0) - dir * m(2.0), surface - dir * (top + 6.0), dir));
+        }
         "rt-horizon" => {
             // Eye 1.5 m above the basin floor looking level east at the crater rim and the sky:
             // most primary rays graze the ground and end in the far field or the sky, the worst

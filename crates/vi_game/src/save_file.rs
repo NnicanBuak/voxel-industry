@@ -86,6 +86,7 @@ impl SaveHeader {
             || ![
                 vi_world::generator::LEGACY_GENERATOR_VERSION,
                 vi_world::generator::PREVIOUS_GENERATOR_VERSION,
+                vi_world::generator::CAVES_GENERATOR_VERSION,
                 vi_world::generator::GENERATOR_VERSION,
             ]
                 .contains(&self.generator_version)
