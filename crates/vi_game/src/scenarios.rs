@@ -324,22 +324,78 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let eye = centre - up * m(6.0);
             game.camera_override = Some(look_at(eye, centre + north * m(7.0) + up * m(1.0), up));
         }
-        // Generation checks (`--scenario gen-hall|gen-entrance|gen-ore-wall|gen-ice`): the camera
-        // is placed from the generated world, not from the launch site.
-        "gen-hall" => {
+        // Generation checks (`--scenario gen-hall|gen-dome|gen-rift|gen-grotto|gen-lava|
+        // gen-skylight|gen-entrance|gen-ore-wall|gen-ice`): the camera is placed from the
+        // generated world, not from the launch site.
+        "gen-hall" | "gen-dome" | "gen-rift" | "gen-grotto" => {
+            use vi_world::caves::ChamberKind;
             let generator = game.world.generator().clone();
             let caves = generator.caves().ok_or_else(|| anyhow::anyhow!("world has no caves"))?;
-            let (centre, _, _) = caves
-                .chambers_detailed()
-                .filter(|c| c.1 == 2)
-                .max_by(|a, b| a.2.total_cmp(&b.2))
-                .ok_or_else(|| anyhow::anyhow!("no chamber"))?;
+            let wanted = match name {
+                "gen-hall" => ChamberKind::Hall,
+                "gen-dome" => ChamberKind::Dome,
+                "gen-rift" => ChamberKind::Rift,
+                _ => ChamberKind::Grotto,
+            };
+            // The largest room of the kind; halls prefer the basalt, where columns and teeth grow.
+            let (centre, _, _, _) = caves
+                .rooms()
+                .filter(|r| r.2 == wanted)
+                .max_by(|a, b| (a.3 * if a.1 == 2 { 2.0 } else { 1.0 }).total_cmp(&(b.3 * if b.1 == 2 { 2.0 } else { 1.0 })))
+                .ok_or_else(|| anyhow::anyhow!("no {wanted:?}"))?;
             let up = centre.normalize();
-            let side = up.cross(Vec3::Y).normalize_or(Vec3::X);
-            let eye = game.world.center() + centre - up * m(1.0);
+            let c = game.world.center();
+            // Stand near the floor at one end and look along the longest open line.
+            let floor = cave_floor(&generator, centre, up);
+            let (dir, length) = longest_view(&generator, floor + up * m(1.6), up);
+            let eye = floor + up * m(1.6) - dir * (length * 0.45).min(m(4.0));
+            let lift = if wanted == ChamberKind::Dome { m(6.0) } else { m(1.0) };
             game.player.noclip = true;
             game.flashlight = true;
-            game.camera_override = Some(look_at(eye, eye + side * m(10.0) + up * m(0.5), up));
+            game.camera_override = Some(look_at(c + eye, c + eye + dir * m(10.0) + up * lift, up));
+        }
+        "gen-lava" => {
+            let generator = game.world.generator().clone();
+            let caves = generator.caves().ok_or_else(|| anyhow::anyhow!("world has no caves"))?;
+            let (point, _) = caves.lava_tube_points().nth(6).ok_or_else(|| anyhow::anyhow!("no lava tube"))?;
+            let up = point.normalize();
+            let floor = cave_floor(&generator, point, up);
+            let eye = floor + up * m(1.6);
+            let (dir, _) = longest_view(&generator, eye, up);
+            let c = game.world.center();
+            game.player.noclip = true;
+            game.flashlight = true;
+            game.camera_override = Some(look_at(c + eye, c + eye + dir * m(10.0) + up * m(0.3), up));
+        }
+        "gen-skylight" => {
+            let generator = game.world.generator().clone();
+            let caves = generator.caves().ok_or_else(|| anyhow::anyhow!("world has no caves"))?;
+            let entrance = *caves
+                .entrances()
+                .iter()
+                .find(|e| e.skylight)
+                .or_else(|| caves.entrances().first())
+                .ok_or_else(|| anyhow::anyhow!("no entrance"))?;
+            let up = entrance.dir;
+            // Walk down the shaft to the floor of the room under it.
+            let surface = up * generator.surface_radius(up);
+            let mut floor = surface;
+            let mut open = false;
+            for step in 1..4000 {
+                let p = surface - up * step as f32;
+                let air = generator.voxel((generator.center() + p).floor().as_ivec3()) == vi_core::AIR;
+                if open && !air {
+                    floor = p + up;
+                    break;
+                }
+                open |= air;
+            }
+            let side = up.cross(Vec3::Y).normalize_or(Vec3::X);
+            let eye = floor + up * m(1.6) + side * (entrance.radius * 2.5).max(m(5.0));
+            let c = game.world.center();
+            game.player.noclip = true;
+            game.flashlight = true;
+            game.camera_override = Some(look_at(c + eye, c + floor + up * (surface - floor).length() * 0.6, up));
         }
         "gen-entrance" => {
             let generator = game.world.generator().clone();
@@ -759,6 +815,38 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
 }
 
 /// Empties every voxel inside a ball, as if quarried; the mass ledger sees each one go.
+/// Floor under a point inside a cave: the last open voxel before rock, straight down.
+fn cave_floor(generator: &vi_world::Generator, from: Vec3, up: Vec3) -> Vec3 {
+    let mut p = from;
+    for _ in 0..2000 {
+        let next = p - up;
+        if generator.voxel((generator.center() + next).floor().as_ivec3()) != vi_core::AIR {
+            break;
+        }
+        p = next;
+    }
+    p
+}
+
+/// Horizontal direction (of 24) with the longest open run from `eye`, and that run, voxels.
+fn longest_view(generator: &vi_world::Generator, eye: Vec3, up: Vec3) -> (Vec3, f32) {
+    let u = up.cross(Vec3::Y).normalize_or(Vec3::X);
+    let v = up.cross(u);
+    let mut best = (u, 0.0);
+    for k in 0..24 {
+        let angle = k as f32 * std::f32::consts::TAU / 24.0;
+        let dir = u * angle.cos() + v * angle.sin();
+        let mut length = 0.0;
+        while length < 3000.0 && generator.voxel((generator.center() + eye + dir * length).floor().as_ivec3()) == vi_core::AIR {
+            length += 2.0;
+        }
+        if length > best.1 {
+            best = (dir, length);
+        }
+    }
+    best
+}
+
 fn carve_ball(game: &mut Game, center: Vec3, radius: f32) {
     let lo = (center - Vec3::splat(radius)).floor().as_ivec3();
     let hi = (center + Vec3::splat(radius)).ceil().as_ivec3();

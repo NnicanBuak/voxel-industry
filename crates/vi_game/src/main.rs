@@ -95,6 +95,7 @@ fn run() -> Result<()> {
     });
     if let Some(radius) = radius {
         config.radius_voxels = radius;
+        config.heightmap_resolution = Some(worldgen::heightmap_for_radius(radius));
     }
     // Keep atmospheric depth consistent across planet sizes.
     graphics.fog_density = 8.192 / config.radius_voxels.max(1) as f32;
