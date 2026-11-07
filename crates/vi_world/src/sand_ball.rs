@@ -1,8 +1,28 @@
 //! Coherent portions of loose material: one ballistic body until first contact.
+//!
+//! A portion is a ball of voxels on the integer lattice around its centre: offset `o` belongs to
+//! it when `o·o <= d2`. The renderer draws exactly that lattice and, on first contact, every
+//! voxel of it continues as a separate grain from the very place it was drawn, so the portion
+//! neither changes size nor shape at the moment it breaks.
 use glam::{IVec3, Vec3};
+use vi_core::noise::{hash3, rand3};
 use vi_core::{CollisionShape, MaterialId, OrientedCapsule, AIR};
 use vi_moon::{Cargo, MassProfile};
 use crate::{Flight, World};
+
+/// Largest portion in voxels; bounds the lattice search and the fragments of one impact.
+pub const MAX_PORTION: u32 = 1_000_000;
+
+/// Orders voxels of the same distance from the centre.
+const LATTICE_SEED: u32 = 0x5a17_ba11;
+/// Share of the tangential speed kept by the fragments of an impact.
+const TANGENT_KEEP: f32 = 0.6;
+/// Share of the impact speed sent back along the contact normal.
+const RESTITUTION: f32 = 0.05;
+/// Share of the impact speed that splashes the fragments sideways along the surface.
+const SPLASH: f32 = 0.2;
+/// Random share of the impact speed added to every fragment.
+const SCATTER: f32 = 0.1;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SandBall {
@@ -10,30 +30,85 @@ pub(crate) struct SandBall {
     pub vel: Vec3,
     pub material: MaterialId,
     pub count: u32,
+    /// Squared radius of the drawn lattice ball, see [`portion_d2`].
+    d2: u32,
 }
 
 impl SandBall {
-    fn radius(&self) -> f32 { radius(self.count) }
-    fn grains(&self) -> impl Iterator<Item = (Vec3, Vec3, MaterialId)> + '_ {
-        // Equal-volume shells, with golden-angle directions; deterministic and O(count).
-        let r = (self.radius() - 0.5).max(0.0);
-        (0..self.count).map(move |i| {
-            let u = (i as f32 + 0.5) / self.count as f32;
-            let y = 1.0 - 2.0 * u;
-            let angle = i as f32 * 2.399_963_1;
-            let side = (1.0 - y * y).max(0.0).sqrt();
-            let direction = Vec3::new(side * angle.cos(), y, side * angle.sin());
-            let shell = ((i.wrapping_mul(2654435761) as f64 / u32::MAX as f64) as f32).cbrt();
-            (self.pos + direction * (r * shell), self.vel, self.material)
-        })
+    pub fn new(pos: Vec3, vel: Vec3, material: MaterialId, count: u32) -> Self {
+        Self { pos, vel, material, count, d2: portion_d2(count) }
     }
+
+    /// Bounding radius in voxels: the lattice's reach plus half a voxel, which is also the
+    /// value the renderer receives.
+    fn radius(&self) -> f32 { lattice_radius(self.d2) }
+
+    /// Lattice offsets of the portion's voxels, innermost first; exactly `count` of them. The
+    /// first `lattice_len(d2)` fill the drawn ball, the rest are the nearest voxels beyond it.
+    fn lattice(&self) -> Vec<IVec3> {
+        let reach = ((self.d2 + 1) as f32).sqrt().ceil() as i32;
+        let mut cells = Vec::new();
+        for z in -reach..=reach { for y in -reach..=reach { for x in -reach..=reach {
+            let o = IVec3::new(x, y, z);
+            if o.length_squared() <= self.d2 as i32 + 1 { cells.push(o); }
+        } } }
+        cells.sort_unstable_by_key(|o| (o.length_squared(), hash3(*o, LATTICE_SEED)));
+        cells.truncate(self.count as usize);
+        cells
+    }
+
+    /// Voxels as (centre, velocity, material), outermost first: the surface is what a receiver
+    /// takes from a portion first.
+    fn grains(&self) -> impl Iterator<Item = (Vec3, Vec3, MaterialId)> + '_ {
+        self.lattice().into_iter().rev().map(move |o| (self.pos + o.as_vec3(), self.vel, self.material))
+    }
+
+    /// Recomputes the drawn ball after the portion lost voxels.
+    fn retarget(&mut self) { self.d2 = portion_d2(self.count); }
 }
 
-fn radius(count: u32) -> f32 {
-    (count as f32 * 3.0 / (4.0 * std::f32::consts::PI)).cbrt().max(0.5)
+fn isqrt(v: i64) -> i64 {
+    let mut r = (v as f64).sqrt() as i64;
+    while r * r > v { r -= 1; }
+    while (r + 1) * (r + 1) <= v { r += 1; }
+    r
 }
 
-fn touches(world: &World, center: Vec3, radius: f32, obstacles: &[CollisionShape]) -> bool {
+/// Lattice points `o` with `o·o <= d2`, counted column by column.
+fn lattice_len(d2: u32) -> u64 {
+    let reach = isqrt(d2 as i64) as i32;
+    let mut n = 0;
+    for a in -reach..=reach { for b in -reach..=reach {
+        let rest = d2 as i64 - (a * a + b * b) as i64;
+        if rest >= 0 { n += 2 * isqrt(rest) as u64 + 1; }
+    } }
+    n
+}
+
+/// Largest squared radius whose lattice ball holds no more than `count` voxels. The voxels
+/// still missing come from the next shell, so a portion never loses or gains matter.
+fn portion_d2(count: u32) -> u32 {
+    let count = count.clamp(1, MAX_PORTION) as u64;
+    let estimate = (0.75 * count as f64 / std::f64::consts::PI).powf(2.0 / 3.0);
+    let (mut lo, mut hi) = (0u32, (estimate * 4.0) as u32 + 16);
+    while lattice_len(hi) <= count { hi *= 2; }
+    // lattice_len(lo) <= count < lattice_len(hi)
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if lattice_len(mid) <= count { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Drawn radius: the shader's `radius - 0.5` is `sqrt(d2 + 0.25)`, which includes exactly the
+/// lattice points of squared distance `d2` whatever the rounding.
+fn lattice_radius(d2: u32) -> f32 { (d2 as f32 + 0.25).sqrt() + 0.5 }
+
+fn radius(count: u32) -> f32 { lattice_radius(portion_d2(count)) }
+
+/// Calls `visit` with every blocked cell the sphere overlaps until it returns `true`.
+fn scan_contacts(world: &World, center: Vec3, radius: f32, obstacles: &[CollisionShape],
+    visit: &mut impl FnMut(IVec3) -> bool) {
     let lo = (center - Vec3::splat(radius)).floor().as_ivec3();
     let hi = (center + Vec3::splat(radius)).floor().as_ivec3();
     for z in lo.z..=hi.z { for y in lo.y..=hi.y { for x in lo.x..=hi.x {
@@ -41,9 +116,14 @@ fn touches(world: &World, center: Vec3, radius: f32, obstacles: &[CollisionShape
         let min = cell.as_vec3();
         if center.clamp(min, min + Vec3::ONE).distance_squared(center) >= radius * radius { continue; }
         if world.in_bounds(cell) && (world.get(cell) != AIR
-            || obstacles.iter().any(|s| s.overlaps_cell(cell))) { return true; }
+            || obstacles.iter().any(|s| s.overlaps_cell(cell))) && visit(cell) { return; }
     } } }
-    false
+}
+
+fn touches(world: &World, center: Vec3, radius: f32, obstacles: &[CollisionShape]) -> bool {
+    let mut hit = false;
+    scan_contacts(world, center, radius, obstacles, &mut |_| { hit = true; true });
+    hit
 }
 
 /// Exact sphere/capsule contact for the player's single movement collider.
@@ -55,18 +135,46 @@ fn touches_player(center: Vec3, radius: f32, player: Option<OrientedCapsule>) ->
     center.distance_squared(closest) <= (radius + capsule.radius).powi(2)
 }
 
+/// Unit direction from the touched surface towards the sphere, averaged over every contact.
+fn contact_normal(world: &World, center: Vec3, radius: f32, obstacles: &[CollisionShape],
+    player: Option<OrientedCapsule>) -> Option<Vec3> {
+    let mut sum = Vec3::ZERO;
+    scan_contacts(world, center, radius, obstacles, &mut |cell| {
+        sum += (center - (cell.as_vec3() + Vec3::splat(0.5))).normalize_or_zero();
+        false
+    });
+    if let Some(capsule) = player.filter(|_| touches_player(center, radius, player)) {
+        let axis = capsule.axis.normalize_or_zero();
+        let along = (center - capsule.center).dot(axis).clamp(-capsule.half_segment, capsule.half_segment);
+        sum += (center - (capsule.center + axis * along)).normalize_or_zero() * 4.0;
+    }
+    sum.try_normalize()
+}
+
+/// Velocity of one fragment (voxels/s). The portion hits a surface with normal `n`: the
+/// fragments keep most of the sliding speed, lose the speed into the surface, and the energy of
+/// that lost speed splashes them outwards along it, with a little randomness.
+fn fragment_velocity(ball_vel: Vec3, n: Vec3, offset: IVec3) -> Vec3 {
+    let into = (-ball_vel.dot(n)).max(0.0);
+    let tangent = ball_vel - n * ball_vel.dot(n);
+    let radial = offset.as_vec3().normalize_or_zero();
+    let outward = radial - n * radial.dot(n);
+    let scatter = (rand3(offset, LATTICE_SEED ^ 0x77) - Vec3::splat(0.5)) * 2.0;
+    tangent * TANGENT_KEEP + n * (into * RESTITUTION) + outward * (into * SPLASH) + scatter * (into * SCATTER)
+}
+
 impl World {
     pub fn sand_ball_radius(&self, count: u32) -> f32 { radius(count) }
     pub fn sand_ball_count(&self) -> usize { self.sand_balls.len() }
 
     /// The caller transfers exactly `count` voxels of cargo only on success.
     pub fn launch_sand_ball(&mut self, pos: Vec3, material: MaterialId, count: u32, velocity_m_s: Vec3) -> bool {
-        if count == 0 || !pos.is_finite() || !velocity_m_s.is_finite()
+        if count == 0 || count > MAX_PORTION || !pos.is_finite() || !velocity_m_s.is_finite()
             || !self.materials().is_granular(material)
             || !self.in_bounds((pos - Vec3::splat(radius(count))).floor().as_ivec3())
             || !self.in_bounds((pos + Vec3::splat(radius(count))).floor().as_ivec3())
             || touches(self, pos, radius(count), &[]) { return false; }
-        self.sand_balls.push(SandBall { pos, vel: velocity_m_s / self.body.voxel_m(), material, count });
+        self.sand_balls.push(SandBall::new(pos, velocity_m_s / self.body.voxel_m(), material, count));
         self.debris_stats.flying = self.grain_count();
         true
     }
@@ -85,17 +193,22 @@ impl World {
             let steps = (travel.length() / 0.5).ceil().max(1.0) as u32;
             let step = travel / steps as f32;
             let radius = ball.radius();
-            let mut hit = touches_player(ball.pos, radius, player)
-                || touches(self, ball.pos, radius, obstacles);
+            // Where the sphere first touches something: its position at that moment.
+            let mut contact = (touches_player(ball.pos, radius, player)
+                || touches(self, ball.pos, radius, obstacles)).then_some(ball.pos);
             for _ in 0..steps {
-                if hit { break; }
+                if contact.is_some() { break; }
                 let next = ball.pos + step;
-                hit = touches_player(next, radius, player)
-                    || touches(self, next, radius, obstacles);
-                if !hit { ball.pos = next; }
+                if touches_player(next, radius, player) || touches(self, next, radius, obstacles) {
+                    contact = Some(next);
+                } else {
+                    ball.pos = next;
+                }
             }
-            if hit {
-                self.fragment_ball(ball, dt);
+            if let Some(at) = contact {
+                let normal = contact_normal(self, at, radius, obstacles, player)
+                    .or_else(|| (-ball.vel).try_normalize()).unwrap_or(Vec3::Y);
+                self.fragment_ball(ball, normal, dt);
                 continue;
             }
             if !self.in_bounds(ball.pos.floor().as_ivec3()) {
@@ -112,22 +225,17 @@ impl World {
         }
     }
 
-    /// Breaks the body into independently integrated voxels. The radial kick is balanced around
-    /// its mean so the fragment cloud retains the sphere's incoming linear momentum.
-    fn fragment_ball(&mut self, ball: SandBall, dt: f32) {
-        const FRAGMENT_SPREAD_M_S: f32 = 1.5;
-        let grains: Vec<_> = ball.grains().collect();
-        let mean_direction = grains.iter().map(|(pos, _, _)|
-            (*pos - ball.pos).normalize_or_zero()).sum::<Vec3>() / grains.len().max(1) as f32;
-        let spread = FRAGMENT_SPREAD_M_S / self.body.voxel_m();
-        let fragments: Vec<_> = grains.into_iter().map(|(pos, _, material)| {
-            let direction = (pos - ball.pos).normalize_or_zero();
-            let velocity = ball.vel + (direction - mean_direction) * spread;
+    /// Breaks the body into independently integrated voxels, each starting where the renderer
+    /// drew it. `normal` points from the touched surface to the portion.
+    fn fragment_ball(&mut self, ball: SandBall, normal: Vec3, dt: f32) {
+        let fragments: Vec<_> = ball.lattice().into_iter().map(|offset| {
+            let pos = ball.pos + offset.as_vec3();
+            let velocity = fragment_velocity(ball.vel, normal, offset);
             let corner = pos - Vec3::splat(0.5);
-            (corner, corner + velocity * dt, material, pos, velocity)
+            (corner, corner + velocity * dt, pos, velocity)
         }).collect();
-        self.record_flights(fragments.iter().map(|(from, to, material, _, _)| (*from, *to, *material)));
-        let grains: Vec<_> = fragments.into_iter().map(|(_, _, material, pos, velocity)| (pos, velocity, material)).collect();
+        self.record_flights(fragments.iter().map(|(from, to, _, _)| (*from, *to, ball.material)));
+        let grains: Vec<_> = fragments.into_iter().map(|(_, _, pos, velocity)| (pos, velocity, ball.material)).collect();
         self.import_grains(&grains);
     }
 
@@ -154,7 +262,7 @@ impl World {
     }
     pub fn import_sand_balls(&mut self, balls: &[(Vec3, Vec3, MaterialId, u32)]) {
         self.sand_balls.extend(balls.iter().map(|&(pos, vel, material, count)|
-            SandBall { pos, vel, material, count }));
+            SandBall::new(pos, vel, material, count)));
         self.debris_stats.flying = self.grain_count();
     }
     pub(crate) fn catch_sand_balls(&mut self, limit: usize,
@@ -169,6 +277,7 @@ impl World {
                 caught.push((position, material));
             }
             ball.count -= (caught.len() - before) as u32;
+            if caught.len() != before { ball.retarget(); }
         }
         self.sand_balls.retain(|b| b.count != 0);
         caught
@@ -179,6 +288,7 @@ impl World {
 mod tests {
     use super::*;
     use crate::test_util::small_world;
+    use glam::Vec2;
 
     #[test]
     fn portion_stays_one_body_then_breaks_on_first_contact_without_losing_mass() {
@@ -250,6 +360,42 @@ mod tests {
             let cell = min + IVec3::new(x, y, z);
             if collider.overlaps_cell(cell) { assert_ne!(world.get(cell), material); }
         } } }
+    }
+
+    #[test]
+    fn every_portion_is_an_exact_lattice_ball_with_exactly_its_voxels() {
+        let material = 1;
+        let mut last_radius = 0.0;
+        for count in [1u32, 2, 6, 7, 8, 27, 100, 1200, 5000] {
+            let ball = SandBall::new(Vec3::ZERO, Vec3::ZERO, material, count);
+            let lattice = ball.lattice();
+            assert_eq!(lattice.len() as u32, count, "count {count}");
+            let distinct: std::collections::HashSet<_> = lattice.iter().collect();
+            assert_eq!(distinct.len(), lattice.len(), "voxels of one portion never overlap");
+            // The drawn ball is a prefix of the lattice: everything it shows is a real voxel.
+            let drawn = lattice_len(ball.d2) as usize;
+            assert!(drawn <= lattice.len() && lattice[..drawn].iter().all(|o| o.length_squared() <= ball.d2 as i32));
+            assert!(lattice[drawn..].iter().all(|o| o.length_squared() > ball.d2 as i32));
+            if count >= 100 { assert!((lattice.len() - drawn) as f32 <= 0.08 * count as f32, "drawn {drawn} of {count}"); }
+            assert!(ball.radius() >= last_radius);
+            last_radius = ball.radius();
+        }
+        assert_eq!(radius(1), 1.0, "one voxel is a single drawn cube");
+    }
+
+    #[test]
+    fn fragments_lose_the_speed_into_the_surface_and_splash_along_it() {
+        let normal = Vec3::Y;
+        let incoming = Vec3::new(3.0, -8.0, 0.0);
+        let mut sideways = 0.0;
+        let mut count = 0.0;
+        for offset in (0..400).map(|i| IVec3::new(i % 7 - 3, i / 7 % 7 - 3, i / 49 % 7 - 3)) {
+            let v = fragment_velocity(incoming, normal, offset);
+            assert!(v.y > -0.16 * 8.0, "{offset}: still dives into the surface at {}", v.y);
+            sideways += Vec2::new(v.x, v.z).distance(Vec2::new(3.0 * TANGENT_KEEP, 0.0));
+            count += 1.0;
+        }
+        assert!(sideways / count > 1.0, "fragments must spread out along the surface");
     }
 
     #[test]

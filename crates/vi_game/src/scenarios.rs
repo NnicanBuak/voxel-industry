@@ -622,7 +622,28 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
                 game.debug_send_rocket();
             }
         }
-        other => bail!("unknown scenario '{other}' (cataclysm, explode, dig, chain, pit, factory, visual, dismantle, rocket, launch, rt-surface, rt-horizon, rt-cave, rt-underground, rt-destruction)"),
+        // A full tier-IV vacuum portion thrown at the ground in front of the player; `--ticks`
+        // picks the moment of flight, impact or settling to capture.
+        "vacuum-ball" => {
+            let sand = game.materials.require("regolith")?;
+            let ground = ground_cell(game, site).as_vec3() + Vec3::splat(0.5);
+            let count = std::env::var("VI_BALL_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(1200u32);
+            let radius = game.world.sand_ball_radius(count);
+            let env = |name: &str, default: f32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+            let start = ground + up * (radius + m(env("VI_BALL_HEIGHT_M", 1.0))) - north * m(1.0);
+            let still = env("VI_BALL_STILL", 0.0) > 0.0;
+            let velocity = if still { Vec3::ZERO } else { (north * 0.8 - up * 0.2).normalize() * 4.0 };
+            anyhow::ensure!(game.world.launch_sand_ball(start, sand, count, velocity), "ball does not fit");
+            // A 3-voxel cube of rock beside the impact: the scale to judge the fragments' size by.
+            let basalt = game.materials.require("basalt")?;
+            // A hovering ball gets its reference cube at its own depth, beside it.
+            let corner = if still { (start + east * (radius + 6.0) - Vec3::splat(1.5)).floor().as_ivec3() } else { (ground + east * m(1.2)).floor().as_ivec3() };
+            for z in 0..3 { for y in 0..3 { for x in 0..3 { game.world.set(corner + IVec3::new(x, y, z), basalt); } } }
+            let (back, height) = (env("VI_BALL_BACK_M", 2.6), env("VI_BALL_UP_M", 1.6));
+            let target = if still { start } else { ground + north * m(0.4) };
+            game.camera_override = Some(look_at(ground - north * m(back) + up * m(height), target, up));
+        }
+        other => bail!("unknown scenario '{other}' (vacuum-ball, cataclysm, explode, dig, chain, pit, factory, visual, dismantle, rocket, launch, rt-surface, rt-horizon, rt-cave, rt-underground, rt-destruction)"),
     }
 
     if game.cataclysm.is_some() {
