@@ -303,6 +303,19 @@ mod input_tests {
         assert_eq!(game.machines.rocket().unwrap().phase, RocketPhase::Closing);
     }
 
+    #[test]
+    fn skipping_tutorial_during_descent_lands_the_capsule() {
+        use crate::tutorial::Step;
+        use vi_machines::RocketPhase;
+        let mut game = Game::new(load_config(640), load_materials()).unwrap();
+        game.install_starting_capsule();
+        assert_eq!(game.machines.rocket().unwrap().phase, RocketPhase::Arrival);
+        game.skip_tutorial();
+        assert_eq!(game.tutorial.step, Step::Complete);
+        assert_eq!(game.machines.rocket().unwrap().phase, RocketPhase::Loading);
+        assert!(game.tutorial.descent_height().is_none());
+    }
+
     fn flying_game() -> Game {
         let mut game = Game::new(load_config(96), load_materials()).unwrap();
         game.player.noclip = true;
@@ -1340,6 +1353,17 @@ impl Game {
             up: player.up(&self.world),
             fov_y: 75f32.to_radians(),
         }
+    }
+
+    /// Ends the active tutorial. A skipped landing still has to settle the capsule,
+    /// because `update_tutorial` stops running once the lesson is complete.
+    pub fn skip_tutorial(&mut self) {
+        use crate::tutorial::Step;
+        if self.tutorial.step == Step::Complete { return; }
+        if self.worker.is_none() {
+            self.machines.finish_capsule_descent();
+        }
+        self.tutorial.enter(Step::Complete);
     }
 
     fn update_tutorial(&mut self, dt: f32) {

@@ -1527,6 +1527,9 @@ impl App {
                 self.set_grab(self.focused);
             }
             for action in actions.inventory_actions.drain(..) { self.game.queue_inventory_action(action); }
+            if actions.skip_tutorial {
+                self.game.skip_tutorial();
+            }
             if let Some(tool) = actions.select_tool {
                 self.game.tools.select(tool);
             }
