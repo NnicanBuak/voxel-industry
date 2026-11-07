@@ -509,11 +509,7 @@ pub fn new_or_loaded(config: WorldConfig, materials: std::sync::Arc<vi_core::Mat
         }
     }
     let mut game = Game::new(config, materials)?;
-    game.install_launch_site();
-    if game.machines.rocket_placement().is_some() {
-        game.tutorial = crate::tutorial::Tutorial::start();
-        game.tools.select(Tool::Empty);
-    }
+    game.install_starting_capsule();
     Ok(game)
 }
 
@@ -541,7 +537,7 @@ impl Game {
         };
         if self.moon_report().gravity_fraction < RETURN_GRAVITY_FRACTION {
             if let Some((feet, heading, pitch)) = self.rocket_stand() {
-                log::info!("save: the player is adrift, saved at the rocket instead");
+                log::info!("save: the player is adrift, saved at the launch pad instead");
                 save = PlayerSave { feet, velocity: Vec3::ZERO, heading, pitch, ..save };
             }
         }
@@ -592,6 +588,7 @@ impl Game {
         self.player.restore_jet(p.jet_heat, p.jet_locked);
         self.time = state.time_s;
         self.tutorial = state.tutorial;
+        if self.tutorial.capsule_has_landed() { self.machines.finish_capsule_descent(); }
         self.highlight_voxels(None);
         // An older save may still have the player adrift.
         if self.moon_report().gravity_fraction < RETURN_GRAVITY_FRACTION {
@@ -725,7 +722,12 @@ mod tests {
 
     #[test]
     fn browser_save_bytes_restore_world_and_player() {
-        let mut game = fresh();
+        let mut game = new_or_loaded(load_config(640), load_materials(), None).unwrap();
+        let (origin, rotation) = game.machines.cargo_capsule_placement().unwrap();
+        let hull = (origin + rotation * Vec3::Y * (1.5 * vi_core::units::VOXELS_PER_METRE)).floor().as_ivec3();
+        let cargo = game.machines.rocket().unwrap().requirements[0].material;
+        game.machines.finish_capsule_descent();
+        assert_eq!(game.machines.load_rocket_at(game.world.materials(), hull, cargo, 1), 1);
         let cell = game.player.feet.floor().as_ivec3() + IVec3::Y * 5;
         let material = game.world.materials().require("regolith").unwrap();
         game.world.set(cell, material);
@@ -745,6 +747,9 @@ mod tests {
         assert_eq!(restored.time, 123.0);
         assert_eq!(restored.tutorial.step, crate::tutorial::Step::Deliver);
         assert_eq!(restored.tutorial.elapsed, 2.5);
+        assert_eq!(restored.machines.cargo_capsule_placement(), Some((origin, rotation)));
+        assert_eq!(restored.machines.rocket_contents().get(&cargo), Some(&1));
+        assert!(restored.machines.is_rocket_cell(hull));
         assert!(decode(&bytes[..bytes.len() / 2]).is_err());
     }
 

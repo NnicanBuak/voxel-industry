@@ -138,6 +138,8 @@ pub enum MachineKind {
     Compressor,
     /// A foundation with four independently sized legs.
     Platform,
+    /// The starting lander doubles as the cargo ship once it touches down.
+    CargoCapsule,
 }
 
 impl MachineKind {
@@ -149,6 +151,7 @@ impl MachineKind {
             Self::Container => Vec3::new(2.0, 2.0, 5.0),
             Self::Compressor => Vec3::new(2.6, 3.4, 3.9),
             Self::Rocket => Vec3::new(2.0 * ROCKET_HALF_M, ROCKET_HEIGHT_M, 2.0 * ROCKET_HALF_M),
+            Self::CargoCapsule => Vec3::new(2.6, 2.8, 3.0),
         }
     }
     pub const ALL: [MachineKind; 5] = [
@@ -169,6 +172,10 @@ impl MachineKind {
         self == MachineKind::Platform
     }
 
+    fn is_cargo_ship(self) -> bool {
+        matches!(self, Self::Rocket | Self::CargoCapsule)
+    }
+
     /// Foundations are structural and may cross other buildings.
     pub fn clearance(self) -> Clearance {
         match self {
@@ -181,6 +188,7 @@ impl MachineKind {
         match self {
             MachineKind::Drill => "Drill rig",
             MachineKind::Rocket => "Cargo rocket",
+            MachineKind::CargoCapsule => "Cargo capsule",
             MachineKind::Platform => "Foundation",
             MachineKind::Container => "Container",
             MachineKind::Compressor => "Compressor",
@@ -235,6 +243,7 @@ pub enum SiteModelPose {
     Pad,
     /// The cargo rocket; `altitude_m` is its height over the pad, `None` while out of sight.
     Rocket { altitude_m: Option<f32> },
+    Capsule { altitude_m: Option<f32>, openness: f32 },
 }
 
 /// A machine placement with optional animated rig state.
@@ -785,7 +794,7 @@ pub struct MachineBudget {
 /// Whether a machine's hull is written into the world as voxels. Modelled bodies and the
 /// launch site (rocket and pad) keep ownership of their cells but collide through boxes.
 fn voxel_hull(kind: MachineKind, fixed: bool) -> bool {
-    !(matches!(kind, MachineKind::Drill | MachineKind::Compressor | MachineKind::Rocket) || (kind == MachineKind::Platform && fixed))
+    !(matches!(kind, MachineKind::Drill | MachineKind::Compressor) || kind.is_cargo_ship() || (kind == MachineKind::Platform && fixed))
 }
 
 /// Blocks in a placement's column.
@@ -800,6 +809,8 @@ fn column_blocks(p: &Placement) -> i32 {
 fn footprint_half(p: &Placement) -> f32 {
     if p.kind == MachineKind::Rocket {
         ROCKET_HALF_M
+    } else if p.kind == MachineKind::CargoCapsule {
+        p.kind.size_m(p.length_m).x * 0.5
     } else if p.kind == MachineKind::Platform {
         platform_edge_m(p.length_m) * 0.5
     } else {
@@ -938,7 +949,7 @@ impl MachineSystem {
                 self.add_platform_supports(world, &m.placement, *supports, &mut layout);
             }
             if m.fixed { self.add_pad_cells(&m.placement, &mut layout); }
-            if m.placement.kind == MachineKind::Rocket || (m.fixed && m.placement.kind == MachineKind::Platform) {
+            if m.placement.kind.is_cargo_ship() || (m.fixed && m.placement.kind == MachineKind::Platform) {
                 site_hulls.push((m.id, layout.hull.clone()));
             }
             Machine {
@@ -1054,7 +1065,25 @@ impl MachineSystem {
 
     /// Origin and orientation of the first rocket, `None` before the launch site is built.
     pub fn rocket_placement(&self) -> Option<(Vec3, Quat)> {
-        self.machines.iter().find(|m| m.placement.kind == MachineKind::Rocket).map(|m| (m.placement.origin, m.placement.rotation))
+        self.cargo_ship().map(|m| (m.placement.origin, m.placement.rotation))
+    }
+
+    fn cargo_ship(&self) -> Option<&Machine> {
+        self.machines.iter().find(|m| m.placement.kind.is_cargo_ship())
+    }
+
+    pub fn cargo_capsule_placement(&self) -> Option<(Vec3, Quat)> {
+        self.cargo_ship().filter(|m| m.placement.kind == MachineKind::CargoCapsule)
+            .map(|m| (m.placement.origin, m.placement.rotation))
+    }
+
+    pub fn finish_capsule_descent(&mut self) {
+        if let Some(State::Rocket(rocket)) = self.machines.iter_mut()
+            .find(|machine| machine.placement.kind.is_cargo_ship())
+            .map(|machine| &mut machine.state)
+        {
+            rocket.finish_descent(self.tick);
+        }
     }
 
     /// All machine placements for lookup in the shared model registry. `alpha` (0..1) is the
@@ -1076,6 +1105,10 @@ impl MachineSystem {
                 _ => None,
             },
             site: match &m.state {
+                State::Rocket(rocket) if m.placement.kind == MachineKind::CargoCapsule => Some(SiteModelPose::Capsule {
+                    altitude_m: rocket.altitude_at(self.tick, alpha),
+                    openness: rocket.openness_at(self.tick, alpha),
+                }),
                 State::Rocket(rocket) => Some(SiteModelPose::Rocket { altitude_m: rocket.altitude_at(self.tick, alpha) }),
                 State::Platform { .. } if m.fixed => Some(SiteModelPose::Pad),
                 _ => None,
@@ -1098,7 +1131,9 @@ impl MachineSystem {
     fn site_colliders(&self, machine: &Machine) -> Vec<Obb> {
         let x = Xform::new(&machine.placement, self.rates.voxel_m);
         match &machine.state {
-            State::Rocket(rocket) if rocket.phase != RocketPhase::Flight => rocket::rocket_colliders(x),
+            State::Rocket(rocket) if !matches!(rocket.phase, RocketPhase::Flight | RocketPhase::Arrival) => {
+                if machine.placement.kind == MachineKind::CargoCapsule { rocket::capsule_colliders(x) } else { rocket::rocket_colliders(x) }
+            }
             State::Platform { .. } if machine.fixed => rocket::pad_colliders(x),
             _ => Vec::new(),
         }
@@ -1169,7 +1204,7 @@ impl MachineSystem {
             } else { Self::column(p) };
             lo -= Vec3::splat(2.0);
             hi += Vec3::splat(2.0);
-            if p.kind == MachineKind::Rocket {
+            if p.kind.is_cargo_ship() {
                 lo.x = -PAD_RADIUS_M;
                 lo.z = -PAD_RADIUS_M;
                 hi.x = PAD_RADIUS_M;
@@ -1224,7 +1259,7 @@ impl MachineSystem {
                 part([-0.05, b, -0.05], [0.05, b + 0.02, 0.05], Glow),
             ],
             // The pad and the rocket are drawn by `rocket`; the body moves in flight.
-            MachineKind::Rocket => Vec::new(),
+            MachineKind::Rocket | MachineKind::CargoCapsule => Vec::new(),
             // Rendered by the GLB model; occupancy and collision are handled separately.
             MachineKind::Compressor => Vec::new(),
             MachineKind::Container => vec![part([-1.0, 0.0, -2.5], [1.0, 2.0, 2.5], Frame)],
@@ -1246,8 +1281,8 @@ impl MachineSystem {
     }
 
     fn hull_cells(&self, p: &Placement) -> Vec<IVec3> {
-        if p.kind == MachineKind::Rocket {
-            return rocket::hull_cells(Xform::new(p, self.rates.voxel_m));
+        if p.kind.is_cargo_ship() {
+            return rocket::ship_hull_cells(Xform::new(p, self.rates.voxel_m), p.kind == MachineKind::CargoCapsule);
         }
         let (lo, hi) = Self::column(p);
 
@@ -1302,7 +1337,7 @@ impl MachineSystem {
                 let port = outlet(0.0);
                 (Function::Drill { bore, port: CellSet::new(port.clone()) }, port)
             }
-            MachineKind::Rocket => (Function::Rocket, Vec::new()),
+            MachineKind::Rocket | MachineKind::CargoCapsule => (Function::Rocket, Vec::new()),
             MachineKind::Container | MachineKind::Compressor | MachineKind::Platform => (Function::Passive, Vec::new()),
         };
         Layout { hull: hull_cells, clear, visuals, function }
@@ -1607,7 +1642,7 @@ impl MachineSystem {
         let column = column_blocks(p) as f32 * (block - 1.0) + 1.0;
         let width = (2.0 * footprint_half(p) / self.rates.voxel_m).round() + 1.0;
         let allowed = (width * column * SEAM_LAYERS) as usize;
-        let boxed = !matches!(p.kind, MachineKind::Rocket);
+        let boxed = !p.kind.is_cargo_ship();
         let x = Xform::new(p, self.rates.voxel_m);
         let (lo, hi) = Self::column(p);
         let (middle, half) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
@@ -1731,7 +1766,7 @@ impl MachineSystem {
     }
 
     fn install_layout(&mut self, world: &mut World, placement: Placement, fixed: bool, layout: Layout, supports: Option<[f32; 4]>) -> u32 {
-        let preserve_terrain = placement.kind == MachineKind::Rocket || (fixed && placement.kind == MachineKind::Platform);
+        let preserve_terrain = placement.kind.is_cargo_ship() || (fixed && placement.kind == MachineKind::Platform);
         let foundation = world.materials().id("launch_foundation");
         let id = self.next_id;
         self.next_id += 1;
@@ -1770,7 +1805,11 @@ impl MachineSystem {
                 clock: 0,
                 turning: false,
             },
-            Function::Rocket => State::Rocket(rocket::Rocket::new(self.tick)),
+            Function::Rocket => {
+                let mut rocket = rocket::Rocket::new(self.tick);
+                if placement.kind == MachineKind::CargoCapsule { rocket.phase = RocketPhase::Arrival; }
+                State::Rocket(rocket)
+            }
             Function::Passive if placement.kind == MachineKind::Platform => State::Platform { supports: supports.unwrap_or([0.0; 4]) },
             Function::Passive if placement.kind == MachineKind::Compressor => State::Compressor { input: BTreeMap::new(), output: BTreeMap::new(), progress: 0 },
             Function::Passive if placement.kind == MachineKind::Container => State::Storage(BTreeMap::new()),
@@ -1903,7 +1942,7 @@ impl MachineSystem {
     /// Rockets and the launch pad stay: the game has no way to build another.
     fn remove_machine(&mut self, world: &mut World, id: u32) -> bool {
         let Some(index) = self.machines.iter().position(|m| m.id == id) else { return false };
-        if self.machines[index].placement.kind == MachineKind::Rocket || self.machines[index].fixed {
+        if self.machines[index].placement.kind.is_cargo_ship() || self.machines[index].fixed {
             return false;
         }
         if matches!(&self.machines[index].state, State::Storage(items) if items.values().any(|&count| count > 0)) { return false; }
@@ -2196,7 +2235,7 @@ impl MachineSystem {
 
                 (State::Rocket(rocket), _) => {
                     rocket::intake_visuals(x, &self.palette, &mut out);
-                    rocket::rocket_visuals(x, rocket, self.tick, alpha, &self.palette, &mut out);
+                    rocket::rocket_visuals(x, rocket, self.tick, alpha, m.placement.kind == MachineKind::CargoCapsule, &self.palette, &mut out);
                 }
                 _ => {}
             }
@@ -2370,20 +2409,20 @@ impl MachineSystem {
     /// Visual endpoint for explicitly created cargo effects; never collects world material.
     pub fn rocket_receiver_at(&self, cell: IVec3, from: Vec3) -> Option<Vec3> {
         let id = self.occupied.get(&cell)?;
-        let machine = self.machines.iter().find(|m| m.id == *id && m.placement.kind == MachineKind::Rocket)?;
+        let machine = self.machines.iter().find(|m| m.id == *id && m.placement.kind.is_cargo_ship())?;
         Some(rocket::receiver_near(Xform::new(&machine.placement, self.rates.voxel_m), from))
     }
 
     /// Positions of the four collection mouths, in world voxel coordinates.
     pub fn rocket_receivers(&self) -> Vec<Vec3> {
-        let Some(machine) = self.machines.iter().find(|m| m.placement.kind == MachineKind::Rocket) else { return Vec::new() };
+        let Some(machine) = self.cargo_ship() else { return Vec::new() };
         let x = Xform::new(&machine.placement, self.rates.voxel_m);
         rocket::PAD_INTAKES.iter().map(|(center, _)| x.to_world(*center)).collect()
     }
 
     /// Eight corners per collection zone, for diagnostics. This is a trigger, not a solid collider.
     pub fn rocket_receiver_zones(&self) -> Vec<[Vec3; 8]> {
-        let Some(machine) = self.machines.iter().find(|m| m.placement.kind == MachineKind::Rocket) else { return Vec::new() };
+        let Some(machine) = self.cargo_ship() else { return Vec::new() };
         let x = Xform::new(&machine.placement, self.rates.voxel_m);
         rocket::PAD_INTAKES.iter().map(|&(center, outward)| {
             let across = Vec3::Y.cross(outward);
@@ -2441,18 +2480,26 @@ impl MachineSystem {
 
     /// Installs the pad and rocket at a prepared deck elevation without changing world voxels.
     pub fn place_launch_site(&mut self, world: &mut World, origin: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
-        self.install_launch_site(world, origin, rotation, false)
+        self.install_launch_site(world, origin, rotation, false, MachineKind::Rocket)
     }
 
     /// Sets the main deck collider at half the configured jump height above the crater floor.
     pub fn place_crater_launch_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat, jump_height_m: f32) -> Result<u32, PlaceError> {
-        let deck_offset = DECK_HEIGHT_M - rocket::DECK_COLLIDER_TOP_M * LAUNCH_MODEL_SCALE;
-        let origin = floor + rotation * Vec3::Y * ((jump_height_m * 0.5 + deck_offset) / self.rates.voxel_m);
-        self.install_launch_site(world, origin, rotation, true)
+        self.place_crater_site(world, floor, rotation, jump_height_m, MachineKind::Rocket)
     }
 
-    fn install_launch_site(&mut self, world: &mut World, origin: Vec3, rotation: Quat, buried: bool) -> Result<u32, PlaceError> {
-        let rocket = Placement::new(MachineKind::Rocket, origin, rotation);
+    pub fn place_crater_capsule_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat, jump_height_m: f32) -> Result<u32, PlaceError> {
+        self.place_crater_site(world, floor, rotation, jump_height_m, MachineKind::CargoCapsule)
+    }
+
+    fn place_crater_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat, jump_height_m: f32, ship: MachineKind) -> Result<u32, PlaceError> {
+        let deck_offset = DECK_HEIGHT_M - rocket::DECK_COLLIDER_TOP_M * LAUNCH_MODEL_SCALE;
+        let origin = floor + rotation * Vec3::Y * ((jump_height_m * 0.5 + deck_offset) / self.rates.voxel_m);
+        self.install_launch_site(world, origin, rotation, true, ship)
+    }
+
+    fn install_launch_site(&mut self, world: &mut World, origin: Vec3, rotation: Quat, buried: bool, ship: MachineKind) -> Result<u32, PlaceError> {
+        let rocket = Placement::new(ship, origin, rotation);
         let rocket_layout = self.layout(&rocket);
         self.check_cells(world, &rocket, &rocket_layout.hull)?;
 

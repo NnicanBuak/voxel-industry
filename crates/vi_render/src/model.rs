@@ -710,7 +710,10 @@ impl ModelAsset {
                 .map(|n| (n.translation, n.rotation, n.scale, false))
                 .collect();
             for track in &clip.tracks {
-                let sample_time = track.loop_duration.map_or(time, |duration| time.rem_euclid(duration));
+                let sample_time = match (looping, track.loop_duration) {
+                    (true, Some(duration)) => time.rem_euclid(duration),
+                    _ => time,
+                };
                 let v = track.sample(sample_time);
                 let (t, r, s, changed) = &mut trs[track.node];
                 match track.property {

@@ -17,6 +17,9 @@ const HOLOGRAM_MAX_PT: f32 = 520.0;
 /// Beyond this distance the hologram is not drawn, metres.
 const HOLOGRAM_RANGE_M: f32 = 20.0;
 const HOLOGRAM_ORBIT_M: f32 = vi_machines::ROCKET_HALF_M + 0.35;
+const CAPSULE_HOLOGRAM_HEIGHT_M: f32 = 3.1;
+const CAPSULE_HOLOGRAM_WIDTH_M: f32 = 1.35;
+const CAPSULE_HOLOGRAM_NEAR_M: f32 = 4.5;
 const HOLO: (u8, u8, u8) = (90, 230, 255);
 
 /// Fixed inner widths (egui points) of the rocket and machine inventory windows.
@@ -181,13 +184,14 @@ fn cargo_list(
 
 /// Gravity, mass and spin of the moon; gets loud as the moon dies.
 /// Rocket line of the cargo panel.
-fn rocket_panel(ui: &mut egui::Ui, rocket: &RocketStatus, materials: &MaterialRegistry) {
+fn rocket_panel(ui: &mut egui::Ui, ship: &str, rocket: &RocketStatus, materials: &MaterialRegistry) {
     let text = match rocket.phase {
-        RocketPhase::Loading => format!("Rocket · quota {}", compact_number(rocket.quota as f64)),
-        RocketPhase::Closing => "Rocket: quota loaded, closing bays".to_string(),
-        RocketPhase::Countdown => format!("Rocket: lift-off in {} s", compact_number(rocket.seconds_left.ceil() as f64)),
-        RocketPhase::Flight => format!("Rocket away: back in {} s", compact_number(rocket.seconds_left.ceil() as f64)),
-        RocketPhase::Opening => "Rocket: landed, opening bays".to_string(),
+        RocketPhase::Arrival => format!("{ship} · landing"),
+        RocketPhase::Loading => format!("{ship} · quota {}", compact_number(rocket.quota as f64)),
+        RocketPhase::Closing => format!("{ship} · quota loaded, closing bays"),
+        RocketPhase::Countdown => format!("{ship} · lift-off in {} s", compact_number(rocket.seconds_left.ceil() as f64)),
+        RocketPhase::Flight => format!("{ship} · back in {} s", compact_number(rocket.seconds_left.ceil() as f64)),
+        RocketPhase::Opening => format!("{ship} · landed, opening bays"),
     };
     ui.label(RichText::new(text).strong());
     if matches!(rocket.phase, RocketPhase::Loading | RocketPhase::Closing) {
@@ -484,10 +488,14 @@ fn quota_row(ui: &mut egui::Ui, line: &vi_machines::QuotaRequirement, materials:
     });
 }
 
+fn cargo_ship_name(game: &Game) -> &'static str {
+    if game.machines.cargo_capsule_placement().is_some() { "Cargo capsule" } else { "Cargo rocket" }
+}
+
 fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, step: &mut u32, player_sort: &mut bool, object_sort: &mut bool, actions: &mut HudActions) {
     let campaign = game.machines.campaign();
     let cfg = game.machines.progression();
-    ui.label(RichText::new(format!("CARGO ROCKET  ·  QUOTA {}", compact_number(rocket.quota as f64))).strong().size(22.0));
+    ui.label(RichText::new(format!("{}  ·  QUOTA {}", cargo_ship_name(game).to_ascii_uppercase(), compact_number(rocket.quota as f64))).strong().size(22.0));
     ui.add_space(4.0);
     ui.label(RichText::new("Current equipment").strong());
     egui::Grid::new("current_equipment_levels").num_columns(4).spacing([18.0, 5.0]).show(ui, |ui| {
@@ -541,7 +549,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
             }
         }
         let ui = &mut columns[1];
-        inventory_column_header(ui, "Rocket cargo", object_sort);
+        inventory_column_header(ui, "Cargo hold", object_sort);
         for (id, held) in sorted_inventory(&cargo, materials, *object_sort) {
             let capacity = rocket.requirements.iter().find_map(|r| {
                 if r.material == id { Some(r.required.max(1)) }
@@ -563,7 +571,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     ui.separator();
     let needed = rocket.offers.len().min(1);
     if rocket.offers.is_empty() {
-        ui.label("Every upgrade is unlocked. The rocket leaves as soon as the quota is aboard.");
+        ui.label("Every upgrade is unlocked. Launch begins as soon as the quota is aboard.");
     } else {
         ui.label(
             RichText::new(format!("Choose {needed} of {} upgrades ({} chosen)", rocket.offers.len(), rocket.selected_offers.len()))
@@ -589,9 +597,9 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
         ui.label(RichText::new(format!("Result: {}", rocket.selection_preview.join("  →  "))).color(Color32::from_rgb(170, 220, 255)));
     }
     if rocket.selected_offers.len() < needed {
-        ui.label(RichText::new("The rocket waits for the remaining choice even when the cargo is full.").weak());
+        ui.label(RichText::new("Choose an upgrade to launch once the cargo is full.").weak());
     } else {
-        ui.label(RichText::new("Order placed: the rocket launches when every required resource is aboard.").color(Color32::LIGHT_GREEN));
+        ui.label(RichText::new("Order placed. Launch begins when every required resource is aboard.").color(Color32::LIGHT_GREEN));
     }
     ui.separator();
     ui.horizontal(|ui| {
@@ -776,7 +784,7 @@ fn tutorial_overlay(ctx: &egui::Context, game: &Game) {
     let target = match step {
         Step::Deliver => game.machines.rocket_receivers().into_iter().min_by(|a, b|
             a.distance_squared(game.player.feet).total_cmp(&b.distance_squared(game.player.feet))),
-        Step::Rocket => game.machines.rocket_placement().map(|(origin, rotation)| origin + rotation * glam::Vec3::Y * 3.0 * vi_core::units::VOXELS_PER_METRE),
+        Step::Rocket => game.machines.rocket_placement().map(|(origin, rotation)| origin + rotation * glam::Vec3::Y * 1.7 * vi_core::units::VOXELS_PER_METRE),
         _ => None,
     };
     if let Some(target) = target {
@@ -786,7 +794,7 @@ fn tutorial_overlay(ctx: &egui::Context, game: &Game) {
         painter.add(egui::Shape::convex_polygon(vec![point + egui::vec2(-7.0, -29.0), point + egui::vec2(7.0, -29.0), point + egui::vec2(0.0, -20.0)], accent, egui::Stroke::NONE));
     }
     let text = match step {
-        Step::Descent if game.tutorial.elapsed < 3.0 => "Welcome. Deliver resources to complete the rocket quota.",
+        Step::Descent if game.tutorial.elapsed < 3.0 => "Welcome. Deliver resources to complete the cargo quota.",
         Step::Descent if game.tutorial.elapsed < 6.0 => "Find the required resource, then collect it with your shovel.",
         Step::Descent => "Throw the resource into a pad intake and choose an upgrade.",
         Step::FindResource => "Find the required resource and aim at it.",
@@ -794,8 +802,9 @@ fn tutorial_overlay(ctx: &egui::Context, game: &Game) {
         Step::Shovel => "Select the shovel with its number key.",
         Step::Gather => "Aim at the resource and hold LMB to fill the shovel.",
         Step::Deliver => "Aim at a highlighted intake and press RMB to throw. Fill the quota.",
+        Step::Rocket if game.machines.cargo_capsule_placement().is_some() => "Approach the capsule, aim at it and press E.",
         Step::Rocket => "Approach the rocket, aim at it and press E.",
-        Step::Upgrade => "Choose an upgrade in the rocket panel.",
+        Step::Upgrade => "Choose an upgrade in the cargo panel.",
         Step::Complete => return,
     };
     egui::Area::new("tutorial_instruction".into()).order(egui::Order::Tooltip)
@@ -824,7 +833,9 @@ fn rocket_beacon(ctx: &egui::Context, game: &Game) {
     let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
     let distance_m = origin.distance(camera.position) * voxel_m;
     if distance_m < 20.0 { return; }
-    let target = origin + rotation * glam::Vec3::Y * (vi_machines::ROCKET_HEIGHT_M / voxel_m);
+    let capsule = game.machines.cargo_capsule_placement().is_some();
+    let height = if capsule { 2.8 } else { vi_machines::ROCKET_HEIGHT_M };
+    let target = origin + rotation * glam::Vec3::Y * (height / voxel_m);
     if distance_m < HOLOGRAM_RANGE_M {
         let to = target - camera.position;
         let hidden = vi_world::raycast(&game.world, camera.position, to.normalize(), to.length())
@@ -836,12 +847,12 @@ fn rocket_beacon(ctx: &egui::Context, game: &Game) {
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("rocket_beacon")));
     painter.circle_filled(center, 17.0, Color32::from_black_alpha(190));
     painter.circle_stroke(center, 17.0, egui::Stroke::new(2.0, color));
-    // Rocket silhouette, independent of the installed font's symbol coverage.
-    painter.add(egui::Shape::convex_polygon(vec![
-        center + egui::vec2(0.0, -11.0), center + egui::vec2(5.0, -3.0),
-        center + egui::vec2(5.0, 7.0), center + egui::vec2(-5.0, 7.0),
-        center + egui::vec2(-5.0, -3.0),
-    ], color, egui::Stroke::NONE));
+    let outline: &[(f32, f32)] = if capsule {
+        &[(-4.0, -10.0), (4.0, -10.0), (8.0, 7.0), (-8.0, 7.0)]
+    } else {
+        &[(0.0, -11.0), (5.0, -3.0), (5.0, 7.0), (-5.0, 7.0), (-5.0, -3.0)]
+    };
+    painter.add(egui::Shape::convex_polygon(outline.iter().map(|&(x, y)| center + egui::vec2(x, y)).collect(), color, egui::Stroke::NONE));
     painter.line_segment([center + egui::vec2(0.0, 8.0), center + egui::vec2(0.0, 12.0)], egui::Stroke::new(2.0, color));
     if edge {
         let dir = (center - ctx.content_rect().center()).normalized();
@@ -851,17 +862,17 @@ fn rocket_beacon(ctx: &egui::Context, game: &Game) {
         painter.line_segment([tip - dir * 6.0 - side * 5.0, tip], egui::Stroke::new(2.0, color));
     }
     painter.text(center + egui::vec2(0.0, 23.0), Align2::CENTER_TOP,
-        format!("ROCKET · {} m", compact_number(distance_m as f64)), egui::FontId::proportional(13.0), Color32::WHITE);
+        format!("{} · {} m", cargo_ship_name(game).to_ascii_uppercase(), compact_number(distance_m as f64)), egui::FontId::proportional(13.0), Color32::WHITE);
 }
 
-fn rocket_hologram_position(origin: glam::Vec3, rotation: glam::Quat, eye: glam::Vec3, standing_eye_height_m: f32) -> Option<glam::Vec3> {
+fn rocket_hologram_position(origin: glam::Vec3, rotation: glam::Quat, eye: glam::Vec3, height_m: f32, orbit_m: f32) -> Option<glam::Vec3> {
     let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
     if origin.distance(eye) * voxel_m > HOLOGRAM_RANGE_M { return None; }
     let up = rotation * glam::Vec3::Y;
     let offset = eye - origin;
     let horizontal = offset - up * offset.dot(up);
     let radial = horizontal.try_normalize().unwrap_or(rotation * glam::Vec3::Z);
-    Some(origin + up * (standing_eye_height_m / voxel_m) + radial * (HOLOGRAM_ORBIT_M / voxel_m))
+    Some(origin + up * (height_m / voxel_m) + radial * (orbit_m / voxel_m))
 }
 
 #[cfg(test)]
@@ -876,15 +887,15 @@ mod rocket_hologram_tests {
             let radial = glam::Vec3::new(angle.sin(), 0.0, angle.cos());
             for eye_y in [8.0, 17.4, 50.0] {
                 let eye = origin + rotation * (radial * 40.0 + glam::Vec3::Y * eye_y);
-                let position = rocket_hologram_position(origin, rotation, eye, 1.74).unwrap();
+                let position = rocket_hologram_position(origin, rotation, eye, 1.74, HOLOGRAM_ORBIT_M).unwrap();
                 let local = rotation.inverse() * (position - origin);
                 let expected = radial * (HOLOGRAM_ORBIT_M / vi_core::units::WORLD_VOXEL_SIZE_M) + glam::Vec3::Y * 17.4;
                 assert!((local - expected).length() < 1e-4);
             }
         }
-        assert!(rocket_hologram_position(origin, rotation, origin + rotation * glam::Vec3::X * 201.0, 1.74).is_none());
-        assert!(rocket_hologram_position(origin, rotation, origin + rotation * glam::Vec3::X * 199.0, 1.74).is_some());
-        assert!(rocket_hologram_position(origin, rotation, origin, 1.74).unwrap().is_finite());
+        assert!(rocket_hologram_position(origin, rotation, origin + rotation * glam::Vec3::X * 201.0, 1.74, HOLOGRAM_ORBIT_M).is_none());
+        assert!(rocket_hologram_position(origin, rotation, origin + rotation * glam::Vec3::X * 199.0, 1.74, HOLOGRAM_ORBIT_M).is_some());
+        assert!(rocket_hologram_position(origin, rotation, origin, 1.74, HOLOGRAM_ORBIT_M).unwrap().is_finite());
     }
 }
 
@@ -892,12 +903,21 @@ mod rocket_hologram_tests {
 /// It always faces the camera. It fades out when the
 /// bays shut and is hidden behind terrain.
 fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
-    if rocket.hologram <= 0.01 {
+    if rocket.hologram <= 0.01 || game.tutorial.step == crate::tutorial::Step::Descent {
         return;
     }
     let camera = game.view_camera();
     let Some((origin, rotation)) = game.machines.rocket_placement() else { return };
-    let Some(position) = rocket_hologram_position(origin, rotation, camera.position, game.player.config.eye_height) else { return };
+    let capsule = game.machines.cargo_capsule_placement().is_some();
+    if capsule && origin.distance(camera.position) * vi_core::units::WORLD_VOXEL_SIZE_M < CAPSULE_HOLOGRAM_NEAR_M {
+        return;
+    }
+    let (height, orbit, width_m) = if capsule {
+        (CAPSULE_HOLOGRAM_HEIGHT_M, 0.0, CAPSULE_HOLOGRAM_WIDTH_M)
+    } else {
+        (game.player.config.eye_height, HOLOGRAM_ORBIT_M, HOLOGRAM_WIDTH_M)
+    };
+    let Some(position) = rocket_hologram_position(origin, rotation, camera.position, height, orbit) else { return };
     let Some((center, distance_m)) = project(ctx, &camera, position) else { return };
     let to = position - camera.position;
     if let Some(hit) = vi_world::raycast(&game.world, camera.position, to.normalize(), to.length()) {
@@ -907,7 +927,7 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
     }
     let screen = ctx.content_rect();
     let points_per_m = screen.height() / (2.0 * (camera.fov_y * 0.5).tan() * distance_m);
-    let width = (HOLOGRAM_WIDTH_M * points_per_m).clamp(HOLOGRAM_MIN_PT, HOLOGRAM_MAX_PT);
+    let width = (width_m * points_per_m).clamp(HOLOGRAM_MIN_PT, HOLOGRAM_MAX_PT);
     let k = width / 260.0;
     let rect = egui::Rect::from_center_size(center, egui::vec2(width, (138.0 + rocket.requirements.len() as f32 * 20.0) * k));
     let a = rocket.hologram;
@@ -1552,7 +1572,7 @@ pub fn draw(
             ui.separator();
             if let Some(rocket) = game.machines.rocket() {
                 ui.separator();
-                rocket_panel(ui, &rocket, &materials);
+                rocket_panel(ui, cargo_ship_name(game), &rocket, &materials);
                 if rocket.phase == RocketPhase::Loading || rocket.phase == RocketPhase::Closing {
                     cargo_list(ui, &materials, &game.machines.rocket_contents(), None);
                 }
@@ -1573,7 +1593,7 @@ pub fn draw(
         });
     } else if game.rocket_menu_open {
         if let Some(rocket) = game.machines.rocket() {
-            egui::Window::new("Cargo rocket")
+            egui::Window::new(cargo_ship_name(game))
                 .auto_sized()
                 .title_bar(false)
                 .frame(egui::Frame::window(&ctx.global_style()).fill(Color32::from_rgb(15, 19, 27)).inner_margin(16.0))
@@ -1668,7 +1688,7 @@ pub fn draw(
             .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(RichText::new("[E] Rocket cargo").strong().color(Color32::WHITE));
+                    ui.label(RichText::new(format!("[E] {}", cargo_ship_name(game))).strong().color(Color32::WHITE));
                 });
             });
     }
@@ -1772,8 +1792,8 @@ pub fn draw(
         if hud.rocket_flights.is_some_and(|seen| rocket.flights > seen) {
             hud.notify(
                 format!(
-                    "Rocket is back: +{} cr for the cargo. Quota {} is ready",
-                    compact_number(rocket.last_payment as f64), compact_number(rocket.quota as f64)
+                    "{} is back: +{} cr for the cargo. Quota {} is ready",
+                    cargo_ship_name(game), compact_number(rocket.last_payment as f64), compact_number(rocket.quota as f64)
                 ),
                 game.time,
             );

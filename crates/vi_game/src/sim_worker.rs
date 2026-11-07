@@ -67,6 +67,7 @@ pub struct TickRequest {
     pub foot_shapes: [OrientedBox; 2],
     pub foot_pressure: FootPressure,
     pub paused: bool,
+    pub capsule_landed: bool,
     pub day_night_cycle: bool,
     /// Fraction of the moon's mass to ship off (debug key).
     pub ship_fraction: Option<f64>,
@@ -145,6 +146,7 @@ impl SimWorker {
                     let mut timings = SimTimings { wait_ms: waited.as_secs_f32() * 1000.0, ..Default::default() };
                     tools.copy_controls_from(&request.controls);
                     tools.message = None;
+                    if request.capsule_landed { machines.finish_capsule_descent(); }
                     if request.grant_progression {
                         machines.grant_all_upgrades_and_buildings();
                         machines.credits = crate::game::DEBUG_MAX_CREDITS;
@@ -381,6 +383,7 @@ mod tests {
 
     fn request(focus: Vec3, paused: bool) -> TickRequest {
         TickRequest {
+            capsule_landed: true,
             player_mass_kg: 100.0,
             controls: Toolbelt::new(),
             input: ToolInput::default(),
