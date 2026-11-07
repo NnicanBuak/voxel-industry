@@ -69,9 +69,7 @@ pub struct MainMenu {
     entries: Vec<SaveEntry>,
     selected: Option<usize>,
     delete_target: Option<PathBuf>,
-    name: String,
     seed: String,
-    config: WorldConfig,
 }
 impl MainMenu {
     pub fn new(root: PathBuf, config: WorldConfig) -> Self {
@@ -85,9 +83,7 @@ impl MainMenu {
             entries: Vec::new(),
             selected: None,
             delete_target: None,
-            name: "Новая Луна".into(),
             seed: config.seed.to_string(),
-            config,
         }
     }
     pub fn enter_game(&mut self) {
@@ -139,7 +135,7 @@ impl MainMenu {
         let width = match self.screen {
             Screen::Main => 360.0_f32,
             Screen::Saves => 800.0,
-            Screen::New => 520.0,
+            Screen::New => 400.0,
         }
         .min((viewport.width() - 48.0).max(160.0));
         let mut delete_confirmed = false;
@@ -310,13 +306,6 @@ impl MainMenu {
                                 ui.heading("Новое прохождение");
                                 ui.add_space(12.0);
                                 let form_width = width.min(400.0);
-                                ui.label("Название");
-                                ui.add_sized(
-                                    [form_width, 24.0],
-                                    egui::TextEdit::singleline(&mut self.name)
-                                        .char_limit(80)
-                                        .horizontal_align(egui::Align::Center),
-                                );
                                 ui.label("Seed");
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(form_width, 28.0),
@@ -340,80 +329,16 @@ impl MainMenu {
                                         }
                                     },
                                 );
-                                ui.add_space(10.0);
-                                let mut radius_voxels =
-                                    self.config.radius_voxels.clamp(1024, 10_000);
-                                ui.label("Радиус Луны, воксели");
-                                let radius_changed = ui.allocate_ui_with_layout(
-                                    egui::vec2(form_width, 28.0),
-                                    egui::Layout::left_to_right(egui::Align::Center)
-                                        .with_main_align(egui::Align::Center),
-                                    |ui| {
-                                        let changed = ui
-                                            .add_sized(
-                                                [form_width - 72.0, 24.0],
-                                                egui::Slider::new(
-                                                    &mut radius_voxels,
-                                                    1024..=10_000,
-                                                ),
-                                            )
-                                            .changed();
-                                        ui.add_sized(
-                                            [64.0, 24.0],
-                                            egui::Label::new(radius_voxels.to_string()),
-                                        );
-                                        changed
-                                    },
-                                )
-                                .inner;
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{:.1} м",
-                                        radius_voxels as f32
-                                            * vi_core::units::WORLD_VOXEL_SIZE_M,
-                                    ))
-                                    .weak(),
-                                );
-                                if radius_changed || self.config.radius_voxels != radius_voxels {
-                                    self.config.radius_voxels = radius_voxels;
-                                    self.config.heightmap_resolution =
-                                        Some((self.config.radius_voxels / 3).clamp(64, 1365));
-                                }
-                                if radius_voxels > 5000 {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new("Радиус больше 5000 вокселей увеличивает объём мира: генерация и подгрузка регионов потребуют больше процессорного времени и оперативной памяти. Видеопамять зависит от дальности прорисовки.")
-                                                .color(egui::Color32::from_rgb(245, 190, 92)),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                ui.collapsing("Параметры поверхности", |ui| {
-                                    ui.add(
-                                        egui::Slider::new(
-                                            &mut self.config.terrain.hills_amplitude,
-                                            0.0..=0.05,
-                                        )
-                                        .text("Высота холмов"),
-                                    );
-                                    ui.add(
-                                        egui::Slider::new(
-                                            &mut self.config.terrain.mountain_height,
-                                            0.0..=0.15,
-                                        )
-                                        .text("Высота гор"),
-                                    );
-                                    ui.add(
-                                        egui::Slider::new(
-                                            &mut self.config.regolith.thickness_m,
-                                            0.0..=20.0,
-                                        )
-                                        .text("Реголит, м"),
-                                    );
-                                });
+                                ui.add_space(12.0);
+                                let default_config = WorldConfig::default();
+                                ui.label(format!(
+                                    "Радиус мира: {} вокселя ({:.1} м). Остальные параметры фиксированы.",
+                                    default_config.radius_voxels,
+                                    default_config.radius_voxels as f32 * vi_core::units::WORLD_VOXEL_SIZE_M,
+                                ));
                                 ui.add_space(16.0);
                                 let seed = self.seed.parse::<u32>().ok();
-                                let valid = seed.is_some() && !self.name.trim().is_empty();
+                                let valid = seed.is_some();
                                 if ui
                                     .add_enabled(
                                         valid,
@@ -422,12 +347,12 @@ impl MainMenu {
                                     )
                                     .clicked()
                                 {
-                                    let mut config = self.config.clone();
-                                    config.seed = seed.unwrap();
-                                    action = Some(Action::Create {
-                                        name: self.name.trim().to_string(),
-                                        config,
-                                    });
+                                    if let Some(seed) = seed {
+                                        action = Some(Action::Create {
+                                            name: format!("Луна {seed}"),
+                                            config: crate::worldgen::config_for_seed(seed),
+                                        });
+                                    }
                                 }
                                 if seed.is_none() {
                                     ui.colored_label(
