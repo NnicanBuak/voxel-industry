@@ -29,6 +29,7 @@ struct Frame {
     params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow mode (-1 off, 0 hard)
     lod_distances: vec4f, // x G-buffer GI, y exact voxels, z complete RT candidates, w shadow reach (world voxels)
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
+    generator: vec4u,    // core radius, cavity cell size and chance as float bits; generator seed
     dims: vec4u,         // regions per axis, debug flags, feedback seed, macro cells per axis
     anim: vec4f,         // x = progress through the current simulation tick (0..1),
                          // y = progressive block edge (1 = off), z = block phase, w = view stamp
@@ -370,6 +371,36 @@ fn surface_height(d: vec3f) -> f32 {
         mix(textureLoad(height_map, vec2i(lo.x, hi.y), face, 0).x, textureLoad(height_map, hi, face, 0).x, f.x), f.y);
 }
 
+// Signed distance to the nearest procedural cave mouth at the surface, in world voxels.
+fn surface_cave_distance(d: vec3f) -> f32 {
+    let texel = cube_texel(d);
+    let dimensions = vec2f(textureDimensions(height_map, 2));
+    let p = (texel.p + 0.5) / frame.terrain.z * dimensions - 0.5;
+    let limit = vec2i(dimensions) - 1;
+    let q = clamp(p, vec2f(0.0), vec2f(limit));
+    let lo = vec2i(floor(q));
+    let hi = min(lo + vec2i(1), limit);
+    let f = fract(q);
+    let layer = texel.face + 30;
+    return mix(
+        mix(textureLoad(height_map, lo, layer, 2).x, textureLoad(height_map, vec2i(hi.x, lo.y), layer, 2).x, f.x),
+        mix(textureLoad(height_map, vec2i(lo.x, hi.y), layer, 2).x, textureLoad(height_map, hi, layer, 2).x, f.x),
+        f.y,
+    );
+}
+
+fn procedural_surface_cave(radial: vec3f) -> bool {
+    let radius = length(radial);
+    let surface = surface_height(radial);
+    let depth = surface - radius;
+    let max_depth = min(frame.world.w * 0.32, 512.0);
+    if (depth < 0.0 || depth > max_depth) { return false; }
+    let surface_distance = surface_cave_distance(radial) * (radius / surface);
+    let widening = frame.world.w * 0.035 * smoothstep(0.0, max_depth * (0.04 / 0.32), depth);
+    let closing = frame.world.w * 0.125 * smoothstep(max_depth * (0.18 / 0.32), max_depth, depth);
+    return surface_distance < widening - closing;
+}
+
 // Material of the top voxel of the generator's surface in direction `d`: regolith where its blanket
 // holds, bedrock where it is thin or absent. Layers 6..12 of `height_map`, nearest texel.
 fn surface_top_material(d: vec3f) -> u32 {
@@ -379,10 +410,56 @@ fn surface_top_material(d: vec3f) -> u32 {
     return u32(textureLoad(height_map, q, texel.face + 6, 0).x + 0.5);
 }
 
+// The generator's hash and random sequence, kept bit-for-bit equivalent to vi_core::noise.
+fn cave_hash_u32(x_in: u32) -> u32 {
+    var x = x_in;
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+fn cave_hash3(p: vec3i, seed: u32) -> u32 {
+    let q = bitcast<vec3u>(p);
+    return cave_hash_u32(q.x * 0x8da6b343u ^ q.y * 0xd8163841u ^ q.z * 0xcb1ab31fu ^ seed * 0x165667b1u);
+}
+
+fn cave_unit(h: u32) -> f32 {
+    return f32(h >> 8u) * (1.0 / 16777216.0);
+}
+
+fn cave_rand3(p: vec3i, seed: u32) -> vec3f {
+    return vec3f(
+        cave_unit(cave_hash3(p, seed)),
+        cave_unit(cave_hash3(p, seed ^ 0x68e31da4u)),
+        cave_unit(cave_hash3(p, seed ^ 0xb5297a4du)),
+    );
+}
+
+fn procedural_core_cave(radial: vec3f) -> bool {
+    let radial_distance = length(radial);
+    if (radial_distance / frame.world.w >= bitcast<f32>(frame.generator.x) || radial_distance >= frame.terrain.x) { return false; }
+    let hole_cell = bitcast<f32>(frame.generator.y);
+    let q = radial / hole_cell;
+    let cell = vec3i(floor(q));
+    let seed = frame.generator.w;
+    let h = cave_hash3(cell, seed ^ 0xc4ee5e00u);
+    if (cave_unit(h) > bitcast<f32>(frame.generator.z)) { return false; }
+    let r = cave_rand3(cell, seed ^ 0xc4ee5e01u);
+    let hole_radius = 0.22 + 0.22 * r.x;
+    let span = 1.0 - 2.0 * hole_radius;
+    let rotated = (h << 13u) | (h >> 19u);
+    let centre = vec3f(cell) + vec3f(hole_radius) + vec3f(r.y, r.z, cave_unit(rotated)) * span;
+    return dot(q - centre, q - centre) < hole_radius * hole_radius;
+}
+
 fn procedural_material(p: vec3f) -> u32 {
     let d = p - frame.world.xyz;
     let r = length(d);
     if (r > frame.terrain.y) { return 0u; }
+    if (procedural_surface_cave(d) || procedural_core_cave(d)) { return 0u; }
     if (r < frame.terrain.x) { return u32(frame.terrain.w); }
     return select(0u, u32(frame.terrain.w), r < surface_height(d));
 }
@@ -1141,7 +1218,9 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                 if (radius < frame.terrain.x) { above = -1.0; }
                 else if (radius <= frame.terrain.y) { above = radius - surface_height(centre); }
                 var m = 0u;
-                if (above < 0.0) { m = select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x); }
+                if (above < 0.0 && !procedural_surface_cave(centre) && !procedural_core_cave(centre)) {
+                    m = select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x);
+                }
                 if (!stops(m, skip_hidden)) { seeking_air = false; }
                 else if (!seeking_air) {
                     hit.hit = true; hit.t = t; hit.mat = m; hit.cell = cmin + vec3i(size >> 1u);
@@ -1178,8 +1257,11 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
                     var above = radius - frame.terrain.y;
                     if (radius < frame.terrain.x) { above = -1.0; }
                     else if (radius <= frame.terrain.y) { above = radius - surface_height(centre); }
-                    if (above < 0.0) { m = select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x); }
-                    else {
+                    if (above < 0.0) {
+                        if (!procedural_surface_cave(centre) && !procedural_core_cave(centre)) {
+                            m = select(u32(frame.terrain.w), surface_top_material(centre), radius >= frame.terrain.x);
+                        }
+                    } else {
                         let free = above / frame.helmet.w - max_cell_radius - 0.87 * f32(size);
                         if (free > f32(size)) {
                             seeking_air = false;
