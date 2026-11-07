@@ -285,6 +285,8 @@ pub struct PreviewBox {
     pub warning: bool,
     /// Shape of the building represented by the ghost.
     pub kind: PreviewKind,
+    /// Half extents of one placement's collider, voxels; every placement of a row has the same.
+    pub part_half_extents: Vec3,
     /// Placement centres in the ghost's local frame, with each half-height in w.
     pub parts: [[f32; 4]; 64],
 }
@@ -360,6 +362,8 @@ struct FrameUniforms {
     preview_x: [f32; 4],
     preview_y: [f32; 4],
     preview_z: [f32; 4],
+    /// Half extents of one placement's collider in the ghost's frame, voxels.
+    preview_part: [f32; 4],
     preview_parts: [[f32; 4]; 64],
     /// Near plane (voxels), internal/output resolution x and y, shadow mode (-1 off, 0 hard).
     params: [f32; 4],
@@ -3170,6 +3174,7 @@ impl VoxelRenderer {
             preview_x: preview_axes[0],
             preview_y: preview_axes[1],
             preview_z: preview_axes[2],
+            preview_part: scene.preview.map_or([0.0; 4], |b| b.part_half_extents.extend(0.0).to_array()),
             preview_parts: scene.preview.map_or([[0.0; 4]; 64], |b| b.parts),
             params: [
                 NEAR,

@@ -25,6 +25,7 @@ struct Frame {
     preview_x: vec4f,      // unit box axis xyz, half extent w (voxels)
     preview_y: vec4f,
     preview_z: vec4f,
+    preview_part: vec4f,   // xyz = half extents of one placement's collider (voxels)
     preview_parts: array<vec4f, 64>,
     params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow mode (-1 off, 0 hard)
     lod_distances: vec4f, // x G-buffer GI, y exact voxels, z complete RT candidates, w shadow reach (world voxels)
