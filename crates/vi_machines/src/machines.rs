@@ -49,6 +49,12 @@ fn platform_leg_offset_m(edge_m: f32) -> f32 {
     (edge_m - PLATFORM_GRID_M) * 0.5
 }
 
+fn platform_leg_origins(length_m: f32) -> [Vec3; 4] {
+    let corner = platform_leg_offset_m(platform_edge_m(length_m));
+    [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)]
+        .map(|(x, z)| Vec3::new(x * corner, 0.0, z * corner))
+}
+
 /// Footprint edge of a foundation whose `Placement::length_m` is `length_m`, metres.
 pub fn platform_edge_m(length_m: f32) -> f32 {
     if length_m < 1.0 {
@@ -236,6 +242,8 @@ pub enum SiteModelPose {
 pub struct MachineModelPlacement {
     pub placement: Placement,
     pub drill: Option<DrillModelPose>,
+    /// Local origins in metres and the saved reach of each foundation leg.
+    pub platform_legs: Option<[(Vec3, f32); 4]>,
     pub site: Option<SiteModelPose>,
 }
 
@@ -1060,6 +1068,13 @@ impl MachineSystem {
                 }),
                 _ => None,
             },
+            platform_legs: match &m.state {
+                State::Platform { supports } if !m.fixed => {
+                    let origins = platform_leg_origins(m.placement.length_m);
+                    Some(std::array::from_fn(|i| (origins[i], supports[i])))
+                }
+                _ => None,
+            },
             site: match &m.state {
                 State::Rocket(rocket) => Some(SiteModelPose::Rocket { altitude_m: rocket.altitude_at(self.tick, alpha) }),
                 State::Platform { .. } if m.fixed => Some(SiteModelPose::Pad),
@@ -1346,10 +1361,9 @@ impl MachineSystem {
     /// Find solid natural rock or a lower foundation beneath each corner.
     fn platform_supports(&self, world: &World, p: &Placement) -> Result<[f32; 4], PlaceError> {
         let x = Xform::new(p, self.rates.voxel_m);
-        let corner = platform_leg_offset_m(platform_edge_m(p.length_m));
         let mut lengths = [0.0; 4];
-        for (i, (sx, sz)) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].into_iter().enumerate() {
-            let origin = x.to_world(Vec3::new(sx * corner, 0.0, sz * corner));
+        for (i, foot) in platform_leg_origins(p.length_m).into_iter().enumerate() {
+            let origin = x.to_world(foot);
             let hit = vi_world::raycast_where(world, origin, -(p.rotation * Vec3::Y), f32::MAX,
                 |cell, material| self.supports_leg(world, p, cell, material))
                 .ok_or(PlaceError::NoFoundation)?;
@@ -1358,7 +1372,7 @@ impl MachineSystem {
             // the first contact across its entire voxel footprint, keeping rock intact and
             // leaving the remaining post fully owned if the rock is later excavated.
             let half = PLATFORM_POST_M * 0.5;
-            let (cx, cz) = (sx * corner, sz * corner);
+            let (cx, cz) = (foot.x, foot.z);
             let slices = (depth / 2.0).ceil().max(1.0) as usize;
             let voxel_projection = (p.rotation * Vec3::Y).abs().element_sum() * self.rates.voxel_m * 0.5;
             let mut contact = depth;
@@ -1399,12 +1413,10 @@ impl MachineSystem {
     /// tilted posts to avoid rasterizing a large mostly-empty axis-aligned box.
     fn add_platform_supports(&self, world: &World, p: &Placement, lengths: [f32; 4], layout: &mut Layout) {
         let x = Xform::new(p, self.rates.voxel_m);
-        let corner = platform_leg_offset_m(platform_edge_m(p.length_m));
         let half = PLATFORM_POST_M * 0.5;
         let mut cells: HashSet<IVec3> = layout.hull.iter().copied().collect();
-        for (i, (sx, sz)) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].into_iter().enumerate() {
-            let depth = lengths[i];
-            let (cx, cz) = (sx * corner, sz * corner);
+        for (foot, depth) in platform_leg_origins(p.length_m).into_iter().zip(lengths) {
+            let (cx, cz) = (foot.x, foot.z);
             let sleeve_half = PLATFORM_SLEEVE_M * 0.5;
             // The hydraulic sleeve stays visible even when the deck touches the ground.
             let sleeve = depth.min(PLATFORM_SLEEVE_LEN_M).max(0.12);
@@ -2109,25 +2121,25 @@ impl MachineSystem {
         self.visuals_impl(alpha, false)
     }
 
-    /// Box visuals when ground-drill bodies are supplied by polygon models.
-    pub fn visuals_with_drill_models(&self, alpha: f32) -> Vec<Visual> {
+    /// Box visuals for the scene that also draws imported models.
+    pub fn visuals_with_models(&self, alpha: f32) -> Vec<Visual> {
         self.visuals_impl(alpha, true)
     }
 
-    fn visuals_impl(&self, alpha: f32, drill_models: bool) -> Vec<Visual> {
+    fn visuals_impl(&self, alpha: f32, imported_models: bool) -> Vec<Visual> {
         let mut out: Vec<Visual> = Vec::new();
         let h = BLOCK_M * 0.5;
         for m in &self.machines {
             // The launch pad's deck is a polygon model; its foundation only gives it a hull.
             let modelled_pad = m.fixed && m.placement.kind == MachineKind::Platform;
-            if !modelled_pad && (!drill_models || !matches!(m.placement.kind, MachineKind::Drill | MachineKind::Compressor)) {
+            if !modelled_pad && (!imported_models || !matches!(m.placement.kind, MachineKind::Drill | MachineKind::Compressor | MachineKind::Platform)) {
                 out.extend(m.visuals.iter().copied());
             }
             let x = Xform::new(&m.placement, self.rates.voxel_m);
             let plain = |min: Vec3, max: Vec3, material: MaterialId| Visual { obb: x.obb(min, max), material, block: 0.0 };
             match (&m.state, m.function.as_ref()) {
 
-                (State::Drill { front, lift, clock, turning, .. }, Function::Drill { .. }) if *front > 0 && !(drill_models && m.placement.kind == MachineKind::Drill && !m.legacy_drill) => {
+                (State::Drill { front, lift, clock, turning, .. }, Function::Drill { .. }) if *front > 0 && !(imported_models && m.placement.kind == MachineKind::Drill && !m.legacy_drill) => {
                     let v = self.rates.voxel_m;
                     let bottom = -(*front as f32) * v;
                     // Casing drawn as an open truss so the auger shows; the wall itself is the

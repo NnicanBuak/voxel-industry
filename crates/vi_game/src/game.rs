@@ -296,7 +296,7 @@ mod input_tests {
         assert!(models.iter().all(|model| model.looping && model.animation.is_some()));
         let expected_scale = vi_machines::DRILL_MODEL_SCALE * vi_core::units::VOXELS_PER_METRE;
         assert!(models.iter().all(|model| (model.transform.x_axis.truncate().length() - expected_scale).abs() < 1e-4));
-        assert!(game.machines.visuals_with_drill_models(0.0).is_empty());
+        assert!(game.machines.visuals_with_models(0.0).is_empty());
     }
 
     #[test]
@@ -306,7 +306,7 @@ mod input_tests {
         let placement = vi_machines::Placement::new(vi_machines::MachineKind::Compressor, game.world.center(), glam::Quat::IDENTITY);
         game.machines.place(&mut game.world, placement).unwrap();
         assert!(game.machines.visuals(0.0).is_empty(), "compressor has procedural visuals");
-        assert!(game.machines.visuals_with_drill_models(0.0).is_empty());
+        assert!(game.machines.visuals_with_models(0.0).is_empty());
         assert_eq!(game.object_instances().len(), before, "compressor adds an object box");
         assert_eq!(game.authored_model_instances().len(), 1, "compressor GLB is missing");
         let inside = (placement.origin + Vec3::Y * vi_core::units::VOXELS_PER_METRE).floor().as_ivec3();
@@ -1524,7 +1524,7 @@ impl Game {
         if let Some(scene) = &self.cataclysm { return scene.sand_instances(); }
         let mut objects: Vec<ObjectInstance> = self
             .machines
-            .visuals_with_drill_models(self.tick_alpha())
+            .visuals_with_models(self.tick_alpha())
             .into_iter()
             .map(|v| ObjectInstance {
                 center: v.obb.center.to_array(),

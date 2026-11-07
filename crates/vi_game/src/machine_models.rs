@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use glam::{Mat4, Vec3};
-use vi_machines::{MachineKind, MachineModelPlacement, Placement, SiteModelPose, BLOCK_M, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M};
+use vi_machines::{platform_edge_m, MachineKind, MachineModelPlacement, Placement, SiteModelPose, BLOCK_M, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M, PLATFORM_HEIGHT_M};
 use vi_render::{ModelAsset, ModelInstance};
 
 include!(concat!(env!("OUT_DIR"), "/impostor_registry.rs"));
@@ -16,6 +16,11 @@ const DRILL: &[u8] = include_bytes!("../../../assets/models/drill.glb");
 const COMPRESSOR: &[u8] = include_bytes!("../../../assets/models/compressor.glb");
 const ROCKET: &[u8] = include_bytes!("../../../assets/models/rocket.glb");
 const LAUNCH_PAD: &[u8] = include_bytes!("../../../assets/models/launch_pad.glb");
+const PLATFORM: &[u8] = include_bytes!("../../../assets/models/platform.glb");
+// Dimensions of Platform_5x5 and its assembled support, in source metres.
+const DECK_WIDTH_M: f32 = 5.0;
+const DECK_THICKNESS_M: f32 = 0.25;
+const PISTON_LENGTH_M: f32 = 3.0;
 
 struct ModelPart {
     asset: Arc<ModelAsset>,
@@ -44,6 +49,10 @@ impl ModelPart {
     }
 
     fn instance(&self, placement: Placement, scale: f32, offset_m: Vec3, time: f32) -> ModelInstance {
+        self.instance_scaled(placement, Vec3::splat(scale), offset_m, time)
+    }
+
+    fn instance_scaled(&self, placement: Placement, scale: Vec3, offset_m: Vec3, time: f32) -> ModelInstance {
         let voxels_per_metre = vi_core::units::VOXELS_PER_METRE;
         use std::hash::{Hash,Hasher};
         let mut key=std::collections::hash_map::DefaultHasher::new();
@@ -53,7 +62,7 @@ impl ModelPart {
         ModelInstance {
             asset: self.asset.clone(),
             transform: Mat4::from_scale_rotation_translation(
-                Vec3::splat(scale * voxels_per_metre),
+                scale * voxels_per_metre,
                 placement.rotation,
                 placement.origin + placement.rotation * offset_m * voxels_per_metre,
             ),
@@ -79,6 +88,8 @@ pub struct MachineModels {
     /// The launch site: the rocket standing on the pad's circle, and the pad's deck.
     rocket: ModelPart,
     launch_pad: ModelPart,
+    platform_deck: ModelPart,
+    platform_piston: ModelPart,
 }
 
 impl MachineModels {
@@ -101,6 +112,8 @@ impl MachineModels {
             models: HashMap::from([(MachineKind::Drill, drill), (MachineKind::Compressor, compressor)]),
             rocket: ModelPart::load_baked(ROCKET, "rocket")?,
             launch_pad: ModelPart::load_baked(LAUNCH_PAD, "launch_pad")?,
+            platform_deck: ModelPart::load(PLATFORM, "platform", &["Platform_5x5"], None)?,
+            platform_piston: ModelPart::load(PLATFORM, "platform", &["Opora_Top", "Opora_Middle", "Opora_Down"], None)?,
         })
     }
 
@@ -120,6 +133,24 @@ impl MachineModels {
                     continue;
                 }
                 None => {}
+            }
+            if let Some(legs) = pose.platform_legs {
+                let placement = pose.placement;
+                let width = platform_edge_m(placement.length_m) / DECK_WIDTH_M;
+                out.push(self.platform_deck.instance_scaled(
+                    placement, Vec3::new(width, PLATFORM_HEIGHT_M / DECK_THICKNESS_M, width),
+                    Vec3::Y * PLATFORM_HEIGHT_M, time,
+                ));
+                for (origin, depth) in legs {
+                    if depth <= 0.0 { continue; }
+                    let reach = depth / PISTON_LENGTH_M;
+                    // In the source, the support starts at the underside of the 0.25 m deck.
+                    out.push(self.platform_piston.instance_scaled(
+                        placement, Vec3::new(1.0, reach, 1.0),
+                        origin + Vec3::Y * (DECK_THICKNESS_M * reach), time,
+                    ));
+                }
+                continue;
             }
             let Some(model) = self.models.get(&pose.placement.kind) else { continue };
             let scale = pose.drill.map_or(1.0, |rig| if rig.legacy { BLOCK_M / 5.014_142 } else { rig.scale });
@@ -150,9 +181,9 @@ mod tests {
         let compressor = Placement::new(MachineKind::Compressor, Vec3::new(20.0, 30.0, 40.0), glam::Quat::from_rotation_y(0.5));
         let drill = Placement::new(MachineKind::Drill, Vec3::new(80.0, 90.0, 100.0), glam::Quat::IDENTITY);
         let poses = [
-            MachineModelPlacement { placement: compressor, drill: None, site: None },
-            MachineModelPlacement { placement: compressor, drill: None, site: None },
-            MachineModelPlacement { placement: drill, drill: Some(DrillModelPose { legacy: false, depth_m: 0.0, scale: 0.5 }), site: None },
+            MachineModelPlacement { placement: compressor, drill: None, platform_legs: None, site: None },
+            MachineModelPlacement { placement: compressor, drill: None, platform_legs: None, site: None },
+            MachineModelPlacement { placement: drill, drill: Some(DrillModelPose { legacy: false, depth_m: 0.0, scale: 0.5 }), platform_legs: None, site: None },
         ];
         let instances = registry.instances(poses.into_iter(), 1.25);
         assert_eq!(instances.len(), 5);
@@ -165,11 +196,38 @@ mod tests {
     }
 
     #[test]
+    fn platform_deck_matches_its_bounds_and_all_pistons_share_one_asset() {
+        let registry = MachineModels::new().unwrap();
+        let mut platform = Placement::new(MachineKind::Platform, Vec3::new(20.0, 30.0, 40.0), glam::Quat::from_rotation_z(0.3));
+        platform.length_m = 10.0;
+        let legs = [
+            (Vec3::new(-4.5, 0.0, -4.5), 1.0),
+            (Vec3::new(-4.5, 0.0, 4.5), 2.0),
+            (Vec3::new(4.5, 0.0, -4.5), 3.0),
+            (Vec3::new(4.5, 0.0, 4.5), 12.0),
+        ];
+        let pose = MachineModelPlacement { placement: platform, drill: None, platform_legs: Some(legs), site: None };
+        let models = registry.instances(std::iter::once(pose), 0.0);
+        let vpm = vi_core::units::VOXELS_PER_METRE;
+        let world = |local| platform.origin + platform.rotation * local * vpm;
+        assert_eq!(models.len(), 5);
+        let (min, max) = models[0].asset.bounds().unwrap();
+        assert!(models[0].transform.transform_point3(min).abs_diff_eq(world(Vec3::new(-5.0, 0.0, -5.0)), 1e-3));
+        assert!(models[0].transform.transform_point3(max).abs_diff_eq(world(Vec3::new(5.0, PLATFORM_HEIGHT_M, 5.0)), 1e-3));
+        let (min, max) = models[1].asset.bounds().unwrap();
+        for (piston, (origin, depth)) in models[1..].iter().zip(legs) {
+            assert!(Arc::ptr_eq(&piston.asset, &models[1].asset));
+            assert!(piston.transform.transform_point3(Vec3::Y * max.y).abs_diff_eq(world(origin), 1e-3));
+            assert!(piston.transform.transform_point3(Vec3::Y * min.y).abs_diff_eq(world(origin - Vec3::Y * depth), 1e-3));
+        }
+    }
+
+    #[test]
     fn launch_site_models_follow_the_pad_and_the_rocket_and_hide_in_flight() {
         let registry = MachineModels::new().unwrap();
         let pad = Placement::new(MachineKind::Platform, Vec3::new(50.0, 60.0, 70.0), glam::Quat::from_rotation_y(0.3));
         let rocket = Placement::new(MachineKind::Rocket, Vec3::new(50.0, 70.0, 70.0), glam::Quat::from_rotation_y(0.3));
-        let pose = |placement, site| MachineModelPlacement { placement, drill: None, site: Some(site) };
+        let pose = |placement, site| MachineModelPlacement { placement, drill: None, platform_legs: None, site: Some(site) };
         let vpm = vi_core::units::VOXELS_PER_METRE;
 
         let instances = registry.instances([
