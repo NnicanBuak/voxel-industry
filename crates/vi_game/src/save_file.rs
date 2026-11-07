@@ -83,7 +83,11 @@ impl SaveHeader {
     }
     fn validate(&self) -> Result<()> {
         if self.version != FORMAT_VERSION
-            || ![vi_world::generator::LEGACY_GENERATOR_VERSION, vi_world::generator::GENERATOR_VERSION]
+            || ![
+                vi_world::generator::LEGACY_GENERATOR_VERSION,
+                vi_world::generator::PREVIOUS_GENERATOR_VERSION,
+                vi_world::generator::GENERATOR_VERSION,
+            ]
                 .contains(&self.generator_version)
         {
             return Err(crate::save_container::Incompatible(format!(

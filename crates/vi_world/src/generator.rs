@@ -9,11 +9,74 @@ use crate::cubemap::CubeMap;
 
 /// Increment whenever WorldConfig/position produce different terrain materials.
 pub const LEGACY_GENERATOR_VERSION: u32 = 1;
-pub const GENERATOR_VERSION: u32 = 2;
+pub const PREVIOUS_GENERATOR_VERSION: u32 = 2;
+pub const GENERATOR_VERSION: u32 = 3;
+pub const SURFACE_CAVE_MAP_MIP: u32 = 2;
+
+const SURFACE_CAVE_LATTICE_RADIUS: i32 = 16;
+const SURFACE_CAVE_CHANCE: f32 = 0.006;
+const SURFACE_CAVE_MIN_RADIUS: f32 = 0.055;
+const SURFACE_CAVE_RADIUS_RANGE: f32 = 0.035;
+const SURFACE_CAVE_EXPANSION: f32 = 0.035;
+const SURFACE_CAVE_WIDEN_DEPTH: f32 = 0.04;
+const SURFACE_CAVE_CLOSE_START: f32 = 0.18;
+const SURFACE_CAVE_CLOSE_END: f32 = 0.32;
+const SURFACE_CAVE_CLOSE_AMOUNT: f32 = 0.125;
+const SURFACE_CAVE_MAX_DEPTH_VOXELS: f32 = 512.0;
+const SURFACE_CAVE_DISTANCE_EMPTY: f32 = 1.0e6;
 
 /// Safety margin for height-range estimates from sparse samples, voxels.
 const CHUNK_HEIGHT_PAD: f32 = 12.0;
 const BRICK_HEIGHT_PAD: f32 = 6.0;
+
+fn surface_cave_max_depth(radius: f32) -> f32 {
+    (radius * SURFACE_CAVE_CLOSE_END).min(SURFACE_CAVE_MAX_DEPTH_VOXELS)
+}
+
+fn surface_cave_expansion(radius: f32, depth: f32) -> f32 {
+    let max_depth = surface_cave_max_depth(radius);
+    let widen_depth = max_depth * (SURFACE_CAVE_WIDEN_DEPTH / SURFACE_CAVE_CLOSE_END);
+    let close_start = max_depth * (SURFACE_CAVE_CLOSE_START / SURFACE_CAVE_CLOSE_END);
+    let widening = radius * SURFACE_CAVE_EXPANSION * smoothstep(0.0, widen_depth, depth);
+    let closing = radius * SURFACE_CAVE_CLOSE_AMOUNT * smoothstep(close_start, max_depth, depth);
+    widening - closing
+}
+
+fn build_surface_caves(res: u32, radius: f32, seed: u32, height: &CubeMap) -> CubeMap {
+    let lattice_radius = SURFACE_CAVE_LATTICE_RADIUS;
+    let extent = lattice_radius + 1;
+    let mut mouths = Vec::new();
+    for z in -extent..=extent {
+        for y in -extent..=extent {
+            for x in -extent..=extent {
+                let cell = IVec3::new(x, y, z);
+                let length = cell.as_vec3().length();
+                if (length - lattice_radius as f32).abs() > 0.9 {
+                    continue;
+                }
+                let hash = hash3(cell, seed ^ 0x5ca7_cafe);
+                if unit_f32(hash) > SURFACE_CAVE_CHANCE {
+                    continue;
+                }
+                let random = rand3(cell, seed ^ 0x5ca7_10c1);
+                let jitter = (random - Vec3::splat(0.5)) * 0.4;
+                let direction = (cell.as_vec3() + jitter).normalize();
+                let centre = direction * height.sample(direction);
+                let mouth_radius = radius * (SURFACE_CAVE_MIN_RADIUS + SURFACE_CAVE_RADIUS_RANGE * random.x);
+                mouths.push((centre, mouth_radius));
+            }
+        }
+    }
+    CubeMap::build(res, |direction| {
+        if mouths.is_empty() {
+            return SURFACE_CAVE_DISTANCE_EMPTY;
+        }
+        let surface_point = direction * height.sample(direction);
+        mouths.iter().fold(SURFACE_CAVE_DISTANCE_EMPTY, |best, (centre, mouth_radius)| {
+            best.min((surface_point - *centre).length() - mouth_radius)
+        })
+    })
+}
 
 /// How a chunk should be created at world generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +101,8 @@ pub struct Generator {
     center: Vec3,
     dims_chunks: u32,
     height: CubeMap,
+    /// Signed distance to the nearest generated surface-cave mouth, in world voxels.
+    surface_caves: CubeMap,
     /// Mountain relief that pushes the rock layers up beneath it, voxels.
     mountain: CubeMap,
     /// Fraction of the mountain height by which the rock layers rise under it.
@@ -73,7 +138,7 @@ impl Generator {
     }
 
     pub(crate) fn with_version(cfg: &WorldConfig, materials: &MaterialRegistry, version: u32) -> Result<Self> {
-        ensure!([LEGACY_GENERATOR_VERSION, GENERATOR_VERSION].contains(&version), "unknown generator version {version}");
+        ensure!((LEGACY_GENERATOR_VERSION..=GENERATOR_VERSION).contains(&version), "unknown generator version {version}");
         ensure!(cfg.radius_voxels >= 32, "radius_voxels must be at least 32");
         ensure!(!cfg.layers.is_empty(), "at least one rock layer is required");
 
@@ -106,6 +171,11 @@ impl Generator {
             height.limit_slope(radius, terrain.max_slope * PLAIN_SLOPE_SHARE);
         }
         height.add_with(|dir| mountain.sample(dir) + craters(dir));
+        let surface_caves = if version >= GENERATOR_VERSION {
+            build_surface_caves((res / 4).max(16), radius, seed, &height)
+        } else {
+            CubeMap::build((res / 4).max(16), |_| SURFACE_CAVE_DISTANCE_EMPTY)
+        };
         let crater_relief = CubeMap::build((res / 2).clamp(32, 768), |dir| {
             let relief = craters(dir);
             if legacy { relief.min(0.0) } else { relief }
@@ -142,6 +212,7 @@ impl Generator {
             crater_relief,
             consolidated_max,
             height,
+            surface_caves,
             warp,
             regolith_noise,
             height_min,
@@ -224,18 +295,54 @@ impl Generator {
         self.regolith
     }
 
+    /// Parameters for evaluating the deterministic core cavities in render-only terrain.
+    pub fn core_cave_parameters(&self) -> (f32, f32, f32, u32) {
+        (self.core_radius, self.hole_cell, self.hole_probability, self.seed)
+    }
+
     pub fn outer_bound(&self) -> f32 {
         self.height_max
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.height.heap_bytes() + self.warp.heap_bytes() + self.regolith_noise.heap_bytes()
+        self.height.heap_bytes()
+            + self.surface_caves.heap_bytes()
+            + self.warp.heap_bytes()
+            + self.regolith_noise.heap_bytes()
     }
 
     /// Surface radius along `dir` (any length), voxels.
     #[inline]
     pub fn surface_radius(&self, dir: Vec3) -> f32 {
         self.height.sample(dir)
+    }
+
+    /// Surface-cave distance field for upload to render-only LOD.
+    pub fn surface_cave_data(&self) -> (u32, &[f32]) {
+        self.surface_caves.data()
+    }
+
+    /// Whether a point relative to the moon centre lies inside a generated surface cavity.
+    pub fn surface_cave_air(&self, radial: Vec3) -> bool {
+        if self.version < GENERATOR_VERSION || radial.length_squared() < 1e-6 {
+            return false;
+        }
+        let radius = radial.length();
+        let surface = self.height.sample(radial);
+        self.surface_cave_air_at(radial, radius, surface)
+    }
+
+    #[inline]
+    fn surface_cave_air_at(&self, radial: Vec3, radius: f32, surface: f32) -> bool {
+        if self.version < GENERATOR_VERSION || radius < 1e-3 {
+            return false;
+        }
+        let depth = surface - radius;
+        if depth < 0.0 || depth > surface_cave_max_depth(self.radius) {
+            return false;
+        }
+        let distance = self.surface_caves.sample(radial) * (radius / surface);
+        distance < surface_cave_expansion(self.radius, depth)
     }
 
     /// Material of the voxel whose minimum corner is `p`.
@@ -250,6 +357,9 @@ impl Generator {
         let depth = surface - r;
 
         if depth < 0.0 {
+            return AIR;
+        }
+        if self.surface_cave_air_at(v, r, surface) {
             return AIR;
         }
 
@@ -392,7 +502,8 @@ impl Generator {
         if dmin > hmax + CHUNK_HEIGHT_PAD {
             return ChunkClass::Uniform(AIR);
         }
-        if dmax < hmin - CHUNK_HEIGHT_PAD - self.regolith_max() {
+        let cave_depth = if self.version >= GENERATOR_VERSION { surface_cave_max_depth(self.radius) } else { 0.0 };
+        if dmax < hmin - CHUNK_HEIGHT_PAD - self.regolith_max() - cave_depth {
             return match self.uniform_layer(dmin, dmax) {
                 Some(m) => ChunkClass::Uniform(m),
                 None => ChunkClass::Procedural,
@@ -412,7 +523,8 @@ impl Generator {
         if dmin > hmax + BRICK_HEIGHT_PAD {
             return Some(AIR);
         }
-        if dmax < hmin - BRICK_HEIGHT_PAD - self.regolith_max() {
+        let cave_depth = if self.version >= GENERATOR_VERSION { surface_cave_max_depth(self.radius) } else { 0.0 };
+        if dmax < hmin - BRICK_HEIGHT_PAD - self.regolith_max() - cave_depth {
             if let Some(m) = self.uniform_layer(dmin, dmax) {
                 return Some(m);
             }

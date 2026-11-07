@@ -367,6 +367,8 @@ struct FrameUniforms {
     lod_distances: [f32; 4],
     /// Minimum/maximum terrain height, height-map face resolution, surface material.
     terrain: [f32; 4],
+    /// Core radius, cavity cell size, cavity chance as float bits; generator seed.
+    generator: [u32; 4],
     dims: [u32; 4],
     /// x = tick alpha, y = progressive block edge (1 = off), z = block phase, w = view stamp.
     anim: [f32; 4],
@@ -1092,6 +1094,7 @@ pub struct VoxelRenderer {
     flag_words: Vec<u32>,
     height_view: wgpu::TextureView,
     terrain: [f32; 4],
+    generator: [u32; 4],
     /// Lipschitz constant of the height above the terrain field, for safe empty-space leaps.
     terrain_lipschitz: f32,
     feedback: wgpu::Buffer,
@@ -1589,6 +1592,8 @@ impl VoxelRenderer {
             gpu_world_started.elapsed().as_secs_f32()
         );
         let (height_view, terrain) = create_height_texture(device, queue, world);
+        let (core_radius, hole_cell, hole_probability, seed) = world.generator().core_cave_parameters();
+        let generator = [core_radius.to_bits(), hole_cell.to_bits(), hole_probability.to_bits(), seed];
         let slope = world.generator().terrain_slope_bound();
         let terrain_lipschitz = (1.0 + slope * slope).sqrt();
         log::info!("terrain slope bound {slope:.2}, height Lipschitz constant {terrain_lipschitz:.2}");
@@ -1769,6 +1774,7 @@ impl VoxelRenderer {
             flag_words,
             height_view,
             terrain,
+            generator,
             terrain_lipschitz,
             feedback,
             feedback_readback,
@@ -3180,6 +3186,7 @@ impl VoxelRenderer {
                 2.0 * self.radius,
             ],
             terrain: self.terrain,
+            generator: self.generator,
             dims: [
                 self.gpu_world.dims(),
                 debug_flags,
@@ -3951,12 +3958,12 @@ fn create_height_texture(
     let levels = max_mips(res, data);
     let materials = world.generator().surface_material_map();
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("procedural moon silhouette"),
-        // Layers 0..6: surface radius of the six cube faces. Layers 6..12: surface material ids.
+        label: Some("procedural moon terrain and cave field"),
+        // Layers 0..6: height; 6..12: surface material; 12..30: linear RGB; 30..36: cave distance.
         size: wgpu::Extent3d {
             width: res,
             height: res,
-            depth_or_array_layers: 30,
+            depth_or_array_layers: 36,
         },
         mip_level_count: levels.len() as u32 + 1,
         sample_count: 1,
@@ -3967,6 +3974,15 @@ fn create_height_texture(
     });
     write_height_level(queue, &texture, 0, 0, res, data);
     write_height_level(queue, &texture, 0, 6, res, materials.data().1);
+    let (cave_res, cave_data) = world.generator().surface_cave_data();
+    write_height_level(
+        queue,
+        &texture,
+        vi_world::generator::SURFACE_CAVE_MAP_MIP,
+        30,
+        cave_res,
+        cave_data,
+    );
     for (m, (size, level)) in levels.iter().enumerate() {
         write_height_level(queue, &texture, m as u32 + 1, 0, *size, level);
     }

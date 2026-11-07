@@ -81,14 +81,18 @@ impl<'a> SurfaceSampler<'a> {
             Chunk::Bricked(_) => self.world.chunk(index).get(local.x, local.y, local.z).unwrap(),
             Chunk::Coarse(data) => data[brick_index(local.x, local.y, local.z)],
             Chunk::Procedural => {
-                // Same height-map silhouette as the volume renderer; no invented air for
-                // missing neighbours. Exact boulders/layers arrive with resident regions.
+                // Preserve the height-map silhouette, but evaluate the generator inside the
+                // core so its deterministic cavities remain air in the eight-voxel proxy.
                 let q = p.div_euclid(IVec3::splat(PROXY_STEP)) * PROXY_STEP + IVec3::splat(PROXY_STEP / 2);
+                let generator = self.world.generator();
                 let delta = q.as_vec3() - self.world.center();
-                let r = delta.length();
-                if r > self.height_range.1 { AIR }
-                else if r < self.height_range.0 || r < self.world.generator().surface_radius(delta) {
-                    self.world.generator().surface_material()
+                let radius = delta.length();
+                let core_radius = generator.core_cave_parameters().0;
+                if generator.surface_cave_air(delta) { AIR }
+                else if radius / generator.radius() < core_radius { generator.voxel(q) }
+                else if radius > self.height_range.1 { AIR }
+                else if radius < self.height_range.0 || radius < generator.surface_radius(delta) {
+                    generator.surface_material()
                 } else { AIR }
             }
         };
