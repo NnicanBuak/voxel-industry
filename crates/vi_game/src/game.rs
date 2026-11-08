@@ -1247,7 +1247,7 @@ impl Game {
     pub fn toggle_carry(&mut self) -> bool {
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);
-        let can = self.tools.carried().is_some()
+        let can = self.tools.held_fragment().is_some()
             || vi_physics::fragments::raycast_fragments(&self.world, eye, look, crate::tools::carry_reach_voxels()).is_some();
         if can { self.carry_pending = true; }
         can

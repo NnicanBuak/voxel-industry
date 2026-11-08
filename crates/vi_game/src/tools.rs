@@ -347,7 +347,7 @@ pub struct Toolbelt {
     pickaxe_energy: f32,
     /// Rock fragment in hand; it stays in the world's list (so its mass and drawing carry on)
     /// but this belt sets its pose every tick.
-    carried: Option<u64>,
+    held_fragment: Option<u64>,
     /// Pickaxe blows struck so far; seeds the crack pattern of each blow.
     pub(crate) blows: u32,
     /// Ticks into the current pickaxe blow or shovelful; it runs to its end once started.
@@ -617,7 +617,7 @@ impl Toolbelt {
             last_build: Tool::Build(MachineKind::Platform),
             hand_drill: Miner::new(per_voxel(HAND_DRILL_POWER_M3), HAND_DRILL_MAX_HARDNESS),
             pickaxe_energy: 0.0,
-            carried: None,
+            held_fragment: None,
             blows: 0,
             swing: None,
             sizes: Sizes {
@@ -1218,23 +1218,23 @@ impl Toolbelt {
     }
 
     /// Fragment in hand, if any.
-    pub fn carried(&self) -> Option<u64> {
-        self.carried
+    pub fn held_fragment(&self) -> Option<u64> {
+        self.held_fragment
     }
 
     /// E: takes the aimed fragment or puts the carried one down; otherwise keeps the carried one
     /// in front of the eye. Runs before the tool so the hands are never empty-handed in mid-air.
     fn update_carry(&mut self, world: &mut World, eye: Vec3, look: Vec3, toggle: bool) {
         let look = look.normalize_or(Vec3::Z);
-        if let Some(id) = self.carried {
-            let Some(index) = world.fragment_index(id) else { self.carried = None; return };
+        if let Some(id) = self.held_fragment {
+            let Some(index) = world.fragment_index(id) else { self.held_fragment = None; return };
             let voxel_m = world.body().voxel_m();
             let f = &mut world.fragments_mut()[index];
             if toggle {
                 f.held = false;
                 f.wake();
                 f.velocity = look * (CARRY_THROW_M_S / voxel_m);
-                self.carried = None;
+                self.held_fragment = None;
             } else {
                 // The near edge stays a fixed gap from the eye, whatever the piece's size.
                 f.position = eye + look * (CARRY_GAP_M / voxel_m + f.shape.radius);
@@ -1254,7 +1254,7 @@ impl Toolbelt {
         }
         f.held = true;
         f.sleeping = false;
-        self.carried = Some(hit.id);
+        self.held_fragment = Some(hit.id);
         world.touch_fragments();
     }
 
@@ -2464,7 +2464,7 @@ mod tests {
         let eye = base.as_vec3() + Vec3::new(1.5, 1.5, -6.0);
         let take = ToolInput { carry: true, ..Default::default() };
         tools.apply(&mut world, &mut machines, None, eye, Vec3::Z, take, 1.0 / SIM_HZ);
-        assert_eq!(tools.carried(), Some(id));
+        assert_eq!(tools.held_fragment(), Some(id));
         assert!(world.fragments()[0].held && !world.fragments()[0].sleeping);
         // It follows the eye while carried.
         let moved = eye + Vec3::new(5.0, 0.0, 0.0);
@@ -2473,7 +2473,7 @@ mod tests {
         let carried_kg: f64 = world.debris_cargo().iter().map(|c| c.mass_kg).sum();
         assert!((carried_kg - mass).abs() < 1e-6 * mass, "a carried piece still counts as mass");
         tools.apply(&mut world, &mut machines, None, moved, Vec3::Z, take, 1.0 / SIM_HZ);
-        assert_eq!(tools.carried(), None);
+        assert_eq!(tools.held_fragment(), None);
         let f = &world.fragments()[0];
         assert!(!f.held && f.velocity.z > 0.0, "put down with a gentle push forwards");
     }
