@@ -466,11 +466,11 @@ impl Player {
 
         let jet = self.jetpack;
         let jump_requested = if jet.is_some() {
-            !self.jet_armed && new_flight_keys != 0
+            !self.jet_armed && new_flight_keys & FLIGHT_LIFT != 0
         } else {
             self.grounded && input.jump
         };
-        // A takeoff press of Ctrl is a jump. Otherwise crouching starts on the ground.
+        // Takeoff with a jetpack tries to stand up even if Ctrl is held.
         let crouch_held = input.crouch && !(jet.is_some() && jump_requested);
         if crouch_held && (self.grounded || self.crouching) {
             self.crouching = true;
@@ -1348,16 +1348,14 @@ mod tests {
     }
 
     #[test]
-    fn every_flight_key_jumps_before_it_can_thrust() {
+    fn only_space_jumps_and_all_flight_keys_need_a_jump_to_thrust() {
         let world = moon_world(640);
         let dt = 1.0 / 60.0;
-        let controls = [
-            PlayerInput { jump: true, ..Default::default() },
-            PlayerInput { sprint: true, ..Default::default() },
-            PlayerInput { crouch: true, ..Default::default() },
-        ];
+        let space = PlayerInput { jump: true, ..Default::default() };
+        let shift = PlayerInput { sprint: true, ..Default::default() };
+        let ctrl = PlayerInput { crouch: true, ..Default::default() };
         for airborne in [false, true] {
-            for input in controls {
+            for thrust in [space, shift, ctrl] {
                 let mut player = grounded_player(&world);
                 let up = player.up(&world);
                 player.jetpack = Some(Jetpack { fill_s: 3.5, lift_m_s2: 3.0, max_rise_m_s: 4.5 });
@@ -1365,13 +1363,19 @@ mod tests {
                     player.feet += up * 6.0;
                     player.apply_impulse_m_s(-up);
                 }
-                player.update(&world, &input, dt);
+                for modifier in [ctrl, shift] {
+                    player.update(&world, &modifier, dt);
+                    assert_eq!(player.jump_count, 0);
+                    assert_eq!(player.grounded, !airborne);
+                    assert!(!player.jetting() && player.jet_heat() == 0.0);
+                }
+                player.update(&world, &space, dt);
                 assert_eq!(player.jump_count, 1);
                 assert!(!player.grounded && player.velocity.dot(up) > 0.0);
-                player.update(&world, &input, dt);
+                player.update(&world, &space, dt);
                 assert!(!player.jetting() && player.jet_heat() == 0.0);
                 player.update(&world, &PlayerInput::default(), dt);
-                player.update(&world, &input, dt);
+                player.update(&world, &thrust, dt);
                 assert!(player.jetting() && player.jet_heat() > 0.0);
                 assert_eq!(player.jump_count, 1);
 
@@ -1380,7 +1384,10 @@ mod tests {
                     if player.grounded { break; }
                 }
                 assert!(player.grounded);
-                player.update(&world, &input, dt);
+                player.update(&world, &shift, dt);
+                assert_eq!(player.jump_count, 1);
+                assert!(!player.jetting());
+                player.update(&world, &space, dt);
                 assert_eq!(player.jump_count, 2);
                 assert!(!player.jetting());
             }
