@@ -116,7 +116,42 @@ pub struct Entrance {
     pub radius: f32,
     /// Wide opening in the ceiling of a hall rather than a narrow shaft.
     pub skylight: bool,
+    /// Sloped walk-in tunnel (version 5+) instead of a vertical shaft; `dir` is its mouth.
+    pub ramp: bool,
 }
+
+/// A walk-in ramp from the surface down to a chamber floor (version 5+).
+#[derive(Clone, Debug)]
+pub struct Ramp {
+    /// Axis polyline from the chamber end to the mouth, relative to the moon centre.
+    pub points: Vec<Vec3>,
+    /// Nominal tunnel radius, voxels.
+    pub radius: f32,
+    /// Distance from the axis down to the walkable floor, voxels.
+    pub axis_above_floor: f32,
+    /// Rise over run relative to the local horizontal.
+    pub slope: f32,
+}
+
+/// Body height of the player (`vi_physics::PlayerConfig::height`), metres.
+pub const PLAYER_HEIGHT_M: f32 = 2.0;
+/// Free height a cave must give, metres: the body plus a margin for head bob and jumping.
+const CLEAR_HEIGHT_M: f32 = 2.5;
+/// Smallest share of a chamber's floor columns with `CLEAR_HEIGHT_M` of free height.
+const CLEAR_SHARE: f32 = 0.6;
+/// Steepest walkable rise over run; the player climbs 0.55 m ledges and jumps 1.4 m.
+pub const MAX_RAMP_SLOPE: f32 = 0.40;
+/// Ramp slope range, rise over run on the sphere; margin below `MAX_RAMP_SLOPE` for curvature.
+const RAMP_SLOPE: (f32, f32) = (0.20, 0.30);
+/// Ramp cross-section: height over width and flat floor depth as a share of the height.
+const RAMP_SQUASH: f32 = 0.8;
+const RAMP_FLOOR: f32 = 0.85;
+/// Ramp half-width, metres.
+const RAMP_RADIUS_M: f32 = 3.2;
+/// Cave size multiplier of version 5 on top of the configured one.
+const SPACIOUS_SIZE: f32 = 1.5;
+/// Vertical growth tried until a chamber gives the player room.
+const HEIGHT_STEPS: [f32; 6] = [1.0, 1.15, 1.35, 1.6, 1.9, 2.3];
 
 /// Wall wobble amplitude as a share of the primitive's radius.
 const WOBBLE: f32 = 0.28;
@@ -143,6 +178,7 @@ pub struct CaveNetwork {
     entrances: Vec<Entrance>,
     grid: GridIndex,
     nodes: Vec<Node>,
+    ramps: Vec<Ramp>,
 }
 
 /// A chamber (or grotto nest) as a node of the tunnel graph.
@@ -156,6 +192,8 @@ struct Node {
     reach: f32,
     /// Smaller horizontal radius of the main chamber, voxels.
     narrow: f32,
+    /// Index of the main chamber primitive.
+    prim: usize,
 }
 
 /// Per-layer cave character, indexed by layer position (outermost first, clamped).
@@ -198,6 +236,12 @@ struct Builder<'a> {
     min_shaft: f32,
     headroom: f32,
     spawn_clear: f32,
+    /// Version 5: chambers and tunnels are sized for the player.
+    spacious: bool,
+    /// Free height wanted, voxels.
+    clear: f32,
+    /// Tunnels keep a constant width, so their floor stays on one plane (ramps).
+    steady: bool,
     prims: Vec<Prim>,
 }
 
@@ -250,6 +294,12 @@ impl Builder<'_> {
     /// Adds one deformed ellipsoid.
     #[allow(clippy::too_many_arguments)]
     fn chamber(&mut self, centre: Vec3, layer: usize, turn: f32, dims: (f32, f32, f32, f32), floor: f32, rough: (f32, f32), teeth: f32, pillars: usize, h: u32) {
+        let prim = self.chamber_prim(centre, layer, turn, dims, floor, rough, teeth, pillars, h);
+        self.prims.push(prim);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chamber_prim(&self, centre: Vec3, layer: usize, turn: f32, dims: (f32, f32, f32, f32), floor: f32, rough: (f32, f32), teeth: f32, pillars: usize, h: u32) -> Prim {
         let (a, b, up, down) = dims;
         let w = centre.normalize();
         let (u, v) = Self::frame(w, turn);
@@ -264,10 +314,11 @@ impl Builder<'_> {
         // The two wobble layers together reach 1.3 times the amplitude.
         let swell = 1.0 + rough.0 * 1.3;
         let extent = Vec3::splat((a.max(b) * swell).max(up.max(down) * swell) + 2.0);
-        self.prims.push(Prim {
+        Prim {
             shape: Shape::Chamber(ChamberShape {
                 centre, u, v, w, a, b, up, down, floor,
-                terrace: if floor < 0.8 { 0.3 } else { 0.0 },
+                // Walkable floors: version 5 keeps the ledges within a few voxels.
+                terrace: if floor < 0.8 { if self.spacious { 0.08 } else { 0.3 } } else { 0.0 },
                 rough: rough.0,
                 grain: rough.1,
                 pillars: columns,
@@ -281,7 +332,36 @@ impl Builder<'_> {
             lava: false,
             min: centre - extent,
             max: centre + extent,
-        });
+        }
+    }
+
+    /// Fits and adds one chamber. From version 5 the room grows taller until at least
+    /// `CLEAR_SHARE` of its floor has the player's headroom; a room that cannot (or does not fit
+    /// its layer) is rejected. Returns the centre and the index of the added primitive.
+    #[allow(clippy::too_many_arguments)]
+    fn place(&mut self, dir: Vec3, layer: usize, turn: f32, dims: (f32, f32, f32, f32), t: f32, floor: f32, rough: (f32, f32), teeth: f32, pillars: usize, h: u32) -> Option<(Vec3, usize)> {
+        let (a, b, up, down) = dims;
+        if !self.spacious {
+            let centre = self.fit(dir, layer, up, down, t)?;
+            self.chamber(centre, layer, turn, dims, floor, rough, teeth, pillars, h);
+            return Some((centre, self.prims.len() - 1));
+        }
+        for grow in HEIGHT_STEPS {
+            let (up, down) = (up * grow, down * grow);
+            let centre = self.fit(dir, layer, up, down, t)?;
+            let prim = self.chamber_prim(centre, layer, turn, (a, b, up, down), floor, rough, teeth, pillars, h);
+            if self.roomy(&prim) {
+                self.prims.push(prim);
+                return Some((centre, self.prims.len() - 1));
+            }
+        }
+        None
+    }
+
+    /// Whether the chamber primitive gives the player room over `CLEAR_SHARE` of its floor.
+    fn roomy(&self, prim: &Prim) -> bool {
+        let Shape::Chamber(c) = &prim.shape else { return true };
+        clear_share(c, self.clear) >= CLEAR_SHARE
     }
 
     /// Places the chamber (or grotto nest) of one lattice site.
@@ -315,37 +395,33 @@ impl Builder<'_> {
                 let b = a * (0.55 + 0.45 * rolls.z);
                 let up = height(Self::pick((0.11, 0.20), rolls.x));
                 let down = up * 0.7;
-                let centre = self.fit(dir, layer, up, down, t)?;
                 let floor = 0.45 + 0.3 * more.z;
                 // Columns only where the hall is wide enough to walk around them.
                 let pillars = if b > 6.0 * self.min_tunnel { 1 + (h % 6) as usize } else { 0 };
-                self.chamber(centre, layer, turn, (a, b, up, down), floor, (WOBBLE, 1.0), teeth, pillars, h);
-                Some(Node { centre, layer, cell, kind: chosen, reach: a, narrow: b })
+                let (centre, prim) = self.place(dir, layer, turn, (a, b, up, down), t, floor, (WOBBLE, 1.0), teeth, pillars, h)?;
+                Some(Node { centre, layer, cell, kind: chosen, reach: a, narrow: b, prim })
             }
             ChamberKind::Dome => {
                 let a = (Self::pick((0.022, 0.045), rolls.y) * r).max(wide_min);
                 let b = a * (0.8 + 0.2 * rolls.z);
                 let up = height(Self::pick((0.24, 0.36), rolls.x));
                 let down = up * 0.3;
-                let centre = self.fit(dir, layer, up, down, t)?;
                 let teeth = if teeth > 0.0 { teeth } else { 0.5 * more.y };
-                self.chamber(centre, layer, turn, (a, b, up, down), 0.75, (WOBBLE, 1.3), teeth, 0, h);
-                Some(Node { centre, layer, cell, kind: chosen, reach: a, narrow: b })
+                let (centre, prim) = self.place(dir, layer, turn, (a, b, up, down), t, 0.75, (WOBBLE, 1.3), teeth, 0, h)?;
+                Some(Node { centre, layer, cell, kind: chosen, reach: a, narrow: b, prim })
             }
             ChamberKind::Rift => {
                 let a = (Self::pick((0.05, 0.09), rolls.y) * r).max(wide_min * 2.0);
                 let b = (Self::pick((0.005, 0.009), rolls.z) * r).max(self.min_tunnel * 1.4);
                 let up = height(Self::pick((0.22, 0.34), rolls.x));
                 let down = up * 0.9;
-                let centre = self.fit(dir, layer, up, down, t)?;
-                self.chamber(centre, layer, turn, (a, b, up, down), 0.92, (0.38, 2.4), 0.0, 0, h);
-                Some(Node { centre, layer, cell, kind: chosen, reach: a, narrow: b })
+                let (centre, prim) = self.place(dir, layer, turn, (a, b, up, down), t, 0.92, (0.38, 2.4), 0.0, 0, h)?;
+                Some(Node { centre, layer, cell, kind: chosen, reach: a, narrow: b, prim })
             }
             ChamberKind::Grotto => {
                 let a0 = (Self::pick((0.016, 0.028), rolls.y) * r).max(wide_min);
                 let up0 = height(Self::pick((0.07, 0.12), rolls.x));
-                let first = self.fit(dir, layer, up0, up0 * 0.8, t)?;
-                self.chamber(first, layer, turn, (a0, a0 * 0.85, up0, up0 * 0.8), 0.8, (WOBBLE, 1.5), 0.0, 0, h);
+                let (first, first_prim) = self.place(dir, layer, turn, (a0, a0 * 0.85, up0, up0 * 0.8), t, 0.8, (WOBBLE, 1.5), 0.0, 0, h)?;
                 let mut reach = a0;
                 // Each bubble overlaps the previous one, so the nest is always connected.
                 let (mut prev, mut prev_a) = (first, a0);
@@ -360,19 +436,113 @@ impl Builder<'_> {
                     let Some(next_dir) = (prev + u * step).try_normalize() else { break };
                     let lift = (prev.length() / self.radius - (self.terrain.offset)(w) - self.layers[layer].bottom)
                         / (self.layers[layer].top - self.layers[layer].bottom).max(1e-6);
-                    let Some(centre) = self.fit(next_dir, layer, up, up * 0.8, (lift + (rb.y - 0.5) * 0.15).clamp(0.0, 1.0)) else { break };
                     if self.from_spawn(next_dir) < self.spawn_clear + a {
                         break;
                     }
                     let hb = hash3(IVec3::new(n as i32, 0x6e, 0x58), h);
-                    self.chamber(centre, layer, rb.z * TAU, (a, a * (0.7 + 0.3 * rb.x), up, up * 0.8), 0.8, (WOBBLE, 1.5), 0.0, 0, hb);
+                    let t = (lift + (rb.y - 0.5) * 0.15).clamp(0.0, 1.0);
+                    let Some((centre, _)) = self.place(next_dir, layer, rb.z * TAU, (a, a * (0.7 + 0.3 * rb.x), up, up * 0.8), t, 0.8, (WOBBLE, 1.5), 0.0, 0, hb) else { break };
                     reach = reach.max((centre - first).length() + a);
                     prev = centre;
                     prev_a = a;
                 }
-                Some(Node { centre: first, layer, cell, kind: chosen, reach, narrow: a0 * 0.85 })
+                Some(Node { centre: first, layer, cell, kind: chosen, reach, narrow: a0 * 0.85, prim: first_prim })
             }
         }
+    }
+
+    /// Walk-in ramp from the surface down to the floor at the wall of the node's chamber, along
+    /// `turn` (radians in the chamber's floor plane). The axis rises at a constant slope on the
+    /// sphere until its floor clears the ground on gentle terrain; `None` when it cannot.
+    fn ramp(&mut self, node: &Node, turn: f32, h: u32, entrance_clear: f32) -> Option<Ramp> {
+        const MAX_STEPS: usize = 24;
+        let Shape::Chamber(c) = self.prims[node.prim].shape else { return None };
+        let vpm = self.clear / CLEAR_HEIGHT_M;
+        let radius = (RAMP_RADIUS_M * vpm).max(self.clear / (RAMP_SQUASH * (1.0 + RAMP_FLOOR) * 0.7));
+        let heading = c.u * turn.cos() + c.v * turn.sin();
+        // Wall of the room along the heading, probed just above the flat floor; a gap wider than
+        // a column ends the search.
+        let probe = -c.down * c.floor + 3.0;
+        let (mut wall, mut t) = (None, 0.0_f32);
+        while t <= c.a.max(c.b) * 1.5 {
+            // Ledges and teeth can block one height, so look at three.
+            if [0.0, 6.0, 12.0].iter().any(|&dz| inside_chamber(&c, c.centre + heading * t + c.w * (probe + dz))) {
+                wall = Some(t);
+            } else if wall.is_some_and(|w| t - w > 30.0) {
+                break;
+            }
+            t += 2.0;
+        }
+        let wall = wall.filter(|&w| w >= 0.5 * c.a.min(c.b))? - 2.0;
+        let column = c.centre + heading * wall;
+        let mut z = -c.down;
+        let floor_z = loop {
+            if z > c.up {
+                return None;
+            }
+            if inside_chamber(&c, column + c.w * z) {
+                break z;
+            }
+            z += 1.0;
+        };
+        let floor = column + c.w * floor_z;
+        let (e, base) = (floor.normalize(), floor.length());
+        let tangent = (heading - e * heading.dot(e)).normalize_or_zero();
+        if tangent == Vec3::ZERO {
+            return None;
+        }
+        let slope = Self::pick(RAMP_SLOPE, unit_f32(h));
+        let lift = RAMP_FLOOR * radius * RAMP_SQUASH;
+        let step = radius * 4.0;
+        let mut points = vec![e * (base + lift)];
+        for k in 1..=MAX_STEPS {
+            let s = step * k as f32;
+            let dir = (e * base + tangent * s).normalize();
+            if self.from_spawn(dir) < entrance_clear {
+                return None;
+            }
+            let rho = base + slope * s;
+            points.push(dir * (rho + lift));
+            if rho > (self.terrain.surface)(dir) + 2.0 {
+                if !(self.terrain.gentle)(dir) {
+                    return None;
+                }
+                // One more reach so the floor leaves the ground in a flat mouth.
+                let dir = (e * base + tangent * (s + step)).normalize();
+                points.push(dir * (base + slope * (s + step) + lift));
+                break;
+            }
+            if k == MAX_STEPS {
+                return None;
+            }
+        }
+        // A tunnel or room under the floor would leave the ramp hanging in the air.
+        let extent = Vec3::splat(radius * 2.0);
+        let low = points.iter().fold(Vec3::splat(f32::MAX), |m, p| m.min(*p)) - extent;
+        let high = points.iter().fold(Vec3::splat(f32::MIN), |m, p| m.max(*p)) + extent;
+        let near: Vec<&Prim> = self.prims.iter().filter(|p| p.min.cmple(high).all() && p.max.cmpge(low).all()).collect();
+        for pair in points.windows(2) {
+            let along = (pair[1] - pair[0]).normalize_or_zero();
+            let steps = ((pair[1] - pair[0]).length() / 4.0) as usize;
+            for k in 0..steps {
+                let p = pair[0].lerp(pair[1], k as f32 / steps as f32);
+                let n = p.normalize();
+                let lateral = along.cross(n).normalize_or_zero();
+                for off in [-0.5, 0.0, 0.5] {
+                    let q = p + lateral * (off * radius) - n * (lift + 4.0);
+                    if near.iter().any(|prim| !q.cmplt(prim.min).any() && !q.cmpgt(prim.max).any() && inside(&prim.shape, q)) {
+                        return None;
+                    }
+                }
+            }
+        }
+        self.steady = true;
+        for (n, pair) in points.windows(2).enumerate() {
+            let hs = hash3(IVec3::new(n as i32, 0x4a, 0x3c), h);
+            self.path(pair[0], pair[1], radius, RAMP_SQUASH, RAMP_FLOOR, (0, 0), hs, 0.0, true, false);
+        }
+        self.steady = false;
+        Some(Ramp { points, radius, axis_above_floor: lift, slope })
     }
 
     /// Winding tunnel along a cubic curve, split into segments whose radius swells and pinches.
@@ -397,7 +567,8 @@ impl Builder<'_> {
             from * (s * s * s) + c1 * (3.0 * s * s * t) + c2 * (3.0 * s * t * t) + to * (t * t * t)
         };
         // Smoothly varying radius: random values at a few knots, interpolated along the path.
-        let knot = |i: usize| 0.75 + 0.5 * unit_f32(hash3(IVec3::new(i as i32, 0x4b, 0x1d), h));
+        let steady = self.steady;
+        let knot = |i: usize| if steady { 1.0 } else { 0.75 + 0.5 * unit_f32(hash3(IVec3::new(i as i32, 0x4b, 0x1d), h)) };
         let width = |t: f32| {
             let x = t * 3.0;
             let i = (x.floor() as usize).min(2);
@@ -405,7 +576,14 @@ impl Builder<'_> {
             let f = f * f * (3.0 - 2.0 * f);
             radius * (knot(i) * (1.0 - f) + knot(i + 1) * f)
         };
-        let min = if squash > 0.0 { self.min_tunnel.min(radius) } else { self.min_shaft.min(radius) };
+        let min = if squash > 0.0 && self.spacious {
+            // The ceiling must stay a person's height above the floor even where the wall wobbles in.
+            self.min_tunnel.max(self.clear / (squash * (1.0 + floor) * 0.7))
+        } else if squash > 0.0 {
+            self.min_tunnel.min(radius)
+        } else {
+            self.min_shaft.min(radius)
+        };
         for s in 0..segments {
             let (t0, t1) = (s as f32 / segments as f32, (s + 1) as f32 / segments as f32);
             let (a, b) = (at(t0), at(t1));
@@ -441,13 +619,14 @@ impl CaveNetwork {
         terrain: &CaveTerrain,
         spawn: Vec3,
     ) -> Option<Self> {
+        let spacious = true;
         if !cfg.enabled || cfg.density <= 0.0 || layers.is_empty() {
             return None;
         }
         let mut b = Builder {
             seed,
             radius,
-            size: cfg.size.clamp(0.25, 3.0),
+            size: cfg.size.clamp(0.25, 3.0) * if spacious { SPACIOUS_SIZE } else { 1.0 },
             layers,
             terrain,
             spawn: spawn.try_normalize(),
@@ -455,6 +634,9 @@ impl CaveNetwork {
             min_shaft: MIN_SHAFT_M * voxels_per_metre,
             headroom: MIN_HEADROOM_M * voxels_per_metre,
             spawn_clear: SPAWN_CLEAR_M * voxels_per_metre,
+            spacious,
+            clear: CLEAR_HEIGHT_M * voxels_per_metre,
+            steady: false,
             prims: Vec::new(),
         };
         let site = SITE * radius;
@@ -553,8 +735,12 @@ impl CaveNetwork {
                 }
                 let h = hash3(IVec3::new(n as i32, k as i32, 0x5e), seed ^ 0xca7e_0033);
                 let tunnel = Builder::pick((0.0016, 0.0026), r.z) * radius * b.size;
+                let room = b.chamber_prim(end, node.layer, r.z * TAU, (a, a * 0.8, up, up * 0.8), 0.8, (WOBBLE, 1.5), 0.0, 0, h);
+                if spacious && !b.roomy(&room) {
+                    continue;
+                }
                 b.path(node.centre, end, tunnel, Builder::pick((1.0, 1.6), r.y), 0.85, (node.layer, node.layer), h, 0.22, false, false);
-                b.chamber(end, node.layer, r.z * TAU, (a, a * 0.8, up, up * 0.8), 0.8, (WOBBLE, 1.5), 0.0, 0, h);
+                b.prims.push(room);
             }
         }
 
@@ -612,8 +798,9 @@ impl CaveNetwork {
         }
 
         // Entrances: some outer-layer chambers get a shaft, halls and domes sometimes a wide
-        // skylight where their ceiling caved in.
+        // skylight where their ceiling caved in. From version 5 most openings are walk-in ramps.
         let mut entrances: Vec<Entrance> = Vec::new();
+        let mut ramps: Vec<Ramp> = Vec::new();
         let scale = radius / REFERENCE_RADIUS;
         let entrance_radius = (cfg.entrance_radius_m * scale).max(MIN_ENTRANCE_M) * voxels_per_metre;
         let entrance_clear = ENTRANCE_SPAWN_CLEAR_M * voxels_per_metre;
@@ -635,7 +822,36 @@ impl CaveNetwork {
             })
             .collect();
         candidates.sort_by_key(|&(i, _)| hash3(nodes[i].cell, seed ^ 0xca7e_0007));
-        let wanted = ((candidates.len() as f32 * cfg.entrance_chance).round() as usize).max(candidates.len().min(3));
+        let mut wanted = ((candidates.len() as f32 * cfg.entrance_chance).round() as usize).max(candidates.len().min(3));
+        let mut taken = vec![false; nodes.len()];
+        if spacious {
+            // Ramps are the common way in; vertical shafts keep about a third of the openings.
+            let mut outer: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i].layer == 0).collect();
+            outer.sort_by_key(|&i| hash3(nodes[i].cell, seed ^ 0xca7e_0007));
+            let total = ((outer.len() as f32 * cfg.entrance_chance).round() as usize).max(outer.len().min(3));
+            let shafts = (total / 3).max(usize::from(total >= 3));
+            let want_ramps = total - shafts;
+            for &i in &outer {
+                if ramps.len() >= want_ramps {
+                    break;
+                }
+                let node = nodes[i];
+                let h = hash3(node.cell, seed ^ 0xca7e_0051);
+                // Up to four headings; the first whose mouth lands on gentle ground wins.
+                for k in 0..4 {
+                    let turn = unit_f32(h) * TAU + k as f32 * TAU / 4.0;
+                    if let Some(ramp) = b.ramp(&node, turn, hash3(node.cell, seed ^ 0xca7e_0052 ^ k), entrance_clear) {
+                        let mouth = ramp.points[ramp.points.len() - 1].normalize();
+                        entrances.push(Entrance { dir: mouth, radius: ramp.radius, skylight: false, ramp: true });
+                        ramps.push(ramp);
+                        taken[i] = true;
+                        break;
+                    }
+                }
+            }
+            wanted = shafts;
+            candidates.retain(|&(i, _)| !taken[i]);
+        }
         for &(i, start) in candidates.iter().take(wanted) {
             let node = nodes[i];
             let dir = start.normalize();
@@ -644,13 +860,13 @@ impl CaveNetwork {
             let skylight = matches!(node.kind, ChamberKind::Hall | ChamberKind::Dome) && unit_f32(h) < 0.5;
             let shaft = if skylight { (node.narrow * 0.35).clamp(entrance_radius, entrance_radius * 4.0) } else { entrance_radius };
             b.path(start, top, shaft, 0.0, 1.0, (0, 0), h, 0.0, true, false);
-            entrances.push(Entrance { dir, radius: shaft, skylight });
+            entrances.push(Entrance { dir, radius: shaft, skylight, ramp: false });
         }
 
         let prims = b.prims;
         let boxes: Vec<(Vec3, Vec3)> = prims.iter().map(|p| (p.min, p.max)).collect();
         let grid = GridIndex::build(half_extent, (site * 0.25).max(32.0), &boxes);
-        Some(Self { prims, entrances, grid, nodes })
+        Some(Self { prims, entrances, grid, nodes, ramps })
     }
 
     /// Whether any primitive may reach the grid cell holding `v` (position relative to the centre).
@@ -691,11 +907,11 @@ impl CaveNetwork {
     /// Whether a point at `depth` below the surface along `dir` lies in the stone collar of an
     /// entrance (where sand must not rest).
     pub fn in_collar(&self, v: Vec3, dir: Vec3, depth: f32, depth_limit: f32) -> bool {
-        if self.entrances.is_empty() || depth > depth_limit {
+        if self.entrances.iter().all(|e| e.ramp) || depth > depth_limit {
             return false;
         }
         let r = v.length();
-        self.entrances.iter().any(|e| {
+        self.entrances.iter().filter(|e| !e.ramp).any(|e| {
             let c = dir.dot(e.dir);
             c > 0.9 && (1.0 - c * c).max(0.0).sqrt() * r < e.radius + COLLAR_WIDTH
         })
@@ -703,6 +919,43 @@ impl CaveNetwork {
 
     pub fn entrances(&self) -> &[Entrance] {
         &self.entrances
+    }
+
+    /// Walk-in ramps (version 5+).
+    pub fn ramps(&self) -> &[Ramp] {
+        &self.ramps
+    }
+
+    /// Free height, voxels, through the axis midpoint of every walkable (flat-floored) tunnel
+    /// segment along its up vector; `air` decides which points are open.
+    pub fn tunnel_clearance(&self, air: &dyn Fn(Vec3) -> bool) -> Vec<(bool, f32, Vec3)> {
+        self.prims.iter().filter_map(|p| match p.shape {
+            Shape::Tube { from, to, r0, r1, up, squash, .. } if squash > 0.0 => {
+                let mid = (from + to) * 0.5;
+                if !air(mid) {
+                    return Some((p.entrance, 0.0, mid));
+                }
+                let limit = r0.max(r1) * squash * 2.0 + 4.0;
+                let reach = |dir: Vec3| {
+                    let mut d = 0.0;
+                    while d < limit && air(mid + dir * (d + 1.0)) {
+                        d += 1.0;
+                    }
+                    d
+                };
+                Some((p.entrance, reach(up) + reach(-up) + 1.0, mid))
+            }
+            _ => None,
+        }).collect()
+    }
+
+    /// Per chamber, the share of floor columns whose free height reaches `need` voxels, with
+    /// `air` deciding which points are open. Columns run along the chamber's own up axis.
+    pub fn floor_clearance(&self, air: &dyn Fn(Vec3) -> bool, need: f32) -> Vec<(usize, f32)> {
+        self.prims.iter().filter_map(|p| match p.shape {
+            Shape::Chamber(ref c) => Some((p.layers.0, column_share(c, need, 1.0, air))),
+            _ => None,
+        }).collect()
     }
 
     /// Axis midpoints of tunnel segments with the layers they may carve, for tests and tools.
@@ -763,6 +1016,34 @@ impl CaveNetwork {
         self.prims.len()
     }
 
+    /// FNV-1a digest of every primitive and entrance, for determinism and regression tests.
+    pub fn digest(&self) -> u64 {
+        fn mix(h: &mut u64, x: u32) {
+            *h ^= x as u64;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for p in &self.prims {
+            for v in [p.min, p.max] {
+                for c in v.to_array() {
+                    mix(&mut h, c.to_bits());
+                }
+            }
+            mix(&mut h, p.layers.0 as u32 | (p.layers.1 as u32) << 8 | (p.entrance as u32) << 16 | (p.lava as u32) << 17);
+        }
+        for e in &self.entrances {
+            for c in e.dir.to_array() {
+                mix(&mut h, c.to_bits());
+            }
+            mix(&mut h, e.radius.to_bits());
+            mix(&mut h, e.skylight as u32);
+            if e.ramp {
+                mix(&mut h, 0x7a3b);
+            }
+        }
+        h
+    }
+
     pub fn heap_bytes(&self) -> usize {
         self.prims.len() * std::mem::size_of::<Prim>() + self.grid.heap_bytes() + self.nodes.len() * std::mem::size_of::<Node>()
     }
@@ -800,6 +1081,43 @@ fn inside(shape: &Shape, p: Vec3) -> bool {
             dh2 / (radius * radius) + (dv / height).powi(2) < wobble * wobble
         }
     }
+}
+
+/// Share of floor columns of the chamber alone that have `need` voxels of free height.
+fn clear_share(c: &ChamberShape, need: f32) -> f32 {
+    column_share(c, need, 2.0, &|p| inside_chamber(c, p))
+}
+
+/// Share of the chamber's floor columns (those with any air) whose longest open run along the
+/// chamber's up axis reaches `need` voxels; `air` samples every `step` voxels.
+fn column_share(c: &ChamberShape, need: f32, step: f32, air: &dyn Fn(Vec3) -> bool) -> f32 {
+    const N: i32 = 8;
+    let (mut cells, mut roomy) = (0u32, 0u32);
+    for iy in -N..=N {
+        for ix in -N..=N {
+            let (fx, fy) = (ix as f32 / N as f32, iy as f32 / N as f32);
+            if fx * fx + fy * fy > 0.7 {
+                continue;
+            }
+            let base = c.centre + c.u * (fx * c.a) + c.v * (fy * c.b);
+            let (mut run, mut best) = (0.0_f32, 0.0_f32);
+            let mut z = -c.down;
+            while z <= c.up * 1.2 && best < need {
+                if air(base + c.w * z) {
+                    run += step;
+                    best = best.max(run);
+                } else {
+                    run = 0.0;
+                }
+                z += step;
+            }
+            if best > 0.0 {
+                cells += 1;
+                roomy += u32::from(best >= need);
+            }
+        }
+    }
+    if cells == 0 { 0.0 } else { roomy as f32 / cells as f32 }
 }
 
 #[inline]
@@ -877,6 +1195,9 @@ mod tests {
             min_shaft: 8.0,
             headroom: 22.0,
             spawn_clear: 0.0,
+            spacious: false,
+            clear: 25.0,
+            steady: false,
             prims: Vec::new(),
         };
         b.chamber(Vec3::new(0.0, 900.0, 0.0), 0, 0.3, (80.0, 60.0, 40.0, 28.0), 0.5, (0.0, 1.0), teeth, pillars, 7);
