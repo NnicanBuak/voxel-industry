@@ -3330,6 +3330,7 @@ dependencies = [
  "serde",
  "vi_core",
  "vi_moon",
+ "vi_physics",
  "vi_sim",
  "vi_world",
 ]

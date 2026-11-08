@@ -6,6 +6,10 @@
 // Deeper families have distinct saturated hues, shared by their loose and compressed forms:
 //   anorthosite = cyan   basalt = orange   ilmenite = violet
 //   peridotite = green   iron-nickel = red   cheese core = gold
+// Solid rock fractures along face bonds between voxels (pickaxe):
+//   bond_strength   work units to break one bond, default 0.15 x hardness;
+//   crack_roughness 0..1 irregularity of crack surfaces, default 0.35.
+// They change the shape and size of chips only; half of the broken rock always leaves as chunks.
 [
     // --- Surface ---------------------------------------------------------
     (name: "regolith", display_name: "Regolith sand", state: Granular,
@@ -15,7 +19,7 @@
     // --- Layers, outermost first ------------------------------------------
     (name: "breccia", display_name: "Breccia", state: Solid,
      density: 2.4, hardness: 1.0, color: (0.168, 0.162, 0.153),
-     fracture_product: Some("breccia_rubble"), price: 3.0),
+     fracture_product: Some("breccia_rubble"), price: 3.0, crack_roughness: Some(0.55)),
     (name: "breccia_rubble", display_name: "Breccia rubble", state: Granular,
      density: 2.4, hardness: 0.5, repose: 0.40, cohesion: 0.2,
      color: (0.251, 0.246, 0.238), price: 3.0),
@@ -29,7 +33,7 @@
 
     (name: "basalt", display_name: "Basalt", state: Solid,
      density: 3.1, hardness: 3.5, color: (0.058, 0.063, 0.070),
-     fracture_product: Some("basalt_gravel"), price: 12.0),
+     fracture_product: Some("basalt_gravel"), price: 12.0, crack_roughness: Some(0.25)),
     (name: "basalt_gravel", display_name: "Basalt gravel", state: Granular,
      density: 3.1, hardness: 0.5, repose: 0.35, cohesion: 0.1,
      color: (0.152, 0.157, 0.163), price: 12.0),

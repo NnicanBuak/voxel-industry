@@ -7,6 +7,9 @@ use glam::{IVec3, Vec2, Vec3};
 use vi_core::{CollisionShape, FootPressure, OrientedBox, OrientedCapsule, AIR};
 use vi_world::{World, BRICK_SIZE};
 
+pub mod fracture;
+pub mod fragments;
+
 /// Physical constants in metres/seconds; converted to voxels internally.
 #[derive(Clone, Copy, Debug)]
 pub struct PlayerConfig {

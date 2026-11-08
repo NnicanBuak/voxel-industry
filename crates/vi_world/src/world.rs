@@ -134,6 +134,13 @@ pub struct World {
     pub(crate) grains: Vec<Grain>,
     pub(crate) sand_balls: Vec<crate::sand_ball::SandBall>,
     pub(crate) debris_stats: DebrisStats,
+    /// Broken and damaged bonds of solid rock, see `fracture.rs`.
+    pub(crate) cracks: crate::fracture::CrackField,
+    pub(crate) fracture_ledger: crate::fracture::FractureLedger,
+    /// Rigid rock pieces beside the grid, see `fragments.rs`.
+    pub(crate) fragments: Vec<crate::fragments::Fragment>,
+    pub(crate) next_fragment_id: u64,
+    pub(crate) fragments_version: u64,
     /// Density by material id, g/cm³, for the mass ledger.
     densities: [f32; 256],
     pub(crate) body: MoonBody,
@@ -211,6 +218,11 @@ impl World {
             grains: Vec::new(),
             sand_balls: Vec::new(),
             debris_stats: DebrisStats::default(),
+            cracks: Default::default(),
+            fracture_ledger: Default::default(),
+            fragments: Vec::new(),
+            next_fragment_id: 0,
+            fragments_version: 0,
             densities,
             body,
         };
@@ -769,6 +781,10 @@ impl World {
         );
         self.mark_dirty(index, 1u64 << brick_index(x, y, z));
         self.mark_modified(index);
+        // A cell that changes material keeps no bonds: a new solid starts intact.
+        if old != value && !self.cracks.is_empty() {
+            self.cracks.clear_cell(p);
+        }
         if wake {
             self.wake_around(p);
         }
@@ -980,6 +996,11 @@ impl World {
             grains: self.grains.clone(),
             sand_balls: self.sand_balls.clone(),
             debris_stats: self.debris_stats,
+            cracks: self.cracks.clone(),
+            fracture_ledger: self.fracture_ledger,
+            fragments: self.fragments.clone(),
+            next_fragment_id: self.next_fragment_id,
+            fragments_version: self.fragments_version,
             densities: self.densities,
             body: self.body.clone(),
         }

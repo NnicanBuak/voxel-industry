@@ -5,6 +5,8 @@ pub mod dag;
 pub mod cubemap;
 mod flight;
 pub mod debris;
+pub mod fracture;
+pub mod fragments;
 mod sand_ball;
 pub mod caves;
 pub mod generator;
@@ -17,6 +19,8 @@ mod world;
 mod archive;
 
 pub use debris::DebrisStats;
+pub use fracture::{BondSave, CrackField, FractureLedger, GranularRelease, BOND_AXES};
+pub use fragments::{Fragment, FragmentSave, FragmentShape, MAX_FRAGMENT_EXTENT, MAX_FRAGMENT_VOXELS};
 pub use chunk::{voxel_index, Brick, Chunk, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_VOLUME, CHUNK_SIZE};
 pub use flight::{Flight, MAX_MOVE_FLIGHTS, FLIGHT_TAG_INTAKE, FLIGHT_TAG_ROCKET};
 pub use generator::Generator;
