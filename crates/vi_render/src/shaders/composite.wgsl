@@ -236,7 +236,10 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
         ldr = mix(ldr, disk.rgb, disk.a);
     }
     // Screen blend keeps the glare from clipping into flat white; the disk keeps its own color.
-    let glare = clamp(sun_glare(rd, frame.resolution.w), vec3f(0.0), vec3f(1.0)) * (1.0 - disk.a * 0.6);
+    // Glare is a sky effect: its visibility is computed on the CPU against terrain only, so on
+    // pixels covered by geometry (glTF models, tools) it would shine through them.
+    let glare_mask = select(0.0, 1.0, is_sky);
+    let glare = clamp(sun_glare(rd, frame.resolution.w), vec3f(0.0), vec3f(1.0)) * (1.0 - disk.a * 0.6) * glare_mask;
     ldr = 1.0 - (1.0 - ldr) * (1.0 - glare);
     return vec4f(suit_helmet(ldr, ip), 1.0);
 }

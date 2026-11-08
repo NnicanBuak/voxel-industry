@@ -18,6 +18,8 @@ pub use box_models::{unit_box_glb, BoxModels};
 pub use model::{BIND_POSE, AnimationClip, ClipBlend, LowerClip, ModelAsset, ModelInstance, ModelLayer, ModelPbrSettings, PoseTweak};
 #[cfg(test)]
 mod model_tests;
+#[cfg(test)]
+mod sun_occlusion_tests;
 mod clipmaps;
 mod cached;
 pub use cached::CacheStats;
