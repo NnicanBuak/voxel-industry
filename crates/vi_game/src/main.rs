@@ -33,6 +33,8 @@ mod save_container;
 mod svt;
 #[cfg(any(debug_assertions, test))]
 mod scenarios;
+#[cfg(test)]
+mod replay_tests;
 mod scene;
 mod sim_worker;
 mod tool_model;

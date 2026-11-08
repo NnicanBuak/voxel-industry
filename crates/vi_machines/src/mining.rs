@@ -328,6 +328,7 @@ fn explode_impl(world: &mut World, center: IVec3, radius: f32, max_hardness: f32
     // Merged in block order, which is ray order, so ties go to the lowest ray as they would in a
     // single sequential pass.
     let mut reached: HashMap<IVec3, (f32, Vec3)> = HashMap::new();
+    // determinism: ok — a Vec of per-block maps merged in ray order
     for block in blocks {
         for (cell, (frac, dir)) in block {
             let entry = reached.entry(cell).or_insert((0.0, dir));

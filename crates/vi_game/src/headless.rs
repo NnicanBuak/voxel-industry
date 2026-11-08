@@ -265,7 +265,7 @@ fn base_report(
         .flag("sim_unlimited", game.sim_budget.is_none())
         .num("simulation_nominal_hz", crate::game::SIM_HZ)
         .text("granular_budget", game.sim_budget.map_or_else(|| "unlimited".to_owned(),
-            |budget| format!("{} chunks or {:.1} ms (soft limit)", budget.max_bricks, budget.max_ms)))
+            |budget| format!("{} bricks (work limit, no time limit)", budget.max_bricks)))
         .num("machines", game.machines.count() as f64)
         .num("resident_regions", game.world.resident_chunks().count() as f64)
         .num("resident_coarse_proxies", game.world.resident_chunks().filter(|(_, c)| matches!(c, vi_world::Chunk::Coarse(_))).count() as f64)

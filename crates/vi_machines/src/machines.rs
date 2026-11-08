@@ -366,6 +366,7 @@ impl Xform {
             .map(|c| (key(self.to_local(c.as_vec3() + Vec3::splat(0.5))), c))
             .collect();
         cells.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| (a.1.x, a.1.y, a.1.z).cmp(&(b.1.x, b.1.y, b.1.z))));
+        // determinism: ok — a sorted Vec, not a hash collection
         cells.into_iter().map(|(_, c)| c).collect()
     }
 }
@@ -413,6 +414,7 @@ impl CellSet {
     fn new(cells: Vec<IVec3>) -> Self {
         let mut by_brick: HashMap<IVec3, usize> = HashMap::new();
         let mut groups: Vec<(IVec3, Vec<(u16, u32)>)> = Vec::new();
+        // determinism: ok — a Vec in canonical order
         for (i, &c) in cells.iter().enumerate() {
             let g = *by_brick.entry(c >> 3).or_insert_with(|| {
                 groups.push((c, Vec::new()));
@@ -784,12 +786,11 @@ pub struct MachineStats {
     pub tick_ms: f32,
 }
 
-/// Limits for active machines. A running machine update
-/// completes before the deadline is checked again.
-#[derive(Clone, Copy, Debug)]
+/// Work limit for active machines per tick. Counted in machines, never in time, so the set of
+/// machines served depends only on the world, the focus and the machines' own logical ages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MachineBudget {
     pub max_machines: usize,
-    pub max_ms: f32,
 }
 
 /// Whether a machine's hull is written into the world as voxels. Modelled bodies and the
@@ -900,21 +901,29 @@ impl MachineSystem {
     }
 
     /// State for a save file; see [`MachinesSave`].
+    /// Canonical state: hash-map and hash-set order never reaches the result, so equal states
+    /// serialize to equal bytes.
     pub fn save_state(&self) -> MachinesSave {
+        let mut occupancy: Vec<(IVec3, OwnersSave)> = self.occupied.bricks.iter().map(|(&brick, owners)| (brick, match owners {
+            Owners::Uniform(id) => OwnersSave::Uniform(*id),
+            Owners::Dense(ids) => OwnersSave::Dense(ids.to_vec()),
+        })).collect();
+        occupancy.sort_unstable_by_key(|(brick, _)| (brick.x, brick.y, brick.z));
         MachinesSave {
-            machines: self.machines.iter().map(|m| MachineSave {
-                id: m.id,
-                placement: m.placement,
-                bricks: m.bricks.to_vec(),
-                state: m.state.clone(),
-                last_served: m.last_served,
-                fixed: m.fixed,
-                paid_cost: m.paid_cost,
+            machines: self.machines.iter().map(|m| {
+                let mut bricks = m.bricks.to_vec();
+                bricks.sort_unstable_by_key(|b| (b.x, b.y, b.z));
+                MachineSave {
+                    id: m.id,
+                    placement: m.placement,
+                    bricks,
+                    state: m.state.clone(),
+                    last_served: m.last_served,
+                    fixed: m.fixed,
+                    paid_cost: m.paid_cost,
+                }
             }).collect(),
-            occupancy: self.occupied.bricks.iter().map(|(&brick, owners)| (brick, match owners {
-                Owners::Uniform(id) => OwnersSave::Uniform(*id),
-                Owners::Dense(ids) => OwnersSave::Dense(ids.to_vec()),
-            })).collect(),
+            occupancy,
             next_id: self.next_id,
             tick: self.tick,
             generator_revision: self.generator_revision,
@@ -991,6 +1000,7 @@ impl MachineSystem {
                 let center = Xform::new(&machine.placement, self.rates.voxel_m).to_world(Vec3::Y * (height * 0.5));
                 if world.get(center.floor().as_ivec3()) != self.palette.hull { continue; }
             }
+            // determinism: ok — Vec of bricks; clearing distinct cells does not depend on order
             for &brick in machine.bricks.iter() {
                 for z in 0..8 { for y in 0..8 { for x in 0..8 {
                     let cell = brick * 8 + IVec3::new(x, y, z);
@@ -1006,6 +1016,7 @@ impl MachineSystem {
             let machine = self.machines.iter_mut().find(|m| m.id == id).unwrap();
             let occupied = Arc::make_mut(&mut self.occupied);
             let mut dirty = HashSet::new();
+            // determinism: ok — Vec of bricks; removing distinct cells does not depend on order
             for &brick in machine.bricks.iter() {
                 for z in 0..8 { for y in 0..8 { for x in 0..8 {
                     let cell = brick * 8 + IVec3::new(x, y, z);
@@ -1013,6 +1024,7 @@ impl MachineSystem {
                 } } }
             }
             let mut bricks = HashSet::new();
+            // determinism: ok — a Vec of hull cells; each cell is handled independently
             for cell in hull {
                 if world.in_bounds(cell) && world.get(cell) == AIR && !occupied.contains_key(&cell) {
                     occupied.insert(cell, id);
@@ -1021,8 +1033,9 @@ impl MachineSystem {
                     dirty.insert(brick);
                 }
             }
+            // determinism: ok — compacting distinct bricks does not depend on order
             for brick in dirty { occupied.compact(brick); }
-            machine.bricks = Arc::from(bricks.into_iter().collect::<Vec<_>>());
+            machine.bricks = Arc::from(sorted_cells(bricks));
         }
         self.next_id = save.next_id.max(self.machines.iter().map(|m| m.id + 1).max().unwrap_or(1));
         self.tick = save.tick;
@@ -1534,6 +1547,7 @@ impl MachineSystem {
                 } } }
             }
             let mut bricks = HashSet::new();
+            // determinism: ok — each distinct cell is placed independently
             for cell in new_cells {
                 if self.occupied.get(&cell).is_none() {
                     if voxel_hull(MachineKind::Platform, fixed) { world.set(cell, self.palette.hull); }
@@ -1545,9 +1559,10 @@ impl MachineSystem {
                     dirty.insert(brick);
                 }
             }
+            // determinism: ok — compacting distinct bricks does not depend on order
             for brick in dirty { Arc::make_mut(&mut self.occupied).compact(brick); }
             let m = &mut self.machines[index];
-            m.bricks = Arc::from(bricks.into_iter().collect::<Vec<_>>());
+            m.bricks = Arc::from(sorted_cells(bricks));
             m.visuals = Arc::from(layout.visuals);
             m.state = State::Platform { supports: lengths };
         }
@@ -1657,6 +1672,7 @@ impl MachineSystem {
         }
         let mut shared = 0;
         let foundation = world.materials().id("launch_foundation");
+        // determinism: ok — a Vec of hull cells; the result is a count
         for c in hull {
             if !world.in_bounds(*c) {
                 return Err(PlaceError::OutOfWorld);
@@ -1780,6 +1796,7 @@ impl MachineSystem {
             }
         }
         let mut bricks = HashSet::new();
+        // determinism: ok — `layout.hull` is a Vec in layout order
         for &c in &layout.hull {
             if self.occupied.contains_key(&c) || (preserve_terrain && world.get(c) != AIR) {
                 continue;
@@ -1795,6 +1812,7 @@ impl MachineSystem {
             Arc::make_mut(&mut self.occupied).insert(c, id);
             bricks.insert(Occupancy::address(c).0);
         }
+        // determinism: ok — compacting distinct bricks does not depend on order
         for &brick in &bricks {
             Arc::make_mut(&mut self.occupied).compact(brick);
         }
@@ -1831,7 +1849,7 @@ impl MachineSystem {
             placement,
             legacy_drill: false,
             drill_scale: DRILL_MODEL_SCALE,
-            bricks: Arc::from(bricks.into_iter().collect::<Vec<_>>()),
+            bricks: Arc::from(sorted_cells(bricks)),
             visuals: Arc::from(layout.visuals),
             function: Arc::new(layout.function),
             state,
@@ -1966,6 +1984,7 @@ impl MachineSystem {
         if matches!(&self.machines[index].state, State::Compressor { input, output, .. } if !input.is_empty() || !output.is_empty()) { return false; }
         let machine = self.machines.remove(index);
         self.credits += machine.paid_cost;
+        // determinism: ok — Vec of bricks; clearing distinct cells does not depend on order
         for &brick in machine.bricks.iter() {
             let origin = brick * 8;
             for z in 0..8 {
@@ -2648,10 +2667,7 @@ impl MachineSystem {
             let machine = &mut self.machines[index];
             let output_tick = tick % OUTPUT_SPAWN_INTERVAL_TICKS == machine.id as u64 % OUTPUT_SPAWN_INTERVAL_TICKS;
             if let Some((_, budget)) = budget {
-                if budgeted >= budget.max_machines
-                    || budget.max_ms <= 0.0
-                    || (budgeted > 0 && started.elapsed().as_secs_f32() * 1000.0 >= budget.max_ms)
-                {
+                if budgeted >= budget.max_machines {
                     continue;
                 }
             }
@@ -2843,6 +2859,7 @@ impl MachineSystem {
             let occupied = Arc::make_mut(&mut self.occupied);
             let mut bricks: HashSet<IVec3> = machine.bricks.iter().copied().collect();
             let before = bricks.len();
+            // determinism: ok — a Vec of cells in canonical order
             for c in cells {
                 if !occupied.contains_key(&c) && world.get(c) == AIR {
                     world.set(c, self.palette.hull);
@@ -2851,7 +2868,7 @@ impl MachineSystem {
                 }
             }
             if bricks.len() != before {
-                machine.bricks = Arc::from(bricks.into_iter().collect::<Vec<_>>());
+                machine.bricks = Arc::from(sorted_cells(bricks));
             }
         }
         self.stats = MachineStats { processed, deferred: active - processed, tick_ms: started.elapsed().as_secs_f32() * 1000.0 };
@@ -2975,6 +2992,13 @@ fn drill_dig(
     } else if let Some(reason) = blocked {
         *status = reason;
     }
+}
+
+/// Hash set to a Vec in x, y, z order, so stored lists do not depend on hash iteration order.
+fn sorted_cells(cells: HashSet<IVec3>) -> Vec<IVec3> {
+    let mut list: Vec<IVec3> = cells.into_iter().collect();
+    list.sort_unstable_by_key(|c| (c.x, c.y, c.z));
+    list
 }
 
 #[cfg(test)]

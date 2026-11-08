@@ -246,7 +246,6 @@ fn a_budget_prioritizes_nearby_work_and_eventually_serves_distant_work() {
     let mut sim = GranularSim::new(&world);
     let budget = SimBudget {
         max_bricks: 1,
-        max_ms: f32::INFINITY,
     };
     sim.step_budgeted(&mut world, near.as_vec3(), budget);
     assert_eq!(world.get(near), AIR, "nearby grain should move first");
@@ -380,8 +379,7 @@ fn deferred_bricks_keep_their_sleep_timers() {
             &mut world,
             p.as_vec3(),
             SimBudget {
-                max_bricks: if tick % 2 == 0 { 0 } else { 64 },
-                max_ms: 0.0,
+                max_bricks: 0,
             },
         );
         assert_eq!(sim.stats.processed_bricks, 0);
@@ -447,7 +445,6 @@ fn a_partial_budget_conserves_every_material() {
             center.as_vec3(),
             SimBudget {
                 max_bricks: 16,
-                max_ms: f32::INFINITY,
             },
         );
         assert!(sim.stats.processed_bricks <= 16);
@@ -491,7 +488,6 @@ fn budgeted_results_match_across_worker_counts() {
                     focus.as_vec3(),
                     SimBudget {
                         max_bricks: 7,
-                        max_ms: f32::INFINITY,
                     },
                 );
             }
@@ -712,7 +708,7 @@ fn distant_player_shapes_keep_full_and_budgeted_simulation_identical() {
         for _ in 0..45 {
             if budgeted {
                 sim.step_budgeted_with_obstacles(&mut world, focus.as_vec3(),
-                    SimBudget { max_bricks: 7, max_ms: f32::INFINITY }, obstacles);
+                    SimBudget { max_bricks: 7 }, obstacles);
             } else {
                 sim.step_with_obstacles(&mut world, obstacles);
             }

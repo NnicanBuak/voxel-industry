@@ -28,6 +28,10 @@ pub struct SaveHeader {
     /// Game version that created the world; absent in saves written before versioning.
     #[serde(default)]
     pub game_version: Option<String>,
+    /// Rules the tick sequence was produced under (`vi_core::determinism`); 0 for saves
+    /// written before rules were versioned. Kept separate from the terrain generator version.
+    #[serde(default)]
+    pub simulation_rules_version: u32,
     pub created_unix: u64,
     pub updated_unix: u64,
     #[serde(skip)]
@@ -60,6 +64,7 @@ impl SaveHeader {
             save_id: game.save_id.clone(),
             name: game.save_name.clone(),
             game_version: Some(vi_core::version::GAME_VERSION.to_string()),
+            simulation_rules_version: vi_core::determinism::SIMULATION_RULES_VERSION,
             created_unix: game.save_created_unix,
             updated_unix: file_time(),
             config: Some(game.config.clone()),
@@ -73,6 +78,7 @@ impl SaveHeader {
             save_id: SaveId::new()?,
             name: "Прежняя Луна".into(),
             game_version: None,
+            simulation_rules_version: 0,
             created_unix: file_time(),
             updated_unix: file_time(),
             config: None,

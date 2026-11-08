@@ -248,6 +248,7 @@ pub fn strike(world: &mut World, event: &ImpactEvent, budget: StrikeBudget) -> S
         crushed.push(cell);
     }
     let out_dir = -direction;
+    // determinism: ok — a Vec in crush order
     let chips: Vec<(IVec3, Vec3)> = crushed.iter().map(|&c| (c, crack_velocity(world, c, event.point, out_dir, event.chip_speed_m_s, bowl.seed))).collect();
     let release = world.spawn_granular_from_voxels(&chips, budget.max_grains);
     out.crushed = release.voxels();
@@ -258,6 +259,7 @@ pub fn strike(world: &mut World, event: &ImpactEvent, budget: StrikeBudget) -> S
     let in_bowl: HashMap<IVec3, f32> = inside.iter().filter(|(_, c)| !crushed.contains(c)).map(|&(d, c)| (c, d)).collect();
     let mut rim = Vec::new();
     let mut radial = Vec::new();
+    // determinism: ok — bonds are sorted and deduplicated right after this loop
     for (&cell, &depth) in &in_bowl {
         for d in FACES {
             let n = cell + d;
@@ -300,7 +302,9 @@ pub fn strike(world: &mut World, event: &ImpactEvent, budget: StrikeBudget) -> S
     let mut seeds: Vec<IVec3> = in_bowl.keys().copied().collect();
     seeds.sort_by_key(|c| (c.z, c.y, c.x));
     // Neighbours of the crushed core may now hang free as well.
-    for &c in &crushed {
+    let mut crushed_cells: Vec<IVec3> = crushed.iter().copied().collect();
+    crushed_cells.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+    for &c in &crushed_cells {
         for d in FACES { seeds.push(c + d); }
     }
     let mut pieces = Vec::new();
