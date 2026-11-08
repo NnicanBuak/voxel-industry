@@ -954,9 +954,7 @@ impl Game {
             self.physics_acc = end;
             steps += 1;
         }
-        if steps == MAX_PHYSICS_STEPS_PER_FRAME {
-            self.physics_acc = 0.0;
-        }
+        // Likewise the 0.1 s frame clamp bounds the steps due per frame; no step is discarded.
         if movement.look != Vec2::ZERO {
             // No physics step this frame: still turn the camera.
             self.player.update(
@@ -1054,10 +1052,8 @@ impl Game {
             self.sim_acc -= sim_dt;
             ticks += 1;
         }
-        if ticks == MAX_SIM_TICKS_PER_FRAME {
-            // Running behind: drop time rather than spiral.
-            self.sim_acc = 0.0;
-        }
+        // No tick is dropped when behind: the frame step is clamped to 0.1 s above, so at most
+        // three ticks come due per frame and the backlog cannot grow. Game time slows instead.
         Ok(())
     }
 
@@ -1218,10 +1214,7 @@ impl Game {
                 self.machines.tick_budgeted(
                     &mut self.world,
                     self.player.feet,
-                    MachineBudget {
-                        max_machines: 1024,
-                        max_ms: (1000.0 / SIM_HZ - self.sim.stats.tick_ms - 4.0).max(0.5),
-                    },
+                    MachineBudget { max_machines: 1024 },
                 );
                 timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
             } else {
@@ -1989,6 +1982,12 @@ impl Game {
             }
         }
         false
+    }
+
+    /// NOTE: helper from the uncommitted tree that committed `save.rs` already calls; added only
+    /// so this branch compiles.
+    pub(crate) fn player_is_outside_moon(&self) -> bool {
+        self.player.feet.distance_squared(self.world.center()) > self.world.body().mean_radius().powi(2)
     }
 
     /// The player dies on leaving the planet's pull and respawns on the launch pad. Retries

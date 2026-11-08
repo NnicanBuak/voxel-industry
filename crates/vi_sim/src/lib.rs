@@ -52,18 +52,18 @@ pub struct SimStats {
     pub tick_ms: f32,
 }
 
-/// Work and wall-clock limits for one step. A running parallel batch is always completed.
-#[derive(Clone, Copy, Debug)]
+/// Work limit for one step, counted in 8³ storage bricks. Never a time limit: what a tick
+/// processes and defers is a function of the world and the budget alone, so a slower machine
+/// takes longer per tick instead of simulating differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimBudget {
     pub max_bricks: usize,
-    pub max_ms: f32,
 }
 
 impl Default for SimBudget {
     fn default() -> Self {
         Self {
             max_bricks: 4096,
-            max_ms: 12.0,
         }
     }
 }
@@ -239,6 +239,24 @@ impl GranularSim {
         self.tick
     }
 
+    /// Feeds what decides future steps (awake bricks, sleep timers, scheduling cursors) into `h`,
+    /// in chunk-index order. Gravity caches are derived and left out.
+    pub fn hash_state(&self, h: &mut vi_core::determinism::StateHasher) {
+        h.write_u64(self.tick);
+        let mut indices: Vec<u32> = self.activity.keys().copied().collect();
+        indices.sort_unstable();
+        h.write_u64(indices.len() as u64);
+        for i in indices {
+            let a = &self.activity[&i];
+            h.write_u32(i);
+            h.write_u64(a.mask);
+            h.write_u64(a.allowed);
+            h.write_u64(a.last_step);
+            h.write_u32(a.cursor);
+            h.write_bytes(&a.ttl);
+        }
+    }
+
     /// Restricts work to the player's sphere (world voxel coordinates).
     /// Moving the sphere only resumes saved activity; untouched terrain stays asleep.
     /// Wake masks and timers outside it survive detail eviction, without catch-up ticks.
@@ -251,6 +269,7 @@ impl GranularSim {
         }
         let area = SimulationArea { center, radius_squared };
         self.active.clear();
+        // determinism: ok — the active list is sorted and deduplicated before it is used
         for (&i, a) in &mut self.activity {
             a.allowed = area.mask(world, i);
             if a.mask & a.allowed != 0 {
@@ -392,18 +411,11 @@ impl GranularSim {
         let mut to_wake = Vec::new();
         let mut trail: Vec<Move> = Vec::new();
         let mut incoming: HashMap<u32, Vec<IVec3>> = HashMap::new();
-        let max_ms = budget.map_or(f32::INFINITY, |(_, b)| b.max_ms.max(0.0));
-        let mut remaining = if max_ms > 0.0 {
-            budget.map_or(usize::MAX, |(_, b)| b.max_bricks)
-        } else {
-            0
-        };
-        // Smaller batches keep deadline overshoot bounded while still filling worker threads.
+        let mut remaining = budget.map_or(usize::MAX, |(_, b)| b.max_bricks);
+        // Fixed batch size: the order in which chunks see each other's moves is part of the rules.
         let batch_chunks = if budget.is_some() { 12 } else { usize::MAX };
         loop {
-            if remaining == 0
-                || (processed_bricks > 0 && started.elapsed().as_secs_f32() * 1000.0 >= max_ms)
-            {
+            if remaining == 0 {
                 break;
             }
             let Some(group) = groups
@@ -633,6 +645,7 @@ impl GranularSim {
             pending: FastSet::default(),
             out: &mut out,
         };
+        // determinism: ok — a per-chunk Vec filled in canonical processing order
         for &cell in incoming {
             ctx.mark_moved(cell);
         }

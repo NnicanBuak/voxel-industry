@@ -202,6 +202,18 @@ struct CampaignSave {
     building_levels: std::collections::HashMap<MachineKind, u8>,
 }
 
+/// Feeds campaign progress into a state hash, including the parts the save format skips.
+pub(crate) fn hash_campaign(c: &CampaignProgress, h: &mut vi_core::determinism::StateHasher) {
+    h.write_bytes(&bincode::serialize(&CampaignSave::from(c)).unwrap_or_default());
+    let mut levels: Vec<(usize, u8)> = c.building_levels.iter()
+        .map(|(kind, &level)| (MachineKind::ALL.iter().position(|k| k == kind).unwrap_or(usize::MAX), level))
+        .collect();
+    levels.sort_unstable();
+    h.write_u64(levels.len() as u64);
+    for (kind, level) in levels { h.write_u64(kind as u64); h.write_u8(level); }
+    h.write_u64(c.parcels.len() as u64);
+}
+
 impl From<&CampaignProgress> for CampaignSave {
     fn from(c: &CampaignProgress) -> Self {
         let mut buildings: Vec<MachineKind> = c.buildings.iter().copied().collect();
@@ -539,7 +551,7 @@ impl Game {
             jet_heat: self.player.jet_heat(),
             jet_locked: self.player.jet_locked(),
         };
-        if self.moon_report().gravity_fraction < RETURN_GRAVITY_FRACTION {
+        if self.player_is_outside_moon() && self.moon_report().gravity_fraction < RETURN_GRAVITY_FRACTION {
             if let Some((feet, heading, pitch)) = self.rocket_stand() {
                 log::info!("save: the player is adrift, saved at the launch pad instead");
                 save = PlayerSave { feet, velocity: Vec3::ZERO, heading, pitch, ..save };
@@ -596,7 +608,7 @@ impl Game {
         if self.tutorial.capsule_has_landed() { self.machines.finish_capsule_descent(); }
         self.highlight_voxels(None);
         // An older save may still have the player adrift.
-        if self.moon_report().gravity_fraction < RETURN_GRAVITY_FRACTION {
+        if self.player_is_outside_moon() && self.moon_report().gravity_fraction < RETURN_GRAVITY_FRACTION {
             self.stand_at_rocket();
         }
         Ok(())

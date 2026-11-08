@@ -166,6 +166,7 @@ impl CrackField {
         let mut groups: Vec<_> = self.groups.iter().collect();
         groups.sort_by_key(|(g, _)| (g.z, g.y, g.x));
         let mut out = Vec::with_capacity(self.entries);
+        // determinism: ok — sorted by group key on the previous lines
         for (group, entries) in groups {
             for (&index, bonds) in entries {
                 let local = IVec3::new((index & 7) as i32, (index >> 3 & 7) as i32, (index >> 6 & 7) as i32);

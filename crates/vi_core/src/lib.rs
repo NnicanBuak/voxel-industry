@@ -2,6 +2,7 @@
 
 pub mod assets;
 pub mod config;
+pub mod determinism;
 pub mod material;
 pub mod noise;
 pub mod pressure;

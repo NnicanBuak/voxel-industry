@@ -440,6 +440,38 @@ pub(crate) enum InventoryAction {
 }
 
 impl Toolbelt {
+    /// Feeds the tool state that decides future ticks (inventory, transit, charges, cooldowns)
+    /// into `h`. HUD-only fields (aim, hologram, messages) are excluded on purpose.
+    pub(crate) fn hash_state(&self, h: &mut vi_core::determinism::StateHasher) {
+        let v3 = |h: &mut vi_core::determinism::StateHasher, v: Vec3| h.write_f32s(&v.to_array());
+        h.write_bytes(format!("{:?}", self.tool).as_bytes());
+        for map in [&self.backpack, &self.shovel_load, &self.reserved] {
+            h.write_u64(map.len() as u64);
+            for (&m, &n) in map { h.write_u32(m as u32); h.write_u32(n); }
+        }
+        h.write_u32(self.shovel_reserved);
+        h.write_u64(self.pending.len() as u64);
+        for p in &self.pending {
+            h.write_u32(p.material as u32); h.write_u32(p.age as u32);
+            h.write_u32(p.duration as u32); h.write_bool(p.to_shovel);
+        }
+        h.write_u64(self.loose.len() as u64);
+        for &(p, m) in &self.loose { v3(h, p); h.write_u32(m as u32); }
+        h.write_u64(self.dynamites.len() as u64);
+        for d in &self.dynamites {
+            v3(h, d.position); v3(h, d.velocity); h.write_f32s(&d.rotation.to_array()); v3(h, d.spin);
+            h.write_u32(d.fuse); h.write_bool(d.stuck); h.write_u32(d.level as u32); h.write_f32(d.energy_scale);
+        }
+        h.write_u64(self.blast_count);
+        h.write_u64(self.suit_hit_count);
+        h.write_f32(self.suit_hit_energy);
+        h.write_u32(self.cooldown);
+        h.write_u32(self.swing.map_or(u32::MAX, |s| s));
+        h.write_f32(self.vacuum_carry);
+        for e in [&self.vacuum_eject, &self.shovel_eject] { h.write_u32(e.cooldown); h.write_f32(e.fraction); }
+        h.write_bool(self.blowing);
+    }
+
     pub(crate) fn transfer_inventory(&mut self, action: InventoryAction, machines: &mut MachineSystem, materials: &MaterialRegistry) {
         match action {
             InventoryAction::Machine { id, material, count, to_machine, slot } if to_machine => {

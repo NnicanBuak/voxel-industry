@@ -92,7 +92,16 @@ impl SplitMix {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MeteorSystem {
     config: MeteorConfig,
+    /// Stream of the event being resolved; reseeded from `seed`, `tick` and the class at every
+    /// step so earlier draws never shift later events.
     rng: SplitMix,
+    /// Root of the per-tick event seeds. Saves from before it existed take the saved `rng`
+    /// state, which keeps them deterministic from the moment they load.
+    #[serde(default)]
+    seed: Option<u64>,
+    /// Steps taken so far; with the seed it names each tick's events.
+    #[serde(default)]
+    tick: u64,
     pub active: Vec<Meteor>,
     /// Impacts so far.
     pub impacts: u64,
@@ -106,7 +115,7 @@ pub struct MeteorSystem {
 
 impl MeteorSystem {
     pub fn new(config: MeteorConfig, seed: u64) -> Self {
-        Self { config, rng: SplitMix(seed), active: Vec::new(), impacts: 0, last_impact: None, observer: None }
+        Self { config, rng: SplitMix(seed), seed: Some(seed), tick: 0, active: Vec::new(), impacts: 0, last_impact: None, observer: None }
     }
 
     /// Tells the scheduler where the player stands so new falls happen in their sky.
@@ -127,10 +136,16 @@ impl MeteorSystem {
         if !dt.is_finite() || dt <= 0.0 {
             return Vec::new();
         }
+        let seed = *self.seed.get_or_insert(self.rng.0);
+        let tick = vi_core::determinism::TickId(self.tick);
+        self.tick += 1;
         for class in 0..3 {
             let mean = self.config.mean_interval_s[class];
-            if mean > 0.0 && self.rng.unit() < 1.0 - (-dt / mean).exp() {
-                self.spawn_random(world, class);
+            if mean > 0.0 {
+                self.rng = SplitMix(vi_core::determinism::event_seed(seed, tick, class as u32, 0));
+                if self.rng.unit() < 1.0 - (-dt / mean).exp() {
+                    self.spawn_random(world, class);
+                }
             }
         }
         let voxel_m = world.body().voxel_m();

@@ -342,7 +342,7 @@ fn machine_budget_processes_one_ready_rocket_per_tick() {
         assert_eq!(machines.load_rocket_at(world.materials(), cell, sand, 1), 1);
     }
     machines.toggle_reward(0);
-    let budget = MachineBudget { max_machines: 1, max_ms: f32::INFINITY };
+    let budget = MachineBudget { max_machines: 1 };
     machines.tick_budgeted(&mut world, near, budget);
     assert_eq!(machines.rocket().unwrap().phase, RocketPhase::Closing);
     assert_eq!(machines.stats.processed, 1);
@@ -507,7 +507,7 @@ fn launch_deck_uses_model_collision_without_voxel_hulls() {
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
     assert_eq!(machines.count() - 1, 1, "the deck is one foundation");
     // Foundations are never ticked and never take a budgeted machine slot from the rocket.
-    machines.tick_budgeted(&mut world, origin, MachineBudget { max_machines: 1, max_ms: f32::INFINITY });
+    machines.tick_budgeted(&mut world, origin, MachineBudget { max_machines: 1 });
     assert_eq!((machines.stats.processed, machines.stats.deferred), (1, 0));
     assert!(machines.simulation_regions(&world).len() < 64, "every foundation keeps sand awake");
     // The deck has model collision under the collection ring, without invisible voxel hulls.

@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use glam::Vec3;
+use vi_core::determinism::{StateHasher, TickId, SIMULATION_RULES_VERSION};
 use vi_core::{CollisionShape, FootPressure, OrientedBox, OrientedCapsule};
 use vi_machines::{MachineBudget, MachineSystem};
 use vi_moon::MoonBody;
@@ -60,6 +61,7 @@ pub(crate) fn step_loose_matter(world: &mut World, machines: &MachineSystem, dt:
     world.step_debris_with_ball_contacts(dt, player_capsule, &buildings)
 }
 
+#[derive(Clone)]
 pub struct TickRequest {
     pub controls: Toolbelt,
     pub input: ToolInput,
@@ -93,9 +95,13 @@ enum Job {
     Tick(Box<TickRequest>),
     /// Capture the world part of a save between ticks; `eye` and `look` place the hand tool.
     Save { eye: Vec3, look: Vec3, reply: Sender<WorldCapture> },
+    /// Hash the authoritative state between ticks.
+    Hash { reply: Sender<StateHashes> },
 }
 
 pub struct TickResult {
+    /// Tick this result completes.
+    pub tick: TickId,
     pub updates: Vec<(u32, u64, Chunk, bool)>,
     pub machines: MachineSystem,
     pub tools: Toolbelt,
@@ -116,6 +122,195 @@ pub struct TickResult {
     pub player_impulse_m_s: Vec3,
 }
 
+/// Hashes of the authoritative state, per subsystem so the first diverging one is visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateHashes {
+    pub tick: TickId,
+    pub voxels: u64,
+    pub granular: u64,
+    pub grains: u64,
+    pub body: u64,
+    pub machines: u64,
+    pub tools: u64,
+    pub meteors: u64,
+    pub total: u64,
+}
+
+/// Everything one authoritative tick reads and writes. The worker thread owns one; tests and
+/// replays drive the same type inline, so both paths run the same code in the same order.
+pub(crate) struct AuthoritativeSim {
+    pub world: World,
+    pub sim: GranularSim,
+    pub machines: MachineSystem,
+    pub tools: Toolbelt,
+    pub meteors: MeteorSystem,
+    pub generator_revision: u64,
+    pub tick: TickId,
+}
+
+impl AuthoritativeSim {
+    pub fn new(world: World, sim: GranularSim, machines: MachineSystem, tools: Toolbelt,
+        meteors: MeteorSystem, generator_revision: u64) -> Self {
+        Self { world, sim, machines, tools, meteors, generator_revision, tick: TickId(0) }
+    }
+
+    /// Runs one tick. Stage order is the protocol (see `SIMULATION_RULES_VERSION`): commands
+    /// and tools, then granular matter, machines, meteors, loose debris, and the moon.
+    /// `wait_ms` is profiling only and never read by the rules.
+    pub fn tick(&mut self, request: &TickRequest, wait_ms: f32) -> TickResult {
+        let Self { world, sim, machines, tools, meteors, generator_revision, tick } = self;
+        *tick = tick.next();
+        let started = Instant::now();
+        let mut timings = SimTimings { wait_ms, ..Default::default() };
+        tools.copy_controls_from(&request.controls);
+        tools.message = None;
+        if request.capsule_landed { machines.finish_capsule_descent(); }
+        if request.grant_progression {
+            machines.grant_all_upgrades_and_buildings();
+            machines.credits = crate::game::DEBUG_MAX_CREDITS;
+            tools.message = Some("Test: upgrades, buildings and maximum credits granted".into());
+        }
+        for &index in &request.reward_toggles { machines.toggle_reward(index); }
+        for &id in &request.reward_pickups { machines.collect_reward(id, request.eye, request.look); }
+        let progression = machines.progression().clone();
+        tools.sync_campaign(
+            machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
+            progression.shovel_capacity_voxels, progression.dynamite_energy,
+        );
+        for &action in &request.inventory_actions { tools.transfer_inventory(action, machines, world.materials()); }
+        world.advance_flights();
+        tools.apply(world, machines, request.target, request.eye, request.look, request.input, 1.0 / SIM_HZ);
+        let player_impulse_m_s = if request.paused { Vec3::ZERO } else {
+            let blast = if request.player_noclip { Vec3::ZERO } else {
+                crate::blast::player_impulse(
+                    &tools.blast_events, request.collision_shapes[0].center(),
+                    world.up_at(request.focus), world.body().voxel_m(), request.player_mass_kg,
+                )
+            };
+            blast + tools.recoil_m_s
+        };
+        if let Some(fraction) = request.ship_fraction {
+            ship_fraction(world, fraction);
+        }
+        if request.send_rocket {
+            machines.send_rockets_off();
+        }
+        timings.tools_ms = started.elapsed().as_secs_f32() * 1000.0;
+        if !request.paused {
+            if !request.player_noclip && request.foot_pressure.feet != 0 {
+                sim.apply_foot_pressure(world, &request.foot_shapes, request.foot_pressure);
+            }
+            if !request.player_noclip {
+                sim.wake_player_contacts(world, &request.collision_shapes);
+            }
+            configure_simulation_area(sim, world, machines, request.focus);
+            let obstacles = granular_obstacles(machines);
+            let granular_started = Instant::now();
+            if let Some(budget) = request.budget {
+                sim.step_budgeted_with_obstacles(world, request.focus, budget, &obstacles);
+                timings.granular_ms = granular_started.elapsed().as_secs_f32() * 1000.0;
+                let machines_started = Instant::now();
+                machines.tick_budgeted(world, request.focus, MachineBudget { max_machines: 1024 });
+                timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
+            } else {
+                sim.step_with_obstacles(world, &obstacles);
+                timings.granular_ms = granular_started.elapsed().as_secs_f32() * 1000.0;
+                let machines_started = Instant::now();
+                machines.tick(world);
+                timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
+            }
+            meteors.set_observer(request.focus);
+            if let Some(strike) = meteors.step(world, 1.0 / SIM_HZ).last() {
+                tools.message = Some(crate::meteors::strike_message(strike));
+            }
+            let debris_started = Instant::now();
+            let hit_energy = step_loose_matter(world, machines, 1.0 / SIM_HZ, request.input.player_capsule);
+            timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
+            if hit_energy > 0.0 {
+                tools.suit_hit_count += 1;
+                tools.suit_hit_energy = hit_energy;
+            }
+            step_body(world, machines, tools, request.focus, generator_revision, 1.0 / SIM_HZ, request.day_night_cycle);
+        }
+        let progression = machines.progression().clone();
+        tools.sync_campaign(
+            machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
+            progression.shovel_capacity_voxels, progression.dynamite_energy,
+        );
+        let world_started = Instant::now();
+        world.protect_simulation(sim.active_chunks());
+        world.stream_visible(&[], request.focus);
+        let updates = world.drain_simulation_updates();
+        timings.world_updates_ms = world_started.elapsed().as_secs_f32() * 1000.0;
+        let snapshot_started = Instant::now();
+        let mut result = TickResult {
+            tick: *tick,
+            player_impulse_m_s,
+            updates,
+            machines: machines.clone(),
+            tools: tools.clone(),
+            meteors: meteors.clone(),
+            stats: sim.stats,
+            active: sim.active_chunks().to_vec(),
+            flights: world.flights().to_vec(),
+            fragments: world.fragments().to_vec(),
+            body: world.body_query_copy(),
+            grains: world.grain_count(),
+            tick_ms: 0.0,
+            timings,
+        };
+        result.timings.snapshot_ms = snapshot_started.elapsed().as_secs_f32() * 1000.0;
+        result.timings.tick_ms = started.elapsed().as_secs_f32() * 1000.0;
+        result.tick_ms = result.timings.tick_ms;
+        result
+    }
+
+    /// Hash of the authoritative state between ticks. Reads only; render data (GPU buffers,
+    /// flights, which regions are resident) is not part of it.
+    pub fn state_hashes(&self) -> StateHashes {
+        let serialized = |bytes: Vec<u8>| { let mut h = StateHasher::new(); h.write_bytes(&bytes); h.finish() };
+        let mut voxels = StateHasher::new();
+        for (index, cells) in self.world.export_edits() {
+            voxels.write_u32(index);
+            voxels.write_bytes(&cells);
+        }
+        let mut granular = StateHasher::new();
+        self.sim.hash_state(&mut granular);
+        let mut grains = StateHasher::new();
+        let individual = self.world.export_individual_grains();
+        grains.write_u64(individual.len() as u64);
+        for (p, v, m) in individual {
+            grains.write_f32s(&p.to_array());
+            grains.write_f32s(&v.to_array());
+            grains.write_u32(m as u32);
+        }
+        let balls = self.world.export_sand_balls();
+        grains.write_u64(balls.len() as u64);
+        for (p, v, m, n) in balls {
+            grains.write_f32s(&p.to_array());
+            grains.write_f32s(&v.to_array());
+            grains.write_u32(m as u32);
+            grains.write_u32(n);
+        }
+        let body = serialized(bincode::serialize(&self.world.body().save_state()).unwrap_or_default());
+        let mut machines = StateHasher::new();
+        machines.write_bytes(&bincode::serialize(&self.machines.save_state()).unwrap_or_default());
+        crate::save::hash_campaign(self.machines.campaign(), &mut machines);
+        let mut tools = StateHasher::new();
+        self.tools.hash_state(&mut tools);
+        let meteors = serialized(bincode::serialize(&self.meteors).unwrap_or_default());
+        let parts = [voxels.finish(), granular.finish(), grains.finish(), body, machines.finish(), tools.finish(), meteors];
+        let mut total = StateHasher::new();
+        total.write_u32(SIMULATION_RULES_VERSION);
+        total.write_u64(self.tick.0);
+        parts.iter().for_each(|&p| total.write_u64(p));
+        StateHashes {
+            tick: self.tick, voxels: parts[0], granular: parts[1], grains: parts[2], body: parts[3],
+            machines: parts[4], tools: parts[5], meteors: parts[6], total: total.finish(),
+        }
+    }
+}
+
 pub struct SimWorker {
     requests: Option<SyncSender<Job>>,
     results: Receiver<TickResult>,
@@ -125,166 +320,38 @@ pub struct SimWorker {
 
 impl SimWorker {
     pub fn new(
-        mut world: World,
-        mut sim: GranularSim,
-        mut machines: MachineSystem,
-        mut tools: Toolbelt,
-        mut meteors: MeteorSystem,
-        mut generator_revision: u64,
+        world: World,
+        sim: GranularSim,
+        machines: MachineSystem,
+        tools: Toolbelt,
+        meteors: MeteorSystem,
+        generator_revision: u64,
     ) -> Result<Self> {
         let (requests, receiver) = mpsc::sync_channel::<Job>(1);
         let (sender, results) = mpsc::channel();
+        let mut state = AuthoritativeSim::new(world, sim, machines, tools, meteors, generator_revision);
         let thread = thread::Builder::new()
             .name("voxel-simulation".into())
             .spawn(move || {
                 let mut idle_since = Instant::now();
                 while let Ok(job) = receiver.recv() {
                     let waited = idle_since.elapsed();
-                    let request = match job {
-                        Job::Tick(request) => request,
+                    match job {
+                        Job::Tick(request) => {
+                            let result = state.tick(&request, waited.as_secs_f32() * 1000.0);
+                            if sender.send(result).is_err() {
+                                break;
+                            }
+                        }
                         Job::Save { eye, look, reply } => {
                             // Released tool matter reaches the render
                             // world with the next tick's updates.
-                            let _ = reply.send(capture_world(&mut world, &mut machines, &mut tools, eye, look, &meteors));
-                            idle_since = Instant::now();
-                            continue;
+                            let AuthoritativeSim { world, machines, tools, meteors, .. } = &mut state;
+                            let _ = reply.send(capture_world(world, machines, tools, eye, look, meteors));
                         }
-                    };
-                    let started = Instant::now();
-                    let mut timings = SimTimings { wait_ms: waited.as_secs_f32() * 1000.0, ..Default::default() };
-                    tools.copy_controls_from(&request.controls);
-                    tools.message = None;
-                    if request.capsule_landed { machines.finish_capsule_descent(); }
-                    if request.grant_progression {
-                        machines.grant_all_upgrades_and_buildings();
-                        machines.credits = crate::game::DEBUG_MAX_CREDITS;
-                        tools.message = Some("Test: upgrades, buildings and maximum credits granted".into());
-                    }
-                    for &index in &request.reward_toggles { machines.toggle_reward(index); }
-                    for &id in &request.reward_pickups { machines.collect_reward(id, request.eye, request.look); }
-                    let progression = machines.progression().clone();
-                    tools.sync_campaign(
-                        machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
-                        progression.shovel_capacity_voxels, progression.dynamite_energy,
-                    );
-                    for &action in &request.inventory_actions { tools.transfer_inventory(action, &mut machines, world.materials()); }
-                    world.advance_flights();
-                    tools.apply(
-                        &mut world,
-                        &mut machines,
-                        request.target,
-                        request.eye,
-                        request.look,
-                        request.input,
-                        1.0 / SIM_HZ,
-                    );
-                    let player_impulse_m_s = if request.paused { Vec3::ZERO } else {
-                        let blast = if request.player_noclip { Vec3::ZERO } else {
-                            crate::blast::player_impulse(
-                                &tools.blast_events, request.collision_shapes[0].center(),
-                                world.up_at(request.focus), world.body().voxel_m(), request.player_mass_kg,
-                            )
-                        };
-                        blast + tools.recoil_m_s
-                    };
-                    if let Some(fraction) = request.ship_fraction {
-                        ship_fraction(&mut world, fraction);
-                    }
-                    if request.send_rocket {
-                        machines.send_rockets_off();
-                    }
-                    timings.tools_ms = started.elapsed().as_secs_f32() * 1000.0;
-                    if !request.paused {
-                        if !request.player_noclip && request.foot_pressure.feet != 0 {
-                            sim.apply_foot_pressure(
-                                &mut world,
-                                &request.foot_shapes,
-                                request.foot_pressure,
-                            );
+                        Job::Hash { reply } => {
+                            let _ = reply.send(state.state_hashes());
                         }
-                        if !request.player_noclip {
-                            sim.wake_player_contacts(&mut world, &request.collision_shapes);
-                        }
-                        configure_simulation_area(&mut sim, &world, &machines, request.focus);
-                        let obstacles = granular_obstacles(&machines);
-                        let granular_started = Instant::now();
-                        if let Some(budget) = request.budget {
-                            sim.step_budgeted_with_obstacles(
-                                &mut world,
-                                request.focus,
-                                budget,
-                                &obstacles,
-                            );
-                            timings.granular_ms = granular_started.elapsed().as_secs_f32() * 1000.0;
-                            let machines_started = Instant::now();
-                            machines.tick_budgeted(
-                                &mut world,
-                                request.focus,
-                                MachineBudget {
-                                    max_machines: 1024,
-                                    max_ms: (1000.0 / SIM_HZ - sim.stats.tick_ms - 4.0).max(0.5),
-                                },
-                            );
-                            timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
-                        } else {
-                            sim.step_with_obstacles(&mut world, &obstacles);
-                            timings.granular_ms = granular_started.elapsed().as_secs_f32() * 1000.0;
-                            let machines_started = Instant::now();
-                            machines.tick(&mut world);
-                            timings.machines_ms = machines_started.elapsed().as_secs_f32() * 1000.0;
-                        }
-                        meteors.set_observer(request.focus);
-                        if let Some(strike) = meteors.step(&mut world, 1.0 / SIM_HZ).last() {
-                            tools.message = Some(crate::meteors::strike_message(strike));
-                        }
-                        let debris_started = Instant::now();
-                        let hit_energy = step_loose_matter(&mut world, &machines, 1.0 / SIM_HZ, request.input.player_capsule);
-                        timings.debris_ms = debris_started.elapsed().as_secs_f32() * 1000.0;
-                        if hit_energy > 0.0 {
-                            tools.suit_hit_count += 1;
-                            tools.suit_hit_energy = hit_energy;
-                        }
-                        step_body(
-                            &mut world,
-                            &machines,
-                            &tools,
-                            request.focus,
-                            &mut generator_revision,
-                            1.0 / SIM_HZ,
-                            request.day_night_cycle,
-                        );
-                    }
-                    let progression = machines.progression().clone();
-                    tools.sync_campaign(
-                        machines.campaign().clone(), progression.tool_strength, progression.backpack_capacity_voxels,
-                        progression.shovel_capacity_voxels, progression.dynamite_energy,
-                    );
-                    let world_started = Instant::now();
-                    world.protect_simulation(sim.active_chunks());
-                    world.stream_visible(&[], request.focus);
-                    let updates = world.drain_simulation_updates();
-                    timings.world_updates_ms = world_started.elapsed().as_secs_f32() * 1000.0;
-                    let snapshot_started = Instant::now();
-                    let mut result = TickResult {
-                        player_impulse_m_s,
-                        updates,
-                        machines: machines.clone(),
-                        tools: tools.clone(),
-                        meteors: meteors.clone(),
-                        stats: sim.stats,
-                        active: sim.active_chunks().to_vec(),
-                        flights: world.flights().to_vec(),
-                        fragments: world.fragments().to_vec(),
-                        body: world.body_query_copy(),
-                        grains: world.grain_count(),
-                        tick_ms: 0.0,
-                        timings,
-                    };
-                    result.timings.snapshot_ms = snapshot_started.elapsed().as_secs_f32() * 1000.0;
-                    result.timings.tick_ms = started.elapsed().as_secs_f32() * 1000.0;
-                    result.tick_ms = result.timings.tick_ms;
-                    if sender.send(result).is_err() {
-                        break;
                     }
                     idle_since = Instant::now();
                 }
@@ -295,6 +362,17 @@ impl SimWorker {
             thread: Some(thread),
             busy: false,
         })
+    }
+
+    /// Hash of the worker's authoritative state, taken after the tick in flight (if any).
+    pub fn request_state_hashes(&mut self) -> Result<Receiver<StateHashes>> {
+        let (reply, receiver) = mpsc::channel();
+        self.requests
+            .as_ref()
+            .expect("live simulation worker")
+            .send(Job::Hash { reply })
+            .map_err(|_| anyhow!("simulation worker stopped"))?;
+        Ok(receiver)
     }
 
     pub fn busy(&self) -> bool {
