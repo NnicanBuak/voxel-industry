@@ -175,7 +175,7 @@ mod input_tests {
         assert_eq!(body(&game).layer, vi_render::ModelLayer::Player);
         assert!(game.model_instances().iter().any(|m| m.layer == vi_render::ModelLayer::Viewmodel));
         assert_eq!(game.view_camera().position, eye.position);
-        game.toggle_third_person();
+        game.cycle_view();
         let aim = game.camera();
         let view = game.view_camera();
         assert_eq!(aim.forward, eye.forward);
@@ -219,6 +219,25 @@ mod input_tests {
         game.camera_override = Some(game.camera());
         let models = game.model_instances();
         assert!(models.iter().all(|m| m.layer != vi_render::ModelLayer::Viewmodel));
+    }
+
+    #[test]
+    fn f5_cycles_first_third_and_orbit_views() {
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        let state = |g: &Game| (g.third_person, g.orbit_camera);
+        let mut seen = vec![state(&game)];
+        for _ in 0..3 {
+            game.cycle_view();
+            seen.push(state(&game));
+        }
+        assert_eq!(seen, [(false, false), (true, false), (true, true), (false, false)]);
+        game.cycle_view();
+        game.cycle_view();
+        // Orbit: the camera is centred on the player, no sideways offset.
+        let eye = game.player.eye(&game.world);
+        let (aim, _) = game.third_person_rig(&game.player).unwrap();
+        assert!(aim.distance(eye) < 1e-4, "orbit aim origin {aim:?} vs eye {eye:?}");
+        assert_eq!(game.view_name(), "Вид от третьего лица: орбита");
     }
 
     #[test]
@@ -544,6 +563,9 @@ pub struct Game {
     pub player: Player,
     /// F5 view: the camera floats behind the player and their body is drawn.
     pub third_person: bool,
+    /// Third-person orbit view: the camera is centred on the body and the mouse turns it round
+    /// the body, which turns to face its movement instead of the view. Only with `third_person`.
+    pub orbit_camera: bool,
     player_model: PlayerModel,
     tool_palette: ToolPalette,
     box_models: vi_render::BoxModels,
@@ -668,6 +690,7 @@ impl Game {
             machines,
             player,
             third_person: false,
+            orbit_camera: false,
             player_model,
             tool_palette,
             box_models,
@@ -1491,6 +1514,7 @@ impl Game {
             swing,
             working: self.arm_work > 0.5,
             aiming: self.tools.tool == Tool::Vacuum && self.arm_work > 0.5,
+            orbit: self.third_person && self.orbit_camera && self.camera_override.is_none(),
             dt,
         });
     }
@@ -1511,8 +1535,22 @@ impl Game {
         Some(player)
     }
 
-    pub fn toggle_third_person(&mut self) {
-        self.third_person = !self.third_person;
+    /// F5: first person, third person, orbit, and back.
+    pub fn cycle_view(&mut self) {
+        (self.third_person, self.orbit_camera) = match (self.third_person, self.orbit_camera) {
+            (false, _) => (true, false),
+            (true, false) => (true, true),
+            (true, true) => (false, false),
+        };
+    }
+
+    /// Name of the current F5 view, for the on-screen message.
+    pub fn view_name(&self) -> &'static str {
+        match (self.third_person, self.orbit_camera) {
+            (false, _) => "Вид от первого лица",
+            (true, false) => "Вид от третьего лица",
+            (true, true) => "Вид от третьего лица: орбита",
+        }
     }
 
     /// Free distance along `dir` from `from`, at most `wanted` voxels, short of terrain.
@@ -1531,7 +1569,9 @@ impl Game {
         let eye = player.eye(&self.world);
         let forward = player.view_dir(&self.world);
         let right = forward.cross(player.up(&self.world)).normalize_or_zero();
-        let aim = eye + right * self.clear_distance(eye, right, THIRD_PERSON_SIDE_M * VPM);
+        // The orbit view is centred on the body; the plain third person sits over the shoulder.
+        let side = if self.orbit_camera { 0.0 } else { self.clear_distance(eye, right, THIRD_PERSON_SIDE_M * VPM) };
+        let aim = eye + right * side;
         Some((aim, self.clear_distance(aim, -forward, THIRD_PERSON_BACK_M * VPM)))
     }
 

@@ -887,8 +887,8 @@ impl App {
                 self.game.graphics.player_model_visible = !self.game.graphics.player_model_visible;
             }
             KeyCode::F5 => {
-                self.game.toggle_third_person();
-                self.game.tools.message = Some(if self.game.third_person { "Вид от третьего лица" } else { "Вид от первого лица" }.into());
+                self.game.cycle_view();
+                self.game.tools.message = Some(self.game.view_name().into());
             }
             KeyCode::F11 => {
                 self.game.graphics.fullscreen = !self.game.graphics.fullscreen;
