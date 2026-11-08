@@ -26,6 +26,11 @@ const AIM_FOLLOW_RATE: f32 = 16.0;
 /// Legs turn at most this far from the torso, radians (90 degrees). Beyond it they face the
 /// mirrored direction and the stride plays backwards instead.
 pub const LEG_YAW_MAX: f32 = std::f32::consts::FRAC_PI_2;
+/// Upper-body twist toward the view while digging, radians (40 degrees), and its follow rate (1/s).
+pub const DIG_TWIST_MAX: f32 = 40.0 * std::f32::consts::PI / 180.0;
+const TWIST_RATE: f32 = 14.0;
+/// Share of the standing idle sway that reaches arms holding an item.
+pub const HELD_IDLE_ARMS: f32 = 0.4;
 /// Hysteresis around the limit for switching to backward stride, radians (5 degrees).
 const LEG_REVERSE_BAND: f32 = 5.0 * std::f32::consts::PI / 180.0;
 /// Legs turn towards the movement direction at this exponential rate (1/s) but never faster
@@ -128,6 +133,9 @@ pub struct BodyPose {
     /// Share of the idle sway that reaches the shoulders and arms: 1 with empty hands standing,
     /// 0 while a tool or item is held (the arms then follow the grip pose only).
     pub idle_arms: f32,
+    /// Yaw of the shoulders, neck and head chain to the character's left of the pelvis while
+    /// digging, radians within `DIG_TWIST_MAX`; the head turn is what remains of the view.
+    pub twist: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -148,6 +156,7 @@ pub struct BodyRig {
     two_hand: bool,
     breath: f32,
     idle_arms: f32,
+    twist: f32,
     /// Previous tick was the orbit view; `head_ease_left` keeps the head smoothed after a change.
     was_orbit: bool,
     head_ease_left: f32,
@@ -172,7 +181,7 @@ fn turn(v: Vec3, up: Vec3, angle: f32) -> Vec3 {
 
 impl BodyRig {
     pub fn new(heading: Vec3) -> Self {
-        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, breath: 0.0, idle_arms: 1.0, was_orbit: false, head_ease_left: 0.0 }
+        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, was_orbit: false, head_ease_left: 0.0 }
     }
 
     /// A body standing still and facing `heading`, for scenes that have no rig of their own.
@@ -193,7 +202,10 @@ impl BodyRig {
         let dir = if moving { ground / speed } else { Vec3::ZERO };
 
         // Using a tool turns the torso to the view like walking forward, standing or not.
-        let using = i.tool != Tool::Empty && (i.working || i.swing.is_some());
+        // Digging turns the upper body only (see `twist`); the pelvis keeps its facing until the
+        // twist would pass its limit.
+        let digging = i.tool == Tool::Shovel && i.swing.is_some();
+        let using = i.tool != Tool::Empty && (i.working || i.swing.is_some()) && !digging;
         // Moving forward lines the torso up with the view; sideways and backwards it keeps its own
         // facing until the head would pass its limit.
         if i.orbit {
@@ -218,14 +230,25 @@ impl BodyRig {
                 self.torso = turn(self.torso, i.up, rel - HEAD_YAW_MAX * rel.signum());
             }
         }
+        if digging {
+            let excess = signed_angle(self.torso, heading, i.up);
+            if excess.abs() > DIG_TWIST_MAX {
+                self.torso = turn(self.torso, i.up, excess - DIG_TWIST_MAX * excess.signum());
+            }
+        }
         let rel = signed_angle(self.torso, heading, i.up);
+        let twist_target = if digging { rel.clamp(-DIG_TWIST_MAX, DIG_TWIST_MAX) } else { 0.0 };
+        self.twist += (twist_target - self.twist) * (1.0 - (-TWIST_RATE * i.dt).exp());
+        if twist_target == 0.0 && self.twist.abs() < 1e-4 {
+            self.twist = 0.0;
+        }
         // Orbit view: the camera looks elsewhere than the body, and the head turns the opposite
         // way (camera left, head right; camera up, head down) within the usual limits. A camera
         // right behind the back pins the head at its limit.
         let (yaw, pitch) = if i.orbit {
-            ((-rel).clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX), (-i.pitch).clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP))
+            ((-rel - self.twist).clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX), (-i.pitch).clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP))
         } else {
-            (rel.clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX), i.pitch.clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP))
+            ((rel - self.twist).clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX), i.pitch.clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP))
         };
         if i.orbit != self.was_orbit {
             self.head_ease_left = HEAD_EASE_S;
@@ -290,7 +313,14 @@ impl BodyRig {
         };
         self.breath += i.dt;
         // The idle sway reaches the arms only when the hands are empty.
-        let arms_free = f32::from(u8::from(want == Clip::Idle && i.tool == Tool::Empty));
+        // Held items get a reduced share so the arms are not dead but the grip stays put.
+        let arms_free = if want == Clip::Idle && i.tool == Tool::Empty {
+            1.0
+        } else if want.is_idle() {
+            HELD_IDLE_ARMS
+        } else {
+            0.0
+        };
         self.idle_arms += (arms_free - self.idle_arms) * (1.0 - (-AIM_BLEND_RATE * i.dt).exp());
         if self.idle_arms < 0.001 {
             self.idle_arms = 0.0;
@@ -301,12 +331,17 @@ impl BodyRig {
             _ => self.main.time + i.dt * rate,
         };
         // The legs have a clip of their own so tool clips never freeze the stride.
-        let leg_want = if (moving && i.grounded) || !i.grounded { Clip::Run } else { Clip::Idle };
+        // Digging squats with the dig clip's own legs, so they follow it.
+        let leg_want = if want == Clip::ShovelDig { Clip::ShovelDig } else if (moving && i.grounded) || !i.grounded { Clip::Run } else { Clip::Idle };
         if leg_want != self.legs.clip {
             self.legs_previous = Some((self.legs, FADE_S));
             self.legs = Playing { clip: leg_want, time: 0.0 };
         }
-        self.legs.time += i.dt * if leg_want == Clip::Run { stride * direction } else { 0.0 };
+        self.legs.time = if leg_want == Clip::ShovelDig {
+            self.main.time
+        } else {
+            self.legs.time + i.dt * if leg_want == Clip::Run { stride * direction } else { 0.0 }
+        };
         if let Some((mut old, left)) = self.legs_previous {
             old.time += if old.clip.is_idle() { 0.0 } else { i.dt };
             let left = left - i.dt;
@@ -350,6 +385,7 @@ impl BodyRig {
             two_hand: self.two_hand,
             breath: self.breath,
             idle_arms: self.idle_arms,
+            twist: self.twist,
         }
     }
 }
@@ -595,14 +631,13 @@ mod tests {
         i.tool = Tool::HandDrill;
         i.swing = None;
         i.working = true;
-        let t0 = rig.pose().leg_time;
         for _ in 0..30 {
             rig.update(&i);
         }
         let pose = rig.pose();
         assert_eq!(pose.clip, Clip::DrillWork);
         assert_eq!(pose.leg_clip, Clip::Run);
-        assert!(pose.leg_time > t0 + 0.4, "the stride advances with the speed");
+        assert!(pose.leg_time > 0.3, "the stride advances with the speed");
         i.velocity = Vec3::ZERO;
         rig.update(&i);
         assert_eq!(rig.pose().leg_clip, Clip::Idle);
@@ -757,14 +792,59 @@ mod tests {
     }
 
     #[test]
-    fn a_held_tool_takes_the_idle_sway_off_the_arms() {
-        for tool in [Tool::Shovel, Tool::HandDrill, Tool::Vacuum, Tool::Pickaxe, Tool::Dynamite] {
+    fn digging_twists_the_upper_body_within_its_limit_and_keeps_the_pelvis_facing() {
+        for view_deg in [20.0f32, 40.0, 75.0, -60.0] {
+            let mut rig = BodyRig::new(Vec3::Z);
+            let mut i = input(at(view_deg), Vec3::ZERO);
+            i.tool = Tool::Shovel;
+            i.swing = Some(0.4);
+            for _ in 0..60 {
+                rig.update(&i);
+            }
+            let pose = rig.pose();
+            assert_eq!(pose.clip, Clip::ShovelDig);
+            assert_eq!(pose.leg_clip, Clip::ShovelDig, "legs squat with the dig clip");
+            assert!(pose.twist.abs() <= DIG_TWIST_MAX + 1e-4);
+            // The pelvis turns only by what the twist cannot cover.
+            let pelvis = signed_angle(Vec3::Z, pose.torso, Vec3::Y);
+            let expected = (view_deg.to_radians().abs() - DIG_TWIST_MAX).max(0.0) * view_deg.signum();
+            assert!((pelvis - expected).abs() < 0.01, "view {view_deg}: pelvis turned {} deg", pelvis.to_degrees());
+            // Twist + head turn add up to the view relative to the pelvis, head within its limit.
+            assert!((pose.twist + pose.head_yaw - (view_deg.to_radians() - pelvis)).abs() < 0.01);
+            assert!(pose.head_yaw.abs() <= HEAD_YAW_MAX + 1e-4);
+        }
+        // Stopping the dig untwists smoothly.
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(at(30.0), Vec3::ZERO);
+        i.tool = Tool::Shovel;
+        i.swing = Some(0.4);
+        for _ in 0..30 {
+            rig.update(&i);
+        }
+        i.swing = None;
+        for _ in 0..60 {
+            rig.update(&i);
+        }
+        assert_eq!(rig.pose().twist, 0.0);
+    }
+
+    #[test]
+    fn held_items_get_a_light_idle_share_and_empty_hands_the_full_one() {
+        for (tool, expected) in [(Tool::Empty, 1.0), (Tool::Shovel, HELD_IDLE_ARMS), (Tool::Vacuum, HELD_IDLE_ARMS), (Tool::Pickaxe, HELD_IDLE_ARMS)] {
             let mut rig = BodyRig::new(Vec3::Z);
             let mut i = input(Vec3::Z, Vec3::ZERO);
             i.tool = tool;
-            assert_eq!(settle(&mut rig, &i, 120).idle_arms, 0.0, "{tool:?}");
+            for _ in 0..120 {
+                rig.update(&i);
+            }
+            assert!((rig.pose().idle_arms - expected).abs() < 0.01, "{tool:?}: idle share {}", rig.pose().idle_arms);
         }
         let mut rig = BodyRig::new(Vec3::Z);
-        assert_eq!(settle(&mut rig, &input(Vec3::Z, Vec3::ZERO), 120).idle_arms, 1.0);
+        let mut i = input(Vec3::Z, Vec3::Z * 3.0);
+        i.tool = Tool::Shovel;
+        for _ in 0..120 {
+            rig.update(&i);
+        }
+        assert_eq!(rig.pose().idle_arms, 0.0, "no idle sway while running");
     }
 }

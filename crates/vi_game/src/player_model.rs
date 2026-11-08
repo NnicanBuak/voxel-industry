@@ -248,6 +248,13 @@ impl PlayerModel {
             let legs = Quat::from_rotation_y(pose.leg_yaw);
             tweak.turns.extend([(self.thigh_l, legs), (self.thigh_r, legs)]);
         }
+        // Digging: the shoulders, neck and head turn toward the view about the vertical axis.
+        if pose.twist != 0.0 {
+            let twist = Quat::from_rotation_y(pose.twist);
+            for bone in [self.neck, self.shoulder_l, self.shoulder_r] {
+                add_turn(&mut tweak.turns, bone, twist);
+            }
+        }
         self.straighten_dig(pose, looping, &mut tweak);
         self.breathe(pose, &mut tweak);
         if pose.aim_weight > 0.0 {
@@ -268,35 +275,33 @@ impl PlayerModel {
         tweak
     }
 
-    /// The dig clip bends the whole body over the blade: torso far past `DIG_LEAN_MAX`, pelvis
-    /// dropped and the leg chain tilted with it. The torso is turned back about the pelvis, the
-    /// pelvis returns to where the legs' own clip has it, the legs are kept upright, and the arms
-    /// reach for the hands' original places as far as they can.
+    /// The dig clip squats and bends the whole body over the blade. The squat stays: pelvis
+    /// dropped, knees bent, feet where the clip has them. The forward bend is limited to
+    /// `DIG_LEAN_MAX` by turning the torso back about the pelvis, with the thighs counter-turned
+    /// and the pelvis shifted so the hips and legs keep the clip's pose and no tilt travels
+    /// through the legs. The arms then reach for the hands' original places as far as they can.
     fn straighten_dig(&self, pose: &BodyPose, looping: bool, tweak: &mut vi_render::PoseTweak) {
         if pose.clip != Clip::ShovelDig && pose.fade.map(|f| f.0) != Some(Clip::ShovelDig) {
             return;
         }
         let clip = self.animation_of(pose.clip);
         let plain = self.body.pose_with(clip, pose.time, looping, Some(tweak));
-        let bind = self.body.pose(None, 0.0, false);
-        let legs = self.body.pose_with(self.animation_of(pose.leg_clip), pose.leg_time, true, None);
         let (root, neck) = (plain[self.root].w_axis.truncate(), plain[self.neck].w_axis.truncate());
         let spine = neck - root;
         let correction = Quat::from_rotation_x(-(spine.z.atan2(spine.y) - DIG_LEAN_MAX).max(0.0));
-        let bind_root = rotation_of(&bind[self.root]).inverse();
-        let pelvis_now = correction * rotation_of(&plain[self.root]) * bind_root;
-        let pelvis_legs = rotation_of(&legs[self.root]) * bind_root;
-        // The legs were authored under the leg clip's pelvis, not under the dig pelvis.
-        let legs_upright = pelvis_legs * pelvis_now.inverse();
-        let leg_root = legs[self.root].w_axis.truncate();
         add_turn(&mut tweak.turns, self.root, correction);
-        tweak.shifts.push((self.root, Vec3::new(0.0, leg_root.y - root.y, leg_root.z - root.z)));
+        // Thighs keep the orientation the clip gave them; the leg yaw (if any) stays on top.
         for thigh in [self.thigh_l, self.thigh_r] {
+            let back = correction.inverse();
             match tweak.turns.iter_mut().find(|t| t.0 == thigh) {
-                Some(t) => t.1 = t.1 * legs_upright,
-                None => tweak.turns.push((thigh, legs_upright)),
+                Some(t) => t.1 = t.1 * back,
+                None => tweak.turns.push((thigh, back)),
             }
         }
+        // Hips return to where the clip put them: the pelvis turn moved them about its own pivot.
+        let turned = self.body.pose_with(clip, pose.time, looping, Some(tweak));
+        let hips = |p: &[Mat4]| (p[self.thigh_l].w_axis.truncate() + p[self.thigh_r].w_axis.truncate()) * 0.5;
+        tweak.shifts.push((self.root, hips(&plain) - hips(&turned)));
         let fixed = self.body.pose_with(clip, pose.time, looping, Some(tweak));
         for (arm, fore, hand) in [(self.arm_r, self.forearm_r, self.hand_r), (self.arm_l, self.forearm_l, self.hand_l)] {
             let (upper, lower) = two_bone_turns(&fixed, arm, fore, hand, plain[hand].w_axis.truncate());
@@ -614,7 +619,7 @@ mod tests {
     fn tool_reach(tool: Tool, clip: Clip, time: f32) -> (f32, f32) {
         let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
         let model = PlayerModel::new(&materials).unwrap();
-        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0 };
+        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0 };
         let body = ModelInstance {
             asset: model.body.clone(), transform: Mat4::IDENTITY, animation: model.animation_of(clip), time, looping: true, shadow_only: false,
             layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
@@ -712,27 +717,66 @@ mod tests {
     }
 
     #[test]
-    fn digging_keeps_the_torso_nearly_upright_and_the_pelvis_at_standing_height() {
+    fn digging_squats_with_the_clips_legs_and_a_limited_lean_without_tilting_sideways() {
         let model = model();
         let asset = model.body.clone();
+        let knee = asset.node_index("leg_stretch.l").unwrap();
+        let foot = asset.node_index("foot.l").unwrap();
+        let standing = asset.pose(None, 0.0, true);
         for clip_time in [0.0f32, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9] {
             let mut pose = pose_of(Clip::ShovelDig, clip_time, 0.0, 0.0, 0.0);
-            pose.leg_clip = Clip::Idle;
+            // The rig hands the dig clip to the legs while digging.
+            pose.leg_clip = Clip::ShovelDig;
+            pose.leg_time = clip_time;
             let tweak = model.body_tweak(&pose);
             let dig = Some(model.clip_index(Clip::ShovelDig));
             let raw = asset.pose_with(dig, clip_time, false, None);
             let got = asset.pose_with(dig, clip_time, false, Some(&tweak));
-            let legs = asset.pose_with(None, 0.0, true, None);
             let (before, after) = (torso_lean(&model, &raw), torso_lean(&model, &got));
-            eprintln!("dig t={clip_time}: lean {before:.1} -> {after:.1} deg, pelvis y {:.3} -> {:.3} (legs {:.3})", raw[model.root].w_axis.y, got[model.root].w_axis.y, legs[model.root].w_axis.y);
             assert!(before > 30.0, "the raw clip should be bent over, was {before} degrees");
             assert!(after.abs() <= 12.0, "dig leans {after} degrees");
-            assert!((got[model.root].w_axis.y - legs[model.root].w_axis.y).abs() < 0.02, "pelvis height {} vs standing {}", got[model.root].w_axis.y, legs[model.root].w_axis.y);
-            // The leg chain hangs from the hips exactly like the standing legs.
-            let knee = asset.node_index("leg_stretch.l").unwrap();
+            // Squat: the pelvis stays down where the clip put it, the knees stay bent, the feet stay put.
+            assert!(standing[model.root].w_axis.y - got[model.root].w_axis.y > 0.1, "no squat: pelvis y {} vs standing {}", got[model.root].w_axis.y, standing[model.root].w_axis.y);
+            assert!(got[model.root].w_axis.distance(raw[model.root].w_axis) < 0.02, "the pelvis left the clip's place");
+            assert!(got[foot].w_axis.distance(raw[foot].w_axis) < 0.03, "feet moved from the clip's pose");
             let shin = |p: &[Mat4]| (p[knee].w_axis - p[model.thigh_l].w_axis).truncate().normalize();
-            assert!(shin(&got).dot(shin(&legs)) > 0.99, "leg tilted: {:?} vs standing {:?}", shin(&got), shin(&legs));
+            assert!(shin(&got).dot(shin(&raw)) > 0.99, "legs tilted away from the clip's squat");
+            // No sideways lean or twist of the pelvis and torso: x/z drift of the spine line stays tiny.
+            let spine = got[model.neck].w_axis.truncate() - got[model.root].w_axis.truncate();
+            assert!(spine.x.abs() < 0.03, "torso leans sideways: {}", spine.x);
+            let hips = got[model.thigh_l].w_axis.truncate() - got[model.thigh_r].w_axis.truncate();
+            assert!(hips.z.abs() < 0.02 && hips.y.abs() < 0.02, "pelvis turned diagonally: {hips:?}");
             assert_same_scales(&raw, &got, "dig");
+        }
+    }
+
+    #[test]
+    fn digging_twists_only_the_shoulders_and_neck_about_the_vertical_axis() {
+        let model = model();
+        let asset = model.body.clone();
+        let dig = Some(model.clip_index(Clip::ShovelDig));
+        let mut base = pose_of(Clip::ShovelDig, 0.3, 0.0, 0.0, 0.0);
+        base.leg_clip = Clip::ShovelDig;
+        base.leg_time = 0.3;
+        let rest = asset.pose_with(dig, 0.3, false, Some(&model.body_tweak(&base)));
+        for deg in [-40.0f32, -15.0, 15.0, 40.0] {
+            let mut pose = base;
+            pose.twist = deg.to_radians();
+            let got = asset.pose_with(dig, 0.3, false, Some(&model.body_tweak(&pose)));
+            // Pelvis and legs do not move.
+            for n in [model.root, model.thigh_l, model.thigh_r] {
+                assert!(got[n].abs_diff_eq(rest[n], 1e-4), "node {n} moved with the twist");
+            }
+            // The shoulder line turns by the twist about the vertical axis.
+            let line = |p: &[Mat4]| p[model.shoulder_l].w_axis.truncate() - p[model.shoulder_r].w_axis.truncate();
+            let (a, b) = (line(&rest), line(&got));
+            let turned = (a.z * b.x - a.x * b.z).atan2(a.x * b.x + a.z * b.z).to_degrees();
+            assert!(turned.abs() < deg.abs() + 1.0, "shoulders turned {turned} for a twist of {deg}");
+            let facing = |p: &[Mat4]| p[model.shoulder_l].transform_vector3(Vec3::Z);
+            let (f, g) = (facing(&rest), facing(&got));
+            let yaw = (f.z * g.x - f.x * g.z).atan2(f.x * g.x + f.z * g.z).to_degrees();
+            assert!((yaw - deg).abs() < 1.5, "shoulder bone turned {yaw}, wanted {deg}");
+            assert_same_scales(&rest, &got, "twist");
         }
     }
 
@@ -835,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn standing_arms_take_the_default_pose_and_a_held_item_gets_no_idle_sway() {
+    fn standing_arms_take_the_default_pose_and_a_held_item_gets_a_light_idle_sway() {
         let model = model();
         let asset = model.body.clone();
         let default = asset.pose(None, 0.0, true);
@@ -863,12 +907,24 @@ mod tests {
             }
             assert_same_scales(&default, &moved, "default pose breath");
         }
-        // Holding something: the arms never leave the Default pose, whatever the breath phase.
+        // Holding something: a reduced share of the sway reaches the arms; the hands never move
+        // further than a small distance from the grip pose, and the bones keep their size.
         for step in 0..60 {
-            let held = at(step as f32 * 0.05, 0.0);
+            let (held, free) = (at(step as f32 * 0.05, crate::body_rig::HELD_IDLE_ARMS), at(step as f32 * 0.05, 1.0));
             for &n in &arms {
-                assert!(held[n].abs_diff_eq(default[n], 1e-4), "held item: node {n} swayed");
+                assert!(held[n].w_axis.distance(default[n].w_axis) <= 0.02, "held item: node {n} swayed {} m", held[n].w_axis.distance(default[n].w_axis));
+                assert!(held[n].w_axis.distance(default[n].w_axis) <= free[n].w_axis.distance(default[n].w_axis) + 1e-5);
             }
+            assert_same_scales(&default, &held, "held idle");
+            // The grip stays in the palm: the shovel handle follows the hand exactly.
+            let mut pose = pose_of(Clip::ShovelIdle, 0.0, 0.0, 0.0, 0.0);
+            pose.breath = step as f32 * 0.05;
+            pose.idle_arms = crate::body_rig::HELD_IDLE_ARMS;
+            let body = body_at(&model, &pose);
+            let inst = model.tool_instance(&body, &pose, Tool::Shovel, false).unwrap();
+            let (_, right, ..) = model.hands(&body);
+            let grip = inst.transform.transform_point3(SHOVEL_GRIP.grip);
+            assert!(grip.distance(right) < 0.03, "grip {} m off the palm", grip.distance(right));
         }
         // The legs stand in the Default pose too.
         let legs = [model.thigh_l, model.thigh_r];
@@ -893,7 +949,7 @@ mod tests {
     fn pose_of(clip: Clip, time: f32, yaw_deg: f32, pitch_deg: f32, weight: f32) -> BodyPose {
         BodyPose {
             torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None,
-            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0,
+            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0,
         }
     }
 
@@ -1040,7 +1096,7 @@ mod tests {
         let legs = ["thigh_stretch.l", "leg_stretch.l", "foot.l", "foot.r", "leg_stretch.r", "toes_01.r"];
         let upper = ["arm_stretch.r", "forearm_stretch.l", "hand.r", "hand.l"];
         let run = Some(model.clip_index(Clip::Run));
-        for clip in [Clip::ShovelDig, Clip::DrillWork, Clip::ShovelIdle, Clip::ShovelRun] {
+        for clip in [Clip::DrillWork, Clip::ShovelIdle, Clip::ShovelRun] {
             let mut pose = pose_of(clip, 0.35, 0.0, 0.0, 0.0);
             pose.leg_clip = Clip::Run;
             pose.leg_time = 0.6;
