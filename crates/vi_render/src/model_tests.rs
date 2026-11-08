@@ -213,3 +213,24 @@ fn gltf_pbr_gpu_regression() {
     )
     .unwrap();
 }
+
+#[test]
+fn meshes_following_picks_the_parts_skinned_to_the_given_bones() {
+    let asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/human.glb")).unwrap();
+    let hands: Vec<_> = ["hand.l", "hand.r", "forearm_stretch.l", "forearm_stretch.r", "arm_stretch.l", "arm_stretch.r"]
+        .iter().map(|n| asset.node_index(n).unwrap()).collect();
+    let arms = asset.meshes_following(&hands);
+    let all = asset.mesh_nodes();
+    assert!(!arms.is_empty() && arms.len() < all.len(), "{} of {} meshes", arms.len(), all.len());
+    let head = asset.meshes_following(&[asset.node_index("head.x").unwrap()]);
+    assert!(!head.is_empty() && head.iter().all(|n| !arms.contains(n)));
+}
+
+#[test]
+fn hidden_meshes_do_not_change_the_pose() {
+    let asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/human.glb")).unwrap();
+    let clip = asset.animation_index("Anim_Run_Full");
+    let plain = asset.pose_with(clip, 0.2, true, None);
+    let tweak = crate::PoseTweak { hidden_meshes: asset.mesh_nodes(), ..Default::default() };
+    assert_eq!(plain, asset.pose_with(clip, 0.2, true, Some(&tweak)));
+}

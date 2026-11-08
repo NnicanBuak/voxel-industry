@@ -34,6 +34,11 @@ pub struct PlayerModel {
     neck: usize,
     hand_r: usize,
     hand_l: usize,
+    /// Right upper arm: the aimed arm turns about this bone's pivot.
+    arm_r: usize,
+    /// Mesh nodes that stay visible in first person (arms and hands), and all the others.
+    arm_meshes: Arc<Vec<usize>>,
+    body_meshes: Arc<Vec<usize>>,
     tools: Arc<HandTools>,
 }
 
@@ -46,18 +51,43 @@ struct HandTools {
     vacuum: Arc<ModelAsset>,
 }
 
-/// How a tool sits in the hands, in tool space. The tool's `axis` is turned onto a direction
-/// taken from the animated hands and its `side` onto the horizontal or vertical; `grip` is the
-/// tool point that lies in the right palm.
+/// How a tool sits in the hands, in tool space (metres, as authored). The tool's `axis` is
+/// turned onto a direction taken from the animated hands and its `side` onto the horizontal or
+/// vertical; `grip` is the tool point that lies in the right palm. `forward_bias` tilts the
+/// working direction towards the body's front while the arm is not aimed.
 struct Grip {
     axis: Vec3,
     side: Vec3,
     grip: Vec3,
+    forward_bias: f32,
 }
 
-const SHOVEL_GRIP: Grip = Grip { axis: Vec3::Y, side: Vec3::Z, grip: Vec3::new(0.0, 0.60, 0.0) };
-const DRILL_GRIP: Grip = Grip { axis: Vec3::Y, side: Vec3::X, grip: Vec3::new(0.0, 0.10, 0.0) };
-const VACUUM_GRIP: Grip = Grip { axis: Vec3::Z, side: Vec3::Y, grip: Vec3::new(0.0, 0.10, 0.0) };
+/// Shovel: blade at y = 0, shaft and D-handle up to y = 0.68; the right palm holds the handle,
+/// the blade dish (local Z) faces up.
+const SHOVEL_GRIP: Grip = Grip { axis: Vec3::Y, side: Vec3::Z, grip: Vec3::new(0.0, 0.62, 0.0), forward_bias: 0.0 };
+/// Hand drill: bit tip at y = 0, auger to y = 0.33, motor body above it with the crossbar handle
+/// at y = 0.68. The bit points along -Y; the body (x offset 0.03) sits in the palm and the bit
+/// leans forward-down.
+const DRILL_GRIP: Grip = Grip { axis: Vec3::NEG_Y, side: Vec3::X, grip: Vec3::new(0.027, 0.48, 0.0), forward_bias: 0.5 };
+/// Vacuum: nozzle towards +Z, body y = 0..0.31; the pistol handle hangs below the body at
+/// z = -0.04..0.
+const VACUUM_GRIP: Grip = Grip { axis: Vec3::Z, side: Vec3::Y, grip: Vec3::new(0.0, 0.08, -0.02), forward_bias: 0.6 };
+
+/// The aimed arm turns at most this far from where the clip holds it, radians (80 degrees).
+const AIM_ARM_LIMIT: f32 = 80.0 * std::f32::consts::PI / 180.0;
+
+/// Bones, both sides, whose meshes are the arms and hands.
+const ARM_BONES: [&str; 11] = [
+    "arm_stretch", "arm_twist", "forearm_stretch", "forearm_twist", "hand",
+    "c_thumb1", "c_thumb2", "c_thumb3", "c_index1", "c_index2", "c_index3",
+];
+
+/// Direction the aimed arm points at, in body model space (+Y up, +Z forward, +X left).
+fn aim_direction(pose: &BodyPose) -> Vec3 {
+    let (sy, cy) = pose.aim_yaw.sin_cos();
+    let (sp, cp) = pose.aim_pitch.sin_cos();
+    Vec3::new(sy * cp, sp, cy * cp)
+}
 
 /// Frame whose first axis is `axis` and whose second is `side` made perpendicular to it.
 fn frame(axis: Vec3, side: Vec3) -> glam::Mat3 {
@@ -99,6 +129,16 @@ impl PlayerModel {
         let neck = body.node_index("neck.x").ok_or_else(|| anyhow::anyhow!("player body model has no neck bone"))?;
         let hand_r = body.node_index("hand.r").ok_or_else(|| anyhow::anyhow!("player body model has no right hand bone"))?;
         let hand_l = body.node_index("hand.l").ok_or_else(|| anyhow::anyhow!("player body model has no left hand bone"))?;
+        let arm_r = body.node_index("arm_stretch.r").ok_or_else(|| anyhow::anyhow!("player body model has no right arm bone"))?;
+        let mut arm_bones = Vec::new();
+        for base in ARM_BONES {
+            for side in ["l", "r"] {
+                arm_bones.extend(body.node_index(&format!("{base}.{side}")));
+            }
+        }
+        let arm_meshes = body.meshes_following(&arm_bones);
+        anyhow::ensure!(!arm_meshes.is_empty(), "player body model has no arm meshes");
+        let body_meshes: Vec<usize> = body.mesh_nodes().into_iter().filter(|n| !arm_meshes.contains(n)).collect();
         let load = |bytes: &[u8], name: &str| -> Result<ModelAsset> {
             let mut asset = ModelAsset::from_slice(bytes)?;
             crate::svt::attach(&mut asset, name);
@@ -107,7 +147,7 @@ impl PlayerModel {
         let drill = load(DRILL_GLB, "hand_drill")?;
         let drill_stray = drill.node_index("Лопата.002").into_iter().collect();
         let tools = HandTools { shovel: Arc::new(load(SHOVEL_GLB, "shovel")?), drill: Arc::new(drill), drill_stray, vacuum: Arc::new(load(VACUUM_GLB, "vacuum")?) };
-        Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, tools: Arc::new(tools) })
+        Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, arm_r, arm_meshes: Arc::new(arm_meshes), body_meshes: Arc::new(body_meshes), tools: Arc::new(tools) })
     }
 
     fn clip_index(&self, clip: Clip) -> usize {
@@ -119,18 +159,52 @@ impl PlayerModel {
     pub fn body_instance(&self, player: &Player, world: &World, pose: &BodyPose, shadow_only: bool) -> ModelInstance {
         let (frame, _) = self.body_frame(player, world);
         let transform = Self::body_transform(&frame, player.body_up(world), pose.torso, player.config.height);
-        // Model space: +Y up, +Z forward, +X left. Looking up turns the head about -X.
-        let turn = |share: f32| Quat::from_rotation_y(pose.head_yaw * share) * Quat::from_rotation_x(-pose.head_pitch * share);
-        let tweak = vi_render::PoseTweak {
-            blend: pose.fade.map(|(clip, time, weight)| vi_render::ClipBlend { clip: self.clip_index(clip), time, weight }),
-            turns: vec![(self.neck, turn(NECK_SHARE)), (self.head, turn(1.0 - NECK_SHARE))],
-            hidden: vec![],
-        };
+        let tweak = self.body_tweak(pose);
+        let looping = pose.clip != Clip::ShovelDig;
         ModelInstance {
             asset: self.body.clone(), transform, animation: Some(self.clip_index(pose.clip)), time: pose.time,
-            looping: pose.clip != Clip::ShovelDig, shadow_only, layer: vi_render::ModelLayer::Player,
+            looping, shadow_only, layer: vi_render::ModelLayer::Player,
             lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: Some(Arc::new(tweak)),
         }
+    }
+
+    /// Cross-fade, head turn and aimed arm of the body for this pose.
+    fn body_tweak(&self, pose: &BodyPose) -> vi_render::PoseTweak {
+        // Model space: +Y up, +Z forward, +X left. Looking up turns the head about -X.
+        let turn = |share: f32| Quat::from_rotation_y(pose.head_yaw * share) * Quat::from_rotation_x(-pose.head_pitch * share);
+        let mut tweak = vi_render::PoseTweak {
+            blend: pose.fade.map(|(clip, time, weight)| vi_render::ClipBlend { clip: self.clip_index(clip), time, weight }),
+            turns: vec![(self.neck, turn(NECK_SHARE)), (self.head, turn(1.0 - NECK_SHARE))],
+            ..Default::default()
+        };
+        let looping = pose.clip != Clip::ShovelDig;
+        if pose.aim_weight > 0.0 {
+            let plain = self.body.pose_with(Some(self.clip_index(pose.clip)), pose.time, looping, Some(&tweak));
+            tweak.turns.push((self.arm_r, self.aim_turn(&plain, pose)));
+        }
+        tweak
+    }
+
+    /// Model-space turn of the right upper arm that brings the hand's pointing direction towards
+    /// the aim, at most `AIM_ARM_LIMIT` away from the clip and eased in by the rig's weight. A
+    /// pure rotation about the shoulder pivot: bone lengths and scales stay as they are.
+    fn aim_turn(&self, plain: &[Mat4], pose: &BodyPose) -> Quat {
+        let finger = plain[self.hand_r].y_axis.truncate().normalize_or(Vec3::NEG_Y);
+        let (axis, angle) = Quat::from_rotation_arc(finger, aim_direction(pose)).to_axis_angle();
+        Quat::IDENTITY.slerp(Quat::from_axis_angle(axis, angle.min(AIM_ARM_LIMIT)), pose.aim_weight.clamp(0.0, 1.0))
+    }
+
+    /// The same body drawn in the foreground pass with only the arms and hands visible. The
+    /// full-body copy keeps casting the shadow.
+    pub fn arms_instance(&self, body: &ModelInstance) -> ModelInstance {
+        let mut tweak = body.pose_tweak.as_deref().cloned().unwrap_or_default();
+        tweak.hidden_meshes = self.body_meshes.to_vec();
+        ModelInstance { shadow_only: false, layer: vi_render::ModelLayer::Viewmodel, pose_tweak: Some(Arc::new(tweak)), ..body.clone() }
+    }
+
+    /// Mesh nodes of the body that first person keeps visible.
+    pub fn arm_mesh_nodes(&self) -> &[usize] {
+        &self.arm_meshes
     }
 
     /// Orthonormal body frame (scaled uniformly, squashed along its own up axis). The side axis
@@ -172,6 +246,12 @@ impl PlayerModel {
             Tool::HandDrill => (&self.tools.drill, &DRILL_GRIP, (pose.clip == Clip::DrillWork).then_some("Anim_Drill_Work"), self.tools.drill_stray.clone(), finger, Vec3::X),
             Tool::Vacuum => (&self.tools.vacuum, &VACUUM_GRIP, None, vec![], finger, Vec3::Y),
             _ => return None,
+        };
+        // Not aimed, the tool leans towards the body's front; the aimed arm already points it.
+        let axis_dir = if grip.forward_bias > 0.0 {
+            (axis_dir.normalize() + Vec3::Z * grip.forward_bias * (1.0 - pose.aim_weight)).normalize()
+        } else {
+            axis_dir
         };
         let world = frame(axis_dir, side_dir);
         let local = frame(grip.axis, grip.side);
@@ -279,7 +359,7 @@ mod tests {
         let idle = asset.animation_index(Clip::Idle.name());
         let head = asset.node_index("head.x").unwrap();
         let plain = asset.pose_with(idle, 0.1, true, None)[head];
-        let tweak = PoseTweak { blend: None, turns: vec![(head, Quat::from_rotation_y(70f32.to_radians()))], hidden: vec![] };
+        let tweak = PoseTweak { blend: None, turns: vec![(head, Quat::from_rotation_y(70f32.to_radians()))], ..Default::default() };
         let turned = asset.pose_with(idle, 0.1, true, Some(&tweak))[head];
         let (a, b) = (plain.transform_vector3(Vec3::Z), turned.transform_vector3(Vec3::Z));
         let angle = a.dot(b).clamp(-1.0, 1.0).acos().to_degrees();
@@ -299,7 +379,7 @@ mod tests {
         for yaw in [-70.0f32, -35.0, 0.0, 35.0, 70.0] {
             for pitch in [-32.0f32, 0.0, 68.0] {
                 let turn = |share: f32| Quat::from_rotation_y(yaw.to_radians() * share) * Quat::from_rotation_x(-pitch.to_radians() * share);
-                let tweak = PoseTweak { blend: None, turns: vec![(neck, turn(0.4)), (head, turn(0.6))], hidden: vec![] };
+                let tweak = PoseTweak { blend: None, turns: vec![(neck, turn(0.4)), (head, turn(0.6))], ..Default::default() };
                 let turned = asset.pose_with(clip, 0.2, true, Some(&tweak));
                 let pos = |p: &[Mat4], n: usize| p[n].w_axis.truncate();
                 let d = |p: &[Mat4]| pos(p, head).distance(pos(p, neck));
@@ -337,7 +417,7 @@ mod tests {
     fn tool_reach(tool: Tool, clip: Clip, time: f32) -> (f32, f32) {
         let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
         let model = PlayerModel::new(&materials).unwrap();
-        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None };
+        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0 };
         let body = ModelInstance {
             asset: model.body.clone(), transform: Mat4::IDENTITY, animation: Some(model.clip_index(clip)), time, looping: true, shadow_only: false,
             layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
@@ -365,13 +445,150 @@ mod tests {
         }
     }
 
+    fn model() -> PlayerModel {
+        let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
+        PlayerModel::new(&materials).unwrap()
+    }
+
+    fn body_at(model: &PlayerModel, pose: &BodyPose) -> ModelInstance {
+        ModelInstance {
+            asset: model.body.clone(), transform: Mat4::IDENTITY, animation: Some(model.clip_index(pose.clip)), time: pose.time,
+            looping: pose.clip != Clip::ShovelDig, shadow_only: false, layer: vi_render::ModelLayer::Player,
+            lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: Some(Arc::new(model.body_tweak(pose))),
+        }
+    }
+
+    fn pose_of(clip: Clip, time: f32, yaw_deg: f32, pitch_deg: f32, weight: f32) -> BodyPose {
+        BodyPose {
+            torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None,
+            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight,
+        }
+    }
+
+    fn angle_deg(a: Vec3, b: Vec3) -> f32 {
+        a.normalize().dot(b.normalize()).clamp(-1.0, 1.0).acos().to_degrees()
+    }
+
+    #[test]
+    fn each_tool_points_along_the_hands_with_its_grip_in_the_palm() {
+        let model = model();
+        for (tool, clip, grip) in [
+            (Tool::Shovel, Clip::ShovelIdle, &SHOVEL_GRIP), (Tool::Shovel, Clip::ShovelRun, &SHOVEL_GRIP), (Tool::Shovel, Clip::ShovelDig, &SHOVEL_GRIP),
+            (Tool::HandDrill, Clip::DrillWork, &DRILL_GRIP), (Tool::HandDrill, Clip::Idle, &DRILL_GRIP), (Tool::HandDrill, Clip::Run, &DRILL_GRIP),
+            (Tool::Vacuum, Clip::Idle, &VACUUM_GRIP), (Tool::Vacuum, Clip::Run, &VACUUM_GRIP),
+        ] {
+            for time in [0.0, 0.25, 0.6] {
+                let pose = pose_of(clip, time, 0.0, 0.0, 0.0);
+                let body = body_at(&model, &pose);
+                let inst = model.tool_instance(&body, &pose, tool, false).unwrap();
+                let (_, right, left, finger) = model.hands(&body);
+                let at = |p: Vec3| inst.transform.transform_point3(p);
+                assert!(at(grip.grip).distance(right) < 0.03, "{tool:?}/{clip:?}: grip is {} m off the palm", at(grip.grip).distance(right));
+                let axis = inst.transform.transform_vector3(grip.axis);
+                let (along, limit) = if tool == Tool::Shovel { (right - left, 5.0) } else { (finger, 50.0) };
+                let angle = angle_deg(axis, along);
+                assert!(angle < limit, "{tool:?}/{clip:?} t={time}: axis {angle:.1} degrees off the hands (limit {limit})");
+                let (min, max) = inst.asset.bounds().unwrap();
+                let reach = (0..8)
+                    .map(|k| Vec3::new(if k & 1 == 0 { min.x } else { max.x }, if k & 2 == 0 { min.y } else { max.y }, if k & 4 == 0 { min.z } else { max.z }))
+                    .map(|c| at(c).distance(right))
+                    .fold(0.0, f32::max);
+                assert!(reach < 1.0, "{tool:?} reaches {reach} m");
+            }
+        }
+    }
+
+    #[test]
+    fn drill_bit_and_nozzle_lead_the_tool_and_lean_forward() {
+        let model = model();
+        for (tool, tip_local) in [(Tool::HandDrill, Vec3::ZERO), (Tool::Vacuum, Vec3::new(0.0, 0.17, 0.18))] {
+            let pose = pose_of(Clip::Idle, 0.3, 0.0, 0.0, 0.0);
+            let body = body_at(&model, &pose);
+            let inst = model.tool_instance(&body, &pose, tool, false).unwrap();
+            let (_, right, ..) = model.hands(&body);
+            let tip = inst.transform.transform_point3(tip_local);
+            assert!(tip.z > right.z + 0.1, "{tool:?} tip is not in front of the hand: {tip:?} vs {right:?}");
+        }
+    }
+
+    /// Hand pointing direction and the axis lengths of the right upper arm bone.
+    fn arm_state(model: &PlayerModel, pose: &BodyPose) -> (Vec3, [f32; 3]) {
+        let body = body_at(model, pose);
+        let matrices = body.asset.pose_with(body.animation, body.time, body.looping, body.pose_tweak.as_deref());
+        let m = matrices[model.arm_r];
+        (matrices[model.hand_r].y_axis.truncate().normalize(), [m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length()])
+    }
+
+    #[test]
+    fn the_aimed_arm_turns_towards_the_target_within_its_limit_without_distortion() {
+        let model = model();
+        let (finger_rest, scale_rest) = arm_state(&model, &pose_of(Clip::Idle, 0.3, 0.0, 0.0, 0.0));
+        // Right of the view, up and down.
+        for (yaw, pitch) in [(-40.0f32, 0.0f32), (0.0, 50.0), (0.0, -30.0), (-30.0, 30.0)] {
+            let pose = pose_of(Clip::Idle, 0.3, yaw, pitch, 1.0);
+            let (finger, scale) = arm_state(&model, &pose);
+            let target = aim_direction(&pose);
+            let (before, after, turned) = (angle_deg(finger_rest, target), angle_deg(finger, target), angle_deg(finger, finger_rest));
+            assert!(after < before - 1.0 || after < 1.0, "yaw {yaw} pitch {pitch}: {before:.1} -> {after:.1} degrees off the target");
+            assert!(turned <= 80.5, "yaw {yaw} pitch {pitch}: arm turned {turned:.1} degrees, over the limit");
+            for k in 0..3 {
+                assert!((scale[k] - scale_rest[k]).abs() < 1e-4 * scale_rest[k].max(1e-3), "arm bone scale changed: {scale:?} vs {scale_rest:?}");
+            }
+        }
+        // Far targets are limited, not followed all the way round.
+        let (finger, _) = arm_state(&model, &pose_of(Clip::Idle, 0.3, 70.0, 70.0, 1.0));
+        assert!(angle_deg(finger, finger_rest) <= 80.5);
+        // Weight 0 leaves the clip's pose untouched; half weight is in between.
+        let (finger0, _) = arm_state(&model, &pose_of(Clip::Idle, 0.3, -40.0, 0.0, 0.0));
+        assert!(finger0.distance(finger_rest) < 1e-4);
+        let (half, _) = arm_state(&model, &pose_of(Clip::Idle, 0.3, -40.0, 0.0, 0.5));
+        let (full, _) = arm_state(&model, &pose_of(Clip::Idle, 0.3, -40.0, 0.0, 1.0));
+        assert!(half.dot(finger_rest) < 0.9999 && half.dot(finger_rest) > full.dot(finger_rest));
+    }
+
+    #[test]
+    fn the_vacuum_nozzle_follows_the_aimed_arm() {
+        let model = model();
+        for (yaw, pitch) in [(-35.0f32, 0.0f32), (0.0, 40.0), (0.0, -35.0)] {
+            let nozzle = |weight: f32| {
+                let pose = pose_of(Clip::Idle, 0.3, yaw, pitch, weight);
+                let body = body_at(&model, &pose);
+                let tool = model.tool_instance(&body, &pose, Tool::Vacuum, false).unwrap();
+                (tool.transform.transform_vector3(Vec3::Z), aim_direction(&pose))
+            };
+            let ((aimed, target), (hanging, _)) = (nozzle(1.0), nozzle(0.0));
+            let (a, b) = (angle_deg(aimed, target), angle_deg(hanging, target));
+            assert!(a < b && a < 40.0, "yaw {yaw} pitch {pitch}: nozzle {a:.1} deg off target (hanging: {b:.1})");
+        }
+    }
+
+    #[test]
+    fn first_person_arms_show_only_arm_meshes_and_the_full_body_stays_for_shadows() {
+        let model = model();
+        let pose = pose_of(Clip::Run, 0.2, 0.0, 0.0, 0.0);
+        let mut body = body_at(&model, &pose);
+        body.shadow_only = true;
+        let arms = model.arms_instance(&body);
+        let hidden = &arms.pose_tweak.as_ref().unwrap().hidden_meshes;
+        let all = body.asset.mesh_nodes();
+        assert!(!model.arm_mesh_nodes().is_empty() && model.arm_mesh_nodes().len() < all.len());
+        for node in &all {
+            assert_eq!(hidden.contains(node), !model.arm_mesh_nodes().contains(node), "mesh node {node}");
+        }
+        assert!(!arms.shadow_only && arms.layer == vi_render::ModelLayer::Viewmodel);
+        // The shadow copy keeps every mesh and the same pose.
+        assert!(body.shadow_only && body.pose_tweak.as_ref().unwrap().hidden_meshes.is_empty());
+        assert_eq!(arms.time, body.time);
+        assert_eq!(arms.animation, body.animation);
+    }
+
     #[test]
     fn crossfade_moves_between_two_clips() {
         let asset = asset();
         let idle = asset.animation_index(Clip::Idle.name());
         let run = asset.animation_index(Clip::Run.name()).unwrap();
         let foot = asset.node_index("foot.l").unwrap();
-        let at = |w: f32| asset.pose_with(idle, 0.0, true, Some(&PoseTweak { blend: Some(ClipBlend { clip: run, time: 0.3, weight: w }), turns: vec![], hidden: vec![] }))[foot].w_axis.truncate();
+        let at = |w: f32| asset.pose_with(idle, 0.0, true, Some(&PoseTweak { blend: Some(ClipBlend { clip: run, time: 0.3, weight: w }), turns: vec![], ..Default::default() }))[foot].w_axis.truncate();
         assert!(at(0.0).distance(asset.pose(idle, 0.0, true)[foot].w_axis.truncate()) < 1e-5);
         assert!(at(1.0).distance(asset.pose(Some(run), 0.3, true)[foot].w_axis.truncate()) < 1e-4);
         assert!(at(0.0).distance(at(1.0)) > 1e-3, "clips should differ at the foot");

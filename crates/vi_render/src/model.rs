@@ -784,6 +784,32 @@ impl ModelAsset {
         world
     }
 
+    /// Nodes carrying a mesh.
+    pub fn mesh_nodes(&self) -> Vec<usize> {
+        (0..self.nodes.len()).filter(|&i| self.nodes[i].mesh.is_some()).collect()
+    }
+
+    /// Mesh nodes whose skinned vertices mostly follow one of `joints` (node indices): each
+    /// vertex counts for its strongest joint. Used to pick body parts such as arms and hands.
+    pub fn meshes_following(&self, joints: &[usize]) -> Vec<usize> {
+        self.mesh_nodes()
+            .into_iter()
+            .filter(|&i| {
+                let (Some(mesh), Some(skin)) = (self.nodes[i].mesh, self.nodes[i].skin) else { return false };
+                let skin = &self.skins[skin];
+                let (mut inside, mut total) = (0usize, 0usize);
+                for p in &self.meshes[mesh] {
+                    for (j, w) in p.joints.iter().zip(&p.weights) {
+                        let strongest = (0..4).max_by(|&a, &b| w[a].total_cmp(&w[b])).unwrap_or(0);
+                        total += 1;
+                        inside += usize::from(skin.joints.get(j[strongest] as usize).is_some_and(|n| joints.contains(n)));
+                    }
+                }
+                total > 0 && inside * 2 > total
+            })
+            .collect()
+    }
+
     /// Index of the node with this name.
     pub fn node_index(&self, name: &str) -> Option<usize> {
         self.document.nodes().position(|n| n.name() == Some(name))
@@ -799,6 +825,9 @@ pub struct PoseTweak {
     pub turns: Vec<(usize, Quat)>,
     /// Node subtrees collapsed to nothing, for parts of a shared asset that should not show.
     pub hidden: Vec<usize>,
+    /// Mesh nodes not drawn at all. Unlike `hidden` the skeleton is untouched, so skinned parts
+    /// can be shown one by one while the pose still drives the rest of the body.
+    pub hidden_meshes: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
