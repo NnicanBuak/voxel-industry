@@ -39,7 +39,7 @@ pub use vt::{SvtDebugView, SvtSettings, SvtStats, VirtualTextureSet};
 pub use gpu::{read_texture_rgba8, Gpu, GraphicsBackend};
 pub use rt::{RenderMode, RtStatus};
 pub use voxel_normals::{NormalCacheStats, NormalSettings, VoxelNormalCache};
-pub use renderer::{Camera, ShadowMode, ObjectInstance, PassTimes, GpuTimings, RenderFrameStats, LightingQuality, UploadPrepTimes, PreviewBox, PreviewKind, SceneParams, VoxelRenderer, PROGRESSIVE_SAMPLES, MIN_RENDER_SCALE, SUN_ANGULAR_RADIUS};
+pub use renderer::{Camera, ShadowMode, ObjectInstance, PassTimes, GpuTimings, RenderFrameStats, LightingQuality, UploadPrepTimes, PreviewBox, PreviewKind, SceneParams, VoxelRenderer, PROGRESSIVE_SAMPLES, MIN_RENDER_SCALE, SUN_ANGULAR_RADIUS, DEFAULT_CAVE_AMBIENT};
 pub use startup_preview::StartupPreview;
 pub use sample_budget::SamplesStats;
 pub use shader_cache::ShaderCache;

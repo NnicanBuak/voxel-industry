@@ -387,6 +387,50 @@ struct FrameUniforms {
     /// x = first-person helmet visibility, y = radius beyond which no region holds explicit voxels,
     /// z = reflections enabled, w = Lipschitz constant of the height above the terrain field.
     helmet: [f32; 4],
+    /// Lowest brick of the light window; w = log2 of its edge, 0 while no light data is valid.
+    light_origin: [i32; 4],
+    /// x = minimum cave ambient, y = lamp light gain.
+    light_params: [f32; 4],
+}
+
+/// Default minimum cave ambient (linear): roughly what a dark-adapted eye still reads.
+pub const DEFAULT_CAVE_AMBIENT: f32 = 0.012;
+/// Brick light window edge, bricks (a power of two): 64 bricks = 51 m around the camera.
+const LIGHT_WINDOW: i32 = 64;
+/// Lamp level of the player's flashlight: the light reaches this many bricks.
+const FLASHLIGHT_LEVEL: u8 = 13;
+/// CPU time per frame spent on light propagation, milliseconds.
+const LIGHT_BUDGET_MS: f32 = 1.5;
+/// First entry of the light window in the materials buffer (vec4 index; f32 per brick).
+const LIGHT_BASE_VEC4: u64 = 256;
+
+/// Brick light field and its upload state, see `vi_world::light`.
+struct LightRuntime {
+    field: vi_world::light::LightField,
+    scratch: Vec<f32>,
+    /// All bricks around the camera were classified and uploaded once: the shader may use the data.
+    ready: bool,
+    /// Voxel radius above which nothing solid exists.
+    top_radius: f32,
+    flashlight: bool,
+    /// CPU time and flood steps of the last sync, for the F3 panel.
+    last_ms: f32,
+    last_ops: usize,
+}
+
+impl LightRuntime {
+    fn new(world: &World) -> Self {
+        let (_, max) = world.generator().height_range_global();
+        Self {
+            field: vi_world::light::LightField::new(LIGHT_WINDOW),
+            scratch: Vec::new(),
+            ready: false,
+            top_radius: max + 8.0,
+            flashlight: false,
+            last_ms: 0.0,
+            last_ops: 0,
+        }
+    }
 }
 
 /// One in-flight voxel as the particle shader reads it (48 bytes, matches `Flight` in WGSL).
@@ -1222,6 +1266,11 @@ pub struct VoxelRenderer {
     pub fog_distance_m: f32,
     pub fog_density: f32,
     pub fog_color: [f32; 3],
+    /// Volumetric sky and lamp light on the brick grid (caves without an opening are dark).
+    pub volumetric_light: bool,
+    /// Faint ambient floor inside caves, linear 0..1; settable in F2.
+    pub cave_ambient: f32,
+    light: LightRuntime,
     /// Voxel detail: largest voxel LOD cell on screen, pixels (1 = every voxel down to a pixel).
     pub voxel_lod_pixels: f32,
     dust_puffs: Vec<GpuDust>,
@@ -1818,6 +1867,9 @@ impl VoxelRenderer {
             reflections: false,
             reflection_quality: LightingQuality::default(),
             indirect_quality: LightingQuality::default(),
+            volumetric_light: true,
+            cave_ambient: DEFAULT_CAVE_AMBIENT,
+            light: LightRuntime::new(world),
             vortices: None,
             vortex_inputs: Vec::new(),
             vortex_settings: Default::default(),
@@ -2525,6 +2577,65 @@ impl VoxelRenderer {
     }
 
     /// Uploads world changes made since the last call.
+    /// Propagates light for the bricks around the camera within a fixed CPU budget and uploads
+    /// the changed slabs of the light window.
+    fn sync_light(&mut self, queue: &wgpu::Queue, world: &mut World) {
+        use vi_world::light::{brick_of_voxel, WorldLight};
+        let dirty = world.drain_light_dirty();
+        if !self.volumetric_light {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let light = &mut self.light;
+        let center = brick_of_voxel(self.focus.floor().as_ivec3());
+        light.field.recenter(center);
+        let (lo, hi) = (light.field.origin(), light.field.origin() + IVec3::splat(LIGHT_WINDOW));
+        let edge = vi_world::chunk::BRICKS_PER_AXIS;
+        for (index, mask) in dirty {
+            let region = world.chunk_coord(index as usize) * edge;
+            if region.cmpge(hi).any() || (region + IVec3::splat(edge)).cmple(lo).any() {
+                continue;
+            }
+            for b in 0..vi_world::BRICKS_PER_CHUNK as i32 {
+                if mask >> b & 1 != 0 {
+                    light.field.invalidate(region + IVec3::new(b % edge, b / edge % edge, b / (edge * edge)));
+                }
+            }
+        }
+        let lamp = [(center, FLASHLIGHT_LEVEL)];
+        light.field.set_emitters(if light.flashlight { &lamp } else { &[] });
+        let source = WorldLight::new(world, light.top_radius);
+        let budget = std::time::Duration::from_secs_f32(LIGHT_BUDGET_MS / 1000.0);
+        let mut ops = 0;
+        loop {
+            let done = light.field.update(&source, 2048);
+            ops += done;
+            if done < 2048 || started.elapsed() >= budget {
+                break;
+            }
+        }
+        let mut slabs = 0;
+        for z in light.field.take_dirty_slabs() {
+            light.field.slab_samples(z, &mut light.scratch);
+            let offset = LIGHT_BASE_VEC4 * 16 + (z * (LIGHT_WINDOW * LIGHT_WINDOW) as usize * 4) as u64;
+            queue.write_buffer(&self.materials, offset, bytemuck::cast_slice(&light.scratch));
+            slabs += 1;
+        }
+        if slabs > 0 {
+            note_upload(slabs * (LIGHT_WINDOW * LIGHT_WINDOW) as usize * 4);
+        }
+        if light.field.is_settled() {
+            light.ready = true;
+        }
+        light.last_ops = ops;
+        light.last_ms = started.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// CPU milliseconds and flood steps the light field spent in the last `sync`.
+    pub fn light_stats(&self) -> (f32, usize) {
+        (self.light.last_ms, self.light.last_ops)
+    }
+
     pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World) {
         let cpu_start = self.profiling.then(current_thread_cpu_ms).flatten();
         let mut lap = std::time::Instant::now();
@@ -2562,6 +2673,7 @@ impl VoxelRenderer {
         self.upload_prep.feedback_ms = mark();
         world.stream_visible(&visible, self.focus);
         self.upload_prep.world_stream_ms = mark();
+        self.sync_light(queue, world);
         // Before the voxel upload: the grid and the cubes must describe one tick.
         self.sync_flights(queue, world);
         let backend_changed = self.hashdag != self.gpu_world.hashdag_enabled()
@@ -2980,6 +3092,7 @@ impl VoxelRenderer {
         // Structure views use the same world-only diagnostic path as ray cost.
         let ray_cost = self.ray_cost || self.structure_debug != 0;
         self.focus = camera.position;
+        self.light.flashlight = scene.flashlight;
         for puff in &mut self.dust_puffs {
             if puff.born < 0.0 { puff.born = scene.time; }
         }
@@ -3242,6 +3355,17 @@ impl VoxelRenderer {
             // w: voxel detail, see `lod_pixels` in common.wgsl.
             fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], lod_pixels],
             helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), if self.reflections { self.reflection_quality as u8 as f32 + 1.0 } else { 0.0 }, self.terrain_lipschitz],
+            light_origin: if self.volumetric_light && self.light.ready {
+                let o = self.light.field.origin();
+                [o.x, o.y, o.z, LIGHT_WINDOW.trailing_zeros() as i32]
+            } else {
+                [0; 4]
+            },
+            light_params: if self.volumetric_light && self.light.ready {
+                [self.cave_ambient.clamp(0.0, 1.0), 1.0, 0.0, 0.0]
+            } else {
+                [0.0; 4]
+            },
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         note_upload(std::mem::size_of_val(&uniforms));
@@ -4147,16 +4271,18 @@ fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) ->
         let flag = material_render_flag(m);
         data[m.id as usize] = [m.color[0], m.color[1], m.color[2], flag];
     }
+    // Behind the 256 material entries: the brick light window, one f32 per brick (see common.wgsl).
+    debug_assert_eq!(data.len() as u64, LIGHT_BASE_VEC4);
+    let light_bytes = (LIGHT_WINDOW as u64).pow(3) * 4;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("materials"),
-        size: (data.len() * 16) as u64,
-        usage: wgpu::BufferUsages::STORAGE,
+        size: (data.len() * 16) as u64 + light_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: true,
     });
-    buffer
-        .slice(..)
-        .get_mapped_range_mut().unwrap()
-        .copy_from_slice(bytemuck::cast_slice(&data));
+    let mut bytes = vec![0u8; data.len() * 16 + light_bytes as usize];
+    bytes[..data.len() * 16].copy_from_slice(bytemuck::cast_slice(&data));
+    buffer.slice(..).get_mapped_range_mut().unwrap().copy_from_slice(&bytes);
     buffer.unmap();
     buffer
 }
@@ -5679,6 +5805,10 @@ mod dag_gpu_tests;
 #[cfg(test)]
 #[path = "voxel_normal_tests.rs"]
 mod voxel_normal_tests;
+
+#[cfg(test)]
+#[path = "light_gpu_tests.rs"]
+mod light_gpu_tests;
 
 #[cfg(test)]
 mod xray_tests {

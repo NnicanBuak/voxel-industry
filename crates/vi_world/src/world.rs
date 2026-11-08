@@ -142,6 +142,8 @@ pub struct World {
     stream_frame: u64,
     dirty_bricks: HashMap<u32, u64>,
     dirty_list: Vec<u32>,
+    /// Same changes as `dirty_bricks`, consumed by the light field instead of the renderer.
+    light_dirty: HashMap<u32, u64>,
     wake_bricks: HashMap<u32, u64>,
     wake_list: Vec<u32>,
     pub(crate) flights: Vec<Flight>,
@@ -218,6 +220,7 @@ impl World {
             dims,
             dirty_bricks: HashMap::new(),
             dirty_list: Vec::new(),
+            light_dirty: HashMap::new(),
             wake_bricks: HashMap::new(),
             wake_list: Vec::new(),
             chunks: HashMap::new(),
@@ -951,6 +954,12 @@ impl World {
             0
         });
         *mask |= bricks;
+        *self.light_dirty.entry(index as u32).or_insert(0) |= bricks;
+    }
+
+    /// Takes the (chunk, brick mask) pairs changed since the previous call, for the light field.
+    pub fn drain_light_dirty(&mut self) -> Vec<(u32, u64)> {
+        self.light_dirty.drain().collect()
     }
 
     /// Takes all pending (chunk, dirty brick mask) pairs.
@@ -1081,6 +1090,7 @@ impl World {
             stream_frame: self.stream_frame,
             dirty_bricks: HashMap::new(),
             dirty_list: Vec::new(),
+            light_dirty: HashMap::new(),
             wake_bricks: self.wake_bricks.clone(),
             wake_list: self.wake_list.clone(),
             flights: self.flights.clone(),

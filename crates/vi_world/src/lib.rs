@@ -9,6 +9,7 @@ pub mod fracture;
 pub mod fragments;
 mod sand_ball;
 pub mod caves;
+pub mod light;
 pub mod generator;
 pub mod ores;
 pub mod spatial;
