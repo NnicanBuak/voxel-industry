@@ -1578,15 +1578,16 @@ fn region_block(interior: &Chunk, origin: IVec3, world: &World, hidden: &HiddenC
     block
 }
 
-/// Last-resort entry without a table slot: one coarse 32³ cell with the dominant material of
-/// a half-filled silhouette. COARSE keeps requesting detail, so the entry is never final.
+/// Last-resort entry without a table slot: one coarse 32³ cell. It is solid only when every
+/// chunk sample is solid; any air makes it air, so a cave or the sky above a surface never
+/// turns into a rock cube. COARSE keeps requesting detail, so the entry is never final.
 fn region_fallback(samples: &[MaterialId; BRICKS_PER_CHUNK]) -> u32 {
     let mut counts = [0u8; 256];
     for &m in samples.iter() { counts[m as usize] += 1; }
     let solid = BRICKS_PER_CHUNK - counts[AIR as usize] as usize;
     counts[AIR as usize] = 0;
     let dominant = (0..256).max_by_key(|&m| counts[m]).unwrap_or(0) as u32;
-    UNIFORM_FLAG | COARSE_FLAG | if solid * 2 >= BRICKS_PER_CHUNK { dominant } else { AIR as u32 }
+    UNIFORM_FLAG | COARSE_FLAG | if solid == BRICKS_PER_CHUNK { dominant } else { AIR as u32 }
 }
 
 fn create_init(device: &wgpu::Device, label: &str, data: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -1653,11 +1654,14 @@ mod tests {
 
     #[test]
     fn region_fallback_is_a_coarse_cell_that_keeps_requesting_detail() {
+        let mut full = [4; BRICKS_PER_CHUNK];
+        for (i, m) in full.iter_mut().enumerate() { if i % 3 == 0 { *m = 7; } }
+        assert_eq!(region_fallback(&full), UNIFORM_FLAG | COARSE_FLAG | 4, "dominant material of a full region");
+        full[31] = AIR;
+        assert_eq!(region_fallback(&full), UNIFORM_FLAG | COARSE_FLAG | AIR as u32, "one air chunk: no rock cube over a cave");
         let mut half = [AIR; BRICKS_PER_CHUNK];
-        for (i, m) in half.iter_mut().enumerate().take(32) { *m = if i % 3 == 0 { 7 } else { 4 }; }
-        assert_eq!(region_fallback(&half), UNIFORM_FLAG | COARSE_FLAG | 4, "dominant material of a half fill");
-        half[31] = AIR;
-        assert_eq!(region_fallback(&half), UNIFORM_FLAG | COARSE_FLAG | AIR as u32, "under half is a coarse air cell");
+        half[..32].fill(4);
+        assert_eq!(region_fallback(&half), UNIFORM_FLAG | COARSE_FLAG | AIR as u32, "half fill is air");
         assert_ne!(region_fallback(&half), PROCEDURAL_FLAG, "never the generator");
     }
 
