@@ -117,6 +117,10 @@ pub struct BodyPose {
     pub leg_clip: Clip,
     pub leg_time: f32,
     pub leg_fade: Option<(Clip, f32, f32)>,
+    /// Both hands hold the tool (hand drill): the arms reach its two handles.
+    pub two_hand: bool,
+    /// Seconds of standing breathing, always running; drives the procedural idle.
+    pub breath: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +138,15 @@ pub struct BodyRig {
     leg_reverse: bool,
     legs: Playing,
     legs_previous: Option<(Playing, f32)>,
+    two_hand: bool,
+    breath: f32,
+}
+
+impl Clip {
+    /// Idle clips are held on their first frame: the standing sway is procedural, see `BodyPose::breath`.
+    pub fn is_idle(self) -> bool {
+        matches!(self, Clip::Idle | Clip::ShovelIdle)
+    }
 }
 
 /// Signed angle from `from` to `to` about `up`, positive to the left.
@@ -148,7 +161,7 @@ fn turn(v: Vec3, up: Vec3, angle: f32) -> Vec3 {
 
 impl BodyRig {
     pub fn new(heading: Vec3) -> Self {
-        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None }
+        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, breath: 0.0 }
     }
 
     /// A body standing still and facing `heading`, for scenes that have no rig of their own.
@@ -236,8 +249,11 @@ impl BodyRig {
             // Airborne: freeze the stride mid-step instead of running on the spot.
             Clip::Run | Clip::ShovelRun if !i.grounded => 0.0,
             Clip::Run | Clip::ShovelRun => stride * direction,
+            c if c.is_idle() => 0.0,
             _ => 1.0,
         };
+        self.breath += i.dt;
+        self.two_hand = i.tool == Tool::HandDrill;
         self.main.time = match (want, i.swing) {
             (Clip::ShovelDig, Some(phase)) => phase * 1.0,
             _ => self.main.time + i.dt * rate,
@@ -248,14 +264,14 @@ impl BodyRig {
             self.legs_previous = Some((self.legs, FADE_S));
             self.legs = Playing { clip: leg_want, time: 0.0 };
         }
-        self.legs.time += i.dt * if leg_want == Clip::Run { stride * direction } else { 1.0 };
+        self.legs.time += i.dt * if leg_want == Clip::Run { stride * direction } else { 0.0 };
         if let Some((mut old, left)) = self.legs_previous {
-            old.time += i.dt;
+            old.time += if old.clip.is_idle() { 0.0 } else { i.dt };
             let left = left - i.dt;
             self.legs_previous = (left > 0.0).then_some((old, left));
         }
         if let Some((mut old, left)) = self.previous {
-            old.time += i.dt;
+            old.time += if old.clip.is_idle() { 0.0 } else { i.dt };
             let left = left - i.dt;
             self.previous = (left > 0.0).then_some((old, left));
         }
@@ -289,6 +305,8 @@ impl BodyRig {
             leg_clip: self.legs.clip,
             leg_time: self.legs.time,
             leg_fade: self.legs_previous.map(|(p, left)| (p.clip, p.time, (left / FADE_S).clamp(0.0, 1.0))),
+            two_hand: self.two_hand,
+            breath: self.breath,
         }
     }
 }
@@ -398,6 +416,28 @@ mod tests {
         i.grounded = true;
         rig.update(&i);
         assert_eq!(rig.pose().clip, Clip::Idle);
+    }
+
+    #[test]
+    fn idle_clips_stay_on_their_first_frame_while_the_breath_runs() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::ZERO);
+        for tool in [Tool::Empty, Tool::Shovel] {
+            i.tool = tool;
+            for _ in 0..180 {
+                rig.update(&i);
+            }
+            let pose = rig.pose();
+            assert!(pose.clip.is_idle() && pose.leg_clip == Clip::Idle);
+            assert_eq!((pose.time, pose.leg_time), (0.0, 0.0), "{tool:?}: idle clip is animating");
+        }
+        assert!((rig.pose().breath - 6.0).abs() < 0.01, "breath runs on: {}", rig.pose().breath);
+        i.tool = Tool::HandDrill;
+        rig.update(&i);
+        assert!(rig.pose().two_hand);
+        i.tool = Tool::Empty;
+        rig.update(&i);
+        assert!(!rig.pose().two_hand);
     }
 
     #[test]

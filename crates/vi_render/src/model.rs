@@ -789,7 +789,7 @@ impl ModelAsset {
                 }
             }
         }
-        fn walk(i: usize, parent: Mat4, nodes: &[Node], local: &[Mat4], turns: &[(usize, Quat)], hidden: &[usize], world: &mut [Mat4]) {
+        fn walk(i: usize, parent: Mat4, nodes: &[Node], local: &[Mat4], turns: &[(usize, Quat)], shifts: &[(usize, Vec3)], hidden: &[usize], world: &mut [Mat4]) {
             let mut l = local[i];
             if hidden.contains(&i) {
                 l = Mat4::from_scale(Vec3::splat(1e-4));
@@ -801,12 +801,16 @@ impl ModelAsset {
                 let pivot = world[i].w_axis.truncate();
                 world[i] = Mat4::from_translation(pivot) * Mat4::from_quat(turn) * Mat4::from_translation(-pivot) * world[i];
             }
+            if let Some(&(_, shift)) = shifts.iter().find(|(n, _)| *n == i) {
+                world[i].w_axis += shift.extend(0.0);
+            }
             for &c in &nodes[i].children {
-                walk(c, world[i], nodes, local, turns, hidden, world);
+                walk(c, world[i], nodes, local, turns, shifts, hidden, world);
             }
         }
         let turns: &[(usize, Quat)] = tweak.map_or(&[], |t| &t.turns);
         let hidden: &[usize] = tweak.map_or(&[], |t| &t.hidden);
+        let shifts: &[(usize, Vec3)] = tweak.map_or(&[], |t| &t.shifts);
         let mut world = vec![Mat4::IDENTITY; self.nodes.len()];
         let mut children = vec![false; self.nodes.len()];
         for n in &self.nodes {
@@ -816,7 +820,7 @@ impl ModelAsset {
         }
         for (i, child) in children.into_iter().enumerate() {
             if !child {
-                walk(i, Mat4::IDENTITY, &self.nodes, &local, turns, hidden, &mut world);
+                walk(i, Mat4::IDENTITY, &self.nodes, &local, turns, shifts, hidden, &mut world);
             }
         }
         world
@@ -846,6 +850,21 @@ impl ModelAsset {
                 total > 0 && inside * 2 > total
             })
             .collect()
+    }
+
+    /// Bounds of the mesh carried by `node` alone in the bind pose, in metres.
+    pub fn node_bounds(&self, node: usize) -> Option<(Vec3, Vec3)> {
+        let mesh = self.nodes.get(node)?.mesh?;
+        let pose = self.pose(None, 0.0, false);
+        let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for p in &self.meshes[mesh] {
+            for v in &p.vertices {
+                let point = pose[node].transform_point3(v.position.into());
+                min = min.min(point);
+                max = max.max(point);
+            }
+        }
+        (min.is_finite() && max.is_finite()).then_some((min, max))
     }
 
     /// `node` and every node below it.
@@ -882,6 +901,8 @@ pub struct PoseTweak {
     pub blend: Option<ClipBlend>,
     /// Model-space rotations applied to bones after animation, as (node index, turn).
     pub turns: Vec<(usize, Quat)>,
+    /// Model-space translations of whole subtrees, applied after the turns, as (node index, offset).
+    pub shifts: Vec<(usize, Vec3)>,
     /// Node subtrees collapsed to nothing, for parts of a shared asset that should not show.
     pub hidden: Vec<usize>,
     /// Nodes held at their authored (bind) transform whatever the clip says, so that a clip
