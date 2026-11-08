@@ -795,6 +795,43 @@ impl Generator {
         chunk
     }
 
+    /// Whether a cave primitive may carve air inside region `coord`. The GPU's procedural
+    /// terrain models only surface and core cavities, so such a region must never stay a
+    /// bare `Procedural` entry: the far field would draw it as solid rock.
+    pub fn region_has_caves(&self, coord: IVec3) -> bool {
+        let min = (coord * CHUNK_SIZE).as_vec3();
+        let max = min + Vec3::splat(CHUNK_SIZE as f32);
+        self.caves.as_ref().is_some_and(|c| c.intersects_aabb(min - self.center, max - self.center))
+    }
+
+    /// Render-only 4³ silhouette of region `coord` from 2×2×2 generator samples per 8³ chunk:
+    /// the most common solid sample when at least half are solid, otherwise air. Matches the
+    /// rule of `Chunk::coarse_proxy`, so air stays air while the exact data loads.
+    pub fn silhouette(&self, coord: IVec3) -> Box<[MaterialId; 64]> {
+        let origin = coord * CHUNK_SIZE;
+        Box::new(std::array::from_fn(|b| {
+            let b = b as i32;
+            let base = origin + IVec3::new(b % 4, b / 4 % 4, b / 16) * BRICK_SIZE;
+            let mut samples = [AIR; 8];
+            for (s, m) in samples.iter_mut().enumerate() {
+                let s = s as i32;
+                *m = self.voxel(base + IVec3::new(2 + (s & 1) * 4, 2 + (s >> 1 & 1) * 4, 2 + (s >> 2) * 4));
+            }
+            let solid = samples.iter().filter(|&&m| m != AIR).count();
+            if solid * 2 < samples.len() {
+                return AIR;
+            }
+            let mut best = (0, AIR);
+            for &m in samples.iter().filter(|&&m| m != AIR) {
+                let n = samples.iter().filter(|&&o| o == m).count();
+                if n > best.0 {
+                    best = (n, m);
+                }
+            }
+            best.1
+        }))
+    }
+
     /// Representative material for an unmaterialized chunk (used for GPU proxies).
     pub fn approx_material(&self, coord: IVec3) -> MaterialId {
         let p = coord * CHUNK_SIZE + IVec3::splat(CHUNK_SIZE / 2);
@@ -1415,6 +1452,83 @@ mod modern_surface_tests {
         }
         assert!(open[0] > 0 && open[1] > 0 && open[2] > 0, "caves per layer {open:?}");
         assert_eq!(open[5], 0, "iron-nickel layer has no caves");
+    }
+
+    fn chamber_region(g: &Generator) -> IVec3 {
+        let caves = g.caves.as_ref().unwrap();
+        let (centre, _) = caves.chamber_centres().nth(30).unwrap();
+        (g.center + centre).floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE))
+    }
+
+    #[test]
+    fn cave_region_silhouette_keeps_air_and_rock_apart() {
+        let materials = load_materials();
+        let g = Generator::new(&world_config(), &materials).unwrap();
+        let coord = chamber_region(&g);
+        assert!(g.region_has_caves(coord));
+        let silhouette = g.silhouette(coord);
+        let air = silhouette.iter().filter(|&&m| m == AIR).count();
+        assert!(air > 0, "a chamber region has air chunks in its silhouette");
+        // Agreement with the exact data: a silhouette chunk is air exactly when the exact
+        // proxy is air, up to boundary chunks near the half-filled threshold.
+        let exact = g.generate_chunk(coord).coarse_proxy();
+        let agree = silhouette.iter().zip(exact.iter()).filter(|(a, b)| (**a == AIR) == (**b == AIR)).count();
+        assert!(agree >= 56, "silhouette matches the exact proxy in {agree}/64 chunks");
+        // Far above the surface everything is air; deep inside rock without caves nothing is.
+        let sky = IVec3::new(0, (g.radius as i32 + 400) / CHUNK_SIZE, 0) + (g.center.as_ivec3() / CHUNK_SIZE);
+        assert!(g.silhouette(sky).iter().all(|&m| m == AIR));
+    }
+
+    #[test]
+    fn unloading_a_cave_region_keeps_its_air() {
+        let materials = load_materials();
+        let cfg = world_config();
+        let (mut world, _) = crate::World::generate(&cfg, materials).unwrap();
+        let coord = chamber_region(world.generator());
+        let i = world.chunk_index(coord).unwrap();
+        world.materialize(i);
+        let exact = world.chunk(i).coarse_proxy();
+        assert!(exact.iter().any(|&m| m == AIR), "the chamber region has air chunks");
+        world.drain_dirty();
+        for _ in 0..300 {
+            world.stream_visible(&[], Vec3::ZERO);
+        }
+        let Chunk::Coarse(proxy) = world.chunk(i) else { panic!("a cave region must not become bare procedural rock") };
+        let wrong = proxy.iter().zip(exact.iter()).filter(|(a, b)| (**a == AIR) != (**b == AIR)).count();
+        assert!(wrong == 0, "{wrong} chunks changed between air and rock");
+        assert!(world.drain_dirty().iter().any(|&(c, mask)| c as usize == i && mask == u64::MAX), "proxy is uploaded");
+    }
+
+    #[test]
+    fn cave_proxy_exists_before_the_region_is_ever_requested() {
+        let materials = load_materials();
+        let (mut world, _) = crate::World::generate(&world_config(), materials).unwrap();
+        let coord = chamber_region(world.generator());
+        let i = world.chunk_index(coord).unwrap();
+        assert!(matches!(world.chunk(i), Chunk::Procedural));
+        let focus = ((coord + IVec3::new(2, 0, 0)) * CHUNK_SIZE).as_vec3();
+        world.stream_visible(&[], focus);
+        let Chunk::Coarse(proxy) = world.chunk(i) else { panic!("nearby cave region got no silhouette") };
+        assert!(proxy.iter().any(|&m| m == AIR));
+    }
+
+    #[test]
+    fn eviction_has_hysteresis_around_the_focus() {
+        let materials = load_materials();
+        let (mut world, _) = crate::World::generate(&world_config(), materials).unwrap();
+        let top = (world.center().as_ivec3() + IVec3::Y * 1000).div_euclid(IVec3::splat(CHUNK_SIZE));
+        let (near, far) = (top, top + IVec3::new(4, 0, 0));
+        let (a, b) = (world.chunk_index(near).unwrap(), world.chunk_index(far).unwrap());
+        assert!(!world.generator().region_has_caves(near) && !world.generator().region_has_caves(far));
+        world.materialize(a);
+        world.materialize(b);
+        // Focus two regions from `near` (outside the request ring of 1) and four from `far`.
+        let focus = ((top + IVec3::new(-2, 0, 0)) * CHUNK_SIZE).as_vec3() + Vec3::splat(16.0);
+        for _ in 0..300 {
+            world.stream_visible(&[], focus);
+        }
+        assert!(matches!(world.chunk(a), Chunk::Bricked(_) | Chunk::Uniform(_)), "two regions away stays loaded");
+        assert!(matches!(world.chunk(b), Chunk::Procedural), "six regions away is evicted");
     }
 
     #[test]

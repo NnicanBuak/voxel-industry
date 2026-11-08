@@ -43,6 +43,11 @@ fn mass_block_shift(radius_voxels: u32) -> u32 {
 const PROFILE_DIRECTIONS: usize = 192;
 /// Archived regions restored per streaming frame, on the calling thread.
 const RESTORES_PER_FRAME: usize = 16;
+/// Regions within this many regions of the focus (Chebyshev) are never evicted. Wider than the
+/// always-requested ring of 1, so a region leaves only after it left the request ring.
+const EVICT_KEEP_RADIUS: i32 = 2;
+/// Ring around the focus that gets an air-correct cave silhouette before its exact data exists.
+const CAVE_PROXY_RADIUS: i32 = 3;
 
 /// Startup statistics.
 #[derive(Clone, Debug, Default)]
@@ -459,6 +464,30 @@ impl World {
         (self.chunk_coord(index) - center).abs().max_element() <= 1
     }
 
+    /// Eviction guard with hysteresis: wider than [`Self::is_near_stream_focus`].
+    fn is_evict_protected(&self, index: usize, focus: Vec3) -> bool {
+        let center = focus.floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE));
+        (self.chunk_coord(index) - center).abs().max_element() <= EVICT_KEEP_RADIUS
+    }
+
+    /// Replaces a bare procedural region that holds generator caves by an air-correct coarse
+    /// proxy. The GPU evaluates `Procedural` regions as solid rock below the surface (it knows
+    /// no cave network), which drew caves as solid 32³ cubes. No archive: exact data is
+    /// regenerated on demand.
+    fn install_cave_proxy(&mut self, index: usize) {
+        if !matches!(self.chunk(index), Chunk::Procedural) {
+            return;
+        }
+        let coord = self.chunk_coord(index);
+        if !self.generator.region_has_caves(coord) {
+            return;
+        }
+        let coarse = self.generator.silhouette(coord);
+        self.chunks.insert(index, Chunk::Coarse(coarse));
+        self.mark_resident(index);
+        self.mark_dirty(index, u64::MAX);
+    }
+
     /// GPU feedback drives an asynchronous, bounded detail cache. Sleeping edits are archived
     /// losslessly and retain a tiny silhouette; untouched chunks return to procedural storage.
     pub fn stream_visible(&mut self, visible: &[u32], focus: Vec3) {
@@ -491,6 +520,18 @@ impl World {
         requested.dedup();
         for &i in &requested {
             self.last_seen.insert(i, self.stream_frame);
+        }
+        for z in -CAVE_PROXY_RADIUS..=CAVE_PROXY_RADIUS {
+            for y in -CAVE_PROXY_RADIUS..=CAVE_PROXY_RADIUS {
+                for x in -CAVE_PROXY_RADIUS..=CAVE_PROXY_RADIUS {
+                    if let Some(i) = self.chunk_index(center + IVec3::new(x, y, z)) {
+                        self.install_cave_proxy(i);
+                    }
+                }
+            }
+        }
+        for k in 0..requested.len() {
+            self.install_cave_proxy(requested[k]);
         }
         let mut requested: Vec<_> = requested.into_iter().map(|i| {
             let center = (self.chunk_coord(i).as_vec3() + Vec3::splat(0.5)) * CHUNK_SIZE as f32;
@@ -535,7 +576,7 @@ impl World {
                     || self.wake_bricks.contains_key(&(i as u32))
                 {
                     None
-                } else if self.is_near_stream_focus(i, focus) {
+                } else if self.is_evict_protected(i, focus) {
                     protected_near += 1;
                     None
                 } else {
@@ -563,6 +604,10 @@ impl World {
             if self.modified.contains(&i) {
                 let coarse = chunk.coarse_proxy();
                 self.archives.insert(i, Archive::new(&chunk));
+                self.chunks.insert(i, Chunk::Coarse(coarse));
+            } else if self.generator.region_has_caves(self.chunk_coord(i)) {
+                // NOTE: dropping to `Procedural` would show the caves as solid rock.
+                let coarse = chunk.coarse_proxy();
                 self.chunks.insert(i, Chunk::Coarse(coarse));
             }
             self.last_seen.remove(&i);
