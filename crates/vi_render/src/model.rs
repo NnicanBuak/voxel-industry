@@ -756,13 +756,13 @@ impl ModelAsset {
             if hidden.contains(&i) {
                 l = Mat4::from_scale(Vec3::splat(1e-4));
             }
-            if let Some(&(_, turn)) = turns.iter().find(|(n, _)| *n == i) {
-                // Rotate the bone about its own pivot by a model-space turn.
-                let p = Quat::from_mat4(&parent).normalize();
-                let r = glam::Mat3::from_quat(p.inverse() * turn * p);
-                l = Mat4::from_cols((r * l.x_axis.truncate()).extend(0.0), (r * l.y_axis.truncate()).extend(0.0), (r * l.z_axis.truncate()).extend(0.0), l.w_axis);
-            }
             world[i] = parent * l;
+            if let Some(&(_, turn)) = turns.iter().find(|(n, _)| *n == i) {
+                // Rotate the bone about its own pivot by a model-space turn. Done on the world
+                // matrix: skeleton roots carry scale, so the parent rotation cannot be extracted.
+                let pivot = world[i].w_axis.truncate();
+                world[i] = Mat4::from_translation(pivot) * Mat4::from_quat(turn) * Mat4::from_translation(-pivot) * world[i];
+            }
             for &c in &nodes[i].children {
                 walk(c, world[i], nodes, local, turns, hidden, world);
             }

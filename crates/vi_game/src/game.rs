@@ -717,12 +717,24 @@ impl Game {
                 self.player.feet + lift - up * (0.10 * VPM), basis_rotation(up, self.player.heading), self.tutorial.capsule_openness(),
             ));
         }
+        let third_person_body = (body_visible && self.camera_override.is_none()).then(|| body.clone());
         models.push(body);
         let first_person = self.camera_override.is_none() && !body_visible;
-        models.extend(self.box_models.instances(self.object_instances_with_held(!first_person).into_iter().filter(|o| o.block >= 0.0)));
+        models.extend(self.box_models.instances(self.object_instances_with_held(false).into_iter().filter(|o| o.block >= 0.0)));
+        if let Some(body) = third_person_body {
+            // The tool sits in the animated hands of the visible body.
+            let tool = self.held_tool(self.tools.swing_phase(0.0)).tool;
+            if PlayerModel::has_hand_model(tool) {
+                models.extend(self.player_model.tool_instance(&body, &pose, tool, false));
+            } else {
+                let mut boxes = Vec::new();
+                self.append_held_tool(&mut boxes, Some(&body));
+                models.extend(self.box_models.instances(boxes));
+            }
+        }
         if first_person {
             let mut boxes = Vec::new();
-            self.append_held_tool(&mut boxes);
+            self.append_held_tool(&mut boxes, None);
             models.extend(self.box_models.instances(boxes).into_iter().map(|mut model| {
                 model.layer = vi_render::ModelLayer::Viewmodel;
                 model
@@ -1624,14 +1636,20 @@ impl Game {
         self.object_instances_with_held(true)
     }
 
-    fn append_held_tool(&self, objects: &mut Vec<ObjectInstance>) {
+    /// Boxes of the held tool. With a visible `body` the hand frame comes from its animation and
+    /// tools that have their own model are not drawn here.
+    fn append_held_tool(&self, objects: &mut Vec<ObjectInstance>, body: Option<&vi_render::ModelInstance>) {
         let mut held = self.held_tool(self.tools.swing_phase(0.0));
         // Contact sounds and the visible strike share the authoritative simulation phase.
         if !matches!(held.tool, Tool::Pickaxe | Tool::Shovel) {
             held.visual_swing = Some(self.hand_swing);
         }
         let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
-        let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
+        let hand = match body {
+            Some(_) if PlayerModel::has_hand_model(held.tool) => return,
+            Some(body) => self.player_model.body_hand_basis(body),
+            None => self.player_model.hand_basis(&self.player, &self.world, pose),
+        };
         self.tool_palette.append_held(objects, hand, held);
     }
 
@@ -1672,7 +1690,7 @@ impl Game {
             })
             .collect();
         if include_held && self.camera_override.is_none() {
-            self.append_held_tool(&mut objects);
+            self.append_held_tool(&mut objects, None);
         }
         let eye = self.player.eye(&self.world);
         let look = self.player.view_dir(&self.world);

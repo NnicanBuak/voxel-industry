@@ -147,6 +147,8 @@ impl BodyRig {
         }
         // Playback follows the real speed; walking backwards plays the cycle in reverse.
         let rate = match want {
+            // Airborne: freeze the stride mid-step instead of running on the spot.
+            Clip::Run | Clip::ShovelRun if !i.grounded => 0.0,
             Clip::Run | Clip::ShovelRun => {
                 let r = (speed / RUN_REFERENCE_M_S).clamp(0.35, 1.7);
                 if dir.dot(self.torso) < -0.3 { -r } else { r }
@@ -165,7 +167,8 @@ impl BodyRig {
     }
 
     fn choose(i: &RigInput, moving: bool) -> Clip {
-        let run = moving && i.grounded;
+        // Idle clips are for standing on the ground only; in the air the stride clip is held still.
+        let run = (moving && i.grounded) || !i.grounded;
         match i.tool {
             Tool::Shovel if i.swing.is_some() => Clip::ShovelDig,
             Tool::Shovel if run => Clip::ShovelRun,
@@ -273,6 +276,26 @@ mod tests {
         i.working = true;
         rig.update(&i);
         assert_eq!(rig.pose().clip, Clip::DrillWork);
+    }
+
+    #[test]
+    fn idle_plays_only_on_the_ground() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::ZERO);
+        i.grounded = false;
+        for tool in [Tool::Empty, Tool::Shovel, Tool::Vacuum, Tool::Pickaxe, Tool::HandDrill] {
+            i.tool = tool;
+            rig.update(&i);
+            assert!(!matches!(rig.pose().clip, Clip::Idle | Clip::ShovelIdle), "{tool:?} idles in the air");
+        }
+        i.tool = Tool::Empty;
+        rig.update(&i);
+        let t = rig.pose().time;
+        rig.update(&i);
+        assert_eq!(rig.pose().time, t, "the airborne pose is held");
+        i.grounded = true;
+        rig.update(&i);
+        assert_eq!(rig.pose().clip, Clip::Idle);
     }
 
     #[test]
