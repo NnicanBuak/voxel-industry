@@ -751,8 +751,11 @@ impl ModelAsset {
                 }
             }
         }
-        fn walk(i: usize, parent: Mat4, nodes: &[Node], local: &[Mat4], turns: &[(usize, Quat)], world: &mut [Mat4]) {
+        fn walk(i: usize, parent: Mat4, nodes: &[Node], local: &[Mat4], turns: &[(usize, Quat)], hidden: &[usize], world: &mut [Mat4]) {
             let mut l = local[i];
+            if hidden.contains(&i) {
+                l = Mat4::from_scale(Vec3::splat(1e-4));
+            }
             if let Some(&(_, turn)) = turns.iter().find(|(n, _)| *n == i) {
                 // Rotate the bone about its own pivot by a model-space turn.
                 let p = Quat::from_mat4(&parent).normalize();
@@ -761,10 +764,11 @@ impl ModelAsset {
             }
             world[i] = parent * l;
             for &c in &nodes[i].children {
-                walk(c, world[i], nodes, local, turns, world);
+                walk(c, world[i], nodes, local, turns, hidden, world);
             }
         }
         let turns: &[(usize, Quat)] = tweak.map_or(&[], |t| &t.turns);
+        let hidden: &[usize] = tweak.map_or(&[], |t| &t.hidden);
         let mut world = vec![Mat4::IDENTITY; self.nodes.len()];
         let mut children = vec![false; self.nodes.len()];
         for n in &self.nodes {
@@ -774,7 +778,7 @@ impl ModelAsset {
         }
         for (i, child) in children.into_iter().enumerate() {
             if !child {
-                walk(i, Mat4::IDENTITY, &self.nodes, &local, turns, &mut world);
+                walk(i, Mat4::IDENTITY, &self.nodes, &local, turns, hidden, &mut world);
             }
         }
         world
@@ -793,6 +797,8 @@ pub struct PoseTweak {
     pub blend: Option<ClipBlend>,
     /// Model-space rotations applied to bones after animation, as (node index, turn).
     pub turns: Vec<(usize, Quat)>,
+    /// Node subtrees collapsed to nothing, for parts of a shared asset that should not show.
+    pub hidden: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
