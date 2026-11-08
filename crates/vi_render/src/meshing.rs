@@ -88,8 +88,7 @@ impl<'a> SurfaceSampler<'a> {
                 let delta = q.as_vec3() - self.world.center();
                 let radius = delta.length();
                 let core_radius = generator.core_cave_parameters().0;
-                if generator.surface_cave_air(delta) { AIR }
-                else if radius / generator.radius() < core_radius { generator.voxel(q) }
+                if radius / generator.radius() < core_radius { generator.voxel(q) }
                 else if radius > self.height_range.1 { AIR }
                 else if radius < self.height_range.0 || radius < generator.surface_radius(delta) {
                     generator.surface_material()

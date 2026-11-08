@@ -506,7 +506,7 @@ pub fn new_or_loaded(config: WorldConfig, materials: std::sync::Arc<vi_core::Mat
         // Compatibility entry point for old callers: resume only an unambiguous matching save.
         let matches: Vec<_> = list_saves(root)?
             .into_iter()
-            .filter(|entry| entry.config.as_ref() == Some(&config) && entry.error.is_none())
+            .filter(|entry| entry.config.as_ref() == Some(&config) && entry.error.is_none() && entry.version_block().is_none())
             .collect();
         if matches.len() == 1 {
             return load_game(&matches[0], materials);

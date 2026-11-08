@@ -170,16 +170,8 @@ impl World {
         cfg: &WorldConfig,
         materials: Arc<MaterialRegistry>,
     ) -> Result<(Self, GenStats)> {
-        Self::generate_with_version(cfg, materials, crate::generator::GENERATOR_VERSION)
-    }
-
-    pub fn generate_with_version(
-        cfg: &WorldConfig,
-        materials: Arc<MaterialRegistry>,
-        version: u32,
-    ) -> Result<(Self, GenStats)> {
         let started = Instant::now();
-        let generator = Arc::new(Generator::with_version(cfg, &materials, version)?);
+        let generator = Arc::new(Generator::new(cfg, &materials)?);
         let dims = generator.dims_chunks() as i32;
         let count = (dims as usize).checked_pow(3).unwrap_or(usize::MAX);
         ensure!(
