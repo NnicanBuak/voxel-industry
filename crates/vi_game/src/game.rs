@@ -196,6 +196,32 @@ mod input_tests {
     }
 
     #[test]
+    fn first_person_draws_only_arms_and_tool_while_the_whole_body_casts_the_shadow() {
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        let arm_nodes = game.player_model.arm_mesh_nodes().to_vec();
+        let body_asset = |m: &vi_render::ModelInstance| m.layer != vi_render::ModelLayer::World && m.animation.is_some() && m.looping;
+        for tool in [Tool::Shovel, Tool::HandDrill, Tool::Vacuum, Tool::Pickaxe] {
+            game.tools.tool = tool;
+            let models = game.model_instances();
+            let bodies: Vec<_> = models.iter().filter(|m| body_asset(m) && std::sync::Arc::ptr_eq(&m.asset, &models[models.iter().position(|x| body_asset(x)).unwrap()].asset)).collect();
+            let shadow = bodies.iter().find(|m| m.shadow_only).expect("full body shadow");
+            assert!(shadow.pose_tweak.as_ref().is_none_or(|t| t.hidden_meshes.is_empty()), "the shadow body must keep every mesh");
+            let drawn: Vec<_> = bodies.iter().filter(|m| !m.shadow_only).collect();
+            assert_eq!(drawn.len(), 1, "{tool:?}: one visible body copy");
+            assert_eq!(drawn[0].layer, vi_render::ModelLayer::Viewmodel);
+            let hidden = &drawn[0].pose_tweak.as_ref().unwrap().hidden_meshes;
+            let visible: Vec<_> = drawn[0].asset.mesh_nodes().into_iter().filter(|n| !hidden.contains(n)).collect();
+            assert_eq!(visible, arm_nodes, "{tool:?}: only arm meshes are drawn");
+            // Every other visible thing in the main pass is the tool in the foreground.
+            assert!(models.iter().filter(|m| !m.shadow_only && m.layer == vi_render::ModelLayer::Player).count() == 0);
+        }
+        // A scripted camera sees no foreground models.
+        game.camera_override = Some(game.camera());
+        let models = game.model_instances();
+        assert!(models.iter().all(|m| m.layer != vi_render::ModelLayer::Viewmodel));
+    }
+
+    #[test]
     fn cargo_effect_groups_streams_by_receiver_and_ignores_unrelated_flights() {
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
         game.install_launch_site();
@@ -718,8 +744,9 @@ impl Game {
             ));
         }
         let third_person_body = (body_visible && self.camera_override.is_none()).then(|| body.clone());
-        models.push(body);
         let first_person = self.camera_override.is_none() && !body_visible;
+        let first_person_body = first_person.then(|| body.clone());
+        models.push(body);
         models.extend(self.box_models.instances(self.object_instances_with_held(false).into_iter().filter(|o| o.block >= 0.0)));
         if let Some(body) = third_person_body {
             // The tool sits in the animated hands of the visible body.
@@ -732,13 +759,24 @@ impl Game {
                 models.extend(self.box_models.instances(boxes));
             }
         }
-        if first_person {
-            let mut boxes = Vec::new();
-            self.append_held_tool(&mut boxes, None);
-            models.extend(self.box_models.instances(boxes).into_iter().map(|mut model| {
-                model.layer = vi_render::ModelLayer::Viewmodel;
-                model
-            }));
+        if let Some(body) = first_person_body {
+            // Same body, clips and tool models as in third person; the camera sees only the arms
+            // and the tool, drawn in the foreground pass. The full body above still casts the shadow.
+            models.push(self.player_model.arms_instance(&body));
+            let tool = self.held_tool(self.tools.swing_phase(0.0)).tool;
+            if PlayerModel::has_hand_model(tool) {
+                if let Some(tool_model) = self.player_model.tool_instance(&body, &pose, tool, true) {
+                    models.push(vi_render::ModelInstance { shadow_only: false, layer: vi_render::ModelLayer::Viewmodel, ..tool_model.clone() });
+                    models.push(tool_model);
+                }
+            } else {
+                let mut boxes = Vec::new();
+                self.append_held_tool(&mut boxes, Some(&body));
+                models.extend(self.box_models.instances(boxes).into_iter().map(|mut model| {
+                    model.layer = vi_render::ModelLayer::Viewmodel;
+                    model
+                }));
+            }
         }
         models
     }
@@ -1452,6 +1490,7 @@ impl Game {
             tool: self.tools.tool,
             swing,
             working: self.arm_work > 0.5,
+            aiming: self.tools.tool == Tool::Vacuum && self.arm_work > 0.5,
             dt,
         });
     }

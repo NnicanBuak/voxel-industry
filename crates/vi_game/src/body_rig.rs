@@ -18,6 +18,11 @@ const MOVING_M_S: f32 = 0.2;
 const RUN_REFERENCE_M_S: f32 = 3.5;
 /// Cross-fade between two clips, seconds.
 const FADE_S: f32 = 0.18;
+/// Vertical limits of the aimed arm, radians (70 degrees either way).
+pub const AIM_PITCH_MAX: f32 = 70.0 * std::f32::consts::PI / 180.0;
+/// Rate at which the aimed arm joins and leaves the aim, and follows it, 1/s.
+const AIM_BLEND_RATE: f32 = 10.0;
+const AIM_FOLLOW_RATE: f32 = 16.0;
 
 /// Clips of the body model, by their names in the asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +65,8 @@ pub struct RigInput {
     /// Progress 0..1 of a swing or scoop in progress.
     pub swing: Option<f32>,
     pub working: bool,
+    /// The right arm should point along the view (vacuum in use).
+    pub aiming: bool,
     pub dt: f32,
 }
 
@@ -83,6 +90,12 @@ pub struct BodyPose {
     pub time: f32,
     /// Outgoing clip, its time and the share it still contributes.
     pub fade: Option<(Clip, f32, f32)>,
+    /// Smoothed direction the aimed arm points at, relative to the torso: yaw to the character's
+    /// left and pitch up, radians, within the limits.
+    pub aim_yaw: f32,
+    pub aim_pitch: f32,
+    /// 0 = arm follows the clip, 1 = arm points at the aim.
+    pub aim_weight: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -92,6 +105,9 @@ pub struct BodyRig {
     previous: Option<(Playing, f32)>,
     head_yaw: f32,
     head_pitch: f32,
+    aim_yaw: f32,
+    aim_pitch: f32,
+    aim_weight: f32,
 }
 
 /// Signed angle from `from` to `to` about `up`, positive to the left.
@@ -106,14 +122,14 @@ fn turn(v: Vec3, up: Vec3, angle: f32) -> Vec3 {
 
 impl BodyRig {
     pub fn new(heading: Vec3) -> Self {
-        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0 }
+        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0 }
     }
 
     /// A body standing still and facing `heading`, for scenes that have no rig of their own.
     pub fn standing(heading: Vec3, pitch: f32, up: Vec3) -> BodyPose {
         let mut rig = Self::new(heading);
         rig.update(&RigInput {
-            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, dt: 0.0,
+            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, aiming: false, dt: 0.0,
         });
         rig.pose()
     }
@@ -139,6 +155,20 @@ impl BodyRig {
         }
         self.head_yaw = signed_angle(self.torso, heading, i.up).clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX);
         self.head_pitch = i.pitch.clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP);
+
+        // The aimed arm eases in and out; its direction is smoothed on its own so the hand does
+        // not snap with every mouse flick. A fresh aim starts from the current view.
+        let target_pitch = i.pitch.clamp(-AIM_PITCH_MAX, AIM_PITCH_MAX);
+        let ease = |rate: f32| 1.0 - (-rate * i.dt).exp();
+        if i.aiming && self.aim_weight < 0.01 {
+            (self.aim_yaw, self.aim_pitch) = (self.head_yaw, target_pitch);
+        }
+        self.aim_weight += (f32::from(u8::from(i.aiming)) - self.aim_weight) * ease(AIM_BLEND_RATE);
+        if self.aim_weight < 0.001 && !i.aiming {
+            self.aim_weight = 0.0;
+        }
+        self.aim_yaw += (self.head_yaw - self.aim_yaw) * ease(AIM_FOLLOW_RATE);
+        self.aim_pitch += (target_pitch - self.aim_pitch) * ease(AIM_FOLLOW_RATE);
 
         let want = Self::choose(i, moving);
         if want != self.main.clip {
@@ -187,6 +217,9 @@ impl BodyRig {
             clip: self.main.clip,
             time: self.main.time,
             fade: self.previous.map(|(p, left)| (p.clip, p.time, (left / FADE_S).clamp(0.0, 1.0))),
+            aim_yaw: self.aim_yaw,
+            aim_pitch: self.aim_pitch,
+            aim_weight: self.aim_weight,
         }
     }
 }
@@ -197,7 +230,7 @@ mod tests {
 
     fn input(heading: Vec3, velocity: Vec3) -> RigInput {
         RigInput {
-            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dt: 1.0 / 60.0,
+            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, aiming: false, dt: 1.0 / 60.0,
         }
     }
 
@@ -296,6 +329,32 @@ mod tests {
         i.grounded = true;
         rig.update(&i);
         assert_eq!(rig.pose().clip, Clip::Idle);
+    }
+
+    #[test]
+    fn the_aimed_arm_eases_in_follows_the_view_and_stays_within_limits() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(at(30.0), Vec3::ZERO);
+        i.aiming = true;
+        i.pitch = 1.5;
+        rig.update(&i);
+        let first = rig.pose();
+        assert!(first.aim_weight > 0.0 && first.aim_weight < 0.5, "eases in, got {}", first.aim_weight);
+        assert!((first.aim_yaw.to_degrees() - 30.0).abs() < 0.5, "starts at the view");
+        for _ in 0..120 {
+            rig.update(&i);
+        }
+        let pose = rig.pose();
+        assert!(pose.aim_weight > 0.99);
+        assert!(pose.aim_pitch <= AIM_PITCH_MAX + 1e-4 && (pose.aim_pitch - AIM_PITCH_MAX).abs() < 0.01);
+        i.pitch = -1.5;
+        rig.update(&i);
+        assert!(rig.pose().aim_pitch < pose.aim_pitch && rig.pose().aim_pitch > -AIM_PITCH_MAX, "smoothed, not snapped");
+        i.aiming = false;
+        for _ in 0..240 {
+            rig.update(&i);
+        }
+        assert_eq!(rig.pose().aim_weight, 0.0);
     }
 
     #[test]

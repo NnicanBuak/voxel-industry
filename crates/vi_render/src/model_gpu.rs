@@ -77,6 +77,8 @@ struct Draw {
     center: Vec3,
     uploaded_world: Option<Mat4>,
     lod: [f32;4],
+    /// Mesh node switched off by the instance's `PoseTweak::hidden_meshes`: never drawn or skinned.
+    hidden: bool,
 }
 
 impl Draw {
@@ -403,7 +405,7 @@ impl ModelRenderer {
             .filter(move |i| !i.shadow_only && (i.layer == crate::ModelLayer::Viewmodel
                 || i.asset.impostor().is_some()
                 || crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius)))
-            .flat_map(|i| i.draws.iter().map(move |d| (i, d)))
+            .flat_map(|i| i.draws.iter().filter(|d| !d.hidden).map(move |d| (i, d)))
             .filter_map(|(i, d)| {
                 let m = i.materials[d.material].as_ref()?;
                 (m.virtual_texture && !m.blend).then_some((i.layer == crate::ModelLayer::Viewmodel, d, m))
@@ -534,6 +536,12 @@ impl ModelRenderer {
             let mut bounds_min = Vec3::splat(f32::INFINITY);
             let mut bounds_max = Vec3::splat(f32::NEG_INFINITY);
             for draw in &mut gpu.draws {
+                draw.hidden = instance.pose_tweak.as_deref().is_some_and(|t| t.hidden_meshes.contains(&draw.node));
+                if draw.hidden {
+                    // Forces the uniform upload when the mesh comes back.
+                    draw.uploaded_world = None;
+                    continue;
+                }
                 let node = &gpu.asset.nodes[draw.node];
                 let p = &gpu.asset.meshes[node.mesh.unwrap()][draw.primitive];
                 let world = instance.transform * pose[draw.node];
@@ -697,6 +705,7 @@ impl ModelRenderer {
                         center: Vec3::ZERO,
                         uploaded_world: None,
                         lod: [0.0;4],
+                        hidden: false,
                     });
                 }
             }
@@ -992,7 +1001,7 @@ impl ModelRenderer {
             if instance.asset.impostor().is_none() && !crate::renderer::within_object_radius(instance.center - camera, instance.radius, draw_radius) {
                 continue;
             }
-            for draw in &instance.draws {
+            for draw in instance.draws.iter().filter(|d| !d.hidden) {
                 let material = instance.materials[draw.material].as_ref().expect("visible material uploaded");
                 if material.blend { continue; }
                 Self::bind(pass, &mut bound, draw, material, false);
@@ -1016,8 +1025,8 @@ impl ModelRenderer {
                 continue;
             }
             if i.draws.first().is_none_or(|d| d.lod[0] == 0.0) { stats.drawn += 1; }
-            stats.draw_calls += i.draws.len() as u32;
-            for d in &i.draws {
+            stats.draw_calls += i.draws.iter().filter(|d| !d.hidden).count() as u32;
+            for d in i.draws.iter().filter(|d| !d.hidden) {
                 let m = i.materials[d.material].as_ref().expect("visible material uploaded");
                 if m.blend {
                     blended.push((d, m));
