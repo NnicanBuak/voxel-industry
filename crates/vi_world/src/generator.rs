@@ -689,17 +689,33 @@ impl Generator {
             if let Some(m) = self.uniform_brick(base) {
                 return m;
             }
-            let mut counts = [0u8; 256];
-            let mut solid = 0;
-            for i in 0..N * N * N {
-                let step = BRICK_SIZE / N;
-                let m = self.voxel(base + IVec3::new(i % N, i / N % N, i / (N * N)) * step + IVec3::splat(step / 2));
-                if m != AIR {
-                    counts[m as usize] += 1;
-                    solid += 1;
+            // Coarse pass: 2×2×2 samples. A unanimous chunk is taken as is; mixed ones (cave
+            // walls, surface) refine to 4×4×4. Most chunks of a cave region are unanimous.
+            let probe = |n: i32, counts: &mut [u8; 256]| {
+                let step = BRICK_SIZE / n;
+                let mut solid = 0;
+                for i in 0..n * n * n {
+                    let m = self.voxel(base + IVec3::new(i % n, i / n % n, i / (n * n)) * step + IVec3::splat(step / 2));
+                    if m != AIR {
+                        counts[m as usize] += 1;
+                        solid += 1;
+                    }
                 }
+                solid
+            };
+            let mut counts = [0u8; 256];
+            let solid = probe(2, &mut counts);
+            if solid == 0 {
+                return AIR;
             }
-            if solid * 2 <= N * N * N {
+            let mut n = 2;
+            let mut solid = solid;
+            if solid < 8 || counts.iter().filter(|&&c| c > 0).count() > 1 {
+                counts = [0u8; 256];
+                solid = probe(N, &mut counts);
+                n = N;
+            }
+            if solid * 2 <= n * n * n {
                 return AIR;
             }
             (0..256).max_by_key(|&m| counts[m]).unwrap_or(0) as MaterialId
@@ -1294,7 +1310,7 @@ mod modern_surface_tests {
         assert_eq!(open[5], 0, "iron-nickel layer has no caves");
     }
 
-    const CAVE_PROXY_RADIUS_TEST: i32 = 20;
+    const CAVE_PROXY_RADIUS_TEST: i32 = 24;
 
     fn chamber_region(g: &Generator) -> IVec3 {
         let caves = g.caves.as_ref().unwrap();
@@ -1362,6 +1378,53 @@ mod modern_surface_tests {
         let far = ((coord + IVec3::new(CAVE_PROXY_RADIUS_TEST + 6, 0, 0)) * CHUNK_SIZE).as_vec3();
         world.stream_visible(&[], far);
         assert!(matches!(world.chunk(i), Chunk::Procedural), "silhouette outside the radius is dropped");
+    }
+
+    #[test]
+    fn every_cave_region_near_the_focus_gets_a_silhouette_quickly() {
+        let (mut world, _) = crate::World::generate(&world_config(), load_materials()).unwrap();
+        let focus_region = chamber_region(world.generator());
+        let focus = ((focus_region) * CHUNK_SIZE).as_vec3() + Vec3::splat(16.0);
+        let mut wanted = Vec::new();
+        for z in -5..=5 { for y in -5..=5 { for x in -5..=5 {
+            let c = focus_region + IVec3::new(x, y, z);
+            if world.generator().region_has_caves(c) { wanted.push(world.chunk_index(c).unwrap()); }
+        } } }
+        assert!(wanted.len() > 50, "{} cave regions around the chamber", wanted.len());
+        let t = std::time::Instant::now();
+        loop {
+            world.stream_visible(&[], focus);
+            let missing = wanted.iter().filter(|&&i| matches!(world.chunk(i), Chunk::Procedural)).count();
+            if missing == 0 { break; }
+            assert!(t.elapsed().as_secs() < 60, "{missing}/{} cave regions still bare rock", wanted.len());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        println!("{} cave regions covered in {:?}", wanted.len(), t.elapsed());
+    }
+
+    #[test]
+    fn regions_with_air_the_gpu_terrain_cannot_model_are_all_flagged() {
+        let g = Generator::new(&world_config(), &load_materials()).unwrap();
+        let base = chamber_region(&g);
+        let (mut unflagged, mut checked) = (Vec::new(), 0);
+        for dz in -6..=6 { for dy in -6..=6 { for dx in -6..=6 {
+            let c = base + IVec3::new(dx, dy, dz);
+            checked += 1;
+            if g.region_has_caves(c) { continue; }
+            let mut unmodelled = 0;
+            for z in (0..CHUNK_SIZE).step_by(2) { for y in (0..CHUNK_SIZE).step_by(2) { for x in (0..CHUNK_SIZE).step_by(2) {
+                let p = c * CHUNK_SIZE + IVec3::new(x, y, z);
+                if g.voxel(p) != AIR { continue; }
+                let v = p.as_vec3() + Vec3::splat(0.5) - g.center;
+                let r = v.length();
+                if r < 1e-3 { continue; }
+                let surface = g.height.sample(v / r);
+                if r > surface || (r / g.radius < g.core_radius && g.cheese_hole(v)) { continue; }
+                unmodelled += 1;
+            } } }
+            if unmodelled > 0 { unflagged.push((c - base, unmodelled)); }
+        } } }
+        assert!(unflagged.is_empty(), "{} of {checked} regions hold air the GPU does not model but are not flagged: {:?}", unflagged.len(), &unflagged[..unflagged.len().min(8)]);
     }
 
     #[test]
