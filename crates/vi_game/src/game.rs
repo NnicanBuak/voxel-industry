@@ -55,6 +55,10 @@ const THIRD_PERSON_SIDE_M: f32 = 0.5;
 const THIRD_PERSON_CLEARANCE_M: f32 = 0.2;
 /// Closer than this the camera is inside the head and the body is left undrawn, metres.
 const THIRD_PERSON_MIN_BACK_M: f32 = 0.8;
+/// Third-person aim converges on the screen-centre ray at its first hit, or this far (metres)
+/// when nothing is hit; closer than `AIM_MIN_POINT_M` the head's own view direction is used.
+const AIM_FAR_M: f32 = 120.0;
+const AIM_MIN_POINT_M: f32 = 0.3;
 
 #[cfg(test)]
 #[path = "locomotion_tests.rs"]
@@ -178,13 +182,11 @@ mod input_tests {
         game.cycle_view();
         let aim = game.camera();
         let view = game.view_camera();
-        assert_eq!(aim.forward, eye.forward);
         assert_eq!(view.forward, eye.forward);
-        // The aim origin moves sideways only; the view sits behind it along the same direction.
-        assert!((aim.position - eye.position).dot(eye.forward).abs() < 1e-3);
-        assert!(((aim.position - view.position).normalize() - eye.forward).length() < 1e-3);
-        assert!(aim.position.distance(view.position) <= THIRD_PERSON_BACK_M * VPM + 1e-3);
-        assert!(!body(&game).shadow_only || aim.position.distance(view.position) < THIRD_PERSON_MIN_BACK_M * VPM);
+        // The aim starts at the head and the view sits behind the shoulder line, along the view direction.
+        assert!(aim.position.distance(game.player.eye(&game.world)) < 1e-3);
+        assert!(view.position.distance(aim.position) <= (THIRD_PERSON_BACK_M * THIRD_PERSON_BACK_M + THIRD_PERSON_SIDE_M * THIRD_PERSON_SIDE_M).sqrt() * VPM + 1e-3);
+        assert!(!body(&game).shadow_only || view.position.distance(aim.position) < THIRD_PERSON_MIN_BACK_M * VPM * 1.5);
         if !body(&game).shadow_only {
             assert!(game.model_instances().iter().all(|m| m.layer != vi_render::ModelLayer::Viewmodel));
         }
@@ -219,6 +221,33 @@ mod input_tests {
         // A scripted camera sees no foreground models.
         game.camera_override = Some(game.camera());
         assert!(game.model_instances().iter().all(|m| m.layer != vi_render::ModelLayer::Viewmodel));
+    }
+
+    #[test]
+    fn third_person_aim_hits_the_point_under_the_screen_centre() {
+        let mut game = Game::new(load_config(640), load_materials()).unwrap();
+        crate::scenarios::run(&mut game, "tutorial-resource-natural", 0, 1).unwrap();
+        game.camera_override = None;
+        for orbit in [false, true] {
+            game.third_person = true;
+            game.orbit_camera = orbit;
+            for (yaw_deg, pitch_deg) in [(0.0f32, -35.0f32), (40.0, -25.0), (-70.0, -45.0), (150.0, -30.0)] {
+                game.player.heading = (glam::Quat::from_axis_angle(game.player.up(&game.world), yaw_deg.to_radians()) * game.player.heading).normalize();
+                game.player.pitch = pitch_deg.to_radians();
+                let (view, aim) = (game.view_camera(), game.camera());
+                let reach = 60.0 * VPM;
+                let seen = raycast(&game.world, view.position, view.forward, reach).expect("the view ray meets the ground");
+                let used = raycast(&game.world, aim.position, aim.forward, reach).expect("the aim ray meets the ground");
+                let gap = (seen.point - used.point).length() / VPM;
+                // Terrain is stepped voxels (0.1 m): the two rays may meet neighbouring steps.
+                assert!(gap < 0.5, "orbit {orbit} yaw {yaw_deg} pitch {pitch_deg}: the tool hits {gap} m from the crosshair point");
+                assert!(aim.position.distance(game.player.eye(&game.world)) < 1e-3, "the aim starts at the head");
+            }
+        }
+        // Looking at the sky nothing is hit: the aim still follows the view direction closely.
+        game.player.pitch = 60f32.to_radians();
+        let (view, aim) = (game.view_camera(), game.camera());
+        assert!(aim.forward.dot(view.forward) > 0.999);
     }
 
     #[test]
@@ -979,6 +1008,7 @@ impl Game {
         let sim_dt = 1.0 / SIM_HZ;
         self.sim_acc += dt;
         let anchor = self.tool_anchor();
+        let (aim_eye, aim_look) = self.aim_eye_look();
         if let Some(worker) = &mut self.worker {
             if self.sim_acc >= sim_dt && !worker.busy() {
                 let collision_shapes = self.player.collision_shapes(&self.world);
@@ -996,8 +1026,8 @@ impl Game {
                         player_capsule: (!self.player.noclip).then(|| self.player.collider(&self.world)),
                     },
                     target: self.target,
-                    eye: self.player.eye(&self.world),
-                    look: self.player.view_dir(&self.world),
+                    eye: aim_eye,
+                    look: aim_look,
                     focus: self.player.feet,
                     collision_shapes,
                     player_noclip: self.player.noclip,
@@ -1161,8 +1191,7 @@ impl Game {
         }
         for index in self.reward_toggles_pending.drain(..) { self.machines.toggle_reward(index); }
         for id in self.reward_pickups_pending.drain(..) { self.machines.collect_reward(id, self.player.eye(&self.world), self.player.view_dir(&self.world)); }
-        let eye = self.player.eye(&self.world);
-        let look = self.player.view_dir(&self.world);
+        let (eye, look) = self.aim_eye_look();
         tool_input.player_capsule = (!self.player.noclip)
             .then(|| self.player.collider(&self.world));
         for action in self.inventory_actions_pending.drain(..) { self.tools.transfer_inventory(action, &mut self.machines, self.world.materials()); }
@@ -1335,8 +1364,7 @@ impl Game {
     /// E: takes the rock fragment under the crosshair in hand, or puts down the one carried.
     /// `false` when there is neither, so E falls through to other interactions.
     pub fn toggle_carry(&mut self) -> bool {
-        let eye = self.player.eye(&self.world);
-        let look = self.player.view_dir(&self.world);
+        let (eye, look) = self.aim_eye_look();
         let can = self.tools.held_fragment().is_some()
             || vi_physics::fragments::raycast_fragments(&self.world, eye, look, crate::tools::carry_reach_voxels()).is_some();
         if can { self.carry_pending = true; }
@@ -1448,7 +1476,57 @@ impl Game {
         }
     }
 
+    /// Aim camera. In first person it is the view itself. In third person the rays start at the
+    /// head and run to the point under the screen-centre ray, so the crosshair, the tool's
+    /// target and where the body looks all meet at one world point.
     pub fn camera(&self) -> Camera {
+        let mut camera = self.base_camera();
+        if self.camera_override.is_some() {
+            return camera;
+        }
+        #[cfg(any(debug_assertions, test))]
+        if self.cataclysm.is_some() { return camera; }
+        let Some((aim, back)) = self.third_person_rig(&self.player) else { return camera };
+        let intro = self.intro_player().is_some();
+        if intro {
+            return camera;
+        }
+        let view_position = aim - camera.forward * back;
+        let point = self.view_ray_point(view_position, camera.forward);
+        let head = self.player.eye(&self.world);
+        let to_point = point - head;
+        // A point right at the head gives no usable direction: keep the view's own.
+        if to_point.length() > AIM_MIN_POINT_M * VPM && to_point.dot(camera.forward) > 0.0 {
+            camera.position = head + self.player.up(&self.world) * self.tutorial.descent_height().unwrap_or(0.0);
+            camera.forward = to_point.normalize();
+        }
+        camera
+    }
+
+    /// World point under the screen centre: the first hit of the view ray, or a far point along
+    /// it when nothing is in reach.
+    fn view_ray_point(&self, from: Vec3, forward: Vec3) -> Vec3 {
+        let far = AIM_FAR_M * VPM;
+        let terrain = raycast(&self.world, from, forward, far);
+        let model = self.machines.raycast_model(from, forward, far);
+        let nearest = match (terrain, model) {
+            (Some(a), Some(b)) => Some(if b.distance < a.distance { b } else { a }),
+            (a, b) => a.or(b),
+        };
+        from + forward * nearest.map_or(far, |hit| hit.distance)
+    }
+
+    /// Where actions start and which way they point: the aim camera in third person, the eyes
+    /// and the view direction otherwise.
+    fn aim_eye_look(&self) -> (Vec3, Vec3) {
+        if self.third_person_rig(&self.player).is_some() && self.camera_override.is_none() {
+            let camera = self.camera();
+            return (camera.position, camera.forward);
+        }
+        (self.player.eye(&self.world), self.player.view_dir(&self.world))
+    }
+
+    fn base_camera(&self) -> Camera {
         #[cfg(any(debug_assertions, test))]
         if let Some(scene) = &self.cataclysm { return scene.camera(); }
         if let Some(camera) = self.camera_override {
@@ -1511,12 +1589,15 @@ impl Game {
     fn update_body_rig(&mut self, dt: f32) {
         let up = self.player.up(&self.world);
         let swing = self.tools.swing_phase(0.0);
+        // Third person: the body looks at the point under the crosshair, not parallel to the view.
+        let (_, look) = self.aim_eye_look();
+        let pitch = look.dot(up).clamp(-1.0, 1.0).asin();
         self.body_rig.update(&crate::body_rig::RigInput {
-            heading: self.player.heading,
+            heading: look,
             up,
             velocity: self.player.velocity / VPM,
             grounded: self.player.grounded,
-            pitch: self.player.pitch,
+            pitch,
             tool: self.tools.tool,
             swing,
             working: self.arm_work > 0.5,
@@ -1585,7 +1666,7 @@ impl Game {
     /// The view the player sees, which is `camera()` pulled back in third person. Anything that
     /// projects world points onto the screen uses this; aiming uses `camera()`.
     pub fn view_camera(&self) -> Camera {
-        let mut camera = self.camera();
+        let mut camera = self.base_camera();
         let intro_player = self.intro_player();
         if let Some((_, back)) = self.third_person_rig(intro_player.as_ref().unwrap_or(&self.player)) {
             camera.position -= camera.forward * back;
@@ -1778,8 +1859,7 @@ impl Game {
         if include_held && self.camera_override.is_none() {
             self.append_held_tool(&mut objects, None);
         }
-        let eye = self.player.eye(&self.world);
-        let look = self.player.view_dir(&self.world);
+        let (eye, look) = self.aim_eye_look();
         if self.tools.tool == Tool::Build(vi_machines::MachineKind::Platform) && self.tools.platform_stage.is_none() {
             let slot = self.target.as_ref().and_then(|h| self.machines.platform_aim(&self.world, h.cell, h.point, h.normal));
             for v in slot.iter().flat_map(|slot| self.machines.platform_zones(slot)) {
