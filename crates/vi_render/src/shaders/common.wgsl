@@ -42,6 +42,8 @@ struct Frame {
     fog: vec4f, // start distance, extinction per voxel, outer sphere radius, scale height
     fog_color: vec4f, // linear RGB scattering tint
     helmet: vec4f, // x: camera-attached suit helmet visible, y: radius beyond which no region holds explicit voxels, z: reflections enabled, w: Lipschitz constant of the height above the terrain field
+    light_origin: vec4i, // brick light window: lowest brick xyz, w = log2 of the edge in bricks (0 = no light data)
+    light_params: vec4f, // x: minimum ambient inside caves, y: gain of block (lamp) light, zw reserved
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -1608,6 +1610,49 @@ fn lighting(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
     return lighting_with(p, n, shadow, ao, 1.0 - 0.5 * gi_share);
 }
 
+// Brick light field (see vi_world/src/light.rs): a toroidal window of 8-voxel bricks around the
+// camera, one f32 per brick (sky level | block level << 4) stored behind the 256 material
+// entries of the `materials` buffer, so no extra binding is needed in any layout.
+const LIGHT_BASE: u32 = 256u;
+const LIGHT_EDGE_FADE: f32 = 6.0;
+
+fn light_byte(c: vec3i, log2n: u32) -> u32 {
+    let n = 1u << log2n;
+    let m = i32(n) - 1;
+    let i = u32(c.x & m) + u32(c.y & m) * n + u32(c.z & m) * n * n;
+    return u32(materials[LIGHT_BASE + (i >> 2u)][i & 3u]);
+}
+
+// Interpolated (sky, block) light of a world position, each 0..1. Outside the window, and where
+// no light data exists, the legacy "open sky, no lamp" value (1, 0) applies; it fades in over
+// the last bricks of the window so the border does not show.
+fn light_levels(p: vec3f) -> vec2f {
+    if (frame.light_origin.w == 0) { return vec2f(1.0, 0.0); }
+    let log2n = u32(frame.light_origin.w);
+    let n = i32(1u << log2n);
+    let bp = p * 0.125 - vec3f(0.5);
+    let b0 = vec3i(floor(bp));
+    let f = bp - vec3f(b0);
+    let rel = bp - vec3f(frame.light_origin.xyz);
+    let inside = min(min(rel.x, rel.y), rel.z);
+    let outside = max(max(rel.x, rel.y), rel.z) - f32(n - 1);
+    let fade = clamp(min(inside, -outside) / LIGHT_EDGE_FADE, 0.0, 1.0);
+    if (fade <= 0.0) { return vec2f(1.0, 0.0); }
+    var acc = vec2f(0.0);
+    for (var k = 0u; k < 8u; k++) {
+        let o = vec3i(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
+        let w3 = mix(vec3f(1.0) - f, f, vec3f(o));
+        let v = light_byte(b0 + o, log2n);
+        acc += vec2f(f32(v & 15u), f32(v >> 4u)) * (w3.x * w3.y * w3.z);
+    }
+    return mix(vec2f(1.0, 0.0), acc / 15.0, fade);
+}
+
+// Brightness of a light level: roughly Minecraft's 0.75^(15 - level), 1 at full level.
+fn light_curve(level: f32) -> f32 {
+    return exp2(-6.2 * (1.0 - clamp(level, 0.0, 1.0)));
+}
+
 fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -> vec3f {
     let sun = frame.sun_dir.xyz;
     let up = normalize(p - frame.world.xyz);
@@ -1616,7 +1661,12 @@ fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -
     let day = smoothstep(-0.15, 0.25, dot(up, sun));
     let hemi = 0.55 + 0.45 * dot(n, up);
     // Shadow-side fill: raised so unlit ground keeps readable relief.
-    let ambient = vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale + vec3f(0.045, 0.055, 0.075);
+    // Sky ambient follows the sky light of the brick: caves without an opening get none.
+    // Lamps add warm block light; `light_params.x` keeps a faint floor so caves never clip to black.
+    let levels = light_levels(p);
+    let ambient = (vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale + vec3f(0.045, 0.055, 0.075)) * light_curve(levels.x)
+        + vec3f(1.0, 1.0, 1.1) * frame.light_params.x
+        + vec3f(1.25, 1.05, 0.8) * frame.light_params.y * light_curve(levels.y) * select(0.0, 1.0, levels.y > 0.0);
     let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
     let delta = frame.cam_pos.xyz - p;
     let distance_m = length(delta) * 0.1;
