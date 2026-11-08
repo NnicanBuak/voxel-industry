@@ -1099,7 +1099,7 @@ impl MachineSystem {
                 _ => None,
             },
             platform_legs: match &m.state {
-                State::Platform { supports } if !m.fixed => {
+                State::Platform { supports } => {
                     let origins = platform_leg_origins(m.placement.length_m);
                     Some(std::array::from_fn(|i| (origins[i], supports[i])))
                 }
@@ -1111,7 +1111,6 @@ impl MachineSystem {
                     openness: rocket.openness_at(self.tick, alpha),
                 }),
                 State::Rocket(rocket) => Some(SiteModelPose::Rocket { altitude_m: rocket.altitude_at(self.tick, alpha) }),
-                State::Platform { .. } if m.fixed => Some(SiteModelPose::Pad),
                 _ => None,
             },
         })
@@ -1887,6 +1886,12 @@ impl MachineSystem {
         let machine = self.machines.iter().find(|m| m.id == id)?;
         let bounds = self.bounds(&machine.placement);
         Some((id, bounds))
+    }
+
+    /// Whether a targeted machine can be removed by the player.
+    pub fn target_is_removable(&self, cell: IVec3) -> bool {
+        let Some(&id) = self.occupied.get(&cell) else { return false };
+        self.machines.iter().any(|m| m.id == id && !m.fixed && !m.placement.kind.is_cargo_ship())
     }
 
     /// Remove exactly the identified building, if it still exists.

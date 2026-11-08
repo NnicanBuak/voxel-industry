@@ -774,7 +774,9 @@ impl Game {
 
     /// Start removing the building under the crosshair.
     pub fn press_remove(&mut self) {
-        self.remove_zone = self.structure_hit().and_then(|hit| self.machines.target_machine(hit.cell))
+        self.remove_zone = self.structure_hit()
+            .filter(|hit| self.machines.target_is_removable(hit.cell))
+            .and_then(|hit| self.machines.target_machine(hit.cell))
             .map(|(id, bounds)| (id, bounds, 0.0));
     }
 

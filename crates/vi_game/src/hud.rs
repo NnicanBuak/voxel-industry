@@ -1890,17 +1890,33 @@ pub fn draw(
     actions
 }
 
-/// Top-left button that ends the tutorial. Clickable while the cursor is free (Esc menu).
+/// Top-left hold-to-confirm control that ends the tutorial.
 fn tutorial_skip_button(ctx: &egui::Context) -> bool {
-    let mut clicked = false;
+    const HOLD_SECONDS: f64 = 5.0;
+    let id = egui::Id::new("tutorial_skip_hold_started");
+    let now = ctx.input(|input| input.time);
+    let held = ctx.input(|input| input.key_down(egui::Key::Enter));
+    let started = if held {
+        let started = ctx.data_mut(|data| data.get_temp::<f64>(id)).unwrap_or(now);
+        ctx.data_mut(|data| data.insert_temp(id, started));
+        Some(started)
+    } else {
+        ctx.data_mut(|data| data.remove::<f64>(id));
+        None
+    };
+    let progress = started.map_or(0.0, |start| ((now - start) / HOLD_SECONDS).clamp(0.0, 1.0) as f32);
+    let completed = progress >= 1.0;
     egui::Area::new("tutorial_skip".into()).order(egui::Order::Foreground)
         .anchor(Align2::LEFT_TOP, [10.0, 10.0]).show(ctx, |ui| {
-            let label = RichText::new("Skip tutorial").strong().size(15.0).color(Color32::WHITE);
-            let button = egui::Button::new(label).fill(Color32::from_black_alpha(190))
-                .stroke(egui::Stroke::new(1.5, Color32::from_rgb(255, 205, 55))).corner_radius(6.0);
-            clicked = ui.add(button).clicked();
+            egui::Frame::new().fill(Color32::from_black_alpha(190))
+                .stroke(egui::Stroke::new(1.5, Color32::from_rgb(255, 205, 55)))
+                .corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
+                    ui.set_min_width(190.0);
+                    ui.label(RichText::new("Enter to skip tutorial").strong().size(15.0).color(Color32::WHITE));
+                    ui.add(egui::ProgressBar::new(progress).desired_width(190.0));
+                });
         });
-    clicked
+    completed
 }
 
 #[cfg(test)]
