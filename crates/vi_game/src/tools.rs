@@ -2768,12 +2768,12 @@ mod tests {
     fn wheel_and_keys_stay_on_the_open_bar_and_tab_switches_bars() {
         let mut tools = full_kit();
         let hand = tools.tool_bar();
-        assert_eq!(hand, vec![Tool::Vacuum, Tool::HandDrill, Tool::Dynamite]);
+        assert_eq!(hand, vec![Tool::Shovel, Tool::Vacuum, Tool::Pickaxe, Tool::HandDrill, Tool::Dynamite]);
         tools.tool = Tool::HandDrill;
         tools.cycle(1);
         assert_eq!(tools.tool, Tool::Dynamite);
         tools.cycle(1);
-        assert_eq!(tools.tool, Tool::Vacuum, "the tool bar wraps without reaching buildings");
+        assert_eq!(tools.tool, Tool::Shovel, "the tool bar wraps without reaching buildings");
         tools.toggle_build_menu();
         let builds = tools.tool_bar();
         assert!(builds.iter().all(|t| matches!(t, Tool::Build(_))));
@@ -2781,7 +2781,7 @@ mod tests {
         tools.cycle(builds.len() as i32);
         assert_eq!(tools.tool, builds[0]);
         tools.toggle_build_menu();
-        assert_eq!(tools.tool, Tool::Vacuum, "each bar keeps its last pick");
+        assert_eq!(tools.tool, Tool::Shovel, "each bar keeps its last pick");
         tools.select_slot(0);
         assert_eq!(tools.tool, Tool::Empty);
     }
