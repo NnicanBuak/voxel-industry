@@ -10,80 +10,13 @@ use crate::cubemap::CubeMap;
 use crate::ores::{ChamberHint, OreField, OreKind, OreTerrain};
 use crate::ice_oceans::IceOceanGenerator;
 
-/// Increment whenever WorldConfig/position produce different terrain materials.
-pub const LEGACY_GENERATOR_VERSION: u32 = 1;
-pub const PREVIOUS_GENERATOR_VERSION: u32 = 2;
-/// Adds procedural surface caves.
-pub const CAVES_GENERATOR_VERSION: u32 = 3;
-/// Replaces the radial surface sinkholes with an underground cave network, and adds regolith
-/// relative to the finished surface, rare rock outcrops and buried ice basins.
-pub const GENERATOR_VERSION: u32 = 4;
 pub const SURFACE_CAVE_MAP_MIP: u32 = 2;
 
-const SURFACE_CAVE_LATTICE_RADIUS: i32 = 16;
-const SURFACE_CAVE_CHANCE: f32 = 0.006;
-const SURFACE_CAVE_MIN_RADIUS: f32 = 0.055;
-const SURFACE_CAVE_RADIUS_RANGE: f32 = 0.035;
-const SURFACE_CAVE_EXPANSION: f32 = 0.035;
-const SURFACE_CAVE_WIDEN_DEPTH: f32 = 0.04;
-const SURFACE_CAVE_CLOSE_START: f32 = 0.18;
-const SURFACE_CAVE_CLOSE_END: f32 = 0.32;
-const SURFACE_CAVE_CLOSE_AMOUNT: f32 = 0.125;
-const SURFACE_CAVE_MAX_DEPTH_VOXELS: f32 = 512.0;
 const SURFACE_CAVE_DISTANCE_EMPTY: f32 = 1.0e6;
 
 /// Safety margin for height-range estimates from sparse samples, voxels.
 const CHUNK_HEIGHT_PAD: f32 = 12.0;
 const BRICK_HEIGHT_PAD: f32 = 6.0;
-
-fn surface_cave_max_depth(radius: f32) -> f32 {
-    (radius * SURFACE_CAVE_CLOSE_END).min(SURFACE_CAVE_MAX_DEPTH_VOXELS)
-}
-
-fn surface_cave_expansion(radius: f32, depth: f32) -> f32 {
-    let max_depth = surface_cave_max_depth(radius);
-    let widen_depth = max_depth * (SURFACE_CAVE_WIDEN_DEPTH / SURFACE_CAVE_CLOSE_END);
-    let close_start = max_depth * (SURFACE_CAVE_CLOSE_START / SURFACE_CAVE_CLOSE_END);
-    let widening = radius * SURFACE_CAVE_EXPANSION * smoothstep(0.0, widen_depth, depth);
-    let closing = radius * SURFACE_CAVE_CLOSE_AMOUNT * smoothstep(close_start, max_depth, depth);
-    widening - closing
-}
-
-fn build_surface_caves(res: u32, radius: f32, seed: u32, height: &CubeMap) -> CubeMap {
-    let lattice_radius = SURFACE_CAVE_LATTICE_RADIUS;
-    let extent = lattice_radius + 1;
-    let mut mouths = Vec::new();
-    for z in -extent..=extent {
-        for y in -extent..=extent {
-            for x in -extent..=extent {
-                let cell = IVec3::new(x, y, z);
-                let length = cell.as_vec3().length();
-                if (length - lattice_radius as f32).abs() > 0.9 {
-                    continue;
-                }
-                let hash = hash3(cell, seed ^ 0x5ca7_cafe);
-                if unit_f32(hash) > SURFACE_CAVE_CHANCE {
-                    continue;
-                }
-                let random = rand3(cell, seed ^ 0x5ca7_10c1);
-                let jitter = (random - Vec3::splat(0.5)) * 0.4;
-                let direction = (cell.as_vec3() + jitter).normalize();
-                let centre = direction * height.sample(direction);
-                let mouth_radius = radius * (SURFACE_CAVE_MIN_RADIUS + SURFACE_CAVE_RADIUS_RANGE * random.x);
-                mouths.push((centre, mouth_radius));
-            }
-        }
-    }
-    CubeMap::build(res, |direction| {
-        if mouths.is_empty() {
-            return SURFACE_CAVE_DISTANCE_EMPTY;
-        }
-        let surface_point = direction * height.sample(direction);
-        mouths.iter().fold(SURFACE_CAVE_DISTANCE_EMPTY, |best, (centre, mouth_radius)| {
-            best.min((surface_point - *centre).length() - mouth_radius)
-        })
-    })
-}
 
 /// How a chunk should be created at world generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +33,6 @@ pub enum ChunkClass {
 /// Everything depends on the seed only, so procedural chunks can be re-evaluated on demand
 /// and must give the same answer as a materialized chunk would.
 pub struct Generator {
-    version: u32,
     seed: u32,
     spawn_direction: Vec3,
     crater_octaves: Vec<CraterOctave>,
@@ -155,11 +87,6 @@ pub struct Generator {
 
 impl Generator {
     pub fn new(cfg: &WorldConfig, materials: &MaterialRegistry) -> Result<Self> {
-        Self::with_version(cfg, materials, GENERATOR_VERSION)
-    }
-
-    pub(crate) fn with_version(cfg: &WorldConfig, materials: &MaterialRegistry, version: u32) -> Result<Self> {
-        ensure!((LEGACY_GENERATOR_VERSION..=GENERATOR_VERSION).contains(&version), "unknown generator version {version}");
         ensure!(cfg.radius_voxels >= 32, "radius_voxels must be at least 32");
         ensure!(!cfg.layers.is_empty(), "at least one rock layer is required");
 
@@ -170,50 +97,34 @@ impl Generator {
 
         let res = cfg.heightmap_resolution.unwrap_or(cfg.radius_voxels).clamp(64, 4096);
         let terrain = cfg.terrain.clone();
-        let legacy = version == LEGACY_GENERATOR_VERSION;
-        let configured_spawn = Vec3::from_array(cfg.spawn_direction);
-        let spawn_direction = if legacy { configured_spawn } else { select_spawn_direction(cfg) };
+        let spawn_direction = select_spawn_direction(cfg);
         let spawn_crater = SpawnCrater::new(cfg, radius, spawn_direction);
-        let legacy_crater = spawn_crater.as_ref().filter(|_| legacy);
-        let mountain = build_mountains(res, radius, seed, &terrain, legacy_crater);
+        let mountain = build_mountains(res, radius, seed, &terrain, None);
         let craters = |dir: Vec3| {
             let scattered = crater_height(dir, radius, seed, &terrain);
-            match (&spawn_crater, legacy) {
-                (Some(c), true) => scattered * c.calm(dir) + c.legacy_profile(dir),
-                (Some(c), false) => scattered + c.profile(dir),
-                (None, _) => scattered,
+            match &spawn_crater {
+                Some(c) => scattered + c.profile(dir),
+                None => scattered,
             }
         };
-        let mut height = CubeMap::build(res, |dir| {
-            let plain = plain_height(dir, radius, seed, &terrain);
-            legacy_crater.map_or(plain, |c| radius + (plain - radius) * c.calm(dir))
-        });
+        let mut height = CubeMap::build(res, |dir| plain_height(dir, radius, seed, &terrain));
         if terrain.max_slope > 0.0 {
             height.limit_slope(radius, terrain.max_slope * PLAIN_SLOPE_SHARE);
         }
         height.add_with(|dir| mountain.sample(dir) + craters(dir));
-        let surface_caves = if version == CAVES_GENERATOR_VERSION {
-            build_surface_caves((res / 4).max(16), radius, seed, &height)
-        } else {
-            CubeMap::build((res / 4).max(16), |_| SURFACE_CAVE_DISTANCE_EMPTY)
-        };
-        let crater_relief = CubeMap::build((res / 2).clamp(32, 768), |dir| {
-            let relief = craters(dir);
-            if legacy { relief.min(0.0) } else { relief }
-        });
+        let surface_caves = CubeMap::build((res / 4).max(16), |_| SURFACE_CAVE_DISTANCE_EMPTY);
+        let crater_relief = CubeMap::build((res / 2).clamp(32, 768), craters);
         let mountain_peak = mountain.min_max().1.max(0.0);
         let consolidated_max = mountain_peak + crater_relief.min_max().1.max(0.0);
-        let modern = version >= GENERATOR_VERSION;
         let regolith_cover = (terrain.max_slope > 0.0).then(|| {
             let cover_res = (res / 2).clamp(32, 512);
-            let (from, to) = if modern { (MODERN_COVER_FROM, MODERN_COVER_TO) } else { (PLAIN_SLOPE_SHARE, 1.0) };
             let raw = CubeMap::build(cover_res, |dir| {
-                regolith_cover(&height, dir, terrain.max_slope, radius, radius * 2.0 / cover_res as f32, from, to)
+                regolith_cover(&height, dir, terrain.max_slope, radius, radius * 2.0 / cover_res as f32, MODERN_COVER_FROM, MODERN_COVER_TO)
             });
-            if modern { smooth_cover(&raw, cover_res) } else { raw }
+            smooth_cover(&raw, cover_res)
         });
-        let outcrop = modern.then(|| build_outcrops((res / 2).clamp(64, 384), seed, spawn_direction));
-        let ice = if modern { IceOceanGenerator::new(cfg, spawn_direction, res) } else { None };
+        let outcrop = Some(build_outcrops((res / 2).clamp(64, 384), seed, spawn_direction));
+        let ice = IceOceanGenerator::new(cfg, spawn_direction, res);
         let ice_material = if ice.is_some() { materials.id(ICE_MATERIAL) } else { None };
         let ice = ice.filter(|_| ice_material.is_some());
         let aux_res = (res / 4).max(32);
@@ -227,7 +138,7 @@ impl Generator {
         }
         layers.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let caves = if modern {
+        let caves = {
             let iron = materials.id("iron_nickel");
             let cave_layers: Vec<CaveLayer> = layers.iter().enumerate().map(|(i, &(top, id))| {
                 let bottom = layers.get(i + 1).map_or(0.0, |l| l.0).max(cfg.core.radius);
@@ -249,13 +160,11 @@ impl Generator {
             let half = (cfg.radius_voxels + cfg.margin_voxels) as f32;
             CaveNetwork::build(&cfg.caves, seed, radius, vi_core::units::VOXELS_PER_METRE, half, &cave_layers,
                 &CaveTerrain { surface: &surface, offset: &offset, roof: &roof, gentle: &gentle }, spawn_direction)
-        } else {
-            None
         };
 
         let spawn_zone = spawn_crater.as_ref().map(|c| (c.dir, c.radius));
         let ore_materials: [Option<MaterialId>; 5] = OreKind::ALL.map(|k| materials.id(k.material_name()));
-        let ores = if modern {
+        let ores = {
             let cave_layers: Vec<CaveLayer> = layers.iter().enumerate().map(|(i, &(top, _))| {
                 let bottom = layers.get(i + 1).map_or(0.0, |l| l.0).max(cfg.core.radius);
                 CaveLayer { top: top.min(1.0), bottom, allowed: true }
@@ -275,10 +184,8 @@ impl Generator {
             OreField::build(seed, radius, half, &cave_layers,
                 &OreTerrain { surface: &surface, offset: &offset, impact: &impact },
                 &hints, ore_materials.map(|m| m.is_some()))
-        } else {
-            None
         };
-        let spawn_cover = (modern && spawn_zone.is_some() && terrain.max_slope > 0.0).then(|| {
+        let spawn_cover = (spawn_zone.is_some() && terrain.max_slope > 0.0).then(|| {
             let cover_res = (res / 2).clamp(32, 512);
             CubeMap::build(cover_res, |dir| {
                 self::regolith_cover(&height, dir, terrain.max_slope, radius, radius * 2.0 / cover_res as f32, PLAIN_SLOPE_SHARE, 1.0)
@@ -290,7 +197,6 @@ impl Generator {
             ore_materials,
             spawn_zone,
             spawn_cover,
-            version,
             seed,
             spawn_direction,
             crater_octaves: cfg.terrain.craters.clone(),
@@ -333,10 +239,6 @@ impl Generator {
     /// Crater populations used to generate this world.
     pub fn crater_octaves(&self) -> &[CraterOctave] {
         &self.crater_octaves
-    }
-
-    pub fn version(&self) -> u32 {
-        self.version
     }
 
     pub fn spawn_direction(&self) -> Vec3 {
@@ -436,29 +338,6 @@ impl Generator {
         self.surface_caves.data()
     }
 
-    /// Whether a point relative to the moon centre lies inside a generated surface cavity.
-    pub fn surface_cave_air(&self, radial: Vec3) -> bool {
-        if self.version != CAVES_GENERATOR_VERSION || radial.length_squared() < 1e-6 {
-            return false;
-        }
-        let radius = radial.length();
-        let surface = self.height.sample(radial);
-        self.surface_cave_air_at(radial, radius, surface)
-    }
-
-    #[inline]
-    fn surface_cave_air_at(&self, radial: Vec3, radius: f32, surface: f32) -> bool {
-        if self.version != CAVES_GENERATOR_VERSION || radius < 1e-3 {
-            return false;
-        }
-        let depth = surface - radius;
-        if depth < 0.0 || depth > surface_cave_max_depth(self.radius) {
-            return false;
-        }
-        let distance = self.surface_caves.sample(radial) * (radius / surface);
-        distance < surface_cave_expansion(self.radius, depth)
-    }
-
     /// Material of the voxel whose minimum corner is `p`.
     pub fn voxel(&self, p: IVec3) -> MaterialId {
         let v = p.as_vec3() + Vec3::splat(0.5) - self.center;
@@ -473,10 +352,6 @@ impl Generator {
         if depth < 0.0 {
             return AIR;
         }
-        if self.surface_cave_air_at(v, r, surface) {
-            return AIR;
-        }
-
         if let Some(caves) = &self.caves {
             if caves.may_reach(v) && self.cave_air(caves, v, dir, r, depth) {
                 return AIR;
@@ -556,10 +431,9 @@ impl Generator {
     /// Within the spawn crater's bowl and rim, where the original generation stays untouched.
     #[inline]
     fn in_spawn_zone(&self, dir: Vec3) -> bool {
-        self.version >= GENERATOR_VERSION
-            && self.spawn_zone.is_some_and(|(centre, radius)| {
-                dir.dot(centre).clamp(-1.0, 1.0).acos() * self.radius / radius < SPAWN_ZONE_RADII
-            })
+        self.spawn_zone.is_some_and(|(centre, radius)| {
+            dir.dot(centre).clamp(-1.0, 1.0).acos() * self.radius / radius < SPAWN_ZONE_RADII
+        })
     }
 
     /// Depth of the loose sand layer below the surface along `dir`, voxels; 0 for bare rock.
@@ -733,8 +607,7 @@ impl Generator {
         if dmin > hmax + CHUNK_HEIGHT_PAD {
             return ChunkClass::Uniform(AIR);
         }
-        let cave_depth = if self.version == CAVES_GENERATOR_VERSION { surface_cave_max_depth(self.radius) } else { 0.0 };
-        let margin = (self.regolith_max() + cave_depth).max(self.ice_margin(min, max, dmin, dmax, hmin));
+        let margin = self.regolith_max().max(self.ice_margin(min, max, dmin, dmax, hmin));
         if dmax < hmin - CHUNK_HEIGHT_PAD - margin {
             if self.caves_reach(min, max) {
                 return ChunkClass::Procedural;
@@ -758,8 +631,7 @@ impl Generator {
         if dmin > hmax + BRICK_HEIGHT_PAD {
             return Some(AIR);
         }
-        let cave_depth = if self.version == CAVES_GENERATOR_VERSION { surface_cave_max_depth(self.radius) } else { 0.0 };
-        let margin = (self.regolith_max() + cave_depth).max(self.ice_margin(min, max, dmin, dmax, hmin));
+        let margin = self.regolith_max().max(self.ice_margin(min, max, dmin, dmax, hmin));
         if dmax < hmin - BRICK_HEIGHT_PAD - margin && !self.caves_reach(min, max) {
             if let Some(m) = self.uniform_layer(dmin, dmax) {
                 return Some(m);
@@ -1110,11 +982,7 @@ struct SpawnCrater {
     moon: f32,
     /// Depth of the bowl centre below the surrounding ground, voxels.
     depth: f32,
-    seed: u32,
 }
-
-/// Peak-to-peak unevenness of the spawn crater floor, voxels.
-const SPAWN_FLOOR_ROUGHNESS: f32 = 4.0;
 
 impl SpawnCrater {
     fn new(cfg: &WorldConfig, moon: f32, dir: Vec3) -> Option<Self> {
@@ -1127,18 +995,12 @@ impl SpawnCrater {
             radius: cfg.voxels(t.spawn_crater_radius_m),
             moon,
             depth: cfg.voxels(t.spawn_crater_depth_m),
-            seed: cfg.seed ^ 0x5ba1_c0de,
         })
     }
 
     /// Distance from the spawn point over the crater radius.
     fn distance(&self, dir: Vec3) -> f32 {
         dir.dot(self.dir).clamp(-1.0, 1.0).acos() * self.moon / self.radius
-    }
-
-    /// 0 in the crater, 1 beyond three radii: how much of the natural relief is kept.
-    fn calm(&self, dir: Vec3) -> f32 {
-        smoothstep(0.8, 3.0, self.distance(dir))
     }
 
     /// 1 on the crater and its rim, 0 once mountains may start again.
@@ -1150,24 +1012,6 @@ impl SpawnCrater {
     fn profile(&self, dir: Vec3) -> f32 {
         let d = (dir - self.dir).length() * self.moon / self.radius;
         crater_profile(d) * (self.depth / -crater_profile(0.0))
-    }
-
-    // Version 1 is retained so saved voxel overrides keep their original base terrain.
-    fn legacy_profile(&self, dir: Vec3) -> f32 {
-        let d = self.distance(dir);
-        if d >= 2.0 {
-            return 0.0;
-        }
-        // A cosine bowl meets the ground tangentially, like the scatter craters' rim does.
-        let bowl = if d < 1.0 { -(0.5 + 0.5 * (std::f32::consts::PI * d).cos()) } else { 0.0 };
-        let x = (d - 1.0) / 0.3;
-        let rim = 0.3 * (-x * x).exp();
-        // Unevenness fades out on the walls so the rim keeps its shape.
-        let floor = fbm(dir * self.moon / 60.0, 3, self.seed)
-            * 0.5
-            * SPAWN_FLOOR_ROUGHNESS
-            * (1.0 - smoothstep(0.5, 1.0, d));
-        (bowl + rim) * self.depth + floor
     }
 }
 
@@ -1182,7 +1026,7 @@ mod spawn_crater_tests {
         let mut cfg = load_config(128);
         cfg.regolith.thickness_m = 0.2;
         cfg.regolith.thickness_variation_m = 0.0;
-        let mut g = Generator::with_version(&cfg, &materials, CAVES_GENERATOR_VERSION).unwrap();
+        let mut g = Generator::new(&cfg, &materials).unwrap();
         // A controlled 64-voxel mountain above the original 128-voxel surface.
         g.height = CubeMap::build(64, |_| 192.0);
         g.mountain = CubeMap::build(64, |_| 64.0);
@@ -1190,6 +1034,9 @@ mod spawn_crater_tests {
         g.height_max = 192.0;
         g.mountain_peak = 64.0;
         g.regolith_cover = None;
+        g.outcrop = None;
+        g.caves = None;
+        g.ice = None;
         g.crater_relief = CubeMap::build(32, |_| 0.0);
         g.consolidated_max = 64.0;
         let center = g.center();
@@ -1226,14 +1073,12 @@ mod spawn_crater_tests {
         cfg.regolith.thickness_m = 0.2;
         cfg.regolith.thickness_variation_m = 0.0;
         let materials = load_materials();
-        // Versions before 4 keep the original bare crater floor. Version 2 has no surface caves,
-        // which could otherwise open a hole in the rim sampled below.
-        let g = Generator::with_version(&cfg, &materials, PREVIOUS_GENERATOR_VERSION).unwrap();
-        let rebuilt = Generator::with_version(&cfg, &materials, PREVIOUS_GENERATOR_VERSION).unwrap();
+        let g = Generator::new(&cfg, &materials).unwrap();
+        let rebuilt = Generator::new(&cfg, &materials).unwrap();
         assert_eq!(g.height_data(), rebuilt.height_data());
         let crater = SpawnCrater::new(&cfg, g.radius, g.spawn_direction()).unwrap();
         cfg.terrain.spawn_crater_depth_m = 0.0;
-        let base = Generator::with_version(&cfg, &materials, PREVIOUS_GENERATOR_VERSION).unwrap();
+        let base = Generator::new(&cfg, &materials).unwrap();
         let tangent = crater.dir.cross(Vec3::Y).normalize();
         for d in [0.0, 0.5, 1.05, 1.3, 2.5] {
             let dir = (crater.dir + tangent * (d * crater.radius / g.radius)).normalize();
@@ -1323,33 +1168,6 @@ mod modern_surface_tests {
         }
         let share = sandy as f32 / total as f32;
         assert!(share > 0.90, "sand covers only {share} of the surface");
-    }
-
-    #[test]
-    fn start_crater_keeps_its_original_bare_floor_while_others_keep_sand() {
-        let materials = load_materials();
-        let cfg = world_config();
-        let g = Generator::new(&cfg, &materials).unwrap();
-        let old = Generator::with_version(&cfg, &materials, CAVES_GENERATOR_VERSION).unwrap();
-        // Inside the start crater (bowl and rim) every voxel matches the previous version,
-        // except where version 3's surface sinkholes cut the old terrain.
-        let centre = g.spawn_direction();
-        let tangent = centre.cross(Vec3::Y).normalize();
-        let across = centre.cross(tangent);
-        let mut compared = 0;
-        for j in -30..=30 {
-            for i in -30..=30 {
-                let dir = (centre + (tangent * i as f32 + across * j as f32) * (10.0 / g.radius)).normalize();
-                for depth in [1.5, 4.0, 8.0, 20.0] {
-                    let p = (g.center + dir * (g.surface_radius(dir) - depth)).floor().as_ivec3();
-                    let (new, before) = (g.voxel(p), old.voxel(p));
-                    if before == AIR { continue; }
-                    assert_eq!(new, before, "start crater changed at {i},{j} depth {depth}");
-                    compared += 1;
-                }
-            }
-        }
-        assert!(compared > 10_000);
     }
 
     #[test]
@@ -1903,19 +1721,5 @@ mod modern_surface_tests {
             let span = 0.25 * r / 600.0;
             paint(&|x, y| point + (u * (x - 300.0) + v * (y - 300.0)) * span, 600, 600, "lava-plan.ppm");
         };
-    }
-
-    #[test]
-    fn older_generator_versions_have_no_ice_or_outcrops() {
-        let materials = load_materials();
-        let cfg = world_config();
-        let old = Generator::with_version(&cfg, &materials, CAVES_GENERATOR_VERSION).unwrap();
-        assert!(old.ice.is_none() && old.outcrop.is_none());
-        let ice = materials.require("ice").unwrap();
-        for dir in fibonacci(5_000) {
-            for depth in [30.0, 60.0, 90.0, 120.0] {
-                assert_ne!(top_material(&old, dir, depth), ice);
-            }
-        }
     }
 }

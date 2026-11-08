@@ -140,6 +140,17 @@ impl MainMenu {
         .min((viewport.width() - 48.0).max(160.0));
         let mut delete_confirmed = false;
         let mut delete_cancelled = false;
+        egui::Area::new(egui::Id::new("game_version_label"))
+            .anchor(egui::Align2::LEFT_BOTTOM, [12.0, -10.0])
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(&ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(vi_core::version::version_label(Some(vi_core::version::GAME_VERSION)))
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(130, 140, 155)),
+                );
+            });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(egui::Color32::from_rgb(10, 15, 24)))
             .show(root, |_| {});
@@ -239,23 +250,32 @@ impl MainMenu {
                                                 })
                                                 .unwrap_or_default();
                                             let label = format!(
-                                                "{}\n{detail}{time}{}",
+                                                "{}\n{detail}{time} · версия {}{}",
                                                 entry.name,
+                                                vi_core::version::version_label(entry.game_version()),
                                                 if entry.legacy {
                                                     " · прежний формат"
                                                 } else {
                                                     ""
                                                 }
                                             );
+                                            let block = entry.version_block();
+                                            let mut text = egui::RichText::new(label);
+                                            if block.is_some() {
+                                                text = text.color(egui::Color32::GRAY);
+                                            }
                                             if ui
                                                 .add_sized(
                                                     [ui.available_width().min(760.0), 62.0],
-                                                    egui::Button::new(label)
+                                                    egui::Button::new(text)
                                                         .selected(self.selected == Some(i)),
                                                 )
                                                 .clicked()
                                             {
                                                 self.selected = Some(i);
+                                            }
+                                            if let Some(reason) = &block {
+                                                ui.colored_label(egui::Color32::GRAY, format!("Недоступно: {reason}"));
                                             }
                                             if let Some(error) = &entry.error {
                                                 ui.colored_label(egui::Color32::LIGHT_RED, error);
@@ -267,7 +287,7 @@ impl MainMenu {
                                 let selected = self.selected.and_then(|i| self.entries.get(i));
                                 if ui
                                     .add_enabled(
-                                        selected.is_some_and(|e| e.error.is_none()),
+                                        selected.is_some_and(|e| e.error.is_none() && e.version_block().is_none()),
                                         egui::Button::new("Загрузить выбранное")
                                             .min_size(egui::vec2(300.0, 40.0)),
                                     )

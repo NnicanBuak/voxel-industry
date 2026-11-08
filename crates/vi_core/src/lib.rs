@@ -7,6 +7,7 @@ pub mod noise;
 pub mod pressure;
 pub mod shape;
 pub mod units;
+pub mod version;
 
 pub use glam;
 pub use material::{Material, MaterialId, MaterialRegistry, MaterialState, AIR};

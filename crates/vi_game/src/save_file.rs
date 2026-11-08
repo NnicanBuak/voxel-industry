@@ -25,7 +25,9 @@ pub struct SaveHeader {
     pub meta: SaveMeta,
     pub save_id: SaveId,
     pub name: String,
-    pub generator_version: u32,
+    /// Game version that created the world; absent in saves written before versioning.
+    #[serde(default)]
+    pub game_version: Option<String>,
     pub created_unix: u64,
     pub updated_unix: u64,
     #[serde(skip)]
@@ -57,7 +59,7 @@ impl SaveHeader {
             },
             save_id: game.save_id.clone(),
             name: game.save_name.clone(),
-            generator_version: game.world.generator().version(),
+            game_version: Some(vi_core::version::GAME_VERSION.to_string()),
             created_unix: game.save_created_unix,
             updated_unix: file_time(),
             config: Some(game.config.clone()),
@@ -70,7 +72,7 @@ impl SaveHeader {
             meta,
             save_id: SaveId::new()?,
             name: "Прежняя Луна".into(),
-            generator_version: vi_world::generator::LEGACY_GENERATOR_VERSION,
+            game_version: None,
             created_unix: file_time(),
             updated_unix: file_time(),
             config: None,
@@ -82,18 +84,10 @@ impl SaveHeader {
         self.meta.matches(config) && self.config.as_ref().is_none_or(|c| c == config)
     }
     fn validate(&self) -> Result<()> {
-        if self.version != FORMAT_VERSION
-            || ![
-                vi_world::generator::LEGACY_GENERATOR_VERSION,
-                vi_world::generator::PREVIOUS_GENERATOR_VERSION,
-                vi_world::generator::CAVES_GENERATOR_VERSION,
-                vi_world::generator::GENERATOR_VERSION,
-            ]
-                .contains(&self.generator_version)
-        {
+        if self.version != FORMAT_VERSION {
             return Err(crate::save_container::Incompatible(format!(
-                "Несовместимые версии: формат {}, генератор {}",
-                self.version, self.generator_version
+                "Несовместимая версия формата: {}",
+                self.version
             ))
             .into());
         }
@@ -129,6 +123,19 @@ pub struct SaveEntry {
     pub header: Option<SaveHeader>,
     pub error: Option<String>,
     pub legacy: bool,
+}
+
+impl SaveEntry {
+    /// Game version that created the world, if it was recorded.
+    pub fn game_version(&self) -> Option<&str> {
+        self.header.as_ref().and_then(|h| h.game_version.as_deref())
+    }
+
+    /// Why the world cannot be started by this build (other game version), `None` when it can.
+    /// Entries without a header (old imports) have no recorded version and are blocked.
+    pub fn version_block(&self) -> Option<String> {
+        vi_core::version::incompatibility_reason(self.game_version(), vi_core::version::GAME_VERSION)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -429,6 +436,9 @@ pub fn load_game(
         "{}",
         entry.error.as_deref().unwrap_or("")
     );
+    if let Some(reason) = entry.version_block() {
+        anyhow::bail!("Мир недоступен: {reason}");
+    }
     let (mut header, state) = read(&entry.path).or_else(|primary| {
         if entry.legacy || primary.is::<crate::save_container::Incompatible>() {
             return Err(primary);
@@ -439,11 +449,15 @@ pub fn load_game(
         header.config = entry.config.clone();
     }
     header.validate()?;
+    // Re-check against the freshly read header: the catalog entry may be stale.
+    if let Some(reason) = vi_core::version::incompatibility_reason(header.game_version.as_deref(), vi_core::version::GAME_VERSION) {
+        anyhow::bail!("Мир недоступен: {reason}");
+    }
     let config = header
         .config
         .clone()
         .context("Нет параметров генерации мира")?;
-    let mut game = Game::new_with_generator(config, materials, header.generator_version)?;
+    let mut game = Game::new(config, materials)?;
     game.save_id = header.save_id;
     game.save_name = header.name;
     game.save_created_unix = header.created_unix;
@@ -562,58 +576,82 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Rewrites the header of the world file at `path` with `game_version`.
+    fn stamp_version(path: &Path, game_version: Option<&str>) -> Vec<u8> {
+        let doc = crate::save_container::decode(&std::fs::read(path).unwrap()).unwrap();
+        let mut header: SaveHeader = serde_json::from_slice(&doc.header).unwrap();
+        header.game_version = game_version.map(str::to_string);
+        let sections: [Vec<u8>; 5] = doc.sections.try_into().unwrap();
+        let bytes = crate::save_container::encode(&serde_json::to_vec(&header).unwrap(), &sections).unwrap();
+        std::fs::write(path, &bytes).unwrap();
+        bytes
+    }
+
     #[test]
-    fn old_crater_edits_keep_their_original_generator_on_resave() {
-        use vi_world::generator::LEGACY_GENERATOR_VERSION;
-
-        let root = std::env::temp_dir().join(format!("vi-old-crater-{}", SaveId::new().unwrap().as_str()));
-        let materials = load_materials();
-        let mut cfg = load_config(128);
-        cfg.terrain.spawn_crater_radius_m = 5.0;
-        cfg.terrain.spawn_crater_depth_m = 2.0;
-        let mut game = Game::new_with_generator(cfg.clone(), materials.clone(), LEGACY_GENERATOR_VERSION).unwrap();
-        let up = glam::Vec3::from_array(cfg.spawn_direction).normalize();
-        let ground = game.world.generator().surface_radius(up);
-        let carved = (game.world.center() + up * (ground - 4.0)).floor().as_ivec3();
-        assert_ne!(game.world.get(carved), vi_core::AIR);
-        game.world.set(carved, vi_core::AIR);
+    fn saved_header_records_the_game_version() {
+        let root = std::env::temp_dir().join(format!("vi-version-{}", SaveId::new().unwrap().as_str()));
+        let mut game = Game::new(load_config(64), load_materials()).unwrap();
         let path = save(&mut game, &root);
-
+        assert_eq!(read(&path).unwrap().0.game_version.as_deref(), Some(vi_core::version::GAME_VERSION));
         let entry = list_saves(&root).unwrap().remove(0);
-        let mut restored = load_game(&entry, materials.clone()).unwrap();
-        assert_eq!(restored.world.get(carved), vi_core::AIR);
-        assert_eq!(restored.world.generator().surface_radius(up), ground);
-        let modern = Game::new(cfg, materials).unwrap();
-        assert_ne!(modern.world.generator().surface_radius(up), ground);
-        assert_eq!(save(&mut restored, &root), path);
-        assert_eq!(read(&path).unwrap().0.generator_version, LEGACY_GENERATOR_VERSION);
+        assert_eq!(entry.game_version(), Some(vi_core::version::GAME_VERSION));
+        assert!(entry.version_block().is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn future_generator_is_not_loaded_or_rewritten() {
-        let root =
-            std::env::temp_dir().join(format!("vi-future-{}", SaveId::new().unwrap().as_str()));
+    fn same_minor_world_stays_available_and_other_versions_are_blocked() {
+        use vi_core::version::GAME_VERSION;
+        let root = std::env::temp_dir().join(format!("vi-blocked-{}", SaveId::new().unwrap().as_str()));
         let materials = load_materials();
         let mut game = Game::new(load_config(64), materials.clone()).unwrap();
         let path = save(&mut game, &root);
         save(&mut game, &root);
-        let doc = crate::save_container::decode(&std::fs::read(&path).unwrap()).unwrap();
-        let mut header: SaveHeader = serde_json::from_slice(&doc.header).unwrap();
-        header.generator_version += 1;
-        let sections: [Vec<u8>; 5] = doc.sections.try_into().unwrap();
-        let bytes = crate::save_container::encode(&serde_json::to_vec(&header).unwrap(), &sections)
-            .unwrap();
-        std::fs::write(&path, &bytes).unwrap();
+        let mut parts = GAME_VERSION.split('.');
+        let (major, minor) = (parts.next().unwrap(), parts.next().unwrap().parse::<u32>().unwrap());
+
+        // Another patch of the same minor version is compatible.
+        stamp_version(&path, Some(&format!("{major}.{minor}.99")));
         let entry = list_saves(&root).unwrap().remove(0);
-        assert!(entry.error.is_some());
-        assert!(load_game(&entry, materials).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(entry.version_block().is_none());
+        assert!(load_game(&entry, materials.clone()).is_ok());
+
+        // Another minor version, and a save without a version, are blocked and left untouched.
+        for stamped in [Some(format!("{major}.{}.0", minor + 1)), None] {
+            let bytes = stamp_version(&path, stamped.as_deref());
+            let entry = list_saves(&root).unwrap().remove(0);
+            assert!(entry.error.is_none(), "the header stays readable");
+            assert!(entry.version_block().is_some());
+            assert!(load_game(&entry, materials.clone()).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn legacy_import_keeps_source_and_becomes_one_catalog_entry() {
+    fn blocked_world_is_not_resumed_by_the_compatibility_entry_point() {
+        let root = std::env::temp_dir().join(format!("vi-resume-{}", SaveId::new().unwrap().as_str()));
+        let materials = load_materials();
+        let config = load_config(64);
+        let mut game = Game::new(config.clone(), materials.clone()).unwrap();
+        let path = save(&mut game, &root);
+        stamp_version(&path, Some("0.0.1"));
+        let fresh = crate::save::new_or_loaded(config, materials, Some(&root)).unwrap();
+        assert_ne!(fresh.save_id, game.save_id, "a new world is started instead of resuming the blocked one");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn header_without_game_version_field_reads_as_unknown() {
+        let json = r#"{"version":6,"seed":1,"radius_voxels":64,"voxel_m":0.1,"ticks":0,"time_s":0.0,
+            "save_id":"00000000000000000000000000000000","name":"x","generator_version":4,
+            "created_unix":0,"updated_unix":0}"#;
+        let header: SaveHeader = serde_json::from_str(json).unwrap();
+        assert_eq!(header.game_version, None);
+    }
+
+    #[test]
+    fn legacy_import_is_listed_but_blocked_without_a_version() {
         let base =
             std::env::temp_dir().join(format!("vi-legacy-{}", SaveId::new().unwrap().as_str()));
         let root = base.join("saves");
@@ -640,18 +678,11 @@ mod tests {
         std::fs::write(old.join(META_FILE), ron::to_string(&meta).unwrap()).unwrap();
         std::fs::write(base.join("moon.ron"), ron::to_string(&config).unwrap()).unwrap();
         let entry = list_saves(&root).unwrap().remove(0);
+        // Pre-versioning imports carry no game version, so they are listed but cannot be started.
         assert!(entry.legacy && entry.error.is_none());
-        let mut restored = load_game(&entry, materials).unwrap();
-        assert_eq!(restored.config, config);
-        assert_eq!(restored.time, 17.0);
-        save(&mut restored, &root);
-        assert_eq!(
-            std::fs::read(old.join("state.bin.imported")).unwrap(),
-            bytes
-        );
-        let entries = list_saves(&root).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert!(!entries[0].legacy);
+        assert!(entry.version_block().is_some());
+        assert!(load_game(&entry, materials).is_err());
+        assert_eq!(std::fs::read(&old.join(LEGACY_STATE_FILE)).unwrap(), bytes);
         std::fs::remove_dir_all(base).unwrap();
     }
 }

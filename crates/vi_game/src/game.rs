@@ -660,12 +660,8 @@ pub struct Game {
 
 impl Game {
     pub fn new(config: WorldConfig, materials: Arc<MaterialRegistry>) -> Result<Self> {
-        Self::new_with_generator(config, materials, vi_world::generator::GENERATOR_VERSION)
-    }
-
-    pub(crate) fn new_with_generator(config: WorldConfig, materials: Arc<MaterialRegistry>, version: u32) -> Result<Self> {
         let world_config = config.clone();
-        let (mut world, stats) = World::generate_with_version(&config, materials.clone(), version)?;
+        let (mut world, stats) = World::generate(&config, materials.clone())?;
         log::info!(
             "moon R={} generated in {:.2}s: {} surface / {} procedural / {} uniform regions, {} MiB",
             config.radius_voxels,
