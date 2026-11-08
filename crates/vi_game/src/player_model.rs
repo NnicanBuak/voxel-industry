@@ -76,7 +76,7 @@ impl PlayerModel {
         let bob = (player.walk_phase * 2.0).sin() * player.walk_amount;
         let breathe = (pose.time * 1.7).sin() * 0.004;
         // Hammer and shovel work in slow swings: no drill shake, the swing moves the hand instead.
-        let swings = pose.held.is_some_and(|h| matches!(h.tool, Tool::Hammer | Tool::Shovel));
+        let swings = pose.held.is_some_and(|h| matches!(h.tool, Tool::Pickaxe | Tool::Shovel));
         let work = if swings { 0.0 } else { pose.work };
         let hand = pose.held.and_then(|h| h.visual_swing.or_else(|| h.swing.map(|phase| swing_pose(h.tool, phase)))).unwrap_or_default();
         let shake = (pose.time * 52.0).sin() * 0.006 * work;

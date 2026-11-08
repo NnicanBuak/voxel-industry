@@ -11,7 +11,7 @@ use vi_core::{CollisionShape, FootPressure, OrientedBox, OrientedCapsule};
 use vi_machines::{MachineBudget, MachineSystem};
 use vi_moon::MoonBody;
 use vi_sim::{GranularSim, SimBudget, SimStats};
-use vi_world::{Chunk, Flight, RayHit, World};
+use vi_world::{Chunk, Flight, Fragment, RayHit, World};
 
 use crate::game::SIM_HZ;
 use crate::meteors::MeteorSystem;
@@ -46,11 +46,17 @@ pub(crate) fn granular_obstacles(machines: &MachineSystem) -> Vec<CollisionShape
     machines.launch_site_colliders().map(obstacle).collect()
 }
 
-/// Model collision geometry is independent of terrain and never wakes granular activity.
+/// Grains, sand balls and rock fragments; shared by inline and worker ticks so both give the
+/// same state. Model collision geometry is independent of terrain and never wakes granular
+/// activity.
 pub(crate) fn step_loose_matter(world: &mut World, machines: &MachineSystem, dt: f32,
     player_capsule: Option<OrientedCapsule>) -> f32 {
-    if world.grain_count() == 0 { return 0.0; }
+    if world.grain_count() == 0 && world.fragment_count() == 0 { return 0.0; }
     let buildings: Vec<_> = machines.model_colliders().map(obstacle).collect();
+    if world.fragment_count() > 0 {
+        vi_physics::fragments::step_fragments(world, dt, &buildings);
+    }
+    if world.grain_count() == 0 { return 0.0; }
     world.step_debris_with_ball_contacts(dt, player_capsule, &buildings)
 }
 
@@ -98,6 +104,8 @@ pub struct TickResult {
     pub active: Vec<u32>,
     /// Voxels in flight after this tick, for the renderer to animate.
     pub flights: Vec<Flight>,
+    /// Rock fragments after this tick; shapes are shared, so the copy is cheap.
+    pub fragments: Vec<Fragment>,
     /// The moon's field after this tick (gravity, spin, sky), without its mass ledger.
     pub body: MoonBody,
     /// Grains of debris in flight.
@@ -266,6 +274,7 @@ impl SimWorker {
                         stats: sim.stats,
                         active: sim.active_chunks().to_vec(),
                         flights: world.flights().to_vec(),
+                        fragments: world.fragments().to_vec(),
                         body: world.body_query_copy(),
                         grains: world.grain_count(),
                         tick_ms: 0.0,

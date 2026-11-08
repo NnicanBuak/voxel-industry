@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use glam::{IVec3, Quat, Vec3};
 use vi_core::{MaterialId, MaterialRegistry, OrientedCapsule, AIR};
 use vi_machines::{
-    blast_energy_j, explode_energy, rotate_local, BuildSurface, CampaignProgress, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, ProgressionConfig, RotateAxis,
+    blast_energy_j, explode_energy, rotate_local, BoreSpec, BuildSurface, ImpactEvent, CampaignProgress, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, ProgressionConfig, RotateAxis,
 };
 use vi_world::{RayHit, World};
 
@@ -16,20 +16,27 @@ use crate::build_pose::{grid_steps_m, lift_on_grid, snap_to_grid, HeldPose, Manu
 const HAND_DRILL_POWER_M3: f32 = 1.25;
 /// Hardest rock the hand drill can break; iron-nickel and cheese need a drill rig.
 pub const HAND_DRILL_MAX_HARDNESS: f32 = 7.0;
-const HAND_DRILL_RADIUS_M: f32 = 0.5;
-/// Hammer: slower and narrower than the hand drill, same rock limit.
-const HAMMER_POWER_M3: f32 = 0.35;
-const HAMMER_RADIUS_M: f32 = 0.3;
-/// Chip launch speeds, m/s. A hammer blow throws chips like a footstep in sand, only about twice
-/// as hard (a step averages 0.33 m/s); upgrades never change it, only the head's size and depth.
-const HAMMER_CHIP_SPEED_M_S: f32 = 0.7;
-/// Hammer head radius per level, relative to [`HAMMER_RADIUS_M`].
-const HAMMER_RADIUS_SCALE: [f32; 4] = [0.55, 0.7, 0.85, 1.0];
+/// Radius of the drill's working spot per level I..IV, metres; like the vacuum's zone, it
+/// widens with upgrades independently of the removal rate.
+const DRILL_RADIUS_M: [f32; 4] = [0.3, 0.4, 0.5, 0.6];
+/// How deep past the contact point the bit reaches in one tick, metres.
+const DRILL_DEPTH_M: f32 = 0.25;
+/// Bounds the per-tick drilling cost at any level: voxels removed and individual grains thrown.
+const DRILL_MAX_VOXELS_PER_TICK: usize = 96;
+const DRILL_MAX_GRAINS_PER_TICK: usize = 48;
+/// Pickaxe: the same rock limit as the hand drill.
+const PICKAXE_RADIUS_M: f32 = 0.3;
+/// Chip launch speeds, m/s. A pickaxe blow throws sand like a footstep in sand, only about twice
+/// as hard (a step averages 0.33 m/s); upgrades never change it, only the weight of the blow.
+const PICKAXE_CHIP_SPEED_M_S: f32 = 0.7;
+/// Pickaxe head radius per level, relative to [`PICKAXE_RADIUS_M`].
+const PICKAXE_RADIUS_SCALE: [f32; 4] = [0.55, 0.7, 0.85, 1.0];
 const HAND_DRILL_CHIP_SPEED_M_S: f32 = 2.0;
-/// One hammer blow: raise, strike, recover. The rock breaks at the impact tick, with the work
-/// of the whole cycle, so the average rate stays `HAMMER_POWER_M3`.
-const HAMMER_CYCLE_TICKS: u32 = 54;
-const HAMMER_IMPACT_TICK: u32 = 27;
+/// One pickaxe blow: raise, strike, recover. The rock cracks at the impact tick.
+const PICKAXE_CYCLE_TICKS: u32 = 54;
+const PICKAXE_IMPACT_TICK: u32 = 27;
+/// Tool id of the pickaxe in impact events.
+const PICKAXE_TOOL_ID: u8 = 1;
 /// One shovelful: thrust into the pile, scoop, lift. Matter is taken only during the scoop
 /// ticks (a fraction of the cycle) at a boosted rate, so the average stays the shovel's intake.
 const SHOVEL_CYCLE_TICKS: u32 = 54;
@@ -45,8 +52,8 @@ const SHOVEL_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.2, spread: 0.0, reach_m: 2.
 const VACUUM_REACH_M: [f32; 4] = [3.0, 4.0, 5.0, 6.0];
 const VACUUM_RADIUS_M: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
 const SHOVEL_RADIUS_M: [f32; 4] = [0.2, 0.3, 0.4, 1.5];
-/// Fixed reach of the hammer and the hand drill, metres, close to the vacuum's base reach.
-const HAMMER_REACH_M: f32 = 3.0;
+/// Fixed reach of the pickaxe and the hand drill, metres, close to the vacuum's base reach.
+const PICKAXE_REACH_M: f32 = 3.0;
 /// Depth below the surface the suction zone reaches, metres.
 const VACUUM_PILE_DEPTH_M: f32 = 1.0;
 /// Speed of grains streaming into the nozzle, m/s.
@@ -99,13 +106,13 @@ fn chip_velocity(world: &World, hit: &RayHit, look: Vec3, speed_m_s: f32) -> Vec
 pub enum Tool {
     /// Nothing in the hands; selected by X or by pressing the active slot key again.
     Empty,
-    /// LMB breaks rock into rubble.
+    /// Hold LMB: bores a wide spot of rock into loose sand; never makes chunks.
     HandDrill,
     /// Hold LMB: pulls loose matter along the view direction into the backpack.
     /// Hold RMB: ejects one coherent portion every half second.
     Vacuum,
-    /// Hold LMB: slowly digs rock into rubble, like the hand drill but slower.
-    Hammer,
+    /// Hold LMB: swings that crack rock; chunks break off and sand spills from the cracks.
+    Pickaxe,
     /// Click LMB: completes one scoop onto the blade; hold RMB: pours the portion out.
     Shovel,
     /// LMB throws a stick of dynamite that blows up when its fuse burns out.
@@ -117,7 +124,7 @@ impl Tool {
     /// Every selectable tool: [`Self::TOOLS`] then [`Self::BUILDINGS`]; tests sweep it.
     #[cfg(test)]
     pub const HOTBAR: [Tool; 7] = [
-        Tool::Hammer,
+        Tool::Pickaxe,
         Tool::HandDrill,
         Tool::Shovel,
         Tool::Vacuum,
@@ -131,7 +138,7 @@ impl Tool {
             Tool::Empty => "Empty hands",
             Tool::HandDrill => "Hand drill",
             Tool::Vacuum => "Vacuum",
-            Tool::Hammer => "Hammer",
+            Tool::Pickaxe => "Pickaxe",
             Tool::Shovel => "Shovel",
             Tool::Dynamite => "Dynamite",
             Tool::Build(kind) => kind.display_name(),
@@ -235,6 +242,8 @@ pub struct ToolInput {
     /// Primary went down since the last tick.
     pub primary_pressed: bool,
     pub secondary_pressed: bool,
+    /// E went down: take the aimed rock fragment in hand, or put the carried one down.
+    pub carry: bool,
     /// Frame of the tool in the player's hand, from the suit model; `None` for scripted ticks.
     pub anchor: Option<Basis>,
     /// The single player movement capsule for excluding the player from a spawned vacuum sphere.
@@ -280,8 +289,10 @@ impl Beam {
 /// Tool sizes converted to voxels for the current voxel size.
 #[derive(Clone)]
 struct Sizes {
-    drill_radius: i32,
-    hammer_radius: i32,
+    /// Radius of the drill's working spot, voxels.
+    drill_radius: f32,
+    drill_depth: f32,
+    pickaxe_radius: i32,
     vacuum: Beam,
     shovel: Beam,
     vacuum_pile_depth: f32,
@@ -332,8 +343,14 @@ pub struct Toolbelt {
     last_tool: Tool,
     last_build: Tool,
     hand_drill: Miner,
-    hammer: Miner,
-    /// Ticks into the current hammer blow or shovelful; it runs to its end once started.
+    /// Work units (hardness · voxels) of one pickaxe blow.
+    pickaxe_energy: f32,
+    /// Rock fragment in hand; it stays in the world's list (so its mass and drawing carry on)
+    /// but this belt sets its pose every tick.
+    carried: Option<u64>,
+    /// Pickaxe blows struck so far; seeds the crack pattern of each blow.
+    pub(crate) blows: u32,
+    /// Ticks into the current pickaxe blow or shovelful; it runs to its end once started.
     swing: Option<u32>,
     sizes: Sizes,
     /// Voxel edge, metres.
@@ -375,6 +392,27 @@ pub struct Toolbelt {
     /// Surface point under the crosshair and its distance from the eye, voxels; centre of the
     /// zone the vacuum and shovel work in.
     aim: Option<(Vec3, f32)>,
+}
+
+/// How far a rock fragment can be taken from, voxels.
+pub fn carry_reach_voxels() -> f32 {
+    CARRY_REACH_M * vi_core::units::VOXELS_PER_METRE
+}
+
+/// Reach for taking a fragment in hand, metres.
+const CARRY_REACH_M: f32 = 3.0;
+/// Gap between the eye and the near edge of a carried fragment, metres.
+const CARRY_GAP_M: f32 = 0.9;
+/// Speed a put-down fragment leaves the hands with, m/s.
+const CARRY_THROW_M_S: f32 = 1.5;
+/// Fragments with more voxels than this are too heavy to lift.
+pub const CARRY_MAX_VOXELS: u32 = 1200;
+
+/// What a rock tool is aimed at.
+#[derive(Clone, Copy, Debug)]
+enum RockTarget {
+    Ground(RayHit),
+    Fragment(vi_physics::fragments::FragmentHit),
 }
 
 /// A voxel flying from the world to a hand tool.
@@ -502,10 +540,12 @@ impl Toolbelt {
         self.campaign = campaign;
         let tier = |level: u8| (level.clamp(1, 4) - 1) as usize;
         // Levels widen the head and drive it deeper (more work per blow); the impact stays the same.
-        self.hammer.power = vi_machines::progression::SHOVEL_PORTIONS[tier(self.campaign.hammer)] as f32 * 0.001 / self.voxel_m.powi(3) * SIM_HZ / HAMMER_CYCLE_TICKS as f32;
-        self.sizes.hammer_radius = (HAMMER_RADIUS_M * HAMMER_RADIUS_SCALE[tier(self.campaign.hammer)] / self.voxel_m).round().max(1.0) as i32;
+        // A heavier head per level: more rock per blow; the chip speed stays the same.
+        self.pickaxe_energy = vi_machines::progression::SHOVEL_PORTIONS[tier(self.campaign.pickaxe)] as f32 * 0.001 / self.voxel_m.powi(3);
+        self.sizes.pickaxe_radius = (PICKAXE_RADIUS_M * PICKAXE_RADIUS_SCALE[tier(self.campaign.pickaxe)] / self.voxel_m).round().max(1.0) as i32;
         if self.campaign.drill > 0 {
             self.hand_drill.power = vi_machines::progression::VACUUM_RATES[tier(self.campaign.drill)] as f32 * 0.001 / self.voxel_m.powi(3);
+            self.sizes.drill_radius = DRILL_RADIUS_M[tier(self.campaign.drill)] / self.voxel_m;
         }
         let shovel_tier = tier(self.campaign.shovel);
         let portion = vi_machines::progression::SHOVEL_PORTIONS[shovel_tier];
@@ -534,13 +574,14 @@ impl Toolbelt {
         self.sync_campaign(CampaignProgress::default(), cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
     }
 
-    /// Hand tools the player has been given.
+    /// Hand tools the player has been given. Each is its own item: a new tool joins the bar
+    /// beside the others and never replaces one.
     fn hand_tools(&self) -> Vec<Tool> {
         [
+            (self.campaign.shovel > 0, Tool::Shovel),
             (self.campaign.vacuum > 0, Tool::Vacuum),
-            (self.campaign.vacuum == 0 && self.campaign.shovel > 0, Tool::Shovel),
+            (self.campaign.pickaxe > 0, Tool::Pickaxe),
             (self.campaign.drill > 0, Tool::HandDrill),
-            (self.campaign.drill == 0 && self.campaign.hammer > 0, Tool::Hammer),
             (self.campaign.dynamite > 0, Tool::Dynamite),
         ].into_iter().filter_map(|(unlocked, tool)| unlocked.then_some(tool)).collect()
     }
@@ -575,11 +616,14 @@ impl Toolbelt {
             last_tool: Tool::Shovel,
             last_build: Tool::Build(MachineKind::Platform),
             hand_drill: Miner::new(per_voxel(HAND_DRILL_POWER_M3), HAND_DRILL_MAX_HARDNESS),
-            hammer: Miner::new(per_voxel(HAMMER_POWER_M3), HAND_DRILL_MAX_HARDNESS),
+            pickaxe_energy: 0.0,
+            carried: None,
+            blows: 0,
             swing: None,
             sizes: Sizes {
-                drill_radius: vox(HAND_DRILL_RADIUS_M),
-                hammer_radius: vox(HAMMER_RADIUS_M),
+                drill_radius: DRILL_RADIUS_M[0] / voxel_size_m,
+                drill_depth: DRILL_DEPTH_M / voxel_size_m,
+                pickaxe_radius: vox(PICKAXE_RADIUS_M),
                 vacuum,
                 shovel,
                 vacuum_pile_depth: VACUUM_PILE_DEPTH_M / voxel_size_m,
@@ -662,7 +706,7 @@ impl Toolbelt {
     /// current tick; `None` while the tool rests.
     pub fn swing_phase(&self, alpha: f32) -> Option<f32> {
         let cycle = match self.tool {
-            Tool::Hammer => HAMMER_CYCLE_TICKS,
+            Tool::Pickaxe => PICKAXE_CYCLE_TICKS,
             Tool::Shovel => SHOVEL_CYCLE_TICKS,
             _ => return None,
         };
@@ -684,8 +728,8 @@ impl Toolbelt {
     pub fn dig_radius(&self, hit: Option<&RayHit>) -> Option<f32> {
         let hit = hit?;
         match self.tool {
-            Tool::HandDrill if self.in_hammer_reach(hit) => Some(self.sizes.drill_radius as f32 + 0.5),
-            Tool::Hammer if self.in_hammer_reach(hit) => Some(self.sizes.hammer_radius as f32 + 0.5),
+            Tool::HandDrill if self.in_reach(hit.distance) => Some(self.sizes.drill_radius + 0.5),
+            Tool::Pickaxe if self.in_reach(hit.distance) => Some(self.sizes.pickaxe_radius as f32 + 0.5),
             Tool::Vacuum | Tool::Shovel if !self.blowing => {
                 let beam = self.beam();
                 (hit.distance <= beam.reach).then(|| beam.nozzle + beam.spread * hit.distance + 0.5)
@@ -701,8 +745,8 @@ impl Toolbelt {
         Some((center, normal, radius))
     }
 
-    fn in_hammer_reach(&self, hit: &RayHit) -> bool {
-        hit.distance <= HAMMER_REACH_M / self.voxel_m
+    fn in_reach(&self, distance: f32) -> bool {
+        distance <= PICKAXE_REACH_M / self.voxel_m
     }
 
     fn beam(&self) -> Beam {
@@ -1069,6 +1113,7 @@ impl Toolbelt {
     ) {
         self.blast_events.clear();
         self.recoil_m_s = Vec3::ZERO;
+        self.update_carry(world, eye, look, input.carry);
         self.cooldown = self.cooldown.saturating_sub(1);
         self.vacuum_eject.cooldown = self.vacuum_eject.cooldown.saturating_sub(1);
         self.shovel_eject.cooldown = self.shovel_eject.cooldown.saturating_sub(1);
@@ -1100,7 +1145,7 @@ impl Toolbelt {
         if !self.pours() {
             self.blowing = false;
         }
-        if !matches!(self.tool, Tool::Hammer | Tool::Shovel) {
+        if !matches!(self.tool, Tool::Pickaxe | Tool::Shovel) {
             self.swing = None;
         }
         if !self.intake_available() && (input.primary || (!input.secondary && !input.secondary_pressed)) {
@@ -1147,18 +1192,10 @@ impl Toolbelt {
                 }
                 return;
             }
-            Tool::Hammer => {
-                self.advance_swing(input.primary, HAMMER_CYCLE_TICKS);
-                if self.swing == Some(HAMMER_IMPACT_TICK) {
-                    if let Some(hit) = hit.as_ref().filter(|hit| self.in_hammer_reach(hit)) {
-                        let velocity = chip_velocity(world, hit, look, HAMMER_CHIP_SPEED_M_S);
-                        self.tool_contact_count += 1;
-                        self.tool_contact_kind = Tool::Hammer;
-                        let out = self.hammer.strike(world, hit.cell, hit.normal, self.sizes.hammer_radius, HAMMER_CYCLE_TICKS as f32 * dt, velocity);
-                        if out.too_hard && out.broken == 0 {
-                            self.message = Some("Too hard for the hammer: build a Drill rig".into());
-                        }
-                    }
+            Tool::Pickaxe => {
+                self.advance_swing(input.primary, PICKAXE_CYCLE_TICKS);
+                if self.swing == Some(PICKAXE_IMPACT_TICK) {
+                    self.pickaxe_blow(world, hit.as_ref(), eye, look);
                 }
                 return;
             }
@@ -1175,18 +1212,127 @@ impl Toolbelt {
             }
             _ => {}
         }
-        let Some(hit) = hit.filter(|hit| self.in_hammer_reach(hit)) else { return };
-        match self.tool {
-            Tool::HandDrill => {
-                if input.primary {
-                    let velocity = chip_velocity(world, &hit, look, HAND_DRILL_CHIP_SPEED_M_S);
-                    let out = self.hand_drill.mine(world, hit.cell, self.sizes.drill_radius, dt, velocity);
-                    if out.too_hard && out.broken == 0 {
-                        self.message = Some("Too hard for the hand drill: build a Drill rig".into());
-                    }
+        if self.tool == Tool::HandDrill && input.primary {
+            self.drill(world, hit.as_ref(), eye, look, dt);
+        }
+    }
+
+    /// Fragment in hand, if any.
+    pub fn carried(&self) -> Option<u64> {
+        self.carried
+    }
+
+    /// E: takes the aimed fragment or puts the carried one down; otherwise keeps the carried one
+    /// in front of the eye. Runs before the tool so the hands are never empty-handed in mid-air.
+    fn update_carry(&mut self, world: &mut World, eye: Vec3, look: Vec3, toggle: bool) {
+        let look = look.normalize_or(Vec3::Z);
+        if let Some(id) = self.carried {
+            let Some(index) = world.fragment_index(id) else { self.carried = None; return };
+            let voxel_m = world.body().voxel_m();
+            let f = &mut world.fragments_mut()[index];
+            if toggle {
+                f.held = false;
+                f.wake();
+                f.velocity = look * (CARRY_THROW_M_S / voxel_m);
+                self.carried = None;
+            } else {
+                // The near edge stays a fixed gap from the eye, whatever the piece's size.
+                f.position = eye + look * (CARRY_GAP_M / voxel_m + f.shape.radius);
+                f.previous = (f.position, f.rotation);
+                f.velocity = Vec3::ZERO;
+                f.angular_velocity = Vec3::ZERO;
+            }
+            world.touch_fragments();
+            return;
+        }
+        if !toggle { return; }
+        let Some(hit) = vi_physics::fragments::raycast_fragments(world, eye, look, carry_reach_voxels()) else { return };
+        let f = &mut world.fragments_mut()[hit.index];
+        if f.shape.count > CARRY_MAX_VOXELS {
+            self.message = Some("Too heavy to lift".into());
+            return;
+        }
+        f.held = true;
+        f.sleeping = false;
+        self.carried = Some(hit.id);
+        world.touch_fragments();
+    }
+
+    /// Nearest target of a rock tool within reach: the static world or a loose fragment.
+    fn rock_target(&self, world: &World, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RockTarget> {
+        let reach = PICKAXE_REACH_M / self.voxel_m;
+        let ground = hit.filter(|h| self.in_reach(h.distance)).copied();
+        let limit = ground.map_or(reach, |h| h.distance);
+        if let Some(f) = vi_physics::fragments::raycast_fragments(world, eye, look, limit) {
+            return Some(RockTarget::Fragment(f));
+        }
+        ground.map(RockTarget::Ground)
+    }
+
+    /// One pickaxe blow at the impact tick of the swing: cracks the rock, breaks off chunks and
+    /// spills sand from the cracks, see `vi_physics::fracture`.
+    fn pickaxe_blow(&mut self, world: &mut World, hit: Option<&RayHit>, eye: Vec3, look: Vec3) {
+        let Some(target) = self.rock_target(world, hit, eye, look) else { return };
+        self.tool_contact_count += 1;
+        self.tool_contact_kind = Tool::Pickaxe;
+        self.blows = self.blows.wrapping_add(1);
+        let (cell, point, normal) = match target {
+            RockTarget::Ground(h) => (h.cell, h.point, h.normal.as_vec3()),
+            RockTarget::Fragment(f) => (f.point.floor().as_ivec3(), f.point, f.normal),
+        };
+        let event = ImpactEvent {
+            cell,
+            point,
+            direction: (-normal * 0.6 + look.normalize_or(Vec3::NEG_Y) * 0.4).normalize_or(look),
+            energy: self.pickaxe_energy,
+            radius: self.sizes.pickaxe_radius as f32,
+            tool: PICKAXE_TOOL_ID,
+            seed: self.blows,
+            max_hardness: HAND_DRILL_MAX_HARDNESS,
+            chip_speed_m_s: PICKAXE_CHIP_SPEED_M_S,
+        };
+        let out = match target {
+            RockTarget::Ground(_) => vi_machines::pick(world, &event),
+            RockTarget::Fragment(f) => vi_physics::fracture::split_fragment(world, f.index, &event, Default::default()),
+        };
+        if out.too_hard && out.broken() == 0 && out.fragments.is_empty() {
+            self.message = Some("Too hard for the pickaxe: build a Drill rig".into());
+        }
+    }
+
+    /// One tick of the hand drill: bores the wide spot under the crosshair into sand.
+    fn drill(&mut self, world: &mut World, hit: Option<&RayHit>, eye: Vec3, look: Vec3, dt: f32) {
+        let Some(target) = self.rock_target(world, hit, eye, look) else { return };
+        match target {
+            RockTarget::Ground(hit) => {
+                let spec = BoreSpec {
+                    radius: self.sizes.drill_radius,
+                    depth: self.sizes.drill_depth,
+                    max_voxels: DRILL_MAX_VOXELS_PER_TICK,
+                    max_grains: DRILL_MAX_GRAINS_PER_TICK,
+                    chip_speed_m_s: HAND_DRILL_CHIP_SPEED_M_S,
+                };
+                let axis = (hit.point - eye).normalize_or(look);
+                let out = self.hand_drill.bore(world, eye, hit.point, axis, &spec, dt);
+                if out.too_hard && out.broken == 0 {
+                    self.message = Some("Too hard for the hand drill: build a Drill rig".into());
                 }
             }
-            Tool::Empty | Tool::Vacuum | Tool::Hammer | Tool::Shovel | Tool::Dynamite | Tool::Build(_) => {}
+            RockTarget::Fragment(f) => {
+                // A loose rock under the bit is ground with the drill's work for this tick.
+                let event = ImpactEvent {
+                    cell: f.point.floor().as_ivec3(),
+                    point: f.point,
+                    direction: look.normalize_or(Vec3::NEG_Y),
+                    energy: self.hand_drill.power * dt,
+                    radius: self.sizes.drill_radius,
+                    tool: 2,
+                    seed: self.blows,
+                    max_hardness: HAND_DRILL_MAX_HARDNESS,
+                    chip_speed_m_s: HAND_DRILL_CHIP_SPEED_M_S,
+                };
+                vi_physics::fracture::grind_fragment(world, f.index, &event);
+            }
         }
     }
 
@@ -1223,7 +1369,7 @@ impl Toolbelt {
     pub fn tool_level(&self, tool: Tool) -> u8 {
         let level = match tool {
             Tool::Shovel => self.campaign.shovel,
-            Tool::Hammer => self.campaign.hammer,
+            Tool::Pickaxe => self.campaign.pickaxe,
             Tool::Vacuum => self.campaign.vacuum,
             Tool::HandDrill => self.campaign.drill,
             Tool::Dynamite => self.campaign.dynamite,
@@ -1684,7 +1830,7 @@ mod tests {
     /// Every tool and building at level IV.
     fn full_kit() -> Toolbelt {
         let mut tools = Toolbelt::new();
-        let mut campaign = CampaignProgress { shovel: 4, hammer: 4, vacuum: 4, drill: 4, backpack: 4, dynamite: 4, ..Default::default() };
+        let mut campaign = CampaignProgress { shovel: 4, pickaxe: 4, vacuum: 4, drill: 4, backpack: 4, dynamite: 4, ..Default::default() };
         campaign.buildings.extend(MachineKind::ALL);
         let cfg = vi_machines::ProgressionConfig::load_default().unwrap();
         tools.sync_campaign(campaign, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
@@ -1715,7 +1861,7 @@ mod tests {
 
     #[test]
     fn hand_tools_kick_real_chips_and_hammer_only_hits_at_impact() {
-        for tool in [Tool::Hammer, Tool::HandDrill] {
+        for tool in [Tool::Pickaxe, Tool::HandDrill] {
             let mut world = vi_world::test_util::small_world(96);
             let cell = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
             let rock = world.materials().require("anorthosite").unwrap();
@@ -1725,7 +1871,7 @@ mod tests {
             let mut machines = MachineSystem::new(world.materials()).unwrap();
             let mut tools = full_kit();
             tools.tool = tool;
-            let impact = if tool == Tool::Hammer { HAMMER_IMPACT_TICK } else { 0 };
+            let impact = if tool == Tool::Pickaxe { PICKAXE_IMPACT_TICK } else { 0 };
             for tick in 0..=impact {
                 // Releasing the hammer during its rise must still finish this blow.
                 tools.apply(&mut world, &mut machines, Some(hit), point + Vec3::Y, -Vec3::Y,
@@ -1736,17 +1882,17 @@ mod tests {
                     assert_eq!(tools.tool_contact_count, 0, "no sound before the animated contact");
                 }
             }
-            if tool == Tool::Hammer {
+            if tool == Tool::Pickaxe {
                 assert_eq!(tools.tool_contact_count, 1);
-                assert_eq!(tools.tool_contact_kind, Tool::Hammer);
+                assert_eq!(tools.tool_contact_kind, Tool::Pickaxe);
             }
             assert_eq!(world.get(cell), AIR, "{tool:?} must remove the broken voxel");
             assert_eq!(world.grain_count(), 1, "{tool:?} must preserve its material in flight");
             let (mass, energy, momentum) = world.debris_kinetics();
-            let speed = if tool == Tool::Hammer { HAMMER_CHIP_SPEED_M_S } else { HAND_DRILL_CHIP_SPEED_M_S } as f64;
+            let speed = if tool == Tool::Pickaxe { PICKAXE_CHIP_SPEED_M_S } else { HAND_DRILL_CHIP_SPEED_M_S } as f64;
             assert!((energy - 0.5 * mass * speed.powi(2)).abs() < 1e-5);
             assert!((momentum - mass * speed).abs() < 1e-5);
-            for _ in 0..HAMMER_CYCLE_TICKS {
+            for _ in 0..PICKAXE_CYCLE_TICKS {
                 tools.apply(&mut world, &mut machines, Some(hit), point + Vec3::Y, -Vec3::Y, ToolInput::default(), 1.0 / SIM_HZ);
             }
             assert_eq!(world.grain_count(), 1, "releasing the tool must not repeat a hit");
@@ -1772,12 +1918,12 @@ mod tests {
         let rock = world.materials().require("anorthosite").unwrap();
         world.set(cell, rock);
         let point = cell.as_vec3() + Vec3::new(0.5, 1.0, 0.5);
-        let far = (HAMMER_REACH_M + 0.5) / voxel_m;
+        let far = (PICKAXE_REACH_M + 0.5) / voxel_m;
         let hit = RayHit { cell, normal: IVec3::Y, point, distance: far, material: rock };
         let mut machines = MachineSystem::new(world.materials()).unwrap();
-        tools.tool = Tool::Hammer;
+        tools.tool = Tool::Pickaxe;
         assert!(tools.dig_radius(Some(&hit)).is_none(), "no dig marker out of hammer reach");
-        for tick in 0..HAMMER_CYCLE_TICKS {
+        for tick in 0..PICKAXE_CYCLE_TICKS {
             tools.apply(&mut world, &mut machines, Some(hit), point + Vec3::Y * far, -Vec3::Y,
                 ToolInput { primary: tick == 0, ..Default::default() }, 1.0 / SIM_HZ);
         }
@@ -2038,22 +2184,22 @@ mod tests {
     }
 
     #[test]
-    fn hammer_chips_fly_like_footsteps_and_upgrades_only_grow_the_head() {
+    fn pickaxe_sand_flies_like_footsteps_and_upgrades_only_grow_the_blow() {
         // About twice a footstep's mean grain speed (0.33 m/s), far below dynamite-like throws.
-        assert!((0.5..=0.8).contains(&HAMMER_CHIP_SPEED_M_S));
+        assert!((0.5..=0.8).contains(&PICKAXE_CHIP_SPEED_M_S));
         let cfg = vi_machines::ProgressionConfig::load_default().unwrap();
         let mut tools = Toolbelt::new();
         let mut radii = Vec::new();
         let mut powers = Vec::new();
         for level in 1..=4u8 {
-            let campaign = CampaignProgress { hammer: level, ..Default::default() };
+            let campaign = CampaignProgress { pickaxe: level, ..Default::default() };
             tools.sync_campaign(campaign, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
-            radii.push(tools.sizes.hammer_radius);
-            powers.push(tools.hammer.power);
+            radii.push(tools.sizes.pickaxe_radius);
+            powers.push(tools.pickaxe_energy);
         }
         assert!(radii.windows(2).all(|w| w[1] >= w[0]) && radii[3] > radii[0], "the voxelized head must not shrink: {radii:?}");
-        assert!(powers.windows(2).all(|w| w[1] > w[0]), "blows must go deeper with the level");
-        assert_eq!(radii[3], (HAMMER_RADIUS_M / tools.voxel_m).round() as i32, "level IV keeps today's head");
+        assert!(powers.windows(2).all(|w| w[1] > w[0]), "blows must carry more energy with the level");
+        assert_eq!(radii[3], (PICKAXE_RADIUS_M / tools.voxel_m).round() as i32, "level IV keeps today's head");
     }
 
     #[test]
@@ -2158,7 +2304,7 @@ mod tests {
             let flying = tools.pending.len() as u32;
             assert!(flying > 0);
             assert_eq!(tools.backpack_total() + flying + remaining, total);
-            if switch_tool { tools.tool = Tool::Hammer; }
+            if switch_tool { tools.tool = Tool::Pickaxe; }
             world.advance_flights();
             tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), 1.0 / SIM_HZ);
             assert!(!tools.pending.is_empty(), "flight ended prematurely");
@@ -2284,20 +2430,52 @@ mod tests {
     }
 
     #[test]
-    fn hammer_impact_penetrates_deeper_than_its_head_radius() {
-        let mut world = vi_world::test_util::small_world(96);
-        let cell = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
+    fn pickaxe_blow_cracks_rock_and_every_voxel_is_chunk_or_sand() {
+        let mut world = vi_world::test_util::small_world(160);
+        let top = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 40.0)).floor().as_ivec3();
         let rock = world.materials().require("anorthosite").unwrap();
-        for depth in 0..20 { for x in -3..=3 { for z in -3..=3 {
-            if x * x + z * z <= 9 { world.set(cell + IVec3::new(x, -depth, z), rock); }
-        } } }
+        for x in -10..=10 { for y in -14..=0 { for z in -10..=10 { world.set(top + IVec3::new(x, y, z), rock); } } }
         let mut tools = Toolbelt::new();
         let cfg = ProgressionConfig::load_default().unwrap();
-        tools.sync_campaign(CampaignProgress { hammer: 4, ..Default::default() }, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
-        let result = tools.hammer.strike(&mut world, cell, IVec3::Y, tools.sizes.hammer_radius, HAMMER_CYCLE_TICKS as f32 / SIM_HZ, Vec3::Y);
-        assert!(result.broken > 29 * 3, "the strike must extend beyond the head radius");
-        assert_eq!(world.get(cell - IVec3::Y * 3), AIR);
-        assert_eq!(world.grain_count() as u32, result.broken);
+        tools.sync_campaign(CampaignProgress { pickaxe: 4, ..Default::default() }, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
+        tools.tool = Tool::Pickaxe;
+        let eye = top.as_vec3() + Vec3::new(0.5, 6.0, 0.5);
+        let hit = vi_world::raycast(&world, eye, Vec3::NEG_Y, 20.0).expect("rock below");
+        let before = world.fracture_ledger();
+        tools.pickaxe_blow(&mut world, Some(&hit), eye, Vec3::NEG_Y);
+        let after = world.fracture_ledger();
+        assert!(after.granular_kg > before.granular_kg, "sand leaves the crack");
+        assert!(world.grain_count() > 0 || world.fragment_count() > 0);
+        assert_eq!(world.get(hit.cell), AIR, "the spot under the pick is crushed");
+    }
+
+    #[test]
+    fn e_takes_a_fragment_in_hand_and_puts_it_down_again() {
+        let mut world = vi_world::test_util::small_world(160);
+        let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 40.0)).floor().as_ivec3();
+        let rock = world.materials().require("basalt").unwrap();
+        let cells: Vec<_> = (0..27).map(|i| base + IVec3::new(i % 3, i / 3 % 3, i / 9)).collect();
+        for &c in &cells { world.set(c, rock); }
+        let id = world.detach_fragment(&cells, Vec3::ZERO, Vec3::ZERO).unwrap();
+        world.fragments_mut()[0].sleeping = true;
+        let mass = world.fragments()[0].shape.mass_kg;
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let mut tools = Toolbelt::new();
+        let eye = base.as_vec3() + Vec3::new(1.5, 1.5, -6.0);
+        let take = ToolInput { carry: true, ..Default::default() };
+        tools.apply(&mut world, &mut machines, None, eye, Vec3::Z, take, 1.0 / SIM_HZ);
+        assert_eq!(tools.carried(), Some(id));
+        assert!(world.fragments()[0].held && !world.fragments()[0].sleeping);
+        // It follows the eye while carried.
+        let moved = eye + Vec3::new(5.0, 0.0, 0.0);
+        tools.apply(&mut world, &mut machines, None, moved, Vec3::Z, ToolInput::default(), 1.0 / SIM_HZ);
+        assert!((world.fragments()[0].position.x - moved.x).abs() < 0.01);
+        let carried_kg: f64 = world.debris_cargo().iter().map(|c| c.mass_kg).sum();
+        assert!((carried_kg - mass).abs() < 1e-6 * mass, "a carried piece still counts as mass");
+        tools.apply(&mut world, &mut machines, None, moved, Vec3::Z, take, 1.0 / SIM_HZ);
+        assert_eq!(tools.carried(), None);
+        let f = &world.fragments()[0];
+        assert!(!f.held && f.velocity.z > 0.0, "put down with a gentle push forwards");
     }
 
     #[test]
@@ -2502,7 +2680,7 @@ mod tests {
         }
         let rest = tools.shovel_total();
         let grains_before_drop = world.grain_count();
-        tools.tool = Tool::Hammer;
+        tools.tool = Tool::Pickaxe;
         tools.apply(&mut world, &mut machines, None, eye, level, ToolInput::default(), 1.0 / SIM_HZ);
         assert_eq!(tools.shovel_total(), rest, "tool change must preserve the shovel load");
         assert_eq!(world.grain_count(), grains_before_drop, "tool change must not spill shovel contents");
@@ -2561,25 +2739,25 @@ mod tests {
     #[test]
     fn a_swing_runs_to_its_end_and_restarts_only_while_held() {
         let mut tools = Toolbelt::new();
-        tools.tool = Tool::Hammer;
+        tools.tool = Tool::Pickaxe;
         assert_eq!(tools.swing_phase(0.0), None);
-        tools.advance_swing(true, HAMMER_CYCLE_TICKS);
-        tools.advance_swing(false, HAMMER_CYCLE_TICKS);
+        tools.advance_swing(true, PICKAXE_CYCLE_TICKS);
+        tools.advance_swing(false, PICKAXE_CYCLE_TICKS);
         assert_eq!(tools.swing, Some(1), "releasing the button does not cut the blow short");
-        for _ in 0..HAMMER_CYCLE_TICKS - 2 {
-            tools.advance_swing(false, HAMMER_CYCLE_TICKS);
+        for _ in 0..PICKAXE_CYCLE_TICKS - 2 {
+            tools.advance_swing(false, PICKAXE_CYCLE_TICKS);
         }
-        assert_eq!(tools.swing, Some(HAMMER_CYCLE_TICKS - 1));
-        tools.advance_swing(true, HAMMER_CYCLE_TICKS);
+        assert_eq!(tools.swing, Some(PICKAXE_CYCLE_TICKS - 1));
+        tools.advance_swing(true, PICKAXE_CYCLE_TICKS);
         assert_eq!(tools.swing, Some(0), "held: the next blow starts");
-        let pose = crate::tool_model::swing_pose(Tool::Hammer, 0.5);
+        let pose = crate::tool_model::swing_pose(Tool::Pickaxe, 0.5);
         assert!(pose.pitch < 0.0, "the head is down at the impact");
     }
 
     #[test]
     fn the_player_starts_with_shovel_hammer_and_no_buildings() {
         let tools = Toolbelt::new();
-        assert_eq!(tools.tool_bar(), vec![Tool::Shovel, Tool::Hammer]);
+        assert_eq!(tools.tool_bar(), vec![Tool::Shovel, Tool::Pickaxe]);
         let mut tools = tools;
         tools.toggle_build_menu();
         assert!(tools.tool_bar().is_empty(), "no building is available before an unlock card");

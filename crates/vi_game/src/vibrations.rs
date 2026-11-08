@@ -35,7 +35,7 @@ impl Tracker {
         } else { 0.0 };
         self.suit_hit = game.tools.suit_hit_count;
         let tool_contact = if !game.player.noclip && game.tools.tool_contact_count != self.tool_contact {
-            match game.tools.tool_contact_kind { Tool::Hammer => 0.65, Tool::Shovel => 0.24, _ => 0.0 }
+            match game.tools.tool_contact_kind { Tool::Pickaxe => 0.65, Tool::Shovel => 0.24, _ => 0.0 }
         } else { 0.0 };
         self.tool_contact = game.tools.tool_contact_count;
         let drill = if grounded {
@@ -63,7 +63,7 @@ impl Tracker {
         self.meteor = game.meteors.impacts;
         self.blast = game.tools.blast_count;
         let tool_rate = match game.tools.tool {
-            Tool::HandDrill => 1.5, Tool::Hammer => 0.7, Tool::Shovel => 0.9,
+            Tool::HandDrill => 1.5, Tool::Pickaxe => 0.7, Tool::Shovel => 0.9,
             Tool::Vacuum => 1.15, Tool::Build(_) => 1.3, _ => 1.0,
         };
         Vibrations { drill, tool, tool_contact, suit_hit, dynamite, jump, landing, impact: impact.min(1.0), jetpack: if game.player.jetting() && !game.player.noclip { 1.0 } else { 0.0 }, grounded, tool_rate }

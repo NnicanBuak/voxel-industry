@@ -430,7 +430,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
         "tools" | "suction" | "suction-one" | "suction-many" | "suction-occlusion" => {
             // Every hand tool at levels I..IV in a grid: tools in rows, levels in columns.
             let regolith = game.materials.require("regolith")?;
-            let tools = [Tool::Shovel, Tool::Hammer, Tool::Vacuum, Tool::HandDrill, Tool::Dynamite];
+            let tools = [Tool::Shovel, Tool::Pickaxe, Tool::Vacuum, Tool::HandDrill, Tool::Dynamite];
             let base = ground_point(game, site) + up * m(0.9) - east * m(1.4);
             for (row, &tool) in tools.iter().enumerate() {
                 for level in 1..=4u8 {
@@ -535,7 +535,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
         "rewards" => {
             game.install_launch_site();
             let mut campaign = game.machines.campaign().clone();
-            campaign.offers = vec![vi_machines::Reward::Hammer, vi_machines::Reward::Backpack,
+            campaign.offers = vec![vi_machines::Reward::Pickaxe, vi_machines::Reward::Backpack,
                 vi_machines::Reward::Jetpack, vi_machines::Reward::Building(MachineKind::Container)];
             campaign.selected_offers = vec![0, 1, 2, 3];
             campaign.deliver_selected(0);
@@ -568,7 +568,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
         }
         "hammer" => {
             game.install_launch_site();
-            game.tools.tool = Tool::Hammer;
+            game.tools.tool = Tool::Pickaxe;
         }
         "menu" => {
             // The rocket card menu over the launch site, with the first two cards picked.
