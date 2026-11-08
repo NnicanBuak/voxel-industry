@@ -1011,6 +1011,11 @@ fn trace_resident(ro: vec3f, rd: vec3f, inv: vec3f, cell: SvoCell,
 
 override HARDWARE_TRAVERSAL: bool = false;
 
+// A primary ray that starts inside solid terrain looks for air only this far (voxels). Past it the
+// ray ends as a miss: nothing deeper inside rock is drawn, and the walk through solid chunks stays
+// bounded instead of crossing the whole moon. Mirrors `SEEK_AIR_RANGE` in renderer.rs.
+const SEEK_AIR_RANGE: f32 = 256.0;
+
 // Normal modules use the software implementation. RT assembly injects the query body here.
 fn trace_resident_hw(ro: vec3f, rd: vec3f, inv: vec3f, cell: SvoCell,
     t_end: f32, max_steps: i32, t_base: f32, skip_hidden: bool,
@@ -1072,12 +1077,15 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
         seeking_air = stops(voxel_at(vox), true);
     }
     let t_end = min(t_exit, tmax);
+    // While `seeking_air` the ray may not travel past this; it clears as soon as air is reached.
+    let t_seek_end = t + SEEK_AIR_RANGE;
     var steps = 0;
     // Last coarse proxy region that requested its detail, so each crossing asks only once.
     var requested_region = vec3i(-1);
 
     loop {
         if (t > t_end || steps > max_steps) { break; }
+        if (seeking_air && t > t_seek_end) { break; }
         if (any(vox < vec3i(0)) || any(vox >= vec3i(size_i))) { break; }
         steps++;
         let cc = vox >> vec3u(5u);
@@ -1110,7 +1118,9 @@ fn trace(ro: vec3f, rd_in: vec3f, tmax: f32, max_steps: i32, t_base: f32, skip_h
             if (HARDWARE_TRAVERSAL && !resident_far && !seeking_air && (e & UNIFORM_FLAG) == 0u) {
                 result = trace_resident_hw(ro, rd, inv, cell, t_end, max_steps, t_base, skip_hidden, resident_far, start);
             } else {
-                result = trace_resident(ro, rd, inv, cell, t_end, max_steps, t_base, skip_hidden, resident_far, start);
+                // Still inside rock: the walk stops at the seek range (the outer loop then ends it).
+                result = trace_resident(ro, rd, inv, cell, select(t_end, min(t_end, t_seek_end), seeking_air),
+                    max_steps, t_base, skip_hidden, resident_far, start);
             }
             if (result.hit.hit) { return result.hit; }
             t = result.t; vox = result.vox; axis = result.axis;
