@@ -222,6 +222,24 @@ mod input_tests {
     }
 
     #[test]
+    fn f1_hides_first_person_arms_and_tool_but_keeps_the_shadow() {
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        for tool in [Tool::Shovel, Tool::HandDrill, Tool::Vacuum, Tool::Pickaxe] {
+            game.tools.tool = tool;
+            game.graphics.player_model_visible = true;
+            let main_pass = |g: &Game| g.model_instances().into_iter().filter(|m| !m.shadow_only).count();
+            assert!(game.model_instances().iter().any(|m| m.layer == vi_render::ModelLayer::Viewmodel), "{tool:?}: hands shown");
+            game.graphics.player_model_visible = false;
+            let models = game.model_instances();
+            assert!(models.iter().all(|m| m.layer != vi_render::ModelLayer::Viewmodel), "{tool:?}: a first-person instance is still drawn");
+            assert!(models.iter().any(|m| m.shadow_only && m.animation.is_some()), "{tool:?}: the body shadow is gone");
+            let hidden_count = main_pass(&game);
+            game.graphics.player_model_visible = true;
+            assert!(main_pass(&game) > hidden_count, "{tool:?}");
+        }
+    }
+
+    #[test]
     fn f5_cycles_first_third_and_orbit_views() {
         let mut game = Game::new(load_config(96), load_materials()).unwrap();
         let state = |g: &Game| (g.third_person, g.orbit_camera);
@@ -785,14 +803,21 @@ impl Game {
         if let Some(body) = first_person_body {
             // Same body, clips and tool models as in third person; the camera sees only the arms
             // and the tool, drawn in the foreground pass. The full body above still casts the shadow.
-            models.push(self.player_model.arms_instance(&body));
+            // F1 (`player_model_visible` off) hides the arms and the tool from the camera; the
+            // shadow copies stay.
+            let shown = self.graphics.player_model_visible;
+            if shown {
+                models.push(self.player_model.arms_instance(&body));
+            }
             let tool = self.held_tool(self.tools.swing_phase(0.0)).tool;
             if PlayerModel::has_hand_model(tool) {
                 if let Some(tool_model) = self.player_model.tool_instance(&body, &pose, tool, true) {
-                    models.push(vi_render::ModelInstance { shadow_only: false, layer: vi_render::ModelLayer::Viewmodel, ..tool_model.clone() });
+                    if shown {
+                        models.push(vi_render::ModelInstance { shadow_only: false, layer: vi_render::ModelLayer::Viewmodel, ..tool_model.clone() });
+                    }
                     models.push(tool_model);
                 }
-            } else {
+            } else if shown {
                 let mut boxes = Vec::new();
                 self.append_held_tool(&mut boxes, Some(&body));
                 models.extend(self.box_models.instances(boxes).into_iter().map(|mut model| {

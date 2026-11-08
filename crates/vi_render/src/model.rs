@@ -744,6 +744,31 @@ impl ModelAsset {
             (None, Some((b, _))) => Some(b),
             (a, None) => a,
         };
+        // Masked layer: the listed nodes take their animated pose from a separate clip (with its
+        // own cross-fade) instead of the main one.
+        let mut trs = trs;
+        if let Some(lower) = tweak.and_then(|t| t.lower.as_ref()).filter(|l| self.animations.get(l.clip).is_some()) {
+            let mut b = self.sample_clip(&self.animations[lower.clip], lower.time, true);
+            if let Some(f) = lower.blend.filter(|f| f.weight > 0.0) {
+                if let Some(clip) = self.animations.get(f.clip) {
+                    let w = f.weight.clamp(0.0, 1.0);
+                    for (x, y) in b.iter_mut().zip(self.sample_clip(clip, f.time, true)) {
+                        if y.3 {
+                            *x = (x.0.lerp(y.0, w), x.1.slerp(y.1, w), x.2.lerp(y.2, w), true);
+                        }
+                    }
+                }
+            }
+            let mut a = trs.take().unwrap_or_else(|| self.nodes.iter().map(|n| (n.translation, n.rotation, n.scale, false)).collect());
+            for &root in &lower.roots {
+                for n in self.subtree(root) {
+                    if b[n].3 {
+                        a[n] = b[n];
+                    }
+                }
+            }
+            trs = Some(a);
+        }
         if let Some(trs) = trs {
             for (i, (t, r, s, changed)) in trs.into_iter().enumerate() {
                 if changed {
@@ -810,6 +835,27 @@ impl ModelAsset {
             .collect()
     }
 
+    /// `node` and every node below it.
+    pub fn subtree(&self, node: usize) -> Vec<usize> {
+        let mut out = vec![node];
+        let mut i = 0;
+        while i < out.len() {
+            out.extend(self.nodes[out[i]].children.iter().copied());
+            i += 1;
+        }
+        out
+    }
+
+    /// Direct children of `node`.
+    pub fn node_children(&self, node: usize) -> &[usize] {
+        &self.nodes[node].children
+    }
+
+    /// Name of the node, empty when it has none.
+    pub fn node_name(&self, node: usize) -> &str {
+        self.document.nodes().nth(node).and_then(|n| n.name()).unwrap_or("")
+    }
+
     /// Index of the node with this name.
     pub fn node_index(&self, name: &str) -> Option<usize> {
         self.document.nodes().position(|n| n.name() == Some(name))
@@ -828,6 +874,18 @@ pub struct PoseTweak {
     /// Mesh nodes not drawn at all. Unlike `hidden` the skeleton is untouched, so skinned parts
     /// can be shown one by one while the pose still drives the rest of the body.
     pub hidden_meshes: Vec<usize>,
+    /// Subtrees animated by their own clip instead of the main one (legs under tool clips).
+    pub lower: Option<LowerClip>,
+}
+
+/// Clip driving the subtrees of `roots` regardless of the instance's main clip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LowerClip {
+    pub roots: Vec<usize>,
+    pub clip: usize,
+    /// Seconds, looped; may be negative for reversed playback.
+    pub time: f32,
+    pub blend: Option<ClipBlend>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

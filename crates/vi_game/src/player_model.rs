@@ -183,7 +183,14 @@ impl PlayerModel {
             ..Default::default()
         };
         let looping = pose.clip != Clip::ShovelDig;
-        // Whole legs turn about their hips to face the movement; the clip itself always runs forward.
+        // The legs keep their own clip, so tool clips never freeze the stride.
+        tweak.lower = Some(vi_render::LowerClip {
+            roots: vec![self.thigh_l, self.thigh_r],
+            clip: self.clip_index(pose.leg_clip),
+            time: pose.leg_time,
+            blend: pose.leg_fade.map(|(clip, time, weight)| vi_render::ClipBlend { clip: self.clip_index(clip), time, weight }),
+        });
+        // Whole legs turn about their hips to face the movement (within 90 degrees of the torso).
         if pose.leg_yaw != 0.0 {
             let legs = Quat::from_rotation_y(pose.leg_yaw);
             tweak.turns.extend([(self.thigh_l, legs), (self.thigh_r, legs)]);
@@ -427,7 +434,7 @@ mod tests {
     fn tool_reach(tool: Tool, clip: Clip, time: f32) -> (f32, f32) {
         let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
         let model = PlayerModel::new(&materials).unwrap();
-        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0 };
+        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None };
         let body = ModelInstance {
             asset: model.body.clone(), transform: Mat4::IDENTITY, animation: Some(model.clip_index(clip)), time, looping: true, shadow_only: false,
             layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
@@ -471,7 +478,7 @@ mod tests {
     fn pose_of(clip: Clip, time: f32, yaw_deg: f32, pitch_deg: f32, weight: f32) -> BodyPose {
         BodyPose {
             torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None,
-            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0,
+            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None,
         }
     }
 
@@ -627,6 +634,57 @@ mod tests {
                     assert!((a[k] - b[k]).abs() < 1e-4 * a[k].max(1e-3), "node {n} scale changed");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tool_clips_drive_the_upper_body_only_and_the_legs_follow_their_own_clip() {
+        let model = model();
+        let asset = model.body.clone();
+        let node = |n: &str| asset.node_index(n).unwrap();
+        let legs = ["thigh_stretch.l", "leg_stretch.l", "foot.l", "foot.r", "leg_stretch.r", "toes_01.r"];
+        let upper = ["arm_stretch.r", "forearm_stretch.l", "hand.r", "hand.l"];
+        let run = Some(model.clip_index(Clip::Run));
+        for clip in [Clip::ShovelDig, Clip::DrillWork, Clip::ShovelIdle, Clip::ShovelRun] {
+            let mut pose = pose_of(clip, 0.35, 0.0, 0.0, 0.0);
+            pose.leg_clip = Clip::Run;
+            pose.leg_time = 0.6;
+            let looping = clip != Clip::ShovelDig;
+            let got = asset.pose_with(Some(model.clip_index(clip)), pose.time, looping, Some(&model.body_tweak(&pose)));
+            let run_pose = asset.pose_with(run, 0.6, true, None);
+            let action = asset.pose_with(Some(model.clip_index(clip)), pose.time, looping, None);
+            // Bones are compared relative to the hip root, which keeps the action clip's motion.
+            let rel = |p: &[Mat4], n: &str| p[node("root.x")].inverse() * p[node(n)];
+            for n in legs {
+                assert!(rel(&got, n).abs_diff_eq(rel(&run_pose, n), 1e-3), "{clip:?}: {n} is not in the run pose");
+            }
+            for n in upper {
+                assert!(got[node(n)].abs_diff_eq(action[node(n)], 1e-4), "{clip:?}: {n} is not in the action pose");
+            }
+            // The run clip's legs really differ from the action clip's, so the check means something.
+            if clip == Clip::ShovelDig {
+                assert!(!rel(&action, "foot.l").abs_diff_eq(rel(&run_pose, "foot.l"), 1e-3));
+            }
+        }
+        // Standing on the ground: legs in Idle.
+        let mut pose = pose_of(Clip::Idle, 0.4, 0.0, 0.0, 0.0);
+        pose.leg_time = 0.4;
+        let got = asset.pose_with(Some(model.clip_index(Clip::Idle)), 0.4, true, Some(&model.body_tweak(&pose)));
+        let idle = asset.pose(Some(model.clip_index(Clip::Idle)), 0.4, true);
+        for n in legs {
+            assert!(got[node(n)].abs_diff_eq(idle[node(n)], 1e-4), "{n} not idle");
+        }
+        // Bone scale stays as authored under the mask and a leg turn.
+        pose.leg_yaw = 90f32.to_radians();
+        let plain = asset.pose_with(Some(model.clip_index(Clip::ShovelDig)), 0.3, false, None);
+        let turned = asset.pose_with(Some(model.clip_index(Clip::ShovelDig)), 0.3, false, Some(&model.body_tweak(&pose)));
+        let lengths = |m: Mat4| [m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length()];
+        for n in upper {
+            let (a, b) = (lengths(plain[node(n)]), lengths(turned[node(n)]));
+            assert!((0..3).all(|k| (a[k] - b[k]).abs() < 1e-4 * a[k].max(1e-3)), "{n} scale changed");
+        }
+        for m in &turned {
+            assert!(lengths(*m).iter().all(|x| x.is_finite() && *x > 0.0));
         }
     }
 
