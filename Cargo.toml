@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# Bare `cargo run/build` target the game; other bins (vt-baked) need -p.
+default-members = ["crates/vi_game"]
 
 [workspace.package]
 version = "0.1.3"

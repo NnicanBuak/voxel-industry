@@ -3,6 +3,7 @@ name = "vi_game"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+default-run = "voxel-industry"
 
 [[bin]]
 name = "voxel-industry"
