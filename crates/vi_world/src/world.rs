@@ -46,8 +46,14 @@ const RESTORES_PER_FRAME: usize = 16;
 /// Regions within this many regions of the focus (Chebyshev) are never evicted. Wider than the
 /// always-requested ring of 1, so a region leaves only after it left the request ring.
 const EVICT_KEEP_RADIUS: i32 = 2;
-/// Ring around the focus that gets an air-correct cave silhouette before its exact data exists.
-const CAVE_PROXY_RADIUS: i32 = 3;
+/// Cave regions within this many regions of the focus (Chebyshev) get an air-correct silhouette
+/// before their exact data exists: the GPU's procedural terrain knows no cave network and draws
+/// such a region as solid rock. Beyond `CAVE_PROXY_RADIUS + CAVE_PROXY_SLACK` the proxy is dropped.
+const CAVE_PROXY_RADIUS: i32 = 20;
+const CAVE_PROXY_SLACK: i32 = 4;
+/// Silhouettes in flight at once, and the cap on live ones (a GPU table slot each).
+const CAVE_PROXY_JOBS: usize = 16;
+const CAVE_PROXY_MAX: usize = 3072;
 
 /// Startup statistics.
 #[derive(Clone, Debug, Default)]
@@ -126,6 +132,11 @@ pub struct World {
     last_seen: HashMap<usize, u64>,
     active: HashSet<usize>,
     pending: HashSet<usize>,
+    /// Every region a generator cave may reach, ascending; shared with snapshots.
+    cave_regions: Arc<Vec<u32>>,
+    /// Regions holding a silhouette installed by the cave queue, and those being computed.
+    cave_proxies: HashSet<usize>,
+    proxy_pending: HashSet<usize>,
     ready_tx: mpsc::Sender<(usize, Chunk)>,
     ready_rx: Mutex<mpsc::Receiver<(usize, Chunk)>>,
     stream_frame: u64,
@@ -181,6 +192,7 @@ impl World {
             ..Default::default()
         };
         let (ready_tx, ready_rx) = mpsc::channel();
+        let cave_regions = generator.cave_regions(dims);
 
         let mut densities = [0.0; 256];
         for m in materials.iter() {
@@ -215,6 +227,9 @@ impl World {
             last_seen: HashMap::new(),
             active: HashSet::new(),
             pending: HashSet::new(),
+            cave_regions: Arc::new(cave_regions),
+            cave_proxies: HashSet::new(),
+            proxy_pending: HashSet::new(),
             ready_tx,
             ready_rx: Mutex::new(ready_rx),
             stream_frame: 0,
@@ -470,34 +485,74 @@ impl World {
         (self.chunk_coord(index) - center).abs().max_element() <= EVICT_KEEP_RADIUS
     }
 
-    /// Replaces a bare procedural region that holds generator caves by an air-correct coarse
-    /// proxy. The GPU evaluates `Procedural` regions as solid rock below the surface (it knows
-    /// no cave network), which drew caves as solid 32³ cubes. No archive: exact data is
-    /// regenerated on demand.
-    fn install_cave_proxy(&mut self, index: usize) {
-        if !matches!(self.chunk(index), Chunk::Procedural) {
+    /// Keeps air-correct silhouettes on cave regions near the focus and visible ones, computed
+    /// on worker threads (about 1.5 ms each in release) and delivered through the ready channel.
+    /// No archive: exact data is regenerated on demand. Nearest regions first.
+    fn schedule_cave_proxies(&mut self, requested: &[usize], focus: Vec3) {
+        let center = focus.floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE));
+        let (dims, limit) = (self.dims, CAVE_PROXY_RADIUS + CAVE_PROXY_SLACK);
+        let coord_of = move |i: u32| IVec3::new(i as i32 % dims, i as i32 / dims % dims, i as i32 / (dims * dims));
+        // Drop proxies the focus left, and those exact data replaced.
+        let stale: Vec<usize> = self
+            .cave_proxies
+            .iter()
+            .copied()
+            .filter(|&i| match self.chunks.get(&i) {
+                Some(Chunk::Coarse(_)) => (coord_of(i as u32) - center).abs().max_element() > limit,
+                _ => true,
+            })
+            .collect();
+        for i in stale {
+            self.cave_proxies.remove(&i);
+            if matches!(self.chunks.get(&i), Some(Chunk::Coarse(_))) && !self.archives.contains_key(&i) && !self.modified.contains(&i) {
+                self.chunks.remove(&i);
+                self.mark_dirty(i, u64::MAX);
+            }
+        }
+        let room = CAVE_PROXY_JOBS.saturating_sub(self.proxy_pending.len());
+        let free = CAVE_PROXY_MAX.saturating_sub(self.cave_proxies.len() + self.proxy_pending.len());
+        let take = room.min(free);
+        if take == 0 {
             return;
         }
-        let coord = self.chunk_coord(index);
-        if !self.generator.region_has_caves(coord) {
-            return;
+        let wanted = |w: &Self, i: usize| matches!(w.chunk(i), Chunk::Procedural) && !w.proxy_pending.contains(&i) && !w.pending.contains(&i);
+        // Visible regions first (distance 0), then by distance to the focus.
+        let mut candidates: Vec<(i32, usize)> = requested.iter().filter(|&&i| wanted(self, i) && self.generator.region_has_caves(self.chunk_coord(i))).map(|&i| (-1, i)).collect();
+        candidates.extend(self.cave_regions.iter().filter_map(|&i| {
+            let d = (coord_of(i) - center).abs().max_element();
+            (d <= CAVE_PROXY_RADIUS && wanted(self, i as usize)).then_some((d, i as usize))
+        }));
+        if candidates.len() > take {
+            candidates.select_nth_unstable(take - 1);
+            candidates.truncate(take);
         }
-        let coarse = self.generator.silhouette(coord);
-        self.chunks.insert(index, Chunk::Coarse(coarse));
-        self.mark_resident(index);
-        self.mark_dirty(index, u64::MAX);
+        for (_, i) in candidates {
+            if !self.proxy_pending.insert(i) {
+                continue;
+            }
+            let generator = self.generator.clone();
+            let tx = self.ready_tx.clone();
+            let coord = self.chunk_coord(i);
+            rayon::spawn(move || {
+                let _ = tx.send((i, Chunk::Coarse(generator.silhouette(coord))));
+            });
+        }
     }
 
     /// GPU feedback drives an asynchronous, bounded detail cache. Sleeping edits are archived
     /// losslessly and retain a tiny silhouette; untouched chunks return to procedural storage.
     pub fn stream_visible(&mut self, visible: &[u32], focus: Vec3) {
         self.stream_frame += 1;
-        let ready: Vec<_> = self.ready_rx.lock().unwrap().try_iter().take(32).collect();
+        let ready: Vec<_> = self.ready_rx.lock().unwrap().try_iter().take(32 + CAVE_PROXY_JOBS).collect();
         for (i, chunk) in ready {
             self.pending.remove(&i);
-            if !self.modified.contains(&i)
-                && matches!(self.chunk(i), Chunk::Procedural | Chunk::Coarse(_))
-            {
+            let proxy = self.proxy_pending.remove(&i);
+            // A silhouette only fills a still-bare region; exact data is never replaced by it.
+            let fits = if proxy { matches!(self.chunk(i), Chunk::Procedural) } else { matches!(self.chunk(i), Chunk::Procedural | Chunk::Coarse(_)) };
+            if !self.modified.contains(&i) && fits {
+                if proxy {
+                    self.cave_proxies.insert(i);
+                }
                 self.chunks.insert(i, chunk);
                 self.mark_resident(i);
                 self.mark_dirty(i, u64::MAX);
@@ -521,18 +576,7 @@ impl World {
         for &i in &requested {
             self.last_seen.insert(i, self.stream_frame);
         }
-        for z in -CAVE_PROXY_RADIUS..=CAVE_PROXY_RADIUS {
-            for y in -CAVE_PROXY_RADIUS..=CAVE_PROXY_RADIUS {
-                for x in -CAVE_PROXY_RADIUS..=CAVE_PROXY_RADIUS {
-                    if let Some(i) = self.chunk_index(center + IVec3::new(x, y, z)) {
-                        self.install_cave_proxy(i);
-                    }
-                }
-            }
-        }
-        for k in 0..requested.len() {
-            self.install_cave_proxy(requested[k]);
-        }
+        self.schedule_cave_proxies(&requested, focus);
         let mut requested: Vec<_> = requested.into_iter().map(|i| {
             let center = (self.chunk_coord(i).as_vec3() + Vec3::splat(0.5)) * CHUNK_SIZE as f32;
             (!self.is_near_stream_focus(i, focus), center.distance_squared(focus), i)
@@ -1029,6 +1073,9 @@ impl World {
             last_seen: self.last_seen.clone(),
             active: self.active.clone(),
             pending: HashSet::new(),
+            cave_regions: self.cave_regions.clone(),
+            cave_proxies: HashSet::new(),
+            proxy_pending: HashSet::new(),
             ready_tx,
             ready_rx: Mutex::new(ready_rx),
             stream_frame: self.stream_frame,
