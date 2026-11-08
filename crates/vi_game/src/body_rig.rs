@@ -1,0 +1,285 @@
+//! Visual state of the player's body: where the torso faces, how far the head is turned and
+//! which clip plays. It only mirrors the player's state; it never moves the player.
+
+use glam::{Quat, Vec3};
+
+use crate::tools::Tool;
+
+/// Head turn limit to either side of the torso, radians (70 degrees).
+pub const HEAD_YAW_MAX: f32 = 70.0 * std::f32::consts::PI / 180.0;
+/// Head tilt limits, radians: 68 degrees up, 32 degrees down.
+pub const HEAD_PITCH_UP: f32 = 68.0 * std::f32::consts::PI / 180.0;
+pub const HEAD_PITCH_DOWN: f32 = 32.0 * std::f32::consts::PI / 180.0;
+/// Torso alignment speed with the view while moving forward, radians per second (360 deg/s).
+const ALIGN_RATE: f32 = std::f32::consts::TAU;
+/// Horizontal speed under which the body counts as standing, m/s.
+const MOVING_M_S: f32 = 0.2;
+/// Ground speed at which the run clip plays at its authored rate, m/s.
+const RUN_REFERENCE_M_S: f32 = 3.5;
+/// Cross-fade between two clips, seconds.
+const FADE_S: f32 = 0.18;
+
+/// Clips of the body model, by their names in the asset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clip {
+    Idle,
+    Run,
+    ShovelIdle,
+    ShovelRun,
+    ShovelDig,
+    DrillWork,
+}
+
+impl Clip {
+    pub const ALL: [Clip; 6] = [Clip::Idle, Clip::Run, Clip::ShovelIdle, Clip::ShovelRun, Clip::ShovelDig, Clip::DrillWork];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Clip::Idle => "Idle_Pricol",
+            Clip::Run => "Anim_Run_Full",
+            Clip::ShovelIdle => "Anim_Lopata_Idle",
+            Clip::ShovelRun => "Anim_Lopata_Run",
+            Clip::ShovelDig => "Anim_Lopata_Kopka",
+            Clip::DrillWork => "Anim_Drill_Work",
+        }
+    }
+}
+
+/// What the rig reads from the game each tick.
+#[derive(Clone, Copy, Debug)]
+pub struct RigInput {
+    /// Unit view direction projected on the ground plane.
+    pub heading: Vec3,
+    pub up: Vec3,
+    /// Ground-plane velocity, m/s.
+    pub velocity: Vec3,
+    pub grounded: bool,
+    /// View pitch, radians, positive looking up.
+    pub pitch: f32,
+    pub tool: Tool,
+    /// Progress 0..1 of a swing or scoop in progress.
+    pub swing: Option<f32>,
+    pub working: bool,
+    pub dt: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Playing {
+    clip: Clip,
+    time: f32,
+}
+
+/// Result handed to the model: facing, head angles and clip state.
+#[derive(Clone, Copy, Debug)]
+pub struct BodyPose {
+    /// Unit torso direction on the ground plane.
+    pub torso: Vec3,
+    /// Head yaw to the character's left of the torso, radians, within the limit.
+    pub head_yaw: f32,
+    /// Head pitch, radians, positive looking up, within the limits.
+    pub head_pitch: f32,
+    pub clip: Clip,
+    /// Seconds into the clip.
+    pub time: f32,
+    /// Outgoing clip, its time and the share it still contributes.
+    pub fade: Option<(Clip, f32, f32)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BodyRig {
+    torso: Vec3,
+    main: Playing,
+    previous: Option<(Playing, f32)>,
+    head_yaw: f32,
+    head_pitch: f32,
+}
+
+/// Signed angle from `from` to `to` about `up`, positive to the left.
+fn signed_angle(from: Vec3, to: Vec3, up: Vec3) -> f32 {
+    let left = up.cross(from);
+    to.dot(left).atan2(to.dot(from))
+}
+
+fn turn(v: Vec3, up: Vec3, angle: f32) -> Vec3 {
+    (Quat::from_axis_angle(up, angle) * v).normalize_or(v)
+}
+
+impl BodyRig {
+    pub fn new(heading: Vec3) -> Self {
+        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0 }
+    }
+
+    /// A body standing still and facing `heading`, for scenes that have no rig of their own.
+    pub fn standing(heading: Vec3, pitch: f32, up: Vec3) -> BodyPose {
+        let mut rig = Self::new(heading);
+        rig.update(&RigInput {
+            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, dt: 0.0,
+        });
+        rig.pose()
+    }
+
+    pub fn update(&mut self, i: &RigInput) {
+        let heading = (i.heading - i.up * i.heading.dot(i.up)).normalize_or(self.torso);
+        self.torso = (self.torso - i.up * self.torso.dot(i.up)).normalize_or(heading);
+        let ground = i.velocity - i.up * i.velocity.dot(i.up);
+        let speed = ground.length();
+        let moving = speed > MOVING_M_S;
+        let dir = if moving { ground / speed } else { Vec3::ZERO };
+
+        // Moving forward lines the torso up with the view; sideways and backwards it keeps its own
+        // facing until the head would pass its limit.
+        if moving && dir.dot(heading) > 0.5 {
+            let angle = signed_angle(self.torso, heading, i.up);
+            let step = ALIGN_RATE * i.dt;
+            self.torso = turn(self.torso, i.up, angle.clamp(-step, step));
+        }
+        let rel = signed_angle(self.torso, heading, i.up);
+        if rel.abs() > HEAD_YAW_MAX {
+            self.torso = turn(self.torso, i.up, rel - HEAD_YAW_MAX * rel.signum());
+        }
+        self.head_yaw = signed_angle(self.torso, heading, i.up).clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX);
+        self.head_pitch = i.pitch.clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP);
+
+        let want = Self::choose(i, moving);
+        if want != self.main.clip {
+            self.previous = Some((self.main, FADE_S));
+            self.main = Playing { clip: want, time: 0.0 };
+        }
+        // Playback follows the real speed; walking backwards plays the cycle in reverse.
+        let rate = match want {
+            Clip::Run | Clip::ShovelRun => {
+                let r = (speed / RUN_REFERENCE_M_S).clamp(0.35, 1.7);
+                if dir.dot(self.torso) < -0.3 { -r } else { r }
+            }
+            _ => 1.0,
+        };
+        self.main.time = match (want, i.swing) {
+            (Clip::ShovelDig, Some(phase)) => phase * 1.0,
+            _ => self.main.time + i.dt * rate,
+        };
+        if let Some((mut old, left)) = self.previous {
+            old.time += i.dt;
+            let left = left - i.dt;
+            self.previous = (left > 0.0).then_some((old, left));
+        }
+    }
+
+    fn choose(i: &RigInput, moving: bool) -> Clip {
+        let run = moving && i.grounded;
+        match i.tool {
+            Tool::Shovel if i.swing.is_some() => Clip::ShovelDig,
+            Tool::Shovel if run => Clip::ShovelRun,
+            Tool::Shovel => Clip::ShovelIdle,
+            Tool::HandDrill if i.working => Clip::DrillWork,
+            _ if run => Clip::Run,
+            _ => Clip::Idle,
+        }
+    }
+
+    pub fn pose(&self) -> BodyPose {
+        BodyPose {
+            torso: self.torso,
+            head_yaw: self.head_yaw,
+            head_pitch: self.head_pitch,
+            clip: self.main.clip,
+            time: self.main.time,
+            fade: self.previous.map(|(p, left)| (p.clip, p.time, (left / FADE_S).clamp(0.0, 1.0))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(heading: Vec3, velocity: Vec3) -> RigInput {
+        RigInput {
+            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dt: 1.0 / 60.0,
+        }
+    }
+
+    fn at(deg: f32) -> Vec3 {
+        Quat::from_rotation_y(deg.to_radians()) * Vec3::Z
+    }
+
+    #[test]
+    fn head_follows_the_view_inside_the_limit_while_the_torso_stays() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        rig.update(&input(at(40.0), Vec3::ZERO));
+        let pose = rig.pose();
+        assert!((pose.head_yaw.to_degrees() - 40.0).abs() < 0.01);
+        assert!(pose.torso.dot(Vec3::Z) > 0.9999);
+    }
+
+    #[test]
+    fn torso_follows_when_the_head_passes_seventy_degrees() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        rig.update(&input(at(-120.0), Vec3::ZERO));
+        let pose = rig.pose();
+        assert!((pose.head_yaw.to_degrees() + 70.0).abs() < 0.01);
+        assert!((signed_angle(Vec3::Z, pose.torso, Vec3::Y).to_degrees() + 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn head_pitch_is_clamped() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::ZERO);
+        i.pitch = 1.5;
+        rig.update(&i);
+        assert!((rig.pose().head_pitch.to_degrees() - 68.0).abs() < 0.01);
+        i.pitch = -1.5;
+        rig.update(&i);
+        assert!((rig.pose().head_pitch.to_degrees() + 32.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn walking_forward_aligns_the_torso_at_a_bounded_rate() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let view = at(60.0);
+        rig.update(&input(view, view * 3.0));
+        let step = signed_angle(Vec3::Z, rig.pose().torso, Vec3::Y).to_degrees();
+        assert!((step - 6.0).abs() < 0.01, "one tick at 360 deg/s turns 6 degrees, got {step}");
+        for _ in 0..30 {
+            rig.update(&input(view, view * 3.0));
+        }
+        assert!(rig.pose().torso.dot(view) > 0.9999);
+        assert!(rig.pose().head_yaw.abs() < 0.001);
+    }
+
+    #[test]
+    fn strafing_keeps_the_torso_facing() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        rig.update(&input(Vec3::Z, Vec3::X * 2.0));
+        assert!(rig.pose().torso.dot(Vec3::Z) > 0.9999);
+    }
+
+    #[test]
+    fn clips_follow_state_and_fade_between_them() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        rig.update(&input(Vec3::Z, Vec3::ZERO));
+        assert_eq!(rig.pose().clip, Clip::Idle);
+        rig.update(&input(Vec3::Z, Vec3::Z * 3.0));
+        let pose = rig.pose();
+        assert_eq!(pose.clip, Clip::Run);
+        assert_eq!(pose.fade.map(|f| f.0), Some(Clip::Idle));
+        let mut i = input(Vec3::Z, Vec3::ZERO);
+        i.tool = Tool::Shovel;
+        i.swing = Some(0.5);
+        rig.update(&i);
+        assert_eq!(rig.pose().clip, Clip::ShovelDig);
+        assert!((rig.pose().time - 0.5).abs() < 1e-5);
+        i.tool = Tool::HandDrill;
+        i.swing = None;
+        i.working = true;
+        rig.update(&i);
+        assert_eq!(rig.pose().clip, Clip::DrillWork);
+    }
+
+    #[test]
+    fn walking_backwards_plays_the_cycle_in_reverse() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        rig.update(&input(Vec3::Z, -Vec3::Z * 2.0));
+        rig.update(&input(Vec3::Z, -Vec3::Z * 2.0));
+        assert!(rig.pose().time < 0.0);
+    }
+}

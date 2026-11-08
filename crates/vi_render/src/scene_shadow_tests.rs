@@ -21,7 +21,7 @@ fn foundation_models_do_not_shadow_their_own_voxel_hulls() {
     let receiver = ModelInstance {
         asset: Arc::new(ModelAsset::from_slice(&crate::unit_box_glb([0.7, 0.4, 0.1], false)).unwrap()),
         transform: Mat4::from_scale_rotation_translation(half * 2.0, rotation, base),
-        animation: None, time: 0.0, looping: false, shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly,
+        animation: None, time: 0.0, looping: false, shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, pose_tweak: None,
     };
     renderer.set_models(&gpu.device, &gpu.queue, &[receiver]).unwrap();
     let size = 192;
@@ -98,7 +98,7 @@ fn rectangle(out: &mut Vec<[f32; 3]>, x0: f32, x1: f32, z0: f32, z1: f32, y: f32
 
 fn mesh(points: &[[f32; 3]], at: Vec3) -> ModelInstance {
     ModelInstance { asset: Arc::new(ModelAsset::colored_triangles(points, &vec![[0.8,0.8,0.8,1.0]; points.len()], false).unwrap()),
-        transform: Mat4::from_translation(at), animation: None, time: 0.0, looping: false, shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly }
+        transform: Mat4::from_translation(at), animation: None, time: 0.0, looping: false, shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, pose_tweak: None }
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
     let mut animated=ModelInstance {
         asset:Arc::new(ModelAsset::from_slice(include_bytes!("../../../assets/models/animated_cube.glb")).unwrap()),
         transform:Mat4::from_translation(base+Vec3::Y*12.0)*Mat4::from_scale(Vec3::splat(8.0)),
-        animation:Some(0),time:0.0,looping:false,shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly,
+        animation:Some(0),time:0.0,looping:false,shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, pose_tweak: None,
     };
     let old_shadow=base+Vec3::new(-20.0,0.0,0.0);
     let animation_start=draw(&mut renderer,&mut world,&[receiver.clone(),animated.clone()]);

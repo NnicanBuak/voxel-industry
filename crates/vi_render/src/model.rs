@@ -695,47 +695,76 @@ impl ModelAsset {
     }
 
     pub fn pose(&self, animation: Option<usize>, time: f32, looping: bool) -> Vec<Mat4> {
-        let mut local: Vec<_> = self.nodes.iter().map(|n| n.matrix).collect();
-        if let Some(clip) = animation.and_then(|i| self.animations.get(i)) {
-            let time = if !time.is_finite() {
-                0.0
-            } else if looping && clip.duration > 0.0 {
-                time.rem_euclid(clip.duration)
-            } else {
-                time.clamp(0.0, clip.duration)
+        self.pose_with(animation, time, looping, None)
+    }
+
+    /// Samples one clip into per-node (translation, rotation, scale, animated).
+    fn sample_clip(&self, clip: &AnimationClip, time: f32, looping: bool) -> Vec<(Vec3, Quat, Vec3, bool)> {
+        let time = if !time.is_finite() {
+            0.0
+        } else if looping && clip.duration > 0.0 {
+            time.rem_euclid(clip.duration)
+        } else {
+            time.clamp(0.0, clip.duration)
+        };
+        let mut trs: Vec<_> = self.nodes.iter().map(|n| (n.translation, n.rotation, n.scale, false)).collect();
+        for track in &clip.tracks {
+            let sample_time = match (looping, track.loop_duration) {
+                (true, Some(duration)) => time.rem_euclid(duration),
+                _ => time,
             };
-            let mut trs: Vec<_> = self
-                .nodes
-                .iter()
-                .map(|n| (n.translation, n.rotation, n.scale, false))
-                .collect();
-            for track in &clip.tracks {
-                let sample_time = match (looping, track.loop_duration) {
-                    (true, Some(duration)) => time.rem_euclid(duration),
-                    _ => time,
-                };
-                let v = track.sample(sample_time);
-                let (t, r, s, changed) = &mut trs[track.node];
-                match track.property {
-                    Property::Translation => *t = v.truncate(),
-                    Property::Rotation => *r = Quat::from_array(v.to_array()).normalize(),
-                    Property::Scale => *s = v.truncate(),
-                    _ => {}
-                }
-                *changed = true;
+            let v = track.sample(sample_time);
+            let (t, r, s, changed) = &mut trs[track.node];
+            match track.property {
+                Property::Translation => *t = v.truncate(),
+                Property::Rotation => *r = Quat::from_array(v.to_array()).normalize(),
+                Property::Scale => *s = v.truncate(),
+                _ => {}
             }
+            *changed = true;
+        }
+        trs
+    }
+
+    /// Pose with an optional cross-fade to a second clip and model-space bone turns.
+    pub fn pose_with(&self, animation: Option<usize>, time: f32, looping: bool, tweak: Option<&PoseTweak>) -> Vec<Mat4> {
+        let mut local: Vec<_> = self.nodes.iter().map(|n| n.matrix).collect();
+        let first = animation.and_then(|i| self.animations.get(i)).map(|clip| self.sample_clip(clip, time, looping));
+        let blend = tweak.and_then(|t| t.blend).filter(|b| b.weight > 0.0);
+        let second = blend.and_then(|b| self.animations.get(b.clip).map(|clip| (self.sample_clip(clip, b.time, true), b.weight.clamp(0.0, 1.0))));
+        let trs = match (first, second) {
+            (Some(mut a), Some((b, w))) => {
+                for (x, y) in a.iter_mut().zip(b) {
+                    if y.3 {
+                        *x = (x.0.lerp(y.0, w), x.1.slerp(y.1, w), x.2.lerp(y.2, w), true);
+                    }
+                }
+                Some(a)
+            }
+            (None, Some((b, _))) => Some(b),
+            (a, None) => a,
+        };
+        if let Some(trs) = trs {
             for (i, (t, r, s, changed)) in trs.into_iter().enumerate() {
                 if changed {
                     local[i] = Mat4::from_scale_rotation_translation(s, r, t);
                 }
             }
         }
-        fn walk(i: usize, parent: Mat4, nodes: &[Node], local: &[Mat4], world: &mut [Mat4]) {
-            world[i] = parent * local[i];
+        fn walk(i: usize, parent: Mat4, nodes: &[Node], local: &[Mat4], turns: &[(usize, Quat)], world: &mut [Mat4]) {
+            let mut l = local[i];
+            if let Some(&(_, turn)) = turns.iter().find(|(n, _)| *n == i) {
+                // Rotate the bone about its own pivot by a model-space turn.
+                let p = Quat::from_mat4(&parent).normalize();
+                let r = glam::Mat3::from_quat(p.inverse() * turn * p);
+                l = Mat4::from_cols((r * l.x_axis.truncate()).extend(0.0), (r * l.y_axis.truncate()).extend(0.0), (r * l.z_axis.truncate()).extend(0.0), l.w_axis);
+            }
+            world[i] = parent * l;
             for &c in &nodes[i].children {
-                walk(c, world[i], nodes, local, world);
+                walk(c, world[i], nodes, local, turns, world);
             }
         }
+        let turns: &[(usize, Quat)] = tweak.map_or(&[], |t| &t.turns);
         let mut world = vec![Mat4::IDENTITY; self.nodes.len()];
         let mut children = vec![false; self.nodes.len()];
         for n in &self.nodes {
@@ -745,11 +774,34 @@ impl ModelAsset {
         }
         for (i, child) in children.into_iter().enumerate() {
             if !child {
-                walk(i, Mat4::IDENTITY, &self.nodes, &local, &mut world);
+                walk(i, Mat4::IDENTITY, &self.nodes, &local, turns, &mut world);
             }
         }
         world
     }
+
+    /// Index of the node with this name.
+    pub fn node_index(&self, name: &str) -> Option<usize> {
+        self.document.nodes().position(|n| n.name() == Some(name))
+    }
+}
+
+/// Per-instance deviations from the plain clip pose.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PoseTweak {
+    /// Second clip mixed over the main one.
+    pub blend: Option<ClipBlend>,
+    /// Model-space rotations applied to bones after animation, as (node index, turn).
+    pub turns: Vec<(usize, Quat)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipBlend {
+    pub clip: usize,
+    /// Seconds, looped.
+    pub time: f32,
+    /// 0 = main clip only, 1 = this clip only.
+    pub weight: f32,
 }
 
 impl Track {
@@ -836,6 +888,8 @@ pub struct ModelInstance {
     pub shadow_only: bool,
     pub layer: ModelLayer,
     pub lod: crate::ModelLodPolicy,
+    /// Cross-fade and bone turns on top of the clip; `None` plays the clip as authored.
+    pub pose_tweak: Option<std::sync::Arc<PoseTweak>>,
 }
 
 #[cfg(test)]
@@ -860,18 +914,21 @@ mod tests {
     }
 
     #[test]
-    fn human_glb_is_a_skinned_textured_body_with_one_idle_loop() {
+    fn human_glb_is_a_skinned_textured_body_with_tool_and_movement_clips() {
         let asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/human.glb")).unwrap();
-        assert_eq!(asset.animations.len(), 1);
-        assert_eq!(asset.animations[0].name, "Idle_Pricol");
+        let names: Vec<_> = asset.animations.iter().map(|a| a.name.as_str()).collect();
+        for clip in ["Idle_Pricol", "Anim_Run_Full", "Anim_Lopata_Idle", "Anim_Lopata_Run", "Anim_Lopata_Kopka", "Anim_Drill_Work"] {
+            assert!(names.contains(&clip), "missing clip {clip} in {names:?}");
+        }
         assert_eq!(asset.skins.len(), 1);
         assert_eq!(asset.images.len(), 2);
         let (min, max) = asset.bounds().unwrap();
         // Feet on the origin, facing +Z, close to 1.85 m tall.
         assert!(min.y.abs() < 0.05 && (max.y - 1.85).abs() < 0.05, "bounds {min:?} .. {max:?}");
-        let pose = asset.pose(Some(0), 0.1, true);
-        let named = |name: &str| asset.document.nodes().find(|n| n.name() == Some(name)).unwrap().index();
-        assert!(pose[named("ball_l")].transform_point3(Vec3::ZERO).z > pose[named("foot_l")].transform_point3(Vec3::ZERO).z);
+        let idle = asset.animation_index("Idle_Pricol");
+        let pose = asset.pose(idle, 0.1, true);
+        let named = |name: &str| asset.node_index(name).unwrap();
+        assert!(pose[named("toes_01.l")].transform_point3(Vec3::ZERO).z > pose[named("foot.l")].transform_point3(Vec3::ZERO).z);
     }
 
     #[test]

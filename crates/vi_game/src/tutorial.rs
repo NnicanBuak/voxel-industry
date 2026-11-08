@@ -73,7 +73,7 @@ impl LandingCapsule {
             looping: false,
             shadow_only: false,
             layer: ModelLayer::World,
-            lod: ModelLodPolicy::MeshOnly,
+            lod: ModelLodPolicy::MeshOnly, pose_tweak: None,
         }
     }
 }
