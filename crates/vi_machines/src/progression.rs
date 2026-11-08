@@ -85,7 +85,7 @@ pub struct RewardParcel {
 impl RewardParcel {
     pub fn label(&self) -> String {
         let name = match self.reward {
-            Reward::Shovel => "Shovel", Reward::Hammer => "Hammer", Reward::Vacuum => "Vacuum",
+            Reward::Shovel => "Shovel", Reward::Pickaxe => "Pickaxe", Reward::Vacuum => "Vacuum",
             Reward::Drill => "Hand drill", Reward::Backpack => "Backpack", Reward::Dynamite => "Dynamite",
             Reward::Jetpack => "Jetpack", Reward::Building(kind) => kind.display_name(),
         };
@@ -113,7 +113,9 @@ pub struct CardInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Reward {
     Shovel,
-    Hammer,
+    /// Saved as `Hammer` before the pickaxe replaced the hammer.
+    #[serde(alias = "Hammer")]
+    Pickaxe,
     Vacuum,
     Drill,
     Backpack,
@@ -126,7 +128,7 @@ impl Reward {
     pub fn branch(self) -> u8 {
         match self {
             Reward::Shovel | Reward::Vacuum => 0,
-            Reward::Hammer | Reward::Drill => 1,
+            Reward::Pickaxe | Reward::Drill => 1,
             Reward::Backpack => 2,
             Reward::Dynamite => 3,
             Reward::Jetpack => 5,
@@ -138,7 +140,7 @@ impl Reward {
 #[derive(Clone, Debug)]
 pub struct CampaignProgress {
     pub shovel: u8,
-    pub hammer: u8,
+    pub pickaxe: u8,
     pub vacuum: u8,
     pub drill: u8,
     pub backpack: u8,
@@ -158,7 +160,7 @@ impl Default for CampaignProgress {
     fn default() -> Self {
         Self {
             parcels: Vec::new(),
-            shovel: 1, hammer: 1, vacuum: 0, drill: 0, backpack: 0, dynamite: 0, jetpack: 0,
+            shovel: 1, pickaxe: 1, vacuum: 0, drill: 0, backpack: 0, dynamite: 0, jetpack: 0,
             building_levels: Default::default(), buildings: HashSet::new(), offers: Vec::new(), selected_offers: Vec::new(), quota: 1,
         }
     }
@@ -168,7 +170,7 @@ impl CampaignProgress {
     /// Scenario and debug helper: max every equipment upgrade and unlock every building.
     pub fn grant_all_upgrades_and_buildings(&mut self) {
         self.shovel = 4;
-        self.hammer = 4;
+        self.pickaxe = 4;
         self.vacuum = 4;
         self.drill = 4;
         self.backpack = 4;
@@ -182,12 +184,12 @@ impl CampaignProgress {
     pub fn next_rewards(&self) -> Vec<Reward> {
         if !self.parcels.is_empty() { return self.projected().next_rewards(); }
         let mut rewards = Vec::new();
+        // Each hand tool is its own item: the vacuum and the drill are new tools that join the
+        // shovel and the pickaxe, not their next levels, so they never wait for those to max out.
         if self.shovel < 4 { rewards.push(Reward::Shovel); }
-        if self.shovel == 4 && self.vacuum == 0 { rewards.push(Reward::Vacuum); }
-        if (1..4).contains(&self.vacuum) { rewards.push(Reward::Vacuum); }
-        if self.hammer < 4 { rewards.push(Reward::Hammer); }
-        if self.hammer == 4 && self.drill == 0 { rewards.push(Reward::Drill); }
-        if (1..4).contains(&self.drill) { rewards.push(Reward::Drill); }
+        if self.vacuum < 4 { rewards.push(Reward::Vacuum); }
+        if self.pickaxe < 4 { rewards.push(Reward::Pickaxe); }
+        if self.drill < 4 { rewards.push(Reward::Drill); }
         if self.vacuum > 0 && self.backpack < 4 { rewards.push(Reward::Backpack); }
         if self.drill > 0 && self.dynamite == 0 { rewards.push(Reward::Dynamite); }
         if (1..4).contains(&self.dynamite) { rewards.push(Reward::Dynamite); }
@@ -246,7 +248,7 @@ impl CampaignProgress {
     fn apply_parcel(&mut self, parcel: &RewardParcel) {
         if let Some(level) = parcel.level {
             let current = match parcel.reward {
-                Reward::Shovel => &mut self.shovel, Reward::Hammer => &mut self.hammer,
+                Reward::Shovel => &mut self.shovel, Reward::Pickaxe => &mut self.pickaxe,
                 Reward::Vacuum => &mut self.vacuum, Reward::Drill => &mut self.drill,
                 Reward::Backpack => &mut self.backpack, Reward::Dynamite => &mut self.dynamite,
                 Reward::Jetpack => &mut self.jetpack, Reward::Building(kind) => {
@@ -296,7 +298,7 @@ impl CampaignProgress {
         }
         match reward {
             Reward::Shovel => format!("Shovel {}", roman((preview.shovel + 1).min(4))),
-            Reward::Hammer => format!("Hammer {}", roman((preview.hammer + 1).min(4))),
+            Reward::Pickaxe => format!("Pickaxe {}", roman((preview.pickaxe + 1).min(4))),
             Reward::Vacuum => format!("Vacuum {}", roman((preview.vacuum + 1).min(4))),
             Reward::Drill => format!("Hand drill {}", roman((preview.drill + 1).min(4))),
             Reward::Backpack => format!("Backpack {}", roman((preview.backpack + 1).min(4))),
@@ -314,7 +316,7 @@ impl CampaignProgress {
         }
         let level = match reward {
             Reward::Shovel => preview.shovel,
-            Reward::Hammer => preview.hammer,
+            Reward::Pickaxe => preview.pickaxe,
             Reward::Vacuum => preview.vacuum,
             Reward::Drill => preview.drill,
             Reward::Backpack => preview.backpack,
@@ -332,10 +334,10 @@ impl CampaignProgress {
         let first = level == Some(1);
         let description = match reward {
             Reward::Shovel => format!("Holds {} units; collects up to {} per swing, or {:.0} voxels per second without unloading.", cfg.shovel_capacity_voxels[tier], SHOVEL_PORTIONS[tier], SHOVEL_PORTIONS[tier] as f32 / 1.8),
-            Reward::Hammer => format!("A wider head and deeper strikes: up to {} voxels per blow, or {:.0} per second at hardness 1.", SHOVEL_PORTIONS[tier], SHOVEL_PORTIONS[tier] as f32 / 1.8),
+            Reward::Pickaxe => format!("A heavier head: each blow breaks up to {} voxels of hardness-1 rock, about half as chunks and half as sand.", SHOVEL_PORTIONS[tier]),
             Reward::Vacuum if first => format!("New tool. Collects up to {} voxels per second and holds {} units of one resource; a backpack enables mixed storage.", VACUUM_RATES[0], VACUUM_CAPACITIES[0]),
             Reward::Vacuum => format!("Collects up to {} voxels per second; holds {} units per resource before backpack upgrades.", VACUUM_RATES[tier], VACUUM_CAPACITIES[tier]),
-            Reward::Drill if first => format!("New tool. Grinds up to {} voxels per second at hardness 1.", VACUUM_RATES[tier]),
+            Reward::Drill if first => format!("New tool. Bores a wide spot of rock into sand, up to {} voxels per second at hardness 1; no chunks.", VACUUM_RATES[tier]),
             Reward::Drill => format!("Faster bit: grinds up to {} voxels per second at hardness 1.", VACUUM_RATES[tier]),
             Reward::Backpack => format!("Stores different resources; Alt + wheel selects which to pour. Capacity per resource: {:.2}x the vacuum capacity.", cfg.backpack_capacity_voxels[tier] as f32 / cfg.backpack_capacity_voxels[0].max(1) as f32),
             Reward::Dynamite if first => format!("New tool. Throw a charge that shatters rock after its fuse."),
@@ -350,7 +352,7 @@ impl CampaignProgress {
         };
         let name = match reward {
             Reward::Shovel => "Shovel",
-            Reward::Hammer => "Hammer",
+            Reward::Pickaxe => "Pickaxe",
             Reward::Vacuum => "Vacuum",
             Reward::Drill => "Hand drill",
             Reward::Backpack => "Backpack",
@@ -368,7 +370,7 @@ impl CampaignProgress {
     pub fn grant(&mut self, reward: Reward) {
         match reward {
             Reward::Shovel => self.shovel = (self.shovel + 1).min(4),
-            Reward::Hammer => self.hammer = (self.hammer + 1).min(4),
+            Reward::Pickaxe => self.pickaxe = (self.pickaxe + 1).min(4),
             Reward::Vacuum => self.vacuum = (self.vacuum + 1).min(4),
             Reward::Drill => self.drill = (self.drill + 1).min(4),
             Reward::Backpack => self.backpack = (self.backpack + 1).min(4),
@@ -387,16 +389,27 @@ mod tests {
     use super::*;
 
     fn max_levels(progress: &CampaignProgress) -> bool {
-        progress.shovel == 4 && progress.hammer == 4 && progress.vacuum == 4 && progress.drill == 4
+        progress.shovel == 4 && progress.pickaxe == 4 && progress.vacuum == 4 && progress.drill == 4
             && progress.backpack == 4 && progress.dynamite == 4 && progress.jetpack == 4
             && BUILDING_ORDER.iter().all(|kind| progress.buildings.contains(kind))
     }
 
     #[test]
-    fn the_start_has_shovel_hammer_and_a_block_only() {
+    fn the_start_has_shovel_pickaxe_and_a_block_only() {
         let start = CampaignProgress::default();
-        assert_eq!((start.shovel, start.hammer, start.vacuum, start.drill, start.backpack, start.dynamite, start.jetpack), (1, 1, 0, 0, 0, 0, 0));
+        assert_eq!((start.shovel, start.pickaxe, start.vacuum, start.drill, start.backpack, start.dynamite, start.jetpack), (1, 1, 0, 0, 0, 0, 0));
         assert!(start.buildings.is_empty());
+    }
+
+    #[test]
+    fn the_vacuum_and_the_drill_are_new_items_not_levels_of_other_tools() {
+        let start = CampaignProgress::default();
+        let rewards = start.next_rewards();
+        assert!(rewards.contains(&Reward::Vacuum) && rewards.contains(&Reward::Drill), "{rewards:?}");
+        let mut p = start.clone();
+        p.grant(Reward::Drill);
+        p.grant(Reward::Vacuum);
+        assert_eq!((p.shovel, p.pickaxe, p.drill, p.vacuum), (1, 1, 1, 1), "getting a tool keeps the others");
     }
 
     #[test]
@@ -415,7 +428,7 @@ for quota in 1..30 { p.refresh_offers(quota); let offers = p.offers.clone(); p.r
 
     #[test]
     fn offers_never_open_a_branch_another_card_unlocks_and_lead_with_tools() {
-        let mut p = CampaignProgress::default(); p.shovel = 4; p.hammer = 4;
+        let mut p = CampaignProgress::default(); p.shovel = 4; p.pickaxe = 4;
 p.refresh_offers(1); assert!(!p.offers.contains(&Reward::Backpack)); assert!(!p.offers.contains(&Reward::Dynamite));
     }
 

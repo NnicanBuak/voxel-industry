@@ -757,8 +757,8 @@ fn several_trips_pay_and_grant_once_and_cards_stay_fixed_within_a_quota() {
         }
         let now = machines.campaign();
         assert_eq!(
-            (now.shovel, now.hammer, now.vacuum, now.drill, now.backpack, now.dynamite, now.jetpack),
-            (expected.shovel, expected.hammer, expected.vacuum, expected.drill, expected.backpack, expected.dynamite, expected.jetpack)
+            (now.shovel, now.pickaxe, now.vacuum, now.drill, now.backpack, now.dynamite, now.jetpack),
+            (expected.shovel, expected.pickaxe, expected.vacuum, expected.drill, expected.backpack, expected.dynamite, expected.jetpack)
         );
         assert_eq!(now.buildings, expected.buildings);
         tick_until(&mut machines, &mut world, RocketPhase::Loading, 120);

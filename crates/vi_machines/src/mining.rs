@@ -4,6 +4,7 @@ use glam::{IVec3, Vec3};
 use rayon::prelude::*;
 use vi_core::noise::rand3;
 use vi_core::{MaterialId, MaterialState, AIR};
+use vi_physics::fracture::{strike, ImpactEvent, StrikeBudget, StrikeOutcome};
 use vi_world::World;
 
 /// Most debris grains one blast throws; the rest of the thrown rock is cracked into rubble in
@@ -154,6 +155,92 @@ impl Miner {
             }
         }
         // Don't bank more than one second of work while waiting on a hard voxel.
+        self.work = self.work.min(self.power.max(self.max_hardness));
+        outcome
+    }
+}
+
+/// Working volume of a boring tool: a short cylinder from the contact point along the bore
+/// axis. Width and removal rate are independent: a wider bit spreads the same work over more
+/// rock instead of multiplying it.
+#[derive(Clone, Copy, Debug)]
+pub struct BoreSpec {
+    /// Radius of the cylinder, voxels.
+    pub radius: f32,
+    /// How far past the contact point the cylinder reaches, voxels.
+    pub depth: f32,
+    /// Most voxels removed in one call; bounds the tick cost at any power.
+    pub max_voxels: usize,
+    /// Individual grains per call; the rest leave as sand balls.
+    pub max_grains: usize,
+    /// Launch speed of the cuttings, m/s.
+    pub chip_speed_m_s: f32,
+}
+
+/// Whether the segment from `eye` to the centre of `cell` crosses no solid cell but `cell`.
+fn in_sight(world: &World, eye: Vec3, cell: IVec3) -> bool {
+    let target = cell.as_vec3() + Vec3::splat(0.5);
+    let length = (target - eye).length();
+    let steps = (length * 2.0).ceil().max(1.0) as i32;
+    (0..steps).all(|i| {
+        let c = eye.lerp(target, i as f32 / steps as f32).floor().as_ivec3();
+        c == cell || world.materials().get(world.get(c)).state != MaterialState::Solid
+    })
+}
+
+/// Pickaxe blow: cracks, chunks and sand, see [`vi_physics::fracture`].
+pub fn pick(world: &mut World, event: &ImpactEvent) -> StrikeOutcome {
+    strike(world, event, StrikeBudget::default())
+}
+
+impl Miner {
+    /// Bores `dt` seconds of work into the rock in front of `contact` along `axis` (into the
+    /// rock). Only exposed rock in sight of `eye` is taken, front and centre first, and all of
+    /// it becomes loose cuttings thrown back out of the hole; no solid pieces are made.
+    pub fn bore(&mut self, world: &mut World, eye: Vec3, contact: Vec3, axis: Vec3, spec: &BoreSpec, dt: f32) -> MineOutcome {
+        let mut outcome = MineOutcome::default();
+        let axis = axis.normalize_or(Vec3::NEG_Y);
+        let start = contact - axis * 0.5;
+        let reach = (spec.radius.max(spec.depth) + 1.5).ceil() as i32;
+        let base = (contact + axis * spec.depth * 0.5).floor().as_ivec3();
+        let mut candidates: Vec<(i32, i32, IVec3, f32)> = Vec::new();
+        for z in -reach..=reach { for y in -reach..=reach { for x in -reach..=reach {
+            let cell = base + IVec3::new(x, y, z);
+            let o = cell.as_vec3() + Vec3::splat(0.5) - start;
+            let along = o.dot(axis);
+            if along < 0.0 || along > spec.depth + 0.5 { continue; }
+            let radial = (o - axis * along).length();
+            if radial > spec.radius { continue; }
+            let material = world.materials().get(world.get(cell));
+            if material.state != MaterialState::Solid { continue; }
+            if material.hardness > self.max_hardness { outcome.too_hard = true; continue; }
+            // Exposed: a face neighbour is open (air or loose cuttings).
+            let exposed = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z]
+                .iter().any(|&d| world.materials().get(world.get(cell + d)).state != MaterialState::Solid);
+            if !exposed { continue; }
+            // Quantised keys keep the order stable: nearest layer first, centre before rim.
+            candidates.push(((along * 4.0) as i32, (radial * 4.0) as i32, cell, material.hardness.max(0.05)));
+        } } }
+        if candidates.is_empty() {
+            self.work = 0.0;
+            return outcome;
+        }
+        candidates.sort_by_key(|c| (c.0, c.1, c.2.z, c.2.y, c.2.x));
+        self.work += self.power * dt;
+        let up = world.up_at(contact);
+        let mut taken = Vec::new();
+        for (_, _, cell, hardness) in candidates {
+            if taken.len() == spec.max_voxels || self.work < hardness { break; }
+            if !in_sight(world, eye, cell) { continue; }
+            self.work -= hardness;
+            let p = cell.as_vec3() + Vec3::splat(0.5);
+            let o = p - start;
+            let radial = (o - axis * o.dot(axis)).normalize_or_zero();
+            let velocity = (-axis * 0.75 + radial * 0.45 + up * 0.3).normalize_or(-axis) * spec.chip_speed_m_s;
+            taken.push((cell, velocity));
+        }
+        let release = world.spawn_granular_from_voxels(&taken, spec.max_grains);
+        outcome.broken = release.voxels();
         self.work = self.work.min(self.power.max(self.max_hardness));
         outcome
     }
@@ -335,6 +422,68 @@ mod tests {
         assert_eq!(caught[0].1, rubble);
         assert!(caught[0].0.x > target.x as f32 + 1.5, "the real chip must move away from the impact");
         assert_eq!(world.debris_stats().lost, 0);
+    }
+
+    fn bore_spec(radius: f32) -> BoreSpec {
+        BoreSpec { radius, depth: 2.0, max_voxels: 10_000, max_grains: 64, chip_speed_m_s: 2.0 }
+    }
+
+    fn slab(world: &mut World, half: i32, depth: i32) -> (IVec3, MaterialId) {
+        let rock = world.materials().require("anorthosite").unwrap();
+        let top = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
+        for x in -half..=half { for y in -depth..=0 { for z in -half..=half { world.set(top + IVec3::new(x, y, z), rock); } } }
+        (top, rock)
+    }
+
+    #[test]
+    fn the_drill_bores_a_wide_spot_into_sand_only() {
+        let mut world = small_world(160);
+        let (top, rock) = slab(&mut world, 10, 6);
+        let product = world.materials().get(rock).fracture_product;
+        let contact = top.as_vec3() + Vec3::new(0.5, 1.0, 0.5);
+        let eye = contact + Vec3::Y * 15.0;
+        let count = |world: &World, m: MaterialId| {
+            let mut n = 0;
+            for x in -12..=12 { for y in -8..=2 { for z in -12..=12 { n += (world.get(top + IVec3::new(x, y, z)) == m) as u32; } } }
+            n
+        };
+        let before = count(&world, rock);
+        let mut miner = Miner::new(400.0, 7.0);
+        let out = miner.bore(&mut world, eye, contact, Vec3::NEG_Y, &bore_spec(4.0), 1.0);
+        assert!(out.broken > 30, "a wide bit takes a wide spot: {}", out.broken);
+        assert_eq!(world.fragment_count(), 0, "drilling makes no chunks");
+        let in_place = count(&world, product);
+        assert_eq!(before - count(&world, rock), world.grain_count() as u32 + in_place, "every bored voxel is sand");
+        assert_eq!(world.get(top + IVec3::new(3, 0, 0)), AIR, "the rim of the disc is bored too");
+        assert_eq!(world.get(top + IVec3::new(6, 0, 0)), rock, "rock outside the cylinder stays");
+    }
+
+    #[test]
+    fn the_drill_rate_does_not_grow_with_its_width() {
+        let rate = |radius: f32| {
+            let mut world = small_world(160);
+            let (top, _) = slab(&mut world, 12, 8);
+            let contact = top.as_vec3() + Vec3::new(0.5, 1.0, 0.5);
+            let mut miner = Miner::new(60.0, 7.0);
+            let mut broken = 0;
+            for _ in 0..30 { broken += miner.bore(&mut world, contact + Vec3::Y * 15.0, contact, Vec3::NEG_Y, &BoreSpec { depth: 8.0, ..bore_spec(radius) }, 1.0 / 30.0).broken; }
+            broken
+        };
+        let (narrow, wide) = (rate(1.5), rate(5.0));
+        assert!(narrow > 20 && wide <= narrow + narrow / 10 + 2, "narrow {narrow}, wide {wide}");
+    }
+
+    #[test]
+    fn the_drill_does_not_reach_rock_hidden_behind_a_wall() {
+        let mut world = small_world(160);
+        let (top, rock) = slab(&mut world, 6, 4);
+        // A wall between the eye and part of the spot.
+        for y in 1..=6 { for z in -4..=4 { world.set(top + IVec3::new(2, y, z), rock); } }
+        let contact = top.as_vec3() + Vec3::new(0.5, 1.0, 0.5);
+        let eye = top.as_vec3() + Vec3::new(8.5, 4.0, 0.5);
+        let mut miner = Miner::new(1000.0, 7.0);
+        miner.bore(&mut world, eye, contact, Vec3::NEG_Y, &bore_spec(3.0), 1.0);
+        assert_eq!(world.get(top + IVec3::new(1, 0, 0)), rock, "rock in the wall's shadow stays");
     }
 
     fn solid_count(world: &World, center: IVec3, extent: i32) -> u32 {
