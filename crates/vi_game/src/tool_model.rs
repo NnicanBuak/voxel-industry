@@ -225,8 +225,24 @@ fn dynamite_parts(level: u8) -> Vec<Part> {
     parts
 }
 
-/// Thrown bundle, centred on its position.
+/// Size of a dynamite bundle lying or flying in the world relative to the authored model; the
+/// bundle in the hand keeps the authored size.
+const WORLD_DYNAMITE_SCALE: f32 = 0.5;
+
+/// Thrown bundle, centred on its position, at world size.
 fn thrown_parts(level: u8) -> Vec<Part> {
+    let mut parts = thrown_parts_authored(level);
+    for part in &mut parts {
+        for axis in 0..3 {
+            part.min[axis] *= WORLD_DYNAMITE_SCALE;
+            part.max[axis] *= WORLD_DYNAMITE_SCALE;
+        }
+    }
+    parts
+}
+
+/// Thrown bundle at the authored size.
+fn thrown_parts_authored(level: u8) -> Vec<Part> {
     let mut parts = Vec::new();
     for (x, z) in bundle(level) {
         let o = |a: [f32; 3], b: [f32; 3], paint| part([a[0] + x, a[1], a[2] + z], [b[0] + x, b[1], b[2] + z], paint);
@@ -543,7 +559,8 @@ impl ToolPalette {
             }
             let blink = if d.fuse < 30 { 2 } else { 6 };
             if (d.fuse / blink) % 2 == 0 {
-                self.push(out, &basis, &part([-0.6, 6.0, -0.6], [0.6, 7.2, 0.6], Paint::Spark), 0.0, self.dark);
+                let s = WORLD_DYNAMITE_SCALE;
+                self.push(out, &basis, &part([-0.6 * s, 6.0 * s, -0.6 * s], [0.6 * s, 7.2 * s, 0.6 * s], Paint::Spark), 0.0, self.dark);
             }
         }
     }
@@ -763,6 +780,25 @@ mod tests {
                     assert!(Vec3::from_array(o.center).length() < 24.0, "{tool:?} {level} part at {:?}", o.center);
                 }
             }
+        }
+    }
+
+    fn extent(parts: &[Part]) -> Vec3 {
+        let min = parts.iter().fold(Vec3::splat(f32::INFINITY), |a, p| a.min(Vec3::from_array(p.min)));
+        let max = parts.iter().fold(Vec3::splat(f32::NEG_INFINITY), |a, p| a.max(Vec3::from_array(p.max)));
+        max - min
+    }
+
+    #[test]
+    fn dynamite_is_half_size_in_the_world_and_full_size_in_the_hand() {
+        for level in 1..=4u8 {
+            let world = extent(&thrown_parts(level));
+            let authored = extent(&thrown_parts_authored(level));
+            assert!((world - authored * 0.5).abs().max_element() < 1e-4, "level {level}: world {world:?} vs authored {authored:?}");
+            // At time 0.4 the fuse spark is off, so only the bundle itself is measured.
+            let held = held_parts(HeldTool { tool: Tool::Dynamite, fill: 0.0, working: false, time: 0.4, swing: None, visual_swing: None, level, payload: None });
+            let expected = extent(&dynamite_parts(level)) * COMPACT_TOOL_SCALE;
+            assert!((extent(&held) - expected).abs().max_element() < 1e-4, "level {level}: hand {:?} vs {expected:?}", extent(&held));
         }
     }
 
