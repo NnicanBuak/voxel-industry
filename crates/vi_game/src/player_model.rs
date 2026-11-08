@@ -16,6 +16,9 @@ use crate::tool_model::{swing_pose, Basis, HeldTool};
 use crate::tools::Tool;
 
 const BODY_GLB: &[u8] = include_bytes!("../../../assets/models/human.glb");
+const SHOVEL_GLB: &[u8] = include_bytes!("../../../assets/models/shovel.glb");
+const DRILL_GLB: &[u8] = include_bytes!("../../../assets/models/hand_drill.glb");
+const VACUUM_GLB: &[u8] = include_bytes!("../../../assets/models/vacuum.glb");
 /// Standing height of the source model, metres. Scaled to the player's collision height.
 const BODY_HEIGHT_M: f32 = 1.85;
 
@@ -29,6 +32,38 @@ pub struct PlayerModel {
     clips: [usize; Clip::ALL.len()],
     head: usize,
     neck: usize,
+    hand_r: usize,
+    hand_l: usize,
+    tools: Arc<HandTools>,
+}
+
+/// Glossy models of the tools drawn in the hand of the third-person body.
+struct HandTools {
+    shovel: Arc<ModelAsset>,
+    drill: Arc<ModelAsset>,
+    /// The drill file also carries a stray shovel; its root is collapsed.
+    drill_stray: Vec<usize>,
+    vacuum: Arc<ModelAsset>,
+}
+
+/// How a tool sits in the hands, in tool space. The tool's `axis` is turned onto a direction
+/// taken from the animated hands and its `side` onto the horizontal or vertical; `grip` is the
+/// tool point that lies in the right palm.
+struct Grip {
+    axis: Vec3,
+    side: Vec3,
+    grip: Vec3,
+}
+
+const SHOVEL_GRIP: Grip = Grip { axis: Vec3::Y, side: Vec3::Z, grip: Vec3::new(0.0, 0.60, 0.0) };
+const DRILL_GRIP: Grip = Grip { axis: Vec3::Y, side: Vec3::X, grip: Vec3::new(0.0, 0.10, 0.0) };
+const VACUUM_GRIP: Grip = Grip { axis: Vec3::Z, side: Vec3::Y, grip: Vec3::new(0.0, 0.10, 0.0) };
+
+/// Frame whose first axis is `axis` and whose second is `side` made perpendicular to it.
+fn frame(axis: Vec3, side: Vec3) -> glam::Mat3 {
+    let x = axis.normalize();
+    let y = (side - x * side.dot(x)).normalize_or(x.any_orthonormal_vector());
+    glam::Mat3::from_cols(x, y, x.cross(y))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -62,7 +97,17 @@ impl PlayerModel {
         }
         let head = body.node_index("head.x").ok_or_else(|| anyhow::anyhow!("player body model has no head bone"))?;
         let neck = body.node_index("neck.x").ok_or_else(|| anyhow::anyhow!("player body model has no neck bone"))?;
-        Ok(Self { body: Arc::new(body), clips, head, neck })
+        let hand_r = body.node_index("hand.r").ok_or_else(|| anyhow::anyhow!("player body model has no right hand bone"))?;
+        let hand_l = body.node_index("hand.l").ok_or_else(|| anyhow::anyhow!("player body model has no left hand bone"))?;
+        let load = |bytes: &[u8], name: &str| -> Result<ModelAsset> {
+            let mut asset = ModelAsset::from_slice(bytes)?;
+            crate::svt::attach(&mut asset, name);
+            Ok(asset)
+        };
+        let drill = load(DRILL_GLB, "hand_drill")?;
+        let drill_stray = drill.node_index("Лопата.002").into_iter().collect();
+        let tools = HandTools { shovel: Arc::new(load(SHOVEL_GLB, "shovel")?), drill: Arc::new(drill), drill_stray, vacuum: Arc::new(load(VACUUM_GLB, "vacuum")?) };
+        Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, tools: Arc::new(tools) })
     }
 
     fn clip_index(&self, clip: Clip) -> usize {
@@ -89,12 +134,67 @@ impl PlayerModel {
         let tweak = vi_render::PoseTweak {
             blend: pose.fade.map(|(clip, time, weight)| vi_render::ClipBlend { clip: self.clip_index(clip), time, weight }),
             turns: vec![(self.neck, turn(NECK_SHARE)), (self.head, turn(1.0 - NECK_SHARE))],
+            hidden: vec![],
         };
         ModelInstance {
             asset: self.body.clone(), transform, animation: Some(self.clip_index(pose.clip)), time: pose.time,
             looping: pose.clip != Clip::ShovelDig, shadow_only, layer: vi_render::ModelLayer::Player,
             lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: Some(Arc::new(tweak)),
         }
+    }
+
+    /// Model-space positions of the right and left palms in the body's current pose, and the
+    /// body instance they belong to.
+    fn hands(&self, body: &ModelInstance) -> (Mat4, Vec3, Vec3, Vec3) {
+        let pose = body.asset.pose_with(body.animation, body.time, body.looping, body.pose_tweak.as_deref());
+        let right = pose[self.hand_r];
+        // The bone's Y axis runs along the hand towards the fingers.
+        (body.transform, right.w_axis.truncate(), pose[self.hand_l].w_axis.truncate(), right.y_axis.truncate().normalize())
+    }
+
+    /// Whether the tool is drawn as its own model in the third-person hand.
+    pub fn has_hand_model(tool: Tool) -> bool {
+        matches!(tool, Tool::Shovel | Tool::HandDrill | Tool::Vacuum)
+    }
+
+    /// Tool model held in the hands of `body`, following the body's clip. `None` for tools drawn as boxes.
+    pub fn tool_instance(&self, body: &ModelInstance, pose: &BodyPose, tool: Tool, shadow_only: bool) -> Option<ModelInstance> {
+        let (to_world, right, left, finger) = self.hands(body);
+        let (asset, grip, clip, hidden, axis_dir, side_dir) = match tool {
+            // Blade-to-top runs from the left hand to the right; the blade lies flat.
+            Tool::Shovel => (&self.tools.shovel, &SHOVEL_GRIP, match pose.clip {
+                Clip::ShovelIdle => Some("Anim_Lopata_Idle"),
+                Clip::ShovelRun => Some("Anim_Lopata_Run"),
+                Clip::ShovelDig => Some("Anim_Lopata_Kopka"),
+                _ => None,
+            }, vec![], right - left, Vec3::Y),
+            // The bit points where the fingers point; the crossbar stays horizontal.
+            Tool::HandDrill => (&self.tools.drill, &DRILL_GRIP, (pose.clip == Clip::DrillWork).then_some("Anim_Drill_Work"), self.tools.drill_stray.clone(), finger, Vec3::X),
+            Tool::Vacuum => (&self.tools.vacuum, &VACUUM_GRIP, None, vec![], finger, Vec3::Y),
+            _ => return None,
+        };
+        let world = frame(axis_dir, side_dir);
+        let local = frame(grip.axis, grip.side);
+        let rotation = world * local.transpose();
+        let matrix = Mat4::from_cols(
+            rotation.x_axis.extend(0.0), rotation.y_axis.extend(0.0), rotation.z_axis.extend(0.0),
+            (right - rotation * grip.grip).extend(1.0),
+        );
+        let animation = clip.and_then(|name| asset.animation_index(name));
+        Some(ModelInstance {
+            asset: asset.clone(), transform: to_world * matrix, animation, time: pose.time, looping: pose.clip != Clip::ShovelDig,
+            shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
+            pose_tweak: (!hidden.is_empty()).then(|| Arc::new(vi_render::PoseTweak { hidden, ..Default::default() })),
+        })
+    }
+
+    /// Frame of the right palm for tools drawn as boxes, taken from the animated body.
+    pub fn body_hand_basis(&self, body: &ModelInstance) -> Basis {
+        let (to_world, right, _, finger) = self.hands(body);
+        let f = frame(finger, Vec3::Y);
+        // Box models: z along the tool, y up, x right.
+        let (forward, up, side) = (to_world.transform_vector3(f.x_axis), to_world.transform_vector3(f.y_axis), to_world.transform_vector3(f.z_axis));
+        Basis { origin: to_world.transform_point3(right), right: side.normalize(), up: up.normalize(), forward: forward.normalize() }
     }
 
     fn arm_geometry(f: &Frame, player: &Player, pose: ModelPose, side: f32) -> (Frame, Vec3, Vec3, Vec3, Vec3) {
@@ -179,7 +279,7 @@ mod tests {
         let idle = asset.animation_index(Clip::Idle.name());
         let head = asset.node_index("head.x").unwrap();
         let plain = asset.pose_with(idle, 0.1, true, None)[head];
-        let tweak = PoseTweak { blend: None, turns: vec![(head, Quat::from_rotation_y(70f32.to_radians()))] };
+        let tweak = PoseTweak { blend: None, turns: vec![(head, Quat::from_rotation_y(70f32.to_radians()))], hidden: vec![] };
         let turned = asset.pose_with(idle, 0.1, true, Some(&tweak))[head];
         let (a, b) = (plain.transform_vector3(Vec3::Z), turned.transform_vector3(Vec3::Z));
         let angle = a.dot(b).clamp(-1.0, 1.0).acos().to_degrees();
@@ -194,9 +294,10 @@ mod tests {
         let idle = asset.animation_index(Clip::Idle.name());
         let run = asset.animation_index(Clip::Run.name()).unwrap();
         let foot = asset.node_index("foot.l").unwrap();
-        let at = |w: f32| asset.pose_with(idle, 0.0, true, Some(&PoseTweak { blend: Some(ClipBlend { clip: run, time: 0.3, weight: w }), turns: vec![] }))[foot].w_axis.truncate();
+        let at = |w: f32| asset.pose_with(idle, 0.0, true, Some(&PoseTweak { blend: Some(ClipBlend { clip: run, time: 0.3, weight: w }), turns: vec![], hidden: vec![] }))[foot].w_axis.truncate();
         assert!(at(0.0).distance(asset.pose(idle, 0.0, true)[foot].w_axis.truncate()) < 1e-5);
         assert!(at(1.0).distance(asset.pose(Some(run), 0.3, true)[foot].w_axis.truncate()) < 1e-4);
         assert!(at(0.0).distance(at(1.0)) > 1e-3, "clips should differ at the foot");
     }
 }
+
