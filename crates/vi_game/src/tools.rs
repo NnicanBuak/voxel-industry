@@ -386,33 +386,102 @@ struct Pending {
     to_shovel: bool,
 }
 
+/// Where the player carries material that a building panel moves in or out. The vacuum has no
+/// store of its own: whatever it sucks up lands in the backpack, so both share one slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CarrySlot {
+    #[default]
+    Backpack,
+    Shovel,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum InventoryAction {
-    Machine { id: u32, material: MaterialId, count: u32, to_machine: bool },
-    Rocket { cell: IVec3, material: MaterialId, count: u32 },
+    Machine { id: u32, material: MaterialId, count: u32, to_machine: bool, slot: CarrySlot },
+    Rocket { cell: IVec3, material: MaterialId, count: u32, slot: CarrySlot },
 }
 
 impl Toolbelt {
     pub(crate) fn transfer_inventory(&mut self, action: InventoryAction, machines: &mut MachineSystem, materials: &MaterialRegistry) {
         match action {
-            InventoryAction::Machine { id, material, count, to_machine } if to_machine => {
-                let available = self.backpack.get(&material).copied().unwrap_or(0).min(count);
+            InventoryAction::Machine { id, material, count, to_machine, slot } if to_machine => {
+                let available = self.carried(slot, material).min(count);
                 let moved = machines.inventory_add(id, material, available, materials);
-                if let Some(n) = self.backpack.get_mut(&material) { *n -= moved; if *n == 0 { self.backpack.remove(&material); } }
+                self.remove_carried(slot, material, moved);
             }
-            InventoryAction::Machine { id, material, count, .. } => {
-                let locked = self.backpack.keys().next().copied().or_else(|| self.reserved.keys().next().copied());
-                if self.campaign.backpack == 0 && locked.is_some_and(|m| m != material) { return; }
-                let used = self.backpack.get(&material).copied().unwrap_or(0).saturating_add(self.reserved.get(&material).copied().unwrap_or(0));
-                let room = self.sizes.backpack.saturating_sub(used);
+            InventoryAction::Machine { id, material, count, slot, .. } => {
+                let room = self.carry_room(slot, material);
                 let moved = machines.inventory_take(id, material, count.min(room));
-                if moved > 0 { *self.backpack.entry(material).or_default() += moved; }
+                self.add_carried(slot, material, moved);
             }
-            InventoryAction::Rocket { cell, material, count } => {
+            InventoryAction::Rocket { cell, material, count, slot } => {
                 if material == AIR || materials.is_machine(material) { return; }
-                let available = self.backpack.get(&material).copied().unwrap_or(0).min(count);
+                let available = self.carried(slot, material).min(count);
                 let moved = machines.load_rocket_at(materials, cell, material, available);
-                if let Some(n) = self.backpack.get_mut(&material) { *n -= moved; if *n == 0 { self.backpack.remove(&material); } }
+                self.remove_carried(slot, material, moved);
+            }
+        }
+    }
+
+    /// Whether a panel may offer `slot`. The backpack is always there; the shovel once handed
+    /// out, and only while it is a hand tool or still holds something to take back.
+    pub fn carry_slot_available(&self, slot: CarrySlot) -> bool {
+        match slot {
+            CarrySlot::Backpack => true,
+            CarrySlot::Shovel => self.campaign.shovel > 0 && (self.campaign.vacuum == 0 || self.shovel_total() > 0),
+        }
+    }
+
+    /// Contents of `slot`, voxels per material (compressed units count as one each).
+    pub fn carry_contents(&self, slot: CarrySlot) -> &BTreeMap<MaterialId, u32> {
+        match slot {
+            CarrySlot::Backpack => &self.backpack,
+            CarrySlot::Shovel => &self.shovel_load,
+        }
+    }
+
+    /// Fill scale of a bar in `slot`: per material for the backpack, whole blade for the shovel.
+    pub fn carry_capacity(&self, slot: CarrySlot) -> u32 {
+        match slot {
+            CarrySlot::Backpack => self.sizes.backpack,
+            CarrySlot::Shovel => self.shovel_capacity,
+        }
+    }
+
+    fn carried(&self, slot: CarrySlot, material: MaterialId) -> u32 {
+        self.carry_contents(slot).get(&material).copied().unwrap_or(0)
+    }
+
+    fn remove_carried(&mut self, slot: CarrySlot, material: MaterialId, count: u32) {
+        let store = match slot { CarrySlot::Backpack => &mut self.backpack, CarrySlot::Shovel => &mut self.shovel_load };
+        if let Some(n) = store.get_mut(&material) {
+            *n -= count.min(*n);
+            if *n == 0 { store.remove(&material); }
+        }
+    }
+
+    fn add_carried(&mut self, slot: CarrySlot, material: MaterialId, count: u32) {
+        if count == 0 { return; }
+        let store = match slot { CarrySlot::Backpack => &mut self.backpack, CarrySlot::Shovel => &mut self.shovel_load };
+        *store.entry(material).or_default() += count;
+    }
+
+    /// How many voxels of `material` `slot` can still take: tool capacity minus what it holds and
+    /// what is promised to voxels in flight, and the single-resource rule of the early tools.
+    fn carry_room(&self, slot: CarrySlot, material: MaterialId) -> u32 {
+        match slot {
+            CarrySlot::Backpack => {
+                let locked = self.backpack.keys().next().copied().or_else(|| self.reserved.keys().next().copied());
+                if self.campaign.backpack == 0 && locked.is_some_and(|m| m != material) { return 0; }
+                let used = self.carried(slot, material).saturating_add(self.reserved.get(&material).copied().unwrap_or(0));
+                self.sizes.backpack.saturating_sub(used)
+            }
+            CarrySlot::Shovel => {
+                // A shovel that stopped being a hand tool only hands its load back.
+                if self.campaign.shovel == 0 || self.campaign.vacuum > 0 { return 0; }
+                let locked = self.shovel_load.keys().next().copied().or_else(|| self.pending.iter().find(|p| p.to_shovel).map(|p| p.material));
+                if locked.is_some_and(|m| m != material) { return 0; }
+                self.shovel_capacity.saturating_sub(self.shovel_total().saturating_add(self.shovel_reserved))
             }
         }
     }
@@ -1168,6 +1237,11 @@ impl Toolbelt {
         self.campaign.backpack
     }
 
+    /// Whether the vacuum has been handed out; its intake lands in the backpack.
+    pub fn vacuum_unlocked(&self) -> bool {
+        self.campaign.vacuum > 0
+    }
+
     /// Voxels on the shovel blade.
     pub fn shovel_total(&self) -> u32 {
         self.shovel_load.values().sum()
@@ -1630,11 +1704,11 @@ mod tests {
         tools.sizes.backpack = 5;
         tools.backpack.insert(loose, 2);
         tools.reserved.insert(loose, 2);
-        tools.transfer_inventory(InventoryAction::Machine { id, material: loose, count: 100, to_machine: false }, &mut machines, &materials);
+        tools.transfer_inventory(InventoryAction::Machine { id, material: loose, count: 100, to_machine: false, slot: CarrySlot::Backpack }, &mut machines, &materials);
         assert_eq!(tools.backpack[&loose], 3);
         let cell = (origin + Vec3::Y * 10.0).floor().as_ivec3();
         assert_eq!(machines.inventory_at(cell).unwrap().input[&loose], 7);
-        tools.transfer_inventory(InventoryAction::Machine { id, material: loose, count: 2, to_machine: true }, &mut machines, &materials);
+        tools.transfer_inventory(InventoryAction::Machine { id, material: loose, count: 2, to_machine: true, slot: CarrySlot::Backpack }, &mut machines, &materials);
         assert_eq!(tools.backpack[&loose], 1);
         assert_eq!(machines.inventory_at(cell).unwrap().input[&loose], 9);
     }
@@ -1807,15 +1881,160 @@ mod tests {
         let mut tools = full_kit();
         tools.backpack.insert(dense, 10);
         tools.backpack.insert(loose, 4);
-        tools.transfer_inventory(InventoryAction::Rocket { cell, material: loose, count: 4 }, &mut machines, world.materials());
+        tools.transfer_inventory(InventoryAction::Rocket { cell, material: loose, count: 4, slot: CarrySlot::Backpack }, &mut machines, world.materials());
         assert_eq!(machines.rocket_contents().get(&loose), Some(&4), "loose sand counts toward the quota");
-        let action = InventoryAction::Rocket { cell, material: dense, count: 100 };
+        let action = InventoryAction::Rocket { cell, material: dense, count: 100, slot: CarrySlot::Backpack };
         tools.transfer_inventory(action, &mut machines, world.materials());
         assert_eq!(machines.rocket_contents().get(&dense), Some(&1), "4 loose + 3 per compressed fills 5");
         assert_eq!(tools.backpack.get(&dense), Some(&9));
         tools.transfer_inventory(action, &mut machines, world.materials());
         assert_eq!(tools.backpack.get(&dense), Some(&9), "a full quota must not consume inventory");
         assert_eq!(tools.backpack.get(&loose), None);
+    }
+
+    /// Places a container on small ground; returns its id and a cell inside it.
+    fn place_container(world: &mut World, machines: &mut MachineSystem) -> (u32, IVec3) {
+        let origin = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 10.0);
+        let id = machines.place(world, vi_machines::Placement::new(MachineKind::Container, origin, Quat::IDENTITY)).unwrap();
+        (id, (origin + Vec3::Y * 10.0).floor().as_ivec3())
+    }
+
+    fn stored(machines: &MachineSystem, cell: IVec3, material: MaterialId) -> u32 {
+        machines.inventory_at(cell).unwrap().input.get(&material).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn shovel_moves_material_both_ways_within_its_capacity_without_losing_any() {
+        let mut world = vi_world::test_util::small_world(128);
+        let materials = world.materials().clone();
+        let regolith = materials.require("regolith").unwrap();
+        let mut machines = MachineSystem::new(&materials).unwrap();
+        let (id, cell) = place_container(&mut world, &mut machines);
+        let mut tools = full_kit();
+        tools.campaign.vacuum = 0;
+        tools.shovel_capacity = 50;
+        tools.shovel_load.insert(regolith, 40);
+        let put = |count| InventoryAction::Machine { id, material: regolith, count, to_machine: true, slot: CarrySlot::Shovel };
+        let take = |count| InventoryAction::Machine { id, material: regolith, count, to_machine: false, slot: CarrySlot::Shovel };
+
+        tools.transfer_inventory(put(30), &mut machines, &materials);
+        assert_eq!((tools.shovel_total(), stored(&machines, cell, regolith)), (10, 30));
+        // Voxels already promised to the blade count against its capacity.
+        tools.shovel_reserved = 25;
+        tools.transfer_inventory(take(u32::MAX), &mut machines, &materials);
+        assert_eq!((tools.shovel_total(), stored(&machines, cell, regolith)), (25, 15), "only the free 15 fit");
+        assert_eq!(tools.backpack_total(), 0, "the backpack is untouched");
+        tools.shovel_reserved = 0;
+        tools.transfer_inventory(put(u32::MAX), &mut machines, &materials);
+        assert!(tools.shovel_load.is_empty());
+        assert_eq!(stored(&machines, cell, regolith), 40);
+        tools.transfer_inventory(put(5), &mut machines, &materials);
+        assert_eq!(stored(&machines, cell, regolith), 40, "an empty shovel gives nothing");
+        // Take everything back: nothing may be dropped or invented.
+        tools.transfer_inventory(take(100), &mut machines, &materials);
+        assert_eq!((tools.shovel_total(), stored(&machines, cell, regolith)), (40, 0));
+        tools.shovel_load.clear();
+        tools.shovel_load.insert(regolith, 50);
+        machines.inventory_add(id, regolith, 7, &materials);
+        tools.transfer_inventory(take(7), &mut machines, &materials);
+        assert_eq!((tools.shovel_total(), stored(&machines, cell, regolith)), (50, 7), "a full blade takes nothing");
+    }
+
+    #[test]
+    fn shovel_keeps_a_single_resource_and_never_mixes_with_the_backpack() {
+        let mut world = vi_world::test_util::small_world(128);
+        let materials = world.materials().clone();
+        let regolith = materials.require("regolith").unwrap();
+        let rock = materials.require("anorthosite").unwrap();
+        let mut machines = MachineSystem::new(&materials).unwrap();
+        let (id, cell) = place_container(&mut world, &mut machines);
+        assert_eq!(machines.inventory_add(id, rock, 6, &materials), 6);
+        let mut tools = full_kit();
+        tools.campaign.vacuum = 0;
+        tools.shovel_load.insert(regolith, 4);
+        let take = |material| InventoryAction::Machine { id, material, count: 10, to_machine: false, slot: CarrySlot::Shovel };
+        tools.transfer_inventory(take(rock), &mut machines, &materials);
+        assert_eq!(stored(&machines, cell, rock), 6, "a different resource stays in the building");
+        assert_eq!(tools.shovel_load.keys().copied().collect::<Vec<_>>(), vec![regolith]);
+        // The same material pending on the blade locks it as well.
+        tools.shovel_load.clear();
+        tools.pending.push(Pending { material: regolith, age: 0, duration: 5, to_shovel: true });
+        tools.transfer_inventory(take(rock), &mut machines, &materials);
+        assert_eq!(stored(&machines, cell, rock), 6);
+        tools.pending.clear();
+        tools.transfer_inventory(take(rock), &mut machines, &materials);
+        assert_eq!((tools.shovel_total(), stored(&machines, cell, rock)), (6, 0));
+        assert!(tools.backpack.is_empty());
+    }
+
+    #[test]
+    fn a_shovel_that_gave_way_to_the_vacuum_can_only_hand_its_load_back() {
+        let mut world = vi_world::test_util::small_world(128);
+        let materials = world.materials().clone();
+        let regolith = materials.require("regolith").unwrap();
+        let mut machines = MachineSystem::new(&materials).unwrap();
+        let (id, cell) = place_container(&mut world, &mut machines);
+        let mut tools = full_kit();
+        assert!(tools.carry_slot_available(CarrySlot::Backpack));
+        assert!(!tools.carry_slot_available(CarrySlot::Shovel), "an empty shovel is not offered next to the vacuum");
+        tools.shovel_load.insert(regolith, 8);
+        assert!(tools.carry_slot_available(CarrySlot::Shovel), "a leftover load can still be unloaded");
+        let action = |to_machine| InventoryAction::Machine { id, material: regolith, count: 100, to_machine, slot: CarrySlot::Shovel };
+        tools.transfer_inventory(action(false), &mut machines, &materials);
+        assert_eq!((tools.shovel_total(), stored(&machines, cell, regolith)), (8, 0), "nothing is loaded onto an unusable shovel");
+        tools.transfer_inventory(action(true), &mut machines, &materials);
+        assert_eq!((tools.shovel_total(), stored(&machines, cell, regolith)), (0, 8));
+        assert!(!tools.carry_slot_available(CarrySlot::Shovel));
+        let mut early = Toolbelt::new();
+        assert!(early.carry_slot_available(CarrySlot::Shovel), "the start kit has the shovel");
+        early.campaign.shovel = 0;
+        assert!(!early.carry_slot_available(CarrySlot::Shovel));
+    }
+
+    #[test]
+    fn compressed_cargo_moves_through_the_shovel_panel_but_is_never_poured() {
+        let mut world = moon_world(640);
+        let materials = world.materials().clone();
+        let loose = materials.require("regolith").unwrap();
+        let dense = materials.compressed(loose).unwrap();
+        let mut machines = MachineSystem::new(&materials).unwrap();
+        let (id, cell) = place_container(&mut world, &mut machines);
+        assert_eq!(machines.inventory_add(id, dense, 4, &materials), 4);
+        let mut tools = full_kit();
+        tools.campaign.vacuum = 0;
+        tools.tool = Tool::Shovel;
+        let take = InventoryAction::Machine { id, material: dense, count: 100, to_machine: false, slot: CarrySlot::Shovel };
+        tools.transfer_inventory(take, &mut machines, &materials);
+        assert_eq!((tools.shovel_load.get(&dense).copied(), stored(&machines, cell, dense)), (Some(4), 0));
+        let (eye, _) = stand(&world);
+        tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput { secondary_pressed: true, ..Default::default() }, 1.0 / SIM_HZ);
+        assert_eq!(tools.shovel_load.get(&dense), Some(&4), "pouring would turn three units of mass into one");
+        assert_eq!(world.grain_count(), 0);
+        let put = InventoryAction::Machine { id, material: dense, count: 100, to_machine: true, slot: CarrySlot::Shovel };
+        tools.transfer_inventory(put, &mut machines, &materials);
+        assert_eq!((tools.shovel_total(), stored(&machines, cell, dense)), (0, 4));
+    }
+
+    #[test]
+    fn shovel_loads_the_rocket_and_the_compressor_only_with_accepted_cargo() {
+        let mut world = moon_world(640);
+        let materials = world.materials().clone();
+        let mut machines = MachineSystem::new(&materials).unwrap();
+        let origin = world.center() + Vec3::Y * world.generator().surface_radius(Vec3::Y);
+        machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+        machines.set_quota_voxels(5);
+        let loose = materials.require("regolith").unwrap();
+        let cell = (origin + Vec3::Y * 15.0).floor().as_ivec3();
+        let mut tools = full_kit();
+        tools.campaign.vacuum = 0;
+        tools.shovel_load.insert(loose, 8);
+        let action = InventoryAction::Rocket { cell, material: loose, count: u32::MAX, slot: CarrySlot::Shovel };
+        tools.transfer_inventory(action, &mut machines, &materials);
+        assert_eq!(machines.rocket_contents().get(&loose), Some(&5), "the quota caps the load");
+        assert_eq!(tools.shovel_load.get(&loose), Some(&3), "the rest stays on the blade");
+        tools.transfer_inventory(action, &mut machines, &materials);
+        assert_eq!(tools.shovel_load.get(&loose), Some(&3), "a full quota must not consume the load");
+        assert!(tools.backpack.is_empty());
     }
 
     #[test]

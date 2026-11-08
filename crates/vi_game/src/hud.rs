@@ -6,7 +6,7 @@ use vi_machines::{Reward, RocketPhase, RocketStatus};
 use vi_render::UploadStats;
 
 use crate::game::{Game, MoonReport};
-use crate::tools::Tool;
+use crate::tools::{CarrySlot, Tool};
 
 const MESSAGE_SECONDS: f32 = 3.5;
 const FRAMETIME_GRAPH_MS: f32 = 50.0;
@@ -98,6 +98,8 @@ pub struct HudState {
     /// Rocket flights seen so far; a new one announces the payment.
     rocket_flights: Option<u32>,
     transfer_step: u32,
+    /// Store of the player that building panels move material to and from.
+    transfer_slot: CarrySlot,
     sort_player_by_count: bool,
     sort_object_by_count: bool,
 }
@@ -138,6 +140,7 @@ impl HudState {
             message: None,
             rocket_flights: None,
             transfer_step: 100,
+            transfer_slot: CarrySlot::Backpack,
             sort_player_by_count: false,
             sort_object_by_count: false,
         }
@@ -376,6 +379,27 @@ fn transfer_step_selector(ui: &mut egui::Ui, step: &mut u32) {
     ui.horizontal(|ui| { ui.label("Transfer amount:"); for n in [1, 100, 1000] { ui.selectable_value(step, n, n.to_string()); } });
 }
 
+/// Name of a player store in the panels; the vacuum fills the backpack, so it shares the entry.
+fn carry_slot_name(game: &Game, slot: CarrySlot) -> &'static str {
+    match slot {
+        CarrySlot::Backpack if game.tools.vacuum_unlocked() => "Backpack / Vacuum",
+        CarrySlot::Backpack => "Backpack",
+        CarrySlot::Shovel => "Shovel",
+    }
+}
+
+/// Picks which of the player's stores the panel works with; hidden while only one is open.
+fn carry_slot_selector(ui: &mut egui::Ui, game: &Game, slot: &mut CarrySlot) {
+    if !game.tools.carry_slot_available(*slot) { *slot = CarrySlot::Backpack; }
+    if !game.tools.carry_slot_available(CarrySlot::Shovel) { return; }
+    ui.horizontal(|ui| {
+        ui.label("Carry from / to:");
+        for option in [CarrySlot::Backpack, CarrySlot::Shovel] {
+            ui.selectable_value(slot, option, carry_slot_name(game, option));
+        }
+    });
+}
+
 fn sorted_inventory(items: &BTreeMap<MaterialId, u32>, materials: &MaterialRegistry, by_count: bool) -> Vec<(MaterialId, u32)> {
     let mut rows: Vec<_> = items.iter().map(|(&id, &count)| (id, count)).collect();
     rows.sort_by(|a, b| {
@@ -409,19 +433,21 @@ fn machine_accepts(kind: vi_machines::MachineKind, id: MaterialId, materials: &M
     }
 }
 
-fn machine_menu(ui: &mut egui::Ui, game: &Game, inventory: &vi_machines::MachineInventory, materials: &MaterialRegistry, step: &mut u32, player_sort: &mut bool, object_sort: &mut bool, actions: &mut HudActions) {
+fn machine_menu(ui: &mut egui::Ui, game: &Game, inventory: &vi_machines::MachineInventory, materials: &MaterialRegistry, step: &mut u32, slot: &mut CarrySlot, player_sort: &mut bool, object_sort: &mut bool, actions: &mut HudActions) {
     ui.heading(inventory.kind.display_name());
     if inventory.kind == vi_machines::MachineKind::Compressor { ui.label("3 loose resources -> 1 compressed resource"); }
     if inventory.read_only { ui.label("Transport cargo in motion (view only)"); }
     transfer_step_selector(ui, step);
+    carry_slot_selector(ui, game, slot);
+    let slot = *slot;
     ui.label("Shift + click an arrow to transfer all of that resource.");
     ui.columns(2, |columns| {
         let ui = &mut columns[0];
-        inventory_column_header(ui, "Backpack", player_sort);
-        for (id, amount) in sorted_inventory(&game.tools.backpack, materials, *player_sort) {
+        inventory_column_header(ui, carry_slot_name(game, slot), player_sort);
+        for (id, amount) in sorted_inventory(game.tools.carry_contents(slot), materials, *player_sort) {
             let enabled = !inventory.read_only && machine_accepts(inventory.kind, id, materials);
-            if let Some(all) = inventory_row(ui, materials.get(id), amount, game.tools.backpack_capacity(), "", ">", enabled) {
-                actions.inventory_actions.push(crate::tools::InventoryAction::Machine { id: inventory.id, material: id, count: if all { u32::MAX } else { *step }, to_machine: true });
+            if let Some(all) = inventory_row(ui, materials.get(id), amount, game.tools.carry_capacity(slot), "", ">", enabled) {
+                actions.inventory_actions.push(crate::tools::InventoryAction::Machine { id: inventory.id, material: id, count: if all { u32::MAX } else { *step }, to_machine: true, slot });
             }
         }
         let ui = &mut columns[1];
@@ -431,18 +457,18 @@ fn machine_menu(ui: &mut egui::Ui, game: &Game, inventory: &vi_machines::Machine
         for (id, amount) in sorted_inventory(&items, materials, *object_sort) {
             let label = if inventory.kind == vi_machines::MachineKind::Compressor { if inventory.input.contains_key(&id) { " (in)" } else { " (out)" } } else { "" };
             if let Some(all) = inventory_row(ui, materials.get(id), amount, inventory.capacity, label, "<", !inventory.read_only) {
-                actions.inventory_actions.push(crate::tools::InventoryAction::Machine { id: inventory.id, material: id, count: if all { u32::MAX } else { *step }, to_machine: false });
+                actions.inventory_actions.push(crate::tools::InventoryAction::Machine { id: inventory.id, material: id, count: if all { u32::MAX } else { *step }, to_machine: false, slot });
             }
         }
     });
     ui.separator();
     ui.horizontal(|ui| {
         if ui.add_enabled(!inventory.read_only, egui::Button::new("Put all ->").min_size(egui::vec2(210.0, 32.0))).clicked() {
-            for (&material, &n) in &game.tools.backpack { if n > 0 && machine_accepts(inventory.kind, material, materials) { actions.inventory_actions.push(crate::tools::InventoryAction::Machine { id: inventory.id, material, count: u32::MAX, to_machine: true }); } }
+            for (&material, &n) in game.tools.carry_contents(slot) { if n > 0 && machine_accepts(inventory.kind, material, materials) { actions.inventory_actions.push(crate::tools::InventoryAction::Machine { id: inventory.id, material, count: u32::MAX, to_machine: true, slot }); } }
         }
         if ui.add_enabled(!inventory.read_only, egui::Button::new("<- Take all").min_size(egui::vec2(210.0, 32.0))).clicked() {
             let ids: std::collections::BTreeSet<_> = inventory.input.keys().chain(inventory.output.keys()).copied().collect();
-            for material in ids { actions.inventory_actions.push(crate::tools::InventoryAction::Machine { id: inventory.id, material, count: u32::MAX, to_machine: false }); }
+            for material in ids { actions.inventory_actions.push(crate::tools::InventoryAction::Machine { id: inventory.id, material, count: u32::MAX, to_machine: false, slot }); }
         }
     });
     if ui.button("Close [E]").clicked() { actions.close_rocket_menu = true; }
@@ -494,7 +520,7 @@ fn cargo_ship_name(game: &Game) -> &'static str {
     if game.machines.cargo_capsule_placement().is_some() { "Cargo capsule" } else { "Cargo rocket" }
 }
 
-fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, step: &mut u32, player_sort: &mut bool, object_sort: &mut bool, actions: &mut HudActions) {
+fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, step: &mut u32, slot: &mut CarrySlot, player_sort: &mut bool, object_sort: &mut bool, actions: &mut HudActions) {
     let campaign = game.machines.campaign();
     let cfg = game.machines.progression();
     ui.label(RichText::new(format!("{}  ·  QUOTA {}", cargo_ship_name(game).to_ascii_uppercase(), compact_number(rocket.quota as f64))).strong().size(22.0));
@@ -539,15 +565,17 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     });
     ui.separator();
     transfer_step_selector(ui, step);
+    carry_slot_selector(ui, game, slot);
+    let slot = *slot;
     ui.label("Shift + click an arrow to transfer all of that resource.");
     let cargo = game.machines.rocket_contents();
     ui.columns(2, |columns| {
         let ui = &mut columns[0];
-        inventory_column_header(ui, "Backpack", player_sort);
-        for (id, held) in sorted_inventory(&game.tools.backpack, materials, *player_sort) {
+        inventory_column_header(ui, carry_slot_name(game, slot), player_sort);
+        for (id, held) in sorted_inventory(game.tools.carry_contents(slot), materials, *player_sort) {
             let enabled = rocket.phase == RocketPhase::Loading;
-            if let Some(all) = inventory_row(ui, materials.get(id), held, game.tools.backpack_capacity(), "", ">", enabled) {
-                if let Some(hit) = game.target { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material: id, count: if all { u32::MAX } else { *step } }); }
+            if let Some(all) = inventory_row(ui, materials.get(id), held, game.tools.carry_capacity(slot), "", ">", enabled) {
+                if let Some(hit) = game.target { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material: id, count: if all { u32::MAX } else { *step }, slot }); }
             }
         }
         let ui = &mut columns[1];
@@ -564,7 +592,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     ui.horizontal(|ui| {
         if ui.add_enabled(rocket.phase == RocketPhase::Loading, egui::Button::new("Put all ->").min_size(egui::vec2(210.0, 32.0))).clicked() {
             if let Some(hit) = game.target {
-                for &material in game.tools.backpack.keys() { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material, count: u32::MAX }); }
+                for &material in game.tools.carry_contents(slot).keys() { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material, count: u32::MAX, slot }); }
             }
         }
         ui.add_enabled(false, egui::Button::new("<- Take all").min_size(egui::vec2(210.0, 32.0)));
@@ -1606,7 +1634,7 @@ pub fn draw(
                     ui.set_width(ROCKET_MENU_WIDTH);
                     egui::ScrollArea::vertical()
                         .max_height((ctx.content_rect().height() - 52.0).max(0.0))
-                        .show(ui, |ui| rocket_menu(ui, game, &rocket, &materials, &mut hud.transfer_step, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions));
+                        .show(ui, |ui| rocket_menu(ui, game, &rocket, &materials, &mut hud.transfer_step, &mut hud.transfer_slot, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions));
                 });
         }
     }
@@ -1615,7 +1643,7 @@ pub fn draw(
         if let Some(inventory) = game.machines.inventory_at(cell) {
             egui::Window::new("Machine inventory").auto_sized().collapsible(false).resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| { ui.set_width(MACHINE_MENU_WIDTH); egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 80.0).max(0.0)).show(ui, |ui| machine_menu(ui, game, &inventory, &materials, &mut hud.transfer_step, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions)); });
+                .show(ctx, |ui| { ui.set_width(MACHINE_MENU_WIDTH); egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 80.0).max(0.0)).show(ui, |ui| machine_menu(ui, game, &inventory, &materials, &mut hud.transfer_step, &mut hud.transfer_slot, &mut hud.sort_player_by_count, &mut hud.sort_object_by_count, &mut actions)); });
         } else { actions.close_rocket_menu = true; }
     }
 
