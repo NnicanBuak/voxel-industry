@@ -45,9 +45,6 @@ pub struct PlayerModel {
     forearm_l: usize,
     shoulder_r: usize,
     shoulder_l: usize,
-    /// Mesh nodes that stay visible in first person (arms and hands), and all the others.
-    arm_meshes: Arc<Vec<usize>>,
-    body_meshes: Arc<Vec<usize>>,
     tools: Arc<HandTools>,
 }
 
@@ -105,12 +102,6 @@ const DRILL_YAW_MAX: f32 = 35.0 * std::f32::consts::PI / 180.0;
 
 /// The aimed arm turns at most this far from where the clip holds it, radians (80 degrees).
 const AIM_ARM_LIMIT: f32 = 80.0 * std::f32::consts::PI / 180.0;
-
-/// Bones, both sides, whose meshes are the arms and hands.
-const ARM_BONES: [&str; 11] = [
-    "arm_stretch", "arm_twist", "forearm_stretch", "forearm_twist", "hand",
-    "c_thumb1", "c_thumb2", "c_thumb3", "c_index1", "c_index2", "c_index3",
-];
 
 /// Direction the aimed arm points at, in body model space (+Y up, +Z forward, +X left).
 fn aim_direction(pose: &BodyPose) -> Vec3 {
@@ -195,15 +186,6 @@ impl PlayerModel {
         let arm_r = body.node_index("arm_stretch.r").ok_or_else(|| anyhow::anyhow!("player body model has no right arm bone"))?;
         let bone = |name: &str| body.node_index(name).ok_or_else(|| anyhow::anyhow!("player body model has no bone {name}"));
         let (root, arm_l, forearm_r, forearm_l, shoulder_r, shoulder_l) = (bone("root.x")?, bone("arm_stretch.l")?, bone("forearm_stretch.r")?, bone("forearm_stretch.l")?, bone("shoulder.r")?, bone("shoulder.l")?);
-        let mut arm_bones = Vec::new();
-        for base in ARM_BONES {
-            for side in ["l", "r"] {
-                arm_bones.extend(body.node_index(&format!("{base}.{side}")));
-            }
-        }
-        let arm_meshes = body.meshes_following(&arm_bones);
-        anyhow::ensure!(!arm_meshes.is_empty(), "player body model has no arm meshes");
-        let body_meshes: Vec<usize> = body.mesh_nodes().into_iter().filter(|n| !arm_meshes.contains(n)).collect();
         let load = |bytes: &[u8], name: &str| -> Result<ModelAsset> {
             let mut asset = ModelAsset::from_slice(bytes)?;
             crate::svt::attach(&mut asset, name);
@@ -213,7 +195,7 @@ impl PlayerModel {
         let drill_stray = drill.node_index("Лопата.002").into_iter().collect();
         let drill_root_bone = drill.node_index("Кость.003").into_iter().collect();
         let tools = HandTools { shovel: Arc::new(load(SHOVEL_GLB, "shovel")?), drill: Arc::new(drill), drill_stray, drill_root_bone, vacuum: Arc::new(load(VACUUM_GLB, "vacuum")?) };
-        Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, thigh_l, thigh_r, arm_r, root, arm_l, forearm_r, forearm_l, shoulder_r, shoulder_l, arm_meshes: Arc::new(arm_meshes), body_meshes: Arc::new(body_meshes), tools: Arc::new(tools) })
+        Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, thigh_l, thigh_r, arm_r, root, arm_l, forearm_r, forearm_l, shoulder_r, shoulder_l, tools: Arc::new(tools) })
     }
 
     /// Clip slot for blends and the leg layer: `Idle` is the Default pose, not an animation.
@@ -364,19 +346,6 @@ impl PlayerModel {
         let finger = plain[self.hand_r].y_axis.truncate().normalize_or(Vec3::NEG_Y);
         let (axis, angle) = Quat::from_rotation_arc(finger, aim_direction(pose)).to_axis_angle();
         Quat::IDENTITY.slerp(Quat::from_axis_angle(axis, angle.min(AIM_ARM_LIMIT)), pose.aim_weight.clamp(0.0, 1.0))
-    }
-
-    /// The same body drawn in the foreground pass with only the arms and hands visible. The
-    /// full-body copy keeps casting the shadow.
-    pub fn arms_instance(&self, body: &ModelInstance) -> ModelInstance {
-        let mut tweak = body.pose_tweak.as_deref().cloned().unwrap_or_default();
-        tweak.hidden_meshes = self.body_meshes.to_vec();
-        ModelInstance { shadow_only: false, layer: vi_render::ModelLayer::Viewmodel, pose_tweak: Some(Arc::new(tweak)), ..body.clone() }
-    }
-
-    /// Mesh nodes of the body that first person keeps visible.
-    pub fn arm_mesh_nodes(&self) -> &[usize] {
-        &self.arm_meshes
     }
 
     /// Orthonormal body frame (scaled uniformly, squashed along its own up axis). The side axis
@@ -1023,26 +992,6 @@ mod tests {
             let (a, b) = (angle_deg(aimed, target), angle_deg(hanging, target));
             assert!(a < b && a < 40.0, "yaw {yaw} pitch {pitch}: nozzle {a:.1} deg off target (hanging: {b:.1})");
         }
-    }
-
-    #[test]
-    fn first_person_arms_show_only_arm_meshes_and_the_full_body_stays_for_shadows() {
-        let model = model();
-        let pose = pose_of(Clip::Run, 0.2, 0.0, 0.0, 0.0);
-        let mut body = body_at(&model, &pose);
-        body.shadow_only = true;
-        let arms = model.arms_instance(&body);
-        let hidden = &arms.pose_tweak.as_ref().unwrap().hidden_meshes;
-        let all = body.asset.mesh_nodes();
-        assert!(!model.arm_mesh_nodes().is_empty() && model.arm_mesh_nodes().len() < all.len());
-        for node in &all {
-            assert_eq!(hidden.contains(node), !model.arm_mesh_nodes().contains(node), "mesh node {node}");
-        }
-        assert!(!arms.shadow_only && arms.layer == vi_render::ModelLayer::Viewmodel);
-        // The shadow copy keeps every mesh and the same pose.
-        assert!(body.shadow_only && body.pose_tweak.as_ref().unwrap().hidden_meshes.is_empty());
-        assert_eq!(arms.time, body.time);
-        assert_eq!(arms.animation, body.animation);
     }
 
     #[test]
