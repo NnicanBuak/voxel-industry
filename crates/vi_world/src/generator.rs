@@ -1445,7 +1445,10 @@ mod modern_surface_tests {
         let caves = g.caves.as_ref().unwrap();
         let sand = materials.require("regolith").unwrap();
         for e in caves.entrances() {
-            assert!(e.radius <= 15.0, "entrance radius {}", e.radius);
+            // Skylights over halls are deliberately wider than ordinary shafts.
+            if !e.skylight {
+                assert!(e.radius <= 15.0, "entrance radius {}", e.radius);
+            }
             let surface = g.surface_radius(e.dir);
             // The shaft is open from the surface down through the sand, with room for a person.
             for depth in [1.0, 10.0, 30.0, 50.0] {
