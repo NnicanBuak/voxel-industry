@@ -862,6 +862,7 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Quat;
     use vi_world::test_util::{moon_world, small_world};
 
     #[test]
@@ -894,6 +895,45 @@ mod tests {
             }
         }
         (world, base.as_vec3() + Vec3::new(0.5, 3.0, -12.0))
+    }
+
+    /// Horizontal velocity direction after holding one movement key for a few ticks.
+    fn walk_direction(yaw_deg: f32, forward: f32, right: f32) -> (Vec3, f32) {
+        let (world, start) = stair_world();
+        let up = Vec3::Y;
+        let heading = Quat::from_axis_angle(up, yaw_deg.to_radians()) * Vec3::Z;
+        let mut player = Player::new(start, heading, PlayerConfig::default());
+        for _ in 0..30 {
+            player.update(&world, &PlayerInput::default(), 1.0 / 60.0);
+        }
+        let input = PlayerInput { forward, right, ..Default::default() };
+        for _ in 0..8 {
+            player.update(&world, &input, 1.0 / 60.0);
+        }
+        let up = player.up(&world);
+        let flat = player.velocity - up * player.velocity.dot(up);
+        (flat.normalize_or_zero(), flat.length())
+    }
+
+    #[test]
+    fn wasd_moves_relative_to_the_view_with_equal_speed() {
+        // Screen right is heading x up: for yaw 0 (facing +Z) that is -X.
+        let cases = [(1.0, 0.0, Vec3::Z), (-1.0, 0.0, -Vec3::Z), (0.0, 1.0, -Vec3::X), (0.0, -1.0, Vec3::X)];
+        let mut straight_speed = None;
+        for yaw in [0.0f32, 90.0, 180.0] {
+            let turn = Quat::from_axis_angle(Vec3::Y, yaw.to_radians());
+            for (forward, right, expected) in cases {
+                let (dir, speed) = walk_direction(yaw, forward, right);
+                let want = turn * expected;
+                assert!(dir.dot(want) > 0.98, "yaw {yaw} f{forward} r{right}: moved {dir:?}, wanted {want:?}");
+                let reference = *straight_speed.get_or_insert(speed);
+                assert!((speed - reference).abs() < 0.02 * reference, "speed {speed} differs from {reference}");
+            }
+        }
+        // Diagonals are normalised: same speed as a straight key, 45 degrees between the axes.
+        let (dir, speed) = walk_direction(0.0, 1.0, 1.0);
+        assert!(dir.dot((Vec3::Z - Vec3::X).normalize()) > 0.98, "diagonal went {dir:?}");
+        assert!((speed - straight_speed.unwrap()).abs() < 0.02 * speed, "diagonal speed {speed}");
     }
 
     #[test]
