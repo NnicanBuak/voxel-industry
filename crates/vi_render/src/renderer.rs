@@ -525,6 +525,11 @@ fn visible_objects(
     (visible, count)
 }
 
+/// How far (voxels) a primary ray that starts inside solid terrain looks for air before it ends as
+/// a miss. Mirrors `SEEK_AIR_RANGE` in common.wgsl; without it every ray from inside rock walks
+/// solid chunks until it leaves the moon.
+pub(crate) const SEEK_AIR_RANGE: f32 = 256.0;
+
 /// X-ray is on only when requested and the camera is inside solid material.
 pub(crate) fn xray_active(requested: bool, camera_in_solid: bool) -> bool {
     requested && camera_in_solid
@@ -5677,7 +5682,58 @@ mod voxel_normal_tests;
 
 #[cfg(test)]
 mod xray_tests {
-    use super::{world_traced, xray_active};
+    use super::{world_traced, xray_active, SEEK_AIR_RANGE};
+    use glam::Vec3;
+
+    /// CPU model of the shader walk through all-solid 8-voxel chunks: counts DDA steps of a ray
+    /// that starts inside rock, until it leaves `world` voxels or passes `range`.
+    fn rock_walk_steps(origin: Vec3, dir: Vec3, world: f32, range: f32) -> u32 {
+        let dir = dir.normalize();
+        let inv = Vec3::ONE / dir;
+        let mut chunk = (origin / 8.0).floor();
+        let step = dir.signum();
+        let next = |c: f32, s: f32| (c + if s > 0.0 { 1.0 } else { 0.0 }) * 8.0;
+        let mut steps = 0;
+        loop {
+            let bound = Vec3::new(next(chunk.x, step.x), next(chunk.y, step.y), next(chunk.z, step.z));
+            let t_axis = (bound - origin) * inv;
+            let t = t_axis.min_element();
+            steps += 1;
+            if t > range || (origin + dir * t).min_element() < 0.0 || (origin + dir * t).max_element() >= world {
+                return steps;
+            }
+            let axis = if t_axis.x <= t_axis.y && t_axis.x <= t_axis.z { 0 } else if t_axis.y <= t_axis.z { 1 } else { 2 };
+            chunk[axis] += step[axis];
+        }
+    }
+
+    #[test]
+    fn rays_inside_rock_walk_a_bounded_number_of_steps() {
+        const WORLD: f32 = 32768.0; // assumed world edge; the ratio grows with it
+        let origin = Vec3::splat(WORLD * 0.5) + Vec3::new(0.3, 0.6, 0.1);
+        let mut before = 0u64;
+        let mut after = 0u64;
+        let mut worst = 0;
+        for i in 0..512 {
+            let a = i as f32 * 2.399_963;
+            let z = 1.0 - 2.0 * (i as f32 + 0.5) / 512.0;
+            let r = (1.0 - z * z).sqrt();
+            let dir = Vec3::new(r * a.cos(), z, r * a.sin());
+            before += rock_walk_steps(origin, dir, WORLD, f32::INFINITY) as u64;
+            let n = rock_walk_steps(origin, dir, WORLD, SEEK_AIR_RANGE);
+            after += n as u64;
+            worst = worst.max(n);
+        }
+        println!("steps per ray in rock: before {:.1}, after {:.1}, worst {worst}", before as f32 / 512.0, after as f32 / 512.0);
+        assert!(worst as f32 <= 3.0 * SEEK_AIR_RANGE / 8.0 + 3.0);
+        assert!(before >= 20 * after, "expected >= 20x fewer steps: {before} vs {after}");
+    }
+
+    #[test]
+    fn seek_range_matches_the_shader() {
+        let src = include_str!("shaders/common.wgsl");
+        assert!(src.contains(&format!("const SEEK_AIR_RANGE: f32 = {SEEK_AIR_RANGE:.1};")));
+    }
 
     #[test]
     fn xray_needs_request_and_solid_camera() {
