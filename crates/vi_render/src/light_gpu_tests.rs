@@ -41,6 +41,7 @@ fn shader_light_levels_match_cpu_field() {
     );
     let focus = world.center() + Vec3::Y * (world.radius() + 6.0);
     renderer.set_focus(focus);
+    renderer.volumetric_light = true;
     renderer.light.flashlight = true;
     for _ in 0..2000 {
         renderer.sync(&gpu.device, &gpu.queue, &mut world);

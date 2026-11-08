@@ -1867,7 +1867,8 @@ impl VoxelRenderer {
             reflections: false,
             reflection_quality: LightingQuality::default(),
             indirect_quality: LightingQuality::default(),
-            volumetric_light: true,
+            // Off until the game applies its settings: the CPU budget makes settling time-dependent.
+            volumetric_light: false,
             cave_ambient: DEFAULT_CAVE_AMBIENT,
             light: LightRuntime::new(world),
             vortices: None,
