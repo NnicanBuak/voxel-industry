@@ -49,11 +49,15 @@ const EVICT_KEEP_RADIUS: i32 = 2;
 /// Cave regions within this many regions of the focus (Chebyshev) get an air-correct silhouette
 /// before their exact data exists: the GPU's procedural terrain knows no cave network and draws
 /// such a region as solid rock. Beyond `CAVE_PROXY_RADIUS + CAVE_PROXY_SLACK` the proxy is dropped.
-const CAVE_PROXY_RADIUS: i32 = 20;
+const CAVE_PROXY_RADIUS: i32 = 24;
 const CAVE_PROXY_SLACK: i32 = 4;
 /// Silhouettes in flight at once, and the cap on live ones (a GPU table slot each).
-const CAVE_PROXY_JOBS: usize = 16;
-const CAVE_PROXY_MAX: usize = 3072;
+const CAVE_PROXY_JOBS: usize = 96;
+const CAVE_PROXY_MAX: usize = 4096;
+/// Cave regions this close to a focus that jumped (first frame, teleport) are computed before
+/// the call returns, so the player never starts inside bare-rock air.
+const CAVE_PRIME_RADIUS: i32 = 4;
+const CAVE_JUMP_REGIONS: i32 = 6;
 
 /// Startup statistics.
 #[derive(Clone, Debug, Default)]
@@ -136,6 +140,10 @@ pub struct World {
     cave_regions: Arc<Vec<u32>>,
     /// Regions holding a silhouette installed by the cave queue, and those being computed.
     cave_proxies: HashSet<usize>,
+    /// Streaming focus region of the last call, to detect jumps; `None` before the first.
+    last_focus_region: Option<IVec3>,
+    /// Only the render copy streams silhouettes; the simulation snapshot has no use for them.
+    cave_proxies_enabled: bool,
     proxy_pending: HashSet<usize>,
     ready_tx: mpsc::Sender<(usize, Chunk)>,
     ready_rx: Mutex<mpsc::Receiver<(usize, Chunk)>>,
@@ -224,6 +232,8 @@ impl World {
             pending: HashSet::new(),
             cave_regions: Arc::new(cave_regions),
             cave_proxies: HashSet::new(),
+            last_focus_region: None,
+            cave_proxies_enabled: true,
             proxy_pending: HashSet::new(),
             ready_tx,
             ready_rx: Mutex::new(ready_rx),
@@ -480,11 +490,46 @@ impl World {
         (self.chunk_coord(index) - center).abs().max_element() <= EVICT_KEEP_RADIUS
     }
 
+    /// Computes the silhouettes of bare cave regions around `center` on the worker pool and
+    /// waits for them (tens of milliseconds): used when the focus jumps.
+    fn prime_cave_proxies(&mut self, center: IVec3) {
+        let mut todo = Vec::new();
+        for z in -CAVE_PRIME_RADIUS..=CAVE_PRIME_RADIUS {
+            for y in -CAVE_PRIME_RADIUS..=CAVE_PRIME_RADIUS {
+                for x in -CAVE_PRIME_RADIUS..=CAVE_PRIME_RADIUS {
+                    let c = center + IVec3::new(x, y, z);
+                    if let Some(i) = self.chunk_index(c) {
+                        if matches!(self.chunk(i), Chunk::Procedural) && !self.pending.contains(&i) && self.generator.region_has_caves(c) {
+                            todo.push((i, c));
+                        }
+                    }
+                }
+            }
+        }
+        let generator = &self.generator;
+        let done: Vec<(usize, Box<[MaterialId; 64]>)> = todo.par_iter().map(|&(i, c)| (i, generator.silhouette(c))).collect();
+        for (i, coarse) in done {
+            self.proxy_pending.remove(&i);
+            self.chunks.insert(i, Chunk::Coarse(coarse));
+            self.cave_proxies.insert(i);
+            self.mark_resident(i);
+            self.mark_dirty(i, u64::MAX);
+        }
+    }
+
     /// Keeps air-correct silhouettes on cave regions near the focus and visible ones, computed
     /// on worker threads (about 1.5 ms each in release) and delivered through the ready channel.
     /// No archive: exact data is regenerated on demand. Nearest regions first.
     fn schedule_cave_proxies(&mut self, requested: &[usize], focus: Vec3) {
+        if !self.cave_proxies_enabled {
+            return;
+        }
         let center = focus.floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE));
+        let jumped = self.last_focus_region.is_none_or(|p| (p - center).abs().max_element() > CAVE_JUMP_REGIONS);
+        self.last_focus_region = Some(center);
+        if jumped {
+            self.prime_cave_proxies(center);
+        }
         let (dims, limit) = (self.dims, CAVE_PROXY_RADIUS + CAVE_PROXY_SLACK);
         let coord_of = move |i: u32| IVec3::new(i as i32 % dims, i as i32 / dims % dims, i as i32 / (dims * dims));
         // Drop proxies the focus left, and those exact data replaced.
@@ -1076,6 +1121,8 @@ impl World {
             pending: HashSet::new(),
             cave_regions: self.cave_regions.clone(),
             cave_proxies: HashSet::new(),
+            last_focus_region: None,
+            cave_proxies_enabled: false,
             proxy_pending: HashSet::new(),
             ready_tx,
             ready_rx: Mutex::new(ready_rx),

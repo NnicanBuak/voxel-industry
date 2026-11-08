@@ -858,6 +858,8 @@ pub fn capture(
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(80);
+    // Streaming follows the focus; without it the first frames would stream around the origin.
+    renderer.set_focus(camera.position);
     let bench_started = Instant::now();
     for i in 0..warmup {
         if i % 4 == 0 {
@@ -889,6 +891,21 @@ pub fn capture(
         game.world.heap_bytes() / (1024 * 1024),
         streamed.gpu_bytes / (1024 * 1024)
     );
+    {
+        let centre = camera.position.floor().as_ivec3().div_euclid(glam::IVec3::splat(32));
+        let (mut caves, mut bare, mut coarse) = (0, 0, 0);
+        for z in -5..=5 { for y in -5..=5 { for x in -5..=5 {
+            let c = centre + glam::IVec3::new(x, y, z);
+            let (Some(i), true) = (game.world.chunk_index(c), game.world.generator().region_has_caves(c)) else { continue };
+            caves += 1;
+            match game.world.chunk(i) {
+                vi_world::Chunk::Procedural => bare += 1,
+                vi_world::Chunk::Coarse(_) => coarse += 1,
+                _ => {}
+            }
+        } } }
+        log::info!("cave regions within 5 of the camera: {caves}, bare procedural {bare}, silhouette only {coarse}");
+    }
     log::info!(
         "resident proxies: {}",
         game.world

@@ -52,6 +52,8 @@ const DEFAULT_BUDGET_SHARE: f64 = 0.75;
 const STREAM_BUDGET_MS: f32 = 6.0;
 const STREAM_MIN_REGIONS: usize = 4;
 const STREAM_MAX_REGIONS: usize = 128;
+/// Budget share of a coarse silhouette relative to an exact region (no chunk data, no pages).
+const COARSE_STREAM_WEIGHT: f32 = 0.25;
 
 /// Exact-detail residency of the GPU mirror (architecture stage 4).
 ///
@@ -985,18 +987,44 @@ impl GpuWorld {
         }
         let mut pending: Vec<_> = self.pending.drain().collect();
         self.stats.merged_regions = pending.len() as u32;
-        let mut explicit_streamed = 0;
+        let mut explicit_streamed = 0.0f32;
         if !self.first_upload {
             let explicit = |index: usize| matches!(world.chunk(index), Chunk::Bricked(_) | Chunk::Coarse(_));
             let (mut streamed, rest): (Vec<_>, Vec<_>) = pending.into_iter()
                 .partition(|&(index, mask)| mask == u64::MAX && explicit(index));
-            let limit = ((STREAM_BUDGET_MS / self.stream_cost_ms.max(0.01)) as usize)
-                .clamp(STREAM_MIN_REGIONS, STREAM_MAX_REGIONS);
-            if streamed.len() > limit {
-                streamed.sort_by(|a, b| self.focus_distance(a.0).total_cmp(&self.focus_distance(b.0)).then(a.0.cmp(&b.0)));
-                self.deferred_stream.extend(streamed.split_off(limit));
+            let limit = (STREAM_BUDGET_MS / self.stream_cost_ms.max(0.01))
+                .clamp(STREAM_MIN_REGIONS as f32, STREAM_MAX_REGIONS as f32);
+            // A silhouette costs a fraction of an exact region and is what hides bare-rock air in
+            // caves, so silhouettes weigh less and get up to half of the budget first. Exact
+            // regions keep the rest, so a flood of silhouettes never starves them. Both queues
+            // go nearest to the focus first.
+            let weight = |index: usize| if matches!(world.chunk(index), Chunk::Coarse(_)) { COARSE_STREAM_WEIGHT } else { 1.0 };
+            if streamed.len() as f32 > limit {
+                let by_distance = |a: &(usize, u64), b: &(usize, u64)| self.focus_distance(a.0).total_cmp(&self.focus_distance(b.0)).then(a.0.cmp(&b.0));
+                let (mut coarse, mut exact): (Vec<_>, Vec<_>) = streamed.into_iter().partition(|&(i, _)| weight(i) < 1.0);
+                coarse.sort_by(by_distance);
+                exact.sort_by(by_distance);
+                let (mut kept, mut used) = (Vec::new(), 0.0f32);
+                let (mut c, mut e) = (coarse.into_iter().peekable(), exact.into_iter().peekable());
+                while used < limit * 0.5 {
+                    let Some(item) = c.next_if(|_| true) else { break };
+                    used += COARSE_STREAM_WEIGHT;
+                    kept.push(item);
+                }
+                while used < limit {
+                    let Some(item) = e.next_if(|_| true) else { break };
+                    used += 1.0;
+                    kept.push(item);
+                }
+                while used < limit {
+                    let Some(item) = c.next_if(|_| true) else { break };
+                    used += COARSE_STREAM_WEIGHT;
+                    kept.push(item);
+                }
+                self.deferred_stream.extend(c.chain(e));
+                streamed = kept;
             }
-            explicit_streamed = streamed.len();
+            explicit_streamed = streamed.iter().map(|&(i, _)| weight(i)).sum();
             pending = rest;
             pending.extend(streamed);
         }
@@ -1027,9 +1055,9 @@ impl GpuWorld {
         }
         self.lod_precomputed.clear();
         self.stats.deferred_regions = self.deferred_stream.len() as u32;
-        if explicit_streamed > 0 {
+        if explicit_streamed > 0.0 {
             // Includes edits of the same sync: conservative, it only lowers the next limit.
-            let cost = upload_started.elapsed().as_secs_f32() * 1000.0 / explicit_streamed as f32;
+            let cost = upload_started.elapsed().as_secs_f32() * 1000.0 / explicit_streamed;
             self.stream_cost_ms = self.stream_cost_ms * 0.8 + cost * 0.2;
         }
         // Also without pending work: a lowered budget must take effect on the next sync.
