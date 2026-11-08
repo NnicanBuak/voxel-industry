@@ -588,7 +588,8 @@ impl Game {
         self.player = vi_physics::Player::new(p.feet, p.heading, config);
         self.player.velocity = p.velocity;
         self.player.pitch = p.pitch;
-        self.player.noclip = p.noclip;
+        // Fly mode is a debug-only toggle; a release build could never leave it again.
+        self.player.noclip = p.noclip && crate::app::debug_hotkeys();
         self.player.restore_jet(p.jet_heat, p.jet_locked);
         self.time = state.time_s;
         self.tutorial = state.tutorial;

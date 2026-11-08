@@ -525,6 +525,16 @@ fn visible_objects(
     (visible, count)
 }
 
+/// X-ray is on only when requested and the camera is inside solid material.
+pub(crate) fn xray_active(requested: bool, camera_in_solid: bool) -> bool {
+    requested && camera_in_solid
+}
+
+/// Whether the voxel world is traced this frame: not from inside solid material, unless X-ray.
+pub(crate) fn world_traced(world_visible: bool, camera_in_solid: bool, xray_requested: bool) -> bool {
+    world_visible && (!camera_in_solid || xray_requested)
+}
+
 /// Cull whole bounds, rather than individual faces or a screen-space pixel threshold.
 pub(crate) fn within_object_radius(relative_center: Vec3, bounds_radius: f32, draw_radius: f32) -> bool {
     relative_center.length_squared() <= (draw_radius.max(0.0) + bounds_radius).powi(2)
@@ -1155,6 +1165,9 @@ pub struct VoxelRenderer {
     world_visible: bool,
     /// The camera is inside solid material: the world is not traced at all (see [`Self::sync`]).
     camera_in_solid: bool,
+    /// Debug X-ray requested by the game (F7 fly mode): inside solid material the world is still
+    /// traced and primary rays pass through the start volume to the caves behind it.
+    xray_requested: bool,
     particles: wgpu::Buffer,
     flight_version: u64,
     particle_count: u32,
@@ -1824,6 +1837,7 @@ impl VoxelRenderer {
             radius: world.radius(),
             world_visible: true,
             camera_in_solid: false,
+            xray_requested: false,
             render_scale: 1.0,
             progressive: 1,
             shadows: ShadowMode::Hard,
@@ -2651,6 +2665,12 @@ impl VoxelRenderer {
         self.gpu_world.set_detail_budget(bytes);
     }
 
+    /// Requests the X-ray view (see `xray_requested`). Takes effect only while the camera is
+    /// inside solid material; backface culling is unchanged because rays leave the start volume.
+    pub fn set_xray(&mut self, requested: bool) {
+        self.xray_requested = requested;
+    }
+
     /// Whether the voxel holding the camera stops primary rays. Building hulls do not: the camera
     /// may stand inside one. Tracers that show resident voxels only treat procedural terrain as air.
     fn camera_cell_is_solid(&self, world: &World) -> bool {
@@ -2983,8 +3003,11 @@ impl VoxelRenderer {
         self.ensure_targets(device, internal);
         // Inside a solid voxel every ray would first have to leave it: skip the world and draw the
         // rest (sky, objects, particles) instead of spending GPU time on the inside.
-        let trace_world = self.world_visible && !self.camera_in_solid;
-        let mut rt_active = self.render_mode == self.synced_rt_mode
+        let xray = xray_active(self.xray_requested, self.camera_in_solid);
+        let trace_world = world_traced(self.world_visible, self.camera_in_solid, self.xray_requested);
+        // X-ray uses the DDA primary rays, which skip the start volume (`seeking_air`); the RT
+        // G-buffer path has no such skip, so it is left out while the camera is inside rock.
+        let mut rt_active = !xray && self.render_mode == self.synced_rt_mode
             && self.render_mode != crate::rt::RenderMode::Standard
             && !self.wireframe
             && !ray_cost && !self.normals_debug && !self.hvic_debug
@@ -5651,3 +5674,23 @@ mod dag_gpu_tests;
 #[cfg(test)]
 #[path = "voxel_normal_tests.rs"]
 mod voxel_normal_tests;
+
+#[cfg(test)]
+mod xray_tests {
+    use super::{world_traced, xray_active};
+
+    #[test]
+    fn xray_needs_request_and_solid_camera() {
+        assert!(xray_active(true, true));
+        assert!(!xray_active(true, false));
+        assert!(!xray_active(false, true));
+    }
+
+    #[test]
+    fn world_is_traced_from_rock_only_with_xray() {
+        assert!(world_traced(true, false, false));
+        assert!(!world_traced(true, true, false));
+        assert!(world_traced(true, true, true));
+        assert!(!world_traced(false, true, true));
+    }
+}

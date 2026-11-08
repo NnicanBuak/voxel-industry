@@ -258,6 +258,21 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
 
 /// Starts a fresh copy of the game with the same arguments, minus `--backend`: the API
 /// comes from the settings file that was just saved.
+/// Whether a build with `debug_build` set handles the debug hotkeys (F7 fly, F12 grant-all).
+pub(crate) const fn debug_hotkeys_allowed(debug_build: bool) -> bool {
+    debug_build
+}
+
+/// F7/F12 exist only in debug builds; release builds neither handle nor show them.
+pub(crate) const fn debug_hotkeys() -> bool {
+    debug_hotkeys_allowed(cfg!(debug_assertions))
+}
+
+/// X-ray through rock needs the debug hotkeys and the F7 fly mode.
+pub(crate) const fn xray_requested(hotkeys: bool, fly: bool) -> bool {
+    hotkeys && fly
+}
+
 fn elapsed_ms(since: Instant) -> f32 {
     since.elapsed().as_secs_f32() * 1000.0
 }
@@ -864,7 +879,7 @@ impl App {
             // Demolition belongs to the build menu; with hand tools out F does nothing.
             KeyCode::KeyF if self.grabbed => self.game.press_remove(),
             KeyCode::KeyB if self.grabbed => self.game.flashlight = !self.game.flashlight,
-            KeyCode::F7 => self.game.player.noclip = !self.game.player.noclip,
+            KeyCode::F7 if debug_hotkeys() => self.game.player.noclip = !self.game.player.noclip,
             KeyCode::KeyG => self.game.tools.reset_rotation(),
             KeyCode::KeyP => self.game.paused = !self.game.paused,
             KeyCode::F2 => {
@@ -902,7 +917,7 @@ impl App {
                 self.game.tools.message =
                     Some("Test: shipped 5% of the moon's mass off-world".into());
             }
-            KeyCode::F12 if self.keys.control_pressed() && self.keys.alt_pressed()
+            KeyCode::F12 if debug_hotkeys() && self.keys.control_pressed() && self.keys.alt_pressed()
                 && self.keys.shift_pressed() => self.game.debug_grant_all_upgrades_and_buildings(),
             _ => {}
         }
@@ -1236,6 +1251,7 @@ impl App {
             renderer.rt_split = self.game.graphics.rt_split;
             renderer.exact_voxels = self.game.graphics.exact_voxels;
             renderer.set_focus(camera.position);
+            renderer.set_xray(xray_requested(debug_hotkeys(), self.game.player.noclip));
             renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
             if let Some(lap) = lap {
                 frame_cpu.gpu_upload_prep_ms = elapsed_ms(lap);
@@ -1787,6 +1803,20 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn debug_hotkeys_follow_the_build_configuration() {
+        assert!(debug_hotkeys_allowed(true));
+        assert!(!debug_hotkeys_allowed(false), "release must not handle F7/F12");
+        assert_eq!(debug_hotkeys(), cfg!(debug_assertions));
+    }
+
+    #[test]
+    fn xray_needs_hotkeys_and_fly_mode() {
+        assert!(xray_requested(true, true));
+        assert!(!xray_requested(true, false));
+        assert!(!xray_requested(debug_hotkeys_allowed(false), true), "no X-ray in release");
+    }
 
     #[test]
     fn alt_chord_uses_window_modifiers_and_both_physical_keys() {
