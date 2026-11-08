@@ -27,6 +27,8 @@ const AIM_FOLLOW_RATE: f32 = 16.0;
 /// than `LEG_TURN_MAX` (rad/s, about 690 deg/s): quick, without a teleport.
 const LEG_FOLLOW_RATE: f32 = 18.0;
 const LEG_TURN_MAX: f32 = 12.0;
+/// Torso turn speed towards the movement direction in the orbit camera, radians per second (540 deg/s).
+const ORBIT_TURN_RATE: f32 = 3.0 * std::f32::consts::PI;
 
 /// Clips of the body model, by their names in the asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +73,8 @@ pub struct RigInput {
     pub working: bool,
     /// The right arm should point along the view (vacuum in use).
     pub aiming: bool,
+    /// Orbit camera: the torso ignores the view and turns to face the movement instead.
+    pub orbit: bool,
     pub dt: f32,
 }
 
@@ -137,7 +141,7 @@ impl BodyRig {
     pub fn standing(heading: Vec3, pitch: f32, up: Vec3) -> BodyPose {
         let mut rig = Self::new(heading);
         rig.update(&RigInput {
-            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, aiming: false, dt: 0.0,
+            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, aiming: false, orbit: false, dt: 0.0,
         });
         rig.pose()
     }
@@ -152,14 +156,23 @@ impl BodyRig {
 
         // Moving forward lines the torso up with the view; sideways and backwards it keeps its own
         // facing until the head would pass its limit.
-        if moving && dir.dot(heading) > 0.5 {
-            let angle = signed_angle(self.torso, heading, i.up);
-            let step = ALIGN_RATE * i.dt;
-            self.torso = turn(self.torso, i.up, angle.clamp(-step, step));
-        }
-        let rel = signed_angle(self.torso, heading, i.up);
-        if rel.abs() > HEAD_YAW_MAX {
-            self.torso = turn(self.torso, i.up, rel - HEAD_YAW_MAX * rel.signum());
+        if i.orbit {
+            // The view is the camera's business: the torso only turns to face the movement, at a
+            // bounded rate, and keeps its facing while standing. The head looks within its limit.
+            if moving {
+                let step = ORBIT_TURN_RATE * i.dt;
+                self.torso = turn(self.torso, i.up, signed_angle(self.torso, dir, i.up).clamp(-step, step));
+            }
+        } else {
+            if moving && dir.dot(heading) > 0.5 {
+                let angle = signed_angle(self.torso, heading, i.up);
+                let step = ALIGN_RATE * i.dt;
+                self.torso = turn(self.torso, i.up, angle.clamp(-step, step));
+            }
+            let rel = signed_angle(self.torso, heading, i.up);
+            if rel.abs() > HEAD_YAW_MAX {
+                self.torso = turn(self.torso, i.up, rel - HEAD_YAW_MAX * rel.signum());
+            }
         }
         self.head_yaw = signed_angle(self.torso, heading, i.up).clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX);
         self.head_pitch = i.pitch.clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP);
@@ -249,7 +262,7 @@ mod tests {
 
     fn input(heading: Vec3, velocity: Vec3) -> RigInput {
         RigInput {
-            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, aiming: false, dt: 1.0 / 60.0,
+            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, aiming: false, orbit: false, dt: 1.0 / 60.0,
         }
     }
 
@@ -446,5 +459,51 @@ mod tests {
             rig.update(&input(view, view * 3.0));
         }
         assert!(rig.pose().leg_yaw.abs() < 0.01_f32.max(1e-2));
+    }
+
+    #[test]
+    fn orbit_torso_turns_to_the_movement_and_ignores_the_camera() {
+        let step_limit = ORBIT_TURN_RATE / 60.0 + 1e-4;
+        for camera_yaw in [0.0f32, 90.0, 180.0, -50.0] {
+            // W/A/S/D relative to the camera: forward, left (+90), back, right (-90).
+            for (key_yaw, name) in [(0.0f32, "W"), (90.0, "A"), (180.0, "S"), (-90.0, "D")] {
+                let mut rig = BodyRig::new(Vec3::Z);
+                let view = at(camera_yaw);
+                let velocity = at(camera_yaw + key_yaw) * 3.0;
+                let mut previous = rig.pose().torso;
+                for _ in 0..60 {
+                    let mut i = input(view, velocity);
+                    i.orbit = true;
+                    rig.update(&i);
+                    let now = rig.pose().torso;
+                    let turned = signed_angle(previous, now, Vec3::Y).abs();
+                    assert!(turned <= step_limit, "{name}: turned {} deg in one frame", turned.to_degrees());
+                    previous = now;
+                }
+                let want = at(camera_yaw + key_yaw);
+                assert!(rig.pose().torso.dot(want) > 0.9999, "camera {camera_yaw} {name}: torso {:?}, wanted {want:?}", rig.pose().torso);
+                assert!(rig.pose().head_yaw.abs() <= HEAD_YAW_MAX + 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn orbit_torso_keeps_its_facing_without_movement_and_while_the_camera_turns() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(at(30.0), at(30.0) * 3.0);
+        i.orbit = true;
+        for _ in 0..60 {
+            rig.update(&i);
+        }
+        let facing = rig.pose().torso;
+        i.velocity = Vec3::ZERO;
+        for deg in [60.0f32, 150.0, -120.0, 10.0] {
+            i.heading = at(deg);
+            for _ in 0..30 {
+                rig.update(&i);
+            }
+            assert!(rig.pose().torso.dot(facing) > 0.999_999, "camera yaw {deg} turned the character");
+            assert!(rig.pose().head_yaw.abs() <= HEAD_YAW_MAX + 1e-4, "head within its limit");
+        }
     }
 }
