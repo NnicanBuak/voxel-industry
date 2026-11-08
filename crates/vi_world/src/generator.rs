@@ -1278,7 +1278,8 @@ mod modern_surface_tests {
             if depth < 0.0 {
                 continue;
             }
-            let near_entrance = caves.entrances().iter().any(|e| dir.dot(e.dir) > 0.97);
+            let near_entrance = caves.entrances().iter().any(|e| dir.dot(e.dir) > 0.97)
+                || caves.ramps().iter().any(|r| r.points.iter().any(|p| (*p - v).length() < r.radius * 3.5));
             let layer = g.layer_index(v.length() / g.radius - g.layer_offset(dir));
             open[layer] += 1;
             if !near_entrance {
@@ -1443,7 +1444,8 @@ mod modern_surface_tests {
         }
         let each = t.elapsed() / sample.len() as u32;
         assert!(each < std::time::Duration::from_millis(8) * scale, "silhouette took {each:?} per region");
-        assert!(regions.len() * 64 < 4 << 20, "mask memory {} B", regions.len() * 64);
+        // Caves are larger now, so more regions carry a mask.
+        assert!(regions.len() * 64 < 6 << 20, "mask memory {} B", regions.len() * 64);
     }
 
     #[test]
@@ -1474,6 +1476,10 @@ mod modern_surface_tests {
         let caves = g.caves.as_ref().unwrap();
         let sand = materials.require("regolith").unwrap();
         for e in caves.entrances() {
+            // Ramps are walk-in slopes, not shafts.
+            if e.ramp {
+                continue;
+            }
             // Skylights over halls are deliberately wider than ordinary shafts.
             if !e.skylight {
                 assert!(e.radius <= 15.0, "entrance radius {}", e.radius);
@@ -1721,5 +1727,228 @@ mod modern_surface_tests {
             let span = 0.25 * r / 600.0;
             paint(&|x, y| point + (u * (x - 300.0) + v * (y - 300.0)) * span, 600, 600, "lava-plan.ppm");
         };
+    }
+}
+
+#[cfg(test)]
+mod cave_version_tests {
+    use super::*;
+    use crate::test_util::{load_config, load_materials};
+
+    fn config(radius: u32, seed: u32) -> WorldConfig {
+        let mut cfg = load_config(radius);
+        cfg.heightmap_resolution = Some((radius / 3).clamp(64, 700));
+        cfg.regolith.thickness_m = 5.5;
+        cfg.regolith.thickness_variation_m = 0.5;
+        cfg.caves.enabled = true;
+        let defaults = WorldConfig::default();
+        cfg.layers = defaults.layers;
+        cfg.core = defaults.core;
+        cfg.seed = seed;
+        cfg
+    }
+
+    /// Digest of the cave network plus a sample of voxels through the cave-bearing crust.
+    fn fingerprint(g: &Generator) -> (u64, u64) {
+        let net = g.caves.as_ref().map_or(0, |c| c.digest());
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for i in 0..40_000usize {
+            let r = rand3(IVec3::new(i as i32, 3, 9), 77);
+            let y = 1.0 - 2.0 * (i as f32 + 0.5) / 40_000.0;
+            let ring = (1.0 - y * y).sqrt();
+            let phi = i as f32 * 2.399_963;
+            let dir = Vec3::new(ring * phi.cos(), y, ring * phi.sin());
+            let p = (g.center + dir * (g.radius * (0.55 + 0.45 * r.x))).floor().as_ivec3();
+            h ^= g.voxel(p) as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (net, h)
+    }
+
+    #[test]
+    fn cave_generation_is_deterministic() {
+        let materials = load_materials();
+        for (radius, seed) in [(1024, 1969), (2048, 7)] {
+            let cfg = config(radius, seed);
+            let a = Generator::new(&cfg, &materials).unwrap();
+            let b = Generator::new(&cfg, &materials).unwrap();
+            assert_eq!(fingerprint(&a), fingerprint(&b), "radius {radius}");
+        }
+    }
+
+    const NEED: f32 = vi_core::units::VOXELS_PER_METRE * crate::caves::PLAYER_HEIGHT_M;
+
+    #[test]
+    fn every_chamber_gives_the_player_room_and_tunnels_are_walkable() {
+        let materials = load_materials();
+        for (radius, seed) in [(512, 5), (512, 41), (1024, 1969), (1024, 3), (2048, 7), (2048, 1969)] {
+            let g = Generator::new(&config(radius, seed), &materials).unwrap();
+            let caves = g.caves.as_ref().unwrap();
+            let air = |q: Vec3| g.voxel((g.center + q).floor().as_ivec3()) == AIR;
+            let shares = caves.floor_clearance(&air, NEED);
+            assert!(shares.len() > 20, "radius {radius}: {} chambers", shares.len());
+            for (layer, share) in &shares {
+                assert!(*share >= 0.5, "radius {radius} seed {seed}: a layer {layer} chamber has headroom on only {share:.2} of its floor");
+            }
+            let tunnels = caves.tunnel_clearance(&air);
+            let low = tunnels.iter().filter(|t| t.1 > 0.0 && t.1 < NEED).count();
+            assert!(low * 50 <= tunnels.len(), "radius {radius} seed {seed}: {low} of {} tunnel segments are lower than the player", tunnels.len());
+        }
+    }
+
+    #[test]
+    fn caves_do_not_multiply_with_the_radius() {
+        let materials = load_materials();
+        let count = |radius| {
+            let g = Generator::new(&config(radius, 1969), &materials).unwrap();
+            g.caves.as_ref().map_or(0, |c| c.chamber_count())
+        };
+        let (small, large) = (count(1024), count(2048));
+        assert!(small > 40 && large <= small * 2, "{small} nodes at 1024, {large} at 2048");
+    }
+
+    /// Floor offset along the radial from `p` where the player can stand, if any: solid below,
+    /// air over the capsule's height at its centre and at four points of its radius.
+    fn floor_at(g: &Generator, p: Vec3, expected: f32) -> Option<f32> {
+        let n = p.normalize();
+        let solid = |q: Vec3| g.voxel((g.center + q).floor().as_ivec3()) != AIR;
+        let side = n.cross(if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X }).normalize();
+        let other = n.cross(side);
+        let radius = 3.5;
+        let centre_ok = |feet: Vec3| (0..NEED as i32).all(|j| !solid(feet + n * (j as f32 + 0.5)));
+        // Highest standing spot: the ramp floor, or the ground once the floor has left it.
+        (-40..=8).rev().map(|d| expected + d as f32).find(|&k| {
+            let feet = p + n * k;
+            solid(feet - n)
+                && centre_ok(feet)
+                // The lowest 0.55 m is the step the player climbs over.
+                && (6..NEED as i32).all(|j| {
+                    let up = feet + n * (j as f32 + 0.5);
+                    !solid(up) && [side, -side, other, -other].iter().all(|s| !solid(up + *s * radius))
+                })
+        })
+    }
+
+    #[test]
+    fn a_ramp_leads_from_the_surface_to_a_chamber_on_foot() {
+        let materials = load_materials();
+        let mut walked = 0;
+        for (radius, seed) in [(1024, 1969), (1024, 3), (2048, 7), (2048, 1969)] {
+            let g = Generator::new(&config(radius, seed), &materials).unwrap();
+            let caves = g.caves.as_ref().unwrap();
+            let shafts = caves.entrances().iter().filter(|e| !e.ramp).count();
+            assert!(caves.ramps().len() >= 2 && caves.ramps().len() > shafts, "radius {radius}: {} ramps, {shafts} shafts", caves.ramps().len());
+            for ramp in caves.ramps() {
+                // Axis samples one voxel apart.
+                let mut axis = Vec::new();
+                for pair in ramp.points.windows(2) {
+                    let steps = (pair[1] - pair[0]).length().ceil() as usize;
+                    for k in 0..steps {
+                        axis.push(pair[0].lerp(pair[1], k as f32 / steps as f32));
+                    }
+                }
+                axis.push(*ramp.points.last().unwrap());
+                let reach = (ramp.radius * 0.4).floor() as i32;
+                let width = (2 * reach + 1) as usize;
+                let heading = |i: usize| (axis[(i + 1).min(axis.len() - 1)] - axis[i.saturating_sub(1)]).normalize();
+                // Cells (index along the ramp, lateral offset) with their floor offsets.
+                let mut cells = vec![vec![None; width]; axis.len()];
+                for (i, row) in cells.iter_mut().enumerate() {
+                    let n = axis[i].normalize();
+                    let lateral = heading(i).cross(n).normalize();
+                    for l in -reach..=reach {
+                        let p = axis[i] + lateral * l as f32;
+                        row[(l + reach) as usize] = floor_at(&g, p, -ramp.axis_above_floor);
+                    }
+                }
+                // Flood fill from the mouth over steps up to the player's ledge height.
+                let step = 0.55 * vi_core::units::VOXELS_PER_METRE;
+                let mid = reach as usize;
+                // The tunnel floor proper: where the standing spot sits on the ramp plane. Beyond
+                // its end the walker is on natural ground, which is the terrain's own business.
+                let on_floor = |k: usize| cells[k][mid].is_some_and(|off| (off + ramp.axis_above_floor).abs() < 3.0);
+                let begin = (0..axis.len()).find(|&i| on_floor(i)).expect("the ramp has a floor");
+                // Stray unstandable cells (floor quantisation) do not end it; a long run does.
+                let (mut last, mut gap) = (begin, 0);
+                for i in begin..axis.len() {
+                    if on_floor(i) {
+                        (last, gap) = (i, 0);
+                    } else {
+                        gap += 1;
+                        if gap > 25 {
+                            break;
+                        }
+                    }
+                }
+                assert!(last - begin >= 60, "radius {radius}: only {} voxels of ramp floor", last - begin);
+                let ground = g.surface_radius(axis[last].normalize()) - (axis[last].length() + cells[last][mid].unwrap());
+                assert!(ground > -4.0 && ground < 10.0, "radius {radius}: the ramp floor ends {ground} voxels from the ground");
+                let mut seen = vec![vec![false; width]; axis.len()];
+                seen[last][mid] = true;
+                let mut queue = vec![(last, mid)];
+                let height = |i: usize, off: f32| axis[i].length() + off;
+                while let Some((i, l)) = queue.pop() {
+                    let here = height(i, cells[i][l].unwrap());
+                    for (ni, nl) in [(i.wrapping_sub(1), l), (i + 1, l), (i, l.wrapping_sub(1)), (i, l + 1)] {
+                        if ni >= axis.len() || nl >= width || seen[ni][nl] {
+                            continue;
+                        }
+                        if cells[ni][nl].is_some_and(|off| (height(ni, off) - here).abs() <= step) {
+                            seen[ni][nl] = true;
+                            queue.push((ni, nl));
+                        }
+                    }
+                }
+                assert!(seen[0].iter().any(|&s| s), "radius {radius} seed {seed}: no walkable path from the ramp floor end ({last} of {}) to the chamber", axis.len());
+                // Slope of the centre line over 30-voxel windows, away from the chamber wall and
+                // the mouth where the ramp meets other ground.
+                let mut checked = 0;
+                let rho = |i: usize| height(i, cells[i][mid].unwrap_or(-ramp.axis_above_floor));
+                for i in (30..last.saturating_sub(60)).step_by(10) {
+                    if !on_floor(i) || !on_floor(i + 30) {
+                        continue;
+                    }
+                    checked += 1;
+                    let run = axis[i].normalize().dot(axis[i + 30].normalize()).clamp(-1.0, 1.0).acos() * axis[i].length();
+                    let slope = (rho(i + 30) - rho(i)) / run;
+                    assert!(slope.abs() <= crate::caves::MAX_RAMP_SLOPE + 0.05, "radius {radius}: ramp slope {slope} at {i} of {last}");
+                }
+                assert!(checked >= 5, "radius {radius}: only {checked} floor windows checked");
+                walked += 1;
+            }
+        }
+        assert!(walked >= 4, "{walked} ramps walked");
+    }
+
+    #[test]
+    #[ignore]
+    fn print_stats() {
+        let materials = load_materials();
+        for (radius, seed) in [(512, 5), (1024, 1969), (2048, 7)] {
+            {
+                let t = std::time::Instant::now();
+                let g = Generator::new(&config(radius, seed), &materials).unwrap();
+                let ms = t.elapsed().as_millis();
+                let caves = g.caves.as_ref().unwrap();
+                let need = 20.0;
+                let air = |q: Vec3| g.voxel((g.center + q).floor().as_ivec3()) == AIR;
+                let shares: Vec<f32> = caves.floor_clearance(&air, need).into_iter().map(|(_, s)| s).collect();
+                let low = shares.iter().filter(|&&s| s < 0.5).count();
+                let mean = shares.iter().sum::<f32>() / shares.len().max(1) as f32;
+                let tun = caves.tunnel_clearance(&air);
+                let low_t = tun.iter().filter(|t| t.1 < need).count();
+                println!("      tunnels={} low<{need}={low_t}", tun.len());
+                for (entrance, h, mid) in tun.iter().filter(|t| t.1 < need).take(12) {
+                    let dir = mid.normalize();
+                    let depth = g.surface_radius(dir) - mid.length();
+                    let layer = g.layer_index(mid.length() / g.radius - g.layer_offset(dir));
+                    println!("        low h={h} entrance={entrance} depth-roof={:.1} layer={layer} rn={:.3} off={:.3}", depth - g.cave_roof(dir), mid.length() / g.radius, g.layer_offset(dir));
+                }
+                println!(
+                    "STAT r={radius} seed={seed} build={ms}ms nodes={} prims={} chambers={} low={low} mean={mean:.2} entr={} ramps={} {:?}",
+                    caves.chamber_count(), caves.primitive_count(), shares.len(), caves.entrances().len(), caves.ramps().len(), fingerprint(&g)
+                );
+            }
+        }
     }
 }

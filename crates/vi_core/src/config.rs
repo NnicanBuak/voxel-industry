@@ -39,11 +39,11 @@ impl Default for WorldConfig {
     fn default() -> Self {
         Self {
             seed: 1969,
-            // 1024 voxels * 0.1 m: a moon of about 205 m across.
-            radius_voxels: 1024,
+            // 2048 voxels * 0.1 m: a moon of about 410 m across.
+            radius_voxels: 2048,
             // 512 voxels = 51.2 m of airspace above the surface for structures.
             margin_voxels: 512,
-            heightmap_resolution: Some(341),
+            heightmap_resolution: Some(682),
             terrain: TerrainConfig::default(),
             regolith: RegolithConfig::default(),
             // Shell volume (not depth) shrinks with depth: breccia 38%, anorthosite 25%,
