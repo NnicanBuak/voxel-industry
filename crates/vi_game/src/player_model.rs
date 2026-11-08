@@ -118,17 +118,7 @@ impl PlayerModel {
     /// rig's clip. Crouching squashes it vertically like the first-person hands.
     pub fn body_instance(&self, player: &Player, world: &World, pose: &BodyPose, shadow_only: bool) -> ModelInstance {
         let (frame, _) = self.body_frame(player, world);
-        let tilted_up = player.body_up(world);
-        let forward = (pose.torso - tilted_up * pose.torso.dot(tilted_up)).normalize_or(frame.forward);
-        let scale = player.config.height / BODY_HEIGHT_M * VPM;
-        // glTF faces +Z with +X on the character's left.
-        let left = -frame.right;
-        let transform = Mat4::from_cols(
-            (left * scale).extend(0.0),
-            (tilted_up * scale * frame.squash).extend(0.0),
-            (forward * scale).extend(0.0),
-            frame.origin.extend(1.0),
-        );
+        let transform = Self::body_transform(&frame, player.body_up(world), pose.torso, player.config.height);
         // Model space: +Y up, +Z forward, +X left. Looking up turns the head about -X.
         let turn = |share: f32| Quat::from_rotation_y(pose.head_yaw * share) * Quat::from_rotation_x(-pose.head_pitch * share);
         let tweak = vi_render::PoseTweak {
@@ -141,6 +131,16 @@ impl PlayerModel {
             looping: pose.clip != Clip::ShovelDig, shadow_only, layer: vi_render::ModelLayer::Player,
             lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: Some(Arc::new(tweak)),
         }
+    }
+
+    /// Orthonormal body frame (scaled uniformly, squashed along its own up axis). The side axis
+    /// comes from the torso, not the view: a head turn must not shear the body.
+    fn body_transform(frame: &Frame, tilted_up: Vec3, torso: Vec3, height: f32) -> Mat4 {
+        let forward = (torso - tilted_up * torso.dot(tilted_up)).normalize_or(frame.forward - tilted_up * frame.forward.dot(tilted_up)).normalize_or(tilted_up.any_orthonormal_vector());
+        // glTF faces +Z with +X on the character's left.
+        let left = tilted_up.cross(forward).normalize_or(-frame.right);
+        let scale = height / BODY_HEIGHT_M * VPM;
+        Mat4::from_cols((left * scale).extend(0.0), (tilted_up * scale * frame.squash).extend(0.0), (forward * scale).extend(0.0), frame.origin.extend(1.0))
     }
 
     /// Model-space positions of the right and left palms in the body's current pose, and the
@@ -286,6 +286,83 @@ mod tests {
         assert!((angle - 70.0).abs() < 1.0, "head turned {angle} degrees");
         // The bone pivot stays where the animation put it.
         assert!(plain.w_axis.truncate().distance(turned.w_axis.truncate()) < 1e-4);
+    }
+
+    #[test]
+    fn head_turns_keep_bone_lengths_and_scale() {
+        let asset = asset();
+        let clip = asset.animation_index(Clip::Run.name());
+        let (head, neck) = (asset.node_index("head.x").unwrap(), asset.node_index("neck.x").unwrap());
+        let (hand, foot) = (asset.node_index("hand.r").unwrap(), asset.node_index("foot.l").unwrap());
+        let plain = asset.pose_with(clip, 0.2, true, None);
+        let axis_lengths = |m: Mat4| [m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length()];
+        for yaw in [-70.0f32, -35.0, 0.0, 35.0, 70.0] {
+            for pitch in [-32.0f32, 0.0, 68.0] {
+                let turn = |share: f32| Quat::from_rotation_y(yaw.to_radians() * share) * Quat::from_rotation_x(-pitch.to_radians() * share);
+                let tweak = PoseTweak { blend: None, turns: vec![(neck, turn(0.4)), (head, turn(0.6))], hidden: vec![] };
+                let turned = asset.pose_with(clip, 0.2, true, Some(&tweak));
+                let pos = |p: &[Mat4], n: usize| p[n].w_axis.truncate();
+                let d = |p: &[Mat4]| pos(p, head).distance(pos(p, neck));
+                assert!((d(&plain) - d(&turned)).abs() < 1e-4 * d(&plain).max(1.0), "neck length changed at {yaw}/{pitch}");
+                // Everything outside the head chain stays put.
+                assert!(pos(&plain, hand).distance(pos(&turned, hand)) < 1e-5 && pos(&plain, foot).distance(pos(&turned, foot)) < 1e-5);
+                for n in [head, neck] {
+                    let (a, b) = (axis_lengths(plain[n]), axis_lengths(turned[n]));
+                    for k in 0..3 {
+                        assert!((a[k] - b[k]).abs() < 1e-4 * a[k].max(1e-3), "bone {n} scale changed: {a:?} vs {b:?}");
+                    }
+                    assert!(turned[n].determinant().is_finite() && turned[n].determinant().abs() > 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn body_transform_is_a_pure_scaled_rotation_whatever_the_view() {
+        let up = Vec3::Y;
+        let frame = Frame { origin: Vec3::ZERO, right: Vec3::X, up, forward: Vec3::Z, squash: 1.0 };
+        let tilted = (Vec3::Y + Vec3::X * 0.5).normalize();
+        for torso in [Vec3::Z, Vec3::X, -Vec3::Z, (Vec3::X + Vec3::Z).normalize()] {
+            for u in [up, tilted] {
+                let m = PlayerModel::body_transform(&frame, u, torso, 1.8);
+                let (x, y, z) = (m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate());
+                assert!(x.dot(y).abs() < 1e-3 && y.dot(z).abs() < 1e-3 && x.dot(z).abs() < 1e-3, "sheared body");
+                assert!((x.length() - y.length()).abs() < 1e-3 && (y.length() - z.length()).abs() < 1e-3);
+                assert!(x.cross(y).dot(z) > 0.0, "mirrored body");
+            }
+        }
+    }
+
+    /// Farthest bound corner of the tool from the right palm and the grip's distance to the palm.
+    fn tool_reach(tool: Tool, clip: Clip, time: f32) -> (f32, f32) {
+        let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
+        let model = PlayerModel::new(&materials).unwrap();
+        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None };
+        let body = ModelInstance {
+            asset: model.body.clone(), transform: Mat4::IDENTITY, animation: Some(model.clip_index(clip)), time, looping: true, shadow_only: false,
+            layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
+        };
+        let inst = model.tool_instance(&body, &pose, tool, false).expect("tool model");
+        let (min, max) = inst.asset.bounds().unwrap();
+        let (_, right, ..) = model.hands(&body);
+        let reach = (0..8)
+            .map(|k| Vec3::new(if k & 1 == 0 { min.x } else { max.x }, if k & 2 == 0 { min.y } else { max.y }, if k & 4 == 0 { min.z } else { max.z }))
+            .map(|c| inst.transform.transform_point3(c).distance(right))
+            .fold(0.0, f32::max);
+        let grip = match tool { Tool::Shovel => SHOVEL_GRIP.grip, Tool::HandDrill => DRILL_GRIP.grip, _ => VACUUM_GRIP.grip };
+        (reach, inst.transform.transform_point3(grip).distance(right))
+    }
+
+    #[test]
+    fn hand_tools_stay_in_the_palm_and_close_to_the_body() {
+        for (tool, clip) in [(Tool::Shovel, Clip::ShovelIdle), (Tool::Shovel, Clip::ShovelRun), (Tool::Shovel, Clip::ShovelDig), (Tool::HandDrill, Clip::DrillWork), (Tool::Vacuum, Clip::Idle), (Tool::Vacuum, Clip::Run)] {
+            for time in [0.0, 0.3, 0.7] {
+                let (reach, grip) = tool_reach(tool, clip, time);
+                eprintln!("{tool:?} {clip:?} t={time}: reach {reach:.2} m, grip off palm {grip:.3} m");
+                assert!(grip < 0.05, "{tool:?} grip {grip} m from the palm");
+                assert!(reach < 1.0, "{tool:?} reaches {reach} m from the palm");
+            }
+        }
     }
 
     #[test]
