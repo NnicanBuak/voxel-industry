@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use vi_core::units::VOXELS_PER_METRE as VPM;
 use vi_core::MaterialRegistry;
 use vi_physics::Player;
@@ -51,6 +51,9 @@ struct HandTools {
     drill: Arc<ModelAsset>,
     /// The drill file also carries a stray shovel; its root is collapsed.
     drill_stray: Vec<usize>,
+    /// Top bone of the drill rig; its clip motion is the whole drill moving through the rig's
+    /// space, so it is pinned and only the bones below it (spinning bit) animate.
+    drill_root_bone: Vec<usize>,
     vacuum: Arc<ModelAsset>,
 }
 
@@ -151,7 +154,8 @@ impl PlayerModel {
         };
         let drill = load(DRILL_GLB, "hand_drill")?;
         let drill_stray = drill.node_index("Лопата.002").into_iter().collect();
-        let tools = HandTools { shovel: Arc::new(load(SHOVEL_GLB, "shovel")?), drill: Arc::new(drill), drill_stray, vacuum: Arc::new(load(VACUUM_GLB, "vacuum")?) };
+        let drill_root_bone = drill.node_index("Кость.003").into_iter().collect();
+        let tools = HandTools { shovel: Arc::new(load(SHOVEL_GLB, "shovel")?), drill: Arc::new(drill), drill_stray, drill_root_bone, vacuum: Arc::new(load(VACUUM_GLB, "vacuum")?) };
         Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, thigh_l, thigh_r, arm_r, arm_meshes: Arc::new(arm_meshes), body_meshes: Arc::new(body_meshes), tools: Arc::new(tools) })
     }
 
@@ -253,12 +257,9 @@ impl PlayerModel {
         let (to_world, right, left, finger) = self.hands(body);
         let (asset, grip, clip, hidden, axis_dir, side_dir) = match tool {
             // Blade-to-top runs from the left hand to the right; the blade lies flat.
-            Tool::Shovel => (&self.tools.shovel, &SHOVEL_GRIP, match pose.clip {
-                Clip::ShovelIdle => Some("Anim_Lopata_Idle"),
-                Clip::ShovelRun => Some("Anim_Lopata_Run"),
-                Clip::ShovelDig => Some("Anim_Lopata_Kopka"),
-                _ => None,
-            }, vec![], right - left, Vec3::Y),
+            // The shovel clips only move the whole shovel through the rig's space (up to a metre
+            // from the model's origin), which the hands already do: it stays in its bind pose.
+            Tool::Shovel => (&self.tools.shovel, &SHOVEL_GRIP, None, vec![], right - left, Vec3::Y),
             // The bit points where the fingers point; the crossbar stays horizontal.
             Tool::HandDrill => (&self.tools.drill, &DRILL_GRIP, (pose.clip == Clip::DrillWork).then_some("Anim_Drill_Work"), self.tools.drill_stray.clone(), finger, Vec3::X),
             Tool::Vacuum => (&self.tools.vacuum, &VACUUM_GRIP, None, vec![], finger, Vec3::Y),
@@ -281,8 +282,45 @@ impl PlayerModel {
         Some(ModelInstance {
             asset: asset.clone(), transform: to_world * matrix, animation, time: pose.time, looping: pose.clip != Clip::ShovelDig,
             shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
-            pose_tweak: (!hidden.is_empty()).then(|| Arc::new(vi_render::PoseTweak { hidden, ..Default::default() })),
+            pose_tweak: self.tool_tweak(tool).map(Arc::new),
         })
+    }
+
+    /// A tool model lying on the ground at `ground` (world voxels) with local `up`: the tool's
+    /// axis along `forward` (made horizontal), its side facing up, and its lowest point exactly
+    /// on the ground plane, so it neither sinks nor hovers. `None` for tools without a model.
+    // NOTE: nothing drops tools yet; this is the single place that knows where a tool's origin is.
+    #[allow(dead_code)]
+    pub fn tool_on_ground(&self, tool: Tool, ground: Vec3, up: Vec3, forward: Vec3) -> Option<ModelInstance> {
+        let (asset, grip) = match tool {
+            Tool::Shovel => (&self.tools.shovel, &SHOVEL_GRIP),
+            Tool::HandDrill => (&self.tools.drill, &DRILL_GRIP),
+            Tool::Vacuum => (&self.tools.vacuum, &VACUUM_GRIP),
+            _ => return None,
+        };
+        let up = up.normalize();
+        let forward = (forward - up * forward.dot(up)).normalize_or(up.any_orthonormal_vector());
+        let rotation = frame(forward, up) * frame(grip.axis, grip.side).transpose();
+        let tweak = self.tool_tweak(tool);
+        let (min, max) = asset.bounds_at(None, 0.0, false, tweak.as_ref())?;
+        let lowest = (0..8)
+            .map(|k| Vec3::new(if k & 1 == 0 { min.x } else { max.x }, if k & 2 == 0 { min.y } else { max.y }, if k & 4 == 0 { min.z } else { max.z }))
+            .map(|c| (rotation * c).dot(up))
+            .fold(f32::INFINITY, f32::min);
+        let scale = Mat3::from_diagonal(Vec3::splat(VPM));
+        let r = rotation * scale;
+        let origin = ground - up * (lowest * VPM);
+        Some(ModelInstance {
+            asset: asset.clone(), transform: Mat4::from_cols(r.x_axis.extend(0.0), r.y_axis.extend(0.0), r.z_axis.extend(0.0), origin.extend(1.0)),
+            animation: None, time: 0.0, looping: false, shadow_only: false, layer: vi_render::ModelLayer::Player,
+            lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: tweak.map(Arc::new),
+        })
+    }
+
+    /// Pose tweak that keeps a tool's own parts out of the way: the drill file's stray shovel
+    /// collapsed and the rig's top bone pinned.
+    fn tool_tweak(&self, tool: Tool) -> Option<vi_render::PoseTweak> {
+        (tool == Tool::HandDrill).then(|| vi_render::PoseTweak { hidden: self.tools.drill_stray.clone(), pinned: self.tools.drill_root_bone.clone(), ..Default::default() })
     }
 
     /// Frame of the right palm for tools drawn as boxes, taken from the animated body.
@@ -460,6 +498,58 @@ mod tests {
                 assert!(reach < 1.0, "{tool:?} reaches {reach} m from the palm");
             }
         }
+    }
+
+    /// Bounds of the tool as it is actually drawn (clip and tweak of the instance), in tool space.
+    fn posed_bounds(inst: &ModelInstance) -> (Vec3, Vec3) {
+        inst.asset.bounds_at(inst.animation, inst.time, inst.looping, inst.pose_tweak.as_deref()).unwrap()
+    }
+
+    fn corners(min: Vec3, max: Vec3) -> impl Iterator<Item = Vec3> {
+        (0..8).map(move |k| Vec3::new(if k & 1 == 0 { min.x } else { max.x }, if k & 2 == 0 { min.y } else { max.y }, if k & 4 == 0 { min.z } else { max.z }))
+    }
+
+    #[test]
+    fn clips_do_not_carry_a_hand_tool_away_from_its_origin() {
+        let model = model();
+        for (tool, clip, grip) in [
+            (Tool::Shovel, Clip::ShovelIdle, &SHOVEL_GRIP), (Tool::Shovel, Clip::ShovelRun, &SHOVEL_GRIP), (Tool::Shovel, Clip::ShovelDig, &SHOVEL_GRIP),
+            (Tool::HandDrill, Clip::DrillWork, &DRILL_GRIP), (Tool::HandDrill, Clip::Idle, &DRILL_GRIP),
+            (Tool::Vacuum, Clip::Idle, &VACUUM_GRIP),
+        ] {
+            for time in [0.0, 0.2, 0.5, 0.9] {
+                let pose = pose_of(clip, time, 0.0, 0.0, 0.0);
+                let body = body_at(&model, &pose);
+                let inst = model.tool_instance(&body, &pose, tool, false).unwrap();
+                let (bind_min, bind_max) = inst.asset.bounds_at(None, 0.0, false, inst.pose_tweak.as_deref()).unwrap();
+                let (min, max) = posed_bounds(&inst);
+                eprintln!("{tool:?}/{clip:?} t={time}: posed {min:?}..{max:?}, bind {bind_min:?}..{bind_max:?}");
+                // The drawn tool stays inside its authored envelope (the spinning bit may swell it a little).
+                let slack = Vec3::splat(0.05);
+                assert!(min.cmpge(bind_min - slack).all() && max.cmple(bind_max + slack).all(), "{tool:?}/{clip:?} t={time}: moved off its origin");
+                // The grip point is part of the drawn tool: within 3 cm of its bounds.
+                let g = grip.grip;
+                assert!(g.cmpge(min - Vec3::splat(0.03)).all() && g.cmple(max + Vec3::splat(0.03)).all(), "{tool:?}/{clip:?}: grip {g:?} outside the drawn tool");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tool_lying_on_the_ground_touches_it_without_sinking_or_hovering() {
+        let model = model();
+        for up in [Vec3::Y, Vec3::new(0.3, 1.0, -0.2).normalize()] {
+            for tool in [Tool::Shovel, Tool::HandDrill, Tool::Vacuum] {
+                let ground = Vec3::new(10.0, 20.0, 30.0);
+                let inst = model.tool_on_ground(tool, ground, up, Vec3::X).unwrap();
+                let (min, max) = posed_bounds(&inst);
+                let heights: Vec<f32> = corners(min, max).map(|c| (inst.transform.transform_point3(c) - ground).dot(up)).collect();
+                let lowest = heights.iter().copied().fold(f32::INFINITY, f32::min);
+                let highest = heights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                assert!(lowest.abs() < 1e-3, "{tool:?}: lowest point {lowest} voxels from the ground");
+                assert!(highest > 0.0 && highest < 0.4 * VPM, "{tool:?}: lies {highest} voxels thick; expected a flat tool");
+            }
+        }
+        assert!(model.tool_on_ground(Tool::Pickaxe, Vec3::ZERO, Vec3::Y, Vec3::X).is_none());
     }
 
     fn model() -> PlayerModel {

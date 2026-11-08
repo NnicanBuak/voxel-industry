@@ -946,6 +946,8 @@ impl Game {
         let physics_dt = 1.0 / PHYSICS_HZ;
         self.physics_acc += dt;
         let mut movement = input.movement;
+        movement.using_tool = (input.primary || input.secondary)
+            && matches!(self.tools.tool, Tool::Shovel | Tool::Pickaxe | Tool::Vacuum | Tool::HandDrill | Tool::Dynamite);
         // A new key cannot move through the preceding stall. Split at its press time;
         // keys held earlier keep moving, while released keys never enter a catch-up queue.
         let timing = input.movement_timing.unwrap_or_default();

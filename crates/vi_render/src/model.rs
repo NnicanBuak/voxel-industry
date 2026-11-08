@@ -626,7 +626,13 @@ impl ModelAsset {
 
     /// Bounds of the selected scene in its bind pose, in metres.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
-        let pose = self.pose(None, 0.0, false);
+        self.bounds_at(None, 0.0, false, None)
+    }
+
+    /// Bounds of the selected scene in the given clip pose, in metres. Unskinned meshes only
+    /// (props and tools); skinned vertices are taken as authored.
+    pub fn bounds_at(&self, animation: Option<usize>, time: f32, looping: bool, tweak: Option<&PoseTweak>) -> Option<(Vec3, Vec3)> {
+        let pose = self.pose_with(animation, time, looping, tweak);
         fn visit(i: usize, asset: &ModelAsset, pose: &[Mat4], min: &mut Vec3, max: &mut Vec3) {
             if let Some(mesh) = asset.nodes[i].mesh {
                 for p in &asset.meshes[mesh] {
@@ -776,6 +782,13 @@ impl ModelAsset {
                 }
             }
         }
+        if let Some(tweak) = tweak {
+            for &i in &tweak.pinned {
+                if let Some(n) = self.nodes.get(i) {
+                    local[i] = n.matrix;
+                }
+            }
+        }
         fn walk(i: usize, parent: Mat4, nodes: &[Node], local: &[Mat4], turns: &[(usize, Quat)], hidden: &[usize], world: &mut [Mat4]) {
             let mut l = local[i];
             if hidden.contains(&i) {
@@ -871,6 +884,10 @@ pub struct PoseTweak {
     pub turns: Vec<(usize, Quat)>,
     /// Node subtrees collapsed to nothing, for parts of a shared asset that should not show.
     pub hidden: Vec<usize>,
+    /// Nodes held at their authored (bind) transform whatever the clip says, so that a clip
+    /// authored in the rig's space cannot carry a prop away from its own origin. Their
+    /// children keep the clip's motion relative to them.
+    pub pinned: Vec<usize>,
     /// Mesh nodes not drawn at all. Unlike `hidden` the skeleton is untouched, so skinned parts
     /// can be shown one by one while the pose still drives the rest of the body.
     pub hidden_meshes: Vec<usize>,

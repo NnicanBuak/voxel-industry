@@ -31,6 +31,8 @@ pub struct PlayerConfig {
     pub crouch_eye_height: f32,
     /// Walk speed factor while crouched; sprint is ignored.
     pub crouch_speed_multiplier: f32,
+    /// Walk speed factor while a tool is in use; sprint is ignored.
+    pub tool_use_speed_multiplier: f32,
     /// Eye offset ahead of the body axis, metres. Past the chest, so looking down shows only the
     /// front of the torso and the hands, never its top.
     pub eye_forward: f32,
@@ -54,6 +56,7 @@ impl Default for PlayerConfig {
             crouch_height: 1.2,
             crouch_eye_height: 1.14,
             crouch_speed_multiplier: 0.45,
+            tool_use_speed_multiplier: 0.65,
             eye_forward: 0.20,
             fly_speed: 12.0,
             step_height: 0.55,
@@ -71,6 +74,9 @@ pub struct PlayerInput {
     pub up: f32,
     pub jump: bool,
     pub sprint: bool,
+    /// A tool is being used (digging, drilling, vacuuming, throwing): walking is slowed by
+    /// `PlayerConfig::tool_use_speed_multiplier` and sprint is ignored.
+    pub using_tool: bool,
     /// Held crouch key; crouches on the ground and descends with a jetpack in the air.
     pub crouch: bool,
     /// Mouse delta, radians.
@@ -485,6 +491,8 @@ impl Player {
         let mut speed = self.vox(self.config.walk_speed);
         if self.crouching {
             speed *= self.config.crouch_speed_multiplier;
+        } else if input.using_tool {
+            speed *= self.config.tool_use_speed_multiplier;
         } else if input.sprint {
             speed *= self.config.sprint_multiplier;
         }
@@ -1554,6 +1562,35 @@ mod tests {
             dash.update(&world, &PlayerInput::default(), dt);
         }
         assert!(dash.body_up(&world).dot(up) > 0.999);
+    }
+
+    #[test]
+    fn using_a_tool_slows_walking_and_cancels_sprint() {
+        let (world, start) = stair_world();
+        let peak_speed = |input: PlayerInput| {
+            let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
+            for _ in 0..300 {
+                player.update(&world, &PlayerInput::default(), 1.0 / 60.0);
+            }
+            let mut peak = 0.0f32;
+            for _ in 0..12 {
+                player.update(&world, &input, 1.0 / 60.0);
+                let up = player.up(&world);
+                peak = peak.max((player.velocity - up * player.velocity.dot(up)).length() / vi_core::units::VOXELS_PER_METRE);
+            }
+            peak
+        };
+        let config = PlayerConfig::default();
+        let walk = peak_speed(PlayerInput { forward: 1.0, ..Default::default() });
+        let sprint = peak_speed(PlayerInput { forward: 1.0, sprint: true, ..Default::default() });
+        let using = peak_speed(PlayerInput { forward: 1.0, using_tool: true, ..Default::default() });
+        let using_sprint = peak_speed(PlayerInput { forward: 1.0, sprint: true, using_tool: true, ..Default::default() });
+        assert!(sprint > walk * 1.2, "sprint {sprint} vs walk {walk}");
+        assert!(using <= config.walk_speed * config.tool_use_speed_multiplier + 1e-3, "using {using} m/s");
+        assert!(using < walk * 0.8, "using {using} vs walk {walk}");
+        assert!((using_sprint - using).abs() < 1e-3, "sprint changed the speed while using a tool: {using_sprint} vs {using}");
+        // Without use nothing changes.
+        assert!(walk <= config.walk_speed + 1e-3 && walk > 0.8 * config.walk_speed, "walk {walk}");
     }
 
     #[test]

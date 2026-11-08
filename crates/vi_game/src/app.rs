@@ -1192,6 +1192,8 @@ impl App {
             jump: !menu_open && self.keys.contains(&KeyCode::Space),
             sprint: !menu_open && (self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight)),
             crouch: !menu_open && (self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight)),
+            // Set by the game from the mouse and the held tool.
+            using_tool: false,
             look: if menu_open { Vec2::ZERO } else { self.mouse_delta * MOUSE_SENSITIVITY * self.game.graphics.mouse_sensitivity },
         };
         self.mouse_delta = Vec2::ZERO;
