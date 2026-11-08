@@ -149,17 +149,20 @@ impl MachineModels {
             if let Some(legs) = pose.platform_legs {
                 let placement = pose.placement;
                 let width = platform_edge_m(placement.length_m) / DECK_WIDTH_M;
+                let deck_bottom_m = PLATFORM_HEIGHT_M - DECK_THICKNESS_M;
                 out.push(self.platform_deck.instance_scaled(
                     placement, Vec3::new(width, 1.0, width),
                     Vec3::Y * PLATFORM_HEIGHT_M, time,
                 ));
                 for (origin, depth) in legs {
                     if depth <= 0.0 { continue; }
-                    let reach = depth / PISTON_LENGTH_M;
-                    // In the source, the support starts at the underside of the 0.25 m deck.
+                    // Depth is measured below the placement origin. Extend the piston up to
+                    // the deck underside while keeping its foot at the same ground contact.
+                    let reach = (depth + deck_bottom_m) / PISTON_LENGTH_M;
+                    let piston_offset_m = deck_bottom_m + DECK_THICKNESS_M * reach;
                     out.push(self.platform_piston.instance_scaled(
                         placement, Vec3::new(1.0, reach, 1.0),
-                        origin + Vec3::Y * (DECK_THICKNESS_M * reach), time,
+                        origin + Vec3::Y * piston_offset_m, time,
                     ));
                 }
                 continue;
@@ -224,12 +227,14 @@ mod tests {
         let world = |local| platform.origin + platform.rotation * local * vpm;
         assert_eq!(models.len(), 5);
         let (min, max) = models[0].asset.bounds().unwrap();
-        assert!(models[0].transform.transform_point3(min).abs_diff_eq(world(Vec3::new(-5.0, 0.0, -5.0)), 1e-3));
+        let deck_bottom_m = PLATFORM_HEIGHT_M - DECK_THICKNESS_M;
+        assert!(models[0].transform.transform_point3(min).abs_diff_eq(world(Vec3::new(-5.0, deck_bottom_m, -5.0)), 1e-3));
         assert!(models[0].transform.transform_point3(max).abs_diff_eq(world(Vec3::new(5.0, PLATFORM_HEIGHT_M, 5.0)), 1e-3));
         let (min, max) = models[1].asset.bounds().unwrap();
         for (piston, (origin, depth)) in models[1..].iter().zip(legs) {
             assert!(Arc::ptr_eq(&piston.asset, &models[1].asset));
-            assert!(piston.transform.transform_point3(Vec3::Y * max.y).abs_diff_eq(world(origin), 1e-3));
+            let piston_top = piston.transform.transform_point3(Vec3::Y * max.y);
+            assert!(piston_top.abs_diff_eq(world(origin + Vec3::Y * deck_bottom_m), 1e-3));
             assert!(piston.transform.transform_point3(Vec3::Y * min.y).abs_diff_eq(world(origin - Vec3::Y * depth), 1e-3));
         }
     }
