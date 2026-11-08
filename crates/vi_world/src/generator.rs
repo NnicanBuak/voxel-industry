@@ -804,32 +804,53 @@ impl Generator {
         self.caves.as_ref().is_some_and(|c| c.intersects_aabb(min - self.center, max - self.center))
     }
 
-    /// Render-only 4³ silhouette of region `coord` from 2×2×2 generator samples per 8³ chunk:
-    /// the most common solid sample when at least half are solid, otherwise air. Matches the
-    /// rule of `Chunk::coarse_proxy`, so air stays air while the exact data loads.
+    /// Render-only 4³ silhouette of region `coord`, without generating its voxels. Chunks the
+    /// generator proves homogeneous are exact; the others take 4×4×4 voxel samples and follow
+    /// the rule of `Chunk::coarse_proxy`: the most common solid material when at least half of
+    /// the samples are solid, otherwise air.
     pub fn silhouette(&self, coord: IVec3) -> Box<[MaterialId; 64]> {
+        const N: i32 = 4;
         let origin = coord * CHUNK_SIZE;
         Box::new(std::array::from_fn(|b| {
             let b = b as i32;
             let base = origin + IVec3::new(b % 4, b / 4 % 4, b / 16) * BRICK_SIZE;
-            let mut samples = [AIR; 8];
-            for (s, m) in samples.iter_mut().enumerate() {
-                let s = s as i32;
-                *m = self.voxel(base + IVec3::new(2 + (s & 1) * 4, 2 + (s >> 1 & 1) * 4, 2 + (s >> 2) * 4));
+            if let Some(m) = self.uniform_brick(base) {
+                return m;
             }
-            let solid = samples.iter().filter(|&&m| m != AIR).count();
-            if solid * 2 < samples.len() {
-                return AIR;
-            }
-            let mut best = (0, AIR);
-            for &m in samples.iter().filter(|&&m| m != AIR) {
-                let n = samples.iter().filter(|&&o| o == m).count();
-                if n > best.0 {
-                    best = (n, m);
+            let mut counts = [0u8; 256];
+            let mut solid = 0;
+            for i in 0..N * N * N {
+                let step = BRICK_SIZE / N;
+                let m = self.voxel(base + IVec3::new(i % N, i / N % N, i / (N * N)) * step + IVec3::splat(step / 2));
+                if m != AIR {
+                    counts[m as usize] += 1;
+                    solid += 1;
                 }
             }
-            best.1
+            if solid * 2 <= N * N * N {
+                return AIR;
+            }
+            (0..256).max_by_key(|&m| counts[m]).unwrap_or(0) as MaterialId
         }))
+    }
+
+    /// Every region a cave primitive may reach, ascending by index (`x + y·n + z·n²`), for the
+    /// world's air-proxy queue. One cheap box test per region (about 10 ms for 68³ regions).
+    pub fn cave_regions(&self, dims: i32) -> Vec<u32> {
+        let mut out = Vec::new();
+        if self.caves.is_none() {
+            return out;
+        }
+        for z in 0..dims {
+            for y in 0..dims {
+                for x in 0..dims {
+                    if self.region_has_caves(IVec3::new(x, y, z)) {
+                        out.push((x + y * dims + z * dims * dims) as u32);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Representative material for an unmaterialized chunk (used for GPU proxies).
@@ -1454,6 +1475,8 @@ mod modern_surface_tests {
         assert_eq!(open[5], 0, "iron-nickel layer has no caves");
     }
 
+    const CAVE_PROXY_RADIUS_TEST: i32 = 20;
+
     fn chamber_region(g: &Generator) -> IVec3 {
         let caves = g.caves.as_ref().unwrap();
         let (centre, _) = caves.chamber_centres().nth(30).unwrap();
@@ -1500,16 +1523,26 @@ mod modern_surface_tests {
     }
 
     #[test]
-    fn cave_proxy_exists_before_the_region_is_ever_requested() {
+    fn cave_proxy_arrives_before_the_region_is_ever_requested() {
         let materials = load_materials();
         let (mut world, _) = crate::World::generate(&world_config(), materials).unwrap();
         let coord = chamber_region(world.generator());
         let i = world.chunk_index(coord).unwrap();
         assert!(matches!(world.chunk(i), Chunk::Procedural));
-        let focus = ((coord + IVec3::new(2, 0, 0)) * CHUNK_SIZE).as_vec3();
-        world.stream_visible(&[], focus);
-        let Chunk::Coarse(proxy) = world.chunk(i) else { panic!("nearby cave region got no silhouette") };
+        let focus = ((coord + IVec3::new(5, 0, 0)) * CHUNK_SIZE).as_vec3();
+        // Nothing visible, nothing near: only the cave queue can fill the region.
+        let t = std::time::Instant::now();
+        while matches!(world.chunk(i), Chunk::Procedural) {
+            assert!(t.elapsed().as_secs() < 120, "no silhouette for a cave region in range");
+            world.stream_visible(&[], focus);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let Chunk::Coarse(proxy) = world.chunk(i) else { panic!("expected a silhouette") };
         assert!(proxy.iter().any(|&m| m == AIR));
+        // Far from the focus the proxy is dropped again, so the live count stays bounded.
+        let far = ((coord + IVec3::new(CAVE_PROXY_RADIUS_TEST + 6, 0, 0)) * CHUNK_SIZE).as_vec3();
+        world.stream_visible(&[], far);
+        assert!(matches!(world.chunk(i), Chunk::Procedural), "silhouette outside the radius is dropped");
     }
 
     #[test]
@@ -1529,6 +1562,70 @@ mod modern_surface_tests {
         }
         assert!(matches!(world.chunk(a), Chunk::Bricked(_) | Chunk::Uniform(_)), "two regions away stays loaded");
         assert!(matches!(world.chunk(b), Chunk::Procedural), "six regions away is evicted");
+    }
+
+    /// Cave regions spread over the whole network, `n` of them.
+    fn sample_cave_regions(g: &Generator, n: usize) -> Vec<IVec3> {
+        let dims = (g.radius as i32 * 2 + 64) / CHUNK_SIZE + 2;
+        let all = g.cave_regions(dims);
+        assert!(all.len() > 1000, "{} cave regions", all.len());
+        let step = all.len() / n;
+        all.iter().step_by(step).map(|&i| {
+            let i = i as i32;
+            IVec3::new(i % dims, i / dims % dims, i / (dims * dims))
+        }).collect()
+    }
+
+    #[test]
+    fn cave_silhouette_matches_generation_across_the_network() {
+        let g = Generator::new(&world_config(), &load_materials()).unwrap();
+        let (mut total, mut agree, mut false_stone, mut false_air, mut away_from_boundary) = (0, 0, 0, 0, 0);
+        for coord in sample_cave_regions(&g, 24) {
+            let silhouette = g.silhouette(coord);
+            let exact = g.generate_chunk(coord).coarse_proxy();
+            let class = |a: &[MaterialId; 64], c: IVec3| a[(c.x + c.y * 4 + c.z * 16) as usize] == AIR;
+            for b in 0..64 {
+                let c = IVec3::new(b % 4, b / 4 % 4, b / 16);
+                total += 1;
+                let (s, e) = (class(&silhouette, c), class(&exact, c));
+                if s == e {
+                    agree += 1;
+                    continue;
+                }
+                if !s { false_stone += 1 } else { false_air += 1 }
+                // A disagreement must touch a chunk of the other class: a boundary of one chunk.
+                let touches = [IVec3::X, IVec3::Y, IVec3::Z].iter().flat_map(|d| [c + *d, c - *d]).any(|n| {
+                    n.min_element() >= 0 && n.max_element() < 4 && class(&exact, n) != e
+                });
+                let on_region_edge = c.min_element() == 0 || c.max_element() == 3;
+                if !touches && !on_region_edge {
+                    away_from_boundary += 1;
+                }
+            }
+        }
+        let volume = agree as f32 / total as f32;
+        assert!(volume > 0.99, "silhouette matches generation in {agree}/{total} chunks");
+        assert!(false_stone as f32 / (total as f32) < 0.003, "{false_stone} rock chunks over cave air");
+        assert!(false_air as f32 / (total as f32) < 0.005, "{false_air} air chunks inside rock");
+        assert_eq!(away_from_boundary, 0, "errors only on boundaries (stone {false_stone}, air {false_air})");
+    }
+
+    #[test]
+    fn cave_mask_costs_stay_in_budget() {
+        let g = Generator::new(&world_config(), &load_materials()).unwrap();
+        let scale: u32 = if cfg!(debug_assertions) { 40 } else { 1 };
+        let dims = (g.radius as i32 * 2 + 64) / CHUNK_SIZE + 2;
+        let t = std::time::Instant::now();
+        let regions = g.cave_regions(dims);
+        assert!(t.elapsed() < std::time::Duration::from_millis(100) * scale, "scan took {:?}", t.elapsed());
+        let sample = sample_cave_regions(&g, 8);
+        let t = std::time::Instant::now();
+        for c in &sample {
+            std::hint::black_box(g.silhouette(*c));
+        }
+        let each = t.elapsed() / sample.len() as u32;
+        assert!(each < std::time::Duration::from_millis(8) * scale, "silhouette took {each:?} per region");
+        assert!(regions.len() * 64 < 4 << 20, "mask memory {} B", regions.len() * 64);
     }
 
     #[test]
