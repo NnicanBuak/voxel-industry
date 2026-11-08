@@ -139,6 +139,11 @@ impl KeyboardState {
         self.held.get(&code).map_or(f32::INFINITY, |&since| now.duration_since(since).as_secs_f32())
     }
 
+    fn either_age(&self, left: KeyCode, right: KeyCode, now: Instant) -> f32 {
+        [left, right].iter().filter_map(|code| self.held.get(code)).min()
+            .map_or(f32::INFINITY, |&since| now.duration_since(since).as_secs_f32())
+    }
+
     fn axis_age(&self, positive: KeyCode, negative: KeyCode, now: Instant) -> f32 {
         match (self.contains(&positive), self.contains(&negative)) {
             (true, false) => self.age(positive, now),
@@ -153,8 +158,8 @@ impl KeyboardState {
             right: self.axis_age(KeyCode::KeyD, KeyCode::KeyA, now),
             up: self.axis_age(KeyCode::Space, KeyCode::ControlLeft, now),
             jump: self.age(KeyCode::Space, now),
-            sprint: self.age(KeyCode::ShiftLeft, now),
-            crouch: self.age(KeyCode::ControlLeft, now),
+            sprint: self.either_age(KeyCode::ShiftLeft, KeyCode::ShiftRight, now),
+            crouch: self.either_age(KeyCode::ControlLeft, KeyCode::ControlRight, now),
         }
     }
 }
@@ -1170,8 +1175,8 @@ impl App {
                 0.0
             },
             jump: !menu_open && self.keys.contains(&KeyCode::Space),
-            sprint: !menu_open && self.keys.contains(&KeyCode::ShiftLeft),
-            crouch: !menu_open && !fly && self.keys.contains(&KeyCode::ControlLeft),
+            sprint: !menu_open && (self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight)),
+            crouch: !menu_open && (self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight)),
             look: if menu_open { Vec2::ZERO } else { self.mouse_delta * MOUSE_SENSITIVITY * self.game.graphics.mouse_sensitivity },
         };
         self.mouse_delta = Vec2::ZERO;
