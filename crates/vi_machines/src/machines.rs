@@ -32,8 +32,8 @@ pub const AUTOLIFT_MARGIN_M: f32 = 0.01;
 /// Foundation module footprint and deck thickness, metres.
 pub const PLATFORM_M: f32 = 5.0;
 pub const PLATFORM_HEIGHT_M: f32 = 1.0;
-/// Footprint of the launch pad's foundation, metres, matching the unscaled deck model.
-pub const PAD_PLATFORM_M: f32 = 16.7;
+/// Footprint of the launch pad's Foundation, metres.
+pub const PAD_PLATFORM_M: f32 = PLATFORM_M;
 /// Highest a foundation's legs may reach above the ground or the foundation below, metres.
 pub const PLATFORM_MAX_RISE_M: f32 = 10.0;
 /// Longest leg a foundation may stand on, metres: the rise plus what a slope under its footprint adds.
