@@ -3,6 +3,8 @@
 pub mod assets;
 pub mod config;
 pub mod determinism;
+#[cfg(test)]
+mod determinism_lint;
 pub mod material;
 pub mod noise;
 pub mod pressure;
