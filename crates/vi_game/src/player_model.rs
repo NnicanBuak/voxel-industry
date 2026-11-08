@@ -39,6 +39,12 @@ pub struct PlayerModel {
     thigh_r: usize,
     /// Right upper arm: the aimed arm turns about this bone's pivot.
     arm_r: usize,
+    root: usize,
+    arm_l: usize,
+    forearm_r: usize,
+    forearm_l: usize,
+    shoulder_r: usize,
+    shoulder_l: usize,
     /// Mesh nodes that stay visible in first person (arms and hands), and all the others.
     arm_meshes: Arc<Vec<usize>>,
     body_meshes: Arc<Vec<usize>>,
@@ -79,6 +85,24 @@ const DRILL_GRIP: Grip = Grip { axis: Vec3::NEG_Y, side: Vec3::X, grip: Vec3::ne
 /// z = -0.04..0.
 const VACUUM_GRIP: Grip = Grip { axis: Vec3::Z, side: Vec3::Y, grip: Vec3::new(0.0, 0.08, -0.02), forward_bias: 0.6 };
 
+/// Shovel model size relative to the authored one; the grip point scales with it.
+const SHOVEL_SCALE: f32 = 1.510;
+/// Forward lean of the torso the dig clip may keep, radians (10 degrees): the clip bends the
+/// whole body over the blade, the rest of the lean is taken out.
+const DIG_LEAN_MAX: f32 = 10.0 * std::f32::consts::PI / 180.0;
+/// Standing breath: period, chest lift (metres, model space) and arm sway (radians, 2 degrees).
+const BREATH_PERIOD_S: f32 = 3.0;
+const BREATH_LIFT_M: f32 = 0.01;
+const BREATH_SWAY: f32 = 2.0 * std::f32::consts::PI / 180.0;
+/// Handles of the hand drill's crossbar in tool space, metres: right hand (model -X) and left.
+const DRILL_HANDLES: [Vec3; 2] = [Vec3::new(-0.12, 0.684, 0.0), Vec3::new(0.12, 0.684, 0.0)];
+/// Two-handed drill: its handle centre sits this far below the neck and in front of it (model
+/// space, metres); the bit points where the head looks, within these limits (radians).
+const DRILL_HOLD: Vec3 = Vec3::new(0.0, -0.30, 0.34);
+const DRILL_PITCH_MIN: f32 = -70.0 * std::f32::consts::PI / 180.0;
+const DRILL_PITCH_MAX: f32 = 5.0 * std::f32::consts::PI / 180.0;
+const DRILL_YAW_MAX: f32 = 35.0 * std::f32::consts::PI / 180.0;
+
 /// The aimed arm turns at most this far from where the clip holds it, radians (80 degrees).
 const AIM_ARM_LIMIT: f32 = 80.0 * std::f32::consts::PI / 180.0;
 
@@ -93,6 +117,37 @@ fn aim_direction(pose: &BodyPose) -> Vec3 {
     let (sy, cy) = pose.aim_yaw.sin_cos();
     let (sp, cp) = pose.aim_pitch.sin_cos();
     Vec3::new(sy * cp, sp, cy * cp)
+}
+
+fn rotation_of(m: &Mat4) -> Quat {
+    Quat::from_mat3(&Mat3::from_cols(m.x_axis.truncate().normalize(), m.y_axis.truncate().normalize(), m.z_axis.truncate().normalize()))
+}
+
+/// Adds a model-space turn about a bone's pivot after the turn it already has, if any.
+fn add_turn(turns: &mut Vec<(usize, Quat)>, node: usize, turn: Quat) {
+    match turns.iter_mut().find(|t| t.0 == node) {
+        Some(t) => t.1 = turn * t.1,
+        None => turns.push((node, turn)),
+    }
+}
+
+/// Turns of the upper arm (about the shoulder) and the forearm (about the elbow) that bring the
+/// hand bone to `target` in model space, as far as the arm reaches. Pure rotations: bone lengths
+/// and scales stay as they are. The elbow bends the way it does in `pose`.
+fn two_bone_turns(pose: &[Mat4], arm: usize, fore: usize, hand: usize, target: Vec3) -> (Quat, Quat) {
+    let (s, e, w) = (pose[arm].w_axis.truncate(), pose[fore].w_axis.truncate(), pose[hand].w_axis.truncate());
+    let (l1, l2) = ((e - s).length(), (w - e).length());
+    let to = target - s;
+    let u = to.normalize_or(Vec3::NEG_Y);
+    let d = to.length().clamp((l1 - l2).abs() + 1e-3, l1 + l2 - 1e-3);
+    let a = (l1 * l1 - l2 * l2 + d * d) / (2.0 * d);
+    let h = (l1 * l1 - a * a).max(0.0).sqrt();
+    let pole = ((e - s) - u * (e - s).dot(u)).normalize_or(u.any_orthonormal_vector());
+    let elbow = s + u * a + pole * h;
+    let upper = Quat::from_rotation_arc((e - s).normalize(), (elbow - s).normalize());
+    let wrist = elbow + upper * (w - e);
+    let lower = Quat::from_rotation_arc((wrist - elbow).normalize(), (s + u * d - elbow).normalize());
+    (upper, lower)
 }
 
 /// Frame whose first axis is `axis` and whose second is `side` made perpendicular to it.
@@ -138,6 +193,8 @@ impl PlayerModel {
         let thigh_l = body.node_index("thigh_stretch.l").ok_or_else(|| anyhow::anyhow!("player body model has no left thigh bone"))?;
         let thigh_r = body.node_index("thigh_stretch.r").ok_or_else(|| anyhow::anyhow!("player body model has no right thigh bone"))?;
         let arm_r = body.node_index("arm_stretch.r").ok_or_else(|| anyhow::anyhow!("player body model has no right arm bone"))?;
+        let bone = |name: &str| body.node_index(name).ok_or_else(|| anyhow::anyhow!("player body model has no bone {name}"));
+        let (root, arm_l, forearm_r, forearm_l, shoulder_r, shoulder_l) = (bone("root.x")?, bone("arm_stretch.l")?, bone("forearm_stretch.r")?, bone("forearm_stretch.l")?, bone("shoulder.r")?, bone("shoulder.l")?);
         let mut arm_bones = Vec::new();
         for base in ARM_BONES {
             for side in ["l", "r"] {
@@ -156,7 +213,7 @@ impl PlayerModel {
         let drill_stray = drill.node_index("Лопата.002").into_iter().collect();
         let drill_root_bone = drill.node_index("Кость.003").into_iter().collect();
         let tools = HandTools { shovel: Arc::new(load(SHOVEL_GLB, "shovel")?), drill: Arc::new(drill), drill_stray, drill_root_bone, vacuum: Arc::new(load(VACUUM_GLB, "vacuum")?) };
-        Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, thigh_l, thigh_r, arm_r, arm_meshes: Arc::new(arm_meshes), body_meshes: Arc::new(body_meshes), tools: Arc::new(tools) })
+        Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, thigh_l, thigh_r, arm_r, root, arm_l, forearm_r, forearm_l, shoulder_r, shoulder_l, arm_meshes: Arc::new(arm_meshes), body_meshes: Arc::new(body_meshes), tools: Arc::new(tools) })
     }
 
     fn clip_index(&self, clip: Clip) -> usize {
@@ -199,11 +256,89 @@ impl PlayerModel {
             let legs = Quat::from_rotation_y(pose.leg_yaw);
             tweak.turns.extend([(self.thigh_l, legs), (self.thigh_r, legs)]);
         }
+        self.straighten_dig(pose, looping, &mut tweak);
+        self.breathe(pose, &mut tweak);
         if pose.aim_weight > 0.0 {
             let plain = self.body.pose_with(Some(self.clip_index(pose.clip)), pose.time, looping, Some(&tweak));
-            tweak.turns.push((self.arm_r, self.aim_turn(&plain, pose)));
+            let turn = self.aim_turn(&plain, pose);
+            add_turn(&mut tweak.turns, self.arm_r, turn);
+        }
+        if pose.two_hand {
+            let plain = self.body.pose_with(Some(self.clip_index(pose.clip)), pose.time, looping, Some(&tweak));
+            let (tool, _) = self.drill_frame(&plain, pose);
+            let handles = DRILL_HANDLES.map(|h| tool.transform_point3(h));
+            for (arm, fore, hand, target) in [(self.arm_r, self.forearm_r, self.hand_r, handles[0]), (self.arm_l, self.forearm_l, self.hand_l, handles[1])] {
+                let (upper, lower) = two_bone_turns(&plain, arm, fore, hand, target);
+                add_turn(&mut tweak.turns, arm, upper);
+                add_turn(&mut tweak.turns, fore, lower);
+            }
         }
         tweak
+    }
+
+    /// The dig clip bends the whole body over the blade: torso far past `DIG_LEAN_MAX`, pelvis
+    /// dropped and the leg chain tilted with it. The torso is turned back about the pelvis, the
+    /// pelvis returns to where the legs' own clip has it, the legs are kept upright, and the arms
+    /// reach for the hands' original places as far as they can.
+    fn straighten_dig(&self, pose: &BodyPose, looping: bool, tweak: &mut vi_render::PoseTweak) {
+        if pose.clip != Clip::ShovelDig && pose.fade.map(|f| f.0) != Some(Clip::ShovelDig) {
+            return;
+        }
+        let clip = Some(self.clip_index(pose.clip));
+        let plain = self.body.pose_with(clip, pose.time, looping, Some(tweak));
+        let bind = self.body.pose(None, 0.0, false);
+        let legs = self.body.pose_with(Some(self.clip_index(pose.leg_clip)), pose.leg_time, true, None);
+        let (root, neck) = (plain[self.root].w_axis.truncate(), plain[self.neck].w_axis.truncate());
+        let spine = neck - root;
+        let correction = Quat::from_rotation_x(-(spine.z.atan2(spine.y) - DIG_LEAN_MAX).max(0.0));
+        let bind_root = rotation_of(&bind[self.root]).inverse();
+        let pelvis_now = correction * rotation_of(&plain[self.root]) * bind_root;
+        let pelvis_legs = rotation_of(&legs[self.root]) * bind_root;
+        // The legs were authored under the leg clip's pelvis, not under the dig pelvis.
+        let legs_upright = pelvis_legs * pelvis_now.inverse();
+        let leg_root = legs[self.root].w_axis.truncate();
+        add_turn(&mut tweak.turns, self.root, correction);
+        tweak.shifts.push((self.root, Vec3::new(0.0, leg_root.y - root.y, leg_root.z - root.z)));
+        for thigh in [self.thigh_l, self.thigh_r] {
+            match tweak.turns.iter_mut().find(|t| t.0 == thigh) {
+                Some(t) => t.1 = t.1 * legs_upright,
+                None => tweak.turns.push((thigh, legs_upright)),
+            }
+        }
+        let fixed = self.body.pose_with(clip, pose.time, looping, Some(tweak));
+        for (arm, fore, hand) in [(self.arm_r, self.forearm_r, self.hand_r), (self.arm_l, self.forearm_l, self.hand_l)] {
+            let (upper, lower) = two_bone_turns(&fixed, arm, fore, hand, plain[hand].w_axis.truncate());
+            add_turn(&mut tweak.turns, arm, upper);
+            add_turn(&mut tweak.turns, fore, lower);
+        }
+    }
+
+    /// Procedural standing sway in place of the idle clips (which are held on their first
+    /// frame): chest and shoulders rise and fall a centimetre over one breath and the arms
+    /// swing a couple of degrees. Pure translations and turns: bone scales stay as authored.
+    fn breathe(&self, pose: &BodyPose, tweak: &mut vi_render::PoseTweak) {
+        if !pose.clip.is_idle() {
+            return;
+        }
+        let phase = std::f32::consts::TAU * pose.breath / BREATH_PERIOD_S;
+        let lift = Vec3::Y * BREATH_LIFT_M * phase.sin();
+        tweak.shifts.extend([(self.neck, lift), (self.shoulder_r, lift), (self.shoulder_l, lift)]);
+        let sway = BREATH_SWAY * phase.sin();
+        add_turn(&mut tweak.turns, self.arm_l, Quat::from_rotation_z(sway));
+        add_turn(&mut tweak.turns, self.arm_r, Quat::from_rotation_z(-sway));
+    }
+
+    /// Hand drill held with both hands, in body model space: where the tool sits and the unit
+    /// direction of the bit. Depends on the neck and the head's look only, never on the arms, so
+    /// the arm solver and the tool agree on it.
+    fn drill_frame(&self, plain: &[Mat4], pose: &BodyPose) -> (Mat4, Vec3) {
+        let neck = plain[self.neck].w_axis.truncate();
+        let (yaw, pitch) = (pose.head_yaw.clamp(-DRILL_YAW_MAX, DRILL_YAW_MAX), pose.head_pitch.clamp(DRILL_PITCH_MIN, DRILL_PITCH_MAX));
+        let dir = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
+        let rotation = frame(dir, Vec3::X) * frame(DRILL_GRIP.axis, DRILL_GRIP.side).transpose();
+        let centre = (DRILL_HANDLES[0] + DRILL_HANDLES[1]) * 0.5;
+        let at = neck + DRILL_HOLD - rotation * centre;
+        (Mat4::from_cols(rotation.x_axis.extend(0.0), rotation.y_axis.extend(0.0), rotation.z_axis.extend(0.0), at.extend(1.0)), dir)
     }
 
     /// Model-space turn of the right upper arm that brings the hand's pointing direction towards
@@ -255,7 +390,10 @@ impl PlayerModel {
     /// Tool model held in the hands of `body`, following the body's clip. `None` for tools drawn as boxes.
     pub fn tool_instance(&self, body: &ModelInstance, pose: &BodyPose, tool: Tool, shadow_only: bool) -> Option<ModelInstance> {
         let (to_world, right, left, finger) = self.hands(body);
-        let (asset, grip, clip, hidden, axis_dir, side_dir) = match tool {
+        if tool == Tool::HandDrill && pose.two_hand {
+            return Some(self.two_handed_drill(body, pose, shadow_only));
+        }
+        let (asset, grip, clip, _, axis_dir, side_dir) = match tool {
             // Blade-to-top runs from the left hand to the right; the blade lies flat.
             // The shovel clips only move the whole shovel through the rig's space (up to a metre
             // from the model's origin), which the hands already do: it stays in its bind pose.
@@ -274,9 +412,10 @@ impl PlayerModel {
         let world = frame(axis_dir, side_dir);
         let local = frame(grip.axis, grip.side);
         let rotation = world * local.transpose();
+        let size = Self::tool_scale(tool);
         let matrix = Mat4::from_cols(
-            rotation.x_axis.extend(0.0), rotation.y_axis.extend(0.0), rotation.z_axis.extend(0.0),
-            (right - rotation * grip.grip).extend(1.0),
+            (rotation.x_axis * size).extend(0.0), (rotation.y_axis * size).extend(0.0), (rotation.z_axis * size).extend(0.0),
+            (right - rotation * (grip.grip * size)).extend(1.0),
         );
         let animation = clip.and_then(|name| asset.animation_index(name));
         Some(ModelInstance {
@@ -284,6 +423,24 @@ impl PlayerModel {
             shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
             pose_tweak: self.tool_tweak(tool).map(Arc::new),
         })
+    }
+
+    /// Size of a tool model relative to the authored one.
+    fn tool_scale(tool: Tool) -> f32 {
+        if tool == Tool::Shovel { SHOVEL_SCALE } else { 1.0 }
+    }
+
+    /// The drill in both hands: handle centre in front of the chest, bit towards the look, the
+    /// arms reaching the handles (see `body_tweak`).
+    fn two_handed_drill(&self, body: &ModelInstance, pose: &BodyPose, shadow_only: bool) -> ModelInstance {
+        let matrices = body.asset.pose_with(body.animation, body.time, body.looping, body.pose_tweak.as_deref());
+        let (matrix, _) = self.drill_frame(&matrices, pose);
+        ModelInstance {
+            asset: self.tools.drill.clone(), transform: body.transform * matrix,
+            animation: (pose.clip == Clip::DrillWork).then(|| self.tools.drill.animation_index("Anim_Drill_Work")).flatten(),
+            time: pose.time, looping: true, shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
+            pose_tweak: self.tool_tweak(Tool::HandDrill).map(Arc::new),
+        }
     }
 
     /// A tool model lying on the ground at `ground` (world voxels) with local `up`: the tool's
@@ -307,9 +464,9 @@ impl PlayerModel {
             .map(|k| Vec3::new(if k & 1 == 0 { min.x } else { max.x }, if k & 2 == 0 { min.y } else { max.y }, if k & 4 == 0 { min.z } else { max.z }))
             .map(|c| (rotation * c).dot(up))
             .fold(f32::INFINITY, f32::min);
-        let scale = Mat3::from_diagonal(Vec3::splat(VPM));
-        let r = rotation * scale;
-        let origin = ground - up * (lowest * VPM);
+        let size = VPM * Self::tool_scale(tool);
+        let r = rotation * Mat3::from_diagonal(Vec3::splat(size));
+        let origin = ground - up * (lowest * size);
         Some(ModelInstance {
             asset: asset.clone(), transform: Mat4::from_cols(r.x_axis.extend(0.0), r.y_axis.extend(0.0), r.z_axis.extend(0.0), origin.extend(1.0)),
             animation: None, time: 0.0, looping: false, shadow_only: false, layer: vi_render::ModelLayer::Player,
@@ -472,7 +629,7 @@ mod tests {
     fn tool_reach(tool: Tool, clip: Clip, time: f32) -> (f32, f32) {
         let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
         let model = PlayerModel::new(&materials).unwrap();
-        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None };
+        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0 };
         let body = ModelInstance {
             asset: model.body.clone(), transform: Mat4::IDENTITY, animation: Some(model.clip_index(clip)), time, looping: true, shadow_only: false,
             layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
@@ -552,6 +709,144 @@ mod tests {
         assert!(model.tool_on_ground(Tool::Pickaxe, Vec3::ZERO, Vec3::Y, Vec3::X).is_none());
     }
 
+    fn scales(m: &Mat4) -> [f32; 3] {
+        [m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length()]
+    }
+
+    fn assert_same_scales(plain: &[Mat4], posed: &[Mat4], what: &str) {
+        for n in 0..plain.len() {
+            let (a, b) = (scales(&plain[n]), scales(&posed[n]));
+            assert!((0..3).all(|k| (a[k] - b[k]).abs() < 1e-4 * a[k].max(1e-3)), "{what}: node {n} scale changed");
+        }
+    }
+
+    /// Angle of the pelvis-to-neck line from the vertical, degrees, leaning forward positive.
+    fn torso_lean(model: &PlayerModel, pose: &[Mat4]) -> f32 {
+        let v = pose[model.neck].w_axis.truncate() - pose[model.root].w_axis.truncate();
+        v.z.atan2(v.y).to_degrees()
+    }
+
+    #[test]
+    fn digging_keeps_the_torso_nearly_upright_and_the_pelvis_at_standing_height() {
+        let model = model();
+        let asset = model.body.clone();
+        for clip_time in [0.0f32, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9] {
+            let mut pose = pose_of(Clip::ShovelDig, clip_time, 0.0, 0.0, 0.0);
+            pose.leg_clip = Clip::Idle;
+            let tweak = model.body_tweak(&pose);
+            let dig = Some(model.clip_index(Clip::ShovelDig));
+            let raw = asset.pose_with(dig, clip_time, false, None);
+            let got = asset.pose_with(dig, clip_time, false, Some(&tweak));
+            let legs = asset.pose_with(Some(model.clip_index(Clip::Idle)), 0.0, true, None);
+            let (before, after) = (torso_lean(&model, &raw), torso_lean(&model, &got));
+            eprintln!("dig t={clip_time}: lean {before:.1} -> {after:.1} deg, pelvis y {:.3} -> {:.3} (legs {:.3})", raw[model.root].w_axis.y, got[model.root].w_axis.y, legs[model.root].w_axis.y);
+            assert!(before > 30.0, "the raw clip should be bent over, was {before} degrees");
+            assert!(after.abs() <= 12.0, "dig leans {after} degrees");
+            assert!((got[model.root].w_axis.y - legs[model.root].w_axis.y).abs() < 0.02, "pelvis height {} vs standing {}", got[model.root].w_axis.y, legs[model.root].w_axis.y);
+            // The leg chain hangs from the hips exactly like the standing legs.
+            let knee = asset.node_index("leg_stretch.l").unwrap();
+            let shin = |p: &[Mat4]| (p[knee].w_axis - p[model.thigh_l].w_axis).truncate().normalize();
+            assert!(shin(&got).dot(shin(&legs)) > 0.99, "leg tilted: {:?} vs standing {:?}", shin(&got), shin(&legs));
+            assert_same_scales(&raw, &got, "dig");
+        }
+    }
+
+    #[test]
+    fn the_shovel_is_one_point_five_one_times_larger_with_its_handle_in_the_palm() {
+        let model = model();
+        let pose = pose_of(Clip::ShovelIdle, 0.0, 0.0, 0.0, 0.0);
+        let body = body_at(&model, &pose);
+        let shovel = model.tool_instance(&body, &pose, Tool::Shovel, false).unwrap();
+        let vacuum = model.tool_instance(&body, &pose, Tool::Vacuum, false).unwrap();
+        for k in scales(&shovel.transform) {
+            assert!((k / SHOVEL_SCALE - 1.0).abs() < 0.01, "shovel scale {k}");
+        }
+        for k in scales(&vacuum.transform) {
+            assert!((k - 1.0).abs() < 0.01, "other tools keep their size: {k}");
+        }
+        let (_, right, ..) = model.hands(&body);
+        let grip = shovel.transform.transform_point3(SHOVEL_GRIP.grip);
+        assert!(grip.distance(right) < 0.03, "grip {} m from the palm", grip.distance(right));
+        // Lying on the ground it is the same size.
+        let flat = model.tool_on_ground(Tool::Shovel, Vec3::ZERO, Vec3::Y, Vec3::X).unwrap();
+        for k in scales(&flat.transform) {
+            assert!((k / (SHOVEL_SCALE * VPM) - 1.0).abs() < 0.01);
+        }
+    }
+
+    fn drill_dir(yaw_deg: f32, pitch_deg: f32) -> Vec3 {
+        let (yaw, pitch) = (yaw_deg.to_radians().clamp(-DRILL_YAW_MAX, DRILL_YAW_MAX), pitch_deg.to_radians().clamp(DRILL_PITCH_MIN, DRILL_PITCH_MAX));
+        Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos())
+    }
+
+    #[test]
+    fn the_drill_is_held_by_both_hands_at_its_two_handles() {
+        let model = model();
+        let hand_l = model.hand_l;
+        for (clip, yaw, pitch) in [(Clip::DrillWork, 0.0f32, 0.0f32), (Clip::DrillWork, 20.0, -40.0), (Clip::Idle, 0.0, -60.0), (Clip::Run, -25.0, 10.0)] {
+            for time in [0.0f32, 0.3, 0.7] {
+                let mut pose = pose_of(clip, time, 0.0, 0.0, 0.0);
+                pose.two_hand = true;
+                pose.head_yaw = yaw.to_radians();
+                pose.head_pitch = pitch.to_radians();
+                let body = body_at(&model, &pose);
+                let drill = model.tool_instance(&body, &pose, Tool::HandDrill, false).unwrap();
+                let got = body.asset.pose_with(body.animation, body.time, body.looping, body.pose_tweak.as_deref());
+                let plain = body.asset.pose_with(body.animation, body.time, body.looping, None);
+                let handles = DRILL_HANDLES.map(|h| drill.transform.transform_point3(h));
+                let hands = [got[model.hand_r].w_axis.truncate(), got[hand_l].w_axis.truncate()];
+                for k in 0..2 {
+                    assert!(hands[k].distance(handles[k]) < 0.05, "{clip:?} t={time} yaw {yaw} pitch {pitch}: hand {k} is {} m from its handle", hands[k].distance(handles[k]));
+                }
+                let mid = (hands[0] + hands[1]) * 0.5;
+                let centre = drill.transform.transform_point3((DRILL_HANDLES[0] + DRILL_HANDLES[1]) * 0.5);
+                assert!(mid.distance(centre) < 0.05, "drill centre is {} m from the middle of the hands", mid.distance(centre));
+                // The bit leads away from the hands, along the look.
+                let bit = drill.transform.transform_point3(Vec3::ZERO);
+                assert!((bit - centre).normalize().dot(drill_dir(yaw, pitch)) > 0.95, "bit does not point along the look");
+                // Arms only turn: bone lengths and scales are as authored.
+                assert_same_scales(&plain, &got, "two-handed drill");
+                for (a, b, c) in [(model.arm_r, model.forearm_r, model.hand_r), (model.arm_l, model.forearm_l, hand_l)] {
+                    let len = |p: &[Mat4]| ((p[b].w_axis - p[a].w_axis).truncate().length(), (p[c].w_axis - p[b].w_axis).truncate().length());
+                    let (x, y) = (len(&plain), len(&got));
+                    assert!((x.0 - y.0).abs() < 1e-4 && (x.1 - y.1).abs() < 1e-4, "bone lengths changed: {x:?} -> {y:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn standing_breath_is_a_small_three_second_sway_without_clips() {
+        let model = model();
+        let asset = model.body.clone();
+        for clip in [Clip::Idle, Clip::ShovelIdle] {
+            let at = |breath: f32| {
+                let mut pose = pose_of(clip, 0.0, 0.0, 0.0, 0.0);
+                pose.breath = breath;
+                let body = body_at(&model, &pose);
+                asset.pose_with(body.animation, body.time, body.looping, body.pose_tweak.as_deref())
+            };
+            let rest = at(0.0);
+            let chest = |p: &[Mat4]| (p[model.neck].w_axis.y, p[model.shoulder_r].w_axis.y);
+            let (mut lo, mut hi) = (0.0f32, 0.0f32);
+            for step in 0..120 {
+                let t = step as f32 * 0.05;
+                let (neck, shoulder) = chest(&at(t));
+                let (dn, ds) = (neck - chest(&rest).0, shoulder - chest(&rest).1);
+                assert!(dn.abs() <= 0.015 && ds.abs() <= 0.015, "{clip:?} t={t}: chest moved {dn} / {ds}");
+                lo = lo.min(dn);
+                hi = hi.max(dn);
+                // One period is three seconds.
+                assert!((chest(&at(t + BREATH_PERIOD_S)).0 - neck).abs() < 1e-4, "not periodic with {BREATH_PERIOD_S} s");
+                assert_same_scales(&rest, &at(t), "breath");
+            }
+            assert!(hi > 0.008 && lo < -0.008, "breath too faint: {lo}..{hi}");
+            // The peak is a quarter period in, the half period is back at rest.
+            assert!((chest(&at(BREATH_PERIOD_S * 0.25)).0 - chest(&rest).0 - BREATH_LIFT_M).abs() < 1e-4);
+            assert!((chest(&at(BREATH_PERIOD_S * 0.5)).0 - chest(&rest).0).abs() < 1e-4);
+        }
+    }
+
     fn model() -> PlayerModel {
         let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
         PlayerModel::new(&materials).unwrap()
@@ -568,7 +863,7 @@ mod tests {
     fn pose_of(clip: Clip, time: f32, yaw_deg: f32, pitch_deg: f32, weight: f32) -> BodyPose {
         BodyPose {
             torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None,
-            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None,
+            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0,
         }
     }
 
@@ -745,15 +1040,20 @@ mod tests {
             let action = asset.pose_with(Some(model.clip_index(clip)), pose.time, looping, None);
             // Bones are compared relative to the hip root, which keeps the action clip's motion.
             let rel = |p: &[Mat4], n: &str| p[node("root.x")].inverse() * p[node(n)];
+            if clip == Clip::ShovelDig {
+                // The dig pose is straightened: the leg chain is upright like the run pose's, the
+                // arms are re-aimed at the hands' places, so only the legs' shape is compared.
+                let thigh = |p: &[Mat4], n: &str| p[node("thigh_stretch.l")].inverse() * p[node(n)];
+                for n in legs {
+                    assert!(thigh(&got, n).abs_diff_eq(thigh(&run_pose, n), 1e-3), "{clip:?}: {n} is not in the run pose");
+                }
+                continue;
+            }
             for n in legs {
                 assert!(rel(&got, n).abs_diff_eq(rel(&run_pose, n), 1e-3), "{clip:?}: {n} is not in the run pose");
             }
             for n in upper {
                 assert!(got[node(n)].abs_diff_eq(action[node(n)], 1e-4), "{clip:?}: {n} is not in the action pose");
-            }
-            // The run clip's legs really differ from the action clip's, so the check means something.
-            if clip == Clip::ShovelDig {
-                assert!(!rel(&action, "foot.l").abs_diff_eq(rel(&run_pose, "foot.l"), 1e-3));
             }
         }
         // Standing on the ground: legs in Idle.
