@@ -2270,7 +2270,6 @@ impl MachineSystem {
                 }
 
                 (State::Rocket(rocket), _) => {
-                    rocket::intake_visuals(x, &self.palette, &mut out);
                     rocket::rocket_visuals(x, rocket, self.tick, alpha, m.placement.kind == MachineKind::CargoCapsule, &self.palette, &mut out);
                 }
                 _ => {}
@@ -2449,7 +2448,7 @@ impl MachineSystem {
         Some(rocket::receiver_near(Xform::new(&machine.placement, self.rates.voxel_m), from))
     }
 
-    /// Positions of the four collection mouths, in world voxel coordinates.
+    /// Positions of the collection mouths, in world voxel coordinates.
     pub fn rocket_receivers(&self) -> Vec<Vec3> {
         let Some(machine) = self.cargo_ship() else { return Vec::new() };
         let x = Xform::new(&machine.placement, self.rates.voxel_m);
@@ -3031,7 +3030,7 @@ mod drill_save_size_tests {
     }
 
     #[test]
-    fn all_four_intakes_collect_exposed_grounded_sand_without_touching_other_material() {
+    fn the_intake_collects_exposed_grounded_sand_without_touching_other_material() {
         for (center, outward) in rocket::PAD_INTAKES {
             let mut world = small_world(640);
             let mut machines = MachineSystem::new(world.materials()).unwrap();

@@ -529,7 +529,7 @@ pub(super) fn capsule_colliders(x: Xform) -> Vec<Obb> {
     model_obbs(x, &boxes, Vec3::ZERO)
 }
 
-/// Box colliders of the deck model in the pad foundation's frame.
+/// Boxes of the deck model in the pad foundation's frame; their cells become pad hull voxels.
 pub(super) fn pad_colliders(x: Xform) -> Vec<Obb> {
     static BOXES: std::sync::OnceLock<Vec<ModelBox>> = std::sync::OnceLock::new();
     let boxes = BOXES.get_or_init(|| pad_deck_boxes().chain(PAD_DETAILS.iter().copied()).flat_map(cut_pad_box).collect());
@@ -547,14 +547,9 @@ pub(super) fn ship_hull_cells(x: Xform, capsule: bool) -> Vec<IVec3> {
     cells
 }
 
-/// Intake centres and outward directions in the rocket frame, metres. The fourth intake
-/// sits to the left of the ramp. The same positions drive visuals, collection and navigation.
-pub(super) const PAD_INTAKES: [(Vec3, Vec3); 4] = [
-    (Vec3::new(-8.1, -1.2, 0.0), Vec3::NEG_X),
-    (Vec3::new(7.1, -1.2, 0.0), Vec3::X),
-    (Vec3::new(0.0, -1.2, -6.3), Vec3::NEG_Z),
-    (Vec3::new(-1.8, -1.2, 8.4), Vec3::Z),
-];
+/// Intake centre and outward direction in the rocket frame, metres: a single funnel behind the
+/// capsule. The same position drives collection, navigation and the HUD.
+pub(super) const PAD_INTAKES: [(Vec3, Vec3); 1] = [(Vec3::new(0.0, -1.2, -6.3), Vec3::NEG_Z)];
 pub(super) const INTAKE_NEAR: f32 = -0.2;
 pub(super) const INTAKE_FAR: f32 = 3.0;
 pub(super) fn intake_half_width(depth: f32) -> f32 { 1.1 + depth.max(0.0) * 0.35 }
@@ -562,22 +557,6 @@ pub(super) fn intake_half_width(depth: f32) -> f32 { 1.1 + depth.max(0.0) * 0.35
 pub(super) fn receiver_near(x: Xform, from: Vec3) -> Vec3 {
     PAD_INTAKES.map(|(center, _)| x.to_world(center))
         .into_iter().min_by(|a, b| a.distance_squared(from).total_cmp(&b.distance_squared(from))).unwrap()
-}
-
-/// The visible square rims sit on the pad, independent of the rocket's flight phase.
-pub(super) fn intake_visuals(x: Xform, pal: &Palette, out: &mut Vec<Visual>) {
-    for (center, outward) in PAD_INTAKES {
-        let side = Vec3::Y.cross(outward);
-        let rotation = Quat::from_mat3(&glam::Mat3::from_cols(side, Vec3::Y, outward));
-        let frame = Xform { origin: x.to_world(center), rotation: x.rotation * rotation, scale: x.scale };
-        let mut add = |lo, hi, material| out.push(Visual { obb: frame.obb(lo, hi), material, block: 0.0 });
-        // Dark back and deep rim make the opening read as a recessed funnel.
-        add(Vec3::new(-1.1, -1.1, -0.22), Vec3::new(1.1, 1.1, -0.16), pal.dark);
-        for sign in [-1.0, 1.0] {
-            add(Vec3::new(sign * 1.0 - 0.1, -1.1, -0.16), Vec3::new(sign * 1.0 + 0.1, 1.1, 0.48), pal.frame);
-            add(Vec3::new(-0.9, sign * 1.0 - 0.1, -0.16), Vec3::new(0.9, sign * 1.0 + 0.1, 0.48), pal.frame);
-        }
-    }
 }
 
 /// Draws boxes in a frame of local metres raised by `lift` world voxels.
