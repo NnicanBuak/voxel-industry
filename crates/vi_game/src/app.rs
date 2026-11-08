@@ -781,6 +781,7 @@ impl App {
                 return;
             }
             if self.game.pickup_reward() { return; }
+            if self.game.toggle_carry() { return; }
             if self.game.toggle_rocket_menu() || self.game.toggle_machine_menu() {
                 self.set_grab(false);
                 return;

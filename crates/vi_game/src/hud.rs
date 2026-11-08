@@ -240,7 +240,7 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, s: f32, reward: Reward, accent: 
             icon_bar(p, pt(-0.95, 0.75), pt(-0.7, 0.95), s * 0.12, steel);
             p.add(egui::Shape::convex_polygon(vec![pt(0.0, -0.2), pt(0.3, 0.1), pt(0.85, -0.45), pt(0.55, -0.85)], accent, egui::Stroke::new(2.0_f32, steel)));
         }
-        Reward::Hammer => {
+        Reward::Pickaxe => {
             icon_bar(p, pt(-0.75, 0.9), pt(0.2, -0.2), s * 0.16, dark);
             p.add(egui::Shape::convex_polygon(vec![pt(-0.1, -0.45), pt(0.3, -0.85), pt(0.95, -0.2), pt(0.55, 0.2)], accent, egui::Stroke::new(2.0_f32, steel)));
         }
@@ -528,7 +528,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
     ui.label(RichText::new("Current equipment").strong());
     egui::Grid::new("current_equipment_levels").num_columns(4).spacing([18.0, 5.0]).show(ui, |ui| {
         let equipment = [
-            ("Hammer", campaign.hammer), ("Shovel", campaign.shovel),
+            ("Hammer", campaign.pickaxe), ("Shovel", campaign.shovel),
             ("Hand drill", campaign.drill), ("Vacuum", campaign.vacuum),
             ("Backpack", campaign.backpack), ("Jetpack", campaign.jetpack),
             ("Dynamite", campaign.dynamite),
@@ -1658,7 +1658,7 @@ pub fn draw(
                 for (i, tool) in game.tools.tool_bar().into_iter().enumerate() {
                     let key = (i + 1) % 10;
                     let text = match tool {
-                        Tool::Shovel | Tool::Hammer | Tool::Vacuum | Tool::HandDrill | Tool::Dynamite =>
+                        Tool::Shovel | Tool::Pickaxe | Tool::Vacuum | Tool::HandDrill | Tool::Dynamite =>
                             format!("{key} {} {}", tool.label(), game.tools.tool_level(tool)),
                         _ => format!("{key} {}", tool.label()),
                     };
@@ -1670,7 +1670,7 @@ pub fn draw(
             let hint = match game.tools.tool {
                 Tool::Empty => "Hands are empty: press a slot key to take a tool".to_string(),
                 Tool::HandDrill => "LMB: drill rock and eject chips".to_string(),
-                Tool::Hammer => "Hold LMB: swing the hammer and knock chips out of rock".to_string(),
+                Tool::Pickaxe => "Hold LMB: swing the hammer and knock chips out of rock".to_string(),
                 Tool::Shovel => "Hold LMB: scoop one portion onto the blade   RMB: pour it out   load stays on the blade when switching tools".to_string(),
                 Tool::Vacuum => "Hold LMB: suck loose matter (releasing drops what is still flying)   RMB: blow out the selected resource   Alt+wheel: choose resource".to_string(),
                 Tool::Dynamite => format!(

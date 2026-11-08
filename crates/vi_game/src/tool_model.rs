@@ -327,7 +327,7 @@ fn lerp_pose(a: SwingPose, b: SwingPose, t: f32) -> SwingPose {
 pub fn swing_pose(tool: Tool, phase: f32) -> SwingPose {
     let rest = SwingPose::default();
     let keys: &[(f32, SwingPose)] = match tool {
-        Tool::Hammer => &[
+        Tool::Pickaxe => &[
             (0.0, rest),
             (0.42, SwingPose { lift: 0.30, reach: -0.06, pitch: 0.45 }),
             (0.5, SwingPose { lift: -0.06, reach: 0.14, pitch: -1.25 }),
@@ -448,7 +448,7 @@ impl ToolPalette {
     /// Small, recognisable equipment models placed on the launch deck.
     pub fn append_reward(&self, out: &mut Vec<ObjectInstance>, reward: Reward, level: u8, position: Vec3, rotation: Quat) {
         let tool = match reward {
-            Reward::Shovel => Some(Tool::Shovel), Reward::Hammer => Some(Tool::Hammer),
+            Reward::Shovel => Some(Tool::Shovel), Reward::Pickaxe => Some(Tool::Pickaxe),
             Reward::Vacuum => Some(Tool::Vacuum), Reward::Drill => Some(Tool::HandDrill),
             Reward::Dynamite => Some(Tool::Dynamite), _ => None,
         };
@@ -630,7 +630,7 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
     let mut parts = match held.tool {
         Tool::Empty => Vec::new(),
         Tool::HandDrill => drill_parts(level),
-        Tool::Hammer => hammer_parts(level),
+        Tool::Pickaxe => hammer_parts(level),
         Tool::Shovel => {
             let mut parts = shovel_parts(level);
             if let Some((_, fill)) = held.payload {
@@ -688,7 +688,7 @@ mod tests {
 
     #[test]
     fn hand_smoothing_is_frame_rate_independent_and_recovers_without_a_snap() {
-        let target = swing_pose(Tool::Hammer, 0.5);
+        let target = swing_pose(Tool::Pickaxe, 0.5);
         let run = |fps: u32| {
             let mut pose = SwingPose::default();
             for _ in 0..fps { pose = pose.approach(target, 1.0 / fps as f32); }
@@ -775,7 +775,7 @@ mod tests {
                 d.x * d.y * d.z
             }).sum::<f32>()
         };
-        for tool in [Tool::Shovel, Tool::Hammer, Tool::HandDrill, Tool::Vacuum, Tool::Dynamite] {
+        for tool in [Tool::Shovel, Tool::Pickaxe, Tool::HandDrill, Tool::Vacuum, Tool::Dynamite] {
             for level in 1..4 {
                 assert!(size(tool, level + 1) > size(tool, level), "{tool:?} level {} is not bigger than {level}", level + 1);
             }

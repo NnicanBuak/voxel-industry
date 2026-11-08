@@ -37,7 +37,7 @@ impl Captions {
             }, None);
         }
         if sound.tool_contact > 0.0 {
-            self.hear(if game.tools.tool_contact_kind == Tool::Hammer { "Удар молотка" } else { "Лопата копает" }, None);
+            self.hear(if game.tools.tool_contact_kind == Tool::Pickaxe { "Удар молотка" } else { "Лопата копает" }, None);
         }
         if sound.impact > 0.0 { self.hear("Удар метеорита", game.meteors.last_impact.map(|event| event.0)); }
         if sound.dynamite > 0.0 { self.hear("Взрыв динамита", game.tools.last_blast.map(|event| event.0)); }

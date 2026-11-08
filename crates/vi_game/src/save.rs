@@ -90,7 +90,9 @@ enum ToolSave {
     Empty,
     HandDrill,
     Vacuum,
-    Hammer,
+    /// Saved as `Hammer` before the pickaxe replaced the hammer; same position for bincode.
+    #[serde(alias = "Hammer")]
+    Pickaxe,
     Shovel,
     Dynamite,
     Build(MachineKind),
@@ -102,7 +104,7 @@ impl From<Tool> for ToolSave {
             Tool::Empty => Self::Empty,
             Tool::HandDrill => Self::HandDrill,
             Tool::Vacuum => Self::Vacuum,
-            Tool::Hammer => Self::Hammer,
+            Tool::Pickaxe => Self::Pickaxe,
             Tool::Shovel => Self::Shovel,
             Tool::Dynamite => Self::Dynamite,
             Tool::Build(kind) => Self::Build(kind),
@@ -116,7 +118,7 @@ impl From<ToolSave> for Tool {
             ToolSave::Empty => Self::Empty,
             ToolSave::HandDrill => Self::HandDrill,
             ToolSave::Vacuum => Self::Vacuum,
-            ToolSave::Hammer => Self::Hammer,
+            ToolSave::Pickaxe => Self::Pickaxe,
             ToolSave::Shovel => Self::Shovel,
             ToolSave::Dynamite => Self::Dynamite,
             ToolSave::Build(kind) => Self::Build(kind),
@@ -139,7 +141,8 @@ pub struct ToolsSave {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 enum RewardSave {
     Shovel,
-    Hammer,
+    #[serde(alias = "Hammer")]
+    Pickaxe,
     Vacuum,
     Drill,
     Backpack,
@@ -152,7 +155,7 @@ impl From<Reward> for RewardSave {
     fn from(reward: Reward) -> Self {
         match reward {
             Reward::Shovel => Self::Shovel,
-            Reward::Hammer => Self::Hammer,
+            Reward::Pickaxe => Self::Pickaxe,
             Reward::Vacuum => Self::Vacuum,
             Reward::Drill => Self::Drill,
             Reward::Backpack => Self::Backpack,
@@ -167,7 +170,7 @@ impl From<RewardSave> for Reward {
     fn from(reward: RewardSave) -> Self {
         match reward {
             RewardSave::Shovel => Self::Shovel,
-            RewardSave::Hammer => Self::Hammer,
+            RewardSave::Pickaxe => Self::Pickaxe,
             RewardSave::Vacuum => Self::Vacuum,
             RewardSave::Drill => Self::Drill,
             RewardSave::Backpack => Self::Backpack,
@@ -182,7 +185,8 @@ impl From<RewardSave> for Reward {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CampaignSave {
     shovel: u8,
-    hammer: u8,
+    #[serde(alias = "hammer")]
+    pickaxe: u8,
     vacuum: u8,
     drill: u8,
     backpack: u8,
@@ -204,7 +208,7 @@ impl From<&CampaignProgress> for CampaignSave {
         buildings.sort_by_key(|kind| MachineKind::ALL.iter().position(|k| k == kind));
         Self {
             shovel: c.shovel,
-            hammer: c.hammer,
+            pickaxe: c.pickaxe,
             vacuum: c.vacuum,
             drill: c.drill,
             backpack: c.backpack,
@@ -224,7 +228,7 @@ impl From<CampaignSave> for CampaignProgress {
     fn from(c: CampaignSave) -> Self {
         Self {
             shovel: c.shovel,
-            hammer: c.hammer,
+            pickaxe: c.pickaxe,
             vacuum: c.vacuum,
             drill: c.drill,
             backpack: c.backpack,

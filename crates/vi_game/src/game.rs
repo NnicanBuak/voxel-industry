@@ -41,6 +41,10 @@ const SPAWN_PITCH_RAD: f32 = 0.28;
 const MAX_SIM_TICKS_PER_FRAME: u32 = 3;
 const SIM_TIMING_LOG_CAP: usize = 64;
 const MAX_PHYSICS_STEPS_PER_FRAME: u32 = 6;
+/// Rock fragments within this distance of the feet collide with the player, metres.
+const FRAGMENT_COLLIDER_REACH_M: f32 = 12.0;
+/// Smaller fragments are pebbles the player walks over.
+const FRAGMENT_COLLIDER_MIN_VOXELS: u32 = 64;
 /// Below this fraction of surface gravity the player is in open space and dies.
 const SPACE_DEATH_GRAVITY_FRACTION: f32 = 0.10;
 /// Third-person camera: behind the eyes and to the right of the head, metres. The crosshair
@@ -549,6 +553,8 @@ pub struct Game {
     secondary_latched: bool,
     /// Released selection, retained until a simulation tick accepts it.
     remove_latched: Option<u32>,
+    /// E was pressed on a rock fragment (take or put down); consumed by the next tool tick.
+    carry_pending: bool,
     /// Whole blocks on the grid captured when F was pressed.
     remove_zone: Option<(u32, vi_machines::Obb, f32)>,
     worker: Option<SimWorker>,
@@ -659,6 +665,7 @@ impl Game {
             primary_latched: false,
             secondary_latched: false,
             remove_latched: None,
+            carry_pending: false,
             remove_zone: None,
             worker: None,
             background_active: Vec::new(),
@@ -889,6 +896,7 @@ impl Game {
                         secondary: input.secondary,
                         primary_pressed: self.primary_latched,
                         secondary_pressed: self.secondary_latched,
+                        carry: std::mem::take(&mut self.carry_pending),
                         anchor,
                         player_capsule: (!self.player.noclip).then(|| self.player.collider(&self.world)),
                     },
@@ -937,6 +945,7 @@ impl Game {
                 secondary: input.secondary,
                 primary_pressed: self.primary_latched,
                 secondary_pressed: self.secondary_latched,
+                carry: std::mem::take(&mut self.carry_pending),
                 anchor: self.tool_anchor(),
                 player_capsule: (!self.player.noclip)
                     .then(|| self.player.collider(&self.world)),
@@ -990,6 +999,7 @@ impl Game {
             self.world_apply_ms += apply_started.elapsed().as_secs_f32() * 1000.0;
             self.log_sim_timings(result.timings);
             self.world.set_flights(result.flights);
+            self.world.set_fragments(result.fragments);
             self.world.set_body(result.body);
             self.player.apply_impulse_m_s(result.player_impulse_m_s);
             self.background_grains = result.grains;
@@ -1230,6 +1240,17 @@ impl Game {
             let title = parcel.label();
             Some((distance, parcel.id, title))
         }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, id, title)| (id, title))
+    }
+
+    /// E: takes the rock fragment under the crosshair in hand, or puts down the one carried.
+    /// `false` when there is neither, so E falls through to other interactions.
+    pub fn toggle_carry(&mut self) -> bool {
+        let eye = self.player.eye(&self.world);
+        let look = self.player.view_dir(&self.world);
+        let can = self.tools.carried().is_some()
+            || vi_physics::fragments::raycast_fragments(&self.world, eye, look, crate::tools::carry_reach_voxels()).is_some();
+        if can { self.carry_pending = true; }
+        can
     }
 
     pub fn pickup_reward(&mut self) -> bool {
@@ -1579,12 +1600,33 @@ impl Game {
     fn append_held_tool(&self, objects: &mut Vec<ObjectInstance>) {
         let mut held = self.held_tool(self.tools.swing_phase(0.0));
         // Contact sounds and the visible strike share the authoritative simulation phase.
-        if !matches!(held.tool, Tool::Hammer | Tool::Shovel) {
+        if !matches!(held.tool, Tool::Pickaxe | Tool::Shovel) {
             held.visual_swing = Some(self.hand_swing);
         }
         let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
         let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
         self.tool_palette.append_held(objects, hand, held);
+    }
+
+    /// One rotated cube per exposed voxel of every rock fragment, at the pose interpolated
+    /// between ticks. The voxel list comes from the shape and changes only when a fragment
+    /// splits; moving a fragment never touches the terrain on the GPU.
+    fn append_fragments(&self, objects: &mut Vec<ObjectInstance>) {
+        let alpha = self.tick_alpha();
+        for fragment in self.world.fragments() {
+            let (position, rotation) = fragment.interpolated(alpha);
+            let shape = &fragment.shape;
+            for &i in &shape.surface {
+                let local = shape.center_of(i as usize) - shape.com;
+                objects.push(ObjectInstance {
+                    center: (position + rotation * local).to_array(),
+                    block: 0.0,
+                    half_extents: [0.5; 3],
+                    material: shape.cells[i as usize] as u32,
+                    rotation: rotation.to_array(),
+                });
+            }
+        }
     }
 
     fn object_instances_with_held(&self, include_held: bool) -> Vec<ObjectInstance> {
@@ -1643,6 +1685,7 @@ impl Game {
             }
         }
         self.tool_palette.append_meteors(&mut objects, &self.meteors.active);
+        self.append_fragments(&mut objects);
         objects
     }
 
@@ -1654,7 +1697,7 @@ impl Game {
         if self.camera_override.is_none() {
             let mut held = self.held_tool(self.tools.swing_phase(0.0));
             // Contact sounds and the visible strike share the authoritative simulation phase.
-            if !matches!(held.tool, Tool::Hammer | Tool::Shovel) {
+            if !matches!(held.tool, Tool::Pickaxe | Tool::Shovel) {
                 held.visual_swing = Some(self.hand_swing);
             }
             if held.tool == Tool::Vacuum && held.working {
@@ -1768,11 +1811,18 @@ impl Game {
     /// Hands the current model collision boxes to the player; needed before any standing check
     /// that happens outside the regular update.
     fn refresh_player_colliders(&mut self) {
-        self.player.set_building_colliders(self.machines.model_colliders().map(|bounds| vi_core::shape::OrientedBox {
+        let mut colliders: Vec<_> = self.machines.model_colliders().map(|bounds| vi_core::shape::OrientedBox {
             center: bounds.center,
             axes: [bounds.rotation * Vec3::X, bounds.rotation * Vec3::Y, bounds.rotation * Vec3::Z],
             half: bounds.half_extents,
-        }).collect());
+        }).collect();
+        // Rock fragments near the player block movement by their bounding boxes.
+        let feet = self.player.feet;
+        let reach = FRAGMENT_COLLIDER_REACH_M * vi_core::units::VOXELS_PER_METRE;
+        colliders.extend(self.world.fragments().iter()
+            .filter(|f| !f.held && f.position.distance(feet) < reach + f.shape.radius && f.shape.count >= FRAGMENT_COLLIDER_MIN_VOXELS)
+            .map(vi_physics::fragments::fragment_box));
+        self.player.set_building_colliders(colliders);
     }
 
     /// Search the deck for a supported position with room for a standing player.
