@@ -1892,7 +1892,7 @@ pub fn draw(
 
 /// Top-left hold-to-confirm control that ends the tutorial.
 fn tutorial_skip_button(ctx: &egui::Context) -> bool {
-    const HOLD_SECONDS: f64 = 5.0;
+    const HOLD_SECONDS: f64 = 2.0;
     let id = egui::Id::new("tutorial_skip_hold_started");
     let now = ctx.input(|input| input.time);
     let held = ctx.input(|input| input.key_down(egui::Key::Enter));
