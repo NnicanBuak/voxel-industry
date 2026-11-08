@@ -23,6 +23,10 @@ pub const AIM_PITCH_MAX: f32 = 70.0 * std::f32::consts::PI / 180.0;
 /// Rate at which the aimed arm joins and leaves the aim, and follows it, 1/s.
 const AIM_BLEND_RATE: f32 = 10.0;
 const AIM_FOLLOW_RATE: f32 = 16.0;
+/// Legs turn towards the movement direction at this exponential rate (1/s) but never faster
+/// than `LEG_TURN_MAX` (rad/s, about 690 deg/s): quick, without a teleport.
+const LEG_FOLLOW_RATE: f32 = 18.0;
+const LEG_TURN_MAX: f32 = 12.0;
 
 /// Clips of the body model, by their names in the asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +100,9 @@ pub struct BodyPose {
     pub aim_pitch: f32,
     /// 0 = arm follows the clip, 1 = arm points at the aim.
     pub aim_weight: f32,
+    /// Yaw of the legs and pelvis to the character's left of the torso, radians in (-pi, pi]:
+    /// the direction of movement. The run clip always plays forward relative to the legs.
+    pub leg_yaw: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,6 +115,7 @@ pub struct BodyRig {
     aim_yaw: f32,
     aim_pitch: f32,
     aim_weight: f32,
+    leg_yaw: f32,
 }
 
 /// Signed angle from `from` to `to` about `up`, positive to the left.
@@ -122,7 +130,7 @@ fn turn(v: Vec3, up: Vec3, angle: f32) -> Vec3 {
 
 impl BodyRig {
     pub fn new(heading: Vec3) -> Self {
-        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0 }
+        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0 }
     }
 
     /// A body standing still and facing `heading`, for scenes that have no rig of their own.
@@ -156,6 +164,17 @@ impl BodyRig {
         self.head_yaw = signed_angle(self.torso, heading, i.up).clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX);
         self.head_pitch = i.pitch.clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP);
 
+        // Legs face where the body goes, whatever the torso does. Wrapping the difference sends
+        // them the short way round; an exactly opposite target continues in the current sense.
+        let target = if moving { signed_angle(self.torso, dir, i.up) } else { 0.0 };
+        let mut delta = (target - self.leg_yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        if delta < -std::f32::consts::PI + 1e-3 && self.leg_yaw >= 0.0 {
+            delta += std::f32::consts::TAU;
+        }
+        let limit = LEG_TURN_MAX * i.dt;
+        self.leg_yaw += (delta * (1.0 - (-LEG_FOLLOW_RATE * i.dt).exp())).clamp(-limit, limit);
+        self.leg_yaw = (self.leg_yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+
         // The aimed arm eases in and out; its direction is smoothed on its own so the hand does
         // not snap with every mouse flick. A fresh aim starts from the current view.
         let target_pitch = i.pitch.clamp(-AIM_PITCH_MAX, AIM_PITCH_MAX);
@@ -175,13 +194,12 @@ impl BodyRig {
             self.previous = Some((self.main, FADE_S));
             self.main = Playing { clip: want, time: 0.0 };
         }
-        // Playback follows the real speed; walking backwards plays the cycle in reverse.
+        // Playback follows the real speed; the legs turn to face the movement instead of reversing.
         let rate = match want {
             // Airborne: freeze the stride mid-step instead of running on the spot.
             Clip::Run | Clip::ShovelRun if !i.grounded => 0.0,
             Clip::Run | Clip::ShovelRun => {
-                let r = (speed / RUN_REFERENCE_M_S).clamp(0.35, 1.7);
-                if dir.dot(self.torso) < -0.3 { -r } else { r }
+                (speed / RUN_REFERENCE_M_S).clamp(0.35, 1.7)
             }
             _ => 1.0,
         };
@@ -220,6 +238,7 @@ impl BodyRig {
             aim_yaw: self.aim_yaw,
             aim_pitch: self.aim_pitch,
             aim_weight: self.aim_weight,
+            leg_yaw: self.leg_yaw,
         }
     }
 }
@@ -357,11 +376,75 @@ mod tests {
         assert_eq!(rig.pose().aim_weight, 0.0);
     }
 
+    /// Runs the rig for `ticks` frames and returns the leg yaw in degrees.
+    fn legs_after(rig: &mut BodyRig, heading: Vec3, velocity: Vec3, ticks: usize) -> f32 {
+        for _ in 0..ticks {
+            rig.update(&input(heading, velocity));
+        }
+        rig.pose().leg_yaw.to_degrees()
+    }
+
     #[test]
-    fn walking_backwards_plays_the_cycle_in_reverse() {
+    fn legs_face_the_movement_while_the_upper_body_keeps_its_rules() {
+        // Screen/character left is +yaw: Z forward, +X left.
+        for (velocity, expected) in [
+            (Vec3::Z * 3.0, 0.0), (Vec3::X * 3.0, 90.0), (-Vec3::X * 3.0, -90.0),
+            ((Vec3::Z + Vec3::X).normalize() * 3.0, 45.0), ((Vec3::Z - Vec3::X).normalize() * 3.0, -45.0),
+            ((-Vec3::Z + Vec3::X).normalize() * 3.0, 135.0), (-Vec3::Z * 3.0, 180.0),
+        ] {
+            let mut rig = BodyRig::new(Vec3::Z);
+            let yaw = legs_after(&mut rig, Vec3::Z, velocity, 60);
+            let diff = (yaw - expected + 180.0).rem_euclid(360.0) - 180.0;
+            assert!(diff.abs() < 1.0, "velocity {velocity:?}: legs at {yaw}, expected {expected}");
+            let pose = rig.pose();
+            if velocity.dot(Vec3::Z) <= 0.0 {
+                assert!(pose.torso.dot(Vec3::Z) > 0.9999, "the torso keeps its facing");
+            }
+            assert!(pose.head_yaw.abs() < 1e-4, "the head still follows the view");
+            assert_eq!(pose.clip, Clip::Run);
+            assert!(pose.time > 0.0, "the stride plays forward");
+        }
+    }
+
+    #[test]
+    fn legs_turn_smoothly_the_short_way_and_return_when_standing() {
         let mut rig = BodyRig::new(Vec3::Z);
-        rig.update(&input(Vec3::Z, -Vec3::Z * 2.0));
-        rig.update(&input(Vec3::Z, -Vec3::Z * 2.0));
-        assert!(rig.pose().time < 0.0);
+        legs_after(&mut rig, Vec3::Z, Vec3::Z * 3.0, 30);
+        let mut previous = rig.pose().leg_yaw;
+        let step_limit = LEG_TURN_MAX / 60.0 + 1e-4;
+        let mut crossed_side = None;
+        // Forward, then straight back: no jump above the limit, and the turn goes through one side only.
+        for _ in 0..60 {
+            rig.update(&input(Vec3::Z, -Vec3::Z * 3.0));
+            let now = rig.pose().leg_yaw;
+            let mut d = now - previous;
+            if d > std::f32::consts::PI { d -= std::f32::consts::TAU; }
+            if d < -std::f32::consts::PI { d += std::f32::consts::TAU; }
+            assert!(d.abs() <= step_limit, "leg yaw jumped {} deg in one frame", d.to_degrees());
+            if d.abs() > 1e-5 {
+                let sign = d.signum();
+                assert!(*crossed_side.get_or_insert(sign) == sign, "legs twisted back and forth");
+            }
+            previous = now;
+        }
+        assert!((previous.abs().to_degrees() - 180.0).abs() < 1.0);
+        // Standing still: legs return to the torso without crossing 180 the long way.
+        let yaw = legs_after(&mut rig, Vec3::Z, Vec3::ZERO, 90);
+        assert!(yaw.abs() < 0.5, "legs did not return: {yaw}");
+        // A strafe keeps the torso facing while the legs sit at 90 degrees.
+        let mut rig = BodyRig::new(Vec3::Z);
+        let yaw = legs_after(&mut rig, Vec3::Z, Vec3::X * 2.0, 60);
+        assert!((yaw - 90.0).abs() < 1.0 && rig.pose().torso.dot(Vec3::Z) > 0.9999);
+    }
+
+    #[test]
+    fn leg_turn_follows_the_torso_as_it_aligns() {
+        // Moving forward along the view: the torso comes round, the legs stay with the movement.
+        let mut rig = BodyRig::new(Vec3::Z);
+        let view = at(60.0);
+        for _ in 0..40 {
+            rig.update(&input(view, view * 3.0));
+        }
+        assert!(rig.pose().leg_yaw.abs() < 0.01_f32.max(1e-2));
     }
 }

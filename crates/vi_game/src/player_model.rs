@@ -34,6 +34,9 @@ pub struct PlayerModel {
     neck: usize,
     hand_r: usize,
     hand_l: usize,
+    /// Thigh bones: the legs turn about them, the pelvis mesh stays with the torso.
+    thigh_l: usize,
+    thigh_r: usize,
     /// Right upper arm: the aimed arm turns about this bone's pivot.
     arm_r: usize,
     /// Mesh nodes that stay visible in first person (arms and hands), and all the others.
@@ -129,6 +132,8 @@ impl PlayerModel {
         let neck = body.node_index("neck.x").ok_or_else(|| anyhow::anyhow!("player body model has no neck bone"))?;
         let hand_r = body.node_index("hand.r").ok_or_else(|| anyhow::anyhow!("player body model has no right hand bone"))?;
         let hand_l = body.node_index("hand.l").ok_or_else(|| anyhow::anyhow!("player body model has no left hand bone"))?;
+        let thigh_l = body.node_index("thigh_stretch.l").ok_or_else(|| anyhow::anyhow!("player body model has no left thigh bone"))?;
+        let thigh_r = body.node_index("thigh_stretch.r").ok_or_else(|| anyhow::anyhow!("player body model has no right thigh bone"))?;
         let arm_r = body.node_index("arm_stretch.r").ok_or_else(|| anyhow::anyhow!("player body model has no right arm bone"))?;
         let mut arm_bones = Vec::new();
         for base in ARM_BONES {
@@ -147,7 +152,7 @@ impl PlayerModel {
         let drill = load(DRILL_GLB, "hand_drill")?;
         let drill_stray = drill.node_index("Лопата.002").into_iter().collect();
         let tools = HandTools { shovel: Arc::new(load(SHOVEL_GLB, "shovel")?), drill: Arc::new(drill), drill_stray, vacuum: Arc::new(load(VACUUM_GLB, "vacuum")?) };
-        Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, arm_r, arm_meshes: Arc::new(arm_meshes), body_meshes: Arc::new(body_meshes), tools: Arc::new(tools) })
+        Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, thigh_l, thigh_r, arm_r, arm_meshes: Arc::new(arm_meshes), body_meshes: Arc::new(body_meshes), tools: Arc::new(tools) })
     }
 
     fn clip_index(&self, clip: Clip) -> usize {
@@ -178,6 +183,11 @@ impl PlayerModel {
             ..Default::default()
         };
         let looping = pose.clip != Clip::ShovelDig;
+        // Whole legs turn about their hips to face the movement; the clip itself always runs forward.
+        if pose.leg_yaw != 0.0 {
+            let legs = Quat::from_rotation_y(pose.leg_yaw);
+            tweak.turns.extend([(self.thigh_l, legs), (self.thigh_r, legs)]);
+        }
         if pose.aim_weight > 0.0 {
             let plain = self.body.pose_with(Some(self.clip_index(pose.clip)), pose.time, looping, Some(&tweak));
             tweak.turns.push((self.arm_r, self.aim_turn(&plain, pose)));
@@ -417,7 +427,7 @@ mod tests {
     fn tool_reach(tool: Tool, clip: Clip, time: f32) -> (f32, f32) {
         let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
         let model = PlayerModel::new(&materials).unwrap();
-        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0 };
+        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0 };
         let body = ModelInstance {
             asset: model.body.clone(), transform: Mat4::IDENTITY, animation: Some(model.clip_index(clip)), time, looping: true, shadow_only: false,
             layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
@@ -461,7 +471,7 @@ mod tests {
     fn pose_of(clip: Clip, time: f32, yaw_deg: f32, pitch_deg: f32, weight: f32) -> BodyPose {
         BodyPose {
             torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None,
-            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight,
+            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0,
         }
     }
 
@@ -580,6 +590,44 @@ mod tests {
         assert!(body.shadow_only && body.pose_tweak.as_ref().unwrap().hidden_meshes.is_empty());
         assert_eq!(arms.time, body.time);
         assert_eq!(arms.animation, body.animation);
+    }
+
+    #[test]
+    fn leg_turn_rotates_the_legs_about_the_hips_and_leaves_the_upper_body() {
+        let model = model();
+        let asset = model.body.clone();
+        let clip = Some(model.clip_index(Clip::Run));
+        let pose_at = |yaw_deg: f32| {
+            let mut pose = pose_of(Clip::Run, 0.2, 0.0, 0.0, 0.0);
+            pose.leg_yaw = yaw_deg.to_radians();
+            asset.pose_with(clip, 0.2, true, Some(&model.body_tweak(&pose)))
+        };
+        let plain = pose_at(0.0);
+        let node = |n: &str| asset.node_index(n).unwrap();
+        let lengths = |m: Mat4| [m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length()];
+        for yaw in [-135.0f32, -90.0, -45.0, 45.0, 90.0, 180.0] {
+            let turned = pose_at(yaw);
+            // Feet face the new direction (the foot bone's forward turns by yaw about the vertical).
+            for foot in ["foot.l", "foot.r"] {
+                let (a, b) = (plain[node(foot)].transform_vector3(Vec3::Z), turned[node(foot)].transform_vector3(Vec3::Z));
+                let (a, b) = (Vec3::new(a.x, 0.0, a.z).normalize(), Vec3::new(b.x, 0.0, b.z).normalize());
+                let signed = a.cross(b).y.atan2(a.dot(b)).to_degrees();
+                let diff = (signed - yaw + 180.0).rem_euclid(360.0) - 180.0;
+                assert!(diff.abs() < 3.0, "{foot} turned {signed}, wanted {yaw}");
+            }
+            // Torso, head and hands do not move.
+            for n in ["root.x", "neck.x", "head.x", "hand.l", "hand.r", "shoulder.l", "arm_stretch.r"] {
+                assert!(plain[node(n)].w_axis.truncate().distance(turned[node(n)].w_axis.truncate()) < 1e-5, "{n} moved");
+                assert!(plain[node(n)].x_axis.truncate().distance(turned[node(n)].x_axis.truncate()) < 1e-5, "{n} rotated");
+            }
+            // No bone scale changes anywhere.
+            for n in 0..plain.len() {
+                let (a, b) = (lengths(plain[n]), lengths(turned[n]));
+                for k in 0..3 {
+                    assert!((a[k] - b[k]).abs() < 1e-4 * a[k].max(1e-3), "node {n} scale changed");
+                }
+            }
+        }
     }
 
     #[test]
