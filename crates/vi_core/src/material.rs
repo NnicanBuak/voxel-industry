@@ -55,7 +55,20 @@ struct MaterialDesc {
     /// whose visible shape is drawn separately).
     #[serde(default)]
     invisible: bool,
+    /// Solid only: work units that break one face bond between two voxels, defaults to
+    /// [`DEFAULT_BOND_SHARE`] of `hardness`. Weaker bonds give larger chunks per strike.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bond_strength: Option<f32>,
+    /// Solid only: 0..1 irregularity of crack surfaces; shapes chips, never the chunk/sand balance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crack_roughness: Option<f32>,
 }
+
+/// Share of a voxel's hardness needed to break one of its face bonds when the material
+/// sets no explicit `bond_strength`.
+pub const DEFAULT_BOND_SHARE: f32 = 0.15;
+/// Crack irregularity when the material sets no `crack_roughness`.
+pub const DEFAULT_CRACK_ROUGHNESS: f32 = 0.35;
 
 /// Add only missing built-in compression recipes, retaining every existing ID and user entry.
 fn add_compression_materials(descs: &mut Vec<MaterialDesc>) -> Result<Vec<MaterialDesc>> {
@@ -143,6 +156,10 @@ pub struct Material {
     pub fracture_product: MaterialId,
     pub price: f32,
     pub invisible: bool,
+    /// Work units that break one face bond of this solid; 0 for non-solids.
+    pub bond_strength: f32,
+    /// 0..1 irregularity of crack surfaces.
+    pub crack_roughness: f32,
 }
 
 /// Immutable table of all materials, indexed by [`MaterialId`].
@@ -213,6 +230,8 @@ impl MaterialRegistry {
             fracture_product: AIR,
             price: 0.0,
             invisible: true,
+            bond_strength: 0.0,
+            crack_roughness: 0.0,
         }];
         let mut granular = [false; 256];
         let mut compressed = [AIR; 256];
@@ -237,6 +256,9 @@ impl MaterialRegistry {
                 compressed_from[id as usize] = source_id;
             }
             granular[id as usize] = desc.state == MaterialState::Granular;
+            let solid = desc.state == MaterialState::Solid;
+            let bond_strength = if solid { desc.bond_strength.unwrap_or(desc.hardness * DEFAULT_BOND_SHARE).max(0.01) } else { 0.0 };
+            let crack_roughness = desc.crack_roughness.unwrap_or(DEFAULT_CRACK_ROUGHNESS).clamp(0.0, 1.0);
             materials.push(Material {
                 id,
                 name: desc.name,
@@ -250,6 +272,8 @@ impl MaterialRegistry {
                 fracture_product,
                 price: desc.price,
                 invisible: desc.invisible,
+                bond_strength,
+                crack_roughness,
             });
         }
 

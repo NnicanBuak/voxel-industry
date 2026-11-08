@@ -568,6 +568,7 @@ impl World {
             .map(|(kg, sum)| Cargo { position: sum / kg as f32, mass_kg: kg })
             .collect();
         cargo.extend(self.sand_ball_cargo());
+        cargo.extend(self.fragment_cargo());
         cargo.sort_by(|a, b| a.position.to_array().partial_cmp(&b.position.to_array()).unwrap_or(std::cmp::Ordering::Equal));
         cargo
     }
