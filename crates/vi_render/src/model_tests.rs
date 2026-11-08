@@ -90,7 +90,7 @@ fn gltf_pbr_gpu_regression() {
         animation: Some(0),
         time: 0.0,
         looping: false,
-        shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly,
+        shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, pose_tweak: None,
     };
     renderer
         .set_models(&gpu.device, &gpu.queue, &[instance.clone()])

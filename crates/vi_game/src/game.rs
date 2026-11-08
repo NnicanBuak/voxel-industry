@@ -523,6 +523,7 @@ pub struct Game {
     box_models: vi_render::BoxModels,
     /// 0..1 smoothed "tool in use" state that raises the first-person hands.
     arm_work: f32,
+    body_rig: crate::body_rig::BodyRig,
     hand_swing: tool_model::SwingPose,
     pub tools: Toolbelt,
     /// Voxel under the crosshair.
@@ -645,6 +646,7 @@ impl Game {
             tool_palette,
             box_models,
             arm_work: 0.0,
+            body_rig: crate::body_rig::BodyRig::new(spawn.frame.north),
             hand_swing: tool_model::SwingPose::default(),
             tools,
             target: None,
@@ -700,7 +702,12 @@ impl Game {
         let intro_player = self.intro_player();
         let player = intro_player.as_ref().unwrap_or(&self.player);
         let body_visible = self.third_person_rig(player).is_some_and(|(_, back)| back >= THIRD_PERSON_MIN_BACK_M * VPM);
-        let mut body = self.player_model.body_instance(player, &self.world, self.time, !body_visible);
+        let pose = if intro_player.is_some() {
+            crate::body_rig::BodyRig::standing(player.heading, player.pitch, player.up(&self.world))
+        } else {
+            self.body_rig.pose()
+        };
+        let mut body = self.player_model.body_instance(player, &self.world, &pose, !body_visible);
         if let Some(height) = self.tutorial.descent_height().filter(|_| intro_player.is_none() && self.camera_override.is_none()) {
             // Legacy saves can still be in the intro with a separate cargo rocket on the pad.
             let up = self.player.up(&self.world);
@@ -829,6 +836,7 @@ impl Game {
         self.time += dt;
         let working = if (input.primary && self.tools.intake_available()) || input.secondary { 1.0 } else { 0.0 };
         self.arm_work += (working - self.arm_work) * (1.0 - (-10.0 * dt).exp());
+        self.update_body_rig(dt);
         // Do not use sim_acc for the hand: the async worker resets it before publishing a pose.
         let target = self.tools.swing_phase(0.0)
             .map(|phase| tool_model::swing_pose(self.tools.tool, phase)).unwrap_or_default();
@@ -1419,6 +1427,23 @@ impl Game {
 
     /// A visual passenger exits through the open front door. Physics already has the player
     /// standing at the end of that path, outside the hull and clear of the returning ship.
+    /// Advances the visual body (torso, head, clips) from the player's current state.
+    fn update_body_rig(&mut self, dt: f32) {
+        let up = self.player.up(&self.world);
+        let swing = self.tools.swing_phase(0.0);
+        self.body_rig.update(&crate::body_rig::RigInput {
+            heading: self.player.heading,
+            up,
+            velocity: self.player.velocity / VPM,
+            grounded: self.player.grounded,
+            pitch: self.player.pitch,
+            tool: self.tools.tool,
+            swing,
+            working: self.arm_work > 0.5,
+            dt,
+        });
+    }
+
     fn intro_player(&self) -> Option<Player> {
         let descent = self.tutorial.descent_height()?;
         let (origin, rotation) = self.machines.cargo_capsule_placement()?;

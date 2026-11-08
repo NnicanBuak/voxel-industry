@@ -104,10 +104,11 @@ fn changed<T>(slot: &Option<&T>, value: &T) -> bool {
 
 /// Exact pose inputs, scoped to an instance of the same immutable asset.
 /// The clock and loop flag cannot change the bind pose when animation is disabled.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct InstanceState {
     transform: Mat4,
     animation: Option<(usize, u32, bool)>,
+    tweak: Option<std::sync::Arc<crate::PoseTweak>>,
 }
 
 impl InstanceState {
@@ -115,6 +116,7 @@ impl InstanceState {
         Self {
             transform: instance.transform,
             animation: instance.animation.map(|clip| (clip, instance.time.to_bits(), instance.looping)),
+            tweak: instance.pose_tweak.clone(),
         }
     }
 }
@@ -523,12 +525,12 @@ impl ModelRenderer {
             gpu.shadow_only = instance.shadow_only;
             let state = InstanceState::new(instance);
             let fade = match instance.lod { crate::ModelLodPolicy::Auto { id } => [self.lod_weights.get(&id).copied().unwrap_or(0.0), (id & 65535) as f32,0.0,0.0], _ => [0.0;4] };
-            if gpu.state == Some(state) && gpu.draws.first().is_none_or(|d| d.lod == fade) {
+            if gpu.state.as_ref() == Some(&state) && gpu.draws.first().is_none_or(|d| d.lod == fade) {
                 continue;
             }
             let pose = instance
                 .asset
-                .pose(instance.animation, instance.time, instance.looping);
+                .pose_with(instance.animation, instance.time, instance.looping, instance.pose_tweak.as_deref());
             let mut bounds_min = Vec3::splat(f32::INFINITY);
             let mut bounds_max = Vec3::splat(f32::NEG_INFINITY);
             for draw in &mut gpu.draws {
@@ -1147,7 +1149,7 @@ mod tests {
             animation: None,
             time: 0.0,
             looping: false,
-            shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly,
+            shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, pose_tweak: None,
         }
     }
 
