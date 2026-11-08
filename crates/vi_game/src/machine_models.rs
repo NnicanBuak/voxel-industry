@@ -150,7 +150,7 @@ impl MachineModels {
                 let placement = pose.placement;
                 let width = platform_edge_m(placement.length_m) / DECK_WIDTH_M;
                 out.push(self.platform_deck.instance_scaled(
-                    placement, Vec3::new(width, PLATFORM_HEIGHT_M / DECK_THICKNESS_M, width),
+                    placement, Vec3::new(width, 1.0, width),
                     Vec3::Y * PLATFORM_HEIGHT_M, time,
                 ));
                 for (origin, depth) in legs {
