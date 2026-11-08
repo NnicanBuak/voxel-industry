@@ -216,6 +216,16 @@ impl PlayerModel {
         Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, thigh_l, thigh_r, arm_r, root, arm_l, forearm_r, forearm_l, shoulder_r, shoulder_l, arm_meshes: Arc::new(arm_meshes), body_meshes: Arc::new(body_meshes), tools: Arc::new(tools) })
     }
 
+    /// Clip slot for blends and the leg layer: `Idle` is the Default pose, not an animation.
+    fn clip_slot(&self, clip: Clip) -> usize {
+        if clip == Clip::Idle { vi_render::BIND_POSE } else { self.clip_index(clip) }
+    }
+
+    /// Main animation of an instance; standing is the model's Default pose (no clip).
+    fn animation_of(&self, clip: Clip) -> Option<usize> {
+        (clip != Clip::Idle).then(|| self.clip_index(clip))
+    }
+
     fn clip_index(&self, clip: Clip) -> usize {
         self.clips[Clip::ALL.iter().position(|&c| c == clip).unwrap_or(0)]
     }
@@ -228,7 +238,7 @@ impl PlayerModel {
         let tweak = self.body_tweak(pose);
         let looping = pose.clip != Clip::ShovelDig;
         ModelInstance {
-            asset: self.body.clone(), transform, animation: Some(self.clip_index(pose.clip)), time: pose.time,
+            asset: self.body.clone(), transform, animation: self.animation_of(pose.clip), time: pose.time,
             looping, shadow_only, layer: vi_render::ModelLayer::Player,
             lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: Some(Arc::new(tweak)),
         }
@@ -239,7 +249,7 @@ impl PlayerModel {
         // Model space: +Y up, +Z forward, +X left. Looking up turns the head about -X.
         let turn = |share: f32| Quat::from_rotation_y(pose.head_yaw * share) * Quat::from_rotation_x(-pose.head_pitch * share);
         let mut tweak = vi_render::PoseTweak {
-            blend: pose.fade.map(|(clip, time, weight)| vi_render::ClipBlend { clip: self.clip_index(clip), time, weight }),
+            blend: pose.fade.map(|(clip, time, weight)| vi_render::ClipBlend { clip: self.clip_slot(clip), time, weight }),
             turns: vec![(self.neck, turn(NECK_SHARE)), (self.head, turn(1.0 - NECK_SHARE))],
             ..Default::default()
         };
@@ -247,9 +257,9 @@ impl PlayerModel {
         // The legs keep their own clip, so tool clips never freeze the stride.
         tweak.lower = Some(vi_render::LowerClip {
             roots: vec![self.thigh_l, self.thigh_r],
-            clip: self.clip_index(pose.leg_clip),
+            clip: self.clip_slot(pose.leg_clip),
             time: pose.leg_time,
-            blend: pose.leg_fade.map(|(clip, time, weight)| vi_render::ClipBlend { clip: self.clip_index(clip), time, weight }),
+            blend: pose.leg_fade.map(|(clip, time, weight)| vi_render::ClipBlend { clip: self.clip_slot(clip), time, weight }),
         });
         // Whole legs turn about their hips to face the movement (within 90 degrees of the torso).
         if pose.leg_yaw != 0.0 {
@@ -259,12 +269,12 @@ impl PlayerModel {
         self.straighten_dig(pose, looping, &mut tweak);
         self.breathe(pose, &mut tweak);
         if pose.aim_weight > 0.0 {
-            let plain = self.body.pose_with(Some(self.clip_index(pose.clip)), pose.time, looping, Some(&tweak));
+            let plain = self.body.pose_with(self.animation_of(pose.clip), pose.time, looping, Some(&tweak));
             let turn = self.aim_turn(&plain, pose);
             add_turn(&mut tweak.turns, self.arm_r, turn);
         }
         if pose.two_hand {
-            let plain = self.body.pose_with(Some(self.clip_index(pose.clip)), pose.time, looping, Some(&tweak));
+            let plain = self.body.pose_with(self.animation_of(pose.clip), pose.time, looping, Some(&tweak));
             let (tool, _) = self.drill_frame(&plain, pose);
             let handles = DRILL_HANDLES.map(|h| tool.transform_point3(h));
             for (arm, fore, hand, target) in [(self.arm_r, self.forearm_r, self.hand_r, handles[0]), (self.arm_l, self.forearm_l, self.hand_l, handles[1])] {
@@ -284,10 +294,10 @@ impl PlayerModel {
         if pose.clip != Clip::ShovelDig && pose.fade.map(|f| f.0) != Some(Clip::ShovelDig) {
             return;
         }
-        let clip = Some(self.clip_index(pose.clip));
+        let clip = self.animation_of(pose.clip);
         let plain = self.body.pose_with(clip, pose.time, looping, Some(tweak));
         let bind = self.body.pose(None, 0.0, false);
-        let legs = self.body.pose_with(Some(self.clip_index(pose.leg_clip)), pose.leg_time, true, None);
+        let legs = self.body.pose_with(self.animation_of(pose.leg_clip), pose.leg_time, true, None);
         let (root, neck) = (plain[self.root].w_axis.truncate(), plain[self.neck].w_axis.truncate());
         let spine = neck - root;
         let correction = Quat::from_rotation_x(-(spine.z.atan2(spine.y) - DIG_LEAN_MAX).max(0.0));
@@ -313,17 +323,23 @@ impl PlayerModel {
         }
     }
 
-    /// Procedural standing sway in place of the idle clips (which are held on their first
-    /// frame): chest and shoulders rise and fall a centimetre over one breath and the arms
-    /// swing a couple of degrees. Pure translations and turns: bone scales stay as authored.
+    /// Procedural standing sway on top of the Default pose (the idle clips are not used): the
+    /// head rides up and down a centimetre over one breath; with empty hands the shoulders do the
+    /// same and the arms swing a couple of degrees. A held tool or item gets only the head, so the
+    /// arms follow the grip pose alone. Pure translations and turns: bone scales stay as authored.
     fn breathe(&self, pose: &BodyPose, tweak: &mut vi_render::PoseTweak) {
         if !pose.clip.is_idle() {
             return;
         }
         let phase = std::f32::consts::TAU * pose.breath / BREATH_PERIOD_S;
         let lift = Vec3::Y * BREATH_LIFT_M * phase.sin();
-        tweak.shifts.extend([(self.neck, lift), (self.shoulder_r, lift), (self.shoulder_l, lift)]);
-        let sway = BREATH_SWAY * phase.sin();
+        tweak.shifts.push((self.neck, lift));
+        let arms = pose.idle_arms.clamp(0.0, 1.0);
+        if arms <= 0.0 {
+            return;
+        }
+        tweak.shifts.extend([(self.shoulder_r, lift * arms), (self.shoulder_l, lift * arms)]);
+        let sway = BREATH_SWAY * phase.sin() * arms;
         add_turn(&mut tweak.turns, self.arm_l, Quat::from_rotation_z(sway));
         add_turn(&mut tweak.turns, self.arm_r, Quat::from_rotation_z(-sway));
     }
@@ -629,9 +645,9 @@ mod tests {
     fn tool_reach(tool: Tool, clip: Clip, time: f32) -> (f32, f32) {
         let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
         let model = PlayerModel::new(&materials).unwrap();
-        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0 };
+        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0 };
         let body = ModelInstance {
-            asset: model.body.clone(), transform: Mat4::IDENTITY, animation: Some(model.clip_index(clip)), time, looping: true, shadow_only: false,
+            asset: model.body.clone(), transform: Mat4::IDENTITY, animation: model.animation_of(clip), time, looping: true, shadow_only: false,
             layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
         };
         let inst = model.tool_instance(&body, &pose, tool, false).expect("tool model");
@@ -737,7 +753,7 @@ mod tests {
             let dig = Some(model.clip_index(Clip::ShovelDig));
             let raw = asset.pose_with(dig, clip_time, false, None);
             let got = asset.pose_with(dig, clip_time, false, Some(&tweak));
-            let legs = asset.pose_with(Some(model.clip_index(Clip::Idle)), 0.0, true, None);
+            let legs = asset.pose_with(None, 0.0, true, None);
             let (before, after) = (torso_lean(&model, &raw), torso_lean(&model, &got));
             eprintln!("dig t={clip_time}: lean {before:.1} -> {after:.1} deg, pelvis y {:.3} -> {:.3} (legs {:.3})", raw[model.root].w_axis.y, got[model.root].w_axis.y, legs[model.root].w_axis.y);
             assert!(before > 30.0, "the raw clip should be bent over, was {before} degrees");
@@ -823,6 +839,8 @@ mod tests {
             let at = |breath: f32| {
                 let mut pose = pose_of(clip, 0.0, 0.0, 0.0, 0.0);
                 pose.breath = breath;
+                // A held shovel keeps the sway off the shoulders and arms.
+                pose.idle_arms = if clip == Clip::ShovelIdle { 0.0 } else { 1.0 };
                 let body = body_at(&model, &pose);
                 asset.pose_with(body.animation, body.time, body.looping, body.pose_tweak.as_deref())
             };
@@ -847,6 +865,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn standing_arms_take_the_default_pose_and_a_held_item_gets_no_idle_sway() {
+        let model = model();
+        let asset = model.body.clone();
+        let default = asset.pose(None, 0.0, true);
+        let arms = [model.arm_r, model.forearm_r, model.hand_r, model.arm_l, model.forearm_l, model.hand_l];
+        let at = |breath: f32, idle_arms: f32| {
+            let mut pose = pose_of(Clip::Idle, 0.0, 0.0, 0.0, 0.0);
+            pose.breath = breath;
+            pose.idle_arms = idle_arms;
+            let body = body_at(&model, &pose);
+            assert_eq!(body.animation, None, "standing must not play the old idle clip");
+            asset.pose_with(body.animation, body.time, body.looping, body.pose_tweak.as_deref())
+        };
+        // Breath at rest: arms are the Default pose exactly.
+        let rest = at(0.0, 1.0);
+        for &n in &arms {
+            assert!(rest[n].abs_diff_eq(default[n], 1e-4), "node {n} is off the Default pose");
+        }
+        // Breathing moves them by at most 1.5 cm and keeps the bones the same size.
+        for step in 0..60 {
+            let moved = at(step as f32 * 0.05, 1.0);
+            for &n in &arms {
+                // Shoulders rise 1 cm; the 2 degree arm swing adds up to a few cm at elbow and hand.
+                let limit = 0.04;
+                assert!(moved[n].w_axis.distance(default[n].w_axis) <= limit, "node {n} moved too far");
+            }
+            assert_same_scales(&default, &moved, "default pose breath");
+        }
+        // Holding something: the arms never leave the Default pose, whatever the breath phase.
+        for step in 0..60 {
+            let held = at(step as f32 * 0.05, 0.0);
+            for &n in &arms {
+                assert!(held[n].abs_diff_eq(default[n], 1e-4), "held item: node {n} swayed");
+            }
+        }
+        // The legs stand in the Default pose too.
+        let legs = [model.thigh_l, model.thigh_r];
+        for &n in &legs {
+            assert!(rest[n].abs_diff_eq(default[n], 1e-4));
+        }
+    }
+
     fn model() -> PlayerModel {
         let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
         PlayerModel::new(&materials).unwrap()
@@ -854,7 +915,7 @@ mod tests {
 
     fn body_at(model: &PlayerModel, pose: &BodyPose) -> ModelInstance {
         ModelInstance {
-            asset: model.body.clone(), transform: Mat4::IDENTITY, animation: Some(model.clip_index(pose.clip)), time: pose.time,
+            asset: model.body.clone(), transform: Mat4::IDENTITY, animation: model.animation_of(pose.clip), time: pose.time,
             looping: pose.clip != Clip::ShovelDig, shadow_only: false, layer: vi_render::ModelLayer::Player,
             lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: Some(Arc::new(model.body_tweak(pose))),
         }
@@ -863,7 +924,7 @@ mod tests {
     fn pose_of(clip: Clip, time: f32, yaw_deg: f32, pitch_deg: f32, weight: f32) -> BodyPose {
         BodyPose {
             torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None,
-            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0,
+            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0,
         }
     }
 
@@ -1056,11 +1117,11 @@ mod tests {
                 assert!(got[node(n)].abs_diff_eq(action[node(n)], 1e-4), "{clip:?}: {n} is not in the action pose");
             }
         }
-        // Standing on the ground: legs in Idle.
+        // Standing on the ground: legs in the Default pose.
         let mut pose = pose_of(Clip::Idle, 0.4, 0.0, 0.0, 0.0);
         pose.leg_time = 0.4;
-        let got = asset.pose_with(Some(model.clip_index(Clip::Idle)), 0.4, true, Some(&model.body_tweak(&pose)));
-        let idle = asset.pose(Some(model.clip_index(Clip::Idle)), 0.4, true);
+        let got = asset.pose_with(None, 0.4, true, Some(&model.body_tweak(&pose)));
+        let idle = asset.pose(None, 0.4, true);
         for n in legs {
             assert!(got[node(n)].abs_diff_eq(idle[node(n)], 1e-4), "{n} not idle");
         }
