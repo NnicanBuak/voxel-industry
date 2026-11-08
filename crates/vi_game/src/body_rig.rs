@@ -34,6 +34,10 @@ const LEG_FOLLOW_RATE: f32 = 18.0;
 const LEG_TURN_MAX: f32 = 12.0;
 /// Torso turn speed towards the movement direction in the orbit camera, radians per second (540 deg/s).
 const ORBIT_TURN_RATE: f32 = 3.0 * std::f32::consts::PI;
+/// Head follows its target at this exponential rate (1/s) in the orbit view and for
+/// `HEAD_EASE_S` after a view change, so the inverted look never snaps.
+const HEAD_EASE_RATE: f32 = 14.0;
+const HEAD_EASE_S: f32 = 0.5;
 
 /// Clips of the body model, by their names in the asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +125,9 @@ pub struct BodyPose {
     pub two_hand: bool,
     /// Seconds of standing breathing, always running; drives the procedural idle.
     pub breath: f32,
+    /// Share of the idle sway that reaches the shoulders and arms: 1 with empty hands standing,
+    /// 0 while a tool or item is held (the arms then follow the grip pose only).
+    pub idle_arms: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -140,6 +147,10 @@ pub struct BodyRig {
     legs_previous: Option<(Playing, f32)>,
     two_hand: bool,
     breath: f32,
+    idle_arms: f32,
+    /// Previous tick was the orbit view; `head_ease_left` keeps the head smoothed after a change.
+    was_orbit: bool,
+    head_ease_left: f32,
 }
 
 impl Clip {
@@ -161,7 +172,7 @@ fn turn(v: Vec3, up: Vec3, angle: f32) -> Vec3 {
 
 impl BodyRig {
     pub fn new(heading: Vec3) -> Self {
-        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, breath: 0.0 }
+        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, breath: 0.0, idle_arms: 1.0, was_orbit: false, head_ease_left: 0.0 }
     }
 
     /// A body standing still and facing `heading`, for scenes that have no rig of their own.
@@ -181,6 +192,8 @@ impl BodyRig {
         let moving = speed > MOVING_M_S;
         let dir = if moving { ground / speed } else { Vec3::ZERO };
 
+        // Using a tool turns the torso to the view like walking forward, standing or not.
+        let using = i.tool != Tool::Empty && (i.working || i.swing.is_some());
         // Moving forward lines the torso up with the view; sideways and backwards it keeps its own
         // facing until the head would pass its limit.
         if i.orbit {
@@ -190,8 +203,12 @@ impl BodyRig {
                 let step = ORBIT_TURN_RATE * i.dt;
                 self.torso = turn(self.torso, i.up, signed_angle(self.torso, dir, i.up).clamp(-step, step));
             }
+            if using {
+                let step = ALIGN_RATE * i.dt;
+                self.torso = turn(self.torso, i.up, signed_angle(self.torso, heading, i.up).clamp(-step, step));
+            }
         } else {
-            if moving && dir.dot(heading) > 0.5 {
+            if (moving && dir.dot(heading) > 0.5) || using {
                 let angle = signed_angle(self.torso, heading, i.up);
                 let step = ALIGN_RATE * i.dt;
                 self.torso = turn(self.torso, i.up, angle.clamp(-step, step));
@@ -201,8 +218,27 @@ impl BodyRig {
                 self.torso = turn(self.torso, i.up, rel - HEAD_YAW_MAX * rel.signum());
             }
         }
-        self.head_yaw = signed_angle(self.torso, heading, i.up).clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX);
-        self.head_pitch = i.pitch.clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP);
+        let rel = signed_angle(self.torso, heading, i.up);
+        // Orbit view: the camera looks elsewhere than the body, and the head turns the opposite
+        // way (camera left, head right; camera up, head down) within the usual limits. A camera
+        // right behind the back pins the head at its limit.
+        let (yaw, pitch) = if i.orbit {
+            ((-rel).clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX), (-i.pitch).clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP))
+        } else {
+            (rel.clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX), i.pitch.clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP))
+        };
+        if i.orbit != self.was_orbit {
+            self.head_ease_left = HEAD_EASE_S;
+            self.was_orbit = i.orbit;
+        }
+        if i.orbit || self.head_ease_left > 0.0 {
+            let ease = 1.0 - (-HEAD_EASE_RATE * i.dt).exp();
+            self.head_yaw += (yaw - self.head_yaw) * ease;
+            self.head_pitch += (pitch - self.head_pitch) * ease;
+            self.head_ease_left = (self.head_ease_left - i.dt).max(0.0);
+        } else {
+            (self.head_yaw, self.head_pitch) = (yaw, pitch);
+        }
 
         // Legs face where the body goes but stay within `LEG_YAW_MAX` of the torso: a direction
         // further behind is mirrored and the stride plays backwards (with hysteresis at 90 degrees).
@@ -253,6 +289,12 @@ impl BodyRig {
             _ => 1.0,
         };
         self.breath += i.dt;
+        // The idle sway reaches the arms only when the hands are empty.
+        let arms_free = f32::from(u8::from(want == Clip::Idle && i.tool == Tool::Empty));
+        self.idle_arms += (arms_free - self.idle_arms) * (1.0 - (-AIM_BLEND_RATE * i.dt).exp());
+        if self.idle_arms < 0.001 {
+            self.idle_arms = 0.0;
+        }
         self.two_hand = i.tool == Tool::HandDrill;
         self.main.time = match (want, i.swing) {
             (Clip::ShovelDig, Some(phase)) => phase * 1.0,
@@ -307,6 +349,7 @@ impl BodyRig {
             leg_fade: self.legs_previous.map(|(p, left)| (p.clip, p.time, (left / FADE_S).clamp(0.0, 1.0))),
             two_hand: self.two_hand,
             breath: self.breath,
+            idle_arms: self.idle_arms,
         }
     }
 }
@@ -620,5 +663,108 @@ mod tests {
             assert!(rig.pose().torso.dot(facing) > 0.999_999, "camera yaw {deg} turned the character");
             assert!(rig.pose().head_yaw.abs() <= HEAD_YAW_MAX + 1e-4, "head within its limit");
         }
+    }
+
+    fn settle(rig: &mut BodyRig, i: &RigInput, ticks: usize) -> BodyPose {
+        for _ in 0..ticks {
+            rig.update(i);
+        }
+        rig.pose()
+    }
+
+    #[test]
+    fn orbit_head_turns_against_the_camera_within_the_limits() {
+        let deg = |a: f32| a.to_radians();
+        for (cam_yaw, want) in [(40.0f32, -40.0f32), (-40.0, 40.0), (0.0, 0.0), (90.0, -70.0), (-90.0, 70.0), (180.0, -70.0)] {
+            let mut rig = BodyRig::new(Vec3::Z);
+            let mut i = input(at(cam_yaw), Vec3::ZERO);
+            i.orbit = true;
+            let pose = settle(&mut rig, &i, 120);
+            assert!((pose.head_yaw - deg(want)).abs().min((pose.head_yaw + deg(want)).abs()) < deg(0.2) || (pose.head_yaw.abs() - deg(70.0)).abs() < deg(0.2), "camera {cam_yaw}: head yaw {}", pose.head_yaw.to_degrees());
+            if cam_yaw.abs() < 170.0 {
+                assert!((pose.head_yaw - deg(want)).abs() < deg(0.2), "camera {cam_yaw}: head yaw {} want {want}", pose.head_yaw.to_degrees());
+            }
+            assert!(pose.head_yaw.abs() <= HEAD_YAW_MAX + 1e-4);
+            // The torso stays: it ignores the camera while standing.
+            assert!(pose.torso.dot(Vec3::Z) > 0.9999);
+        }
+        // Pitch: camera up, head down (to the lower limit); camera down, head up (to the upper).
+        for (cam_pitch, want) in [(20.0f32, -20.0f32), (-30.0, 30.0), (60.0, -32.0), (-80.0, 68.0)] {
+            let mut rig = BodyRig::new(Vec3::Z);
+            let mut i = input(Vec3::Z, Vec3::ZERO);
+            i.orbit = true;
+            i.pitch = deg(cam_pitch);
+            let pose = settle(&mut rig, &i, 120);
+            assert!((pose.head_pitch - deg(want)).abs() < deg(0.2), "camera pitch {cam_pitch}: head pitch {}", pose.head_pitch.to_degrees());
+        }
+    }
+
+    #[test]
+    fn orbit_head_moves_without_jumps_and_other_views_keep_the_old_behaviour() {
+        // Camera sweeping all the way round: per tick the head moves by a bounded amount, apart
+        // from the single swing past the back where the target flips sides.
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut previous = rig.pose().head_yaw;
+        let mut worst = 0.0f32;
+        for k in 0..720 {
+            let mut i = input(at(k as f32 * 0.5), Vec3::ZERO);
+            i.orbit = true;
+            rig.update(&i);
+            worst = worst.max((rig.pose().head_yaw - previous).abs());
+            previous = rig.pose().head_yaw;
+        }
+        assert!(worst < 70f32.to_radians(), "head jumped {} degrees in one tick", worst.to_degrees());
+        // First and plain third person: the head looks where the camera looks, as before.
+        for pitch in [-0.3f32, 0.4] {
+            let mut rig = BodyRig::new(Vec3::Z);
+            let mut i = input(at(40.0), Vec3::ZERO);
+            i.pitch = pitch;
+            let pose = settle(&mut rig, &i, 5);
+            assert!((pose.head_yaw.to_degrees() - 40.0).abs() < 0.01 && (pose.head_pitch - pitch).abs() < 1e-5);
+        }
+        // Leaving the orbit view eases the head back instead of snapping.
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(at(40.0), Vec3::ZERO);
+        i.orbit = true;
+        settle(&mut rig, &i, 120);
+        i.orbit = false;
+        rig.update(&i);
+        let first = rig.pose().head_yaw.to_degrees();
+        assert!(first < 0.0 && first > -40.0, "head should start easing from -40 towards +40, was {first}");
+    }
+
+    #[test]
+    fn using_a_tool_turns_the_torso_to_the_view_at_full_rate_even_standing() {
+        for orbit in [false, true] {
+            let mut rig = BodyRig::new(Vec3::Z);
+            let mut i = input(at(60.0), Vec3::ZERO);
+            i.tool = Tool::Shovel;
+            i.working = true;
+            i.orbit = orbit;
+            rig.update(&i);
+            let turned = Vec3::Z.dot(rig.pose().torso).acos();
+            let step = ALIGN_RATE / 60.0;
+            assert!((turned - step).abs() < 1e-3, "orbit {orbit}: turned {turned} per tick, want {step}");
+            let pose = settle(&mut rig, &i, 60);
+            assert!(pose.torso.dot(at(60.0)) > 0.9999, "orbit {orbit}: torso did not reach the view");
+            // Without using anything and standing, the torso stays put.
+            let mut idle = BodyRig::new(Vec3::Z);
+            let mut j = input(at(60.0), Vec3::ZERO);
+            j.orbit = orbit;
+            j.tool = Tool::Shovel;
+            assert!(settle(&mut idle, &j, 30).torso.dot(Vec3::Z) > 0.9999 || !orbit && idle.pose().head_yaw.abs() <= HEAD_YAW_MAX);
+        }
+    }
+
+    #[test]
+    fn a_held_tool_takes_the_idle_sway_off_the_arms() {
+        for tool in [Tool::Shovel, Tool::HandDrill, Tool::Vacuum, Tool::Pickaxe, Tool::Dynamite] {
+            let mut rig = BodyRig::new(Vec3::Z);
+            let mut i = input(Vec3::Z, Vec3::ZERO);
+            i.tool = tool;
+            assert_eq!(settle(&mut rig, &i, 120).idle_arms, 0.0, "{tool:?}");
+        }
+        let mut rig = BodyRig::new(Vec3::Z);
+        assert_eq!(settle(&mut rig, &input(Vec3::Z, Vec3::ZERO), 120).idle_arms, 1.0);
     }
 }

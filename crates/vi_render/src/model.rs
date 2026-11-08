@@ -732,12 +732,27 @@ impl ModelAsset {
         trs
     }
 
+    /// The Default pose: every node at its authored rest transform.
+    fn sample_bind(&self) -> Vec<(Vec3, Quat, Vec3, bool)> {
+        self.nodes.iter().map(|n| (n.translation, n.rotation, n.scale, true)).collect()
+    }
+
+    /// Clip by index, or the Default pose for `BIND_POSE`; `None` for an unknown index.
+    fn sample_or_bind(&self, index: usize, time: f32) -> Option<Vec<(Vec3, Quat, Vec3, bool)>> {
+        if index == BIND_POSE {
+            return Some(self.sample_bind());
+        }
+        self.animations.get(index).map(|clip| self.sample_clip(clip, time, true))
+    }
+
     /// Pose with an optional cross-fade to a second clip and model-space bone turns.
     pub fn pose_with(&self, animation: Option<usize>, time: f32, looping: bool, tweak: Option<&PoseTweak>) -> Vec<Mat4> {
         let mut local: Vec<_> = self.nodes.iter().map(|n| n.matrix).collect();
         let first = animation.and_then(|i| self.animations.get(i)).map(|clip| self.sample_clip(clip, time, looping));
         let blend = tweak.and_then(|t| t.blend).filter(|b| b.weight > 0.0);
-        let second = blend.and_then(|b| self.animations.get(b.clip).map(|clip| (self.sample_clip(clip, b.time, true), b.weight.clamp(0.0, 1.0))));
+        let second = blend.and_then(|b| self.sample_or_bind(b.clip, b.time).map(|t| (t, b.weight.clamp(0.0, 1.0))));
+        // Cross-fading from the rest pose (no main clip) still blends by weight.
+        let first = first.or_else(|| second.as_ref().map(|_| self.sample_bind()));
         let trs = match (first, second) {
             (Some(mut a), Some((b, w))) => {
                 for (x, y) in a.iter_mut().zip(b) {
@@ -753,12 +768,12 @@ impl ModelAsset {
         // Masked layer: the listed nodes take their animated pose from a separate clip (with its
         // own cross-fade) instead of the main one.
         let mut trs = trs;
-        if let Some(lower) = tweak.and_then(|t| t.lower.as_ref()).filter(|l| self.animations.get(l.clip).is_some()) {
-            let mut b = self.sample_clip(&self.animations[lower.clip], lower.time, true);
+        if let Some(lower) = tweak.and_then(|t| t.lower.as_ref()).filter(|l| l.clip == BIND_POSE || self.animations.get(l.clip).is_some()) {
+            let mut b = self.sample_or_bind(lower.clip, lower.time).unwrap_or_else(|| self.sample_bind());
             if let Some(f) = lower.blend.filter(|f| f.weight > 0.0) {
-                if let Some(clip) = self.animations.get(f.clip) {
+                if let Some(other) = self.sample_or_bind(f.clip, f.time) {
                     let w = f.weight.clamp(0.0, 1.0);
-                    for (x, y) in b.iter_mut().zip(self.sample_clip(clip, f.time, true)) {
+                    for (x, y) in b.iter_mut().zip(other) {
                         if y.3 {
                             *x = (x.0.lerp(y.0, w), x.1.slerp(y.1, w), x.2.lerp(y.2, w), true);
                         }
@@ -915,6 +930,10 @@ pub struct PoseTweak {
     /// Subtrees animated by their own clip instead of the main one (legs under tool clips).
     pub lower: Option<LowerClip>,
 }
+
+/// Clip index meaning "no animation": the authored Default (rest) pose, usable as a blend or
+/// lower-body clip.
+pub const BIND_POSE: usize = usize::MAX;
 
 /// Clip driving the subtrees of `roots` regardless of the instance's main clip.
 #[derive(Clone, Debug, PartialEq)]

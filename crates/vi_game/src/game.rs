@@ -169,7 +169,7 @@ mod input_tests {
     fn third_person_pulls_the_view_back_and_keeps_the_aim_ray_parallel() {
         let mut game = Game::new(load_config(96), load_materials()).unwrap();
         let eye = game.camera();
-        let body = |game: &Game| game.model_instances().into_iter().find(|m| m.animation.is_some() && m.looping).unwrap();
+        let body = |game: &Game| game.model_instances().into_iter().find(|m| !m.asset.animations.is_empty() && m.looping && m.layer != vi_render::ModelLayer::World).unwrap();
         // First person: the body only casts its shadow.
         assert!(body(&game).shadow_only);
         assert_eq!(body(&game).layer, vi_render::ModelLayer::Player);
@@ -199,7 +199,7 @@ mod input_tests {
     fn first_person_draws_only_arms_and_tool_while_the_whole_body_casts_the_shadow() {
         let mut game = Game::new(load_config(96), load_materials()).unwrap();
         let arm_nodes = game.player_model.arm_mesh_nodes().to_vec();
-        let body_asset = |m: &vi_render::ModelInstance| m.layer != vi_render::ModelLayer::World && m.animation.is_some() && m.looping;
+        let body_asset = |m: &vi_render::ModelInstance| m.layer != vi_render::ModelLayer::World && !m.asset.animations.is_empty() && m.looping;
         for tool in [Tool::Shovel, Tool::HandDrill, Tool::Vacuum, Tool::Pickaxe] {
             game.tools.tool = tool;
             let models = game.model_instances();
@@ -232,7 +232,7 @@ mod input_tests {
             game.graphics.player_model_visible = false;
             let models = game.model_instances();
             assert!(models.iter().all(|m| m.layer != vi_render::ModelLayer::Viewmodel), "{tool:?}: a first-person instance is still drawn");
-            assert!(models.iter().any(|m| m.shadow_only && m.animation.is_some()), "{tool:?}: the body shadow is gone");
+            assert!(models.iter().any(|m| m.shadow_only && !m.asset.animations.is_empty()), "{tool:?}: the body shadow is gone");
             let hidden_count = main_pass(&game);
             game.graphics.player_model_visible = true;
             assert!(main_pass(&game) > hidden_count, "{tool:?}");
