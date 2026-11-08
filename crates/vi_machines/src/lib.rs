@@ -12,7 +12,8 @@ pub use machines::{
     BuildSurface, Clearance, Port, PortKind, AUTOLIFT_MARGIN_M, MAX_AIR_FRACTION, MAX_BURIED_FRACTION, LEGACY_BLOCK_M, PAD_PLATFORM_M, PLATFORM_EDGE_M, PLATFORM_HEIGHT_M, PLATFORM_M, PLATFORM_MAX_LEG_M, PLATFORM_MAX_RISE_M, platform_edge_m, PlatformAim, MachineInventory, MachineModelPlacement, SiteModelPose, DrillModelPose, DrillStatus, LineSpec, MachineBudget, MachineKind, MachineStats, MachineSystem, MachinesSave, Obb, PlaceError, Placement, QuotaRequirement, RocketPhase, RocketStatus, Visual,
     BLOCK_M, DECK_HEIGHT_M, DRILL_MODEL_SCALE, FLIGHT_S, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M, PAD_RADIUS_M, PLANET_PROJECTOR_LOCAL, ROCKET_HALF_M, ROCKET_HEIGHT_M, MAX_LINE_BLOCKS,
 };
-pub use mining::{blast_energy_j, explode, explode_energy, fracture, MineOutcome, Miner};
+pub use mining::{blast_energy_j, explode, explode_energy, fracture, pick, BoreSpec, MineOutcome, Miner};
+pub use vi_physics::fracture::{ImpactEvent, StrikeOutcome};
 pub use placement::{basis_rotation, dominant_axis, gravity_rotation, rotate_local, snap_right_angles, RotateAxis};
 pub use progression::{CampaignProgress, CardInfo, JetLevel, ProgressionConfig, Reward, RewardParcel, BUILDING_ORDER};
 

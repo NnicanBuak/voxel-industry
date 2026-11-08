@@ -8,6 +8,7 @@ rust-version.workspace = true
 vi_core.workspace = true
 vi_moon.workspace = true
 vi_world.workspace = true
+vi_physics.workspace = true
 glam.workspace = true
 anyhow.workspace = true
 rayon.workspace = true
