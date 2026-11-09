@@ -359,3 +359,72 @@ fn viewmodel_overlays_world_and_receives_only_environment_shadows() {
     let reused = sample(&draw(&mut second, &mut world, models));
     assert_eq!(high, reused, "registered pipelines must work with a second renderer's bind groups");
 }
+
+#[test]
+#[ignore = "requires exclusive native GPU; player body must not shadow itself"]
+fn player_layer_models_ignore_their_own_shadow_casters() {
+    let gpu = pollster::block_on(crate::Gpu::new(GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let mut world = vi_world::test_util::small_world(32);
+    let base = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 60.0);
+    let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world, gpu.pipeline_cache.clone());
+    renderer.fog_density = 0.0;
+    renderer.reflections = false;
+    renderer.model_shadows = true;
+    renderer.object_draw_radius = 80.0;
+    renderer.shadows = ShadowMode::Hard;
+    renderer.wait_for_active_pipelines(&gpu.device);
+    let size = 128;
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("player self shadow"), size: wgpu::Extent3d { width:size, height:size, depth_or_array_layers:1 },
+        mip_level_count:1, sample_count:1, dimension:wgpu::TextureDimension::D2,
+        format:wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage:wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats:&[],
+    });
+    let target = texture.create_view(&Default::default());
+    let camera = Camera { position:base + Vec3::new(0.0,20.0,20.0),
+        forward:Vec3::new(0.0,-1.0,-1.0).normalize(), up:Vec3::Y, fov_y:55f32.to_radians() };
+    let scene = SceneParams { helmet_visible:false, flashlight:false, sun_dir:Vec3::new(1.0,1.0,0.0).normalize(),
+        sun_intensity:3.0, sun_visibility:0.0, earth_dir:Vec3::Z, earth_radius:0.01, earth_rotation:0.0,
+        voxel_highlight:None,highlight:None, preview:None, show_flagged_chunks:false, time:0.0, tick_alpha:0.0 };
+    let mut points=Vec::new(); rectangle(&mut points,-8.0,8.0,-8.0,8.0,0.0);
+    let mut receiver=mesh(&points,base);
+    receiver.layer=crate::ModelLayer::Player;
+    // Same sun-facing offset as the viewmodel fixture: the caster's shadow lands on the receiver centre.
+    let caster=mesh(&points,base+Vec3::new(12.0,12.0,0.0));
+    for size_px in [1024u32,2048,4096] {
+        for pixelated in [false,true] {
+            renderer.object_shadow_map_size=size_px;
+            renderer.voxel_object_shadows=pixelated;
+            let mut draw = |world: &mut vi_world::World, models: &[ModelInstance]| {
+                renderer.set_models(&gpu.device, &gpu.queue, models).unwrap();
+                renderer.set_focus(camera.position);
+                for _ in 0..4 {
+                    renderer.sync(&gpu.device,&gpu.queue,world);
+                    let mut encoder=gpu.device.create_command_encoder(&Default::default());
+                    renderer.render(&gpu.device,&gpu.queue,&mut encoder,&target,(size,size),&camera,&scene);
+                    gpu.queue.submit([encoder.finish()]);
+                    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                }
+                let image=crate::read_texture_rgba8(&gpu,&texture).unwrap();
+                let mut total=0.0;
+                for y in size/2-2..size/2+2 { for x in size/2-2..size/2+2 {
+                    let i=((y*size+x)*4) as usize;
+                    total+=(image[i] as f32+image[i+1] as f32+image[i+2] as f32)/3.0;
+                }}
+                total/16.0
+            };
+            for _ in 0..4 { draw(&mut world,&[receiver.clone()]); }
+            let clear=draw(&mut world,&[receiver.clone()]);
+            let mut own=caster.clone(); own.layer=crate::ModelLayer::Player;
+            let own_shadow=draw(&mut world,&[receiver.clone(),own.clone()]);
+            assert!((clear-own_shadow).abs()<3.0,"player self-shadow at {size_px} pixelated={pixelated}: {clear} / {own_shadow}");
+            let foreign=draw(&mut world,&[receiver.clone(),caster.clone()]);
+            assert!(clear-foreign>20.0,"foreign shadow lost at {size_px} pixelated={pixelated}: {clear} / {foreign}");
+            // The player still shadows the world.
+            let mut world_receiver=receiver.clone(); world_receiver.layer=crate::ModelLayer::World;
+            let world_clear=draw(&mut world,&[world_receiver.clone()]);
+            let on_world=draw(&mut world,&[world_receiver,own]);
+            assert!(world_clear-on_world>20.0,"player shadow on world lost at {size_px} pixelated={pixelated}: {world_clear} / {on_world}");
+        }
+    }
+}

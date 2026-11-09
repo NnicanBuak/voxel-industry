@@ -4,6 +4,30 @@ use glam::{Mat4, Vec3};
 use std::{collections::HashMap, hash::{Hash, Hasher}, sync::{Arc, Weak}};
 use wgpu::util::DeviceExt;
 
+/// Which layers one `draw` call renders. Player models are drawn apart from the rest so they can
+/// read a shadow map without their own casters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DrawSet {
+    /// World and Player layers (wireframe path).
+    Scene,
+    /// World layer only.
+    World,
+    Player,
+    Viewmodel,
+}
+
+impl DrawSet {
+    fn includes(self, layer: crate::ModelLayer) -> bool {
+        use crate::ModelLayer as L;
+        match self {
+            DrawSet::Scene => layer != L::Viewmodel,
+            DrawSet::World => layer == L::World,
+            DrawSet::Player => layer == L::Player,
+            DrawSet::Viewmodel => layer == L::Viewmodel,
+        }
+    }
+}
+
 /// Instances inside and outside the draw radius, and the draw calls recorded for the former.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ModelDrawStats {
@@ -989,6 +1013,9 @@ impl ModelRenderer {
 
     pub fn has_viewmodels(&self) -> bool { self.instances.iter().any(|i| i.layer == crate::ModelLayer::Viewmodel && !i.shadow_only) }
 
+    /// A Player-layer model is on screen and needs the player-free shadow map to avoid self-shadowing.
+    pub fn has_visible_player(&self) -> bool { self.instances.iter().any(|i| i.layer == crate::ModelLayer::Player && !i.shadow_only) }
+
     pub fn shadow_revision(&self) -> u64 { self.shadow_revision }
 
     pub fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, exclude_player: bool) -> u32 {
@@ -1013,13 +1040,14 @@ impl ModelRenderer {
     }
 
     /// `impostors` draws the impostor LOD first; the profiler passes false to time it separately.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool, viewmodel: bool, impostors: bool) -> ModelDrawStats {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool, set: DrawSet, impostors: bool) -> ModelDrawStats {
+        let viewmodel = set == DrawSet::Viewmodel;
         let mut blended = Vec::new();
         let mut stats = ModelDrawStats::default();
         if impostors && !wire && !viewmodel { let (instances, calls) = self.impostors.draw(pass); stats.drawn += instances; stats.draw_calls += calls; }
         pass.set_bind_group(3, self.vt.sample_group(), &[]);
         let mut bound = Bound::default();
-        for i in self.instances.iter().filter(|i| !i.shadow_only && (i.layer == crate::ModelLayer::Viewmodel) == viewmodel) {
+        for i in self.instances.iter().filter(|i| !i.shadow_only && set.includes(i.layer)) {
             if !viewmodel && i.asset.impostor().is_none() && !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
                 stats.culled += 1;
                 continue;
