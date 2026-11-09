@@ -804,7 +804,7 @@ impl ModelAsset {
         // Masked layer: the listed nodes take their animated pose from a separate clip (with its
         // own cross-fade) instead of the main one.
         let mut trs = trs;
-        if let Some(lower) = tweak.and_then(|t| t.lower.as_ref()).filter(|l| l.clip == BIND_POSE || self.animations.get(l.clip).is_some()) {
+        for lower in tweak.into_iter().flat_map(|t| t.lower.iter().chain(&t.layers)).filter(|l| l.clip == BIND_POSE || self.animations.get(l.clip).is_some()) {
             let mut b = self.sample_or_bind(lower.clip, lower.time).unwrap_or_else(|| self.sample_bind());
             if let Some(f) = lower.blend.filter(|f| f.weight > 0.0) {
                 if let Some(other) = self.sample_or_bind(f.clip, f.time) {
@@ -965,6 +965,8 @@ pub struct PoseTweak {
     pub hidden_meshes: Vec<usize>,
     /// Subtrees animated by their own clip instead of the main one (legs under tool clips).
     pub lower: Option<LowerClip>,
+    /// More masked layers, applied after `lower` in order (arms holding a grip under an idle clip).
+    pub layers: Vec<LowerClip>,
 }
 
 /// Clip index meaning "no animation": the authored Default (rest) pose, usable as a blend or

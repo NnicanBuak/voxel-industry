@@ -22,6 +22,10 @@ const WALK_REFERENCE_M_S: f32 = 2.2;
 const WALK_MAX_M_S: f32 = 2.8;
 /// Length of the dig clip, seconds: a swing phase 0..1 maps onto it.
 pub(crate) const DIG_CLIP_S: f32 = 0.467;
+/// Length of a throw, seconds, and the share of it at which the object leaves the hand (the arm
+/// is then at full reach along the view).
+pub const THROW_DURATION_S: f32 = 0.45;
+pub const THROW_RELEASE: f32 = 0.5;
 /// Downward speed from which an airborne body plays the falling clip, m/s.
 const FALL_MIN_M_S: f32 = 2.5;
 /// Cross-fade between two clips, seconds.
@@ -103,6 +107,9 @@ pub struct RigInput {
     pub working: bool,
     /// The jetpack is burning.
     pub jetting: bool,
+    /// Progress 0..1 of a throw in progress (`THROW_DURATION_S`); the object leaves the hand at
+    /// `THROW_RELEASE`. It does not depend on what is thrown.
+    pub throw: Option<f32>,
     /// The right arm should point along the view (vacuum in use).
     pub aiming: bool,
     /// Orbit camera: the torso ignores the view and turns to face the movement instead.
@@ -154,6 +161,8 @@ pub struct BodyPose {
     /// Yaw of the shoulders, neck and head chain to the character's left of the pelvis while
     /// digging, radians within `DIG_TWIST_MAX`; the head turn is what remains of the view.
     pub twist: f32,
+    /// Progress 0..1 of the throw being played; `None` otherwise.
+    pub throw: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -175,15 +184,17 @@ pub struct BodyRig {
     breath: f32,
     idle_arms: f32,
     twist: f32,
+    throw: Option<f32>,
     /// Previous tick was the orbit view; `head_ease_left` keeps the head smoothed after a change.
     was_orbit: bool,
     head_ease_left: f32,
 }
 
 impl Clip {
-    /// Idle clips are held on their first frame: the standing sway is procedural, see `BodyPose::breath`.
+    /// Clips held on their first frame, the standing sway being procedural (see `BodyPose::breath`).
+    /// Empty-handed standing plays `Anim_Idle` in full instead.
     pub fn is_idle(self) -> bool {
-        matches!(self, Clip::Idle | Clip::ShovelIdle)
+        matches!(self, Clip::ShovelIdle)
     }
 
     /// Clips that pose the whole body, legs included: the legs follow them instead of the stride.
@@ -204,14 +215,14 @@ fn turn(v: Vec3, up: Vec3, angle: f32) -> Vec3 {
 
 impl BodyRig {
     pub fn new(heading: Vec3) -> Self {
-        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, was_orbit: false, head_ease_left: 0.0 }
+        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, throw: None, was_orbit: false, head_ease_left: 0.0 }
     }
 
     /// A body standing still and facing `heading`, for scenes that have no rig of their own.
     pub fn standing(heading: Vec3, pitch: f32, up: Vec3) -> BodyPose {
         let mut rig = Self::new(heading);
         rig.update(&RigInput {
-            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, jetting: false, aiming: false, orbit: false, dt: 0.0,
+            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, jetting: false, throw: None, aiming: false, orbit: false, dt: 0.0,
         });
         rig.pose()
     }
@@ -228,7 +239,8 @@ impl BodyRig {
         // Digging turns the upper body only (see `twist`); the pelvis keeps its facing until the
         // twist would pass its limit.
         let digging = i.tool == Tool::Shovel && i.swing.is_some();
-        let using = i.tool != Tool::Empty && (i.working || i.swing.is_some()) && !digging;
+        let throwing = i.throw.is_some_and(|p| p < 1.0);
+        let using = (i.tool != Tool::Empty && (i.working || i.swing.is_some()) && !digging) || throwing;
         // Moving forward lines the torso up with the view; sideways and backwards it keeps its own
         // facing until the head would pass its limit.
         if i.orbit {
@@ -342,7 +354,7 @@ impl BodyRig {
         // Held items get a reduced share so the arms are not dead but the grip stays put.
         let arms_free = if want == Clip::Idle && i.tool == Tool::Empty {
             1.0
-        } else if want.is_idle() {
+        } else if want == Clip::Idle || want.is_idle() {
             HELD_IDLE_ARMS
         } else {
             0.0
@@ -352,6 +364,7 @@ impl BodyRig {
             self.idle_arms = 0.0;
         }
         self.two_hand = i.tool == Tool::HandDrill;
+        self.throw = i.throw.filter(|p| *p < 1.0);
         self.main.time = match (want, i.swing) {
             (Clip::ShovelDig, Some(phase)) => phase * DIG_CLIP_S,
             _ => self.main.time + i.dt * rate,
@@ -370,6 +383,7 @@ impl BodyRig {
             self.legs.time + i.dt * match leg_want {
                 Clip::Run => stride * direction,
                 Clip::Walk => walk_stride * direction,
+                Clip::Idle => 1.0,
                 _ => 0.0,
             }
         };
@@ -421,6 +435,7 @@ impl BodyRig {
             breath: self.breath,
             idle_arms: self.idle_arms,
             twist: self.twist,
+            throw: self.throw,
         }
     }
 }
@@ -431,7 +446,7 @@ mod tests {
 
     fn input(heading: Vec3, velocity: Vec3) -> RigInput {
         RigInput {
-            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, jetting: false, aiming: false, orbit: false, dt: 1.0 / 60.0,
+            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, jetting: false, throw: None, aiming: false, orbit: false, dt: 1.0 / 60.0,
         }
     }
 
@@ -533,25 +548,52 @@ mod tests {
     }
 
     #[test]
-    fn idle_clips_stay_on_their_first_frame_while_the_breath_runs() {
+    fn empty_hands_play_the_idle_clip_and_the_shovels_idle_stays_on_its_first_frame() {
         let mut rig = BodyRig::new(Vec3::Z);
         let mut i = input(Vec3::Z, Vec3::ZERO);
-        for tool in [Tool::Empty, Tool::Shovel] {
-            i.tool = tool;
-            for _ in 0..180 {
-                rig.update(&i);
-            }
-            let pose = rig.pose();
-            assert!(pose.clip.is_idle() && pose.leg_clip == Clip::Idle);
-            assert_eq!((pose.time, pose.leg_time), (0.0, 0.0), "{tool:?}: idle clip is animating");
+        for _ in 0..180 {
+            rig.update(&i);
         }
+        let pose = rig.pose();
+        assert_eq!((pose.clip, pose.leg_clip), (Clip::Idle, Clip::Idle));
+        assert!((pose.time - 3.0).abs() < 0.01 && (pose.leg_time - 3.0).abs() < 0.01, "Anim_Idle plays: {} / {}", pose.time, pose.leg_time);
+        assert_eq!(pose.idle_arms, 1.0);
+        // The shovel's idle is held, its sway procedural; the legs play the idle clip.
+        i.tool = Tool::Shovel;
+        for _ in 0..180 {
+            rig.update(&i);
+        }
+        let pose = rig.pose();
+        assert!(pose.clip == Clip::ShovelIdle && pose.clip.is_idle() && pose.leg_clip == Clip::Idle);
+        assert_eq!(pose.time, 0.0, "the shovel idle is animating");
         assert!((rig.pose().breath - 6.0).abs() < 0.01, "breath runs on: {}", rig.pose().breath);
+        // Another held item stands in the idle clip with the light arm share.
+        i.tool = Tool::Vacuum;
+        for _ in 0..120 {
+            rig.update(&i);
+        }
+        let pose = rig.pose();
+        assert_eq!(pose.clip, Clip::Idle);
+        assert!((pose.idle_arms - HELD_IDLE_ARMS).abs() < 0.01);
         i.tool = Tool::HandDrill;
         rig.update(&i);
         assert!(rig.pose().two_hand);
         i.tool = Tool::Empty;
         rig.update(&i);
         assert!(!rig.pose().two_hand);
+    }
+
+    #[test]
+    fn a_throw_turns_the_torso_to_the_view_and_ends_with_the_input() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(at(60.0), Vec3::ZERO);
+        i.throw = Some(0.2);
+        rig.update(&i);
+        let turned = Vec3::Z.dot(rig.pose().torso).acos();
+        assert!(turned > 0.0 && rig.pose().throw == Some(0.2));
+        i.throw = Some(1.0);
+        rig.update(&i);
+        assert_eq!(rig.pose().throw, None, "a finished throw is not played");
     }
 
     #[test]
