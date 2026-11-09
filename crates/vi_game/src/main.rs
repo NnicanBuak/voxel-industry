@@ -75,6 +75,9 @@ fn run() -> Result<()> {
     #[cfg(any(debug_assertions, test))]
     {
         let raw: Vec<String> = std::env::args().skip(1).collect();
+        if recording::window::requested(&raw) {
+            return recording::window::run(raw);
+        }
         if recording::cli::requested(&raw) {
             let code = recording::cli::run(raw)?;
             log::logger().flush();
