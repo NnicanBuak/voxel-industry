@@ -369,7 +369,7 @@ impl GraphicsSettings {
         renderer.fog_density = self.fog_density;
         renderer.fog_color = self.fog_color;
         renderer.volumetric_light = self.volumetric_light;
-        renderer.cave_ambient = self.cave_ambient;
+        renderer.cave_ambient = if (self.cave_ambient - vi_render::LEGACY_CAVE_AMBIENT).abs() < 1e-6 { 0.0 } else { self.cave_ambient };
     }
 
     /// The tracer to draw with. The diagnostic DDA mode and the command-line choice win; otherwise

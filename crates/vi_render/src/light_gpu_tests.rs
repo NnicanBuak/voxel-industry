@@ -27,6 +27,101 @@ fn reference(samples: &[f32], origin: IVec3, n: i32, p: Vec3) -> [f32; 2] {
     [acc[0] / 15.0, acc[1] / 15.0]
 }
 
+/// Runs the light probe at `points` with `frame` bound; returns (sky, block, lit with sun gated by
+/// sky access, lit with the sun fully shadowed) per point.
+fn run_probe(gpu: &crate::Gpu, renderer: &VoxelRenderer, frame: &FrameUniforms, points: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    let queries = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("light queries"),
+        contents: bytemuck::cast_slice(points),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("light probe"),
+        source: wgpu::ShaderSource::Wgsl(
+            format!(
+                "const BUILDING_GRID_INV: f32 = 0.2;\n{}\n{}",
+                crate::shader_src::COMMON,
+                r#"
+                @group(1) @binding(0) var<storage, read> queries: array<vec4f>;
+                @group(1) @binding(1) var<storage, read_write> answers: array<vec4f>;
+                @compute @workgroup_size(64)
+                fn probe(@builtin(global_invocation_id) gid: vec3u) {
+                    if (gid.x >= arrayLength(&queries)) { return; }
+                    let p = queries[gid.x].xyz;
+                    let up = vec3f(0.0, 1.0, 0.0);
+                    let gated = lighting_with(p, up, sun_sky_access(p), 1.0, 1.0);
+                    let shadowed = lighting_with(p, up, 0.0, 1.0, 1.0);
+                    answers[gid.x] = vec4f(light_levels(p), dot(gated, vec3f(0.333)), dot(shadowed, vec3f(0.333)));
+                }"#
+            )
+            .into(),
+        ),
+    });
+    let io_layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("light probe IO"),
+        entries: &[0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: binding == 0 },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }),
+    });
+    let layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&renderer.layout), Some(&io_layout)],
+        immediate_size: 0,
+    });
+    let pipeline = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: Some(&layout),
+        module: &module,
+        entry_point: Some("probe"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    gpu.queue.write_buffer(&renderer.uniforms, 0, bytemuck::bytes_of(frame));
+    let size = (points.len() * 16) as u64;
+    let output = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &io_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: queries.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
+        ],
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &renderer.bind_group, &[]);
+        pass.set_bind_group(1, &group, &[]);
+        pass.dispatch_workgroups(points.len().div_ceil(64) as u32, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
+    gpu.queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    readback.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    rx.recv().unwrap().unwrap();
+    bytemuck::cast_slice(&readback.slice(..).get_mapped_range().unwrap()).to_vec()
+}
+
 #[test]
 #[ignore = "requires native GPU"]
 fn shader_light_levels_match_cpu_field() {
@@ -72,94 +167,9 @@ fn shader_light_levels_match_cpu_field() {
         let p = focus + Vec3::new(random() - 0.5, random() - 0.5, random() - 0.5) * 120.0;
         points.push([p.x, p.y, p.z, 0.0]);
     }
-    let queries = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("light queries"),
-        contents: bytemuck::cast_slice(&points),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("light probe"),
-        source: wgpu::ShaderSource::Wgsl(
-            format!(
-                "const BUILDING_GRID_INV: f32 = 0.2;\n{}\n{}",
-                crate::shader_src::COMMON,
-                r#"
-                @group(1) @binding(0) var<storage, read> queries: array<vec4f>;
-                @group(1) @binding(1) var<storage, read_write> answers: array<vec4f>;
-                @compute @workgroup_size(64)
-                fn probe(@builtin(global_invocation_id) gid: vec3u) {
-                    if (gid.x >= arrayLength(&queries)) { return; }
-                    answers[gid.x] = vec4f(light_levels(queries[gid.x].xyz), 0.0, 0.0);
-                }"#
-            )
-            .into(),
-        ),
-    });
-    let io_layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("light probe IO"),
-        entries: &[0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: binding == 0 },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        }),
-    });
-    let layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[Some(&renderer.layout), Some(&io_layout)],
-        immediate_size: 0,
-    });
-    let pipeline = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: None,
-        layout: Some(&layout),
-        module: &module,
-        entry_point: Some("probe"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
     let mut frame = FrameUniforms::zeroed();
     frame.light_origin = [origin.x, origin.y, origin.z, n.trailing_zeros() as i32];
-    gpu.queue.write_buffer(&renderer.uniforms, 0, bytemuck::bytes_of(&frame));
-    let size = (points.len() * 16) as u64;
-    let output = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &io_layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: queries.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
-        ],
-    });
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &renderer.bind_group, &[]);
-        pass.set_bind_group(1, &group, &[]);
-        pass.dispatch_workgroups(points.len().div_ceil(64) as u32, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
-    gpu.queue.submit([encoder.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    readback.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    rx.recv().unwrap().unwrap();
-    let answers: Vec<[f32; 4]> = bytemuck::cast_slice(&readback.slice(..).get_mapped_range().unwrap()).to_vec();
+    let answers = run_probe(&gpu, &renderer, &frame, &points);
 
     let (mut checked, mut lit_ground, mut lamp) = (0, 0, 0);
     for (p, a) in points.iter().zip(&answers) {
@@ -183,4 +193,63 @@ fn shader_light_levels_match_cpu_field() {
     assert!(checked > 100, "only {checked} usable samples");
     assert!(lamp > 0, "flashlight light never sampled");
     println!("checked {checked} samples, {lit_ground} dark, {lamp} lamp-lit");
+}
+
+/// A cavity sealed inside rock is black with Shadows Off (sun gated by sky access) and with a
+/// fully shadowed sun (what a shadow ray gives in rock); open sky keeps its normal brightness.
+#[test]
+#[ignore = "requires native GPU"]
+fn sealed_cavity_is_black_and_open_sky_is_lit() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let mut world = vi_world::test_util::small_world(64);
+    let mut renderer = VoxelRenderer::new_cached(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &world,
+        gpu.pipeline_cache.clone(),
+    );
+    let centre = world.center();
+    let sky_point = centre + Vec3::Y * (world.radius() + 6.0);
+    // 24³ voxels of air (3×3×3 bricks), 40 voxels under the surface, aligned to bricks.
+    let lo: IVec3 = ((centre + Vec3::Y * (world.radius() - 40.0)).as_ivec3() >> 3) << 3;
+    for z in 0..24 {
+        for y in 0..24 {
+            for x in 0..24 {
+                world.set(lo + IVec3::new(x, y, z), vi_core::AIR);
+            }
+        }
+    }
+    renderer.set_focus(sky_point);
+    renderer.volumetric_light = true;
+    for _ in 0..4000 {
+        renderer.sync(&gpu.device, &gpu.queue, &mut world);
+        if renderer.light.ready && renderer.light.far_ready {
+            break;
+        }
+    }
+    assert!(renderer.light.ready && renderer.light.far_ready, "light never settled");
+    renderer.sync(&gpu.device, &gpu.queue, &mut world);
+
+    let o = renderer.light.field.origin();
+    let f = renderer.light.far.origin();
+    let mut frame = FrameUniforms::zeroed();
+    frame.light_origin = [o.x, o.y, o.z, LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.light_far = [f.x, f.y, f.z, FAR_LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.sun_dir = [0.0, 1.0, 0.0, 1.0];
+    frame.world = [centre.x, centre.y, centre.z, 0.0];
+    frame.cam_pos = [centre.x, centre.y, centre.z, 0.0];
+    frame.cam_fwd = [0.0, 0.0, 1.0, 0.0];
+    frame.params = [0.0, 1.0, 1.0, -1.0];
+
+    let cavity = (lo + IVec3::splat(12)).as_vec3();
+    let points = [
+        [cavity.x, cavity.y, cavity.z, 0.0],
+        [sky_point.x, sky_point.y, sky_point.z, 0.0],
+    ];
+    let a = run_probe(&gpu, &renderer, &frame, &points);
+    assert!(a[0][0] < 0.01, "cavity sky level {}", a[0][0]);
+    assert!(a[0][2] < 0.002, "cavity lit with sun gate (shadows off): {}", a[0][2]);
+    assert!(a[0][3] < 0.002, "cavity lit with shadowed sun: {}", a[0][3]);
+    assert!(a[1][2] > 0.3, "open sky too dark: {}", a[1][2]);
 }

@@ -34,7 +34,7 @@ fn fs_cached_gi(in: FullscreenOut) -> @location(0) vec4f {
         let origin=r.point_age.xyz+geometric*0.35;
         let hit=trace(origin,direction, min(frame.lod_distances.w,320.0),SHADOW_STEPS,
             distance(origin,frame.cam_pos.xyz),false,false);
-        var incoming=sky(direction)*0.12;
+        var incoming=sky(direction)*0.12*sky_miss_scale(origin);
         if (hit.hit) {
             let q=origin+direction*hit.t;
             var normal=normalize(q-frame.world.xyz);
@@ -43,7 +43,7 @@ fn fs_cached_gi(in: FullscreenOut) -> @location(0) vec4f {
             let geometric_hit=normal;
             normal=hit_shading_normal(hit,q,normal,distance(q,frame.cam_pos.xyz)*pixel_angle(),mat.w < -0.5);
             let visibility=sun_shadow(q+geometric_hit*0.35,distance(q,frame.cam_pos.xyz));
-            incoming=mat.rgb*(vec3f(0.025)+frame.sun_dir.w*max(dot(normal,frame.sun_dir.xyz),0.0)*visibility);
+            incoming=mat.rgb*(vec3f(0.025)*light_curve(light_levels(q).x)+frame.sun_dir.w*max(dot(normal,frame.sun_dir.xyz),0.0)*visibility);
             if (mat.w>0.5 && mat.w<1.5) { incoming+=mat.rgb*0.8; }
         }
         let weight=select(1.0,0.125,history.w>0.0);

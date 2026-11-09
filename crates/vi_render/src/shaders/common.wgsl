@@ -1565,7 +1565,7 @@ fn reflection_radiance(ro: vec3f, rd: vec3f, t_base: f32) -> vec3f {
     let scale = select(0.5, select(1.0, 1.5, frame.helmet.z >= 3.0), frame.helmet.z >= 2.0);
     let hit = trace(ro, rd, min(frame.lod_distances.w, REFLECTION_REACH * scale), i32(f32(REFLECTION_STEPS) * scale), t_base,
         hulls_hidden(), false);
-    if (!hit.hit) { return sky(rd); }
+    if (!hit.hit) { return sky(rd) * sky_miss_scale(ro); }
     let q = ro + rd * hit.t;
     let n = secondary_normal(rd, hit.axis, q, hit.t);
     // Natural ground skips the first part of its shadow ray like the primary view, so grain-sized
@@ -1670,8 +1670,16 @@ fn sun_sky_access(p: vec3f) -> f32 {
 }
 
 // Brightness of a light level: roughly Minecraft's 0.75^(15 - level), 1 at full level.
+// Level 0 is pitch black: the curve fades to exactly zero over the first level.
 fn light_curve(level: f32) -> f32 {
-    return exp2(-6.2 * (1.0 - clamp(level, 0.0, 1.0)));
+    let l = clamp(level, 0.0, 1.0);
+    return exp2(-6.2 * (1.0 - l)) * smoothstep(0.0, 1.0 / 15.0, l);
+}
+
+// Scale (0..1) for sky radiance that reaches `p` from a ray that ended without a hit (range
+// limit): sealed space gets none, so a large cave never shows "sky" through a short trace.
+fn sky_miss_scale(p: vec3f) -> f32 {
+    return light_curve(light_levels(p).x);
 }
 
 fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -> vec3f {

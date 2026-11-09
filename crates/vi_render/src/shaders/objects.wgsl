@@ -87,7 +87,7 @@ fn rock_texel(face_uv: vec2f) -> f32 {
 fn fs_object_fast(in: ObjectOut) -> @location(0) vec4f {
     if (normals_debug()) { return normal_color(in.normal); }
     let mat = materials[in.material];
-    var col = mat.rgb * lighting(in.world, normalize(in.normal), 1.0, 0.9);
+    var col = mat.rgb * lighting(in.world, normalize(in.normal), sun_sky_access(in.world), 0.9);
     if (mat.w > 0.5 && mat.w < 1.5) { col += mat.rgb * 1.2; }
     return vec4f(col, 1.0);
 }
@@ -124,7 +124,7 @@ fn shade_object(in: ObjectOut, pixel: vec2f) -> SurfaceShade {
     request_detail(vec3i(floor(in.world - n * 0.5)), dist);
     var shadow = 0.0;
     if (!EVALUATE_SHADOWS) {
-        shadow = 1.0;
+        shadow = sun_sky_access(in.world);
     } else if (dot(n, frame.sun_dir.xyz) > 0.0) {
         // Start past this building's own hull voxels.
         shadow = sun_shadow(in.world + n * 1.5, dist);

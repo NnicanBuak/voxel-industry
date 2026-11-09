@@ -395,8 +395,10 @@ struct FrameUniforms {
     light_far: [i32; 4],
 }
 
-/// Default minimum cave ambient (linear): roughly what a dark-adapted eye still reads.
-pub const DEFAULT_CAVE_AMBIENT: f32 = 0.012;
+/// Default minimum cave ambient (linear): none, sealed space without a lamp is black.
+pub const DEFAULT_CAVE_AMBIENT: f32 = 0.0;
+/// Former default floor; settings saved with it are read as 0 so sealed caves are black.
+pub const LEGACY_CAVE_AMBIENT: f32 = 0.012;
 /// Brick light window edge, bricks (a power of two): 64 bricks = 51 m around the camera.
 const LIGHT_WINDOW: i32 = 64;
 /// Lamp level of the player's flashlight: the light reaches this many bricks.

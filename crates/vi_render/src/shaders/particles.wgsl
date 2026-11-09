@@ -196,7 +196,7 @@ fn shade_particle(in: ParticleOut, surface: ParticleSurface, pixel: vec2f) -> Su
     }
     var shadow = 0.0;
     if (!EVALUATE_SHADOWS) {
-        shadow = 1.0;
+        shadow = sun_sky_access(surface.world);
     } else if (dot(surface.normal, frame.sun_dir.xyz) > 0.0 && dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP) {
         // The grain's own cell is hidden from shadow rays; start just off its face.
         var start = surface.world + surface.normal * 0.05 + up * 0.5;
@@ -325,7 +325,7 @@ fn vs_smoke(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     // Lighting depends only on this puff, not on its covered pixel. Flat output keeps
     // exactly one colour for all faces, including when the camera is inside the box.
     let normal = normalize(center - frame.world.xyz);
-    o.color = materials[puff.material].rgb * lighting(center, normal, 1.0, 1.0);
+    o.color = materials[puff.material].rgb * lighting(center, normal, sun_sky_access(center), 1.0);
     o.radius = radius;
     o.fade = (1.0 - life) * (1.0 - life);
     return o;
