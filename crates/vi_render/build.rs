@@ -27,6 +27,7 @@ fn main() {
         ("impostor bake",read("impostor_bake")),
         ("impostor",format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}\n{}\n{}\n{}",read("model_lighting"),read("impostor_dither"),read("impostor_surface"),read("impostor"))),
         ("vortex", read("vortex")),
+        ("taa", read("taa")),
         ("model shadow", format!("{}\n{}\n{}\n{}",read("impostor_dither"),read("virtual_texture"),read("virtual_texture_sample"),read("model_shadow"))),
         ("impostor shadow",format!("{}\n{}\n{}\n{}",read("model_lighting").split("fn shade_model_surface").next().unwrap(),read("impostor_dither"),read("impostor_surface"),read("impostor_shadow"))),
         ("voxel particles and smoke", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("particles"))),

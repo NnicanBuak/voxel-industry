@@ -394,6 +394,8 @@ struct FrameUniforms {
     light_params: [f32; 4],
     /// Far light cascade over 32³ regions: lowest region; w = log2 of its edge, 0 while no data.
     light_far: [i32; 4],
+    /// xy = TAA jitter (internal pixels), z = composite reads the resolved TAA image.
+    taa: [f32; 4],
 }
 
 /// Default minimum cave ambient (linear): none, sealed space without a lamp is black.
@@ -623,6 +625,8 @@ pub struct PassTimes {
     pub surface: f32,
     pub objects: f32,
     pub composite: f32,
+    /// Temporal anti-aliasing resolve (only with TAA on).
+    pub taa: f32,
     pub vortex: f32,
     /// Separate glTF pass (profiling only).
     pub models: f32,
@@ -651,7 +655,7 @@ impl PassTimes {
     /// Everything the GPU spent on the frame, without the diagnostic split passes.
     pub fn total(&self) -> f32 {
         self.normals + self.world + self.cache + self.rt_trace + self.rt_shadow + self.models + self.model_shadows + self.svt_feedback
-            + self.particles + self.smoke + self.boxes + self.clipmaps + self.gi + self.vortex + self.composite
+            + self.particles + self.smoke + self.boxes + self.clipmaps + self.gi + self.vortex + self.composite + self.taa
             + self.viewmodel_shadows + self.viewmodels + self.impostors
     }
 
@@ -668,6 +672,7 @@ impl PassTimes {
             gi: ms(SLOT_GI),
             objects: ms(SLOT_BOXES) + ms(SLOT_PARTICLES),
             composite: ms(SLOT_COMPOSITE),
+            taa: ms(SLOT_TAA),
             vortex: ms(SLOT_VORTEX),
             models: ms(SLOT_MODELS),
             model_shadows: ms(SLOT_MODEL_SHADOWS),
@@ -783,7 +788,8 @@ const SLOT_IMPOSTORS: usize = 22;
 const SLOT_FRAME: usize = 23;
 const SLOT_SVT_FEEDBACK: usize = 24;
 const SLOT_NORMALS: usize = 25;
-const TIMESTAMPS: u32 = 52;
+const SLOT_TAA: usize = 26;
+const TIMESTAMPS: u32 = 54;
 const TIMED_PASSES: u32 = TIMESTAMPS / 2;
 const TIMER_PAIR_BYTES: u64 = 2 * wgpu::QUERY_SIZE as u64;
 
@@ -1109,6 +1115,9 @@ pub struct VoxelRenderer {
     pub gi: bool,
     /// Indirect light from the world-space HVIC; `false` keeps the screen-space GI as a reference.
     pub hvic: bool,
+    /// Temporal anti-aliasing and upscaling of the standard world pass (see `taa.rs`); off by default.
+    pub taa: bool,
+    taa_state: Option<crate::taa::Taa>,
     clipmaps: Clipmaps,
     sky_pipeline: wgpu::RenderPipeline,
     world_pipeline: wgpu::RenderPipeline,
@@ -1803,7 +1812,7 @@ impl VoxelRenderer {
             renderer_startup.elapsed().as_secs_f32()
         );
         Self {
-            cached_renderer: None, gi: false, hvic: true,
+            cached_renderer: None, gi: false, hvic: true, taa: false, taa_state: None,
             clipmaps,
 
             sky_pipeline,
@@ -3338,8 +3347,20 @@ impl VoxelRenderer {
                 frame.gi_begin(queue, view_proj.to_cols_array_2d(), camera.position.extend(0.0).to_array());
             }
         }
+        // TAA covers only the plain world pass: the other paths build their own history.
+        let taa_active = self.taa && !self.wireframe && !ray_cost && !self.normals_debug && trace_world
+            && !rt_active && !cache_active && !split && !accumulate && block <= 1;
+        let jitter = match (&mut self.taa_state, taa_active) {
+            (state, true) => state.get_or_insert_with(|| crate::taa::Taa::new(device)).jitter(scale),
+            (Some(state), false) => { state.reset(); glam::Vec2::ZERO }
+            (None, false) => glam::Vec2::ZERO,
+        };
+        // Moving the image by -jitter in NDC makes raster draws sample the same sub-pixel as the primary rays.
+        let view_proj_jittered = if taa_active {
+            Mat4::from_translation(Vec3::new(-jitter.x * 2.0 / internal.0 as f32, jitter.y * 2.0 / internal.1 as f32, 0.0)) * view_proj
+        } else { view_proj };
         let uniforms = FrameUniforms {
-            view_proj: view_proj.to_cols_array_2d(),
+            view_proj: view_proj_jittered.to_cols_array_2d(),
             cam_pos: camera.position.extend(pixel_angle).to_array(),
             cam_right: (right * (tan_half * aspect)).extend(0.0).to_array(),
             cam_up: (up * tan_half).extend(0.0).to_array(),
@@ -3420,6 +3441,7 @@ impl VoxelRenderer {
             } else {
                 [0.0; 4]
             },
+            taa: [jitter.x, jitter.y, taa_active as u8 as f32, 0.0],
             light_far: if self.volumetric_light && self.light.far_ready {
                 let o = self.light.far.origin();
                 [o.x, o.y, o.z, FAR_LIGHT_WINDOW.trailing_zeros() as i32]
@@ -3464,7 +3486,7 @@ impl VoxelRenderer {
         }
         if let Some(vortices) = &mut self.vortices {
             vortices.prepare(device, queue, &self.vortex_inputs, self.vortex_settings, camera,
-                view_proj, scene.time, NEAR, internal, &self.targets.as_ref().unwrap().depth);
+                view_proj_jittered, scene.time, NEAR, internal, &self.targets.as_ref().unwrap().depth);
         }
         let targets = self.targets.as_ref().expect("targets created above");
 
@@ -3883,6 +3905,15 @@ impl VoxelRenderer {
                 model_stats.culled += stats.culled;
             }
         }
+        let taa_camera = crate::taa::TaaCamera {
+            view_proj, position: camera.position, forward, right: right * (tan_half * aspect), up: up * tan_half, near: NEAR,
+        };
+        let taa_group = if taa_active {
+            let taa = self.taa_state.as_mut().expect("created with the jitter");
+            taa.encode(device, queue, encoder, &taa_camera, jitter, internal, size, &targets.hdr, &targets.depth,
+                &targets.viewmodel_depth, diag.and_then(|t| t.writes(SLOT_TAA as u32)));
+            Some(taa.composite_group(device, &self.composite_layout, &targets.depth, &targets.viewmodel_depth))
+        } else { None };
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 multiview_mask: None,
@@ -3901,9 +3932,12 @@ impl VoxelRenderer {
             });
             pass.set_pipeline(&self.composite_pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_bind_group(1, &targets.composite_group, &[]);
+            pass.set_bind_group(1, taa_group.as_ref().unwrap_or(&targets.composite_group), &[]);
             pass.draw(0..3, 0..1);
             draws += 1;
+        }
+        if taa_active {
+            if let Some(taa) = &mut self.taa_state { taa.finish(&taa_camera); }
         }
         if self.feedback_map.is_none() && !self.feedback_pending {
             encoder.copy_buffer_to_buffer(

@@ -45,6 +45,7 @@ struct Frame {
     light_origin: vec4i, // brick light window: lowest brick xyz, w = log2 of the edge in bricks (0 = no light data)
     light_params: vec4f, // x: minimum ambient inside caves, y: gain of block (lamp) light, zw reserved
     light_far: vec4i, // far light cascade over 32^3 regions: lowest region xyz, w = log2 of its edge (0 = none)
+    taa: vec4f, // xy: sub-pixel jitter of primary rays (internal pixels), z: composite reads the resolved TAA image
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -157,6 +158,12 @@ fn vs_fullscreen(@builtin(vertex_index) i: u32) -> FullscreenOut {
 fn pixel_ray(frag: vec2f) -> vec3f {
     let ndc = vec2f(frag.x * frame.resolution.x - 1.0, 1.0 - frag.y * frame.resolution.y);
     return normalize(frame.cam_fwd.xyz + frame.cam_right.xyz * ndc.x + frame.cam_up.xyz * ndc.y);
+}
+
+// Primary ray of the world pass: pixel_ray shifted by the TAA jitter (zero when TAA is off).
+// Only samples that TAA resolves use it; display-space effects keep `pixel_ray`.
+fn primary_ray(frag: vec2f) -> vec3f {
+    return pixel_ray(frag + frame.taa.xy);
 }
 
 // Reversed-Z depth of a point at ray distance `t` along unit direction `rd`, matching the
