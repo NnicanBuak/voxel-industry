@@ -90,6 +90,9 @@ pub struct HudState {
     pub upload_prep: vi_render::UploadPrepTimes,
     pub upload_detail: UploadStats,
     pub rt_build: vi_render::RtBuildStats,
+    /// Smoothing and ranking of the F3 GPU and CPU timing lists.
+    pub gpu_rank: crate::perf_rows::PerfSmoother,
+    pub cpu_rank: crate::perf_rows::PerfSmoother,
     /// Averages published a few times per second while F3 is open.
     pub perf: crate::profiling::PerfSnapshot,
     /// Camera, rendering and moon details next to the performance window.
@@ -134,6 +137,8 @@ impl HudState {
             upload_detail: Default::default(),
             upload_prep: Default::default(),
             rt_build: Default::default(),
+            gpu_rank: Default::default(),
+            cpu_rank: Default::default(),
             cache: Default::default(),
             perf: Default::default(),
             show_details: false,
@@ -1102,10 +1107,10 @@ fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<crate::profiling::Fr
 const PERF_WINDOW_WIDTH: f32 = 560.0;
 /// Body text of the F3 window; lists use it so they stay readable at a glance.
 const PERF_TEXT: f32 = 15.0;
-const PERF_DIM: Color32 = Color32::from_gray(160);
+pub(crate) const PERF_DIM: Color32 = Color32::from_gray(160);
 
 /// Milliseconds with one decimal below 100 ms, none above.
-fn ms_label(value: f32) -> String {
+pub(crate) fn ms_label(value: f32) -> String {
     if value >= 100.0 { format!("{value:.0} ms") } else { format!("{value:.1} ms") }
 }
 
@@ -1176,7 +1181,18 @@ fn info_row(ui: &mut egui::Ui, name: &str, value: String) {
 
 /// Performance window for F3: load cards, frame time graph, GPU and CPU timings, system lists.
 /// Values come from the published snapshot, refreshed only a few times per second.
-fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: &VecDeque<crate::profiling::FrameSample>) {
+fn perf_window(ctx: &egui::Context, hud: &mut HudState, game: &Game, frametimes_ms: &VecDeque<crate::profiling::FrameSample>) {
+    let gpu_tree = hud.perf.gpu.latest.as_ref().map(crate::perf_view::gpu_timing_tree);
+    let cpu_tree = hud.perf.valid.then(|| crate::perf_view::cpu_timing_tree(hud));
+    if let Some(tree) = &gpu_tree {
+        hud.gpu_rank.update(tree);
+    }
+    if let Some(tree) = &cpu_tree {
+        hud.cpu_rank.update(tree);
+    }
+    let gpu_rows = gpu_tree.map(|t| hud.gpu_rank.rows(&t, true));
+    let cpu_rows = cpu_tree.map(|t| hud.cpu_rank.rows(&t, true));
+    let hud = &*hud;
     let perf = &hud.perf;
     egui::Window::new("performance [F3]")
         .title_bar(false)
@@ -1234,29 +1250,7 @@ fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: 
             ui.label(RichText::new("GPU timings").heading().strong());
             let gpu = perf.gpu;
             match (gpu.supported, gpu.latest) {
-                (true, Some(t)) => {
-                    let world = t.world + t.cache;
-                    // Profiling runs the surface search as its own pass, so the world splits into
-                    // finding the surface and lighting it; without that pass only the total is known.
-                    let mut rows = if t.rt_trace > 0.0 {
-                        // G-buffer path (--render-mode dda|rt): trace and shadows are compute passes, the world pass lights.
-                        vec![("G-buffer: trace", t.rt_trace), ("G-buffer: shadows", t.rt_shadow), ("G-buffer: lighting", world)]
-                    } else if t.surface > 0.0 {
-                        vec![("World: surface search", t.surface), ("World: lighting", (world - t.surface).max(0.0))]
-                    } else {
-                        vec![("Voxel World", world)]
-                    };
-                    rows.extend([("glTF Models", t.models), ("SVT Feedback", t.svt_feedback), ("Impostors", t.impostors), ("Model Shadows", t.model_shadows),
-                        ("Tool Shadows", t.viewmodel_shadows), ("First-Person Tools", t.viewmodels), ("GI", t.gi),
-                        ("Clipmaps", t.clipmaps), ("Composite", t.composite),
-                        ("Voxel Particles", t.particles), ("Smoke Particles", t.smoke)]);
-                    rows.retain(|row| row.1 > 0.0);
-                    let rows = ranked(rows);
-                    let scale = rows.iter().map(|r| r.1).fold(0.0_f32, f32::max);
-                    for (name, ms) in &rows {
-                        timing_row(ui, name, Some(*ms), scale, 170.0, 80.0);
-                    }
-                }
+                (true, Some(_)) => crate::perf_view::perf_tree(ui, gpu_rows.as_deref().unwrap_or_default(), 170.0),
                 (true, None) => {
                     ui.label(RichText::new("Waiting for the first GPU measurement…").size(PERF_TEXT));
                 }
@@ -1270,55 +1264,11 @@ fn perf_window(ctx: &egui::Context, hud: &HudState, game: &Game, frametimes_ms: 
             ui.add_space(8.0);
             ui.label(RichText::new("CPU timings").heading().strong());
             if perf.valid {
-                let (sim, cpu) = (&perf.sim, &perf.cpu);
-                let rows = ranked(vec![
-                    ("Granular Sim", sim.granular_ms), ("Machines", sim.machines_ms),
-                    ("Debris Physics", sim.debris_ms), ("World Updates", sim.world_updates_ms),
-                    ("Model Prepare", cpu.model_prepare_ms), ("GPU Upload Prep", cpu.gpu_upload_prep_ms),
-                    ("Render Encoding", cpu.render_encode_ms), ("Game Update", cpu.game_update_ms),
-                    ("World Apply", cpu.world_apply_ms), ("UI", cpu.ui_ms),
-                ]);
-                let scale = rows.iter().map(|r| r.1).fold(0.0_f32, f32::max);
-                // Two columns filled downwards: places 1-5 on the left, 6-10 on the right.
-                let per_column = rows.len().div_ceil(2);
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.x = 30.0;
-                    ui.columns(2, |columns| {
-                        for (i, (name, ms)) in rows.iter().enumerate() {
-                            timing_row(&mut columns[i / per_column], name, Some(*ms), scale, 132.0, 62.0);
-                        }
-                    });
-                });
+                crate::perf_view::perf_tree(ui, cpu_rows.as_deref().unwrap_or_default(), 190.0);
             } else {
                 ui.label(RichText::new("Collecting…").size(PERF_TEXT));
             }
             ui.add_space(8.0);
-            egui::CollapsingHeader::new("GPU Upload Prep · last frame").show(ui, |ui| {
-                let p = hud.upload_prep;
-                let u = hud.upload_detail;
-                let rt = hud.rt_build;
-                for (name, ms) in [
-                    ("Feedback / device poll", p.feedback_ms), ("World streaming", p.world_stream_ms),
-                    ("GPU mirror total", p.mirror_ms), ("Dirty merge and prioritization", u.dirty_prep_ms),
-                    ("GPU residency", u.residency_ms), ("LOD pyramids", u.pyramid_ms),
-                    ("Region updates", u.update_ms), ("RT occupancy", u.rt_occupancy_ms),
-                    ("LOD pages", u.lod_pages_ms), ("Upload batches", u.flush_ms),
-                    ("Chunk LOD (inside batches)", u.chunk_lod_ms),
-                    ("Explicit device wait", u.device_wait_ms), ("RT total", p.rt_ms),
-                    ("RT queue", p.rt_queue_ms), ("BLAS / TLAS preparation", rt.cpu_ms),
-                    ("RT geometry packing (inside build)", rt.pack_ms),
-                    ("Bindings and remaining work", p.bindings_ms),
-                ] {
-                    timing_row(ui, name, Some(ms), 10.0, 202.0, 62.0);
-                }
-                ui.label(format!("LOD page candidates checked: {}", u.lod_page_candidates));
-                timing_row(ui, "Render thread CPU time", p.render_thread_cpu_ms, 10.0, 202.0, 62.0);
-                ui.label(format!("Dirty {} · merged {} · deferred {}", u.dirty_regions, u.merged_regions, u.deferred_regions));
-                ui.label(format!("Uploads {} · {:.1} KiB · promotions {} · demotions {}",
-                    u.writes, u.upload_bytes as f64 / 1024.0, u.promotions, u.demotions));
-                ui.label(format!("BLAS built {} · allocated {} · TLAS {} · queued {}",
-                    rt.regions, rt.blas_created, u8::from(rt.tlas_built), rt.queued_left));
-            });
             ui.label(RichText::new("System").heading().strong());
             egui::Grid::new("system_info").num_columns(2).spacing([18.0, 4.0]).min_col_width(130.0).show(ui, |ui| {
                 let pending = |text: &str| if text.is_empty() { "…".to_owned() } else { text.to_owned() };

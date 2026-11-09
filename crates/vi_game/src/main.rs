@@ -21,6 +21,8 @@ mod hardware;
 #[cfg(any(debug_assertions, test))]
 mod headless;
 mod hud;
+mod perf_rows;
+mod perf_view;
 mod profiling;
 mod quality;
 mod meteors;
