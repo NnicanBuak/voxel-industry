@@ -25,6 +25,7 @@ mod clipmaps;
 mod cached;
 pub use cached::CacheStats;
 mod hvic;
+mod taa;
 pub use hvic::HvicStats;
 mod renderer;
 pub mod rt;

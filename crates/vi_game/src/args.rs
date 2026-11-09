@@ -108,6 +108,8 @@ pub struct Args {
     pub gi: Option<bool>,
     /// `--no-hvic`: screen-space GI instead of the world-space irradiance cache (reference).
     pub hvic: Option<bool>,
+    /// `--taa` / `--no-taa`: temporal anti-aliasing and upscaling of the standard world pass.
+    pub taa: Option<bool>,
     /// `--reflections` / `--no-reflections`.
     pub reflections: Option<bool>,
     /// Render the ray cost debug view.
@@ -149,10 +151,10 @@ pub struct Args {
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|vacuum-ball|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-fly M/S] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|horizon|cave|underground|space|mass-destruction] [--bench-out FILE.json|FILE.csv] [--bench-isolate a|b|c|d|e|f] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--debug-view normals|cost|tree|residency|hvic] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--normals off|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|vacuum-ball|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-fly M/S] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|horizon|cave|underground|space|mass-destruction] [--bench-out FILE.json|FILE.csv] [--bench-isolate a|b|c|d|e|f] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--taa|--no-taa] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--debug-view normals|cost|tree|residency|hvic] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--model-shadows|--no-model-shadows] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--normals off|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
 
 #[cfg(not(any(debug_assertions, test)))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--normals off|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--taa|--no-taa] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--normals off|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -248,6 +250,7 @@ impl Args {
             progressive: None,
             gi: None,
             hvic: None,
+            taa: None,
             reflections: None,
             ray_cost: false,
             debug_view: None,
@@ -356,6 +359,8 @@ impl Args {
                 "--gi" => args.gi = Some(true),
                 "--hvic" => args.hvic = Some(true),
                 "--no-hvic" => args.hvic = Some(false),
+                "--taa" => args.taa = Some(true),
+                "--no-taa" => args.taa = Some(false),
                 "--no-gi" => args.gi = Some(false),
                 "--hashdag" => args.hashdag = true,
                 "--voxel-budget" => {

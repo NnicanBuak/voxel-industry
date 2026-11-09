@@ -40,6 +40,8 @@ pub struct GraphicsSettings {
     /// Diagnostic: `false` uses the screen-space GI reference instead of HVIC.
     #[serde(skip, default = "enabled")]
     pub hvic: bool,
+    /// Temporal anti-aliasing and upscaling of the standard world pass (`--taa`); prototype, off by default.
+    pub taa: bool,
     /// Diagnostic override of the LOD cell size in pixels (`--voxel-lod-pixels`); never saved.
     #[serde(skip)]
     pub voxel_lod_pixels_override: Option<f32>,
@@ -135,6 +137,7 @@ impl Default for GraphicsSettings {
             svo: false,
             hashdag: false,
             hvic: true,
+            taa: false,
             voxel_lod_pixels_override: None,
             backend: GraphicsBackend::Auto,
             quality: Quality::Auto,
@@ -265,6 +268,7 @@ impl GraphicsSettings {
         }
         if let Some(gi) = args.gi { self.gi = gi; }
         if let Some(hvic) = args.hvic { self.hvic = hvic; }
+        if let Some(taa) = args.taa { self.taa = taa; }
         self.debug_view = match args.debug_view.as_deref() {
             Some("normals") => 1, Some("cost") => 2, Some("tree") => 3, Some("residency") => 4, Some("hvic") => 5,
             _ => 0,
@@ -347,6 +351,7 @@ impl GraphicsSettings {
         renderer.progressive = self.progressive;
         renderer.gi = self.gi;
         renderer.hvic = self.hvic;
+        renderer.taa = self.taa;
         renderer.shadows = self.shadows;
         renderer.svo = self.svo;
         renderer.hashdag = self.hashdag;

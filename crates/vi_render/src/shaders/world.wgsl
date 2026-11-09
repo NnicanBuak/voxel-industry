@@ -42,7 +42,7 @@ struct HistoryOut {
 @fragment
 fn fs_sky(in: FullscreenOut) -> WorldOut {
     var out: WorldOut;
-    out.color = vec4f(sky(pixel_ray(in.pos.xy)), 1.0);
+    out.color = vec4f(sky(primary_ray(in.pos.xy)), 1.0);
     if (normals_debug()) { out.color = vec4f(0.0,0.0,0.0,1.0); }
     out.depth = 0.0;
     return out;
@@ -167,7 +167,7 @@ fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool
 }
 
 fn world_hit(pos: vec2f) -> Hit {
-    return trace(frame.cam_pos.xyz, pixel_ray(pos), 1e6, MAX_STEPS, 0.0, true, true);
+    return trace(frame.cam_pos.xyz, primary_ray(pos), 1e6, MAX_STEPS, 0.0, true, true);
 }
 
 fn shade_world(pos: vec2f) -> WorldShade {
@@ -198,7 +198,7 @@ fn same_resource_surface(cell: vec3i, up: vec3i, material: u32) -> bool {
 
 fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldShade {
     let ro = frame.cam_pos.xyz;
-    let rd = pixel_ray(pos);
+    let rd = primary_ray(pos);
     var out: WorldShade;
 
     if ((frame.dims.y & DEBUG_RAY_COST) != 0u) {
@@ -406,7 +406,7 @@ fn fs_world_fast(in: FullscreenOut) -> WorldOut {
         var debug_out: WorldOut; debug_out.color = shade.color; debug_out.depth = shade.depth;
         return debug_out;
     }
-    let rd = pixel_ray(in.pos.xy);
+    let rd = primary_ray(in.pos.xy);
     let hit = world_hit(in.pos.xy);
     let debug = (frame.dims.y & DEBUG_RAY_COST) != 0u;
     if (!hit.hit && !debug) { discard; }
