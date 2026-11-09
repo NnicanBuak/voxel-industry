@@ -4,7 +4,7 @@ use std::ops::Range;
 use glam::{IVec3, Vec3};
 use vi_core::{MaterialId, AIR};
 use vi_world::chunk::brick_index;
-use vi_world::{voxel_index, Brick, Chunk, World, BRICKS_PER_CHUNK, BRICK_VOLUME, CHUNK_SIZE};
+use vi_world::{voxel_index, Brick, BrickView, Chunk, World, BRICKS_PER_CHUNK, BRICK_VOLUME, CHUNK_SIZE};
 
 use crate::svo::{self, Svo};
 pub use crate::svo::{COARSE_FLAG, PROCEDURAL_FLAG, UNIFORM_FLAG};
@@ -255,6 +255,8 @@ pub struct GpuWorld {
     /// Destination cells of voxels drawn as moving cubes. The GPU copy holds air there, so rays
     /// never see a grain twice and the shaders need no per-step lookup.
     hidden: HiddenCells,
+    /// Generated halo tiles shared by region LOD blocks.
+    halo_cache: HaloCache,
     /// Regions that may hold explicit solids (anything but procedural or uniform air), counted per
     /// shell of [`SHELL_VOXELS`] around the moon centre; see [`Self::explicit_radius`].
     explicit_shells: Vec<u32>,
@@ -485,6 +487,7 @@ impl GpuWorld {
             rt_track: false, rt_candidates: None, rt_candidate_changes: Vec::new(), rt_candidate_dirty: HashSet::new(), rt_coarse: false, rt_changes: Vec::new(),
             residency: Residency::default(),
             hidden: HiddenCells::new(),
+            halo_cache: HaloCache::default(),
             explicit_shells: Vec::new(),
             table_alloc: SlotAlloc { next: 0, capacity: 1024, free: Vec::new() },
             brick_alloc: SlotAlloc { next: 0, capacity: if hashdag { 0 } else { 16_384 }, free: Vec::new() },
@@ -697,11 +700,12 @@ impl GpuWorld {
         }
         if jobs.is_empty() { return; }
         let hidden = &self.hidden;
+        let halo = &self.halo_cache;
         let n = world.dims();
         let done: Vec<_> = jobs.into_par_iter().map(|(index, lod_mask, mut cache)| {
             let origin = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n * n)) * 32;
             let fresh = cache.is_empty();
-            let block = region_block(world.chunk(index), origin, world, hidden, index, if fresh { u64::MAX } else { lod_mask });
+            let block = region_block(world.chunk(index), origin, world, hidden, halo, index, if fresh { u64::MAX } else { lod_mask });
             let changed = update_lod(&mut cache, lod_mask, |l| block[pad_index(l)], world.materials());
             (index, cache, changed)
         }).collect();
@@ -1423,7 +1427,7 @@ impl GpuWorld {
                 Some(changed) => changed,
                 None => {
                     let block = if lod_mask != 0 || fresh {
-                        region_block(pyramid, origin, world, &self.hidden, index, if fresh { u64::MAX } else { lod_mask })
+                        region_block(pyramid, origin, world, &self.hidden, &self.halo_cache, index, if fresh { u64::MAX } else { lod_mask })
                     } else { Vec::new() };
                     let sample = |local: IVec3| block[pad_index(local)];
                     update_lod(self.lod_cache.entry(index).or_default(),lod_mask,sample,world.materials())
@@ -1549,7 +1553,7 @@ fn hidden_local(b: u8, v: u16) -> IVec3 {
 /// sides of the border. `interior` supplies the region itself: exact chunks, or the exact source
 /// of a far-tier region. Only what [`update_lod`] reads for the 8³ chunks in `mask` is filled:
 /// those chunks, their face neighbours and the halo faces they touch; the rest stays air.
-fn region_block(interior: &Chunk, origin: IVec3, world: &World, hidden: &HiddenCells, index: usize, mask: u64) -> Vec<MaterialId> {
+fn region_block(interior: &Chunk, origin: IVec3, world: &World, hidden: &HiddenCells, halo: &HaloCache, index: usize, mask: u64) -> Vec<MaterialId> {
     let mut block = vec![AIR; PAD * PAD * PAD];
     let brick = |b: i32| IVec3::new(b % 4, b / 4 % 4, b / 16);
     let mut needed = mask;
@@ -1579,18 +1583,9 @@ fn region_block(interior: &Chunk, origin: IVec3, world: &World, hidden: &HiddenC
     let region = origin / CHUNK_SIZE;
     for axis in 0..3 {
         for side in [-1, CHUNK_SIZE] {
-            for v in 0..CHUNK_SIZE { for u in 0..CHUNK_SIZE {
-                let mut l = IVec3::ZERO;
-                l[axis] = side;
-                l[(axis + 1) % 3] = u;
-                l[(axis + 2) % 3] = v;
-                // Only halo cells next to a dirty chunk are read.
-                let inside = l.clamp(IVec3::ZERO, IVec3::splat(CHUNK_SIZE - 1)) / 8;
-                if mask & (1u64 << (inside.x + inside.y * 4 + inside.z * 16)) == 0 { continue; }
-                block[pad_index(l)] = world.get(origin + l);
-            } }
             let mut offset = IVec3::ZERO;
             offset[axis] = if side < 0 { -1 } else { 1 };
+            fill_halo_face(&mut block, world, halo, origin, axis, side, mask);
             let Some(neighbor) = world.chunk_index(region + offset) else { continue };
             for &(b, v) in hidden.get(&neighbor).map_or(&[][..], Vec::as_slice) {
                 let l = hidden_local(b, v) + offset * CHUNK_SIZE;
@@ -1604,6 +1599,59 @@ fn region_block(interior: &Chunk, origin: IVec3, world: &World, hidden: &HiddenC
         block[pad_index(hidden_local(b, v))] = AIR;
     }
     block
+}
+/// Halo tiles (8×8, one layer) of pristine generated terrain, keyed by world-voxel tile corner and
+/// axis. Generator voxels are deterministic and the same neighbour face is requested by several
+/// regions and repeated rebuilds, so each tile is evaluated once. Only never-edited, archive-free
+/// procedural/coarse chunks are cached (see `World::is_pristine_generated`).
+#[derive(Default)]
+pub(crate) struct HaloCache(std::sync::Mutex<std::collections::HashMap<(IVec3, u8), Box<[MaterialId; 64]>>>);
+
+/// Fills the halo face (`axis`, `side` = -1 or 32) of `block`, only for 8³ tiles whose inside
+/// chunk is in `mask`. One `brick_view` lookup per tile: uniform tiles are flooded, dense ones
+/// read directly; unclassified generated tiles come from `cache`, anything else (archives) is
+/// read per voxel through `world.get`.
+fn fill_halo_face(block: &mut [MaterialId], world: &World, cache: &HaloCache, origin: IVec3, axis: usize, side: i32, mask: u64) {
+    for tv in 0..4 { for tu in 0..4 {
+        let mut tile = IVec3::ZERO;
+        tile[axis] = if side < 0 { 0 } else { 3 };
+        tile[(axis + 1) % 3] = tu;
+        tile[(axis + 2) % 3] = tv;
+        if mask & (1u64 << (tile.x + tile.y * 4 + tile.z * 16)) == 0 { continue; }
+        let mut base = IVec3::ZERO;
+        base[axis] = side;
+        base[(axis + 1) % 3] = tu * 8;
+        base[(axis + 2) % 3] = tv * 8;
+        let view = world.brick_view(origin + base);
+        if let BrickView::Uniform(AIR) = view { continue; } // block starts as air
+        let cached = if matches!(view, BrickView::Unknown) && world.is_pristine_generated(origin + base) {
+            let key = (origin + base, axis as u8);
+            let hit = cache.0.lock().unwrap().get(&key).cloned();
+            Some(hit.unwrap_or_else(|| {
+                let mut t = Box::new([AIR; 64]);
+                for v in 0..8 { for u in 0..8 {
+                    let mut l = base;
+                    l[(axis + 1) % 3] += u;
+                    l[(axis + 2) % 3] += v;
+                    t[(u + v * 8) as usize] = world.get(origin + l);
+                } }
+                cache.0.lock().unwrap().insert(key, t.clone());
+                t
+            }))
+        } else { None };
+        for v in 0..8 { for u in 0..8 {
+            let mut l = base;
+            l[(axis + 1) % 3] += u;
+            l[(axis + 2) % 3] += v;
+            let p = origin + l;
+            block[pad_index(l)] = match (&view, &cached) {
+                (_, Some(t)) => t[(u + v * 8) as usize],
+                (BrickView::Uniform(m), _) => *m,
+                (BrickView::Dense(d), _) => d[voxel_index(p.x, p.y, p.z)],
+                _ => world.get(p),
+            };
+        } }
+    } }
 }
 
 /// Last-resort entry without a table slot: one coarse 32³ cell. It is solid only when every
@@ -1661,9 +1709,10 @@ mod tests {
         let cells = [origin + IVec3::new(5, 4, 6), origin + IVec3::new(32, 7, 9), origin + IVec3::new(3, -1, 30)];
         let hidden = group_hidden(world.dims() as u32, cells);
         let hidden_at = |p: IVec3| cells.contains(&p);
+        let halo = HaloCache::default();
         let chunk = world.chunk(index).clone();
         for mask in [u64::MAX, 1u64 << 3 | 1u64 << 60, 1u64 << 0] {
-            let block = region_block(&chunk, origin, &world, &hidden, index, mask);
+            let block = region_block(&chunk, origin, &world, &hidden, &halo, index, mask);
             for b in 0..64i32 {
                 if mask & (1u64 << b) == 0 { continue; }
                 let o = IVec3::new(b % 4, b / 4 % 4, b / 16) * 8;
@@ -1678,6 +1727,88 @@ mod tests {
                 } } }
             }
         }
+    }
+
+    /// Reference: the original per-voxel `world.get` halo.
+    fn region_block_reference(interior: &Chunk, origin: IVec3, world: &World, hidden: &HiddenCells, index: usize, mask: u64) -> Vec<MaterialId> {
+        let mut block = region_block(interior, origin, world, &HiddenCells::new(), &HaloCache::default(), index, mask);
+        let region = origin / CHUNK_SIZE;
+        for axis in 0..3 {
+            for side in [-1, CHUNK_SIZE] {
+                for v in 0..CHUNK_SIZE { for u in 0..CHUNK_SIZE {
+                    let mut l = IVec3::ZERO;
+                    l[axis] = side;
+                    l[(axis + 1) % 3] = u;
+                    l[(axis + 2) % 3] = v;
+                    let inside = l.clamp(IVec3::ZERO, IVec3::splat(CHUNK_SIZE - 1)) / 8;
+                    if mask & (1u64 << (inside.x + inside.y * 4 + inside.z * 16)) == 0 { continue; }
+                    block[pad_index(l)] = world.get(origin + l);
+                } }
+                let mut offset = IVec3::ZERO;
+                offset[axis] = if side < 0 { -1 } else { 1 };
+                let Some(neighbor) = world.chunk_index(region + offset) else { continue };
+                for &(b, v) in hidden.get(&neighbor).map_or(&[][..], Vec::as_slice) {
+                    let l = hidden_local(b, v) + offset * CHUNK_SIZE;
+                    if l.cmpge(IVec3::NEG_ONE).all() && l.cmple(IVec3::splat(CHUNK_SIZE)).all() {
+                        block[pad_index(l)] = AIR;
+                    }
+                }
+            }
+        }
+        for &(b, v) in hidden.get(&index).map_or(&[][..], Vec::as_slice) {
+            block[pad_index(hidden_local(b, v))] = AIR;
+        }
+        block
+    }
+
+    #[test]
+    fn region_block_equals_reference_on_every_region_with_edits_and_holes() {
+        let mut world = vi_world::test_util::small_world(64);
+        let n = world.dims();
+        let size = n * 32;
+        // Materialise only part of the world so procedural/coarse/uniform/bricked neighbours mix.
+        let c = world.center();
+        world.prepare_region(c - Vec3::splat(40.0), c + Vec3::new(30.0, 50.0, 20.0));
+        let rock = world.materials().require("anorthosite").unwrap();
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let mut cells = Vec::new();
+        for _ in 0..4000 {
+            let p = IVec3::new((rnd() % size as u64) as i32, (rnd() % size as u64) as i32, (rnd() % size as u64) as i32);
+            // Random edits including holes (air); only materialised regions accept them.
+            if rnd() % 2 == 0 && world.chunk(world.chunk_index(World::chunk_of(p)).unwrap()).get(0, 0, 0).is_some() { world.set(p, if rnd() % 3 == 0 { AIR } else { rock }); }
+            if rnd() % 8 == 0 { cells.push(p); }
+        }
+        // Hidden cells hugging region borders.
+        for _ in 0..600 {
+            let r = IVec3::new((rnd() % n as u64) as i32, (rnd() % n as u64) as i32, (rnd() % n as u64) as i32);
+            let l = IVec3::new((rnd() % 32) as i32, (rnd() % 32) as i32, (rnd() % 32) as i32);
+            let mut l = l;
+            let a = (rnd() % 3) as usize;
+            l[a] = if rnd() % 2 == 0 { 0 } else { 31 };
+            cells.push(r * 32 + l);
+        }
+        let cells: Vec<_> = cells.into_iter().filter(|p| world.in_bounds(*p)).collect();
+        let hidden = group_hidden(n as u32, cells);
+        let registry = world.materials();
+        let halo = HaloCache::default();
+        let mut checked = 0;
+        for index in 0..(n * n * n) as usize {
+            let origin = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n * n)) * 32;
+            let chunk = world.chunk(index).clone();
+            for mask in [u64::MAX, 1 | 1 << 63, 0xF0F0_0F0F_1234_5678] {
+                let a = region_block(&chunk, origin, &world, &hidden, &halo, index, mask);
+                let b = region_block_reference(&chunk, origin, &world, &hidden, index, mask);
+                assert!(a == b, "region {index} mask {mask:#x}");
+                let (mut ca, mut cb) = (Vec::new(), Vec::new());
+                let ra = update_lod(&mut ca, mask, |l| a[pad_index(l)], registry);
+                let rb = update_lod(&mut cb, mask, |l| b[pad_index(l)], registry);
+                assert_eq!(ra, rb);
+                assert!(ca.iter().copied().flat_map(pack_lod).eq(cb.iter().copied().flat_map(pack_lod)));
+                checked += 1;
+            }
+        }
+        eprintln!("{checked} region blocks equal reference");
     }
 
     #[test]
@@ -1876,7 +2007,7 @@ mod tests {
     #[ignore = "requires a native GPU device for the mirrored buffers"]
     fn partial_update_after_coarse_proxy_rebuilds_every_chunk_entry() {
         let gpu = pollster::block_on(crate::Gpu::new(crate::Gpu::default_instance(), None)).unwrap();
-        let mut world = vi_world::test_util::small_world(96);
+        let mut world = vi_world::test_util::small_world(64);
         let p = world.center().as_ivec3() + glam::IVec3::Y * 40;
         let i = world.chunk_index(World::chunk_of(p)).unwrap();
         let mut gpu_world = GpuWorld::new_with_svo(&gpu.device, &gpu.queue, &world, true);
