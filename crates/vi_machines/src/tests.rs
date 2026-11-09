@@ -462,19 +462,6 @@ fn tick_until(machines: &mut MachineSystem, world: &mut World, phase: RocketPhas
     panic!("rocket stuck in {:?}, expected {phase:?}", machines.rocket().unwrap().phase);
 }
 
-#[test]
-fn launch_site_preserves_the_procedural_ground() {
-    let mut world = moon_world(640);
-    let mut machines = system(&world);
-    let anchor = ground_point(&world, IVec3::ZERO);
-    let origin = machines.launch_site_origin(&world, anchor, Quat::IDENTITY);
-    let before = world.resident_chunks().count();
-    machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
-    assert_eq!(machines.count(), 2);
-    assert_eq!(world.resident_chunks().count(), before);
-    assert!(world.export_edits().is_empty());
-}
-
 /// Highest solid voxel face (world y) in the columns under a `half_m` square around `floor`.
 fn column_tops(world: &World, floor: Vec3, half_m: f32) -> (f32, f32) {
     let n = vox(half_m).round() as i32;
@@ -498,43 +485,45 @@ fn crater_site_leaves_the_terrain_untouched_and_hovers_within_a_metre() {
     let floor = ground_point(&world, IVec3::ZERO);
     let half = platform_edge_m(PAD_PLATFORM_M) * 0.5 + 6.0;
     let n = vox(half).round() as i32;
-    let sample = |world: &World| -> Vec<_> {
+    let sample = |world: &World, machines: &MachineSystem| -> Vec<_> {
         let c = floor.floor().as_ivec3();
         (-n..n).step_by(3).flat_map(|dx| (-n..n).step_by(3).flat_map(move |dz| (-12..40).map(move |dy| IVec3::new(c.x + dx, c.y + dy, c.z + dz))))
-            .map(|cell| world.get(cell)).collect()
+            .map(|cell| if machines.describe(world, cell).is_some() { AIR } else { world.get(cell) }).collect()
     };
-    let before = sample(&world);
-    machines.place_crater_capsule_site(&mut world, floor, Quat::IDENTITY).unwrap();
-    assert!(before == sample(&world), "the site must not carve or fill any voxel");
-    assert!(world.export_edits().is_empty());
-
-    // Deck underside over the highest floor voxel under the pad: 0..=1 m.
-    let (origin, _) = machines.cargo_capsule_placement().unwrap();
-    let underside = origin.y - vox(0.25);
+    let before = sample(&world, &machines);
     let (low, high) = column_tops(&world, floor, platform_edge_m(PAD_PLATFORM_M) * 0.5);
+    machines.place_crater_capsule_site(&mut world, floor, Quat::IDENTITY).unwrap();
+    assert!(before == sample(&world, &machines), "terrain outside the foundation and the capsule changed");
+
+    // Foundation bottom over the highest floor voxel under it: 0..=1 m.
+    let (origin, _) = machines.cargo_capsule_placement().unwrap();
+    let underside = origin.y - vox(PLATFORM_HEIGHT_M);
     let gap_m = (underside - high) * voxel_m();
     assert!((0.0..=1.0).contains(&gap_m), "gap to the highest floor voxel {gap_m} m");
     assert!((underside - low) * voxel_m() <= 1.0 + 1e-3 + (high - low) * voxel_m(), "gap to the lowest floor voxel");
 }
 
 #[test]
-fn starting_site_has_colliders_only_inside_the_pad_and_the_capsule() {
+fn starting_site_is_a_standard_foundation_with_only_the_capsule_model_collider() {
     let mut world = moon_world(640);
     let mut machines = system(&world);
     let floor = ground_point(&world, IVec3::ZERO);
     machines.place_crater_capsule_site(&mut world, floor, Quat::IDENTITY).unwrap();
     machines.finish_capsule_descent();
     let (origin, _) = machines.cargo_capsule_placement().unwrap();
-    let pad_half = platform_edge_m(PAD_PLATFORM_M) * 0.5;
+    assert_eq!(machines.count(), 2, "the capsule and exactly one Foundation");
     let bodies: Vec<_> = machines.launch_site_colliders().collect();
-    assert_eq!(bodies.len(), 5, "one deck slab and the capsule's four hull sections");
+    assert_eq!(bodies.len(), 4, "only the capsule's four hull sections are model colliders");
     for obb in &bodies {
         let local = (obb.center - origin) * voxel_m();
         let half = obb.half_extents * voxel_m();
-        assert!(local.x.abs() + half.x <= pad_half + 1e-3 && local.z.abs() + half.z <= pad_half + 1e-3, "collider sticks out of the pad: {local:?} {half:?}");
-        assert!(local.y + half.y <= 2.8 + 1e-3, "collider above the capsule: {local:?} {half:?}");
-        assert!(local.y - half.y >= -0.25 - 1e-3, "collider below the deck: {local:?} {half:?}");
+        assert!(local.x.abs() + half.x <= 1.3 + 1e-3 && local.z.abs() + half.z <= 1.5 + 1e-3, "collider outside the capsule: {local:?} {half:?}");
+        assert!(local.y - half.y >= -1e-3 && local.y + half.y <= 2.8 + 1e-3, "collider outside the capsule: {local:?} {half:?}");
     }
+    // The Foundation's collider is its voxel hull right under the capsule.
+    let under = (origin - Vec3::Y * vox(0.5)).floor().as_ivec3();
+    assert_ne!(world.get(under), AIR);
+    assert!(machines.describe(&world, under).is_some_and(|d| d.starts_with("Foundation")));
 }
 
 #[test]
@@ -552,7 +541,7 @@ fn cargo_intake_sits_on_the_rear_of_the_capsule() {
 }
 
 #[test]
-fn launch_deck_uses_model_collision_without_voxel_hulls() {
+fn launch_deck_is_a_standard_foundation() {
     let mut world = moon_world(640);
     let mut machines = system(&world);
     let anchor = ground_point(&world, IVec3::ZERO);
@@ -563,18 +552,14 @@ fn launch_deck_uses_model_collision_without_voxel_hulls() {
     machines.tick_budgeted(&mut world, origin, MachineBudget { max_machines: 1 });
     assert_eq!((machines.stats.processed, machines.stats.deferred), (1, 0));
     assert!(machines.simulation_regions(&world).len() < 64, "every foundation keeps sand awake");
-    // The deck has model collision under the collection ring, without invisible voxel hulls.
+    // A standard Foundation: its hull is voxels, owned by the machine and protected from demolition.
     for x in [-1.0, -0.4, 0.4, 1.0] {
         let below = (origin + Vec3::new(vox(x), -vox(0.15), vox(1.0))).floor().as_ivec3();
-        assert_eq!(world.get(below), AIR, "the model deck must not stamp voxels");
-        assert!(model_contains(&machines, below.as_vec3() + Vec3::splat(0.5)), "hole in deck collision at {x} m");
+        assert_ne!(world.get(below), AIR, "foundation hull at {x} m");
+        assert!(machines.describe(&world, below).is_some());
     }
-    // Model-only collision still reserves the deck and protects it against demolition.
     let deck = (origin + Vec3::new(vox(2.0), -vox(0.15), 0.0)).floor().as_ivec3();
-    assert!(machines.describe(&world, deck).is_some());
     assert!(!machines.remove_at(&mut world, deck));
-    let below = origin + Vec3::new(0.0, -vox(DECK_HEIGHT_M + 0.5), vox(2.0));
-    assert!(!model_contains(&machines, below), "collision extends below the deck model");
 }
 
 #[test]
@@ -587,12 +572,8 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
 
     // The deck of foundations survives a blast and cannot be demolished, nor can the rocket.
     let pad_cell = (origin + Vec3::new(vox(2.4), -vox(0.1), 0.0)).floor().as_ivec3();
-    assert_eq!(world.get(pad_cell), AIR);
-    assert!(model_contains(&machines, pad_cell.as_vec3() + Vec3::splat(0.5)));
-    assert!(machines.describe(&world, pad_cell).is_some_and(|d| d.starts_with("Launch pad")));
+    assert!(machines.describe(&world, pad_cell).is_some_and(|d| d.starts_with("Foundation")));
     explode(&mut world, pad_cell + IVec3::Y * 4, vox(1.0), 20.0);
-    assert_eq!(world.get(pad_cell), AIR);
-    assert!(model_contains(&machines, pad_cell.as_vec3() + Vec3::splat(0.5)), "a blast broke the launch pad");
     assert!(!machines.remove_at(&mut world, pad_cell), "the launch pad was demolished");
     let body = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
     assert_eq!(world.get(body), AIR);
