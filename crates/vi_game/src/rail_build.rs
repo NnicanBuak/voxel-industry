@@ -1,0 +1,285 @@
+//! Monorail aiming and construction. A preview is made with the same authoritative plan used by a click.
+use glam::Vec3;
+use vi_machines::MachineSystem;
+use vi_machines::rail::{RailBuild, RailEndpoint, RailLane, RailPlan};
+use vi_machines::rail_geometry::{RailAnchor, RailMode};
+use vi_world::{RayHit, World};
+use crate::tools::{RailTool, Tool, ToolInput, Toolbelt};
+use crate::build_pose::BUILD_REACH_M;
+
+const SNAP_M: f32 = 0.55;
+
+fn ray_point(eye: Vec3, look: Vec3, point: Vec3, limit: f32, radius: f32) -> Option<f32> {
+    let t = (point - eye).dot(look);
+    (t >= 0.0 && t <= limit && (eye + look * t).distance(point) <= radius).then_some(t)
+}
+
+/// Select only points in front of the first opaque surface, including the surface itself.
+fn endpoint(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailEndpoint> {
+    let look = look.normalize_or_zero();
+    let voxel_m = world.body().voxel_m();
+    let limit = hit.map_or(BUILD_REACH_M / voxel_m, |h| h.distance + 0.1 / voxel_m);
+    let radius = SNAP_M / voxel_m;
+    let mut best: Option<(f32, RailEndpoint)> = None;
+    let mut offer = |candidate: RailEndpoint, anchor: RailAnchor| {
+        if let Some(t) = ray_point(eye, look, anchor.position, limit, radius) {
+            if best.as_ref().is_none_or(|(distance, _)| t < *distance) { best = Some((t, candidate)); }
+        }
+    };
+    for port in machines.rail_ports() {
+        offer(RailEndpoint::Port { machine: port.machine, kind: port.kind }, port.anchor);
+    }
+    for support in machines.rails().supports() {
+        // Both support connections occupy the same point; choose the face toward the camera.
+        let end = if support.anchor.outward.dot(look) <= 0.0 { 0 } else { 1 };
+        let candidate = RailEndpoint::Support { id: support.id, end };
+        if let Some(anchor) = machines.rail_endpoint_anchor(candidate) { offer(candidate, anchor); }
+    }
+    for section in machines.rails().sections() {
+        for end in 0..2 {
+            let candidate = RailEndpoint::Free { section: section.id, end };
+            if let Some(anchor) = machines.rail_endpoint_anchor(candidate) { offer(candidate, anchor); }
+        }
+    }
+    if let Some((_, candidate)) = best { return Some(candidate); }
+    let hit = hit?;
+    let up = world.up_at(hit.point);
+    let outward = (look - up * look.dot(up)).normalize_or_zero();
+    if outward == Vec3::ZERO { return None; }
+    Some(RailEndpoint::Ground { anchor: RailAnchor { position: hit.point + up * (0.29 / voxel_m), outward, up } })
+}
+
+pub fn section_hit(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(u32, f32, RailLane)> {
+    let look = look.normalize_or_zero();
+    let voxel_m = world.body().voxel_m();
+    let limit = hit.map_or(BUILD_REACH_M / voxel_m, |h| h.distance + 0.1 / voxel_m);
+    let mut best: Option<(f32, u32, f32, RailLane)> = None;
+    for section in machines.rails().sections() {
+        let samples = section.path.samples();
+        let mut distance = 0.0;
+        for (i, pose) in samples.iter().enumerate() {
+            if i > 0 { distance += samples[i - 1].position.distance(pose.position) * voxel_m; }
+            for (lane, sign) in [(RailLane::Upper, 1.0), (RailLane::Lower, -1.0)] {
+                let point = pose.position + pose.rotation * Vec3::Y * (sign * 0.3 / voxel_m);
+                if let Some(t) = ray_point(eye, look, point, limit, 0.35 / voxel_m) {
+                    let error = (eye + look * t).distance_squared(point);
+                    if best.as_ref().is_none_or(|(old, ..)| error < *old) { best = Some((error, section.id, distance, lane)); }
+                }
+            }
+        }
+    }
+    best.map(|(_, id, distance, lane)| (id, distance, lane))
+}
+
+pub fn depot_hit(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailEndpoint> {
+    let voxel_m = world.body().voxel_m();
+    let limit = hit.map_or(3.0 / voxel_m, |h| h.distance + 0.1 / voxel_m).min(3.0 / voxel_m);
+    let look = look.normalize_or_zero();
+    machines.rail_ports().into_iter().filter(|port| port.connected).filter_map(|port| {
+        let t = ray_point(eye, look, port.anchor.position, limit, SNAP_M / voxel_m)?;
+        Some((t, RailEndpoint::Port { machine: port.machine, kind: port.kind }))
+    }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, endpoint)| endpoint)
+}
+
+pub fn aim_marker(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(Vec3, bool)> {
+    let Tool::Rail(kind) = tools.tool else { return None };
+    let position = if kind == RailTool::Cart {
+        let (id, distance, lane) = section_hit(world, machines, hit, eye, look)?;
+        let section = machines.rails().sections().iter().find(|s| s.id == id)?;
+        let pose = section.path.sample(distance);
+        pose.position + pose.rotation * Vec3::Y * (if lane == RailLane::Upper { 0.3 } else { -0.3 } / world.body().voxel_m())
+    } else {
+        machines.rail_endpoint_anchor(endpoint(world, machines, hit, eye, look)?)?.position
+    };
+    let waiting_for_start = matches!(kind, RailTool::Track | RailTool::Corner) && tools.rail_start.is_none();
+    let start_valid = if let Some(RailEndpoint::Port { machine, kind }) = endpoint(world, machines, hit, eye, look) {
+        !machines.rail_ports().iter().any(|p| p.machine == machine && p.kind == kind && p.connected)
+    } else { true };
+    Some((position, if waiting_for_start { start_valid } else { preview(tools, world, machines, hit, eye, look).is_some() }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RailRemoval { Object(u32), Turnaround(RailEndpoint), Cart(u32) }
+
+pub fn removal_hit(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailRemoval> {
+    let voxel_m = world.body().voxel_m();
+    let look = look.normalize_or_zero();
+    let limit = hit.map_or(BUILD_REACH_M / voxel_m, |h| h.distance + 0.1 / voxel_m);
+    let mut best: Option<(f32, RailRemoval)> = None;
+    for cart in machines.rails().carts() {
+        if matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }) { continue; }
+        if let Some(pose) = machines.rail_cart_pose(cart) {
+            if let Some(t) = ray_point(eye, look, pose.position, limit, 0.4 / voxel_m) {
+                if best.as_ref().is_none_or(|(old, _)| t < *old) { best = Some((t, RailRemoval::Cart(cart.id))); }
+            }
+        }
+    }
+    for (target, anchor) in machines.rails().supports().iter().map(|s| (RailRemoval::Object(s.id), Some(s.anchor)))
+        .chain(machines.rails().turnarounds().iter().map(|&e| (RailRemoval::Turnaround(e), machines.rail_endpoint_anchor(e)))) {
+        if let Some(anchor) = anchor {
+            if let Some(t) = ray_point(eye, look, anchor.position, limit, SNAP_M / voxel_m) {
+                if best.as_ref().is_none_or(|(old, _)| t < *old) { best = Some((t, target)); }
+            }
+        }
+    }
+    best.map(|(_, target)| target).or_else(|| section_hit(world, machines, hit, eye, look).map(|(id, _, _)| RailRemoval::Object(id)))
+}
+
+pub fn preview_result(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Result<RailPlan, vi_machines::rail::RailBuildError> {
+    use vi_machines::rail::RailBuildError as E;
+    let Tool::Rail(kind) = tools.tool else { return Err(E::InvalidEndpoint) };
+    let command = match kind {
+        RailTool::Track | RailTool::Corner => {
+            let from = tools.rail_start.ok_or(E::InvalidEndpoint)?;
+            let mode = if kind == RailTool::Corner { RailMode::Corner } else { tools.rail_mode };
+            let aimed = endpoint(world, machines, hit, eye, look).ok_or(E::InvalidEndpoint)?;
+            let to = if mode == RailMode::Corner {
+                let a = machines.rail_endpoint_anchor(from).ok_or(E::InvalidEndpoint)?;
+                let target = machines.rail_endpoint_anchor(aimed).ok_or(E::InvalidEndpoint)?.position;
+                let right = a.up.cross(a.outward).normalize_or_zero();
+                if right == Vec3::ZERO { return Err(E::InvalidGeometry); }
+                let sign = if (target - a.position).dot(right) < 0.0 { -1.0 } else { 1.0 };
+                let radius = 0.226_932_1 / world.body().voxel_m();
+                RailEndpoint::Ground { anchor: RailAnchor { position: a.position + (a.outward + right * sign) * radius, outward: -right * sign, up: a.up } }
+            } else { aimed };
+            RailBuild::Section { from, to, mode }
+        }
+        RailTool::Support => {
+            let RailEndpoint::Ground { anchor } = endpoint(world, machines, hit, eye, look).ok_or(E::InvalidEndpoint)? else { return Err(E::InvalidEndpoint) };
+            RailBuild::Support { anchor }
+        }
+        RailTool::Turnaround => RailBuild::Turnaround { port: endpoint(world, machines, hit, eye, look).ok_or(E::InvalidEndpoint)? },
+        RailTool::Cart => {
+            let (section, distance_m, lane) = section_hit(world, machines, hit, eye, look).ok_or(E::InvalidEndpoint)?;
+            RailBuild::Cart { section, distance_m, lane }
+        }
+    };
+    machines.rail_plan(world, command)
+}
+
+
+pub fn preview(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailPlan> {
+    preview_result(tools, world, machines, hit, eye, look).ok()
+}
+
+pub fn error_label(error: vi_machines::rail::RailBuildError) -> &'static str {
+    use vi_machines::rail::RailBuildError::*;
+    match error {
+        InvalidEndpoint => "Выберите подходящее соединение или поверхность",
+        Occupied => "Соединение уже занято",
+        InvalidGeometry => "Недопустимая длина, уклон или форма пути",
+        Collision => "Путь или опора пересекает препятствие",
+        StalePlan => "Мир изменился; повторите попытку",
+        IncompleteLine => "Линия не замкнута между входом и выходом",
+        DepotFull => "В депо нет свободного места",
+        CartLimit => "На линии достигнут предел вагонеток",
+        TooClose => "Другая вагонетка находится слишком близко",
+        InUse => "Объект используется",
+        NotFound => "Объект больше не существует",
+    }
+}
+
+pub fn apply(tools: &mut Toolbelt, world: &mut World, machines: &mut MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, input: ToolInput, kind: RailTool) {
+    if input.secondary_pressed { tools.rail_start = None; tools.message = Some("Rail construction cancelled".into()); return; }
+    if !input.primary_pressed { return; }
+    if matches!(kind, RailTool::Track | RailTool::Corner) && tools.rail_start.is_none() {
+        let start = endpoint(world, machines, hit, eye, look);
+        if let Some(RailEndpoint::Port { machine, kind }) = start {
+            if machines.rail_ports().iter().any(|p| p.machine == machine && p.kind == kind && p.connected) {
+                tools.message = Some(error_label(vi_machines::rail::RailBuildError::Occupied).into());
+                return;
+            }
+        }
+        tools.rail_start = start;
+        tools.message = Some(if tools.rail_start.is_some() { "Начало выбрано: укажите конец; ПКМ — отмена" } else { "Наведите на поверхность или свободное соединение" }.into());
+        return;
+    }
+    let plan = match preview_result(tools, world, machines, hit, eye, look) {
+        Ok(plan) => plan,
+        Err(error) => { tools.message = Some(error_label(error).into()); return; }
+    };
+    match machines.rail_commit(world, plan) {
+        Ok(()) => { tools.rail_start = None; tools.message = Some("Monorail built".into()); }
+        Err(error) => tools.message = Some(error_label(error).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rail_tool_clicks_cancel_build_and_reject_obstacle() {
+        use glam::IVec3;
+        use vi_core::AIR;
+        use vi_world::test_util::small_world;
+
+        let mut world = small_world(256);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let rock = world.materials().require("anorthosite").unwrap();
+        let base = (world.center() + Vec3::Y * (world.generator().radius() + 80.0)).floor().as_ivec3();
+        // A small, explicit flat patch leaves the path and the entire cart envelope in air.
+        for x in -10..=60 { for z in -10..=35 {
+            world.set(base + IVec3::new(x, -1, z), rock);
+            for y in 0..=12 { world.set(base + IVec3::new(x, y, z), AIR); }
+        } }
+        let point = |x: i32, z: i32| (base + IVec3::new(x, 0, z)).as_vec3() + Vec3::new(0.5, 0.0, 0.5);
+        let aim = |point: Vec3| {
+            let look = Vec3::new(0.2, -1.0, 0.0).normalize();
+            let eye = point - look * 20.0;
+            let hit = RayHit { cell: (point - Vec3::Y * 0.1).floor().as_ivec3(), normal: IVec3::Y, distance: 20.0, point, material: rock };
+            (hit, eye, look)
+        };
+        let click = ToolInput { primary: true, primary_pressed: true, ..Default::default() };
+        let cancel = ToolInput { secondary_pressed: true, ..Default::default() };
+        let mut tools = Toolbelt::new();
+        tools.toggle_build_menu();
+        tools.select(Tool::Rail(RailTool::Track));
+        assert_eq!(tools.tool, Tool::Rail(RailTool::Track));
+        let (a, eye_a, look_a) = aim(point(0, 0));
+        let (b, eye_b, look_b) = aim(point(40, 0));
+        tools.apply(&mut world, &mut machines, Some(a), eye_a, look_a, click, 1.0 / 30.0);
+        assert!(tools.rail_start.is_some());
+        assert!(machines.rails().sections().is_empty());
+        tools.apply(&mut world, &mut machines, Some(a), eye_a, look_a, cancel, 1.0 / 30.0);
+        assert!(tools.rail_start.is_none());
+        tools.apply(&mut world, &mut machines, Some(a), eye_a, look_a, click, 1.0 / 30.0);
+        tools.apply(&mut world, &mut machines, Some(b), eye_b, look_b, click, 1.0 / 30.0);
+        assert_eq!(machines.rails().sections().len(), 1, "{:?}", tools.message);
+        assert!(machines.rails().carts().is_empty());
+        assert!(tools.rail_start.is_none());
+
+        let (c, eye_c, look_c) = aim(point(0, 20));
+        let (d, eye_d, look_d) = aim(point(40, 20));
+        world.set(base + IVec3::new(20, 3, 20), rock);
+        tools.apply(&mut world, &mut machines, Some(c), eye_c, look_c, click, 1.0 / 30.0);
+        tools.apply(&mut world, &mut machines, Some(d), eye_d, look_d, click, 1.0 / 30.0);
+        assert_eq!(machines.rails().sections().len(), 1, "obstacle must prevent a second section");
+        assert_eq!(tools.message.as_deref(), Some(error_label(vi_machines::rail::RailBuildError::Collision)));
+    }
+
+    #[test]
+    fn rail_mode_key_cycles_two_modes_and_corner_is_a_separate_tool() {
+        let mut tools = Toolbelt::new();
+        tools.toggle_build_menu();
+        tools.select(Tool::Rail(RailTool::Track));
+        assert_eq!(tools.rail_mode, RailMode::Auto);
+        assert!(tools.toggle_build_mode());
+        assert_eq!(tools.rail_mode, RailMode::Straight);
+        assert!(tools.toggle_build_mode());
+        assert_eq!(tools.rail_mode, RailMode::Auto);
+        tools.select(Tool::Rail(RailTool::Corner));
+        assert!(!tools.toggle_build_mode());
+        assert_eq!(tools.rail_mode, RailMode::Auto);
+    }
+
+    #[test]
+    fn port_aim_respects_occlusion_and_snap_radius() {
+        let eye = Vec3::ZERO;
+        let ray = Vec3::Z;
+        assert!(ray_point(eye, ray, Vec3::new(0.2, 0.0, 3.0), 4.0, 0.3).is_some());
+        assert!(ray_point(eye, ray, Vec3::new(0.2, 0.0, 3.0), 2.0, 0.3).is_none());
+        assert!(ray_point(eye, ray, Vec3::new(0.4, 0.0, 3.0), 4.0, 0.3).is_none());
+        assert!(ray_point(eye, ray, -Vec3::Z, 4.0, 0.3).is_none());
+    }
+}

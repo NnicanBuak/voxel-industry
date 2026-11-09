@@ -7,6 +7,8 @@ pub mod machines;
 pub mod mining;
 pub mod placement;
 pub mod progression;
+pub mod rail;
+pub mod rail_geometry;
 
 pub use machines::{
     BuildSurface, Clearance, Port, PortKind, AUTOLIFT_MARGIN_M, MAX_AIR_FRACTION, MAX_BURIED_FRACTION, LEGACY_BLOCK_M, PAD_PLATFORM_M, PLATFORM_EDGE_M, PLATFORM_HEIGHT_M, PLATFORM_M, PLATFORM_MAX_LEG_M, PLATFORM_MAX_RISE_M, platform_edge_m, PlatformAim, MachineInventory, MachineModelPlacement, SiteModelPose, DrillModelPose, DrillStatus, LineSpec, MachineBudget, MachineKind, MachineStats, MachineSystem, MachinesSave, Obb, PlaceError, Placement, QuotaRequirement, RocketPhase, RocketStatus, Visual,

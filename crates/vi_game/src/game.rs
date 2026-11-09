@@ -422,15 +422,22 @@ mod input_tests {
         let placement = vi_machines::Placement::new(vi_machines::MachineKind::Drill, game.world.center(), glam::Quat::IDENTITY);
         game.machines.place(&mut game.world, placement).unwrap();
         let models = game.authored_model_instances();
-        assert_eq!(models.len(), 3);
-        assert!(models.iter().all(|model| model.looping && model.animation.is_some()));
+        assert_eq!(models.len(), 4);
+        let animated: Vec<_> = models.iter().filter(|model| model.animation.is_some()).collect();
+        assert_eq!(animated.len(), 3);
+        assert!(animated.iter().all(|model| model.looping));
         let expected_scale = vi_machines::DRILL_MODEL_SCALE * vi_core::units::VOXELS_PER_METRE;
-        assert!(models.iter().all(|model| (model.transform.x_axis.truncate().length() - expected_scale).abs() < 1e-4));
+        assert!(animated.iter().all(|model| (model.transform.x_axis.truncate().length() - expected_scale).abs() < 1e-4));
+        let ports = game.machines.rail_ports();
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].kind, vi_machines::PortKind::Output);
+        let depot = game.rail_models.depot_instance(ports[0].anchor);
+        assert!(models.iter().any(|model| std::sync::Arc::ptr_eq(&model.asset, &depot.asset) && model.transform == depot.transform));
         assert!(game.machines.visuals_with_models(0.0).is_empty());
     }
 
     #[test]
-    fn compressor_uses_only_its_glb_and_an_oriented_collider() {
+    fn compressor_renders_its_glb_and_two_ports_with_an_oriented_collider() {
         let mut game = flying_game();
         let before = game.object_instances().len();
         let placement = vi_machines::Placement::new(vi_machines::MachineKind::Compressor, game.world.center(), glam::Quat::IDENTITY);
@@ -438,7 +445,14 @@ mod input_tests {
         assert!(game.machines.visuals(0.0).is_empty(), "compressor has procedural visuals");
         assert!(game.machines.visuals_with_models(0.0).is_empty());
         assert_eq!(game.object_instances().len(), before, "compressor adds an object box");
-        assert_eq!(game.authored_model_instances().len(), 1, "compressor GLB is missing");
+        let models = game.authored_model_instances();
+        assert_eq!(models.len(), 3, "compressor needs its body and two ports");
+        let ports = game.machines.rail_ports();
+        assert_eq!(ports.len(), 2);
+        for port in ports {
+            let depot = game.rail_models.depot_instance(port.anchor);
+            assert!(models.iter().any(|model| std::sync::Arc::ptr_eq(&model.asset, &depot.asset) && model.transform == depot.transform));
+        }
         let inside = (placement.origin + Vec3::Y * vi_core::units::VOXELS_PER_METRE).floor().as_ivec3();
         assert_eq!(game.world.get(inside), vi_core::AIR);
         assert_eq!(game.machines.model_colliders().count(), 1);
@@ -630,6 +644,7 @@ pub struct Game {
     /// Imported polygon models. Their independent animation clocks advance with game time.
     pub imported_models: Vec<vi_render::ModelInstance>,
     machine_models: crate::machine_models::MachineModels,
+    rail_models: crate::rail_models::RailModels,
     /// Seconds since start.
     pub time: f32,
     pub tutorial: crate::tutorial::Tutorial,
@@ -650,6 +665,7 @@ pub struct Game {
     carry_pending: bool,
     /// Whole blocks on the grid captured when F was pressed.
     remove_zone: Option<(u32, vi_machines::Obb, f32)>,
+    rail_remove_zone: Option<(crate::rail_build::RailRemoval, f32)>,
     worker: Option<SimWorker>,
     background_active: Vec<u32>,
     /// Grains in flight in the simulated world, as of the last finished worker tick.
@@ -664,6 +680,7 @@ pub struct Game {
     reward_pickups_pending: Vec<u64>,
     pub rocket_menu_open: bool,
     pub machine_menu_cell: Option<glam::IVec3>,
+    pub rail_depot_menu: Option<vi_machines::rail::RailEndpoint>,
     inventory_actions_pending: Vec<crate::tools::InventoryAction>,
     pub flashlight: bool,
     pub reward_reveal: Vec<String>,
@@ -749,6 +766,7 @@ impl Game {
             showcase: Vec::new(),
             imported_models: Vec::new(),
             machine_models: crate::machine_models::MachineModels::new()?,
+            rail_models: crate::rail_models::RailModels::new()?,
             time: 0.0,
             tutorial: crate::tutorial::Tutorial::default(),
             voxel_highlight: None,
@@ -761,6 +779,7 @@ impl Game {
             remove_latched: None,
             carry_pending: false,
             remove_zone: None,
+            rail_remove_zone: None,
             worker: None,
             background_active: Vec::new(),
             background_grains: 0,
@@ -771,6 +790,7 @@ impl Game {
             reward_pickups_pending: Vec::new(),
             rocket_menu_open: false,
             machine_menu_cell: None,
+            rail_depot_menu: None,
             inventory_actions_pending: Vec::new(),
             flashlight: false, reward_reveal: Vec::new(), reward_reveal_started: std::time::Instant::now(),
             meteors: MeteorSystem::new(progression.meteors, METEOR_SEED),
@@ -873,6 +893,53 @@ impl Game {
             pose
         });
         models.extend(self.machine_models.instances(placements, self.time));
+        for section in self.machines.rails().sections() {
+            models.extend(self.rail_models.path_instances(&section.path));
+        }
+        let support_model = |support: &vi_machines::rail::RailSupport| {
+            let up = support.anchor.up.normalize_or(Vec3::Y);
+            let forward = support.anchor.outward.normalize_or(Vec3::Z);
+            let right = up.cross(forward).normalize_or(Vec3::X);
+            let rotation = glam::Quat::from_mat3(&glam::Mat3::from_cols(right, forward.cross(right), forward));
+            let height = support.anchor.position.distance(support.ground) * vi_core::units::WORLD_VOXEL_SIZE_M;
+            self.rail_models.support_instance(vi_machines::rail_geometry::RailPose { position: support.anchor.position, rotation }, height)
+        };
+        models.extend(self.machines.rails().supports().iter().map(&support_model));
+        for port in self.machines.rail_ports() { models.push(self.rail_models.depot_instance(port.anchor)); }
+        for port in self.machines.rails().turnarounds() {
+            if let Some(anchor) = self.machines.rail_endpoint_anchor(*port) { models.push(self.rail_models.turnaround_instance(anchor)); }
+        }
+        for cart in self.machines.rails().carts() {
+            if matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }) { continue; }
+            if let Some(pose) = self.machines.rail_cart_pose(cart) {
+                models.push(self.rail_models.cart_instance(pose));
+            }
+        }
+        if let Some(plan) = crate::rail_build::preview(&self.tools, &self.world, &self.machines, self.target.as_ref(), self.player.eye(&self.world), self.player.view_dir(&self.world)) {
+            use vi_machines::rail::{RailBuild, RailCart, RailCartPhase, RailEndpoint};
+            if let RailBuild::Turnaround { port } = plan.command {
+                if let Some(anchor) = self.machines.rail_endpoint_anchor(port) { models.push(self.rail_models.turnaround_instance(anchor)); }
+            } else if let Some(path) = &plan.path { models.extend(self.rail_models.path_instances(path)); }
+            models.extend(plan.auto_supports.iter().map(&support_model));
+            if let RailBuild::Section { from, to, .. } = plan.command {
+                for port in [from, to] {
+                    if matches!(port, RailEndpoint::Port { .. }) && !self.machines.rails().turnarounds().contains(&port) {
+                        if let Some(anchor) = self.machines.rail_endpoint_anchor(port) {
+                            models.push(self.rail_models.turnaround_instance(anchor));
+                        }
+                    }
+                }
+            }
+            if let RailBuild::Cart { section, distance_m, lane } = plan.command {
+                let preview_cart = RailCart {
+                    id: 0, section, distance_m, lane,
+                    cargo: Default::default(), phase: RailCartPhase::Travelling,
+                };
+                if let Some(pose) = self.machines.rail_cart_pose(&preview_cart) {
+                    models.push(self.rail_models.cart_instance(pose));
+                }
+            }
+        }
         models
     }
 
@@ -910,17 +977,26 @@ impl Game {
 
     /// Start removing the building under the crosshair.
     pub fn press_remove(&mut self) {
+        if let Some(target) = self.aimed_rail_object() {
+            self.rail_remove_zone = Some((target, 0.0));
+            return;
+        }
         self.remove_zone = self.structure_hit()
             .filter(|hit| self.machines.target_is_removable(hit.cell))
             .and_then(|hit| self.machines.target_machine(hit.cell))
             .map(|(id, bounds)| (id, bounds, 0.0));
     }
 
-    pub fn release_remove(&mut self) { self.remove_zone = None; }
-    pub fn cancel_remove(&mut self) { self.remove_zone = None; }
+    pub fn release_remove(&mut self) { self.remove_zone = None; self.rail_remove_zone = None; }
+    pub fn cancel_remove(&mut self) { self.remove_zone = None; self.rail_remove_zone = None; }
+
+    fn aimed_rail_object(&self) -> Option<crate::rail_build::RailRemoval> {
+        let camera = self.camera();
+        crate::rail_build::removal_hit(&self.world, &self.machines, self.structure_hit().as_ref(), camera.position, camera.forward)
+    }
 
     pub fn removal_progress(&self) -> Option<f32> {
-        self.remove_zone.map(|(_, _, elapsed)| (elapsed / 1.0).clamp(0.0, 1.0))
+        self.remove_zone.map(|(_, _, elapsed)| (elapsed / 1.0).clamp(0.0, 1.0)).or_else(|| self.rail_remove_zone.map(|(_, elapsed)| elapsed.clamp(0.0, 1.0)))
     }
 
     /// Advances physics and simulation by a frame of `dt` seconds.
@@ -948,6 +1024,18 @@ impl Game {
             } else {
                 self.remove_zone = Some((id, bounds, elapsed + dt));
             }
+        }
+
+        if let Some((target, elapsed)) = self.rail_remove_zone {
+            if self.aimed_rail_object() != Some(target) { self.rail_remove_zone = None; }
+            else if elapsed + dt >= 1.0 {
+                self.inventory_actions_pending.push(match target {
+                    crate::rail_build::RailRemoval::Cart(id) => crate::tools::InventoryAction::RemoveRailCart { id },
+                    crate::rail_build::RailRemoval::Object(id) => crate::tools::InventoryAction::RemoveRail { id },
+                    crate::rail_build::RailRemoval::Turnaround(endpoint) => crate::tools::InventoryAction::RemoveTurnaround { endpoint },
+                });
+                self.rail_remove_zone = None;
+            } else { self.rail_remove_zone = Some((target, elapsed + dt)); }
         }
 
         if !self.player.noclip {
@@ -1395,7 +1483,20 @@ impl Game {
 
     pub(crate) fn queue_inventory_action(&mut self, action: crate::tools::InventoryAction) { self.inventory_actions_pending.push(action); }
 
-    pub fn menu_open(&self) -> bool { self.rocket_menu_open || self.machine_menu_cell.is_some() }
+    pub fn menu_open(&self) -> bool { self.rocket_menu_open || self.machine_menu_cell.is_some() || self.rail_depot_menu.is_some() }
+
+    pub fn aimed_rail_depot(&self) -> Option<vi_machines::rail::RailEndpoint> {
+        let camera = self.camera();
+        crate::rail_build::depot_hit(&self.world, &self.machines, self.structure_hit().as_ref(), camera.position, camera.forward)
+    }
+
+    pub fn toggle_rail_depot_menu(&mut self) -> bool {
+        let Some(endpoint) = self.aimed_rail_depot() else { return false };
+        self.rail_depot_menu = Some(endpoint);
+        self.primary_latched = false;
+        self.secondary_latched = false;
+        true
+    }
 
     pub fn machine_in_reach(&self) -> Option<vi_machines::MachineInventory> {
         let hit = self.target?;
@@ -1499,13 +1600,13 @@ impl Game {
 
     /// Reach of the crosshair ray: construction goes much farther than hand tools.
     fn aim_reach_m(&self) -> f32 {
-        if matches!(self.tools.tool, Tool::Build(_)) { BUILD_REACH_M } else { REACH_M }
+        if matches!(self.tools.tool, Tool::Build(_) | Tool::Rail(_)) { BUILD_REACH_M } else { REACH_M }
     }
 
     pub fn refresh_target(&mut self) {
         let camera = self.camera();
         let reach = self.aim_reach_m() * vi_core::units::VOXELS_PER_METRE;
-        self.target = if matches!(self.tools.tool, Tool::Build(_)) || self.remove_zone.is_some() {
+        self.target = if matches!(self.tools.tool, Tool::Build(_) | Tool::Rail(_)) || self.remove_zone.is_some() {
             self.structure_hit()
         } else {
             raycast(&self.world, camera.position, camera.forward, reach)
@@ -1768,6 +1869,11 @@ impl Game {
                 part_half_extents: Vec3::ZERO,
                 parts: [[0.0; 4]; 64],
             });
+        }
+        if matches!(self.tools.tool, Tool::Rail(_)) {
+            let (center, valid) = crate::rail_build::aim_marker(&self.tools, &self.world, &self.machines, self.target.as_ref(), self.player.eye(&self.world), self.player.view_dir(&self.world))?;
+            return Some(PreviewBox { center, half_extents: Vec3::splat(0.18 / vi_core::units::WORLD_VOXEL_SIZE_M), rotation: glam::Quat::IDENTITY,
+                valid, warning: false, kind: PreviewKind::Block, part_half_extents: Vec3::ZERO, parts: [[0.0; 4]; 64] });
         }
         let plan = self.build_plan()?;
 
@@ -2214,7 +2320,7 @@ impl Game {
 
     pub fn scene_params_for_camera(&self, show_active: bool, camera: &Camera) -> SceneParams {
         let sky = self.sky();
-        let build = matches!(self.tools.tool, Tool::Build(_));
+        let build = matches!(self.tools.tool, Tool::Build(_) | Tool::Rail(_));
         let dig_area = self.tools.dig_radius(self.target.as_ref()).is_some();
         SceneParams {
             helmet_visible: self.graphics.player_model_visible && self.camera_override.is_none() && !self.scenario_camera_active()

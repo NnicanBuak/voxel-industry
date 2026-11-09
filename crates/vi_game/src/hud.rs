@@ -1621,6 +1621,30 @@ pub fn draw(
         } else { actions.close_rocket_menu = true; }
     }
 
+    if let Some(endpoint) = game.rail_depot_menu {
+        egui::Window::new("Депо монорельса").auto_sized().collapsible(false).resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                if let Some(status) = game.machines.rail_depot_status(endpoint) {
+                    ui.label(format!("Ожидают: {} / {}   Занято и зарезервировано: {}", status.waiting, status.capacity, status.reserved));
+                    if status.blocked_with_cargo { ui.label("Ожидает: приёмник не принимает груз"); }
+                    if status.waiting >= status.capacity { ui.label("Депо заполнено"); }
+                    for cart in game.machines.rail_depot_carts(endpoint) {
+                        let amount: u32 = cart.cargo.values().sum();
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Вагонетка {}: {amount} / {}", cart.id, vi_machines::rail::CART_CAPACITY));
+                            if matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }) {
+                                ui.label(if amount == 0 && cart.lane == vi_machines::rail::RailLane::Lower { "Ожидает загрузки или свободного пути" } else { "Ожидает свободного пути" });
+                            } else if amount == 0 { ui.label("Ожидает место в депо"); }
+                            if ui.add_enabled(amount == 0 && matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }), egui::Button::new("Убрать пустую вагонетку")).clicked() {
+                                actions.inventory_actions.push(crate::tools::InventoryAction::RemoveRailCart { id: cart.id });
+                            }
+                        });
+                    }
+                } else { ui.label("Подключение к депо снято"); }
+                if ui.button("Закрыть [E]").clicked() { actions.close_rocket_menu = true; }
+            });
+    }
+
     jetpack_gauge(ctx, game);
     tool_fill_gauge(ctx, game, &mut actions);
 
@@ -1658,8 +1682,21 @@ pub fn draw(
                 ),
 
                 Tool::Build(_) => "LMB: build one object".to_string(),
+                Tool::Rail(crate::tools::RailTool::Track) => format!("LMB: choose start and end   RMB: cancel   R: mode ({:?})", game.tools.rail_mode),
+                Tool::Rail(crate::tools::RailTool::Corner) => "LMB: choose start and end of turn   RMB: cancel".to_string(),
+                Tool::Rail(crate::tools::RailTool::Support) => "LMB: place support".to_string(),
+                Tool::Rail(crate::tools::RailTool::Turnaround) => "LMB: place turnaround on a free connection".to_string(),
+                Tool::Rail(crate::tools::RailTool::Cart) => "LMB: place one cart on the highlighted side".to_string(),
             };
             ui.label(RichText::new(hint).weak());
+            if let Tool::Rail(kind) = game.tools.tool {
+                let needs_start = matches!(kind, crate::tools::RailTool::Track | crate::tools::RailTool::Corner) && game.tools.rail_start.is_none();
+                if !needs_start {
+                    if let Err(error) = crate::rail_build::preview_result(&game.tools, &game.world, &game.machines, game.target.as_ref(), game.player.eye(&game.world), game.player.view_dir(&game.world)) {
+                        ui.label(RichText::new(crate::rail_build::error_label(error)).color(Color32::LIGHT_RED));
+                    }
+                }
+            }
             ui.label(RichText::new("Hold F for 1 second: remove the targeted object   B: flashlight").weak());
             if let Some(progress) = game.removal_progress() {
                 ui.add(egui::ProgressBar::new(progress).text("Removing"));
@@ -1698,7 +1735,11 @@ pub fn draw(
     }
 
     else if !game.menu_open() {
-        if let Some(inventory) = game.machine_in_reach() {
+        if game.aimed_rail_depot().is_some() {
+            egui::Area::new(egui::Id::new("depot_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new("[E] Monorail depot").strong().color(Color32::WHITE)); });
+            });
+        } else if let Some(inventory) = game.machine_in_reach() {
             egui::Area::new(egui::Id::new("machine_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new(format!("[E] {} storage", inventory.kind.display_name())).strong().color(Color32::WHITE)); });
             });

@@ -29,6 +29,8 @@ mod quality;
 mod recording;
 mod meteors;
 mod machine_models;
+mod rail_models;
+mod rail_build;
 mod main_menu;
 mod moon_step;
 mod player_model;

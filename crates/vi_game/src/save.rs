@@ -18,6 +18,7 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use vi_core::config::WorldConfig;
 use vi_core::MaterialId;
+use vi_machines::rail::RailSave;
 use vi_machines::{CampaignProgress, MachineKind, MachineSystem, MachinesSave, Reward, RewardParcel};
 use vi_moon::BodyState;
 use vi_world::World;
@@ -25,8 +26,9 @@ use vi_world::World;
 use crate::game::Game;
 use crate::tools::{Tool, ToolInput, Toolbelt};
 
-/// Version 6 is the self-contained world.sav container.
-pub const FORMAT_VERSION: u32 = 6;
+/// Worlds without a monorail keep the version-6 payload.
+pub const FORMAT_VERSION: u32 = crate::save_container::VERSION;
+const RAIL_FORMAT_VERSION: u32 = crate::save_container::RAIL_VERSION;
 const LEGACY_FORMAT_VERSION: u32 = 5;
 #[path = "save_file.rs"]
 mod file;
@@ -108,6 +110,7 @@ impl From<Tool> for ToolSave {
             Tool::Shovel => Self::Shovel,
             Tool::Dynamite => Self::Dynamite,
             Tool::Build(kind) => Self::Build(kind),
+            Tool::Rail(_) => Self::Empty,
         }
     }
 }
@@ -270,6 +273,9 @@ pub struct SaveState {
     grains: Vec<(Vec3, Vec3, MaterialId)>,
     body: BodyState,
     machines: MachinesSave,
+    // The v4/v5 binary layout is fixed. The rail state lives in the v7 MACH section.
+    #[serde(skip)]
+    rails: RailSave,
     campaign: CampaignSave,
     pub player: PlayerSave,
     tools: ToolsSave,
@@ -290,6 +296,7 @@ pub struct WorldCapture {
     grains: Vec<(Vec3, Vec3, MaterialId)>,
     body: BodyState,
     machines: MachinesSave,
+    rails: RailSave,
     campaign: CampaignSave,
     backpack: BTreeMap<MaterialId, u32>,
     shovel_load: BTreeMap<MaterialId, u32>,
@@ -317,6 +324,7 @@ pub(crate) fn capture_world(
         grains: world.export_individual_grains(),
         body: world.body().save_state(),
         machines: machines.save_state(),
+        rails: machines.rails_save(),
         campaign: machines.campaign().into(),
         backpack: tools.backpack.clone(),
         shovel_load: tools.shovel_load.clone(),
@@ -364,9 +372,12 @@ impl PendingSave {
         Self { dir, meta, capture, player, tools, time_s, tutorial }
     }
 
-    fn assemble(dir: PathBuf, meta: SaveHeader, player: PlayerSave, mut tools: ToolsSave, time_s: f32, tutorial: crate::tutorial::Tutorial, capture: WorldCapture) -> (PathBuf, SaveHeader, SaveState) {
+    fn assemble(dir: PathBuf, mut meta: SaveHeader, player: PlayerSave, mut tools: ToolsSave, time_s: f32, tutorial: crate::tutorial::Tutorial, capture: WorldCapture) -> (PathBuf, SaveHeader, SaveState) {
         tools.backpack = capture.backpack.into_iter().collect();
         tools.shovel_load = capture.shovel_load.into_iter().collect();
+        if !capture.rails.is_empty() {
+            meta.version = RAIL_FORMAT_VERSION;
+        }
         let state = SaveState {
             sand_balls: capture.sand_balls,
             edits: capture.edits,
@@ -375,6 +386,7 @@ impl PendingSave {
             grains: capture.grains,
             body: capture.body,
             machines: capture.machines,
+            rails: capture.rails,
             campaign: capture.campaign,
             player,
             tools,
@@ -580,6 +592,8 @@ impl Game {
         self.world.import_sand_balls(&state.sand_balls);
         self.world.body_mut().restore_state(&state.body);
         self.machines.restore_state(&mut self.world, state.machines);
+        self.machines.restore_rails(state.rails)
+            .map_err(|error| anyhow!("Не удалось восстановить монорельс: {error:?}"))?;
         self.machines.set_campaign(state.campaign.into());
         let progression = self.machines.progression().clone();
         self.tools.sync_campaign(

@@ -107,6 +107,9 @@ fn chip_velocity(world: &World, hit: &RayHit, look: Vec3, speed_m_s: f32) -> Vec
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RailTool { Track, Support, Corner, Turnaround, Cart }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Tool {
     /// Nothing in the hands; selected by X or by pressing the active slot key again.
     Empty,
@@ -122,6 +125,7 @@ pub enum Tool {
     /// LMB throws a stick of dynamite that blows up when its fuse burns out.
     Dynamite,
     Build(MachineKind),
+    Rail(RailTool),
 }
 
 impl Tool {
@@ -146,6 +150,11 @@ impl Tool {
             Tool::Shovel => "Shovel",
             Tool::Dynamite => "Dynamite",
             Tool::Build(kind) => kind.display_name(),
+            Tool::Rail(kind) => match kind {
+                RailTool::Track => "Рельс", RailTool::Support => "Опора",
+                RailTool::Corner => "Поворот 90°", RailTool::Turnaround => "Разворот",
+                RailTool::Cart => "Вагонетка",
+            },
         }
     }
 
@@ -336,6 +345,8 @@ pub struct Toolbelt {
     pub build_mode: BuildMode,
     /// First building of the row being laid out, set by the first click in row mode.
     pub line_start: Option<LineStart>,
+    pub rail_start: Option<vi_machines::rail::RailEndpoint>,
+    pub rail_mode: vi_machines::rail_geometry::RailMode,
     /// Foundation (or row) whose position the clicks have fixed; the cursor now picks its height.
     pub platform_stage: Option<PlatformStage>,
     /// Averaged ground around the player, sampled when building turned on and kept until it turns
@@ -454,6 +465,9 @@ pub(crate) enum CarrySlot {
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum InventoryAction {
+    RemoveRail { id: u32 },
+    RemoveRailCart { id: u32 },
+    RemoveTurnaround { endpoint: vi_machines::rail::RailEndpoint },
     Machine { id: u32, material: MaterialId, count: u32, to_machine: bool, slot: CarrySlot },
     Rocket { cell: IVec3, material: MaterialId, count: u32, slot: CarrySlot },
 }
@@ -494,6 +508,24 @@ impl Toolbelt {
 
     pub(crate) fn transfer_inventory(&mut self, action: InventoryAction, machines: &mut MachineSystem, materials: &MaterialRegistry) {
         match action {
+            InventoryAction::RemoveRailCart { id } => {
+                self.message = Some(match machines.remove_rail_cart(id) {
+                    Ok(()) => "Cart removed".into(),
+                    Err(error) => format!("Cannot remove cart: {error:?}"),
+                });
+            }
+            InventoryAction::RemoveTurnaround { endpoint } => {
+                self.message = Some(match machines.remove_turnaround(endpoint) {
+                    Ok(()) => "Turnaround removed".into(),
+                    Err(error) => format!("Cannot remove turnaround: {error:?}"),
+                });
+            }
+            InventoryAction::RemoveRail { id } => {
+                self.message = Some(match machines.remove_rail(id) {
+                    Ok(()) => "Rail removed".into(),
+                    Err(error) => format!("Cannot remove rail: {error:?}"),
+                });
+            }
             InventoryAction::Machine { id, material, count, to_machine, slot } if to_machine => {
                 let available = self.carried(slot, material).min(count);
                 let moved = machines.inventory_add(id, material, available, materials);
@@ -578,12 +610,14 @@ impl Toolbelt {
 
     /// Copy current player choices without overwriting inventory or in-flight tool state.
     pub fn copy_controls_from(&mut self, source: &Self) {
+        if self.tool != source.tool { self.rail_start = None; }
         self.tool = if source.tool == Tool::Empty || self.tool_bar().contains(&source.tool) { source.tool } else { self.tool };
         self.selected = source.selected;
         self.adjust = source.adjust;
         self.grid_align = source.grid_align;
         self.pose = source.pose;
         self.build_mode = source.build_mode;
+        self.rail_mode = source.rail_mode;
         self.build_menu = source.build_menu;
     }
 
@@ -639,7 +673,7 @@ impl Toolbelt {
         self.dynamite_energy_scale = if self.campaign.dynamite > 0 { explosive_energy[tier(self.campaign.dynamite)] } else { 0.0 };
         self.shovel_capacity = shovel_capacity[tier(self.campaign.shovel)];
         let hand = self.hand_tools();
-        if self.tool != Tool::Empty && !matches!(self.tool, Tool::Build(_)) && !hand.contains(&self.tool) {
+        if self.tool != Tool::Empty && !matches!(self.tool, Tool::Build(_) | Tool::Rail(_)) && !hand.contains(&self.tool) {
             self.tool = hand.first().copied().unwrap_or(Tool::Empty);
         }
     }
@@ -663,7 +697,8 @@ impl Toolbelt {
 
     pub fn tool_bar(&self) -> Vec<Tool> {
         if self.build_menu {
-            MachineKind::ALL.into_iter().filter(|&kind| vi_machines::BUILDING_ORDER.contains(&kind) && self.campaign.unlocked(kind)).map(Tool::Build).collect()
+            MachineKind::ALL.into_iter().filter(|&kind| vi_machines::BUILDING_ORDER.contains(&kind) && self.campaign.unlocked(kind)).map(Tool::Build)
+                .chain([RailTool::Track, RailTool::Support, RailTool::Corner, RailTool::Turnaround, RailTool::Cart].into_iter().map(Tool::Rail)).collect()
         } else {
             self.hand_tools()
         }
@@ -685,6 +720,8 @@ impl Toolbelt {
             pose: ManualPose::default(),
             build_mode: BuildMode::Single,
             line_start: None,
+            rail_start: None,
+            rail_mode: vi_machines::rail_geometry::RailMode::Auto,
             platform_stage: None,
             surface: None,
             build_menu: false,
@@ -872,7 +909,7 @@ impl Toolbelt {
     pub fn select(&mut self, tool: Tool) {
         if tool != Tool::Empty && !self.tool_bar().contains(&tool) { return; }
         if tool != Tool::Empty {
-            self.build_menu = matches!(tool, Tool::Build(_));
+            self.build_menu = matches!(tool, Tool::Build(_) | Tool::Rail(_));
         }
         self.tool = tool;
     }
@@ -890,6 +927,12 @@ impl Toolbelt {
     /// R: one building per click, or a row between two clicks. Half-made rows are dropped.
     /// `false` when the selected building has no choice to make.
     pub fn toggle_build_mode(&mut self) -> bool {
+        if self.tool == Tool::Rail(RailTool::Track) {
+            use vi_machines::rail_geometry::RailMode;
+            self.rail_mode = match self.rail_mode { RailMode::Auto => RailMode::Straight, RailMode::Straight | RailMode::Corner => RailMode::Auto };
+            self.message = Some(format!("Rail mode: {:?}", self.rail_mode));
+            return true;
+        }
         let Tool::Build(kind) = self.tool else { return false };
         if !supports_row(kind) {
             return false;
@@ -903,7 +946,7 @@ impl Toolbelt {
 
     /// The selected building can be laid in a row.
     pub fn supports_modes(&self) -> bool {
-        matches!(self.tool, Tool::Build(kind) if supports_row(kind))
+        matches!(self.tool, Tool::Rail(RailTool::Track)) || matches!(self.tool, Tool::Build(kind) if supports_row(kind))
     }
 
     /// Rows are laid out in this mode for the selected building.
@@ -1233,6 +1276,9 @@ impl Toolbelt {
         if !matches!(self.tool, Tool::Build(_)) {
             self.line_start = None;
         }
+        if !matches!(self.tool, Tool::Rail(RailTool::Track | RailTool::Corner)) {
+            self.rail_start = None;
+        }
         if self.tool != Tool::Build(MachineKind::Platform) {
             self.platform_stage = None;
         }
@@ -1306,6 +1352,10 @@ impl Toolbelt {
                         self.throw = Some(0);
                     }
                 }
+                return;
+            }
+            Tool::Rail(kind) => {
+                crate::rail_build::apply(self, world, machines, hit.as_ref(), eye, look, input, kind);
                 return;
             }
             // Building needs no hit: blocks can go up in the air.
@@ -2920,8 +2970,8 @@ mod tests {
         assert_eq!(tools.tool_bar(), vec![Tool::Shovel, Tool::Pickaxe]);
         let mut tools = tools;
         tools.toggle_build_menu();
-        assert!(tools.tool_bar().is_empty(), "no building is available before an unlock card");
-        assert_eq!(tools.tool, Tool::Empty);
+        assert_eq!(tools.tool_bar().len(), 5, "rail tools are available before an unlock card");
+        assert_eq!(tools.tool, Tool::Rail(RailTool::Track));
     }
 
     #[test]
@@ -2936,7 +2986,7 @@ mod tests {
         assert_eq!(tools.tool, Tool::Shovel, "the tool bar wraps without reaching buildings");
         tools.toggle_build_menu();
         let builds = tools.tool_bar();
-        assert!(builds.iter().all(|t| matches!(t, Tool::Build(_))));
+        assert!(builds.iter().all(|t| matches!(t, Tool::Build(_) | Tool::Rail(_))));
         assert_eq!(tools.tool, builds[0]);
         tools.cycle(builds.len() as i32);
         assert_eq!(tools.tool, builds[0]);
