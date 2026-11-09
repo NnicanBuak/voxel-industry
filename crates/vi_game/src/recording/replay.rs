@@ -219,6 +219,8 @@ pub fn replay(recording: &Recording, recording_path: &Path, options: &ReplayOpti
     let mut tick_timings = Vec::with_capacity(total as usize);
     let mut frames = Vec::new();
     let mut next_frame = 0;
+    // Debug aid: VI_FRAME_DUMP=<path> writes one JSON line per rendered frame.
+    let mut dump = std::env::var_os("VI_FRAME_DUMP").and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
     let mut render_frames_through = |n: u64, game: &mut Game, sim: &mut Vec<SimTimings>, render: &mut Option<RenderState>| {
         let Some(state) = render else { return };
         while let Some(recorded) = recording.frames.get(next_frame).filter(|f| f.tick <= n) {
@@ -233,6 +235,10 @@ pub fn replay(recording: &Recording, recording_path: &Path, options: &ReplayOpti
             let mut frame = frame_record(game, recorded.i, recorded.t_s, recorded.tick, frame_ms, &camera, recorded.lmb, recorded.rmb, m);
             // The player is not simulated here: pose, tool and buttons stay as recorded.
             (frame.feet, frame.noclip, frame.grounded, frame.tool) = (recorded.feet, recorded.noclip, recorded.grounded, recorded.tool);
+            if let Some(w) = dump.as_mut() {
+                use std::io::Write;
+                let _ = writeln!(w, "{}", serde_json::json!({ "i": frame.i, "t": frame.t_s, "ms": frame.frame_ms, "m": frame.m }));
+            }
             frames.push(frame);
         }
     };

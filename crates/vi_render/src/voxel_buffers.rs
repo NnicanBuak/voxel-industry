@@ -29,6 +29,8 @@ const LOD_PAGE_GRANT_FOOTPRINT: f32 = 8.0;
 const LOD_PAGE_RELEASE_FOOTPRINT: f32 = 12.0;
 /// Page grants per sync: 64 KiB each, which bounds the upload burst.
 const LOD_PAGE_GRANTS_PER_SYNC: usize = 64;
+/// CPU time per sync for level-1 page grants, ms.
+const LOD_PAGE_BUDGET_MS: f32 = 3.0;
 const TABLE_STRIDE: u64 = (TABLE_WORDS * 4) as u64;
 const BRICK_STRIDE: u64 = BRICK_VOLUME as u64;
 
@@ -45,13 +47,14 @@ pub(crate) const PROMOTE_COOLDOWN: u64 = 30;
 const PROMOTIONS_PER_SYNC: usize = 8;
 /// Share of the hard buffer limit used as the default exact-detail budget.
 const DEFAULT_BUDGET_SHARE: f64 = 0.75;
-/// CPU time per sync for streamed regions with explicit data, milliseconds. They are uploaded
+/// Base CPU time per sync for streamed regions with explicit data, milliseconds (see `stream_plan::budget_ms`). They are uploaded
 /// nearest the camera first; the rest wait and keep their previous valid voxel level. Uniform
 /// and procedural regions are cheap and never wait; edits are never deferred. Bounds the CPU
 /// spikes of a camera flight (each new region rebuilds its LOD pyramid and chunk data).
-const STREAM_BUDGET_MS: f32 = 6.0;
 /// Hard stop inside the upload loop, as a multiple of the budget: the estimate can be off.
-const STREAM_HARD_FACTOR: f32 = 2.0;
+const STREAM_HARD_FACTOR: f32 = 1.5;
+/// Regions per pyramid batch while streaming (the time check runs between batches).
+const STREAM_BATCH: usize = 2;
 
 /// Exact-detail residency of the GPU mirror (architecture stage 4).
 ///
@@ -102,8 +105,12 @@ pub struct UploadStats {
     /// Region budget of the last sync (exact-region units) and the measured cost of one, ms.
     pub stream_limit: f32,
     pub stream_cost_ms: f32,
+    pub stream_budget_ms: f32,
     /// Runtime exact range in voxels; `RANGE_MAX` when nothing is throttled.
     pub effective_range: f32,
+    /// Regions the planner pushed to a later sync this frame, and syncs so far that hit the budget.
+    pub deferred_new: u32,
+    pub budget_hit_frames: u32,
     pub dirty_regions: u32,
     pub merged_regions: u32,
     pub dirty_prep_ms: f32,
@@ -286,6 +293,8 @@ pub struct GpuWorld {
     /// Measured CPU cost of one streamed region with explicit data, ms (moving average).
     stream_cost_ms: f32,
     range: crate::stream_plan::RangeController,
+    /// Queue length after the previous plan; scales this sync's budget.
+    deferred_prev: u32,
     rt_changes: Vec<(usize, Vec<crate::rt::Prim>)>,
     residency: Residency,
     /// Two-level grid pages, or octree nodes with node 0 as the root when SVO is enabled.
@@ -482,7 +491,7 @@ impl GpuWorld {
         let tables = vec![0; 1024 * TABLE_WORDS];
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let mut result = Self {
-            lod_cache: HashMap::new(), lod_pending: HashMap::new(), lod_precomputed: HashMap::new(), deferred_stream: HashMap::new(), stream_cost_ms: 0.5, range: Default::default(),
+            lod_cache: HashMap::new(), lod_pending: HashMap::new(), lod_precomputed: HashMap::new(), deferred_stream: HashMap::new(), stream_cost_ms: 0.5, range: Default::default(), deferred_prev: 0,
             dag: hashdag.then(vi_world::dag::MaterialDag::new),
             dag_lod: if hashdag { vec![[0; 4]; 1024 * 64] } else { Vec::new() },
             dag_lod_writes: Vec::new(),
@@ -801,7 +810,10 @@ impl GpuWorld {
             }
         }
 
+        // A grant packs 4096 cells: bound the sync by time too, one grant minimum.
+        let grants_started = std::time::Instant::now();
         for _ in 0..LOD_PAGE_GRANTS_PER_SYNC {
+            if grants_started.elapsed().as_secs_f32() * 1000.0 > LOD_PAGE_BUDGET_MS { break; }
             let Some(&(priority, index)) = self.lod_grants.first() else { break };
             if !self.grant_page(device, queue, index) { break; }
             self.lod_grants.remove(&(priority, index));
@@ -814,6 +826,7 @@ impl GpuWorld {
         }
         // At the buffer limit the shader can still traverse the exact children.
         let Some(page) = self.lod_page_alloc.alloc() else { return false };
+        self.lod_pages.ensure_pages(page as usize + 1);
         let slot = self.chunk_slot[&index];
         let cache = &self.lod_cache[&index];
         let base = page as usize * LOD_PAGE_WORDS;
@@ -1016,6 +1029,7 @@ impl GpuWorld {
         let mut spent_units = 0.0f32;
         let run: Vec<crate::stream_plan::Planned>;
         self.stats.rest_regions = 0;
+        self.stats.deferred_new = 0;
         if self.first_upload {
             run = pending.into_iter().map(|(index, mask)| crate::stream_plan::Planned { index, mask, edit: true, far: false }).collect();
         } else {
@@ -1026,50 +1040,67 @@ impl GpuWorld {
                         match world.chunk(index) {
                             Chunk::Bricked(_) => Class::Exact,
                             Chunk::Coarse(_) => Class::Silhouette,
-                            _ => Class::Rest,
+                            _ => Class::Trivial,
                         }
                     } else { Class::Rest };
                 Candidate { index, mask, class, dist: self.focus_distance(index) }
             }).collect();
-            let plan = crate::stream_plan::plan(cands, self.stream_cost_ms, STREAM_BUDGET_MS, self.range.range());
+            let budget = crate::stream_plan::budget_ms(self.deferred_prev);
+            self.stats.stream_budget_ms = budget;
+            let plan = crate::stream_plan::plan(cands, self.stream_cost_ms, budget, self.range.range());
             self.stats.stream_limit = plan.limit;
             self.stats.rest_regions = plan.run.iter().filter(|r| r.mask != u64::MAX && !r.edit).count() as u32;
             spent_units = plan.spent;
             self.deferred_stream.extend(plan.deferred.iter().copied());
-            self.range.update(plan.deferred.len() as u32, plan.backlog_far_dist);
+            self.stats.deferred_new = plan.deferred.len() as u32;
+            self.stats.budget_hit_frames += (!plan.deferred.is_empty()) as u32;
+            self.range.update(plan.backlog_exact, plan.backlog_far_dist);
+            self.deferred_prev = plan.deferred.len() as u32;
             run = plan.run;
         }
         let upload_started = std::time::Instant::now();
         self.stats.dirty_prep_ms = ms(started) - self.stats.residency_ms;
-        let pyramid = Instant::now();
-        let pyramid_input: Vec<(usize, u64)> = run.iter().map(|r| (r.index, r.mask)).collect();
-        self.precompute_pyramids(world, &pyramid_input);
-        self.stats.pyramid_ms = ms(pyramid);
+        self.stats.pyramid_ms = 0.0;
         self.stats.update_ms = 0.0;
-        let hard_stop_ms = STREAM_BUDGET_MS * STREAM_HARD_FACTOR;
-        let mut run = run.into_iter();
-        while let Some(item) = run.next() {
-            // The estimate can be off: past the hard stop only edits still run.
-            if !item.edit && !self.first_upload && ms(upload_started) > hard_stop_ms {
-                self.deferred_stream.insert(item.index, item.mask);
-                continue;
+        let hard_stop_ms = self.stats.stream_budget_ms * STREAM_HARD_FACTOR;
+        // Pyramids are built per small batch right before their upload, so the time check
+        // between batches also bounds the (parallel, uninterruptible) pyramid work.
+        let mut next = 0;
+        while next < run.len() {
+            let edit = run[next].edit;
+            if !edit && !self.first_upload && ms(upload_started) > hard_stop_ms {
+                // The estimate was off: the rest waits for the next sync.
+                for item in &run[next..] {
+                    if !item.edit { self.deferred_stream.insert(item.index, item.mask); }
+                }
+                break;
             }
-            let (index, mask) = (item.index, item.mask);
-            if item.far { self.residency.far.insert(index); }
-            let update = Instant::now();
-            self.update_chunk(device, queue, world, index, mask);
-            self.stats.update_ms += ms(update);
-            // Inside the loop: a burst of new regions must not reach the hard buffer limit.
-            let residency = Instant::now();
-            self.enforce_budget(device, queue, world);
-            self.stats.residency_ms += ms(residency);
-            if self.brick_writes.len() * (BRICK_VOLUME + LOD_STRIDE as usize) >= UPLOAD_BATCH_BYTES {
-                self.flush_uploads(queue);
-                if self.first_upload {
-                    let wait = Instant::now();
-                    queue.submit([]);
-                    device.poll(wgpu::PollType::wait_indefinitely()).expect("initial voxel upload failed");
-                    self.stats.device_wait_ms += ms(wait);
+            let limit = if edit || self.first_upload { usize::MAX } else { STREAM_BATCH };
+            let end = (next..run.len()).take(limit).take_while(|&i| run[i].edit == edit).last().map_or(next + 1, |i| i + 1);
+            let batch = &run[next..end];
+            next = end;
+            let pyramid = Instant::now();
+            let input: Vec<(usize, u64)> = batch.iter().map(|r| (r.index, r.mask)).collect();
+            self.precompute_pyramids(world, &input);
+            self.stats.pyramid_ms += ms(pyramid);
+            for item in batch {
+                let (index, mask) = (item.index, item.mask);
+                if item.far { self.residency.far.insert(index); }
+                let update = Instant::now();
+                self.update_chunk(device, queue, world, index, mask);
+                self.stats.update_ms += ms(update);
+                // Inside the loop: a burst of new regions must not reach the hard buffer limit.
+                let residency = Instant::now();
+                self.enforce_budget(device, queue, world);
+                self.stats.residency_ms += ms(residency);
+                if self.brick_writes.len() * (BRICK_VOLUME + LOD_STRIDE as usize) >= UPLOAD_BATCH_BYTES {
+                    self.flush_uploads(queue);
+                    if self.first_upload {
+                        let wait = Instant::now();
+                        queue.submit([]);
+                        device.poll(wgpu::PollType::wait_indefinitely()).expect("initial voxel upload failed");
+                        self.stats.device_wait_ms += ms(wait);
+                    }
                 }
             }
         }
