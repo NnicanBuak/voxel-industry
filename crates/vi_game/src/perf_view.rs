@@ -1,0 +1,108 @@
+//! F3 timing lists: builds the timing trees from the published snapshot and draws ranked rows.
+
+use crate::hud::{ms_label, HudState, PERF_DIM};
+use crate::perf_rows::{PerfRow, RowKind, TimingNode as N};
+use egui::{Align2, Color32, RichText};
+
+/// One timing row shifted right by `indent`; bar scaled to `scale_ms`, value on the right.
+#[allow(clippy::too_many_arguments)]
+fn timing_row_at(ui: &mut egui::Ui, name: &str, ms: f32, scale_ms: f32, name_width: f32, value_width: f32, indent: f32, font: f32) {
+    ui.horizontal(|ui| {
+        ui.add_space(indent);
+        // Exact-size slot with the text at its left edge, so bars line up whatever the label.
+        let (slot, _) = ui.allocate_exact_size(egui::vec2(name_width - indent, font + 4.0), egui::Sense::hover());
+        ui.painter().text(slot.left_center(), Align2::LEFT_CENTER, name, egui::FontId::proportional(font), Color32::WHITE);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2((ui.available_width() - value_width).max(24.0), 8.0), egui::Sense::hover());
+        let rect = rect.translate(egui::vec2(0.0, 4.0));
+        ui.painter().rect_filled(rect, 4.0, Color32::from_white_alpha(18));
+        let mut fill = rect;
+        fill.set_width((rect.width() * (ms / scale_ms.max(0.001)).clamp(0.0, 1.0)).max(if ms > 0.0 { 3.0 } else { 0.0 }));
+        ui.painter().rect_filled(fill, 4.0, Color32::from_rgb(88, 160, 220));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(ms_label(ms)).size(font).monospace());
+        });
+    });
+}
+
+/// Draws a ranked tree: parts are indented, set smaller and barred against their parent.
+pub fn perf_tree(ui: &mut egui::Ui, rows: &[PerfRow], name_width: f32) {
+    let top = rows.iter().filter(|r| r.depth == 0 && r.kind == RowKind::Timing).map(|r| r.ms).fold(0.0_f32, f32::max);
+    let mut parents = [top; 4];
+    let sub_spacing = ui.spacing().item_spacing.y.min(2.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = sub_spacing;
+        for row in rows {
+            let depth = usize::from(row.depth).min(3);
+            let indent = 14.0 * depth as f32;
+            let font = if depth == 0 { 14.0 } else { 12.0 };
+            match row.kind {
+                RowKind::Timing => {
+                    timing_row_at(ui, &row.label, row.ms, parents[depth], name_width, 62.0, indent, font);
+                    if depth < 3 {
+                        parents[depth + 1] = row.ms;
+                    }
+                }
+                RowKind::Note | RowKind::Zeros => {
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent);
+                        ui.label(RichText::new(&row.label).size(12.0).color(PERF_DIM));
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// GPU timings as a tree. The renderer measures whole passes only, so every entry is a root.
+pub fn gpu_timing_tree(t: &vi_render::PassTimes) -> Vec<N> {
+    let world = t.world + t.cache;
+    // Profiling runs the surface search as its own pass, so the world splits into
+    // finding the surface and lighting it; without that pass only the total is known.
+    let mut rows = if t.rt_trace > 0.0 {
+        // G-buffer path (--render-mode dda|rt): trace and shadows are compute passes, the world pass lights.
+        vec![("G-buffer: trace", t.rt_trace), ("G-buffer: shadows", t.rt_shadow), ("G-buffer: lighting", world)]
+    } else if t.surface > 0.0 {
+        vec![("World: surface search", t.surface), ("World: lighting", (world - t.surface).max(0.0))]
+    } else {
+        vec![("Voxel World", world)]
+    };
+    rows.extend([("glTF Models", t.models), ("SVT Feedback", t.svt_feedback), ("Impostors", t.impostors), ("Model Shadows", t.model_shadows),
+        ("Tool Shadows", t.viewmodel_shadows), ("First-Person Tools", t.viewmodels), ("GI", t.gi),
+        ("Clipmaps", t.clipmaps), ("Composite", t.composite),
+        ("Voxel Particles", t.particles), ("Smoke Particles", t.smoke)]);
+    rows.into_iter().map(|(name, ms)| N::new(name, ms)).collect()
+}
+
+/// CPU timings as a tree; GPU upload prep carries its parts and counters of the last frame.
+pub fn cpu_timing_tree(hud: &HudState) -> Vec<N> {
+    let (sim, cpu) = (&hud.perf.sim, &hud.perf.cpu);
+    let (p, u, rt) = (hud.upload_prep, hud.upload_detail, hud.rt_build);
+    let mirror = N::new("GPU mirror total", p.mirror_ms)
+        .with(vec![
+            N::new("Dirty merge and prioritization", u.dirty_prep_ms), N::new("GPU residency", u.residency_ms),
+            N::new("LOD pyramids", u.pyramid_ms), N::new("Region updates", u.update_ms),
+            N::new("RT occupancy", u.rt_occupancy_ms), N::new("LOD pages", u.lod_pages_ms),
+            N::new("Upload batches", u.flush_ms).with(vec![N::new("Chunk LOD", u.chunk_lod_ms)]),
+            N::new("Explicit device wait", u.device_wait_ms),
+        ])
+        .note(format!("Dirty {} · merged {} · deferred {}", u.dirty_regions, u.merged_regions, u.deferred_regions))
+        .note(format!("Uploads {} · {:.1} KiB · promotions {} · demotions {}", u.writes, u.upload_bytes as f64 / 1024.0, u.promotions, u.demotions))
+        .note(format!("LOD page candidates checked: {}", u.lod_page_candidates));
+    let rt_total = N::new("RT total", p.rt_ms)
+        .with(vec![N::new("RT queue", p.rt_queue_ms), N::new("BLAS / TLAS preparation", rt.cpu_ms).with(vec![N::new("RT geometry packing", rt.pack_ms)])])
+        .note(format!("BLAS built {} · allocated {} · TLAS {} · queued {}", rt.regions, rt.blas_created, u8::from(rt.tlas_built), rt.queued_left));
+    let mut upload = N::new("GPU Upload Prep", cpu.gpu_upload_prep_ms).with(vec![
+        N::new("Feedback / device poll", p.feedback_ms), N::new("World streaming", p.world_stream_ms),
+        mirror, rt_total, N::new("Bindings and remaining work", p.bindings_ms),
+    ]);
+    if let Some(ms) = p.render_thread_cpu_ms {
+        upload = upload.note(format!("Render thread CPU time: {}", ms_label(ms)));
+    }
+    vec![
+        N::new("Granular Sim", sim.granular_ms), N::new("Machines", sim.machines_ms),
+        N::new("Debris Physics", sim.debris_ms), N::new("World Updates", sim.world_updates_ms),
+        N::new("Model Prepare", cpu.model_prepare_ms), upload,
+        N::new("Render Encoding", cpu.render_encode_ms), N::new("Game Update", cpu.game_update_ms),
+        N::new("World Apply", cpu.world_apply_ms), N::new("UI", cpu.ui_ms),
+    ]
+}
