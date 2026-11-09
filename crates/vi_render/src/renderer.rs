@@ -3107,6 +3107,21 @@ impl VoxelRenderer {
 
     pub fn cache_stats(&self) -> crate::CacheStats { self.cached_renderer.as_ref().map_or(crate::CacheStats::default(),|c|c.stats) }
 
+    /// See [`GpuWorld::set_stream_budget_floor_ms`].
+    pub fn set_stream_budget_floor_ms(&mut self, floor: Option<f32>) {
+        self.gpu_world.set_stream_budget_floor_ms(floor);
+    }
+
+    /// Regions waiting for upload within `radius` voxels of the focus.
+    pub fn waiting_within(&self, radius: f32) -> u32 {
+        self.gpu_world.waiting_within(radius)
+    }
+
+    /// Effective exact range of the stream controller, voxels.
+    pub fn stream_range(&self) -> f32 {
+        self.gpu_world.stream_range()
+    }
+
     pub fn upload_stats(&self) -> UploadStats {
         let mut stats = self.gpu_world.stats;
         stats.gpu_bytes += (self.terrain[2] as u64).pow(2) * 6 * 4

@@ -68,6 +68,9 @@ pub struct Header {
     pub window: [u32; 2],
     /// CPU, GPU, driver and similar facts about the recording machine.
     pub system: BTreeMap<String, String>,
+    /// Loading-screen warm-up that preceded the session (`warmup_ms`, `warmup_regions`).
+    #[serde(default)]
+    pub warmup: Option<crate::warmup::WarmupInfo>,
 }
 
 /// Hashes of the authoritative state after one tick, per subsystem.

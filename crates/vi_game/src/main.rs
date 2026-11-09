@@ -47,6 +47,7 @@ mod tool_model;
 mod tools;
 mod tutorial;
 mod suction;
+mod warmup;
 mod worldgen;
 
 use std::path::PathBuf;
@@ -101,6 +102,7 @@ fn run() -> Result<()> {
     } else {
         GraphicsSettings::default()
     };
+    warmup::set_enabled(args.warmup && args.opens_window() && !args.has_scenario());
     let materials = Arc::new(MaterialRegistry::load(&assets.join("materials.ron"))?);
     // Only interactive play reads and writes saves; captures and scenarios stay reproducible.
     let saves = (args.opens_window() && !args.has_scenario()).then(|| user_data.join(save::SAVES_DIR));

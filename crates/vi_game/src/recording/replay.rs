@@ -28,6 +28,9 @@ pub struct ReplayOptions {
     pub size: Option<(u32, u32)>,
     /// Stop after this many ticks.
     pub max_ticks: Option<u64>,
+    /// Skip the upload of the first pose before measuring (`--no-warmup`): the first frames then
+    /// pay for building the world up, as the game does without a loading-screen warm-up.
+    pub no_warmup: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -66,6 +69,8 @@ pub struct ReplayResult {
     /// Why rendering was skipped, if it was asked for.
     pub render_note: Option<String>,
     pub adapter: Option<String>,
+    /// Upload of the first pose before the measured frames (`warmup_ms`, `warmup_regions`).
+    pub warmup: Option<crate::warmup::WarmupInfo>,
 }
 
 /// Materials from the assets folder, as the game itself loads them.
@@ -193,14 +198,17 @@ impl RenderState {
 
     /// Draws the first pose until the mirror stops uploading, so the cost of building the whole
     /// world up from nothing does not show up as the first frame.
-    fn warm_up(&mut self, game: &mut Game, camera: &vi_render::Camera) {
-        let mut quiet = 0;
+    fn warm_up(&mut self, game: &mut Game, camera: &vi_render::Camera) -> crate::warmup::WarmupInfo {
+        let started = Instant::now();
+        let (mut quiet, mut regions) = (0, 0);
         for _ in 0..600 {
             self.frame(game, camera);
             let u = self.renderer.upload_stats();
+            regions += u.merged_regions.saturating_sub(u.deferred_regions);
             quiet = if u.dirty_regions == 0 && u.deferred_regions == 0 { quiet + 1 } else { 0 };
             if quiet >= 3 { break; }
         }
+        crate::warmup::WarmupInfo { ms: started.elapsed().as_secs_f32() * 1000.0, regions, reason: "drained".to_owned() }
     }
 }
 
@@ -225,14 +233,15 @@ pub fn replay(recording: &Recording, recording_path: &Path, options: &ReplayOpti
     let mut render = None;
     let mut render_note = None;
     let mut adapter = None;
+    let mut warmup = None;
     if options.render {
         let size = options.size.unwrap_or((header.window[0].max(64), header.window[1].max(64)));
         match RenderState::open(&mut game, size, header.mode == Mode::Render) {
             Ok(mut state) => {
                 adapter = Some(state.gpu.adapter.get_info().name);
-                if let Some(first) = recording.frames.first() {
+                if let Some(first) = recording.frames.first().filter(|_| !options.no_warmup) {
                     let camera = vi_render::Camera { position: first.pos, forward: first.fwd, up: first.up, fov_y: first.fov_y };
-                    state.warm_up(&mut game, &camera);
+                    warmup = Some(state.warm_up(&mut game, &camera));
                 }
                 render = Some(state);
             }
@@ -278,6 +287,6 @@ pub fn replay(recording: &Recording, recording_path: &Path, options: &ReplayOpti
         render_frames_through(n, &mut game, &mut sim_since_frame, &mut render);
     }
     Ok(ReplayResult {
-        hash: tracker.check, tick_timings, frames, ticks: total, wall_s: started.elapsed().as_secs_f64(), render_note, adapter,
+        hash: tracker.check, tick_timings, frames, ticks: total, wall_s: started.elapsed().as_secs_f64(), render_note, adapter, warmup,
     })
 }
