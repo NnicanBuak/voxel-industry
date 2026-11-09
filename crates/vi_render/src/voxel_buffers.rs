@@ -292,7 +292,7 @@ pub struct GpuWorld {
     pub brick_lod_buf: wgpu::Buffer,
     /// Level-1 aggregate pages; a table header names the page of its region.
     pub lod_page_buf: wgpu::Buffer,
-    lod_pages: Vec<u32>,
+    lod_pages: PageShadow,
     lod_page_alloc: SlotAlloc,
     lod_page_writes: Vec<Range<usize>>,
     region_page: HashMap<usize, u32>,
@@ -497,7 +497,7 @@ impl GpuWorld {
             brick_buf: create_init(device, "voxel chunks", &vec![0; if hashdag { 32 * 1024 } else { 16_384 * BRICK_VOLUME }], usage),
             brick_lod_buf: create_init(device, "chunk lod", &vec![0; if hashdag { 1024 * 64 * 16 } else { 16_384 * LOD_STRIDE as usize }], usage),
             lod_page_buf: create_init(device, "level-1 LOD pages", &vec![0; 64 * LOD_PAGE_WORDS * 4], usage),
-            lod_pages: vec![0; 64 * LOD_PAGE_WORDS],
+            lod_pages: PageShadow::with_pages(64),
             lod_page_alloc: SlotAlloc { next: 0, capacity: 64, free: Vec::new() },
             lod_page_writes: Vec::new(),
             region_page: HashMap::new(),
@@ -812,7 +812,7 @@ impl GpuWorld {
         let cache = &self.lod_cache[&index];
         let base = page as usize * LOD_PAGE_WORDS;
         for (i, cell) in cache[..LOD_PAGE_CELLS].iter().enumerate() {
-            self.lod_pages[base + i * 4..base + i * 4 + 4].copy_from_slice(&pack_lod(*cell));
+            self.lod_pages.words_mut(base + i * 4..base + i * 4 + 4).copy_from_slice(&pack_lod(*cell));
         }
         self.lod_page_writes.push(base..base + LOD_PAGE_WORDS);
         self.region_page.insert(index, page);
@@ -839,11 +839,13 @@ impl GpuWorld {
         let old = self.lod_page_alloc.capacity as u64;
         let new = ((old * 3 / 2 + 64) * stride).min(self.max_buffer_bytes) / stride;
         if new <= old { return; }
+        let started = std::time::Instant::now();
         self.flush_uploads(queue);
         self.lod_page_buf = grow_buffer(device, queue, &self.lod_page_buf, new * stride, "level-1 LOD pages");
-        self.lod_pages.resize(new as usize * LOD_PAGE_WORDS, 0);
+        self.lod_pages.ensure_pages(new as usize);
         self.lod_page_alloc.capacity = new as u32;
         self.generation += 1;
+        log::info!("level-1 LOD pages grown to {new} pages in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
     }
 
     /// Whether the GPU holds region `index` as its far tier.
@@ -1115,10 +1117,13 @@ impl GpuWorld {
             self.stats.upload_bytes += data.len() as u64;
         }
         for range in merged_ranges(std::mem::take(&mut self.lod_page_writes)) {
-            let data = bytemuck::cast_slice(&self.lod_pages[range.clone()]);
-            queue.write_buffer(&self.lod_page_buf, range.start as u64 * 4, data);
-            self.stats.writes += 1;
-            self.stats.upload_bytes += data.len() as u64;
+            // The shadow is segmented: one write per segment piece.
+            for piece in PageShadow::split(range) {
+                let data = bytemuck::cast_slice(self.lod_pages.words(piece.clone()));
+                queue.write_buffer(&self.lod_page_buf, piece.start as u64 * 4, data);
+                self.stats.writes += 1;
+                self.stats.upload_bytes += data.len() as u64;
+            }
         }
         for range in merged_ranges(std::mem::take(&mut self.table_writes)) {
             let data = bytemuck::cast_slice(&self.tables[range.clone()]);
@@ -1438,16 +1443,21 @@ impl GpuWorld {
             let page=self.region_page.get(&index).map(|&p| p as usize*LOD_PAGE_WORDS);
             for i in changed {
                 let words=pack_lod(cache[i]);
-                let (store, writes, start) = if i < LOD_PAGE_CELLS {
+                if i < LOD_PAGE_CELLS {
                     // Level 1 without a page is rebuilt from the cache when one is granted.
                     let Some(page) = page else { continue };
-                    (&mut self.lod_pages, &mut self.lod_page_writes, page+i*4)
+                    let start = page + i * 4;
+                    let store = self.lod_pages.words_mut(start..start + 4);
+                    if store != words {
+                        store.copy_from_slice(&words);
+                        self.lod_page_writes.push(start..start + 4);
+                    }
                 } else {
-                    (&mut self.tables, &mut self.table_writes, base+LOD_RECORDS+(i-LOD_PAGE_CELLS)*4)
-                };
-                if store[start..start+4] != words {
-                    store[start..start+4].copy_from_slice(&words);
-                    writes.push(start..start+4);
+                    let start = base + LOD_RECORDS + (i - LOD_PAGE_CELLS) * 4;
+                    if self.tables[start..start + 4] != words {
+                        self.tables[start..start + 4].copy_from_slice(&words);
+                        self.table_writes.push(start..start + 4);
+                    }
                 }
             }
         }
@@ -1678,17 +1688,69 @@ fn create_init(device: &wgpu::Device, label: &str, data: &[u8], usage: wgpu::Buf
     buffer
 }
 
+/// CPU copy of the level-1 page buffer in fixed segments, so growing it allocates new segments
+/// instead of reallocating and copying the whole (hundreds of MiB) array in the frame.
+struct PageShadow {
+    segments: Vec<Box<[u32]>>,
+}
+
+impl PageShadow {
+    /// Pages per segment; 16 MiB.
+    const SEGMENT_PAGES: usize = 256;
+    const SEGMENT_WORDS: usize = Self::SEGMENT_PAGES * LOD_PAGE_WORDS;
+
+    fn with_pages(pages: usize) -> Self {
+        let mut shadow = Self { segments: Vec::new() };
+        shadow.ensure_pages(pages);
+        shadow
+    }
+
+    /// Makes room for `pages` pages. Segments are zeroed lazily by the OS.
+    fn ensure_pages(&mut self, pages: usize) {
+        while self.segments.len() * Self::SEGMENT_PAGES < pages {
+            self.segments.push(vec![0u32; Self::SEGMENT_WORDS].into_boxed_slice());
+        }
+    }
+
+    /// Splits a word range at segment boundaries.
+    fn split(range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+        let mut start = range.start;
+        std::iter::from_fn(move || {
+            if start >= range.end { return None; }
+            let end = ((start / Self::SEGMENT_WORDS + 1) * Self::SEGMENT_WORDS).min(range.end);
+            let piece = start..end;
+            start = end;
+            Some(piece)
+        })
+    }
+
+    /// Words of a range inside one segment.
+    fn words(&self, range: Range<usize>) -> &[u32] {
+        let seg = range.start / Self::SEGMENT_WORDS;
+        let base = seg * Self::SEGMENT_WORDS;
+        &self.segments[seg][range.start - base..range.end - base]
+    }
+
+    fn words_mut(&mut self, range: Range<usize>) -> &mut [u32] {
+        let seg = range.start / Self::SEGMENT_WORDS;
+        let base = seg * Self::SEGMENT_WORDS;
+        &mut self.segments[seg][range.start - base..range.end - base]
+    }
+}
+
 /// Reallocates a buffer and copies the old contents.
 ///
 /// The copy is submitted immediately: `queue.write_buffer` calls made afterwards target the new
 /// buffer and run at the start of the next submit, so they must not be overwritten by a copy
 /// recorded later in the same frame.
 fn grow_buffer(device: &wgpu::Device, queue: &wgpu::Queue, old: &wgpu::Buffer, size: u64, label: &str) -> wgpu::Buffer {
+    let t0 = std::time::Instant::now();
     let new = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: old.usage(), mapped_at_creation: false });
+    let t1 = t0.elapsed();
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("grow") });
     encoder.copy_buffer_to_buffer(old, 0, &new, 0, old.size());
     queue.submit([encoder.finish()]);
-    log::info!("grew {label} buffer to {} MiB", size / (1024 * 1024));
+    log::info!("grew {label} buffer to {} MiB (create {:.1} ms, total {:.1} ms)", size / (1024 * 1024), t1.as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3);
     new
 }
 
