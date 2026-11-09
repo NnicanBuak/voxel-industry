@@ -65,6 +65,8 @@ struct HandTools {
     /// space, so it is pinned and only the bones below it (spinning bit) animate.
     drill_root_bone: Vec<usize>,
     vacuum: Arc<ModelAsset>,
+    /// Centre of the vacuum's nozzle opening in the model's own space.
+    vacuum_nozzle: Vec3,
 }
 
 /// How a tool sits in the hands, in tool space (metres, as authored). The tool's `axis` is
@@ -249,7 +251,13 @@ impl PlayerModel {
         for (slot, name) in shovel_clips.iter_mut().zip(SHOVEL_CLIPS) {
             *slot = shovel.animation_index(name).ok_or_else(|| anyhow::anyhow!("shovel model has no clip {name}"))?;
         }
-        let tools = HandTools { shovel: Arc::new(shovel), shovel_clips, drill: Arc::new(drill), drill_stray, drill_root_bone, vacuum: Arc::new(load(VACUUM_GLB, "vacuum")?) };
+        let vacuum = load(VACUUM_GLB, "vacuum")?;
+        let points = vacuum.posed_points(None, 0.0, false, None);
+        let tip = points.iter().map(|p| p.z).fold(f32::NEG_INFINITY, f32::max);
+        let face: Vec<Vec3> = points.into_iter().filter(|p| p.z > tip - 1e-3).collect();
+        let vacuum_nozzle = face.iter().copied().sum::<Vec3>() / face.len().max(1) as f32;
+        let vacuum = Arc::new(vacuum);
+        let tools = HandTools { shovel: Arc::new(shovel), shovel_clips, drill: Arc::new(drill), drill_stray, drill_root_bone, vacuum, vacuum_nozzle };
         Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, thigh_l, thigh_r, arm_r, root, arm_l, forearm_r, forearm_l, shoulder_r, shoulder_l, tools: Arc::new(tools) })
     }
 
@@ -505,6 +513,14 @@ impl PlayerModel {
             shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
             pose_tweak: self.tool_tweak(tool).map(Arc::new),
         })
+    }
+
+    /// Nozzle opening of the vacuum as drawn in the body's hands and the direction it points,
+    /// world voxels: bound to the tool model, whatever the animation does.
+    pub fn vacuum_mouth(&self, body: &ModelInstance, pose: &BodyPose) -> Option<(Vec3, Vec3)> {
+        let tool = self.tool_instance(body, pose, Tool::Vacuum, true)?;
+        let axis = tool.transform.transform_vector3(VACUUM_GRIP.axis).normalize_or(Vec3::Z);
+        Some((tool.transform.transform_point3(self.tools.vacuum_nozzle), axis))
     }
 
     /// The shovel plays its own clip in step with the body's: the clips are authored together, so

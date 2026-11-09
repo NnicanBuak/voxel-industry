@@ -1984,8 +1984,27 @@ impl Game {
     fn tool_anchor(&self) -> Option<Basis> {
         let held = self.held_tool(self.tools.swing_phase(0.0));
         let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
+        if held.tool == Tool::Vacuum {
+            // The mouth is where the drawn model's nozzle is, so particles and the vortex meet there.
+            if let Some((mouth, axis)) = self.vacuum_mouth() {
+                let up = self.player.up(&self.world);
+                let side = axis.cross(up).try_normalize().unwrap_or(axis.any_orthonormal_vector());
+                let basis_up = side.cross(axis).normalize();
+                let mut basis = Basis { origin: Vec3::ZERO, right: side, up: basis_up, forward: axis };
+                let point = tool_model::working_point(Tool::Vacuum, held.level);
+                basis.origin = mouth - basis.point(point);
+                return Some(basis);
+            }
+        }
         let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
         Some(tool_model::held_basis(hand, held.tool, held.swing))
+    }
+
+    /// Nozzle position and direction of the vacuum in the player's hands, world voxels.
+    fn vacuum_mouth(&self) -> Option<(Vec3, Vec3)> {
+        let pose = self.body_rig.pose();
+        let body = self.player_model.body_instance(&self.player, &self.world, &pose, true);
+        self.player_model.vacuum_mouth(&body, &pose)
     }
 
     /// Overlay boxes that stay in the object pass; every other box is drawn as a glTF model.
@@ -2107,18 +2126,11 @@ impl Game {
                 held.visual_swing = Some(self.hand_swing);
             }
             if held.tool == Tool::Vacuum && held.working {
-                let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
-                let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
-                let (mouth, hand_axis) = tool_model::held_mouth(hand, held);
-                // The vortex converges on the point everything is pulled from: the surface under
-                // the crosshair, not wherever the hand happens to point.
-                let target = self.tools.aim_target();
-                let (axis, length) = match (target - mouth).try_normalize() {
-                    Some(to) if self.tools.aim_hits_surface() && to.dot(hand_axis) > 0.5 => (to, settings.length.min((target - mouth).length()).max(1.0)),
-                    Some(to) if to.dot(hand_axis) > 0.9 => (to, settings.length),
-                    _ => (hand_axis, settings.length),
-                };
-                let mut funnel = Funnel::new(mouth, axis, tool_model::vacuum_mouth_radius(held.level), length, settings.far_radius);
+                let (mouth, axis) = self.vacuum_mouth().unwrap_or_else(|| {
+                    let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
+                    tool_model::held_mouth(self.player_model.hand_basis(&self.player, &self.world, pose), held)
+                });
+                let mut funnel = Funnel::new(mouth, axis, tool_model::vacuum_mouth_radius(held.level), settings.length, settings.far_radius);
                 funnel.id = 1;
                 for f in self.world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_INTAKE) {
                     let t = ((f.age as f32 + self.tick_alpha()) / f.duration.max(1) as f32).clamp(0.0, 1.0);
