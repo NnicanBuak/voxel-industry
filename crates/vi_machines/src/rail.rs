@@ -41,6 +41,21 @@ pub struct RailPort {
     pub connected: bool,
 }
 
+/// Why a cart in a depot is not moving; derived from state, never stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailWait {
+    /// Cart at the end of the line; all depot places are taken.
+    DepotFull,
+    /// The turnaround loop is occupied by another cart.
+    LoopBusy,
+    /// Empty cart at the source waits for cargo.
+    NoCargo,
+    /// Cargo stays in the cart: the receiver is full or refuses it.
+    ReceiverFull,
+    /// The opposite depot has no free place for the cart.
+    OppositeDepotFull,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RailDepotStatus {
     pub capacity: usize,

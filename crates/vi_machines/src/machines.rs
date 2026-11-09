@@ -2454,6 +2454,33 @@ impl MachineSystem {
         Some(RailDepotStatus { capacity: crate::rail::DEPOT_CAPACITY, waiting: waiting.len(), reserved, blocked_with_cargo: waiting.iter().any(|c| !c.cargo.is_empty()) })
     }
 
+    /// Reason a cart waits, or `None` while it is moving. Mirrors the conditions in `tick_rails`.
+    pub fn rail_cart_wait(&self, cart: &crate::rail::RailCart) -> Option<crate::rail::RailWait> {
+        use crate::rail::{RailCartPhase as Phase, RailLane, RailWait};
+        let route = self.rails.route(cart.section)?;
+        let on_line = |c: &crate::rail::RailCart| route.iter().any(|(id, _)| *id == c.section);
+        let loop_busy = self.rails.carts.iter().any(|c| c.id != cart.id && c.lane == cart.lane
+            && matches!(c.phase, Phase::Entering { .. } | Phase::Turnaround { .. }) && on_line(c));
+        match cart.phase {
+            Phase::Waiting => {
+                let parked = self.rails.carts.iter().filter(|c| c.id != cart.id && c.lane == cart.lane && on_line(c) && matches!(c.phase, Phase::Parked { .. })).count();
+                if parked >= crate::rail::DEPOT_CAPACITY { Some(RailWait::DepotFull) } else if loop_busy { Some(RailWait::LoopBusy) } else { None }
+            }
+            Phase::Parked { .. } => {
+                let other_lane = if cart.lane == RailLane::Upper { RailLane::Lower } else { RailLane::Upper };
+                let count = self.rails.carts.iter().filter(|c| c.id != cart.id && on_line(c)
+                    && ((c.lane == other_lane) != matches!(c.phase, Phase::Turnaround { .. }))).count();
+                let upper = cart.lane == RailLane::Upper;
+                if upper && !cart.cargo.is_empty() { Some(RailWait::ReceiverFull) }
+                else if count >= crate::rail::DEPOT_CAPACITY { Some(RailWait::OppositeDepotFull) }
+                else if loop_busy { Some(RailWait::LoopBusy) }
+                else if !upper && cart.cargo.is_empty() { Some(RailWait::NoCargo) }
+                else { None }
+            }
+            _ => None,
+        }
+    }
+
     fn rail_load(&mut self, machine: u32, destination: u32, cargo: &mut BTreeMap<MaterialId, u32>, materials: &MaterialRegistry) {
         let room = crate::rail::CART_CAPACITY.saturating_sub(cargo.values().sum());
         if room == 0 { return; }
