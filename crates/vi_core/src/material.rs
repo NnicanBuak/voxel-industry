@@ -140,6 +140,38 @@ fn write_migrated_materials(path: &Path, text: &str, original: &str) -> Result<(
     }
 }
 
+/// Shared procedural surface pattern of a material. One pattern per material, never per voxel:
+/// the renderer evaluates it from world position, so it is identical across chunks and LODs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceLook {
+    /// Flat albedo (plus the generic natural-ground mottling for loose and solid rock).
+    Plain,
+    /// Detailed rock: grain, mineral veins, cracks, micro colour and normal variation.
+    Stone,
+    /// Translucent ice with procedural bubbles, cracks and cloudy veins in its volume.
+    Ice,
+    /// Rock with veins and crystals that emit light.
+    GlowOre,
+}
+
+impl SurfaceLook {
+    /// Pattern id written to the GPU material table (0 = plain), see `material_detail.wgsl`.
+    pub fn gpu_id(self) -> u32 {
+        match self { Self::Plain => 0, Self::Stone => 1, Self::Ice => 2, Self::GlowOre => 3 }
+    }
+
+    /// Built-in assignment by material name, so older `materials.ron` files pick it up too.
+    fn of(name: &str, state: MaterialState) -> Self {
+        if state != MaterialState::Solid { return Self::Plain; }
+        match name {
+            "breccia" | "anorthosite" | "basalt" | "ilmenite" | "peridotite" => Self::Stone,
+            "ice" => Self::Ice,
+            "kreep_ore" => Self::GlowOre,
+            _ => Self::Plain,
+        }
+    }
+}
+
 /// Resolved material definition.
 #[derive(Clone, Debug)]
 pub struct Material {
@@ -160,6 +192,8 @@ pub struct Material {
     pub bond_strength: f32,
     /// 0..1 irregularity of crack surfaces.
     pub crack_roughness: f32,
+    /// Procedural surface pattern the renderer applies.
+    pub look: SurfaceLook,
 }
 
 /// Immutable table of all materials, indexed by [`MaterialId`].
@@ -232,6 +266,7 @@ impl MaterialRegistry {
             invisible: true,
             bond_strength: 0.0,
             crack_roughness: 0.0,
+            look: SurfaceLook::Plain,
         }];
         let mut granular = [false; 256];
         let mut compressed = [AIR; 256];
@@ -259,6 +294,7 @@ impl MaterialRegistry {
             let solid = desc.state == MaterialState::Solid;
             let bond_strength = if solid { desc.bond_strength.unwrap_or(desc.hardness * DEFAULT_BOND_SHARE).max(0.01) } else { 0.0 };
             let crack_roughness = desc.crack_roughness.unwrap_or(DEFAULT_CRACK_ROUGHNESS).clamp(0.0, 1.0);
+            let (desc_name, desc_state) = (desc.name.clone(), desc.state);
             materials.push(Material {
                 id,
                 name: desc.name,
@@ -274,6 +310,7 @@ impl MaterialRegistry {
                 invisible: desc.invisible,
                 bond_strength,
                 crack_roughness,
+                look: SurfaceLook::of(&desc_name, desc_state),
             });
         }
 
@@ -342,6 +379,18 @@ impl MaterialRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_materials_get_their_surface_patterns() {
+        let registry = MaterialRegistry::from_ron_str(include_str!("../../../assets/materials.ron")).unwrap();
+        let look = |name: &str| registry.get(registry.id(name).unwrap()).look;
+        assert_eq!(look("basalt"), SurfaceLook::Stone);
+        assert_eq!(look("ice"), SurfaceLook::Ice);
+        assert_eq!(look("kreep_ore"), SurfaceLook::GlowOre);
+        // Loose and compressed forms keep the flat look.
+        assert_eq!(look("ice_chips"), SurfaceLook::Plain);
+        assert_eq!(look("regolith"), SurfaceLook::Plain);
+    }
 
     const SAMPLE: &str = r#"[
         (name: "sand", display_name: "Sand", state: Granular, density: 1.5, repose: 0.5, color: (1.0, 1.0, 0.0), price: 1.0),

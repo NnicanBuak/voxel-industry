@@ -240,6 +240,10 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
         return out;
     }
 
+    // Shared material patterns (material_detail.wgsl): stone relief bumps the normal.
+    let look = material_look(mat.w);
+    if ((look == LOOK_STONE || look == LOOK_GLOW_ORE) && !flat_shading()) { ns = stone_normal(ns, p, footprint); }
+
     // Face-local coordinates for AO and edge shading.
     let ua = (axis + 1) % 3;
     let va = (axis + 2) % 3;
@@ -278,6 +282,7 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
         albedo = lod_color(hit, mat.rgb);
         if (natural) {
             albedo *= natural_blotch(hit.cell, footprint);
+            if (look == LOOK_STONE) { albedo = stone_albedo(albedo, p, footprint); }
         } else {
             let blotch = fbm3(vec3f(hit.cell) * 0.045, 3);
             let blotch_fine = 1.0 - smoothstep(6.0, 20.0, footprint);
@@ -307,6 +312,19 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
     if (mat.w > 0.5 && mat.w < 1.5) {
         emission = mat.rgb * 0.8;
         col += emission;
+    }
+
+    // Glowing ore emits (and feeds bloom); ice shows its volume. Both fade out with distance.
+    if (detailed && look == LOOK_GLOW_ORE) {
+        emission = ore_emission(p, footprint);
+        col += emission;
+    } else if (detailed && look == LOOK_ICE && hit.lod == 1) {
+        let ice_detail = 1.0 - smoothstep(0.25, 0.7, footprint);
+        if (ice_detail > 0.0) {
+            let lit = lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
+            let dark = lighting(p, ns, 0.0, ao_term);
+            col = mix(col, ice_surface(albedo, p, rd, ns, hit.mat, shadow, lit, dark, hit.t), ice_detail);
+        }
     }
 
     if ((frame.dims.y & DEBUG_ACTIVE_CHUNKS) != 0u && chunk_flagged(hit.cell)) {

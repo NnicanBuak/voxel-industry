@@ -4374,7 +4374,8 @@ fn material_render_flag(material: &vi_core::Material) -> f32 {
         material.state,
         MaterialState::Solid | MaterialState::Granular
     ) {
-        -1.0
+        // The fraction selects the shared surface pattern, see `material_look` in material_detail.wgsl.
+        -1.0 - material.look.gpu_id() as f32 / 16.0
     } else {
         0.0
     }
@@ -5419,11 +5420,12 @@ mod tests {
             "breccia_rubble",
             "iron_nickel",
         ] {
-            assert_eq!(
-                material_render_flag(materials.get(materials.require(name).unwrap())),
-                -1.0,
-                "{name}"
-            );
+            let flag = material_render_flag(materials.get(materials.require(name).unwrap()));
+            assert!(flag <= -1.0 && flag > -1.5, "{name}: {flag}");
+        }
+        for (name, look) in [("regolith", 0.0), ("basalt", 1.0), ("ice", 2.0), ("kreep_ore", 3.0)] {
+            let flag = material_render_flag(materials.get(materials.require(name).unwrap()));
+            assert_eq!(flag, -1.0 - look / 16.0, "{name}");
         }
         for (name, expected) in [("machine_frame", 0.0), ("machine_hull", 2.0), ("glow", 1.0)] {
             assert_eq!(
