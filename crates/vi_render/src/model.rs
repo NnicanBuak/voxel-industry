@@ -1106,7 +1106,7 @@ mod tests {
         let asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/human.glb")).unwrap();
         let names: Vec<_> = asset.animations.iter().map(|a| a.name.as_str()).collect();
         for clip in [
-            "Anim_Idle", "Anim_Walking", "Anim_Run_Full", "Anim_Fly", "Anim_Fly_Falling",
+            "Anim_Idle", "Anim_Walking", "Anim_Run_Full", "Anim_Fly", "Anim_Fly_Falling", "Anim_Fly_Left", "Anim_Fly_Fall", "Anim_Walking_Down",
             "Anim_Lopata_Idle", "Anim_Lopata_Run", "Anim_Lopata_Kopka", "Anim_Drill_Work",
         ] {
             assert!(names.contains(&clip), "missing clip {clip} in {names:?}");

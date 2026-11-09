@@ -89,6 +89,20 @@ const DRILL_GRIP: Grip = Grip { axis: Vec3::NEG_Y, side: Vec3::X, grip: Vec3::ne
 /// z = -0.04..0.
 const VACUUM_GRIP: Grip = Grip { axis: Vec3::Z, side: Vec3::Y, grip: Vec3::new(0.0, 0.08, -0.02), forward_bias: 0.6 };
 
+/// Node of shovel.glb that carries the blade, and the blade's dish in that node's mesh space:
+/// centre and half size of the footprint, the dish surface (+Z up), and the tallest heap.
+const SHOVEL_BLADE_NODE: usize = 2;
+const BLADE_HEAP_CENTRE: Vec3 = Vec3::new(0.0, -0.12, 0.0245);
+const BLADE_HEAP_HALF_XY: [f32; 2] = [0.045, 0.07];
+const BLADE_HEAP_MAX_H: f32 = 0.045;
+
+/// Heap on the blade for a fill share 0..1, in blade mesh space: centre and half extents.
+/// `None` when the blade is empty; the height grows linearly up to `BLADE_HEAP_MAX_H`.
+fn shovel_heap_local(fill: f32) -> Option<(Vec3, Vec3)> {
+    let h = BLADE_HEAP_MAX_H * fill.clamp(0.0, 1.0);
+    (h > 1e-4).then(|| (BLADE_HEAP_CENTRE + Vec3::Z * (h * 0.5), Vec3::new(BLADE_HEAP_HALF_XY[0], BLADE_HEAP_HALF_XY[1], h * 0.5)))
+}
+
 /// Growth of the shovel in the hands about the middle between them (the clip alone leaves the
 /// blade ~18 cm above the ground at the bottom of the dig).
 const SHOVEL_REACH: f32 = 1.25;
@@ -254,12 +268,12 @@ impl PlayerModel {
     }
 
     /// Body standing on the player's feet and facing the rig's torso direction, playing the
-    /// rig's clip. Crouching squashes it vertically like the first-person hands.
+    /// rig's clip. Crouching is the crouch clips' job; the body is never squashed.
     pub fn body_instance(&self, player: &Player, world: &World, pose: &BodyPose, shadow_only: bool) -> ModelInstance {
         let (frame, _) = self.body_frame(player, world);
         let transform = Self::body_transform(&frame, player.body_up(world), pose.torso, player.config.height);
         let tweak = self.body_tweak(pose);
-        let looping = pose.clip != Clip::ShovelDig;
+        let looping = !pose.clip.is_one_shot();
         ModelInstance {
             asset: self.body.clone(), transform, animation: self.animation_of(pose.clip), time: pose.time,
             looping, shadow_only, layer: vi_render::ModelLayer::Player,
@@ -276,7 +290,7 @@ impl PlayerModel {
             turns: vec![(self.neck, turn(NECK_SHARE)), (self.head, turn(1.0 - NECK_SHARE))],
             ..Default::default()
         };
-        let looping = pose.clip != Clip::ShovelDig;
+        let looping = !pose.clip.is_one_shot();
         // The legs keep their own clip, so tool clips never freeze the stride.
         tweak.lower = Some(vi_render::LowerClip {
             roots: vec![self.thigh_l, self.thigh_r],
@@ -427,14 +441,14 @@ impl PlayerModel {
         Quat::IDENTITY.slerp(Quat::from_axis_angle(axis, angle.min(AIM_ARM_LIMIT)), pose.aim_weight.clamp(0.0, 1.0))
     }
 
-    /// Orthonormal body frame (scaled uniformly, squashed along its own up axis). The side axis
+    /// Orthonormal body frame (scaled uniformly). The side axis
     /// comes from the torso, not the view: a head turn must not shear the body.
     fn body_transform(frame: &Frame, tilted_up: Vec3, torso: Vec3, height: f32) -> Mat4 {
         let forward = (torso - tilted_up * torso.dot(tilted_up)).normalize_or(frame.forward - tilted_up * frame.forward.dot(tilted_up)).normalize_or(tilted_up.any_orthonormal_vector());
         // glTF faces +Z with +X on the character's left.
         let left = tilted_up.cross(forward).normalize_or(-frame.right);
         let scale = height / BODY_HEIGHT_M * VPM;
-        Mat4::from_cols((left * scale).extend(0.0), (tilted_up * scale * frame.squash).extend(0.0), (forward * scale).extend(0.0), frame.origin.extend(1.0))
+        Mat4::from_cols((left * scale).extend(0.0), (tilted_up * scale).extend(0.0), (forward * scale).extend(0.0), frame.origin.extend(1.0))
     }
 
     /// Model-space positions of the right and left palms in the body's current pose, and the
@@ -482,7 +496,7 @@ impl PlayerModel {
         );
         let animation = clip.and_then(|name| asset.animation_index(name));
         Some(ModelInstance {
-            asset: asset.clone(), transform: to_world * matrix, animation, time: pose.time, looping: pose.clip != Clip::ShovelDig,
+            asset: asset.clone(), transform: to_world * matrix, animation, time: pose.time, looping: !pose.clip.is_one_shot(),
             shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
             pose_tweak: self.tool_tweak(tool).map(Arc::new),
         })
@@ -503,9 +517,26 @@ impl PlayerModel {
         let fit = Mat4::from_translation(mid1) * Mat4::from_quat(turn) * Mat4::from_scale(Vec3::splat(SHOVEL_REACH)) * Mat4::from_translation(-mid0);
         ModelInstance {
             asset: self.tools.shovel.clone(), transform: body.transform * fit, animation: Some(self.shovel_clip(pose.clip)), time: pose.time,
-            looping: pose.clip != Clip::ShovelDig, shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
+            looping: !pose.clip.is_one_shot(), shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
             pose_tweak: blend.map(|blend| Arc::new(vi_render::PoseTweak { blend: Some(blend), ..Default::default() })),
         }
+    }
+
+    /// The load on the shovel blade: a box of the carried material whose height is the share of
+    /// the blade that is full (none when empty). It rides the blade node of the animated shovel,
+    /// so scooping and pouring carry it along. `shovel` is the instance `tool_instance` gave.
+    pub fn shovel_heap(&self, shovel: &ModelInstance, material: u32, fill: f32) -> Option<vi_render::ObjectInstance> {
+        let (centre, half) = shovel_heap_local(fill)?;
+        let pose = shovel.asset.pose_with(shovel.animation, shovel.time, shovel.looping, shovel.pose_tweak.as_deref());
+        let m = shovel.transform * *pose.get(SHOVEL_BLADE_NODE)?;
+        let axes = [m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate()];
+        Some(vi_render::ObjectInstance {
+            center: m.transform_point3(centre).to_array(),
+            block: 0.0,
+            half_extents: [half.x * axes[0].length(), half.y * axes[1].length(), half.z * axes[2].length()],
+            material,
+            rotation: rotation_of(&m).to_array(),
+        })
     }
 
     /// Clip of the shovel model that goes with a body clip.
@@ -1191,7 +1222,7 @@ mod tests {
     fn body_at(model: &PlayerModel, pose: &BodyPose) -> ModelInstance {
         ModelInstance {
             asset: model.body.clone(), transform: Mat4::IDENTITY, animation: model.animation_of(pose.clip), time: pose.time,
-            looping: pose.clip != Clip::ShovelDig, shadow_only: false, layer: vi_render::ModelLayer::Player,
+            looping: !pose.clip.is_one_shot(), shadow_only: false, layer: vi_render::ModelLayer::Player,
             lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: Some(Arc::new(model.body_tweak(pose))),
         }
     }
@@ -1404,5 +1435,23 @@ mod tests {
         assert!(at(1.0).distance(asset.pose(Some(run), 0.3, true)[foot].w_axis.truncate()) < 1e-4);
         assert!(at(0.0).distance(at(1.0)) > 1e-3, "clips should differ at the foot");
     }
-}
 
+    #[test]
+    fn shovel_heap_grows_with_the_fill_and_keeps_the_material() {
+        assert!(shovel_heap_local(0.0).is_none());
+        let (c1, h1) = shovel_heap_local(0.5).unwrap();
+        let (c2, h2) = shovel_heap_local(1.0).unwrap();
+        assert!((h2.z / h1.z - 2.0).abs() < 1e-4, "height follows the fill");
+        assert!((h2.z - BLADE_HEAP_MAX_H * 0.5).abs() < 1e-6);
+        // The heap stands on the blade: its bottom stays put.
+        assert!(((c1.z - h1.z) - (c2.z - h2.z)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_body_is_never_squashed_by_crouching() {
+        let frame = Frame { origin: Vec3::ZERO, right: Vec3::X, up: Vec3::Y, forward: Vec3::Z, squash: 0.6 };
+        let m = PlayerModel::body_transform(&frame, Vec3::Y, Vec3::Z, 1.8);
+        let (x, y, z) = (m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length());
+        assert!((x - y).abs() < 1e-4 && (y - z).abs() < 1e-4, "uniform scale: {x} {y} {z}");
+    }
+}
