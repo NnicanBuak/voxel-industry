@@ -1,6 +1,7 @@
 //! The F6 window: start and stop a recording, list and delete recordings.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, RichText};
@@ -13,6 +14,17 @@ pub enum Action {
     Start(Mode),
     Stop,
     Delete(String),
+    Replay(String),
+}
+
+/// Arguments of the child process that replays `name` with rendering.
+pub fn replay_args(name: &str) -> Vec<String> {
+    vec!["--replay".to_owned(), name.to_owned(), "--render".to_owned()]
+}
+
+/// `<temp>/voxel-industry/replay/<name>.txt`: stdout and stderr of the replay process.
+pub fn replay_report_path(temp: &Path, name: &str) -> PathBuf {
+    temp.join("voxel-industry").join("replay").join(format!("{name}.txt"))
 }
 
 /// A recording in progress, as the window shows it.
@@ -32,11 +44,13 @@ pub struct RecordingMenu {
     /// Message and whether it is an error.
     pub status: Option<(String, bool)>,
     confirm_delete: Option<String>,
+    /// Running replay processes by recording name.
+    replays: Vec<(String, Child)>,
 }
 
 impl Default for RecordingMenu {
     fn default() -> Self {
-        Self { open: false, dir: store::recordings_dir().ok(), entries: Vec::new(), refreshed: None, status: None, confirm_delete: None }
+        Self { open: false, dir: store::recordings_dir().ok(), entries: Vec::new(), refreshed: None, status: None, confirm_delete: None, replays: Vec::new() }
     }
 }
 
@@ -51,6 +65,53 @@ impl RecordingMenu {
     pub fn say(&mut self, text: impl Into<String>, error: bool) {
         self.status = Some((text.into(), error));
         self.refresh();
+    }
+
+    /// Opens the delete confirmation for `name`.
+    pub fn request_delete(&mut self, name: &str) {
+        self.confirm_delete = Some(name.to_owned());
+    }
+
+    /// Confirms a pending deletion; returns the name to delete.
+    pub fn confirm(&mut self) -> Option<String> {
+        self.confirm_delete.take()
+    }
+
+    pub fn cancel_delete(&mut self) {
+        self.confirm_delete = None;
+    }
+
+    pub fn pending_delete(&self) -> Option<&str> {
+        self.confirm_delete.as_deref()
+    }
+
+    /// Whether a replay process of `name` is still running (reaps finished ones).
+    pub fn replay_running(&mut self, name: &str) -> bool {
+        self.replays.retain_mut(|(_, child)| matches!(child.try_wait(), Ok(None)));
+        self.replays.iter().any(|(n, _)| n == name)
+    }
+
+    /// Starts `<current exe> --replay <name> --render`; output goes to the report file.
+    pub fn replay(&mut self, name: &str) {
+        if self.replay_running(name) {
+            return self.say(format!("Воспроизведение уже идёт: {name}"), true);
+        }
+        let report = replay_report_path(&std::env::temp_dir(), name);
+        let spawned = (|| -> anyhow::Result<Child> {
+            use anyhow::Context;
+            if let Some(parent) = report.parent() { std::fs::create_dir_all(parent)?; }
+            let out = std::fs::File::create(&report).context("файл отчёта")?;
+            let err = out.try_clone()?;
+            let exe = std::env::current_exe().context("путь к exe")?;
+            Ok(std::process::Command::new(exe).args(replay_args(name)).stdout(out).stderr(err).spawn()?)
+        })();
+        match spawned {
+            Ok(child) => {
+                self.replays.push((name.to_owned(), child));
+                self.say(format!("Воспроизведение запущено: {name}. Отчёт: {}", report.display()), false);
+            }
+            Err(error) => self.say(format!("Не удалось запустить воспроизведение: {error:#}"), true),
+        }
     }
 
     /// Deletes a listed recording; `Ok` text for the status line.
@@ -77,6 +138,9 @@ impl RecordingMenu {
         if !self.open { return None; }
         if self.refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) { self.refresh(); }
         let mut action = None;
+        let mut request = None;
+        let names: Vec<String> = self.entries.iter().map(|e| e.summary.name.clone()).collect();
+        let running: Vec<String> = names.into_iter().filter(|n| self.replay_running(n)).collect();
         egui::Window::new("Записи [F6]")
             .collapsible(false)
             .resizable(false)
@@ -122,21 +186,42 @@ impl RecordingMenu {
                             ui.label(store::duration_text(s.duration_s));
                             ui.label(s.mode.label());
                             ui.label(store::size_text(entry.bytes));
-                            let confirming = self.confirm_delete.as_deref() == Some(s.name.as_str());
-                            let label = if confirming { "Точно удалить?" } else { "Удалить" };
-                            if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                                if confirming {
-                                    self.confirm_delete = None;
-                                    action = Some(Action::Delete(s.name.clone()));
-                                } else {
-                                    self.confirm_delete = Some(s.name.clone());
+                            ui.horizontal(|ui| {
+                                let playing = running.contains(&s.name);
+                                let label = if playing { "▶ Идёт…" } else { "▶ Воспроизвести" };
+                                if ui.add_enabled(!busy && !playing, egui::Button::new(label)).clicked() {
+                                    action = Some(Action::Replay(s.name.clone()));
                                 }
-                            }
+                                if ui.add_enabled(!busy, egui::Button::new("Удалить")).clicked() {
+                                    request = Some(s.name.clone());
+                                }
+                            });
                             ui.end_row();
                         }
                     });
                 });
             });
+        if let Some(name) = request { self.request_delete(&name); }
+        if let Some(name) = self.confirm_delete.clone() {
+            let modal = egui::Modal::new("recording_delete_confirm".into()).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(format!("Удалить запись {name}? Файлы записи будут удалены безвозвратно."));
+                ui.add_space(8.0);
+                let mut choice = None;
+                ui.horizontal(|ui| {
+                    if ui.button("Удалить").clicked() { choice = Some(true); }
+                    if ui.button("Отмена").clicked() { choice = Some(false); }
+                });
+                choice
+            });
+            // Esc and a click on the dim backdrop cancel.
+            match modal.inner {
+                Some(true) => { self.confirm_delete = None; action = Some(Action::Delete(name)); }
+                Some(false) => self.cancel_delete(),
+                None if modal.should_close() => self.cancel_delete(),
+                None => {}
+            }
+        }
         action
     }
 }

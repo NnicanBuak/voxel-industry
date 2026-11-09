@@ -699,6 +699,7 @@ impl App {
                 Err(error) => self.recordings.say(format!("{error:#}"), true),
             },
             Action::Delete(name) => self.recordings.delete(&name),
+            Action::Replay(name) => self.recordings.replay(&name),
         }
     }
 
