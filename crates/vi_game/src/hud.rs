@@ -1105,6 +1105,8 @@ fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<crate::profiling::Fr
 }
 
 const PERF_WINDOW_WIDTH: f32 = 560.0;
+/// Gap between the F3 panel and the screen edges, in screen pixels.
+const PERF_MARGIN: f32 = 10.0;
 /// Body text of the F3 window; lists use it so they stay readable at a glance.
 const PERF_TEXT: f32 = 15.0;
 pub(crate) const PERF_DIM: Color32 = Color32::from_gray(160);
@@ -1179,9 +1181,65 @@ fn info_row(ui: &mut egui::Ui, name: &str, value: String) {
     ui.end_row();
 }
 
-/// Performance window for F3: load cards, frame time graph, GPU and CPU timings, system lists.
+/// System and scene lists shown in the F4 details window.
+fn system_details(ui: &mut egui::Ui, hud: &HudState, game: &Game) {
+    let perf = &hud.perf;
+    let hardware = &hud.hardware;
+    ui.label(RichText::new("System").heading().strong());
+    egui::Grid::new("system_info").num_columns(2).spacing([18.0, 4.0]).min_col_width(130.0).show(ui, |ui| {
+        let pending = |text: &str| if text.is_empty() { "…".to_owned() } else { text.to_owned() };
+        info_row(ui, "CPU", hardware.cpu_name.clone());
+        info_row(ui, "Threads", format!("{} · system load {}%", hardware.logical_cpus, percent_text(hardware.cpu_system)));
+        info_row(ui, "GPU", pending(&hud.gpu_name));
+        info_row(ui, "Graphics API", pending(&hud.gpu_api));
+        info_row(ui, "Driver", pending(&hud.gpu_driver));
+        info_row(ui, "GPU memory", format!(
+            "{} dedicated · {} shared", memory_text(hardware.gpu_memory_bytes), memory_text(hardware.gpu_shared_memory_bytes)));
+        let graphics = &game.graphics;
+        info_row(ui, "Render", format!(
+            "{:.0}% scale · {} · {} shadows",
+            graphics.scale_in_use * 100.0,
+            if graphics.progressive == 1 { "Standard" } else { "Cached" },
+            crate::graphics::shadow_name(graphics.shadows),
+        ));
+        // The software limit only exists without VSync; with it the display sets the pace.
+        info_row(ui, "Presentation", match (graphics.vsync, graphics.fps_limit) {
+            (true, _) => format!("VSync on · display {}", hud.display_hz.map_or("refresh rate".to_owned(), |hz| format!("{hz:.0} Hz"))),
+            (false, 0) => "VSync off · uncapped".to_owned(),
+            (false, limit) => format!("VSync off · limit {limit} FPS"),
+        });
+        info_row(ui, "Build", format!(
+            "v{} · {} · {}", env!("CARGO_PKG_VERSION"), env!("VI_GIT_COMMIT"),
+            if cfg!(debug_assertions) { "debug" } else { "release" }));
+    });
+    if perf.valid {
+        ui.add_space(8.0);
+        ui.label(RichText::new("Scene").heading().strong());
+        let r = &perf.render;
+        egui::Grid::new("scene_info").num_columns(2).spacing([18.0, 4.0]).min_col_width(130.0).show(ui, |ui| {
+            info_row(ui, "Draw calls", r.draw_calls.to_string());
+            info_row(ui, "glTF models", format!("{} drawn · {} culled · {} calls", r.models_drawn, r.models_culled, r.model_draw_calls));
+            info_row(ui, "Flying voxels", compact_number(r.flying_voxels as f64));
+            info_row(ui, "Smoke puffs", compact_number(r.smoke_puffs as f64));
+            info_row(ui, "GPU upload", format!("{:.1} KiB/frame", perf.upload_bytes / 1024.0));
+            if r.svt.registrations > 0 {
+                let s = &r.svt;
+                info_row(ui, "SVT VRAM", format!("{} of {} budget", memory_text(Some(s.vram_bytes)), memory_text(Some(s.budget_bytes))));
+                info_row(ui, "SVT pages", format!("{} resident of {} · {} pinned · hit rate {:.0}%",
+                    s.resident_pages, s.capacity_pages, s.pinned_pages, s.cache_hit_rate * 100.0));
+                info_row(ui, "SVT streaming", format!("{} faults · {} uploads · {} evictions/frame · {} queued · {} loading",
+                    s.page_faults, s.uploads_frame, s.evictions_frame, s.queued, s.in_flight));
+                info_row(ui, "SVT CPU", format!("streaming {} · update {}", ms_label(s.streaming_cpu_ms), ms_label(s.update_cpu_ms)));
+            }
+            info_row(ui, "Simulation worker", format!(
+                "tick {} · idle {} · {} ticks", ms_label(perf.sim.tick_ms), ms_label(perf.sim.wait_ms), perf.sim_ticks));
+        });
+    }
+}
+
+/// Performance panel for F3: load cards, frame time graph, GPU and CPU timings; full screen height, scaled to fit.
 /// Values come from the published snapshot, refreshed only a few times per second.
-fn perf_window(ctx: &egui::Context, hud: &mut HudState, game: &Game, frametimes_ms: &VecDeque<crate::profiling::FrameSample>) {
+fn perf_window(ctx: &egui::Context, hud: &mut HudState, frametimes_ms: &VecDeque<crate::profiling::FrameSample>) {
     let gpu_tree = hud.perf.gpu.latest.as_ref().map(crate::perf_view::gpu_timing_tree);
     let cpu_tree = hud.perf.valid.then(|| crate::perf_view::cpu_timing_tree(hud));
     if let Some(tree) = &gpu_tree {
@@ -1194,17 +1252,27 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState, game: &Game, frametimes_
     let cpu_rows = cpu_tree.map(|t| hud.cpu_rank.rows(&t, true));
     let hud = &*hud;
     let perf = &hud.perf;
-    egui::Window::new("performance [F3]")
-        .title_bar(false)
-        .resizable(false)
-        .collapsible(false)
-        .anchor(Align2::LEFT_TOP, [10.0, 10.0])
-        .auto_sized()
-        .frame(egui::Frame::window(&ctx.global_style())
+    let screen_h = ctx.content_rect().height();
+    let measured_id = egui::Id::new("perf_content_height");
+    // Content height of the previous frame in unscaled units; the panel shrinks to fit it.
+    let content_h = ctx.data(|d| d.get_temp::<f32>(measured_id)).unwrap_or(0.0);
+    let scale = crate::perf_view::fit_scale(content_h, screen_h - 2.0 * PERF_MARGIN);
+    let area_id = egui::Id::new("performance [F3]");
+    let layer = egui::LayerId::new(egui::Order::Middle, area_id);
+    // Scaling the whole layer shrinks text, bars and spacing together, so nothing is cut or scrolled.
+    ctx.set_transform_layer(layer, egui::emath::TSTransform::from_scaling(scale));
+    let panel_h = (screen_h - 2.0 * PERF_MARGIN) / scale;
+    egui::Area::new(area_id)
+        .order(egui::Order::Middle)
+        .fixed_pos(egui::pos2(PERF_MARGIN / scale, PERF_MARGIN / scale))
+        .show(ctx, |ui| {
+          let frame = egui::Frame::window(&ctx.global_style())
             .fill(Color32::from_rgba_unmultiplied(16, 17, 20, 214))
             .corner_radius(12.0)
-            .inner_margin(egui::Margin::same(16)))
-        .show(ctx, |ui| {
+            .inner_margin(egui::Margin::same(16));
+          frame.show(ui, |ui| {
+            ui.set_min_height(panel_h - 32.0);
+            let top = ui.cursor().top();
             ui.visuals_mut().override_text_color = Some(Color32::WHITE);
             ui.set_width(PERF_WINDOW_WIDTH);
             ui.label(hud.debug_view);
@@ -1268,57 +1336,10 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState, game: &Game, frametimes_
             } else {
                 ui.label(RichText::new("Collecting…").size(PERF_TEXT));
             }
-            ui.add_space(8.0);
-            ui.label(RichText::new("System").heading().strong());
-            egui::Grid::new("system_info").num_columns(2).spacing([18.0, 4.0]).min_col_width(130.0).show(ui, |ui| {
-                let pending = |text: &str| if text.is_empty() { "…".to_owned() } else { text.to_owned() };
-                info_row(ui, "CPU", hardware.cpu_name.clone());
-                info_row(ui, "Threads", format!("{} · system load {}%", hardware.logical_cpus, percent_text(hardware.cpu_system)));
-                info_row(ui, "GPU", pending(&hud.gpu_name));
-                info_row(ui, "Graphics API", pending(&hud.gpu_api));
-                info_row(ui, "Driver", pending(&hud.gpu_driver));
-                info_row(ui, "GPU memory", format!(
-                    "{} dedicated · {} shared", memory_text(hardware.gpu_memory_bytes), memory_text(hardware.gpu_shared_memory_bytes)));
-                let graphics = &game.graphics;
-                info_row(ui, "Render", format!(
-                    "{:.0}% scale · {} · {} shadows",
-                    graphics.scale_in_use * 100.0,
-                    if graphics.progressive == 1 { "Standard" } else { "Cached" },
-                    crate::graphics::shadow_name(graphics.shadows),
-                ));
-                // The software limit only exists without VSync; with it the display sets the pace.
-                info_row(ui, "Presentation", match (graphics.vsync, graphics.fps_limit) {
-                    (true, _) => format!("VSync on · display {}", hud.display_hz.map_or("refresh rate".to_owned(), |hz| format!("{hz:.0} Hz"))),
-                    (false, 0) => "VSync off · uncapped".to_owned(),
-                    (false, limit) => format!("VSync off · limit {limit} FPS"),
-                });
-                info_row(ui, "Build", format!(
-                    "v{} · {} · {}", env!("CARGO_PKG_VERSION"), env!("VI_GIT_COMMIT"),
-                    if cfg!(debug_assertions) { "debug" } else { "release" }));
-            });
-            if perf.valid {
-                ui.add_space(8.0);
-                ui.label(RichText::new("Scene").heading().strong());
-                let r = &perf.render;
-                egui::Grid::new("scene_info").num_columns(2).spacing([18.0, 4.0]).min_col_width(130.0).show(ui, |ui| {
-                    info_row(ui, "Draw calls", r.draw_calls.to_string());
-                    info_row(ui, "glTF models", format!("{} drawn · {} culled · {} calls", r.models_drawn, r.models_culled, r.model_draw_calls));
-                    info_row(ui, "Flying voxels", compact_number(r.flying_voxels as f64));
-                    info_row(ui, "Smoke puffs", compact_number(r.smoke_puffs as f64));
-                    info_row(ui, "GPU upload", format!("{:.1} KiB/frame", perf.upload_bytes / 1024.0));
-                    if r.svt.registrations > 0 {
-                        let s = &r.svt;
-                        info_row(ui, "SVT VRAM", format!("{} of {} budget", memory_text(Some(s.vram_bytes)), memory_text(Some(s.budget_bytes))));
-                        info_row(ui, "SVT pages", format!("{} resident of {} · {} pinned · hit rate {:.0}%",
-                            s.resident_pages, s.capacity_pages, s.pinned_pages, s.cache_hit_rate * 100.0));
-                        info_row(ui, "SVT streaming", format!("{} faults · {} uploads · {} evictions/frame · {} queued · {} loading",
-                            s.page_faults, s.uploads_frame, s.evictions_frame, s.queued, s.in_flight));
-                        info_row(ui, "SVT CPU", format!("streaming {} · update {}", ms_label(s.streaming_cpu_ms), ms_label(s.update_cpu_ms)));
-                    }
-                    info_row(ui, "Simulation worker", format!(
-                        "tick {} · idle {} · {} ticks", ms_label(perf.sim.tick_ms), ms_label(perf.sim.wait_ms), perf.sim_ticks));
-                });
-            }
+            ui.add_space(0.0);
+            let used = ui.min_rect().bottom() - top;
+            ctx.data_mut(|d| d.insert_temp(measured_id, used + 32.0));
+          });
         });
 }
 
@@ -1402,7 +1423,7 @@ pub fn draw(
     // profiling window and its F4 toggle exist only in debug builds.
     let deep_profiling = cfg!(debug_assertions);
     if show_debug && deep_profiling {
-        perf_window(ctx, hud, game, frametimes_ms);
+        perf_window(ctx, hud, frametimes_ms);
     }
     if show_debug && (hud.show_details || !deep_profiling) {
         // Reserve two stable columns and scale typography to fit the viewport.
@@ -1431,6 +1452,9 @@ pub fn draw(
                     }
                     camera_debug(ui, game);
                     ui.separator();
+                    if deep_profiling {
+                        system_details(ui, hud, game);
+                    }
                     let ui = &mut right[0];
                     ui.label(RichText::new("Rendering").strong().heading());
                     ui.label(format!("VSync: {}", if game.graphics.vsync { "on" } else { "off" }));
