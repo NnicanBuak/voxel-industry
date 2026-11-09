@@ -409,6 +409,8 @@ pub struct Toolbelt {
     /// Surface point under the crosshair and its distance from the eye, voxels; centre of the
     /// zone the vacuum and shovel work in.
     aim: Option<(Vec3, f32)>,
+    /// Point the tool works at: the surface under the crosshair, or a far point along the view.
+    aim_target: Vec3,
 }
 
 /// How far a rock fragment can be taken from, voxels.
@@ -773,6 +775,7 @@ impl Toolbelt {
             loose: Vec::new(),
             muzzle: (Vec3::ZERO, Vec3::Z),
             aim: None,
+            aim_target: Vec3::ZERO,
         };
         belt.sync_default();
         belt
@@ -880,6 +883,16 @@ impl Toolbelt {
 
     fn in_reach(&self, distance: f32) -> bool {
         distance <= PICKAXE_REACH_M / self.voxel_m
+    }
+
+    /// Point the held tool works at (world voxels), as of the last tick.
+    pub fn aim_target(&self) -> Vec3 {
+        self.aim_target
+    }
+
+    /// Whether the aim point is a real surface under the crosshair, not a far point on the view.
+    pub fn aim_hits_surface(&self) -> bool {
+        self.aim.is_some()
     }
 
     fn beam(&self) -> Beam {
@@ -1516,6 +1529,7 @@ impl Toolbelt {
         }
         self.muzzle = (position, direction);
         self.aim = hit.map(|h| (h.point, h.distance));
+        self.aim_target = aim;
     }
 
     /// Level I..IV of a hand tool.

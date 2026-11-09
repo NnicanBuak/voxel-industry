@@ -1762,8 +1762,20 @@ impl Game {
     fn update_body_rig(&mut self, dt: f32) {
         let up = self.player.up(&self.world);
         let swing = self.tools.swing_phase(0.0);
-        // Third person: the body looks at the point under the crosshair, not parallel to the view.
-        let (_, look) = self.aim_eye_look();
+        // Third person: the body looks at the point under the crosshair, not parallel to the view,
+        // and the aimed arm points at it from its own shoulder.
+        let (_, camera_look) = self.aim_eye_look();
+        let third = self.third_person_rig(&self.player).is_some() && self.camera_override.is_none();
+        let target = self.tools.aim_target();
+        let eye = self.player.eye(&self.world);
+        let look = if third && target != Vec3::ZERO { (target - eye).try_normalize().unwrap_or(camera_look) } else { camera_look };
+        let aim_look = if third && target != Vec3::ZERO {
+            let right = look.cross(up).normalize_or_zero();
+            let shoulder = eye - up * (0.3 * VPM) + right * (0.2 * VPM);
+            (target - shoulder).try_normalize().unwrap_or(Vec3::ZERO)
+        } else {
+            Vec3::ZERO
+        };
         let pitch = look.dot(up).clamp(-1.0, 1.0).asin();
         self.body_rig.update(&crate::body_rig::RigInput {
             heading: look,
@@ -1780,6 +1792,7 @@ impl Game {
             orbit: self.third_person && self.orbit_camera && self.camera_override.is_none(),
             crouch: self.player.is_crouching() && self.player.grounded,
             pouring: self.tools.tool == Tool::Shovel && self.tools.blowing(),
+            aim_look,
             dt,
         });
     }
@@ -2096,8 +2109,16 @@ impl Game {
             if held.tool == Tool::Vacuum && held.working {
                 let pose = ModelPose { time: self.time, work: self.arm_work, held: Some(held) };
                 let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
-                let (mouth, axis) = tool_model::held_mouth(hand, held);
-                let mut funnel = Funnel::new(mouth, axis, tool_model::vacuum_mouth_radius(held.level), settings.length, settings.far_radius);
+                let (mouth, hand_axis) = tool_model::held_mouth(hand, held);
+                // The vortex converges on the point everything is pulled from: the surface under
+                // the crosshair, not wherever the hand happens to point.
+                let target = self.tools.aim_target();
+                let (axis, length) = match (target - mouth).try_normalize() {
+                    Some(to) if self.tools.aim_hits_surface() && to.dot(hand_axis) > 0.5 => (to, settings.length.min((target - mouth).length()).max(1.0)),
+                    Some(to) if to.dot(hand_axis) > 0.9 => (to, settings.length),
+                    _ => (hand_axis, settings.length),
+                };
+                let mut funnel = Funnel::new(mouth, axis, tool_model::vacuum_mouth_radius(held.level), length, settings.far_radius);
                 funnel.id = 1;
                 for f in self.world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_INTAKE) {
                     let t = ((f.age as f32 + self.tick_alpha()) / f.duration.max(1) as f32).clamp(0.0, 1.0);

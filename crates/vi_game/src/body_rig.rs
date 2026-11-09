@@ -72,6 +72,8 @@ const LEG_TURN_MAX: f32 = 12.0;
 const ORBIT_TURN_RATE: f32 = 3.0 * std::f32::consts::PI;
 /// Head follows its target at this exponential rate (1/s) in the orbit view and for
 /// `HEAD_EASE_S` after a view change, so the inverted look never snaps.
+/// View angle from the torso beyond which the orbit head fades back to straight.
+const HEAD_BEHIND_FROM: f32 = 110.0 * std::f32::consts::PI / 180.0;
 const HEAD_EASE_RATE: f32 = 14.0;
 const HEAD_EASE_S: f32 = 0.5;
 
@@ -147,6 +149,9 @@ pub struct RigInput {
     pub orbit: bool,
     /// The player is crouched on the ground.
     pub crouch: bool,
+    /// World direction from the aimed arm's shoulder to the point under the crosshair; zero when
+    /// unknown (the arm then follows the view direction).
+    pub aim_look: Vec3,
     /// The shovel is pouring its load out (RMB held): the dig clip plays backwards.
     pub pouring: bool,
     pub dt: f32,
@@ -321,7 +326,7 @@ impl BodyRig {
     pub fn standing(heading: Vec3, pitch: f32, up: Vec3) -> BodyPose {
         let mut rig = Self::new(heading);
         rig.update(&RigInput {
-            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, dashing: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, dt: 0.0,
+            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, dashing: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, aim_look: Vec3::ZERO, dt: 0.0,
         });
         rig.pose()
     }
@@ -392,11 +397,13 @@ impl BodyRig {
         if twist_target == 0.0 && self.twist.abs() < 1e-4 {
             self.twist = 0.0;
         }
-        // Orbit view: the camera looks elsewhere than the body, and the head turns the opposite
-        // way (camera left, head right; camera up, head down) within the usual limits. A camera
-        // right behind the back pins the head at its limit.
+        // Orbit view: the camera looks elsewhere than the body; the head follows the view like in
+        // first person, within the usual limits. A view pointing behind the body (the camera in
+        // front of the character) never turns the head backwards: past `HEAD_BEHIND_FROM` the
+        // turn fades out to a straight head at exactly behind, so there is no flip across it.
         let (yaw, pitch) = if i.orbit {
-            ((-rel - self.twist).clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX), (-i.pitch).clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP))
+            let ahead = ((std::f32::consts::PI - rel.abs()) / (std::f32::consts::PI - HEAD_BEHIND_FROM)).clamp(0.0, 1.0);
+            ((rel - self.twist).clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX) * ahead, i.pitch.clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP) * ahead)
         } else {
             ((rel - self.twist).clamp(-HEAD_YAW_MAX, HEAD_YAW_MAX), i.pitch.clamp(-HEAD_PITCH_DOWN, HEAD_PITCH_UP))
         };
@@ -443,8 +450,13 @@ impl BodyRig {
         if self.aim_weight < 0.001 && !i.aiming {
             self.aim_weight = 0.0;
         }
-        self.aim_yaw += (self.head_yaw - self.aim_yaw) * ease(AIM_FOLLOW_RATE);
-        self.aim_pitch += (target_pitch - self.aim_pitch) * ease(AIM_FOLLOW_RATE);
+        // The arm points from its own shoulder at the target point, not parallel to the view.
+        let (arm_yaw, arm_pitch) = match (i.aim_look - i.up * i.aim_look.dot(i.up)).try_normalize() {
+            Some(flat) => (signed_angle(self.torso, flat, i.up).clamp(-LEG_YAW_MAX, LEG_YAW_MAX), i.aim_look.normalize().dot(i.up).clamp(-1.0, 1.0).asin().clamp(-AIM_PITCH_MAX, AIM_PITCH_MAX)),
+            None => (self.head_yaw, target_pitch),
+        };
+        self.aim_yaw += (arm_yaw - self.aim_yaw) * ease(AIM_FOLLOW_RATE);
+        self.aim_pitch += (arm_pitch - self.aim_pitch) * ease(AIM_FOLLOW_RATE);
 
         let fall_m_s = -i.velocity.dot(i.up);
         // A short loss of contact (a step on a voxel slope) is still ground; flight clips need
@@ -611,7 +623,7 @@ mod tests {
 
     fn input(heading: Vec3, velocity: Vec3) -> RigInput {
         RigInput {
-            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dashing: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, dt: 1.0 / 60.0,
+            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dashing: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, aim_look: Vec3::ZERO, dt: 1.0 / 60.0,
         }
     }
 
@@ -948,36 +960,45 @@ mod tests {
     }
 
     #[test]
-    fn orbit_head_turns_against_the_camera_within_the_limits() {
+    fn orbit_head_follows_the_view_within_the_limits_and_straightens_when_it_points_behind() {
         let deg = |a: f32| a.to_radians();
-        for (cam_yaw, want) in [(40.0f32, -40.0f32), (-40.0, 40.0), (0.0, 0.0), (90.0, -70.0), (-90.0, 70.0), (180.0, -70.0)] {
+        for (view_yaw, want) in [(40.0f32, 40.0f32), (-40.0, -40.0), (0.0, 0.0), (90.0, 70.0), (-90.0, -70.0), (110.0, 70.0), (145.0, 35.0), (180.0, 0.0), (-180.0, 0.0)] {
             let mut rig = BodyRig::new(Vec3::Z);
-            let mut i = input(at(cam_yaw), Vec3::ZERO);
+            let mut i = input(at(view_yaw), Vec3::ZERO);
             i.orbit = true;
             let pose = settle(&mut rig, &i, 120);
-            assert!((pose.head_yaw - deg(want)).abs().min((pose.head_yaw + deg(want)).abs()) < deg(0.2) || (pose.head_yaw.abs() - deg(70.0)).abs() < deg(0.2), "camera {cam_yaw}: head yaw {}", pose.head_yaw.to_degrees());
-            if cam_yaw.abs() < 170.0 {
-                assert!((pose.head_yaw - deg(want)).abs() < deg(0.2), "camera {cam_yaw}: head yaw {} want {want}", pose.head_yaw.to_degrees());
-            }
+            assert!((pose.head_yaw - deg(want)).abs() < deg(0.2), "view {view_yaw}: head yaw {} want {want}", pose.head_yaw.to_degrees());
             assert!(pose.head_yaw.abs() <= HEAD_YAW_MAX + 1e-4);
             // The torso stays: it ignores the camera while standing.
             assert!(pose.torso.dot(Vec3::Z) > 0.9999);
         }
-        // Pitch: camera up, head down (to the lower limit); camera down, head up (to the upper).
-        for (cam_pitch, want) in [(20.0f32, -20.0f32), (-30.0, 30.0), (60.0, -32.0), (-80.0, 68.0)] {
+        for (view_pitch, want) in [(20.0f32, 20.0f32), (-30.0, -30.0), (60.0, 60.0), (-80.0, -32.0), (85.0, 68.0)] {
             let mut rig = BodyRig::new(Vec3::Z);
             let mut i = input(Vec3::Z, Vec3::ZERO);
             i.orbit = true;
-            i.pitch = deg(cam_pitch);
+            i.pitch = deg(view_pitch);
             let pose = settle(&mut rig, &i, 120);
-            assert!((pose.head_pitch - deg(want)).abs() < deg(0.2), "camera pitch {cam_pitch}: head pitch {}", pose.head_pitch.to_degrees());
+            assert!((pose.head_pitch - deg(want)).abs() < deg(0.2), "view pitch {view_pitch}: head pitch {}", pose.head_pitch.to_degrees());
         }
     }
 
     #[test]
+    fn the_aimed_arm_points_from_the_shoulder_at_the_target_point() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::ZERO);
+        i.aiming = true;
+        // Target 30 degrees to the left and 20 degrees up of the torso, whatever the view says.
+        i.aim_look = (at(30.0) * 20f32.to_radians().cos() + Vec3::Y * 20f32.to_radians().sin()).normalize();
+        let pose = settle(&mut rig, &i, 120);
+        assert!((pose.aim_yaw.to_degrees() - 30.0).abs() < 0.3 && (pose.aim_pitch.to_degrees() - 20.0).abs() < 0.3, "{} / {}", pose.aim_yaw.to_degrees(), pose.aim_pitch.to_degrees());
+        // A target behind the back is limited to the side.
+        i.aim_look = -Vec3::Z;
+        assert!(settle(&mut rig, &i, 120).aim_yaw.abs() <= LEG_YAW_MAX + 1e-4);
+    }
+
+    #[test]
     fn orbit_head_moves_without_jumps_and_other_views_keep_the_old_behaviour() {
-        // Camera sweeping all the way round: per tick the head moves by a bounded amount, apart
-        // from the single swing past the back where the target flips sides.
+        // Camera sweeping all the way round: per tick the head moves by a bounded amount.
         let mut rig = BodyRig::new(Vec3::Z);
         let mut previous = rig.pose().head_yaw;
         let mut worst = 0.0f32;
@@ -988,7 +1009,7 @@ mod tests {
             worst = worst.max((rig.pose().head_yaw - previous).abs());
             previous = rig.pose().head_yaw;
         }
-        assert!(worst < 70f32.to_radians(), "head jumped {} degrees in one tick", worst.to_degrees());
+        assert!(worst < 5f32.to_radians(), "head jumped {} degrees in one tick", worst.to_degrees());
         // First and plain third person: the head looks where the camera looks, as before.
         for pitch in [-0.3f32, 0.4] {
             let mut rig = BodyRig::new(Vec3::Z);
@@ -999,13 +1020,14 @@ mod tests {
         }
         // Leaving the orbit view eases the head back instead of snapping.
         let mut rig = BodyRig::new(Vec3::Z);
-        let mut i = input(at(40.0), Vec3::ZERO);
+        let mut i = input(at(150.0), Vec3::ZERO);
         i.orbit = true;
         settle(&mut rig, &i, 120);
+        let orbit_yaw = rig.pose().head_yaw.to_degrees();
         i.orbit = false;
         rig.update(&i);
         let first = rig.pose().head_yaw.to_degrees();
-        assert!(first < 0.0 && first > -40.0, "head should start easing from -40 towards +40, was {first}");
+        assert!(first > orbit_yaw && first < 70.0, "head should start easing from {orbit_yaw} towards 70, was {first}");
     }
 
     #[test]
