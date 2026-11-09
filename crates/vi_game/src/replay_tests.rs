@@ -43,6 +43,10 @@ fn scenario() -> (AuthoritativeSim, Vec3) {
 }
 
 fn command(tick: u64, focus: Vec3, budget: Option<SimBudget>) -> TickRequest {
+    command_with_clicks(tick, focus, budget, |t| t == 2 || t == 40)
+}
+
+fn command_with_clicks(tick: u64, focus: Vec3, budget: Option<SimBudget>, click: impl Fn(u64) -> bool) -> TickRequest {
     let shape = CollisionShape::Box(OrientedBox {
         center: Vec3::ZERO, axes: [Vec3::X, Vec3::Y, Vec3::Z], half: Vec3::ONE,
     });
@@ -52,9 +56,9 @@ fn command(tick: u64, focus: Vec3, budget: Option<SimBudget>) -> TickRequest {
     TickRequest {
         controls,
         input: ToolInput {
-            // One stick at tick 2 and another at tick 40.
-            primary_pressed: tick == 2 || tick == 40,
-            primary: tick == 2 || tick == 40,
+            // A throw is started at tick 2 and another at tick 40; sticks appear on their release ticks.
+            primary_pressed: click(tick),
+            primary: click(tick),
             ..Default::default()
         },
         target: None,
@@ -197,4 +201,24 @@ fn ten_thousand_ticks_replay_identically() {
     };
     let reference = run(2);
     assert_same("10k ticks, 7 threads", &reference, &run(7));
+}
+
+#[test]
+fn a_throw_replays_identically_and_clicks_during_it_change_nothing() {
+    let run = |threads: usize, click: fn(u64) -> bool| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let (mut state, focus) = scenario();
+            (1..=45u64).map(|tick| {
+                state.tick(&command_with_clicks(tick, focus, None, click), 0.0);
+                state.state_hashes()
+            }).collect::<Vec<_>>()
+        })
+    };
+    let single: fn(u64) -> bool = |t| t == 2;
+    // Clicks on every following tick of the throw (it lasts 14 ticks) are ignored.
+    let double: fn(u64) -> bool = |t| (2..=14).contains(&t);
+    let reference = run(2, single);
+    assert_same("same throw, other thread count", &reference, &run(5, single));
+    assert_same("clicks during the throw", &reference, &run(2, double));
 }

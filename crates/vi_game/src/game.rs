@@ -1602,7 +1602,7 @@ impl Game {
             swing,
             working: self.arm_work > 0.5,
             jetting: self.player.jetting(),
-            throw: None,
+            throw: self.tools.throw_phase(0.0),
             aiming: self.tools.tool == Tool::Vacuum && self.arm_work > 0.5,
             orbit: self.third_person && self.orbit_camera && self.camera_override.is_none(),
             dt,
