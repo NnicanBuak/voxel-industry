@@ -191,6 +191,11 @@ impl GraphicsSettings {
         let legacy: LegacyFields = ron::from_str(text).context("graphics settings")?;
         legacy.migrate(&mut settings);
         settings.impostor_lod = settings.impostor_lod.validated();
+        // `Off` of the shadow quality is the only switch now; a saved `Off` here came from a command
+        // line override and would silently hide the shadows of models behind a quality of High.
+        if settings.object_shadows == ObjectShadows::Off {
+            settings.object_shadows = ObjectShadows::Hard;
+        }
         if !(MIN_RENDER_SCALE..=1.0).contains(&settings.render_scale) {
             bail!("render scale must be in {MIN_RENDER_SCALE}..1");
         }
@@ -354,7 +359,7 @@ impl GraphicsSettings {
         });
         renderer.object_draw_radius = self.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
         renderer.dust = self.dust;
-        renderer.model_shadows = self.object_shadows.triangle_map();
+        renderer.model_shadows = self.shadow_quality() != ShadowQuality::Off && self.object_shadows.triangle_map();
         renderer.voxel_object_shadows = self.object_shadows.voxel_hulls();
         renderer.object_shadow_map_size = self.object_shadow_resolution;
         renderer.reflections = self.reflections;
@@ -673,7 +678,21 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
                 }
             })
             .response
-            .on_hover_text("Sun shadows of the world and of models. Higher levels sharpen the shadow map of buildings and models; Off turns every shadow off.");
+            .on_hover_text("Sun shadows of the world and of models. Higher levels sharpen the shadow map of buildings and models; Off turns every shadow off, including the object shadows below.");
+        ui.end_row();
+
+        ui.label("Object shadows");
+        ui.add_enabled_ui(settings.shadow_quality() != ShadowQuality::Off, |ui| {
+            egui::ComboBox::from_id_salt("object shadows")
+                .selected_text(settings.object_shadows.label())
+                .show_ui(ui, |ui| {
+                    for mode in ObjectShadows::CHOICES {
+                        ui.selectable_value(&mut settings.object_shadows, mode, mode.label());
+                    }
+                });
+        })
+        .response
+        .on_hover_text("Shadows of models, tools, the player and voxel objects. Hard follows the model triangles; Pixelated snaps to the voxel grid. Disabled while Shadows is Off.");
         ui.end_row();
 
         ui.label("Reflection quality");
@@ -783,6 +802,17 @@ pub enum ObjectShadows {
 }
 
 impl ObjectShadows {
+    /// Choices of the settings menu; turning shadows off is the quality's `Off`.
+    pub const CHOICES: [ObjectShadows; 2] = [ObjectShadows::Hard, ObjectShadows::Pixelated];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Hard => "Hard",
+            Self::Pixelated => "Pixelated",
+        }
+    }
+
     /// Whether the sun depth map of model triangles is drawn and read.
     pub fn triangle_map(self) -> bool {
         self != Self::Off
@@ -1300,6 +1330,18 @@ mod tests {
         assert_eq!(hardware_ray_tracing_support(DeviceType::IntegratedGpu, false), Some(false));
         assert_eq!(hardware_ray_tracing_support(DeviceType::Cpu, false), Some(false));
         assert_eq!(hardware_ray_tracing_support(DeviceType::Other, false), None);
+    }
+
+    #[test]
+    fn saved_off_object_shadows_become_hard_and_quality_off_disables_them() {
+        let settings = GraphicsSettings::from_ron("(object_shadows: Off)").unwrap();
+        assert_eq!(settings.object_shadows, ObjectShadows::Hard);
+        let mut settings = GraphicsSettings::default();
+        ShadowQuality::High.apply(&mut settings);
+        assert!(settings.shadow_quality() != ShadowQuality::Off && settings.object_shadows.triangle_map());
+        ShadowQuality::Off.apply(&mut settings);
+        assert_eq!(settings.shadow_quality(), ShadowQuality::Off);
+        assert_eq!(settings.object_shadows, ObjectShadows::Hard, "the lower choice is kept for when shadows return");
     }
 
     #[test]
