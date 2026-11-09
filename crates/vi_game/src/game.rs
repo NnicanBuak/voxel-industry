@@ -820,7 +820,9 @@ impl Game {
             // The tool sits in the animated hands of the visible body.
             let tool = self.held_tool(self.tools.swing_phase(0.0)).tool;
             if PlayerModel::has_hand_model(tool) {
-                models.extend(self.player_model.tool_instance(&body, &pose, tool, false));
+                let shovel = self.player_model.tool_instance(&body, &pose, tool, false);
+                models.extend(self.shovel_load_boxes(shovel.as_ref(), tool));
+                models.extend(shovel);
             } else {
                 let mut boxes = Vec::new();
                 self.append_held_tool(&mut boxes, Some(&body));
@@ -835,6 +837,7 @@ impl Game {
             let tool = self.held_tool(self.tools.swing_phase(0.0)).tool;
             if PlayerModel::has_hand_model(tool) {
                 if let Some(tool_model) = self.player_model.tool_instance(&body, &pose, tool, true) {
+                    models.extend(self.shovel_load_boxes(Some(&tool_model), tool).into_iter().map(|mut m| { m.layer = vi_render::ModelLayer::Viewmodel; m }));
                     models.push(vi_render::ModelInstance { shadow_only: false, layer: vi_render::ModelLayer::Viewmodel, ..tool_model.clone() });
                     models.push(tool_model);
                 }
@@ -848,6 +851,13 @@ impl Game {
             }
         }
         models
+    }
+
+    /// The portion lying on the shovel's blade as a box model, in the colour of its material.
+    fn shovel_load_boxes(&self, shovel: Option<&vi_render::ModelInstance>, tool: Tool) -> Vec<vi_render::ModelInstance> {
+        let heap = (tool == Tool::Shovel).then_some(()).and(shovel).zip(self.tools.shovel_payload());
+        let boxes: Vec<_> = heap.and_then(|(shovel, (material, fill))| self.player_model.shovel_heap(shovel, u32::from(material), fill)).into_iter().collect();
+        self.box_models.instances(boxes)
     }
 
     /// Models that come from glTF assets and procedural meshes, without the box bridge.
@@ -1667,6 +1677,8 @@ impl Game {
             throw: self.tools.throw_phase(0.0),
             aiming: self.tools.tool == Tool::Vacuum && self.arm_work > 0.5,
             orbit: self.third_person && self.orbit_camera && self.camera_override.is_none(),
+            crouch: self.player.is_crouching() && self.player.grounded,
+            pouring: self.tools.tool == Tool::Shovel && self.tools.blowing(),
             dt,
         });
     }
