@@ -890,11 +890,6 @@ impl Toolbelt {
         self.aim_target
     }
 
-    /// Whether the aim point is a real surface under the crosshair, not a far point on the view.
-    pub fn aim_hits_surface(&self) -> bool {
-        self.aim.is_some()
-    }
-
     fn beam(&self) -> Beam {
         if self.tool == Tool::Shovel { self.sizes.shovel } else { self.sizes.vacuum }
     }
