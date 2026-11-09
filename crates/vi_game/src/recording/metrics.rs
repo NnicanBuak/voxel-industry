@@ -70,7 +70,10 @@ pub fn add_renderer(m: &mut Metrics, renderer: &VoxelRenderer, extended: bool) {
     put(m, "upload.rest_regions", u.rest_regions);
     put(m, "upload.stream_limit", u.stream_limit);
     put(m, "upload.stream_cost_ms", u.stream_cost_ms);
+    put(m, "upload.stream_budget_ms", u.stream_budget_ms);
     put(m, "upload.effective_range", u.effective_range);
+    put(m, "upload.deferred_new", u.deferred_new);
+    put(m, "upload.budget_hit_frames", u.budget_hit_frames);
     put(m, "upload.writes", u.writes);
     put(m, "upload.bytes", u.upload_bytes as f64);
     put(m, "upload.promotions", u.promotions);

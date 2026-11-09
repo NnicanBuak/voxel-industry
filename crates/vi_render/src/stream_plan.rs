@@ -8,6 +8,8 @@ pub enum Class {
     Edit,
     /// Partial mask or neighbour LOD refresh without edit.
     Rest,
+    /// Whole-region replacement of an empty/uniform/procedural chunk: almost free, never deferred.
+    Trivial,
     /// Whole-region coarse silhouette (hides cave air, cheap).
     Silhouette,
     /// Whole-region exact detail.
@@ -42,6 +44,8 @@ pub struct Plan {
     pub limit: f32,
     /// Distance of the farthest deferred in-range exact region, if any.
     pub backlog_far_dist: Option<f32>,
+    /// Exact regions inside the range that wait: the signal for range throttling.
+    pub backlog_exact: u32,
 }
 
 /// Cost of one candidate relative to an exact region.
@@ -49,13 +53,18 @@ pub fn weight(c: &Candidate, far: bool) -> f32 {
     match c.class {
         Class::Edit | Class::Exact if !far => 1.0,
         Class::Edit => 1.0,
-        Class::Exact | Class::Silhouette => SILHOUETTE_WEIGHT,
+        // A far-tier exact region still builds its full LOD pyramid: dearer than a silhouette.
+        Class::Exact => FAR_WEIGHT,
+        Class::Silhouette => SILHOUETTE_WEIGHT,
+        Class::Trivial => TRIVIAL_WEIGHT,
         Class::Rest => (c.mask.count_ones() as f32 / 64.0).clamp(REST_MIN_WEIGHT, 1.0),
     }
 }
 
 pub const SILHOUETTE_WEIGHT: f32 = 0.25;
+const FAR_WEIGHT: f32 = 0.6;
 const REST_MIN_WEIGHT: f32 = 0.1;
+const TRIVIAL_WEIGHT: f32 = 0.02;
 /// Silhouettes per exact region in the fair mix: equal cost share.
 const MIX_SILHOUETTES: usize = 4;
 
@@ -70,6 +79,9 @@ pub fn plan(cands: Vec<Candidate>, unit_cost_ms: f32, budget_ms: f32, range: f32
         match c.class {
             Class::Edit => {
                 out.spent += 1.0;
+                out.run.push(Planned { index: c.index, mask: c.mask, edit: true, far: false });
+            }
+            Class::Trivial => {
                 out.run.push(Planned { index: c.index, mask: c.mask, edit: true, far: false });
             }
             Class::Rest => rest.push(c),
@@ -127,15 +139,27 @@ pub fn plan(cands: Vec<Candidate>, unit_cost_ms: f32, budget_ms: f32, range: f32
     out.deferred.extend(rest.map(|c| (c.index, c.mask)));
     out.deferred.extend(silh.map(|(c, _)| (c.index, c.mask)));
     out.backlog_far_dist = exact.clone().map(|c| c.dist).max_by(f32::total_cmp);
+    out.backlog_exact = exact.len() as u32;
     out.deferred.extend(exact.map(|c| (c.index, c.mask)));
     out
 }
 
+pub const BUDGET_MIN_MS: f32 = 6.0;
+pub const BUDGET_MAX_MS: f32 = 14.0;
+/// Queue length at which the budget reaches its maximum.
+const BUDGET_FULL_BACKLOG: f32 = 2000.0;
+
+/// CPU budget of one sync, ms: grows with the queue so a long load finishes in minutes,
+/// not tens of minutes, while a short queue stays cheap.
+pub fn budget_ms(queued: u32) -> f32 {
+    BUDGET_MIN_MS + (BUDGET_MAX_MS - BUDGET_MIN_MS) * (queued as f32 / BUDGET_FULL_BACKLOG).min(1.0)
+}
+
 pub const RANGE_MAX: f32 = 4096.0;
-pub const RANGE_MIN: f32 = 96.0;
-/// Deferred regions that count as an overloaded queue / as a drained one.
-const BACKLOG_HIGH: u32 = 256;
-const BACKLOG_LOW: u32 = 32;
+pub const RANGE_MIN: f32 = 256.0;
+/// In-range exact regions waiting that count as an overloaded queue / as a drained one.
+const BACKLOG_HIGH: u32 = 128;
+const BACKLOG_LOW: u32 = 16;
 const SHRINK_AFTER: u32 = 30;
 const SHRINK_EVERY: u32 = 20;
 const GROW_AFTER: u32 = 90;
@@ -258,7 +282,7 @@ mod tests {
         let p = plan(vec![c(1, Class::Exact, 500.0), c(2, Class::Exact, 50.0)], 1.0, 10.0, 100.0);
         let far: Vec<_> = p.run.iter().filter(|r| r.far).map(|r| r.index).collect();
         assert_eq!(far, vec![1]);
-        assert!((p.spent - 1.25).abs() < 1e-6);
+        assert!((p.spent - 1.6).abs() < 1e-6);
     }
 
     #[test]
@@ -293,6 +317,31 @@ mod tests {
     }
 
     #[test]
+    fn trivial_regions_never_wait_and_barely_cost() {
+        let mut cands: Vec<_> = (0..500).map(|i| c(i, Class::Trivial, 1e6)).collect();
+        cands.extend((1000..1100).map(|i| c(i, Class::Exact, i as f32)));
+        let p = plan(cands, 1.0, 6.0, 1e9);
+        assert_eq!(p.run.iter().filter(|r| r.index < 500).count(), 500);
+        assert!(p.run.iter().filter(|r| r.index >= 1000).count() >= 3, "trivial flood ate the budget");
+        assert!(p.spent <= 7.0);
+    }
+
+    #[test]
+    fn budget_grows_with_queue_and_is_bounded() {
+        assert_eq!(budget_ms(0), BUDGET_MIN_MS);
+        assert!(budget_ms(500) > budget_ms(100));
+        assert_eq!(budget_ms(1_000_000), BUDGET_MAX_MS);
+    }
+
+    #[test]
+    fn backlog_counts_only_in_range_exact() {
+        let mut cands: Vec<_> = (0..50).map(|i| c(i, Class::Exact, 10.0)).collect();
+        cands.extend((100..200).map(|i| c(i, Class::Exact, 9000.0)));
+        let p = plan(cands, 1.0, 5.0, 100.0);
+        assert!(p.backlog_exact > 0 && p.backlog_exact <= 50);
+    }
+
+    #[test]
     fn range_moves_smoothly() {
         let mut r = RangeController::default();
         let mut prev = r.range();
@@ -311,7 +360,7 @@ mod tests {
         let mut last = r.range();
         let mut dir = 0.0f32;
         for i in 0..1000 {
-            r.update(if i % 2 == 0 { 300 } else { 20 }, Some(300.0));
+            r.update(if i % 2 == 0 { 300 } else { 10 }, Some(300.0));
             let d = (r.range() - last).signum();
             if d != 0.0 && dir != 0.0 && d != dir { flips += 1; }
             if d != 0.0 { dir = d; }
