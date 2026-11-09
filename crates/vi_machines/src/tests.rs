@@ -5,11 +5,11 @@ use vi_world::World;
 
 use crate::*;
 
-fn voxel_m() -> f32 {
+pub(crate) fn voxel_m() -> f32 {
     vi_core::units::WORLD_VOXEL_SIZE_M
 }
 
-fn system(world: &World) -> MachineSystem {
+pub(crate) fn system(world: &World) -> MachineSystem {
     MachineSystem::new(world.materials()).unwrap()
 }
 
@@ -21,7 +21,7 @@ fn unlock_foundation(machines: &mut MachineSystem) {
 }
 
 /// Ground point (top face centre of the highest solid voxel) straight up from the centre.
-fn ground_point(world: &World, offset_xz: IVec3) -> Vec3 {
+pub(crate) fn ground_point(world: &World, offset_xz: IVec3) -> Vec3 {
     let column = world.center().as_ivec3() + offset_xz;
     let mut y = world.size_voxels() - 1;
     while y > 0 && world.get(IVec3::new(column.x, y, column.z)) == AIR {
@@ -32,7 +32,7 @@ fn ground_point(world: &World, offset_xz: IVec3) -> Vec3 {
 
 /// Levels a square of terrain around `centre` to the plane `y = top` (voxels), so a building rests
 /// on it flat whatever the moon's curvature and roughness. `half_m` is half the square's side.
-fn level_ground(world: &mut World, centre: Vec3, half_m: f32, top: f32) {
+pub(crate) fn level_ground(world: &mut World, centre: Vec3, half_m: f32, top: f32) {
     let rock = world.get((Vec3::new(centre.x, top, centre.z) - Vec3::Y * 3.0).floor().as_ivec3());
     assert_ne!(rock, AIR, "no rock to level with");
     let half = vox(half_m).ceil() as i32;
@@ -50,7 +50,7 @@ fn level_ground(world: &mut World, centre: Vec3, half_m: f32, top: f32) {
 }
 
 /// Voxels covering `metres`.
-fn vox(metres: f32) -> f32 {
+pub(crate) fn vox(metres: f32) -> f32 {
     metres / voxel_m()
 }
 

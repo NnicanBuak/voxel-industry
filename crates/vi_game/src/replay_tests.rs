@@ -222,3 +222,51 @@ fn a_throw_replays_identically_and_clicks_during_it_change_nothing() {
     assert_same("same throw, other thread count", &reference, &run(5, single));
     assert_same("clicks during the throw", &reference, &run(2, double));
 }
+
+/// Scenario with a container-to-container monorail and one cart, carrying 60 voxels of regolith.
+fn rail_scenario() -> (AuthoritativeSim, Vec3) {
+    use vi_machines::rail::{RailBuild, RailEndpoint, RailLane};
+    use vi_machines::rail_geometry::RailMode;
+    use vi_machines::PortKind;
+    let (mut state, focus) = scenario();
+    let regolith = state.world.materials().require("regolith").unwrap();
+    let materials = state.world.materials().clone();
+    let centre = state.world.center().as_ivec3();
+    let mut y = state.world.size_voxels() - 1;
+    while y > 0 && state.world.get(IVec3::new(centre.x, y, centre.z)) == vi_core::AIR { y -= 1; }
+    let rock = state.world.get(IVec3::new(centre.x, y - 3, centre.z));
+    // Flat 6 m x 18 m pad of rock under open sky, away from the drill and the sand pile.
+    let pad = IVec3::new(centre.x, y, centre.z + 400);
+    for z in -90..90 { for x in -30..30 {
+        for dy in -6..0 { state.world.set(pad + IVec3::new(x, dy, z), rock); }
+        for dy in 0..40 { state.world.set(pad + IVec3::new(x, dy, z), vi_core::AIR); }
+    } }
+    let origin = Vec3::new(pad.x as f32 + 0.5, pad.y as f32 + 10.0, pad.z as f32 - 63.5);
+    let a = state.machines.place(&mut state.world, vi_machines::Placement::new(vi_machines::MachineKind::Container, origin, Quat::IDENTITY)).unwrap();
+    let b = state.machines.place(&mut state.world, vi_machines::Placement::new(vi_machines::MachineKind::Container, origin + Vec3::Z * 128.0, Quat::IDENTITY)).unwrap();
+    state.machines.inventory_add(a, regolith, 60, &materials);
+    let from = RailEndpoint::Port { machine: a, kind: PortKind::Output };
+    let to = RailEndpoint::Port { machine: b, kind: PortKind::Input };
+    let plan = state.machines.rail_plan(&state.world, RailBuild::Section { from, to, mode: RailMode::Straight }).expect("rail plan");
+    state.machines.rail_commit(&state.world, plan).unwrap();
+    let section = state.machines.rails().sections()[0].id;
+    let plan = state.machines.rail_plan(&state.world, RailBuild::Cart { section, distance_m: 0.0, lane: RailLane::Lower }).unwrap();
+    state.machines.rail_commit(&state.world, plan).unwrap();
+    (state, focus)
+}
+
+#[test]
+fn a_replay_with_monorail_carts_gives_equal_hashes_on_any_thread_count() {
+    let run = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let (mut state, focus) = rail_scenario();
+            (1..=200u64).map(|tick| { state.tick(&command(tick, focus, None), 0.0); state.state_hashes() }).collect::<Vec<_>>()
+        })
+    };
+    let one = run(1);
+    assert_same("rail rerun", &one, &run(1));
+    assert_same("rail, 4 threads", &one, &run(4));
+    let distinct: std::collections::HashSet<u64> = one.iter().map(|h| h.machines).collect();
+    assert!(distinct.len() > 20, "the cart must move and change machine state");
+}

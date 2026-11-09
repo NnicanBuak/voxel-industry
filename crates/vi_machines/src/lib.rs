@@ -21,4 +21,6 @@ pub use progression::{CampaignProgress, CardInfo, JetLevel, ProgressionConfig, R
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod rail_tests;
 

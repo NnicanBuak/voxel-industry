@@ -1632,10 +1632,8 @@ pub fn draw(
                         let amount: u32 = cart.cargo.values().sum();
                         ui.horizontal(|ui| {
                             ui.label(format!("Вагонетка {}: {amount} / {}", cart.id, vi_machines::rail::CART_CAPACITY));
-                            if matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }) {
-                                ui.label(if amount == 0 && cart.lane == vi_machines::rail::RailLane::Lower { "Ожидает загрузки или свободного пути" } else { "Ожидает свободного пути" });
-                            } else if amount == 0 { ui.label("Ожидает место в депо"); }
-                            if ui.add_enabled(amount == 0 && matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. }), egui::Button::new("Убрать пустую вагонетку")).clicked() {
+                            ui.label(rail_wait_label(game.machines.rail_cart_wait(cart)));
+                            if ui.add_enabled(amount == 0 && matches!(cart.phase, vi_machines::rail::RailCartPhase::Parked { .. } | vi_machines::rail::RailCartPhase::Waiting), egui::Button::new("Убрать пустую вагонетку")).clicked() {
                                 actions.inventory_actions.push(crate::tools::InventoryAction::RemoveRailCart { id: cart.id });
                             }
                         });
@@ -1950,5 +1948,18 @@ mod compact_number_tests {
     #[test]
     fn formats_gameplay_messages_without_losing_punctuation() {
         assert_eq!(compact_text("Stored 12478 units; cost 1250000 cr."), "Stored 12.5K units; cost 1.25M cr.");
+    }
+}
+
+/// Depot menu text for a waiting cart; `None` means it is in motion.
+fn rail_wait_label(wait: Option<vi_machines::rail::RailWait>) -> &'static str {
+    use vi_machines::rail::RailWait;
+    match wait {
+        Some(RailWait::DepotFull) => "Ожидает: депо заполнено",
+        Some(RailWait::LoopBusy) => "Ожидает: петля разворота занята",
+        Some(RailWait::NoCargo) => "Ожидает груз",
+        Some(RailWait::ReceiverFull) => "Ожидает: приёмник не принимает груз",
+        Some(RailWait::OppositeDepotFull) => "Ожидает: противоположное депо заполнено",
+        None => "В движении",
     }
 }
