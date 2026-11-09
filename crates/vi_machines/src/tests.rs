@@ -475,27 +475,80 @@ fn launch_site_preserves_the_procedural_ground() {
     assert!(world.export_edits().is_empty());
 }
 
+/// Highest solid voxel face (world y) in the columns under a `half_m` square around `floor`.
+fn column_tops(world: &World, floor: Vec3, half_m: f32) -> (f32, f32) {
+    let n = vox(half_m).round() as i32;
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for dz in -n..n {
+        for dx in -n..n {
+            let column = floor.floor().as_ivec3() + IVec3::new(dx, 0, dz);
+            let mut y = world.size_voxels() - 1;
+            while y > 0 && world.get(IVec3::new(column.x, y, column.z)) == AIR { y -= 1; }
+            lo = lo.min((y + 1) as f32);
+            hi = hi.max((y + 1) as f32);
+        }
+    }
+    (lo, hi)
+}
+
 #[test]
-fn crater_launch_site_sets_deck_height_and_builds_a_metre_thick_foundation() {
+fn crater_site_leaves_the_terrain_untouched_and_hovers_within_a_metre() {
     let mut world = moon_world(640);
     let mut machines = system(&world);
     let floor = ground_point(&world, IVec3::ZERO);
-    machines.place_crater_launch_site(&mut world, floor, Quat::IDENTITY, 1.4).unwrap();
+    let half = platform_edge_m(PAD_PLATFORM_M) * 0.5 + 6.0;
+    let n = vox(half).round() as i32;
+    let sample = |world: &World| -> Vec<_> {
+        let c = floor.floor().as_ivec3();
+        (-n..n).step_by(3).flat_map(|dx| (-n..n).step_by(3).flat_map(move |dz| (-12..40).map(move |dy| IVec3::new(c.x + dx, c.y + dy, c.z + dz))))
+            .map(|cell| world.get(cell)).collect()
+    };
+    let before = sample(&world);
+    machines.place_crater_capsule_site(&mut world, floor, Quat::IDENTITY).unwrap();
+    assert!(before == sample(&world), "the site must not carve or fill any voxel");
+    assert!(world.export_edits().is_empty());
 
-    let deck_top = floor.y + vox(0.7);
-    assert!(machines.launch_site_colliders().any(|obb| {
-        obb.half_extents.x > vox(5.0)
-            && (obb.center.y + obb.half_extents.y - deck_top).abs() < 0.001
-    }));
-    let foundation = world.materials().require("launch_foundation").unwrap();
-    assert!(world.materials().is_machine(foundation));
-    let (origin, _) = machines.rocket_placement().unwrap();
-    let base = origin - Vec3::Y * vox(PLATFORM_HEIGHT_M) + PAD_MODEL_OFFSET_M * vox(1.0);
-    let bottom = (base - Vec3::Y * vox(1.0)).floor().as_ivec3();
-    for offset in [IVec3::ZERO, IVec3::new(105, 0, 105), IVec3::new(-105, 0, -105)] {
-        let cells = (0..12).map(|dy| world.get(bottom + offset + IVec3::Y * dy));
-        assert_eq!(cells.filter(|&material| material == foundation).count(), 10);
+    // Deck underside over the highest floor voxel under the pad: 0..=1 m.
+    let (origin, _) = machines.cargo_capsule_placement().unwrap();
+    let underside = origin.y - vox(0.25);
+    let (low, high) = column_tops(&world, floor, platform_edge_m(PAD_PLATFORM_M) * 0.5);
+    let gap_m = (underside - high) * voxel_m();
+    assert!((0.0..=1.0).contains(&gap_m), "gap to the highest floor voxel {gap_m} m");
+    assert!((underside - low) * voxel_m() <= 1.0 + 1e-3 + (high - low) * voxel_m(), "gap to the lowest floor voxel");
+}
+
+#[test]
+fn starting_site_has_colliders_only_inside_the_pad_and_the_capsule() {
+    let mut world = moon_world(640);
+    let mut machines = system(&world);
+    let floor = ground_point(&world, IVec3::ZERO);
+    machines.place_crater_capsule_site(&mut world, floor, Quat::IDENTITY).unwrap();
+    machines.finish_capsule_descent();
+    let (origin, _) = machines.cargo_capsule_placement().unwrap();
+    let pad_half = platform_edge_m(PAD_PLATFORM_M) * 0.5;
+    let bodies: Vec<_> = machines.launch_site_colliders().collect();
+    assert_eq!(bodies.len(), 5, "one deck slab and the capsule's four hull sections");
+    for obb in &bodies {
+        let local = (obb.center - origin) * voxel_m();
+        let half = obb.half_extents * voxel_m();
+        assert!(local.x.abs() + half.x <= pad_half + 1e-3 && local.z.abs() + half.z <= pad_half + 1e-3, "collider sticks out of the pad: {local:?} {half:?}");
+        assert!(local.y + half.y <= 2.8 + 1e-3, "collider above the capsule: {local:?} {half:?}");
+        assert!(local.y - half.y >= -0.25 - 1e-3, "collider below the deck: {local:?} {half:?}");
     }
+}
+
+#[test]
+fn cargo_intake_sits_on_the_rear_of_the_capsule() {
+    let mut world = moon_world(640);
+    let mut machines = system(&world);
+    let floor = ground_point(&world, IVec3::ZERO);
+    machines.place_crater_capsule_site(&mut world, floor, Quat::IDENTITY).unwrap();
+    let (origin, rotation) = machines.cargo_capsule_placement().unwrap();
+    let receivers = machines.rocket_receivers();
+    assert_eq!(receivers.len(), 1);
+    let local = rotation.inverse() * (receivers[0] - origin) * voxel_m();
+    assert!(local.x.abs() <= 1.3 && (0.0..=2.78).contains(&local.y), "outside the capsule's width and height: {local:?}");
+    assert!((-1.5..=-1.0).contains(&local.z), "not on the rear face: {local:?}");
 }
 
 #[test]
@@ -512,12 +565,12 @@ fn launch_deck_uses_model_collision_without_voxel_hulls() {
     assert!(machines.simulation_regions(&world).len() < 64, "every foundation keeps sand awake");
     // The deck has model collision under the collection ring, without invisible voxel hulls.
     for x in [-1.0, -0.4, 0.4, 1.0] {
-        let below = (origin + Vec3::new(vox(x), -vox(0.25), vox(1.0))).floor().as_ivec3();
+        let below = (origin + Vec3::new(vox(x), -vox(0.15), vox(1.0))).floor().as_ivec3();
         assert_eq!(world.get(below), AIR, "the model deck must not stamp voxels");
         assert!(model_contains(&machines, below.as_vec3() + Vec3::splat(0.5)), "hole in deck collision at {x} m");
     }
     // Model-only collision still reserves the deck and protects it against demolition.
-    let deck = (origin + Vec3::new(vox(3.0), -vox(0.25), 0.0)).floor().as_ivec3();
+    let deck = (origin + Vec3::new(vox(2.0), -vox(0.15), 0.0)).floor().as_ivec3();
     assert!(machines.describe(&world, deck).is_some());
     assert!(!machines.remove_at(&mut world, deck));
     let below = origin + Vec3::new(0.0, -vox(DECK_HEIGHT_M + 0.5), vox(2.0));
@@ -533,7 +586,7 @@ fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
 
     // The deck of foundations survives a blast and cannot be demolished, nor can the rocket.
-    let pad_cell = (origin + Vec3::new(vox(3.95), -vox(0.1), 0.0)).floor().as_ivec3();
+    let pad_cell = (origin + Vec3::new(vox(2.4), -vox(0.1), 0.0)).floor().as_ivec3();
     assert_eq!(world.get(pad_cell), AIR);
     assert!(model_contains(&machines, pad_cell.as_vec3() + Vec3::splat(0.5)));
     assert!(machines.describe(&world, pad_cell).is_some_and(|d| d.starts_with("Launch pad")));
@@ -907,7 +960,7 @@ fn the_launch_site_gives_no_money_and_cannot_be_removed() {
     let mut machines = system(&world);
     let origin = ground_point(&world, IVec3::ZERO);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
-    let pad_cell = (origin + Vec3::new(vox(3.95), -vox(0.1), 0.0)).floor().as_ivec3();
+    let pad_cell = (origin + Vec3::new(vox(2.4), -vox(0.1), 0.0)).floor().as_ivec3();
     assert!(!machines.remove_at(&mut world, pad_cell));
     assert_eq!(machines.credits, 100.0);
 }

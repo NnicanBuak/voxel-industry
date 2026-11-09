@@ -32,6 +32,8 @@ pub const AUTOLIFT_MARGIN_M: f32 = 0.01;
 /// Foundation module footprint and deck thickness, metres.
 pub const PLATFORM_M: f32 = 5.0;
 pub const PLATFORM_HEIGHT_M: f32 = 1.0;
+/// Gap between the starting pad's deck underside and the crater floor under it, metres.
+pub const PAD_GROUND_GAP_M: f32 = 0.1;
 /// Footprint of the launch pad's Foundation, metres.
 pub const PAD_PLATFORM_M: f32 = PLATFORM_M;
 /// Highest a foundation's legs may reach above the ground or the foundation below, metres.
@@ -2518,18 +2520,42 @@ impl MachineSystem {
         self.install_launch_site(world, origin, rotation, false, MachineKind::Rocket)
     }
 
-    /// Sets the main deck collider at half the configured jump height above the crater floor.
-    pub fn place_crater_launch_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat, jump_height_m: f32) -> Result<u32, PlaceError> {
-        self.place_crater_site(world, floor, rotation, jump_height_m, MachineKind::Rocket)
+    /// Stands the rocket on a pad whose deck underside hangs [`PAD_GROUND_GAP_M`] over the
+    /// highest crater-floor voxel under its footprint. The terrain is never edited.
+    pub fn place_crater_launch_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
+        self.place_crater_site(world, floor, rotation, MachineKind::Rocket)
     }
 
-    pub fn place_crater_capsule_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat, jump_height_m: f32) -> Result<u32, PlaceError> {
-        self.place_crater_site(world, floor, rotation, jump_height_m, MachineKind::CargoCapsule)
+    pub fn place_crater_capsule_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
+        self.place_crater_site(world, floor, rotation, MachineKind::CargoCapsule)
     }
 
-    fn place_crater_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat, jump_height_m: f32, ship: MachineKind) -> Result<u32, PlaceError> {
-        let deck_offset = DECK_HEIGHT_M - rocket::DECK_COLLIDER_TOP_M * LAUNCH_MODEL_SCALE;
-        let origin = floor + rotation * Vec3::Y * ((jump_height_m * 0.5 + deck_offset) / self.rates.voxel_m);
+    /// Height of the highest solid voxel face under a pad centred above `floor`, along the pad's
+    /// up axis and relative to `floor`, in voxels.
+    pub fn crater_ground_rise(&self, world: &World, floor: Vec3, rotation: Quat) -> f32 {
+        let up = rotation * Vec3::Y;
+        let center = world.center();
+        let radial = floor - center;
+        let half = platform_edge_m(PAD_PLATFORM_M) * 0.5 / self.rates.voxel_m;
+        let steps = half.round() as i32;
+        let mut rise = f32::MIN;
+        for z in -steps..=steps {
+            for x in -steps..=steps {
+                let dir = (radial + rotation * Vec3::new(x as f32, 0.0, z as f32)).normalize();
+                let start = world.generator().surface_radius(dir) + 8.0;
+                let Some(hit) = vi_world::raycast(world, center + dir * start, -dir, start) else { continue };
+                let ground = dir * (start - hit.distance);
+                rise = rise.max((ground - radial).dot(up));
+            }
+        }
+        if rise == f32::MIN { 0.0 } else { rise }
+    }
+
+    fn place_crater_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat, ship: MachineKind) -> Result<u32, PlaceError> {
+        let rise = self.crater_ground_rise(world, floor, rotation);
+        // The ship stands on the deck top: underside gap plus the deck's thickness over the ground.
+        let top = rise + (PAD_GROUND_GAP_M + rocket::PAD_DECK_THICKNESS_M) / self.rates.voxel_m;
+        let origin = floor + rotation * Vec3::Y * top;
         self.install_launch_site(world, origin, rotation, true, ship)
     }
 
@@ -2546,34 +2572,6 @@ impl MachineSystem {
         self.add_platform_supports(world, &pad, supports, &mut pad_layout);
         self.add_pad_cells(&pad, &mut pad_layout);
         self.check_cells(world, &pad, &pad_layout.hull)?;
-
-        if buried {
-            let x = Xform::new(&pad, self.rates.voxel_m);
-            // The square covers the full underside, including the deck's overhangs.
-            let base = PAD_MODEL_OFFSET_M;
-            let half = Vec3::new(11.0, 0.5, 11.0);
-            let slab = base - Vec3::Y * half.y;
-            let foundation = obb_cells(&x.obb(slab - half, slab + half));
-            self.check_cells_with(world, &pad, &foundation, false)?;
-            let material = world.materials().id("launch_foundation")
-                .or_else(|| world.materials().id("asteroid_rock"))
-                .unwrap_or(self.palette.hull);
-            // Trim terrain sticking through the walkable deck while keeping its base buried.
-            let deck = base.y + rocket::DECK_COLLIDER_TOP_M * LAUNCH_MODEL_SCALE;
-            let clearance = obb_cells(&x.obb(
-                Vec3::new(base.x - half.x, deck, base.z - half.z),
-                Vec3::new(base.x + half.x, deck + 2.0, base.z + half.z),
-            ));
-            for cell in clearance {
-                let material = world.get(cell);
-                if material != AIR && !self.occupied.contains_key(&cell) && !world.materials().is_machine(material) {
-                    world.set(cell, AIR);
-                }
-            }
-            for cell in foundation {
-                world.set_quiet(cell, material);
-            }
-        }
 
         // The models touch at the deck. Give the rocket first claim to their shared cells.
         let id = self.install_layout(world, rocket, false, rocket_layout, None);
@@ -3093,7 +3091,7 @@ mod drill_save_size_tests {
         assert_eq!(machines.credits, credits);
         assert_eq!(machines.machines.iter().find(|m| m.fixed).unwrap().placement.length_m, PAD_PLATFORM_M);
         let x = Xform::new(&rocket, machines.rates.voxel_m);
-        for point in [Vec3::new(0.0, 15.5, 0.0), Vec3::new(7.0, -0.5, 0.0)] {
+        for point in [Vec3::new(0.0, 15.5, 0.0), Vec3::new(2.0, -0.15, 0.0)] {
             let cell = x.to_world(point).floor().as_ivec3();
             assert!(machines.describe(&world, cell).is_some(), "restored model has no ownership at {point:?}");
             assert_eq!(world.get(cell), AIR, "restored model must not stamp voxel geometry");

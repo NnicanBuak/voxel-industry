@@ -13,7 +13,7 @@ use vi_moon::{Cargo, MassProfile};
 use vi_world::World;
 
 // The rocket and its pad keep their own 0.5 m lattice, independent of the rail cell size.
-use super::{obb_cells, Obb, Palette, Visual, Xform, PAD_PLATFORM_M, PLATFORM_HEIGHT_M, TICK_HZ};
+use super::{obb_cells, platform_edge_m, Obb, Palette, Visual, Xform, PAD_PLATFORM_M, PLATFORM_HEIGHT_M, TICK_HZ};
 use crate::progression::Reward;
 
 /// Scale of the rocket and deck models relative to their glTF sources. Both share it: the
@@ -25,7 +25,8 @@ pub const ROCKET_HEIGHT_M: f32 = 16.1;
 pub const ROCKET_HALF_M: f32 = 3.8;
 /// Deck plate above the deck model's base, metres (2.8 m in the source).
 pub const DECK_HEIGHT_M: f32 = 2.8 * LAUNCH_MODEL_SCALE;
-pub(super) const DECK_COLLIDER_TOP_M: f32 = 2.799;
+/// Thickness of the Platform deck model, metres.
+pub(super) const PAD_DECK_THICKNESS_M: f32 = 0.25;
 /// Where the deck model's origin lies in the pad foundation's frame, metres: the marked
 /// circle (centred at (0.45, -0.9) in the source) lies under the rocket's axis and the deck
 /// plate in the foundation's top plane.
@@ -406,101 +407,12 @@ const ROCKET_BOXES: [ModelBox; 10] = [
     model_box([2.42, 11.75, 0.0], [0.5, 0.75, 0.5]),
 ];
 
-/// Bounds measured in launch_pad.glb, in source metres.
+/// Bounds measured in the source model, in source metres.
 const fn bounds(lo: [f32; 3], hi: [f32; 3]) -> ModelBox {
     model_box(
         [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5],
         [(hi[0] - lo[0]) * 0.5, (hi[1] - lo[1]) * 0.5, (hi[2] - lo[2]) * 0.5],
     )
-}
-
-const PAD_DETAILS: &[ModelBox] = &[
-    // Antenna pedestal, shaft and head.
-    bounds([-8.81, 4.101, -2.13], [-6.3, 4.784, 0.353]),
-    bounds([-7.947, 4.133, -1.633], [-6.486, 7.778, -0.176]),
-    bounds([-7.744, 7.778, -1.43], [-6.689, 10.935, -0.379]),
-    // Equipment cluster and pipes on the deck.
-    bounds([-6.858, 2.701, -5.088], [-4.657, 3.385, -2.4]),
-    bounds([-6.572, 3.385, -4.453], [-5.173, 3.905, -3.054]),
-    bounds([-6.513, 3.385, -6.404], [-5.114, 3.905, -5.006]),
-    bounds([-6.377, 3.905, -4.335], [-5.402, 5.663, -3.437]),
-    bounds([-6.315, 3.905, -5.989], [-5.341, 5.663, -5.09]),
-    bounds([-6.445, 5.142, -5.298], [-5.273, 5.858, -4.127]),
-    bounds([-7.946, 2.766, -6.957], [-3.319, 3.743, -6.687]),
-    bounds([-5.65, 2.766, 1.122], [-5.289, 3.775, 7.872]),
-    bounds([-4.928, 2.734, 6.247], [-3.471, 3.775, 7.776]),
-    bounds([0.231, 2.701, -7.146], [6.626, 3.678, -4.991]),
-    bounds([8.296, 0.0, -5.291], [9.759, 3.092, -2.194]),
-    // Crane column, arm and suspended head.
-    bounds([5.611, 2.799, 2.437], [7.643, 8.904, 4.732]),
-    bounds([2.572, 7.705, 2.616], [5.611, 8.682, 3.213]),
-    bounds([2.556, 7.705, 3.391], [5.575, 8.727, 4.325]),
-    bounds([1.53, 7.306, 2.606], [2.314, 8.216, 3.957]),
-    // Ramp landing and sloping surface, fitted separately so there is no vertical lip.
-    bounds([1.971, 2.601, 6.177], [3.971, 2.701, 6.944]),
-    ModelBox { center: [2.971, 1.310, 8.841], half: [1.0, 0.05, 2.351], tilt: 0.612 },
-];
-
-/// Openings cut into launch_pad.glb, in the source model's metres. The same volumes
-/// split the model-fitted colliders so the recess is not blocked by an invisible wall.
-const PAD_CUTOUTS: [(Vec3, Vec3); 4] = [
-    (Vec3::new(-10.2, 0.45, -2.05), Vec3::new(-7.40, 2.75, 0.25)),
-    (Vec3::new(7.20, 0.45, -2.05), Vec3::new(10.8, 2.75, 0.25)),
-    (Vec3::new(-0.70, 0.45, -10.0), Vec3::new(1.60, 2.75, -6.90)),
-    (Vec3::new(-2.50, 0.45, 7.22), Vec3::new(-0.20, 2.75, 10.8)),
-];
-
-fn cut_pad_box(part: ModelBox) -> Vec<ModelBox> {
-    if part.tilt != 0.0 { return vec![part]; }
-    let mut pieces = vec![(Vec3::from(part.center) - Vec3::from(part.half), Vec3::from(part.center) + Vec3::from(part.half))];
-    for (cut_min, cut_max) in PAD_CUTOUTS {
-        let mut next = Vec::new();
-        for (lo, hi) in pieces {
-            let a = lo.max(cut_min);
-            let b = hi.min(cut_max);
-            if !a.cmplt(b).all() { next.push((lo, hi)); continue; }
-            for (min, max) in [
-                (lo, Vec3::new(a.x, hi.y, hi.z)),
-                (Vec3::new(b.x, lo.y, lo.z), hi),
-                (Vec3::new(a.x, lo.y, lo.z), Vec3::new(b.x, a.y, hi.z)),
-                (Vec3::new(a.x, b.y, lo.z), Vec3::new(b.x, hi.y, hi.z)),
-                (Vec3::new(a.x, a.y, lo.z), Vec3::new(b.x, b.y, a.z)),
-                (Vec3::new(a.x, a.y, b.z), Vec3::new(b.x, b.y, hi.z)),
-            ] { if min.cmplt(max).all() { next.push((min, max)); } }
-        }
-        pieces = next;
-    }
-    pieces.into_iter().map(|(lo, hi)| bounds(lo.to_array(), hi.to_array())).collect()
-}
-
-/// Outline of the deck's top face (x, z), with the bevels split at their corners.
-const PAD_OUTLINE: &[(f32, f32)] = &[
-    (-8.146, -4.456), (-8.069, -6.994), (-8.001, -7.089), (-5.548, -7.471),
-    (6.699, -7.622), (6.795, -7.554), (8.263, -4.416), (7.817, 7.096),
-    (7.750, 7.159), (-3.117, 7.970), (-5.593, 8.026), (-5.656, 7.959),
-];
-
-/// Box strips follow the irregular outline instead of blocking air at the corners.
-fn pad_deck_boxes() -> impl Iterator<Item = ModelBox> {
-    let low = -7.622;
-    let high = 8.026;
-    let count = 64;
-    let width = (high - low) / count as f32;
-    (0..count).map(move |i| {
-        let z0 = low + i as f32 * width;
-        let z1 = z0 + width;
-        let z = (z0 + z1) * 0.5;
-        let mut left = f32::INFINITY;
-        let mut right = f32::NEG_INFINITY;
-        for (&(ax, az), &(bx, bz)) in PAD_OUTLINE.iter().zip(PAD_OUTLINE.iter().cycle().skip(1)) {
-            if az.min(bz) <= z && z < az.max(bz) {
-                let x = ax + (bx - ax) * ((z - az) / (bz - az));
-                left = left.min(x);
-                right = right.max(x);
-            }
-        }
-        bounds([left, 0.0, z0], [right, DECK_COLLIDER_TOP_M, z1])
-    })
 }
 
 /// Boxes of a model as oriented boxes: model metres are scaled and moved by `offset` (metres,
@@ -529,11 +441,10 @@ pub(super) fn capsule_colliders(x: Xform) -> Vec<Obb> {
     model_obbs(x, &boxes, Vec3::ZERO)
 }
 
-/// Boxes of the deck model in the pad foundation's frame; their cells become pad hull voxels.
+/// The pad is the drawn Platform deck: one slab under the ship, nothing else. Pad frame, metres.
 pub(super) fn pad_colliders(x: Xform) -> Vec<Obb> {
-    static BOXES: std::sync::OnceLock<Vec<ModelBox>> = std::sync::OnceLock::new();
-    let boxes = BOXES.get_or_init(|| pad_deck_boxes().chain(PAD_DETAILS.iter().copied()).flat_map(cut_pad_box).collect());
-    model_obbs(x, boxes, PAD_MODEL_OFFSET_M)
+    let half = platform_edge_m(PAD_PLATFORM_M) * 0.5;
+    vec![x.obb(Vec3::new(-half, PLATFORM_HEIGHT_M - PAD_DECK_THICKNESS_M, -half), Vec3::new(half, PLATFORM_HEIGHT_M, half))]
 }
 
 /// Cells the rocket owns: those of its box colliders. They carry no voxels.
@@ -547,9 +458,10 @@ pub(super) fn ship_hull_cells(x: Xform, capsule: bool) -> Vec<IVec3> {
     cells
 }
 
-/// Intake centre and outward direction in the rocket frame, metres: a single funnel behind the
-/// capsule. The same position drives collection, navigation and the HUD.
-pub(super) const PAD_INTAKES: [(Vec3, Vec3); 1] = [(Vec3::new(0.0, -1.2, -6.3), Vec3::NEG_Z)];
+/// Intake centre and outward direction in the ship frame, metres: a single zone on the capsule's
+/// rear face (its hull ends at z = -1.5), no model of its own. The same position drives
+/// collection, navigation and the HUD.
+pub(super) const PAD_INTAKES: [(Vec3, Vec3); 1] = [(Vec3::new(0.0, 1.0, -1.5), Vec3::NEG_Z)];
 pub(super) const INTAKE_NEAR: f32 = -0.2;
 pub(super) const INTAKE_FAR: f32 = 3.0;
 pub(super) fn intake_half_width(depth: f32) -> f32 { 1.1 + depth.max(0.0) * 0.35 }
@@ -679,23 +591,16 @@ mod voxel_model_tests {
     }
 
     #[test]
-    fn pad_colliders_follow_the_deck_ramp_and_protrusions() {
+    fn pad_collider_is_the_platform_deck_slab() {
         let x = Xform { origin: Vec3::splat(100.0), rotation: Quat::from_rotation_z(0.31), scale: 10.0 };
         let boxes = pad_colliders(x);
-        let blocked = |model_point: Vec3| {
-            let point = x.to_world(model_point + PAD_MODEL_OFFSET_M);
-            boxes.iter().any(|b| {
-                let local = b.rotation.inverse() * (point - b.center);
-                local.abs().cmple(b.half_extents).all()
-            })
-        };
-        assert!(blocked(Vec3::new(0.0, 2.798, 0.0)));
-        assert!(!blocked(Vec3::new(0.0, 2.810, 0.0)));
-        assert!(!blocked(Vec3::new(7.9, 2.7, -7.5)), "bevel corner is open");
-        assert!(blocked(Vec3::new(2.97, 1.32, 8.87)), "ramp surface");
-        assert!(!blocked(Vec3::new(2.97, 1.44, 8.87)), "air above the ramp");
-        assert!(blocked(Vec3::new(-7.2, 9.5, -0.9)), "antenna head");
-        assert!(!blocked(Vec3::new(3.5, 6.0, 2.9)), "air below the crane arm");
+        assert_eq!(boxes.len(), 1);
+        let half = platform_edge_m(PAD_PLATFORM_M) * 0.5 * 10.0;
+        let top = x.to_world(Vec3::new(0.0, PLATFORM_HEIGHT_M, 0.0));
+        let b = &boxes[0];
+        assert!((b.rotation.inverse() * (top - b.center)).y.abs() - b.half_extents.y < 1e-3);
+        assert!((b.half_extents.x - half).abs() < 1e-3 && (b.half_extents.z - half).abs() < 1e-3);
+        assert!((b.half_extents.y * 2.0 - PAD_DECK_THICKNESS_M * 10.0).abs() < 1e-3);
     }
 
     #[test]

@@ -2047,11 +2047,10 @@ impl Game {
         let floor = self.world.center() + up * top_solid_radius(&self.world, up);
         // A bay faces the player.
         let rotation = basis_rotation(up, -self.spawn.frame.north);
-        let jump = self.player.config.jump_height;
         let result = if capsule {
-            self.machines.place_crater_capsule_site(&mut self.world, floor, rotation, jump)
+            self.machines.place_crater_capsule_site(&mut self.world, floor, rotation)
         } else {
-            self.machines.place_crater_launch_site(&mut self.world, floor, rotation, jump)
+            self.machines.place_crater_launch_site(&mut self.world, floor, rotation)
         };
         match result {
             Ok(_) => self.stand_at_rocket(),
@@ -2067,7 +2066,7 @@ impl Game {
     pub fn rocket_stand(&self) -> Option<(Vec3, Vec3, f32)> {
         let m = |metres: f32| metres / vi_core::units::WORLD_VOXEL_SIZE_M;
         let (origin, rotation) = self.machines.rocket_placement()?;
-        let (distance, pitch) = if self.machines.cargo_capsule_placement().is_some() { (2.6, 0.0) } else { (PLAYER_BEHIND_M, SPAWN_PITCH_RAD) };
+        let (distance, pitch) = if self.machines.cargo_capsule_placement().is_some() { (2.0, 0.0) } else { (PLAYER_BEHIND_M, SPAWN_PITCH_RAD) };
         // The rocket's own axes: in near-zero gravity the local up is no guide.
         let back = rotation * Vec3::Z;
         let feet = origin + back * m(distance) + rotation * Vec3::Y * m(0.05);
