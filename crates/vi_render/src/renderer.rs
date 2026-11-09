@@ -3153,6 +3153,15 @@ impl VoxelRenderer {
         // The next sync assigns level-1 aggregate pages by the footprint this view can reach;
         // coarser voxel detail reaches each LOD level as if pixels were that much larger.
         let lod_pixels = self.effective_lod_pixels(camera.position, pixel_angle);
+        // Throttled streaming: pull the fog in and thicken it so unloaded far regions fade out.
+        // Moves with the slewed range, so it narrows and widens smoothly. User settings stay as set.
+        let throttle = (1.0 - self.gpu_world.effective_range() / 1024.0).clamp(0.0, 1.0);
+        let mut fog_start = self.fog_distance_m.max(0.0) * vi_core::units::VOXELS_PER_METRE;
+        let mut fog_density = self.fog_density.max(0.0) * vi_core::units::WORLD_VOXEL_SIZE_M;
+        if throttle > 0.0 && self.fog_density > 0.0 {
+            fog_start = fog_start.min(self.gpu_world.effective_range() * 0.5);
+            fog_density *= 1.0 + 4.0 * throttle;
+        }
         self.gpu_world.set_pixel_angle(pixel_angle * lod_pixels);
         let earth_dir = scene.earth_dir.normalize();
         let earth_axis = if earth_dir.y.abs() > 0.9 {
@@ -3348,8 +3357,8 @@ impl VoxelRenderer {
             previous_cam_pos: light_frame.as_ref().map_or([0.0; 4], |f| f.previous_camera),
             history_state: light_frame.as_ref().map_or([0; 4], |f| f.state),
             fog: [
-                self.fog_distance_m.max(0.0) * vi_core::units::VOXELS_PER_METRE,
-                self.fog_density.max(0.0) * vi_core::units::WORLD_VOXEL_SIZE_M,
+                fog_start,
+                fog_density,
                 self.terrain[1] + (self.radius * 0.03).clamp(24.0, 128.0),
                 (self.radius * 0.03).clamp(24.0, 128.0),
             ],
