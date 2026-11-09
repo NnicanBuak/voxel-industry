@@ -4631,6 +4631,59 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a native GPU; an edit that leaves the surface untouched must not change its normals"]
+    fn hidden_edit_does_not_change_surface_normals_in_its_region() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(32);
+        let surface = (world.center() + Vec3::Y * world.generator().surface_radius(Vec3::Y)).floor().as_ivec3();
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("edited normal continuity"),
+            size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, texture.format(), &world);
+        renderer.progressive = 1;
+        renderer.fog_density = 0.0;
+        renderer.normals_debug = true;
+        renderer.wait_for_active_pipelines(&gpu.device);
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
+            show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
+        let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
+            for _ in 0..6 {
+                renderer.sync(&gpu.device, &gpu.queue, world);
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (128, 128), camera, &scene);
+                gpu.queue.submit([encoder.finish()]);
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            }
+            crate::read_texture_rgba8(&gpu, &texture).unwrap()
+        };
+        // Camera distances span the mid-range where voxels cover 0.15..0.65 pixel.
+        let mut worst = 0usize;
+        for height in [20.0f32, 40.0, 70.0, 110.0] {
+            let camera = Camera { position: surface.as_vec3() + Vec3::new(0.5, height, height * 0.5),
+                forward: Vec3::new(0.0, -2.0, -1.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
+            let before = draw(&mut renderer, &mut world, &camera);
+            // A cavity 12 voxels below the surface flags the region as edited without touching the visible surface.
+            let hidden = surface - IVec3::Y * 12;
+            let original = world.get(hidden);
+            world.set(hidden, 0);
+            let after = draw(&mut renderer, &mut world, &camera);
+            world.set(hidden, original);
+            draw(&mut renderer, &mut world, &camera);
+            let differing = before.chunks_exact(4).zip(after.chunks_exact(4))
+                .filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 6)).count();
+            eprintln!("height {height}: {differing} of {} pixels differ by more than 6/255", 128 * 128);
+            worst = worst.max(differing);
+        }
+        assert!(worst < 16, "an edit below the surface changed {worst} surface normals");
+    }
+
+    #[test]
     #[ignore = "requires a native GPU; validates wireframe triangles and mode transitions"]
     fn wireframe_is_monochrome_and_independent_of_lighting_modes() {
         let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
