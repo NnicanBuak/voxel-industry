@@ -179,6 +179,8 @@ struct LoadingPreview {
 struct Handover {
     receiver: Receiver<Prepared>,
     started: Instant,
+    /// Warm-up progress of the background thread, shown on the loading screen.
+    progress: Arc<crate::warmup::Progress>,
 }
 
 /// With `stand_in` the window shows the sky while the real moon is generated and uploaded.
@@ -1081,6 +1083,8 @@ impl App {
         let graphics = game.graphics;
         let pipeline_cache = gfx.gpu.pipeline_cache.clone();
         let (sender, receiver) = mpsc::channel();
+        let progress = Arc::new(crate::warmup::Progress::default());
+        let thread_progress = progress.clone();
         let spawned = std::thread::Builder::new().name("moon-handover".into()).spawn(move || {
             let prepared = background::run(|| {
                 game.start_background_simulation()?;
@@ -1093,12 +1097,16 @@ impl App {
                     renderer.set_models(&device, &queue, &game.model_instances())?;
                 }
                 renderer.prepare_active_pipelines(&device);
+                // NOTE: the loading screen stays up while the zone around the spawn is uploaded.
+                if crate::warmup::enabled() {
+                    game.warmup = Some(crate::warmup::run(&mut game, &mut renderer, &device, &queue, &thread_progress));
+                }
                 Ok((game, renderer))
             });
             let _ = sender.send(prepared);
         });
         match spawned {
-            Ok(_) => self.handover = Some(Handover { receiver, started: Instant::now() }),
+            Ok(_) => self.handover = Some(Handover { receiver, started: Instant::now(), progress }),
             Err(e) => self.error = Some(e.into()),
         }
     }
@@ -1156,6 +1164,11 @@ impl App {
             self.begin_handover(game);
         }
         self.finish_handover();
+        if let (Some(handover), Some(menu)) = (&self.handover, &mut self.main_menu) {
+            if let Some(text) = handover.progress.text().filter(|_| menu.loading.is_some()) {
+                menu.loading = Some(text);
+            }
+        }
     }
 
     /// Swaps in the moon prepared by [`Self::begin_handover`] once it is ready.
@@ -1535,7 +1548,7 @@ impl App {
                 preparing_renderer.then(|| "Preparing renderer".to_string())
             }
         } else if let Some(handover) = &self.handover {
-            Some(format!("Готовим графику… {:.0} с", handover.started.elapsed().as_secs_f32()))
+            Some(handover.progress.text().unwrap_or_else(|| format!("Готовим графику… {:.0} с", handover.started.elapsed().as_secs_f32())))
         } else if worldgen.generating() {
             #[cfg(any(debug_assertions, test))]
             let scenario = worldgen.scenario_loading_status();

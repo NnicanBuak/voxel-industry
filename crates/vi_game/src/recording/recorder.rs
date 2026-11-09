@@ -90,7 +90,7 @@ impl Recorder {
             start: if new_world { Start::New } else {
                 Start::Snapshot { file: format!("{name}{}/world.sav", store::SNAPSHOT_SUFFIX) }
             },
-            window: [ctx.window.0, ctx.window.1], system: ctx.system,
+            window: [ctx.window.0, ctx.window.1], system: ctx.system, warmup: game.warmup.clone(),
         };
         let file = File::create(store::recording_path(dir, &name)).context("creating the recording file")?;
         let mut recorder = Self {

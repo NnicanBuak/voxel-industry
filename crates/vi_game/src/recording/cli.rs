@@ -11,7 +11,7 @@ use super::store;
 
 pub const USAGE: &str = "\
 Replay of F6 recordings (debug build):
-  voxel-industry --replay <file.jsonl|name> [--render] [--size WxH] [--ticks N] [--json <out.json>]
+  voxel-industry --replay <file.jsonl|name> [--render] [--no-warmup] [--size WxH] [--ticks N] [--json <out.json>]
   voxel-industry --replay-window <file.jsonl|name>   (visible benchmark in the game window; F3 overlay, Esc exits)
   voxel-industry --replay-list
   voxel-industry --replay-synthetic <out.jsonl> [--radius N] [--seconds S] [--speed M/S] [--altitude M]
@@ -59,6 +59,7 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
         render: take_flag(&mut args, "--render"),
         size: take_value(&mut args, "--size")?.map(|s| parse_size(&s)).transpose()?,
         max_ticks: take_value(&mut args, "--ticks")?.map(|s| s.parse()).transpose()?,
+        no_warmup: take_flag(&mut args, "--no-warmup"),
     };
     let json = take_value(&mut args, "--json")?.map(PathBuf::from);
     if let Some(extra) = args.first() { bail!("unknown option {extra}\n{USAGE}"); }
@@ -89,14 +90,19 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
                 let label = format!("повторный рендер офскрин на {}", result.adapter.as_deref().unwrap_or("?"));
                 let r = report::analyze(&label, &result.frames);
                 println!("{}", r.text());
+                match &result.warmup {
+                    Some(w) => println!("warmup_ms: {:.0}, warmup_regions: {}", w.ms, w.regions),
+                    None => println!("warmup_ms: 0, warmup_regions: 0 (--no-warmup)"),
+                }
                 replayed = Some(r);
             }
         }
     }
     if let Some(out) = json {
         #[derive(serde::Serialize)]
-        struct All<'a> { hash: &'a replay::HashCheck, ticks: &'a report::TickReport, recorded: &'a report::Report, replayed: Option<&'a report::Report> }
-        let all = All { hash, ticks: &ticks, recorded: &recorded, replayed: replayed.as_ref() };
+        struct All<'a> { hash: &'a replay::HashCheck, ticks: &'a report::TickReport, recorded: &'a report::Report, replayed: Option<&'a report::Report>, warmup_ms: f32, warmup_regions: u32 }
+        let (warmup_ms, warmup_regions) = result.warmup.as_ref().map_or((0.0, 0), |w| (w.ms, w.regions));
+        let all = All { hash, ticks: &ticks, recorded: &recorded, replayed: replayed.as_ref(), warmup_ms, warmup_regions };
         std::fs::write(&out, serde_json::to_vec_pretty(&all)?).with_context(|| format!("writing {}", out.display()))?;
         println!("JSON-отчёт: {}", out.display());
     }

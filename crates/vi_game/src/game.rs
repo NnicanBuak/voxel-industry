@@ -694,6 +694,8 @@ pub struct Game {
     /// Milliseconds spent applying worker results to the render world since last taken.
     pub world_apply_ms: f32,
     pub background_ticks: u64,
+    /// Loading-screen warm-up of this world's renderer; `None` when it did not run.
+    pub warmup: Option<crate::warmup::WarmupInfo>,
     /// F6 recording in progress (debug builds only).
     #[cfg(any(debug_assertions, test))]
     pub recorder: Option<crate::recording::Recorder>,
@@ -798,6 +800,7 @@ impl Game {
             sim_timing_log: Vec::new(),
             world_apply_ms: 0.0,
             background_ticks: 0,
+            warmup: None,
             #[cfg(any(debug_assertions, test))]
             recorder: None,
             #[cfg(any(debug_assertions, test))]

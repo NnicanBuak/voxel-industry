@@ -56,6 +56,12 @@ const STREAM_HARD_FACTOR: f32 = 1.5;
 /// Regions per pyramid batch while streaming (the time check runs between batches).
 const STREAM_BATCH: usize = 2;
 
+/// Budget of a sync: the adaptive one from the planner, raised to the floor a loading screen asks
+/// for (never lowered; floor 0 = gameplay).
+fn effective_stream_budget_ms(adaptive: f32, floor: f32) -> f32 {
+    adaptive.max(floor)
+}
+
 /// Exact-detail residency of the GPU mirror (architecture stage 4).
 ///
 /// The world keeps exact voxels; the GPU holds a region either exactly or as its far tier:
@@ -292,6 +298,8 @@ pub struct GpuWorld {
     deferred_stream: HashMap<usize, u64>,
     /// Measured CPU cost of one streamed region with explicit data, ms (moving average).
     stream_cost_ms: f32,
+    /// Lower bound of the per-sync upload budget, ms. Non-zero only during the loading-screen warm-up.
+    stream_budget_floor_ms: f32,
     range: crate::stream_plan::RangeController,
     /// Queue length after the previous plan; scales this sync's budget.
     deferred_prev: u32,
@@ -491,7 +499,7 @@ impl GpuWorld {
         let tables = vec![0; 1024 * TABLE_WORDS];
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let mut result = Self {
-            lod_cache: HashMap::new(), lod_pending: HashMap::new(), lod_precomputed: HashMap::new(), deferred_stream: HashMap::new(), stream_cost_ms: 0.5, range: Default::default(), deferred_prev: 0,
+            lod_cache: HashMap::new(), lod_pending: HashMap::new(), lod_precomputed: HashMap::new(), deferred_stream: HashMap::new(), stream_cost_ms: 0.5, range: Default::default(), deferred_prev: 0, stream_budget_floor_ms: 0.0,
             dag: hashdag.then(vi_world::dag::MaterialDag::new),
             dag_lod: if hashdag { vec![[0; 4]; 1024 * 64] } else { Vec::new() },
             dag_lod_writes: Vec::new(),
@@ -733,6 +741,24 @@ impl GpuWorld {
     /// Camera position for residency and streaming order, voxels.
     pub fn set_focus(&mut self, focus: Vec3) {
         self.residency.focus = focus;
+    }
+
+    /// Lower bound of the upload budget of one sync, ms. Loading screens raise it, gameplay keeps
+    /// the planner's adaptive budget (`None`).
+    pub fn set_stream_budget_floor_ms(&mut self, floor: Option<f32>) {
+        self.stream_budget_floor_ms = floor.unwrap_or(0.0).max(0.0);
+    }
+
+    /// Regions still waiting for upload within `radius` voxels of the focus.
+    pub fn waiting_within(&self, radius: f32) -> u32 {
+        let near = |index: &usize| self.focus_distance(*index) <= radius;
+        (self.deferred_stream.keys().filter(|i| near(i)).count()
+            + self.pending.keys().filter(|i| !self.deferred_stream.contains_key(i) && near(i)).count()) as u32
+    }
+
+    /// Effective exact range of the stream controller, voxels.
+    pub fn stream_range(&self) -> f32 {
+        self.range.range()
     }
 
     /// Pixel angle of the view being rendered, radians; drives level-1 page residency.
@@ -1045,7 +1071,7 @@ impl GpuWorld {
                     } else { Class::Rest };
                 Candidate { index, mask, class, dist: self.focus_distance(index) }
             }).collect();
-            let budget = crate::stream_plan::budget_ms(self.deferred_prev);
+            let budget = effective_stream_budget_ms(crate::stream_plan::budget_ms(self.deferred_prev), self.stream_budget_floor_ms);
             self.stats.stream_budget_ms = budget;
             let plan = crate::stream_plan::plan(cands, self.stream_cost_ms, budget, self.range.range());
             self.stats.stream_limit = plan.limit;
@@ -1805,6 +1831,13 @@ fn grow_buffer(device: &wgpu::Device, queue: &wgpu::Queue, old: &wgpu::Buffer, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_budget_defaults_without_warmup_and_never_drops_below_it() {
+        assert_eq!(effective_stream_budget_ms(6.0, 0.0), 6.0, "gameplay keeps the adaptive budget");
+        assert_eq!(effective_stream_budget_ms(12.0, 5.0), 12.0, "a floor never lowers it");
+        assert_eq!(effective_stream_budget_ms(6.0, 60.0), 60.0);
+    }
 
     #[test]
     fn region_block_matches_world_reads_with_hidden_cells_on_both_sides() {

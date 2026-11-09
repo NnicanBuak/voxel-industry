@@ -67,7 +67,7 @@ pub fn flyover(game: &Game, name: &str, spec: &FlyoverSpec) -> String {
         game_version: env!("CARGO_PKG_VERSION").into(), git_commit: env!("VI_GIT_COMMIT").into(), debug_build: true,
         rules_version: vi_core::determinism::SIMULATION_RULES_VERSION, sim_hz: SIM_HZ, config: game.config.clone(),
         graphics: serde_json::to_value(&game.graphics).unwrap_or_default(), start: Start::New, window: [1280, 720],
-        system: BTreeMap::from([("source".to_owned(), "synthetic flyover".to_owned())]),
+        system: BTreeMap::from([("source".to_owned(), "synthetic flyover".to_owned())]), warmup: None,
     };
     let mut lines = vec![Line::Header(Box::new(header))];
     let ticks = (spec.seconds * SIM_HZ).round() as u64;
