@@ -189,3 +189,22 @@ fn pearson_and_growth_are_computed_on_known_series() {
     assert!(r.growing_timings.iter().any(|g| g.key == "upload.update_ms" && g.per_minute > 0.0));
     assert!(!r.growing_timings.iter().any(|g| g.key == "cpu.ui_ms"));
 }
+
+#[test]
+fn delete_confirmation_state_and_replay_command() {
+    use super::menu::{replay_args, replay_report_path, RecordingMenu};
+    let mut menu = RecordingMenu::default();
+    assert!(menu.confirm().is_none());
+    menu.request_delete("a");
+    assert_eq!(menu.pending_delete(), Some("a"));
+    menu.cancel_delete();
+    assert!(menu.pending_delete().is_none() && menu.confirm().is_none());
+    menu.request_delete("a");
+    menu.request_delete("b");
+    assert_eq!(menu.confirm().as_deref(), Some("b"));
+    assert!(menu.pending_delete().is_none());
+    assert_eq!(replay_args("2026-11-09_14-03-22_render"), ["--replay", "2026-11-09_14-03-22_render", "--render"]);
+    let path = replay_report_path(std::path::Path::new("T"), "x");
+    assert!(path.ends_with(std::path::Path::new("voxel-industry").join("replay").join("x.txt")));
+    assert!(!menu.replay_running("x"));
+}
