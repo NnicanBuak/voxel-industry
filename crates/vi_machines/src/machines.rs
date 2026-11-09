@@ -708,7 +708,7 @@ pub struct MachineInventory {
 }
 
 /// Direction of material flow through a building connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PortKind {
     /// Carries away what the building produces.
     Output,
@@ -765,6 +765,7 @@ pub struct MachineSystem {
     palette: Palette,
     rates: Rates,
     machines: Vec<Machine>,
+    rails: crate::rail::RailSystem,
     occupied: Arc<Occupancy>,
     next_id: u32,
     tick: u64,
@@ -848,6 +849,7 @@ impl MachineSystem {
 
             },
             machines: Vec::new(),
+            rails: crate::rail::RailSystem::default(),
             occupied: Arc::new(Occupancy::default()),
             next_id: 1,
             tick: 0,
@@ -1957,6 +1959,7 @@ impl MachineSystem {
     /// Rockets and the launch pad stay: the game has no way to build another.
     fn remove_machine(&mut self, world: &mut World, id: u32) -> bool {
         let Some(index) = self.machines.iter().position(|m| m.id == id) else { return false };
+        if self.rails.contains_machine(id) { return false; }
         if self.machines[index].placement.kind.is_cargo_ship() || self.machines[index].fixed {
             return false;
         }
@@ -2134,6 +2137,459 @@ impl MachineSystem {
             }
         }
         snapped
+    }
+
+    pub fn rails(&self) -> &crate::rail::RailSystem { &self.rails }
+
+    pub fn rails_save(&self) -> crate::rail::RailSave { self.rails.save() }
+
+    pub fn restore_rails(&mut self, save: crate::rail::RailSave) -> Result<(), crate::rail::RailBuildError> {
+        use crate::rail::{RailBuildError, RailEndpoint};
+        let rails = crate::rail::RailSystem::restore(save, self.rates.voxel_m)?;
+        for endpoint in rails.sections().iter().flat_map(|s| [s.from, s.to]).chain(rails.turnarounds().iter().copied()) {
+            if let RailEndpoint::Port { machine, kind } = endpoint {
+                if !self.rail_ports().iter().any(|p| p.machine == machine && p.kind == kind) { return Err(RailBuildError::InvalidEndpoint); }
+            }
+        }
+        self.rails = rails;
+        Ok(())
+    }
+
+    /// Connection points are on the front or back face, in world voxel coordinates.
+    pub fn rail_ports(&self) -> Vec<crate::rail::RailPort> {
+        use crate::rail::{RailEndpoint, RailPort};
+        use crate::rail_geometry::RailAnchor;
+        let mut out = Vec::new();
+        for m in &self.machines {
+            let kinds: &[PortKind] = match m.placement.kind {
+                MachineKind::Drill => &[PortKind::Output],
+                MachineKind::Container | MachineKind::Compressor => &[PortKind::Input, PortKind::Output],
+                _ => &[],
+            };
+            let size = if m.placement.kind == MachineKind::Drill { drill_size(m.drill_scale) } else { m.placement.kind.size_m(m.placement.length_m) };
+            for &kind in kinds {
+                let sign = if kind == PortKind::Output { 1.0 } else { -1.0 };
+                let rotation = m.placement.rotation;
+                let anchor = RailAnchor {
+                    position: m.placement.origin + rotation * Vec3::new(0.0, crate::rail_geometry::PORT_AXIS_M, sign * (size.z * 0.5 + crate::rail_geometry::PORT_REACH_M)) / self.rates.voxel_m,
+                    outward: rotation * Vec3::Z * sign,
+                    up: rotation * Vec3::Y,
+                };
+                let connected = self.rails.connected(RailEndpoint::Port { machine: m.id, kind });
+                out.push(RailPort { machine: m.id, kind, anchor, connected });
+            }
+        }
+        out
+    }
+
+    pub fn rail_endpoint_anchor(&self, endpoint: crate::rail::RailEndpoint) -> Option<crate::rail_geometry::RailAnchor> {
+        use crate::rail::RailEndpoint;
+        match endpoint {
+            RailEndpoint::Port { machine, kind } => self.rail_ports().into_iter().find(|p| p.machine == machine && p.kind == kind).map(|p| p.anchor),
+            RailEndpoint::Ground { anchor } => Some(anchor),
+            RailEndpoint::Support { id, end } if end <= 1 => self.rails.supports.iter().find(|s| s.id == id && s.section.is_none()).map(|s| {
+                let mut a = s.anchor; if end == 1 { a.outward = -a.outward; } a
+            }),
+            RailEndpoint::Free { section, end } if end <= 1 => self.rails.sections.iter().find(|s| s.id == section && matches!(if end == 0 { s.from } else { s.to }, RailEndpoint::Ground { .. })).map(|s| {
+                let mut a = if end == 0 { s.anchors.0 } else { s.anchors.1 }; a.outward = -a.outward; a
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn rail_plan(&self, world: &World, command: crate::rail::RailBuild) -> Result<crate::rail::RailPlan, crate::rail::RailBuildError> {
+        use crate::rail::{RailBuild, RailBuildError as E, RailEndpoint, RailPlan, RailSupport};
+        use crate::rail_geometry::{RailAnchor, RailMode};
+        let support = |anchor: RailAnchor| -> Option<RailSupport> {
+            let up = anchor.up.try_normalize()?;
+            let steps = (30.0 / self.rates.voxel_m).ceil() as usize;
+            for i in 1..=steps {
+                let p = anchor.position - up * i as f32;
+                if world.get(p.floor().as_ivec3()) != AIR {
+                    return Some(RailSupport { id: 0, anchor, ground: p + up, section: None });
+                }
+            }
+            None
+        };
+        let clear_path = |path: &crate::rail_geometry::RailPath, both_sides: bool| -> bool {
+            let steps = (path.len_m() / (self.rates.voxel_m * 0.5)).ceil().max(1.0) as usize;
+            for step in 0..=steps {
+                let pose = path.sample(path.len_m() * step as f32 / steps as f32);
+                for side in 0..if both_sides { 2 } else { 1 } {
+                    let rotation = if side == 0 { pose.rotation } else { pose.rotation * Quat::from_rotation_x(std::f32::consts::PI) };
+                    for x in [-0.065, 0.0, 0.065] { for y in [-0.009, 0.04, 0.091] { for z in [-0.221, -0.17, -0.12, -0.07, -0.02, 0.03] {
+                        let cell = (pose.position + rotation * Vec3::new(x, y, z) / self.rates.voxel_m).floor().as_ivec3();
+                        if !world.in_bounds(cell) || world.get(cell) != AIR || self.occupied.contains_key(&cell) { return false; }
+                    } } }
+                }
+            }
+            true
+        };
+        let mut plan = RailPlan { command, path: None, auto_supports: Vec::new(), revision: self.rails.revision, anchors: None };
+        match command {
+            RailBuild::Section { from, to, mode } => {
+                if from == to || self.rails.connected(from) || self.rails.connected(to) { return Err(E::Occupied); }
+                if let (Some(a), Some(b)) = (self.rails.attached_section(from), self.rails.attached_section(to)) {
+                    if self.rails.component(a).contains(&b) { return Err(E::InvalidEndpoint); }
+                }
+                let mut ports = Vec::new();
+                for endpoint in [from, to] {
+                    if matches!(endpoint, RailEndpoint::Port { .. }) { ports.push(endpoint); }
+                    if let Some(id) = self.rails.attached_section(endpoint) { ports.extend(self.rails.component_ports(id)); }
+                }
+                if ports.len() > 2 { return Err(E::InvalidEndpoint); }
+                if let [RailEndpoint::Port { machine: a, kind: ka }, RailEndpoint::Port { machine: b, kind: kb }] = ports.as_slice() {
+                    if a == b || ka == kb { return Err(E::InvalidEndpoint); }
+                }
+                for endpoint in [from, to] {
+                    if matches!(endpoint, RailEndpoint::Port { .. }) && !self.rails.turnarounds.contains(&endpoint) {
+                        let anchor = self.rail_endpoint_anchor(endpoint).ok_or(E::InvalidEndpoint)?;
+                        if !clear_path(&crate::rail_geometry::RailPath::turnaround(anchor, self.rates.voxel_m), false) { return Err(E::Collision); }
+                    }
+                }
+                let mut a = self.rail_endpoint_anchor(from).ok_or(E::InvalidEndpoint)?;
+                let mut b = self.rail_endpoint_anchor(to).ok_or(E::InvalidEndpoint)?;
+                let direction = (b.position - a.position).try_normalize().ok_or(E::InvalidGeometry)?;
+                if mode != RailMode::Corner && matches!(from, RailEndpoint::Ground { .. }) { a.outward = direction; }
+                if mode != RailMode::Corner && matches!(to, RailEndpoint::Ground { .. }) { b.outward = -direction; }
+                let path = crate::rail_geometry::RailPath::between(a, b, mode, self.rates.voxel_m).ok_or(E::InvalidGeometry)?;
+                // Check the cart envelope on both sides of every sample, including the ends.
+                if !clear_path(&path, true) { return Err(E::Collision); }
+                for existing in &self.rails.sections {
+                    let joins = [(from, a), (to, b)].into_iter().filter_map(|(endpoint, anchor)| {
+                        let joins = match endpoint {
+                            RailEndpoint::Free { section, .. } => section == existing.id,
+                            RailEndpoint::Support { id, end } => [existing.from, existing.to].contains(&RailEndpoint::Support { id, end: 1 - end }),
+                            _ => false,
+                        };
+                        joins.then_some(anchor.position)
+                    }).collect::<Vec<_>>();
+                    let clearance = 0.25 / self.rates.voxel_m;
+                    for pose in path.samples() {
+                        for other in existing.path.samples() {
+                            if pose.position.distance_squared(other.position) < clearance * clearance && !joins.iter().any(|p|
+                                pose.position.distance(*p) * self.rates.voxel_m < 0.40 && other.position.distance(*p) * self.rates.voxel_m < 0.40) {
+                                return Err(E::Collision);
+                            }
+                        }
+                    }
+                }
+                for pose in path.support_poses(2.0) {
+                    let anchor = RailAnchor { position: pose.position, outward: pose.rotation * Vec3::Z, up: pose.rotation * Vec3::Y };
+                    if !self.rails.supports.iter().any(|s| s.anchor.position.distance(anchor.position) * self.rates.voxel_m < 0.25) {
+                        plan.auto_supports.push(support(anchor).ok_or(E::Collision)?);
+                    }
+                }
+                for (endpoint, anchor) in [(from, a), (to, b)] {
+                    if matches!(endpoint, RailEndpoint::Ground { .. }) &&
+                        !self.rails.supports.iter().chain(plan.auto_supports.iter()).any(|s| s.anchor.position.distance(anchor.position) * self.rates.voxel_m < 0.25) {
+                        plan.auto_supports.push(support(anchor).ok_or(E::Collision)?);
+                    }
+                }
+                plan.anchors = Some((a, b));
+                plan.path = Some(path);
+            }
+            RailBuild::Support { anchor } => {
+                if !anchor.position.is_finite() || anchor.up.try_normalize().is_none() || anchor.outward.try_normalize().is_none() { return Err(E::InvalidGeometry); }
+                plan.auto_supports.push(support(anchor).ok_or(E::Collision)?);
+            }
+            RailBuild::Turnaround { port } => {
+                if !matches!(port, RailEndpoint::Port { .. }) || self.rails.turnarounds.contains(&port) { return Err(E::InvalidEndpoint); }
+                let anchor = self.rail_endpoint_anchor(port).ok_or(E::InvalidEndpoint)?;
+                let path = crate::rail_geometry::RailPath::turnaround(anchor, self.rates.voxel_m);
+                if !clear_path(&path, false) { return Err(E::Collision); }
+                plan.path = Some(path);
+            }
+            RailBuild::Cart { section, distance_m, lane } => {
+                let s = self.rails.sections.iter().find(|s| s.id == section).ok_or(E::NotFound)?;
+                if !distance_m.is_finite() || !(0.0..=s.path.len_m()).contains(&distance_m) { return Err(E::InvalidEndpoint); }
+                let route = self.rails.route(section).ok_or(E::IncompleteLine)?;
+                if self.rails.carts.iter().filter(|c| route.iter().any(|(id, _)| *id == c.section)).count() >= 7 { return Err(E::CartLimit); }
+                let reserved = self.rails.carts.iter().filter(|c| route.iter().any(|(id, _)| *id == c.section) &&
+                    (c.lane == lane) != matches!(c.phase, crate::rail::RailCartPhase::Turnaround { .. })).count();
+                if reserved >= crate::rail::DEPOT_CAPACITY { return Err(E::DepotFull); }
+                if self.rails.carts.iter().any(|c| c.section == section && c.lane == lane && (c.distance_m - distance_m).abs() < crate::rail::CART_SPACING_M) { return Err(E::TooClose); }
+            }
+        }
+        Ok(plan)
+    }
+
+    pub fn rail_commit(&mut self, world: &World, plan: crate::rail::RailPlan) -> Result<(), crate::rail::RailBuildError> {
+        use crate::rail::{RailBuild, RailBuildError as E, RailCart, RailCartPhase, RailSection};
+        if plan.revision != self.rails.revision { return Err(E::StalePlan); }
+        let plan = self.rail_plan(world, plan.command)?;
+        match plan.command {
+            RailBuild::Section { from, to, mode } => {
+                let id = self.rails.allocate_id();
+                self.rails.sections.push(RailSection { id, from, to, mode, path: plan.path.ok_or(E::InvalidGeometry)?, anchors: plan.anchors.ok_or(E::InvalidGeometry)? });
+                for port in [from, to] {
+                    if matches!(port, crate::rail::RailEndpoint::Port { .. }) && !self.rails.turnarounds.contains(&port) { self.rails.turnarounds.push(port); }
+                }
+                for mut support in plan.auto_supports { support.id = self.rails.allocate_id(); support.section = Some(id); self.rails.supports.push(support); }
+            }
+            RailBuild::Support { .. } => { let mut support = plan.auto_supports.into_iter().next().ok_or(E::Collision)?; support.id = self.rails.allocate_id(); self.rails.supports.push(support); }
+            RailBuild::Turnaround { port } => self.rails.turnarounds.push(port),
+            RailBuild::Cart { section, distance_m, lane } => {
+                let id = self.rails.allocate_id();
+                self.rails.carts.push(RailCart { id, section, distance_m, lane, cargo: BTreeMap::new(), phase: RailCartPhase::Travelling });
+            }
+        }
+        self.rails.revision = self.rails.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn remove_rail(&mut self, id: u32) -> Result<(), crate::rail::RailBuildError> {
+        use crate::rail::{RailBuildError as E, RailEndpoint};
+        if let Some(i) = self.rails.sections.iter().position(|s| s.id == id) {
+            let component = self.rails.component(id);
+            if self.rails.carts.iter().any(|c| component.contains(&c.section)) { return Err(E::InUse); }
+            let removed = self.rails.sections.remove(i);
+            let mut detached = Vec::new();
+            for section in &mut self.rails.sections {
+                if matches!(section.from, RailEndpoint::Free { section: owner, .. } if owner == id) {
+                    section.from = RailEndpoint::Ground { anchor: section.anchors.0 };
+                    detached.push((section.id, section.anchors.0.position));
+                }
+                if matches!(section.to, RailEndpoint::Free { section: owner, .. } if owner == id) {
+                    section.to = RailEndpoint::Ground { anchor: section.anchors.1 };
+                    detached.push((section.id, section.anchors.1.position));
+                }
+            }
+            for support in &mut self.rails.supports {
+                if support.section == Some(id) {
+                    if let Some((new_id, _)) = detached.iter().find(|(_, p)| p.distance(support.anchor.position) * self.rates.voxel_m < 0.25) {
+                        support.section = Some(*new_id);
+                    }
+                }
+            }
+            self.rails.turnarounds.retain(|p| *p != removed.from && *p != removed.to);
+            self.rails.supports.retain(|s| s.section != Some(id));
+        } else if let Some(i) = self.rails.supports.iter().position(|s| s.id == id) {
+            if self.rails.supports[i].section.is_some() { return Err(E::InUse); }
+            if self.rails.sections.iter().any(|s| [s.from, s.to].iter().any(|e| matches!(e, RailEndpoint::Support { id: support, .. } if *support == id))) { return Err(E::InUse); }
+            self.rails.supports.remove(i);
+        } else { return Err(E::NotFound); }
+        self.rails.revision = self.rails.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn remove_turnaround(&mut self, port: crate::rail::RailEndpoint) -> Result<(), crate::rail::RailBuildError> {
+        let component = self.rails.sections.iter().find(|s| s.from == port || s.to == port).map(|s| self.rails.component(s.id)).unwrap_or_default();
+        if self.rails.carts.iter().any(|c| component.contains(&c.section)) { return Err(crate::rail::RailBuildError::InUse); }
+        let i = self.rails.turnarounds.iter().position(|p| *p == port).ok_or(crate::rail::RailBuildError::NotFound)?;
+        self.rails.turnarounds.remove(i);
+        self.rails.revision = self.rails.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn remove_rail_cart(&mut self, id: u32) -> Result<(), crate::rail::RailBuildError> {
+        let i = self.rails.carts.iter().position(|c| c.id == id).ok_or(crate::rail::RailBuildError::NotFound)?;
+        if !self.rails.carts[i].cargo.is_empty() { return Err(crate::rail::RailBuildError::InUse); }
+        self.rails.carts.remove(i);
+        self.rails.revision = self.rails.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn rail_cart_pose(&self, cart: &crate::rail::RailCart) -> Option<crate::rail_geometry::RailPose> {
+        use crate::rail::{RailCartPhase, RailEndpoint, RailLane};
+        let section = self.rails.sections.iter().find(|s| s.id == cart.section)?;
+        if let RailCartPhase::Parked { .. } = cart.phase {
+            let route = self.rails.route(cart.section)?;
+            let (source, destination) = self.rails.terminals(&route)?;
+            let endpoint = if cart.lane == RailLane::Upper { RailEndpoint::Port { machine: destination, kind: PortKind::Input } }
+                else { RailEndpoint::Port { machine: source, kind: PortKind::Output } };
+            let anchor = self.rail_endpoint_anchor(endpoint)?;
+            let path = crate::rail_geometry::RailPath::turnaround(anchor, self.rates.voxel_m);
+            let pose = if cart.lane == RailLane::Upper { path.sample(crate::rail::PARKING_PROGRESS_M) } else {
+                let mut p = path.sample(path.len_m() - crate::rail::PARKING_PROGRESS_M); p.rotation *= Quat::from_rotation_y(std::f32::consts::PI); p
+            };
+            Some(pose)
+        } else if let RailCartPhase::Turnaround { progress_m } | RailCartPhase::Entering { progress_m } = cart.phase {
+            let route = self.rails.route(cart.section)?;
+            let (source, destination) = self.rails.terminals(&route)?;
+            let endpoint = if cart.lane == RailLane::Upper {
+                RailEndpoint::Port { machine: destination, kind: PortKind::Input }
+            } else { RailEndpoint::Port { machine: source, kind: PortKind::Output } };
+            let path = crate::rail_geometry::RailPath::turnaround(self.rail_endpoint_anchor(endpoint)?, self.rates.voxel_m);
+            if cart.lane == RailLane::Upper { Some(path.sample(progress_m)) } else {
+                let mut pose = path.sample(path.len_m() - progress_m);
+                pose.rotation *= Quat::from_rotation_y(std::f32::consts::PI);
+                Some(pose)
+            }
+        } else {
+            let route = self.rails.route(cart.section)?;
+            let reversed = route.iter().find(|(id, _)| *id == cart.section)?.1;
+            let mut pose = section.path.sample(cart.distance_m);
+            if reversed { pose.rotation *= Quat::from_rotation_y(std::f32::consts::PI); }
+            if cart.lane == RailLane::Lower { pose.rotation *= Quat::from_rotation_x(std::f32::consts::PI); }
+            Some(pose)
+        }
+    }
+
+    pub fn rail_depot_carts(&self, endpoint: crate::rail::RailEndpoint) -> Vec<&crate::rail::RailCart> {
+        use crate::rail::{RailCartPhase, RailEndpoint, RailLane};
+        let RailEndpoint::Port { machine, kind } = endpoint else { return Vec::new() };
+        self.rails.carts.iter().filter(|cart| {
+            if !matches!(cart.phase, RailCartPhase::Parked { .. } | RailCartPhase::Waiting) { return false; }
+            let Some(route) = self.rails.route(cart.section) else { return false };
+            let Some((source, destination)) = self.rails.terminals(&route) else { return false };
+            (kind == PortKind::Output && source == machine && cart.lane == RailLane::Lower)
+                || (kind == PortKind::Input && destination == machine && cart.lane == RailLane::Upper)
+        }).collect()
+    }
+
+    pub fn rail_depot_status(&self, endpoint: crate::rail::RailEndpoint) -> Option<crate::rail::RailDepotStatus> {
+        use crate::rail::{RailCartPhase, RailDepotStatus, RailEndpoint, RailLane};
+        let RailEndpoint::Port { machine, kind } = endpoint else { return None };
+        self.rail_endpoint_anchor(endpoint)?;
+        let waiting = self.rail_depot_carts(endpoint);
+        let reserved = self.rails.carts.iter().filter(|cart| {
+            let Some(route) = self.rails.route(cart.section) else { return false };
+            let Some((source, destination)) = self.rails.terminals(&route) else { return false };
+            let target = if matches!(cart.phase, RailCartPhase::Turnaround { .. }) {
+                if cart.lane == RailLane::Upper { source } else { destination }
+            } else if cart.lane == RailLane::Upper { destination } else { source };
+            target == machine && ((kind == PortKind::Output && source == machine) || (kind == PortKind::Input && destination == machine))
+        }).count();
+        Some(RailDepotStatus { capacity: crate::rail::DEPOT_CAPACITY, waiting: waiting.len(), reserved, blocked_with_cargo: waiting.iter().any(|c| !c.cargo.is_empty()) })
+    }
+
+    fn rail_load(&mut self, machine: u32, destination: u32, cargo: &mut BTreeMap<MaterialId, u32>, materials: &MaterialRegistry) {
+        let room = crate::rail::CART_CAPACITY.saturating_sub(cargo.values().sum());
+        if room == 0 { return; }
+        let compressed_only = match self.machines.iter().find(|m| m.id == destination).map(|m| &m.state) {
+            Some(State::Storage(_)) => false,
+            Some(State::Compressor { .. }) => true,
+            _ => return,
+        };
+        let accepts = |material: MaterialId| !compressed_only || materials.compressed(material).is_some();
+        let Some(m) = self.machines.iter_mut().find(|m| m.id == machine) else { return };
+        match &mut m.state {
+            State::Drill { buffer, .. } => {
+                let mut left = room;
+                buffer.retain(|&material| {
+                    if left > 0 && accepts(material) { left -= 1; *cargo.entry(material).or_default() += 1; false } else { true }
+                });
+            }
+            State::Storage(items) | State::Compressor { output: items, .. } => {
+                let mut left = room;
+                for (&mat, count) in items.iter_mut() {
+                    if !accepts(mat) { continue; }
+                    let n = left.min(*count); *count -= n; left -= n;
+                    if n > 0 { *cargo.entry(mat).or_default() += n; }
+                    if left == 0 { break; }
+                }
+                items.retain(|_, n| *n > 0);
+            }
+            _ => {}
+        }
+    }
+
+    fn rail_unload(&mut self, machine: u32, cargo: &mut BTreeMap<MaterialId, u32>, materials: &MaterialRegistry) {
+        let Some(m) = self.machines.iter_mut().find(|m| m.id == machine) else { return };
+        let (items, capacity, compressed_only) = match &mut m.state {
+            State::Storage(items) => (items, 20_000u32, false),
+            State::Compressor { input, .. } => (input, 500u32, true),
+            _ => return,
+        };
+        let mut room = capacity.saturating_sub(items.values().sum());
+        for (&mat, count) in cargo.iter_mut() {
+            if compressed_only && materials.compressed(mat).is_none() { continue; }
+            let n = room.min(*count); *count -= n; room -= n;
+            if n > 0 { *items.entry(mat).or_default() += n; }
+            if room == 0 { break; }
+        }
+        cargo.retain(|_, n| *n > 0);
+    }
+
+    fn tick_rails(&mut self, materials: &MaterialRegistry) {
+        use crate::rail::{RailCartPhase as Phase, RailLane};
+        let mut rails = std::mem::take(&mut self.rails);
+        let speed = crate::rail::CART_SPEED_M_S / TICK_HZ;
+        for i in 0..rails.carts.len() {
+            let mut cart = rails.carts[i].clone();
+            let Some(route) = rails.route(cart.section) else { continue };
+            let Some((source, destination)) = rails.terminals(&route) else { continue };
+            if !route.iter().any(|(id, _)| *id == cart.section) { continue; }
+            let lengths: Vec<f32> = route.iter().map(|(id, _)| rails.sections.iter().find(|s| s.id == *id).unwrap().path.len_m()).collect();
+            let total: f32 = lengths.iter().sum();
+            let global = |c: &crate::rail::RailCart| -> Option<f32> {
+                let j = route.iter().position(|(id, _)| *id == c.section)?;
+                Some(lengths[..j].iter().sum::<f32>() + if route[j].1 { lengths[j] - c.distance_m } else { c.distance_m })
+            };
+            match cart.phase {
+                Phase::Travelling => {
+                    let current = global(&cart).unwrap();
+                    let forward = cart.lane == RailLane::Upper;
+                    let mut next = if forward { (current + speed).min(total) } else { (current - speed).max(0.0) };
+                    for other in &rails.carts {
+                        if other.id == cart.id || other.lane != cart.lane || matches!(other.phase, Phase::Parked { .. }) { continue; }
+                        if let Some(pos) = global(other) {
+                            if forward && pos >= current { next = next.min((pos - crate::rail::CART_SPACING_M).max(current)); }
+                            if !forward && pos <= current { next = next.max((pos + crate::rail::CART_SPACING_M).min(current)); }
+                        }
+                    }
+                    let mut base = 0.0;
+                    for (j, &(id, reversed)) in route.iter().enumerate() {
+                        if next <= base + lengths[j] || j + 1 == route.len() {
+                            cart.section = id;
+                            let d = (next - base).clamp(0.0, lengths[j]);
+                            cart.distance_m = if reversed { lengths[j] - d } else { d };
+                            break;
+                        }
+                        base += lengths[j];
+                    }
+                    if (forward && next >= total) || (!forward && next <= 0.0) { cart.phase = Phase::Waiting; }
+                }
+                Phase::Waiting => {
+                        let occupied: Vec<u8> = rails.carts.iter().filter_map(|c| {
+                            if c.id == cart.id || c.lane != cart.lane || !route.iter().any(|(id, _)| *id == c.section) { return None; }
+                            if let Phase::Parked { slot } = c.phase { Some(slot) } else { None }
+                        }).collect();
+                        let loop_busy = rails.carts.iter().any(|c| c.id != cart.id && c.lane == cart.lane &&
+                            matches!(c.phase, Phase::Entering { .. } | Phase::Turnaround { .. }) && route.iter().any(|(id, _)| *id == c.section));
+                        if occupied.len() < crate::rail::DEPOT_CAPACITY && !loop_busy { cart.phase = Phase::Entering { progress_m: 0.0 }; }
+                }
+                Phase::Entering { progress_m } => {
+                    if progress_m + speed < crate::rail::PARKING_PROGRESS_M { cart.phase = Phase::Entering { progress_m: progress_m + speed }; }
+                    else {
+                        let occupied: Vec<u8> = rails.carts.iter().filter_map(|c| {
+                            if c.id == cart.id || c.lane != cart.lane || !route.iter().any(|(id, _)| *id == c.section) { return None; }
+                            if let Phase::Parked { slot } = c.phase { Some(slot) } else { None }
+                        }).collect();
+                        if let Some(slot) = (0..crate::rail::DEPOT_CAPACITY as u8).find(|s| !occupied.contains(s)) { cart.phase = Phase::Parked { slot }; }
+                    }
+                }
+                Phase::Parked { .. } => {
+                    if cart.lane == RailLane::Upper { self.rail_unload(destination, &mut cart.cargo, materials); }
+                    let other_lane = if cart.lane == RailLane::Upper { RailLane::Lower } else { RailLane::Upper };
+                    let count = rails.carts.iter().filter(|c| c.id != cart.id && route.iter().any(|(id, _)| *id == c.section) &&
+                        ((c.lane == other_lane) != matches!(c.phase, Phase::Turnaround { .. }))).count();
+                    let loop_busy = rails.carts.iter().any(|c| c.id != cart.id && c.lane == cart.lane && matches!(c.phase, Phase::Entering { .. } | Phase::Turnaround { .. }) && route.iter().any(|(id, _)| *id == c.section));
+                    if count < crate::rail::DEPOT_CAPACITY && !loop_busy {
+                        if cart.lane == RailLane::Lower && cart.cargo.is_empty() { self.rail_load(source, destination, &mut cart.cargo, materials); }
+                        let ready = if cart.lane == RailLane::Upper { cart.cargo.is_empty() } else { !cart.cargo.is_empty() };
+                        if ready { cart.phase = Phase::Turnaround { progress_m: crate::rail::PARKING_PROGRESS_M }; }
+                    }
+                }
+                Phase::Turnaround { progress_m } => {
+                    let at = if cart.lane == RailLane::Upper { destination } else { source };
+                    let kind = if cart.lane == RailLane::Upper { PortKind::Input } else { PortKind::Output };
+                    let length = self.rail_endpoint_anchor(crate::rail::RailEndpoint::Port { machine: at, kind })
+                        .map(|a| crate::rail_geometry::RailPath::turnaround(a, self.rates.voxel_m).len_m()).unwrap_or(0.0);
+                    if progress_m + speed >= length {
+                        let target_lane = if cart.lane == RailLane::Upper { RailLane::Lower } else { RailLane::Upper };
+                        let exit = if target_lane == RailLane::Upper { 0.0 } else { total };
+                        let exit_busy = rails.carts.iter().any(|c| c.id != cart.id && c.lane == target_lane &&
+                            !matches!(c.phase, Phase::Parked { .. }) && global(c).is_some_and(|p| (p - exit).abs() < crate::rail::CART_SPACING_M));
+                        if exit_busy { cart.phase = Phase::Turnaround { progress_m: length }; }
+                        else { cart.lane = target_lane; cart.phase = Phase::Travelling; }
+                    } else { cart.phase = Phase::Turnaround { progress_m: progress_m + speed }; }
+                }
+            }
+            rails.carts[i] = cart;
+        }
+        self.rails = rails;
     }
 
     /// Input and output connection poses of buildings.
@@ -2576,6 +3032,14 @@ impl MachineSystem {
                 out.push(Cargo { position: m.placement.origin + Vec3::splat(0.5), mass_kg: mass });
             }
         }
+        for cart in self.rails.carts() {
+            let mass = cart.cargo.iter().map(|(&m, &n)| kg(m, n as f64)).sum::<f64>();
+            if mass > 0.0 {
+                if let Some(pose) = self.rail_cart_pose(cart) {
+                    out.push(Cargo { position: pose.position, mass_kg: mass });
+                }
+            }
+        }
         out
     }
 
@@ -2673,7 +3137,8 @@ impl MachineSystem {
                         *clock += 1;
                     }
                     port.matching(world, |m| m == AIR, &mut scratch);
-                    let out_room = if output_tick {
+                    let connected = self.rails.connected(crate::rail::RailEndpoint::Port { machine: machine.id, kind: PortKind::Output });
+                    let out_room = if output_tick && !connected {
                         scratch.len().min(rates.suction_per_tick).min(OUTPUT_SPAWN_VOXELS_PER_TICK)
                     } else { 0 };
                     // The auger holds what a full-rate dig puts on it on the way up.
@@ -2844,6 +3309,7 @@ impl MachineSystem {
                 machine.bricks = Arc::from(sorted_cells(bricks));
             }
         }
+        self.tick_rails(world.materials());
         self.stats = MachineStats { processed, deferred: active - processed, tick_ms: started.elapsed().as_secs_f32() * 1000.0 };
     }
 }
@@ -2978,6 +3444,57 @@ fn sorted_cells(cells: HashSet<IVec3>) -> Vec<IVec3> {
 mod drill_save_size_tests {
     use super::*;
     use vi_world::test_util::small_world;
+
+    #[test]
+    fn rail_transports_drill_output_through_compressor_without_taking_its_input() {
+        use crate::rail::{RailBuild, RailCartPhase, RailEndpoint, RailLane};
+        use crate::rail_geometry::RailMode;
+        let mut world = small_world(256);
+        let materials = world.materials().clone();
+        let raw = materials.require("regolith").unwrap();
+        let dense = materials.compressed(raw).unwrap();
+        let mut machines = MachineSystem::new(&materials).unwrap();
+        machines.rates.drill_work_per_tick = 0.0;
+        let origin = world.center() + Vec3::Y * (world.generator().radius() + 30.0) - Vec3::Z * 80.0;
+        let mut ids = Vec::new();
+        for (kind, z) in [(MachineKind::Drill, 0.0), (MachineKind::Compressor, 80.0), (MachineKind::Container, 160.0)] {
+            let placement = Placement::new(kind, origin + Vec3::Z * z, Quat::IDENTITY);
+            let layout = machines.layout(&placement);
+            ids.push(machines.install_layout(&mut world, placement, false, layout, None));
+        }
+        let output = |machine| RailEndpoint::Port { machine, kind: PortKind::Output };
+        let input = |machine| RailEndpoint::Port { machine, kind: PortKind::Input };
+        for (a, b) in [(output(ids[0]), input(ids[1])), (output(ids[1]), input(ids[2]))] {
+            for port in [a, b] {
+                let p = machines.rail_plan(&world, RailBuild::Turnaround { port }).unwrap();
+                machines.rail_commit(&world, p).unwrap();
+            }
+            let p = machines.rail_plan(&world, RailBuild::Section { from: a, to: b, mode: RailMode::Straight }).unwrap();
+            machines.rail_commit(&world, p).unwrap();
+            let section = machines.rails.sections.last().unwrap().id;
+            let p = machines.rail_plan(&world, RailBuild::Cart { section, distance_m: 0.0, lane: RailLane::Upper }).unwrap();
+            machines.rail_commit(&world, p).unwrap();
+        }
+        if let State::Drill { buffer, .. } = &mut machines.machines.iter_mut().find(|m| m.id == ids[0]).unwrap().state {
+            buffer.extend(std::iter::repeat_n(raw, 9));
+        } else { panic!("drill state"); }
+        machines.tick(&mut world);
+        assert!(matches!(&machines.machines.iter().find(|m| m.id == ids[0]).unwrap().state, State::Drill { buffer, .. } if buffer.iter().filter(|&&m| m == raw).count() >= 9), "connected drill must not emit its buffer into the world");
+        // Isolate the lifted buffer from unrelated terrain caught by the auger.
+        machines.machines.iter_mut().find(|m| m.id == ids[0]).unwrap().function = Arc::new(Function::Passive);
+        if let State::Compressor { input, .. } = &mut machines.machines.iter_mut().find(|m| m.id == ids[1]).unwrap().state { input.insert(raw, 1); }
+        let mut cart = BTreeMap::new();
+        machines.rail_load(ids[1], ids[2], &mut cart, &materials);
+        assert!(cart.is_empty(), "output must never drain unprocessed input");
+        assert_eq!(machines.inventory_add(ids[2], raw, 20_000, &materials), 20_000);
+        for _ in 0..1000 { machines.tick(&mut world); }
+        assert!(machines.rails.carts.iter().any(|c| c.lane == RailLane::Upper && matches!(c.phase, RailCartPhase::Parked { .. }) && c.cargo.get(&dense).copied().unwrap_or(0) > 0), "full receiver must retain cargo in its depot: {:?}", machines.rails.carts);
+        assert_eq!(machines.inventory_take(ids[2], raw, 20_000), 20_000);
+        for _ in 0..1500 { machines.tick(&mut world); }
+        let storage = machines.machines.iter().find(|m| m.id == ids[2]).unwrap();
+        assert!(matches!(&storage.state, State::Storage(items) if items.get(&dense) == Some(&3)), "storage={:?} cargo={:?}", machines.inventory_at((storage.placement.origin + Vec3::Y).floor().as_ivec3()), machines.rails.carts);
+        assert!(machines.rails.carts.iter().all(|c| c.lane != RailLane::Lower || c.phase != RailCartPhase::Travelling || c.cargo.is_empty()));
+    }
 
     #[test]
     fn pad_intakes_accept_only_needed_cargo_and_preserve_excess() {

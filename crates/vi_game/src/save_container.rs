@@ -6,6 +6,7 @@ use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"VIWSAV\r\n";
 pub const VERSION: u32 = 6;
+pub const RAIL_VERSION: u32 = 7;
 const MAX_HEADER: usize = 1024 * 1024;
 const MAX_SECTION: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -19,24 +20,25 @@ impl std::fmt::Display for Incompatible {
 impl std::error::Error for Incompatible {}
 
 pub struct Document {
+    pub version: u32,
     pub header: Vec<u8>,
     pub sections: Vec<Vec<u8>>,
 }
 pub const TAGS: [[u8; 4]; 5] = [*b"CONF", *b"SVDG", *b"MACH", *b"WRLD", *b"PLYR"];
 
 /// Read the small checksummed header without decompressing the geometry or game state.
-pub fn read_header(path: &Path) -> Result<Vec<u8>> {
+pub fn read_header(path: &Path) -> Result<(u32, Vec<u8>)> {
     header(&mut std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?)
 }
 
-fn header(reader: &mut impl Read) -> Result<Vec<u8>> {
+fn header(reader: &mut impl Read) -> Result<(u32, Vec<u8>)> {
     let mut prefix = [0; 16];
     reader
         .read_exact(&mut prefix)
         .context("reading world.sav header")?;
     ensure!(&prefix[..8] == MAGIC, "invalid world.sav signature");
     let version = u32::from_le_bytes(prefix[8..12].try_into()?);
-    if version != VERSION {
+    if !matches!(version, VERSION | RAIL_VERSION) {
         return Err(Incompatible(format!("Версия сохранения {version} не поддерживается")).into());
     }
     let len = u32::from_le_bytes(prefix[12..16].try_into()?) as usize;
@@ -52,14 +54,15 @@ fn header(reader: &mut impl Read) -> Result<Vec<u8>> {
         &hash.finalize()[..] == checksum,
         "world.sav header checksum mismatch"
     );
-    Ok(data)
+    Ok((version, data))
 }
 
-pub fn encode(header: &[u8], sections: &[Vec<u8>; 5]) -> Result<Vec<u8>> {
+pub fn encode(version: u32, header: &[u8], sections: &[Vec<u8>; 5]) -> Result<Vec<u8>> {
+    ensure!(matches!(version, VERSION | RAIL_VERSION), "unsupported world.sav version");
     ensure!(header.len() <= MAX_HEADER, "oversized world.sav header");
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&(header.len() as u32).to_le_bytes());
     out.extend_from_slice(header);
     let checksum = Sha256::digest(&out);
@@ -124,7 +127,7 @@ pub fn read_configuration(path: &Path) -> Result<Vec<u8>> {
 
 pub fn decode(bytes: &[u8]) -> Result<Document> {
     let mut cursor = std::io::Cursor::new(bytes);
-    let header = header(&mut cursor)?;
+    let (version, header) = header(&mut cursor)?;
     let mut sections = Vec::new();
     for tag in &TAGS {
         sections.push(read_section(&mut cursor, tag)?);
@@ -133,7 +136,7 @@ pub fn decode(bytes: &[u8]) -> Result<Document> {
         cursor.position() as usize == bytes.len(),
         "trailing world.sav data"
     );
-    Ok(Document { header, sections })
+    Ok(Document { version, header, sections })
 }
 
 #[cfg(test)]
@@ -142,11 +145,13 @@ mod tests {
     #[test]
     fn sections_round_trip_and_corruption_is_rejected() {
         let bytes = encode(
+            VERSION,
             br#"{"seed":1969}"#,
             &std::array::from_fn(|i| vec![i as u8; 32]),
         )
         .unwrap();
         let doc = decode(&bytes).unwrap();
+        assert_eq!(doc.version, VERSION);
         assert_eq!(doc.sections[1], vec![1; 32]);
         assert_eq!(doc.sections[4], vec![4; 32]);
         for i in [0, 8, 12, 16, 32, bytes.len() - 1] {

@@ -812,6 +812,7 @@ impl App {
             if self.game.menu_open() {
                 self.game.rocket_menu_open = false;
                 self.game.machine_menu_cell = None;
+                self.game.rail_depot_menu = None;
                 self.set_grab(self.focused);
                 return;
             }
@@ -849,10 +850,12 @@ impl App {
             if self.game.menu_open() {
                 self.game.rocket_menu_open = false;
                 self.game.machine_menu_cell = None;
+                self.game.rail_depot_menu = None;
                 self.set_grab(self.focused);
                 return;
             }
             if self.game.pickup_reward() { return; }
+            if self.game.toggle_rail_depot_menu() { self.set_grab(false); return; }
             if self.game.toggle_carry() { return; }
             if self.game.toggle_rocket_menu() || self.game.toggle_machine_menu() {
                 self.set_grab(false);
@@ -874,6 +877,10 @@ impl App {
         ];
         if let Some(i) = digits.iter().position(|&d| d == code) {
             self.game.tools.select_slot(i);
+            return;
+        }
+        if self.game.tools.tool == Tool::Rail(crate::tools::RailTool::Track) && code == KeyCode::KeyR {
+            self.game.tools.toggle_build_mode();
             return;
         }
         if matches!(self.game.tools.tool, Tool::Build(_)) {
@@ -1639,6 +1646,7 @@ impl App {
             if actions.close_rocket_menu {
                 self.game.rocket_menu_open = false;
                 self.game.machine_menu_cell = None;
+                self.game.rail_depot_menu = None;
                 self.set_grab(self.focused);
             }
             for action in actions.inventory_actions.drain(..) { self.game.queue_inventory_action(action); }

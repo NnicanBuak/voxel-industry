@@ -295,6 +295,10 @@ impl AuthoritativeSim {
         let body = serialized(bincode::serialize(&self.world.body().save_state()).unwrap_or_default());
         let mut machines = StateHasher::new();
         machines.write_bytes(&bincode::serialize(&self.machines.save_state()).unwrap_or_default());
+        let rails = self.machines.rails_save();
+        if !rails.is_empty() {
+            machines.write_bytes(&bincode::serialize(&rails).expect("serializing rail state for replay"));
+        }
         crate::save::hash_campaign(self.machines.campaign(), &mut machines);
         let mut tools = StateHasher::new();
         self.tools.hash_state(&mut tools);

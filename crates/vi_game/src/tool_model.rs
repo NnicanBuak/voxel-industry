@@ -678,7 +678,7 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
             }
             parts
         }
-        Tool::Build(_) => {
+        Tool::Build(_) | Tool::Rail(_) => {
             let (stripe, lens) = match held.tool {
                 _ => (Paint::Frame, Paint::Glow),
             };
@@ -688,7 +688,7 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
             parts
         }
     };
-    if matches!(held.tool, Tool::Vacuum | Tool::HandDrill | Tool::Dynamite | Tool::Build(_)) {
+    if matches!(held.tool, Tool::Vacuum | Tool::HandDrill | Tool::Dynamite | Tool::Build(_) | Tool::Rail(_)) {
         for part in &mut parts {
             for axis in 0..3 {
                 part.min[axis] *= COMPACT_TOOL_SCALE;

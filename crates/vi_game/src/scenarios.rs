@@ -6,6 +6,8 @@ use anyhow::{bail, Result};
 use glam::{IVec3, Quat, Vec3};
 use vi_core::AIR;
 use vi_machines::{explode, gravity_rotation, MachineKind};
+use vi_machines::rail::{RailBuild, RailEndpoint, RailLane};
+use vi_machines::rail_geometry::RailMode;
 #[cfg(any())] // Imports for retained transport stress scenarios.
 use vi_machines::{LineSpec, Placement, BLOCK_M};
 #[cfg(any())]
@@ -35,6 +37,39 @@ fn ground_point(game: &Game, p: Vec3) -> Vec3 {
 
 fn look_at(position: Vec3, target: Vec3, up: Vec3) -> Camera {
     Camera { position, forward: (target - position).normalize(), up, fov_y: 70f32.to_radians() }
+}
+
+pub(crate) fn build_monorail(game: &mut Game) -> Result<(u32, u32, u32)> {
+    use vi_machines::{Placement, PortKind};
+    let frame = game.spawn.frame;
+    let vpm = vi_core::units::VOXELS_PER_METRE;
+    let center = game.spawn.feet + frame.east * (14.0 * vpm);
+    let rotation = vi_machines::basis_rotation(frame.up, frame.north);
+    let forward = rotation * Vec3::Z;
+    let level = (-10..=10)
+        .map(|i| ground_point(game, center + forward * (i as f32 * 0.5 * vpm)).dot(frame.up))
+        .fold(f32::NEG_INFINITY, f32::max) + 0.06 * vpm;
+    let origin = center + frame.up * (level - center.dot(frame.up));
+    let source = game.machines.place(&mut game.world, Placement::new(
+        MachineKind::Container, origin - forward * (5.0 * vpm), rotation,
+    )).map_err(|error| anyhow::anyhow!("monorail source: {error:?}"))?;
+    let sink = game.machines.place(&mut game.world, Placement::new(
+        MachineKind::Container, origin + forward * (5.0 * vpm), rotation,
+    )).map_err(|error| anyhow::anyhow!("monorail sink: {error:?}"))?;
+    place_monorail(game, RailBuild::Section {
+        from: RailEndpoint::Port { machine: source, kind: PortKind::Output },
+        to: RailEndpoint::Port { machine: sink, kind: PortKind::Input },
+        mode: RailMode::Straight,
+    })?;
+    let section = game.machines.rails().sections().last().expect("just built a rail section").id;
+    Ok((source, sink, section))
+}
+
+pub(crate) fn place_monorail(game: &mut Game, command: RailBuild) -> Result<()> {
+    let plan = game.machines.rail_plan(&game.world, command)
+        .map_err(|error| anyhow::anyhow!("monorail preview: {error:?}"))?;
+    game.machines.rail_commit(&game.world, plan)
+        .map_err(|error| anyhow::anyhow!("monorail placement: {error:?}"))
 }
 
 #[cfg(any())] // Used by the retained transport scenarios.
@@ -265,6 +300,17 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
 
     match name {
         "transport" | "visual" | "chain" | "pit" | "factory" => bail!("scenario '{name}' awaits adaptation after conveyor and elevator removal"),
+        "monorail" => {
+            let (source, _, section) = build_monorail(game)?;
+            let material = game.world.materials().require("regolith")?;
+            game.machines.inventory_add(source, material, 256, game.world.materials());
+            let path = &game.machines.rails().sections().last().expect("monorail scenario section").path;
+            let length = path.len_m();
+            let focus = path.sample(length * 0.5).position;
+            place_monorail(game, RailBuild::Cart { section, distance_m: length * 0.36, lane: RailLane::Upper })?;
+            place_monorail(game, RailBuild::Cart { section, distance_m: length * 0.63, lane: RailLane::Lower })?;
+            game.camera_override = Some(look_at(focus + east * m(3.7) + north * m(0.6) + up * m(1.3), focus, up));
+        }
         "cataclysm" => {
             game.cataclysm = Some(crate::cataclysm::Cataclysm::new_with_progress(&game.world, progress)?);
             log::info!("cataclysm: original generator, radius {}, {} original voxels in fragments",

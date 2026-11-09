@@ -90,7 +90,7 @@ impl SaveHeader {
         self.meta.matches(config) && self.config.as_ref().is_none_or(|c| c == config)
     }
     fn validate(&self) -> Result<()> {
-        if self.version != FORMAT_VERSION {
+        if !matches!(self.version, FORMAT_VERSION | RAIL_FORMAT_VERSION) {
             return Err(crate::save_container::Incompatible(format!(
                 "Несовместимая версия формата: {}",
                 self.version
@@ -163,8 +163,17 @@ struct PlayerState {
     tutorial: crate::tutorial::Tutorial,
 }
 
+#[derive(Serialize, Deserialize)]
+struct RailMachineSection<M, R> {
+    machines: M,
+    rails: R,
+}
+
 pub fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
     header.validate()?;
+    let version = if state.rails.is_empty() { FORMAT_VERSION } else { RAIL_FORMAT_VERSION };
+    let mut header = header.clone();
+    header.version = version;
     let config = header
         .config
         .as_ref()
@@ -206,12 +215,18 @@ pub fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
         .map(|(&k, &v)| (k, v))
         .collect();
     levels.sort_by_key(|(kind, _)| MachineKind::ALL.iter().position(|k| k == kind));
+    let machine_section = if version == RAIL_FORMAT_VERSION {
+        serde_json::to_vec(&RailMachineSection { machines: &state.machines, rails: &state.rails })?
+    } else {
+        serde_json::to_vec(&state.machines)?
+    };
     crate::save_container::encode(
-        &serde_json::to_vec(header)?,
+        version,
+        &serde_json::to_vec(&header)?,
         &[
             serde_json::to_vec(config)?,
             dag.to_bytes(),
-            serde_json::to_vec(&state.machines)?,
+            machine_section,
             serde_json::to_vec(&WorldRef {
                 time_s: state.time_s,
                 body: &state.body,
@@ -238,6 +253,7 @@ pub fn decode(bytes: &[u8]) -> Result<(SaveHeader, SaveState)> {
     }
     let doc = crate::save_container::decode(bytes)?;
     let mut header: SaveHeader = serde_json::from_slice(&doc.header)?;
+    anyhow::ensure!(header.version == doc.version, "inconsistent save version");
     let config: WorldConfig = serde_json::from_slice(&doc.sections[0])?;
     header.config = Some(config.clone());
     header.validate()?;
@@ -245,7 +261,13 @@ pub fn decode(bytes: &[u8]) -> Result<(SaveHeader, SaveState)> {
         &doc.sections[1],
         (config.world_chunks(32) as usize).pow(3),
     )?;
-    let machines: MachinesSave = serde_json::from_slice(&doc.sections[2])?;
+    let (machines, rails) = if doc.version == RAIL_FORMAT_VERSION {
+        let section: RailMachineSection<MachinesSave, RailSave> =
+            serde_json::from_slice(&doc.sections[2])?;
+        (section.machines, section.rails)
+    } else {
+        (serde_json::from_slice(&doc.sections[2])?, RailSave::default())
+    };
     let world: WorldState = serde_json::from_slice(&doc.sections[3])?;
     let mut player: PlayerState = serde_json::from_slice(&doc.sections[4])?;
     anyhow::ensure!(
@@ -260,6 +282,7 @@ pub fn decode(bytes: &[u8]) -> Result<(SaveHeader, SaveState)> {
             edits: Vec::new(),
             svdag: Some(std::sync::Arc::new(dag)),
             machines,
+            rails,
             body: world.body,
             grains: world.grains,
             sand_balls: world.sand_balls,
@@ -283,8 +306,9 @@ pub fn read(path: &Path) -> Result<(SaveHeader, SaveState)> {
 }
 
 pub fn read_header(path: &Path) -> Result<SaveHeader> {
-    let mut header: SaveHeader =
-        serde_json::from_slice(&crate::save_container::read_header(path)?)?;
+    let (version, bytes) = crate::save_container::read_header(path)?;
+    let mut header: SaveHeader = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(header.version == version, "inconsistent save version");
     header.config = Some(serde_json::from_slice(
         &crate::save_container::read_configuration(path)?,
     )?);
@@ -490,6 +514,58 @@ mod tests {
         write(&dir, &header, &state).unwrap();
         dir.join(STATE_FILE)
     }
+
+    #[test]
+    fn monorail_save_restores_a_cart_mid_turnaround() {
+        use vi_machines::rail::{RailBuild, RailCartPhase, RailLane};
+
+        let config = load_config(256);
+        let materials = load_materials();
+        let mut game = Game::new(config.clone(), materials.clone()).unwrap();
+        let (source, sink, section) = crate::scenarios::build_monorail(&mut game).unwrap();
+        assert!(game.machines.rails().carts().is_empty());
+        let material = materials.require("regolith").unwrap();
+        assert_eq!(game.machines.inventory_add(source, material, 64, &materials), 64);
+        let cargo_mass = |game: &Game| {
+            game.machines.cargo(game.world.materials()).iter().map(|cargo| cargo.mass_kg).sum::<f64>()
+        };
+        let original_mass = cargo_mass(&game);
+        assert!(original_mass > 0.0);
+        let distance_m = game.machines.rails().sections()[0].path.len_m() * 0.5;
+        crate::scenarios::place_monorail(&mut game, RailBuild::Cart {
+            section, distance_m, lane: RailLane::Lower,
+        }).unwrap();
+        let mut reached_loop = false;
+        for _ in 0..300 {
+            game.machines.tick(&mut game.world);
+            let cart = &game.machines.rails().carts()[0];
+            if matches!(cart.phase, RailCartPhase::Turnaround { progress_m } if progress_m > 0.1) {
+                reached_loop = true;
+                break;
+            }
+        }
+        assert!(reached_loop, "the placed cart must travel into a depot turnaround");
+        assert_eq!(game.machines.rails().carts()[0].cargo.get(&material), Some(&64));
+        assert!((cargo_mass(&game) - original_mass).abs() < 1e-9);
+
+        let (_, header, state) = game.begin_save(Path::new("")).unwrap()
+            .try_finish().unwrap().ok().unwrap();
+        let bytes = encode(&header, &state).unwrap();
+        assert_eq!(crate::save_container::decode(&bytes).unwrap().version, RAIL_FORMAT_VERSION);
+        let (header, state) = decode(&bytes).unwrap();
+        assert_eq!(header.version, RAIL_FORMAT_VERSION);
+        let rail_state = serde_json::to_value(&state.rails).unwrap();
+        let mut restored = Game::new(config, materials).unwrap();
+        restored.apply_save(state).unwrap();
+        assert_eq!(serde_json::to_value(restored.machines.rails_save()).unwrap(), rail_state);
+        for _ in 0..420 {
+            restored.machines.tick(&mut restored.world);
+        }
+        assert!((cargo_mass(&restored) - original_mass).abs() < 1e-9);
+        assert_eq!(restored.machines.inventory_take(sink, material, 65), 64);
+        assert_eq!(restored.machines.inventory_take(source, material, 65), 0);
+    }
+
     #[test]
     fn same_seed_games_are_independent_and_files_restore_full_config_and_air() {
         let root =
@@ -588,7 +664,7 @@ mod tests {
         let mut header: SaveHeader = serde_json::from_slice(&doc.header).unwrap();
         header.game_version = game_version.map(str::to_string);
         let sections: [Vec<u8>; 5] = doc.sections.try_into().unwrap();
-        let bytes = crate::save_container::encode(&serde_json::to_vec(&header).unwrap(), &sections).unwrap();
+        let bytes = crate::save_container::encode(doc.version, &serde_json::to_vec(&header).unwrap(), &sections).unwrap();
         std::fs::write(path, &bytes).unwrap();
         bytes
     }
