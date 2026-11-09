@@ -366,13 +366,13 @@ impl BodyRig {
         if i.orbit {
             // The view is the camera's business: the torso only turns to face the movement, at a
             // bounded rate, and keeps its facing while standing. The head looks within its limit.
-            if moving {
-                let step = ORBIT_TURN_RATE * i.dt;
-                self.torso = turn(self.torso, i.up, signed_angle(self.torso, dir, i.up).clamp(-step, step));
-            }
-            if using {
+            // While a tool is in use the body faces the camera whichever way it walks.
+            if using || digging || i.aiming {
                 let step = ALIGN_RATE * i.dt;
                 self.torso = turn(self.torso, i.up, signed_angle(self.torso, heading, i.up).clamp(-step, step));
+            } else if moving {
+                let step = ORBIT_TURN_RATE * i.dt;
+                self.torso = turn(self.torso, i.up, signed_angle(self.torso, dir, i.up).clamp(-step, step));
             }
         } else {
             if (moving && dir.dot(heading) > 0.5) || using {
@@ -571,12 +571,14 @@ impl BodyRig {
         } else {
             Clip::Run
         };
+        // In the air the body poses itself the same way whatever it holds, unless the tool is in use.
+        let free = i.tool == Tool::Empty || !(i.working || i.swing.is_some() || i.aiming || dig);
         match i.tool {
-            // Flight clips pose the empty-handed body; a held tool keeps its own grip in the air.
             // Falling (any thrust included) plays the fall; rising stands in the idle pose.
-            Tool::Empty if air.airborne && fall_m_s > FALL_MIN_M_S => Clip::FlyFalling,
-            Tool::Empty if air.airborne && i.dashing => if matches!(air.fly_dir, FlyDir::Left | FlyDir::Right) { Clip::FlyLeft } else { Clip::Fly },
-            Tool::Empty if air.airborne => Clip::Idle,
+            _ if air.airborne && free && fall_m_s > FALL_MIN_M_S => Clip::FlyFalling,
+            _ if air.airborne && free && i.dashing => if matches!(air.fly_dir, FlyDir::Left | FlyDir::Right) { Clip::FlyLeft } else { Clip::Fly },
+            Tool::Shovel if air.airborne && free => Clip::ShovelIdle,
+            _ if air.airborne && free => Clip::Idle,
             Tool::Empty if air.landing => Clip::Land,
             Tool::Empty if air.crouch && !moving => Clip::CrouchIdle,
             Tool::Shovel if dig => Clip::ShovelDig,
@@ -709,11 +711,14 @@ mod tests {
         let mut rig = BodyRig::new(Vec3::Z);
         let mut i = input(Vec3::Z, Vec3::ZERO);
         i.grounded = false;
+        // A tool in use keeps its own clip in the air; a free hand poses like the empty one.
+        i.working = true;
         for tool in [Tool::Shovel, Tool::Vacuum, Tool::Pickaxe, Tool::HandDrill] {
             i.tool = tool;
             let clip = settle(&mut rig, &i, 20).clip;
             assert!(!matches!(clip, Clip::Idle | Clip::ShovelIdle), "{tool:?} idles in the air");
         }
+        i.working = false;
         i.tool = Tool::Empty;
         settle(&mut rig, &i, 200);
         assert_eq!(rig.pose().clip, Clip::Idle, "empty hands hang in the idle pose when not falling");
@@ -1031,6 +1036,22 @@ mod tests {
     }
 
     #[test]
+    fn orbit_torso_keeps_facing_the_camera_while_a_tool_is_used_and_walking() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, at(90.0) * 3.0);
+        i.orbit = true;
+        i.tool = Tool::Vacuum;
+        i.working = true;
+        let pose = settle(&mut rig, &i, 120);
+        assert!(pose.torso.dot(Vec3::Z) > 0.999, "walking sideways with a working tool turned the body: {:?}", pose.torso);
+        // Without the tool the body turns to the walking direction.
+        i.working = false;
+        i.tool = Tool::Empty;
+        let pose = settle(&mut rig, &i, 120);
+        assert!(pose.torso.dot(at(90.0)) > 0.99);
+    }
+
+    #[test]
     fn using_a_tool_turns_the_torso_to_the_view_at_full_rate_even_standing() {
         for orbit in [false, true] {
             let mut rig = BodyRig::new(Vec3::Z);
@@ -1148,10 +1169,12 @@ mod tests {
         assert_eq!(settle(&mut rig, &i, 10).clip, Clip::FlyLeft);
         i.velocity = Vec3::Z * 3.0 - Vec3::Y * 2.0;
         assert_eq!(settle(&mut rig, &i, 10).clip, Clip::FlyFalling);
-        // A held tool keeps its grip in the air.
+        // A held tool falls like empty hands; in use it keeps its own clip.
         i.dashing = false;
         i.velocity = -Vec3::Y * 6.0;
         i.tool = Tool::Shovel;
+        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::FlyFalling);
+        i.working = true;
         assert_eq!(settle(&mut rig, &i, 5).clip, Clip::ShovelRun);
     }
 
