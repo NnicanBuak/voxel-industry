@@ -106,7 +106,7 @@ fn chip_velocity(world: &World, hit: &RayHit, look: Vec3, speed_m_s: f32) -> Vec
     (outward + world.up_at(hit.point) * 0.35).normalize_or(outward) * speed_m_s
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Tool {
     /// Nothing in the hands; selected by X or by pressing the active slot key again.
     Empty,
@@ -237,7 +237,7 @@ pub struct Dynamite {
 }
 
 /// Mouse state relevant to tools for one simulation tick.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ToolInput {
     /// Oriented whole-block volume selected with F, independent of the selected tool.
     pub remove: Option<u32>,
@@ -432,14 +432,27 @@ struct Pending {
 
 /// Where the player carries material that a building panel moves in or out. The vacuum has no
 /// store of its own: whatever it sucks up lands in the backpack, so both share one slot.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(any(debug_assertions, test))]
+/// Controls copied into the authoritative tick, serializable for recordings.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ControlsRecord {
+    pub tool: Tool,
+    pub selected: Option<MaterialId>,
+    pub adjust: Quat,
+    pub grid_align: bool,
+    pub pose: ManualPose,
+    pub build_mode: BuildMode,
+    pub build_menu: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CarrySlot {
     #[default]
     Backpack,
     Shovel,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum InventoryAction {
     Machine { id: u32, material: MaterialId, count: u32, to_machine: bool, slot: CarrySlot },
     Rocket { cell: IVec3, material: MaterialId, count: u32, slot: CarrySlot },
@@ -572,6 +585,29 @@ impl Toolbelt {
         self.pose = source.pose;
         self.build_mode = source.build_mode;
         self.build_menu = source.build_menu;
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    /// The controls that enter an authoritative tick, for recordings.
+    pub(crate) fn controls_record(&self) -> ControlsRecord {
+        ControlsRecord {
+            tool: self.tool, selected: self.selected, adjust: self.adjust, grid_align: self.grid_align,
+            pose: self.pose, build_mode: self.build_mode, build_menu: self.build_menu,
+        }
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    /// A toolbelt holding only the recorded controls; ticks copy just these (see `copy_controls_from`).
+    pub(crate) fn from_controls_record(record: &ControlsRecord) -> Self {
+        let mut belt = Self::new();
+        belt.tool = record.tool;
+        belt.selected = record.selected;
+        belt.adjust = record.adjust;
+        belt.grid_align = record.grid_align;
+        belt.pose = record.pose;
+        belt.build_mode = record.build_mode;
+        belt.build_menu = record.build_menu;
+        belt
     }
 
     /// Progression is copied from the authoritative machine simulation, never from UI actions.

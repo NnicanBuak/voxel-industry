@@ -81,14 +81,14 @@ fn glide(shown: f32, target: f32, dt: f32) -> f32 {
 }
 
 /// Hologram frozen with H, in world voxels.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HeldPose {
     pub origin: Vec3,
     pub rotation: Quat,
 }
 
 /// Player adjustments applied after snapping and autolift.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ManualPose {
     pub held: Option<HeldPose>,
     /// Height offset of the free hologram along local up, metres.

@@ -4,7 +4,7 @@ use vi_core::{MaterialId, AIR};
 use crate::World;
 
 /// First non-air voxel along a ray.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RayHit {
     pub cell: IVec3,
     /// Face normal of the entered side; `cell + normal` is the air cell in front.

@@ -158,7 +158,7 @@ pub fn add_model_grid(game: &mut Game, count: u32) -> Result<()> {
 
 /// Opens the GPU; the device gets ray query when the RT tracer was requested, by the settings or
 /// by an isolation mode.
-fn open_gpu(game: &Game, opts: Option<&BenchOptions>) -> Result<Gpu> {
+pub(crate) fn open_gpu(game: &Game, opts: Option<&BenchOptions>) -> Result<Gpu> {
     let instance = game.graphics_backend.instance();
     let isolated = opts.and_then(|o| o.isolation).is_some_and(|i| i != Isolation::F);
     Ok(if game.graphics.tracer != vi_render::RenderMode::Standard || isolated {
@@ -168,7 +168,7 @@ fn open_gpu(game: &Game, opts: Option<&BenchOptions>) -> Result<Gpu> {
     })
 }
 
-fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts: &BenchOptions, size: (u32, u32)) {
+pub(crate) fn configure_bench_renderer(game: &mut Game, renderer: &mut VoxelRenderer, opts: &BenchOptions, size: (u32, u32)) {
     game.graphics.scale_in_use = game.graphics.effective_scale(size.1);
     renderer.render_scale = game.graphics.scale_in_use;
     game.graphics.apply_to_renderer(renderer);
@@ -191,7 +191,7 @@ fn start_hardware_monitor(opts: &BenchOptions) -> Option<crate::hardware::Hardwa
 }
 
 /// Waits for the RT tracer to pass its self-test and build the world; a no-op for the DDA.
-fn wait_for_rt(gpu: &Gpu, renderer: &mut VoxelRenderer, game: &mut Game) -> Result<()> {
+pub(crate) fn wait_for_rt(gpu: &Gpu, renderer: &mut VoxelRenderer, game: &mut Game) -> Result<()> {
     if renderer.render_mode == vi_render::RenderMode::Standard {
         return Ok(());
     }

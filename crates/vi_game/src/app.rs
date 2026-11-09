@@ -227,6 +227,8 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         focused: true,
         fps_timer: (Instant::now(), 0, 0),
         hud: HudState::new(),
+        #[cfg(any(debug_assertions, test))]
+        recordings: Default::default(),
         worldgen,
         error: None,
         stand_in,
@@ -386,6 +388,9 @@ struct App {
     /// FPS/TPS window: start time, frames and the game tick count at window start.
     fps_timer: (Instant, u32, u64),
     hud: HudState,
+    /// F6 window for recordings (debug builds only).
+    #[cfg(any(debug_assertions, test))]
+    recordings: crate::recording::menu::RecordingMenu,
     worldgen: WorldGenPanel,
     error: Option<anyhow::Error>,
     /// The game is a placeholder until the first generated moon arrives.
@@ -665,8 +670,55 @@ impl App {
             self.hud.hardware = Default::default();
         }
     }
+    #[cfg(any(debug_assertions, test))]
+    fn handle_recording_action(&mut self, action: crate::recording::menu::Action) {
+        use crate::recording::menu::Action;
+        match action {
+            Action::Start(mode) => {
+                let mut system = std::collections::BTreeMap::new();
+                let mut window = (0, 0);
+                if let Some(gfx) = &self.gfx {
+                    let info = gfx.gpu.adapter.get_info();
+                    system.insert("gpu".to_owned(), info.name.clone());
+                    system.insert("graphics_api".to_owned(), format!("{:?} {:?}", info.backend, info.device_type));
+                    system.insert("driver".to_owned(), format!("{} {}", info.driver, info.driver_info).trim().to_owned());
+                    window = (gfx.config.width, gfx.config.height);
+                }
+                #[cfg(windows)]
+                system.insert("cpu".to_owned(), crate::diagnostics::cpu_name());
+                system.insert("os".to_owned(), std::env::consts::OS.to_owned());
+                system.insert("build".to_owned(), crate::diagnostics::build_id().to_owned());
+                match self.game.start_recording(mode, crate::recording::StartContext { window, system }) {
+                    Ok(()) => self.recordings.say(format!("Запись идёт ({})", mode.label()), false),
+                    Err(error) => self.recordings.say(format!("Не удалось начать запись: {error:#}"), true),
+                }
+            }
+            Action::Stop => match self.game.stop_recording() {
+                Ok(Some(s)) => self.recordings.say(format!("Сохранено {}: {} тиков, {} кадров", s.name, s.ticks, s.frames), false),
+                Ok(None) => {}
+                Err(error) => self.recordings.say(format!("{error:#}"), true),
+            },
+            Action::Delete(name) => self.recordings.delete(&name),
+        }
+    }
+
+    /// The F6 recordings window is open (always `false` in release builds).
+    fn recordings_open(&self) -> bool {
+        #[cfg(any(debug_assertions, test))]
+        { self.recordings.open }
+        #[cfg(not(any(debug_assertions, test)))]
+        { false }
+    }
+
+    fn recording_active(&self) -> bool {
+        #[cfg(any(debug_assertions, test))]
+        { self.game.recorder.is_some() }
+        #[cfg(not(any(debug_assertions, test)))]
+        { false }
+    }
+
     fn set_grab(&mut self, grab: bool) {
-        let grab = grab && !self.graphics_menu_open && !self.worldgen.open
+        let grab = grab && !self.graphics_menu_open && !self.worldgen.open && !self.recordings_open()
             && !self.main_menu.as_ref().is_some_and(|m| m.active);
         let Some(gfx) = &self.gfx else { return };
         if grab {
@@ -882,6 +934,16 @@ impl App {
             KeyCode::F7 if debug_hotkeys() => self.game.player.noclip = !self.game.player.noclip,
             KeyCode::KeyG => self.game.tools.reset_rotation(),
             KeyCode::KeyP => self.game.paused = !self.game.paused,
+            #[cfg(any(debug_assertions, test))]
+            KeyCode::F6 => {
+                self.recordings.open = !self.recordings.open;
+                if self.recordings.open {
+                    self.recordings.refresh();
+                    self.set_grab(false);
+                } else {
+                    self.set_grab(self.focused);
+                }
+            }
             KeyCode::F2 => {
                 self.worldgen.open = !self.worldgen.open;
                 if self.worldgen.open {
@@ -1204,7 +1266,8 @@ impl App {
             primary: self.grabbed && !menu_open && self.primary && !self.stand_in,
             secondary: self.grabbed && !menu_open && self.secondary && !self.stand_in,
         };
-        let timing = self.profiling.gpu_timers();
+        // A recording needs the F3 measurements even while the screen is off.
+        let timing = self.profiling.gpu_timers() || self.recording_active();
         let mut frame_cpu = FrameCpu::default();
         let started = timing.then(Instant::now);
         if self.focused && !self.stand_in && !self.main_menu.as_ref().is_some_and(|m| m.active) {
@@ -1214,6 +1277,8 @@ impl App {
             }
         }
         let sim_log = std::mem::take(&mut self.game.sim_timing_log);
+        #[cfg(any(debug_assertions, test))]
+        let recorded_sim_ticks = sim_log.clone();
         frame_cpu.world_apply_ms = std::mem::take(&mut self.game.world_apply_ms);
         if let Some(started) = started {
             frame_cpu.game_update_ms = (elapsed_ms(started) - frame_cpu.world_apply_ms).max(0.0);
@@ -1366,11 +1431,19 @@ impl App {
         self.hud.rt_build = gfx.renderer.as_ref().map(VoxelRenderer::rt_build_stats).unwrap_or_default();
         let preparing_renderer = gfx.renderer.as_ref().is_some_and(VoxelRenderer::preparing);
         let mut actions = hud::HudActions::default();
+        #[cfg(any(debug_assertions, test))]
+        let live_recording = self.game.recorder.as_ref().map(|r| crate::recording::menu::Live {
+            name: r.name.clone(), mode: r.mode, elapsed_s: r.elapsed_s(), ticks: r.ticks(), bytes: r.bytes(),
+        });
         let game = &mut self.game;
         let hud_state = &mut self.hud;
         let worldgen = &mut self.worldgen;
         let main_menu = &mut self.main_menu;
         let mut menu_action = None;
+        #[cfg(any(debug_assertions, test))]
+        let mut recording_action = None;
+        #[cfg(any(debug_assertions, test))]
+        let recordings = &mut self.recordings;
         let grabbed = self.grabbed;
         let show_debug = self.profiling == ProfilingMode::F3;
         let frametimes_ms = &self.frametimes_ms;
@@ -1429,6 +1502,8 @@ impl App {
                 frametimes_ms,
             );
             worldgen.draw(&ctx);
+            #[cfg(any(debug_assertions, test))]
+            { recording_action = recordings.draw(&ctx, live_recording.as_ref()); }
             }
             if show_graphics {
                 close_graphics = graphics::draw(
@@ -1449,6 +1524,14 @@ impl App {
             }
             let render_stats = gfx.renderer.as_ref().map(VoxelRenderer::frame_stats).unwrap_or_default();
             self.perf.frame(dt * 1000.0, frame_cpu, render_stats);
+            #[cfg(any(debug_assertions, test))]
+            if let Some(mut recorder) = self.game.recorder.take() {
+                recorder.on_frame(&self.game, crate::recording::FrameInput {
+                    dt_ms: dt * 1000.0, camera, lmb: input.primary, rmb: input.secondary, cpu: frame_cpu,
+                    sim_ticks: &recorded_sim_ticks, renderer: gfx.renderer.as_ref(),
+                });
+                self.game.recorder = Some(recorder);
+            }
             if std::mem::take(&mut self.publish_perf) {
                 self.hud.display_hz = gfx.window.current_monitor()
                     .and_then(|monitor| monitor.refresh_rate_millihertz())
@@ -1541,6 +1624,14 @@ impl App {
             log::info!("first frame presented {:.0} ms after the window loop started", self.started.elapsed().as_secs_f32() * 1000.0);
         }
 
+        #[cfg(any(debug_assertions, test))]
+        {
+            if let Some(action) = recording_action { self.handle_recording_action(action); }
+            // A write error ends the recording at once, so the window shows it.
+            if self.game.recorder.as_ref().is_some_and(|r| r.error.is_some()) {
+                self.handle_recording_action(crate::recording::menu::Action::Stop);
+            }
+        }
         if !self.graphics_menu_open {
             for index in actions.reward_toggles.drain(..) {
                 self.game.queue_reward_toggle(index);
