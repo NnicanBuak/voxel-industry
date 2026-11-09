@@ -17,12 +17,12 @@ pub enum Action {
     Replay(String),
 }
 
-/// Arguments of the child process that replays `name` with rendering.
+/// Arguments of the child process that replays `name` visibly in a game window.
 pub fn replay_args(name: &str) -> Vec<String> {
-    vec!["--replay".to_owned(), name.to_owned(), "--render".to_owned()]
+    vec!["--replay-window".to_owned(), name.to_owned()]
 }
 
-/// `<temp>/voxel-industry/replay/<name>.txt`: stdout and stderr of the replay process.
+/// `<temp>/voxel-industry/replay/<name>.txt`: stdout and stderr of the replay window process.
 pub fn replay_report_path(temp: &Path, name: &str) -> PathBuf {
     temp.join("voxel-industry").join("replay").join(format!("{name}.txt"))
 }
@@ -91,7 +91,7 @@ impl RecordingMenu {
         self.replays.iter().any(|(n, _)| n == name)
     }
 
-    /// Starts `<current exe> --replay <name> --render`; output goes to the report file.
+    /// Starts `<current exe> --replay-window <name>`; its report goes to the report file.
     pub fn replay(&mut self, name: &str) {
         if self.replay_running(name) {
             return self.say(format!("Воспроизведение уже идёт: {name}"), true);

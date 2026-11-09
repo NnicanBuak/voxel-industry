@@ -203,7 +203,7 @@ fn delete_confirmation_state_and_replay_command() {
     menu.request_delete("b");
     assert_eq!(menu.confirm().as_deref(), Some("b"));
     assert!(menu.pending_delete().is_none());
-    assert_eq!(replay_args("2026-11-09_14-03-22_render"), ["--replay", "2026-11-09_14-03-22_render", "--render"]);
+    assert_eq!(replay_args("2026-11-09_14-03-22_render"), ["--replay-window", "2026-11-09_14-03-22_render"]);
     let path = replay_report_path(std::path::Path::new("T"), "x");
     assert!(path.ends_with(std::path::Path::new("voxel-industry").join("replay").join("x.txt")));
     assert!(!menu.replay_running("x"));

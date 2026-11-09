@@ -183,7 +183,24 @@ struct Handover {
 
 /// With `stand_in` the window shows the sky while the real moon is generated and uploaded.
 /// `saves` is the save root for autosaves and the save on exit; `None` turns saving off.
-pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, stand_in: bool, saves: Option<PathBuf>) -> Result<()> {
+pub fn run(game: Game, worldgen: WorldGenPanel, graphics_path: PathBuf, stand_in: bool, saves: Option<PathBuf>) -> Result<()> {
+    run_with(game, worldgen, graphics_path, stand_in, saves, #[cfg(any(debug_assertions, test))] None)
+}
+
+/// Visible replay of a recording (`--replay-window`): no saves, no settings files, no input.
+#[cfg(any(debug_assertions, test))]
+pub fn run_replay(game: Game, worldgen: WorldGenPanel, driver: crate::recording::window::ReplayDriver) -> Result<()> {
+    run_with(game, worldgen, PathBuf::new(), false, None, Some(driver))
+}
+
+fn run_with(
+    mut game: Game,
+    mut worldgen: WorldGenPanel,
+    graphics_path: PathBuf,
+    stand_in: bool,
+    saves: Option<PathBuf>,
+    #[cfg(any(debug_assertions, test))] replay: Option<crate::recording::window::ReplayDriver>,
+) -> Result<()> {
     let main_menu = saves
         .as_ref()
         .filter(|_| stand_in)
@@ -229,6 +246,8 @@ pub fn run(mut game: Game, mut worldgen: WorldGenPanel, graphics_path: PathBuf, 
         hud: HudState::new(),
         #[cfg(any(debug_assertions, test))]
         recordings: Default::default(),
+        #[cfg(any(debug_assertions, test))]
+        replay,
         worldgen,
         error: None,
         stand_in,
@@ -391,6 +410,9 @@ struct App {
     /// F6 window for recordings (debug builds only).
     #[cfg(any(debug_assertions, test))]
     recordings: crate::recording::menu::RecordingMenu,
+    /// Visible replay in progress: input is off, the recording drives the game.
+    #[cfg(any(debug_assertions, test))]
+    replay: Option<crate::recording::window::ReplayDriver>,
     worldgen: WorldGenPanel,
     error: Option<anyhow::Error>,
     /// The game is a placeholder until the first generated moon arrives.
@@ -703,6 +725,23 @@ impl App {
         }
     }
 
+    /// A recording is being replayed in this window (always `false` in release builds).
+    fn replaying(&self) -> bool {
+        #[cfg(any(debug_assertions, test))]
+        { self.replay.is_some() }
+        #[cfg(not(any(debug_assertions, test)))]
+        { false }
+    }
+
+    /// Ends a visible replay: writes the report (partial after Esc) and asks the loop to exit.
+    #[cfg(any(debug_assertions, test))]
+    fn end_replay(&mut self) {
+        if let Some(replay) = &mut self.replay {
+            replay.interrupt();
+        }
+        self.quit_requested = true;
+    }
+
     /// The F6 recordings window is open (always `false` in release builds).
     fn recordings_open(&self) -> bool {
         #[cfg(any(debug_assertions, test))]
@@ -719,7 +758,7 @@ impl App {
     }
 
     fn set_grab(&mut self, grab: bool) {
-        let grab = grab && !self.graphics_menu_open && !self.worldgen.open && !self.recordings_open()
+        let grab = grab && !self.replaying() && !self.graphics_menu_open && !self.worldgen.open && !self.recordings_open()
             && !self.main_menu.as_ref().is_some_and(|m| m.active);
         let Some(gfx) = &self.gfx else { return };
         if grab {
@@ -744,6 +783,9 @@ impl App {
 
     /// Reconcile menu resets and preset changes before rendering the next frame.
     fn sync_quality(&mut self) {
+        if self.replaying() {
+            return;
+        }
         let Some(gfx) = &self.gfx else { return };
         let info = gfx.gpu.adapter.get_info();
         crate::quality::sync_calibration(
@@ -755,6 +797,10 @@ impl App {
     }
 
     fn save_graphics(&mut self) {
+        // Recorded settings must never overwrite the player's file.
+        if self.replaying() {
+            return;
+        }
         if let Err(error) = self.game.graphics.save(&self.graphics_path) {
             log::warn!("could not save graphics settings: {error:#}");
             self.hud.notify(format!("Could not save graphics settings: {error}"), self.game.time);
@@ -1234,7 +1280,13 @@ impl App {
             }
         };
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32();
+        #[allow(unused_mut)]
+        let mut dt = (now - self.last_frame).as_secs_f32();
+        // Waiting for the worker's ticks is replay machinery, not frame cost.
+        #[cfg(any(debug_assertions, test))]
+        if let Some(replay) = &self.replay {
+            dt = (dt - replay.last_step_ms() / 1000.0).max(0.0);
+        }
         self.last_frame = now;
         self.fps_timer.1 += 1;
         let elapsed = (now - self.fps_timer.0).as_secs_f32();
@@ -1275,10 +1327,21 @@ impl App {
             secondary: self.grabbed && !menu_open && self.secondary && !self.stand_in,
         };
         // A recording needs the F3 measurements even while the screen is off.
-        let timing = self.profiling.gpu_timers() || self.recording_active();
+        let timing = self.profiling.gpu_timers() || self.recording_active() || self.replaying();
         let mut frame_cpu = FrameCpu::default();
         let started = timing.then(Instant::now);
-        if self.focused && !self.stand_in && !self.main_menu.as_ref().is_some_and(|m| m.active) {
+        #[cfg(any(debug_assertions, test))]
+        if let Some(replay) = &mut self.replay {
+            let (quiet, rt_pending) = self.gfx.as_ref().and_then(|g| g.renderer.as_ref()).map_or((false, false), |r| {
+                let u = r.upload_stats();
+                (u.dirty_regions == 0 && u.deferred_regions == 0, r.rt_pending())
+            });
+            if let Err(error) = replay.advance(&mut self.game, quiet, rt_pending) {
+                self.error = Some(error);
+                return;
+            }
+        }
+        if !self.replaying() && self.focused && !self.stand_in && !self.main_menu.as_ref().is_some_and(|m| m.active) {
             if let Err(error) = self.game.update(dt, &input) {
                 self.error = Some(error);
                 return;
@@ -1295,8 +1358,9 @@ impl App {
             }
         }
 
+        let replaying = self.replaying();
         if let Some(audio) = &mut self.audio {
-            let active = self.focused && !self.game.paused && !self.stand_in && self.handover.is_none();
+            let active = self.focused && !self.game.paused && !self.stand_in && self.handover.is_none() && !replaying;
             let moving = !self.graphics_menu_open && !self.worldgen.open && !menu_open
                 && !self.game.player.noclip
                 && (!self.game.player.grounded || self.game.player.walk_amount > 0.03);
@@ -1452,6 +1516,8 @@ impl App {
         let mut recording_action = None;
         #[cfg(any(debug_assertions, test))]
         let recordings = &mut self.recordings;
+        #[cfg(any(debug_assertions, test))]
+        let replay_overlay = self.replay.as_ref();
         let grabbed = self.grabbed;
         let show_debug = self.profiling == ProfilingMode::F3;
         let frametimes_ms = &self.frametimes_ms;
@@ -1512,6 +1578,8 @@ impl App {
             worldgen.draw(&ctx);
             #[cfg(any(debug_assertions, test))]
             { recording_action = recordings.draw(&ctx, live_recording.as_ref()); }
+            #[cfg(any(debug_assertions, test))]
+            if let Some(replay) = replay_overlay { replay.draw(&ctx); }
             }
             if show_graphics {
                 close_graphics = graphics::draw(
@@ -1539,6 +1607,10 @@ impl App {
                     sim_ticks: &recorded_sim_ticks, renderer: gfx.renderer.as_ref(),
                 });
                 self.game.recorder = Some(recorder);
+            }
+            #[cfg(any(debug_assertions, test))]
+            if let Some(replay) = &mut self.replay {
+                replay.record_frame(&self.game, dt * 1000.0, frame_cpu, gfx.renderer.as_ref());
             }
             if std::mem::take(&mut self.publish_perf) {
                 self.hud.display_hz = gfx.window.current_monitor()
@@ -1700,6 +1772,16 @@ impl ApplicationHandler for App {
                     if gfx.gpu.ray_tracing { "with" } else { "without" },
                     self.game.graphics.resolve_tracer(gfx.gpu.ray_tracing),
                 );
+                #[cfg(any(debug_assertions, test))]
+                if let Some(replay) = &mut self.replay {
+                    replay.set_adapter(gfx.gpu.adapter.get_info().name);
+                    if !gfx.gpu.ray_tracing && self.game.graphics.ray_tracing != graphics::RayTracing::Off {
+                        replay.notes.push("На этом GPU нет аппаратной трассировки (ray query): рисует программный трассировщик,                             числа записей с RT несопоставимы с исходными".to_owned());
+                        if self.game.graphics.ray_tracing == graphics::RayTracing::On {
+                            self.game.graphics.ray_tracing = graphics::RayTracing::Auto;
+                        }
+                    }
+                }
                 self.gfx = Some(gfx);
                 if self.focused && focused {
                     self.set_grab(true);
@@ -1728,6 +1810,10 @@ impl ApplicationHandler for App {
 
         match event {
             WindowEvent::CloseRequested => {
+                #[cfg(any(debug_assertions, test))]
+                if let Some(replay) = &mut self.replay {
+                    replay.interrupt();
+                }
                 self.save_graphics();
                 self.save_on_exit();
                 event_loop.exit();
@@ -1765,6 +1851,18 @@ impl ApplicationHandler for App {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };
+                // A replay plays alone: only Esc (exit) and the performance overlay react.
+                #[cfg(any(debug_assertions, test))]
+                if self.replaying() {
+                    if event.state == ElementState::Pressed && !event.repeat && !is_synthetic {
+                        match code {
+                            KeyCode::Escape => self.end_replay(),
+                            KeyCode::F3 | KeyCode::F4 if !self.keys.alt_pressed() => self.on_key_pressed(code),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
                 if code == KeyCode::Escape && event.state == ElementState::Pressed && !event.repeat && !is_synthetic {
                     self.on_key_pressed(code);
                     return;
@@ -1782,6 +1880,7 @@ impl ApplicationHandler for App {
                     self.on_key_pressed(code);
                 }
             }
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } if self.replaying() => {}
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
                 if !self.grabbed {
@@ -1845,7 +1944,7 @@ impl ApplicationHandler for App {
             self.update_autosave();
             let now = Instant::now();
             if now >= self.next_background_simulation {
-                if !self.stand_in && self.handover.is_none() {
+                if !self.stand_in && self.handover.is_none() && !self.replaying() {
                     if let Err(error) = self.game.update(
                         BACKGROUND_SIMULATION_INTERVAL.as_secs_f32(),
                         &FrameInput::default(),

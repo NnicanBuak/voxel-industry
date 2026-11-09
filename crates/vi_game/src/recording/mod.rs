@@ -11,6 +11,7 @@ pub mod replay;
 pub mod report;
 pub mod store;
 pub mod synthetic;
+pub mod window;
 #[cfg(test)]
 mod tests;
 

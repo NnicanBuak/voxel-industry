@@ -10,13 +10,15 @@ use super::report;
 use super::store;
 
 pub const USAGE: &str = "\
-Replay of F6 recordings (debug build, no window):
+Replay of F6 recordings (debug build):
   voxel-industry --replay <file.jsonl|name> [--render] [--size WxH] [--ticks N] [--json <out.json>]
+  voxel-industry --replay-window <file.jsonl|name>   (visible benchmark in the game window; F3 overlay, Esc exits)
   voxel-industry --replay-list
   voxel-industry --replay-synthetic <out.jsonl> [--radius N] [--seconds S] [--speed M/S] [--altitude M]
 A bare name is looked up in the recordings folder. Exit code 1: the state hashes diverged.";
 
 /// Flags that switch the executable into replay mode; checked before the game's own parser.
+/// (`--replay-window` is handled by the app: it opens the game window.)
 pub fn requested(args: &[String]) -> bool {
     args.iter().any(|a| matches!(a.as_str(), "--replay" | "--replay-list" | "--replay-synthetic"))
 }
@@ -67,31 +69,11 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
         if candidate.is_file() { path = candidate; }
     }
     let recording = Recording::load(&path)?;
-    let h = &recording.header;
-    println!("# Воспроизведение {}", path.display());
-    println!("{} · игра {} ({}) · правила v{} · мир seed {} радиус {} · старт: {:?}", h.mode.label(), h.game_version, h.git_commit,
-        h.rules_version, h.config.seed, h.config.radius_voxels, h.start);
-    println!("{} тиков, {} кадров, {:.1} с{}\n", recording.commands.len(), recording.frames.len(), recording.duration_s,
-        if recording.complete { "" } else { " (запись оборвана: нет строки end)" });
+    print!("{}", header_text(&path, &recording));
 
     let result = replay::replay(&recording, &path, &options, replay::load_materials()?)?;
     let hash = &result.hash;
-    println!("## Хеши состояния");
-    if recording.hashes.is_empty() {
-        println!("В записи нет хешей: сравнивать нечего.");
-    } else {
-        println!("Сравнено {} из {}; стартовый хеш: {}", hash.checked, recording.hashes.len(), match hash.baseline_matches {
-            Some(true) => "совпал", Some(false) => "не совпал", None => "нет",
-        });
-        if !hash.unverified.is_empty() {
-            println!("Снимок при старте не бит-в-бит для: {}. Эти подсистемы не сверяются, остальные проверены.", hash.unverified.join(", "));
-        }
-        match &hash.first_divergence {
-            Some(d) => println!("**РАСХОЖДЕНИЕ после тика {}**: {}", d.n, d.subsystems.join(", ")),
-            None if hash.verified() => println!("**Все хеши совпали**: воспроизведение детерминировано."),
-            None => println!("Расхождений нет, но проверка неполная."),
-        }
-    }
+    print!("{}", hash_text(&recording, hash));
     println!("\nВоспроизведено {} тиков за {:.1} с.\n", result.ticks, result.wall_s);
     let ticks = report::analyze_ticks(&result.tick_timings);
     println!("{}", ticks.text());
@@ -119,6 +101,49 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
         println!("JSON-отчёт: {}", out.display());
     }
     Ok(i32::from(hash.first_divergence.is_some()))
+}
+
+/// Title block of a replay report: recording, build and size.
+pub fn header_text(path: &std::path::Path, recording: &Recording) -> String {
+    let h = &recording.header;
+    format!(
+        "# Воспроизведение {}
+{} · игра {} ({}) · правила v{} · мир seed {} радиус {} · старт: {:?}
+{} тиков, {} кадров, {:.1} с{}
+
+",
+        path.display(), h.mode.label(), h.game_version, h.git_commit, h.rules_version, h.config.seed, h.config.radius_voxels, h.start,
+        recording.commands.len(), recording.frames.len(), recording.duration_s,
+        if recording.complete { "" } else { " (запись оборвана: нет строки end)" },
+    )
+}
+
+/// The "state hashes" section of a replay report.
+pub fn hash_text(recording: &Recording, hash: &replay::HashCheck) -> String {
+    let mut out = String::from("## Хеши состояния
+");
+    if recording.hashes.is_empty() {
+        out.push_str("В записи нет хешей: сравнивать нечего.
+");
+        return out;
+    }
+    out.push_str(&format!("Сравнено {} из {}; стартовый хеш: {}
+", hash.checked, recording.hashes.len(), match hash.baseline_matches {
+        Some(true) => "совпал", Some(false) => "не совпал", None => "нет",
+    }));
+    if !hash.unverified.is_empty() {
+        out.push_str(&format!("Снимок при старте не бит-в-бит для: {}. Эти подсистемы не сверяются, остальные проверены.
+", hash.unverified.join(", ")));
+    }
+    match &hash.first_divergence {
+        Some(d) => out.push_str(&format!("**РАСХОЖДЕНИЕ после тика {}**: {}
+", d.n, d.subsystems.join(", "))),
+        None if hash.verified() => out.push_str("**Все хеши совпали**: воспроизведение детерминировано.
+"),
+        None => out.push_str("Расхождений нет, но проверка неполная.
+"),
+    }
+    out
 }
 
 fn synthetic(out: PathBuf, mut args: Vec<String>) -> Result<i32> {

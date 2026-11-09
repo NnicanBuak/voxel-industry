@@ -99,6 +99,44 @@ fn compare(replayed: &HashRecord, recorded: &HashRecord, skip: &[String]) -> Vec
     replayed.diverged(recorded).into_iter().map(str::to_owned).filter(|name| !skip.contains(name)).collect()
 }
 
+/// Compares replayed state hashes with the recorded ones, tick by tick.
+#[derive(Default)]
+pub struct HashTracker {
+    pub check: HashCheck,
+}
+
+impl HashTracker {
+    /// The state before the first command (`n = 0`).
+    pub fn baseline(&mut self, recording: &Recording, game: &mut Game) -> Result<()> {
+        let Some((_, baseline)) = recording.hashes.iter().find(|(m, _)| *m == 0) else { return Ok(()) };
+        let hashes = HashRecord::new(&game.replay_hashes()?);
+        self.check.checked += 1;
+        let diverged = compare(&hashes, baseline, &[]);
+        self.check.baseline_matches = Some(diverged.is_empty());
+        if !diverged.is_empty() {
+            if matches!(recording.header.start, Start::Snapshot { .. }) {
+                self.check.unverified = diverged;
+            } else {
+                // A new world must start identical; anything else is a nondeterministic start.
+                self.check.first_divergence = Some(Divergence { n: 0, subsystems: diverged });
+            }
+        }
+        Ok(())
+    }
+
+    /// After tick `n` (1-based) was applied; hashes exist only for some ticks.
+    pub fn after_tick(&mut self, recording: &Recording, n: u64, game: &mut Game) -> Result<()> {
+        let Some((_, recorded)) = recording.hashes.iter().find(|(m, _)| *m == n) else { return Ok(()) };
+        let hashes = HashRecord::new(&game.replay_hashes()?);
+        self.check.checked += 1;
+        let diverged = compare(&hashes, recorded, &self.check.unverified);
+        if !diverged.is_empty() && self.check.first_divergence.is_none() {
+            self.check.first_divergence = Some(Divergence { n, subsystems: diverged });
+        }
+        Ok(())
+    }
+}
+
 struct RenderState {
     gpu: vi_render::Gpu,
     renderer: VoxelRenderer,
@@ -181,22 +219,8 @@ pub fn replay(recording: &Recording, recording_path: &Path, options: &ReplayOpti
     game.start_background_simulation()?;
 
     let total = options.max_ticks.map_or(recording.commands.len() as u64, |m| m.min(recording.commands.len() as u64));
-    let mut check = HashCheck::default();
-    let recorded_hash = |n: u64| recording.hashes.iter().find(|(m, _)| *m == n).map(|(_, h)| h);
-    if let Some(baseline) = recorded_hash(0) {
-        let hashes = HashRecord::new(&game.replay_hashes()?);
-        check.checked += 1;
-        let diverged = compare(&hashes, baseline, &[]);
-        check.baseline_matches = Some(diverged.is_empty());
-        if !diverged.is_empty() {
-            if matches!(header.start, Start::Snapshot { .. }) {
-                check.unverified = diverged;
-            } else {
-                // A new world must start identical; anything else is a nondeterministic start.
-                check.first_divergence = Some(Divergence { n: 0, subsystems: diverged });
-            }
-        }
-    }
+    let mut tracker = HashTracker::default();
+    tracker.baseline(recording, &mut game)?;
 
     let mut render = None;
     let mut render_note = None;
@@ -250,17 +274,10 @@ pub fn replay(recording: &Recording, recording_path: &Path, options: &ReplayOpti
             tick_timings.push(timing);
             sim_since_frame.push(timing);
         }
-        if let Some(recorded) = recorded_hash(n) {
-            let hashes = HashRecord::new(&game.replay_hashes()?);
-            check.checked += 1;
-            let diverged = compare(&hashes, recorded, &check.unverified);
-            if !diverged.is_empty() && check.first_divergence.is_none() {
-                check.first_divergence = Some(Divergence { n, subsystems: diverged });
-            }
-        }
+        tracker.after_tick(recording, n, &mut game)?;
         render_frames_through(n, &mut game, &mut sim_since_frame, &mut render);
     }
     Ok(ReplayResult {
-        hash: check, tick_timings, frames, ticks: total, wall_s: started.elapsed().as_secs_f64(), render_note, adapter,
+        hash: tracker.check, tick_timings, frames, ticks: total, wall_s: started.elapsed().as_secs_f64(), render_note, adapter,
     })
 }
