@@ -1067,7 +1067,10 @@ mod tests {
     fn human_glb_is_a_skinned_textured_body_with_tool_and_movement_clips() {
         let asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/human.glb")).unwrap();
         let names: Vec<_> = asset.animations.iter().map(|a| a.name.as_str()).collect();
-        for clip in ["Idle_Pricol", "Anim_Run_Full", "Anim_Lopata_Idle", "Anim_Lopata_Run", "Anim_Lopata_Kopka", "Anim_Drill_Work"] {
+        for clip in [
+            "Anim_Idle", "Anim_Walking", "Anim_Run_Full", "Anim_Fly", "Anim_Fly_Falling",
+            "Anim_Lopata_Idle", "Anim_Lopata_Run", "Anim_Lopata_Kopka", "Anim_Drill_Work",
+        ] {
             assert!(names.contains(&clip), "missing clip {clip} in {names:?}");
         }
         assert_eq!(asset.skins.len(), 1);
@@ -1075,10 +1078,24 @@ mod tests {
         let (min, max) = asset.bounds().unwrap();
         // Feet on the origin, facing +Z, close to 1.85 m tall.
         assert!(min.y.abs() < 0.05 && (max.y - 1.85).abs() < 0.05, "bounds {min:?} .. {max:?}");
-        let idle = asset.animation_index("Idle_Pricol");
+        let idle = asset.animation_index("Anim_Idle");
         let pose = asset.pose(idle, 0.1, true);
         let named = |name: &str| asset.node_index(name).unwrap();
         assert!(pose[named("toes_01.l")].transform_point3(Vec3::ZERO).z > pose[named("foot.l")].transform_point3(Vec3::ZERO).z);
+    }
+
+    #[test]
+    fn tool_glbs_carry_the_clips_the_game_looks_up() {
+        let shovel = ModelAsset::from_slice(include_bytes!("../../../assets/models/shovel.glb")).unwrap();
+        for clip in ["Idle_Lopata", "Idle_Lopata_Run", "Lopata_Kopka"] {
+            assert!(shovel.animation_index(clip).is_some(), "shovel.glb has no clip {clip}");
+        }
+        // "Drill_Work" moves the bit; the same-named "Anim_Drill_Work" there is a static pose.
+        let drill = ModelAsset::from_slice(include_bytes!("../../../assets/models/hand_drill.glb")).unwrap();
+        let clip = drill.animation_index("Drill_Work").expect("hand_drill.glb has no clip Drill_Work");
+        assert!(drill.animation_index("Anim_Drill_Work").is_some());
+        let (a, b) = (drill.pose(Some(clip), 0.0, true), drill.pose(Some(clip), 0.05, true));
+        assert!(a.iter().zip(&b).any(|(x, y)| !x.abs_diff_eq(*y, 1e-4)), "the drill clip does not move");
     }
 
     #[test]

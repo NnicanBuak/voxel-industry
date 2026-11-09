@@ -18,6 +18,8 @@ use crate::tools::Tool;
 const BODY_GLB: &[u8] = include_bytes!("../../../assets/models/human.glb");
 const SHOVEL_GLB: &[u8] = include_bytes!("../../../assets/models/shovel.glb");
 const DRILL_GLB: &[u8] = include_bytes!("../../../assets/models/hand_drill.glb");
+/// Working clip inside hand_drill.glb. The model also has a static "Anim_Drill_Work"; this one moves the bit.
+const DRILL_CLIP: &str = "Drill_Work";
 const VACUUM_GLB: &[u8] = include_bytes!("../../../assets/models/vacuum.glb");
 /// Standing height of the source model, metres. Scaled to the player's collision height.
 const BODY_HEIGHT_M: f32 = 1.85;
@@ -244,7 +246,7 @@ impl PlayerModel {
             blend: pose.leg_fade.map(|(clip, time, weight)| vi_render::ClipBlend { clip: self.clip_slot(clip), time, weight }),
         });
         // Whole legs turn about their hips to face the movement (within 90 degrees of the torso).
-        if pose.leg_yaw != 0.0 {
+        if pose.leg_yaw != 0.0 && !pose.leg_clip.is_full_body() {
             let legs = Quat::from_rotation_y(pose.leg_yaw);
             tweak.turns.extend([(self.thigh_l, legs), (self.thigh_r, legs)]);
         }
@@ -389,7 +391,7 @@ impl PlayerModel {
             // from the model's origin), which the hands already do: it stays in its bind pose.
             Tool::Shovel => (&self.tools.shovel, &SHOVEL_GRIP, None, vec![], right - left, Vec3::Y),
             // The bit points where the fingers point; the crossbar stays horizontal.
-            Tool::HandDrill => (&self.tools.drill, &DRILL_GRIP, (pose.clip == Clip::DrillWork).then_some("Anim_Drill_Work"), self.tools.drill_stray.clone(), finger, Vec3::X),
+            Tool::HandDrill => (&self.tools.drill, &DRILL_GRIP, (pose.clip == Clip::DrillWork).then_some(DRILL_CLIP), self.tools.drill_stray.clone(), finger, Vec3::X),
             Tool::Vacuum => (&self.tools.vacuum, &VACUUM_GRIP, None, vec![], finger, Vec3::Y),
             _ => return None,
         };
@@ -427,7 +429,7 @@ impl PlayerModel {
         let (matrix, _) = self.drill_frame(&matrices, pose);
         ModelInstance {
             asset: self.tools.drill.clone(), transform: body.transform * matrix,
-            animation: (pose.clip == Clip::DrillWork).then(|| self.tools.drill.animation_index("Anim_Drill_Work")).flatten(),
+            animation: (pose.clip == Clip::DrillWork).then(|| self.tools.drill.animation_index(DRILL_CLIP)).flatten(),
             time: pose.time, looping: true, shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
             pose_tweak: self.tool_tweak(Tool::HandDrill).map(Arc::new),
         }
@@ -723,7 +725,8 @@ mod tests {
         let knee = asset.node_index("leg_stretch.l").unwrap();
         let foot = asset.node_index("foot.l").unwrap();
         let standing = asset.pose(None, 0.0, true);
-        for clip_time in [0.0f32, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9] {
+        // The clip lasts 0.467 s and moves the arms only: the pelvis stays slightly lowered.
+        for clip_time in [0.0f32, 0.08, 0.16, 0.24, 0.32, 0.4, 0.46] {
             let mut pose = pose_of(Clip::ShovelDig, clip_time, 0.0, 0.0, 0.0);
             // The rig hands the dig clip to the legs while digging.
             pose.leg_clip = Clip::ShovelDig;
@@ -732,11 +735,10 @@ mod tests {
             let dig = Some(model.clip_index(Clip::ShovelDig));
             let raw = asset.pose_with(dig, clip_time, false, None);
             let got = asset.pose_with(dig, clip_time, false, Some(&tweak));
-            let (before, after) = (torso_lean(&model, &raw), torso_lean(&model, &got));
-            assert!(before > 30.0, "the raw clip should be bent over, was {before} degrees");
+            let after = torso_lean(&model, &got);
             assert!(after.abs() <= 12.0, "dig leans {after} degrees");
             // Squat: the pelvis stays down where the clip put it, the knees stay bent, the feet stay put.
-            assert!(standing[model.root].w_axis.y - got[model.root].w_axis.y > 0.1, "no squat: pelvis y {} vs standing {}", got[model.root].w_axis.y, standing[model.root].w_axis.y);
+            assert!(standing[model.root].w_axis.y - got[model.root].w_axis.y > 0.03, "no squat: pelvis y {} vs standing {}", got[model.root].w_axis.y, standing[model.root].w_axis.y);
             assert!(got[model.root].w_axis.distance(raw[model.root].w_axis) < 0.02, "the pelvis left the clip's place");
             assert!(got[foot].w_axis.distance(raw[foot].w_axis) < 0.03, "feet moved from the clip's pose");
             let shin = |p: &[Mat4]| (p[knee].w_axis - p[model.thigh_l].w_axis).truncate().normalize();
