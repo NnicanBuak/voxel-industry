@@ -721,6 +721,15 @@ impl World {
         }
     }
 
+    /// Whether voxel `p` is read straight from the generator: its region is procedural or coarse
+    /// and has no archived edits. Such voxels never change, so callers may cache them.
+    pub fn is_pristine_generated(&self, p: IVec3) -> bool {
+        if !self.in_bounds(p) { return false; }
+        let c = Self::chunk_of(p);
+        let index = (c.x + c.y * self.dims + c.z * self.dims * self.dims) as usize;
+        matches!(self.chunk(index), Chunk::Procedural | Chunk::Coarse(_)) && !self.archives.contains_key(&index)
+    }
+
     /// Whether the 8³ brick containing `p` is known to hold only air; outside the world counts as
     /// air. `false` means "unknown or not empty": procedural and coarse chunks are not inspected.
     #[inline]
