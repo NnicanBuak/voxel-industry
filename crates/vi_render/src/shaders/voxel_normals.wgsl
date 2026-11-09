@@ -146,9 +146,12 @@ fn hit_shading_normal(hit: Hit, p: vec3f, n: vec3f, footprint: f32, natural: boo
     var generated = 0.0;
     if (!coarse) {
         let error = abs(analytic_density(p));
-        let reach = select(1.0, max(1.0, 0.87 * frame.helmet.w), !edited);
+        // Same agreement test inside and outside edited regions: a per-region switch here made
+        // an edited chunk shade from raw voxel gradients next to smooth untouched neighbours.
+        // Real edits still win because they push |error| past the band locally.
+        let reach = max(1.0, 0.87 * frame.helmet.w);
         let agree = 1.0 - smoothstep(reach, reach + 2.0, error);
-        if (!edited && agree > 0.0 && footprint < 0.65) {
+        if (agree > 0.0 && footprint < 0.65) {
             // A single pixel covers several terrace faces when looking along
             // a slope, even before the voxel width becomes subpixel.
             let up = normalize(p - frame.world.xyz);
