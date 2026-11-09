@@ -106,3 +106,39 @@ pub fn cpu_timing_tree(hud: &HudState) -> Vec<N> {
         N::new("World Apply", cpu.world_apply_ms), N::new("UI", cpu.ui_ms),
     ]
 }
+
+/// Text/layout scale (0.1..=1) that makes `content_h` fit into `avail_h`; 1 when it already fits
+/// or nothing is measured yet.
+pub fn fit_scale(content_h: f32, avail_h: f32) -> f32 {
+    if content_h <= 0.0 || avail_h <= 0.0 { 1.0 } else { (avail_h / content_h).clamp(0.1, 1.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Unscaled height of a typical F3 panel: header, cards, graph, ~45 timing rows, padding.
+    const TYPICAL_CONTENT_H: f32 = 1250.0;
+
+    #[test]
+    fn panel_fits_screen_at_common_heights() {
+        for screen_h in [720.0_f32, 1080.0, 1440.0] {
+            let avail = screen_h - 20.0;
+            let s = fit_scale(TYPICAL_CONTENT_H, avail);
+            assert!(TYPICAL_CONTENT_H * s <= avail + 0.01, "{screen_h}: {}", TYPICAL_CONTENT_H * s);
+            assert!(s > 0.0 && s <= 1.0);
+        }
+        assert_eq!(fit_scale(500.0, 1060.0), 1.0);
+        assert_eq!(fit_scale(0.0, 700.0), 1.0);
+    }
+
+    #[test]
+    fn system_section_lives_in_f4_not_f3() {
+        let source = include_str!("hud.rs");
+        let f3 = &source[source.find("fn perf_window").unwrap()..source.find("fn camera_debug").unwrap()];
+        assert!(!f3.contains("\"System\"") && !f3.contains("\"Scene\"") && !f3.contains("ScrollArea"));
+        let details = &source[source.find("fn system_details").unwrap()..source.find("fn perf_window").unwrap()];
+        assert!(details.contains("\"System\"") && details.contains("\"Scene\""));
+        assert!(source.contains("system_details(ui, hud, game)"));
+    }
+}
