@@ -77,6 +77,10 @@ const DYNAMITE_MAX: usize = 4;
 /// The stick leaves the hand this far in front of the eye, metres.
 const DYNAMITE_HAND_M: f32 = 0.5;
 const COOLDOWN_TICKS: u32 = 12;
+/// A throw plays for this many ticks (about 0.45 s); the stick leaves the hand at the release tick,
+/// which is half way: the body's throw animation reaches full reach there (`THROW_RELEASE`).
+pub const THROW_TICKS: u32 = 14;
+pub const THROW_RELEASE_TICK: u32 = THROW_TICKS / 2;
 /// How far ahead of the eye the aim point lies when nothing is in sight, metres.
 const AIM_FAR_M: f32 = 6.0;
 /// Shown when a click aims at nothing: buildings stand on the ground or on a foundation.
@@ -352,6 +356,8 @@ pub struct Toolbelt {
     pub(crate) blows: u32,
     /// Ticks into the current pickaxe blow or shovelful; it runs to its end once started.
     swing: Option<u32>,
+    /// Ticks into the throw in progress; the stick appears at `THROW_RELEASE_TICK`.
+    throw: Option<u32>,
     sizes: Sizes,
     /// Voxel edge, metres.
     voxel_m: f32,
@@ -467,6 +473,7 @@ impl Toolbelt {
         h.write_f32(self.suit_hit_energy);
         h.write_u32(self.cooldown);
         h.write_u32(self.swing.map_or(u32::MAX, |s| s));
+        h.write_u32(self.throw.map_or(u32::MAX, |s| s));
         h.write_f32(self.vacuum_carry);
         for e in [&self.vacuum_eject, &self.shovel_eject] { h.write_u32(e.cooldown); h.write_f32(e.fraction); }
         h.write_bool(self.blowing);
@@ -652,6 +659,7 @@ impl Toolbelt {
             held_fragment: None,
             blows: 0,
             swing: None,
+            throw: None,
             sizes: Sizes {
                 drill_radius: DRILL_RADIUS_M[0] / voxel_size_m,
                 drill_depth: DRILL_DEPTH_M / voxel_size_m,
@@ -743,6 +751,26 @@ impl Toolbelt {
             _ => return None,
         };
         self.swing.map(|t| ((t as f32 + alpha) / cycle as f32).min(1.0))
+    }
+
+    /// Progress of the throw in progress, 0..1, with `alpha` the elapsed fraction of the current
+    /// tick; `None` while nothing is being thrown.
+    pub fn throw_phase(&self, alpha: f32) -> Option<f32> {
+        self.throw.map(|t| ((t as f32 + alpha) / THROW_TICKS as f32).min(1.0))
+    }
+
+    /// Steps the throw by one tick: the stick is made on the release tick, the throw ends at its
+    /// last tick. Dropping the tool in between cancels it.
+    fn step_throw(&mut self, world: &World, eye: Vec3, look: Vec3) {
+        if self.tool != Tool::Dynamite {
+            self.throw = None;
+        }
+        let Some(t) = self.throw else { return };
+        let t = t + 1;
+        self.throw = (t < THROW_TICKS).then_some(t);
+        if t == THROW_RELEASE_TICK {
+            self.throw_dynamite(world, eye, look);
+        }
     }
 
     /// Steps the swing by one tick: starts a cycle when `held`, restarts it while still held and
@@ -1151,6 +1179,8 @@ impl Toolbelt {
         self.shovel_eject.cooldown = self.shovel_eject.cooldown.saturating_sub(1);
         // Thrown sticks burn down whatever the player holds now.
         self.step_dynamite(world, machines, dt);
+        // After the sticks move, so a new one is not stepped on the tick it appears.
+        self.step_throw(world, eye, look);
         self.advance_pending();
         self.retry_loose(world);
         self.update_muzzle(world, hit.as_ref(), eye, look, input.anchor, !input.primary && (input.secondary || input.secondary_pressed));
@@ -1232,8 +1262,13 @@ impl Toolbelt {
                 return;
             }
             Tool::Dynamite => {
-                if input.primary_pressed && self.cooldown == 0 {
-                    self.throw_dynamite(world, eye, look);
+                // A click starts the throw; a click during one is ignored.
+                if input.primary_pressed && self.cooldown == 0 && self.throw.is_none() {
+                    if self.dynamites.len() >= DYNAMITE_MAX {
+                        self.message = Some(format!("{DYNAMITE_MAX} sticks are already burning"));
+                    } else {
+                        self.throw = Some(0);
+                    }
                 }
                 return;
             }
@@ -2728,6 +2763,10 @@ mod tests {
         tools.tool = Tool::Dynamite;
         let throw = ToolInput { primary: true, primary_pressed: true, ..Default::default() };
         tools.apply(&mut world, &mut machines, None, eye, look, throw, 1.0 / SIM_HZ);
+        assert!(tools.dynamites.is_empty(), "the stick waits for the release");
+        for _ in 0..THROW_RELEASE_TICK {
+            tools.apply(&mut world, &mut machines, None, eye, look, ToolInput::default(), 1.0 / SIM_HZ);
+        }
         assert_eq!(tools.dynamites.len(), 1);
         let fuse = tools.sizes.dynamite_fuse_ticks;
         let mut landed = false;
@@ -2739,6 +2778,56 @@ mod tests {
         assert!(tools.dynamites.is_empty(), "stick did not blow up");
         let message = tools.message.clone().unwrap_or_default();
         assert!(message.starts_with("Dynamite shattered") && !message.contains(" 0 "), "{message}");
+    }
+
+    #[test]
+    fn the_stick_appears_exactly_on_the_release_tick_and_a_click_during_the_throw_adds_none() {
+        let mut world = moon_world(1200);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let (eye, down) = stand(&world);
+        let look = (down + down.any_orthonormal_vector()).normalize();
+        let mut tools = full_kit();
+        tools.tool = Tool::Dynamite;
+        let click = ToolInput { primary: true, primary_pressed: true, ..Default::default() };
+        let mut sticks = Vec::new();
+        let mut phases = Vec::new();
+        // Click on every tick for the whole throw, and for a while after it.
+        for tick in 0..THROW_TICKS + COOLDOWN_TICKS {
+            tools.apply(&mut world, &mut machines, None, eye, look, click, 1.0 / SIM_HZ);
+            sticks.push(tools.dynamites.len());
+            phases.push(tools.throw_phase(0.0));
+            if tick < THROW_RELEASE_TICK {
+                assert!(tools.dynamites.is_empty(), "tick {tick}: a stick before the release");
+            }
+        }
+        // Tick 0 is the click, the stick is made on tick THROW_RELEASE_TICK and no second one follows
+        // while the throw plays, nor during the cooldown that follows it.
+        assert_eq!(sticks[THROW_RELEASE_TICK as usize - 1], 0);
+        assert_eq!(sticks[THROW_RELEASE_TICK as usize], 1);
+        assert!(sticks[..THROW_TICKS as usize].iter().all(|&n| n <= 1), "second stick during the throw: {sticks:?}");
+        assert_eq!(phases[THROW_RELEASE_TICK as usize], Some(crate::body_rig::THROW_RELEASE), "the body's release phase is the stick's tick");
+        assert_eq!(phases[THROW_TICKS as usize], None, "the throw ends after its last tick");
+        // Once it ended and the cooldown has run out, the next click starts the next throw.
+        for _ in 0..COOLDOWN_TICKS + 1 {
+            tools.apply(&mut world, &mut machines, None, eye, look, ToolInput::default(), 1.0 / SIM_HZ);
+        }
+        tools.apply(&mut world, &mut machines, None, eye, look, click, 1.0 / SIM_HZ);
+        assert!(tools.throw.is_some());
+        // Switching tools in the middle cancels it: no stick appears.
+        let before = tools.dynamites.len();
+        tools.tool = Tool::Pickaxe;
+        for _ in 0..THROW_TICKS {
+            tools.apply(&mut world, &mut machines, None, eye, look, ToolInput::default(), 1.0 / SIM_HZ);
+        }
+        assert_eq!(tools.dynamites.len(), before, "a cancelled throw leaves no stick");
+        assert!(tools.throw.is_none());
+    }
+
+    #[test]
+    fn throw_ticks_agree_with_the_bodys_release_phase() {
+        assert_eq!(THROW_RELEASE_TICK as f32 / THROW_TICKS as f32, crate::body_rig::THROW_RELEASE);
+        let seconds = THROW_TICKS as f32 / SIM_HZ;
+        assert!((seconds - crate::body_rig::THROW_DURATION_S).abs() < 0.04, "throw lasts {seconds} s");
     }
 
     #[test]
@@ -2754,6 +2843,9 @@ mod tests {
             tools.dynamite_energy_scale = cfg.dynamite_energy[level as usize - 1];
             let throw = ToolInput { primary: true, primary_pressed: true, ..Default::default() };
             tools.apply(&mut world, &mut machines, None, eye, down, throw, 1.0 / SIM_HZ);
+            for _ in 0..THROW_RELEASE_TICK {
+                tools.apply(&mut world, &mut machines, None, eye, down, ToolInput::default(), 1.0 / SIM_HZ);
+            }
             assert_eq!(tools.dynamites[0].level, level);
             // Upgrading after the throw must not change the stick in the air.
             tools.dynamite_energy_scale = 1.0;

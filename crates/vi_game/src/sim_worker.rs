@@ -557,6 +557,9 @@ mod tests {
         tools.tool = crate::tools::Tool::Dynamite;
         tools.apply(&mut world, &mut machines, None, charge, Vec3::X,
             ToolInput { primary_pressed: true, ..Default::default() }, 1.0 / SIM_HZ);
+        for _ in 0..crate::tools::THROW_RELEASE_TICK {
+            tools.apply(&mut world, &mut machines, None, charge, Vec3::X, ToolInput::default(), 1.0 / SIM_HZ);
+        }
         assert_eq!(tools.dynamites.len(), 1);
         tools.dynamites[0].position = charge;
         tools.dynamites[0].fuse = 1;
