@@ -740,6 +740,13 @@ impl ModelAsset {
         self.pose_with(animation, time, looping, None)
     }
 
+    /// Matrix taking the bind-pose mesh space of a skin to model space for the vertices that
+    /// follow joint `slot` of skin `skin` (`pose` is a posed hierarchy of this asset).
+    pub fn skin_joint_matrix(&self, pose: &[Mat4], skin: usize, slot: usize) -> Option<Mat4> {
+        let skin = self.skins.get(skin)?;
+        Some(*pose.get(*skin.joints.get(slot)?)? * *skin.inverse_bind.get(slot)?)
+    }
+
     /// Samples one clip into per-node (translation, rotation, scale, animated).
     fn sample_clip(&self, clip: &AnimationClip, time: f32, looping: bool) -> Vec<(Vec3, Quat, Vec3, bool)> {
         let time = if !time.is_finite() {

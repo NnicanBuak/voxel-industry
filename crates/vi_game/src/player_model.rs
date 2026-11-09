@@ -91,18 +91,31 @@ const DRILL_GRIP: Grip = Grip { axis: Vec3::NEG_Y, side: Vec3::X, grip: Vec3::ne
 /// z = -0.04..0.
 const VACUUM_GRIP: Grip = Grip { axis: Vec3::Z, side: Vec3::Y, grip: Vec3::new(0.0, 0.08, -0.02), forward_bias: 0.6 };
 
-/// Node of shovel.glb that carries the blade, and the blade's dish in that node's mesh space:
-/// centre and half size of the footprint, the dish surface (+Z up), and the tallest heap.
-const SHOVEL_BLADE_NODE: usize = 2;
-const BLADE_HEAP_CENTRE: Vec3 = Vec3::new(0.0, -0.12, 0.0245);
-const BLADE_HEAP_HALF_XY: [f32; 2] = [0.045, 0.07];
-const BLADE_HEAP_MAX_H: f32 = 0.045;
+/// The blade of shovel.glb is a skinned mesh (skin 0) that follows joint slot 1. Its plate is
+/// tilted in the mesh's bind space, so the dish is described in the plate's own frame: `across`
+/// (blade width), `along` (towards the handle) and `normal` (up out of the dish), unit vectors in
+/// bind space, measured from the mesh.
+const BLADE_SKIN: usize = 0;
+const BLADE_JOINT_SLOT: usize = 1;
+const BLADE_ACROSS: Vec3 = Vec3::new(0.999_916_8, 0.005_325_9, 0.011_749_7);
+const BLADE_ALONG: Vec3 = Vec3::new(0.0, 0.910_801, -0.412_845_8);
+const BLADE_NORMAL: Vec3 = Vec3::new(-0.012_900_4, 0.412_811_4, 0.910_725_2);
+/// Footprint of the heap inside the dish walls, in plate coordinates (metres): centre across and
+/// along the plate, half sizes, the dish floor height along the normal and the highest the heap
+/// may reach (just under the central rib's top and below the walls).
+const BLADE_HEAP_CENTRE: [f32; 2] = [0.0, -0.11];
+const BLADE_HEAP_HALF: [f32; 2] = [0.06, 0.075];
+const BLADE_FLOOR_H: f32 = -0.029;
+const BLADE_HEAP_MAX_H: f32 = 0.029;
 
-/// Heap on the blade for a fill share 0..1, in blade mesh space: centre and half extents.
-/// `None` when the blade is empty; the height grows linearly up to `BLADE_HEAP_MAX_H`.
-fn shovel_heap_local(fill: f32) -> Option<(Vec3, Vec3)> {
+/// Heap on the blade for a fill share 0..1: matrix from heap space (x across, y along, z up from
+/// the floor, in the blade's bind space) and its half extents in that space. `None` when empty;
+/// the height grows linearly up to `BLADE_HEAP_MAX_H`.
+fn shovel_heap_local(fill: f32) -> Option<(Mat4, Vec3)> {
     let h = BLADE_HEAP_MAX_H * fill.clamp(0.0, 1.0);
-    (h > 1e-4).then(|| (BLADE_HEAP_CENTRE + Vec3::Z * (h * 0.5), Vec3::new(BLADE_HEAP_HALF_XY[0], BLADE_HEAP_HALF_XY[1], h * 0.5)))
+    let origin = BLADE_ACROSS * BLADE_HEAP_CENTRE[0] + BLADE_ALONG * BLADE_HEAP_CENTRE[1] + BLADE_NORMAL * BLADE_FLOOR_H;
+    let frame = Mat4::from_cols(BLADE_ACROSS.extend(0.0), BLADE_ALONG.extend(0.0), BLADE_NORMAL.extend(0.0), origin.extend(1.0));
+    (h > 1e-4).then(|| (frame * Mat4::from_translation(Vec3::Z * (h * 0.5)), Vec3::new(BLADE_HEAP_HALF[0], BLADE_HEAP_HALF[1], h * 0.5)))
 }
 
 /// Growth of the shovel in the hands about the middle between them (the clip alone leaves the
@@ -547,12 +560,12 @@ impl PlayerModel {
     /// the blade that is full (none when empty). It rides the blade node of the animated shovel,
     /// so scooping and pouring carry it along. `shovel` is the instance `tool_instance` gave.
     pub fn shovel_heap(&self, shovel: &ModelInstance, material: u32, fill: f32) -> Option<vi_render::ObjectInstance> {
-        let (centre, half) = shovel_heap_local(fill)?;
+        let (local, half) = shovel_heap_local(fill)?;
         let pose = shovel.asset.pose_with(shovel.animation, shovel.time, shovel.looping, shovel.pose_tweak.as_deref());
-        let m = shovel.transform * *pose.get(SHOVEL_BLADE_NODE)?;
+        let m = shovel.transform * shovel.asset.skin_joint_matrix(&pose, BLADE_SKIN, BLADE_JOINT_SLOT)? * local;
         let axes = [m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate()];
         Some(vi_render::ObjectInstance {
-            center: m.transform_point3(centre).to_array(),
+            center: m.w_axis.truncate().to_array(),
             block: 0.0,
             half_extents: [half.x * axes[0].length(), half.y * axes[1].length(), half.z * axes[2].length()],
             material,
@@ -1490,12 +1503,20 @@ mod tests {
     #[test]
     fn shovel_heap_grows_with_the_fill_and_keeps_the_material() {
         assert!(shovel_heap_local(0.0).is_none());
-        let (c1, h1) = shovel_heap_local(0.5).unwrap();
-        let (c2, h2) = shovel_heap_local(1.0).unwrap();
+        let (m1, h1) = shovel_heap_local(0.5).unwrap();
+        let (m2, h2) = shovel_heap_local(1.0).unwrap();
         assert!((h2.z / h1.z - 2.0).abs() < 1e-4, "height follows the fill");
         assert!((h2.z - BLADE_HEAP_MAX_H * 0.5).abs() < 1e-6);
-        // The heap stands on the blade: its bottom stays put.
-        assert!(((c1.z - h1.z) - (c2.z - h2.z)).abs() < 1e-6);
+        // The heap stands on the dish floor: its bottom stays put and lies on the floor plane.
+        let bottom = |m: Mat4, h: Vec3| m.transform_point3(-Vec3::Z * h.z);
+        assert!((bottom(m1, h1) - bottom(m2, h2)).length() < 1e-6);
+        assert!((bottom(m2, h2).dot(BLADE_NORMAL) - BLADE_FLOOR_H).abs() < 1e-5);
+        // The frame is a rotation: heap axes are the plate's orthonormal axes.
+        assert!(BLADE_ACROSS.dot(BLADE_ALONG).abs() < 1e-4 && BLADE_ACROSS.dot(BLADE_NORMAL).abs() < 1e-3 && BLADE_ALONG.dot(BLADE_NORMAL).abs() < 1e-4);
+        // Full heap stays inside the dish: below the walls' top and within the plate.
+        let top = m2.transform_point3(Vec3::Z * h2.z).dot(BLADE_NORMAL);
+        assert!(top <= 0.005, "heap top {top} above the dish walls");
+        assert!(BLADE_HEAP_HALF[0] < 0.075 && BLADE_HEAP_CENTRE[1] - BLADE_HEAP_HALF[1] > -0.2);
     }
 
     #[test]
