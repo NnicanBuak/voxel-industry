@@ -120,6 +120,32 @@ fn aim_direction(pose: &BodyPose) -> Vec3 {
     Vec3::new(sy * cp, sp, cy * cp)
 }
 
+/// Throw at progress `p` (0..1): the arm's angle behind the view direction in radians (the arm
+/// is at full reach along the view at `THROW_RELEASE`), how much the arm follows this pose
+/// instead of the clip's (0..1) and the chest yaw to the character's left in radians.
+fn throw_curve(p: f32) -> (f32, f32, f32) {
+    const BACK: f32 = 150.0 * std::f32::consts::PI / 180.0;
+    const FOLLOW: f32 = -35.0 * std::f32::consts::PI / 180.0;
+    const CHEST: f32 = 22.0 * std::f32::consts::PI / 180.0;
+    let ease = |x: f32| { let x = x.clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) };
+    let weight = if p < 0.3 { ease(p / 0.3) } else if p < 0.6 { 1.0 } else { 1.0 - ease((p - 0.6) / 0.4) };
+    let back = if p < 0.3 {
+        BACK
+    } else if p < crate::body_rig::THROW_RELEASE {
+        BACK * (1.0 - ease((p - 0.3) / (crate::body_rig::THROW_RELEASE - 0.3)))
+    } else {
+        FOLLOW * ease((p - crate::body_rig::THROW_RELEASE) / 0.15)
+    };
+    let chest = if p < 0.3 {
+        -CHEST
+    } else if p < crate::body_rig::THROW_RELEASE {
+        -CHEST + (CHEST * 1.8) * ease((p - 0.3) / (crate::body_rig::THROW_RELEASE - 0.3))
+    } else {
+        CHEST * 0.8
+    };
+    (back, weight, chest * weight)
+}
+
 fn rotation_of(m: &Mat4) -> Quat {
     Quat::from_mat3(&Mat3::from_cols(m.x_axis.truncate().normalize(), m.y_axis.truncate().normalize(), m.z_axis.truncate().normalize()))
 }
@@ -213,14 +239,14 @@ impl PlayerModel {
         Ok(Self { body: Arc::new(body), clips, head, neck, hand_r, hand_l, thigh_l, thigh_r, arm_r, root, arm_l, forearm_r, forearm_l, shoulder_r, shoulder_l, tools: Arc::new(tools) })
     }
 
-    /// Clip slot for blends and the leg layer: `Idle` is the Default pose, not an animation.
+    /// Clip slot for blends and the leg layer.
     fn clip_slot(&self, clip: Clip) -> usize {
-        if clip == Clip::Idle { vi_render::BIND_POSE } else { self.clip_index(clip) }
+        self.clip_index(clip)
     }
 
-    /// Main animation of an instance; standing is the model's Default pose (no clip).
+    /// Main animation of an instance.
     fn animation_of(&self, clip: Clip) -> Option<usize> {
-        (clip != Clip::Idle).then(|| self.clip_index(clip))
+        Some(self.clip_index(clip))
     }
 
     fn clip_index(&self, clip: Clip) -> usize {
@@ -272,6 +298,17 @@ impl PlayerModel {
         }
         self.straighten_dig(pose, looping, &mut tweak);
         self.breathe(pose, &mut tweak);
+        // A held item keeps the arms at the grip; only `idle_arms` of the idle clip reaches them,
+        // while torso, head and legs play it whole.
+        if pose.clip == Clip::Idle && pose.idle_arms < 1.0 {
+            tweak.layers.push(vi_render::LowerClip {
+                roots: vec![self.shoulder_l, self.shoulder_r],
+                clip: vi_render::BIND_POSE,
+                time: 0.0,
+                blend: Some(vi_render::ClipBlend { clip: self.clip_index(Clip::Idle), time: pose.time, weight: pose.idle_arms.clamp(0.0, 1.0) }),
+            });
+        }
+        self.throw_arm(pose, looping, &mut tweak);
         if pose.aim_weight > 0.0 {
             let plain = self.body.pose_with(self.animation_of(pose.clip), pose.time, looping, Some(&tweak));
             let turn = self.aim_turn(&plain, pose);
@@ -325,7 +362,29 @@ impl PlayerModel {
         }
     }
 
-    /// Procedural standing sway on top of the Default pose (the idle clips are not used): the
+    /// Throw, the same for any object: the chest winds up away from the target and swings
+    /// through it, and the right arm sweeps from a swing back and up to full reach along the
+    /// view at `THROW_RELEASE`, follows through and returns to the clip's pose. Turns about
+    /// existing bone pivots only: lengths and scales stay as authored.
+    fn throw_arm(&self, pose: &BodyPose, looping: bool, tweak: &mut vi_render::PoseTweak) {
+        let Some(phase) = pose.throw.filter(|p| *p < 1.0) else { return };
+        let (back, weight, twist) = throw_curve(phase.max(0.0));
+        let yaw = Quat::from_rotation_y(twist);
+        for bone in [self.neck, self.shoulder_l, self.shoulder_r] {
+            add_turn(&mut tweak.turns, bone, yaw);
+        }
+        // The head keeps looking at the view while the chest turns under it.
+        add_turn(&mut tweak.turns, self.head, yaw.inverse());
+        let plain = self.body.pose_with(self.animation_of(pose.clip), pose.time, looping, Some(tweak));
+        let reach = (plain[self.hand_r].w_axis - plain[self.arm_r].w_axis).truncate().normalize_or(Vec3::NEG_Y);
+        let look = Vec3::new(pose.head_yaw.sin() * pose.head_pitch.cos(), pose.head_pitch.sin(), pose.head_yaw.cos() * pose.head_pitch.cos());
+        let axis = Vec3::Y.cross(look).normalize_or(Vec3::X);
+        let target = Quat::from_axis_angle(axis, -back) * look;
+        let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(reach, target), weight);
+        add_turn(&mut tweak.turns, self.arm_r, turn);
+    }
+
+    /// Procedural standing sway on top of the held first frame of the shovel's idle clip: the
     /// head rides up and down a centimetre over one breath; with empty hands the shoulders do the
     /// same and the arms swing a couple of degrees. A held tool or item gets only the head, so the
     /// arms follow the grip pose alone. Pure translations and turns: bone scales stay as authored.
@@ -662,7 +721,7 @@ mod tests {
     fn tool_reach(tool: Tool, clip: Clip, time: f32) -> (f32, f32) {
         let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
         let model = PlayerModel::new(&materials).unwrap();
-        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0 };
+        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, throw: None };
         let body = ModelInstance {
             asset: model.body.clone(), transform: Mat4::IDENTITY, animation: model.animation_of(clip), time, looping: true, shadow_only: false,
             layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
@@ -855,6 +914,7 @@ mod tests {
         for (clip, yaw, pitch) in [(Clip::DrillWork, 0.0f32, 0.0f32), (Clip::DrillWork, 20.0, -40.0), (Clip::Idle, 0.0, -60.0), (Clip::Run, -25.0, 10.0)] {
             for time in [0.0f32, 0.3, 0.7] {
                 let mut pose = pose_of(clip, time, 0.0, 0.0, 0.0);
+                (pose.leg_clip, pose.leg_time) = (clip, time);
                 pose.two_hand = true;
                 pose.head_yaw = yaw.to_radians();
                 pose.head_pitch = pitch.to_radians();
@@ -888,7 +948,7 @@ mod tests {
     fn standing_breath_is_a_small_three_second_sway_without_clips() {
         let model = model();
         let asset = model.body.clone();
-        for clip in [Clip::Idle, Clip::ShovelIdle] {
+        for clip in [Clip::ShovelIdle] {
             let at = |breath: f32| {
                 let mut pose = pose_of(clip, 0.0, 0.0, 0.0, 0.0);
                 pose.breath = breath;
@@ -919,44 +979,44 @@ mod tests {
     }
 
     #[test]
-    fn standing_arms_take_the_default_pose_and_a_held_item_gets_a_light_idle_sway() {
+    fn standing_plays_the_idle_clip_and_a_held_item_keeps_the_grip_on_the_arms() {
         let model = model();
         let asset = model.body.clone();
+        let idle = model.clip_index(Clip::Idle);
         let default = asset.pose(None, 0.0, true);
         let arms = [model.arm_r, model.forearm_r, model.hand_r, model.arm_l, model.forearm_l, model.hand_l];
-        let at = |breath: f32, idle_arms: f32| {
-            let mut pose = pose_of(Clip::Idle, 0.0, 0.0, 0.0, 0.0);
-            pose.breath = breath;
-            pose.idle_arms = idle_arms;
+        let at = |time: f32, idle_arms: f32| {
+            let mut pose = pose_of(Clip::Idle, time, 0.0, 0.0, 0.0);
+            (pose.leg_time, pose.idle_arms) = (time, idle_arms);
             let body = body_at(&model, &pose);
-            assert_eq!(body.animation, None, "standing must not play the old idle clip");
+            assert_eq!(body.animation, Some(idle), "standing plays Anim_Idle");
             asset.pose_with(body.animation, body.time, body.looping, body.pose_tweak.as_deref())
         };
-        // Breath at rest: arms are the Default pose exactly.
-        let rest = at(0.0, 1.0);
-        for &n in &arms {
-            assert!(rest[n].abs_diff_eq(default[n], 1e-4), "node {n} is off the Default pose");
-        }
-        // Breathing moves them by at most 1.5 cm and keeps the bones the same size.
-        for step in 0..60 {
-            let moved = at(step as f32 * 0.05, 1.0);
-            for &n in &arms {
-                // Shoulders rise 1 cm; the 2 degree arm swing adds up to a few cm at elbow and hand.
-                let limit = 0.04;
-                assert!(moved[n].w_axis.distance(default[n].w_axis) <= limit, "node {n} moved too far");
+        let body_nodes = [model.root, model.neck, model.head, model.thigh_l, model.thigh_r];
+        let mut arm_offset = 0.0f32;
+        for k in 0..10 {
+            let t = k as f32 * 0.13;
+            let clip = asset.pose(Some(idle), t, true);
+            // Empty hands: the whole clip, the procedural breath is gone.
+            let free = at(t, 1.0);
+            for &n in arms.iter().chain(&body_nodes) {
+                assert!(free[n].abs_diff_eq(clip[n], 1e-4), "t={t}: node {n} is off the idle clip");
             }
-            assert_same_scales(&default, &moved, "default pose breath");
-        }
-        // Holding something: a reduced share of the sway reaches the arms; the hands never move
-        // further than a small distance from the grip pose, and the bones keep their size.
-        for step in 0..60 {
-            let (held, free) = (at(step as f32 * 0.05, crate::body_rig::HELD_IDLE_ARMS), at(step as f32 * 0.05, 1.0));
-            for &n in &arms {
-                assert!(held[n].w_axis.distance(default[n].w_axis) <= 0.02, "held item: node {n} swayed {} m", held[n].w_axis.distance(default[n].w_axis));
-                assert!(held[n].w_axis.distance(default[n].w_axis) <= free[n].w_axis.distance(default[n].w_axis) + 1e-5);
+            // Holding something: torso, head and legs still play the clip; the arms sit between
+            // the grip (Default) pose and the clip, 40% of the way to the clip.
+            let held = at(t, crate::body_rig::HELD_IDLE_ARMS);
+            for &n in &body_nodes {
+                assert!(held[n].abs_diff_eq(clip[n], 1e-4), "t={t}: held item: node {n} left the idle clip");
             }
-            assert_same_scales(&default, &held, "held idle");
-            // The handle follows the hands through the sway.
+            for &n in &[model.hand_r, model.hand_l] {
+                let (to_clip, to_grip) = (clip[n].w_axis.distance(default[n].w_axis), held[n].w_axis.distance(default[n].w_axis));
+                arm_offset = arm_offset.max(to_clip);
+                assert!(to_grip <= to_clip * crate::body_rig::HELD_IDLE_ARMS * 1.6 + 1e-3, "t={t}: held hand strays {to_grip} m of {to_clip} m");
+            }
+        }
+        assert!(arm_offset > 0.05, "the clip's arms hardly differ from the grip pose: {arm_offset}");
+        // The shovel handle follows the hands through the sway of its held idle.
+        for step in 0..60 {
             let mut pose = pose_of(Clip::ShovelIdle, 0.0, 0.0, 0.0, 0.0);
             pose.breath = step as f32 * 0.05;
             pose.idle_arms = crate::body_rig::HELD_IDLE_ARMS;
@@ -966,10 +1026,67 @@ mod tests {
             let near = drawn_points(&inst).iter().map(|p| p.distance(right)).fold(f32::INFINITY, f32::min);
             assert!(near < 0.10, "shovel {near} m off the palm");
         }
-        // The legs stand in the Default pose too.
-        let legs = [model.thigh_l, model.thigh_r];
-        for &n in &legs {
-            assert!(rest[n].abs_diff_eq(default[n], 1e-4));
+    }
+
+    /// Hand and shoulder of the right arm, the look direction and the pose, for a throw at `phase`.
+    fn throw_hand(model: &PlayerModel, phase: Option<f32>, yaw_deg: f32, pitch_deg: f32) -> (Vec3, Vec3, Vec3, Vec<Mat4>) {
+        let mut pose = pose_of(Clip::Idle, 0.0, 0.0, 0.0, 0.0);
+        (pose.head_yaw, pose.head_pitch, pose.throw) = (yaw_deg.to_radians(), pitch_deg.to_radians(), phase);
+        let body = body_at(model, &pose);
+        let got = body.asset.pose_with(body.animation, body.time, body.looping, body.pose_tweak.as_deref());
+        let (yaw, pitch) = (pose.head_yaw, pose.head_pitch);
+        let look = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
+        (got[model.hand_r].w_axis.truncate(), got[model.arm_r].w_axis.truncate(), look, got)
+    }
+
+    #[test]
+    fn a_throw_winds_up_behind_then_the_hand_goes_forward_along_the_view_at_the_release() {
+        let model = model();
+        let release = crate::body_rig::THROW_RELEASE;
+        for (yaw, pitch) in [(0.0f32, 0.0f32), (30.0, 10.0), (-40.0, 25.0), (0.0, -30.0), (60.0, 0.0)] {
+            let (wind_hand, wind_shoulder, look, _) = throw_hand(&model, Some(0.3), yaw, pitch);
+            let (hand, shoulder, ..) = throw_hand(&model, Some(release), yaw, pitch);
+            let wound = (wind_hand - wind_shoulder).dot(look);
+            let reach = (hand - shoulder).dot(look);
+            let arm = (hand - shoulder).length();
+            eprintln!("view {yaw}/{pitch}: along the view {wound:.2} m at the wind-up, {reach:.2} m at the release (arm {arm:.2} m)");
+            assert!(wound < -0.2, "view {yaw}/{pitch}: the hand is {wound} m along the view at the wind-up; it should be behind");
+            assert!(reach / arm > 0.95, "view {yaw}/{pitch}: at the release the hand leaves the shoulder {} of its length along the view", reach / arm);
+            // The hand never goes back while the arm is thrown.
+            let mut previous = wind_hand.dot(look);
+            for k in 31..=50 {
+                let (h, ..) = throw_hand(&model, Some(k as f32 / 100.0), yaw, pitch);
+                assert!(h.dot(look) >= previous - 1e-3, "view {yaw}/{pitch}: the hand moved backwards at phase {}", k as f32 / 100.0);
+                previous = h.dot(look);
+            }
+            assert!(hand.dot(look) - wind_hand.dot(look) > 0.4, "view {yaw}/{pitch}: the hand travelled {} m along the view", hand.dot(look) - wind_hand.dot(look));
+        }
+    }
+
+    #[test]
+    fn a_finished_throw_leaves_the_base_pose_and_keeps_bone_sizes() {
+        let model = model();
+        let (.., base) = throw_hand(&model, None, 20.0, 5.0);
+        for phase in [Some(0.0f32), Some(1.0), Some(1.2)] {
+            let (.., got) = throw_hand(&model, phase, 20.0, 5.0);
+            for (n, (a, b)) in base.iter().zip(&got).enumerate() {
+                assert!(a.abs_diff_eq(*b, 1e-4), "{phase:?}: node {n} is off the base pose");
+            }
+        }
+        let (.., mid) = throw_hand(&model, Some(0.45), 20.0, 5.0);
+        assert_same_scales(&base, &mid, "throw");
+        let (wrist, elbow) = (model.hand_r, model.forearm_r);
+        let arm = |p: &[Mat4]| (p[wrist].w_axis - p[elbow].w_axis).truncate().length();
+        assert!((arm(&base) - arm(&mid)).abs() < 1e-4, "the forearm changed length");
+        // The release comes inside the animation, and the throw is a short one.
+        assert!((0.0..1.0).contains(&crate::body_rig::THROW_RELEASE));
+        assert!((0.4..=0.5).contains(&crate::body_rig::THROW_DURATION_S));
+        // The pose is continuous: no jump of the hand between neighbouring phases.
+        let mut previous = throw_hand(&model, Some(0.0), 0.0, 0.0).0;
+        for k in 1..100 {
+            let (hand, ..) = throw_hand(&model, Some(k as f32 / 100.0), 0.0, 0.0);
+            assert!(hand.distance(previous) < 0.12, "hand jumped {} m at phase {}", hand.distance(previous), k as f32 / 100.0);
+            previous = hand;
         }
     }
 
@@ -1082,7 +1199,7 @@ mod tests {
     fn pose_of(clip: Clip, time: f32, yaw_deg: f32, pitch_deg: f32, weight: f32) -> BodyPose {
         BodyPose {
             torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None,
-            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0,
+            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, throw: None,
         }
     }
 
@@ -1254,11 +1371,11 @@ mod tests {
                 assert!(got[node(n)].abs_diff_eq(action[node(n)], 1e-4), "{clip:?}: {n} is not in the action pose");
             }
         }
-        // Standing on the ground: legs in the Default pose.
+        // Standing on the ground: legs in the idle clip.
         let mut pose = pose_of(Clip::Idle, 0.4, 0.0, 0.0, 0.0);
         pose.leg_time = 0.4;
-        let got = asset.pose_with(None, 0.4, true, Some(&model.body_tweak(&pose)));
-        let idle = asset.pose(None, 0.4, true);
+        let got = asset.pose_with(Some(model.clip_index(Clip::Idle)), 0.4, true, Some(&model.body_tweak(&pose)));
+        let idle = asset.pose(Some(model.clip_index(Clip::Idle)), 0.4, true);
         for n in legs {
             assert!(got[node(n)].abs_diff_eq(idle[node(n)], 1e-4), "{n} not idle");
         }
