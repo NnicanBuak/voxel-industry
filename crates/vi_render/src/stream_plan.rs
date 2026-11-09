@@ -1,0 +1,322 @@
+//! Pure scheduling of GPU region uploads: which pending regions run this frame, which wait.
+//! Kept free of GPU types so budget, fairness and range hysteresis are unit-testable.
+
+/// What a pending region is. Order of declaration is the priority order outside the fair mix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Player/tool edit or a face neighbour of one: never deferred.
+    Edit,
+    /// Partial mask or neighbour LOD refresh without edit.
+    Rest,
+    /// Whole-region coarse silhouette (hides cave air, cheap).
+    Silhouette,
+    /// Whole-region exact detail.
+    Exact,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Candidate {
+    pub index: usize,
+    pub mask: u64,
+    pub class: Class,
+    /// Voxels from the stream focus.
+    pub dist: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Planned {
+    pub index: usize,
+    pub mask: u64,
+    pub edit: bool,
+    /// Exact region beyond the effective range: upload it as the far tier.
+    pub far: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub run: Vec<Planned>,
+    pub deferred: Vec<(usize, u64)>,
+    /// Cost units of `run` (exact region = 1.0).
+    pub spent: f32,
+    /// Units the budget allowed.
+    pub limit: f32,
+    /// Distance of the farthest deferred in-range exact region, if any.
+    pub backlog_far_dist: Option<f32>,
+}
+
+/// Cost of one candidate relative to an exact region.
+pub fn weight(c: &Candidate, far: bool) -> f32 {
+    match c.class {
+        Class::Edit | Class::Exact if !far => 1.0,
+        Class::Edit => 1.0,
+        Class::Exact | Class::Silhouette => SILHOUETTE_WEIGHT,
+        Class::Rest => (c.mask.count_ones() as f32 / 64.0).clamp(REST_MIN_WEIGHT, 1.0),
+    }
+}
+
+pub const SILHOUETTE_WEIGHT: f32 = 0.25;
+const REST_MIN_WEIGHT: f32 = 0.1;
+/// Silhouettes per exact region in the fair mix: equal cost share.
+const MIX_SILHOUETTES: usize = 4;
+
+/// Picks regions for one frame. `unit_cost_ms` is the measured cost of an exact region,
+/// `range` the effective exact range in voxels (farther exact regions go to the far tier).
+pub fn plan(cands: Vec<Candidate>, unit_cost_ms: f32, budget_ms: f32, range: f32) -> Plan {
+    let limit = budget_ms / unit_cost_ms.max(0.01);
+    let mut out = Plan { limit, ..Plan::default() };
+    let by_dist = |a: &Candidate, b: &Candidate| a.dist.total_cmp(&b.dist).then(a.index.cmp(&b.index));
+    let (mut rest, mut silh, mut exact) = (Vec::new(), Vec::new(), Vec::new());
+    for c in cands {
+        match c.class {
+            Class::Edit => {
+                out.spent += 1.0;
+                out.run.push(Planned { index: c.index, mask: c.mask, edit: true, far: false });
+            }
+            Class::Rest => rest.push(c),
+            Class::Silhouette => silh.push((c, false)),
+            Class::Exact if c.dist > range => silh.push((c, true)),
+            Class::Exact => exact.push(c),
+        }
+    }
+    rest.sort_by(by_dist);
+    silh.sort_by(|a, b| by_dist(&a.0, &b.0));
+    exact.sort_by(by_dist);
+    let (mut rest, mut silh, mut exact) = (rest.into_iter().peekable(), silh.into_iter().peekable(), exact.into_iter().peekable());
+    let take = |out: &mut Plan, c: Candidate, far: bool| {
+        out.spent += weight(&c, far);
+        out.run.push(Planned { index: c.index, mask: c.mask, edit: false, far });
+    };
+    let fits = |out: &Plan, w: f32, any: bool| out.spent + w <= limit || !any;
+    let mut any = false;
+    // Rest first, at most half of the budget, so a neighbour flood cannot starve streaming.
+    while let Some(c) = rest.peek() {
+        let w = weight(c, false);
+        if out.spent + w > limit * 0.5 && any { break; }
+        if !fits(&out, w, any) { break; }
+        let c = rest.next().unwrap();
+        take(&mut out, c, false);
+        any = true;
+    }
+    // Fair mix: MIX_SILHOUETTES silhouettes, then one exact region, nearest first in each.
+    'mix: loop {
+        let mut progressed = false;
+        for _ in 0..MIX_SILHOUETTES {
+            let Some(&(c, far)) = silh.peek() else { break };
+            if !fits(&out, weight(&c, far), any) { break 'mix; }
+            silh.next();
+            take(&mut out, c, far);
+            any = true;
+            progressed = true;
+        }
+        if let Some(&c) = exact.peek() {
+            if !fits(&out, 1.0, any) { break 'mix; }
+            exact.next();
+            take(&mut out, c, false);
+            any = true;
+            progressed = true;
+        }
+        if !progressed { break; }
+    }
+    // Leftover budget goes back to rest.
+    while let Some(c) = rest.peek() {
+        if !fits(&out, weight(c, false), any) { break; }
+        let c = rest.next().unwrap();
+        take(&mut out, c, false);
+        any = true;
+    }
+    out.deferred.extend(rest.map(|c| (c.index, c.mask)));
+    out.deferred.extend(silh.map(|(c, _)| (c.index, c.mask)));
+    out.backlog_far_dist = exact.clone().map(|c| c.dist).max_by(f32::total_cmp);
+    out.deferred.extend(exact.map(|c| (c.index, c.mask)));
+    out
+}
+
+pub const RANGE_MAX: f32 = 4096.0;
+pub const RANGE_MIN: f32 = 96.0;
+/// Deferred regions that count as an overloaded queue / as a drained one.
+const BACKLOG_HIGH: u32 = 256;
+const BACKLOG_LOW: u32 = 32;
+const SHRINK_AFTER: u32 = 30;
+const SHRINK_EVERY: u32 = 20;
+const GROW_AFTER: u32 = 90;
+const SHRINK_FACTOR: f32 = 0.85;
+const GROW_FACTOR: f32 = 1.2;
+/// Per-frame slew of the visible range, so fog and LOD move smoothly.
+const SLEW_DOWN: f32 = 0.97;
+const SLEW_UP: f32 = 1.01;
+
+/// Runtime-only exact range. Shrinks when the upload queue stays long, recovers when it
+/// stays short; the dead band between the thresholds holds the state (no chattering).
+#[derive(Clone, Debug)]
+pub struct RangeController {
+    range: f32,
+    target: f32,
+    over: u32,
+    under: u32,
+    cooldown: u32,
+}
+
+impl Default for RangeController {
+    fn default() -> Self { Self { range: RANGE_MAX, target: RANGE_MAX, over: 0, under: 0, cooldown: 0 } }
+}
+
+impl RangeController {
+    /// Effective exact range in voxels.
+    pub fn range(&self) -> f32 { self.range }
+
+    /// Call once per sync with the post-plan queue length.
+    pub fn update(&mut self, backlog: u32, farthest: Option<f32>) {
+        self.cooldown = self.cooldown.saturating_sub(1);
+        if backlog >= BACKLOG_HIGH {
+            self.over += 1;
+            self.under = 0;
+        } else if backlog <= BACKLOG_LOW {
+            self.under += 1;
+            self.over = 0;
+        }
+        if self.over >= SHRINK_AFTER && self.cooldown == 0 {
+            let base = farthest.map_or(self.target, |f| self.target.min(f));
+            self.target = (base * SHRINK_FACTOR).clamp(RANGE_MIN, RANGE_MAX);
+            self.cooldown = SHRINK_EVERY;
+        }
+        if self.under >= GROW_AFTER {
+            self.target = (self.target * GROW_FACTOR).min(RANGE_MAX);
+            self.under = GROW_AFTER - 30;
+        }
+        self.range = if self.target < self.range { (self.range * SLEW_DOWN).max(self.target) }
+            else { (self.range * SLEW_UP).min(self.target) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(index: usize, class: Class, dist: f32) -> Candidate {
+        Candidate { index, mask: if class == Class::Rest { 0 } else { u64::MAX }, class, dist }
+    }
+
+    fn ids(p: &Plan) -> Vec<usize> { p.run.iter().map(|r| r.index).collect() }
+
+    #[test]
+    fn budget_is_respected_and_rest_waits() {
+        let cands: Vec<_> = (0..100).map(|i| c(i, Class::Exact, i as f32)).collect();
+        let p = plan(cands, 1.0, 6.0, 1e9);
+        assert_eq!(p.run.len(), 6);
+        assert_eq!(p.deferred.len(), 94);
+        assert!(p.spent <= 6.0);
+    }
+
+    #[test]
+    fn at_least_one_region_even_when_over_budget() {
+        let p = plan(vec![c(7, Class::Exact, 5.0), c(8, Class::Exact, 6.0)], 50.0, 6.0, 1e9);
+        assert_eq!(ids(&p), vec![7]);
+        assert_eq!(p.deferred.len(), 1);
+    }
+
+    #[test]
+    fn nearest_first() {
+        let cands = vec![c(1, Class::Exact, 90.0), c(2, Class::Exact, 10.0), c(3, Class::Exact, 50.0)];
+        let p = plan(cands, 1.0, 2.0, 1e9);
+        assert_eq!(ids(&p), vec![2, 3]);
+    }
+
+    #[test]
+    fn edits_always_run_first_and_ignore_budget() {
+        let mut cands: Vec<_> = (0..50).map(|i| c(i, Class::Exact, 1.0)).collect();
+        cands.extend((100..110).map(|i| Candidate { index: i, mask: 1, class: Class::Edit, dist: 999.0 }));
+        let p = plan(cands, 1.0, 3.0, 1e9);
+        assert!(p.run[..10].iter().all(|r| r.edit));
+        assert_eq!(p.run.iter().filter(|r| r.edit).count(), 10);
+        assert!(p.run.len() >= 11, "streaming still gets one region");
+    }
+
+    #[test]
+    fn rest_flood_cannot_starve_streaming_and_vice_versa() {
+        let mut cands: Vec<_> = (0..1000).map(|i| c(i, Class::Rest, i as f32)).collect();
+        cands.extend((2000..2010).map(|i| c(i, Class::Exact, 1.0)));
+        let p = plan(cands, 1.0, 10.0, 1e9);
+        assert!(p.run.iter().any(|r| r.index >= 2000), "exact starved by rest");
+        let mut cands: Vec<_> = (0..1000).map(|i| c(i, Class::Exact, i as f32)).collect();
+        cands.extend((2000..2010).map(|i| c(i, Class::Rest, 1.0)));
+        let p = plan(cands, 1.0, 10.0, 1e9);
+        assert!(p.run.iter().any(|r| r.index >= 2000), "rest starved by exact");
+    }
+
+    #[test]
+    fn silhouettes_and_exact_share_budget() {
+        let mut cands: Vec<_> = (0..200).map(|i| c(i, Class::Silhouette, i as f32)).collect();
+        cands.extend((500..520).map(|i| c(i, Class::Exact, i as f32)));
+        let p = plan(cands, 1.0, 10.0, 1e9);
+        let exact = p.run.iter().filter(|r| r.index >= 500).count();
+        assert!(exact >= 3, "exact got {exact}");
+        assert!(p.run.len() - exact >= 10);
+    }
+
+    #[test]
+    fn exact_beyond_range_runs_as_far() {
+        let p = plan(vec![c(1, Class::Exact, 500.0), c(2, Class::Exact, 50.0)], 1.0, 10.0, 100.0);
+        let far: Vec<_> = p.run.iter().filter(|r| r.far).map(|r| r.index).collect();
+        assert_eq!(far, vec![1]);
+        assert!((p.spent - 1.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn queue_drains_without_starvation() {
+        let mut queue: Vec<_> = (0..500).map(|i| c(i, if i % 3 == 0 { Class::Exact } else { Class::Silhouette }, (i * 7 % 300) as f32)).collect();
+        for frame in 0..400 {
+            let p = plan(std::mem::take(&mut queue), 1.0, 6.0, 1e9);
+            queue = p.deferred.into_iter().map(|(i, _)| c(i, if i % 3 == 0 { Class::Exact } else { Class::Silhouette }, (i * 7 % 300) as f32)).collect();
+            if queue.is_empty() { assert!(frame < 399); return; }
+        }
+        panic!("queue not drained");
+    }
+
+    #[test]
+    fn range_shrinks_on_sustained_backlog_and_recovers() {
+        let mut r = RangeController::default();
+        for _ in 0..400 { r.update(1000, Some(800.0)); }
+        assert!(r.range() < 800.0 && r.range() >= RANGE_MIN, "{}", r.range());
+        let low = r.range();
+        for _ in 0..2000 { r.update(0, None); }
+        assert!(r.range() > low * 2.0);
+        assert!(r.range() <= RANGE_MAX);
+    }
+
+    #[test]
+    fn range_ignores_short_spikes_and_dead_band() {
+        let mut r = RangeController::default();
+        for i in 0..2000 { r.update(if i % 40 < 10 { 1000 } else { 0 }, Some(500.0)); }
+        assert_eq!(r.range(), RANGE_MAX, "short spikes must not shrink");
+        for _ in 0..2000 { r.update(100, Some(500.0)); }
+        assert_eq!(r.range(), RANGE_MAX, "dead band must hold");
+    }
+
+    #[test]
+    fn range_moves_smoothly() {
+        let mut r = RangeController::default();
+        let mut prev = r.range();
+        for _ in 0..300 {
+            r.update(1000, Some(300.0));
+            assert!(r.range() >= prev * 0.969, "jump {prev} -> {}", r.range());
+            prev = r.range();
+        }
+    }
+
+    #[test]
+    fn range_does_not_chatter_around_threshold() {
+        let mut r = RangeController::default();
+        for _ in 0..300 { r.update(1000, Some(300.0)); }
+        let mut flips = 0;
+        let mut last = r.range();
+        let mut dir = 0.0f32;
+        for i in 0..1000 {
+            r.update(if i % 2 == 0 { 300 } else { 20 }, Some(300.0));
+            let d = (r.range() - last).signum();
+            if d != 0.0 && dir != 0.0 && d != dir { flips += 1; }
+            if d != 0.0 { dir = d; }
+            last = r.range();
+        }
+        assert!(flips <= 2, "flips {flips}");
+    }
+}

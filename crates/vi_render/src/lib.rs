@@ -1,6 +1,7 @@
 //! GPU voxel raymarcher.
 
 mod gpu;
+mod stream_plan;
 mod box_models;
 mod model;
 mod model_gpu;

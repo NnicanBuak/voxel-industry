@@ -50,10 +50,8 @@ const DEFAULT_BUDGET_SHARE: f64 = 0.75;
 /// and procedural regions are cheap and never wait; edits are never deferred. Bounds the CPU
 /// spikes of a camera flight (each new region rebuilds its LOD pyramid and chunk data).
 const STREAM_BUDGET_MS: f32 = 6.0;
-const STREAM_MIN_REGIONS: usize = 4;
-const STREAM_MAX_REGIONS: usize = 128;
-/// Budget share of a coarse silhouette relative to an exact region (no chunk data, no pages).
-const COARSE_STREAM_WEIGHT: f32 = 0.25;
+/// Hard stop inside the upload loop, as a multiple of the budget: the estimate can be off.
+const STREAM_HARD_FACTOR: f32 = 2.0;
 
 /// Exact-detail residency of the GPU mirror (architecture stage 4).
 ///
@@ -99,6 +97,13 @@ pub struct UploadStats {
     pub promotions: u32,
     /// Streamed regions waiting for a later sync (see `STREAM_REGIONS_PER_SYNC`).
     pub deferred_regions: u32,
+    /// Non-streamed (partial mask / neighbour LOD) regions run this sync.
+    pub rest_regions: u32,
+    /// Region budget of the last sync (exact-region units) and the measured cost of one, ms.
+    pub stream_limit: f32,
+    pub stream_cost_ms: f32,
+    /// Runtime exact range in voxels; `RANGE_MAX` when nothing is throttled.
+    pub effective_range: f32,
     pub dirty_regions: u32,
     pub merged_regions: u32,
     pub dirty_prep_ms: f32,
@@ -280,6 +285,7 @@ pub struct GpuWorld {
     deferred_stream: HashMap<usize, u64>,
     /// Measured CPU cost of one streamed region with explicit data, ms (moving average).
     stream_cost_ms: f32,
+    range: crate::stream_plan::RangeController,
     rt_changes: Vec<(usize, Vec<crate::rt::Prim>)>,
     residency: Residency,
     /// Two-level grid pages, or octree nodes with node 0 as the root when SVO is enabled.
@@ -476,7 +482,7 @@ impl GpuWorld {
         let tables = vec![0; 1024 * TABLE_WORDS];
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let mut result = Self {
-            lod_cache: HashMap::new(), lod_pending: HashMap::new(), lod_precomputed: HashMap::new(), deferred_stream: HashMap::new(), stream_cost_ms: 0.5,
+            lod_cache: HashMap::new(), lod_pending: HashMap::new(), lod_precomputed: HashMap::new(), deferred_stream: HashMap::new(), stream_cost_ms: 0.5, range: Default::default(),
             dag: hashdag.then(vi_world::dag::MaterialDag::new),
             dag_lod: if hashdag { vec![[0; 4]; 1024 * 64] } else { Vec::new() },
             dag_lod_writes: Vec::new(),
@@ -854,6 +860,9 @@ impl GpuWorld {
         self.residency.far.contains(&index)
     }
 
+    /// Runtime exact range in voxels (`stream_plan::RANGE_MAX` when unthrottled).
+    pub fn effective_range(&self) -> f32 { self.range.range() }
+
     fn budget(&self) -> u64 {
         let limit = (self.max_buffer_bytes as f64 * DEFAULT_BUDGET_SHARE) as u64;
         self.residency.budget.map_or(limit, |b| b.min(limit))
@@ -884,6 +893,8 @@ impl GpuWorld {
         let room = self.detail_bytes() < self.budget() / 8 * 7;
         let mut wanted: Vec<_> = self.residency.far.iter().copied().filter_map(|i| {
             let near = world.is_near_stream_focus(i, self.residency.focus);
+            // Beyond the throttled range a promotion would be demoted again at once.
+            if !near && self.focus_distance(i) > self.range.range() { return None; }
             (near || (room && self.recently_visible(i) && !self.residency.demoted_at.contains_key(&i)))
                 .then(|| (!near, self.focus_distance(i), i))
         })
@@ -970,19 +981,28 @@ impl GpuWorld {
         self.stats.residency_ms += ms(residency);
         // Only dirty chunks and face-adjacent chunks can change the surface sums.
         let dirty: Vec<_> = self.pending.iter().map(|(&i,&m)|(i,m)).collect();
+        // Edited chunks and their face neighbours: never throttled.
+        let mut edit_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let n=world.dims();
         for (index,mask) in dirty {
             let region=IVec3::new(index as i32%n,index as i32/n%n,index as i32/(n*n));
+            // Whole-region replacement: the region itself is refreshed in full, so only chunks
+            // on its faces can affect neighbouring regions.
+            let whole = mask == u64::MAX;
+            if whole { *self.lod_pending.entry(index).or_default() |= u64::MAX; }
             for b in 0..64 {
                 if mask & (1u64<<b)==0 { continue; }
+                if whole && [b%4, b/4%4, b/16].iter().all(|c| (1..=2).contains(c)) { continue; }
                 let q=region*4+IVec3::new(b%4,b/4%4,b/16);
                 for d in [IVec3::ZERO,IVec3::X,IVec3::Y,IVec3::Z,IVec3::NEG_X,IVec3::NEG_Y,IVec3::NEG_Z] {
                     let p=q+d;
                     if p.cmplt(IVec3::ZERO).any() || p.cmpge(IVec3::splat(n*4)).any() { continue; }
                     let r=p/4;
                     let i=(r.x+r.y*n+r.z*n*n) as usize;
+                    if whole && i==index { continue; }
                     if i!=index && !self.chunk_slot.contains_key(&i) { continue; }
                     let l=p & IVec3::splat(3);
+                    if mask != u64::MAX { edit_set.insert(i); }
                     *self.lod_pending.entry(i).or_default() |= 1u64<<(l.x+l.y*4+l.z*16);
                     self.pending.entry(i).or_insert(0);
                 }
@@ -991,57 +1011,51 @@ impl GpuWorld {
         for (index, mask) in self.deferred_stream.drain() {
             *self.pending.entry(index).or_default() |= mask;
         }
-        let mut pending: Vec<_> = self.pending.drain().collect();
+        let pending: Vec<_> = self.pending.drain().collect();
         self.stats.merged_regions = pending.len() as u32;
-        let mut explicit_streamed = 0.0f32;
-        if !self.first_upload {
-            let explicit = |index: usize| matches!(world.chunk(index), Chunk::Bricked(_) | Chunk::Coarse(_));
-            let (mut streamed, rest): (Vec<_>, Vec<_>) = pending.into_iter()
-                .partition(|&(index, mask)| mask == u64::MAX && explicit(index));
-            let limit = (STREAM_BUDGET_MS / self.stream_cost_ms.max(0.01))
-                .clamp(STREAM_MIN_REGIONS as f32, STREAM_MAX_REGIONS as f32);
-            // A silhouette costs a fraction of an exact region and is what hides bare-rock air in
-            // caves, so silhouettes weigh less and get up to half of the budget first. Exact
-            // regions keep the rest, so a flood of silhouettes never starves them. Both queues
-            // go nearest to the focus first.
-            let weight = |index: usize| if matches!(world.chunk(index), Chunk::Coarse(_)) { COARSE_STREAM_WEIGHT } else { 1.0 };
-            if streamed.len() as f32 > limit {
-                let by_distance = |a: &(usize, u64), b: &(usize, u64)| self.focus_distance(a.0).total_cmp(&self.focus_distance(b.0)).then(a.0.cmp(&b.0));
-                let (mut coarse, mut exact): (Vec<_>, Vec<_>) = streamed.into_iter().partition(|&(i, _)| weight(i) < 1.0);
-                coarse.sort_by(by_distance);
-                exact.sort_by(by_distance);
-                let (mut kept, mut used) = (Vec::new(), 0.0f32);
-                let (mut c, mut e) = (coarse.into_iter().peekable(), exact.into_iter().peekable());
-                while used < limit * 0.5 {
-                    let Some(item) = c.next_if(|_| true) else { break };
-                    used += COARSE_STREAM_WEIGHT;
-                    kept.push(item);
-                }
-                while used < limit {
-                    let Some(item) = e.next_if(|_| true) else { break };
-                    used += 1.0;
-                    kept.push(item);
-                }
-                while used < limit {
-                    let Some(item) = c.next_if(|_| true) else { break };
-                    used += COARSE_STREAM_WEIGHT;
-                    kept.push(item);
-                }
-                self.deferred_stream.extend(c.chain(e));
-                streamed = kept;
-            }
-            explicit_streamed = streamed.iter().map(|&(i, _)| weight(i)).sum();
-            pending = rest;
-            pending.extend(streamed);
+        let mut spent_units = 0.0f32;
+        let run: Vec<crate::stream_plan::Planned>;
+        self.stats.rest_regions = 0;
+        if self.first_upload {
+            run = pending.into_iter().map(|(index, mask)| crate::stream_plan::Planned { index, mask, edit: true, far: false }).collect();
+        } else {
+            use crate::stream_plan::{Candidate, Class};
+            let cands: Vec<Candidate> = pending.into_iter().map(|(index, mask)| {
+                let class = if edit_set.contains(&index) { Class::Edit }
+                    else if mask == u64::MAX {
+                        match world.chunk(index) {
+                            Chunk::Bricked(_) => Class::Exact,
+                            Chunk::Coarse(_) => Class::Silhouette,
+                            _ => Class::Rest,
+                        }
+                    } else { Class::Rest };
+                Candidate { index, mask, class, dist: self.focus_distance(index) }
+            }).collect();
+            let plan = crate::stream_plan::plan(cands, self.stream_cost_ms, STREAM_BUDGET_MS, self.range.range());
+            self.stats.stream_limit = plan.limit;
+            self.stats.rest_regions = plan.run.iter().filter(|r| r.mask != u64::MAX && !r.edit).count() as u32;
+            spent_units = plan.spent;
+            self.deferred_stream.extend(plan.deferred.iter().copied());
+            self.range.update(plan.deferred.len() as u32, plan.backlog_far_dist);
+            run = plan.run;
         }
         let upload_started = std::time::Instant::now();
-        pending.sort_unstable_by_key(|&(index, _)| index);
         self.stats.dirty_prep_ms = ms(started) - self.stats.residency_ms;
         let pyramid = Instant::now();
-        self.precompute_pyramids(world, &pending);
+        let pyramid_input: Vec<(usize, u64)> = run.iter().map(|r| (r.index, r.mask)).collect();
+        self.precompute_pyramids(world, &pyramid_input);
         self.stats.pyramid_ms = ms(pyramid);
         self.stats.update_ms = 0.0;
-        for (index, mask) in pending {
+        let hard_stop_ms = STREAM_BUDGET_MS * STREAM_HARD_FACTOR;
+        let mut run = run.into_iter();
+        while let Some(item) = run.next() {
+            // The estimate can be off: past the hard stop only edits still run.
+            if !item.edit && !self.first_upload && ms(upload_started) > hard_stop_ms {
+                self.deferred_stream.insert(item.index, item.mask);
+                continue;
+            }
+            let (index, mask) = (item.index, item.mask);
+            if item.far { self.residency.far.insert(index); }
             let update = Instant::now();
             self.update_chunk(device, queue, world, index, mask);
             self.stats.update_ms += ms(update);
@@ -1061,6 +1075,9 @@ impl GpuWorld {
         }
         self.lod_precomputed.clear();
         self.stats.deferred_regions = self.deferred_stream.len() as u32;
+        self.stats.effective_range = self.range.range();
+        self.stats.stream_cost_ms = self.stream_cost_ms;
+        let explicit_streamed = spent_units;
         if explicit_streamed > 0.0 {
             // Includes edits of the same sync: conservative, it only lowers the next limit.
             let cost = upload_started.elapsed().as_secs_f32() * 1000.0 / explicit_streamed;
