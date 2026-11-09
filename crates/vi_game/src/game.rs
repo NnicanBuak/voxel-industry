@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use glam::{Vec2, Vec3};
 use vi_core::config::WorldConfig;
 use vi_core::units::VOXELS_PER_METRE as VPM;
@@ -677,6 +677,9 @@ pub struct Game {
     /// Milliseconds spent applying worker results to the render world since last taken.
     pub world_apply_ms: f32,
     pub background_ticks: u64,
+    /// F6 recording in progress (debug builds only).
+    #[cfg(any(debug_assertions, test))]
+    pub recorder: Option<crate::recording::Recorder>,
     /// Enabled only by offscreen profiling; includes collider setup and player integration.
     #[cfg(any(debug_assertions, test))]
     pub profile_physics: bool,
@@ -775,6 +778,8 @@ impl Game {
             sim_timing_log: Vec::new(),
             world_apply_ms: 0.0,
             background_ticks: 0,
+            #[cfg(any(debug_assertions, test))]
+            recorder: None,
             #[cfg(any(debug_assertions, test))]
             profile_physics: false,
             #[cfg(any(debug_assertions, test))]
@@ -1049,7 +1054,11 @@ impl Game {
                     inventory_actions: std::mem::take(&mut self.inventory_actions_pending),
                     budget: self.sim_budget,
                 };
+                #[cfg(any(debug_assertions, test))]
+                if let Some(recorder) = &mut self.recorder { recorder.on_tick(&request); }
                 worker.submit(request)?;
+                #[cfg(any(debug_assertions, test))]
+                if let Some(recorder) = &mut self.recorder { recorder.after_submit(worker); }
                 if !self.paused {
                     self.player.take_foot_pressure();
                 }
@@ -1117,6 +1126,8 @@ impl Game {
             .transpose()?
             .flatten()
         {
+            #[cfg(any(debug_assertions, test))]
+            if let Some(recorder) = &mut self.recorder { recorder.on_result(&result); }
             let apply_started = Instant::now();
             self.world.apply_simulation_updates(result.updates);
             self.world_apply_ms += apply_started.elapsed().as_secs_f32() * 1000.0;
@@ -1137,6 +1148,57 @@ impl Game {
             self.background_ticks += 1;
         }
         Ok(())
+    }
+
+    /// The simulation worker runs, so commands and hashes can be recorded.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn recording_ready(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// Asks the worker for a hash of its state after the tick in flight.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn request_sim_hashes(&mut self) -> Result<std::sync::mpsc::Receiver<crate::sim_worker::StateHashes>> {
+        self.worker.as_mut().context("the simulation is not running")?.request_state_hashes()
+    }
+
+    /// Starts an F6 recording into the recordings folder.
+    #[cfg(any(debug_assertions, test))]
+    pub fn start_recording(&mut self, mode: crate::recording::Mode, ctx: crate::recording::StartContext) -> Result<()> {
+        anyhow::ensure!(self.recorder.is_none(), "a recording is already running");
+        let dir = crate::recording::store::recordings_dir()?;
+        let recorder = crate::recording::Recorder::start(self, mode, ctx, &dir)?;
+        log::info!("recording {} started ({})", recorder.name, mode.label());
+        self.recorder = Some(recorder);
+        Ok(())
+    }
+
+    /// Stops the F6 recording and returns its summary.
+    #[cfg(any(debug_assertions, test))]
+    pub fn stop_recording(&mut self) -> Result<Option<crate::recording::store::Summary>> {
+        let Some(recorder) = self.recorder.take() else { return Ok(None) };
+        let summary = recorder.finish(self.worker.as_mut())?;
+        log::info!("recording {} saved: {} ticks, {} frames", summary.name, summary.ticks, summary.frames);
+        Ok(Some(summary))
+    }
+
+    /// Replays one recorded tick: submits it and waits until its result is applied, like the
+    /// frame loop does a frame or two later.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn replay_step(&mut self, request: crate::sim_worker::TickRequest) -> Result<()> {
+        let before = self.background_ticks;
+        self.worker.as_mut().context("the simulation is not running")?.submit(request)?;
+        while self.background_ticks == before {
+            self.poll_simulation()?;
+            if self.background_ticks == before { std::thread::sleep(std::time::Duration::from_micros(50)); }
+        }
+        Ok(())
+    }
+
+    /// Blocking hash of the state after the last replayed tick.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn replay_hashes(&mut self) -> Result<crate::sim_worker::StateHashes> {
+        self.request_sim_hashes()?.recv().context("the simulation worker stopped")
     }
 
     fn log_sim_timings(&mut self, timings: SimTimings) {

@@ -3,7 +3,7 @@
 use glam::{IVec3, Vec2, Vec3};
 
 /// Box with arbitrary orientation, world voxel coordinates.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OrientedBox {
     pub center: Vec3,
     /// Orthonormal axes; `half[k]` is the half extent along `axes[k]`.
@@ -126,7 +126,7 @@ impl OrientedBox {
 }
 
 /// Finite cylinder with an arbitrary axis, in world voxel coordinates.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OrientedCylinder {
     pub center: Vec3,
     pub axis: Vec3,
@@ -232,7 +232,7 @@ impl OrientedCylinder {
 }
 
 /// Capsule with a line segment of length `2 * half_segment` and spherical ends.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OrientedCapsule {
     pub center: Vec3,
     pub axis: Vec3,
@@ -340,7 +340,7 @@ impl OrientedCapsule {
 }
 
 /// A player or world obstacle with a box, cylinder or capsule collision boundary.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum CollisionShape {
     Box(OrientedBox),
     Cylinder(OrientedCylinder),

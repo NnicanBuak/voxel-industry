@@ -397,7 +397,7 @@ pub fn held_mouth(hand: Basis, held: HeldTool) -> (Vec3, Vec3) {
 }
 
 /// Placement of a model in the world.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Basis {
     /// World voxel coordinates of the model origin.
     pub origin: Vec3,

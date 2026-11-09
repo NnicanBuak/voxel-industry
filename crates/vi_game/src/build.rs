@@ -20,7 +20,7 @@ pub const AIR_BUILD_M: f32 = 3.0;
 const YAW_STEP_DEG: f32 = 15.0;
 
 /// How the build tool lays buildings that come in rows (foundations).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BuildMode {
     /// One building per click.
     #[default]

@@ -55,6 +55,7 @@
 | Модели инструментов, игрока, машин | `vi_game/src/tool_model.rs`, `player_model.rs`, `machine_models.rs` |
 | Воронка пылесоса | `vi_game/src/suction.rs` → `vi_render/src/vortex.rs` + `shaders/vortex.wgsl` |
 | Профилирование, отчёты бенчмарков | `vi_game/src/profiling.rs`, `bench_report.rs`; прогон — `headless.rs` |
+| Записи сценариев (F6), воспроизведение `--replay`, отчёт профилирования (**только debug-сборка**) | `vi_game/src/recording/` (`recorder.rs`, `format.rs`, `replay.rs`, `report.rs`, `menu.rs`, `store.rs`); описание — `docs/recordings.md` |
 | Сценарии для проверок (`--scenario`) | `vi_game/src/scenarios.rs` (**только debug-сборка**) |
 | Логи, сбои, версия сборки, телеметрия ОС | `vi_game/src/diagnostics.rs` (+`windows.rs`), `hardware.rs`, `build.rs` |
 
@@ -122,6 +123,7 @@ vi_game     → все крейты (приложение, бинарник voxe
 
 | Файл | Читать, если задача про |
 |---|---|
+| `recordings.md` | запись и воспроизведение сценариев, профиль по записи |
 | `agent-brief.md`, `workflow.md`, `perf-rules.md` | правила агентов; git, тесты, worktree; стресс-тесты и замеры производительности |
 | `RENDERING.md` | общий рендер; **много устаревших записей** (ближний растр и старое дальнее поле удалены), смотреть пометки в начале |
 | `CACHED_RENDERING.md`, `PROGRESSIVE_RENDERING_PLAN.md`, `SAMPLES_PLAN.md` | режимы Cached Progressive, Progressive, Samples |

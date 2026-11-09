@@ -25,6 +25,8 @@ mod perf_rows;
 mod perf_view;
 mod profiling;
 mod quality;
+#[cfg(any(debug_assertions, test))]
+mod recording;
 mod meteors;
 mod machine_models;
 mod main_menu;
@@ -68,6 +70,15 @@ fn main() -> Result<()> {
 }
 
 fn run() -> Result<()> {
+    #[cfg(any(debug_assertions, test))]
+    {
+        let raw: Vec<String> = std::env::args().skip(1).collect();
+        if recording::cli::requested(&raw) {
+            let code = recording::cli::run(raw)?;
+            log::logger().flush();
+            std::process::exit(code);
+        }
+    }
     let args = Args::parse()?;
 
     let assets = vi_core::assets::find_assets_dir(env!("VI_ASSET_BUILD_ID"))?;

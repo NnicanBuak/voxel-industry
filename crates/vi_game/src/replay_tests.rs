@@ -18,7 +18,7 @@ use crate::tools::{Tool, ToolInput, Toolbelt};
 const WORLD_RADIUS: u32 = 640;
 
 /// A started scenario: terrain with a drill, loose sand in the air, dynamite and random meteors.
-fn scenario() -> (AuthoritativeSim, Vec3) {
+pub(crate) fn scenario() -> (AuthoritativeSim, Vec3) {
     let mut world = small_world(WORLD_RADIUS);
     let mut machines = MachineSystem::new(world.materials()).unwrap();
     let sand = world.materials().require("anorthosite_sand").unwrap();
@@ -42,7 +42,7 @@ fn scenario() -> (AuthoritativeSim, Vec3) {
     (AuthoritativeSim::new(world, sim, machines, tools, meteors, 0), base)
 }
 
-fn command(tick: u64, focus: Vec3, budget: Option<SimBudget>) -> TickRequest {
+pub(crate) fn command(tick: u64, focus: Vec3, budget: Option<SimBudget>) -> TickRequest {
     command_with_clicks(tick, focus, budget, |t| t == 2 || t == 40)
 }
 

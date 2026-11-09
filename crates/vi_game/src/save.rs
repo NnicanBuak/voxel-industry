@@ -401,6 +401,12 @@ impl PendingSave {
 pub fn write(dir: &Path, header: &SaveHeader, state: &SaveState) -> Result<()> {
     file::write(dir, header, state)
 }
+
+/// Reads one `world.sav` file (recording snapshots).
+#[cfg(any(debug_assertions, test))]
+pub(crate) fn read_state(path: &Path) -> Result<(SaveHeader, SaveState)> {
+    file::read(path)
+}
 #[cfg(test)]
 pub(crate) fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
     file::encode(header, state)

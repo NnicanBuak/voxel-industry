@@ -13,7 +13,7 @@ impl Impact {
 }
 
 /// Bit 0/1 selects the supporting left/right sole. A landing can load both soles.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FootPressure {
     pub mass_kg: f32,
     /// Sustained weight multiplier (walking); impact energy is supplied separately.

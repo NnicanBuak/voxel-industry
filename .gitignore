@@ -20,3 +20,4 @@ __pycache__/
 .idea/vcs.xml
 .idea/modules.xml
 .idea/encodings.xml
+/recordings/
