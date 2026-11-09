@@ -1,3 +1,4 @@
+use crate::model_gpu::DrawSet;
 use vi_world::Flight;
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Mat4, Quat, Vec2, Vec3, Vec4};
@@ -3443,8 +3444,10 @@ impl VoxelRenderer {
                 diag.and_then(|timer| timer.writes(SLOT_MODEL_SHADOWS as u32)), false)
         } else { 0 };
         let has_viewmodels = self.models.as_ref().is_some_and(|m| m.has_viewmodels());
+        // The player-free map also lights the visible player body, so it never shadows itself.
+        let has_player = self.models.as_ref().is_some_and(|m| m.has_visible_player());
         if self.viewmodel_shadows.prepare(queue, camera.position, scene.sun_dir, self.object_draw_radius,
-            shadow_enabled && has_viewmodels, self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision())) {
+            shadow_enabled && (has_viewmodels || has_player), self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision())) {
             draws += self.viewmodel_shadows.encode(encoder, self.models.as_ref(), camera.position,
                 self.object_draw_radius, diag.and_then(|timer| timer.writes(SLOT_VIEWMODEL_SHADOWS as u32)), true);
         }
@@ -3482,7 +3485,7 @@ impl VoxelRenderer {
                 }
             }
             if let Some(models) = &self.models {
-                models.draw(&mut pass, camera.position, self.object_draw_radius, true, false, false);
+                models.draw(&mut pass, camera.position, self.object_draw_radius, true, DrawSet::Scene, false);
             }
         } else {
         if cache_active {
@@ -3791,7 +3794,12 @@ impl VoxelRenderer {
                 }
                 let mut pass = scene_pass(encoder, targets, diag, "glTF PBR models", false, SLOT_MODELS as u32);
                 pass.set_bind_group(0, &self.bind_group, &[]);
-                let drawn = models.draw(&mut pass, camera.position, self.object_draw_radius, false, false, !split_impostors);
+                let mut drawn = models.draw(&mut pass, camera.position, self.object_draw_radius, false, DrawSet::World, !split_impostors);
+                if has_player {
+                    pass.set_bind_group(0, &self.viewmodel_group, &[]);
+                    let p = models.draw(&mut pass, camera.position, self.object_draw_radius, false, DrawSet::Player, false);
+                    drawn.drawn += p.drawn; drawn.culled += p.culled; drawn.draw_calls += p.draw_calls;
+                }
                 draws += drawn.draw_calls;
                 model_stats.drawn += drawn.drawn;
                 model_stats.culled += drawn.culled;
@@ -3868,7 +3876,7 @@ impl VoxelRenderer {
             if has_viewmodels && !ray_cost {
                 pass.set_bind_group(0, &self.viewmodel_group, &[]);
                 let stats = self.models.as_ref().unwrap().draw(&mut pass, camera.position,
-                    self.object_draw_radius, self.wireframe, true, false);
+                    self.object_draw_radius, self.wireframe, DrawSet::Viewmodel, false);
                 draws += stats.draw_calls;
                 model_stats.draw_calls += stats.draw_calls;
                 model_stats.drawn += stats.drawn;
