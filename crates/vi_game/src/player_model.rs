@@ -288,6 +288,11 @@ impl PlayerModel {
         let mut tweak = vi_render::PoseTweak {
             blend: pose.fade.map(|(clip, time, weight)| vi_render::ClipBlend { clip: self.clip_slot(clip), time, weight }),
             turns: vec![(self.neck, turn(NECK_SHARE)), (self.head, turn(1.0 - NECK_SHARE))],
+            mirror: match pose.mirror {
+                crate::body_rig::FlyMirror::None => vi_render::PoseMirror::None,
+                crate::body_rig::FlyMirror::Sides => vi_render::PoseMirror::Sides,
+                crate::body_rig::FlyMirror::FrontBack => vi_render::PoseMirror::FrontBack,
+            },
             ..Default::default()
         };
         let looping = !pose.clip.is_one_shot();
@@ -752,7 +757,7 @@ mod tests {
     fn tool_reach(tool: Tool, clip: Clip, time: f32) -> (f32, f32) {
         let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
         let model = PlayerModel::new(&materials).unwrap();
-        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, throw: None };
+        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, throw: None, mirror: crate::body_rig::FlyMirror::None };
         let body = ModelInstance {
             asset: model.body.clone(), transform: Mat4::IDENTITY, animation: model.animation_of(clip), time, looping: true, shadow_only: false,
             layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
@@ -1230,12 +1235,42 @@ mod tests {
     fn pose_of(clip: Clip, time: f32, yaw_deg: f32, pitch_deg: f32, weight: f32) -> BodyPose {
         BodyPose {
             torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None,
-            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, throw: None,
+            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, throw: None, mirror: crate::body_rig::FlyMirror::None,
         }
     }
 
     fn angle_deg(a: Vec3, b: Vec3) -> f32 {
         a.normalize().dot(b.normalize()).clamp(-1.0, 1.0).acos().to_degrees()
+    }
+
+    #[test]
+    fn mirrored_flight_swaps_the_sides_or_the_front_and_back_of_the_pose() {
+        use vi_render::PoseMirror;
+        let model = model();
+        let body = &model.body;
+        let clip = Some(model.clip_index(Clip::FlyLeft));
+        let node = |name: &str| body.node_index(name).unwrap();
+        let (hand_l, hand_r, head) = (node("hand.l"), node("hand.r"), node("head.x"));
+        let plain = body.pose_with(clip, 0.3, true, None);
+        let pos = |pose: &[Mat4], n: usize| pose[n].w_axis.truncate();
+        let sides = body.pose_with(clip, 0.3, true, Some(&PoseTweak { mirror: PoseMirror::Sides, ..Default::default() }));
+        let flip_x = |v: Vec3| Vec3::new(-v.x, v.y, v.z);
+        assert!((pos(&sides, hand_l) - flip_x(pos(&plain, hand_r))).length() < 1e-3, "left hand takes the mirrored right hand");
+        assert!((pos(&sides, hand_r) - flip_x(pos(&plain, hand_l))).length() < 1e-3);
+        assert!((pos(&sides, head) - flip_x(pos(&plain, head))).length() < 1e-3);
+        let back = body.pose_with(clip, 0.3, true, Some(&PoseTweak { mirror: PoseMirror::FrontBack, ..Default::default() }));
+        let flip_z = |v: Vec3| Vec3::new(v.x, v.y, -v.z);
+        for n in [hand_l, hand_r, head] {
+            assert!((pos(&back, n) - flip_z(pos(&plain, n))).length() < 1e-3, "{} swings the other way", body.node_name(n));
+        }
+        // Bone lengths and sizes survive: the reflection is a pure conjugation.
+        let len = |pose: &[Mat4]| (pos(pose, hand_l) - pos(pose, head)).length();
+        assert!((len(&back) - len(&plain)).abs() < 1e-3);
+        // A head turn asked for in the result stays a turn of that head, reflected or not.
+        let turn = Quat::from_rotation_y(0.5);
+        let turned = body.pose_with(clip, 0.3, true, Some(&PoseTweak { mirror: PoseMirror::Sides, turns: vec![(head, turn)], ..Default::default() }));
+        let turned_plain = body.pose_with(clip, 0.3, true, Some(&PoseTweak { turns: vec![(head, turn.inverse())], ..Default::default() }));
+        assert!((pos(&turned, head) - flip_x(pos(&turned_plain, head))).length() < 1e-3);
     }
 
     #[test]
