@@ -779,6 +779,46 @@ impl World {
         }
     }
 
+    /// Number of light-passing bricks (0..=64) in the 32³ region `c` (region coordinates), or
+    /// `None` when its content is not known on the CPU (buried procedural rock). Outside the
+    /// world is open. A brick is open when it is uniform air or holds at least
+    /// [`crate::light::OPEN_AIR_VOXELS`] air voxels; coarse silhouettes count their air bricks.
+    pub fn region_open_bricks(&self, c: IVec3) -> Option<usize> {
+        if c.cmplt(IVec3::ZERO).any() || c.cmpge(IVec3::splat(self.dims)).any() {
+            return Some(crate::chunk::BRICKS_PER_CHUNK);
+        }
+        let index = (c.x + c.y * self.dims + c.z * self.dims * self.dims) as usize;
+        match self.chunk(index) {
+            Chunk::Uniform(m) => Some(if *m == AIR { crate::chunk::BRICKS_PER_CHUNK } else { 0 }),
+            Chunk::Bricked(bricks) => Some(
+                bricks
+                    .iter()
+                    .filter(|b| match b {
+                        Brick::Uniform(m) => *m == AIR,
+                        Brick::Dense(data) => {
+                            data.iter().filter(|&&m| m == AIR).count() >= crate::light::OPEN_AIR_VOXELS
+                        }
+                    })
+                    .count(),
+            ),
+            Chunk::Coarse(proxy) => Some(proxy.iter().filter(|&&m| m == AIR).count()),
+            // Untouched generator output: classify eight bricks spread over the region, each
+            // standing for eight of its 64. Mixed bricks (cave walls) count as rock.
+            Chunk::Procedural => {
+                if self.archives.contains_key(&index) {
+                    return None;
+                }
+                let open = (0..8)
+                    .filter(|k| {
+                        let offset = IVec3::new(k & 1, (k >> 1) & 1, k >> 2) * 16 + IVec3::splat(4);
+                        self.generator.uniform_brick(c * CHUNK_SIZE + offset) == Some(AIR)
+                    })
+                    .count();
+                Some(open * 8)
+            }
+        }
+    }
+
     /// Writes a voxel. Records render dirtiness, wakes the simulation around it and
     /// materializes procedural neighbours that become exposed to air.
     pub fn set(&mut self, p: IVec3, value: MaterialId) -> bool {

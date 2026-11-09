@@ -590,6 +590,57 @@ impl LightSource for WorldLight<'_> {
     }
 }
 
+/// Open bricks a 32³ region needs before the far light field lets light through it. Thinner
+/// passages (under ~6 % of the region) are below the far field's resolution and read as rock,
+/// so the far field errs towards darkness, never towards leaking sky into sealed caves.
+pub const REGION_OPEN_BRICKS: usize = 4;
+
+/// [`LightSource`] over whole 32³ regions (3.2 m): the coarse "far" cascade. Its cells are region
+/// coordinates, so one cell covers 4³ bricks and a window of 64 cells spans 205 m for the cost of
+/// a 64³ field. Unlike the brick field it also knows regions that only exist as coarse
+/// silhouettes, which is what keeps caves beyond the brick window dark.
+pub struct RegionLight<'a> {
+    world: &'a World,
+    center: Vec3,
+    top_radius_sq: f32,
+}
+
+impl<'a> RegionLight<'a> {
+    /// `top_radius`: voxel radius above which nothing solid exists (highest terrain plus margin).
+    pub fn new(world: &'a World, top_radius: f32) -> Self {
+        Self { world, center: world.center(), top_radius_sq: top_radius * top_radius }
+    }
+
+    fn region_center(r: IVec3) -> Vec3 {
+        (r * crate::chunk::CHUNK_SIZE).as_vec3() + Vec3::splat(crate::chunk::CHUNK_SIZE as f32 * 0.5)
+    }
+}
+
+impl LightSource for RegionLight<'_> {
+    fn kind(&self, region: IVec3) -> BrickKind {
+        match self.world.region_open_bricks(region) {
+            Some(open) if open >= REGION_OPEN_BRICKS => BrickKind::Open,
+            _ => BrickKind::Opaque,
+        }
+    }
+
+    fn sky_exposed(&self, region: IVec3) -> bool {
+        // The nearest corner is above the terrain ceiling: the whole region is open sky.
+        (Self::region_center(region) - self.center).length() - crate::chunk::CHUNK_SIZE as f32 * 0.87
+            > self.top_radius_sq.sqrt()
+    }
+
+    fn up(&self, region: IVec3) -> Vec3 {
+        (Self::region_center(region) - self.center).try_normalize().unwrap_or(Vec3::Y)
+    }
+}
+
+/// Region (32³ chunk) containing voxel `p`.
+#[inline]
+pub fn region_of_voxel(p: IVec3) -> IVec3 {
+    IVec3::new(p.x >> 5, p.y >> 5, p.z >> 5)
+}
+
 /// Brick containing voxel `p`.
 #[inline]
 pub fn brick_of_voxel(p: IVec3) -> IVec3 {

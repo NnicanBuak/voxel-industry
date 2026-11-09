@@ -327,7 +327,7 @@ fn hvic_update(@builtin(global_invocation_id) tid: vec3u) {
         let geometric_hit = normal;
         normal = hit_shading_normal(hit, q, normal, hit_distance * pixel_angle(), mat.w < -0.5);
         let visibility = sun_shadow(q + geometric_hit * 0.35, hit_distance);
-        incoming = mat.rgb * (vec3f(hvic.tuning.w) + frame.sun_dir.w * max(dot(normal, frame.sun_dir.xyz), 0.0) * visibility);
+        incoming = mat.rgb * (vec3f(hvic.tuning.w) * light_curve(light_levels(q).x) + frame.sun_dir.w * max(dot(normal, frame.sun_dir.xyz), 0.0) * visibility);
         if (mat.w > 0.5 && mat.w < 1.5) { incoming += mat.rgb * 0.8; }
         // Final gather through the cache: the hit's own irradiance at a coarser level adds the
         // further bounces. The hit is not requested here, only read.
