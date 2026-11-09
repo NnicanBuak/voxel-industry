@@ -465,7 +465,7 @@ mod tests {
             sim.step_with_obstacles(&mut world, &obstacles);
         }
         assert_eq!(world.get(landing), sand);
-        assert_eq!(world.get(landing - IVec3::Y), AIR);
+        assert_ne!(world.get(landing - IVec3::Y), AIR);
     }
 
     fn request(focus: Vec3, paused: bool) -> TickRequest {

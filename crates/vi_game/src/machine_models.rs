@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use glam::{Mat4, Vec3};
-use vi_machines::{platform_edge_m, MachineKind, MachineModelPlacement, Placement, SiteModelPose, BLOCK_M, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M, PLATFORM_HEIGHT_M};
+use vi_machines::{platform_edge_m, MachineKind, MachineModelPlacement, Placement, SiteModelPose, BLOCK_M, LAUNCH_MODEL_SCALE, PLATFORM_HEIGHT_M};
 use vi_render::{ModelAsset, ModelInstance};
 
 use crate::tutorial::LandingCapsule;
@@ -17,7 +17,6 @@ include!(concat!(env!("OUT_DIR"), "/impostor_registry.rs"));
 const DRILL: &[u8] = include_bytes!("../../../assets/models/drill.glb");
 const COMPRESSOR: &[u8] = include_bytes!("../../../assets/models/compressor.glb");
 const ROCKET: &[u8] = include_bytes!("../../../assets/models/rocket.glb");
-const LAUNCH_PAD: &[u8] = include_bytes!("../../../assets/models/launch_pad.glb");
 const PLATFORM: &[u8] = include_bytes!("../../../assets/models/platform.glb");
 // Dimensions of Platform_5x5 and its assembled support, in source metres.
 const DECK_WIDTH_M: f32 = 5.0;
@@ -90,7 +89,6 @@ pub struct MachineModels {
     /// The launch site: the rocket standing on the pad's circle, and the pad's deck.
     rocket: ModelPart,
     pub(crate) capsule: LandingCapsule,
-    launch_pad: ModelPart,
     platform_deck: ModelPart,
     platform_piston: ModelPart,
 }
@@ -115,7 +113,6 @@ impl MachineModels {
             models: HashMap::from([(MachineKind::Drill, drill), (MachineKind::Compressor, compressor)]),
             rocket: ModelPart::load_baked(ROCKET, "rocket")?,
             capsule: LandingCapsule::new()?,
-            launch_pad: ModelPart::load_baked(LAUNCH_PAD, "launch_pad")?,
             platform_deck: ModelPart::load(PLATFORM, "platform", &["Platform_5x5"], None)?,
             platform_piston: ModelPart::load(PLATFORM, "platform", &["Opora_Top", "Opora_Middle", "Opora_Down"], None)?,
         })
@@ -125,10 +122,6 @@ impl MachineModels {
         let mut out = Vec::new();
         for pose in placements {
             match pose.site {
-                Some(SiteModelPose::Pad) => {
-                    out.push(self.launch_pad.instance(pose.placement, LAUNCH_MODEL_SCALE, PAD_MODEL_OFFSET_M, time));
-                    continue;
-                }
                 Some(SiteModelPose::Rocket { altitude_m }) => {
                     // Out of sight in flight: only the exhaust is drawn then.
                     if let Some(altitude_m) = altitude_m {
@@ -240,22 +233,18 @@ mod tests {
     }
 
     #[test]
-    fn launch_site_models_follow_the_pad_and_the_rocket_and_hide_in_flight() {
+    fn launch_site_models_follow_the_rocket_and_hide_in_flight() {
         let registry = MachineModels::new().unwrap();
-        let pad = Placement::new(MachineKind::Platform, Vec3::new(50.0, 60.0, 70.0), glam::Quat::from_rotation_y(0.3));
         let rocket = Placement::new(MachineKind::Rocket, Vec3::new(50.0, 70.0, 70.0), glam::Quat::from_rotation_y(0.3));
         let pose = |placement, site| MachineModelPlacement { placement, drill: None, platform_legs: None, site: Some(site) };
         let vpm = vi_core::units::VOXELS_PER_METRE;
 
         let instances = registry.instances([
-            pose(pad, SiteModelPose::Pad),
             pose(rocket, SiteModelPose::Rocket { altitude_m: Some(4.0) }),
         ].into_iter(), 0.0);
-        assert_eq!(instances.len(), 2);
-        let expected_pad = pad.origin + pad.rotation * PAD_MODEL_OFFSET_M * vpm;
-        assert!(instances[0].transform.transform_point3(Vec3::ZERO).abs_diff_eq(expected_pad, 1e-3));
+        assert_eq!(instances.len(), 1);
         let expected_rocket = rocket.origin + rocket.rotation * Vec3::Y * 4.0 * vpm;
-        assert!(instances[1].transform.transform_point3(Vec3::ZERO).abs_diff_eq(expected_rocket, 1e-3));
+        assert!(instances[0].transform.transform_point3(Vec3::ZERO).abs_diff_eq(expected_rocket, 1e-3));
         for instance in &instances {
             for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
                 assert!((instance.transform.transform_vector3(axis).length() - vpm).abs() < 1e-3,

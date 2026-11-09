@@ -36,7 +36,7 @@
 | Инструменты (бур, молоток, лопата, пылесос, динамит), рюкзак | `vi_game/src/tools.rs` (`Tool`); взрывы — `vi_game/src/blast.rs`, `vi_machines/src/mining.rs` |
 | Здания: бур, ракета, контейнер, компрессор, платформа | `vi_machines/src/machines.rs` (`MachineKind`), `machines/{flat,ground,rocket}.rs` |
 | Правила постановки зданий, автоподъём | `vi_machines/src/machines/ground.rs`, `flat.rs`, `vi_machines/src/placement.rs`; режим строительства — `vi_game/src/build.rs`, `build_pose.rs` |
-| Стартовая площадка в кратере | `vi_game/src/game.rs` (`Game::install_starting_capsule`), `vi_machines/src/machines.rs` (`place_crater_capsule_site`), `vi_machines/src/machines/rocket.rs` (`pad_colliders` (одна плита = модель Platform), `capsule_colliders`) |
+| Стартовая площадка в кратере | `vi_game/src/game.rs` (`Game::install_starting_capsule`), `vi_machines/src/machines.rs` (`place_crater_capsule_site`), `vi_machines/src/machines/rocket.rs` (`capsule_colliders`; площадка — обычный Foundation) |
 | Цены, квоты, награды, уровни ранца | `assets/progression.ron` + `vi_machines/src/progression.rs` |
 | Ракета и продажа материала | `vi_machines/src/machines/rocket.rs`, меню — `vi_game/src/hud.rs` (`rocket_menu`) |
 | Приёмники квоты на платформе, зоны захвата и их отображение | `vi_machines/src/machines/rocket.rs` (`PAD_INTAKES`), `machines.rs` (`rocket_receiver_zones`, `advance`); отладочные контуры — `vi_game/src/hud.rs` |

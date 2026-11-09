@@ -13,7 +13,7 @@ use vi_moon::{Cargo, MassProfile};
 use vi_world::World;
 
 // The rocket and its pad keep their own 0.5 m lattice, independent of the rail cell size.
-use super::{obb_cells, platform_edge_m, Obb, Palette, Visual, Xform, PAD_PLATFORM_M, PLATFORM_HEIGHT_M, TICK_HZ};
+use super::{obb_cells, Obb, Palette, Visual, Xform, PAD_PLATFORM_M, TICK_HZ};
 use crate::progression::Reward;
 
 /// Scale of the rocket and deck models relative to their glTF sources. Both share it: the
@@ -25,12 +25,6 @@ pub const ROCKET_HEIGHT_M: f32 = 16.1;
 pub const ROCKET_HALF_M: f32 = 3.8;
 /// Deck plate above the deck model's base, metres (2.8 m in the source).
 pub const DECK_HEIGHT_M: f32 = 2.8 * LAUNCH_MODEL_SCALE;
-/// Thickness of the Platform deck model, metres.
-pub(super) const PAD_DECK_THICKNESS_M: f32 = 0.25;
-/// Where the deck model's origin lies in the pad foundation's frame, metres: the marked
-/// circle (centred at (0.45, -0.9) in the source) lies under the rocket's axis and the deck
-/// plate in the foundation's top plane.
-pub const PAD_MODEL_OFFSET_M: Vec3 = Vec3::new(-0.45 * LAUNCH_MODEL_SCALE, PLATFORM_HEIGHT_M - DECK_HEIGHT_M, 0.9 * LAUNCH_MODEL_SCALE);
 /// Half the side of the launch deck, metres: from the rocket's axis to the deck edge.
 pub const PAD_RADIUS_M: f32 = PAD_PLATFORM_M * 0.5;
 /// Position of the planet display's fixed projector in the rocket frame, metres.
@@ -441,12 +435,6 @@ pub(super) fn capsule_colliders(x: Xform) -> Vec<Obb> {
     model_obbs(x, &boxes, Vec3::ZERO)
 }
 
-/// The pad is the drawn Platform deck: one slab under the ship, nothing else. Pad frame, metres.
-pub(super) fn pad_colliders(x: Xform) -> Vec<Obb> {
-    let half = platform_edge_m(PAD_PLATFORM_M) * 0.5;
-    vec![x.obb(Vec3::new(-half, PLATFORM_HEIGHT_M - PAD_DECK_THICKNESS_M, -half), Vec3::new(half, PLATFORM_HEIGHT_M, half))]
-}
-
 /// Cells the rocket owns: those of its box colliders. They carry no voxels.
 pub(super) fn ship_hull_cells(x: Xform, capsule: bool) -> Vec<IVec3> {
     let mut cells = HashSet::new();
@@ -588,19 +576,6 @@ mod voxel_model_tests {
                 assert!(!hull.contains(&cell(point)), "collision in free air at {point:?}, rotation {rotation:?}");
             }
         }
-    }
-
-    #[test]
-    fn pad_collider_is_the_platform_deck_slab() {
-        let x = Xform { origin: Vec3::splat(100.0), rotation: Quat::from_rotation_z(0.31), scale: 10.0 };
-        let boxes = pad_colliders(x);
-        assert_eq!(boxes.len(), 1);
-        let half = platform_edge_m(PAD_PLATFORM_M) * 0.5 * 10.0;
-        let top = x.to_world(Vec3::new(0.0, PLATFORM_HEIGHT_M, 0.0));
-        let b = &boxes[0];
-        assert!((b.rotation.inverse() * (top - b.center)).y.abs() - b.half_extents.y < 1e-3);
-        assert!((b.half_extents.x - half).abs() < 1e-3 && (b.half_extents.z - half).abs() < 1e-3);
-        assert!((b.half_extents.y * 2.0 - PAD_DECK_THICKNESS_M * 10.0).abs() < 1e-3);
     }
 
     #[test]

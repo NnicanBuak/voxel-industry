@@ -803,8 +803,8 @@ mod tests {
         let (origin, _) = game.machines.rocket_placement().expect("the launch pad must fit in the crater");
         let radial = origin - game.world.center();
         assert!(radial.normalize().abs_diff_eq(up, 0.00001));
-        // Deck underside over the crater floor: within a metre, never buried.
-        let gap_m = (radial.dot(up) - floor) * vi_core::units::WORLD_VOXEL_SIZE_M - 0.25;
+        // Foundation bottom over the crater floor centre: within a metre, never buried.
+        let gap_m = (radial.dot(up) - floor) * vi_core::units::WORLD_VOXEL_SIZE_M - vi_machines::PLATFORM_HEIGHT_M;
         assert!((0.0..=1.0).contains(&gap_m), "pad gap {gap_m} m");
         assert_eq!(game.machines.count(), 2);
         assert_eq!(game.player.feet, game.rocket_stand().unwrap().0);
