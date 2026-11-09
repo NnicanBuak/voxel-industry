@@ -96,7 +96,7 @@ fn gi_radiance(hw: bool, ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
     let cell = h.cell;
     let axis = h.axis;
     let mat = h.mat;
-    if (!found) { return sky(rd) * 0.12; }
+    if (!found) { return sky(rd) * 0.12 * sky_miss_scale(ro); }
     let q = ro + rd * t;
     var n = normalize(q-frame.world.xyz);
     if (axis>=0) { n=vec3f(axis_vec(axis))*select(1.0,-1.0,rd[axis]>0.0); }
@@ -105,7 +105,7 @@ fn gi_radiance(hw: bool, ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
     let natural = materials[mat].w < -0.5;
     var shadow = 0.0;
     if (frame.params.w < 0.0) {
-        shadow = 1.0;
+        shadow = sun_sky_access(surface);
     } else if (dot(n, frame.sun_dir.xyz) > 0.0) {
         let model = model_shadow_visibility(surface);
         if (model > 0.0) {

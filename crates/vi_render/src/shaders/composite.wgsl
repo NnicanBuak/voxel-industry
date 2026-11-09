@@ -56,7 +56,9 @@ fn volumetric_fog(col: vec3f, ro: vec3f, rd: vec3f, scene_t: f32) -> vec3f {
     let transmission = exp(-min(optical_depth, 32.0));
     let toward_sun = pow(max(dot(rd, frame.sun_dir.xyz), 0.0), 8.0);
     let light = max(frame.sun_dir.w, 0.0);
-    let scattering = frame.fog_color.rgb * (0.08 + light * (0.35 + 0.65 * toward_sun));
+    // In-scattered light needs sky access where the ray ends: fog inside sealed rock stays black.
+    let sky_access = sky_miss_scale(ro + rd * end);
+    let scattering = frame.fog_color.rgb * (0.08 + light * (0.35 + 0.65 * toward_sun)) * sky_access;
     return col * transmission + scattering * (1.0 - transmission);
 }
 

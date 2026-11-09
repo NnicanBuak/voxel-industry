@@ -41,7 +41,7 @@ fn shade_model_surface(base: vec4f, alpha: f32, n: vec3f, geometric_normal: vec3
     let visibility = 0.5 / max(gv+gl,1e-5);
     let specular = distribution * visibility * fresnel;
     let diffuse = (vec3f(1.0)-fresnel) * (1.0-metallic) * base.rgb / 3.14159265;
-    var shadow = 1.0;
+    var shadow = sun_sky_access(world);
     if (nl > 0.0 && frame.params.w >= 0.0) {
         // Box models share the legacy object's voxel hull: a triangle-sized bias can
         // remain inside its stair steps. Normal maps must not steer this offset.
@@ -69,6 +69,6 @@ fn shade_model_surface(base: vec4f, alpha: f32, n: vec3f, geometric_normal: vec3
         mirror = env * fr * reflect_weight * mix(1.0, occlusion, settings.factors.w);
     }
     // Low diffuse ambient; reflections of the world come from the mirror ray above.
-    let ambient = base.rgb * (1.0-metallic) * settings.lighting.x * mix(1.0,occlusion,settings.factors.w);
+    let ambient = base.rgb * (1.0-metallic) * settings.lighting.x * mix(1.0,occlusion,settings.factors.w) * sky_miss_scale(world);
     return vec4f((direct + ambient + mirror + emission)*settings.lighting.y, alpha);
 }

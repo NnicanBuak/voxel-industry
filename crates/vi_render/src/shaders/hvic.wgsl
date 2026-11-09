@@ -317,7 +317,7 @@ fn hvic_update(@builtin(global_invocation_id) tid: vec3u) {
     if (below < 0.05) { direction = normalize(direction+geometric*(0.05-below)); }
     let camera_distance = distance(origin, frame_camera());
     let hit = trace(origin, direction, min(frame.lod_distances.w, 320.0), SHADOW_STEPS, camera_distance, false, false);
-    var incoming = sky(direction) * hvic.tuning.z;
+    var incoming = sky(direction) * hvic.tuning.z * sky_miss_scale(origin);
     if (hit.hit) {
         let q = origin + direction * hit.t;
         var normal = normalize(q - frame.world.xyz);
