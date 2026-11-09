@@ -16,6 +16,14 @@ const ALIGN_RATE: f32 = std::f32::consts::TAU;
 const MOVING_M_S: f32 = 0.2;
 /// Ground speed at which the run clip plays at its authored rate, m/s.
 const RUN_REFERENCE_M_S: f32 = 3.5;
+/// Ground speed at which the walk clip plays at its authored rate, m/s (the player's walk speed).
+const WALK_REFERENCE_M_S: f32 = 2.2;
+/// Below this ground speed the stride is a walk, above it a run, m/s (between walk and sprint).
+const WALK_MAX_M_S: f32 = 2.8;
+/// Length of the dig clip, seconds: a swing phase 0..1 maps onto it.
+const DIG_CLIP_S: f32 = 0.467;
+/// Downward speed from which an airborne body plays the falling clip, m/s.
+const FALL_MIN_M_S: f32 = 2.5;
 /// Cross-fade between two clips, seconds.
 const FADE_S: f32 = 0.18;
 /// Vertical limits of the aimed arm, radians (70 degrees either way).
@@ -48,24 +56,32 @@ const HEAD_EASE_S: f32 = 0.5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Clip {
     Idle,
+    Walk,
     Run,
     ShovelIdle,
     ShovelRun,
     ShovelDig,
     DrillWork,
+    /// Jetpack burning with empty hands.
+    Fly,
+    /// Free fall with empty hands.
+    FlyFalling,
 }
 
 impl Clip {
-    pub const ALL: [Clip; 6] = [Clip::Idle, Clip::Run, Clip::ShovelIdle, Clip::ShovelRun, Clip::ShovelDig, Clip::DrillWork];
+    pub const ALL: [Clip; 9] = [Clip::Idle, Clip::Walk, Clip::Run, Clip::ShovelIdle, Clip::ShovelRun, Clip::ShovelDig, Clip::DrillWork, Clip::Fly, Clip::FlyFalling];
 
     pub fn name(self) -> &'static str {
         match self {
-            Clip::Idle => "Idle_Pricol",
+            Clip::Idle => "Anim_Idle",
+            Clip::Walk => "Anim_Walking",
             Clip::Run => "Anim_Run_Full",
             Clip::ShovelIdle => "Anim_Lopata_Idle",
             Clip::ShovelRun => "Anim_Lopata_Run",
             Clip::ShovelDig => "Anim_Lopata_Kopka",
             Clip::DrillWork => "Anim_Drill_Work",
+            Clip::Fly => "Anim_Fly",
+            Clip::FlyFalling => "Anim_Fly_Falling",
         }
     }
 }
@@ -85,6 +101,8 @@ pub struct RigInput {
     /// Progress 0..1 of a swing or scoop in progress.
     pub swing: Option<f32>,
     pub working: bool,
+    /// The jetpack is burning.
+    pub jetting: bool,
     /// The right arm should point along the view (vacuum in use).
     pub aiming: bool,
     /// Orbit camera: the torso ignores the view and turns to face the movement instead.
@@ -167,6 +185,11 @@ impl Clip {
     pub fn is_idle(self) -> bool {
         matches!(self, Clip::Idle | Clip::ShovelIdle)
     }
+
+    /// Clips that pose the whole body, legs included: the legs follow them instead of the stride.
+    pub fn is_full_body(self) -> bool {
+        matches!(self, Clip::ShovelDig | Clip::Fly | Clip::FlyFalling)
+    }
 }
 
 /// Signed angle from `from` to `to` about `up`, positive to the left.
@@ -188,7 +211,7 @@ impl BodyRig {
     pub fn standing(heading: Vec3, pitch: f32, up: Vec3) -> BodyPose {
         let mut rig = Self::new(heading);
         rig.update(&RigInput {
-            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, aiming: false, orbit: false, dt: 0.0,
+            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, jetting: false, aiming: false, orbit: false, dt: 0.0,
         });
         rig.pose()
     }
@@ -296,7 +319,8 @@ impl BodyRig {
         self.aim_yaw += (self.head_yaw - self.aim_yaw) * ease(AIM_FOLLOW_RATE);
         self.aim_pitch += (target_pitch - self.aim_pitch) * ease(AIM_FOLLOW_RATE);
 
-        let want = Self::choose(i, moving);
+        let fall_m_s = -i.velocity.dot(i.up);
+        let want = Self::choose(i, moving, speed, fall_m_s);
         if want != self.main.clip {
             self.previous = Some((self.main, FADE_S));
             self.main = Playing { clip: want, time: 0.0 };
@@ -304,9 +328,11 @@ impl BodyRig {
         // Playback follows the real speed; the legs turn to face the movement instead of reversing.
         let direction = if self.leg_reverse { -1.0 } else { 1.0 };
         let stride = if i.grounded { (speed / RUN_REFERENCE_M_S).clamp(0.35, 1.7) } else { 0.0 };
+        let walk_stride = if i.grounded { (speed / WALK_REFERENCE_M_S).clamp(0.35, 1.7) } else { 0.0 };
         let rate = match want {
             // Airborne: freeze the stride mid-step instead of running on the spot.
-            Clip::Run | Clip::ShovelRun if !i.grounded => 0.0,
+            Clip::Walk | Clip::Run | Clip::ShovelRun if !i.grounded => 0.0,
+            Clip::Walk => walk_stride * direction,
             Clip::Run | Clip::ShovelRun => stride * direction,
             c if c.is_idle() => 0.0,
             _ => 1.0,
@@ -327,20 +353,25 @@ impl BodyRig {
         }
         self.two_hand = i.tool == Tool::HandDrill;
         self.main.time = match (want, i.swing) {
-            (Clip::ShovelDig, Some(phase)) => phase * 1.0,
+            (Clip::ShovelDig, Some(phase)) => phase * DIG_CLIP_S,
             _ => self.main.time + i.dt * rate,
         };
         // The legs have a clip of their own so tool clips never freeze the stride.
         // Digging squats with the dig clip's own legs, so they follow it.
-        let leg_want = if want == Clip::ShovelDig { Clip::ShovelDig } else if (moving && i.grounded) || !i.grounded { Clip::Run } else { Clip::Idle };
+        let ground_stride = if i.grounded && speed < WALK_MAX_M_S { Clip::Walk } else { Clip::Run };
+        let leg_want = if want.is_full_body() { want } else if (moving && i.grounded) || !i.grounded { ground_stride } else { Clip::Idle };
         if leg_want != self.legs.clip {
             self.legs_previous = Some((self.legs, FADE_S));
             self.legs = Playing { clip: leg_want, time: 0.0 };
         }
-        self.legs.time = if leg_want == Clip::ShovelDig {
+        self.legs.time = if leg_want.is_full_body() {
             self.main.time
         } else {
-            self.legs.time + i.dt * if leg_want == Clip::Run { stride * direction } else { 0.0 }
+            self.legs.time + i.dt * match leg_want {
+                Clip::Run => stride * direction,
+                Clip::Walk => walk_stride * direction,
+                _ => 0.0,
+            }
         };
         if let Some((mut old, left)) = self.legs_previous {
             old.time += if old.clip.is_idle() { 0.0 } else { i.dt };
@@ -354,15 +385,19 @@ impl BodyRig {
         }
     }
 
-    fn choose(i: &RigInput, moving: bool) -> Clip {
+    fn choose(i: &RigInput, moving: bool, speed: f32, fall_m_s: f32) -> Clip {
         // Idle clips are for standing on the ground only; in the air the stride clip is held still.
         let run = (moving && i.grounded) || !i.grounded;
+        let stride = if i.grounded && speed < WALK_MAX_M_S { Clip::Walk } else { Clip::Run };
         match i.tool {
+            // Flight clips pose the empty-handed body; a held tool keeps its own grip in the air.
+            Tool::Empty if !i.grounded && i.jetting => Clip::Fly,
+            Tool::Empty if !i.grounded && fall_m_s > FALL_MIN_M_S => Clip::FlyFalling,
             Tool::Shovel if i.swing.is_some() => Clip::ShovelDig,
             Tool::Shovel if run => Clip::ShovelRun,
             Tool::Shovel => Clip::ShovelIdle,
             Tool::HandDrill if i.working => Clip::DrillWork,
-            _ if run => Clip::Run,
+            _ if run => stride,
             _ => Clip::Idle,
         }
     }
@@ -396,7 +431,7 @@ mod tests {
 
     fn input(heading: Vec3, velocity: Vec3) -> RigInput {
         RigInput {
-            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, aiming: false, orbit: false, dt: 1.0 / 60.0,
+            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, jetting: false, aiming: false, orbit: false, dt: 1.0 / 60.0,
         }
     }
 
@@ -469,7 +504,7 @@ mod tests {
         i.swing = Some(0.5);
         rig.update(&i);
         assert_eq!(rig.pose().clip, Clip::ShovelDig);
-        assert!((rig.pose().time - 0.5).abs() < 1e-5);
+        assert!((rig.pose().time - 0.5 * DIG_CLIP_S).abs() < 1e-5);
         i.tool = Tool::HandDrill;
         i.swing = None;
         i.working = true;
@@ -846,5 +881,45 @@ mod tests {
             rig.update(&i);
         }
         assert_eq!(rig.pose().idle_arms, 0.0, "no idle sway while running");
+    }
+
+    #[test]
+    fn slow_ground_movement_walks_and_fast_runs_with_the_legs_following() {
+        for (speed, clip) in [(2.2f32, Clip::Walk), (1.0, Clip::Walk), (3.96, Clip::Run)] {
+            let mut rig = BodyRig::new(Vec3::Z);
+            let pose = settle(&mut rig, &input(Vec3::Z, Vec3::Z * speed), 30);
+            assert_eq!((pose.clip, pose.leg_clip), (clip, clip), "speed {speed}");
+            assert!(pose.leg_time > 0.0);
+        }
+        // At the walk speed the walk clip plays at its authored rate.
+        let mut rig = BodyRig::new(Vec3::Z);
+        let pose = settle(&mut rig, &input(Vec3::Z, Vec3::Z * WALK_REFERENCE_M_S), 60);
+        assert!((pose.time - 1.0).abs() < 0.02, "one second of walking, got {}", pose.time);
+        // A shovel has no walk clip: its run clip stays, the legs still walk.
+        let mut i = input(Vec3::Z, Vec3::Z * 2.2);
+        i.tool = Tool::Shovel;
+        let pose = settle(&mut BodyRig::new(Vec3::Z), &i, 10);
+        assert_eq!((pose.clip, pose.leg_clip), (Clip::ShovelRun, Clip::Walk));
+    }
+
+    #[test]
+    fn empty_hands_fly_with_the_jetpack_and_fall_freely() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::Y * 2.0);
+        i.grounded = false;
+        i.jetting = true;
+        let pose = settle(&mut rig, &i, 30);
+        assert_eq!((pose.clip, pose.leg_clip), (Clip::Fly, Clip::Fly));
+        assert!(pose.time > 0.4 && (pose.leg_time - pose.time).abs() < 1e-5, "the flight clip plays and the legs follow it");
+        i.jetting = false;
+        i.velocity = -Vec3::Y * 6.0;
+        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::FlyFalling);
+        i.velocity = -Vec3::Y * 1.0;
+        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::Run, "a slow drop is not a fall");
+        // A held tool keeps its grip in the air.
+        i.velocity = -Vec3::Y * 6.0;
+        i.tool = Tool::Shovel;
+        i.jetting = true;
+        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::ShovelRun);
     }
 }
