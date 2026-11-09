@@ -450,7 +450,7 @@ mod tests {
         machines.place_launch_site(&mut world, deck, Quat::IDENTITY).unwrap();
 
         let sand = world.materials().require("regolith").unwrap();
-        let landing = deck.as_ivec3() + IVec3::X * 45;
+        let landing = deck.as_ivec3() + IVec3::Z * 20;
         assert_eq!(world.get(landing), AIR);
         world.launch_grain(landing + IVec3::Y * 4, sand, -Vec3::Y * 100.0);
         for _ in 0..8 {
