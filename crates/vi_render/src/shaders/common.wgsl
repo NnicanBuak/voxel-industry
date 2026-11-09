@@ -44,6 +44,7 @@ struct Frame {
     helmet: vec4f, // x: camera-attached suit helmet visible, y: radius beyond which no region holds explicit voxels, z: reflections enabled, w: Lipschitz constant of the height above the terrain field
     light_origin: vec4i, // brick light window: lowest brick xyz, w = log2 of the edge in bricks (0 = no light data)
     light_params: vec4f, // x: minimum ambient inside caves, y: gain of block (lamp) light, zw reserved
+    light_far: vec4i, // far light cascade over 32^3 regions: lowest region xyz, w = log2 of its edge (0 = none)
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -1320,13 +1321,13 @@ fn in_shadow(p: vec3f, t_base: f32) -> bool {
 
 // Hard sun visibility: exactly one ray, or none when shadows are disabled.
 fn sun_shadow_surface(surface: vec3f, voxel_start: vec3f, t_base: f32) -> f32 {
-    if (frame.params.w < 0.0) { return 1.0; }
+    if (frame.params.w < 0.0) { return sun_sky_access(surface); }
     // Natural terrain's DDA skip suppresses grain-scale noise; model silhouettes still start
     // at the real receiver, so a low panel or the rim of an aperture is never skipped.
     let model = model_shadow_visibility(surface);
     if (model <= 0.0) { return 0.0; }
     // Far surfaces: LOD cells hide cast shadows, so no sun ray is traced; the sun term alone shows.
-    if (is_far(t_base)) { return model; }
+    if (is_far(t_base)) { return model * sun_sky_access(surface); }
     return model * select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
         SHADOW_STEPS, t_base, hulls_hidden(), false).hit);
 }
@@ -1614,38 +1615,58 @@ fn lighting(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
 // camera, one f32 per brick (sky level | block level << 4) stored behind the 256 material
 // entries of the `materials` buffer, so no extra binding is needed in any layout.
 const LIGHT_BASE: u32 = 256u;
+// The far cascade follows the brick window: 64^3 f32 = 65536 vec4 entries.
+const LIGHT_FAR_BASE: u32 = 256u + 65536u;
 const LIGHT_EDGE_FADE: f32 = 6.0;
 
-fn light_byte(c: vec3i, log2n: u32) -> u32 {
+fn light_byte(c: vec3i, log2n: u32, base: u32) -> u32 {
     let n = 1u << log2n;
     let m = i32(n) - 1;
     let i = u32(c.x & m) + u32(c.y & m) * n + u32(c.z & m) * n * n;
-    return u32(materials[LIGHT_BASE + (i >> 2u)][i & 3u]);
+    return u32(materials[base + (i >> 2u)][i & 3u]);
 }
 
-// Interpolated (sky, block) light of a world position, each 0..1. Outside the window, and where
-// no light data exists, the legacy "open sky, no lamp" value (1, 0) applies; it fades in over
-// the last bricks of the window so the border does not show.
-fn light_levels(p: vec3f) -> vec2f {
-    if (frame.light_origin.w == 0) { return vec2f(1.0, 0.0); }
-    let log2n = u32(frame.light_origin.w);
+// Interpolated (sky, block) light of one window whose cells are `cell` voxels wide, plus the
+// weight (0..1, z) that the window has at `p`: it fades out over the last cells of its border.
+fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32) -> vec3f {
+    if (origin.w == 0) { return vec3f(1.0, 0.0, 0.0); }
+    let log2n = u32(origin.w);
     let n = i32(1u << log2n);
-    let bp = p * 0.125 - vec3f(0.5);
+    let bp = p / cell - vec3f(0.5);
     let b0 = vec3i(floor(bp));
     let f = bp - vec3f(b0);
-    let rel = bp - vec3f(frame.light_origin.xyz);
+    let rel = bp - vec3f(origin.xyz);
     let inside = min(min(rel.x, rel.y), rel.z);
     let outside = max(max(rel.x, rel.y), rel.z) - f32(n - 1);
     let fade = clamp(min(inside, -outside) / LIGHT_EDGE_FADE, 0.0, 1.0);
-    if (fade <= 0.0) { return vec2f(1.0, 0.0); }
+    if (fade <= 0.0) { return vec3f(1.0, 0.0, 0.0); }
     var acc = vec2f(0.0);
     for (var k = 0u; k < 8u; k++) {
         let o = vec3i(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
         let w3 = mix(vec3f(1.0) - f, f, vec3f(o));
-        let v = light_byte(b0 + o, log2n);
+        let v = light_byte(b0 + o, log2n, base);
         acc += vec2f(f32(v & 15u), f32(v >> 4u)) * (w3.x * w3.y * w3.z);
     }
-    return mix(vec2f(1.0, 0.0), acc / 15.0, fade);
+    return vec3f(acc / 15.0, fade);
+}
+
+// Interpolated (sky, block) light of a world position, each 0..1. The brick window (0.8 m cells)
+// wins near the camera; the region cascade (3.2 m cells) covers the rest of ~200 m, so caves far
+// from the player are as dark as near ones. Only beyond both, and where no light data exists,
+// the legacy "open sky, no lamp" value (1, 0) applies, fading in over the last cells.
+fn light_levels(p: vec3f) -> vec2f {
+    let fine = light_window(p, 8.0, frame.light_origin, LIGHT_BASE);
+    if (fine.z >= 1.0) { return fine.xy; }
+    let far = light_window(p, 32.0, frame.light_far, LIGHT_FAR_BASE);
+    let outer = mix(vec2f(1.0, 0.0), far.xy, far.z);
+    return mix(outer, select(vec2f(1.0, 0.0), fine.xy, fine.z > 0.0), fine.z);
+}
+
+// Share (0..1) of the sun that can reach `p` judging by sky light alone: 1 under open sky, 0 in
+// sealed space. Used where no shadow ray is traced (shadows off, far surfaces) so sunlight never
+// enters caves; it is not a shadow, only a conservative "is the sky reachable at all".
+fn sun_sky_access(p: vec3f) -> f32 {
+    return smoothstep(0.35, 0.9, light_levels(p).x);
 }
 
 // Brightness of a light level: roughly Minecraft's 0.75^(15 - level), 1 at full level.

@@ -406,3 +406,48 @@ fn world_adapter_pit_open_then_sealed() {
     assert_eq!(field.sky(bottom), Some(0), "sealed pit is dark again");
     assert!(field.sky(above) == Some(MAX_LIGHT));
 }
+
+/// Far cascade over the real world: a pocket sealed by rock stays dark at any distance from the
+/// camera, open sky above the terrain is full sky light.
+#[test]
+fn region_field_keeps_sealed_pocket_dark_and_sky_open() {
+    let mut world = crate::test_util::small_world(160);
+    let rock: vi_core::MaterialId = 1;
+    let centre = world.center().as_ivec3();
+    let pocket = region_of_voxel(centre);
+    let origin = pocket * 32;
+    // 16³ voxels of air (8 bricks) inside the region, rock in all six face neighbours.
+    for z in 8..24 {
+        for y in 8..24 {
+            for x in 8..24 {
+                world.set(origin + IVec3::new(x, y, z), vi_core::AIR);
+            }
+        }
+    }
+    for d in DIRS {
+        let base = (pocket + d) * 32;
+        for z in 0..32 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    world.set(base + IVec3::new(x, y, z), rock);
+                }
+            }
+        }
+    }
+    let top = world.generator().height_range_global().1 + 8.0;
+    let src = RegionLight::new(&world, top);
+    assert_eq!(src.kind(pocket), BrickKind::Open);
+    for d in DIRS {
+        assert_eq!(src.kind(pocket + d), BrickKind::Opaque, "rock neighbour {d}");
+    }
+    // Far outside the world: open sky regardless of the (empty) data there.
+    let high = region_of_voxel(centre + IVec3::new(0, (top as i32) + 40, 0));
+    assert!(src.sky_exposed(high));
+
+    let mut field = LightField::new(32);
+    field.recenter(pocket);
+    field.update(&src, usize::MAX);
+    assert!(field.is_settled());
+    assert_eq!(field.sky(pocket), Some(0), "sealed pocket must not receive sky light");
+    assert_eq!(field.sky(high), Some(MAX_LIGHT), "sky above the terrain is full");
+}

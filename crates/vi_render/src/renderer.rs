@@ -391,6 +391,8 @@ struct FrameUniforms {
     light_origin: [i32; 4],
     /// x = minimum cave ambient, y = lamp light gain.
     light_params: [f32; 4],
+    /// Far light cascade over 32³ regions: lowest region; w = log2 of its edge, 0 while no data.
+    light_far: [i32; 4],
 }
 
 /// Default minimum cave ambient (linear): roughly what a dark-adapted eye still reads.
@@ -403,13 +405,22 @@ const FLASHLIGHT_LEVEL: u8 = 13;
 const LIGHT_BUDGET_MS: f32 = 1.5;
 /// First entry of the light window in the materials buffer (vec4 index; f32 per brick).
 const LIGHT_BASE_VEC4: u64 = 256;
+/// Far light cascade edge, regions (a power of two): 64 regions = 205 m around the camera. One cell
+/// is a whole 32³ region, so caves far beyond the brick window stay dark without 64× the memory.
+const FAR_LIGHT_WINDOW: i32 = 64;
+/// First entry of the far window in the materials buffer, right behind the brick window.
+const LIGHT_FAR_BASE_VEC4: u64 = LIGHT_BASE_VEC4 + (LIGHT_WINDOW as u64).pow(3) / 4;
 
 /// Brick light field and its upload state, see `vi_world::light`.
 struct LightRuntime {
     field: vi_world::light::LightField,
+    /// Region-resolution cascade for everything beyond the brick window.
+    far: vi_world::light::LightField,
     scratch: Vec<f32>,
     /// All bricks around the camera were classified and uploaded once: the shader may use the data.
     ready: bool,
+    /// Same for the far cascade.
+    far_ready: bool,
     /// Voxel radius above which nothing solid exists.
     top_radius: f32,
     flashlight: bool,
@@ -423,8 +434,10 @@ impl LightRuntime {
         let (_, max) = world.generator().height_range_global();
         Self {
             field: vi_world::light::LightField::new(LIGHT_WINDOW),
+            far: vi_world::light::LightField::new(FAR_LIGHT_WINDOW),
             scratch: Vec::new(),
             ready: false,
+            far_ready: false,
             top_radius: max + 8.0,
             flashlight: false,
             last_ms: 0.0,
@@ -2586,6 +2599,7 @@ impl VoxelRenderer {
         if !self.volumetric_light {
             return;
         }
+        let far_dirty: Vec<(u32, u64)> = dirty.clone();
         let started = std::time::Instant::now();
         let light = &mut self.light;
         let center = brick_of_voxel(self.focus.floor().as_ivec3());
@@ -2627,6 +2641,33 @@ impl VoxelRenderer {
         }
         if light.field.is_settled() {
             light.ready = true;
+        }
+        // Far cascade: cells are regions, so a dirty region invalidates exactly one cell.
+        let far_center = vi_world::light::region_of_voxel(self.focus.floor().as_ivec3());
+        light.far.recenter(far_center);
+        for (index, _) in &far_dirty {
+            light.far.invalidate(world.chunk_coord(*index as usize));
+        }
+        let far_source = vi_world::light::RegionLight::new(world, light.top_radius);
+        loop {
+            let done = light.far.update(&far_source, 2048);
+            ops += done;
+            if done < 2048 || started.elapsed() >= budget * 2 {
+                break;
+            }
+        }
+        let mut far_slabs = 0;
+        for z in light.far.take_dirty_slabs() {
+            light.far.slab_samples(z, &mut light.scratch);
+            let offset = LIGHT_FAR_BASE_VEC4 * 16 + (z * (FAR_LIGHT_WINDOW * FAR_LIGHT_WINDOW) as usize * 4) as u64;
+            queue.write_buffer(&self.materials, offset, bytemuck::cast_slice(&light.scratch));
+            far_slabs += 1;
+        }
+        if far_slabs > 0 {
+            note_upload(far_slabs * (FAR_LIGHT_WINDOW * FAR_LIGHT_WINDOW) as usize * 4);
+        }
+        if light.far.is_settled() {
+            light.far_ready = true;
         }
         light.last_ops = ops;
         light.last_ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -3375,6 +3416,12 @@ impl VoxelRenderer {
                 [self.cave_ambient.clamp(0.0, 1.0), 1.0, 0.0, 0.0]
             } else {
                 [0.0; 4]
+            },
+            light_far: if self.volumetric_light && self.light.far_ready {
+                let o = self.light.far.origin();
+                [o.x, o.y, o.z, FAR_LIGHT_WINDOW.trailing_zeros() as i32]
+            } else {
+                [0; 4]
             },
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
@@ -4283,7 +4330,7 @@ fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) ->
     }
     // Behind the 256 material entries: the brick light window, one f32 per brick (see common.wgsl).
     debug_assert_eq!(data.len() as u64, LIGHT_BASE_VEC4);
-    let light_bytes = (LIGHT_WINDOW as u64).pow(3) * 4;
+    let light_bytes = ((LIGHT_WINDOW as u64).pow(3) + (FAR_LIGHT_WINDOW as u64).pow(3)) * 4;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("materials"),
         size: (data.len() * 16) as u64 + light_bytes,
