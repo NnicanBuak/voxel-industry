@@ -22,6 +22,12 @@ use std::collections::VecDeque;
 use crate::chunk::BRICK_SIZE;
 use crate::world::{BrickView, World};
 
+/// Block light of an open brick holding glowing ore (a neighbour of one gets two levels less).
+const GLOW_LEVEL: u8 = 13;
+/// Ore voxels that make a brick shine; single stray voxels do not light a room.
+const GLOW_MIN_VOXELS: usize = 6;
+const BRICK_VOLUME: usize = (BRICK_SIZE * BRICK_SIZE * BRICK_SIZE) as usize;
+
 /// Highest light level.
 pub const MAX_LIGHT: u8 = 15;
 
@@ -53,6 +59,10 @@ pub trait LightSource {
     fn sky_exposed(&self, brick: IVec3) -> bool;
     /// Unit vector pointing away from the ground at `brick`.
     fn up(&self, brick: IVec3) -> Vec3;
+    /// Block light (0..=15) that an open `brick` emits on its own, e.g. next to glowing ore.
+    fn glow(&self, _brick: IVec3) -> u8 {
+        0
+    }
 }
 
 const UNKNOWN: u8 = 0;
@@ -84,6 +94,8 @@ pub struct LightField {
     origin: IVec3,
     kind: Vec<u8>,
     level: [Vec<u8>; 2],
+    /// Static block-light emission of an open brick, from `LightSource::glow`.
+    glow: Vec<u8>,
     emitters: Vec<(IVec3, u8)>,
     removals: [VecDeque<(IVec3, u8)>; 2],
     additions: [VecDeque<IVec3>; 2],
@@ -107,6 +119,7 @@ impl LightField {
             origin: IVec3::ZERO,
             kind: vec![UNKNOWN; volume],
             level: [vec![0; volume], vec![0; volume]],
+            glow: vec![0; volume],
             emitters: Vec::new(),
             removals: [VecDeque::new(), VecDeque::new()],
             additions: [VecDeque::new(), VecDeque::new()],
@@ -245,6 +258,7 @@ impl LightField {
                     self.kind[i] = UNKNOWN;
                     self.level[SKY][i] = 0;
                     self.level[BLOCK][i] = 0;
+                    self.glow[i] = 0;
                     self.refresh_queued[i] = false;
                 }
             }
@@ -305,7 +319,7 @@ impl LightField {
         if ch == SKY {
             if src.sky_exposed(b) { MAX_LIGHT } else { 0 }
         } else {
-            self.emitter_at(b)
+            self.emitter_at(b).max(self.glow[self.index(b)])
         }
     }
 
@@ -357,10 +371,15 @@ impl LightField {
         };
         let i = self.index(b);
         let old = self.kind[i];
+        let glow = if new == OPEN { src.glow(b).min(MAX_LIGHT) } else { 0 };
         if old == new {
+            if glow != self.glow[i] {
+                self.change_glow(b, glow);
+            }
             return;
         }
         self.kind[i] = new;
+        self.glow[i] = glow;
         self.mark(b);
         if new == OPEN {
             self.open_brick(b, src);
@@ -375,6 +394,27 @@ impl LightField {
             let e = self.emitter_at(b);
             if e > 0 {
                 self.level[BLOCK][i] = e;
+                self.additions[BLOCK].push_back(b);
+            }
+        }
+    }
+
+    /// Applies a changed static emission of an open brick (ore mined away or uncovered).
+    fn change_glow(&mut self, b: IVec3, glow: u8) {
+        let i = self.index(b);
+        let old = self.glow[i];
+        self.glow[i] = glow;
+        if glow > old {
+            if self.level[BLOCK][i] < glow {
+                self.set_level(BLOCK, b, glow);
+                self.additions[BLOCK].push_back(b);
+            }
+        } else if self.level[BLOCK][i] > 0 {
+            let current = self.level[BLOCK][i];
+            let own = self.emitter_at(b).max(glow);
+            self.set_level(BLOCK, b, own);
+            self.removals[BLOCK].push_back((b, current));
+            if own > 0 {
                 self.additions[BLOCK].push_back(b);
             }
         }
@@ -551,6 +591,8 @@ impl LightField {
 /// [`LightSource`] over the voxel world.
 pub struct WorldLight<'a> {
     world: &'a World,
+    glowing: [bool; 256],
+    has_glow_ore: bool,
     center: Vec3,
     top_radius_sq: f32,
 }
@@ -558,7 +600,12 @@ pub struct WorldLight<'a> {
 impl<'a> WorldLight<'a> {
     /// `top_radius`: voxel radius above which nothing solid exists (highest terrain plus margin).
     pub fn new(world: &'a World, top_radius: f32) -> Self {
-        Self { world, center: world.center(), top_radius_sq: top_radius * top_radius }
+        let mut glowing = [false; 256];
+        for m in world.materials().iter() {
+            glowing[m.id as usize] = m.look == vi_core::SurfaceLook::GlowOre;
+        }
+        let has_glow_ore = glowing.iter().any(|&g| g);
+        Self { world, glowing, has_glow_ore, center: world.center(), top_radius_sq: top_radius * top_radius }
     }
 
     fn brick_center(b: IVec3) -> Vec3 {
@@ -587,6 +634,29 @@ impl LightSource for WorldLight<'_> {
 
     fn up(&self, brick: IVec3) -> Vec3 {
         (Self::brick_center(brick) - self.center).try_normalize().unwrap_or(Vec3::Y)
+    }
+
+    /// Open bricks that contain glowing ore or touch a brick that does shine at a fixed level.
+    /// Only surface bricks (dense data) are scanned, so the cost stays at the terrain skin.
+    fn glow(&self, brick: IVec3) -> u8 {
+        if !self.has_glow_ore {
+            return 0;
+        }
+        let ore = |b: IVec3| match self.world.brick_view(b * BRICK_SIZE) {
+            BrickView::Dense(data) => data.iter().filter(|&&m| self.glowing[m as usize]).count(),
+            BrickView::Uniform(m) => if self.glowing[m as usize] { BRICK_VOLUME } else { 0 },
+            BrickView::Unknown => 0,
+        };
+        // Open air far from any surface is by far the most common brick: skip its neighbours.
+        if matches!(self.world.brick_view(brick * BRICK_SIZE), BrickView::Uniform(_)) {
+            return 0;
+        }
+        let own = ore(brick);
+        if own >= GLOW_MIN_VOXELS {
+            return GLOW_LEVEL;
+        }
+        let near: usize = DIRS.iter().map(|&d| ore(brick + d)).sum();
+        if own + near >= GLOW_MIN_VOXELS { GLOW_LEVEL - 2 } else { 0 }
     }
 }
 

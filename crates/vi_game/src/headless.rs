@@ -103,7 +103,7 @@ pub struct BenchPreset {
     pub view: Option<View>,
 }
 
-pub const BENCH_SCENARIOS: &str = "static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|horizon|cave|underground|space|mass-destruction";
+pub const BENCH_SCENARIOS: &str = "static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|horizon|cave|materials|underground|space|mass-destruction";
 
 pub fn bench_preset(name: &str) -> Result<BenchPreset> {
     let none = BenchPreset { scenario: None, ticks: 0, sim_unlimited: false, dust: None, models_per_scale: 0, view: None };
@@ -120,6 +120,7 @@ pub fn bench_preset(name: &str) -> Result<BenchPreset> {
         "moon-surface" => BenchPreset { scenario: Some("rt-surface"), ..none },
         "horizon" => BenchPreset { scenario: Some("rt-horizon"), ..none },
         "cave" => BenchPreset { scenario: Some("rt-cave"), ..none },
+        "materials" => BenchPreset { scenario: Some("materials"), ..none },
         "underground" => BenchPreset { scenario: Some("rt-underground"), ..none },
         "space" => BenchPreset { view: Some(View::Space), ..none },
         "mass-destruction" => BenchPreset { scenario: Some("rt-destruction"), sim_unlimited: true, dust: Some(false), ..none },
@@ -357,6 +358,10 @@ pub fn benchmark_render(
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.set_focus(camera_for(game, view).position);
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
+    // The block-light field fills within a per-sync CPU budget; let it settle before the frame.
+    for _ in 0..400 {
+        renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
+    }
     wait_for_rt(&gpu, &mut renderer, game)?;
     let (objects, models) = scene_content(game, opts);
     renderer.set_objects(&gpu.device, &gpu.queue, &objects);

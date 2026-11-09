@@ -8,4 +8,6 @@ pub(crate) const COMMON: &str = concat!(
     include_str!("shaders/voxel_normal_cache.wgsl"),
     "\n",
     include_str!("shaders/voxel_normals.wgsl"),
+    "\n",
+    include_str!("shaders/material_detail.wgsl"),
 );

@@ -5,7 +5,7 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
         std::fs::read_to_string(path).unwrap()
     };
-    let common = format!("{}\n{}\n{}", read("common"), read("voxel_normal_cache"), read("voxel_normals"));
+    let common = format!("{}\n{}\n{}\n{}", read("common"), read("voxel_normal_cache"), read("voxel_normals"), read("material_detail"));
     let rt_common = common.replace("// HW_RESIDENT_BODY", &read("rt_resident"));
     let world = read("world");
     let cached = format!(

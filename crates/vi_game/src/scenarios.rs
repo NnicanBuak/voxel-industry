@@ -370,6 +370,47 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let eye = centre - up * m(6.0);
             game.camera_override = Some(look_at(eye, centre + north * m(7.0) + up * m(1.0), up));
         }
+        // Material showcase (`--scenario materials|materials-dark`, `--bench-scenario materials`):
+        // a sealed chamber whose walls are ice (north), glowing ore (east), basalt (west) and
+        // anorthosite (south). `materials-dark` has no flashlight, so only the ore lights the room.
+        "materials" | "materials-dark" => {
+            let top = ground_point(game, site + east * m(30.0));
+            let centre = top - up * m(10.0);
+            let (inner, outer) = (m(9.0), m(13.0));
+            let ids = ["ice", "kreep_ore", "basalt", "anorthosite"]
+                .map(|n| game.world.materials().id(n));
+            let [Some(ice), Some(ore), Some(basalt), Some(anorthosite)] = ids else {
+                anyhow::bail!("materials scenario needs ice, kreep_ore, basalt and anorthosite");
+            };
+            let lo = (centre - Vec3::splat(outer)).floor().as_ivec3();
+            let hi = (centre + Vec3::splat(outer)).ceil().as_ivec3();
+            for z in lo.z..=hi.z {
+                for y in lo.y..=hi.y {
+                    for x in lo.x..=hi.x {
+                        let p = IVec3::new(x, y, z);
+                        let d = p.as_vec3() + Vec3::splat(0.5) - centre;
+                        let r = d.length();
+                        if r < inner || r > outer {
+                            continue;
+                        }
+                        let (n, e) = (d.dot(north), d.dot(east));
+                        // North: a thin ice skin over ore, so the volume of the ice and the glow behind it show.
+                        let id = if n.abs() > e.abs() {
+                            if n > 0.0 { if r < inner + m(0.6) { ice } else { ore } } else { anorthosite }
+                        } else if e > 0.0 { ore } else { basalt };
+                        game.world.set(p, id);
+                    }
+                }
+            }
+            carve_ball(game, centre, inner);
+            for step in 0..10 {
+                carve_ball(game, top - up * m(step as f32), m(2.0));
+            }
+            game.player.noclip = true;
+            game.flashlight = name == "materials";
+            let eye = centre - up * m(4.5) - north * m(3.0);
+            game.camera_override = Some(look_at(eye, centre + north * m(8.0) + east * m(2.5) - up * m(1.0), up));
+        }
         // Generation checks (`--scenario gen-hall|gen-dome|gen-rift|gen-grotto|gen-lava|
         // gen-skylight|gen-entrance|gen-ore-wall|gen-ice`): the camera is placed from the
         // generated world, not from the launch site.

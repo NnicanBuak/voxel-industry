@@ -13,6 +13,6 @@ pub mod units;
 pub mod version;
 
 pub use glam;
-pub use material::{Material, MaterialId, MaterialRegistry, MaterialState, AIR};
+pub use material::{Material, MaterialId, MaterialRegistry, MaterialState, SurfaceLook, AIR};
 pub use pressure::{FootPressure, Impact};
 pub use shape::{CollisionShape, OrientedBox, OrientedCapsule, OrientedCylinder};

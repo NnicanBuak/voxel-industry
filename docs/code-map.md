@@ -137,6 +137,7 @@ vi_game     → все крейты (приложение, бинарник voxe
 | `RENDER_GVOX_COMPARISON.md` | сравнение с gvox_engine |
 | `PERFORMANCE.md`, `PROFILING.md` | замеры симуляции, F3, бенчмарки, команды прогонов |
 | `SMOOTH_DUST_PLAN.md`, `per-voxel-normals.md` | пыль и режим Smooth, локальные нормали |
+| `material-detail.md` | детализация камня, льда, светящейся руды |
 | `assets/models/README.md` | экспорт моделей Blockbench/glTF, требования |
 
 ## Проверка
