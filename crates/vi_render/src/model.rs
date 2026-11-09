@@ -654,6 +654,42 @@ impl ModelAsset {
         (min.is_finite() && max.is_finite()).then_some((min, max))
     }
 
+    /// Vertices of the drawn meshes in the given pose, skinned on the CPU the way the GPU path
+    /// does it, in model space. Meshes the tweak hides are left out. For measurements and tests.
+    pub fn posed_points(&self, animation: Option<usize>, time: f32, looping: bool, tweak: Option<&PoseTweak>) -> Vec<Vec3> {
+        let pose = self.pose_with(animation, time, looping, tweak);
+        let hidden = tweak.map(|t| t.hidden_meshes.as_slice()).unwrap_or(&[]);
+        let mut points = Vec::new();
+        for (i, node) in self.nodes.iter().enumerate() {
+            let Some(mesh) = node.mesh else { continue };
+            if hidden.contains(&i) || pose[i].determinant().abs() < 1e-12 {
+                continue;
+            }
+            let matrices: Option<Vec<Mat4>> = node.skin.map(|skin| {
+                let skin = &self.skins[skin];
+                skin.joints.iter().zip(&skin.inverse_bind).map(|(&j, &bind)| pose[i].inverse() * pose[j] * bind).collect()
+            });
+            for p in &self.meshes[mesh] {
+                for (k, v) in p.vertices.iter().enumerate() {
+                    let local = Vec3::from(v.position);
+                    let total: f32 = p.weights.get(k).map_or(0.0, |w| w.iter().sum());
+                    let local = match (&matrices, total > 0.0) {
+                        (Some(m), true) => {
+                            let mut blended = Mat4::ZERO;
+                            for c in 0..4 {
+                                blended += m[p.joints[k][c] as usize] * (p.weights[k][c] / total);
+                            }
+                            blended.transform_point3(local)
+                        }
+                        _ => local,
+                    };
+                    points.push(pose[i].transform_point3(local));
+                }
+            }
+        }
+        points
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.meshes
             .iter()

@@ -21,7 +21,7 @@ const WALK_REFERENCE_M_S: f32 = 2.2;
 /// Below this ground speed the stride is a walk, above it a run, m/s (between walk and sprint).
 const WALK_MAX_M_S: f32 = 2.8;
 /// Length of the dig clip, seconds: a swing phase 0..1 maps onto it.
-const DIG_CLIP_S: f32 = 0.467;
+pub(crate) const DIG_CLIP_S: f32 = 0.467;
 /// Downward speed from which an airborne body plays the falling clip, m/s.
 const FALL_MIN_M_S: f32 = 2.5;
 /// Cross-fade between two clips, seconds.
