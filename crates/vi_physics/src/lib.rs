@@ -261,6 +261,11 @@ impl Player {
         self.jetting
     }
 
+    /// The jetpack dashes (Shift with a movement key); eases out after release.
+    pub fn jet_dashing(&self) -> bool {
+        self.jet_dash > 0.3
+    }
+
     /// Up axis of the visible body: leans toward the dash acceleration while jet-dashing.
     /// The camera is unaffected.
     pub fn body_up(&self, world: &World) -> Vec3 {
@@ -521,14 +526,18 @@ impl Player {
         }
         let can_burn = jet.is_some() && !self.grounded && !self.jet_locked && !self.crouching;
         let lifting = can_burn && self.jet_keys & FLIGHT_LIFT != 0;
-        let dashing = can_burn && self.jet_keys & FLIGHT_DASH != 0;
+        // Shift dashes only together with a movement key; alone it does nothing in the air.
+        let moving_keys = input.forward != 0.0 || input.right != 0.0;
+        let dashing = can_burn && moving_keys && self.jet_keys & FLIGHT_DASH != 0;
         let descending = can_burn && self.jet_keys & FLIGHT_DESCEND != 0;
         self.jetting = lifting || dashing || descending;
         let dash_target = if dashing { 1.0 } else { 0.0 };
         self.jet_dash += (dash_target - self.jet_dash) * (dt * JET_DASH_EASE).min(1.0);
-        // Shift thrusts along the view; Shift+Space adds the vertical axis to it.
+        // Shift thrusts where the movement keys point (forward follows the view pitch);
+        // Shift+Space adds the vertical axis to it.
         let look = heading * self.pitch.cos() + up * self.pitch.sin();
-        let thrust_dir = if lifting { look + up } else { look }.normalize_or(heading);
+        let keys_dir = look * input.forward + right * input.right;
+        let thrust_dir = if lifting { keys_dir + up } else { keys_dir }.normalize_or(heading);
         if dashing {
             let eased = if self.jet_dir == Vec3::ZERO { thrust_dir } else { self.jet_dir + (thrust_dir - self.jet_dir) * (dt * JET_DASH_EASE).min(1.0) };
             self.jet_dir = eased.normalize_or(thrust_dir);
@@ -1400,7 +1409,7 @@ mod tests {
         let world = moon_world(640);
         let dt = 1.0 / 60.0;
         let space = PlayerInput { jump: true, ..Default::default() };
-        let shift = PlayerInput { sprint: true, ..Default::default() };
+        let shift = PlayerInput { sprint: true, forward: 1.0, ..Default::default() };
         let ctrl = PlayerInput { crouch: true, ..Default::default() };
         for airborne in [false, true] {
             for thrust in [space, shift, ctrl] {
@@ -1531,7 +1540,7 @@ mod tests {
         let view = dash.view_dir(&world);
         let before = dash.velocity.dot(view) / mpv;
         for _ in 0..60 {
-            dash.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
+            dash.update(&world, &PlayerInput { sprint: true, forward: 1.0, ..Default::default() }, dt);
         }
         assert!(dash.jetting());
         assert!(dash.velocity.dot(view) / mpv > before + 2.0, "dash gained only {} m/s", dash.velocity.dot(view) / mpv - before);
@@ -1553,15 +1562,31 @@ mod tests {
             p.update(&world, &PlayerInput::default(), dt);
         }
         for _ in 0..30 {
-            both.update(&world, &PlayerInput { sprint: true, jump: true, ..Default::default() }, dt);
-            flat.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
+            both.update(&world, &PlayerInput { sprint: true, forward: 1.0, jump: true, ..Default::default() }, dt);
+            flat.update(&world, &PlayerInput { sprint: true, forward: 1.0, ..Default::default() }, dt);
         }
         assert!(both.velocity.dot(up) > flat.velocity.dot(up) + 0.5 * mpv);
+        // Shift alone, without a movement key, does not fire the jetpack.
+        let mut still = grounded_player(&world);
+        still.jetpack = Some(jet);
+        still.update(&world, &PlayerInput { jump: true, ..Default::default() }, dt);
+        still.update(&world, &PlayerInput::default(), dt);
+        for _ in 0..30 {
+            still.update(&world, &PlayerInput { sprint: true, ..Default::default() }, dt);
+        }
+        assert!(!still.jetting() && !still.jet_dashing() && still.jet_heat() == 0.0);
+        // Sideways keys thrust sideways.
+        let right = still.heading.cross(still.up(&world));
+        let before = still.velocity.dot(right);
+        for _ in 0..30 {
+            still.update(&world, &PlayerInput { sprint: true, right: 1.0, ..Default::default() }, dt);
+        }
+        assert!(still.jet_dashing() && still.velocity.dot(right) - before > 1.0 * mpv);
         // Releasing Shift levels the body.
         for _ in 0..60 {
             dash.update(&world, &PlayerInput::default(), dt);
         }
-        assert!(dash.body_up(&world).dot(up) > 0.999);
+        assert!(dash.body_up(&world).dot(dash.up(&world)) > 0.999);
     }
 
     #[test]

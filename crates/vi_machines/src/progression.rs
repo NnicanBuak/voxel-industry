@@ -342,7 +342,7 @@ impl CampaignProgress {
             Reward::Backpack => format!("Stores different resources; Alt + wheel selects which to pour. Capacity per resource: {:.2}x the vacuum capacity.", cfg.backpack_capacity_voxels[tier] as f32 / cfg.backpack_capacity_voxels[0].max(1) as f32),
             Reward::Dynamite if first => format!("New tool. Throw a charge that shatters rock after its fuse."),
             Reward::Dynamite => format!("A bigger bundle: blast energy x{}.", cfg.dynamite_energy[tier]),
-            Reward::Jetpack if first => format!("Press Space to jump, even while airborne. After jumping, press and hold Space to rise, Ctrl to descend or Shift to dash. {:.0} s of thrust before overload, then 15 s to cool on the ground.", cfg.jetpack[tier].fill_s),
+            Reward::Jetpack if first => format!("Press Space to jump, even while airborne. After jumping, press and hold Space to rise, Ctrl to descend or Shift with WASD to dash. {:.0} s of thrust before overload, then 15 s to cool on the ground.", cfg.jetpack[tier].fill_s),
             Reward::Jetpack => format!("{:.1} s of thrust before overload, stronger lift (15 s to cool on the ground).", cfg.jetpack[tier].fill_s),
             Reward::Building(kind) => {
                 let price = cfg.building_price(kind).unwrap_or(0.0);

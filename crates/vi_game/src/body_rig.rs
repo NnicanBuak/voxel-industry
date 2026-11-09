@@ -27,7 +27,7 @@ pub(crate) const DIG_CLIP_S: f32 = 0.467;
 pub const THROW_DURATION_S: f32 = 0.45;
 pub const THROW_RELEASE: f32 = 0.5;
 /// Downward speed from which an airborne body plays the falling clip, m/s.
-const FALL_MIN_M_S: f32 = 2.5;
+const FALL_MIN_M_S: f32 = 0.5;
 /// A ground contact lost for less than this is a step, not a jump, seconds. Voxel slopes break
 /// contact for a few ticks at every step; the flight clips wait for it to pass.
 pub const AIR_GRACE_S: f32 = 0.22;
@@ -42,8 +42,10 @@ const CROUCH_REFERENCE_M_S: f32 = 1.0;
 pub const DIG_PASS_S: f32 = 0.45;
 /// Jetting sideways to the left: the sideways flight clip plays between these angles (with
 /// hysteresis), radians.
-const FLY_SIDE_ON: f32 = 55.0 * std::f32::consts::PI / 180.0;
-const FLY_SIDE_OFF: f32 = 35.0 * std::f32::consts::PI / 180.0;
+/// Borders between the forward, sideways and backward flight poses, degrees from the torso.
+const FLY_SIDE_FROM_DEG: f32 = 55.0;
+const FLY_BACK_FROM_DEG: f32 = 125.0;
+const FLY_DIR_HYSTERESIS_DEG: f32 = 15.0;
 /// Cross-fade between two clips, seconds.
 const FADE_S: f32 = 0.18;
 /// Vertical limits of the aimed arm, radians (70 degrees either way).
@@ -89,8 +91,6 @@ pub enum Clip {
     FlyFalling,
     /// Jetpack burning while moving sideways to the left.
     FlyLeft,
-    /// Takeoff and rise of a jump (plays once).
-    Jump,
     /// Landing after a fall: the jump clip backwards (plays once).
     Land,
     /// Crouched, walking.
@@ -100,7 +100,7 @@ pub enum Clip {
 }
 
 impl Clip {
-    pub const ALL: [Clip; 14] = [Clip::Idle, Clip::Walk, Clip::Run, Clip::ShovelIdle, Clip::ShovelRun, Clip::ShovelDig, Clip::DrillWork, Clip::Fly, Clip::FlyFalling, Clip::FlyLeft, Clip::Jump, Clip::Land, Clip::CrouchWalk, Clip::CrouchIdle];
+    pub const ALL: [Clip; 13] = [Clip::Idle, Clip::Walk, Clip::Run, Clip::ShovelIdle, Clip::ShovelRun, Clip::ShovelDig, Clip::DrillWork, Clip::Fly, Clip::FlyFalling, Clip::FlyLeft, Clip::Land, Clip::CrouchWalk, Clip::CrouchIdle];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -114,7 +114,7 @@ impl Clip {
             Clip::Fly => "Anim_Fly",
             Clip::FlyFalling => "Anim_Fly_Falling",
             Clip::FlyLeft => "Anim_Fly_Left",
-            Clip::Jump | Clip::Land => "Anim_Fly_Fall",
+            Clip::Land => "Anim_Fly_Fall",
             Clip::CrouchWalk | Clip::CrouchIdle => "Anim_Walking_Down",
         }
     }
@@ -135,8 +135,9 @@ pub struct RigInput {
     /// Progress 0..1 of a swing or scoop in progress.
     pub swing: Option<f32>,
     pub working: bool,
-    /// The jetpack is burning.
-    pub jetting: bool,
+    /// The jetpack dashes along the ground (Shift with a movement key): the forward or sideways
+    /// flight clip plays. Rising and falling never depend on the jetpack.
+    pub dashing: bool,
     /// Progress 0..1 of a throw in progress (`THROW_DURATION_S`); the object leaves the hand at
     /// `THROW_RELEASE`. It does not depend on what is thrown.
     pub throw: Option<f32>,
@@ -197,6 +198,47 @@ pub struct BodyPose {
     pub twist: f32,
     /// Progress 0..1 of the throw being played; `None` otherwise.
     pub throw: Option<f32>,
+    /// Reflection of the flight pose: the clips are authored for flying forward and to the left,
+    /// so the right and backwards swap the sides or the front and back of the whole pose.
+    pub mirror: FlyMirror,
+}
+
+/// Which way the flight pose is reflected, see `BodyPose::mirror`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlyMirror {
+    #[default]
+    None,
+    Sides,
+    FrontBack,
+}
+
+/// Direction of a jetpack dash relative to the torso.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FlyDir {
+    #[default]
+    Forward,
+    Left,
+    Right,
+    Back,
+}
+
+impl FlyDir {
+    /// Sector of a movement angle (radians, positive to the left of the torso) with a margin
+    /// that keeps the current sector near its borders.
+    fn of(angle: f32, current: Option<FlyDir>) -> FlyDir {
+        let deg = angle.to_degrees();
+        let margin = |d: FlyDir| if current == Some(d) { FLY_DIR_HYSTERESIS_DEG } else { 0.0 };
+        let in_sector = |d: FlyDir, lo: f32, hi: f32| deg >= lo - margin(d) && deg < hi + margin(d);
+        if in_sector(FlyDir::Forward, -FLY_SIDE_FROM_DEG, FLY_SIDE_FROM_DEG) {
+            FlyDir::Forward
+        } else if in_sector(FlyDir::Left, FLY_SIDE_FROM_DEG, FLY_BACK_FROM_DEG) {
+            FlyDir::Left
+        } else if in_sector(FlyDir::Right, -FLY_BACK_FROM_DEG, -FLY_SIDE_FROM_DEG) {
+            FlyDir::Right
+        } else {
+            FlyDir::Back
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -226,8 +268,8 @@ pub struct BodyRig {
     air_time: f32,
     peak_fall: f32,
     land_left: f32,
-    /// Jetting sideways: the sideways flight clip is selected.
-    fly_side: bool,
+    /// Direction of the dash while one is under way, kept for the sector hysteresis.
+    fly_dir: Option<FlyDir>,
     /// Previous tick was the orbit view; `head_ease_left` keeps the head smoothed after a change.
     was_orbit: bool,
     head_ease_left: f32,
@@ -242,12 +284,12 @@ impl Clip {
 
     /// Clips that pose the whole body, legs included: the legs follow them instead of the stride.
     pub fn is_full_body(self) -> bool {
-        matches!(self, Clip::ShovelDig | Clip::Fly | Clip::FlyFalling | Clip::FlyLeft | Clip::Jump | Clip::Land)
+        matches!(self, Clip::ShovelDig | Clip::Fly | Clip::FlyFalling | Clip::FlyLeft | Clip::Land)
     }
 
     /// Clips played once and held on their last frame instead of looping.
     pub fn is_one_shot(self) -> bool {
-        matches!(self, Clip::ShovelDig | Clip::Jump | Clip::Land)
+        matches!(self, Clip::ShovelDig | Clip::Land)
     }
 }
 
@@ -256,7 +298,7 @@ impl Clip {
 struct AirState {
     airborne: bool,
     landing: bool,
-    fly_side: bool,
+    fly_dir: FlyDir,
     crouch: bool,
 }
 
@@ -272,14 +314,14 @@ fn turn(v: Vec3, up: Vec3, angle: f32) -> Vec3 {
 
 impl BodyRig {
     pub fn new(heading: Vec3) -> Self {
-        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, throw: None, dig: None, air_time: 0.0, peak_fall: 0.0, land_left: 0.0, fly_side: false, was_orbit: false, head_ease_left: 0.0 }
+        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, throw: None, dig: None, air_time: 0.0, peak_fall: 0.0, land_left: 0.0, fly_dir: None, was_orbit: false, head_ease_left: 0.0 }
     }
 
     /// A body standing still and facing `heading`, for scenes that have no rig of their own.
     pub fn standing(heading: Vec3, pitch: f32, up: Vec3) -> BodyPose {
         let mut rig = Self::new(heading);
         rig.update(&RigInput {
-            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, dt: 0.0,
+            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, dashing: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, dt: 0.0,
         });
         rig.pose()
     }
@@ -419,15 +461,15 @@ impl BodyRig {
             self.peak_fall = self.peak_fall.max(fall_m_s);
         }
         self.land_left = (self.land_left - i.dt).max(0.0);
-        let airborne = !i.grounded && (self.air_time >= AIR_GRACE_S || i.jetting);
+        let airborne = !i.grounded && self.air_time >= AIR_GRACE_S;
         if airborne {
             self.land_left = 0.0;
         }
-        let side_angle = if moving { signed_angle(self.torso, dir, i.up) } else { 0.0 };
-        let fly_side_now = i.jetting && speed > 1.0 && side_angle > 0.0;
-        self.fly_side = if self.fly_side { fly_side_now && side_angle > FLY_SIDE_OFF && side_angle < std::f32::consts::PI - FLY_SIDE_OFF } else { fly_side_now && side_angle > FLY_SIDE_ON && side_angle < std::f32::consts::PI - FLY_SIDE_ON };
+        let dash_dir = (i.dashing && speed > 1.0).then(|| FlyDir::of(signed_angle(self.torso, dir, i.up), self.fly_dir));
+        self.fly_dir = dash_dir;
+        let fly_dir = dash_dir.unwrap_or_default();
         let landing = self.land_left > 0.0 && !moving && i.tool == Tool::Empty;
-        let state = AirState { airborne, landing, fly_side: self.fly_side, crouch: i.crouch };
+        let state = AirState { airborne, landing, fly_dir, crouch: i.crouch };
         let want = Self::choose(i, digging, moving, speed, fall_m_s, state);
         if want != self.main.clip {
             self.previous = Some((self.main, FADE_S));
@@ -475,7 +517,7 @@ impl BodyRig {
             want
         } else if i.crouch && !airborne && !moving {
             Clip::CrouchIdle
-        } else if (moving && !airborne) || airborne {
+        } else if (moving && !airborne) || (airborne && want != Clip::Idle) {
             ground_stride
         } else {
             Clip::Idle
@@ -519,9 +561,10 @@ impl BodyRig {
         };
         match i.tool {
             // Flight clips pose the empty-handed body; a held tool keeps its own grip in the air.
-            Tool::Empty if air.airborne && i.jetting => if air.fly_side { Clip::FlyLeft } else { Clip::Fly },
+            // Falling (any thrust included) plays the fall; rising stands in the idle pose.
             Tool::Empty if air.airborne && fall_m_s > FALL_MIN_M_S => Clip::FlyFalling,
-            Tool::Empty if air.airborne => Clip::Jump,
+            Tool::Empty if air.airborne && i.dashing => if matches!(air.fly_dir, FlyDir::Left | FlyDir::Right) { Clip::FlyLeft } else { Clip::Fly },
+            Tool::Empty if air.airborne => Clip::Idle,
             Tool::Empty if air.landing => Clip::Land,
             Tool::Empty if air.crouch && !moving => Clip::CrouchIdle,
             Tool::Shovel if dig => Clip::ShovelDig,
@@ -553,6 +596,11 @@ impl BodyRig {
             idle_arms: self.idle_arms,
             twist: self.twist,
             throw: self.throw,
+            mirror: match (self.main.clip, self.fly_dir) {
+                (Clip::FlyLeft, Some(FlyDir::Right)) => FlyMirror::Sides,
+                (Clip::Fly, Some(FlyDir::Back)) => FlyMirror::FrontBack,
+                _ => FlyMirror::None,
+            },
         }
     }
 }
@@ -563,7 +611,7 @@ mod tests {
 
     fn input(heading: Vec3, velocity: Vec3) -> RigInput {
         RigInput {
-            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, dt: 1.0 / 60.0,
+            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dashing: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, dt: 1.0 / 60.0,
         }
     }
 
@@ -649,14 +697,14 @@ mod tests {
         let mut rig = BodyRig::new(Vec3::Z);
         let mut i = input(Vec3::Z, Vec3::ZERO);
         i.grounded = false;
-        for tool in [Tool::Empty, Tool::Shovel, Tool::Vacuum, Tool::Pickaxe, Tool::HandDrill] {
+        for tool in [Tool::Shovel, Tool::Vacuum, Tool::Pickaxe, Tool::HandDrill] {
             i.tool = tool;
             let clip = settle(&mut rig, &i, 20).clip;
             assert!(!matches!(clip, Clip::Idle | Clip::ShovelIdle), "{tool:?} idles in the air");
         }
         i.tool = Tool::Empty;
         settle(&mut rig, &i, 200);
-        assert_eq!(rig.pose().clip, Clip::Jump, "an empty-handed jump plays its own clip, once");
+        assert_eq!(rig.pose().clip, Clip::Idle, "empty hands hang in the idle pose when not falling");
         i.grounded = true;
         rig.update(&i);
         assert_eq!(rig.pose().clip, Clip::Idle);
@@ -1060,23 +1108,28 @@ mod tests {
     }
 
     #[test]
-    fn empty_hands_fly_with_the_jetpack_and_fall_freely() {
+    fn empty_hands_idle_while_rising_and_fall_from_a_slow_drop_whatever_the_jetpack_does() {
         let mut rig = BodyRig::new(Vec3::Z);
         let mut i = input(Vec3::Z, Vec3::Y * 2.0);
         i.grounded = false;
-        i.jetting = true;
         let pose = settle(&mut rig, &i, 30);
-        assert_eq!((pose.clip, pose.leg_clip), (Clip::Fly, Clip::Fly));
-        assert!(pose.time > 0.4 && (pose.leg_time - pose.time).abs() < 1e-5, "the flight clip plays and the legs follow it");
-        i.jetting = false;
-        i.velocity = -Vec3::Y * 6.0;
-        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::FlyFalling);
+        assert_eq!((pose.clip, pose.leg_clip), (Clip::Idle, Clip::Idle), "rising");
         i.velocity = -Vec3::Y * 1.0;
-        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::Jump, "a slow drop is not a fall");
+        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::FlyFalling, "a slow drop already falls");
+        i.velocity = -Vec3::Y * 0.2;
+        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::Idle, "the apex is not a fall");
+        // Dashing sideways or forward plays the flight clips; dashing downwards falls.
+        i.dashing = true;
+        i.velocity = Vec3::Z * 3.0;
+        assert_eq!(settle(&mut rig, &i, 10).clip, Clip::Fly);
+        i.velocity = at(90.0) * 3.0;
+        assert_eq!(settle(&mut rig, &i, 10).clip, Clip::FlyLeft);
+        i.velocity = Vec3::Z * 3.0 - Vec3::Y * 2.0;
+        assert_eq!(settle(&mut rig, &i, 10).clip, Clip::FlyFalling);
         // A held tool keeps its grip in the air.
+        i.dashing = false;
         i.velocity = -Vec3::Y * 6.0;
         i.tool = Tool::Shovel;
-        i.jetting = true;
         assert_eq!(settle(&mut rig, &i, 5).clip, Clip::ShovelRun);
     }
 
@@ -1098,7 +1151,7 @@ mod tests {
         for _ in 0..9 {
             rig.update(&i);
             assert_eq!(rig.pose().clip, walking);
-            assert!(!matches!(rig.pose().leg_clip, Clip::Jump | Clip::Fly | Clip::FlyFalling));
+            assert!(!matches!(rig.pose().leg_clip, Clip::Fly | Clip::FlyFalling));
         }
         i.grounded = true;
         ticks(&mut rig, &i, 3);
@@ -1107,22 +1160,42 @@ mod tests {
     }
 
     #[test]
-    fn jump_flight_fall_and_landing_pick_their_clips() {
+    fn dash_direction_picks_the_flight_clip_and_its_reflection() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::Z * 3.0);
+        i.grounded = false;
+        i.dashing = true;
+        for (deg, clip, mirror) in [
+            (0.0, Clip::Fly, FlyMirror::None),
+            (90.0, Clip::FlyLeft, FlyMirror::None),
+            (-90.0, Clip::FlyLeft, FlyMirror::Sides),
+            (180.0, Clip::Fly, FlyMirror::FrontBack),
+            (0.0, Clip::Fly, FlyMirror::None),
+        ] {
+            i.velocity = at(deg) * 3.0;
+            let pose = settle(&mut rig, &i, 20);
+            assert_eq!((pose.clip, pose.mirror), (clip, mirror), "{deg} degrees");
+        }
+        // Near a border the current pose holds on.
+        i.velocity = at(65.0) * 3.0;
+        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::Fly);
+        i.velocity = at(80.0) * 3.0;
+        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::FlyLeft);
+        i.velocity = at(65.0) * 3.0;
+        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::FlyLeft);
+        // Without a dash nothing is reflected.
+        i.dashing = false;
+        i.velocity = at(-90.0) * 3.0;
+        assert_eq!(settle(&mut rig, &i, 5).mirror, FlyMirror::None);
+    }
+
+    #[test]
+    fn fall_and_landing_pick_their_clips() {
         let mut rig = BodyRig::new(Vec3::Z);
         let mut i = input(Vec3::Z, Vec3::Y * 4.0);
         i.grounded = false;
         ticks(&mut rig, &i, 20);
-        assert_eq!(rig.pose().clip, Clip::Jump);
-        assert_eq!(Clip::Jump.name(), "Anim_Fly_Fall");
-        assert!(Clip::Jump.is_one_shot() && rig.pose().leg_clip == Clip::Jump);
-        i.jetting = true;
-        ticks(&mut rig, &i, 5);
-        assert_eq!(rig.pose().clip, Clip::Fly);
-        // Jetting sideways to the left plays the sideways flight clip.
-        i.velocity = at(90.0) * 3.0;
-        ticks(&mut rig, &i, 5);
-        assert_eq!(rig.pose().clip, Clip::FlyLeft);
-        i.jetting = false;
+        assert_eq!(rig.pose().clip, Clip::Idle);
         i.velocity = -Vec3::Y * 7.0;
         ticks(&mut rig, &i, 5);
         assert_eq!(rig.pose().clip, Clip::FlyFalling);

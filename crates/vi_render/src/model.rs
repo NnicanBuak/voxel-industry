@@ -781,8 +781,60 @@ impl ModelAsset {
         self.animations.get(index).map(|clip| self.sample_clip(clip, time, true))
     }
 
-    /// Pose with an optional cross-fade to a second clip and model-space bone turns.
+    /// Pose with an optional cross-fade to a second clip and model-space bone turns, mirrored
+    /// when the tweak asks for it.
     pub fn pose_with(&self, animation: Option<usize>, time: f32, looping: bool, tweak: Option<&PoseTweak>) -> Vec<Mat4> {
+        match tweak {
+            Some(t) if t.mirror != PoseMirror::None => self.pose_mirrored(animation, time, looping, t),
+            _ => self.pose_plain(animation, time, looping, tweak),
+        }
+    }
+
+    /// The pose reflected across the sagittal plane (`Sides`: left and right bones trade places)
+    /// or the coronal plane (`FrontBack`: every limb swings the other way). Each bone's world
+    /// matrix is conjugated by the reflection, so it stays a pure rotation. Tweak entries name
+    /// the bones of the *result* and are mapped onto the bones they come from.
+    fn pose_mirrored(&self, animation: Option<usize>, time: f32, looping: bool, tweak: &PoseTweak) -> Vec<Mat4> {
+        let flip = match tweak.mirror {
+            PoseMirror::Sides => Vec3::new(-1.0, 1.0, 1.0),
+            _ => Vec3::new(1.0, 1.0, -1.0),
+        };
+        let partner = if tweak.mirror == PoseMirror::Sides { self.mirror_partners() } else { (0..self.nodes.len()).collect() };
+        let m3 = glam::Mat3::from_diagonal(flip);
+        let reflect = Mat4::from_scale(flip);
+        let at = |n: usize| partner.get(n).copied().unwrap_or(n);
+        let mut inner = PoseTweak { mirror: PoseMirror::None, ..tweak.clone() };
+        inner.turns = tweak.turns.iter().map(|&(n, q)| (at(n), Quat::from_mat3(&(m3 * glam::Mat3::from_quat(q) * m3)))).collect();
+        inner.shifts = tweak.shifts.iter().map(|&(n, v)| (at(n), v * flip)).collect();
+        inner.hidden = tweak.hidden.iter().map(|&n| at(n)).collect();
+        inner.pinned = tweak.pinned.iter().map(|&n| at(n)).collect();
+        for layer in inner.lower.iter_mut().chain(inner.layers.iter_mut()) {
+            for root in &mut layer.roots {
+                *root = at(*root);
+            }
+        }
+        let world = self.pose_plain(animation, time, looping, Some(&inner));
+        (0..world.len()).map(|i| reflect * world[at(i)] * reflect).collect()
+    }
+
+    /// For each node the node of the opposite side (`.l` <-> `.r`), itself when it has none.
+    fn mirror_partners(&self) -> Vec<usize> {
+        let names: Vec<&str> = (0..self.nodes.len()).map(|i| self.node_name(i)).collect();
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let other = match (name.strip_suffix(".l"), name.strip_suffix(".r")) {
+                    (Some(base), _) => format!("{base}.r"),
+                    (_, Some(base)) => format!("{base}.l"),
+                    _ => return i,
+                };
+                names.iter().position(|n| *n == other).unwrap_or(i)
+            })
+            .collect()
+    }
+
+    fn pose_plain(&self, animation: Option<usize>, time: f32, looping: bool, tweak: Option<&PoseTweak>) -> Vec<Mat4> {
         let mut local: Vec<_> = self.nodes.iter().map(|n| n.matrix).collect();
         let first = animation.and_then(|i| self.animations.get(i)).map(|clip| self.sample_clip(clip, time, looping));
         let blend = tweak.and_then(|t| t.blend).filter(|b| b.weight > 0.0);
@@ -967,6 +1019,19 @@ pub struct PoseTweak {
     pub lower: Option<LowerClip>,
     /// More masked layers, applied after `lower` in order (arms holding a grip under an idle clip).
     pub layers: Vec<LowerClip>,
+    /// Reflect the whole pose (see `ModelAsset::pose_with`).
+    pub mirror: PoseMirror,
+}
+
+/// Reflection applied to a finished pose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PoseMirror {
+    #[default]
+    None,
+    /// Left <-> right: a clip authored for one side plays for the other.
+    Sides,
+    /// Front <-> back: limbs and body trail the opposite way.
+    FrontBack,
 }
 
 /// Clip index meaning "no animation": the authored Default (rest) pose, usable as a blend or
