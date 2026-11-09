@@ -140,6 +140,8 @@ pub struct RigInput {
     /// The jetpack dashes along the ground (Shift with a movement key): the forward or sideways
     /// flight clip plays. Rising and falling never depend on the jetpack.
     pub dashing: bool,
+    /// The jetpack burns (rise, dash or descent): the flight clip plays, never the fall clip.
+    pub jetting: bool,
     /// Progress 0..1 of a throw in progress (`THROW_DURATION_S`); the object leaves the hand at
     /// `THROW_RELEASE`. It does not depend on what is thrown.
     pub throw: Option<f32>,
@@ -298,10 +300,48 @@ impl Clip {
     }
 }
 
+/// Vertical speed below which a short loss of ground contact is a step or a slope, m/s.
+const STEP_V_M_S: f32 = 1.0;
+/// Longest a slow contact loss counts as ground (stairs, slopes), seconds.
+const COYOTE_MAX_S: f32 = 0.6;
+
+/// Air phase of the body, the pure result of contact, vertical speed and thrust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AirPhase {
+    Ground,
+    /// In the air without thrust, not falling yet (jump rise or apex).
+    Rise,
+    /// Free fall: no thrust, moving down.
+    Fall,
+    /// The jetpack burns.
+    Fly,
+}
+
+/// Picks the air phase. `air_time` is seconds since the last contact, `v_up` the vertical
+/// speed in m/s (positive up). Thrust wins over any vertical speed, so a Shift flight with a
+/// negative `v_up` never falls. Without thrust a contact loss shorter than `AIR_GRACE_S`, or
+/// one up to `COYOTE_MAX_S` with a slow vertical speed (below `STEP_V_M_S`: steps, slopes),
+/// stays Ground; a real jump (fast rise) or a long drop leaves it.
+pub fn air_phase(grounded: bool, air_time: f32, v_up: f32, jetting: bool) -> AirPhase {
+    if grounded {
+        return AirPhase::Ground;
+    }
+    if jetting {
+        return AirPhase::Fly;
+    }
+    let left = air_time >= AIR_GRACE_S && (air_time >= COYOTE_MAX_S || v_up.abs() >= STEP_V_M_S);
+    match left {
+        false => AirPhase::Ground,
+        true if -v_up > FALL_MIN_M_S => AirPhase::Fall,
+        true => AirPhase::Rise,
+    }
+}
+
 /// Air and posture state the clip choice needs besides the raw input.
 #[derive(Clone, Copy)]
 struct AirState {
     airborne: bool,
+    phase: AirPhase,
     landing: bool,
     fly_dir: FlyDir,
     crouch: bool,
@@ -326,7 +366,7 @@ impl BodyRig {
     pub fn standing(heading: Vec3, pitch: f32, up: Vec3) -> BodyPose {
         let mut rig = Self::new(heading);
         rig.update(&RigInput {
-            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, dashing: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, aim_look: Vec3::ZERO, dt: 0.0,
+            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, aim_look: Vec3::ZERO, dt: 0.0,
         });
         rig.pose()
     }
@@ -473,7 +513,8 @@ impl BodyRig {
             self.peak_fall = self.peak_fall.max(fall_m_s);
         }
         self.land_left = (self.land_left - i.dt).max(0.0);
-        let airborne = !i.grounded && self.air_time >= AIR_GRACE_S;
+        let phase = air_phase(i.grounded, self.air_time, -fall_m_s, i.jetting);
+        let airborne = phase != AirPhase::Ground;
         if airborne {
             self.land_left = 0.0;
         }
@@ -481,8 +522,8 @@ impl BodyRig {
         self.fly_dir = dash_dir;
         let fly_dir = dash_dir.unwrap_or_default();
         let landing = self.land_left > 0.0 && !moving && i.tool == Tool::Empty;
-        let state = AirState { airborne, landing, fly_dir, crouch: i.crouch };
-        let want = Self::choose(i, digging, moving, speed, fall_m_s, state);
+        let state = AirState { airborne, phase, landing, fly_dir, crouch: i.crouch };
+        let want = Self::choose(i, digging, moving, speed, state);
         if want != self.main.clip {
             self.previous = Some((self.main, FADE_S));
             self.main = Playing { clip: want, time: if want == Clip::Land { LAND_FROM_S } else { 0.0 } };
@@ -561,7 +602,7 @@ impl BodyRig {
         }
     }
 
-    fn choose(i: &RigInput, dig: bool, moving: bool, speed: f32, fall_m_s: f32, air: AirState) -> Clip {
+    fn choose(i: &RigInput, dig: bool, moving: bool, speed: f32, air: AirState) -> Clip {
         // Idle clips are for standing on the ground only; in the air the stride clip is held still.
         let run = (moving && !air.airborne) || air.airborne;
         let stride = if air.crouch && !air.airborne {
@@ -574,9 +615,10 @@ impl BodyRig {
         // In the air the body poses itself the same way whatever it holds, unless the tool is in use.
         let free = i.tool == Tool::Empty || !(i.working || i.swing.is_some() || i.aiming || dig);
         match i.tool {
-            // Falling (any thrust included) plays the fall; rising stands in the idle pose.
-            _ if air.airborne && free && fall_m_s > FALL_MIN_M_S => Clip::FlyFalling,
-            _ if air.airborne && free && i.dashing => if matches!(air.fly_dir, FlyDir::Left | FlyDir::Right) { Clip::FlyLeft } else { Clip::Fly },
+            // Any thrust (rise, dash, descent) plays the flight clip, whatever the vertical
+            // speed; the fall clip is for free fall only; a plain rise stands in the idle pose.
+            _ if air.phase == AirPhase::Fly && free => if i.dashing && matches!(air.fly_dir, FlyDir::Left | FlyDir::Right) { Clip::FlyLeft } else { Clip::Fly },
+            _ if air.phase == AirPhase::Fall && free => Clip::FlyFalling,
             Tool::Shovel if air.airborne && free => Clip::ShovelIdle,
             _ if air.airborne && free => Clip::Idle,
             Tool::Empty if air.landing => Clip::Land,
@@ -625,8 +667,92 @@ mod tests {
 
     fn input(heading: Vec3, velocity: Vec3) -> RigInput {
         RigInput {
-            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dashing: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, aim_look: Vec3::ZERO, dt: 1.0 / 60.0,
+            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, aim_look: Vec3::ZERO, dt: 1.0 / 60.0,
         }
+    }
+
+    /// One tick of the air-phase function with the rig's own bookkeeping (air time, peak).
+    fn phases(frames: &[(bool, f32, bool)]) -> Vec<AirPhase> {
+        let dt = 1.0 / 60.0;
+        let mut air = 0.0;
+        frames.iter().map(|&(grounded, v_up, jet)| {
+            air = if grounded { 0.0 } else { air + dt };
+            air_phase(grounded, air, v_up, jet)
+        }).collect()
+    }
+
+    #[test]
+    fn vertical_takeoff_plays_flight() {
+        // Thrust straight up: rising at 3 m/s, jetpack burning, no Shift.
+        let p = phases(&vec![(false, 3.0, true); 30]);
+        assert!(p.iter().all(|&x| x == AirPhase::Fly));
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::Y * 3.0);
+        (i.grounded, i.jetting) = (false, true);
+        for _ in 0..10 { rig.update(&i); }
+        assert_eq!(rig.pose().clip, Clip::Fly);
+    }
+
+    #[test]
+    fn shift_flight_with_negative_vertical_speed_stays_flight() {
+        let p = phases(&vec![(false, -4.0, true); 60]);
+        assert!(p.iter().all(|&x| x == AirPhase::Fly));
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::Z * 5.0 - Vec3::Y * 4.0);
+        (i.grounded, i.jetting, i.dashing) = (false, true, true);
+        for _ in 0..30 {
+            rig.update(&i);
+            if rig.pose().clip != Clip::Idle { assert_eq!(rig.pose().clip, Clip::Fly); }
+        }
+        assert_eq!(rig.pose().clip, Clip::Fly);
+    }
+
+    #[test]
+    fn free_fall_without_thrust_falls() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, -Vec3::Y * 3.0);
+        i.grounded = false;
+        for _ in 0..60 { rig.update(&i); }
+        assert_eq!(rig.pose().clip, Clip::FlyFalling);
+        let p = phases(&vec![(false, -3.0, false); 60]);
+        assert_eq!(*p.last().unwrap(), AirPhase::Fall);
+    }
+
+    #[test]
+    fn stairs_and_slopes_never_leave_the_ground() {
+        // One-voxel stairs: contact lost for up to 12 ticks at a time, tiny vertical speed.
+        let mut frames = Vec::new();
+        for _ in 0..20 {
+            frames.extend(vec![(true, 0.0, false); 6]);
+            frames.extend(vec![(false, 0.6, false); 12]);
+            frames.extend(vec![(false, -0.8, false); 12]);
+        }
+        assert!(phases(&frames).iter().all(|&x| x == AirPhase::Ground));
+        // Downhill slope: long stretches of contact loss while sliding down at ~0.5 m/s.
+        let slope: Vec<_> = (0..300).map(|n| (n % 30 == 0, -0.5, false)).collect();
+        assert!(phases(&slope).iter().all(|&x| x == AirPhase::Ground));
+        // Through the rig: the walk clip is kept on every frame.
+        let mut rig = BodyRig::new(Vec3::Z);
+        for (g, v, j) in frames {
+            let mut i = input(Vec3::Z, Vec3::Z * 3.0 + Vec3::Y * v);
+            (i.grounded, i.jetting) = (g, j);
+            rig.update(&i);
+            assert!(!matches!(rig.pose().clip, Clip::Fly | Clip::FlyFalling | Clip::FlyLeft), "left the ground");
+        }
+    }
+
+    #[test]
+    fn real_jump_and_long_drop_still_leave_the_ground() {
+        // Jump: 2.1 m/s up, 1.62 m/s² pull; airborne once past the grace, falls on the way down.
+        let jump: Vec<_> = (0..120).map(|n| (n == 0, 2.1 - 1.62 * (n as f32 / 60.0), false)).collect();
+        let p = phases(&jump);
+        assert_eq!(p[20], AirPhase::Rise);
+        assert_eq!(p[100], AirPhase::Fall);
+        // Walking off a cliff: slow at first, Ground only until COYOTE_MAX_S, then Fall.
+        let drop: Vec<_> = (0..90).map(|n| (n == 0, -1.62 * (n as f32 / 60.0), false)).collect();
+        let p = phases(&drop);
+        assert_eq!(p[10], AirPhase::Ground);
+        assert_eq!(p[89], AirPhase::Fall);
     }
 
     fn at(deg: f32) -> Vec3 {
@@ -715,7 +841,8 @@ mod tests {
         i.working = true;
         for tool in [Tool::Shovel, Tool::Vacuum, Tool::Pickaxe, Tool::HandDrill] {
             i.tool = tool;
-            let clip = settle(&mut rig, &i, 20).clip;
+            // Past the slow-contact-loss window (`COYOTE_MAX_S`) the body is really airborne.
+            let clip = settle(&mut rig, &i, 40).clip;
             assert!(!matches!(clip, Clip::Idle | Clip::ShovelIdle), "{tool:?} idles in the air");
         }
         i.working = false;
@@ -1161,16 +1288,16 @@ mod tests {
         assert_eq!(settle(&mut rig, &i, 5).clip, Clip::FlyFalling, "a slow drop already falls");
         i.velocity = -Vec3::Y * 0.2;
         assert_eq!(settle(&mut rig, &i, 5).clip, Clip::Idle, "the apex is not a fall");
-        // Dashing sideways or forward plays the flight clips; dashing downwards falls.
-        i.dashing = true;
+        // Dashing sideways or forward plays the flight clips; dashing downwards still flies.
+        (i.dashing, i.jetting) = (true, true);
         i.velocity = Vec3::Z * 3.0;
         assert_eq!(settle(&mut rig, &i, 10).clip, Clip::Fly);
         i.velocity = at(90.0) * 3.0;
         assert_eq!(settle(&mut rig, &i, 10).clip, Clip::FlyLeft);
         i.velocity = Vec3::Z * 3.0 - Vec3::Y * 2.0;
-        assert_eq!(settle(&mut rig, &i, 10).clip, Clip::FlyFalling);
+        assert_eq!(settle(&mut rig, &i, 10).clip, Clip::Fly);
         // A held tool falls like empty hands; in use it keeps its own clip.
-        i.dashing = false;
+        (i.dashing, i.jetting) = (false, false);
         i.velocity = -Vec3::Y * 6.0;
         i.tool = Tool::Shovel;
         assert_eq!(settle(&mut rig, &i, 5).clip, Clip::FlyFalling);
@@ -1209,7 +1336,7 @@ mod tests {
         let mut rig = BodyRig::new(Vec3::Z);
         let mut i = input(Vec3::Z, Vec3::Z * 3.0);
         i.grounded = false;
-        i.dashing = true;
+        (i.dashing, i.jetting) = (true, true);
         for (deg, clip, mirror) in [
             (0.0, Clip::Fly, FlyMirror::None),
             (90.0, Clip::FlyLeft, FlyMirror::None),
@@ -1229,7 +1356,7 @@ mod tests {
         i.velocity = at(65.0) * 3.0;
         assert_eq!(settle(&mut rig, &i, 5).clip, Clip::FlyLeft);
         // Without a dash nothing is reflected.
-        i.dashing = false;
+        (i.dashing, i.jetting) = (false, false);
         i.velocity = at(-90.0) * 3.0;
         assert_eq!(settle(&mut rig, &i, 5).mirror, FlyMirror::None);
     }
