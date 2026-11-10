@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use vi_render::wgpu;
 
-use crate::graphics::{GraphicsSettings, ModelQuality, NormalQuality, ShadowQuality, VoxelDetail};
+use crate::graphics::{GraphicsSettings, ModelQuality, SmoothnessQuality, ShadowQuality, VoxelDetail};
 
 /// Frame budget the automatic choice aims for, in GPU milliseconds: 60 FPS with some room left for
 /// the CPU, the interface and presentation.
@@ -56,18 +56,18 @@ impl Preset {
         // Medium are not cheaper than High yet (Low is 1.1-1.5x slower: coarse cells still cost
         // the same traversal plus more LOD switching), and High normals cost +74 ms at 1080p. So
         // presets keep High detail up to High and never pick High normals; Ultra buys finer cells.
-        let (voxel_detail, normals, shadows, gi, reflections, models, dust) = match self {
-            Self::Low => (VoxelDetail::High, NormalQuality::Off, ShadowQuality::Off, false, false, ModelQuality::Low, false),
-            Self::Medium => (VoxelDetail::High, NormalQuality::Standard, ShadowQuality::Off, false, false, ModelQuality::Medium, true),
-            Self::High => (VoxelDetail::High, NormalQuality::Standard, ShadowQuality::High, false, true, ModelQuality::High, true),
-            Self::Ultra => (VoxelDetail::Ultra, NormalQuality::Standard, ShadowQuality::High, true, true, ModelQuality::High, true),
+        let (voxel_detail, smoothness, shadows, gi, reflections, models, dust) = match self {
+            Self::Low => (VoxelDetail::High, SmoothnessQuality::Screen, ShadowQuality::Off, false, false, ModelQuality::Low, false),
+            Self::Medium => (VoxelDetail::High, SmoothnessQuality::Standard, ShadowQuality::Off, false, false, ModelQuality::Medium, true),
+            Self::High => (VoxelDetail::High, SmoothnessQuality::Standard, ShadowQuality::High, false, true, ModelQuality::High, true),
+            Self::Ultra => (VoxelDetail::Ultra, SmoothnessQuality::Standard, ShadowQuality::High, true, true, ModelQuality::High, true),
         };
         let lighting = match self {
             Self::Low | Self::Medium => vi_render::LightingQuality::Low,
             Self::High => vi_render::LightingQuality::Medium,
             Self::Ultra => vi_render::LightingQuality::High,
         };
-        QualityOptions { voxel_detail, normals, shadows, gi, reflections, models, dust,
+        QualityOptions { voxel_detail, smoothness, shadows, gi, reflections, models, dust,
             reflection_quality: lighting, indirect_quality: lighting }
     }
 
@@ -94,7 +94,7 @@ pub enum Quality {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QualityOptions {
     pub voxel_detail: VoxelDetail,
-    pub normals: NormalQuality,
+    pub smoothness: SmoothnessQuality,
     pub shadows: ShadowQuality,
     pub gi: bool,
     pub indirect_quality: vi_render::LightingQuality,
@@ -109,7 +109,7 @@ impl QualityOptions {
     pub fn of(settings: &GraphicsSettings) -> Self {
         Self {
             voxel_detail: settings.voxel_detail,
-            normals: settings.normals,
+            smoothness: settings.smoothness,
             shadows: settings.shadow_quality(),
             gi: settings.gi,
             indirect_quality: settings.indirect_quality,
@@ -122,7 +122,7 @@ impl QualityOptions {
 
     pub fn apply(self, settings: &mut GraphicsSettings) {
         settings.voxel_detail = self.voxel_detail;
-        settings.normals = self.normals;
+        settings.smoothness = self.smoothness;
         self.shadows.apply(settings);
         settings.gi = self.gi;
         settings.indirect_quality = self.indirect_quality;
@@ -148,6 +148,8 @@ pub mod reference {
     /// Local normals, 3x3x3 filter, hardware RT path: +2.5 ms in `moon-surface`, +4.3 `cave`
     /// (the shadow and the lighting pass each evaluate them).
     pub const NORMALS_STANDARD_MS: f32 = 2.5;
+    /// Screen-space normal blur pass; see docs/GRAPHICS_PRESETS.md for how it was obtained.
+    pub const SMOOTHNESS_SCREEN_MS: f32 = 0.4;
     /// 5x5x5 filter with interpolation: +74 ms in `moon-surface`, +133 `cave`.
     pub const NORMALS_HIGH_MS: f32 = 74.0;
     /// World pass time relative to voxel detail High, `moon-surface` (`horizon` 1.48, `cave` 1.11 for
@@ -167,13 +169,14 @@ pub fn reference_cost_ms(options: &QualityOptions, render_px: f32) -> f32 {
     let pixels = ratio * ratio;
     let shadows = if options.shadows == ShadowQuality::Off { 0.0 } else { reference::SHADOW_MS };
     let gi = if options.gi { reference::GI_MS } else { 0.0 };
-    let normals = match options.normals {
-        NormalQuality::Off => 0.0,
-        NormalQuality::Standard => reference::NORMALS_STANDARD_MS,
-        NormalQuality::High => reference::NORMALS_HIGH_MS,
+    let smoothness = match options.smoothness {
+        SmoothnessQuality::Off => 0.0,
+        SmoothnessQuality::Screen => reference::SMOOTHNESS_SCREEN_MS,
+        SmoothnessQuality::Standard => reference::NORMALS_STANDARD_MS,
+        SmoothnessQuality::High => reference::NORMALS_HIGH_MS,
     };
     let detail = reference::detail_factor(options.voxel_detail);
-    reference::FIXED_MS + pixels * (reference::SURFACE_MS * detail + shadows + gi + normals)
+    reference::FIXED_MS + pixels * (reference::SURFACE_MS * detail + shadows + gi + smoothness)
 }
 
 /// The highest preset whose predicted time fits the budget, given the measured GPU time under
@@ -470,7 +473,7 @@ mod tests {
     fn cost_model_matches_the_measured_reference_points() {
         // Measured on the reference adapter (RT path): 7.03 ms at 100% with shadows.
         let mut legacy = Preset::High.options();
-        legacy.normals = NormalQuality::Off;
+        legacy.smoothness = SmoothnessQuality::Off;
         let high = reference_cost_ms(&legacy, 1080.0);
         assert!((high - 7.03).abs() < 0.05, "{high}");
         // Resolution is the player's choice: Medium at 720p has 0.44 of the pixels of 1080p.
@@ -481,16 +484,18 @@ mod tests {
     #[test]
     fn normal_cost_grows_with_quality() {
         let mut options = Preset::High.options();
-        options.normals = NormalQuality::Off;
+        options.smoothness = SmoothnessQuality::Off;
         let off = reference_cost_ms(&options, 1080.0);
-        options.normals = NormalQuality::Standard;
+        options.smoothness = SmoothnessQuality::Screen;
+        let screen = reference_cost_ms(&options, 1080.0);
+        options.smoothness = SmoothnessQuality::Standard;
         let standard = reference_cost_ms(&options, 1080.0);
-        options.normals = NormalQuality::High;
+        options.smoothness = SmoothnessQuality::High;
         let high = reference_cost_ms(&options, 1080.0);
-        assert!(off < standard && standard < high);
-        assert_eq!(Preset::Low.options().normals, NormalQuality::Off);
-        assert_eq!(Preset::Medium.options().normals, NormalQuality::Standard);
-        assert_ne!(Preset::Ultra.options().normals, NormalQuality::High, "High normals cost about 30 ms");
+        assert!(off < screen && screen < standard && standard < high);
+        assert_eq!(Preset::Low.options().smoothness, SmoothnessQuality::Screen);
+        assert_eq!(Preset::Medium.options().smoothness, SmoothnessQuality::Standard);
+        assert_ne!(Preset::Ultra.options().smoothness, SmoothnessQuality::High, "High normals cost about 30 ms");
     }
 
     #[test]

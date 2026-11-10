@@ -19,8 +19,9 @@ pub const VOXEL_DISTANCE_RANGE: (f32, f32) = (0.25, 4.0);
 #[serde(default)]
 pub struct GraphicsSettings {
     pub impostor_lod: vi_render::ImpostorLodSettings,
-    /// Surface normals of natural ground; one choice instead of separate filter switches.
-    pub normals: NormalQuality,
+    /// Smoothing of the lighting normal of voxel surfaces (voxels always have face normals); one
+    /// choice instead of separate filter switches. Saved as `normals` by earlier versions.
+    pub smoothness: SmoothnessQuality,
     /// Largest voxel LOD cell on screen. Changes how sparse the far world is, never its geometry.
     pub voxel_detail: VoxelDetail,
     /// Multiplier of every voxel LOD distance (exact voxels and all coarser levels alike), applied on
@@ -130,7 +131,7 @@ impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
             impostor_lod: Default::default(),
-            normals: NormalQuality::Standard,
+            smoothness: SmoothnessQuality::Standard,
             voxel_detail: VoxelDetail::High,
             voxel_distance: 1.0,
             voxel_budget_mib: None,
@@ -143,7 +144,7 @@ impl Default for GraphicsSettings {
             quality: Quality::Auto,
             auto_adapter: 0,
             auto_preset: None,
-            vsync: true,
+            vsync: false,
             fps_limit: 60,
             fullscreen: true,
             monitor: 0,
@@ -310,7 +311,7 @@ impl GraphicsSettings {
         }
         if let Some(density) = args.fog_density { self.fog_density = density; }
         if let Some(detail) = args.voxel_detail { self.voxel_detail = detail; }
-        if let Some(normals) = args.normals { self.normals = normals; }
+        if let Some(normals) = args.smoothness { self.smoothness = normals; }
         self.voxel_lod_pixels_override = args.voxel_lod_pixels;
     }
 
@@ -358,14 +359,15 @@ impl GraphicsSettings {
         renderer.set_voxel_detail_budget(self.voxel_budget_bytes());
         renderer.voxel_lod_pixels = self.voxel_lod_pixels();
         renderer.normals.set_settings(vi_render::NormalSettings {
-            strength: self.normals.strength(),
-            filter_radius: self.normals.filter_radius(),
-            interpolation: self.normals.interpolation(),
+            strength: self.smoothness.strength(),
+            filter_radius: self.smoothness.filter_radius(),
+            interpolation: self.smoothness.interpolation(),
         });
         renderer.object_draw_radius = self.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
         renderer.dust = self.dust;
-        // Material detail rides on the ground-surface detail choice: Low (normals off) has none.
-        renderer.material_detail = self.normals != NormalQuality::Off;
+        // Material detail rides on the smoothness choice: flat faces (Off) have none.
+        renderer.material_detail = self.smoothness != SmoothnessQuality::Off;
+        renderer.screen_smoothing = self.smoothness.screen_space();
         renderer.model_shadows = self.shadow_quality() != ShadowQuality::Off && self.object_shadows.triangle_map();
         renderer.voxel_object_shadows = self.object_shadows.voxel_hulls();
         renderer.object_shadow_map_size = self.object_shadow_resolution;
@@ -721,16 +723,16 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
             .on_hover_text("How far buildings and models are drawn and how good their distant imposters look.");
         ui.end_row();
 
-        ui.label("Surface normals");
-        egui::ComboBox::from_id_salt("normal quality")
-            .selected_text(settings.normals.label())
+        ui.label("Smoothness Quality");
+        egui::ComboBox::from_id_salt("smoothness quality")
+            .selected_text(settings.smoothness.label())
             .show_ui(ui, |ui| {
-                for quality in NormalQuality::ALL {
-                    ui.selectable_value(&mut settings.normals, quality, quality.label());
+                for quality in SmoothnessQuality::ALL {
+                    ui.selectable_value(&mut settings.smoothness, quality, quality.label());
                 }
             })
             .response
-            .on_hover_text("Smoothing of natural ground shading. Off keeps flat voxel faces. Standard costs about 1 ms at 1080p; High is very expensive (about 70 ms at 1080p) and no preset uses it.");
+            .on_hover_text("How smooth voxel surfaces are lit. Voxels always have flat face normals; this only smooths the normal used for lighting. Off keeps flat faces. Screen blurs normals in screen space (about 0.4 ms at 1080p). Standard smooths natural ground from the voxel field (about 1 ms at 1080p). High is very expensive (about 70 ms at 1080p) and no preset uses it.");
         ui.end_row();
 
         ui.label("Hardware Ray Tracing");
@@ -903,12 +905,14 @@ impl VoxelDetail {
     }
 }
 
-/// Local normals of natural ground. The filter size and interpolation are implementation details
-/// of each level.
+/// Smoothing of the lighting normal; the geometry stays flat voxel faces. The filter size and
+/// interpolation are implementation details of each level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum NormalQuality {
+pub enum SmoothnessQuality {
     /// Flat voxel faces.
     Off,
+    /// Screen-space blur of normals by depth and normal discontinuity, no voxel field lookups.
+    Screen,
     /// 3×3×3 filter.
     #[default]
     Standard,
@@ -916,19 +920,22 @@ pub enum NormalQuality {
     High,
 }
 
-impl NormalQuality {
-    pub const ALL: [NormalQuality; 3] = [NormalQuality::Off, NormalQuality::Standard, NormalQuality::High];
+impl SmoothnessQuality {
+    pub const ALL: [SmoothnessQuality; 4] =
+        [SmoothnessQuality::Off, SmoothnessQuality::Screen, SmoothnessQuality::Standard, SmoothnessQuality::High];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
+            Self::Screen => "Screen",
             Self::Standard => "Standard",
             Self::High => "High",
         }
     }
 
+    /// Strength of the voxel-field normal; the screen-space level has none.
     pub fn strength(self) -> f32 {
-        if self == Self::Off { 0.0 } else { 0.5 }
+        if matches!(self, Self::Off | Self::Screen) { 0.0 } else { 0.5 }
     }
 
     /// Filter radius for the renderer: 1 = 3 cubed, 2 = 5 cubed.
@@ -938,6 +945,34 @@ impl NormalQuality {
 
     pub fn interpolation(self) -> bool {
         self == Self::High
+    }
+
+    /// Whether the screen-space normal pass runs. Standard and High already smooth in the field.
+    pub fn screen_space(self) -> bool {
+        self == Self::Screen
+    }
+}
+
+/// `normals` of earlier settings files. Its `Off` meant "no smoothing at all" before the
+/// screen-space level existed, and now maps to [`SmoothnessQuality::Screen`].
+#[derive(Clone, Copy, Default, Deserialize)]
+enum LegacyNormals {
+    /// The key is missing (RON has no implicit `Some`).
+    #[default]
+    Absent,
+    Off,
+    Standard,
+    High,
+}
+
+impl From<LegacyNormals> for SmoothnessQuality {
+    fn from(old: LegacyNormals) -> Self {
+        match old {
+            LegacyNormals::Absent => unreachable!("absent key is skipped before conversion"),
+            LegacyNormals::Off => Self::Screen,
+            LegacyNormals::Standard => Self::Standard,
+            LegacyNormals::High => Self::High,
+        }
     }
 }
 
@@ -1045,11 +1080,12 @@ struct LegacyFields {
     normal_strength: f32,
     normal_filter_radius: u32,
     normal_interpolation: bool,
+    normals: LegacyNormals,
 }
 
 impl Default for LegacyFields {
     fn default() -> Self {
-        Self { voxel_lod_pixels: f32::NAN, normal_strength: f32::NAN, normal_filter_radius: 1, normal_interpolation: false }
+        Self { voxel_lod_pixels: f32::NAN, normal_strength: f32::NAN, normal_filter_radius: 1, normal_interpolation: false, normals: LegacyNormals::Absent }
     }
 }
 
@@ -1061,13 +1097,16 @@ impl LegacyFields {
         let strength_saved = self.normal_strength.is_finite();
         if strength_saved || self.normal_filter_radius != 1 || self.normal_interpolation {
             let strength = if strength_saved { self.normal_strength } else { 0.5 };
-            settings.normals = if strength <= 0.0 {
-                NormalQuality::Off
+            settings.smoothness = if strength <= 0.0 {
+                SmoothnessQuality::Screen
             } else if self.normal_filter_radius >= 2 || self.normal_interpolation {
-                NormalQuality::High
+                SmoothnessQuality::High
             } else {
-                NormalQuality::Standard
+                SmoothnessQuality::Standard
             };
+        }
+        if !matches!(self.normals, LegacyNormals::Absent) {
+            settings.smoothness = self.normals.into();
         }
     }
 }
@@ -1418,12 +1457,12 @@ mod tests {
         settings.choose_preset(Preset::High);
         let before = QualityOptions::of(&settings);
         let quality = settings.quality;
-        settings.normals = NormalQuality::Off;
+        settings.smoothness = SmoothnessQuality::Off;
         settings.note_manual_edit(before, quality);
         assert_eq!(settings.quality, Quality::Custom);
         let saved = ron::to_string(&settings).unwrap();
         let loaded: GraphicsSettings = ron::from_str(&saved).unwrap();
-        assert_eq!(loaded.normals, NormalQuality::Off);
+        assert_eq!(loaded.smoothness, SmoothnessQuality::Off);
         assert_eq!(loaded.quality, Quality::Custom);
     }
 
@@ -1456,7 +1495,7 @@ mod tests {
               voxel_lod_pixels: 3.0, normal_strength: 0.5, normal_filter_radius: 2, normal_interpolation: true)",
         ).unwrap();
         assert_eq!((old.vsync, old.render_height, old.fps_limit), (false, 720, 144));
-        assert_eq!((old.voxel_detail, old.normals), (VoxelDetail::Medium, NormalQuality::High));
+        assert_eq!((old.voxel_detail, old.smoothness), (VoxelDetail::Medium, SmoothnessQuality::High));
         assert_eq!((old.svo, old.progressive, old.ray_cost), (false, 2, false));
         let saved = old.clone();
         let text = ron::to_string(&saved).unwrap();
@@ -1466,9 +1505,42 @@ mod tests {
         assert_eq!(GraphicsSettings::from_ron(&text).unwrap(), saved);
         // Disabled normals and the old default cell size map to their levels.
         let flat = GraphicsSettings::from_ron("(voxel_lod_pixels: 1.0, normal_strength: 0.0)").unwrap();
-        assert_eq!((flat.voxel_detail, flat.normals), (VoxelDetail::High, NormalQuality::Off));
+        assert_eq!((flat.voxel_detail, flat.smoothness), (VoxelDetail::High, SmoothnessQuality::Screen));
         let plain = GraphicsSettings::from_ron("(normal_strength: 0.5, normal_filter_radius: 1)").unwrap();
-        assert_eq!(plain.normals, NormalQuality::Standard);
+        assert_eq!(plain.smoothness, SmoothnessQuality::Standard);
+    }
+
+    #[test]
+    fn old_normals_field_is_read_as_smoothness_and_old_off_becomes_screen() {
+        for (text, expected) in [
+            ("(normals: Off, quality: Custom)", SmoothnessQuality::Screen),
+            ("(normals: Standard, quality: Custom)", SmoothnessQuality::Standard),
+            ("(normals: High, quality: Custom)", SmoothnessQuality::High),
+            ("(smoothness: Off, quality: Custom)", SmoothnessQuality::Off),
+            ("(smoothness: Screen, quality: Custom)", SmoothnessQuality::Screen),
+        ] {
+            assert_eq!(GraphicsSettings::from_ron(text).unwrap().smoothness, expected, "{text}");
+        }
+        let saved = ron::to_string(&GraphicsSettings::default()).unwrap();
+        assert!(saved.contains("smoothness") && !saved.contains("normals"), "{saved}");
+    }
+
+    #[test]
+    fn screen_pass_runs_only_for_screen_smoothness() {
+        for quality in SmoothnessQuality::ALL {
+            assert_eq!(quality.screen_space(), quality == SmoothnessQuality::Screen, "{quality:?}");
+        }
+        // The screen level has no voxel-field normal of its own, so Standard/High stay unchanged.
+        assert_eq!(SmoothnessQuality::Screen.strength(), 0.0);
+        assert_eq!(SmoothnessQuality::Standard.strength(), 0.5);
+        assert_eq!((SmoothnessQuality::High.filter_radius(), SmoothnessQuality::High.interpolation()), (2, true));
+    }
+
+    #[test]
+    fn vsync_is_off_by_default_and_saved_choice_is_kept() {
+        assert!(!GraphicsSettings::default().vsync);
+        assert!(GraphicsSettings::from_ron("(vsync: true)").unwrap().vsync);
+        assert!(!GraphicsSettings::from_ron("()").unwrap().vsync);
     }
 
     #[test]
