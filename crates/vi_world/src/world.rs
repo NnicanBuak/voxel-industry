@@ -200,6 +200,8 @@ pub struct World {
     cache_budget_bytes: usize,
     /// Optional idle timeout, streaming frames: cold regions leave after it even with room.
     idle_evict_frames: Option<u64>,
+    /// Regions streamed in so far: generator jobs and archive restores (diagnostics).
+    stream_loads: u64,
     active: HashSet<usize>,
     pending: HashSet<usize>,
     /// Every region a generator cave may reach, ascending; shared with snapshots.
@@ -299,6 +301,7 @@ impl World {
             last_seen: HashMap::new(),
             cache_budget_bytes: DEFAULT_CACHE_BUDGET_BYTES,
             idle_evict_frames: None,
+            stream_loads: 0,
             active: HashSet::new(),
             pending: HashSet::new(),
             cave_regions: Arc::new(cave_regions),
@@ -733,6 +736,7 @@ impl World {
                 if restored < RESTORES_PER_FRAME {
                     self.materialize(i);
                     restored += 1;
+                    self.stream_loads += 1;
                 }
                 continue;
             }
@@ -740,6 +744,7 @@ impl World {
                 continue;
             }
             self.pending.insert(i);
+            self.stream_loads += 1;
             let generator = self.generator.clone();
             let tx = self.ready_tx.clone();
             let coord = self.chunk_coord(i);
@@ -820,6 +825,11 @@ impl World {
     /// `None` (default) keeps it until memory is needed.
     pub fn set_idle_eviction(&mut self, frames: Option<u64>) {
         self.idle_evict_frames = frames;
+    }
+
+    /// Regions streamed in since creation (generator jobs plus archive restores).
+    pub fn stream_loads(&self) -> u64 {
+        self.stream_loads
     }
 
     /// Reads a voxel; outside the world is air, procedural chunks are evaluated on the fly.
@@ -1288,6 +1298,7 @@ impl World {
             last_seen: self.last_seen.clone(),
             cache_budget_bytes: self.cache_budget_bytes,
             idle_evict_frames: self.idle_evict_frames,
+            stream_loads: 0,
             active: self.active.clone(),
             pending: HashSet::new(),
             cave_regions: self.cave_regions.clone(),

@@ -559,6 +559,9 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let mut upload_times = Vec::new();
     let mut near = NearStream::default();
     let loop_started = Instant::now();
+    let mut loads_at_warmup = 0;
+    // Mirror churn over the measured frames: dirty regions, residency demotions and promotions.
+    let mut churn = [0u64; 3];
     for frame in 0..warmup + frames {
         let started = Instant::now();
         let dt = started.duration_since(previous).as_secs_f32();
@@ -568,6 +571,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
             measured = started;
             game.sim_timing_log.clear();
             game.world_apply_ms = 0.0;
+            loads_at_warmup = game.world.stream_loads();
         }
         if let Some(monitor) = &monitor {
             let _ = monitor.poll();
@@ -638,6 +642,9 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
             }
             upload_cpu_samples.extend(p.render_thread_cpu_ms);
             lod_page_candidates += u64::from(u.lod_page_candidates);
+            churn[0] += u64::from(u.dirty_regions);
+            churn[1] += u64::from(u.demotions);
+            churn[2] += u64::from(u.promotions);
             stages[2] += scene_ready.duration_since(uploaded).as_secs_f64() * 1000.0;
             stages[3] += scene_ready.elapsed().as_secs_f64() * 1000.0;
             apply_ms += std::mem::take(&mut game.world_apply_ms) as f64;
@@ -665,8 +672,8 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let upload = percentiles(upload_times.iter().copied());
     let resident = game.world.resident_chunks().count();
     let explicit = game.world.resident_chunks().filter(|(_, c)| matches!(c, vi_world::Chunk::Bricked(_))).count();
-    log::info!("upload prep: p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms; camera flight {:.1} m/s; resident regions {resident} ({explicit} with exact chunks), GPU detail {} MiB",
-        upload.p50, upload.p99, upload.max, opts.fly, renderer.upload_stats().gpu_bytes / (1024 * 1024));
+    log::info!("upload prep: p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms; camera flight {:.1} m/s; resident regions {resident} ({explicit} with exact chunks), GPU detail {} MiB, regions streamed in {}, mirror dirty {} demoted {} promoted {}",
+        upload.p50, upload.p99, upload.max, opts.fly, renderer.upload_stats().gpu_bytes / (1024 * 1024), game.world.stream_loads() - loads_at_warmup, churn[0], churn[1], churn[2]);
     sim.publish(Default::default(), Default::default());
     let tick = sim.snapshot.sim;
     let mut report = Report::default();
@@ -706,6 +713,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         .num("cpu_gpu_upload_prep_max_ms", upload.max)
         .num("resident_regions", resident as f64)
         .num("resident_exact_regions", explicit as f64)
+        .num("world_stream_loads", (game.world.stream_loads() - loads_at_warmup) as f64)
         .num("bench_fly_mps", opts.fly)
         .num("cpu_scene_params_ms", stages[2] / frames as f64)
         .num("cpu_encode_and_gpu_wait_ms", stages[3] / frames as f64)
