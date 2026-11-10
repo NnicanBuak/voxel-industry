@@ -34,10 +34,10 @@ pub fn perf_tree(ui: &mut egui::Ui, rows: &[PerfRow], name_width: f32) {
         for row in rows {
             let depth = usize::from(row.depth).min(3);
             let indent = 14.0 * depth as f32;
-            let font = if depth == 0 { 14.0 } else { 12.0 };
+            let font = if depth == 0 { 16.0 } else { 14.0 };
             match row.kind {
                 RowKind::Timing => {
-                    timing_row_at(ui, &row.label, row.ms, parents[depth], name_width, 62.0, indent, font);
+                    timing_row_at(ui, &row.label, row.ms, parents[depth], name_width, 80.0, indent, font);
                     if depth < 3 {
                         parents[depth + 1] = row.ms;
                     }
@@ -53,7 +53,7 @@ pub fn perf_tree(ui: &mut egui::Ui, rows: &[PerfRow], name_width: f32) {
                 RowKind::Note => {
                     ui.horizontal(|ui| {
                         ui.add_space(indent);
-                        ui.label(RichText::new(&row.label).size(12.0).color(PERF_DIM));
+                        ui.label(RichText::new(&row.label).size(font).color(PERF_DIM));
                     });
                 }
             }
@@ -114,10 +114,10 @@ pub fn cpu_timing_tree(hud: &HudState) -> Vec<N> {
     ]
 }
 
-/// Text/layout scale (0.1..=1) that makes `content_h` fit into `avail_h`; 1 when it already fits
+/// Text/layout scale (up to 1) that makes `content_h` fit into `avail_h`; 1 when it already fits
 /// or nothing is measured yet.
 pub fn fit_scale(content_h: f32, avail_h: f32) -> f32 {
-    if content_h <= 0.0 || avail_h <= 0.0 { 1.0 } else { (avail_h / content_h).clamp(0.1, 1.0) }
+    if content_h <= 0.0 || avail_h <= 0.0 { 1.0 } else { (avail_h / content_h).min(1.0) }
 }
 
 #[cfg(test)]
