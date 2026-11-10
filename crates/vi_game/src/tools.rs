@@ -1595,6 +1595,12 @@ impl Toolbelt {
         self.shovel_capacity
     }
 
+    /// The blade holds matter or has some on its way: the loaded pose starts with the scoop, not
+    /// when the last grain lands.
+    pub fn shovel_loaded(&self) -> bool {
+        self.shovel_total() > 0 || self.shovel_reserved > 0 || self.pending.iter().any(|p| p.to_shovel)
+    }
+
     /// Material that dominates the blade's portion and how full the blade is, 0..1.
     pub fn shovel_payload(&self) -> Option<(MaterialId, f32)> {
         let (&material, _) = self.shovel_load.iter().max_by_key(|(_, &n)| n)?;
