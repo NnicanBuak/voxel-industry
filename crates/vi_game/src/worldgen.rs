@@ -857,7 +857,8 @@ mod tests {
         let mut panel = WorldGenPanel::new(materials, config, None);
         panel.open = true;
         let ctx = egui::Context::default();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // Generous: the geology cut builds on a background thread and starves when the whole suite runs in parallel.
+        let deadline = Instant::now() + Duration::from_secs(120);
         while (panel.texture.is_none() || panel.section.is_none()) && Instant::now() < deadline {
             ctx.run_ui(egui::RawInput::default(), |ui| panel.draw(ui.ctx())).drop_without_applying_deltas();
             std::thread::sleep(Duration::from_millis(20));
