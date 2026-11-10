@@ -1,7 +1,9 @@
 use anyhow::{ensure, Result};
 use glam::{IVec3, Vec3};
 use vi_core::config::{CraterOctave, WorldConfig, LAYER_WARP};
-use vi_core::noise::{fbm, hash3, rand3, ridged, smoothstep, unit_f32};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use vi_core::noise::{fbm, hash3, perlin3, rand3, ridged, smoothstep, unit_f32};
 use vi_core::{MaterialId, MaterialRegistry, AIR};
 
 use crate::chunk::{Brick, Chunk, BRICKS_PER_AXIS, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_VOLUME, CHUNK_SIZE};
@@ -18,6 +20,54 @@ const SURFACE_CAVE_DISTANCE_EMPTY: f32 = 1.0e6;
 const CHUNK_HEIGHT_PAD: f32 = 12.0;
 const BRICK_HEIGHT_PAD: f32 = 6.0;
 
+/// Chunky generation state: blocks (cells, flat slabs) below the sand are evaluated at their
+/// centre; detail zones keep voxel resolution.
+struct Chunky {
+    cell: i32,
+    slab: i32,
+    scale: f32,
+    /// Noise value above which space belongs to a detail zone.
+    threshold: f32,
+    /// Surface flatness: below 1 the ground is flat enough for a slab.
+    flat: CubeMap,
+    /// 1 at crater rims and mountain feet, where detail is forced.
+    feature: CubeMap,
+    /// Largest distance from a voxel to the centre of its block, voxels.
+    pad: f32,
+}
+
+/// Position a block's deep field is read at, relative to the moon centre.
+#[derive(Clone, Copy)]
+struct BlockPoint {
+    v: Vec3,
+    dir: Vec3,
+    r: f32,
+    /// Depth below the surface along `dir`, voxels.
+    depth: f32,
+}
+
+/// Smallest moon radius that uses chunky generation, voxels.
+const MIN_CHUNKY_RADIUS: u32 = 256;
+
+/// Depth below the surface down to which crater rims and mountain feet force detail, voxels.
+const FEATURE_DEPTH: f32 = 48.0;
+
+/// Block decisions of the last queried cells; consecutive voxels share them.
+#[derive(Clone, Copy)]
+struct BlockMemo {
+    uid: u64,
+    slab_key: IVec3,
+    slab_flat: bool,
+    cell_key: IVec3,
+    cell_blocky: bool,
+}
+
+thread_local! {
+    static BLOCK_MEMO: Cell<BlockMemo> = const { Cell::new(BlockMemo { uid: 0, slab_key: IVec3::MIN, slab_flat: false, cell_key: IVec3::MIN, cell_blocky: false }) };
+}
+
+static NEXT_UID: AtomicU64 = AtomicU64::new(1);
+
 /// How a chunk should be created at world generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkClass {
@@ -33,6 +83,8 @@ pub enum ChunkClass {
 /// Everything depends on the seed only, so procedural chunks can be re-evaluated on demand
 /// and must give the same answer as a materialized chunk would.
 pub struct Generator {
+    uid: u64,
+    chunky: Option<Chunky>,
     seed: u32,
     spawn_direction: Vec3,
     crater_octaves: Vec<CraterOctave>,
@@ -159,7 +211,8 @@ impl Generator {
             };
             let half = (cfg.radius_voxels + cfg.margin_voxels) as f32;
             CaveNetwork::build(&cfg.caves, seed, radius, vi_core::units::VOXELS_PER_METRE, half, &cave_layers,
-                &CaveTerrain { surface: &surface, offset: &offset, roof: &roof, gentle: &gentle }, spawn_direction)
+                &CaveTerrain { surface: &surface, offset: &offset, roof: &roof, gentle: &gentle }, spawn_direction,
+                if terrain.chunky.enabled { terrain.chunky.cell_voxels as f32 } else { 0.0 })
         };
 
         let spawn_zone = spawn_crater.as_ref().map(|c| (c.dir, c.radius));
@@ -191,7 +244,10 @@ impl Generator {
                 self::regolith_cover(&height, dir, terrain.max_slope, radius, radius * 2.0 / cover_res as f32, PLAIN_SLOPE_SHARE, 1.0)
             })
         });
+        let chunky = build_chunky(cfg, &height, &crater_relief, &mountain, seed, radius);
         Ok(Self {
+            uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
+            chunky,
             caves,
             ores,
             ore_materials,
@@ -339,7 +395,27 @@ impl Generator {
     }
 
     /// Material of the voxel whose minimum corner is `p`.
+    ///
+    /// The air boundary, the sand layer and the spawn crater use the voxel itself. Everything
+    /// below (caves, consolidated rock, layers, ore, ice) is evaluated at the centre of the
+    /// voxel's block outside the detail zones, so a block is one material.
     pub fn voxel(&self, p: IVec3) -> MaterialId {
+        self.voxel_in(p, self.block_point(p))
+    }
+
+    /// Deep-field read position of the block holding `p` (see [`Self::voxel`]); `None` in
+    /// detail zones.
+    fn block_point(&self, p: IVec3) -> Option<BlockPoint> {
+        let c = self.block_centre(p)? - self.center;
+        let r = c.length();
+        if r < 1e-3 {
+            return None;
+        }
+        let dir = c / r;
+        Some(BlockPoint { v: c, dir, r, depth: self.height.sample(dir) - r })
+    }
+
+    fn voxel_in(&self, p: IVec3, block: Option<BlockPoint>) -> MaterialId {
         let v = p.as_vec3() + Vec3::splat(0.5) - self.center;
         let r = v.length();
         if r < 1e-3 {
@@ -352,8 +428,10 @@ impl Generator {
         if depth < 0.0 {
             return AIR;
         }
+        // Position the deep field is read at: the block centre, or the voxel in detail zones.
+        let BlockPoint { v: bv, dir: bdir, r: br, depth: bdepth } = block.unwrap_or(BlockPoint { v, dir, r, depth });
         if let Some(caves) = &self.caves {
-            if caves.may_reach(v) && self.cave_air(caves, v, dir, r, depth) {
+            if caves.may_reach(bv) && self.cave_air(caves, bv, bdir, br, bdepth) {
                 return AIR;
             }
         }
@@ -370,24 +448,24 @@ impl Generator {
             return self.regolith;
         }
 
-        let crater_relief = self.crater_relief.sample(dir);
+        let crater_relief = self.crater_relief.sample(bdir);
         // Mountain uplift and raised crater rims carry a layer of consolidated material.
         if let Some(dense) = self.dense_regolith {
-            if depth < self.mountain.sample(dir) + crater_relief.max(0.0) {
+            if bdepth < self.mountain.sample(bdir) + crater_relief.max(0.0) {
                 return dense;
             }
         }
 
-        let rn = r / self.radius;
+        let rn = br / self.radius;
         if rn < self.core_radius {
-            return if self.cheese_hole(v) { AIR } else { self.core };
+            return if self.cheese_hole(bv) { AIR } else { self.core };
         }
         // Mountains push the strata up with them instead of sitting on flat layers.
-        let lift = self.mountain.sample(dir) * self.uplift / self.radius;
-        let adjusted = rn - lift + self.warp.sample(dir) * LAYER_WARP;
+        let lift = self.mountain.sample(bdir) * self.uplift / self.radius;
+        let adjusted = rn - lift + self.warp.sample(bdir) * LAYER_WARP;
         let layer = self.layer_material(adjusted);
         if let Some(ores) = &self.ores {
-            if let Some(kind) = ores.at(v, self.layer_index(adjusted)) {
+            if let Some(kind) = ores.at(bv, self.layer_index(adjusted)) {
                 if let Some(id) = self.ore_materials[kind.index()] {
                     return id;
                 }
@@ -395,11 +473,71 @@ impl Generator {
         }
         if let (Some(ice), Some(id)) = (&self.ice, self.ice_material) {
             // Ice only fills the outermost rock layer, so it never opens onto deeper strata.
-            if layer == self.layers[0].1 && ice.contains(dir, depth, self.ice_cover(dir, crater_relief)) {
+            if layer == self.layers[0].1 && ice.contains(bdir, bdepth, self.ice_cover(bdir, crater_relief)) {
                 return id;
             }
         }
         layer
+    }
+
+    /// Centre of the block (slab or cell) holding voxel `p`, in world coordinates, or `None`
+    /// where the voxel is generated on its own (detail zone or chunky generation off).
+    fn block_centre(&self, p: IVec3) -> Option<Vec3> {
+        self.block_of(p).map(|(min, size)| min.as_vec3() + Vec3::splat(size as f32 * 0.5))
+    }
+
+    /// Minimum corner and edge of the block holding `p`; `None` in detail zones.
+    ///
+    /// Depends only on the seed and the position: the choice between slab and cell and the
+    /// detail mask are read at block centres, never at the order of generation.
+    pub fn block_of(&self, p: IVec3) -> Option<(IVec3, i32)> {
+        let c = self.chunky.as_ref()?;
+        BLOCK_MEMO.with(|memo| {
+            let mut m = memo.get();
+            if m.uid != self.uid {
+                m = BlockMemo { uid: self.uid, slab_key: IVec3::MIN, slab_flat: false, cell_key: IVec3::MIN, cell_blocky: false };
+            }
+            let slab_key = p.div_euclid(IVec3::splat(c.slab));
+            if m.slab_key != slab_key {
+                m.slab_key = slab_key;
+                m.slab_flat = self.is_flat_slab(c, slab_key);
+            }
+            let out = if m.slab_flat {
+                Some((slab_key * c.slab, c.slab))
+            } else {
+                let cell_key = p.div_euclid(IVec3::splat(c.cell));
+                if m.cell_key != cell_key {
+                    m.cell_key = cell_key;
+                    let centre = (cell_key * c.cell).as_vec3() + Vec3::splat(c.cell as f32 * 0.5) - self.center;
+                    m.cell_blocky = !self.is_detail(c, centre, c.cell as f32);
+                }
+                m.cell_blocky.then(|| (cell_key * c.cell, c.cell))
+            };
+            memo.set(m);
+            out
+        })
+    }
+
+    fn is_flat_slab(&self, c: &Chunky, key: IVec3) -> bool {
+        let centre = (key * c.slab).as_vec3() + Vec3::splat(c.slab as f32 * 0.5) - self.center;
+        let Some(dir) = centre.try_normalize() else { return false };
+        c.flat.sample(dir) < 1.0 && !self.is_detail(c, centre, c.slab as f32)
+    }
+
+    /// Whether a block of edge `size` centred at `v` (relative to the moon centre) keeps voxel
+    /// resolution: detail noise, the spawn crater, cave entrances, crater rims, mountain feet
+    /// and ore bodies.
+    fn is_detail(&self, c: &Chunky, v: Vec3, size: f32) -> bool {
+        let Some(dir) = v.try_normalize() else { return true };
+        if self.in_spawn_zone(dir) || perlin3(v / c.scale, self.seed ^ 0xc4a0_0001) > c.threshold {
+            return true;
+        }
+        let half = size * 0.5;
+        if c.feature.sample(dir) > 0.5 && self.height.sample(dir) - v.length() < FEATURE_DEPTH + half {
+            return true;
+        }
+        self.caves.as_ref().is_some_and(|k| k.near_entrance(v, half + 8.0))
+            || self.ores.as_ref().is_some_and(|o| o.intersects_aabb(v - Vec3::splat(half), v + Vec3::splat(half)))
     }
 
     /// Offset between the radius and the layer coordinate along `dir` (mountain uplift, warp).
@@ -593,6 +731,11 @@ impl Generator {
         (a == b).then_some(a)
     }
 
+    /// Largest distance from a voxel to the point its deep field is read at, voxels.
+    fn block_pad(&self) -> f32 {
+        self.chunky.as_ref().map_or(0.0, |c| c.pad)
+    }
+
     fn regolith_max(&self) -> f32 {
         self.regolith_thickness + self.regolith_variation.abs()
     }
@@ -607,12 +750,16 @@ impl Generator {
         if dmin > hmax + CHUNK_HEIGHT_PAD {
             return ChunkClass::Uniform(AIR);
         }
-        let margin = self.regolith_max().max(self.ice_margin(min, max, dmin, dmax, hmin));
+        // The deep field is read at block centres, up to `pad` away from the voxels.
+        let pad = self.block_pad();
+        let (qmin, qmax) = (min - Vec3::splat(pad), max + Vec3::splat(pad));
+        let (qdmin, qdmax) = (dmin - pad, dmax + pad);
+        let margin = self.regolith_max().max(self.ice_margin(qmin, qmax, qdmin, qdmax, hmin)) + pad;
         if dmax < hmin - CHUNK_HEIGHT_PAD - margin {
-            if self.caves_reach(min, max) {
+            if self.caves_reach(qmin, qmax) {
                 return ChunkClass::Procedural;
             }
-            return match self.uniform_layer(dmin, dmax) {
+            return match self.uniform_layer(qdmin, qdmax) {
                 Some(m) => ChunkClass::Uniform(m),
                 None => ChunkClass::Procedural,
             };
@@ -631,9 +778,12 @@ impl Generator {
         if dmin > hmax + BRICK_HEIGHT_PAD {
             return Some(AIR);
         }
-        let margin = self.regolith_max().max(self.ice_margin(min, max, dmin, dmax, hmin));
-        if dmax < hmin - BRICK_HEIGHT_PAD - margin && !self.caves_reach(min, max) {
-            if let Some(m) = self.uniform_layer(dmin, dmax) {
+        let pad = self.block_pad();
+        let (qmin, qmax) = (min - Vec3::splat(pad), max + Vec3::splat(pad));
+        let (qdmin, qdmax) = (dmin - pad, dmax + pad);
+        let margin = self.regolith_max().max(self.ice_margin(qmin, qmax, qdmin, qdmax, hmin)) + pad;
+        if dmax < hmin - BRICK_HEIGHT_PAD - margin && !self.caves_reach(qmin, qmax) {
+            if let Some(m) = self.uniform_layer(qdmin, qdmax) {
                 return Some(m);
             }
         }
@@ -649,12 +799,19 @@ impl Generator {
             let bmin = origin + b * BRICK_SIZE;
             if let Some(m) = self.uniform_brick(bmin) { return Brick::Uniform(m); }
             let mut data = Box::new([AIR; BRICK_VOLUME]);
-            let mut n = 0;
-            for z in 0..BRICK_SIZE {
-                for y in 0..BRICK_SIZE {
-                    for x in 0..BRICK_SIZE {
-                        data[n] = self.voxel(bmin + IVec3::new(x, y, z));
-                        n += 1;
+            // Cell by cell, so a block's centre is worked out once for all its voxels.
+            let step = self.chunky.as_ref().map_or(BRICK_SIZE, |c| c.cell.min(BRICK_SIZE));
+            for cz in (0..BRICK_SIZE).step_by(step as usize) {
+                for cy in (0..BRICK_SIZE).step_by(step as usize) {
+                    for cx in (0..BRICK_SIZE).step_by(step as usize) {
+                        let block = self.block_point(bmin + IVec3::new(cx, cy, cz));
+                        for z in cz..cz + step {
+                            for y in cy..cy + step {
+                                for x in cx..cx + step {
+                                    data[(x + y * BRICK_SIZE + z * BRICK_SIZE * BRICK_SIZE) as usize] = self.voxel_in(bmin + IVec3::new(x, y, z), block);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -808,6 +965,57 @@ pub fn select_spawn_direction(cfg: &WorldConfig) -> Vec3 {
 }
 
 /// Mountain relief map: raw noise weathered by slope-driven mass wasting. Heights, voxels.
+/// Flatness and feature maps plus the detail-noise threshold for chunky generation.
+fn build_chunky(cfg: &WorldConfig, height: &CubeMap, crater_relief: &CubeMap, mountain: &CubeMap, seed: u32, radius: f32) -> Option<Chunky> {
+    let k = &cfg.terrain.chunky;
+    // Tiny moons (tests, previews) are smaller than the blocks' reach: the core and sand layer would be quantized away.
+    if !k.enabled || cfg.radius_voxels < MIN_CHUNKY_RADIUS || k.cell_voxels == 0 || BRICK_SIZE as u32 % k.cell_voxels != 0 || k.slab_voxels % k.cell_voxels != 0 || CHUNK_SIZE as u32 % k.slab_voxels != 0 {
+        return None;
+    }
+    let res = (cfg.heightmap_resolution.unwrap_or(cfg.radius_voxels).clamp(64, 4096) / 2).clamp(32, 512);
+    let reach = k.slab_voxels as f32;
+    let frame = |dir: Vec3| {
+        let axis = if dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let e1 = dir.cross(axis).normalize();
+        (e1, dir.cross(e1))
+    };
+    let flat = CubeMap::build(res, |dir| {
+        let (e1, e2) = frame(dir);
+        let at = |e: Vec3, s: f32| height.sample(dir + e * (s * reach / radius));
+        let h0 = height.sample(dir);
+        let (a, b, c, d) = (at(e1, 1.0), at(e1, -1.0), at(e2, 1.0), at(e2, -1.0));
+        let slope = (a - b).abs().max((c - d).abs()) / (2.0 * reach);
+        let curvature = (a + b + c + d - 4.0 * h0).abs() * 0.25;
+        (slope / k.flat_slope.max(1e-4)).max(curvature / k.flat_curvature.max(1e-4))
+    });
+    let peak = mountain.min_max().1.max(1.0);
+    let feature = CubeMap::build(res, |dir| {
+        let (e1, e2) = frame(dir);
+        let relief = |s: f32, e: Vec3| crater_relief.sample(dir + e * (s * reach / radius));
+        let grad = (relief(1.0, e1) - relief(-1.0, e1)).abs().max((relief(1.0, e2) - relief(-1.0, e2)).abs()) / (2.0 * reach);
+        let m = mountain.sample(dir);
+        let foot = m > 1.0 && m < 0.25 * peak;
+        f32::from(grad > 0.12 || foot)
+    });
+    // Threshold giving the wanted share of space above it, from a fixed sample of the noise.
+    let mut samples: Vec<f32> = (0..4096)
+        .map(|i| perlin3(rand3(IVec3::new(i, 7, 3), 0x5a17) * 64.0, seed ^ 0xc4a0_0001))
+        .collect();
+    samples.sort_by(f32::total_cmp);
+    let share = k.detail_share.clamp(0.0, 1.0);
+    let index = (((1.0 - share) * samples.len() as f32) as usize).min(samples.len() - 1);
+    let threshold = if share >= 1.0 { f32::MIN } else { samples[index] };
+    Some(Chunky {
+        cell: k.cell_voxels as i32,
+        slab: k.slab_voxels as i32,
+        scale: k.detail_scale.max(8.0),
+        threshold,
+        flat,
+        feature,
+        pad: k.slab_voxels as f32 * 0.5 * 3f32.sqrt() + 1.0,
+    })
+}
+
 fn build_mountains(res: u32, radius: f32, seed: u32, t: &vi_core::config::TerrainConfig, crater: Option<&SpawnCrater>) -> CubeMap {
     if t.mountain_height <= 0.0 || t.mountain_scale <= 0.0 {
         return CubeMap::build(2, |_| 0.0);
@@ -1983,6 +2191,78 @@ mod cave_version_tests {
         assert!(walked >= 4, "{walked} ramps walked");
     }
 
+    /// Mean length (voxels) of straight tunnel runs: consecutive segments joined end to end whose
+    /// heading changes by less than 20 degrees.
+    fn mean_straight_run(g: &Generator) -> (f32, usize) {
+        let segs: Vec<(Vec3, Vec3)> = g.caves.as_ref().unwrap().tunnel_segments().collect();
+        let (mut runs, mut total, mut cur) = (0usize, 0.0f32, 0.0f32);
+        let mut prev: Option<(Vec3, Vec3)> = None;
+        for &(a, b) in &segs {
+            let len = (b - a).length();
+            let continues = prev.is_some_and(|(pa, pb)| {
+                (pb - a).length() < 1e-2 && (pb - pa).normalize_or_zero().dot((b - a).normalize_or_zero()) > 20f32.to_radians().cos()
+            });
+            if continues {
+                cur += len;
+            } else {
+                if cur > 0.0 {
+                    runs += 1;
+                    total += cur;
+                }
+                cur = len;
+            }
+            prev = Some((a, b));
+        }
+        if cur > 0.0 {
+            runs += 1;
+            total += cur;
+        }
+        (total / runs.max(1) as f32, runs)
+    }
+
+    /// Before/after numbers for the report: `cargo test -p vi_world --release chunky_stats -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn chunky_stats() {
+        let materials = load_materials();
+        let (radius, seed) = (2048, 7);
+        let g = Generator::new(&config(radius, seed), &materials).unwrap();
+        let (run, runs) = mean_straight_run(&g);
+        let (mut bricks, mut ubricks, mut regions, mut uregions, mut bytes, mut micros) = (0usize, 0usize, 0usize, 0usize, 0usize, 0u128);
+        for i in 0..160usize {
+            let r = rand3(IVec3::new(i as i32, 5, 11), 4242);
+            let y = 1.0 - 2.0 * (i as f32 + 0.5) / 160.0;
+            let ring = (1.0 - y * y).sqrt();
+            let phi = i as f32 * 2.399_963;
+            let dir = Vec3::new(ring * phi.cos(), y, ring * phi.sin());
+            // Crust under the surface where regions mix sand, rock, caves and ore.
+            let p = g.center + dir * (g.surface_radius(dir) - 4.0 - 90.0 * r.x);
+            let coord = p.floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE));
+            let t = std::time::Instant::now();
+            let chunk = g.generate_chunk(coord);
+            micros += t.elapsed().as_micros();
+            regions += 1;
+            bytes += chunk.heap_bytes();
+            match &chunk {
+                Chunk::Uniform(_) => {
+                    uregions += 1;
+                    bricks += BRICKS_PER_CHUNK;
+                    ubricks += BRICKS_PER_CHUNK;
+                }
+                Chunk::Bricked(b) => {
+                    bricks += BRICKS_PER_CHUNK;
+                    ubricks += b.iter().filter(|b| matches!(b, Brick::Uniform(_))).count();
+                }
+                _ => {}
+            }
+        }
+        println!(
+            "CHUNKY r={radius} seed={seed} digest={:#x} prims={} straight_run={run:.1}vox runs={runs} uniform_chunks8={:.3} uniform_regions32={:.3} ms_per_region={:.2} bytes_per_region={}",
+            g.caves.as_ref().unwrap().digest(), g.caves.as_ref().unwrap().primitive_count(),
+            ubricks as f32 / bricks as f32, uregions as f32 / regions as f32, micros as f32 / regions as f32 / 1000.0, bytes / regions
+        );
+    }
+
     #[test]
     #[ignore]
     fn print_stats() {
@@ -2012,6 +2292,167 @@ mod cave_version_tests {
                     caves.chamber_count(), caves.primitive_count(), shares.len(), caves.entrances().len(), caves.ramps().len(), fingerprint(&g)
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod chunky_tests {
+    use super::*;
+    use crate::test_util::{load_config, load_materials};
+
+    fn config(radius: u32, seed: u32) -> WorldConfig {
+        let mut cfg = load_config(radius);
+        cfg.heightmap_resolution = Some((radius / 3).clamp(64, 700));
+        cfg.regolith.thickness_m = 5.5;
+        cfg.regolith.thickness_variation_m = 0.5;
+        cfg.caves.enabled = true;
+        let defaults = WorldConfig::default();
+        cfg.layers = defaults.layers;
+        cfg.core = defaults.core;
+        cfg.seed = seed;
+        cfg
+    }
+
+    /// Pseudo-random point between `lo` and `hi` voxels under the surface.
+    fn point(g: &Generator, i: usize, lo: f32, hi: f32) -> IVec3 {
+        let r = rand3(IVec3::new(i as i32, 21, 5), 99);
+        let dir = (r * 2.0 - Vec3::ONE).try_normalize().unwrap_or(Vec3::Y);
+        let t = rand3(IVec3::new(i as i32, 22, 5), 98).x;
+        (g.center + dir * (g.surface_radius(dir) - lo - (hi - lo) * t)).floor().as_ivec3()
+    }
+
+    #[test]
+    fn blocks_below_the_sand_are_one_material_outside_detail_zones() {
+        let materials = load_materials();
+        let (mut blocky, mut slabs, mut total) = (0, 0, 0);
+        for (radius, seed) in [(1024, 1969), (1024, 3), (2048, 7)] {
+            let g = Generator::new(&config(radius, seed), &materials).unwrap();
+            let below_sand = g.regolith_max() + 8.0 + g.consolidated_max;
+            for i in 0..3000 {
+                let p = point(&g, i, below_sand, below_sand + 260.0);
+                total += 1;
+                let Some((min, size)) = g.block_of(p) else { continue };
+                blocky += 1;
+                slabs += usize::from(size == 16);
+                // The block stays below the sand layer, so only the deep field decides.
+                let deep = |q: IVec3| {
+                    let v = q.as_vec3() + Vec3::splat(0.5) - g.center;
+                    g.surface_radius(v) - v.length() > g.regolith_max() + 6.0 + g.consolidated_max
+                };
+                if !(0..8).all(|k| deep(min + IVec3::new(k & 1, k >> 1 & 1, k >> 2 & 1) * (size - 1))) {
+                    continue;
+                }
+                let m = g.voxel(p);
+                for z in 0..size {
+                    for y in 0..size {
+                        for x in 0..size {
+                            assert_eq!(g.voxel(min + IVec3::new(x, y, z)), m, "block {min:?}/{size} of seed {seed} is not uniform");
+                        }
+                    }
+                }
+            }
+        }
+        let share = 1.0 - blocky as f32 / total as f32;
+        assert!(blocky > total / 3, "{blocky} of {total} positions are blocky");
+        assert!(slabs > 0, "no flat slab found");
+        assert!((0.05..0.5).contains(&share), "detail share {share}");
+    }
+
+    #[test]
+    fn classification_agrees_with_voxels_around_blocks() {
+        let materials = load_materials();
+        for (radius, seed) in [(1024, 1969), (2048, 7)] {
+            let g = Generator::new(&config(radius, seed), &materials).unwrap();
+            let tunnels: Vec<Vec3> = g.caves.as_ref().unwrap().tube_midpoints().map(|t| t.0).step_by(37).take(150).collect();
+            let mut checked = 0;
+            for i in 0..2400 {
+                let p = if i % 3 == 0 {
+                    (g.center + tunnels[i / 3 % tunnels.len()]).floor().as_ivec3()
+                } else {
+                    point(&g, i, -14.0, 400.0)
+                };
+                let origin = p & IVec3::splat(-BRICK_SIZE);
+                if let Some(m) = g.uniform_brick(origin) {
+                    checked += 1;
+                    for k in 0..BRICK_VOLUME as i32 {
+                        let q = origin + IVec3::new(k % 8, k / 8 % 8, k / 64);
+                        assert_eq!(g.voxel(q), m, "seed {seed}: uniform brick {origin:?} disagrees at {q:?}");
+                    }
+                }
+                let coord = p.div_euclid(IVec3::splat(CHUNK_SIZE));
+                if let ChunkClass::Uniform(m) = g.classify_chunk(coord) {
+                    for k in 0..1500 {
+                        let r = rand3(IVec3::new(k, i as i32, 4), 55);
+                        let q = coord * CHUNK_SIZE + (r * CHUNK_SIZE as f32).as_ivec3().min(IVec3::splat(CHUNK_SIZE - 1));
+                        assert_eq!(g.voxel(q), m, "seed {seed}: uniform chunk {coord:?} disagrees at {q:?}");
+                    }
+                }
+            }
+            assert!(checked > 10, "only {checked} uniform bricks were compared");
+        }
+    }
+
+    #[test]
+    fn generation_is_deterministic_and_independent_of_query_order() {
+        let materials = load_materials();
+        let cfg = config(1024, 1969);
+        let a = Generator::new(&cfg, &materials).unwrap();
+        let b = Generator::new(&cfg, &materials).unwrap();
+        assert_eq!(a.caves.as_ref().unwrap().digest(), b.caves.as_ref().unwrap().digest());
+        assert_eq!(a.caves.as_ref().unwrap().primitive_count(), b.caves.as_ref().unwrap().primitive_count());
+        let points: Vec<IVec3> = (0..4000).map(|i| point(&a, i, -5.0, 250.0)).collect();
+        // Two generators queried alternately and in reverse order give the same voxels.
+        let forward: Vec<_> = points.iter().map(|&p| (a.voxel(p), b.voxel(p))).collect();
+        let backward: Vec<_> = points.iter().rev().map(|&p| (b.voxel(p), a.voxel(p))).collect();
+        for (i, (x, y)) in forward.iter().enumerate() {
+            assert_eq!(x, y);
+            assert_eq!(*x, backward[points.len() - 1 - i].1);
+        }
+        let region = points[0].div_euclid(IVec3::splat(CHUNK_SIZE));
+        let (ca, cb) = (a.generate_chunk(region), b.generate_chunk(region));
+        for k in 0..2000 {
+            let q = region * CHUNK_SIZE + IVec3::new(k % 32, k / 32 % 32, (k * 7) % 32);
+            let local = (q.x & 31, q.y & 31, q.z & 31);
+            assert_eq!(ca.get(local.0, local.1, local.2).unwrap_or(AIR), cb.get(local.0, local.1, local.2).unwrap_or(AIR));
+            assert_eq!(ca.get(local.0, local.1, local.2).unwrap_or(AIR), a.voxel(q));
+        }
+    }
+
+    #[test]
+    fn tunnels_turn_often_and_stay_on_short_legs() {
+        let materials = load_materials();
+        for (radius, seed) in [(1024, 1969), (2048, 7)] {
+            let g = Generator::new(&config(radius, seed), &materials).unwrap();
+            let segs: Vec<(Vec3, Vec3)> = g.caves.as_ref().unwrap().tunnel_segments().collect();
+            // Straight runs: joined segments whose heading changes by less than 20 degrees.
+            let (mut runs, mut total, mut cur) = (0usize, 0.0f32, 0.0f32);
+            let mut prev: Option<(Vec3, Vec3)> = None;
+            let mut longest = 0.0f32;
+            for &(a, b) in &segs {
+                let len = (b - a).length();
+                longest = longest.max(len);
+                let joined = prev.is_some_and(|(pa, pb)| {
+                    (pb - a).length() < 1e-2 && (pb - pa).normalize_or_zero().dot((b - a).normalize_or_zero()) > 20f32.to_radians().cos()
+                });
+                if joined {
+                    cur += len;
+                } else {
+                    if cur > 0.0 {
+                        runs += 1;
+                        total += cur;
+                    }
+                    cur = len;
+                }
+                prev = Some((a, b));
+            }
+            runs += 1;
+            total += cur;
+            let mean = total / runs as f32;
+            // The curved tunnels averaged 390 voxels per run on these worlds.
+            assert!(mean < 70.0, "radius {radius}: mean straight run {mean:.1} voxels");
+            // 3 to 8 cells of 4 voxels, plus snapping slack on both ends.
+            assert!(longest < 8.0 * 4.0 + 12.0 + 40.0, "radius {radius}: a leg is {longest:.1} voxels long");
         }
     }
 }

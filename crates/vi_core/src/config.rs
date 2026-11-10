@@ -94,7 +94,14 @@ impl Default for TerrainConfig {
             // Regolith thins out on slopes from 0.85 * max_slope and leaves bare rock above it.
             // Weathered mountains rest at about 0.45, so only crags and peak tips go bare.
             max_slope: 0.6,
+            chunky: ChunkyConfig::default(),
         }
+    }
+}
+
+impl Default for ChunkyConfig {
+    fn default() -> Self {
+        Self { enabled: true, cell_voxels: 4, slab_voxels: 16, detail_share: 0.2, detail_scale: 96.0, flat_slope: 0.05, flat_curvature: 1.0 }
     }
 }
 
@@ -245,6 +252,31 @@ pub struct TerrainConfig {
     /// value and leaves bare rock above it. 0 covers every slope.
     #[serde(default)]
     pub max_slope: f32,
+    /// Blocky base generation (cells and slabs) with detail only in selected zones.
+    #[serde(default)]
+    pub chunky: ChunkyConfig,
+}
+
+/// Chunky primary generation: below the sand layer the field is evaluated once per cell (or per
+/// slab where the ground is flat), so rock, layers, ore, ice and caves form blocks. Zones of
+/// detail keep voxel resolution.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChunkyConfig {
+    pub enabled: bool,
+    /// Cell edge, voxels. Must divide `slab_voxels`; tunnels also wander on this grid.
+    pub cell_voxels: u32,
+    /// Slab edge used where the surface is flat, voxels. Must divide the region edge (32).
+    pub slab_voxels: u32,
+    /// Share of space (0..1) covered by low-frequency detail zones, before forced zones.
+    pub detail_share: f32,
+    /// Feature size of the detail-zone noise, voxels.
+    pub detail_scale: f32,
+    /// Largest surface slope (rise over run) of a flat slab.
+    pub flat_slope: f32,
+    /// Largest surface curvature of a flat slab: height change against the mean of the
+    /// neighbours one slab away, voxels.
+    pub flat_curvature: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
