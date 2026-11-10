@@ -62,6 +62,9 @@ struct BlockMemo {
     cell_blocky: bool,
 }
 
+/// Minimum corner and edge of a block, voxels.
+type Block = (IVec3, i32);
+
 thread_local! {
     static BLOCK_MEMO: Cell<BlockMemo> = const { Cell::new(BlockMemo { uid: 0, slab_key: IVec3::MIN, slab_flat: false, cell_key: IVec3::MIN, cell_blocky: false }) };
 }
@@ -417,7 +420,7 @@ impl Generator {
                 BlockPoint { v: c, dir, r, depth: self.height.sample(dir) - r }
             })
         };
-        (cell.and_then(|m| point(m, self.chunky.as_ref().map_or(1, |c| c.cell))), deep.and_then(|(m, s)| point(m, s)))
+        (cell.and_then(|(m, s)| point(m, s)), deep.and_then(|(m, s)| point(m, s)))
     }
 
     fn voxel_in(&self, p: IVec3, surface_block: Option<BlockPoint>, deep_block: Option<BlockPoint>) -> MaterialId {
@@ -486,12 +489,12 @@ impl Generator {
         layer
     }
 
-    /// Minimum corners of the cell holding `p` (for the surface) and of the deep-field block
-    /// (slab or cell, with its edge); `None` in detail zones.
+    /// Cell holding `p` for the surface (4³, or 2³ in detail zones) and the deep-field block
+    /// (slab or cell), each with its edge; `None` only inside the spawn crater.
     ///
     /// Depends only on the seed and the position: the choice between slab and cell and the
     /// detail mask are read at block centres, never at the order of generation.
-    fn blocks(&self, p: IVec3) -> (Option<IVec3>, Option<(IVec3, i32)>) {
+    fn blocks(&self, p: IVec3) -> (Option<Block>, Option<Block>) {
         let Some(c) = self.chunky.as_ref() else { return (None, None) };
         BLOCK_MEMO.with(|memo| {
             let mut m = memo.get();
@@ -510,18 +513,24 @@ impl Generator {
                 m.cell_blocky = !self.is_detail(c, centre, c.cell as f32);
             }
             memo.set(m);
-            let cell = m.cell_blocky.then(|| cell_key * c.cell);
-            let deep = if m.slab_flat {
-                Some((slab_key * c.slab, c.slab))
+            // Detail zones are generated in cells of half the edge (2³), never voxel by voxel;
+            // only the spawn crater keeps single voxels.
+            let cell = if m.cell_blocky {
+                Some((cell_key * c.cell, c.cell))
             } else {
-                cell.map(|min| (min, c.cell))
+                let fine = c.cell / 2;
+                let key = p.div_euclid(IVec3::splat(fine));
+                let centre = (key * fine).as_vec3() + Vec3::splat(fine as f32 * 0.5) - self.center;
+                let in_spawn = centre.try_normalize().is_none_or(|d| self.in_spawn_zone(d));
+                (!in_spawn).then(|| (key * fine, fine))
             };
+            let deep = if m.slab_flat { Some((slab_key * c.slab, c.slab)) } else { cell };
             (cell, deep)
         })
     }
 
-    /// Minimum corner and edge of the deep-field block holding `p`; `None` in detail zones.
-    pub fn block_of(&self, p: IVec3) -> Option<(IVec3, i32)> {
+    /// Minimum corner and edge of the deep-field block holding `p`; `None` in the spawn crater.
+    pub fn block_of(&self, p: IVec3) -> Option<Block> {
         self.blocks(p).1
     }
 
@@ -812,7 +821,7 @@ impl Generator {
             if let Some(m) = self.uniform_brick(bmin) { return Brick::Uniform(m); }
             let mut data = Box::new([AIR; BRICK_VOLUME]);
             // Cell by cell, so a block's centre is worked out once for all its voxels.
-            let step = self.chunky.as_ref().map_or(BRICK_SIZE, |c| c.cell.min(BRICK_SIZE));
+            let step = self.chunky.as_ref().map_or(BRICK_SIZE, |c| (c.cell / 2).min(BRICK_SIZE));
             for cz in (0..BRICK_SIZE).step_by(step as usize) {
                 for cy in (0..BRICK_SIZE).step_by(step as usize) {
                     for cx in (0..BRICK_SIZE).step_by(step as usize) {
@@ -981,7 +990,7 @@ pub fn select_spawn_direction(cfg: &WorldConfig) -> Vec3 {
 fn build_chunky(cfg: &WorldConfig, height: &CubeMap, crater_relief: &CubeMap, mountain: &CubeMap, seed: u32, radius: f32) -> Option<Chunky> {
     let k = &cfg.terrain.chunky;
     // Tiny moons (tests, previews) are smaller than the blocks' reach: the core and sand layer would be quantized away.
-    if !k.enabled || cfg.radius_voxels < MIN_CHUNKY_RADIUS || k.cell_voxels == 0 || BRICK_SIZE as u32 % k.cell_voxels != 0 || k.slab_voxels % k.cell_voxels != 0 || CHUNK_SIZE as u32 % k.slab_voxels != 0 {
+    if !k.enabled || cfg.radius_voxels < MIN_CHUNKY_RADIUS || k.cell_voxels == 0 || k.cell_voxels % 2 != 0 || BRICK_SIZE as u32 % k.cell_voxels != 0 || k.slab_voxels % k.cell_voxels != 0 || CHUNK_SIZE as u32 % k.slab_voxels != 0 {
         return None;
     }
     let res = (cfg.heightmap_resolution.unwrap_or(cfg.radius_voxels).clamp(64, 4096) / 2).clamp(32, 512);
@@ -2349,13 +2358,15 @@ mod chunky_tests {
                 let p = point(&g, i, below_sand, below_sand + 260.0);
                 total += 1;
                 let Some((min, size)) = g.block_of(p) else { continue };
-                blocky += 1;
+                // Detail zones use 2³ cells; the share below counts only the coarse blocks.
+                blocky += usize::from(size >= 4);
                 slabs += usize::from(size == 16);
                 // The block stays below the sand layer, so only the deep field decides.
                 let deep = |q: IVec3| {
                     let v = q.as_vec3() + Vec3::splat(0.5) - g.center;
                     g.surface_radius(v) - v.length() > g.regolith_max() + 6.0 + g.consolidated_max
                 };
+                assert!(size >= 2, "block {min:?} is smaller than 2");
                 if !(0..8).all(|k| deep(min + IVec3::new(k & 1, k >> 1 & 1, k >> 2 & 1) * (size - 1))) {
                     continue;
                 }
@@ -2433,6 +2444,54 @@ mod chunky_tests {
             assert_eq!(ca.get(local.0, local.1, local.2).unwrap_or(AIR), cb.get(local.0, local.1, local.2).unwrap_or(AIR));
             assert_eq!(ca.get(local.0, local.1, local.2).unwrap_or(AIR), a.voxel(q));
         }
+    }
+
+    /// No detail below 2³: every aligned 2³ cell of generated regions is one material, on the
+    /// surface and in caves. The spawn crater keeps single voxels and is skipped.
+    #[test]
+    fn generated_regions_have_no_detail_below_2_cubed() {
+        let materials = load_materials();
+        let (mut surface_regions, mut cave_regions, mut mixed_cells_4) = (0, 0, 0usize);
+        for (radius, seed) in [(1024, 1969), (1024, 3), (2048, 7)] {
+            let g = Generator::new(&config(radius, seed), &materials).unwrap();
+            let tunnels: Vec<Vec3> = g.caves.as_ref().unwrap().tube_midpoints().map(|t| t.0).step_by(53).take(12).collect();
+            let mut regions: Vec<(IVec3, bool)> = (0..40).map(|i| (point(&g, i, -3.0, 3.0).div_euclid(IVec3::splat(CHUNK_SIZE)), false)).collect();
+            regions.extend(tunnels.iter().map(|t| ((g.center + *t).floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE)), true)));
+            for (coord, cave) in regions {
+                let chunk = g.generate_chunk(coord);
+                let origin = coord * CHUNK_SIZE;
+                let get = |q: IVec3| chunk.get(q.x, q.y, q.z).unwrap_or(AIR);
+                let (mut checked, mut air, mut solid) = (0, 0, 0);
+                for z in (0..CHUNK_SIZE).step_by(2) {
+                    for y in (0..CHUNK_SIZE).step_by(2) {
+                        for x in (0..CHUNK_SIZE).step_by(2) {
+                            let q = IVec3::new(x, y, z);
+                            let dir = ((origin + q).as_vec3() + Vec3::ONE - g.center).normalize_or_zero();
+                            if g.in_spawn_zone(dir) {
+                                continue;
+                            }
+                            checked += 1;
+                            let m = get(q);
+                            if m == AIR { air += 1 } else { solid += 1 }
+                            for k in 1..8 {
+                                assert_eq!(get(q + IVec3::new(k & 1, k >> 1 & 1, k >> 2 & 1)), m,
+                                    "seed {seed}: 2³ cell at {:?} is not uniform", origin + q);
+                            }
+                            if (x | y | z) & 3 == 0 {
+                                mixed_cells_4 += usize::from((1..8).any(|k| get(q + IVec3::new(k & 1, k >> 1 & 1, k >> 2 & 1) * 2) != m));
+                            }
+                        }
+                    }
+                }
+                if checked > 0 && air > 0 && solid > 0 {
+                    if cave { cave_regions += 1 } else { surface_regions += 1 }
+                }
+            }
+        }
+        assert!(surface_regions >= 20, "only {surface_regions} surface regions had both air and solid");
+        assert!(cave_regions >= 3, "only {cave_regions} cave regions had both air and solid");
+        // 2³ cells inside detail zones must really be finer than 4³ ones somewhere.
+        assert!(mixed_cells_4 > 0, "no 2³ detail found: detail zones fell back to 4³");
     }
 
     #[test]
@@ -2547,7 +2606,8 @@ mod chunky_surface_tests {
             let t0 = top(&g, base.x, base.y, base.z);
             if g.blocks(IVec3::new(base.x, base.y, t0)).0.is_some() {
                 blocky_tops += 1;
-                aligned += usize::from((t0 + 1) % 4 == 0);
+                let size = g.blocks(IVec3::new(base.x, base.y, t0)).0.unwrap().1;
+                aligned += usize::from((t0 + 1) % size == 0);
             }
             for (dx, dy) in [(1, 0), (0, 1)] {
                 let t1 = top(&g, base.x + dx, base.y + dy, base.z);
