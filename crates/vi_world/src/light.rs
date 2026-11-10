@@ -71,6 +71,9 @@ const OPEN: u8 = 2;
 
 const SKY: usize = 0;
 const BLOCK: usize = 1;
+/// Light of glowing ore: its own channel so the shader can tint it with the ore colour.
+const GLOW: usize = 2;
+const CHANNELS: [usize; 3] = [SKY, BLOCK, GLOW];
 
 struct FillJob {
     lo: IVec3,
@@ -93,12 +96,14 @@ pub struct LightField {
     mask: i32,
     origin: IVec3,
     kind: Vec<u8>,
-    level: [Vec<u8>; 2],
+    level: [Vec<u8>; 3],
     /// Static block-light emission of an open brick, from `LightSource::glow`.
     glow: Vec<u8>,
+    /// Number of bricks with a non-zero `glow`; lets the renderer skip the glow channel.
+    glowing: usize,
     emitters: Vec<(IVec3, u8)>,
-    removals: [VecDeque<(IVec3, u8)>; 2],
-    additions: [VecDeque<IVec3>; 2],
+    removals: [VecDeque<(IVec3, u8)>; 3],
+    additions: [VecDeque<IVec3>; 3],
     refresh: Vec<IVec3>,
     refresh_queued: Vec<bool>,
     fills: Vec<FillJob>,
@@ -118,11 +123,12 @@ impl LightField {
             mask: size - 1,
             origin: IVec3::ZERO,
             kind: vec![UNKNOWN; volume],
-            level: [vec![0; volume], vec![0; volume]],
+            level: [vec![0; volume], vec![0; volume], vec![0; volume]],
             glow: vec![0; volume],
+            glowing: 0,
             emitters: Vec::new(),
-            removals: [VecDeque::new(), VecDeque::new()],
-            additions: [VecDeque::new(), VecDeque::new()],
+            removals: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            additions: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             refresh: Vec::new(),
             refresh_queued: vec![false; volume],
             fills: Vec::new(),
@@ -258,7 +264,8 @@ impl LightField {
                     self.kind[i] = UNKNOWN;
                     self.level[SKY][i] = 0;
                     self.level[BLOCK][i] = 0;
-                    self.glow[i] = 0;
+                    self.level[GLOW][i] = 0;
+                    self.set_glow(i, 0);
                     self.refresh_queued[i] = false;
                 }
             }
@@ -311,6 +318,16 @@ impl LightField {
         }
     }
 
+    fn set_glow(&mut self, i: usize, glow: u8) {
+        self.glowing = self.glowing + usize::from(glow > 0) - usize::from(self.glow[i] > 0);
+        self.glow[i] = glow;
+    }
+
+    /// True while any brick of the window emits ore glow.
+    pub fn has_glow(&self) -> bool {
+        self.glowing > 0
+    }
+
     fn emitter_at(&self, b: IVec3) -> u8 {
         self.emitters.iter().filter(|e| e.0 == b).map(|e| e.1).max().unwrap_or(0)
     }
@@ -318,8 +335,10 @@ impl LightField {
     fn source_level(&self, ch: usize, b: IVec3, src: &dyn LightSource) -> u8 {
         if ch == SKY {
             if src.sky_exposed(b) { MAX_LIGHT } else { 0 }
+        } else if ch == BLOCK {
+            self.emitter_at(b)
         } else {
-            self.emitter_at(b).max(self.glow[self.index(b)])
+            self.glow[self.index(b)]
         }
     }
 
@@ -345,7 +364,7 @@ impl LightField {
 
     /// Classifies a brick seen for the first time (or turned open) and seeds its light.
     fn open_brick(&mut self, b: IVec3, src: &dyn LightSource) {
-        for ch in [SKY, BLOCK] {
+        for ch in CHANNELS {
             let mut best = self.source_level(ch, b, src);
             for d in DIRS {
                 let n = b + d;
@@ -379,12 +398,12 @@ impl LightField {
             return;
         }
         self.kind[i] = new;
-        self.glow[i] = glow;
+        self.set_glow(i, glow);
         self.mark(b);
         if new == OPEN {
             self.open_brick(b, src);
         } else {
-            for ch in [SKY, BLOCK] {
+            for ch in CHANNELS {
                 let l = self.level[ch][i];
                 if l > 0 {
                     self.level[ch][i] = 0;
@@ -403,25 +422,24 @@ impl LightField {
     fn change_glow(&mut self, b: IVec3, glow: u8) {
         let i = self.index(b);
         let old = self.glow[i];
-        self.glow[i] = glow;
+        self.set_glow(i, glow);
         if glow > old {
-            if self.level[BLOCK][i] < glow {
-                self.set_level(BLOCK, b, glow);
-                self.additions[BLOCK].push_back(b);
+            if self.level[GLOW][i] < glow {
+                self.set_level(GLOW, b, glow);
+                self.additions[GLOW].push_back(b);
             }
-        } else if self.level[BLOCK][i] > 0 {
-            let current = self.level[BLOCK][i];
-            let own = self.emitter_at(b).max(glow);
-            self.set_level(BLOCK, b, own);
-            self.removals[BLOCK].push_back((b, current));
-            if own > 0 {
-                self.additions[BLOCK].push_back(b);
+        } else if self.level[GLOW][i] > 0 {
+            let current = self.level[GLOW][i];
+            self.set_level(GLOW, b, glow);
+            self.removals[GLOW].push_back((b, current));
+            if glow > 0 {
+                self.additions[GLOW].push_back(b);
             }
         }
     }
 
     fn pop_removal(&mut self, src: &dyn LightSource) -> bool {
-        for ch in [SKY, BLOCK] {
+        for ch in CHANNELS {
             let Some((p, old)) = self.removals[ch].pop_front() else { continue };
             for d in DIRS {
                 let n = p + d;
@@ -454,7 +472,7 @@ impl LightField {
     }
 
     fn pop_addition(&mut self, src: &dyn LightSource) -> bool {
-        for ch in [SKY, BLOCK] {
+        for ch in CHANNELS {
             let Some(p) = self.additions[ch].pop_front() else { continue };
             if !self.contains(p) {
                 return true;
@@ -554,7 +572,7 @@ impl LightField {
     }
 
     /// Writes the sampling values of toroidal slab `z` (n² values, index `x + y·n` in toroidal
-    /// coordinates) as `sky | block << 4` for the GPU. Opaque bricks take the brightest light
+    /// coordinates) as `sky | block << 4 | glow << 8` for the GPU. Opaque bricks take the brightest light
     /// of their open neighbours so interpolation next to a wall does not darken the surface;
     /// bricks not classified yet read as full sky light, like a world without light data.
     pub fn slab_samples(&self, z: usize, out: &mut Vec<f32>) {
@@ -567,19 +585,20 @@ impl LightField {
                 let x = self.origin.x + (tx - self.origin.x).rem_euclid(n);
                 let b = IVec3::new(x, y, z_abs);
                 let i = self.index(b);
-                let packed = match self.kind[i] {
-                    UNKNOWN => MAX_LIGHT,
-                    OPEN => self.level[SKY][i] | (self.level[BLOCK][i] << 4),
+                let packed: u32 = match self.kind[i] {
+                    UNKNOWN => MAX_LIGHT as u32,
+                    OPEN => self.level[SKY][i] as u32 | (self.level[BLOCK][i] as u32) << 4 | (self.level[GLOW][i] as u32) << 8,
                     _ => {
-                        let (mut sky, mut block) = (self.level[SKY][i], self.level[BLOCK][i]);
+                        let (mut sky, mut block, mut glow) = (self.level[SKY][i], self.level[BLOCK][i], self.level[GLOW][i]);
                         for d in DIRS {
                             let m = b + d;
                             if self.contains(m) && self.kind[self.index(m)] == OPEN {
                                 sky = sky.max(self.level[SKY][self.index(m)]);
                                 block = block.max(self.level[BLOCK][self.index(m)]);
+                                glow = glow.max(self.level[GLOW][self.index(m)]);
                             }
                         }
-                        sky | (block << 4)
+                        sky as u32 | (block as u32) << 4 | (glow as u32) << 8
                     }
                 };
                 out.push(packed as f32);

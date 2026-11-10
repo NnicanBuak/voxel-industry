@@ -409,7 +409,9 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             game.player.noclip = true;
             game.flashlight = name == "materials";
             let eye = centre - up * m(4.5) - north * m(3.0);
-            game.camera_override = Some(look_at(eye, centre + north * m(8.0) + east * m(2.5) - up * m(1.0), up));
+            // The dark variant looks away from the ore, at the rock lit by its glow.
+            let (n_look, e_look) = if name == "materials" { (8.0, 2.5) } else { (-8.0, -5.0) };
+            game.camera_override = Some(look_at(eye, centre + north * m(n_look) + east * m(e_look) - up * m(1.0), up));
         }
         // Generation checks (`--scenario gen-hall|gen-dome|gen-rift|gen-grotto|gen-lava|
         // gen-skylight|gen-entrance|gen-ore-wall|gen-ice`): the camera is placed from the
