@@ -239,6 +239,8 @@ const SLEW_UP: f32 = 1.01;
 /// stays short; the dead band between the thresholds holds the state (no chattering).
 #[derive(Clone, Debug)]
 pub struct RangeController {
+    /// Upper bound of the range, voxels; `RANGE_MAX` unless the user configured a smaller radius.
+    max: f32,
     range: f32,
     target: f32,
     over: u32,
@@ -247,12 +249,21 @@ pub struct RangeController {
 }
 
 impl Default for RangeController {
-    fn default() -> Self { Self { range: RANGE_MAX, target: RANGE_MAX, over: 0, under: 0, cooldown: 0 } }
+    fn default() -> Self { Self { max: RANGE_MAX, range: RANGE_MAX, target: RANGE_MAX, over: 0, under: 0, cooldown: 0 } }
 }
 
 impl RangeController {
     /// Effective exact range in voxels.
     pub fn range(&self) -> f32 { self.range }
+
+    /// Sets the configured streaming radius, voxels (`None`: `RANGE_MAX`). The adaptive range
+    /// shrinks and recovers below it, never above.
+    pub fn set_max(&mut self, radius: Option<f32>) {
+        let max = radius.map_or(RANGE_MAX, |r| r.clamp(RANGE_MIN, RANGE_MAX));
+        self.max = max;
+        self.target = self.target.min(max);
+        self.range = self.range.min(max);
+    }
 
     /// Call once per sync with the post-plan queue length.
     pub fn update(&mut self, backlog: u32, farthest: Option<f32>) {
@@ -266,11 +277,11 @@ impl RangeController {
         }
         if self.over >= SHRINK_AFTER && self.cooldown == 0 {
             let base = farthest.map_or(self.target, |f| self.target.min(f));
-            self.target = (base * SHRINK_FACTOR).clamp(RANGE_MIN, RANGE_MAX);
+            self.target = (base * SHRINK_FACTOR).clamp(RANGE_MIN.min(self.max), self.max);
             self.cooldown = SHRINK_EVERY;
         }
         if self.under >= GROW_AFTER {
-            self.target = (self.target * GROW_FACTOR).min(RANGE_MAX);
+            self.target = (self.target * GROW_FACTOR).min(self.max);
             self.under = GROW_AFTER - 30;
         }
         self.range = if self.target < self.range { (self.range * SLEW_DOWN).max(self.target) }
@@ -492,5 +503,17 @@ mod tests {
             last = r.range();
         }
         assert!(flips <= 2, "flips {flips}");
+    }
+
+    #[test]
+    fn configured_streaming_radius_caps_range_and_recovery() {
+        let mut r = RangeController::default();
+        r.set_max(Some(1000.0));
+        assert_eq!(r.range(), 1000.0);
+        for _ in 0..2000 { r.update(0, None); }
+        assert_eq!(r.range(), 1000.0, "recovery stops at the configured radius");
+        r.set_max(None);
+        for _ in 0..4000 { r.update(0, None); }
+        assert_eq!(r.range(), RANGE_MAX);
     }
 }

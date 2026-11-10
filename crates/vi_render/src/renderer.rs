@@ -1360,6 +1360,9 @@ pub struct VoxelRenderer {
     /// Exact-voxel range, voxels: makes `voxel_lod_pixels` a factor relative to the cell size that
     /// ends level 0 there, whatever the resolution and FOV. `None`: `voxel_lod_pixels` is absolute.
     pub voxel_distance_voxels: Option<f32>,
+    range_overrides: RangeOverrides,
+    /// `pixel_angle * lod_pixels` of the last frame: the one scale behind every LOD range.
+    last_lod_scale: f32,
     dust_puffs: Vec<GpuDust>,
     dust_buffer: wgpu::Buffer,
     smoke_pipeline: Option<wgpu::RenderPipeline>,
@@ -1376,6 +1379,34 @@ pub struct VoxelRenderer {
 
 /// Finest accepted voxel LOD cell, screen pixels: cells down to half a pixel are kept.
 pub const MIN_VOXEL_LOD_PIXELS: f32 = 0.25;
+/// Absolute draw ranges set by the user, voxels; `None` derives the value from the voxel detail and
+/// distance multiplier. The voxel LOD ladder has one free scale (level `L` cells start at
+/// `2^L / scale`), so `exact`, `near_lod` and `far_lod` all set that scale; the first one given wins in
+/// this order. `streaming` caps the adaptive stream range, `shadow` caps the object shadow reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RangeOverrides {
+    pub exact: Option<f32>,
+    pub near_lod: Option<f32>,
+    pub far_lod: Option<f32>,
+    pub shadow: Option<f32>,
+    pub streaming: Option<f32>,
+}
+
+/// Ranges in force during the last rendered frame, voxels from the camera.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RangeReport {
+    /// Exact voxels (level 0) end here.
+    pub exact: f32,
+    /// Cells under 8 voxels (levels 1..2) end here.
+    pub near_lod: f32,
+    /// Graded cells end here; beyond it every cell is level 5 (32 voxels).
+    pub far_lod: f32,
+    pub object_draw: f32,
+    pub shadow: f32,
+    /// Adaptive range of exact-region streaming.
+    pub streaming: f32,
+}
+
 /// Coarsest accepted voxel LOD cell, screen pixels (also the shader clamp in `lod_pixels`).
 pub const MAX_VOXEL_LOD_PIXELS: f32 = 16.0;
 /// Static detail ceiling: exact 1-voxel cells end at this share of the planet radius, whatever the
@@ -2014,6 +2045,8 @@ impl VoxelRenderer {
             fog_color: [0.564712, 0.715694, 0.822786],
             voxel_lod_pixels: 1.0,
             voxel_distance_voxels: None,
+            range_overrides: RangeOverrides::default(),
+            last_lod_scale: 0.0,
             dust_puffs: Vec::new(),
             dust_buffer,
             smoke_pipeline: None,
@@ -2892,6 +2925,31 @@ impl VoxelRenderer {
         self.focus = position;
     }
 
+    /// Sets the absolute ranges; the stream cap applies at once, the rest on the next frame.
+    pub fn set_range_overrides(&mut self, overrides: RangeOverrides) {
+        self.range_overrides = overrides;
+        self.gpu_world.set_stream_radius(overrides.streaming);
+    }
+
+    /// Radius that bounds object shadows, voxels.
+    fn shadow_draw_radius(&self) -> f32 {
+        self.range_overrides.shadow.filter(|r| *r > 0.0).map_or(self.object_draw_radius, |r| r.min(self.object_draw_radius))
+    }
+
+    /// Ranges of the last rendered frame; zeros before the first frame.
+    pub fn range_report(&self) -> RangeReport {
+        let scale = self.last_lod_scale;
+        let at = |cells: f32| if scale > 0.0 { cells / scale } else { 0.0 };
+        RangeReport {
+            exact: at(2.0),
+            near_lod: at(8.0),
+            far_lod: at(32.0),
+            object_draw: self.object_draw_radius,
+            shadow: self.shadow_draw_radius(),
+            streaming: self.gpu_world.stream_range(),
+        }
+    }
+
     /// Voxel LOD cell size the shaders use, screen pixels. The setting can only coarsen the planet's
     /// static ceiling (exact voxels end at a fixed range for the planet size, so extra detail
     /// beyond it is never drawn), and a view from far above the surface coarsens further: a
@@ -2900,8 +2958,15 @@ impl VoxelRenderer {
         let exact_range = (self.radius * EXACT_RANGE_RADIUS_FRACTION).clamp(EXACT_RANGE_MIN, EXACT_RANGE_MAX);
         // Level 0 ends where distance * pixel_angle * lod_pixels reaches 2 (see voxel_lod_level).
         let ceiling = 2.0 / (pixel_angle.max(1e-6) * exact_range);
-        let range_pixels = self.voxel_distance_voxels.map_or(1.0, |range| 2.0 / (pixel_angle.max(1e-6) * range.max(1.0)));
-        let base = (self.voxel_lod_pixels * range_pixels).max(ceiling);
+        let o = self.range_overrides;
+        let absolute = [(o.exact, 2.0), (o.near_lod, 8.0), (o.far_lod, 32.0)].into_iter()
+            .find_map(|(radius, cells)| radius.filter(|r| *r > 0.0).map(|r| cells / (pixel_angle.max(1e-6) * r)));
+        // An absolute radius from `ranges` replaces the detail setting and the Voxel Distance range.
+        let requested = absolute.unwrap_or_else(|| {
+            let range_pixels = self.voxel_distance_voxels.map_or(1.0, |range| 2.0 / (pixel_angle.max(1e-6) * range.max(1.0)));
+            self.voxel_lod_pixels * range_pixels
+        });
+        let base = requested.max(ceiling);
         let altitude = camera.distance(self.center) - self.terrain[1];
         let radius = self.radius.max(1.0);
         let t = ((altitude / radius - ORBIT_START_RADII) / (ORBIT_FULL_RADII - ORBIT_START_RADII)).clamp(0.0, 1.0);
@@ -3347,6 +3412,7 @@ impl VoxelRenderer {
         let fog_start = self.fog_distance_m.max(0.0) * vi_core::units::VOXELS_PER_METRE;
         let fog_density = self.fog_density.max(0.0) * vi_core::units::WORLD_VOXEL_SIZE_M;
         self.gpu_world.set_pixel_angle(pixel_angle * lod_pixels);
+        self.last_lod_scale = pixel_angle * lod_pixels;
         let earth_dir = scene.earth_dir.normalize();
         let earth_axis = if earth_dir.y.abs() > 0.9 {
             Vec3::X
@@ -3596,7 +3662,7 @@ impl VoxelRenderer {
         }
         let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !ray_cost && !self.normals_debug;
         // The depth map's reach follows its resolution, so a texel stays finer than a voxel at any draw radius.
-        let shadow_reach = self.scene_shadows.reach(self.object_draw_radius);
+        let shadow_reach = self.scene_shadows.reach(self.shadow_draw_radius());
         let shadow_dirty = self.scene_shadows.prepare(queue, camera.position, scene.sun_dir, shadow_reach,
             shadow_enabled, self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
         let mut draws = if shadow_dirty {
