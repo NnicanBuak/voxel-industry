@@ -1,3 +1,4 @@
+use crate::PipelineGate as _;
 use crate::model_gpu::DrawSet;
 use vi_world::Flight;
 use bytemuck::{Pod, Zeroable};
@@ -65,7 +66,7 @@ fn make_object_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layo
     }
     let mut depth = depth_state(if fragment == "fs_marker_occluded" { wgpu::CompareFunction::Less } else { wgpu::CompareFunction::GreaterEqual });
     depth.depth_write_enabled = Some(!wireframe && !marker);
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
         multiview_mask: None,
         label: Some(fragment), layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -94,7 +95,7 @@ fn make_particle_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, la
     }
     let mut depth = depth_state(wgpu::CompareFunction::GreaterEqual);
     depth.depth_write_enabled = Some(!wireframe);
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
         multiview_mask: None,
         label: Some(fragment), layout: Some(layout),
         vertex: wgpu::VertexState { module: shader, entry_point: Some(if samples { "vs_particle_samples" } else { "vs_particle" }), buffers: &[],
@@ -1563,7 +1564,7 @@ impl VoxelRenderer {
             write_mask: wgpu::ColorWrites::ALL,
         })];
 
-        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let sky_pipeline = device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
             multiview_mask: None,
             label: Some("sky background"),
             layout: Some(&scene_layout),
@@ -1586,7 +1587,7 @@ impl VoxelRenderer {
         });
 
         let world_pipeline_started = std::time::Instant::now();
-        let world_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let world_pipeline = device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
             multiview_mask: None,
             label: Some("world pass"),
             layout: Some(&scene_layout),
@@ -1647,7 +1648,7 @@ impl VoxelRenderer {
         let particle_pipeline = make_particle_pipeline(device, &particle_shader, &scene_layout, "fs_particle_fast", cache_ref);
         let scene_object_shader = object_shader;
         let scene_particle_shader = particle_shader;
-        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let composite_pipeline = device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
             multiview_mask: None,
             label: Some("composite pass"),
             layout: Some(&composite_pipeline_layout),
@@ -2009,7 +2010,7 @@ impl VoxelRenderer {
         let constants = [
             ("EVALUATE_SHADOWS", if fragment_entry == "fs_world_geometry" { 0.0 } else { 1.0 }),
         ];
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
             multiview_mask: None,
             label: Some(label),
             layout: Some(layout),
@@ -2271,7 +2272,7 @@ impl VoxelRenderer {
                                 operation: wgpu::BlendOperation::Add,
                             },
                         };
-                        pipelines.smoke = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        pipelines.smoke = Some(device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
                             multiview_mask: None,
                             label: Some("smoke"), layout: Some(&smoke_layout),
                             vertex: wgpu::VertexState { module: &particle_shader, entry_point: Some("vs_smoke"), buffers: &[],

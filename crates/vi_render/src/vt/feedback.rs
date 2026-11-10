@@ -1,6 +1,7 @@
 //! GPU feedback: a reduced-resolution depth pass over visible SVT draws sets one bit per wanted
 //! page table entry. The bitset deduplicates on the GPU for free (one bit per page), and a ring
 //! of mappable copies brings it back a few frames later without stalling.
+use crate::PipelineGate as _;
 use std::sync::{
     atomic::{AtomicU8, Ordering::{Acquire, Release}},
     Arc,
@@ -59,7 +60,7 @@ pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 
 /// Depth-only pipeline running `fs_vt_feedback` over the regular glTF vertex stream.
 pub(crate) fn pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, attributes: &[wgpu::VertexAttribute], cache: Option<&wgpu::PipelineCache>) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
         label: Some("SVT feedback"),
         layout: Some(layout),
         vertex: wgpu::VertexState {

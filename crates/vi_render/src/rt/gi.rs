@@ -11,6 +11,7 @@
 //!
 //! `N` is the pixel count, `Q` the half-resolution pixel count.
 
+use crate::PipelineGate as _;
 use wgpu::util::DeviceExt;
 
 /// Mirror of `GiParams` in rt_gi.wgsl.
@@ -119,7 +120,7 @@ impl RtGi {
         });
         let pipeline = |entry: &'static str| {
             let constants = [("HARDWARE_TRAVERSAL", if entry == "gi_trace_rt" { 1.0 } else { 0.0 })];
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.create_compute_pipeline_gated(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 module: &module,

@@ -4,6 +4,7 @@
 //! representation (Grid, SVO or HashDAG), so the same cache serves every backend and tracer.
 //! The CPU side owns the buffers, the per-frame parameters, edit invalidation boxes and the
 //! Adaptive Ray Budget controller; the GPU decides which entries need rays.
+use crate::PipelineGate as _;
 use crate::wgpu;
 use bytemuck::{Pod, Zeroable};
 use glam::IVec3;
@@ -165,7 +166,7 @@ impl Hvic {
                     source: wgpu::ShaderSource::Wgsl(source.into()),
                 });
                 let pipeline_cache = shader_cache.as_ref().and_then(|c| c.pipeline.as_ref());
-                let compute = |entry: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                let compute = |entry: &str| d.create_compute_pipeline_gated(&wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
                     layout: Some(&pl),
                     module: &m,

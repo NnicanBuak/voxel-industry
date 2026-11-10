@@ -1,3 +1,4 @@
+use crate::PipelineGate as _;
 use crate::model::{ModelAsset, ModelInstance, Vertex};
 use anyhow::{ensure, Result};
 use glam::{Mat4, Vec3};
@@ -255,7 +256,7 @@ impl ModelRenderer {
         });
         let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x2,4=>Float32x4,5=>Float32x4];
         let pipeline = |blend, wire| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
                 multiview_mask: None,
                 label: Some("glTF PBR"),
                 layout: Some(&layout),
@@ -310,7 +311,7 @@ impl ModelRenderer {
             bind_group_layouts: &[Some(shadow_layout), Some(&material_layout), Some(&draw_layout), Some(&vt.sample_layout)],
             immediate_size: 0,
         });
-        let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let shadow = device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
             multiview_mask: None,
             label: Some("glTF triangle shadow"), layout: Some(&shadow_pipeline_layout),
             vertex: wgpu::VertexState { module: &shadow_shader, entry_point: Some("vs_shadow"),

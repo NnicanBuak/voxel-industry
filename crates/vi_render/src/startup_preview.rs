@@ -1,3 +1,4 @@
+use crate::PipelineGate as _;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
@@ -66,7 +67,7 @@ impl StartupPreview {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
                 multiview_mask: None,
                 label: Some("startup preview pipeline"),
                 layout: Some(&pipeline_layout),

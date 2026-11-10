@@ -3,6 +3,7 @@
 //! The scene is rendered at the internal resolution with a sub-pixel camera jitter (Halton 2,3);
 //! this pass folds it into a history at the output resolution, reprojecting by camera motion and
 //! depth. Off by default (`--taa`), standard path only.
+use crate::PipelineGate as _;
 use crate::wgpu;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
@@ -92,7 +93,7 @@ impl Taa {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
             multiview_mask: None,
             label: Some("taa pipeline"),
             layout: Some(&pipeline_layout),

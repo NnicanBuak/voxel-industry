@@ -1,3 +1,4 @@
+use crate::PipelineGate as _;
 use crate::{impostor::*, model_gpu::MaterialUniform, Camera, ModelInstance, ModelPbrSettings};
 
 use std::{collections::HashMap, sync::Arc};
@@ -123,7 +124,7 @@ impl ImpostorRenderer {
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })];
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
                     label: Some("impostor cards"),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {

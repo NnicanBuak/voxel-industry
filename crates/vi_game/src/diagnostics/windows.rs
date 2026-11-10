@@ -5,6 +5,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     MiniDumpNormal, MiniDumpWriteDump, SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
     MINIDUMP_EXCEPTION_INFORMATION,
 };
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+};
 use windows_sys::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
@@ -110,12 +114,23 @@ unsafe extern "system" fn unhandled_exception(exception: *const EXCEPTION_POINTE
                 let record = &*(*exception).ExceptionRecord;
                 let _ = writeln!(
                     report,
-                    "\n=== NATIVE EXCEPTION | {} ===\ncode=0x{:08x}; address={:p}; thread={}",
+                    "\n=== NATIVE EXCEPTION | {} ===\ncode=0x{:08x}; address={:p}; thread={} ({})",
                     super::build_id(),
                     record.ExceptionCode as u32,
                     record.ExceptionAddress,
-                    GetCurrentThreadId()
+                    GetCurrentThreadId(),
+                    std::thread::current().name().unwrap_or("unnamed")
                 );
+                // Access violation: parameter 0 is 0 read / 1 write / 8 execute, 1 the target address.
+                if record.NumberParameters >= 2 {
+                    let _ = writeln!(
+                        report,
+                        "access={}; target=0x{:x}; faulting module: {}",
+                        record.ExceptionInformation[0],
+                        record.ExceptionInformation[1],
+                        module_at(record.ExceptionAddress)
+                    );
+                }
             }
             let _ = writeln!(report, "{}", crate::hardware::crash_memory_report());
             let _ = report.flush();
@@ -152,4 +167,17 @@ unsafe extern "system" fn unhandled_exception(exception: *const EXCEPTION_POINTE
     }
     // Continue normal Windows crash handling; never resume execution after a fault.
     0
+}
+
+/// `module+offset` for an address, so the log names the faulting DLL without a debugger.
+unsafe fn module_at(address: *mut core::ffi::c_void) -> String {
+    let mut module = std::ptr::null_mut();
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    if GetModuleHandleExW(flags, address.cast(), &mut module) == 0 || module.is_null() {
+        return "unknown".into();
+    }
+    let mut name = [0u16; 260];
+    let length = GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) as usize;
+    let name = String::from_utf16_lossy(&name[..length.min(name.len())]);
+    format!("{name}+0x{:x}", address as usize - module as usize)
 }
