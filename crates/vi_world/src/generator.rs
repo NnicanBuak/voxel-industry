@@ -2024,6 +2024,7 @@ mod cave_version_tests {
         cfg.regolith.thickness_m = 5.5;
         cfg.regolith.thickness_variation_m = 0.5;
         cfg.caves.enabled = true;
+        cfg.terrain.chunky.enabled = true;
         let defaults = WorldConfig::default();
         cfg.layers = defaults.layers;
         cfg.core = defaults.core;
@@ -2319,6 +2320,7 @@ mod chunky_tests {
         cfg.regolith.thickness_m = 5.5;
         cfg.regolith.thickness_variation_m = 0.5;
         cfg.caves.enabled = true;
+        cfg.terrain.chunky.enabled = true;
         let defaults = WorldConfig::default();
         cfg.layers = defaults.layers;
         cfg.core = defaults.core;
@@ -2480,6 +2482,7 @@ mod chunky_surface_tests {
         cfg.regolith.thickness_m = 5.5;
         cfg.regolith.thickness_variation_m = 0.5;
         cfg.caves.enabled = true;
+        cfg.terrain.chunky.enabled = true;
         let defaults = WorldConfig::default();
         cfg.layers = defaults.layers;
         cfg.core = defaults.core;

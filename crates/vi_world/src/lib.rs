@@ -99,6 +99,8 @@ pub mod test_util {
         // Terrain-sensitive fixtures expect the pre-ice crust; ice tests enable it explicitly.
         cfg.ice.enabled = false;
         cfg.caves.enabled = false;
+        // Fixtures expect exact, unblocked terrain; chunky tests enable it explicitly.
+        cfg.terrain.chunky.enabled = false;
         // Preserve the original small fixtures' layer thickness in voxels. Production worlds
         // retain their metre-based settings; a tiny test moon must still expose every layer.
         let scale = vi_core::units::WORLD_VOXEL_SIZE_M * 6.0;
