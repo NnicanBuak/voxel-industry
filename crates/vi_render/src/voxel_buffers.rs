@@ -938,7 +938,6 @@ impl GpuWorld {
     }
 
     /// Runtime exact range in voxels (`stream_plan::RANGE_MAX` when unthrottled).
-    pub fn effective_range(&self) -> f32 { self.range.range() }
 
     fn budget(&self) -> u64 {
         let limit = (self.max_buffer_bytes as f64 * DEFAULT_BUDGET_SHARE) as u64;
