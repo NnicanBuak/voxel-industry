@@ -629,6 +629,8 @@ pub struct PassTimes {
     pub composite: f32,
     /// Temporal anti-aliasing resolve (only with TAA on).
     pub taa: f32,
+    /// Cached tracer's hit pass (Smoothness Quality Screen only); `world` is then the shading pass.
+    pub cache_hits: f32,
     pub vortex: f32,
     /// Separate glTF pass (profiling only).
     pub models: f32,
@@ -658,7 +660,7 @@ impl PassTimes {
     pub fn total(&self) -> f32 {
         self.normals + self.world + self.cache + self.rt_trace + self.rt_shadow + self.models + self.model_shadows + self.svt_feedback
             + self.particles + self.smoke + self.boxes + self.clipmaps + self.gi + self.vortex + self.composite + self.taa
-            + self.viewmodel_shadows + self.viewmodels + self.impostors
+            + self.viewmodel_shadows + self.viewmodels + self.impostors + self.cache_hits
     }
 
     fn from_ticks(ticks: &[u64], period: f32) -> Self {
@@ -675,6 +677,7 @@ impl PassTimes {
             objects: ms(SLOT_BOXES) + ms(SLOT_PARTICLES),
             composite: ms(SLOT_COMPOSITE),
             taa: ms(SLOT_TAA),
+            cache_hits: ms(SLOT_CACHE_HITS),
             vortex: ms(SLOT_VORTEX),
             models: ms(SLOT_MODELS),
             model_shadows: ms(SLOT_MODEL_SHADOWS),
@@ -774,6 +777,8 @@ const SLOT_COMPOSITE: usize = 2;
 const SLOT_CLIPMAPS: usize = 3;
 const SLOT_CACHE: usize = 6;
 const SLOT_GI: usize = 9;
+/// Hit-resolve pass of the cached tracer while screen-space smoothing splits it from shading.
+const SLOT_CACHE_HITS: usize = 11;
 const SLOT_MODELS: usize = 12;
 const SLOT_SMOKE: usize = 13;
 const SLOT_PARTICLES: usize = 14;
@@ -1271,6 +1276,9 @@ pub struct VoxelRenderer {
     pub flat_shading: bool,
     /// Minimal stone variation and volumetric ice (off on Low). Glowing ore is always on.
     pub material_detail: bool,
+    /// Smoothness Quality "Screen": blur the lighting normal of voxel surfaces in screen space. Only
+    /// the cached tracer (the default) has the per-pixel hit records the blur reads.
+    pub screen_smoothing: bool,
     /// Optional sparse octree traversal; independent of quality presets.
     pub svo: bool,
     /// Diagnostic material HashDAG; independent of presets and the HW/SW tracer.
@@ -1932,6 +1940,7 @@ impl VoxelRenderer {
             exact_voxels: false,
             flat_shading: false,
             material_detail: false,
+            screen_smoothing: false,
             svo: false,
             hashdag: false,
             render_mode: crate::rt::RenderMode::Standard,
@@ -3542,8 +3551,23 @@ impl VoxelRenderer {
         if cache_active {
             self.cached_renderer.as_ref().unwrap().encode_prepare(encoder,&self.bind_group,
                 timer.map(|t|t.compute_writes(SLOT_CACHE as u32)));
+            if self.screen_smoothing {
+                // Hits first, so the shading pass can read every neighbour's normal.
+                let mut hits = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    multiview_mask: None,
+                    label: Some("cached voxel hits"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { depth_slice: None,
+                        view: &targets.hdr, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: timer.and_then(|t| t.writes(SLOT_CACHE_HITS as u32)),
+                    occlusion_query_set: None,
+                });
+                self.cached_renderer.as_ref().unwrap().draw_hits(&mut hits, &self.bind_group);
+            }
             let mut pass=scene_pass(encoder,targets,timer,"cached voxel geometry",true,SLOT_WORLD as u32);
-            self.cached_renderer.as_ref().unwrap().draw(&mut pass,&self.bind_group);
+            self.cached_renderer.as_ref().unwrap().draw(&mut pass,&self.bind_group,self.screen_smoothing);
             draws += 1;
         } else if trace_world && split {
             self.encode_split_lighting(encoder, targets, timer);
