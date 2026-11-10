@@ -784,6 +784,9 @@ struct NearStream {
     run_silhouette: u64,
     run_urgent: u64,
     hard_stops: u64,
+    /// Asynchronous pyramids committed, and jobs cancelled by a change during their build.
+    pyramid_commits: u64,
+    pyramid_cancels: u64,
     blocked_ahead_frames: u32,
     settled_run: u32,
     settle_frame: Option<u32>,
@@ -799,6 +802,8 @@ impl NearStream {
         self.run_silhouette += u64::from(upload.run_silhouette);
         self.run_urgent += u64::from(upload.run_urgent);
         self.hard_stops += u64::from(upload.hard_stopped);
+        self.pyramid_commits += u64::from(upload.pyramid_commits);
+        self.pyramid_cancels += u64::from(upload.pyramid_cancels);
         let kinds = renderer.unsettled_near(world, NEAR_ZONE_REGIONS);
         for (sum, k) in self.kind_sum.iter_mut().zip(kinds) { *sum += u64::from(k); }
         let unsettled = kinds.iter().sum::<u32>();
@@ -838,6 +843,8 @@ impl NearStream {
             .num("stream_run_silhouette_per_sync", self.run_silhouette as f64 / self.frames.max(1) as f64)
             .num("stream_run_urgent_per_sync", self.run_urgent as f64 / self.frames.max(1) as f64)
             .num("stream_hard_stop_syncs", self.hard_stops as f64)
+            .num("stream_pyramid_commits", self.pyramid_commits as f64)
+            .num("stream_pyramid_cancels", self.pyramid_cancels as f64)
             .num("stream_near_queued_mean",self.kind_sum[0] as f64 / self.frames.max(1) as f64)
             .num("stream_near_far_tier_mean", self.kind_sum[1] as f64 / self.frames.max(1) as f64)
             .num("stream_near_ungenerated_mean", self.kind_sum[2] as f64 / self.frames.max(1) as f64)
