@@ -692,10 +692,9 @@ impl WorldGenPanel {
             let c = &mut d.caves;
             changed |= ui.checkbox(&mut c.enabled, "пещеры").changed();
             ui.add_enabled_ui(c.enabled, |ui| {
-                changed |= slider(ui, "плотность", &mut c.density, 0.0..=3.0, "Множитель числа залов, куполов, разломов и гротов");
+                changed |= slider(ui, "плотность", &mut c.density, 0.0..=6.0, "Множитель числа залов, куполов, разломов и гротов");
                 changed |= slider(ui, "размер", &mut c.size, 0.25..=3.0, "Множитель размеров полостей и ходов. Размеры — доли радиуса: на Луне в 10 000 вокселей залы шириной 70–150 м");
                 changed |= slider(ui, "доля входов", &mut c.entrance_chance, 0.0..=1.0, "Доля верхних залов с выходом на поверхность (не меньше трёх)");
-                changed |= slider(ui, "радиус входа, м", &mut c.entrance_radius_m, 0.5..=10.0, "Радиус шахты входа на Луне в 10 000 вокселей; меньшие Луны уменьшают его, но не меньше 1,2 м");
             });
         });
 

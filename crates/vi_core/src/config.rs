@@ -122,21 +122,18 @@ impl Default for CoreConfig {
 #[serde(default)]
 pub struct CaveConfig {
     pub enabled: bool,
-    /// Multiplier on the number of chambers; 1 is the designed density.
+    /// Multiplier on the number of chambers; 1 is the designed density (default 3).
     pub density: f32,
     /// Multiplier on chamber and tunnel sizes (0.25..3). Sizes are shares of the moon radius,
     /// so a larger moon has proportionally larger caves.
     pub size: f32,
     /// Share of outer-layer chambers that open to the surface (at least two when any exist).
     pub entrance_chance: f32,
-    /// Radius of a surface entrance shaft on the reference moon of 10 000 voxels, metres; other
-    /// moons scale it with their radius, but never below 1.2 m.
-    pub entrance_radius_m: f32,
 }
 
 impl Default for CaveConfig {
     fn default() -> Self {
-        Self { enabled: true, density: 1.0, size: 1.0, entrance_chance: 0.25, entrance_radius_m: 3.0 }
+        Self { enabled: true, density: 3.0, size: 2.0, entrance_chance: 0.75 }
     }
 }
 
