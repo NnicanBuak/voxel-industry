@@ -99,7 +99,7 @@ pub struct Args {
     pub render_height: Option<u32>,
     /// Window frame rate cap without VSync, 0 = uncapped. Default: 60.
     pub fps_limit: Option<u32>,
-    /// Override the saved VSync preference. Default: enabled.
+    /// Override the saved VSync preference. Default: disabled.
     pub vsync: Option<bool>,
     /// Progressive world tracing block edge: 1 (off), 2 or 4.
     pub progressive: Option<u32>,
@@ -144,8 +144,8 @@ pub struct Args {
     pub voxel_lod_pixels: Option<f32>,
     /// `--voxel-detail low|medium|high|ultra`.
     pub voxel_detail: Option<crate::graphics::VoxelDetail>,
-    /// `--normals off|standard|high`.
-    pub normals: Option<crate::graphics::NormalQuality>,
+    /// `--smoothness off|screen|standard|high` (`--normals` is the old name).
+    pub smoothness: Option<crate::graphics::SmoothnessQuality>,
     /// Streaming virtual textures for models with baked packs; `None` follows `VI_SVT`.
     pub svt: Option<bool>,
     pub svt_budget_mib: Option<u32>,
@@ -153,10 +153,10 @@ pub struct Args {
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|vacuum-ball|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-fly M/S] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|horizon|cave|underground|space|mass-destruction] [--bench-out FILE.json|FILE.csv] [--bench-isolate a|b|c|d|e|f] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--taa|--no-taa] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--debug-view normals|cost|tree|residency|hvic] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--no-warmup] [--model-shadows|--no-model-shadows] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--normals off|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|vacuum-ball|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-fly M/S] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|horizon|cave|underground|space|mass-destruction] [--bench-out FILE.json|FILE.csv] [--bench-isolate a|b|c|d|e|f] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--taa|--no-taa] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--debug-view normals|cost|tree|residency|hvic] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--no-warmup] [--model-shadows|--no-model-shadows] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--smoothness off|screen|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
 
 #[cfg(not(any(debug_assertions, test)))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--taa|--no-taa] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--no-warmup] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--normals off|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--taa|--no-taa] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--no-warmup] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--smoothness off|screen|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -275,7 +275,7 @@ impl Args {
             fog_density: None,
             voxel_lod_pixels: None,
             voxel_detail: None,
-            normals: None,
+            smoothness: None,
         };
         while let Some(arg) = it.next() {
             let mut value = || it.next().with_context(|| format!("{arg} needs a value\n{USAGE}"));
@@ -473,13 +473,14 @@ impl Args {
                         other => bail!("unknown --voxel-detail '{other}' (low, medium, high, ultra)"),
                     });
                 }
-                "--normals" => {
-                    use crate::graphics::NormalQuality;
-                    args.normals = Some(match value()?.as_str() {
-                        "off" => NormalQuality::Off,
-                        "standard" => NormalQuality::Standard,
-                        "high" => NormalQuality::High,
-                        other => bail!("unknown --normals '{other}' (off, standard, high)"),
+                "--smoothness" | "--normals" => {
+                    use crate::graphics::SmoothnessQuality;
+                    args.smoothness = Some(match value()?.as_str() {
+                        "off" => SmoothnessQuality::Off,
+                        "screen" => SmoothnessQuality::Screen,
+                        "standard" => SmoothnessQuality::Standard,
+                        "high" => SmoothnessQuality::High,
+                        other => bail!("unknown --smoothness '{other}' (off, screen, standard, high)"),
                     });
                 }
                 "--fog-density" => {
