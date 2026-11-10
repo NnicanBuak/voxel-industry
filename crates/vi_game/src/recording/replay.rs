@@ -185,6 +185,7 @@ impl RenderState {
         self.renderer.sync(device, queue, &mut game.world);
         cpu.gpu_upload_prep_ms = ms(lap);
         self.renderer.set_objects(device, queue, &game.overlay_instances());
+        self.renderer.set_debris(queue, &game.debris_bodies());
         let scene = game.scene_params_for_camera(false, camera);
         let lap = Instant::now();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("recording replay") });

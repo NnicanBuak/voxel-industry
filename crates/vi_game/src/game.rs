@@ -43,6 +43,8 @@ const SIM_TIMING_LOG_CAP: usize = 64;
 const MAX_PHYSICS_STEPS_PER_FRAME: u32 = 6;
 /// Rock fragments within this distance of the feet collide with the player, metres.
 const FRAGMENT_COLLIDER_REACH_M: f32 = 12.0;
+/// Most rock fragments drawn at once (nearest to the eye); each costs a ray-marched box.
+pub const MAX_DRAWN_FRAGMENTS: usize = 64;
 /// Smaller fragments are pebbles the player walks over.
 const FRAGMENT_COLLIDER_MIN_VOXELS: u32 = 64;
 /// Below this fraction of surface gravity the player is in open space and dies.
@@ -2054,25 +2056,27 @@ impl Game {
         self.tool_palette.append_held(objects, hand, held);
     }
 
-    /// One rotated cube per exposed voxel of every rock fragment, at the pose interpolated
-    /// between ticks. The voxel list comes from the shape and changes only when a fragment
-    /// splits; moving a fragment never touches the terrain on the GPU.
-    fn append_fragments(&self, objects: &mut Vec<ObjectInstance>) {
+    /// Rock fragments for the ray-marched pass: each is its own voxel grid plus the pose
+    /// interpolated between ticks, nearest the eye first. The renderer uploads a grid once per
+    /// shape (it changes only when a fragment splits); moving a body only moves its box.
+    /// At most [`MAX_DRAWN_FRAGMENTS`] are drawn.
+    pub fn debris_bodies(&self) -> Vec<vi_render::DebrisBody> {
+        #[cfg(any(debug_assertions, test))]
+        if self.cataclysm.is_some() { return Vec::new(); }
         let alpha = self.tick_alpha();
-        for fragment in self.world.fragments() {
+        let eye = self.aim_eye_look().0;
+        let mut bodies: Vec<(f32, vi_render::DebrisBody)> = self.world.fragments().iter().map(|fragment| {
             let (position, rotation) = fragment.interpolated(alpha);
-            let shape = &fragment.shape;
-            for &i in &shape.surface {
-                let local = shape.center_of(i as usize) - shape.com;
-                objects.push(ObjectInstance {
-                    center: (position + rotation * local).to_array(),
-                    block: 0.0,
-                    half_extents: [0.5; 3],
-                    material: shape.cells[i as usize] as u32,
-                    rotation: rotation.to_array(),
-                });
-            }
+            (position.distance_squared(eye), vi_render::DebrisBody {
+                shape: fragment.shape.clone(), position, rotation, seed: fragment.id as u32,
+            })
+        }).collect();
+        if bodies.len() > MAX_DRAWN_FRAGMENTS {
+            bodies.select_nth_unstable_by(MAX_DRAWN_FRAGMENTS, |a, b| a.0.total_cmp(&b.0));
+            bodies.truncate(MAX_DRAWN_FRAGMENTS);
         }
+        bodies.sort_by(|a, b| a.0.total_cmp(&b.0));
+        bodies.into_iter().map(|(_, body)| body).collect()
     }
 
     fn object_instances_with_held(&self, include_held: bool) -> Vec<ObjectInstance> {
@@ -2130,7 +2134,6 @@ impl Game {
             }
         }
         self.tool_palette.append_meteors(&mut objects, &self.meteors.active);
-        self.append_fragments(&mut objects);
         objects
     }
 

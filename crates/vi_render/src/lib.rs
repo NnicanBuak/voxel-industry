@@ -3,6 +3,7 @@
 mod gpu;
 mod stream_plan;
 mod box_models;
+pub mod debris_gpu;
 mod model;
 mod model_gpu;
 pub mod impostor;
@@ -44,6 +45,7 @@ pub use vt::{SvtDebugView, SvtSettings, SvtStats, VirtualTextureSet};
 pub use gpu::{read_texture_rgba8, Gpu, GraphicsBackend};
 pub use rt::{RenderMode, RtStatus};
 pub use voxel_normals::{NormalCacheStats, NormalSettings, VoxelNormalCache};
+pub use debris_gpu::DebrisBody;
 pub use renderer::{Camera, ShadowMode, ObjectInstance, PassTimes, GpuTimings, RenderFrameStats, LightingQuality, UploadPrepTimes, PreviewBox, PreviewKind, SceneParams, VoxelRenderer, PROGRESSIVE_SAMPLES, MIN_RENDER_SCALE, SUN_ANGULAR_RADIUS, DEFAULT_CAVE_AMBIENT, LEGACY_CAVE_AMBIENT};
 pub use startup_preview::StartupPreview;
 pub use sample_budget::SamplesStats;

@@ -56,11 +56,11 @@ fn create_world_shader_module(
 fn make_object_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout,
     vertex: &'static str, fragment: &'static str, cull_mode: Option<wgpu::Face>, cache: Option<&wgpu::PipelineCache>) -> wgpu::RenderPipeline {
     let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Uint32, 4 => Float32x4];
-    let geometry = fragment == "fs_object_geometry";
-    let wireframe = fragment == "fs_object_wire";
+    let geometry = fragment == "fs_object_geometry" || fragment == "fs_debris_geometry";
+    let wireframe = fragment == "fs_object_wire" || fragment == "fs_debris_wire";
     let marker = fragment.starts_with("fs_marker_");
     let constants = [("EVALUATE_SHADOWS", if geometry { 0.0 } else { 1.0 })];
-    let mut targets = if geometry { sample_lighting::geometry_targets().to_vec() } else if fragment == "fs_object_samples" { VoxelRenderer::history_targets(None).to_vec() } else { VoxelRenderer::hdr_targets().to_vec() };
+    let mut targets = if geometry { sample_lighting::geometry_targets().to_vec() } else if fragment == "fs_object_samples" || fragment == "fs_debris_samples" { VoxelRenderer::history_targets(None).to_vec() } else { VoxelRenderer::hdr_targets().to_vec() };
     if wireframe {
         targets[0].as_mut().unwrap().blend = Some(wgpu::BlendState::ALPHA_BLENDING);
     }
@@ -590,6 +590,25 @@ fn visible_objects(
     (visible, count)
 }
 
+/// Rock-fragment boxes in the view and within the draw radius. Unsorted: the depth test orders
+/// them, and a camera inside a box is kept (its back faces are shaded).
+fn visible_debris(boxes: &[ObjectInstance], position: Vec3, view_proj: Mat4, draw_radius: f32) -> Vec<ObjectInstance> {
+    let rows = view_proj.transpose();
+    let planes = [
+        rows.w_axis + rows.x_axis,
+        rows.w_axis - rows.x_axis,
+        rows.w_axis + rows.y_axis,
+        rows.w_axis - rows.y_axis,
+        rows.w_axis - rows.z_axis,
+    ].map(|p| p / p.truncate().length());
+    boxes.iter().copied().filter(|object| {
+        let center = Vec3::from_array(object.center) - position;
+        let radius = Vec3::from_array(object.half_extents).length();
+        within_object_radius(center, radius, draw_radius)
+            && !planes.iter().any(|p| p.dot(center.extend(1.0)) < -radius - NEAR)
+    }).collect()
+}
+
 /// How far (voxels) a primary ray that starts inside solid terrain looks for air before it ends as
 /// a miss. Mirrors `SEEK_AIR_RANGE` in common.wgsl; without it every ray from inside rock walks
 /// solid chunks until it leaves the moon.
@@ -1035,6 +1054,8 @@ pub(crate) struct WireframePipelines {
 pub(crate) struct ScenePipelines {
     objects: wgpu::RenderPipeline,
     inside: wgpu::RenderPipeline,
+    /// Ray-marched rock fragments (`vs_debris` boxes).
+    debris: wgpu::RenderPipeline,
     particles: wgpu::RenderPipeline,
 }
 
@@ -1057,6 +1078,7 @@ pub(crate) struct BasePipelines {
     world_pipeline: wgpu::RenderPipeline,
     object_inside_pipeline: wgpu::RenderPipeline,
     object_pipeline: wgpu::RenderPipeline,
+    debris_pipeline: wgpu::RenderPipeline,
     marker_visible_pipeline: wgpu::RenderPipeline,
     marker_occluded_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
@@ -1168,6 +1190,7 @@ pub struct VoxelRenderer {
     pub normals: crate::voxel_normals::VoxelNormalCache,
     object_pipeline: wgpu::RenderPipeline,
     object_inside_pipeline: wgpu::RenderPipeline,
+    debris_pipeline: wgpu::RenderPipeline,
     marker_visible_pipeline: wgpu::RenderPipeline,
     marker_occluded_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
@@ -1202,6 +1225,12 @@ pub struct VoxelRenderer {
     instance_count: u32,
     outside_count: u32,
     marker_count: u32,
+    /// Ray-marched rock fragments: resident grids, their world boxes, and the instance range
+    /// (after the markers) of those inside the view.
+    debris_store: crate::debris_gpu::DebrisStore,
+    debris_boxes: Vec<ObjectInstance>,
+    debris_start: u32,
+    debris_count: u32,
     objects: Vec<ObjectInstance>,
     models: Option<crate::model_gpu::ModelRenderer>,
     scene_shadows: crate::scene_shadows::SceneShadows,
@@ -1643,6 +1672,8 @@ impl VoxelRenderer {
             "vs_object_inside", "fs_object_fast", None, cache_ref);
         let object_pipeline = make_object_pipeline(device, &object_shader, &scene_layout,
             "vs_object", "fs_object_fast", Some(wgpu::Face::Back), cache_ref);
+        let debris_pipeline = make_object_pipeline(device, &object_shader, &scene_layout,
+            "vs_debris", "fs_debris_fast", None, cache_ref);
         let marker_visible_pipeline = make_object_pipeline(device, &object_shader, &scene_layout, "vs_object_inside", "fs_marker_visible", None, cache_ref);
         let marker_occluded_pipeline = make_object_pipeline(device, &object_shader, &scene_layout, "vs_object_inside", "fs_marker_occluded", None, cache_ref);
         let particle_pipeline = make_particle_pipeline(device, &particle_shader, &scene_layout, "fs_particle_fast", cache_ref);
@@ -1683,7 +1714,7 @@ impl VoxelRenderer {
         let clipmap_pipeline = Clipmaps::compile(device, &source_layout, cache_ref);
         stage_done(4);
         let normal_pipelines = crate::voxel_normals::VoxelNormalCache::compile(device, &source_layout, cache_ref);
-        BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline }
+        BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, debris_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline }
     }
 
     pub fn new_cached(
@@ -1748,7 +1779,7 @@ impl VoxelRenderer {
             mapped_at_creation: false,
         });
 
-        let BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline } = match &pipeline_cache {
+        let BasePipelines { source_layout, clipmap_pipeline, normal_pipelines, layout, composite_layout, fill_layout, scene_layout, fill_pipeline_layout, smoke_layout, smoke_pipeline_layout, world_shader, scene_object_shader, scene_particle_shader, sky_pipeline, world_pipeline, object_inside_pipeline, object_pipeline, debris_pipeline, marker_visible_pipeline, marker_occluded_pipeline, particle_pipeline, composite_pipeline, history_seed_pipeline } = match &pipeline_cache {
             Some(cache) => cache.base_pipelines(device, format),
             None => Self::compile_base_pipelines(device, format, None, |_| {}),
         };
@@ -1775,6 +1806,8 @@ impl VoxelRenderer {
                             "vs_object_inside", "fs_object", None, cache_ref),
                         objects: make_object_pipeline(&device, &object_shader, &scene_layout,
                             "vs_object", "fs_object", Some(wgpu::Face::Back), cache_ref),
+                        debris: make_object_pipeline(&device, &object_shader, &scene_layout,
+                            "vs_debris", "fs_debris", None, cache_ref),
                         particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle", cache_ref),
                     }
                 };
@@ -1863,6 +1896,7 @@ impl VoxelRenderer {
             normals,
             object_pipeline,
             object_inside_pipeline,
+            debris_pipeline,
             marker_visible_pipeline,
             marker_occluded_pipeline,
             particle_pipeline,
@@ -1894,6 +1928,10 @@ impl VoxelRenderer {
             instance_count: 0,
             outside_count: 0,
             marker_count: 0,
+            debris_store: Default::default(),
+            debris_boxes: Vec::new(),
+            debris_start: 0,
+            debris_count: 0,
             objects: Vec::new(),
             models: None,
             scene_shadows,
@@ -1986,6 +2024,8 @@ impl VoxelRenderer {
                     "vs_object", "fs_object_wire", Some(wgpu::Face::Back), cache),
                 inside: make_object_pipeline(device, &self.object_shader, &self.scene_pipeline_layout,
                     "vs_object_inside", "fs_object_wire", None, cache),
+                debris: make_object_pipeline(device, &self.object_shader, &self.scene_pipeline_layout,
+                    "vs_debris", "fs_debris_wire", None, cache),
                 particles: make_particle_pipeline(device, &self.particle_shader, &self.scene_pipeline_layout,
                     "fs_particle_wire", cache),
             },
@@ -2254,6 +2294,8 @@ impl VoxelRenderer {
                                 "vs_object_inside_samples", "fs_object_samples", None, cache_ref),
                             objects: make_object_pipeline(&device, &object_shader, &scene_layout,
                                 "vs_object_samples", "fs_object_samples", Some(wgpu::Face::Back), cache_ref),
+                            debris: make_object_pipeline(&device, &object_shader, &scene_layout,
+                                "vs_debris_samples", "fs_debris_samples", None, cache_ref),
                             particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle_samples", cache_ref),
                         });
                     }
@@ -2299,6 +2341,8 @@ impl VoxelRenderer {
                                 "vs_object_inside", "fs_object_geometry", None, cache_ref),
                             objects: make_object_pipeline(&device, &object_shader, &scene_layout,
                                 "vs_object", "fs_object_geometry", Some(wgpu::Face::Back), cache_ref),
+                            debris: make_object_pipeline(&device, &object_shader, &scene_layout,
+                                "vs_debris", "fs_debris_geometry", None, cache_ref),
                             particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle_geometry", cache_ref),
                         });
                     }
@@ -3057,6 +3101,34 @@ impl VoxelRenderer {
         }
     }
 
+    /// Replaces the rock fragments drawn by ray marching their own voxel grids, nearest first.
+    /// A body only moves its box; a grid is uploaded once per shape. Bodies that do not fit in the
+    /// grid store are left out. Returns how many were accepted.
+    pub fn set_debris(&mut self, queue: &wgpu::Queue, bodies: &[crate::DebrisBody]) -> usize {
+        if !self.debris_store.fits(bodies) {
+            // Shapes that are no longer shown still occupy slots: start over with the visible ones.
+            self.debris_store.clear();
+        }
+        let mut writes = Vec::new();
+        let mut boxes = Vec::with_capacity(bodies.len());
+        for body in bodies {
+            let Some(slot) = self.debris_store.slot_for(&body.shape, &mut writes) else { continue };
+            boxes.push(crate::debris_gpu::instance_for(body, slot));
+        }
+        let base = crate::debris_gpu::DEBRIS_BASE_VEC4 * 16;
+        let mut uploaded = 0;
+        for (offset, bytes) in &writes {
+            queue.write_buffer(&self.materials, base + offset, bytes);
+            uploaded += bytes.len();
+        }
+        if uploaded > 0 { note_upload(uploaded); }
+        if bytemuck::cast_slice::<_, u8>(&self.debris_boxes) != bytemuck::cast_slice::<_, u8>(&boxes) {
+            self.debris_boxes = boxes;
+            self.objects_dirty = true;
+        }
+        self.debris_boxes.len()
+    }
+
     /// Uploads glTF instances, reusing meshes/textures when only the animation pose changes.
     pub fn set_models(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[crate::ModelInstance]) -> anyhow::Result<()> {
         crate::model_gpu::ModelRenderer::validate_instances(instances)?;
@@ -3108,6 +3180,10 @@ impl VoxelRenderer {
         let (marker_visible, _) = visible_objects(&markers, position, view_proj, self.object_draw_radius);
         self.marker_count = marker_visible.len() as u32;
         visible.extend(marker_visible);
+        let debris_visible = visible_debris(&self.debris_boxes, position, view_proj, self.object_draw_radius);
+        self.debris_start = visible.len() as u32;
+        self.debris_count = debris_visible.len() as u32;
+        visible.extend(debris_visible);
         let needed = std::mem::size_of_val(visible.as_slice()) as u64;
         if needed > self.instances.size() {
             self.instances = create_instance_buffer(device, visible.len().next_power_of_two());
@@ -3307,18 +3383,22 @@ impl VoxelRenderer {
         let progressive = 1;
         let split = progressive == PROGRESSIVE_SAMPLES && self.samples_split_lighting;
         let accumulate = progressive == PROGRESSIVE_SAMPLES && !split;
-        if (accumulate || split) && !ray_cost && !self.normals_debug && (self.sample_object_reference.len() != self.objects.len()
-            || self.sample_object_reference.iter().zip(&self.objects).any(|(a, b)| {
-                a.material != b.material || a.block != b.block
-                    || !Vec3::from(a.center).abs_diff_eq(Vec3::from(b.center), VIEW_POSITION_EPS)
-                    || !Vec3::from(a.half_extents).abs_diff_eq(Vec3::from(b.half_extents), 1e-3)
-                    || !Vec4::from(a.rotation).abs_diff_eq(Vec4::from(b.rotation), 1e-4)
-            }))
-        {
-            // Compare against the last invalidated pose: small rounding errors remain
-            // harmless, while slow real movement eventually invalidates the history.
-            self.sample_object_reference.clone_from(&self.objects);
-            self.world_revision = self.world_revision.wrapping_add(1);
+        if (accumulate || split) && !ray_cost && !self.normals_debug {
+            // Overlay boxes and rock fragments both end up in the sampled image.
+            let current: Vec<ObjectInstance> = self.objects.iter().chain(&self.debris_boxes).copied().collect();
+            if self.sample_object_reference.len() != current.len()
+                || self.sample_object_reference.iter().zip(&current).any(|(a, b)| {
+                    a.material != b.material || a.block != b.block
+                        || !Vec3::from(a.center).abs_diff_eq(Vec3::from(b.center), VIEW_POSITION_EPS)
+                        || !Vec3::from(a.half_extents).abs_diff_eq(Vec3::from(b.half_extents), 1e-3)
+                        || !Vec4::from(a.rotation).abs_diff_eq(Vec4::from(b.rotation), 1e-4)
+                })
+            {
+                // Compare against the last invalidated pose: small rounding errors remain
+                // harmless, while slow real movement eventually invalidates the history.
+                self.sample_object_reference = current;
+                self.world_revision = self.world_revision.wrapping_add(1);
+            }
         }
         let debug_flags = scene.show_flagged_chunks as u32
             | if self.surface_grid { 32 } else { 0 }
@@ -3544,6 +3624,7 @@ impl VoxelRenderer {
                     pass.set_pipeline(&pipelines.scene.inside);
                     pass.draw(0..36, self.outside_count..self.instance_count);
                 }
+                self.draw_debris(&mut pass, &pipelines.scene.debris, None);
             }
             if let Some(models) = &self.models {
                 models.draw(&mut pass, camera.position, self.object_draw_radius, true, DrawSet::Scene, false);
@@ -3597,6 +3678,7 @@ impl VoxelRenderer {
                                 pass.draw(0..36, self.outside_count..self.instance_count);
                             }
                         }
+                        self.draw_debris(&mut pass, &self.debris_pipeline, None);
                     }
                 }
                 let color = |view| Some(wgpu::RenderPassColorAttachment { depth_slice: None,
@@ -3689,6 +3771,7 @@ impl VoxelRenderer {
                                 pass.draw(batch_phase * 36..(batch_phase + 1) * 36, self.outside_count..self.instance_count);
                             }
                         }
+                        self.draw_debris(&mut pass, &pipelines.debris, Some(batch_phase));
                     }
                 }
             }
@@ -3825,7 +3908,7 @@ impl VoxelRenderer {
         // The ray cost view shows primary rays only; rasterized boxes would cover them.
         if (self.world_visible || self.instance_count > 0) && !ray_cost && !accumulate && !split {
             let particles = self.opaque_particles() > 0;
-            let boxes = self.instance_count > 0;
+            let boxes = self.instance_count > 0 || self.debris_count > 0;
             if diag.is_some() {
                 // Profiling isolates the two categories into their own passes. Without it they
                 // share one pass, so the profiler is the only thing changing the pass structure.
@@ -4063,14 +4146,29 @@ impl VoxelRenderer {
     /// Legacy box objects of the object pass. Returns the draw calls recorded.
     fn draw_boxes(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
         pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.set_pipeline(self.full_scene_pipelines.as_ref().map_or(&self.object_pipeline, |p| &p.objects));
-        pass.set_vertex_buffer(0, self.instances.slice(..));
-        pass.draw(0..18, 0..self.outside_count);
-        if self.outside_count < self.instance_count {
-            pass.set_pipeline(self.full_scene_pipelines.as_ref().map_or(&self.object_inside_pipeline, |p| &p.inside));
-            pass.draw(0..36, self.outside_count..self.instance_count);
-            return 2;
+        let mut draws = 0;
+        if self.instance_count > 0 {
+            pass.set_pipeline(self.full_scene_pipelines.as_ref().map_or(&self.object_pipeline, |p| &p.objects));
+            pass.set_vertex_buffer(0, self.instances.slice(..));
+            pass.draw(0..18, 0..self.outside_count);
+            draws += 1;
+            if self.outside_count < self.instance_count {
+                pass.set_pipeline(self.full_scene_pipelines.as_ref().map_or(&self.object_inside_pipeline, |p| &p.inside));
+                pass.draw(0..36, self.outside_count..self.instance_count);
+                draws += 1;
+            }
         }
+        draws + self.draw_debris(pass, self.full_scene_pipelines.as_ref().map_or(&self.debris_pipeline, |p| &p.debris), None)
+    }
+
+    /// Rock fragments: one box each, the fragment shader marches the body's own voxel grid.
+    /// `batch` selects the sample tile of the budgeted Samples pass. Returns the draw calls recorded.
+    fn draw_debris(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, batch: Option<u32>) -> u32 {
+        if self.debris_count == 0 { return 0; }
+        pass.set_pipeline(pipeline);
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        let vertices = batch.map_or(0..36, |b| b * 36..(b + 1) * 36);
+        pass.draw(vertices, self.debris_start..self.debris_start + self.debris_count);
         1
     }
 
@@ -4121,6 +4219,7 @@ impl VoxelRenderer {
                         pass.draw(0..36, self.outside_count..self.instance_count);
                     }
                 }
+                self.draw_debris(&mut pass, &scene.debris, None);
             }
         }
         let fullscreen = |encoder: &mut wgpu::CommandEncoder, label, view, index, pipeline: &Option<wgpu::RenderPipeline>, groups: &[&wgpu::BindGroup]| {
@@ -4430,6 +4529,9 @@ fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) ->
     // Behind the 256 material entries: the brick light window, one f32 per brick (see common.wgsl).
     debug_assert_eq!(data.len() as u64, LIGHT_BASE_VEC4);
     let light_bytes = ((LIGHT_WINDOW as u64).pow(3) + (FAR_LIGHT_WINDOW as u64).pow(3)) * 4;
+    // Behind the light fields: the ray-marched rock fragments' voxel grids (debris_gpu.rs).
+    debug_assert_eq!(LIGHT_BASE_VEC4 * 16 + light_bytes, crate::debris_gpu::DEBRIS_BASE_VEC4 * 16);
+    let light_bytes = light_bytes + crate::debris_gpu::DEBRIS_REGION_BYTES;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("materials"),
         size: (data.len() * 16) as u64 + light_bytes,
@@ -4827,6 +4929,135 @@ mod tests {
             worst = worst.max(differing);
         }
         assert!(worst < 16, "an edit below the surface changed {worst} surface normals");
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; rock fragments are ray marched in their own voxel grids"]
+    fn debris_is_ray_marched_from_its_own_grid_and_follows_its_pose() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(32);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("debris regression"),
+            size: wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, texture.format(), &world);
+        let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 8.0);
+        let camera = Camera { position: aim + Vec3::new(10.0, 10.0, 20.0),
+            forward: Vec3::new(-10.0, -10.0, -20.0).normalize(), up: Vec3::Y, fov_y: 70f32.to_radians() };
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
+            show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
+        let rock = world.materials().iter()
+            .find(|m| m.state == vi_core::MaterialState::Solid).expect("a solid material").id;
+        // A 6 x 6 x 6 block with one corner column removed: only a grid walk can show the notch.
+        let size = glam::IVec3::splat(6);
+        let mut cells = vec![rock; 216];
+        for y in 0..6 { cells[5 + y * 6 + 5 * 36] = 0; }
+        let shape = std::sync::Arc::new(vi_world::FragmentShape::new(size, cells, Vec::new(), world.materials(),
+            vi_core::units::WORLD_VOXEL_SIZE_M).expect("shape"));
+        let draw = |renderer: &mut VoxelRenderer, world: &mut World| {
+            for _ in 0..4 {
+                renderer.sync(&gpu.device, &gpu.queue, world);
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (256, 256), &camera, &scene);
+                gpu.queue.submit([encoder.finish()]);
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            }
+            crate::read_texture_rgba8(&gpu, &texture).unwrap()
+        };
+        let differing = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4))
+            .filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 8)).count();
+        let body = |rotation: Quat| crate::DebrisBody { shape: shape.clone(), position: aim, rotation, seed: 3 };
+
+        let empty = draw(&mut renderer, &mut world);
+        assert_eq!(renderer.set_debris(&gpu.queue, &[body(Quat::IDENTITY)]), 1);
+        let upright = draw(&mut renderer, &mut world);
+        assert_eq!(renderer.debris_count, 1, "the fragment is inside the view");
+        let covered = differing(&empty, &upright);
+        eprintln!("debris covers {covered} of {} pixels", 256 * 256);
+        assert!(covered > 300, "the ray-marched fragment is not visible ({covered} pixels)");
+        assert_eq!(draw(&mut renderer, &mut world), upright, "the same pose must give the same image");
+
+        // Same grid, new transform: nothing is re-uploaded, the image follows the pose.
+        let resident = renderer.debris_store.resident();
+        renderer.set_debris(&gpu.queue, &[body(Quat::from_rotation_y(0.8))]);
+        assert_eq!(renderer.debris_store.resident(), resident, "a rotation must not add grids");
+        let turned = draw(&mut renderer, &mut world);
+        assert!(differing(&upright, &turned) > 60, "rotating the body did not change the image");
+        renderer.set_debris(&gpu.queue, &[crate::DebrisBody { position: aim + Vec3::new(6.0, 0.0, 0.0), ..body(Quat::IDENTITY) }]);
+        assert!(differing(&upright, &draw(&mut renderer, &mut world)) > 300, "moving the body did not move the image");
+
+        renderer.set_debris(&gpu.queue, &[]);
+        assert_eq!(draw(&mut renderer, &mut world), empty, "removing the body must restore the scene");
+        if let Ok(path) = std::env::var("VI_DEBRIS_CAPTURE") { std::fs::write(path, upright).unwrap(); }
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; prints the frame cost of ray-marched rock fragments (VI_DEBRIS_COST=1)"]
+    fn debris_pass_cost_with_zero_and_many_bodies() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(32);
+        let (w, h) = (1280u32, 720u32);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("debris cost"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let target = texture.create_view(&Default::default());
+        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, texture.format(), &world);
+        let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 8.0);
+        let camera = Camera { position: aim + Vec3::new(10.0, 10.0, 20.0),
+            forward: Vec3::new(-10.0, -10.0, -20.0).normalize(), up: Vec3::Y, fov_y: 70f32.to_radians() };
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+            earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
+            show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
+        let rock = world.materials().iter().find(|m| m.state == vi_core::MaterialState::Solid).expect("solid").id;
+        // A lumpy 10-voxel blob: about 500 solid cells of a 10^3 grid.
+        let size = glam::IVec3::splat(10);
+        let mut cells = vec![0u8; 1000];
+        for z in 0..10 { for y in 0..10 { for x in 0..10 {
+            let d = (glam::Vec3::new(x as f32, y as f32, z as f32) + 0.5 - 5.0).length();
+            if d < 5.0 - 0.7 * ((x * 7 + y * 3 + z * 5) % 3) as f32 { cells[x + y * 10 + z * 100] = rock; }
+        } } }
+        let shape = std::sync::Arc::new(vi_world::FragmentShape::new(size, cells, Vec::new(), world.materials(),
+            vi_core::units::WORLD_VOXEL_SIZE_M).expect("shape"));
+        // Grid spacing, voxels: 2.2 packs the 10-voxel bodies into a heavily overlapping worst case,
+        // 14 keeps them apart.
+        let spacing = std::env::var("VI_DEBRIS_SPACING").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(2.2);
+        let bodies = |n: usize| -> Vec<crate::DebrisBody> { (0..n).map(|i| {
+            let (col, row) = ((i % 16) as f32 - 7.5, (i / 16) as f32 - 3.5);
+            crate::DebrisBody { shape: shape.clone(),
+                position: aim + Vec3::new(col * spacing, row * spacing, (i % 5) as f32 * 1.5),
+                rotation: Quat::from_euler(glam::EulerRot::XYZ, i as f32 * 0.7, i as f32 * 1.3, i as f32 * 0.4), seed: i as u32 }
+        }).collect() };
+        let mut frame_ms = |renderer: &mut VoxelRenderer, world: &mut World| {
+            let mut run = |count: usize| {
+                let started = std::time::Instant::now();
+                for _ in 0..count {
+                    renderer.sync(&gpu.device, &gpu.queue, world);
+                    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                    renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, (w, h), &camera, &scene);
+                    gpu.queue.submit([encoder.finish()]);
+                    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                }
+                started.elapsed().as_secs_f64() * 1000.0 / count as f64
+            };
+            run(40);
+            run(20)
+        };
+        let base = frame_ms(&mut renderer, &mut world);
+        eprintln!("debris cost @ {w}x{h}: 0 bodies {base:.2} ms/frame");
+        for n in [1usize, 16, 64, 128] {
+            renderer.set_debris(&gpu.queue, &bodies(n));
+            let ms = frame_ms(&mut renderer, &mut world);
+            eprintln!("debris cost @ {w}x{h}: {n:>3} bodies ({} in view) {ms:.2} ms/frame, +{:.2} ms", renderer.debris_count, ms - base);
+        }
     }
 
     #[test]

@@ -1430,6 +1430,7 @@ impl App {
                 &gfx.gpu.queue,
                 &self.game.overlay_instances(),
             );
+            renderer.set_debris(&gfx.gpu.queue, &self.game.debris_bodies());
             let lap = timing.then(Instant::now);
             if let Err(error) = renderer.set_models(&gfx.gpu.device, &gfx.gpu.queue, &self.game.model_instances()) {
                 log::error!("glTF rendering: {error:#}");

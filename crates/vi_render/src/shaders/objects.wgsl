@@ -189,3 +189,320 @@ fn fs_marker_visible() -> @location(0) vec4f { return vec4f(1.0, 0.8, 0.06, 1.0)
 
 @fragment
 fn fs_marker_occluded() -> @location(0) vec4f { return vec4f(0.65, 0.19, 0.01, 1.0); }
+
+// ---------------------------------------------------------------- ray-marched rock fragments
+//
+// A fragment is one oriented box carrying its own small voxel grid (see debris_gpu.rs). The box
+// only bounds the work: the fragment shader moves the camera ray into the grid's local space,
+// walks the cells with a DDA and shades the first solid cell like a world voxel. Grids sit behind
+// the light fields in `materials`; every word is an f32 holding three 8-bit cells.
+
+const DEBRIS_BASE: u32 = 131328u;
+const DEBRIS_HEADER_WORDS: u32 = 1024u;
+
+struct DebrisOut {
+    @builtin(position) pos: vec4f,
+    @location(0) world: vec3f,
+    @location(1) @interpolate(flat) center: vec3f,
+    @location(2) @interpolate(flat) rot: vec4f,
+    @location(3) @interpolate(flat) half: vec3f,
+    @location(4) @interpolate(flat) slot: u32,
+    @location(5) @interpolate(flat) seed: u32,
+    // 1 when the camera is inside (or within a hair of) the box: back faces are then the ones shaded.
+    @location(6) @interpolate(flat) camera_inside: u32,
+    @location(7) bary: vec3f,
+};
+
+fn debris_vertex(vi: u32, inst: Instance) -> DebrisOut {
+    let base = object_vertex(vi / 6u, vi % 6u, inst);
+    var out: DebrisOut;
+    out.pos = base.pos;
+    out.world = base.world;
+    out.center = inst.center;
+    out.rot = inst.rotation;
+    out.half = inst.half;
+    out.slot = ((inst.material >> 16u) & 0x7fffu) - 1u;
+    out.seed = u32(inst.block);
+    let cam_local = quat_rotate(vec4f(-inst.rotation.xyz, inst.rotation.w), frame.cam_pos.xyz - inst.center);
+    out.camera_inside = select(0u, 1u, all(abs(cam_local) <= inst.half + vec3f(0.25)));
+    out.bary = base.bary;
+    return out;
+}
+
+@vertex
+fn vs_debris(@builtin(vertex_index) vi: u32, inst: Instance) -> DebrisOut {
+    return debris_vertex(vi, inst);
+}
+
+@vertex
+fn vs_debris_samples(@builtin(vertex_index) vi: u32, inst: Instance) -> DebrisOut {
+    var out = debris_vertex(vi % 36u, inst);
+    out.pos = sample_project(out.pos, vi / 36u);
+    return out;
+}
+
+fn debris_value(i: u32) -> u32 {
+    return u32(materials[DEBRIS_BASE + (i >> 2u)][i & 3u]);
+}
+
+struct DebrisGrid {
+    offset: u32,
+    size: vec3i,
+};
+
+fn debris_grid(slot: u32) -> DebrisGrid {
+    let packed = debris_value(slot * 2u + 1u);
+    var g: DebrisGrid;
+    g.offset = DEBRIS_HEADER_WORDS + debris_value(slot * 2u);
+    g.size = vec3i(i32(packed & 255u), i32((packed >> 8u) & 255u), i32((packed >> 16u) & 255u));
+    return g;
+}
+
+fn debris_cell(g: DebrisGrid, c: vec3i) -> u32 {
+    if (any(c < vec3i(0)) || any(c >= g.size)) { return 0u; }
+    let idx = u32(c.x + c.y * g.size.x + c.z * g.size.x * g.size.y);
+    return (debris_value(g.offset + idx / 3u) >> ((idx % 3u) * 8u)) & 255u;
+}
+
+fn debris_solid(g: DebrisGrid, c: vec3i) -> f32 {
+    return select(0.0, 1.0, debris_cell(g, c) != 0u);
+}
+
+fn debris_inv(d: f32) -> f32 {
+    return select(1.0 / d, 1e30, abs(d) < 1e-12);
+}
+
+struct DebrisHit {
+    hit: bool,
+    cell: vec3i,
+    mat: u32,
+    // Outward normal of the face that was entered, in the grid's local frame.
+    normal: vec3f,
+    axis: u32,
+    // Hit point in the grid's local frame (cell p spans p..p + 1).
+    local: vec3f,
+    grid: DebrisGrid,
+};
+
+// Mirrors `first_hit` in debris_gpu.rs.
+fn debris_trace(in: DebrisOut) -> DebrisHit {
+    var h: DebrisHit;
+    h.hit = false;
+    let g = debris_grid(in.slot);
+    h.grid = g;
+    let inv_q = vec4f(-in.rot.xyz, in.rot.w);
+    let cam = frame.cam_pos.xyz;
+    let ro = quat_rotate(inv_q, cam - in.center) + in.half;
+    let rd = quat_rotate(inv_q, normalize(in.world - cam));
+    let size_f = vec3f(g.size);
+    let inv = vec3f(debris_inv(rd.x), debris_inv(rd.y), debris_inv(rd.z));
+    let a = (vec3f(0.0) - ro) * inv;
+    let b = (size_f - ro) * inv;
+    let lo = min(a, b);
+    let hi = max(a, b);
+    let enter = max(max(lo.x, lo.y), lo.z);
+    let leave = min(min(hi.x, hi.y), hi.z);
+    let t0 = max(enter, 0.0);
+    if (leave < t0) { return h; }
+    var axis = select(select(2u, 1u, lo.y >= lo.z), 0u, lo.x >= lo.y && lo.x >= lo.z);
+
+    let p0 = ro + rd * (t0 + 1e-4);
+    var cell = clamp(vec3i(floor(p0)), vec3i(0), g.size - vec3i(1));
+    let step = select(vec3i(-1), vec3i(1), rd >= vec3f(0.0));
+    var t_max = (vec3f(cell) + select(vec3f(0.0), vec3f(1.0), rd >= vec3f(0.0)) - ro) * inv;
+    let t_delta = abs(inv);
+    var t = t0;
+    let limit = g.size.x + g.size.y + g.size.z + 3;
+    for (var i = 0; i < limit; i += 1) {
+        let m = debris_cell(g, cell);
+        if (m != 0u) {
+            h.hit = true;
+            h.cell = cell;
+            h.mat = m;
+            h.axis = axis;
+            var n = vec3f(0.0);
+            n[axis] = -f32(step[axis]);
+            h.normal = n;
+            h.local = ro + rd * t;
+            return h;
+        }
+        axis = select(select(2u, 1u, t_max.y <= t_max.z), 0u, t_max.x <= t_max.y && t_max.x <= t_max.z);
+        t = t_max[axis];
+        t_max[axis] += t_delta[axis];
+        cell[axis] += step[axis];
+        if (any(cell < vec3i(0)) || any(cell >= g.size)) { return h; }
+    }
+    return h;
+}
+
+struct DebrisShade {
+    surface: SurfaceShade,
+    depth: f32,
+    mat: u32,
+    axis: u32,
+};
+
+// Shades a hit with the world's treatment of natural ground: per-cell corner AO, material tint
+// and detail, sun and sky lighting, glowing ore. The shading normal is the cell face.
+fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade {
+    let mat = materials[h.mat];
+    let natural = mat.w < -0.5;
+    let p = in.center + quat_rotate(in.rot, h.local - in.half);
+    let n = normalize(quat_rotate(in.rot, h.normal));
+    let dist = length(p - frame.cam_pos.xyz);
+    let footprint = dist * pixel_angle();
+    let fine = select(1.0 - smoothstep(0.35, 1.0, footprint), 1.0 - smoothstep(0.1, DETAIL_SHADING_FADE, footprint), natural);
+    let look = material_look(mat.w);
+
+    var out: DebrisShade;
+    out.mat = h.mat;
+    out.axis = h.axis;
+    let clip = frame.view_proj * vec4f(p - frame.cam_pos.xyz, 1.0);
+    out.depth = clip.z / clip.w;
+    if (normals_debug()) {
+        out.surface.color = normal_color(n);
+        out.surface.normal = n;
+        out.surface.ao = 1.0;
+        out.surface.emission = vec3f(0.0);
+        return out;
+    }
+
+    // Corner AO from the fragment's own cells, as the world does for exposed faces.
+    let n_i = vec3i(h.normal);
+    let ua = (h.axis + 1u) % 3u;
+    let va = (h.axis + 2u) % 3u;
+    var u_v = vec3i(0);
+    u_v[ua] = 1;
+    var v_v = vec3i(0);
+    v_v[va] = 1;
+    let f = vec2f(fract(h.local[ua]), fract(h.local[va]));
+    var near_ao = 0.85;
+    let detailed = !flat_shading();
+    if (detailed && fine > 0.0) {
+        let front = h.cell + n_i;
+        let s_u0 = debris_solid(h.grid, front - u_v);
+        let s_u1 = debris_solid(h.grid, front + u_v);
+        let s_v0 = debris_solid(h.grid, front - v_v);
+        let s_v1 = debris_solid(h.grid, front + v_v);
+        let ao00 = vertex_ao(s_u0, s_v0, debris_solid(h.grid, front - u_v - v_v));
+        let ao10 = vertex_ao(s_u1, s_v0, debris_solid(h.grid, front + u_v - v_v));
+        let ao01 = vertex_ao(s_u0, s_v1, debris_solid(h.grid, front - u_v + v_v));
+        let ao11 = vertex_ao(s_u1, s_v1, debris_solid(h.grid, front + u_v + v_v));
+        let fs = f * f * (3.0 - 2.0 * f);
+        let ao = mix(mix(ao00, ao10, fs.x), mix(ao01, ao11, fs.x), fs.y);
+        near_ao = mix(0.85, select(0.4 + 0.6 * ao, 0.5 + 0.5 * ao, natural), fine);
+    }
+    var ao_term = near_ao;
+    if (detailed) { ao_term *= wide_ao(p, n, footprint); }
+
+    // The body has no world cell: its own cell plus a per-body offset keeps the tint stable while it
+    // tumbles and varies between bodies.
+    let tint_cell = h.cell + vec3i(i32(in.seed & 1023u) * 53, i32((in.seed >> 5u) & 1023u) * 29, 7);
+    let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
+    var albedo = mat.rgb;
+    if (detailed) {
+        if (natural) {
+            albedo *= natural_blotch(tint_cell, footprint);
+            if (look == LOOK_STONE && material_detail()) {
+                albedo = stone_albedo(albedo, vec3f(tint_cell) + h.local, footprint);
+            }
+        } else {
+            let blotch = fbm3(vec3f(tint_cell) * 0.045, 3);
+            let blotch_fine = 1.0 - smoothstep(6.0, 20.0, footprint);
+            albedo *= mix(0.93, 0.72 + 0.45 * smoothstep(0.25, 0.65, blotch), blotch_fine);
+            albedo *= mix(1.0, mix(0.84, 1.0, smoothstep(0.0, 0.07, edge)), fine);
+        }
+    }
+
+    request_detail(vec3i(floor(p - n * 0.5)), dist);
+    var shadow = 0.0;
+    if (!trace_shadows || !EVALUATE_SHADOWS) {
+        shadow = sun_sky_access(p);
+    } else if (dot(n, frame.sun_dir.xyz) > 0.0) {
+        let start = p + n * 0.6;
+        shadow = sun_shadow_surface_object(start, start, dist);
+    }
+    var col = albedo * lighting(p, n, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
+    var emission = vec3f(0.0);
+    if (mat.w > 0.5 && mat.w < 1.5) {
+        emission = mat.rgb * 0.8;
+        col += emission;
+    }
+    if (look == LOOK_GLOW_ORE) {
+        emission = ore_emission(mat.rgb);
+        col += emission;
+    }
+    out.surface.color = vec4f(col, 1.0);
+    out.surface.normal = n;
+    out.surface.ao = ao_term;
+    out.surface.emission = emission;
+    return out;
+}
+
+// Only the faces towards the viewer start a march: the front faces from outside the box, the
+// back faces from inside it. Everything else would repeat the same ray.
+fn debris_skip(in: DebrisOut, front: bool) -> bool {
+    return front == (in.camera_inside != 0u);
+}
+
+struct DebrisFastOut {
+    @location(0) color: vec4f,
+    @builtin(frag_depth) depth: f32,
+};
+
+struct DebrisSampleOut {
+    @location(0) color: vec4f,
+    @location(1) aux: vec2f,
+    @builtin(frag_depth) depth: f32,
+};
+
+@fragment
+fn fs_debris_fast(in: DebrisOut, @builtin(front_facing) front: bool) -> DebrisFastOut {
+    if (debris_skip(in, front)) { discard; }
+    let h = debris_trace(in);
+    if (!h.hit) { discard; }
+    let s = debris_shade(in, h, false);
+    var out: DebrisFastOut;
+    out.color = s.surface.color;
+    out.depth = s.depth;
+    return out;
+}
+
+@fragment
+fn fs_debris(in: DebrisOut, @builtin(front_facing) front: bool) -> DebrisFastOut {
+    if (debris_skip(in, front)) { discard; }
+    let h = debris_trace(in);
+    if (!h.hit) { discard; }
+    let s = debris_shade(in, h, true);
+    var out: DebrisFastOut;
+    out.color = s.surface.color;
+    out.depth = s.depth;
+    return out;
+}
+
+@fragment
+fn fs_debris_samples(in: DebrisOut, @builtin(front_facing) front: bool) -> DebrisSampleOut {
+    if (debris_skip(in, front)) { discard; }
+    let h = debris_trace(in);
+    if (!h.hit) { discard; }
+    let s = debris_shade(in, h, true);
+    var out: DebrisSampleOut;
+    out.color = s.surface.color;
+    out.aux = vec2f(s.depth, frame.anim.w);
+    out.depth = s.depth;
+    return out;
+}
+
+@fragment
+fn fs_debris_geometry(in: DebrisOut, @builtin(front_facing) front: bool) -> GBufferOut {
+    if (debris_skip(in, front)) { discard; }
+    let h = debris_trace(in);
+    if (!h.hit) { discard; }
+    let s = debris_shade(in, h, false);
+    return surface_buffer(s.surface, s.mat, 1u, s.axis, false, s.depth);
+}
+
+@fragment
+fn fs_debris_wire(in: DebrisOut) -> @location(0) vec4f {
+    return triangle_wire_color(in.bary);
+}
