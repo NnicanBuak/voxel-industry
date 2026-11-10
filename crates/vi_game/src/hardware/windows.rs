@@ -1,9 +1,13 @@
+use std::time::Duration;
+
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Performance::*;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
+use windows_sys::Win32::System::Threading::{
+    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetProcessTimes, GetSystemTimes,
+};
 
-use super::{percentage, CpuTimes};
+use super::{percentage, SystemCpuTimes};
 
 // PDH format flags from pdh.h, absent from windows-sys.
 const PDH_FMT_NOSCALE: u32 = 0x0000_1000;
@@ -13,12 +17,12 @@ fn ticks(time: FILETIME) -> u64 {
     (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
 }
 
-pub(super) fn cpu_times() -> Option<CpuTimes> {
-    let (mut idle, mut kernel, mut user) = (
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-    );
+pub(super) fn logical_cpu_count() -> usize {
+    // SAFETY: ALL_PROCESSOR_GROUPS is a valid group selector.
+    (unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }) as usize
+}
+
+pub(super) fn process_cpu_time() -> Option<Duration> {
     let (mut creation, mut exit, mut process_kernel, mut process_user) = (
         FILETIME::default(),
         FILETIME::default(),
@@ -26,24 +30,36 @@ pub(super) fn cpu_times() -> Option<CpuTimes> {
         FILETIME::default(),
     );
     // SAFETY: all output pointers refer to writable FILETIMEs; the pseudo handle is valid.
-    unsafe {
-        if GetSystemTimes(&mut idle, &mut kernel, &mut user) == 0
-            || GetProcessTimes(
-                GetCurrentProcess(),
-                &mut creation,
-                &mut exit,
-                &mut process_kernel,
-                &mut process_user,
-            ) == 0
-        {
-            return None;
-        }
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut process_kernel,
+            &mut process_user,
+        )
+    };
+    if ok == 0 {
+        return None;
     }
-    // Windows kernel time includes idle time. Process times sum all of this game's threads.
-    Some(CpuTimes {
+    // The process times sum all threads and use 100-nanosecond units.
+    Some(Duration::from_micros((ticks(process_kernel) + ticks(process_user)) / 10))
+}
+
+pub(super) fn system_cpu_times() -> Option<SystemCpuTimes> {
+    let (mut idle, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: all output pointers refer to writable FILETIMEs.
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    // Windows kernel time includes idle time.
+    Some(SystemCpuTimes {
         total: ticks(kernel) + ticks(user),
         idle: ticks(idle),
-        process: ticks(process_kernel) + ticks(process_user),
     })
 }
 

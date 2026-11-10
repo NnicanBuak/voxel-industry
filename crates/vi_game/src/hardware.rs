@@ -2,7 +2,7 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod windows;
@@ -12,7 +12,7 @@ pub struct HardwareStats {
     pub cpu_name: String,
     pub logical_cpus: usize,
     pub cpu_system: Option<f32>,
-    /// Share of total CPU capacity, not a sum of per-core percentages.
+    /// Percentage of all logical CPUs used by the game process.
     pub cpu_game: Option<f32>,
     /// Busiest engine used by this process, not whole-device utilization.
     pub gpu_game: Option<f32>,
@@ -88,10 +88,11 @@ impl HardwareMonitor {
             .spawn(move || {
                 let mut stats = HardwareStats {
                     cpu_name: cpu_name(),
+                    logical_cpus: logical_cpu_count(),
                     ..Default::default()
                 };
                 let _ = send.try_send(stats.clone());
-                let mut previous = cpu_times();
+                let mut previous = CpuSample::read();
                 #[cfg(windows)]
                 let mut gpu = windows::GpuCounter::load();
                 #[cfg(windows)]
@@ -104,11 +105,9 @@ impl HardwareMonitor {
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
                     stats.process_memory_bytes = process_memory();
-                    let current = cpu_times();
-                    (stats.cpu_system, stats.cpu_game) = match (previous, current) {
-                        (Some(before), Some(after)) => cpu_load(before, after),
-                        _ => (None, None),
-                    };
+                    let current = CpuSample::read();
+                    (stats.cpu_system, stats.cpu_game) =
+                        current.load_since(&previous, stats.logical_cpus);
                     previous = current;
                     #[cfg(windows)]
                     {
@@ -147,26 +146,41 @@ impl Drop for HardwareMonitor {
 }
 
 #[derive(Clone, Copy)]
-struct CpuTimes {
+struct SystemCpuTimes {
     total: u64,
     idle: u64,
-    process: u64,
 }
 
-fn cpu_load(before: CpuTimes, after: CpuTimes) -> (Option<f32>, Option<f32>) {
-    let Some(total) = after.total.checked_sub(before.total).filter(|&n| n > 0) else {
-        return (None, None);
-    };
-    let system = after
-        .idle
-        .checked_sub(before.idle)
-        .and_then(|idle| total.checked_sub(idle))
-        .map(|busy| busy as f64 / total as f64 * 100.0);
-    let process = after
-        .process
-        .checked_sub(before.process)
-        .map(|busy| busy as f64 / total as f64 * 100.0);
-    (system.and_then(percentage), process.and_then(percentage))
+struct CpuSample {
+    sampled_at: Instant,
+    process: Option<Duration>,
+    system: Option<SystemCpuTimes>,
+}
+
+impl CpuSample {
+    fn read() -> Self {
+        Self {
+            sampled_at: Instant::now(),
+            process: process_cpu_time(),
+            system: system_cpu_times(),
+        }
+    }
+
+    fn load_since(&self, before: &Self, logical_cpus: usize) -> (Option<f32>, Option<f32>) {
+        let system = self.system.zip(before.system).and_then(|(after, before)| {
+            let total = after.total.checked_sub(before.total)?;
+            let idle = after.idle.checked_sub(before.idle)?;
+            let busy = total.checked_sub(idle)?;
+            percentage(busy as f64 / total as f64 * 100.0)
+        });
+        let process = self.process.zip(before.process).and_then(|(after, process_before)| {
+            let busy = after.checked_sub(process_before)?.as_secs_f64();
+            let elapsed = self.sampled_at.checked_duration_since(before.sampled_at)?;
+            let capacity = elapsed.as_secs_f64() * logical_cpus as f64;
+            percentage(busy / capacity * 100.0)
+        });
+        (system, process)
+    }
 }
 
 fn percentage(value: f64) -> Option<f32> {
@@ -178,8 +192,37 @@ fn cpu_name() -> String {
     crate::diagnostics::cpu_name()
 }
 #[cfg(windows)]
-fn cpu_times() -> Option<CpuTimes> {
-    windows::cpu_times()
+use windows::{logical_cpu_count, process_cpu_time, system_cpu_times};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn logical_cpu_count() -> usize {
+    // SAFETY: sysconf takes a valid selector and has no pointer arguments.
+    usize::try_from(unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }).unwrap_or(0)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn process_cpu_time() -> Option<Duration> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime initializes the writable timespec when it returns success.
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, time.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: the call above succeeded.
+    let time = unsafe { time.assume_init() };
+    Some(Duration::new(
+        time.tv_sec.try_into().ok()?,
+        time.tv_nsec.try_into().ok()?,
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn logical_cpu_count() -> usize {
+    std::thread::available_parallelism().map(usize::from).unwrap_or(0)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn process_cpu_time() -> Option<Duration> {
+    None
 }
 
 #[cfg(windows)]
@@ -210,7 +253,7 @@ fn cpu_name() -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn cpu_times() -> Option<CpuTimes> {
+fn system_cpu_times() -> Option<SystemCpuTimes> {
     let stat = std::fs::read_to_string("/proc/stat").ok()?;
     // guest and guest_nice are already included in user/nice; do not count them twice.
     let values: Vec<u64> = stat
@@ -224,14 +267,7 @@ fn cpu_times() -> Option<CpuTimes> {
         .ok()?;
     let total = values.iter().sum();
     let idle = values.get(3)? + values.get(4)?;
-    let process = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let (_, rest) = process.rsplit_once(')')?;
-    let fields: Vec<_> = rest.split_whitespace().collect();
-    Some(CpuTimes {
-        total,
-        idle,
-        process: fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?,
-    })
+    Some(SystemCpuTimes { total, idle })
 }
 
 #[cfg(target_os = "macos")]
@@ -250,7 +286,7 @@ fn cpu_name() -> String {
     std::env::consts::ARCH.into()
 }
 #[cfg(not(any(windows, target_os = "linux")))]
-fn cpu_times() -> Option<CpuTimes> {
+fn system_cpu_times() -> Option<SystemCpuTimes> {
     None
 }
 
@@ -265,36 +301,44 @@ mod tests {
     }
 
     #[test]
-    fn cpu_load_uses_deltas_and_normalizes_the_process_to_total_capacity() {
-        let before = CpuTimes {
-            total: 1000,
-            idle: 300,
-            process: 100,
+    fn cpu_load_uses_elapsed_time_and_all_logical_cpus_for_the_process() {
+        let started = Instant::now();
+        let before = CpuSample {
+            sampled_at: started,
+            process: Some(Duration::from_secs(10)),
+            system: Some(SystemCpuTimes { total: 1000, idle: 300 }),
         };
-        // Four cores contribute 400 units: one busy core is 25% of the whole CPU.
-        let after = CpuTimes {
-            total: 1400,
-            idle: 500,
-            process: 200,
+        // Two busy logical CPUs over a 1.5 s interval use 12.5% of a 16-CPU machine.
+        let after = CpuSample {
+            sampled_at: started + Duration::from_millis(1500),
+            process: Some(Duration::from_secs(13)),
+            system: None,
         };
-        assert_eq!(cpu_load(before, after), (Some(50.0), Some(25.0)));
-        assert_eq!(cpu_load(before, before), (None, None));
-        assert_eq!(cpu_load(after, before), (None, None));
+        assert_eq!(after.load_since(&before, 16), (None, Some(12.5)));
+        assert_eq!(after.load_since(&before, 0), (None, None));
+
+        let after = CpuSample {
+            system: Some(SystemCpuTimes { total: 1400, idle: 500 }),
+            ..after
+        };
+        assert_eq!(after.load_since(&before, 16), (Some(50.0), Some(12.5)));
     }
 
     #[test]
     fn failed_or_reset_counters_do_not_invent_load() {
-        let before = CpuTimes {
-            total: 100,
-            idle: 10,
-            process: 10,
+        let started = Instant::now();
+        let before = CpuSample {
+            sampled_at: started,
+            process: Some(Duration::from_secs(10)),
+            system: Some(SystemCpuTimes { total: 100, idle: 10 }),
         };
-        let after = CpuTimes {
-            total: 110,
-            idle: 30,
-            process: 5,
+        let after = CpuSample {
+            sampled_at: started + Duration::from_secs(1),
+            process: Some(Duration::from_secs(5)),
+            system: Some(SystemCpuTimes { total: 110, idle: 30 }),
         };
-        assert_eq!(cpu_load(before, after), (None, None));
+        assert_eq!(after.load_since(&before, 16), (None, None));
+        assert_eq!(before.load_since(&after, 16), (None, None));
         assert_eq!(percentage(f64::NAN), None);
         assert_eq!(percentage(-1.0), None);
         assert_eq!(percentage(110.0), Some(100.0));
