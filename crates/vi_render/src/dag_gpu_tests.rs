@@ -603,6 +603,18 @@ fn detail_budget_demotes_to_coarse_voxels_without_holes_or_lost_edits() {
         let far = read(&gpu, &probe.submit(&gpu, &renderer, &world, false));
         check_materials(&far[..materials], &world, &|_| true);
         assert!(exact[materials..] == far[materials..], "far tier keeps the exact pyramid for coarse LODs");
+        // Fine detail (lod_pixels 0.25: level 0 reaches 8x farther than at 2): the far tier must not
+        // fall back to 8-voxel chunk cells where the pyramid has 2-voxel cells. Hit LOD is 32 + level.
+        probe.lod_pixels = 0.25;
+        let fine = read(&gpu, &probe.submit(&gpu, &renderer, &world, false));
+        probe.lod_pixels = 8.0;
+        let hit_levels: Vec<u32> = fine[materials..].iter().filter(|r| f32::from_bits(r[7]) > 0.5)
+            .map(|r| { let lod = f32::from_bits(r[5]) as u32; lod.saturating_sub(32) }).collect();
+        let coarse_hits = hit_levels.iter().filter(|&&l| l >= 3).count();
+        println!("far tier fine rays: {} hits, {} with cells of 8+ voxels, mean level {:.2}",
+            hit_levels.len(), coarse_hits, hit_levels.iter().sum::<u32>() as f32 / hit_levels.len().max(1) as f32);
+        assert!(hit_levels.len() > 100);
+        assert_eq!(coarse_hits, 0, "far tier shows chunk-sized cells next to the camera");
 
         // An edit under pressure reaches the world and the far tier; nothing is dropped.
         let mut edited = regions[0].2.clone();
