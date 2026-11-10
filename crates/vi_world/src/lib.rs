@@ -27,7 +27,7 @@ pub use chunk::{voxel_index, Brick, Chunk, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_V
 pub use flight::{Flight, MAX_MOVE_FLIGHTS, FLIGHT_TAG_INTAKE, FLIGHT_TAG_ROCKET};
 pub use generator::Generator;
 pub use raycast::{raycast, raycast_where, RayHit};
-pub use world::{BrickView, GenStats, World, FACE_NEIGHBORS};
+pub use world::{BrickView, GenStats, World, DEFAULT_CACHE_BUDGET_BYTES, FACE_NEIGHBORS};
 
 /// Whether a neighbour step has a face-connected route around solid cells.
 /// Granular cells can be traversed geometrically; occupancy of the destination is checked separately.

@@ -12,8 +12,12 @@ use crate::quality::{Preset, Quality, QualityOptions};
 
 pub const USER_GRAPHICS_FILE: &str = "graphics.user.ron";
 
-/// Accepted range of [`GraphicsSettings::voxel_distance`].
-pub const VOXEL_DISTANCE_RANGE: (f32, f32) = (0.25, 4.0);
+/// Accepted range of [`GraphicsSettings::voxel_distance_chunks`], 8³ chunks. Matches the former
+/// ×0.25..×4 multiplier at 1080p and 75° FOV, where ×1 reached [`DEFAULT_VOXEL_DISTANCE_CHUNKS`].
+pub const VOXEL_DISTANCE_RANGE: std::ops::RangeInclusive<u32> = 44..=704;
+pub const DEFAULT_VOXEL_DISTANCE_CHUNKS: u32 = 176;
+/// Voxels per chunk edge for [`GraphicsSettings::voxel_distance_chunks`].
+const DISTANCE_CHUNK_VOXELS: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -24,14 +28,17 @@ pub struct GraphicsSettings {
     pub smoothness: SmoothnessQuality,
     /// Largest voxel LOD cell on screen. Changes how sparse the far world is, never its geometry.
     pub voxel_detail: VoxelDetail,
-    /// Multiplier of every voxel LOD distance (exact voxels and all coarser levels alike), applied on
-    /// top of `voxel_detail`: 2 doubles each level's range, 0.5 halves it. The renderer still caps
-    /// the exact-voxel range by planet size, so large values only help up to that ceiling.
+    /// Range of exact voxels at High detail, 8³ chunks; every coarser LOD level reaches twice as
+    /// far as the previous one. `voxel_detail` scales it (Low ¼, Medium ½, Ultra 2×). Independent
+    /// of resolution and FOV. The renderer still caps it by planet size.
     /// Not a quality option: presets and auto calibration leave it alone.
-    pub voxel_distance: f32,
+    pub voxel_distance_chunks: u32,
     /// GPU memory for exact voxel detail, MiB; `None` lets the renderer take its default share.
     /// Not a quality option: presets and auto calibration leave it alone.
     pub voxel_budget_mib: Option<u32>,
+    /// RAM cache for generated exact regions, MiB; cold regions are dropped only above it.
+    /// Not a quality option: presets and auto calibration leave it alone.
+    pub world_ram_mib: u32,
     /// Diagnostic backend selection (`--svo`); the engine picks the backend, so it is never saved.
     #[serde(skip)]
     pub svo: bool,
@@ -133,8 +140,9 @@ impl Default for GraphicsSettings {
             impostor_lod: Default::default(),
             smoothness: SmoothnessQuality::Standard,
             voxel_detail: VoxelDetail::High,
-            voxel_distance: 1.0,
+            voxel_distance_chunks: DEFAULT_VOXEL_DISTANCE_CHUNKS,
             voxel_budget_mib: None,
+            world_ram_mib: DEFAULT_WORLD_RAM_MIB,
             svo: false,
             hashdag: false,
             hvic: true,
@@ -207,7 +215,10 @@ impl GraphicsSettings {
             bail!("render height must be 0 (window size) or 120..4320 pixels");
         }
         if settings.voxel_budget_mib.is_some_and(|mib| !VOXEL_BUDGET_MIB_RANGE.contains(&mib)) {
-            bail!("voxel memory budget must be {}..{} MiB", VOXEL_BUDGET_MIB_RANGE.start(), VOXEL_BUDGET_MIB_RANGE.end());
+            bail!("VRAM budget must be {}..{} MiB", VOXEL_BUDGET_MIB_RANGE.start(), VOXEL_BUDGET_MIB_RANGE.end());
+        }
+        if !WORLD_RAM_MIB_RANGE.contains(&settings.world_ram_mib) {
+            bail!("world RAM cache must be {}..{} MiB", WORLD_RAM_MIB_RANGE.start(), WORLD_RAM_MIB_RANGE.end());
         }
         if !settings.fog_density.is_finite() || !(0.0..=1.0).contains(&settings.fog_density)
             || settings.fog_color.iter().any(|c| !c.is_finite() || !(0.0..=1.0).contains(c)) {
@@ -325,17 +336,26 @@ impl GraphicsSettings {
         scale.clamp(MIN_RENDER_SCALE, 1.0)
     }
 
-    /// LOD cell size in pixels that the renderer enforces for every region.
+    /// LOD cell size the renderer enforces: absolute pixels with the `--voxel-lod-pixels` override,
+    /// otherwise the detail factor relative to [`Self::voxel_distance_voxels`].
     pub fn voxel_lod_pixels(&self) -> f32 {
-        self.voxel_lod_pixels_override.unwrap_or_else(|| {
-            let scale = if self.voxel_distance.is_finite() { self.voxel_distance } else { 1.0 };
-            self.voxel_detail.lod_pixels() / scale.clamp(VOXEL_DISTANCE_RANGE.0, VOXEL_DISTANCE_RANGE.1)
-        })
+        self.voxel_lod_pixels_override.unwrap_or_else(|| self.voxel_detail.lod_pixels())
+    }
+
+    /// Exact-voxel range at High detail, voxels; `None` while the pixel override is active.
+    pub fn voxel_distance_voxels(&self) -> Option<f32> {
+        let chunks = self.voxel_distance_chunks.clamp(*VOXEL_DISTANCE_RANGE.start(), *VOXEL_DISTANCE_RANGE.end());
+        self.voxel_lod_pixels_override.is_none().then(|| chunks as f32 * DISTANCE_CHUNK_VOXELS)
     }
 
     /// Exact-detail memory budget in bytes; `None` is the renderer's default share of the buffer limit.
     pub fn voxel_budget_bytes(&self) -> Option<u64> {
         self.voxel_budget_mib.map(|mib| u64::from(mib) * 1024 * 1024)
+    }
+
+    /// RAM cache of exact world regions, bytes (see [`vi_world::World::set_cache_budget_bytes`]).
+    pub fn world_ram_bytes(&self) -> usize {
+        self.world_ram_mib as usize * 1024 * 1024
     }
 
     pub fn shadow_quality(&self) -> ShadowQuality {
@@ -358,6 +378,7 @@ impl GraphicsSettings {
         renderer.hashdag = self.hashdag;
         renderer.set_voxel_detail_budget(self.voxel_budget_bytes());
         renderer.voxel_lod_pixels = self.voxel_lod_pixels();
+        renderer.voxel_distance_voxels = self.voxel_distance_voxels();
         renderer.normals.set_settings(vi_render::NormalSettings {
             strength: self.smoothness.strength(),
             filter_radius: self.smoothness.filter_radius(),
@@ -641,13 +662,13 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.end_row();
 
         ui.label("Voxel distance");
-        ui.add(egui::Slider::new(&mut settings.voxel_distance, VOXEL_DISTANCE_RANGE.0..=VOXEL_DISTANCE_RANGE.1)
+        ui.add(egui::Slider::new(&mut settings.voxel_distance_chunks, VOXEL_DISTANCE_RANGE)
             .logarithmic(true)
-            .custom_formatter(|v, _| format!("×{v:.2}")))
-            .on_hover_text("Scales the distance of every voxel LOD level together, not only the exact voxels. Lower is cheaper. The renderer also cuts detail beyond a fixed range for the planet size, so values above that range change nothing.");
+            .suffix(" chunks"))
+            .on_hover_text("How far exact voxels reach, in 8³ chunks (at High detail; Low ¼, Medium ½, Ultra 2×). Every coarser LOD level reaches twice as far as the previous one. Lower is cheaper. The renderer also cuts exact detail beyond a fixed range for the planet size, so values above that range change nothing.");
         ui.end_row();
 
-        ui.label("Voxel memory");
+        ui.label("VRAM Usage");
         ui.horizontal(|ui| {
             let mut auto = settings.voxel_budget_mib.is_none();
             if ui.checkbox(&mut auto, "Auto").changed() {
@@ -659,6 +680,11 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         })
         .response
         .on_hover_text("GPU memory for exact voxels. Over the budget, distant regions keep only their coarse LOD; the world data is not lost. Auto takes a share of the GPU's buffer limit.");
+        ui.end_row();
+
+        ui.label("RAM Usage");
+        ui.add(egui::DragValue::new(&mut settings.world_ram_mib).range(WORLD_RAM_MIB_RANGE).speed(32.0).suffix(" MiB"))
+            .on_hover_text("RAM cache of generated world regions. Regions the camera left stay cached until this fills; then the longest unseen leave first and are generated again when seen. Larger values avoid regeneration hitches when turning around.");
         ui.end_row();
 
         ui.label("Indirect light quality");
@@ -858,6 +884,10 @@ impl RayTracing {
 /// Accepted range of a manual voxel memory budget, MiB. The renderer still caps it at its share of
 /// the device's buffer limit.
 pub const VOXEL_BUDGET_MIB_RANGE: std::ops::RangeInclusive<u32> = 64..=65536;
+
+/// Accepted range and default of [`GraphicsSettings::world_ram_mib`], MiB.
+pub const WORLD_RAM_MIB_RANGE: std::ops::RangeInclusive<u32> = 256..=65536;
+pub const DEFAULT_WORLD_RAM_MIB: u32 = (vi_world::DEFAULT_CACHE_BUDGET_BYTES >> 20) as u32;
 
 /// Largest voxel LOD cell the renderer may show, in screen pixels. Lower is finer and costs more
 /// GPU time and memory; the physical world is the same at every level.
@@ -1077,6 +1107,8 @@ impl ModelQuality {
 #[serde(default)]
 struct LegacyFields {
     voxel_lod_pixels: f32,
+    /// Former LOD distance multiplier, ×1 = [`DEFAULT_VOXEL_DISTANCE_CHUNKS`].
+    voxel_distance: f32,
     normal_strength: f32,
     normal_filter_radius: u32,
     normal_interpolation: bool,
@@ -1085,7 +1117,7 @@ struct LegacyFields {
 
 impl Default for LegacyFields {
     fn default() -> Self {
-        Self { voxel_lod_pixels: f32::NAN, normal_strength: f32::NAN, normal_filter_radius: 1, normal_interpolation: false, normals: LegacyNormals::Absent }
+        Self { voxel_lod_pixels: f32::NAN, voxel_distance: f32::NAN, normal_strength: f32::NAN, normal_filter_radius: 1, normal_interpolation: false, normals: LegacyNormals::Absent }
     }
 }
 
@@ -1093,6 +1125,10 @@ impl LegacyFields {
     fn migrate(&self, settings: &mut GraphicsSettings) {
         if self.voxel_lod_pixels.is_finite() {
             settings.voxel_detail = VoxelDetail::from_pixels(self.voxel_lod_pixels);
+        }
+        if self.voxel_distance.is_finite() {
+            let chunks = (self.voxel_distance * DEFAULT_VOXEL_DISTANCE_CHUNKS as f32).round() as u32;
+            settings.voxel_distance_chunks = chunks.clamp(*VOXEL_DISTANCE_RANGE.start(), *VOXEL_DISTANCE_RANGE.end());
         }
         let strength_saved = self.normal_strength.is_finite();
         if strength_saved || self.normal_filter_radius != 1 || self.normal_interpolation {
@@ -1560,6 +1596,14 @@ mod tests {
         assert_eq!((settings.voxel_lod_pixels(), settings.voxel_budget_bytes()), (1.0, None));
         settings.voxel_lod_pixels_override = Some(6.0);
         assert_eq!(settings.voxel_lod_pixels(), 6.0);
+        assert_eq!(settings.voxel_distance_voxels(), None, "the pixel override is absolute");
+        settings.voxel_lod_pixels_override = None;
+        assert_eq!(settings.voxel_distance_voxels(), Some(DEFAULT_VOXEL_DISTANCE_CHUNKS as f32 * 8.0));
+        // The former multiplier converts to chunks.
+        let migrated = GraphicsSettings::from_ron("(voxel_distance: 2.0)").unwrap();
+        assert_eq!(migrated.voxel_distance_chunks, 2 * DEFAULT_VOXEL_DISTANCE_CHUNKS);
+        let capped = GraphicsSettings::from_ron("(voxel_distance: 9.0)").unwrap();
+        assert_eq!(capped.voxel_distance_chunks, *VOXEL_DISTANCE_RANGE.end());
         let settings = GraphicsSettings { voxel_budget_mib: Some(512), voxel_detail: VoxelDetail::Ultra, ..Default::default() };
         let loaded = GraphicsSettings::from_ron(&ron::to_string(&settings).unwrap()).unwrap();
         assert_eq!((loaded.voxel_budget_mib, loaded.voxel_detail), (Some(512), VoxelDetail::Ultra));

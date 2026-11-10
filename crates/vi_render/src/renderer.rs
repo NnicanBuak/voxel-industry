@@ -1340,6 +1340,9 @@ pub struct VoxelRenderer {
     light: LightRuntime,
     /// Voxel detail: largest voxel LOD cell on screen, pixels (1 = every voxel down to a pixel).
     pub voxel_lod_pixels: f32,
+    /// Exact-voxel range, voxels: makes `voxel_lod_pixels` a factor relative to the cell size that
+    /// ends level 0 there, whatever the resolution and FOV. `None`: `voxel_lod_pixels` is absolute.
+    pub voxel_distance_voxels: Option<f32>,
     dust_puffs: Vec<GpuDust>,
     dust_buffer: wgpu::Buffer,
     smoke_pipeline: Option<wgpu::RenderPipeline>,
@@ -1995,6 +1998,7 @@ impl VoxelRenderer {
             fog_density: 0.020,
             fog_color: [0.564712, 0.715694, 0.822786],
             voxel_lod_pixels: 1.0,
+            voxel_distance_voxels: None,
             dust_puffs: Vec::new(),
             dust_buffer,
             smoke_pipeline: None,
@@ -2882,7 +2886,8 @@ impl VoxelRenderer {
         let exact_range = (self.radius * EXACT_RANGE_RADIUS_FRACTION).clamp(EXACT_RANGE_MIN, EXACT_RANGE_MAX);
         // Level 0 ends where distance * pixel_angle * lod_pixels reaches 2 (see voxel_lod_level).
         let ceiling = 2.0 / (pixel_angle.max(1e-6) * exact_range);
-        let base = self.voxel_lod_pixels.max(ceiling);
+        let range_pixels = self.voxel_distance_voxels.map_or(1.0, |range| 2.0 / (pixel_angle.max(1e-6) * range.max(1.0)));
+        let base = (self.voxel_lod_pixels * range_pixels).max(ceiling);
         let altitude = camera.distance(self.center) - self.terrain[1];
         let radius = self.radius.max(1.0);
         let t = ((altitude / radius - ORBIT_START_RADII) / (ORBIT_FULL_RADII - ORBIT_START_RADII)).clamp(0.0, 1.0);

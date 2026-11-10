@@ -1399,6 +1399,7 @@ impl App {
             let lap = timing.then(Instant::now);
             // Before `sync`: backend, budget and LOD cell size decide what the sync keeps resident.
             self.game.graphics.apply_to_renderer(renderer);
+            self.game.world.set_cache_budget_bytes(self.game.graphics.world_ram_bytes());
             renderer.render_mode = self.game.graphics.resolve_tracer(gfx.gpu.ray_tracing);
             renderer.rt_split = self.game.graphics.rt_split;
             renderer.exact_voxels = self.game.graphics.exact_voxels;
