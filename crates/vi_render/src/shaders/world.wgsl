@@ -60,12 +60,30 @@ fn ray_cost_color(hit: Hit) -> vec3f {
     return c * (0.04 + 0.9 * level * level);
 }
 
-// Debug colour of the traversal node a ray stopped in, by edge length: 1 green, 2-4 yellow,
+// Debug colour of the traversal node a ray stopped in, by edge length: 1 green, 2 cyan, 4 yellow,
 // 8 orange, 16 red, 32 magenta; analytic surface blue.
 fn tree_color(size: i32) -> vec3f {
-    let colors = array<vec3f, 6>(vec3f(0.1, 0.85, 0.2), vec3f(0.75, 0.9, 0.1), vec3f(0.95, 0.8, 0.1),
+    let colors = array<vec3f, 6>(vec3f(0.1, 0.85, 0.2), vec3f(0.1, 0.8, 0.95), vec3f(0.95, 0.85, 0.1),
         vec3f(1.0, 0.5, 0.05), vec3f(0.95, 0.15, 0.1), vec3f(0.85, 0.2, 0.9));
     return colors[clamp(i32(round(log2(f32(size)))), 0, 5)];
+}
+
+// Edge of the largest aligned uniform block (4, 2 or 1) around voxel `cell` of a dense brick.
+// Dense bricks store every voxel, so generated 2³/4³ blocks are no tree nodes; this shows them.
+fn dense_block_size(slot: u32, cell: vec3i) -> i32 {
+    let local = cell & vec3i(7);
+    let m = brick_voxel(slot, local);
+    let b4 = local & vec3i(-4);
+    var same4 = true;
+    for (var i = 0; i < 64; i++) {
+        if (brick_voxel(slot, b4 + vec3i(i & 3, (i >> 2) & 3, i >> 4)) != m) { same4 = false; break; }
+    }
+    if (same4) { return 4; }
+    let b2 = local & vec3i(-2);
+    for (var i = 0; i < 8; i++) {
+        if (brick_voxel(slot, b2 + vec3i(i & 1, (i >> 1) & 1, i >> 2)) != m) { return 1; }
+    }
+    return 2;
 }
 
 // Traversal tree and residency views. The tree view outlines the node (cell) the ray stopped
@@ -88,7 +106,9 @@ fn structure_color(hit: Hit, rd: vec3f) -> vec3f {
             color = tree_color(size);
         } else if (e != PROCEDURAL_FLAG) {
             let chunk = region_chunk(e, hit.cell);
-            size = select(1, chunk.size, (chunk.word & UNIFORM_FLAG) != 0u);
+            let uniform = (chunk.word & UNIFORM_FLAG) != 0u;
+            size = select(1, chunk.size, uniform);
+            if (!uniform && !hashdag_enabled()) { size = dense_block_size(chunk.word, hit.cell); }
             color = tree_color(size);
         }
     } else {

@@ -2432,6 +2432,20 @@ mod tests {
         pack_lod(cell)
     }
 
+    /// Traversal Tree colours of edges 1, 2 and 4 must differ, and dense bricks must report the
+    /// aligned 2³/4³ block they hold (generated blocks are no tree nodes). Checked on the source,
+    /// since the debug view needs a GPU.
+    #[test]
+    fn traversal_tree_view_tells_apart_1_2_and_4_blocks() {
+        let src = include_str!("shaders/world.wgsl");
+        let start = src.find("fn tree_color").expect("tree_color");
+        let body = &src[start..start + src[start..].find("return colors").unwrap()];
+        let colors: Vec<&str> = body.split("vec3f(").skip(1).take(6).map(|c| c.split(')').next().unwrap()).collect();
+        assert_eq!(colors.len(), 6);
+        for i in 0..6 { for j in i + 1..6 { assert_ne!(colors[i], colors[j], "levels {i} and {j} share a colour"); } }
+        assert!(src.contains("dense_block_size(chunk.word, hit.cell)"), "dense bricks must resolve 2³/4³ blocks");
+    }
+
     /// Generated terrain has 2×2×2 blocks as its finest detail: the 2³ level-1 cells must hold
     /// whole blocks (8 or 0 voxels), match the brute-force reference and sum exactly upward.
     #[test]
