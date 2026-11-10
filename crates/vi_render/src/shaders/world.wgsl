@@ -159,9 +159,16 @@ fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool
     // Use the actual face for the bias; a shading normal must not move the ray into solid matter.
     let lift = n * 0.05;
     s.surface = p + lift;
-    s.start = p + lift + n * max(footprint * 1.5, 0.0);
+    // Voxel shadows: the ray starts at the centre of the hit face, so a face is lit or shadowed
+    // as a whole and the shadow edge follows the voxel grid.
+    let an = abs(n);
+    var face = vec3f(0.0, 0.0, select(-1.0, 1.0, n.z >= 0.0));
+    if (an.x >= an.y && an.x >= an.z) { face = vec3f(select(-1.0, 1.0, n.x >= 0.0), 0.0, 0.0); }
+    else if (an.y >= an.z) { face = vec3f(0.0, select(-1.0, 1.0, n.y >= 0.0), 0.0); }
+    let snapped = floor(p - face * 0.02) + vec3f(0.5) + face * 0.5;
+    s.start = snapped + lift + n * max(footprint * 1.5, 0.0);
     if (natural) {
-        s.start = natural_shadow_start(p + lift + n * max(1.25, footprint * 1.5));
+        s.start = natural_shadow_start(snapped + lift + n * max(1.25, footprint * 1.5));
     }
     return s;
 }

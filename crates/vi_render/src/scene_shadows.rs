@@ -7,19 +7,18 @@ pub(crate) const MIN_MAP_SIZE: u32 = 1024;
 pub(crate) const MAX_MAP_SIZE: u32 = 8192;
 // Receiver offset toward the sun (voxels) that hides acne when lookups snap to voxel centres.
 const PIXELATED_BIAS: f32 = 1.8;
-/// Widest depth-map texel (voxels): every quality level resolves finer than the voxel grid that
-/// Pixelated shadows follow. The map covers `size · MAX_TEXEL_VOXELS` voxels across, not the whole
-/// object draw radius (192 m at High made 4096 texels about one voxel each).
-const MAX_TEXEL_VOXELS: f32 = 0.5;
+/// Half-width of the depth map at most (voxels). The coverage is the same at every quality level,
+/// so the map size alone sets the texel: 1024 → 1 voxel, 2048 → 0.5, 4096 → 0.25. (A texel-capped
+/// reach made every level 0.5 voxel and the Shadow Quality choice invisible.)
+const MAX_REACH_VOXELS: f32 = 512.0;
 /// Maps this small (Low quality) or voxel-snapped ones (Pixelated) ignore occluders closer than
 /// this to a model or building receiver (voxels): an object never shadows itself there.
 const OBJECT_SELF_MARGIN: f32 = 3.0;
 const LOW_MAP_SIZE: u32 = 1024;
 
-/// Half-width of the depth map (voxels): the object draw radius, limited so a texel stays at most
-/// [`MAX_TEXEL_VOXELS`] wide at map side `size`.
-pub(crate) fn map_reach(size: u32, draw_radius: f32) -> f32 {
-    draw_radius.min(size.clamp(MIN_MAP_SIZE, MAX_MAP_SIZE) as f32 * MAX_TEXEL_VOXELS * 0.5)
+/// Half-width of the depth map (voxels): the object draw radius, limited to [`MAX_REACH_VOXELS`].
+pub(crate) fn map_reach(_size: u32, draw_radius: f32) -> f32 {
+    draw_radius.min(MAX_REACH_VOXELS)
 }
 
 #[repr(C)]
@@ -144,13 +143,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_quality_resolves_finer_than_the_voxel_and_keeps_short_radii() {
-        for size in [1024, 2048, 4096, 8192] {
-            let reach = map_reach(size, 1920.0);
-            assert!(2.0 * reach / size as f32 <= MAX_TEXEL_VOXELS + 1e-6, "{size}: texel {}", 2.0 * reach / size as f32);
-        }
+    fn quality_sets_the_texel_and_short_radii_stay() {
+        let texel = |size: u32| 2.0 * map_reach(size, 1920.0) / size as f32;
+        assert!(texel(1024) > texel(2048) && texel(2048) > texel(4096), "higher quality must give finer texels");
+        assert_eq!(texel(1024), 1.0);
         assert_eq!(map_reach(4096, 80.0), 80.0, "short draw radii stay as they are");
-        assert!(map_reach(4096, 1920.0) > map_reach(1024, 1920.0), "higher quality reaches further");
     }
 
     #[test]

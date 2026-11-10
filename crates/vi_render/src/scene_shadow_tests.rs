@@ -15,7 +15,7 @@ fn foundation_models_do_not_shadow_their_own_voxel_hulls() {
     let top = base + normal * half.y;
     let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world);
     renderer.fog_density = 0.0;
-    renderer.shadows = ShadowMode::Hard;
+    renderer.shadows = ShadowMode::Voxel;
     renderer.object_draw_radius = 200.0;
     renderer.wait_for_active_pipelines(&gpu.device);
     let receiver = ModelInstance {
@@ -111,7 +111,7 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
     renderer.fog_density = 0.0;
     renderer.model_shadows = true;
     renderer.object_draw_radius = 80.0;
-    renderer.shadows = ShadowMode::Hard;
+    renderer.shadows = ShadowMode::Voxel;
     renderer.wait_for_active_pipelines(&gpu.device);
     let size = 256;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -256,7 +256,7 @@ fn viewmodel_overlays_world_and_receives_only_environment_shadows() {
     renderer.reflections = false;
     renderer.model_shadows = true;
     renderer.object_draw_radius = 80.0;
-    renderer.shadows = ShadowMode::Hard;
+    renderer.shadows = ShadowMode::Voxel;
     renderer.wait_for_active_pipelines(&gpu.device);
     let size = 128;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -371,7 +371,7 @@ fn player_layer_models_ignore_their_own_shadow_casters() {
     renderer.reflections = false;
     renderer.model_shadows = true;
     renderer.object_draw_radius = 80.0;
-    renderer.shadows = ShadowMode::Hard;
+    renderer.shadows = ShadowMode::Voxel;
     renderer.wait_for_active_pipelines(&gpu.device);
     let size = 128;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {

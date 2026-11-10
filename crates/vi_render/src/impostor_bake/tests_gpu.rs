@@ -237,7 +237,7 @@ fn impostor_visual_regression() {
     };
     rig.renderer.shadows = ShadowMode::Off;
     let (unshadowed, _) = rig.draw(&[ground.clone(), model.clone()], 2);
-    rig.renderer.shadows = ShadowMode::Hard;
+    rig.renderer.shadows = ShadowMode::Voxel;
     let (far, _) = rig.draw(&[ground.clone(), model.clone()], 2);
     assert!(changed(&unshadowed, &far) < 5, "impostor must not cast a sun shadow");
     let (receiver, _) = rig.draw(&[ground.clone()], 2);
@@ -352,7 +352,7 @@ fn impostor_render_comparison() {
     let mut rig = Rig::new();
     let asset = asset(1024);
     rig.renderer.object_draw_radius = 512.0;
-    rig.renderer.shadows = ShadowMode::Hard;
+    rig.renderer.shadows = ShadowMode::Voxel;
     println!("adapter={:?}; offscreen 512x512; simulation stopped; no UI/vsync; atlas=1024; 5 warmup + 12 measured frames",rig.gpu.adapter.get_info());
     rig.camera.position = rig.aim + Vec3::new(0.0, 30.0, 220.0);
     rig.camera.forward = (rig.aim - rig.camera.position).normalize();
