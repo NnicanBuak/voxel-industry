@@ -42,7 +42,15 @@ pub fn perf_tree(ui: &mut egui::Ui, rows: &[PerfRow], name_width: f32) {
                         parents[depth + 1] = row.ms;
                     }
                 }
-                RowKind::Note | RowKind::Zeros => {
+                RowKind::Empty => {
+                    // Same slot as a timing row so the list keeps its height.
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent);
+                        let (slot, _) = ui.allocate_exact_size(egui::vec2(name_width - indent, font + 4.0), egui::Sense::hover());
+                        ui.painter().text(slot.left_center(), Align2::LEFT_CENTER, &row.label, egui::FontId::proportional(font), PERF_DIM);
+                    });
+                }
+                RowKind::Note => {
                     ui.horizontal(|ui| {
                         ui.add_space(indent);
                         ui.label(RichText::new(&row.label).size(12.0).color(PERF_DIM));
@@ -95,9 +103,8 @@ pub fn cpu_timing_tree(hud: &HudState) -> Vec<N> {
         N::new("Feedback / device poll", p.feedback_ms), N::new("World streaming", p.world_stream_ms),
         mirror, rt_total, N::new("Bindings and remaining work", p.bindings_ms),
     ]);
-    if let Some(ms) = p.render_thread_cpu_ms {
-        upload = upload.note(format!("Render thread CPU time: {}", ms_label(ms)));
-    }
+    // Always present so the row count does not depend on the platform counter.
+    upload = upload.note(format!("Render thread CPU time: {}", p.render_thread_cpu_ms.map_or("—".to_owned(), ms_label)));
     vec![
         N::new("Granular Sim", sim.granular_ms), N::new("Machines", sim.machines_ms),
         N::new("Debris Physics", sim.debris_ms), N::new("World Updates", sim.world_updates_ms),
