@@ -238,6 +238,29 @@ fn process_memory() -> Option<u64> {
 #[cfg(not(any(windows, target_os = "linux")))]
 fn process_memory() -> Option<u64> { None }
 
+/// Physical system RAM, bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemMemory {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Total and currently available physical RAM; `None` when the platform does not report it.
+#[cfg(windows)]
+pub fn system_memory() -> Option<SystemMemory> { windows::system_memory() }
+
+#[cfg(target_os = "linux")]
+pub fn system_memory() -> Option<SystemMemory> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let field = |name: &str| -> Option<u64> {
+        info.lines().find_map(|line| line.strip_prefix(name)?.split_whitespace().next()?.parse::<u64>().ok())?.checked_mul(1024)
+    };
+    Some(SystemMemory { total_bytes: field("MemTotal:")?, available_bytes: field("MemAvailable:")? })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn system_memory() -> Option<SystemMemory> { None }
+
 #[cfg(target_os = "linux")]
 fn cpu_name() -> String {
     std::fs::read_to_string("/proc/cpuinfo")

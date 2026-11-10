@@ -38,7 +38,11 @@ pub struct GraphicsSettings {
     pub voxel_budget_mib: Option<u32>,
     /// RAM cache for generated exact regions, MiB; cold regions are dropped only above it.
     /// Not a quality option: presets and auto calibration leave it alone.
+    /// Used only while `world_ram_auto` is off.
     pub world_ram_mib: u32,
+    /// Take the RAM cache size from the system memory ([`auto_world_ram_mib`]); files saved before
+    /// this option existed get it too.
+    pub world_ram_auto: bool,
     /// Diagnostic backend selection (`--svo`); the engine picks the backend, so it is never saved.
     #[serde(skip)]
     pub svo: bool,
@@ -142,6 +146,7 @@ impl Default for GraphicsSettings {
             voxel_distance_chunks: DEFAULT_VOXEL_DISTANCE_CHUNKS,
             voxel_budget_mib: None,
             world_ram_mib: DEFAULT_WORLD_RAM_MIB,
+            world_ram_auto: true,
             svo: false,
             hashdag: false,
             hvic: true,
@@ -353,7 +358,17 @@ impl GraphicsSettings {
 
     /// RAM cache of exact world regions, bytes (see [`vi_world::World::set_cache_budget_bytes`]).
     pub fn world_ram_bytes(&self) -> usize {
-        self.world_ram_mib as usize * 1024 * 1024
+        self.world_ram_bytes_with(system_memory_cached())
+    }
+
+    /// [`Self::world_ram_bytes`] with the system memory given, so Auto is testable.
+    pub fn world_ram_bytes_with(&self, memory: Option<crate::hardware::SystemMemory>) -> usize {
+        let mib = if self.world_ram_auto {
+            memory.map_or(DEFAULT_WORLD_RAM_MIB, |m| auto_world_ram_mib(m.total_bytes >> 20, m.available_bytes >> 20))
+        } else {
+            self.world_ram_mib
+        };
+        mib as usize * 1024 * 1024
     }
 
     pub fn shadow_quality(&self) -> ShadowQuality {
@@ -680,8 +695,14 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.end_row();
 
         ui.label("RAM Usage");
-        ui.add(egui::DragValue::new(&mut settings.world_ram_mib).range(WORLD_RAM_MIB_RANGE).speed(32.0).suffix(" MiB"))
-            .on_hover_text("RAM cache of generated world regions. Regions the camera left stay cached until this fills; then the longest unseen leave first and are generated again when seen. Larger values avoid regeneration hitches when turning around.");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut settings.world_ram_auto, "Auto");
+            if !settings.world_ram_auto {
+                ui.add(egui::DragValue::new(&mut settings.world_ram_mib).range(WORLD_RAM_MIB_RANGE).speed(32.0).suffix(" MiB"));
+            }
+        })
+        .response
+        .on_hover_text("Budget of the cache of generated world regions. Rust has no garbage collector, so this is not protection from one: without a limit the cache would grow forever as you explore. Regions the camera left stay cached until the budget fills; then the longest unseen leave first and are generated again when seen. Larger values avoid regeneration hitches when turning around. Auto takes a quarter of the system RAM (1-16 GiB, at most half of the free RAM). Changes apply at once.");
         ui.end_row();
 
         ui.label("Indirect light quality");
@@ -881,6 +902,33 @@ pub const VOXEL_BUDGET_MIB_RANGE: std::ops::RangeInclusive<u32> = 64..=65536;
 /// Accepted range and default of [`GraphicsSettings::world_ram_mib`], MiB.
 pub const WORLD_RAM_MIB_RANGE: std::ops::RangeInclusive<u32> = 256..=65536;
 pub const DEFAULT_WORLD_RAM_MIB: u32 = (vi_world::DEFAULT_CACHE_BUDGET_BYTES >> 20) as u32;
+/// Bounds of the automatic RAM cache, MiB.
+const AUTO_WORLD_RAM_MIB_MIN: u64 = 1024;
+const AUTO_WORLD_RAM_MIB_MAX: u64 = 16384;
+
+/// Automatic RAM cache of generated regions: a quarter of the system RAM within
+/// `AUTO_WORLD_RAM_MIB_MIN..=AUTO_WORLD_RAM_MIB_MAX`, but never more than half of what is free now
+/// (and never below the manual range's minimum).
+pub fn auto_world_ram_mib(total_mib: u64, available_mib: u64) -> u32 {
+    let share = (total_mib / 4).clamp(AUTO_WORLD_RAM_MIB_MIN, AUTO_WORLD_RAM_MIB_MAX);
+    share.min(available_mib / 2).max(u64::from(*WORLD_RAM_MIB_RANGE.start())) as u32
+}
+
+/// System memory re-read at most every few seconds: Auto follows free RAM without a syscall per frame.
+fn system_memory_cached() -> Option<crate::hardware::SystemMemory> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Option<crate::hardware::SystemMemory>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match *cache {
+        Some((at, memory)) if at.elapsed() < Duration::from_secs(5) => memory,
+        _ => {
+            let memory = crate::hardware::system_memory();
+            *cache = Some((Instant::now(), memory));
+            memory
+        }
+    }
+}
 
 /// Largest voxel LOD cell the renderer may show, in screen pixels. Lower is finer and costs more
 /// GPU time and memory; the physical world is the same at every level.
@@ -1576,6 +1624,35 @@ mod tests {
     fn a_saved_preset_is_reapplied_so_old_preset_tables_do_not_linger() {
         let high = GraphicsSettings::from_ron("(quality: Preset(High), voxel_lod_pixels: 8.0, normal_strength: 0.0)").unwrap();
         assert_eq!(QualityOptions::of(&high), Preset::High.options());
+    }
+
+    #[test]
+    fn auto_world_ram_follows_system_memory_within_bounds() {
+        assert_eq!(auto_world_ram_mib(4096, 3000), 1024, "small machine: lower bound");
+        assert_eq!(auto_world_ram_mib(16384, 12000), 4096, "a quarter of total");
+        assert_eq!(auto_world_ram_mib(262144, 200000), 16384, "large machine: upper bound");
+        assert_eq!(auto_world_ram_mib(16384, 1200), 600, "never above half of the free RAM");
+        assert_eq!(auto_world_ram_mib(16384, 10), *WORLD_RAM_MIB_RANGE.start(), "floor of the manual range");
+    }
+
+    #[test]
+    fn world_ram_mode_applies_without_restart_and_old_files_load() {
+        use crate::hardware::SystemMemory;
+        let mem = Some(SystemMemory { total_bytes: 16384 << 20, available_bytes: 12000 << 20 });
+        let mut settings = GraphicsSettings::default();
+        assert!(settings.world_ram_auto);
+        assert_eq!(settings.world_ram_bytes_with(mem), 4096 << 20);
+        assert_eq!(settings.world_ram_bytes_with(None), DEFAULT_WORLD_RAM_MIB as usize * 1024 * 1024);
+        settings.world_ram_auto = false;
+        settings.world_ram_mib = 2048;
+        assert_eq!(settings.world_ram_bytes_with(mem), 2048 << 20);
+        settings.world_ram_mib = 512;
+        assert_eq!(settings.world_ram_bytes_with(mem), 512 << 20);
+        let old = GraphicsSettings::from_ron("(world_ram_mib: 3000)").unwrap();
+        assert!(old.world_ram_auto && old.world_ram_mib == 3000);
+        let saved = GraphicsSettings { world_ram_auto: false, world_ram_mib: 1500, ..Default::default() };
+        let loaded = GraphicsSettings::from_ron(&ron::to_string(&saved).unwrap()).unwrap();
+        assert!(!loaded.world_ram_auto && loaded.world_ram_mib == 1500);
     }
 
     #[test]
