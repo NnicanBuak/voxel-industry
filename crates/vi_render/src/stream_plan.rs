@@ -21,8 +21,12 @@ pub struct Candidate {
     pub index: usize,
     pub mask: u64,
     pub class: Class,
-    /// Voxels from the stream focus.
+    /// Streaming priority in voxels (smaller = sooner): distance to the focus, biased towards
+    /// the direction of travel (`vi_world::stream_order::priority`).
     pub dist: f32,
+    /// Chunks (8³) of an exact region that hold mixed voxels; the rest are uniform and nearly
+    /// free to mirror. Scales the cost of `Class::Exact` (0..=64; 64 when unknown).
+    pub dense: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,16 +55,24 @@ pub struct Plan {
 /// Cost of one candidate relative to an exact region.
 pub fn weight(c: &Candidate, far: bool) -> f32 {
     match c.class {
-        Class::Edit | Class::Exact if !far => 1.0,
         Class::Edit => 1.0,
+        Class::Exact if !far => exact_weight(c.dense),
         // A far-tier exact region still builds its full LOD pyramid: dearer than a silhouette.
-        Class::Exact => FAR_WEIGHT,
+        Class::Exact => FAR_WEIGHT * exact_weight(c.dense),
         Class::Silhouette => SILHOUETTE_WEIGHT,
         Class::Trivial => TRIVIAL_WEIGHT,
         Class::Rest => (c.mask.count_ones() as f32 / 64.0).clamp(REST_MIN_WEIGHT, 1.0),
     }
 }
 
+/// Cost of an exact region relative to a fully mixed one: the uniform chunks of a cave wall or
+/// a thin surface shell skip the voxel-by-voxel pyramid work, so a region with few mixed chunks
+/// is much cheaper than the measured average.
+fn exact_weight(dense: u8) -> f32 {
+    EXACT_MIN_WEIGHT + (1.0 - EXACT_MIN_WEIGHT) * (dense.min(64) as f32 / 64.0)
+}
+
+const EXACT_MIN_WEIGHT: f32 = 0.4;
 pub const SILHOUETTE_WEIGHT: f32 = 0.25;
 const FAR_WEIGHT: f32 = 0.6;
 const REST_MIN_WEIGHT: f32 = 0.1;
@@ -109,6 +121,32 @@ pub fn plan(cands: Vec<Candidate>, unit_cost_ms: f32, budget_ms: f32, range: f32
         take(&mut out, c, false);
         any = true;
     }
+    // Near zone first, silhouettes and exact regions by priority alone: the many silhouettes of a
+    // cave's far rock must not delay the exact regions around the player.
+    loop {
+        let s = silh.peek().filter(|(c, _)| c.dist <= near_dist()).copied();
+        let e = exact.peek().filter(|c| c.dist <= near_dist()).copied();
+        let exact_first = match (s, e) {
+            (None, None) => break,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (Some((sc, _)), Some(ec)) => ec.dist < sc.dist,
+        };
+        // Capped below the whole budget so mid-distance exact regions keep progressing.
+        let near_fits = |out: &Plan, w: f32, any: bool| out.spent + w <= limit * NEAR_SHARE || !any;
+        if exact_first {
+            let c = e.unwrap();
+            if !near_fits(&out, weight(&c, false), any) { break; }
+            exact.next();
+            take(&mut out, c, false);
+        } else {
+            let (c, far) = s.unwrap();
+            if !near_fits(&out, weight(&c, far), any) { break; }
+            silh.next();
+            take(&mut out, c, far);
+        }
+        any = true;
+    }
     // Fair mix: MIX_SILHOUETTES silhouettes, then one exact region, nearest first in each.
     'mix: loop {
         let mut progressed = false;
@@ -121,7 +159,7 @@ pub fn plan(cands: Vec<Candidate>, unit_cost_ms: f32, budget_ms: f32, range: f32
             progressed = true;
         }
         if let Some(&c) = exact.peek() {
-            if !fits(&out, 1.0, any) { break 'mix; }
+            if !fits(&out, weight(&c, false), any) { break 'mix; }
             exact.next();
             take(&mut out, c, false);
             any = true;
@@ -144,8 +182,25 @@ pub fn plan(cands: Vec<Candidate>, unit_cost_ms: f32, budget_ms: f32, range: f32
     out
 }
 
+/// Priority (voxels, see `vi_world::stream_order`) within which regions are taken strictly
+/// nearest first, whatever their class: 6 regions (about 19 m) around the player, further
+/// along the direction of travel.
+pub const NEAR_FIRST_DIST: f32 = 192.0;
+
+/// A/B switch for measurements: `VI_STREAM_LEGACY` restores the old order (plain distance, no near-first phase).
+pub fn legacy() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| std::env::var_os("VI_STREAM_LEGACY").is_some())
+}
+
+fn near_dist() -> f32 { if legacy() { -1.0 } else { NEAR_FIRST_DIST } }
+/// Largest share of a sync's budget the near-first phase may take.
+const NEAR_SHARE: f32 = 0.75;
+
 pub const BUDGET_MIN_MS: f32 = 6.0;
 pub const BUDGET_MAX_MS: f32 = 14.0;
+/// Budget floor while regions of the near zone wait: the player is about to reach them.
+pub const BUDGET_NEAR_MS: f32 = 8.0;
 /// Queue length at which the budget reaches its maximum.
 const BUDGET_FULL_BACKLOG: f32 = 2000.0;
 
@@ -153,6 +208,17 @@ const BUDGET_FULL_BACKLOG: f32 = 2000.0;
 /// not tens of minutes, while a short queue stays cheap.
 pub fn budget_ms(queued: u32) -> f32 {
     BUDGET_MIN_MS + (BUDGET_MAX_MS - BUDGET_MIN_MS) * (queued as f32 / BUDGET_FULL_BACKLOG).min(1.0)
+}
+
+/// [`budget_ms`], raised to [`BUDGET_NEAR_MS`] while costly work of the near zone waits.
+pub fn budget_with_near_ms(queued: u32, near_waiting: bool) -> f32 {
+    let base = budget_ms(queued);
+    if near_waiting { base.max(BUDGET_NEAR_MS) } else { base }
+}
+
+/// Whether `cands` hold streamed work (silhouette or exact) inside the near zone.
+pub fn near_work_waiting(cands: &[Candidate]) -> bool {
+    cands.iter().any(|c| matches!(c.class, Class::Silhouette | Class::Exact) && c.dist <= near_dist())
 }
 
 pub const RANGE_MAX: f32 = 4096.0;
@@ -217,7 +283,11 @@ mod tests {
     use super::*;
 
     fn c(index: usize, class: Class, dist: f32) -> Candidate {
-        Candidate { index, mask: if class == Class::Rest { 0 } else { u64::MAX }, class, dist }
+        Candidate { index, mask: if class == Class::Rest { 0 } else { u64::MAX }, class, dist, dense: 64 }
+    }
+
+    fn cheap(index: usize, dist: f32, dense: u8) -> Candidate {
+        Candidate { dense, ..c(index, Class::Exact, dist) }
     }
 
     fn ids(p: &Plan) -> Vec<usize> { p.run.iter().map(|r| r.index).collect() }
@@ -248,7 +318,7 @@ mod tests {
     #[test]
     fn edits_always_run_first_and_ignore_budget() {
         let mut cands: Vec<_> = (0..50).map(|i| c(i, Class::Exact, 1.0)).collect();
-        cands.extend((100..110).map(|i| Candidate { index: i, mask: 1, class: Class::Edit, dist: 999.0 }));
+        cands.extend((100..110).map(|i| Candidate { index: i, mask: 1, class: Class::Edit, dist: 999.0, dense: 64 }));
         let p = plan(cands, 1.0, 3.0, 1e9);
         assert!(p.run[..10].iter().all(|r| r.edit));
         assert_eq!(p.run.iter().filter(|r| r.edit).count(), 10);
@@ -269,12 +339,67 @@ mod tests {
 
     #[test]
     fn silhouettes_and_exact_share_budget() {
-        let mut cands: Vec<_> = (0..200).map(|i| c(i, Class::Silhouette, i as f32)).collect();
-        cands.extend((500..520).map(|i| c(i, Class::Exact, i as f32)));
+        let mut cands: Vec<_> = (0..200).map(|i| c(i, Class::Silhouette, 1000.0 + i as f32)).collect();
+        cands.extend((500..520).map(|i| c(i, Class::Exact, 1000.0 + i as f32)));
         let p = plan(cands, 1.0, 10.0, 1e9);
         let exact = p.run.iter().filter(|r| r.index >= 500).count();
         assert!(exact >= 3, "exact got {exact}");
         assert!(p.run.len() - exact >= 10);
+    }
+
+    #[test]
+    fn near_exact_precedes_the_far_silhouette_flood() {
+        // A cave: thousands of far silhouettes queued, a few exact regions around the player.
+        let mut cands: Vec<_> = (0..2000).map(|i| c(i, Class::Silhouette, 500.0 + i as f32)).collect();
+        cands.extend((5000..5003).map(|i| c(i, Class::Exact, 40.0 + i as f32 - 5000.0)));
+        let p = plan(cands, 1.0, 4.0, 1e9);
+        assert_eq!(&ids(&p)[..3], &[5000, 5001, 5002], "{:?}", ids(&p));
+    }
+
+    #[test]
+    fn near_phase_is_nearest_first_across_classes_and_leaves_room_for_the_rest() {
+        let cands = vec![c(1, Class::Silhouette, 30.0), c(2, Class::Exact, 20.0), c(3, Class::Silhouette, 10.0), c(4, Class::Exact, 900.0)];
+        let p = plan(cands, 1.0, 10.0, 1e9);
+        assert_eq!(&ids(&p)[..3], &[3, 2, 1]);
+        assert!(ids(&p).contains(&4), "the far exact region still runs when budget remains");
+        let flood: Vec<_> = (0..500).map(|i| c(i, Class::Silhouette, 10.0 + i as f32 * 0.1)).chain([c(9000, Class::Exact, 900.0)]).collect();
+        let p = plan(flood, 1.0, 10.0, 1e9);
+        assert!(ids(&p).contains(&9000), "near flood must not starve the rest of the budget");
+    }
+
+    #[test]
+    fn region_ahead_of_the_motion_is_taken_before_one_behind() {
+        use vi_world::stream_order::priority;
+        let focus = glam::Vec3::new(1000.0, 1000.0, 1000.0);
+        let velocity = glam::Vec3::new(100.0, 0.0, 0.0);
+        let centers = [(0usize, glam::Vec3::new(-80.0, 0.0, 0.0)), (1, glam::Vec3::new(80.0, 0.0, 0.0)), (2, glam::Vec3::new(0.0, 0.0, 80.0))];
+        let cands: Vec<_> = centers.iter().map(|&(i, off)| c(i, Class::Exact, priority(focus + off, focus, velocity))).collect();
+        let p = plan(cands, 1.0, 3.0, 1e9);
+        assert_eq!(ids(&p), vec![1, 2, 0], "ahead, beside, behind");
+        let still: Vec<_> = centers.iter().map(|&(i, off)| c(i, Class::Exact, priority(focus + off, focus, glam::Vec3::ZERO) + i as f32 * 1e-3)).collect();
+        assert_eq!(ids(&plan(still, 1.0, 3.0, 1e9)), vec![0, 1, 2], "stationary: plain distance, index breaks ties");
+    }
+
+    #[test]
+    fn regions_with_few_mixed_chunks_are_cheap() {
+        assert!(weight(&cheap(0, 1.0, 4), false) < 0.5);
+        assert_eq!(weight(&cheap(0, 1.0, 64), false), 1.0);
+        assert!(weight(&cheap(0, 1.0, 0), false) >= EXACT_MIN_WEIGHT);
+        let cands: Vec<_> = (0..40).map(|i| cheap(i, i as f32, 4)).collect();
+        let full: Vec<_> = (0..40).map(|i| cheap(i, i as f32, 64)).collect();
+        let (a, b) = (plan(cands, 1.0, 6.0, 1e9), plan(full, 1.0, 6.0, 1e9));
+        assert!(a.run.len() >= 2 * b.run.len(), "cheap {} vs full {}", a.run.len(), b.run.len());
+    }
+
+    #[test]
+    fn near_waiting_raises_the_budget_only_for_costly_near_work() {
+        let near = [c(1, Class::Exact, 100.0)];
+        let far = [c(1, Class::Exact, 900.0)];
+        let trivial = [c(1, Class::Trivial, 10.0)];
+        assert!(near_work_waiting(&near) && !near_work_waiting(&far) && !near_work_waiting(&trivial));
+        assert_eq!(budget_with_near_ms(0, true), BUDGET_NEAR_MS);
+        assert_eq!(budget_with_near_ms(0, false), BUDGET_MIN_MS);
+        assert_eq!(budget_with_near_ms(1_000_000, true), BUDGET_MAX_MS);
     }
 
     #[test]

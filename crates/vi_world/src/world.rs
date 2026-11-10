@@ -12,6 +12,7 @@ use vi_moon::{BodyParams, MassProfile, MoonBody};
 use crate::archive::Archive;
 use crate::chunk::{brick_index, Brick, Chunk, BRICK_BITS, BRICK_SIZE, CHUNK_BITS, CHUNK_SIZE};
 use crate::debris::{DebrisStats, Grain};
+use crate::stream_order;
 use crate::flight::Flight;
 use crate::generator::Generator;
 
@@ -185,6 +186,9 @@ pub struct World {
     ready_tx: mpsc::Sender<(usize, Chunk)>,
     ready_rx: Mutex<mpsc::Receiver<(usize, Chunk)>>,
     stream_frame: u64,
+    /// Filtered focus velocity, voxels per second: biases the request order and set towards the
+    /// direction of travel (see [`crate::stream_order`]). Set by the renderer each frame.
+    stream_velocity: Vec3,
     dirty_bricks: HashMap<u32, u64>,
     dirty_list: Vec<u32>,
     /// Same changes as `dirty_bricks`, consumed by the light field instead of the renderer.
@@ -275,6 +279,7 @@ impl World {
             ready_tx,
             ready_rx: Mutex::new(ready_rx),
             stream_frame: 0,
+            stream_velocity: Vec3::ZERO,
             flights: Vec::new(),
             flights_version: 0,
             grains: Vec::new(),
@@ -521,6 +526,17 @@ impl World {
         (self.chunk_coord(index) - center).abs().max_element() <= 1
     }
 
+    /// Focus velocity in voxels per second for the next [`Self::stream_visible`] calls.
+    pub fn set_stream_velocity(&mut self, velocity: Vec3) {
+        self.stream_velocity = velocity;
+    }
+
+    /// Whether the last [`Self::stream_visible`] asked for exact data of region `index`: it is in the
+    /// camera's view feedback or next to the focus. Diagnostic for streaming latency.
+    pub fn is_requested(&self, index: usize) -> bool {
+        self.last_seen.get(&index) == Some(&self.stream_frame)
+    }
+
     /// Eviction guard with hysteresis: wider than [`Self::is_near_stream_focus`].
     fn is_evict_protected(&self, index: usize, focus: Vec3) -> bool {
         let center = focus.floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE));
@@ -648,6 +664,21 @@ impl World {
                 }
             }
         }
+        // Ground the focus will reach within the lookahead is requested before any ray sees it.
+        let velocity = self.stream_velocity;
+        let mut last_ahead = center;
+        for point in stream_order::path_ahead(focus, velocity, CHUNK_SIZE as f32) {
+            let c = point.floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE));
+            if c == last_ahead { continue; }
+            last_ahead = c;
+            for z in -1..=1 {
+                for y in -1..=1 {
+                    for x in -1..=1 {
+                        requested.extend(self.chunk_index(c + IVec3::new(x, y, z)));
+                    }
+                }
+            }
+        }
         requested.sort_unstable();
         requested.dedup();
         for &i in &requested {
@@ -656,7 +687,7 @@ impl World {
         self.schedule_cave_proxies(&requested, focus);
         let mut requested: Vec<_> = requested.into_iter().map(|i| {
             let center = (self.chunk_coord(i).as_vec3() + Vec3::splat(0.5)) * CHUNK_SIZE as f32;
-            (!self.is_near_stream_focus(i, focus), center.distance_squared(focus), i)
+            (!self.is_near_stream_focus(i, focus), stream_order::priority(center, focus, velocity), i)
         }).collect();
         requested.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
         // Archived edits restore on this thread from their own budget: queued behind generation
@@ -1213,6 +1244,7 @@ impl World {
             ready_tx,
             ready_rx: Mutex::new(ready_rx),
             stream_frame: self.stream_frame,
+            stream_velocity: Vec3::ZERO,
             dirty_bricks: HashMap::new(),
             dirty_list: Vec::new(),
             light_dirty: HashMap::new(),
