@@ -29,6 +29,8 @@ const NO_LOD_PAGE: u32 = u32::MAX;
 /// 4; the margins cover camera motion until the page is uploaded.
 const LOD_PAGE_GRANT_FOOTPRINT: f32 = 8.0;
 const LOD_PAGE_RELEASE_FOOTPRINT: f32 = 12.0;
+/// Camera travel, voxels, below which level-1 page grants and releases are not re-evaluated.
+const LOD_VIEW_STEP: f32 = 64.0;
 /// Page grants per sync: up to 64 KiB each, which bounds the upload burst.
 const LOD_PAGE_GRANTS_PER_SYNC: usize = 64;
 /// CPU time per sync for level-1 page grants, ms.
@@ -994,8 +996,9 @@ impl GpuWorld {
     /// Smallest footprint (voxels per pixel) any ray can have in region `index`: rays reach it
     /// from at least the camera distance of its nearest point (`t + t_base` is never less).
     fn min_footprint(&self, index: usize) -> f32 {
-        // A region's corner lies at most 16 * sqrt(3) < 27.8 voxels from its middle.
-        self.lod_footprint(index, (self.residency.focus, self.residency.pixel_angle))
+        // A region's corner lies at most 16 * sqrt(3) < 27.8 voxels from its middle. The view is
+        // the one of the last evaluation, so grants, releases and removals share one set of keys.
+        self.lod_footprint(index, self.lod_view.unwrap_or((self.residency.focus, self.residency.pixel_angle)))
     }
 
     fn lod_footprint(&self, index: usize, (focus, angle): (Vec3, f32)) -> f32 {
@@ -1022,7 +1025,10 @@ impl GpuWorld {
     fn update_lod_pages(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.stats.lod_page_candidates = 0;
         let view = (self.residency.focus, self.residency.pixel_angle);
-        if self.lod_view != Some(view) {
+        // Grant and release thresholds are 4 footprint units apart (>= 2000 voxels), so a camera step
+        // under `LOD_VIEW_STEP` cannot change a decision: skip the pass over all candidates and pages.
+        let moved = self.lod_view.is_none_or(|old| old.1 != view.1 || old.0.distance_squared(view.0) >= LOD_VIEW_STEP * LOD_VIEW_STEP);
+        if moved {
             self.lod_view = Some(view);
             let releases: Vec<_> = self.region_page.keys().copied()
                 .filter(|&index| self.min_footprint(index) > LOD_PAGE_RELEASE_FOOTPRINT)
