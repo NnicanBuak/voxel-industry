@@ -50,8 +50,64 @@ pub use shader_cache::ShaderCache;
 pub use voxel_buffers::UploadStats;
 pub use wgpu;
 
+static PIPELINE_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn spawn_pipeline(name: &str, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-    std::thread::Builder::new().name(name.into()).spawn(job).map(|_| ())
+    use std::sync::atomic::Ordering;
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) { PIPELINE_JOBS.fetch_sub(1, Ordering::AcqRel); }
+    }
+    PIPELINE_JOBS.fetch_add(1, Ordering::AcqRel);
+    let result = std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _running = Running;
+        job();
+    });
+    if result.is_err() {
+        PIPELINE_JOBS.fetch_sub(1, Ordering::AcqRel);
+    }
+    result.map(|_| ())
+}
+
+/// Blocks until background pipeline compilation threads finish, or `timeout` passes.
+/// The RT self-test builds ray-query pipelines and acceleration structures; running it while
+/// other threads compile pipelines or serialize the shared pipeline cache crashed the Intel
+/// Vulkan driver (igvk64.dll, 0xc0000005) at startup, so it waits for a quiet moment.
+pub(crate) fn wait_for_pipeline_jobs(timeout: std::time::Duration) {
+    let started = std::time::Instant::now();
+    while PIPELINE_JOBS.load(std::sync::atomic::Ordering::Acquire) > 0 && started.elapsed() < timeout {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 pub use rt::RtBuildStats;
+
+#[cfg(test)]
+mod pipeline_jobs_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn waiting_returns_after_jobs_finish_and_respects_the_timeout() {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        super::spawn_pipeline("test-pipeline-job", move || {
+            std::thread::sleep(Duration::from_millis(150));
+            flag.store(true, Ordering::Release);
+        }).unwrap();
+        super::wait_for_pipeline_jobs(Duration::from_secs(10));
+        assert!(done.load(Ordering::Acquire));
+
+        let release = Arc::new(AtomicBool::new(false));
+        let gate = release.clone();
+        super::spawn_pipeline("test-pipeline-blocked", move || {
+            while !gate.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(5)); }
+        }).unwrap();
+        let started = std::time::Instant::now();
+        super::wait_for_pipeline_jobs(Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        release.store(true, Ordering::Release);
+        super::wait_for_pipeline_jobs(Duration::from_secs(10));
+    }
+}
