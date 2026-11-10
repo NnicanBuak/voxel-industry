@@ -10,7 +10,7 @@
 
 use std::f32::consts::TAU;
 
-use glam::{IVec3, Vec3};
+use glam::{IVec3, Quat, Vec3};
 use vi_core::config::CaveConfig;
 use vi_core::noise::{fbm, hash3, rand3, unit_f32};
 
@@ -155,6 +155,15 @@ const HEIGHT_STEPS: [f32; 6] = [1.0, 1.15, 1.35, 1.6, 1.9, 2.3];
 
 /// Wall wobble amplitude as a share of the primitive's radius.
 const WOBBLE: f32 = 0.28;
+/// Tunnels with at least this bend factor wander on the cell grid instead of following a curve.
+const WALK_MIN_BEND: f32 = 0.1;
+/// Straight leg length of a wandering tunnel, in cells (inclusive range).
+const WALK_LEG_CELLS: (f32, f32) = (3.0, 8.0);
+/// Weight of the pull towards the target against the random turn choice.
+const WALK_PULL: f32 = 1.2;
+/// Score taken off a leg that would continue straight on.
+const WALK_STRAIGHT_PENALTY: f32 = 0.6;
+const WALK_MAX_LEGS: usize = 96;
 /// Stone collar width around an entrance shaft, voxels.
 const COLLAR_WIDTH: f32 = 14.0;
 /// Narrowest walkable tunnel and climbable shaft radius, metres.
@@ -242,6 +251,8 @@ struct Builder<'a> {
     clear: f32,
     /// Tunnels keep a constant width, so their floor stays on one plane (ramps).
     steady: bool,
+    /// Edge of the grid tunnels wander on, voxels; 0 keeps smooth curves.
+    cell: f32,
     prims: Vec<Prim>,
 }
 
@@ -545,6 +556,57 @@ impl Builder<'_> {
         Some(Ramp { points, radius, axis_above_floor: lift, slope })
     }
 
+    /// Waypoints of a tunnel from `from` to `to`: a random walk over the cell grid with
+    /// direction inertia. Every leg is 3 to 8 cells long and ends in a 45 or 90 degree turn
+    /// (rarely none); a pull towards the target keeps the walk from wandering off. Only the
+    /// end points are exact, the others sit on cell centres.
+    fn walk(&self, from: Vec3, to: Vec3, h: u32) -> Vec<Vec3> {
+        let cell = self.cell;
+        let rnd = |leg: i32, salt: i32| unit_f32(hash3(IVec3::new(leg, salt, 0x6b), h ^ 0x57a1));
+        let snap = |p: Vec3| ((p / cell).floor() + Vec3::splat(0.5)) * cell;
+        let mut points = vec![from];
+        let mut cur = from;
+        let tangent = |p: Vec3, v: Vec3| {
+            let w = p.normalize_or_zero();
+            (v - w * v.dot(w)).normalize_or_zero()
+        };
+        let mut heading = tangent(from, to - from);
+        for leg in 0..WALK_MAX_LEGS {
+            let rest = to - cur;
+            if rest.length() <= WALK_LEG_CELLS.1 * cell || leg + 1 == WALK_MAX_LEGS {
+                break;
+            }
+            let w = cur.normalize_or_zero();
+            let want = tangent(cur, rest);
+            // Turn choices: straight on is allowed but unlikely.
+            let mut best = (f32::MIN, 0.0f32);
+            for (k, turn) in [0.0f32, 45.0, -45.0, 90.0, -90.0].into_iter().enumerate() {
+                let dir = Quat::from_axis_angle(w, turn.to_radians()) * heading;
+                let score = dir.dot(want) * WALK_PULL + rnd(leg as i32, 0x10 + k as i32) - if k == 0 { WALK_STRAIGHT_PENALTY } else { 0.0 };
+                if score > best.0 {
+                    best = (score, turn);
+                }
+            }
+            heading = tangent(cur, Quat::from_axis_angle(w, best.1.to_radians()) * heading);
+            if heading == Vec3::ZERO {
+                heading = want;
+            }
+            let cells = (WALK_LEG_CELLS.0 + (WALK_LEG_CELLS.1 - WALK_LEG_CELLS.0 + 1.0) * rnd(leg as i32, 0x20)).floor().min(WALK_LEG_CELLS.1);
+            let step = cells * cell;
+            // Drift the depth towards the target's while staying on the sphere.
+            let progress = (step / rest.length().max(1.0)).min(1.0);
+            let depth = cur.length() + (to.length() - cur.length()) * progress;
+            let next = snap((cur + heading * step).normalize_or_zero() * depth);
+            if (next - cur).length() < cell {
+                break;
+            }
+            points.push(next);
+            cur = next;
+        }
+        points.push(to);
+        points
+    }
+
     /// Winding tunnel along a cubic curve, split into segments whose radius swells and pinches.
     #[allow(clippy::too_many_arguments)]
     fn path(&mut self, from: Vec3, to: Vec3, radius: f32, squash: f32, floor: f32, layers: (usize, usize), h: u32, bend: f32, entrance: bool, lava: bool) {
@@ -565,6 +627,14 @@ impl Builder<'_> {
         let at = |t: f32| {
             let s = 1.0 - t;
             from * (s * s * s) + c1 * (3.0 * s * s * t) + c2 * (3.0 * s * t * t) + to * (t * t * t)
+        };
+        // Ordinary tunnels wander on the cell grid; ramps, shafts and entrances keep the smooth
+        // curve (their walkability is checked against it).
+        let walked = if !entrance && bend >= WALK_MIN_BEND && self.cell > 0.0 { Some(self.walk(from, to, h)) } else { None };
+        let segments = walked.as_ref().map_or(segments, |w| w.len() - 1);
+        let at = |t: f32| match &walked {
+            Some(w) => w[((t * segments as f32).round() as usize).min(segments)],
+            None => at(t),
         };
         // Smoothly varying radius: random values at a few knots, interpolated along the path.
         let steady = self.steady;
@@ -618,6 +688,7 @@ impl CaveNetwork {
         layers: &[CaveLayer],
         terrain: &CaveTerrain,
         spawn: Vec3,
+        cell: f32,
     ) -> Option<Self> {
         let spacious = true;
         if !cfg.enabled || cfg.density <= 0.0 || layers.is_empty() {
@@ -637,6 +708,7 @@ impl CaveNetwork {
             spacious,
             clear: CLEAR_HEIGHT_M * voxels_per_metre,
             steady: false,
+            cell,
             prims: Vec::new(),
         };
         let site = SITE * radius;
@@ -904,6 +976,15 @@ impl CaveNetwork {
         })
     }
 
+    /// Whether `v` lies within `margin` voxels of the box of an entrance primitive (shaft or
+    /// ramp), where chunky generation keeps full resolution.
+    pub fn near_entrance(&self, v: Vec3, margin: f32) -> bool {
+        self.grid.at(v).iter().any(|&i| {
+            let p = &self.prims[i as usize];
+            p.entrance && v.cmpge(p.min - Vec3::splat(margin)).all() && v.cmple(p.max + Vec3::splat(margin)).all()
+        })
+    }
+
     /// Whether a point at `depth` below the surface along `dir` lies in the stone collar of an
     /// entrance (where sand must not rest).
     pub fn in_collar(&self, v: Vec3, dir: Vec3, depth: f32, depth_limit: f32) -> bool {
@@ -962,6 +1043,14 @@ impl CaveNetwork {
     pub fn tube_midpoints(&self) -> impl Iterator<Item = (Vec3, (usize, usize), bool)> + '_ {
         self.prims.iter().filter_map(|p| match p.shape {
             Shape::Tube { from, to, .. } => Some(((from + to) * 0.5, p.layers, p.entrance)),
+            _ => None,
+        })
+    }
+
+    /// Axis end points of every flat-floored tunnel segment (no entrances, shafts or ramps), in build order, for tests.
+    pub fn tunnel_segments(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.prims.iter().filter(|p| !p.entrance).filter_map(|p| match p.shape {
+            Shape::Tube { from, to, squash, .. } if squash > 0.0 => Some((from, to)),
             _ => None,
         })
     }
@@ -1198,6 +1287,7 @@ mod tests {
             spacious: false,
             clear: 25.0,
             steady: false,
+            cell: 0.0,
             prims: Vec::new(),
         };
         b.chamber(Vec3::new(0.0, 900.0, 0.0), 0, 0.3, (80.0, 60.0, 40.0, 28.0), 0.5, (0.0, 1.0), teeth, pillars, 7);
