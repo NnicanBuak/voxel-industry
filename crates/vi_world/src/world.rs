@@ -47,6 +47,14 @@ const RESTORES_PER_FRAME: usize = 16;
 /// Regions within this many regions of the focus (Chebyshev) are never evicted. Wider than the
 /// always-requested ring of 1, so a region leaves only after it left the request ring.
 const EVICT_KEEP_RADIUS: i32 = 2;
+/// Default soft cap on resident exact regions, bytes (see [`World::set_cache_budget_bytes`]).
+/// Cold regions leave only above it: a region that left costs a generator job and a full GPU
+/// re-upload when the camera turns back, which showed as frame-time spikes.
+pub const DEFAULT_CACHE_BUDGET_BYTES: usize = 1 << 30;
+/// Accounting cost of a resident region without voxel payload (uniform air or rock), bytes.
+const REGION_OVERHEAD_BYTES: usize = 64;
+/// Streaming frames a non-resident region's `last_seen` entry is kept.
+const LAST_SEEN_KEEP_FRAMES: u64 = 240;
 /// Cave regions within this many regions of the focus (Chebyshev) get an air-correct silhouette
 /// before their exact data exists: the GPU's procedural terrain knows no cave network and draws
 /// such a region as solid rock. Beyond `CAVE_PROXY_RADIUS + CAVE_PROXY_SLACK` the proxy is dropped.
@@ -119,6 +127,7 @@ mod cache_tests {
         let far = world.chunk_index(IVec3::splat(6)).unwrap();
         world.put_chunk(near, Chunk::Uniform(AIR));
         world.put_chunk(far, Chunk::Uniform(AIR));
+        world.set_idle_eviction(Some(240));
         for _ in 0..250 {
             world.stream_visible(&[], focus);
         }
@@ -127,8 +136,23 @@ mod cache_tests {
     }
 
     #[test]
+    fn cold_regions_stay_while_the_cache_has_room() {
+        let mut world = crate::test_util::small_world(256);
+        let far = world.chunk_index(IVec3::splat(6)).unwrap();
+        world.put_chunk(far, Chunk::Uniform(AIR));
+        for _ in 0..1000 {
+            world.stream_visible(&[], Vec3::ZERO);
+        }
+        assert!(matches!(world.chunk(far), Chunk::Uniform(AIR)), "no memory pressure, no reload churn");
+        world.set_cache_budget_bytes(0);
+        world.stream_visible(&[], Vec3::ZERO);
+        assert!(!matches!(world.chunk(far), Chunk::Uniform(AIR)), "over budget the cold region leaves");
+    }
+
+    #[test]
     fn cache_pressure_does_not_evict_visible_regions() {
         let mut world = crate::test_util::small_world(256);
+        world.set_cache_budget_bytes(4096 * REGION_OVERHEAD_BYTES);
         let visible: Vec<u32> = (0..4097).collect();
         for &i in &visible {
             world.put_chunk(i as usize, Chunk::Uniform(AIR));
@@ -172,6 +196,10 @@ pub struct World {
     archives: HashMap<usize, Archive>,
     modified: HashSet<usize>,
     last_seen: HashMap<usize, u64>,
+    /// Soft byte budget of resident exact regions; cold regions are evicted only above it.
+    cache_budget_bytes: usize,
+    /// Optional idle timeout, streaming frames: cold regions leave after it even with room.
+    idle_evict_frames: Option<u64>,
     active: HashSet<usize>,
     pending: HashSet<usize>,
     /// Every region a generator cave may reach, ascending; shared with snapshots.
@@ -269,6 +297,8 @@ impl World {
             archives: HashMap::new(),
             modified: HashSet::new(),
             last_seen: HashMap::new(),
+            cache_budget_bytes: DEFAULT_CACHE_BUDGET_BYTES,
+            idle_evict_frames: None,
             active: HashSet::new(),
             pending: HashSet::new(),
             cave_regions: Arc::new(cave_regions),
@@ -718,40 +748,50 @@ impl World {
             };
             rayon::spawn(generate);
         }
-        let mut protected_near = 0;
+        // Every resident region counts towards the budget, protected ones included: they hold
+        // memory too, they just cannot be the ones to leave.
+        let mut resident_bytes = 0usize;
         let mut cold: Vec<_> = self
             .chunks
             .iter()
             .filter_map(|(&i, chunk)| {
-                if matches!(chunk, Chunk::Coarse(_))
-                    || self.active.contains(&i)
+                if matches!(chunk, Chunk::Coarse(_)) {
+                    return None;
+                }
+                let bytes = chunk.heap_bytes() + REGION_OVERHEAD_BYTES;
+                resident_bytes += bytes;
+                if self.active.contains(&i)
                     || self.wake_bricks.contains_key(&(i as u32))
+                    || self.is_evict_protected(i, focus)
                 {
                     None
-                } else if self.is_evict_protected(i, focus) {
-                    protected_near += 1;
-                    None
                 } else {
-                    Some((i, self.last_seen.get(&i).copied().unwrap_or(0)))
+                    Some((i, self.last_seen.get(&i).copied().unwrap_or(0), bytes))
                 }
             })
             .collect();
-        let excess = (cold.len() + protected_near).saturating_sub(4096);
-        let oldest = |&(index, seen): &(usize, u64)| (seen, index);
+        let mut excess = resident_bytes.saturating_sub(self.cache_budget_bytes);
+        let idle_frames = self.idle_evict_frames;
+        if excess == 0 && idle_frames.is_none() {
+            cold.clear();
+        }
+        let oldest = |&(index, seen, _): &(usize, u64, usize)| (seen, index);
         if cold.len() > 32 {
             cold.select_nth_unstable_by_key(32, oldest);
             cold.truncate(32);
         }
         cold.sort_unstable_by_key(oldest);
-        for (rank, (i, seen)) in cold.into_iter().enumerate().take(32) {
+        for (i, seen, bytes) in cold {
+            let age = self.stream_frame.saturating_sub(seen);
             // The cache target is soft: never exchange details still visible to the camera
             // for their fallback proxy. GPU feedback arrives asynchronously, with gaps.
-            if self.last_seen.contains_key(&i) && self.stream_frame.saturating_sub(seen) <= 8 {
+            if self.last_seen.contains_key(&i) && age <= 8 {
                 continue;
             }
-            if rank >= excess && self.stream_frame.saturating_sub(seen) < 240 {
+            if excess == 0 && !idle_frames.is_some_and(|n| age >= n) {
                 continue;
             }
+            excess = excess.saturating_sub(bytes);
             let chunk = self.chunks.remove(&i).unwrap();
             if self.modified.contains(&i) {
                 let coarse = chunk.coarse_proxy();
@@ -766,8 +806,20 @@ impl World {
             self.mark_dirty(i, u64::MAX);
         }
         self.last_seen.retain(|i, seen| {
-            self.chunks.contains_key(i) || self.stream_frame.saturating_sub(*seen) < 240
+            self.chunks.contains_key(i) || self.stream_frame.saturating_sub(*seen) < LAST_SEEN_KEEP_FRAMES
         });
+    }
+
+    /// Soft byte budget of resident exact regions (default [`DEFAULT_CACHE_BUDGET_BYTES`]).
+    /// Above it the regions unseen the longest leave first, at most 32 per streaming frame.
+    pub fn set_cache_budget_bytes(&mut self, bytes: usize) {
+        self.cache_budget_bytes = bytes;
+    }
+
+    /// Idle timeout in streaming frames after which a cold region leaves even below the budget;
+    /// `None` (default) keeps it until memory is needed.
+    pub fn set_idle_eviction(&mut self, frames: Option<u64>) {
+        self.idle_evict_frames = frames;
     }
 
     /// Reads a voxel; outside the world is air, procedural chunks are evaluated on the fly.
@@ -1234,6 +1286,8 @@ impl World {
             archives: self.archives.clone(),
             modified: self.modified.clone(),
             last_seen: self.last_seen.clone(),
+            cache_budget_bytes: self.cache_budget_bytes,
+            idle_evict_frames: self.idle_evict_frames,
             active: self.active.clone(),
             pending: HashSet::new(),
             cave_regions: self.cave_regions.clone(),

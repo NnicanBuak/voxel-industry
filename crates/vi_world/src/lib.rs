@@ -146,6 +146,7 @@ mod tests {
         assert_ne!(before, AIR);
         world.set(p, AIR);
         world.drain_wake_bricks();
+        world.set_idle_eviction(Some(240));
         for _ in 0..241 { world.stream_visible(&[], Vec3::ZERO); }
         assert!(matches!(world.chunk(i), Chunk::Coarse(_)));
         assert_eq!(world.get(p), AIR, "a cold edit must not revert to the generator");
@@ -161,6 +162,7 @@ mod tests {
         let i = world.chunk_index(World::chunk_of(world.center().as_ivec3())).unwrap();
         world.materialize(i);
         world.protect_simulation(&[i as u32]);
+        world.set_idle_eviction(Some(240));
         for _ in 0..250 { world.stream_visible(&[], Vec3::ZERO); }
         assert!(!matches!(world.chunk(i), Chunk::Coarse(_) | Chunk::Procedural));
         world.protect_simulation(&[]);
@@ -179,6 +181,7 @@ mod tests {
         view.drain_dirty();
         // The render copy archives the cold edit into a coarse proxy.
         view.mark_modified(i);
+        view.set_idle_eviction(Some(240));
         for _ in 0..241 { view.stream_visible(&[], Vec3::ZERO); }
         assert!(matches!(view.chunk(i), Chunk::Coarse(_)));
         view.drain_dirty();
@@ -208,6 +211,7 @@ mod tests {
             }
         }
         world.drain_wake_bricks();
+        world.set_idle_eviction(Some(240));
         for _ in 0..241 { world.stream_visible(&[], Vec3::ZERO); }
         let Chunk::Coarse(coarse) = world.chunk(i) else { panic!("expected a coarse proxy") };
         // The centre sample (y = 4) is air, but half of the chunk is solid.
