@@ -538,7 +538,9 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     game.profile_physics = opts.profiling.gpu_timers();
     game.start_background_simulation()?;
     let monitor = start_hardware_monitor(opts);
-    let warmup = 60;
+    // NOTE: `VI_BENCH_WARMUP` lets the streaming backlog drain before measuring (a full moon needs
+    // ~1500 frames); the flight (`--bench-fly`) starts after the warmup.
+    let warmup = std::env::var("VI_BENCH_WARMUP").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     let mut times = Vec::with_capacity(frames as usize);
     let mut stages = [0.0f64; 4];
     let mut upload_phases = [0.0f64; 15];
@@ -596,7 +598,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
             }
         }
         let updated = Instant::now();
-        let camera = fly(camera_for(game, view), frame, opts.fly);
+        let camera = fly(camera_for(game, view), frame.saturating_sub(warmup), opts.fly);
         renderer.set_focus(camera.position);
         renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
         near.observe(&renderer, &game.world, &camera, opts.fly, frame, loop_started.elapsed().as_secs_f32() * 1000.0);
