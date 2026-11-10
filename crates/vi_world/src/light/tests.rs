@@ -322,6 +322,27 @@ fn gpu_samples_pack_levels_and_fill_walls_from_open_neighbours() {
 }
 
 #[test]
+fn opaque_bricks_two_steps_from_open_air_borrow_dimmed_light() {
+    // Unloaded chunks read as opaque: those next to lit cave air must not render black.
+    let scene = Scene::new();
+    scene.carve_box(IVec3::new(0, 5, 16), IVec3::new(0, 9, 16));
+    scene.carve_box(IVec3::new(1, 5, 16), IVec3::new(20, 5, 16));
+    let mut f = LightField::new(32);
+    f.recenter(IVec3::new(10, 10, 16));
+    f.update(&scene, usize::MAX);
+    let n = f.size();
+    let sample = |x: i32, y: i32, z: i32| {
+        let mut out = Vec::new();
+        f.slab_samples((z & (n - 1)) as usize, &mut out);
+        out[((x & (n - 1)) + (y & (n - 1)) * n) as usize] as u32 & 15
+    };
+    assert_eq!(sample(5, 5, 16), 10, "tunnel air keeps its own level");
+    assert_eq!(sample(5, 5, 17), 10, "wall touching the tunnel takes the air level");
+    assert_eq!(sample(5, 5, 18), 8, "second wall brick borrows the level minus the fall-off");
+    assert_eq!(sample(5, 5, 19), 0, "deeper rock stays dark");
+}
+
+#[test]
 fn dirty_slabs_follow_changes() {
     let scene = Scene::new();
     let mut f = settled(&scene, 32, CENTER);
