@@ -3486,19 +3486,21 @@ impl VoxelRenderer {
             timer.frame_writes(encoder, false);
         }
         let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !ray_cost && !self.normals_debug;
-        let shadow_dirty = self.scene_shadows.prepare(queue, camera.position, scene.sun_dir, self.object_draw_radius,
+        // The depth map's reach follows its resolution, so a texel stays finer than a voxel at any draw radius.
+        let shadow_reach = self.scene_shadows.reach(self.object_draw_radius);
+        let shadow_dirty = self.scene_shadows.prepare(queue, camera.position, scene.sun_dir, shadow_reach,
             shadow_enabled, self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
         let mut draws = if shadow_dirty {
-            self.scene_shadows.encode(encoder, self.models.as_ref(), camera.position, self.object_draw_radius,
+            self.scene_shadows.encode(encoder, self.models.as_ref(), camera.position, shadow_reach,
                 diag.and_then(|timer| timer.writes(SLOT_MODEL_SHADOWS as u32)), false)
         } else { 0 };
         let has_viewmodels = self.models.as_ref().is_some_and(|m| m.has_viewmodels());
         // The player-free map also lights the visible player body, so it never shadows itself.
         let has_player = self.models.as_ref().is_some_and(|m| m.has_visible_player());
-        if self.viewmodel_shadows.prepare(queue, camera.position, scene.sun_dir, self.object_draw_radius,
+        if self.viewmodel_shadows.prepare(queue, camera.position, scene.sun_dir, shadow_reach,
             shadow_enabled && (has_viewmodels || has_player), self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision())) {
             draws += self.viewmodel_shadows.encode(encoder, self.models.as_ref(), camera.position,
-                self.object_draw_radius, diag.and_then(|timer| timer.writes(SLOT_VIEWMODEL_SHADOWS as u32)), true);
+                shadow_reach, diag.and_then(|timer| timer.writes(SLOT_VIEWMODEL_SHADOWS as u32)), true);
         }
         let mut model_stats = crate::model_gpu::ModelDrawStats::default();
         self.normals.encode(encoder, &self.source_group, diag.map(|timer| timer.compute_writes(SLOT_NORMALS as u32)));

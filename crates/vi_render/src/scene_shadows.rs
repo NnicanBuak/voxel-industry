@@ -7,6 +7,20 @@ pub(crate) const MIN_MAP_SIZE: u32 = 1024;
 pub(crate) const MAX_MAP_SIZE: u32 = 8192;
 // Receiver offset toward the sun (voxels) that hides acne when lookups snap to voxel centres.
 const PIXELATED_BIAS: f32 = 1.8;
+/// Widest depth-map texel (voxels): every quality level resolves finer than the voxel grid that
+/// Pixelated shadows follow. The map covers `size · MAX_TEXEL_VOXELS` voxels across, not the whole
+/// object draw radius (192 m at High made 4096 texels about one voxel each).
+const MAX_TEXEL_VOXELS: f32 = 0.5;
+/// Maps this small (Low quality) or voxel-snapped ones (Pixelated) ignore occluders closer than
+/// this to a model or building receiver (voxels): an object never shadows itself there.
+const OBJECT_SELF_MARGIN: f32 = 3.0;
+const LOW_MAP_SIZE: u32 = 1024;
+
+/// Half-width of the depth map (voxels): the object draw radius, limited so a texel stays at most
+/// [`MAX_TEXEL_VOXELS`] wide at map side `size`.
+pub(crate) fn map_reach(size: u32, draw_radius: f32) -> f32 {
+    draw_radius.min(size.clamp(MIN_MAP_SIZE, MAX_MAP_SIZE) as f32 * MAX_TEXEL_VOXELS * 0.5)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -29,9 +43,11 @@ fn projection(camera: Vec3, sun: Vec3, reach: f32, enabled: bool, pixelated: boo
     let origin = rotation.inverse().transform_point3(snapped);
     let view = Mat4::look_at_rh(sun * reach, Vec3::ZERO, up);
     let matrix = Mat4::orthographic_rh(-reach, reach, -reach, reach, 0.0, 2.0 * reach) * view;
+    // w: self-shadow margin of model and building receivers, in depth-map units.
+    let margin = if pixelated || size <= LOW_MAP_SIZE { OBJECT_SELF_MARGIN / (2.0 * reach) } else { 0.0 };
     ShadowUniform {
         matrix: matrix.to_cols_array_2d(),
-        origin: origin.extend(0.0).to_array(),
+        origin: origin.extend(margin).to_array(),
         params: [enabled as u8 as f32, size as f32,
             if pixelated { PIXELATED_BIAS } else { 0.05 } / (2.0 * reach), pixelated as u8 as f32],
     }
@@ -90,6 +106,9 @@ impl SceneShadows {
         Self { view, uniform, layout, group, previous: None, size: DEFAULT_MAP_SIZE, generation: 0 }
     }
 
+    /// Reach (half-width, voxels) of this map for an object draw radius, see [`map_reach`].
+    pub fn reach(&self, draw_radius: f32) -> f32 { map_reach(self.size, draw_radius) }
+
     pub fn bytes(&self) -> u64 { (self.size as u64).pow(2) * 4 + std::mem::size_of::<ShadowUniform>() as u64 }
 
     pub fn prepare(&mut self, queue: &wgpu::Queue, camera: Vec3, sun: Vec3, reach: f32, enabled: bool, pixelated: bool, revision: u64) -> bool {
@@ -123,6 +142,27 @@ impl SceneShadows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_quality_resolves_finer_than_the_voxel_and_keeps_short_radii() {
+        for size in [1024, 2048, 4096, 8192] {
+            let reach = map_reach(size, 1920.0);
+            assert!(2.0 * reach / size as f32 <= MAX_TEXEL_VOXELS + 1e-6, "{size}: texel {}", 2.0 * reach / size as f32);
+        }
+        assert_eq!(map_reach(4096, 80.0), 80.0, "short draw radii stay as they are");
+        assert!(map_reach(4096, 1920.0) > map_reach(1024, 1920.0), "higher quality reaches further");
+    }
+
+    #[test]
+    fn self_shadow_margin_only_for_pixelated_or_low_maps() {
+        let at = |pixelated, size| projection(Vec3::ZERO, Vec3::Y, 400.0, true, pixelated, size).origin[3];
+        assert_eq!(at(false, 2048), 0.0);
+        assert_eq!(at(false, 4096), 0.0);
+        assert!(at(false, 1024) > 0.0);
+        assert!(at(true, 4096) > 0.0);
+        assert!((at(true, 4096) * 800.0 - OBJECT_SELF_MARGIN).abs() < 1e-4);
+    }
+
     #[test]
     fn sun_projection_uses_near_to_far_depth_and_preserves_vertical_sun() {
         for sun in [Vec3::X, Vec3::Y, -Vec3::Y, Vec3::new(0.2, 0.8, 0.5)] {

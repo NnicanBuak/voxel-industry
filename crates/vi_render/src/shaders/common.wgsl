@@ -77,12 +77,18 @@ fn model_shadow_lookup(p: vec3f) -> vec3f {
 // Share of the sun that passes the model triangles at `p`: 1 lit, 0 covered. One texel of the depth
 // map is read, so the shadow is hard-edged.
 fn model_shadow_visibility(p: vec3f) -> f32 {
+    return model_shadow_visibility_margin(p, 0.0);
+}
+
+// `margin` (depth-map units) ignores occluders closer than that in front of the receiver: models and
+// buildings pass `scene_shadow_projection.origin.w` on Pixelated and Low maps, so they never shadow themselves.
+fn model_shadow_visibility_margin(p: vec3f, margin: f32) -> f32 {
     if (scene_shadow_projection.params.x < 0.5) { return 1.0; }
     let clip = scene_shadow_projection.matrix * vec4f(model_shadow_lookup(p) - scene_shadow_projection.origin.xyz, 1.0);
     let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
     if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || clip.z <= 0.0 || clip.z >= 1.0) { return 1.0; }
     let size = scene_shadow_projection.params.y;
-    let limit = clip.z - scene_shadow_projection.params.z;
+    let limit = clip.z - scene_shadow_projection.params.z - margin;
     return select(1.0, 0.0, limit > textureLoad(scene_shadow_depth, vec2i(uv * size), 0));
 }
 
@@ -1346,10 +1352,19 @@ fn in_shadow(p: vec3f, t_base: f32) -> bool {
 
 // Hard sun visibility: exactly one ray, or none when shadows are disabled.
 fn sun_shadow_surface(surface: vec3f, voxel_start: vec3f, t_base: f32) -> f32 {
+    return sun_shadow_surface_margin(surface, voxel_start, t_base, 0.0);
+}
+
+// Same for a model or building receiver: `scene_shadow_projection.origin.w` is its self-shadow margin.
+fn sun_shadow_surface_object(surface: vec3f, voxel_start: vec3f, t_base: f32) -> f32 {
+    return sun_shadow_surface_margin(surface, voxel_start, t_base, scene_shadow_projection.origin.w);
+}
+
+fn sun_shadow_surface_margin(surface: vec3f, voxel_start: vec3f, t_base: f32, margin: f32) -> f32 {
     if (frame.params.w < 0.0) { return sun_sky_access(surface); }
     // Natural terrain's DDA skip suppresses grain-scale noise; model silhouettes still start
     // at the real receiver, so a low panel or the rim of an aperture is never skipped.
-    let model = model_shadow_visibility(surface);
+    let model = model_shadow_visibility_margin(surface, margin);
     if (model <= 0.0) { return 0.0; }
     // Far surfaces (LOD): no cast shadows at all, only the cave gate; global shading carries the look.
     // The traced shadow fades out over the last part of the detailed zone, so there is no hard edge

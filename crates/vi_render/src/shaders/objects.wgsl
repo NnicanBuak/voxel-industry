@@ -127,7 +127,8 @@ fn shade_object(in: ObjectOut, pixel: vec2f) -> SurfaceShade {
         shadow = sun_sky_access(in.world);
     } else if (dot(n, frame.sun_dir.xyz) > 0.0) {
         // Start past this building's own hull voxels.
-        shadow = sun_shadow(in.world + n * 1.5, dist);
+        let start = in.world + n * 1.5;
+        shadow = sun_shadow_surface_object(start, start, dist);
     }
     var col = albedo * lighting(in.world, n, shadow * mix(1.0, ao, AO_DIRECT), ao);
     var emission = vec3f(0.0);
