@@ -365,6 +365,7 @@ pub fn benchmark_render(
     wait_for_rt(&gpu, &mut renderer, game)?;
     let (objects, models) = scene_content(game, opts);
     renderer.set_objects(&gpu.device, &gpu.queue, &objects);
+    renderer.set_debris(&gpu.queue, &game.debris_bodies());
     renderer.set_models(&gpu.device, &gpu.queue, &models)?;
     renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
     let upload = renderer.upload_stats();
@@ -594,6 +595,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         let synced = Instant::now();
         let (objects, models) = scene_content(game, opts);
         renderer.set_objects(&gpu.device, &gpu.queue, &objects);
+        renderer.set_debris(&gpu.queue, &game.debris_bodies());
         let model_started = Instant::now();
         renderer.set_models(&gpu.device, &gpu.queue, &models)?;
         let model_elapsed = model_started.elapsed().as_secs_f64() * 1000.0;
@@ -929,6 +931,7 @@ pub fn capture(
         log::warn!("ray tracing did not become ready; the capture uses the software tracer");
     }
     renderer.set_objects(&gpu.device, &gpu.queue, &game.overlay_instances());
+    renderer.set_debris(&gpu.queue, &game.debris_bodies());
     renderer.set_models(&gpu.device, &gpu.queue, &game.model_instances())?;
     renderer.set_vortices(game.suction_funnels(), crate::suction::settings());
     let stats = renderer.upload_stats();

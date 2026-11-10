@@ -36,6 +36,7 @@ fn main() {
         ("GI", format!("{cached}\n{}", read("cached_gi"))),
         ("HVIC", format!("{cached}\n{}", read("hvic"))),
         ("clipmaps", format!("{common}\n{}", read("clipmaps"))),
+        ("objects and rock fragments", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("objects"))),
         ("composite", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("composite"))),
     ] {
         let module = naga::front::wgsl::parse_str(&source)
