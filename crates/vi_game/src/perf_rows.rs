@@ -10,8 +10,10 @@ use std::collections::HashMap;
 const EMA_ALPHA: f32 = 0.35;
 /// A row overtakes its upper neighbour only when it is this much larger (hysteresis).
 const SWAP_RATIO: f32 = 1.25;
-/// Below this a timing counts as zero and is folded into the "N more" line, ms.
-pub const ZERO_MS: f32 = 0.05;
+/// Rows in every top-level list (CPU, GPU).
+pub const TOP_ROOTS: usize = 10;
+/// Rows in every sub-list.
+pub const TOP_PARTS: usize = 5;
 /// Slack when checking that parts fit into their parent (smoothing and clock jitter), ms.
 pub const SUM_TOLERANCE_MS: f32 = 0.5;
 
@@ -45,8 +47,8 @@ pub enum RowKind {
     Timing,
     /// Counter line without a bar.
     Note,
-    /// "N more at 0.0 ms" line.
-    Zeros,
+    /// Placeholder keeping the list at its fixed length.
+    Empty,
 }
 
 /// One display line.
@@ -126,24 +128,39 @@ impl PerfSmoother {
             Some(order) => sorted.sort_by_key(|n| order.iter().position(|name| *name == n.name).unwrap_or(usize::MAX)),
             None => sorted.sort_by(|a, b| b.ms.total_cmp(&a.ms)),
         }
-        let mut zeros = 0;
-        let mut place = 0;
-        for node in sorted {
-            let ms = self.smoothed(path, node);
-            if ms < ZERO_MS && node.children.iter().all(|c| self.smoothed(&format!("{path}/{}", node.name), c) < ZERO_MS) {
-                zeros += 1;
+        // Fixed row count per list: top N by rank, padded with placeholders. Rows that own a
+        // sub-list are kept in the selection so the overall height does not depend on ranking.
+        let cap = if depth == 0 { TOP_ROOTS } else { TOP_PARTS };
+        let mut keep = vec![false; sorted.len()];
+        for flag in keep.iter_mut().take(cap) {
+            *flag = true;
+        }
+        for i in cap..sorted.len() {
+            if sorted[i].children.is_empty() {
                 continue;
             }
+            if let Some(j) = (0..cap.min(sorted.len())).rev().find(|&j| keep[j] && sorted[j].children.is_empty()) {
+                keep[j] = false;
+                keep[i] = true;
+            }
+        }
+        let mut place = 0;
+        let mut shown = 0;
+        for (node, _) in sorted.into_iter().zip(keep).filter(|(_, k)| *k) {
+            shown += 1;
+            let ms = self.smoothed(path, node);
             place += 1;
             let label = if numbered && depth == 0 { format!("{place}. {}", node.name) } else { node.name.to_owned() };
             rows.push(PerfRow { depth, label, ms, kind: RowKind::Timing });
-            self.push_group(&format!("{path}/{}", node.name), &node.children, depth + 1, false, rows);
+            if !node.children.is_empty() {
+                self.push_group(&format!("{path}/{}", node.name), &node.children, depth + 1, false, rows);
+            }
             for note in &node.notes {
                 rows.push(PerfRow { depth: depth + 1, label: note.clone(), ms: 0.0, kind: RowKind::Note });
             }
         }
-        if zeros > 0 {
-            rows.push(PerfRow { depth, label: format!("{zeros} more at 0.0 ms"), ms: 0.0, kind: RowKind::Zeros });
+        for _ in shown..cap {
+            rows.push(PerfRow { depth, label: "—".to_owned(), ms: 0.0, kind: RowKind::Empty });
         }
     }
 }
@@ -171,11 +188,60 @@ mod tests {
     fn groups_sorted_by_time_descending() {
         let roots = tree(10.0, 2.0);
         let rows = settled(&roots).rows(&roots, true);
-        let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
-        assert_eq!(labels, ["1. A", "a2", "a1", "1 more at 0.0 ms", "2. B"]);
+        let labels: Vec<_> = rows.iter().take(6).map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["1. A", "a2", "a1", "a0", "—", "—"]);
+        assert_eq!(rows[6].label, "2. B");
         let roots = tree(1.0, 5.0);
         let rows = settled(&roots).rows(&roots, true);
         assert_eq!(rows[0].label, "1. B");
+    }
+
+    fn count(rows: &[PerfRow], depth: u8) -> usize {
+        rows.iter().filter(|r| r.depth == depth && r.kind != RowKind::Note).count()
+    }
+
+    fn flat(n: usize) -> Vec<TimingNode> {
+        (0..n).map(|i| TimingNode::new(Box::leak(format!("n{i}").into_boxed_str()), i as f32 * 0.3)).collect()
+    }
+
+    #[test]
+    fn top_list_has_fixed_row_count() {
+        for n in [0, 1, 3, 10, 15] {
+            let roots = flat(n);
+            let rows = settled(&roots).rows(&roots, true);
+            assert_eq!(rows.len(), TOP_ROOTS, "{n} roots");
+        }
+        // Zero values stay visible.
+        let roots = flat(2);
+        let rows = settled(&roots).rows(&roots, false);
+        assert!(rows.iter().any(|r| r.kind == RowKind::Timing && r.ms == 0.0));
+    }
+
+    #[test]
+    fn sublist_has_fixed_row_count_and_height_is_stable() {
+        let build = |parts: usize, a: f32, b: f32| {
+            vec![
+                TimingNode::new("A", a).with(flat(parts)),
+                TimingNode::new("B", b).with(flat(parts)),
+            ]
+        };
+        let mut heights = Vec::new();
+        for (parts, a, b) in [(1, 1.0, 2.0), (3, 2.0, 1.0), (8, 0.0, 0.0), (5, 9.0, 0.1)] {
+            let roots = build(parts, a, b);
+            let rows = settled(&roots).rows(&roots, true);
+            assert_eq!(count(&rows, 1), 2 * TOP_PARTS, "{parts} parts");
+            heights.push(rows.len());
+        }
+        assert!(heights.windows(2).all(|w| w[0] == w[1]), "{heights:?}");
+    }
+
+    #[test]
+    fn child_bearing_rows_are_not_cut_from_the_top() {
+        let mut roots = flat(12);
+        roots[0] = TimingNode::new("tiny", 0.0).with(flat(2));
+        let rows = settled(&roots).rows(&roots, false);
+        assert!(rows.iter().any(|r| r.label == "tiny"));
+        assert_eq!(count(&rows, 0), TOP_ROOTS);
     }
 
     #[test]
