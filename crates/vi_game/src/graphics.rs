@@ -123,10 +123,9 @@ pub struct GraphicsSettings {
     pub fog_density: f32,
     /// Linear RGB scattering tint, edited with egui's linear RGB picker.
     pub fog_color: [f32; 3],
-    /// Volumetric sky and lamp light: caves without an opening are dark, lamps light a radius.
-    pub volumetric_light: bool,
-    /// Faint ambient floor inside caves, linear 0..1 (`vi_render::DEFAULT_CAVE_AMBIENT` by default).
-    pub cave_ambient: f32,
+    /// Cave Light slider, 0..=3; 1.0 = `vi_render::CAVE_AMBIENT_UNIT` ambient floor in caves.
+    /// Replaces the old `cave_ambient` key, which old files carry and is ignored (resets to 1.0).
+    pub cave_light: f32,
     /// Advance the lunar orbit, lunar spin and Earth rotation.
     pub day_night_cycle: bool,
     pub player_model_visible: bool,
@@ -177,8 +176,7 @@ impl Default for GraphicsSettings {
             object_shadows: ObjectShadows::Hard,
             object_shadow_resolution: 4096,
             fog_density: 0.020,
-            volumetric_light: true,
-            cave_ambient: vi_render::DEFAULT_CAVE_AMBIENT,
+            cave_light: 1.0,
             fog_color: [0.564712, 0.715694, 0.822786],
             day_night_cycle: true,
             player_model_visible: true,
@@ -224,8 +222,8 @@ impl GraphicsSettings {
             || settings.fog_color.iter().any(|c| !c.is_finite() || !(0.0..=1.0).contains(c)) {
             bail!("fog density and RGB channels must be in 0..1");
         }
-        if !settings.cave_ambient.is_finite() || !(0.0..=0.5).contains(&settings.cave_ambient) {
-            bail!("cave ambient must be in 0..0.5");
+        if !settings.cave_light.is_finite() || !(0.0..=3.0).contains(&settings.cave_light) {
+            bail!("cave light must be in 0..3");
         }
         if !settings.mouse_sensitivity.is_finite() || !MOUSE_SENSITIVITY_RANGE.contains(&settings.mouse_sensitivity) {
             bail!("mouse sensitivity must be in {}..{}", MOUSE_SENSITIVITY_RANGE.start(), MOUSE_SENSITIVITY_RANGE.end());
@@ -398,8 +396,7 @@ impl GraphicsSettings {
         renderer.impostor_lod = self.impostor_lod.validated();
         renderer.fog_density = self.fog_density;
         renderer.fog_color = self.fog_color;
-        renderer.volumetric_light = self.volumetric_light;
-        renderer.cave_ambient = if (self.cave_ambient - vi_render::LEGACY_CAVE_AMBIENT).abs() < 1e-6 { 0.0 } else { self.cave_ambient };
+        renderer.cave_ambient = self.cave_light.clamp(0.0, 3.0) * vi_render::CAVE_AMBIENT_UNIT;
     }
 
     /// The tracer to draw with. The diagnostic DDA mode and the command-line choice win; otherwise
@@ -693,13 +690,9 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.end_row();
 
         ui.label("Cave light");
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut settings.volumetric_light, "Volumetric");
-            ui.add_enabled(settings.volumetric_light, egui::Slider::new(&mut settings.cave_ambient, 0.0..=0.1)
-                .custom_formatter(|value, _| format!("ambient {value:.3}")));
-        })
-        .response
-        .on_hover_text("Sky and lamp light spread brick by brick: caves without an opening are dark, lamps and the flashlight light a radius. The slider sets the faint ambient floor inside caves. Independent of the indirect light quality.");
+        ui.add(egui::Slider::new(&mut settings.cave_light, 0.0..=3.0)
+            .custom_formatter(|value, _| format!("ambient {value:.2}")))
+            .on_hover_text("Sky and lamp light spread brick by brick: caves without an opening are dark, lamps and the flashlight light a radius. The slider scales the faint ambient floor inside caves; 1.00 is the default.");
         ui.end_row();
 
         ui.label("Shadows");

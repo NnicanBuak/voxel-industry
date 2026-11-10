@@ -46,7 +46,7 @@ pub use gpu::{read_texture_rgba8, Gpu, GraphicsBackend};
 pub use rt::{RenderMode, RtStatus};
 pub use voxel_normals::{NormalCacheStats, NormalSettings, VoxelNormalCache};
 pub use debris_gpu::DebrisBody;
-pub use renderer::{Camera, ShadowMode, ObjectInstance, PassTimes, GpuTimings, RenderFrameStats, LightingQuality, UploadPrepTimes, PreviewBox, PreviewKind, SceneParams, VoxelRenderer, PROGRESSIVE_SAMPLES, MIN_RENDER_SCALE, SUN_ANGULAR_RADIUS, DEFAULT_CAVE_AMBIENT, LEGACY_CAVE_AMBIENT};
+pub use renderer::{Camera, ShadowMode, ObjectInstance, PassTimes, GpuTimings, RenderFrameStats, LightingQuality, UploadPrepTimes, PreviewBox, PreviewKind, SceneParams, VoxelRenderer, PROGRESSIVE_SAMPLES, MIN_RENDER_SCALE, SUN_ANGULAR_RADIUS, DEFAULT_CAVE_AMBIENT, CAVE_AMBIENT_UNIT};
 pub use startup_preview::StartupPreview;
 pub use sample_budget::SamplesStats;
 pub use shader_cache::ShaderCache;
