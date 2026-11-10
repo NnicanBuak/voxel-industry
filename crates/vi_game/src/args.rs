@@ -412,9 +412,9 @@ impl Args {
                 }
                 "--shadows" => {
                     args.shadows = Some(match value()?.as_str() {
-                        "hard" => vi_render::ShadowMode::Hard,
+                        "voxel" | "hard" => vi_render::ShadowMode::Voxel,
                         "off" => vi_render::ShadowMode::Off,
-                        other => bail!("--shadows must be hard or off, not '{other}'"),
+                        other => bail!("--shadows must be voxel or off, not '{other}'"),
                     });
                 }
                 "--quality" => {

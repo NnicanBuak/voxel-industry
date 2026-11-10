@@ -70,7 +70,7 @@ impl Isolation {
         }
         renderer.render_mode = if self == Self::B { vi_render::RenderMode::Dda } else { vi_render::RenderMode::Rt };
         renderer.exact_voxels = matches!(self, Self::A | Self::B);
-        renderer.shadows = if matches!(self, Self::D | Self::E) { vi_render::ShadowMode::Hard } else { vi_render::ShadowMode::Off };
+        renderer.shadows = if matches!(self, Self::D | Self::E) { vi_render::ShadowMode::Voxel } else { vi_render::ShadowMode::Off };
         renderer.flat_shading = self != Self::E;
         renderer.gi = false;
         renderer.progressive = 1;

@@ -162,7 +162,7 @@ impl Default for GraphicsSettings {
             progressive: 2,
             gi: false,
             indirect_quality: LightingQuality::default(),
-            shadows: ShadowMode::Hard,
+            shadows: ShadowMode::Voxel,
             ray_cost: false,
             debug_view: 0,
             exact_voxels: false,
@@ -1049,7 +1049,7 @@ impl ShadowQuality {
     }
 
     pub fn apply(self, settings: &mut GraphicsSettings) {
-        settings.shadows = if self == Self::Off { ShadowMode::Off } else { ShadowMode::Hard };
+        settings.shadows = if self == Self::Off { ShadowMode::Off } else { ShadowMode::Voxel };
         settings.object_shadow_resolution = self.object_resolution();
     }
 }
@@ -1229,7 +1229,7 @@ fn quality_name(settings: &GraphicsSettings) -> String {
 
 pub fn shadow_name(mode: ShadowMode) -> &'static str {
     match mode {
-        ShadowMode::Hard => "Hard Shadows",
+        ShadowMode::Voxel => "Voxel Shadows",
         ShadowMode::Off => "Off",
     }
 }
@@ -1303,11 +1303,11 @@ mod tests {
     fn settings_saved_before_shadow_modes_still_load() {
         let old: GraphicsSettings = ron::from_str("(vsync: false, hard_shadows: true)").unwrap();
         assert!(!old.vsync);
-        assert_eq!(old.shadows, ShadowMode::Hard);
+        assert_eq!(old.shadows, ShadowMode::Voxel);
         let text = ron::to_string(&GraphicsSettings { shadows: ShadowMode::Off, ..Default::default() }).unwrap();
         assert_eq!(ron::from_str::<GraphicsSettings>(&text).unwrap().shadows, ShadowMode::Off);
         let soft: GraphicsSettings = ron::from_str("(shadows: Soft)").unwrap();
-        assert_eq!(soft.shadows, ShadowMode::Hard);
+        assert_eq!(soft.shadows, ShadowMode::Voxel);
         let saved = ron::to_string(&soft).unwrap();
         assert!(!saved.contains("Soft"));
         assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), soft);
@@ -1616,6 +1616,22 @@ mod tests {
     }
 
     #[test]
+    fn saved_hard_voxel_shadows_become_voxel_and_quality_changes_the_map() {
+        for old in ["Hard", "Soft", "Voxel"] {
+            let settings = GraphicsSettings::from_ron(&format!("(shadows: {old})")).unwrap();
+            assert_eq!(settings.shadows, ShadowMode::Voxel, "{old}");
+        }
+        let sizes: Vec<u32> = [ShadowQuality::Low, ShadowQuality::Medium, ShadowQuality::High]
+            .map(|quality| {
+                let mut settings = GraphicsSettings::default();
+                quality.apply(&mut settings);
+                settings.object_shadow_resolution
+            })
+            .into();
+        assert!(sizes[0] < sizes[1] && sizes[1] < sizes[2], "each level needs its own map size: {sizes:?}");
+    }
+
+    #[test]
     fn shadow_and_model_quality_are_views_of_the_stored_options() {
         let mut settings = GraphicsSettings::default();
         for quality in ShadowQuality::ALL {
@@ -1625,7 +1641,7 @@ mod tests {
         ShadowQuality::Off.apply(&mut settings);
         assert_eq!(settings.shadows, ShadowMode::Off);
         ShadowQuality::Medium.apply(&mut settings);
-        assert_eq!((settings.shadows, settings.object_shadow_resolution), (ShadowMode::Hard, 2048));
+        assert_eq!((settings.shadows, settings.object_shadow_resolution), (ShadowMode::Voxel, 2048));
         for quality in ModelQuality::ALL {
             quality.apply(&mut settings);
             assert_eq!(settings.model_quality(), quality);

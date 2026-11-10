@@ -121,19 +121,20 @@ pub struct Camera {
 /// Sun shadows of the world, buildings and flying voxels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ShadowMode {
-    /// One sun ray per pixel.
+    /// One sun ray per voxel face: shadows follow the voxel grid. Saved as `Hard`/`Soft` before the
+    /// per-pixel mode was removed.
     #[default]
-    #[serde(alias = "Soft")]
-    Hard,
+    #[serde(alias = "Hard", alias = "Soft")]
+    Voxel,
     /// No sun rays: every surface facing the sun is lit.
     Off,
 }
 
 impl ShadowMode {
-    /// `frame.params.w` in common.wgsl: 0 hard, -1 off.
+    /// `frame.params.w` in common.wgsl: 0 voxel, -1 off.
     fn shader_value(self) -> f32 {
         match self {
-            Self::Hard => 0.0,
+            Self::Voxel => 0.0,
             Self::Off => -1.0,
         }
     }
@@ -1977,7 +1978,7 @@ impl VoxelRenderer {
             xray_requested: false,
             render_scale: 1.0,
             progressive: 1,
-            shadows: ShadowMode::Hard,
+            shadows: ShadowMode::Voxel,
             ray_cost: false,
             exact_voxels: false,
             flat_shading: false,
@@ -5322,7 +5323,7 @@ mod tests {
             internal: (1920, 1080),
             block: 4,
             debug_flags: 0,
-            shadows: ShadowMode::Hard,
+            shadows: ShadowMode::Voxel,
             lighting: Vec4::ZERO,
             world_revision: 0,
         }
@@ -6067,7 +6068,7 @@ mod tests {
         };
         for smooth in [false] {
             for (label, progressive, split) in [("full", 1, false), ("2x2", 2, false), ("4x4", 4, false), ("split", PROGRESSIVE_SAMPLES, true)] {
-                for shadows in [ShadowMode::Hard, ShadowMode::Off] {
+                for shadows in [ShadowMode::Voxel, ShadowMode::Off] {
                     renderer.progressive = progressive;
                     renderer.samples_split_lighting = split;
                     renderer.shadows = shadows;
@@ -6077,14 +6078,14 @@ mod tests {
             }
             renderer.progressive = 1;
             renderer.samples_split_lighting = false;
-            renderer.shadows = ShadowMode::Hard;
+            renderer.shadows = ShadowMode::Voxel;
             renderer.ray_cost = true;
             let image = draw(&mut renderer, &mut world, 4);
             compare(format!("raycost-smooth{}", smooth as u8), image);
             renderer.ray_cost = false;
         }
         // Edited tiles of 2x2/4x4 history are traced at full resolution in the same frame.
-        renderer.shadows = ShadowMode::Hard;
+        renderer.shadows = ShadowMode::Voxel;
         for smooth in [false] {
             for progressive in [2, 4] {
                 renderer.progressive = progressive;
