@@ -264,3 +264,9 @@ C:/tmp/lod/debug/voxel-industry.exe --bench-render 60 --bench-scenario moon-surf
 гибрида равна прежней плотной пирамиде (мир `small_world`, после правок и пересчёта маской), быстрый путь
 однородных чанков равен перебору всех выборок; GPU-тесты `level_one_pages_follow_footprint_and_fall_back_to_exact_children`
 и `unchanged_lod_refresh_uploads_nothing_and_does_not_rebuild_rt` (`-- --ignored`).
+
+## Блочная генерация (v0.4.0)
+
+Первичная генерация (`vi_world/src/generator.rs`, `Generator::blocks`) не выдаёт деталей 1×1×1: поверхность, песок, пещеры, руда и лёд читаются по центру блока — ячейка 4³ (плита 16³ на ровном месте), а в зонах деталей (кривизна, края кратеров, подножия гор, входы в пещеры, руда, шум деталей) — ячейка 2³. Исключение — стартовый кратер: там остаются воксели 1×1×1. Смена генерации — MINOR-версия (0.3 → 0.4), миры 0.3 не открываются.
+
+LOD-пирамида хранит ячейки 2³ на уровне 1 (`lod_l1.rs`, `update_lod`), поэтому блоки 2³ попадают в неё без раскрытия; тест `two_cubed_blocks_fill_level1_cells_and_sum_up_the_pyramid`. Инвариант генерации — `generated_regions_have_no_detail_below_2_cubed`.

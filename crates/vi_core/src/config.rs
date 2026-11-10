@@ -259,12 +259,12 @@ pub struct TerrainConfig {
 
 /// Chunky primary generation: below the sand layer the field is evaluated once per cell (or per
 /// slab where the ground is flat), so rock, layers, ore, ice and caves form blocks. Zones of
-/// detail keep voxel resolution.
+/// detail use cells of half the edge (2³); there are no single-voxel details outside the spawn crater.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChunkyConfig {
     pub enabled: bool,
-    /// Cell edge, voxels. Must divide `slab_voxels`; tunnels also wander on this grid.
+    /// Cell edge, voxels (even; detail zones use half of it). Must divide `slab_voxels`; tunnels also wander on this grid.
     pub cell_voxels: u32,
     /// Slab edge used where the surface is flat, voxels. Must divide the region edge (32).
     pub slab_voxels: u32,

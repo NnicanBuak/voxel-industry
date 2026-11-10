@@ -2182,6 +2182,39 @@ mod tests {
         pack_lod(cell)
     }
 
+    /// Generated terrain has 2×2×2 blocks as its finest detail: the 2³ level-1 cells must hold
+    /// whole blocks (8 or 0 voxels), match the brute-force reference and sum exactly upward.
+    #[test]
+    fn two_cubed_blocks_fill_level1_cells_and_sum_up_the_pyramid() {
+        let registry = vi_core::MaterialRegistry::from_ron_str(include_str!("../../../assets/materials.ron")).unwrap();
+        let rock = registry.require("basalt").unwrap();
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let mut data = vec![AIR; 34 * 34 * 34];
+        let mut blocks = 0u32;
+        for bz in 0..16 { for by in 0..16 { for bx in 0..16 {
+            if rnd() % 3 == 0 { continue; }
+            blocks += 1;
+            for k in 0..8 {
+                let q = IVec3::new(bx, by, bz) * 2 + IVec3::new(k & 1, k >> 1 & 1, k >> 2 & 1);
+                data[pad_index(q)] = rock;
+            }
+        } } }
+        let sample = |p: IVec3| data[pad_index(p)];
+        let mut cache = Vec::new();
+        update_lod(&mut cache, u64::MAX, sample, &registry);
+        for i in 0..4096 {
+            assert!(cache[i].count == 0 || cache[i].count == 8, "cell {i} splits a 2³ block ({} voxels)", cache[i].count);
+            assert_eq!(pack_lod(cache[i]), level1_cell_reference(&sample, &registry, i), "cell {i}");
+        }
+        assert_eq!(cache.iter().take(4096).filter(|c| c.count == 8).count() as u32, blocks);
+        // Parent levels add the 8 voxels of every block exactly; the root holds them all.
+        let root = cache[4680];
+        assert_eq!(root.count, blocks * 8);
+        let level2: u32 = cache[4096..4096 + 512].iter().map(|c| c.count).sum();
+        assert_eq!(level2, blocks * 8);
+    }
+
     #[test]
     fn uniform_neighbourhood_shortcut_equals_brute_force_level1() {
         let registry = vi_core::MaterialRegistry::from_ron_str(include_str!("../../../assets/materials.ron")).unwrap();
