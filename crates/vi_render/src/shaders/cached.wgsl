@@ -154,8 +154,10 @@ fn unpack_cached(r: CachedHit, pixel: vec2f) -> Hit {
     return h;
 }
 
-@fragment
-fn fs_cached(in: FullscreenOut) -> WorldOut {
+struct CachedPixel { record: CachedHit, h: Hit };
+
+// Primary hit of this pixel, reusing the cache when it is still valid; stored in `new_hits`.
+fn cached_resolve(in: FullscreenOut) -> CachedPixel {
     normal_pixel_touch(vec2u(in.pos.xy));
     let p = vec2u(in.pos.xy); let i = cache_index(p);
     let owner = atomicLoad(&cache_work[16u+cache_pixels()+i]);
@@ -205,11 +207,80 @@ fn fs_cached(in: FullscreenOut) -> WorldOut {
     }
     atomicMax(&cache_work[5],cache.state.x-u32(record.point_age.w));
     new_hits[i]=record;
+    return CachedPixel(record, h);
+}
+
+@fragment
+fn fs_cached(in: FullscreenOut) -> WorldOut {
+    let resolved = cached_resolve(in);
+    let record = resolved.record;
+    let h = resolved.h;
     var out: WorldOut;
     if (!h.hit && (frame.dims.y & DEBUG_RAY_COST)==0u) {
         out.color=vec4f(sky(pixel_ray(in.pos.xy)),1.0); out.depth=0.0; return out;
     }
     let shade=shade_hit_with_normal(in.pos.xy,h,vec4f(record.normal_lod.xyz,1.0));
+    out.color=shade.color; out.depth=shade.depth;
+    return out;
+}
+
+// Smoothness Quality "Screen" splits the cached pass in two: this one only resolves hits, so the
+// next one can read every neighbour's hit before shading.
+@fragment
+fn fs_cached_hits(in: FullscreenOut) -> @location(0) vec4f {
+    let resolved = cached_resolve(in);
+    return vec4f(0.0);
+}
+
+// Taps of the screen-space normal blur per side; 5x5 in total.
+const SMOOTH_TAPS: i32 = 2;
+// Largest tap spacing in pixels, which keeps the kernel local for close voxels.
+const SMOOTH_MAX_STEP: f32 = 8.0;
+
+// Teardown-style smoothing of the lighting normal; geometry keeps its flat voxel faces. Taps are
+// spaced about half a voxel apart, so the blur reaches roughly one voxel at any distance. A tap
+// counts only if it lies near the centre face plane (and the centre near its own): this rejects
+// depth steps and thin silhouettes. Opposing normals are weighted out.
+fn smoothed_cached_normal(px: vec2u, r: CachedHit, h: Hit) -> vec3f {
+    let n0 = r.normal_lod.xyz;
+    let p0 = r.point_age.xyz;
+    let footprint = h.t * pixel_angle();
+    let step = clamp(0.5 / max(footprint, 1e-4), 1.0, SMOOTH_MAX_STEP);
+    // About one voxel of distance from the face plane, wider far away where a pixel spans several.
+    let reach = max(1.25, footprint * 3.0);
+    let size = vec2i(cache.size.xy);
+    var sum = n0;
+    var weight = 1.0;
+    for (var y = -SMOOTH_TAPS; y <= SMOOTH_TAPS; y++) {
+        for (var x = -SMOOTH_TAPS; x <= SMOOTH_TAPS; x++) {
+            if (x == 0 && y == 0) { continue; }
+            let q = vec2i(px) + vec2i(round(vec2f(f32(x), f32(y)) * step));
+            if (any(q < vec2i(0)) || any(q >= size)) { continue; }
+            let rq = new_hits[cache_index(vec2u(q))];
+            if (!cached_surface(rq) || dot(rq.normal_lod.xyz, rq.normal_lod.xyz) < 0.5) { continue; }
+            let offset = rq.point_age.xyz - p0;
+            let plane = min(abs(dot(offset, n0)), abs(dot(offset, rq.normal_lod.xyz)));
+            if (plane > reach) { continue; }
+            let facing = smoothstep(-0.3, 0.1, dot(n0, rq.normal_lod.xyz));
+            let w = facing * exp(-0.35 * f32(x * x + y * y));
+            sum += rq.normal_lod.xyz * w;
+            weight += w;
+        }
+    }
+    let blended = sum / weight;
+    return select(n0, normalize(blended), dot(blended, blended) > 1e-6);
+}
+
+@fragment
+fn fs_cached_smooth(in: FullscreenOut) -> WorldOut {
+    let px = vec2u(in.pos.xy);
+    let record = new_hits[cache_index(px)];
+    let h = unpack_cached(record, in.pos.xy);
+    var out: WorldOut;
+    if (!h.hit && (frame.dims.y & DEBUG_RAY_COST)==0u) {
+        out.color=vec4f(sky(pixel_ray(in.pos.xy)),1.0); out.depth=0.0; return out;
+    }
+    let shade = shade_hit_with_normal(in.pos.xy, h, vec4f(smoothed_cached_normal(px, record, h), 1.0));
     out.color=shade.color; out.depth=shade.depth;
     return out;
 }

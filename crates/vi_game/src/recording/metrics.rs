@@ -95,7 +95,7 @@ pub fn add_renderer(m: &mut Metrics, renderer: &VoxelRenderer, extended: bool) {
             ("objects", g.objects), ("composite", g.composite), ("vortex", g.vortex), ("models", g.models),
             ("model_shadows", g.model_shadows), ("smoke", g.smoke), ("svt_feedback", g.svt_feedback),
             ("particles", g.particles), ("boxes", g.boxes), ("viewmodel_shadows", g.viewmodel_shadows),
-            ("viewmodels", g.viewmodels), ("impostors", g.impostors), ("frame", g.frame),
+            ("viewmodels", g.viewmodels), ("impostors", g.impostors), ("cache_hits", g.cache_hits), ("frame", g.frame),
         ] {
             put(m, &format!("gpu.{name}_ms"), ms);
         }

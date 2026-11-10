@@ -34,6 +34,9 @@ pub(crate) struct CachedPipelines {
     source: String,
     compute: Vec<wgpu::ComputePipeline>,
     render: wgpu::RenderPipeline,
+    /// Hit resolve alone, and shading with screen-space smoothed normals (Smoothness Quality Screen).
+    hits: wgpu::RenderPipeline,
+    smooth: wgpu::RenderPipeline,
 }
 struct Gi {
     groups: [wgpu::BindGroup; 2],
@@ -165,7 +168,9 @@ impl CachedRenderer {
             false,
             cache,
         );
-        CachedPipelines { layout, empty_layout, source, compute, render }
+        let hits = overlay_pipeline(device, &pipeline_layout, &m, "fs_cached_hits", true, false, cache);
+        let smooth = render_pipeline(device, &pipeline_layout, &m, "fs_cached_smooth", false, cache);
+        CachedPipelines { layout, empty_layout, source, compute, render, hits, smooth }
     }
 
     pub fn new(
@@ -562,12 +567,27 @@ impl CachedRenderer {
             pass.dispatch_workgroups(groups.min(65535), groups.div_ceil(65535), 1);
         }
     }
+    /// `smoothing` splits the pass: [`Self::draw_hits`] first, then this draw shades from the hits.
     pub fn draw<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         scene: &'a wgpu::BindGroup,
+        smoothing: bool,
     ) {
-        pass.set_pipeline(&self.pipelines.render);
+        pass.set_pipeline(if smoothing { &self.pipelines.smooth } else { &self.pipelines.render });
+        pass.set_bind_group(0, scene, &[]);
+        pass.set_bind_group(1, &self.empty, &[]);
+        pass.set_bind_group(2, &self.groups[self.index], &[]);
+        pass.draw(0..3, 0..1);
+    }
+    /// Resolves and stores every primary hit without shading, so the shading pass can blur normals
+    /// across neighbouring pixels. Run in its own render pass before [`Self::draw`] with smoothing.
+    pub fn draw_hits<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        scene: &'a wgpu::BindGroup,
+    ) {
+        pass.set_pipeline(&self.pipelines.hits);
         pass.set_bind_group(0, scene, &[]);
         pass.set_bind_group(1, &self.empty, &[]);
         pass.set_bind_group(2, &self.groups[self.index], &[]);
