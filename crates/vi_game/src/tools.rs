@@ -366,6 +366,9 @@ pub struct Toolbelt {
     /// Rock fragment in hand; it stays in the world's list (so its mass and drawing carry on)
     /// but this belt sets its pose every tick.
     held_fragment: Option<u64>,
+    /// Tool that was in hand when a fragment was lifted; the hands are `Tool::Empty` meanwhile
+    /// (no tool model, no building ghost, no working tool) and it returns when the piece is put down.
+    stowed_tool: Option<Tool>,
     /// Pickaxe blows struck so far; seeds the crack pattern of each blow.
     pub(crate) blows: u32,
     /// Ticks into the current pickaxe blow or shovelful; it runs to its end once started.
@@ -735,6 +738,7 @@ impl Toolbelt {
             hand_drill: Miner::new(per_voxel(HAND_DRILL_POWER_M3), HAND_DRILL_MAX_HARDNESS),
             pickaxe_energy: 0.0,
             held_fragment: None,
+            stowed_tool: None,
             blows: 0,
             swing: None,
             throw: None,
@@ -1391,14 +1395,26 @@ impl Toolbelt {
     fn update_carry(&mut self, world: &mut World, eye: Vec3, look: Vec3, toggle: bool) {
         let look = look.normalize_or(Vec3::Z);
         if let Some(id) = self.held_fragment {
-            let Some(index) = world.fragment_index(id) else { self.held_fragment = None; return };
+            let Some(index) = world.fragment_index(id) else {
+                self.held_fragment = None;
+                self.restore_stowed();
+                return;
+            };
             let voxel_m = world.body().voxel_m();
             let f = &mut world.fragments_mut()[index];
-            if toggle {
+            if self.tool != Tool::Empty {
+                // A tool was chosen while carrying: the piece is let go where it is.
+                f.held = false;
+                f.wake();
+                f.velocity = Vec3::ZERO;
+                self.held_fragment = None;
+                self.stowed_tool = None;
+            } else if toggle {
                 f.held = false;
                 f.wake();
                 f.velocity = look * (CARRY_THROW_M_S / voxel_m);
                 self.held_fragment = None;
+                self.restore_stowed();
             } else {
                 // The near edge stays a fixed gap from the eye, whatever the piece's size.
                 f.position = eye + look * (CARRY_GAP_M / voxel_m + f.shape.radius);
@@ -1419,7 +1435,23 @@ impl Toolbelt {
         f.held = true;
         f.sleeping = false;
         self.held_fragment = Some(hit.id);
+        // Both hands are on the rock: the tool or building tool is put away.
+        if self.tool != Tool::Empty { self.stowed_tool = Some(self.tool); }
+        self.tool = Tool::Empty;
+        self.swing = None;
+        self.blowing = false;
+        self.vacuum_carry = 0.0;
+        self.line_start = None;
+        self.rail_start = None;
+        self.platform_stage = None;
+        self.pose.reset();
         world.touch_fragments();
+    }
+
+    fn restore_stowed(&mut self) {
+        if let Some(tool) = self.stowed_tool.take() {
+            if self.tool == Tool::Empty { self.tool = tool; }
+        }
     }
 
     /// Nearest target of a rock tool within reach: the static world or a loose fragment.
@@ -2641,6 +2673,38 @@ mod tests {
         assert_eq!(tools.held_fragment(), None);
         let f = &world.fragments()[0];
         assert!(!f.held && f.velocity.z > 0.0, "put down with a gentle push forwards");
+    }
+
+    #[test]
+    fn lifting_a_fragment_puts_the_tool_or_building_tool_away_and_putting_it_down_brings_it_back() {
+        for stowed in [Tool::Pickaxe, Tool::Build(MachineKind::Platform)] {
+            let mut world = vi_world::test_util::small_world(160);
+            let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 40.0)).floor().as_ivec3();
+            let rock = world.materials().require("basalt").unwrap();
+            let cells: Vec<_> = (0..27).map(|i| base + IVec3::new(i % 3, i / 3 % 3, i / 9)).collect();
+            for &c in &cells { world.set(c, rock); }
+            let id = world.detach_fragment(&cells, Vec3::ZERO, Vec3::ZERO).unwrap();
+            world.fragments_mut()[0].sleeping = true;
+            let mut machines = MachineSystem::new(world.materials()).unwrap();
+            let mut tools = Toolbelt::new();
+            tools.tool = stowed;
+            let eye = base.as_vec3() + Vec3::new(1.5, 1.5, -6.0);
+            let take = ToolInput { carry: true, ..Default::default() };
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::Z, take, 1.0 / SIM_HZ);
+            assert_eq!(tools.held_fragment(), Some(id));
+            assert_eq!(tools.tool, Tool::Empty, "the hands hold only the rock");
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::Z, take, 1.0 / SIM_HZ);
+            assert_eq!(tools.held_fragment(), None);
+            assert_eq!(tools.tool, stowed, "the tool returns when the rock is put down");
+            // Choosing another tool while carrying lets the rock go instead.
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::Z, take, 1.0 / SIM_HZ);
+            assert_eq!(tools.held_fragment(), Some(id));
+            tools.tool = Tool::Shovel;
+            tools.apply(&mut world, &mut machines, None, eye, Vec3::Z, ToolInput::default(), 1.0 / SIM_HZ);
+            assert_eq!(tools.held_fragment(), None);
+            assert_eq!(tools.tool, Tool::Shovel);
+            assert!(!world.fragments()[0].held);
+        }
     }
 
     #[test]
