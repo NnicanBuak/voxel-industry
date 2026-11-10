@@ -396,50 +396,56 @@ impl Generator {
 
     /// Material of the voxel whose minimum corner is `p`.
     ///
-    /// The air boundary, the sand layer and the spawn crater use the voxel itself. Everything
-    /// below (caves, consolidated rock, layers, ore, ice) is evaluated at the centre of the
-    /// voxel's block outside the detail zones, so a block is one material.
+    /// Outside the detail zones and the spawn crater the air boundary and the sand layer are
+    /// read at the centre of the voxel's 4³ cell, and the deep field (caves, consolidated rock,
+    /// layers, ore, ice) at the centre of its cell or, on flat ground, 16³ slab. A block is
+    /// therefore one material, and the surface climbs in steps of a cell.
     pub fn voxel(&self, p: IVec3) -> MaterialId {
-        self.voxel_in(p, self.block_point(p))
+        let (surface, deep) = self.block_points(p);
+        self.voxel_in(p, surface, deep)
     }
 
-    /// Deep-field read position of the block holding `p` (see [`Self::voxel`]); `None` in
-    /// detail zones.
-    fn block_point(&self, p: IVec3) -> Option<BlockPoint> {
-        let c = self.block_centre(p)? - self.center;
-        let r = c.length();
-        if r < 1e-3 {
-            return None;
-        }
-        let dir = c / r;
-        Some(BlockPoint { v: c, dir, r, depth: self.height.sample(dir) - r })
+    /// Read positions of the surface and the deep field for voxel `p`; `None` where the voxel
+    /// is generated on its own.
+    fn block_points(&self, p: IVec3) -> (Option<BlockPoint>, Option<BlockPoint>) {
+        let (cell, deep) = self.blocks(p);
+        let point = |min: IVec3, size: i32| {
+            let c = min.as_vec3() + Vec3::splat(size as f32 * 0.5) - self.center;
+            let r = c.length();
+            (r >= 1e-3).then(|| {
+                let dir = c / r;
+                BlockPoint { v: c, dir, r, depth: self.height.sample(dir) - r }
+            })
+        };
+        (cell.and_then(|m| point(m, self.chunky.as_ref().map_or(1, |c| c.cell))), deep.and_then(|(m, s)| point(m, s)))
     }
 
-    fn voxel_in(&self, p: IVec3, block: Option<BlockPoint>) -> MaterialId {
+    fn voxel_in(&self, p: IVec3, surface_block: Option<BlockPoint>, deep_block: Option<BlockPoint>) -> MaterialId {
         let v = p.as_vec3() + Vec3::splat(0.5) - self.center;
         let r = v.length();
         if r < 1e-3 {
             return self.core;
         }
         let dir = v / r;
-        let surface = self.height.sample(dir);
-        let depth = surface - r;
+        let fine = BlockPoint { v, dir, r, depth: self.height.sample(dir) - r };
+        // The spawn crater keeps its exact voxel rules.
+        let (surface_block, deep_block) = if self.in_spawn_zone(dir) { (None, None) } else { (surface_block, deep_block) };
+        let BlockPoint { v: sv, dir: sdir, depth, .. } = surface_block.unwrap_or(fine);
 
         if depth < 0.0 {
             return AIR;
         }
-        // Position the deep field is read at: the block centre, or the voxel in detail zones.
-        let BlockPoint { v: bv, dir: bdir, r: br, depth: bdepth } = block.unwrap_or(BlockPoint { v, dir, r, depth });
+        let BlockPoint { v: bv, dir: bdir, r: br, depth: bdepth } = deep_block.unwrap_or(fine);
         if let Some(caves) = &self.caves {
             if caves.may_reach(bv) && self.cave_air(caves, bv, bdir, br, bdepth) {
                 return AIR;
             }
         }
 
-        let regolith_depth = self.regolith_depth(dir);
+        let regolith_depth = self.regolith_depth(sdir);
         if depth < regolith_depth {
             // A rock collar keeps sand out of cave entrances.
-            if self.caves.as_ref().is_some_and(|c| c.in_collar(v, dir, depth, self.regolith_max() + 6.0)) {
+            if self.caves.as_ref().is_some_and(|c| c.in_collar(sv, sdir, depth, self.regolith_max() + 6.0)) {
                 return self.layers[0].1;
             }
             // NOTE: the loose layer is always sand. A voxel step with an open downhill cell
@@ -480,18 +486,13 @@ impl Generator {
         layer
     }
 
-    /// Centre of the block (slab or cell) holding voxel `p`, in world coordinates, or `None`
-    /// where the voxel is generated on its own (detail zone or chunky generation off).
-    fn block_centre(&self, p: IVec3) -> Option<Vec3> {
-        self.block_of(p).map(|(min, size)| min.as_vec3() + Vec3::splat(size as f32 * 0.5))
-    }
-
-    /// Minimum corner and edge of the block holding `p`; `None` in detail zones.
+    /// Minimum corners of the cell holding `p` (for the surface) and of the deep-field block
+    /// (slab or cell, with its edge); `None` in detail zones.
     ///
     /// Depends only on the seed and the position: the choice between slab and cell and the
     /// detail mask are read at block centres, never at the order of generation.
-    pub fn block_of(&self, p: IVec3) -> Option<(IVec3, i32)> {
-        let c = self.chunky.as_ref()?;
+    fn blocks(&self, p: IVec3) -> (Option<IVec3>, Option<(IVec3, i32)>) {
+        let Some(c) = self.chunky.as_ref() else { return (None, None) };
         BLOCK_MEMO.with(|memo| {
             let mut m = memo.get();
             if m.uid != self.uid {
@@ -502,20 +503,26 @@ impl Generator {
                 m.slab_key = slab_key;
                 m.slab_flat = self.is_flat_slab(c, slab_key);
             }
-            let out = if m.slab_flat {
+            let cell_key = p.div_euclid(IVec3::splat(c.cell));
+            if m.cell_key != cell_key {
+                m.cell_key = cell_key;
+                let centre = (cell_key * c.cell).as_vec3() + Vec3::splat(c.cell as f32 * 0.5) - self.center;
+                m.cell_blocky = !self.is_detail(c, centre, c.cell as f32);
+            }
+            memo.set(m);
+            let cell = m.cell_blocky.then(|| cell_key * c.cell);
+            let deep = if m.slab_flat {
                 Some((slab_key * c.slab, c.slab))
             } else {
-                let cell_key = p.div_euclid(IVec3::splat(c.cell));
-                if m.cell_key != cell_key {
-                    m.cell_key = cell_key;
-                    let centre = (cell_key * c.cell).as_vec3() + Vec3::splat(c.cell as f32 * 0.5) - self.center;
-                    m.cell_blocky = !self.is_detail(c, centre, c.cell as f32);
-                }
-                m.cell_blocky.then(|| (cell_key * c.cell, c.cell))
+                cell.map(|min| (min, c.cell))
             };
-            memo.set(m);
-            out
+            (cell, deep)
         })
+    }
+
+    /// Minimum corner and edge of the deep-field block holding `p`; `None` in detail zones.
+    pub fn block_of(&self, p: IVec3) -> Option<(IVec3, i32)> {
+        self.blocks(p).1
     }
 
     fn is_flat_slab(&self, c: &Chunky, key: IVec3) -> bool {
@@ -736,6 +743,11 @@ impl Generator {
         self.chunky.as_ref().map_or(0.0, |c| c.pad)
     }
 
+    /// Largest distance from a voxel to the centre of its cell, where the surface is read, voxels.
+    fn cell_pad(&self) -> f32 {
+        self.chunky.as_ref().map_or(0.0, |c| c.cell as f32 * 0.5 * 3f32.sqrt() * 1.6 + 1.0)
+    }
+
     fn regolith_max(&self) -> f32 {
         self.regolith_thickness + self.regolith_variation.abs()
     }
@@ -747,7 +759,7 @@ impl Generator {
         let (dmin, dmax) = self.distance_range(min, max);
         let (hmin, hmax) = self.surface_range(min, max, 3);
 
-        if dmin > hmax + CHUNK_HEIGHT_PAD {
+        if dmin > hmax + CHUNK_HEIGHT_PAD + self.cell_pad() {
             return ChunkClass::Uniform(AIR);
         }
         // The deep field is read at block centres, up to `pad` away from the voxels.
@@ -775,7 +787,7 @@ impl Generator {
         let (dmin, dmax) = self.distance_range(min, max);
         let (hmin, hmax) = self.surface_range(min, max, 2);
 
-        if dmin > hmax + BRICK_HEIGHT_PAD {
+        if dmin > hmax + BRICK_HEIGHT_PAD + self.cell_pad() {
             return Some(AIR);
         }
         let pad = self.block_pad();
@@ -804,11 +816,11 @@ impl Generator {
             for cz in (0..BRICK_SIZE).step_by(step as usize) {
                 for cy in (0..BRICK_SIZE).step_by(step as usize) {
                     for cx in (0..BRICK_SIZE).step_by(step as usize) {
-                        let block = self.block_point(bmin + IVec3::new(cx, cy, cz));
+                        let (sb, db) = self.block_points(bmin + IVec3::new(cx, cy, cz));
                         for z in cz..cz + step {
                             for y in cy..cy + step {
                                 for x in cx..cx + step {
-                                    data[(x + y * BRICK_SIZE + z * BRICK_SIZE * BRICK_SIZE) as usize] = self.voxel_in(bmin + IVec3::new(x, y, z), block);
+                                    data[(x + y * BRICK_SIZE + z * BRICK_SIZE * BRICK_SIZE) as usize] = self.voxel_in(bmin + IVec3::new(x, y, z), sb, db);
                                 }
                             }
                         }
@@ -2454,5 +2466,109 @@ mod chunky_tests {
             // 3 to 8 cells of 4 voxels, plus snapping slack on both ends.
             assert!(longest < 8.0 * 4.0 + 12.0 + 40.0, "radius {radius}: a leg is {longest:.1} voxels long");
         }
+    }
+}
+
+#[cfg(test)]
+mod chunky_surface_tests {
+    use super::*;
+    use crate::test_util::{load_config, load_materials};
+
+    fn config(radius: u32, seed: u32, chunky: bool) -> WorldConfig {
+        let mut cfg = load_config(radius);
+        cfg.heightmap_resolution = Some((radius / 3).clamp(64, 700));
+        cfg.regolith.thickness_m = 5.5;
+        cfg.regolith.thickness_variation_m = 0.5;
+        cfg.caves.enabled = true;
+        let defaults = WorldConfig::default();
+        cfg.layers = defaults.layers;
+        cfg.core = defaults.core;
+        cfg.seed = seed;
+        cfg.terrain.chunky.enabled = chunky;
+        cfg.terrain.spawn_crater_radius_m = 34.0;
+        cfg.terrain.spawn_crater_depth_m = 6.5;
+        cfg
+    }
+
+    /// Directions near the +Z pole (away from the spawn crater), where the radial is the Z axis.
+    fn polar_columns(g: &Generator, n: usize, seed: i32) -> Vec<IVec3> {
+        let mut out = Vec::new();
+        for i in 0..n {
+            let r = rand3(IVec3::new(i as i32, seed, 77), 31);
+            let dir = Vec3::new((r.x - 0.5) * 0.3, (r.y - 0.5) * 0.3, 1.0).normalize();
+            if g.in_spawn_zone(dir) {
+                continue;
+            }
+            let p = g.center + dir * g.surface_radius(dir);
+            out.push(p.floor().as_ivec3());
+        }
+        out
+    }
+
+    /// Highest non-air voxel of column (x, y) near `z0`, scanning down from 12 above.
+    fn top(g: &Generator, x: i32, y: i32, z0: i32) -> i32 {
+        (z0 - 40..=z0 + 12).rev().find(|&z| g.voxel(IVec3::new(x, y, z)) != AIR).unwrap_or(z0 - 40)
+    }
+
+    #[test]
+    fn the_spawn_crater_is_voxel_for_voxel_the_old_one() {
+        let materials = load_materials();
+        let new = Generator::new(&config(1024, 1969, true), &materials).unwrap();
+        let old = Generator::new(&config(1024, 1969, false), &materials).unwrap();
+        let spawn = new.spawn_direction();
+        let mut checked = 0;
+        for i in 0..6000 {
+            let r = rand3(IVec3::new(i, 3, 8), 17);
+            let dir = (spawn + (r - Vec3::splat(0.5)) * 0.35).normalize();
+            if !new.in_spawn_zone(dir) {
+                continue;
+            }
+            let depth = 60.0 * rand3(IVec3::new(i, 4, 8), 18).x - 20.0;
+            let p = (new.center + dir * (new.surface_radius(dir) - depth)).floor().as_ivec3();
+            assert_eq!(new.voxel(p), old.voxel(p), "spawn zone voxel {p:?}");
+            checked += 1;
+        }
+        assert!(checked > 1000, "{checked} spawn voxels compared");
+    }
+
+    #[test]
+    fn the_stepped_surface_is_walkable_and_has_no_pits_or_floating_sand() {
+        let materials = load_materials();
+        let g = Generator::new(&config(1024, 1969, true), &materials).unwrap();
+        let (mut worst, mut columns, mut stepped) = (0, 0, 0);
+        let (mut pits, mut floating) = (0, 0);
+        let (mut blocky_tops, mut aligned) = (0usize, 0usize);
+        for base in polar_columns(&g, 400, 1) {
+            let t0 = top(&g, base.x, base.y, base.z);
+            if g.blocks(IVec3::new(base.x, base.y, t0)).0.is_some() {
+                blocky_tops += 1;
+                aligned += usize::from((t0 + 1) % 4 == 0);
+            }
+            for (dx, dy) in [(1, 0), (0, 1)] {
+                let t1 = top(&g, base.x + dx, base.y + dy, base.z);
+                worst = worst.max((t1 - t0).abs());
+                stepped += i32::from(t1 != t0);
+                columns += 1;
+            }
+            // Sand must rest on something; a lone air voxel must not sit inside solid ground.
+            for dy in -8..=4 {
+                let q = IVec3::new(base.x, base.y, t0 + dy);
+                if g.caves_reach(q.as_vec3(), q.as_vec3() + Vec3::ONE) {
+                    continue;
+                }
+                let m = g.voxel(q);
+                if m == g.regolith && g.voxel(q - IVec3::Z) == AIR {
+                    floating += 1;
+                }
+                if m == AIR && dy < 0 && [IVec3::X, -IVec3::X, IVec3::Y, -IVec3::Y, IVec3::Z, -IVec3::Z].iter().all(|&d| g.voxel(q + d) != AIR) {
+                    pits += 1;
+                }
+            }
+        }
+        assert!(worst <= 8, "steps up to {worst} voxels between neighbouring columns");
+        assert!(blocky_tops > 100, "only {blocky_tops} blocky columns");
+        assert_eq!(aligned, blocky_tops, "surface tops must sit on cell boundaries");
+        assert!(stepped > 0, "no step between {columns} neighbouring column pairs");
+        assert_eq!((floating, pits), (0, 0), "{floating} floating sand voxels, {pits} single-voxel pits");
     }
 }
