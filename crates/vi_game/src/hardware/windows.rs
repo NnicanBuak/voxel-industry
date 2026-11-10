@@ -7,7 +7,7 @@ use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetProcessTimes, GetSystemTimes,
 };
 
-use super::{percentage, SystemCpuTimes};
+use super::{percentage, SystemCpuTimes, SystemMemory};
 
 // PDH format flags from pdh.h, absent from windows-sys.
 const PDH_FMT_NOSCALE: u32 = 0x0000_1000;
@@ -70,6 +70,16 @@ pub(super) fn process_memory() -> Option<u64> {
     // SAFETY: the pseudo handle is valid and counters points to a correctly sized output.
     (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } != 0)
         .then_some(counters.WorkingSetSize as u64)
+}
+
+pub(super) fn system_memory() -> Option<SystemMemory> {
+    let mut status = windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: status is correctly sized and dwLength is set.
+    (unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut status) } != 0)
+        .then_some(SystemMemory { total_bytes: status.ullTotalPhys, available_bytes: status.ullAvailPhys })
 }
 
 /// A query belongs only to the telemetry worker. Closing it also releases its counters.
