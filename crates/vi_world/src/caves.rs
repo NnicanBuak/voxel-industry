@@ -108,7 +108,7 @@ struct Prim {
     max: Vec3,
 }
 
-/// A surface entrance: its rock collar keeps loose sand out of the shaft.
+/// A surface entrance: its solid regolith collar keeps loose sand out of the opening.
 #[derive(Clone, Copy, Debug)]
 pub struct Entrance {
     pub dir: Vec3,
@@ -118,6 +118,20 @@ pub struct Entrance {
     pub skylight: bool,
     /// Sloped walk-in tunnel (version 5+) instead of a vertical shaft; `dir` is its mouth.
     pub ramp: bool,
+    /// Size of the cave it leads to: larger horizontal radius over the moon radius.
+    pub cave_size: f32,
+}
+
+/// Cave size (see [`Entrance::cave_size`]) that gets the smallest and the largest entrance.
+const ENTRANCE_CAVE_SIZE: (f32, f32) = (0.02, 0.14);
+/// Entrance radius range, metres: the smallest caves get the first, the largest the second.
+pub const ENTRANCE_RADIUS_M: (f32, f32) = (3.0, 6.0);
+
+/// Entrance radius in metres for a cave of `cave_size`: linear, clamped to [`ENTRANCE_RADIUS_M`].
+pub fn entrance_radius_for(cave_size: f32) -> f32 {
+    let (lo, hi) = ENTRANCE_CAVE_SIZE;
+    let t = ((cave_size - lo) / (hi - lo)).clamp(0.0, 1.0);
+    ENTRANCE_RADIUS_M.0 + (ENTRANCE_RADIUS_M.1 - ENTRANCE_RADIUS_M.0) * t
 }
 
 /// A walk-in ramp from the surface down to a chamber floor (version 5+).
@@ -146,8 +160,6 @@ const RAMP_SLOPE: (f32, f32) = (0.20, 0.30);
 /// Ramp cross-section: height over width and flat floor depth as a share of the height.
 const RAMP_SQUASH: f32 = 0.8;
 const RAMP_FLOOR: f32 = 0.85;
-/// Ramp half-width, metres.
-const RAMP_RADIUS_M: f32 = 3.2;
 /// Cave size multiplier of version 5 on top of the configured one.
 const SPACIOUS_SIZE: f32 = 1.5;
 /// Vertical growth tried until a chamber gives the player room.
@@ -171,8 +183,6 @@ const MIN_TUNNEL_M: f32 = 1.3;
 const MIN_SHAFT_M: f32 = 0.8;
 /// Lowest chamber ceiling above its centre, metres.
 const MIN_HEADROOM_M: f32 = 2.2;
-/// Smallest entrance shaft radius, metres.
-const MIN_ENTRANCE_M: f32 = 1.2;
 /// Distance from the spawn point free of cavities and of entrances, metres. The start crater
 /// and its surroundings stay exactly as the earlier generator made them.
 const SPAWN_CLEAR_M: f32 = 77.0;
@@ -465,11 +475,11 @@ impl Builder<'_> {
     /// Walk-in ramp from the surface down to the floor at the wall of the node's chamber, along
     /// `turn` (radians in the chamber's floor plane). The axis rises at a constant slope on the
     /// sphere until its floor clears the ground on gentle terrain; `None` when it cannot.
-    fn ramp(&mut self, node: &Node, turn: f32, h: u32, entrance_clear: f32) -> Option<Ramp> {
+    fn ramp(&mut self, node: &Node, turn: f32, h: u32, entrance_clear: f32, radius_m: f32) -> Option<Ramp> {
         const MAX_STEPS: usize = 24;
         let Shape::Chamber(c) = self.prims[node.prim].shape else { return None };
         let vpm = self.clear / CLEAR_HEIGHT_M;
-        let radius = (RAMP_RADIUS_M * vpm).max(self.clear / (RAMP_SQUASH * (1.0 + RAMP_FLOOR) * 0.7));
+        let radius = (radius_m * vpm).max(self.clear / (RAMP_SQUASH * (1.0 + RAMP_FLOOR) * 0.7));
         let heading = c.u * turn.cos() + c.v * turn.sin();
         // Wall of the room along the heading, probed just above the flat floor; a gap wider than
         // a column ends the search.
@@ -873,8 +883,10 @@ impl CaveNetwork {
         // skylight where their ceiling caved in. From version 5 most openings are walk-in ramps.
         let mut entrances: Vec<Entrance> = Vec::new();
         let mut ramps: Vec<Ramp> = Vec::new();
-        let scale = radius / REFERENCE_RADIUS;
-        let entrance_radius = (cfg.entrance_radius_m * scale).max(MIN_ENTRANCE_M) * voxels_per_metre;
+        // Entrance radius follows the size of the cave it leads to (3 m for the smallest, 6 m for
+        // the largest); a pure function of the seeded chamber, never of any shared RNG.
+        let cave_size = |node: &Node| node.reach / radius;
+        let entrance_radius = |node: &Node| entrance_radius_for(cave_size(node)) * voxels_per_metre;
         let entrance_clear = ENTRANCE_SPAWN_CLEAR_M * voxels_per_metre;
         // The shaft may rise from anywhere over the middle of the room: the first spot (of the
         // centre and six around it) with gentle ground above wins.
@@ -912,16 +924,17 @@ impl CaveNetwork {
                 // Up to four headings; the first whose mouth lands on gentle ground wins.
                 for k in 0..4 {
                     let turn = unit_f32(h) * TAU + k as f32 * TAU / 4.0;
-                    if let Some(ramp) = b.ramp(&node, turn, hash3(node.cell, seed ^ 0xca7e_0052 ^ k), entrance_clear) {
+                    if let Some(ramp) = b.ramp(&node, turn, hash3(node.cell, seed ^ 0xca7e_0052 ^ k), entrance_clear, entrance_radius_for(cave_size(&node))) {
                         let mouth = ramp.points[ramp.points.len() - 1].normalize();
-                        entrances.push(Entrance { dir: mouth, radius: ramp.radius, skylight: false, ramp: true });
+                        entrances.push(Entrance { dir: mouth, radius: ramp.radius, skylight: false, ramp: true, cave_size: cave_size(&node) });
                         ramps.push(ramp);
                         taken[i] = true;
                         break;
                     }
                 }
             }
-            wanted = shafts;
+            // Ramps that found no gentle mouth become shafts, so the entrance share holds.
+            wanted = shafts + want_ramps.saturating_sub(ramps.len());
             candidates.retain(|&(i, _)| !taken[i]);
         }
         for &(i, start) in candidates.iter().take(wanted) {
@@ -930,9 +943,9 @@ impl CaveNetwork {
             let top = dir * ((terrain.surface)(dir) + 6.0);
             let h = hash3(node.cell, seed ^ 0xca7e_0008);
             let skylight = matches!(node.kind, ChamberKind::Hall | ChamberKind::Dome) && unit_f32(h) < 0.5;
-            let shaft = if skylight { (node.narrow * 0.35).clamp(entrance_radius, entrance_radius * 4.0) } else { entrance_radius };
+            let shaft = entrance_radius(&node);
             b.path(start, top, shaft, 0.0, 1.0, (0, 0), h, 0.0, true, false);
-            entrances.push(Entrance { dir, radius: shaft, skylight, ramp: false });
+            entrances.push(Entrance { dir, radius: shaft, skylight, ramp: false, cave_size: cave_size(&node) });
         }
 
         let prims = b.prims;
@@ -985,16 +998,17 @@ impl CaveNetwork {
         })
     }
 
-    /// Whether a point at `depth` below the surface along `dir` lies in the stone collar of an
-    /// entrance (where sand must not rest).
+    /// Whether a point at `depth` below the surface along `dir` lies in the collar of an
+    /// entrance (where sand must not rest): every kind, shafts, skylights and ramp mouths.
     pub fn in_collar(&self, v: Vec3, dir: Vec3, depth: f32, depth_limit: f32) -> bool {
-        if self.entrances.iter().all(|e| e.ramp) || depth > depth_limit {
+        if self.entrances.is_empty() || depth > depth_limit {
             return false;
         }
         let r = v.length();
-        self.entrances.iter().filter(|e| !e.ramp).any(|e| {
+        self.entrances.iter().any(|e| {
             let c = dir.dot(e.dir);
-            c > 0.9 && (1.0 - c * c).max(0.0).sqrt() * r < e.radius + COLLAR_WIDTH
+            // Walls wobble outwards by up to about `WOBBLE` of the radius (1.5× as margin), so the collar starts beyond that.
+            c > 0.9 && (1.0 - c * c).max(0.0).sqrt() * r < e.radius * (1.0 + WOBBLE * 1.5) + COLLAR_WIDTH
         })
     }
 

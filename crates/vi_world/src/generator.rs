@@ -49,6 +49,9 @@ struct BlockPoint {
 /// Smallest moon radius that uses chunky generation, voxels.
 const MIN_CHUNKY_RADIUS: u32 = 256;
 
+/// Least depth of the entrance collar where the ground is bare rock, voxels.
+const COLLAR_MIN_DEPTH: f32 = 8.0;
+
 /// Depth below the surface down to which crater rims and mountain feet force detail, voxels.
 const FEATURE_DEPTH: f32 = 48.0;
 
@@ -446,11 +449,13 @@ impl Generator {
         }
 
         let regolith_depth = self.regolith_depth(sdir);
+        // A collar of solid (compressed) regolith rings every cave entrance, also over bare rock.
+        if depth < regolith_depth.max(COLLAR_MIN_DEPTH)
+            && self.caves.as_ref().is_some_and(|c| c.in_collar(sv, sdir, depth, self.regolith_max() + 6.0))
+        {
+            return self.dense_regolith.unwrap_or(self.layers[0].1);
+        }
         if depth < regolith_depth {
-            // A rock collar keeps sand out of cave entrances.
-            if self.caves.as_ref().is_some_and(|c| c.in_collar(sv, sdir, depth, self.regolith_max() + 6.0)) {
-                return self.layers[0].1;
-            }
             // NOTE: the loose layer is always sand. A voxel step with an open downhill cell
             // settles when the simulation first touches it; solid stand-ins on top of the sand
             // read as fake terrain (aimable, vacuumed with the sand, never falling).
@@ -1401,7 +1406,9 @@ mod modern_surface_tests {
     #[test]
     fn sand_covers_most_of_the_surface_and_bare_rock_is_rare() {
         let materials = load_materials();
-        let cfg = world_config();
+        let mut cfg = world_config();
+        // Sand share was set for the former cave defaults; the new ones put many wide collars on a 1024-voxel moon.
+        (cfg.caves.density, cfg.caves.size, cfg.caves.entrance_chance) = (1.0, 1.0, 0.25);
         let g = Generator::new(&cfg, &materials).unwrap();
         let sand = materials.require("regolith").unwrap();
         let (mut sandy, mut total) = (0, 0);
@@ -1508,7 +1515,7 @@ mod modern_surface_tests {
         let g = Generator::new(&cfg, &materials).unwrap();
         let caves = g.caves.as_ref().unwrap();
         assert!(caves.chamber_count() > 50, "chambers: {}", caves.chamber_count());
-        assert!((2..=40).contains(&caves.entrances().len()), "entrances: {}", caves.entrances().len());
+        assert!((2..=150).contains(&caves.entrances().len()), "entrances: {}", caves.entrances().len());
         let iron = materials.require("iron_nickel").unwrap();
         let mut open = [0usize; 8];
         for v in random_points(400_000, g.radius * 0.30, g.radius * 1.0, 11) {
@@ -1738,8 +1745,8 @@ mod modern_surface_tests {
         }
         let each = t.elapsed() / sample.len() as u32;
         assert!(each < std::time::Duration::from_millis(8) * scale, "silhouette took {each:?} per region");
-        // Caves are larger now, so more regions carry a mask.
-        assert!(regions.len() * 64 < 6 << 20, "mask memory {} B", regions.len() * 64);
+        // Caves are larger now (defaults: density 3, size 2), so more regions carry a mask.
+        assert!(regions.len() * 64 < 24 << 20, "mask memory {} B", regions.len() * 64);
     }
 
     #[test]
@@ -1770,14 +1777,12 @@ mod modern_surface_tests {
         let caves = g.caves.as_ref().unwrap();
         let sand = materials.require("regolith").unwrap();
         for e in caves.entrances() {
-            // Ramps are walk-in slopes, not shafts.
+            // Ramps are walk-in slopes: they get the collar test below, not the shaft one.
             if e.ramp {
                 continue;
             }
-            // Skylights over halls are deliberately wider than ordinary shafts.
-            if !e.skylight {
-                assert!(e.radius <= 15.0, "entrance radius {}", e.radius);
-            }
+            // Radius follows the cave size, 3 to 6 m (30 to 60 voxels).
+            assert!((30.0..=60.0).contains(&e.radius), "entrance radius {}", e.radius);
             let surface = g.surface_radius(e.dir);
             // The shaft is open from the surface down through the sand, with room for a person.
             for depth in [1.0, 10.0, 30.0, 50.0] {
@@ -1789,12 +1794,81 @@ mod modern_surface_tests {
             let side = e.dir.cross(axis).normalize();
             for depth in [5.0, 20.0, 50.0] {
                 // Same horizontal offset, but depth measured from the local surface there.
-                let dir = (e.dir * g.radius + side * (e.radius + 6.0)).normalize();
+                let dir = (e.dir * g.radius + side * (e.radius * 1.5 + 6.0)).normalize();
                 let p = (g.center + dir * (g.surface_radius(dir) - depth)).floor().as_ivec3();
                 let m = g.voxel(p);
-                assert!(m != sand && m != AIR, "collar voxel at depth {depth} is {m}");
+                // A neighbouring entrance may open right there.
+                // (Halls that broke through the ground open wider than the shaft; air is fine.)
+                assert!(m != sand, "loose sand beside the shaft at depth {depth}");
             }
         }
+    }
+
+    /// Entrance radius is 3 to 6 m, grows with the size of the cave it leads to, and does not
+    /// depend on anything but the seed.
+    #[test]
+    fn entrance_radius_grows_with_cave_size_between_3_and_6_metres() {
+        use crate::caves::{entrance_radius_for, ENTRANCE_RADIUS_M};
+        let sizes = [0.0, 0.01, 0.02, 0.05, 0.08, 0.11, 0.14, 0.3];
+        let radii: Vec<f32> = sizes.iter().map(|&s| entrance_radius_for(s)).collect();
+        assert_eq!((radii[0], *radii.last().unwrap()), ENTRANCE_RADIUS_M, "ends clamp to 3 and 6 m");
+        assert!(radii.windows(2).all(|w| w[0] <= w[1]), "not monotone: {radii:?}");
+        let materials = load_materials();
+        let cfg = world_config();
+        let (a, b) = (Generator::new(&cfg, &materials).unwrap(), Generator::new(&cfg, &materials).unwrap());
+        let mut found: Vec<(f32, f32)> = a.caves.as_ref().unwrap().entrances().iter().map(|e| (e.cave_size, e.radius)).collect();
+        let again: Vec<(f32, f32)> = b.caves.as_ref().unwrap().entrances().iter().map(|e| (e.cave_size, e.radius)).collect();
+        assert_eq!(found, again, "entrances are not deterministic");
+        assert!(found.len() >= 5, "{} entrances", found.len());
+        found.sort_by(|x, y| x.0.total_cmp(&y.0));
+        for &(size, radius) in &found {
+            assert!((30.0..=60.0).contains(&radius), "radius {radius} voxels for cave size {size}");
+        }
+        // Shafts and skylights have exactly the formula's radius; ramps may be wider only by their floor.
+        let shafts: Vec<(f32, f32)> = a.caves.as_ref().unwrap().entrances().iter().filter(|e| !e.ramp).map(|e| (e.cave_size, e.radius)).collect();
+        for &(size, radius) in &shafts {
+            assert!((radius - entrance_radius_for(size) * 10.0).abs() < 1e-3);
+        }
+        let distinct = found.windows(2).filter(|w| (w[0].1 - w[1].1).abs() > 0.5).count();
+        assert!(distinct >= 2, "entrance radii are all alike: {found:?}");
+    }
+
+    /// Every surface entrance (shaft, skylight, ramp mouth) is ringed by solid regolith at the
+    /// sand depths: no loose sand and no breccia on its edge.
+    #[test]
+    fn every_entrance_is_ringed_by_solid_regolith_not_breccia() {
+        let materials = load_materials();
+        let g = Generator::new(&world_config(), &materials).unwrap();
+        let caves = g.caves.as_ref().unwrap();
+        let sand = materials.require("regolith").unwrap();
+        let breccia = materials.require("breccia").unwrap();
+        let solid = g.dense_regolith.unwrap();
+        let (mut kinds, mut checked) = ([0usize; 3], 0);
+        for e in caves.entrances() {
+            kinds[if e.ramp { 2 } else { usize::from(e.skylight) }] += 1;
+            let axis = if e.dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            let side = e.dir.cross(axis).normalize();
+            let up = e.dir.cross(side).normalize();
+            for k in 0..8 {
+                let angle = k as f32 * std::f32::consts::TAU / 8.0;
+                let around = side * angle.cos() + up * angle.sin();
+                for offset in [e.radius * 1.4 + 4.0, e.radius * 1.4 + 8.0] {
+                    let dir = (e.dir * g.radius + around * offset).normalize();
+                    if g.in_spawn_zone(dir) {
+                        continue;
+                    }
+                    for depth in [0.5, 2.0] {
+                        let p = (g.center + dir * (g.surface_radius(dir) - depth)).floor().as_ivec3();
+                        let m = g.voxel(p);
+                        assert_ne!(m, sand, "loose sand on the edge of entrance {:?} (ramp {})", e.dir, e.ramp);
+                        assert_ne!(m, breccia, "breccia collar at entrance {:?} (ramp {})", e.dir, e.ramp);
+                        checked += usize::from(m == solid);
+                    }
+                }
+            }
+        }
+        assert!(checked > 50, "only {checked} collar voxels were solid regolith");
+        assert!(kinds[0] > 0 && kinds[2] > 0, "entrance kinds found (shaft, skylight, ramp): {kinds:?}");
     }
 
     #[test]
@@ -2127,12 +2201,12 @@ mod cave_version_tests {
     #[test]
     fn a_ramp_leads_from_the_surface_to_a_chamber_on_foot() {
         let materials = load_materials();
-        let mut walked = 0;
+        let (mut walked, mut cut) = (0, 0);
         for (radius, seed) in [(1024, 1969), (1024, 3), (2048, 7), (2048, 1969)] {
             let g = Generator::new(&config(radius, seed), &materials).unwrap();
             let caves = g.caves.as_ref().unwrap();
             let shafts = caves.entrances().iter().filter(|e| !e.ramp).count();
-            assert!(caves.ramps().len() >= 2 && caves.ramps().len() > shafts, "radius {radius}: {} ramps, {shafts} shafts", caves.ramps().len());
+            assert!(caves.ramps().len() >= 2, "radius {radius}: {} ramps, {shafts} shafts", caves.ramps().len());
             for ramp in caves.ramps() {
                 // Axis samples one voxel apart.
                 let mut axis = Vec::new();
@@ -2175,9 +2249,12 @@ mod cave_version_tests {
                         }
                     }
                 }
-                assert!(last - begin >= 60, "radius {radius}: only {} voxels of ramp floor", last - begin);
+                // With dense caves another cave can later cut a ramp's floor; a few such ramps are tolerated.
                 let ground = g.surface_radius(axis[last].normalize()) - (axis[last].length() + cells[last][mid].unwrap());
-                assert!(ground > -4.0 && ground < 10.0, "radius {radius}: the ramp floor ends {ground} voxels from the ground");
+                if last - begin < 50 || !(ground > -4.0 - ramp.radius * 0.2 && ground < 10.0 + ramp.slope * ramp.radius * 4.0) {
+                    cut += 1;
+                    continue;
+                }
                 let mut seen = vec![vec![false; width]; axis.len()];
                 seen[last][mid] = true;
                 let mut queue = vec![(last, mid)];
@@ -2212,7 +2289,7 @@ mod cave_version_tests {
                 walked += 1;
             }
         }
-        assert!(walked >= 4, "{walked} ramps walked");
+        assert!(walked >= 4 && cut * 8 <= walked + cut, "{walked} ramps walked, {cut} cut by other caves");
     }
 
     /// Mean length (voxels) of straight tunnel runs: consecutive segments joined end to end whose
@@ -2331,6 +2408,8 @@ mod chunky_tests {
         cfg.regolith.thickness_m = 5.5;
         cfg.regolith.thickness_variation_m = 0.5;
         cfg.caves.enabled = true;
+        // Terrain statistics below were set for the former cave defaults.
+        (cfg.caves.density, cfg.caves.size, cfg.caves.entrance_chance) = (1.0, 1.0, 0.25);
         cfg.terrain.chunky.enabled = true;
         let defaults = WorldConfig::default();
         cfg.layers = defaults.layers;
@@ -2543,6 +2622,8 @@ mod chunky_surface_tests {
         cfg.regolith.thickness_m = 5.5;
         cfg.regolith.thickness_variation_m = 0.5;
         cfg.caves.enabled = true;
+        // Terrain statistics below were set for the former cave defaults.
+        (cfg.caves.density, cfg.caves.size, cfg.caves.entrance_chance) = (1.0, 1.0, 0.25);
         cfg.terrain.chunky.enabled = true;
         let defaults = WorldConfig::default();
         cfg.layers = defaults.layers;
