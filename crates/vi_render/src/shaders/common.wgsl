@@ -872,7 +872,10 @@ fn lod_slot(e: u32) -> u32 {
 
 // A missing level-one aggregate is handled by traversing its exact children.
 fn resident_cell_level(e: u32, vox: vec3i) -> i32 {
-    let minimum = select(0, 3, (e & COARSE_FLAG) != 0u);
+    // A coarse region keeps only chunk-sized silhouette samples as exact data, but its pyramid is
+    // built from the exact source: level 1 (2-voxel cells, the intermediate tier) and above are real.
+    // Without a level-1 page the check below falls back to level 0, the silhouette.
+    let minimum = select(0, 1, (e & COARSE_FLAG) != 0u);
     let level = voxel_lod_level(vox, minimum);
     if (level != 1 || (e & UNIFORM_FLAG) != 0u || (e & PTR_FLAG) == 0u) { return level; }
     return select(1, 0, tables[lod_slot(e) * LOD_TABLE_WORDS + LOD_HEADER] == NO_LOD_PAGE);
