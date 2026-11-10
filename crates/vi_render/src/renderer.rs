@@ -402,10 +402,10 @@ struct FrameUniforms {
     taa: [f32; 4],
 }
 
-/// Default minimum cave ambient (linear): none, sealed space without a lamp is black.
-pub const DEFAULT_CAVE_AMBIENT: f32 = 0.0;
-/// Former default floor; settings saved with it are read as 0 so sealed caves are black.
-pub const LEGACY_CAVE_AMBIENT: f32 = 0.012;
+/// Cave ambient floor (linear) that the "Cave Light" slider value 1.0 stands for.
+pub const CAVE_AMBIENT_UNIT: f32 = 0.07;
+/// Default minimum cave ambient (linear) = slider 1.0.
+pub const DEFAULT_CAVE_AMBIENT: f32 = CAVE_AMBIENT_UNIT;
 /// Brick light window edge, bricks (a power of two): 64 bricks = 51 m around the camera.
 const LIGHT_WINDOW: i32 = 64;
 /// Lamp level of the player's flashlight: the light reaches this many bricks.
@@ -1334,9 +1334,8 @@ pub struct VoxelRenderer {
     pub fog_distance_m: f32,
     pub fog_density: f32,
     pub fog_color: [f32; 3],
-    /// Volumetric sky and lamp light on the brick grid (caves without an opening are dark).
-    pub volumetric_light: bool,
-    /// Faint ambient floor inside caves, linear 0..1; settable in F2.
+    /// Faint ambient floor inside caves, linear; set from the F2 "Cave Light" slider.
+    /// Volumetric sky and lamp light on the brick grid is always on.
     pub cave_ambient: f32,
     light: LightRuntime,
     /// Voxel detail: largest voxel LOD cell on screen, pixels (1 = every voxel down to a pixel).
@@ -1947,8 +1946,6 @@ impl VoxelRenderer {
             reflections: false,
             reflection_quality: LightingQuality::default(),
             indirect_quality: LightingQuality::default(),
-            // Off until the game applies its settings: the CPU budget makes settling time-dependent.
-            volumetric_light: false,
             cave_ambient: DEFAULT_CAVE_AMBIENT,
             light: LightRuntime::new(world),
             vortices: None,
@@ -2672,9 +2669,6 @@ impl VoxelRenderer {
     fn sync_light(&mut self, queue: &wgpu::Queue, world: &mut World) {
         use vi_world::light::{brick_of_voxel, WorldLight};
         let dirty = world.drain_light_dirty();
-        if !self.volumetric_light {
-            return;
-        }
         let far_dirty: Vec<(u32, u64)> = dirty.clone();
         let started = std::time::Instant::now();
         let light = &mut self.light;
@@ -3553,19 +3547,19 @@ impl VoxelRenderer {
             // w: voxel detail, see `lod_pixels` in common.wgsl.
             fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], lod_pixels],
             helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), if self.reflections { self.reflection_quality as u8 as f32 + 1.0 } else { 0.0 }, self.terrain_lipschitz],
-            light_origin: if self.volumetric_light && self.light.ready {
+            light_origin: if self.light.ready {
                 let o = self.light.field.origin();
                 [o.x, o.y, o.z, LIGHT_WINDOW.trailing_zeros() as i32]
             } else {
                 [0; 4]
             },
-            light_params: if self.volumetric_light && self.light.ready {
+            light_params: if self.light.ready {
                 [self.cave_ambient.clamp(0.0, 1.0), 1.0, if self.light.field.has_glow() { 1.0 } else { 0.0 }, 0.0]
             } else {
                 [0.0; 4]
             },
             taa: [jitter.x, jitter.y, taa_active as u8 as f32, 0.0],
-            light_far: if self.volumetric_light && self.light.far_ready {
+            light_far: if self.light.far_ready {
                 let o = self.light.far.origin();
                 [o.x, o.y, o.z, FAR_LIGHT_WINDOW.trailing_zeros() as i32]
             } else {

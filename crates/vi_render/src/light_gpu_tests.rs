@@ -136,7 +136,7 @@ fn shader_light_levels_match_cpu_field() {
     );
     let focus = world.center() + Vec3::Y * (world.radius() + 6.0);
     renderer.set_focus(focus);
-    renderer.volumetric_light = true;
+    renderer.cave_ambient = 0.0;
     renderer.light.flashlight = true;
     for _ in 0..2000 {
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
@@ -221,7 +221,7 @@ fn sealed_cavity_is_black_and_open_sky_is_lit() {
         }
     }
     renderer.set_focus(sky_point);
-    renderer.volumetric_light = true;
+    renderer.cave_ambient = 0.0;
     for _ in 0..4000 {
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
         if renderer.light.ready && renderer.light.far_ready {
