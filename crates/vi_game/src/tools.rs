@@ -39,10 +39,13 @@ const PICKAXE_IMPACT_TICK: u32 = 27;
 const PICKAXE_TOOL_ID: u8 = 1;
 /// One shovelful: thrust into the pile, scoop, lift. Matter is taken only during the scoop
 /// ticks (a fraction of the cycle) at a boosted rate, so the average stays the shovel's intake.
-const SHOVEL_CYCLE_TICKS: u32 = 54;
+/// Equals the "Kopka" clip (0.467 s at 30 Hz), so the dig plays at the authored speed.
+const SHOVEL_CYCLE_TICKS: u32 = 14;
+/// Pouring keeps its own cadence, ticks per portion.
+const SHOVEL_POUR_TICKS: u32 = 54;
 /// One coherent vacuum portion every half-second at the fixed 30 Hz simulation rate.
 const VACUUM_EJECT_TICKS: u32 = 15;
-const SHOVEL_SCOOP_TICKS: std::ops::Range<u32> = 16..30;
+const SHOVEL_SCOOP_TICKS: std::ops::Range<u32> = 4..8;
 /// Suction beams: radius at the nozzle (m), growth per metre of range, reach (m), intake and
 /// outflow (mВі/s), speed of blown grains (m/s) and edge of the blown ball (voxels).
 const VACUUM_BEAM: BeamSpec = BeamSpec { nozzle_m: 0.25, spread: 0.1, reach_m: 3.0, m3_s: 0.3, eject_m_s: 4.0 };
@@ -660,7 +663,7 @@ impl Toolbelt {
         }
         let shovel_tier = tier(self.campaign.shovel);
         let portion = vi_machines::progression::SHOVEL_PORTIONS[shovel_tier];
-        self.sizes.shovel.per_tick = portion as f32 / SHOVEL_CYCLE_TICKS as f32;
+        self.sizes.shovel.per_tick = portion as f32 / SHOVEL_POUR_TICKS as f32;
         self.sizes.shovel.nozzle = SHOVEL_RADIUS_M[shovel_tier] / self.voxel_m;
         if self.campaign.vacuum > 0 {
             let vacuum_tier = tier(self.campaign.vacuum);
@@ -1752,7 +1755,7 @@ impl Toolbelt {
     /// A click launches a full portion immediately; subsequent portions follow the tool's cadence.
     fn blow(&mut self, world: &mut World, eye: Vec3, beam: Beam, from_shovel: bool,
         player_capsule: Option<OrientedCapsule>) {
-        let interval = if from_shovel { SHOVEL_CYCLE_TICKS } else { VACUUM_EJECT_TICKS };
+        let interval = if from_shovel { SHOVEL_POUR_TICKS } else { VACUUM_EJECT_TICKS };
         let cycle = if from_shovel { &self.shovel_eject } else { &self.vacuum_eject };
         if cycle.cooldown > 0 { return; }
         let volume = cycle.fraction + beam.per_tick * interval as f32;
@@ -2683,7 +2686,7 @@ mod tests {
                 let initial = 20_000;
                 if tool == Tool::Vacuum { tools.backpack.insert(material, initial); }
                 else { tools.shovel_load.insert(material, initial); }
-                let interval = if tool == Tool::Vacuum { VACUUM_EJECT_TICKS } else { SHOVEL_CYCLE_TICKS };
+                let interval = if tool == Tool::Vacuum { VACUUM_EJECT_TICKS } else { SHOVEL_POUR_TICKS };
                 let portion = if tool == Tool::Vacuum { vi_machines::progression::VACUUM_RATES[tier as usize - 1] * VACUUM_EJECT_TICKS / SIM_HZ as u32 }
                     else { vi_machines::progression::SHOVEL_PORTIONS[tier as usize - 1] };
                 for tick in 0..interval * 3 {
@@ -3090,5 +3093,12 @@ mod bench {
         assert_eq!(blown as u64, s.landed + s.flying as u64 + s.escaped + s.lost,
             "every grain leaving the backpack must remain accounted for");
         assert_eq!(s.lost, 0, "congestion must not delete material");
+    }
+
+    #[test]
+    fn the_shovel_swing_lasts_as_long_as_the_dig_clip() {
+        let swing_s = SHOVEL_CYCLE_TICKS as f32 / SIM_HZ;
+        assert!((swing_s - crate::body_rig::DIG_CLIP_S).abs() < 0.5 / SIM_HZ, "swing {swing_s} s vs clip");
+        assert!(SHOVEL_SCOOP_TICKS.end <= SHOVEL_CYCLE_TICKS);
     }
 }
