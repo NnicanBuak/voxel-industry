@@ -59,6 +59,43 @@ const CAVE_PROXY_MAX: usize = 4096;
 const CAVE_PRIME_RADIUS: i32 = 4;
 const CAVE_JUMP_REGIONS: i32 = 6;
 
+/// Entries of `regions` (ascending by `x + y·dims + z·dims²`) inside the cube of half-size
+/// `radius` around `center`. Binary-searches one x-run per (y, z) row instead of scanning every
+/// cave region of the moon: on a full-size moon the list holds millions of entries and a
+/// per-frame scan froze the game for seconds.
+fn cave_regions_near(regions: &[u32], dims: i32, center: IVec3, radius: i32) -> impl Iterator<Item = u32> + '_ {
+    let lo = (center - IVec3::splat(radius)).max(IVec3::ZERO);
+    let hi = (center + IVec3::splat(radius)).min(IVec3::splat(dims - 1));
+    let rows = (lo.z..=hi.z).flat_map(move |z| (lo.y..=hi.y).map(move |y| (y, z)));
+    rows.flat_map(move |(y, z)| {
+        let row = i64::from(y) * i64::from(dims) + i64::from(z) * i64::from(dims) * i64::from(dims);
+        let (first, last) = (row + i64::from(lo.x), row + i64::from(hi.x));
+        let start = regions.partition_point(|&i| i64::from(i) < first);
+        regions[start..].iter().copied().take_while(move |&i| i64::from(i) <= last)
+    })
+}
+
+#[cfg(test)]
+mod cave_region_query_tests {
+    use super::*;
+
+    #[test]
+    fn nearby_query_matches_a_full_scan() {
+        let dims = 23;
+        let regions: Vec<u32> = (0..(dims * dims * dims) as u32).filter(|i| (i.wrapping_mul(2_654_435_761) >> 7) % 5 == 0).collect();
+        for center in [IVec3::new(0, 0, 0), IVec3::new(11, 11, 11), IVec3::new(22, 3, 20), IVec3::new(-4, 30, 9)] {
+            for radius in [0, 1, 4, 30] {
+                let fast: Vec<u32> = cave_regions_near(&regions, dims, center, radius).collect();
+                let slow: Vec<u32> = regions.iter().copied().filter(|&i| {
+                    let c = IVec3::new(i as i32 % dims, i as i32 / dims % dims, i as i32 / (dims * dims));
+                    (c - center).abs().max_element() <= radius
+                }).collect();
+                assert_eq!(fast, slow, "center {center} radius {radius}");
+            }
+        }
+    }
+}
+
 /// Startup statistics.
 #[derive(Clone, Debug, Default)]
 pub struct GenStats {
@@ -558,7 +595,7 @@ impl World {
         let wanted = |w: &Self, i: usize| matches!(w.chunk(i), Chunk::Procedural) && !w.proxy_pending.contains(&i) && !w.pending.contains(&i);
         // Visible regions first (distance 0), then by distance to the focus.
         let mut candidates: Vec<(i32, usize)> = requested.iter().filter(|&&i| wanted(self, i) && self.generator.region_has_caves(self.chunk_coord(i))).map(|&i| (-1, i)).collect();
-        candidates.extend(self.cave_regions.iter().filter_map(|&i| {
+        candidates.extend(cave_regions_near(&self.cave_regions, dims, center, CAVE_PROXY_RADIUS).filter_map(|i| {
             let d = (coord_of(i) - center).abs().max_element();
             (d <= CAVE_PROXY_RADIUS && wanted(self, i as usize)).then_some((d, i as usize))
         }));
