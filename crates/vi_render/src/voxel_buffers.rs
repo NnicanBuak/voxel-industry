@@ -57,6 +57,34 @@ const DEFAULT_BUDGET_SHARE: f64 = 0.75;
 const STREAM_HARD_FACTOR: f32 = 1.5;
 /// Regions per pyramid batch while streaming (the time check runs between batches).
 const STREAM_BATCH: usize = 2;
+/// Asynchronous pyramid jobs in flight per worker thread; further streamed regions wait in the queue.
+const PYRAMID_JOBS_PER_THREAD: usize = 2;
+/// Cells of a region LOD pyramid (16³ + 8³ + 4³ + 2³ + 1).
+const LOD_CELLS: usize = 4681;
+
+/// Pyramid of a streamed region being built on a worker thread. The region keeps its previous
+/// GPU entry until the result is committed; any later change to the region cancels the job.
+struct PyramidJob {
+    id: u64,
+    /// Upload mask to apply on commit (whole region).
+    mask: u64,
+    far: bool,
+}
+
+/// Finished pyramid of a [`PyramidJob`]: a full cache of the region data at snapshot time.
+struct PyramidDone {
+    index: usize,
+    id: u64,
+    cache: Vec<LodCell>,
+}
+
+/// Pyramid computed ahead of `update_chunk`: the updated cache, the cells that changed relative
+/// to the cache it started from, and whether every cell must be written (the slot was released).
+struct Precomputed {
+    cache: Vec<LodCell>,
+    changed: Vec<usize>,
+    full: bool,
+}
 
 /// Velocity of the streaming focus, measured between `set_focus` calls on the wall clock.
 #[derive(Default)]
@@ -156,6 +184,11 @@ pub struct UploadStats {
     pub merged_regions: u32,
     pub dirty_prep_ms: f32,
     pub pyramid_ms: f32,
+    /// Streamed regions whose pyramid is being built on worker threads, and results committed this sync.
+    pub pyramid_jobs: u32,
+    pub pyramid_commits: u32,
+    /// Jobs dropped this sync because their region changed after the snapshot.
+    pub pyramid_cancels: u32,
     pub update_ms: f32,
     pub residency_ms: f32,
     pub lod_pages_ms: f32,
@@ -310,7 +343,7 @@ pub struct GpuWorld {
     /// never see a grain twice and the shaders need no per-step lookup.
     hidden: HiddenCells,
     /// Generated halo tiles shared by region LOD blocks.
-    halo_cache: HaloCache,
+    halo_cache: std::sync::Arc<HaloCache>,
     /// Regions that may hold explicit solids (anything but procedural or uniform air), counted per
     /// shell of [`SHELL_VOXELS`] around the moon centre; see [`Self::explicit_radius`].
     explicit_shells: Vec<u32>,
@@ -328,7 +361,15 @@ pub struct GpuWorld {
     lod_pending: HashMap<usize, u64>,
     /// Pyramid cells changed by the parallel pre-pass of this sync, per region; the caches in
     /// `lod_cache` are already updated. Valid only while the region keeps its cache.
-    lod_precomputed: HashMap<usize, Vec<usize>>,
+    lod_precomputed: HashMap<usize, Precomputed>,
+    /// Streamed regions whose pyramid is built asynchronously (see [`PyramidJob`]).
+    pyramid_jobs: HashMap<usize, PyramidJob>,
+    pyramid_next_id: u64,
+    pyramid_tx: std::sync::mpsc::Sender<PyramidDone>,
+    /// Mutex only for `Sync` (rayon closures borrow `self`); always accessed through `get_mut`.
+    pyramid_rx: std::sync::Mutex<std::sync::mpsc::Receiver<PyramidDone>>,
+    /// Received results not committed yet (commit budget exhausted).
+    pyramid_ready: std::collections::VecDeque<PyramidDone>,
     /// Streamed regions waiting for upload. Kept apart from `pending`: their neighbours were
     /// already queued for LOD sums on arrival and must not be re-queued every frame.
     deferred_stream: HashMap<usize, u64>,
@@ -403,7 +444,7 @@ fn pack_lod(cell: LodCell) -> [u32; 4] {
 fn update_lod(cache: &mut Vec<LodCell>, mask: u64, sample: impl Fn(IVec3)->MaterialId,
     registry: &vi_core::MaterialRegistry) -> Vec<usize> {
     let fresh = cache.is_empty();
-    cache.resize(4681,LodCell::default());
+    cache.resize(LOD_CELLS,LodCell::default());
     let mask = if fresh { u64::MAX } else { mask };
     let mut dirty = vec![false;4096];
     for b in 0..64 {
@@ -559,7 +600,9 @@ impl GpuWorld {
         let grid = if svo_enabled { Vec::new() } else { vec![PROCEDURAL_FLAG; roots + 65_536] };
         let tables = vec![0; 1024 * TABLE_WORDS];
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
+        let (pyramid_tx, pyramid_rx) = std::sync::mpsc::channel();
         let mut result = Self {
+            pyramid_jobs: HashMap::new(), pyramid_next_id: 0, pyramid_tx, pyramid_rx: std::sync::Mutex::new(pyramid_rx), pyramid_ready: Default::default(),
             lod_cache: HashMap::new(), lod_pending: HashMap::new(), lod_precomputed: HashMap::new(), deferred_stream: HashMap::new(), stream_cost_ms: 0.5, range: Default::default(), motion: FocusMotion::default(), deferred_prev: 0, stream_budget_floor_ms: 0.0,
             dag: hashdag.then(vi_world::dag::MaterialDag::new),
             dag_lod: if hashdag { vec![[0; 4]; 1024 * 64] } else { Vec::new() },
@@ -571,7 +614,7 @@ impl GpuWorld {
             rt_track: false, rt_candidates: None, rt_candidate_changes: Vec::new(), rt_candidate_dirty: HashSet::new(), rt_coarse: false, rt_changes: Vec::new(),
             residency: Residency::default(),
             hidden: HiddenCells::new(),
-            halo_cache: HaloCache::default(),
+            halo_cache: Default::default(),
             explicit_shells: Vec::new(),
             table_alloc: SlotAlloc { next: 0, capacity: 1024, free: Vec::new() },
             brick_alloc: SlotAlloc { next: 0, capacity: if hashdag { 0 } else { 16_384 }, free: Vec::new() },
@@ -794,9 +837,66 @@ impl GpuWorld {
             let changed = update_lod(&mut cache, lod_mask, |l| block[pad_index(l)], world.materials());
             (index, cache, changed)
         }).collect();
+        // NOTE: the cache stays out of `lod_cache` until `update_chunk` takes it, so a slot
+        // released in between (coarse rebuild) still reuses the work instead of recomputing.
         for (index, cache, changed) in done {
-            self.lod_cache.insert(index, cache);
-            self.lod_precomputed.insert(index, changed);
+            self.lod_precomputed.insert(index, Precomputed { cache, changed, full: false });
+        }
+    }
+
+    /// Starts the pyramid of a whole streamed region on a worker thread. The halo needs the world
+    /// and is read here; the interior is a copy of the region, so later edits cannot race the
+    /// worker. The region keeps its GPU entry until [`Self::commit_pyramid`].
+    fn spawn_pyramid(&mut self, world: &World, index: usize, mask: u64, far: bool) {
+        let n = world.dims();
+        let origin = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n * n)) * 32;
+        let mut deferred = HaloDeferred::default();
+        let mut block = region_halo(origin, world, &self.hidden, &self.halo_cache, u64::MAX, Some(&mut deferred));
+        let generator = world.generator().clone();
+        let halo = self.halo_cache.clone();
+        let interior = world.chunk(index).clone();
+        let own = self.hidden.get(&index).cloned().unwrap_or_default();
+        let registry = world.materials().clone();
+        let tx = self.pyramid_tx.clone();
+        let id = self.pyramid_next_id;
+        self.pyramid_next_id += 1;
+        // The job rebuilds the whole pyramid; bits set later are applied after the commit.
+        self.lod_pending.remove(&index);
+        self.pyramid_jobs.insert(index, PyramidJob { id, mask, far });
+        rayon::spawn(move || {
+            deferred.fill(&mut block, origin, &generator, &halo);
+            fill_interior(&mut block, &interior, u64::MAX, |_| AIR);
+            hide_own(&mut block, &own);
+            let mut cache = Vec::new();
+            update_lod(&mut cache, u64::MAX, |l| block[pad_index(l)], &registry);
+            // Send fails only after the mirror was rebuilt; the result is obsolete then.
+            let _ = tx.send(PyramidDone { index, id, cache });
+        });
+    }
+
+    /// Drops the job of a region that changed after its snapshot; the region is queued again.
+    fn cancel_pyramid(&mut self, index: usize) {
+        if let Some(job) = self.pyramid_jobs.remove(&index) {
+            *self.pending.entry(index).or_default() |= job.mask;
+            *self.lod_pending.entry(index).or_default() |= u64::MAX;
+            if job.far { self.residency.far.insert(index); }
+        }
+    }
+
+    /// Uploads a region with its finished pyramid. Neighbour changes that arrived during the job
+    /// (`lod_pending` bits) stay queued as an incremental refresh for the next sync.
+    fn commit_pyramid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, done: PyramidDone) {
+        let index = done.index;
+        let Some(job) = self.pyramid_jobs.remove(&index) else { return };
+        if job.far { self.residency.far.insert(index); }
+        let leftover = self.lod_pending.remove(&index).unwrap_or(0);
+        self.lod_precomputed.insert(index, Precomputed { cache: done.cache, changed: Vec::new(), full: true });
+        self.update_chunk(device, queue, world, index, job.mask);
+        // Not taken when the region collapsed to a non-pointer entry.
+        self.lod_precomputed.remove(&index);
+        if leftover != 0 {
+            *self.lod_pending.entry(index).or_default() |= leftover;
+            self.pending.entry(index).or_insert(0);
         }
     }
 
@@ -816,6 +916,7 @@ impl GpuWorld {
     pub fn waiting_within(&self, radius: f32) -> u32 {
         let near = |index: &usize| self.focus_distance(*index) <= radius;
         (self.deferred_stream.keys().filter(|i| near(i)).count()
+            + self.pyramid_jobs.keys().filter(|i| near(i)).count()
             + self.pending.keys().filter(|i| !self.deferred_stream.contains_key(i) && near(i)).count()) as u32
     }
 
@@ -827,7 +928,7 @@ impl GpuWorld {
     }
 
     fn unsettled_kind(&self, world: &World, index: usize) -> Unsettled {
-        if self.deferred_stream.contains_key(&index) || self.pending.contains_key(&index) {
+        if self.deferred_stream.contains_key(&index) || self.pending.contains_key(&index) || self.pyramid_jobs.contains_key(&index) {
             return Unsettled::Queued;
         }
         if self.residency.far.contains(&index) {
@@ -1138,8 +1239,11 @@ impl GpuWorld {
         self.stats.demotions = 0;
         self.stats.promotions = 0;
         self.stats.deferred_regions = 0;
+        // Regions edited this sync (partial mask or modified), for exposure detection below.
+        let mut edited_now: HashSet<usize> = HashSet::new();
         for (index, mask) in world.drain_dirty() {
             self.stats.dirty_regions += 1;
+            if mask != u64::MAX || world.is_modified(index as usize) { edited_now.insert(index as usize); }
             *self.pending.entry(index as usize).or_default() |= mask;
             // NOTE: streaming always replaces whole regions; edits mark only touched chunks.
             if mask != u64::MAX {
@@ -1149,10 +1253,20 @@ impl GpuWorld {
         let residency = Instant::now();
         self.promote_visible(world);
         self.stats.residency_ms += ms(residency);
-        // Only dirty chunks and face-adjacent chunks can change the surface sums.
-        let dirty: Vec<_> = self.pending.iter().map(|(&i,&m)|(i,m)).collect();
+        // A region changed after its pyramid snapshot: the job is obsolete and the region queues again.
+        // An edit (partial mask) of such a region stays urgent although the merged mask is whole.
+        let restarted: Vec<(usize, bool)> = self.pending.iter()
+            .filter(|&(i, &m)| m != 0 && self.pyramid_jobs.contains_key(i))
+            .map(|(&i, &m)| (i, m != u64::MAX || world.is_modified(i))).collect();
         // Edited chunks and their face neighbours: never throttled.
         let mut edit_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        self.stats.pyramid_cancels = restarted.len() as u32;
+        for (index, edited) in restarted {
+            self.cancel_pyramid(index);
+            if edited { edit_set.insert(index); }
+        }
+        // Only dirty chunks and face-adjacent chunks can change the surface sums.
+        let dirty: Vec<_> = self.pending.iter().map(|(&i,&m)|(i,m)).collect();
         let n=world.dims();
         for (index,mask) in dirty {
             let region=IVec3::new(index as i32%n,index as i32/n%n,index as i32/(n*n));
@@ -1170,8 +1284,13 @@ impl GpuWorld {
                     let r=p/4;
                     let i=(r.x+r.y*n+r.z*n*n) as usize;
                     if whole && i==index { continue; }
-                    if i!=index && !self.chunk_slot.contains_key(&i) { continue; }
                     let l=p & IVec3::splat(3);
+                    if i!=index && self.pyramid_jobs.contains_key(&i) {
+                        // The snapshot predates this change: refreshed after the commit.
+                        *self.lod_pending.entry(i).or_default() |= 1u64<<(l.x+l.y*4+l.z*16);
+                        continue;
+                    }
+                    if i!=index && !self.chunk_slot.contains_key(&i) { continue; }
                     if mask != u64::MAX { edit_set.insert(i); }
                     *self.lod_pending.entry(i).or_default() |= 1u64<<(l.x+l.y*4+l.z*16);
                     self.pending.entry(i).or_insert(0);
@@ -1232,6 +1351,59 @@ impl GpuWorld {
         self.stats.pyramid_ms = 0.0;
         self.stats.update_ms = 0.0;
         let hard_stop_ms = self.stats.stream_budget_ms * STREAM_HARD_FACTOR;
+        // Finished asynchronous pyramids first: their regions waited longest. Half the budget,
+        // at least one per sync so the queue always drains.
+        self.stats.pyramid_commits = 0;
+        while let Ok(done) = self.pyramid_rx.get_mut().unwrap().try_recv() { self.pyramid_ready.push_back(done); }
+        while let Some(done) = self.pyramid_ready.pop_front() {
+            if self.pyramid_jobs.get(&done.index).map(|j| j.id) != Some(done.id) { continue; }
+            if self.stats.pyramid_commits > 0 && ms(upload_started) > self.stats.stream_budget_ms * 0.5 {
+                self.pyramid_ready.push_front(done);
+                break;
+            }
+            let update = Instant::now();
+            self.commit_pyramid(device, queue, world, done);
+            self.stats.update_ms += ms(update);
+            self.stats.pyramid_commits += 1;
+            let residency = Instant::now();
+            self.enforce_budget(device, queue, world);
+            self.stats.residency_ms += ms(residency);
+            if self.brick_writes.len() * (BRICK_VOLUME + LOD_STRIDE as usize) >= UPLOAD_BATCH_BYTES {
+                self.flush_uploads(queue);
+            }
+        }
+        // Whole streamed regions with explicit data get their pyramid on worker threads; the
+        // rest (edits, partial refreshes, trivial regions, the first upload) stays synchronous.
+        let mut run = run;
+        if !self.first_upload {
+            let cap = rayon::current_num_threads().max(1) * PYRAMID_JOBS_PER_THREAD;
+            let pyramid = Instant::now();
+            run.retain(|item| {
+                // NOTE: edits can arrive with a whole mask and stay synchronous: an edit of a
+                // procedural region materializes it (modified), digging exposes its procedural
+                // face neighbours as coarse proxies (see `World::expose_neighbors`).
+                let streamed = !item.edit && item.mask == u64::MAX && !world.is_modified(item.index)
+                    && match world.chunk(item.index) {
+                        Chunk::Bricked(_) => true,
+                        Chunk::Coarse(_) => !face_neighbour_of(world, item.index, &edited_now),
+                        _ => false,
+                    };
+                if !streamed { return true; }
+                if self.pyramid_jobs.len() < cap && ms(upload_started) <= hard_stop_ms {
+                    self.spawn_pyramid(world, item.index, item.mask, item.far);
+                } else {
+                    // Not run after all: keep the run counters to regions that started.
+                    match world.chunk(item.index) {
+                        Chunk::Bricked(_) => self.stats.run_exact -= 1,
+                        _ => self.stats.run_silhouette -= 1,
+                    }
+                    self.deferred_stream.insert(item.index, item.mask);
+                }
+                false
+            });
+            self.stats.pyramid_ms += ms(pyramid);
+        }
+        self.stats.pyramid_jobs = self.pyramid_jobs.len() as u32;
         // Pyramids are built per small batch right before their upload, so the time check
         // between batches also bounds the (parallel, uninterruptible) pyramid work.
         let mut next = 0;
@@ -1645,9 +1817,11 @@ impl GpuWorld {
             // Each voxel is read up to seven times by the face-normal sums; a padded block read
             // once per update replaces per-sample region lookups and hidden-cell searches.
             let fresh = !self.lod_cache.contains_key(&index);
-            let precomputed = self.lod_precomputed.remove(&index).filter(|_| !fresh);
-            let changed = match precomputed {
-                Some(changed) => changed,
+            let changed = match self.lod_precomputed.remove(&index) {
+                Some(p) => {
+                    self.lod_cache.insert(index, p.cache);
+                    if p.full { (0..LOD_CELLS).collect() } else { p.changed }
+                }
                 None => {
                     let block = if lod_mask != 0 || fresh {
                         region_block(pyramid, origin, world, &self.hidden, &self.halo_cache, index, if fresh { u64::MAX } else { lod_mask })
@@ -1725,6 +1899,8 @@ impl GpuWorld {
     fn release_chunk(&mut self, index: usize) {
         self.release_page(index);
         self.lod_cache.remove(&index);
+        // A new slot starts empty: a precomputed pyramid must then write every cell.
+        if let Some(p) = self.lod_precomputed.get_mut(&index) { p.full = true; }
         let Some(slot) = self.chunk_slot.remove(&index) else { return };
         let bin = self.lod_bin(index);
         if let std::collections::btree_map::Entry::Occupied(mut entry) = self.lod_slot_bins.entry(bin) {
@@ -1776,6 +1952,16 @@ const PAD: usize = CHUNK_SIZE as usize + 2;
 
 /// Index of region-local `l` (each axis in -1..=32) in a [`region_block`].
 #[inline]
+/// Whether a face neighbour of region `index` is in `regions`.
+fn face_neighbour_of(world: &World, index: usize, regions: &HashSet<usize>) -> bool {
+    if regions.is_empty() { return false; }
+    let n = world.dims();
+    let c = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n * n));
+    [IVec3::X, IVec3::Y, IVec3::Z, IVec3::NEG_X, IVec3::NEG_Y, IVec3::NEG_Z].iter()
+        .filter_map(|&d| world.chunk_index(c + d))
+        .any(|i| regions.contains(&i))
+}
+
 fn pad_index(l: IVec3) -> usize {
     (l.x + 1) as usize + (l.y + 1) as usize * PAD + (l.z + 1) as usize * PAD * PAD
 }
@@ -1791,7 +1977,22 @@ fn hidden_local(b: u8, v: u16) -> IVec3 {
 /// of a far-tier region. Only what [`update_lod`] reads for the 8³ chunks in `mask` is filled:
 /// those chunks, their face neighbours and the halo faces they touch; the rest stays air.
 fn region_block(interior: &Chunk, origin: IVec3, world: &World, hidden: &HiddenCells, halo: &HaloCache, index: usize, mask: u64) -> Vec<MaterialId> {
-    let mut block = vec![AIR; PAD * PAD * PAD];
+    let mut block = region_halo(origin, world, hidden, halo, mask, None);
+    fill_interior(&mut block, interior, mask, |l| world.get(origin + l));
+    hide_own(&mut block, hidden.get(&index).map_or(&[][..], Vec::as_slice));
+    block
+}
+
+/// Region-local cells of `hidden` (the region's own hidden cells) set to air. Interior only.
+fn hide_own(block: &mut [MaterialId], hidden: &[(u8, u16)]) {
+    for &(b, v) in hidden {
+        block[pad_index(hidden_local(b, v))] = AIR;
+    }
+}
+
+/// Interior part of [`region_block`]: chunks in `mask` and their face neighbours. `procedural`
+/// reads a region-local voxel and is called only for a procedural interior.
+fn fill_interior(block: &mut [MaterialId], interior: &Chunk, mask: u64, procedural: impl Fn(IVec3) -> MaterialId) {
     let brick = |b: i32| IVec3::new(b % 4, b / 4 % 4, b / 16);
     let mut needed = mask;
     for b in 0..64 {
@@ -1828,31 +2029,84 @@ fn region_block(interior: &Chunk, origin: IVec3, world: &World, hidden: &HiddenC
                 },
                 Chunk::Coarse(b) => b[brick_index(x, y, z)],
                 Chunk::Uniform(m) => *m,
-                Chunk::Procedural => world.get(origin + IVec3::new(x, y, z)),
+                Chunk::Procedural => procedural(IVec3::new(x, y, z)),
             };
             block[pad_index(IVec3::new(x, y, z))] = m;
         } } }
     }
+}
+
+/// World-dependent part of [`region_block`]: a block of air with the halo faces touched by
+/// `mask` filled and the neighbours' hidden cells cleared. Interior cells stay air.
+/// With `defer`, uncached generator tiles are listed there instead of evaluated (see
+/// [`HaloDeferred::fill`]); the block then holds air at those tiles.
+fn region_halo(origin: IVec3, world: &World, hidden: &HiddenCells, halo: &HaloCache, mask: u64, mut defer: Option<&mut HaloDeferred>) -> Vec<MaterialId> {
+    let mut block = vec![AIR; PAD * PAD * PAD];
     let region = origin / CHUNK_SIZE;
     for axis in 0..3 {
         for side in [-1, CHUNK_SIZE] {
             let mut offset = IVec3::ZERO;
             offset[axis] = if side < 0 { -1 } else { 1 };
-            fill_halo_face(&mut block, world, halo, origin, axis, side, mask);
+            fill_halo_face(&mut block, world, halo, origin, axis, side, mask, defer.as_deref_mut().map(|d| &mut d.tiles));
             let Some(neighbor) = world.chunk_index(region + offset) else { continue };
             for &(b, v) in hidden.get(&neighbor).map_or(&[][..], Vec::as_slice) {
                 let l = hidden_local(b, v) + offset * CHUNK_SIZE;
                 if l.cmpge(IVec3::NEG_ONE).all() && l.cmple(IVec3::splat(CHUNK_SIZE)).all() {
                     block[pad_index(l)] = AIR;
+                    if let Some(d) = defer.as_deref_mut() { d.cleared.push(pad_index(l)); }
                 }
             }
         }
     }
-    for &(b, v) in hidden.get(&index).map_or(&[][..], Vec::as_slice) {
-        block[pad_index(hidden_local(b, v))] = AIR;
-    }
     block
 }
+
+/// Halo tile of pristine generated terrain left for a worker: block-local corner and axis.
+struct HaloTile {
+    local: IVec3,
+    axis: u8,
+}
+
+/// Halo work [`region_halo`] leaves to a worker thread: generator tiles, and the neighbours'
+/// hidden cells to clear again after them (pad indices).
+#[derive(Default)]
+struct HaloDeferred {
+    tiles: Vec<HaloTile>,
+    cleared: Vec<usize>,
+}
+
+impl HaloDeferred {
+    /// Evaluates the deferred tiles of the region at `origin` into `block` through `cache`.
+    /// Pristine generated voxels read exactly `generator.voxel` (`World::get`), so no world is needed.
+    fn fill(&self, block: &mut [MaterialId], origin: IVec3, generator: &vi_world::Generator, cache: &HaloCache) {
+        for tile in &self.tiles {
+            let axis = tile.axis as usize;
+            let t = halo_tile(cache, (origin + tile.local, tile.axis), |l| generator.voxel(origin + l), tile.local, axis);
+            for v in 0..8 { for u in 0..8 {
+                let mut l = tile.local;
+                l[(axis + 1) % 3] += u;
+                l[(axis + 2) % 3] += v;
+                block[pad_index(l)] = t[(u + v * 8) as usize];
+            } }
+        }
+        for &i in &self.cleared { block[i] = AIR; }
+    }
+}
+
+/// Cached 8×8 halo tile `key`, evaluated by `voxel` (block-local position) on a miss.
+fn halo_tile(cache: &HaloCache, key: (IVec3, u8), voxel: impl Fn(IVec3) -> MaterialId, base: IVec3, axis: usize) -> Box<[MaterialId; 64]> {
+    if let Some(hit) = cache.0.lock().unwrap().get(&key).cloned() { return hit; }
+    let mut t = Box::new([AIR; 64]);
+    for v in 0..8 { for u in 0..8 {
+        let mut l = base;
+        l[(axis + 1) % 3] += u;
+        l[(axis + 2) % 3] += v;
+        t[(u + v * 8) as usize] = voxel(l);
+    } }
+    cache.0.lock().unwrap().insert(key, t.clone());
+    t
+}
+
 /// Halo tiles (8×8, one layer) of pristine generated terrain, keyed by world-voxel tile corner and
 /// axis. Generator voxels are deterministic and the same neighbour face is requested by several
 /// regions and repeated rebuilds, so each tile is evaluated once. Only never-edited, archive-free
@@ -1864,7 +2118,8 @@ pub(crate) struct HaloCache(std::sync::Mutex<std::collections::HashMap<(IVec3, u
 /// chunk is in `mask`. One `brick_view` lookup per tile: uniform tiles are flooded, dense ones
 /// read directly; unclassified generated tiles come from `cache`, anything else (archives) is
 /// read per voxel through `world.get`.
-fn fill_halo_face(block: &mut [MaterialId], world: &World, cache: &HaloCache, origin: IVec3, axis: usize, side: i32, mask: u64) {
+#[allow(clippy::too_many_arguments)]
+fn fill_halo_face(block: &mut [MaterialId], world: &World, cache: &HaloCache, origin: IVec3, axis: usize, side: i32, mask: u64, mut defer: Option<&mut Vec<HaloTile>>) {
     for tv in 0..4 { for tu in 0..4 {
         let mut tile = IVec3::ZERO;
         tile[axis] = if side < 0 { 0 } else { 3 };
@@ -1879,18 +2134,13 @@ fn fill_halo_face(block: &mut [MaterialId], world: &World, cache: &HaloCache, or
         if let BrickView::Uniform(AIR) = view { continue; } // block starts as air
         let cached = if matches!(view, BrickView::Unknown) && world.is_pristine_generated(origin + base) {
             let key = (origin + base, axis as u8);
-            let hit = cache.0.lock().unwrap().get(&key).cloned();
-            Some(hit.unwrap_or_else(|| {
-                let mut t = Box::new([AIR; 64]);
-                for v in 0..8 { for u in 0..8 {
-                    let mut l = base;
-                    l[(axis + 1) % 3] += u;
-                    l[(axis + 2) % 3] += v;
-                    t[(u + v * 8) as usize] = world.get(origin + l);
-                } }
-                cache.0.lock().unwrap().insert(key, t.clone());
-                t
-            }))
+            if let Some(d) = defer.as_deref_mut() {
+                if !cache.0.lock().unwrap().contains_key(&key) {
+                    d.push(HaloTile { local: base, axis: axis as u8 });
+                    continue;
+                }
+            }
+            Some(halo_tile(cache, key, |l| world.get(origin + l), base, axis))
         } else { None };
         for v in 0..8 { for u in 0..8 {
             let mut l = base;
@@ -2409,6 +2659,67 @@ mod tests {
         assert!(changes.iter().all(|(i,_)| *i != neighbor),"normal-only change must not rebuild neighbor RT");
         assert!(mirror.stats.upload_bytes<20_000,"one edit uploaded {} bytes",mirror.stats.upload_bytes);
         eprintln!("one voxel edit: {} bytes uploaded",mirror.stats.upload_bytes);
+    }
+
+    /// Pyramid of region `index` built synchronously from the current world, packed.
+    fn reference_pyramid(mirror: &GpuWorld, world: &World, index: usize) -> Vec<[u32; 4]> {
+        let n = world.dims();
+        let origin = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n * n)) * 32;
+        let block = region_block(world.chunk(index), origin, world, &mirror.hidden, &mirror.halo_cache, index, u64::MAX);
+        let mut cache = Vec::new();
+        update_lod(&mut cache, u64::MAX, |l| block[pad_index(l)], world.materials());
+        cache.into_iter().map(pack_lod).collect()
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU device for the mirrored buffers"]
+    fn streamed_pyramid_builds_async_and_edits_cancel_it() {
+        let gpu = pollster::block_on(crate::Gpu::new(crate::Gpu::default_instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(64);
+        let settle_all = |mirror: &mut GpuWorld, world: &mut World| {
+            for _ in 0..2000 {
+                mirror.sync(&gpu.device, &gpu.queue, world);
+                if mirror.pyramid_jobs.is_empty() && mirror.pyramid_ready.is_empty() && mirror.pending.is_empty() && mirror.deferred_stream.is_empty() { return; }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("asynchronous pyramids never settled");
+        };
+        let mut mirror = GpuWorld::new(&gpu.device, &gpu.queue, &world);
+        mirror.sync(&gpu.device, &gpu.queue, &mut world);
+        // Edited regions stay synchronous: stream in a pristine generated one.
+        let n = world.dims();
+        let index = (0..(n * n * n) as usize).find(|&i| {
+            if !matches!(world.chunk(i), Chunk::Procedural) { return false; }
+            world.materialize(i);
+            matches!(world.chunk(i), Chunk::Bricked(_)) && !world.is_modified(i)
+        }).expect("a procedural region with mixed voxels");
+        mirror.sync(&gpu.device, &gpu.queue, &mut world);
+        settle_all(&mut mirror, &mut world);
+        let p = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n * n)) * 32 + IVec3::splat(16);
+        let entry = mirror.region_entry(index);
+
+        // Whole-region stream: queued on a worker, the GPU entry stays until the commit.
+        world.mark_dirty(index, u64::MAX);
+        mirror.sync(&gpu.device, &gpu.queue, &mut world);
+        assert!(mirror.pyramid_jobs.contains_key(&index), "a streamed region builds its pyramid on a worker");
+        assert!(mirror.region_unsettled(&world, index));
+        assert_eq!(mirror.region_entry(index), entry, "the previous level stays until the result");
+        settle_all(&mut mirror, &mut world);
+        let packed: Vec<_> = mirror.lod_cache[&index].iter().copied().map(pack_lod).collect();
+        assert!(packed == reference_pyramid(&mirror, &world, index), "async pyramid differs from the synchronous one");
+
+        // An edit during the job cancels it and is applied in the same sync.
+        world.mark_dirty(index, u64::MAX);
+        mirror.sync(&gpu.device, &gpu.queue, &mut world);
+        let material = world.materials().require("regolith").unwrap();
+        world.set(p, if world.get(p) == AIR { material } else { AIR });
+        mirror.sync(&gpu.device, &gpu.queue, &mut world);
+        assert!(!mirror.pyramid_jobs.contains_key(&index), "an edit must not wait for a worker");
+        let packed: Vec<_> = mirror.lod_cache[&index].iter().copied().map(pack_lod).collect();
+        assert!(packed == reference_pyramid(&mirror, &world, index), "edit not applied synchronously");
+        settle_all(&mut mirror, &mut world);
+        let packed: Vec<_> = mirror.lod_cache[&index].iter().copied().map(pack_lod).collect();
+        assert!(packed == reference_pyramid(&mirror, &world, index));
     }
 
     #[test]
