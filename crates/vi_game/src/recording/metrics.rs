@@ -110,6 +110,7 @@ pub fn add_renderer(m: &mut Metrics, renderer: &VoxelRenderer, extended: bool) {
     put(m, "upload.detail_bytes", u.detail_bytes as f64);
     put(m, "upload.far_regions", u.far_regions);
     put(m, "upload.lod_pages", u.lod_pages);
+    put(m, "upload.lod_page_chunks", u.lod_page_chunks);
     put(m, "upload.lod_page_bytes", u.lod_page_bytes as f64);
     let r = renderer.frame_stats();
     put(m, "render.draw_calls", r.draw_calls);

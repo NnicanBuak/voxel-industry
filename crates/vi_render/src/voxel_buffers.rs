@@ -6,28 +6,30 @@ use vi_core::{MaterialId, AIR};
 use vi_world::chunk::brick_index;
 use vi_world::{voxel_index, Brick, BrickView, Chunk, World, BRICKS_PER_CHUNK, BRICK_VOLUME, CHUNK_SIZE};
 
+use crate::lod_l1;
 use crate::svo::{self, Svo};
 pub use crate::svo::{COARSE_FLAG, PROCEDURAL_FLAG, UNIFORM_FLAG};
 
 /// Radial bucket width of the explicit-region histogram, voxels.
 const SHELL_VOXELS: f32 = 32.0;
 // 64 chunk words, a four-word header (word 0: level-1 page, word 1: edited region), then 8³ + 4³ + 2³ + 1 four-word
-// LOD records. The 16³ level-1 records (87 % of the pyramid) live in separate pages.
+// LOD records. The 16³ level-1 records (87 % of the pyramid) live in the hybrid pool of `lod_l1`.
 const TABLE_WORDS: usize = BRICKS_PER_CHUNK + 4 + LOD_TABLE_CELLS * 4;
 const LOD_HEADER: usize = BRICKS_PER_CHUNK;
 const LOD_RECORDS: usize = BRICKS_PER_CHUNK + 4;
 /// Pyramid cells kept in the table: levels 2..=5.
 const LOD_TABLE_CELLS: usize = 585;
-/// Level-1 cells (16³) per region: one aggregate page.
-const LOD_PAGE_CELLS: usize = 4096;
-const LOD_PAGE_WORDS: usize = LOD_PAGE_CELLS * 4;
+/// Level-1 cells (16³) per region.
+const LOD_PAGE_CELLS: usize = lod_l1::REGION_CELLS;
+/// Initial level-1 pool: 1 KiB chunk slots (4 MiB).
+const LOD_POOL_SLOTS: u32 = 4096;
 const NO_LOD_PAGE: u32 = u32::MAX;
 /// A region gets its level-1 page while its nearest point is within this footprint (voxels
 /// per pixel) of the camera, and keeps it up to the release footprint. Level 1 is drawn below
 /// 4; the margins cover camera motion until the page is uploaded.
 const LOD_PAGE_GRANT_FOOTPRINT: f32 = 8.0;
 const LOD_PAGE_RELEASE_FOOTPRINT: f32 = 12.0;
-/// Page grants per sync: 64 KiB each, which bounds the upload burst.
+/// Page grants per sync: up to 64 KiB each, which bounds the upload burst.
 const LOD_PAGE_GRANTS_PER_SYNC: usize = 64;
 /// CPU time per sync for level-1 page grants, ms.
 const LOD_PAGE_BUDGET_MS: f32 = 3.0;
@@ -129,8 +131,9 @@ pub struct UploadStats {
     pub device_wait_ms: f32,
     pub rt_occupancy_ms: f32,
     pub chunk_lod_ms: f32,
-    /// Level-1 aggregate pages in use and their bytes.
+    /// Regions holding level 1, dense level-1 chunks (1 KiB each) and live pool bytes (chunks + index blocks).
     pub lod_pages: u32,
+    pub lod_page_chunks: u32,
     pub lod_page_bytes: u64,
 }
 
@@ -313,11 +316,12 @@ pub struct GpuWorld {
     pub brick_buf: wgpu::Buffer,
     /// Chunk occupancy/material summaries: per dense slot, or per region/chunk in HashDAG.
     pub brick_lod_buf: wgpu::Buffer,
-    /// Level-1 aggregate pages; a table header names the page of its region.
+    /// Hybrid level-1 pool (see `lod_l1`); a table header names the index block of its region.
     pub lod_page_buf: wgpu::Buffer,
-    lod_pages: PageShadow,
-    lod_page_alloc: SlotAlloc,
-    lod_page_writes: Vec<Range<usize>>,
+    lod_pool: lod_l1::Pool,
+    /// Registry colours by material id, for uniform level-1 chunks.
+    lod_colors: Box<[[f32; 3]; 256]>,
+    lod_colors_ready: bool,
     region_page: HashMap<usize, u32>,
     lod_slot_bins: BTreeMap<(i32, i32, i32), HashSet<usize>>,
     lod_slots_added: Vec<usize>,
@@ -338,6 +342,9 @@ fn brick_entry(brick: &Brick) -> Result<u32, &[MaterialId; BRICK_VOLUME]> {
         },
     }
 }
+
+/// `flat` marker of a chunk that is not uniform (material ids fit in 8 bits).
+const FLAT_NONE: u16 = u16::MAX;
 
 #[derive(Clone, Copy, Default)]
 struct LodCell {
@@ -381,11 +388,31 @@ fn update_lod(cache: &mut Vec<LodCell>, mask: u64, sample: impl Fn(IVec3)->Mater
         opaque[m] = !material.invisible;
         colors[m] = Vec3::from_array(material.color);
     }
+    // A chunk whose 10³ voxel neighbourhood holds one material has identical cells and exposes
+    // no face: it costs 1000 samples instead of 64 cells × 56.
+    let mut flat = [FLAT_NONE; 64];
+    for b in 0..64 {
+        if mask & (1u64<<b)==0 { continue; }
+        let origin = IVec3::new(b%4,b/4%4,b/16)*8-IVec3::ONE;
+        let first = sample(origin);
+        let uniform = (0..10).all(|z| (0..10).all(|y| (0..10).all(|x| sample(origin+IVec3::new(x,y,z))==first)));
+        if uniform { flat[b as usize] = first as u16; }
+    }
     let mut changed = Vec::new();
     for i in 0..4096 {
         if !dirty[i] { continue; }
-        let origin = IVec3::new(i as i32%16,i as i32/16%16,i as i32/256)*2;
         let mut cell = LodCell::default();
+        let flat_material = flat[lod_l1::locate(i).0];
+        if flat_material != FLAT_NONE {
+            let m = flat_material as MaterialId;
+            if opaque[m as usize] {
+                for _ in 0..8 { cell.color+=colors[m as usize]; }
+                cell.count=8; cell.material=m as u32;
+            }
+            cache[i]=cell; changed.push(i);
+            continue;
+        }
+        let origin = IVec3::new(i as i32%16,i as i32/16%16,i as i32/256)*2;
         for z in 0..2 { for y in 0..2 { for x in 0..2 {
             let p = origin+IVec3::new(x,y,z);
             let m = sample(p);
@@ -519,10 +546,10 @@ impl GpuWorld {
             table_buf: create_init(device, "region tables", bytemuck::cast_slice(&tables), usage),
             brick_buf: create_init(device, "voxel chunks", &vec![0; if hashdag { 32 * 1024 } else { 16_384 * BRICK_VOLUME }], usage),
             brick_lod_buf: create_init(device, "chunk lod", &vec![0; if hashdag { 1024 * 64 * 16 } else { 16_384 * LOD_STRIDE as usize }], usage),
-            lod_page_buf: create_init(device, "level-1 LOD pages", &vec![0; 64 * LOD_PAGE_WORDS * 4], usage),
-            lod_pages: PageShadow::with_pages(64),
-            lod_page_alloc: SlotAlloc { next: 0, capacity: 64, free: Vec::new() },
-            lod_page_writes: Vec::new(),
+            lod_page_buf: create_init(device, "level-1 LOD pool", &vec![0; LOD_POOL_SLOTS as usize * lod_l1::SLOT_WORDS * 4], usage),
+            lod_pool: lod_l1::Pool::new(LOD_POOL_SLOTS),
+            lod_colors: Box::new([[0.0; 3]; 256]),
+            lod_colors_ready: false,
             region_page: HashMap::new(),
             lod_slot_bins: BTreeMap::new(),
             lod_slots_added: Vec::new(),
@@ -847,27 +874,21 @@ impl GpuWorld {
     }
 
     fn grant_page(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> bool {
-        if self.lod_page_alloc.next == self.lod_page_alloc.capacity && self.lod_page_alloc.free.is_empty() {
-            self.grow_lod_pages(device, queue);
-        }
-        // At the buffer limit the shader can still traverse the exact children.
-        let Some(page) = self.lod_page_alloc.alloc() else { return false };
-        self.lod_pages.ensure_pages(page as usize + 1);
+        // At most 64 dense chunks plus a slot that holds index blocks. At the buffer limit the
+        // shader can still traverse the exact children.
+        if !self.reserve_lod_slots(device, queue, lod_l1::CHUNKS as u32 + 1) { return false; }
         let slot = self.chunk_slot[&index];
         let cache = &self.lod_cache[&index];
-        let base = page as usize * LOD_PAGE_WORDS;
-        for (i, cell) in cache[..LOD_PAGE_CELLS].iter().enumerate() {
-            self.lod_pages.words_mut(base + i * 4..base + i * 4 + 4).copy_from_slice(&pack_lod(*cell));
-        }
-        self.lod_page_writes.push(base..base + LOD_PAGE_WORDS);
-        self.region_page.insert(index, page);
-        self.set_lod_header(slot, page);
+        let colors = &*self.lod_colors;
+        let Some(block) = self.lod_pool.grant(|i| pack_lod(cache[i]), |m| colors[m as usize & 255]) else { return false };
+        self.region_page.insert(index, block);
+        self.set_lod_header(slot, block);
         true
     }
 
     fn release_page(&mut self, index: usize) {
-        let Some(page) = self.region_page.remove(&index) else { return };
-        self.lod_page_alloc.release(page);
+        let Some(block) = self.region_page.remove(&index) else { return };
+        self.lod_pool.release(block);
         if let Some(&slot) = self.chunk_slot.get(&index) { self.set_lod_header(slot, NO_LOD_PAGE); }
     }
 
@@ -879,18 +900,35 @@ impl GpuWorld {
         }
     }
 
-    fn grow_lod_pages(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let stride = LOD_PAGE_WORDS as u64 * 4;
-        let old = self.lod_page_alloc.capacity as u64;
-        let new = ((old * 3 / 2 + 64) * stride).min(self.max_buffer_bytes) / stride;
+    /// Grows the level-1 pool until `need` slots are free; false at the buffer limit.
+    fn reserve_lod_slots(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, need: u32) -> bool {
+        while self.lod_pool.room() < need {
+            let before = self.lod_pool.capacity();
+            self.grow_lod_pool(device, queue);
+            if self.lod_pool.capacity() == before { return false; }
+        }
+        true
+    }
+
+    fn grow_lod_pool(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let stride = lod_l1::SLOT_WORDS as u64 * 4;
+        let old = self.lod_pool.capacity() as u64;
+        let new = ((old * 3 / 2 + LOD_POOL_SLOTS as u64) * stride).min(self.max_buffer_bytes) / stride;
         if new <= old { return; }
         let started = std::time::Instant::now();
         self.flush_uploads(queue);
-        self.lod_page_buf = grow_buffer(device, queue, &self.lod_page_buf, new * stride, "level-1 LOD pages");
-        self.lod_pages.ensure_pages(new as usize);
-        self.lod_page_alloc.capacity = new as u32;
+        self.lod_page_buf = grow_buffer(device, queue, &self.lod_page_buf, new * stride, "level-1 LOD pool");
+        self.lod_pool.set_capacity(new as u32);
         self.generation += 1;
-        log::info!("level-1 LOD pages grown to {new} pages in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
+        log::info!("level-1 LOD pool grown to {new} slots in {:.1} ms ({} regions, {} dense chunks, {} KiB live)",
+            started.elapsed().as_secs_f64() * 1e3, self.region_page.len(), self.lod_pool.dense_chunks(), self.lod_pool.bytes_in_use() / 1024);
+    }
+
+    /// Fills the colour table of uniform level-1 chunks once; the registry is fixed per world.
+    fn ensure_lod_colors(&mut self, registry: &vi_core::MaterialRegistry) {
+        if self.lod_colors_ready { return; }
+        for m in 1..256 { self.lod_colors[m] = registry.get(m as MaterialId).color; }
+        self.lod_colors_ready = true;
     }
 
     /// Whether the GPU holds region `index` as its far tier.
@@ -974,8 +1012,9 @@ impl GpuWorld {
         self.stats.detail_bytes = self.detail_bytes();
         self.stats.detail_budget = self.budget();
         self.stats.far_regions = self.residency.far.len() as u32;
-        self.stats.lod_pages = self.lod_page_alloc.in_use();
-        self.stats.lod_page_bytes = self.lod_page_alloc.in_use() as u64 * LOD_PAGE_WORDS as u64 * 4;
+        self.stats.lod_pages = self.region_page.len() as u32;
+        self.stats.lod_page_chunks = self.lod_pool.dense_chunks();
+        self.stats.lod_page_bytes = self.lod_pool.bytes_in_use();
         if let Some(dag) = &self.dag {
             self.stats.dag_nodes = dag.stats().live_nodes as u32;
             self.stats.dag_slots = dag.stats().allocated_slots as u32;
@@ -994,6 +1033,7 @@ impl GpuWorld {
         use std::time::Instant;
         let started = Instant::now();
         let ms = |t: Instant| t.elapsed().as_secs_f32() * 1000.0;
+        self.ensure_lod_colors(world.materials());
         self.stats.dirty_regions = 0;
         self.stats.flush_ms = 0.0;
         self.stats.residency_ms = 0.0;
@@ -1190,10 +1230,10 @@ impl GpuWorld {
             self.stats.writes += 1;
             self.stats.upload_bytes += data.len() as u64;
         }
-        for range in merged_ranges(std::mem::take(&mut self.lod_page_writes)) {
+        for range in merged_ranges(self.lod_pool.take_writes()) {
             // The shadow is segmented: one write per segment piece.
-            for piece in PageShadow::split(range) {
-                let data = bytemuck::cast_slice(self.lod_pages.words(piece.clone()));
+            for piece in lod_l1::Pool::split(range) {
+                let data = bytemuck::cast_slice(self.lod_pool.words(piece.clone()));
                 queue.write_buffer(&self.lod_page_buf, piece.start as u64 * 4, data);
                 self.stats.writes += 1;
                 self.stats.upload_bytes += data.len() as u64;
@@ -1514,25 +1554,34 @@ impl GpuWorld {
             };
             let cache=&self.lod_cache[&index];
             let base=slot as usize*TABLE_WORDS;
-            let page=self.region_page.get(&index).map(|&p| p as usize*LOD_PAGE_WORDS);
+            // Level-1 chunks touched by the change; without a page they are built at grant time.
+            let mut chunks = 0u64;
             for i in changed {
-                let words=pack_lod(cache[i]);
                 if i < LOD_PAGE_CELLS {
-                    // Level 1 without a page is rebuilt from the cache when one is granted.
-                    let Some(page) = page else { continue };
-                    let start = page + i * 4;
-                    let store = self.lod_pages.words_mut(start..start + 4);
-                    if store != words {
-                        store.copy_from_slice(&words);
-                        self.lod_page_writes.push(start..start + 4);
-                    }
+                    chunks |= 1 << lod_l1::locate(i).0;
                 } else {
+                    let words=pack_lod(cache[i]);
                     let start = base + LOD_RECORDS + (i - LOD_PAGE_CELLS) * 4;
                     if self.tables[start..start + 4] != words {
                         self.tables[start..start + 4].copy_from_slice(&words);
                         self.table_writes.push(start..start + 4);
                     }
                 }
+            }
+            if let Some(block) = self.region_page.get(&index).copied().filter(|_| chunks != 0) {
+                let mut stored = self.reserve_lod_slots(device, queue, chunks.count_ones());
+                if stored {
+                    let cache = &self.lod_cache[&index];
+                    let colors = &*self.lod_colors;
+                    let mut left = chunks;
+                    while left != 0 && stored {
+                        let chunk = left.trailing_zeros() as usize;
+                        left &= left - 1;
+                        stored = self.lod_pool.update_chunk(block, chunk, &|i| pack_lod(cache[i]), &|m| colors[m as usize & 255]).is_ok();
+                    }
+                }
+                // Out of pool space: drop level 1; the shader traverses the exact children.
+                if !stored { self.release_page(index); }
             }
         }
 
@@ -1760,56 +1809,6 @@ fn create_init(device: &wgpu::Device, label: &str, data: &[u8], usage: wgpu::Buf
     buffer.slice(..).get_mapped_range_mut().unwrap().slice(..data.len()).copy_from_slice(data);
     buffer.unmap();
     buffer
-}
-
-/// CPU copy of the level-1 page buffer in fixed segments, so growing it allocates new segments
-/// instead of reallocating and copying the whole (hundreds of MiB) array in the frame.
-struct PageShadow {
-    segments: Vec<Box<[u32]>>,
-}
-
-impl PageShadow {
-    /// Pages per segment; 16 MiB.
-    const SEGMENT_PAGES: usize = 256;
-    const SEGMENT_WORDS: usize = Self::SEGMENT_PAGES * LOD_PAGE_WORDS;
-
-    fn with_pages(pages: usize) -> Self {
-        let mut shadow = Self { segments: Vec::new() };
-        shadow.ensure_pages(pages);
-        shadow
-    }
-
-    /// Makes room for `pages` pages. Segments are zeroed lazily by the OS.
-    fn ensure_pages(&mut self, pages: usize) {
-        while self.segments.len() * Self::SEGMENT_PAGES < pages {
-            self.segments.push(vec![0u32; Self::SEGMENT_WORDS].into_boxed_slice());
-        }
-    }
-
-    /// Splits a word range at segment boundaries.
-    fn split(range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
-        let mut start = range.start;
-        std::iter::from_fn(move || {
-            if start >= range.end { return None; }
-            let end = ((start / Self::SEGMENT_WORDS + 1) * Self::SEGMENT_WORDS).min(range.end);
-            let piece = start..end;
-            start = end;
-            Some(piece)
-        })
-    }
-
-    /// Words of a range inside one segment.
-    fn words(&self, range: Range<usize>) -> &[u32] {
-        let seg = range.start / Self::SEGMENT_WORDS;
-        let base = seg * Self::SEGMENT_WORDS;
-        &self.segments[seg][range.start - base..range.end - base]
-    }
-
-    fn words_mut(&mut self, range: Range<usize>) -> &mut [u32] {
-        let seg = range.start / Self::SEGMENT_WORDS;
-        let base = seg * Self::SEGMENT_WORDS;
-        &mut self.segments[seg][range.start - base..range.end - base]
-    }
 }
 
 /// Reallocates a buffer and copies the old contents.
@@ -2043,6 +2042,119 @@ mod tests {
         assert_eq!(root[0]&65535,16384);
         assert_eq!(root[3],1024);
         assert_eq!(root[2],511<<10);
+    }
+
+    /// Level-1 cell by brute force: no chunk shortcut, every sample read.
+    fn level1_cell_reference(sample: &impl Fn(IVec3) -> MaterialId, registry: &vi_core::MaterialRegistry, i: usize) -> [u32; 4] {
+        let origin = IVec3::new(i as i32 % 16, i as i32 / 16 % 16, i as i32 / 256) * 2;
+        let mut cell = LodCell::default();
+        for z in 0..2 { for y in 0..2 { for x in 0..2 {
+            let p = origin + IVec3::new(x, y, z);
+            let m = sample(p);
+            if m == AIR || registry.get(m).invisible { continue; }
+            cell.count += 1; cell.material = m as u32;
+            cell.color += Vec3::from_array(registry.get(m).color);
+            for d in [IVec3::X, IVec3::Y, IVec3::Z, IVec3::NEG_X, IVec3::NEG_Y, IVec3::NEG_Z] {
+                let n = sample(p + d);
+                if n == AIR || registry.get(n).invisible { cell.normal += d.as_vec3(); cell.area += 1; }
+            }
+        } } }
+        pack_lod(cell)
+    }
+
+    #[test]
+    fn uniform_neighbourhood_shortcut_equals_brute_force_level1() {
+        let registry = vi_core::MaterialRegistry::from_ron_str(include_str!("../../../assets/materials.ron")).unwrap();
+        let rock = registry.require("basalt").unwrap();
+        let regolith = registry.require("regolith").unwrap();
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        for trial in 0..6 {
+            // Large bodies with a few random voxels and a cut, so uniform and surface chunks
+            // appear next to each other.
+            let mut data = vec![AIR; 34 * 34 * 34];
+            for z in 0..34 { for y in 0..34 { for x in 0..34 {
+                let solid = match trial % 3 { 0 => y < 17, 1 => x + z < 40, _ => true };
+                data[x + y * 34 + z * 34 * 34] = if solid { if x < 17 { rock } else { regolith } } else { AIR };
+            } } }
+            for _ in 0..40 { let k = (rnd() % data.len() as u64) as usize; data[k] = if rnd() % 2 == 0 { AIR } else { rock }; }
+            let sample = |p: IVec3| data[pad_index(p)];
+            let mut cache = Vec::new();
+            update_lod(&mut cache, u64::MAX, sample, &registry);
+            for i in 0..4096 {
+                assert_eq!(pack_lod(cache[i]), level1_cell_reference(&sample, &registry, i), "trial {trial} cell {i}");
+            }
+        }
+    }
+
+    /// Hybrid level 1 must return every cell the dense pyramid holds, after the first build and
+    /// after incremental edits; also reports the real memory.
+    #[test]
+    fn hybrid_level1_equals_dense_pyramid_on_world_regions_and_edits() {
+        let mut world = vi_world::test_util::small_world(64);
+        let n = world.dims();
+        let c = world.center();
+        world.prepare_region(c - Vec3::splat(70.0), c + Vec3::new(70.0, 90.0, 60.0));
+        let registry = world.materials().clone();
+        let color_of = |m: u32| registry.get(m as MaterialId).color;
+        let hidden = HiddenCells::default();
+        let halo = HaloCache::default();
+        let mut pool = lod_l1::Pool::new(1 << 15);
+        let (mut regions, mut kept) = (0u64, 0u64);
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let rock = registry.require("anorthosite").unwrap();
+        for index in 0..(n * n * n) as usize {
+            let Chunk::Bricked(bricks) = world.chunk(index) else { continue };
+            let bricks = bricks.clone();
+            let origin = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n * n)) * 32;
+            let block = region_block(world.chunk(index), origin, &world, &hidden, &halo, index, u64::MAX);
+            let mut cache = Vec::new();
+            update_lod(&mut cache, u64::MAX, |l| block[pad_index(l)], &registry);
+            let page = pool.grant(|i| pack_lod(cache[i]), color_of).expect("pool has room");
+            for i in 0..4096 { assert_eq!(pool.cell(page, i, color_of), pack_lod(cache[i]), "region {index} cell {i}"); }
+            regions += 1;
+
+            // Edit voxels of a copy, update the cache incrementally, restore only touched chunks.
+            let mut edited_bricks = bricks.clone();
+            for _ in 0..3 {
+                let local = IVec3::new((rnd() % 32) as i32, (rnd() % 32) as i32, (rnd() % 32) as i32);
+                let b = (local / 8).dot(IVec3::new(1, 4, 16)) as usize;
+                let v = local & 7;
+                let mut brick = edited_bricks[b].clone();
+                brick.set((v.x + v.y * 8 + v.z * 64) as usize, if rnd() % 2 == 0 { AIR } else { rock });
+                edited_bricks[b] = brick;
+                let edited = Chunk::Bricked(edited_bricks.clone());
+                // Dirty mask: the chunk and its 26 neighbours (cell normals look across borders).
+                let mut mask = 0u64;
+                let cb = local / 8;
+                for dz in -1..=1 { for dy in -1..=1 { for dx in -1..=1 {
+                    let q = cb + IVec3::new(dx, dy, dz);
+                    if q.cmplt(IVec3::ZERO).any() || q.cmpgt(IVec3::splat(3)).any() { continue; }
+                    mask |= 1 << (q.x + q.y * 4 + q.z * 16);
+                } } }
+                let block = region_block(&edited, origin, &world, &hidden, &halo, index, u64::MAX);
+                let changed = update_lod(&mut cache, mask, |l| block[pad_index(l)], &registry);
+                let mut chunks = 0u64;
+                for i in changed { if i < 4096 { chunks |= 1 << lod_l1::locate(i).0; } }
+                let mut left = chunks;
+                while left != 0 {
+                    let chunk = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    pool.update_chunk(page, chunk, &|i| pack_lod(cache[i]), &color_of).expect("pool has room");
+                }
+                let mut fresh = Vec::new();
+                update_lod(&mut fresh, u64::MAX, |l| block[pad_index(l)], &registry);
+                for i in 0..4096 {
+                    assert_eq!(pack_lod(cache[i]), pack_lod(fresh[i]), "incremental cache, region {index} cell {i}");
+                    assert_eq!(pool.cell(page, i, color_of), pack_lod(fresh[i]), "region {index} cell {i} after edit");
+                }
+            }
+            if regions % 2 == 0 { pool.release(page); } else { kept += 1; }
+        }
+        assert!(regions >= 4, "the test world holds explicit regions");
+        eprintln!("level 1: {kept}/{regions} regions kept, {} KiB hybrid ({} dense chunks) vs {} KiB dense",
+            pool.bytes_in_use() / 1024, pool.dense_chunks(), kept * 64);
     }
 
     #[test]

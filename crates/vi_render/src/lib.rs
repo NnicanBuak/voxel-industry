@@ -34,6 +34,7 @@ mod sample_lighting;
 mod shader_cache;
 mod shader_src;
 mod startup_preview;
+mod lod_l1;
 mod svo;
 mod voxel_buffers;
 mod voxel_normals;
