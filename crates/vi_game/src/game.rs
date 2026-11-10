@@ -1796,6 +1796,7 @@ impl Game {
             orbit: self.third_person && self.orbit_camera && self.camera_override.is_none(),
             crouch: self.player.is_crouching() && self.player.grounded,
             pouring: self.tools.tool == Tool::Shovel && self.tools.blowing(),
+            carrying: self.tools.tool == Tool::Shovel && self.tools.shovel_payload().is_some(),
             aim_look,
             dt,
         });
@@ -2001,7 +2002,22 @@ impl Game {
             }
         }
         let hand = self.player_model.hand_basis(&self.player, &self.world, pose);
-        Some(tool_model::held_basis(hand, held.tool, held.swing))
+        let mut basis = tool_model::held_basis(hand, held.tool, held.swing);
+        if held.tool == Tool::Shovel {
+            // Intake and pour work at the drawn blade, not at the box model's blade.
+            if let Some(blade) = self.shovel_blade_point() {
+                basis.origin += blade - basis.point(tool_model::working_point(Tool::Shovel, held.level));
+            }
+        }
+        Some(basis)
+    }
+
+    /// Centre of the animated shovel's blade, world voxels.
+    fn shovel_blade_point(&self) -> Option<Vec3> {
+        let pose = self.body_rig.pose();
+        let body = self.player_model.body_instance(&self.player, &self.world, &pose, true);
+        let shovel = self.player_model.tool_instance(&body, &pose, Tool::Shovel, true)?;
+        self.player_model.shovel_blade_point(&shovel)
     }
 
     /// Nozzle position and direction of the vacuum in the player's hands, world voxels.
