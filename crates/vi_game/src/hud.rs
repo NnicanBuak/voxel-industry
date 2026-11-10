@@ -1897,10 +1897,19 @@ pub fn draw(
     }
 
     tutorial_overlay(ctx, game);
-    if generating.is_none() && game.tutorial.step != crate::tutorial::Step::Complete {
+    if tutorial_skip_available(generating, game.tutorial.step) {
         actions.skip_tutorial = tutorial_skip_button(ctx);
     }
     actions
+}
+
+/// Loading label while only pipelines compile; the world is already playable then.
+pub const PREPARING_RENDERER: &str = "Preparing renderer";
+
+/// The skip control is live during the lesson, even while pipelines are still compiling.
+/// NOTE: only world generation and handover hide it; a long shader warm-up used to block Enter.
+fn tutorial_skip_available(loading: Option<&str>, step: crate::tutorial::Step) -> bool {
+    step != crate::tutorial::Step::Complete && loading.is_none_or(|text| text == PREPARING_RENDERER)
 }
 
 /// Top-left hold-to-confirm control that ends the tutorial.
@@ -1961,5 +1970,39 @@ fn rail_wait_label(wait: Option<vi_machines::rail::RailWait>) -> &'static str {
         Some(RailWait::ReceiverFull) => "Ожидает: приёмник не принимает груз",
         Some(RailWait::OppositeDepotFull) => "Ожидает: противоположное депо заполнено",
         None => "В движении",
+    }
+}
+
+#[cfg(test)]
+mod tutorial_skip_tests {
+    use super::{tutorial_skip_available, tutorial_skip_button, PREPARING_RENDERER};
+    use crate::tutorial::Step;
+
+    #[test]
+    fn skip_stays_available_while_renderer_prepares() {
+        assert!(tutorial_skip_available(None, Step::Descent));
+        assert!(tutorial_skip_available(Some(PREPARING_RENDERER), Step::Descent));
+        assert!(!tutorial_skip_available(Some("Generating a new moon… [F2]"), Step::Descent));
+        assert!(!tutorial_skip_available(None, Step::Complete));
+    }
+
+    fn frame(ctx: &egui::Context, time: f64, enter: bool) -> bool {
+        let mut raw = egui::RawInput { time: Some(time), ..Default::default() };
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter, physical_key: Some(egui::Key::Enter),
+            pressed: enter, repeat: false, modifiers: egui::Modifiers::NONE,
+        });
+        let mut done = false;
+        let mut out = ctx.run_ui(raw, |ui| { done = tutorial_skip_button(ui.ctx()); });
+        out.textures_delta.clear();
+        done
+    }
+
+    #[test]
+    fn holding_enter_completes_skip() {
+        let ctx = egui::Context::default();
+        assert!(!frame(&ctx, 0.0, true));
+        assert!(!frame(&ctx, 0.5, true));
+        assert!(frame(&ctx, 2.5, true));
     }
 }

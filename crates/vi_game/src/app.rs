@@ -1545,7 +1545,7 @@ impl App {
             if worldgen.generating() || self.handover.is_some() {
                 Some("Generating a new moon… [F2]".to_string())
             } else {
-                preparing_renderer.then(|| "Preparing renderer".to_string())
+                preparing_renderer.then(|| hud::PREPARING_RENDERER.to_string())
             }
         } else if let Some(handover) = &self.handover {
             Some(handover.progress.text().unwrap_or_else(|| format!("Готовим графику… {:.0} с", handover.started.elapsed().as_secs_f32())))
