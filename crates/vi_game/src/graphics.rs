@@ -364,6 +364,8 @@ impl GraphicsSettings {
         });
         renderer.object_draw_radius = self.object_draw_radius_m as f32 * vi_core::units::VOXELS_PER_METRE;
         renderer.dust = self.dust;
+        // Material detail rides on the ground-surface detail choice: Low (normals off) has none.
+        renderer.material_detail = self.normals != NormalQuality::Off;
         renderer.model_shadows = self.shadow_quality() != ShadowQuality::Off && self.object_shadows.triangle_map();
         renderer.voxel_object_shadows = self.object_shadows.voxel_hulls();
         renderer.object_shadow_map_size = self.object_shadow_resolution;

@@ -159,6 +159,8 @@ const ACCUMULATE_FLAG: u32 = 4;
 const WIREFRAME_FLAG: u32 = 16;
 /// Benchmark isolation flag of [`VoxelRenderer::flat_shading`]; `DEBUG_FLAT_SHADING` in WGSL.
 const FLAT_SHADING_FLAG: u32 = 2048;
+/// Minimal stone detail and volumetric ice; `material_detail()` in WGSL.
+const MATERIAL_DETAIL_FLAG: u32 = 0x2000_0000;
 /// Samples averaged equally before the history becomes an exponential moving average.
 /// Rgba16Float cannot hold much smaller blend weights.
 const SAMPLE_WINDOW: u32 = 128;
@@ -390,7 +392,7 @@ struct FrameUniforms {
     helmet: [f32; 4],
     /// Lowest brick of the light window; w = log2 of its edge, 0 while no light data is valid.
     light_origin: [i32; 4],
-    /// x = minimum cave ambient, y = lamp light gain.
+    /// x = minimum cave ambient, y = lamp light gain, z = 1 while the light field holds ore glow.
     light_params: [f32; 4],
     /// Far light cascade over 32³ regions: lowest region; w = log2 of its edge, 0 while no data.
     light_far: [i32; 4],
@@ -1267,6 +1269,8 @@ pub struct VoxelRenderer {
     /// Benchmark isolation: face normals, constant AO and plain material colours, so the
     /// trace and shadow passes can be timed without the cost of surface shading.
     pub flat_shading: bool,
+    /// Minimal stone variation and volumetric ice (off on Low). Glowing ore is always on.
+    pub material_detail: bool,
     /// Optional sparse octree traversal; independent of quality presets.
     pub svo: bool,
     /// Diagnostic material HashDAG; independent of presets and the HW/SW tracer.
@@ -1927,6 +1931,7 @@ impl VoxelRenderer {
             ray_cost: false,
             exact_voxels: false,
             flat_shading: false,
+            material_detail: false,
             svo: false,
             hashdag: false,
             render_mode: crate::rt::RenderMode::Standard,
@@ -3305,6 +3310,7 @@ impl VoxelRenderer {
             | if self.svo && !self.hashdag { 1024 } else { 0 }
             | if self.hashdag { 4096 } else { 0 }
             | if self.flat_shading { FLAT_SHADING_FLAG } else { 0 }
+            | if self.material_detail { MATERIAL_DETAIL_FLAG } else { 0 }
             | self.normals.frame_flags()
             | (ray_cost as u32) << 1
             | (self.structure_debug.min(15)) << 24
@@ -3452,7 +3458,7 @@ impl VoxelRenderer {
                 [0; 4]
             },
             light_params: if self.volumetric_light && self.light.ready {
-                [self.cave_ambient.clamp(0.0, 1.0), 1.0, 0.0, 0.0]
+                [self.cave_ambient.clamp(0.0, 1.0), 1.0, if self.light.field.has_glow() { 1.0 } else { 0.0 }, 0.0]
             } else {
                 [0.0; 4]
             },
@@ -5408,6 +5414,17 @@ mod tests {
         let p = &pixels[(64 * 128 + 64) * 4..][..4];
         assert!(p[1] < 32 && p[2] < 32, "uniform solid volume obscured sky: {p:?}");
 
+    }
+
+    #[test]
+    fn ore_light_colour_in_shader_matches_the_material() {
+        let materials = vi_world::test_util::load_materials();
+        let c = materials.get(materials.require("kreep_ore").unwrap()).color;
+        let wanted = format!("vec3f({:.2}, {:.2}, {:.2})", c[0], c[1], c[2]);
+        assert!(
+            include_str!("shaders/material_detail.wgsl").contains(&format!("ORE_LIGHT_COLOR: vec3f = {wanted}")),
+            "ORE_LIGHT_COLOR must be {wanted}"
+        );
     }
 
     #[test]

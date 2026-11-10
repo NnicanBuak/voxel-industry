@@ -1,9 +1,9 @@
-// Shared procedural surface patterns of materials (stone, ice, glowing ore).
+// Shared surface treatment of materials (stone, ice, glowing ore).
 //
 // A pattern belongs to a material, never to a voxel: everything is a pure function of the world
 // position of the hit, so it is identical on both sides of chunk and region borders, for every
-// LOD, and costs no per-voxel storage. Each term fades to its mean value as the pixel footprint
-// (voxels) grows past its size, so distant surfaces average out instead of shimmering.
+// LOD, and costs no per-voxel storage. Stone and ice detail is minimal and exists only while the
+// "material detail" frame flag is set (off on Low); each term fades out with the pixel footprint.
 //
 // The pattern id rides in the fraction of the material flag: w = -1 - id / 16 (see
 // `material_render_flag` in renderer.rs); w = -1 is plain natural ground.
@@ -11,6 +11,7 @@
 const LOOK_STONE: u32 = 1u;
 const LOOK_ICE: u32 = 2u;
 const LOOK_GLOW_ORE: u32 = 3u;
+const STONE_GRAIN_FREQ: f32 = 5.3;
 
 fn material_look(w: f32) -> u32 {
     if (w > -0.5 || w <= -1.5) { return 0u; }
@@ -19,58 +20,17 @@ fn material_look(w: f32) -> u32 {
 
 // ---------------------------------------------------------------- stone
 
+// Faint voxel-scale tone variation on top of the shared ground mottling (mean 1, +-8%). One noise
+// sample, nearby pixels only; the look of the ground stays that of the plain noise.
+fn stone_albedo(base: vec3f, p: vec3f, footprint: f32) -> vec3f {
+    let fade = 1.0 - smoothstep(0.1, 0.5, footprint);
+    if (fade <= 0.0) { return base; }
+    return base * (1.0 + fade * 0.16 * (value_noise(p * 2.3) - 0.5));
+}
+
 // Ridged line field: 1 on thin sheets where the noise crosses 0.5, 0 away from them.
 fn md_ridge(p: vec3f, width: f32) -> f32 {
     return 1.0 - smoothstep(0.0, width, abs(value_noise(p) - 0.5));
-}
-
-// Height of the rock micro-relief: one grain octave, the source of the bump normal.
-fn stone_height(p: vec3f) -> f32 {
-    return value_noise(p * 3.9);
-}
-
-// Albedo factor of detailed rock (mean close to 1): grain, micro colour drift, bright mineral
-// veins and dark cracks. `base` is the albedo after the shared ground mottling. Every term is
-// skipped once its fade reaches zero, which keeps distant rock almost free.
-fn stone_albedo(base: vec3f, p: vec3f, footprint: f32) -> vec3f {
-    if (footprint > 24.0) { return base; }
-    var tone = 1.0;
-    var tint = vec3f(1.0);
-    // Grain: speckles of 1-3 cm.
-    let grain_fade = 1.0 - smoothstep(0.12, 0.6, footprint);
-    if (grain_fade > 0.0) {
-        tone *= 1.0 + grain_fade * 0.5 * (value_noise(p * 5.3) - 0.5);
-    }
-    // Broad micro colour drift: warm and cool patches of a few decimetres.
-    let drift_fade = 1.0 - smoothstep(6.0, 24.0, footprint);
-    tint += drift_fade * (value_noise(p * 0.21 + vec3f(8.0, 2.0, 5.0)) - 0.5) * vec3f(0.30, 0.08, -0.22);
-    // Mineral veins: thin light sheets, a few per metre.
-    let vein_fade = 1.0 - smoothstep(3.0, 14.0, footprint);
-    if (vein_fade > 0.0) {
-        let vein = md_ridge(p * 0.13 + vec3f(1.0, 6.0, 2.0), 0.02) * vein_fade;
-        tone *= 1.0 + vein * 0.7;
-        tint = mix(tint, vec3f(1.12, 1.06, 0.96), vein * 0.5);
-    }
-    // Cracks: dark, thin and rarer than veins, only inside cracked zones.
-    let crack_fade = 1.0 - smoothstep(1.0, 4.0, footprint);
-    if (crack_fade > 0.0) {
-        let zone = smoothstep(0.45, 0.62, value_noise(p * 0.07 + vec3f(2.0, 9.0, 4.0)));
-        if (zone > 0.0) {
-            tone *= 1.0 - 0.62 * md_ridge(p * 0.62 + vec3f(5.0, 1.0, 9.0), 0.035) * crack_fade * zone;
-        }
-    }
-    return base * tint * clamp(tone, 0.2, 2.0);
-}
-
-// Bumps the shading normal with the micro-relief gradient; strength fades with the footprint.
-fn stone_normal(n: vec3f, p: vec3f, footprint: f32) -> vec3f {
-    let fade = 1.0 - smoothstep(0.06, 0.35, footprint);
-    if (fade <= 0.0) { return n; }
-    let e = 0.07;
-    let h0 = stone_height(p);
-    let g = vec3f(stone_height(p + vec3f(e, 0.0, 0.0)) - h0, stone_height(p + vec3f(0.0, e, 0.0)) - h0,
-        stone_height(p + vec3f(0.0, 0.0, e)) - h0) / e;
-    return normalize(n - (g - n * dot(g, n)) * 0.16 * fade);
 }
 
 // ---------------------------------------------------------------- ice
@@ -142,7 +102,7 @@ fn ice_interior(p: vec3f, rd: vec3f, ns: vec3f, mat_id: u32, lit: vec3f, dark: v
             // Left the ice. Rock below it shows through, tinted by what it travelled through.
             if (m != 0u) {
                 behind = materials[m].rgb * mix(dark, lit, 0.3);
-                if (material_look(materials[m].w) == LOOK_GLOW_ORE) { behind += ore_emission(pos, 0.0); }
+                if (material_look(materials[m].w) == LOOK_GLOW_ORE) { behind += ore_emission(materials[m].rgb); }
             } else {
                 behind = reflection_radiance(pos, rd, t_cam + f32(i) * ICE_STEP);
             }
@@ -180,31 +140,13 @@ fn ice_surface(albedo: vec3f, p: vec3f, rd: vec3f, ns: vec3f, mat_id: u32, shado
 
 // ---------------------------------------------------------------- glowing ore
 
-// Share (0..1) of the surface that glows: thin veins plus crystal specks, by world position.
-// Mean coverage is about 0.13, which the caller blends in as the detail fades with distance.
-const ORE_MEAN_COVERAGE: f32 = 0.13;
+// Whole voxels of glowing ore are self-lit with the material colour (`mat.rgb`), like emissive
+// voxels in MagicaVoxel/gvox; the light it casts is the `glow` channel of the brick light field,
+// tinted by ORE_LIGHT_COLOR. NOTE: ORE_LIGHT_COLOR must equal the colour of kreep_ore in
+// materials.ron (checked by a renderer test).
+const ORE_LIGHT_COLOR: vec3f = vec3f(0.55, 0.16, 0.62);
+const ORE_EMISSION: f32 = 0.35;
 
-fn ore_glow_mask(p: vec3f, footprint: f32) -> f32 {
-    let vein_fade = 1.0 - smoothstep(2.0, 10.0, footprint);
-    let crystal_fade = 1.0 - smoothstep(0.4, 1.6, footprint);
-    // Veins: bright core fading to a halo.
-    let warp = (vec3f(value_noise(p * 0.9), value_noise(p * 0.9 + 5.0), value_noise(p * 0.9 + 9.0)) - 0.5) * 0.5;
-    let v = abs(value_noise(p * 0.11 + warp + vec3f(4.0, 3.0, 8.0)) - 0.5);
-    let vein = (1.0 - smoothstep(0.0, 0.014, v)) + 0.3 * (1.0 - smoothstep(0.0, 0.04, v));
-    // Crystals: tiny faceted specks on a 0.5-voxel grid, restricted to vein neighbourhoods.
-    let cg = p * 2.0;
-    let cc = vec3i(floor(cg));
-    let ch = hash3f(cc);
-    let near_vein = 1.0 - smoothstep(0.03, 0.12, v);
-    let centre = vec3f(cc) + 0.2 + 0.6 * hash3f(cc + vec3i(3, 8, 2));
-    let crystal = select(0.0, 1.0 - smoothstep(0.1, 0.28, length(cg - centre)), ch.x > 0.55) * near_vein;
-    let detailed = clamp(vein, 0.0, 1.0) * 0.8 + crystal * crystal_fade;
-    return mix(ORE_MEAN_COVERAGE, clamp(detailed, 0.0, 1.0), vein_fade);
-}
-
-// Emitted radiance (linear) of glowing ore at `p`; slow pulse so the veins feel alive.
-fn ore_emission(p: vec3f, footprint: f32) -> vec3f {
-    let mask = ore_glow_mask(p, footprint);
-    let pulse = 0.9 + 0.1 * sin(frame.resolution.z * 6.2831853 + dot(p, vec3f(0.07, 0.05, 0.09)) * 6.0);
-    return vec3f(1.0, 0.32, 0.85) * mask * 2.4 * pulse;
+fn ore_emission(albedo: vec3f) -> vec3f {
+    return albedo * ORE_EMISSION;
 }

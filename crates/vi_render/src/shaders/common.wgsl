@@ -120,6 +120,8 @@ fn normals_debug() -> bool { return (frame.dims.y & DEBUG_NORMALS) != 0u; }
 // Benchmark isolation: face normals, constant AO and plain material colours (see renderer.rs).
 const DEBUG_FLAT_SHADING: u32 = 2048u;
 fn flat_shading() -> bool { return (frame.dims.y & DEBUG_FLAT_SHADING) != 0u; }
+// Minimal stone detail and volumetric ice; off on Low (`VoxelRenderer::material_detail`).
+fn material_detail() -> bool { return (frame.dims.y & 0x20000000u) != 0u; }
 // Normals view: the shading normal, the one lighting uses.
 fn normal_color(n: vec3f) -> vec4f {
     return vec4f(normalize(n) * 0.5 + 0.5, 1.0);
@@ -1633,10 +1635,10 @@ fn light_byte(c: vec3i, log2n: u32, base: u32) -> u32 {
     return u32(materials[base + (i >> 2u)][i & 3u]);
 }
 
-// Interpolated (sky, block) light of one window whose cells are `cell` voxels wide, plus the
-// weight (0..1, z) that the window has at `p`: it fades out over the last cells of its border.
-fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32) -> vec3f {
-    if (origin.w == 0) { return vec3f(1.0, 0.0, 0.0); }
+// Interpolated (sky, block, glow) light of one window whose cells are `cell` voxels wide, plus
+// the weight (0..1, w) that the window has at `p`: it fades out over the last cells of its border.
+fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32) -> vec4f {
+    if (origin.w == 0) { return vec4f(1.0, 0.0, 0.0, 0.0); }
     let log2n = u32(origin.w);
     let n = i32(1u << log2n);
     let bp = p / cell - vec3f(0.5);
@@ -1646,27 +1648,35 @@ fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32) -> vec3f {
     let inside = min(min(rel.x, rel.y), rel.z);
     let outside = max(max(rel.x, rel.y), rel.z) - f32(n - 1);
     let fade = clamp(min(inside, -outside) / LIGHT_EDGE_FADE, 0.0, 1.0);
-    if (fade <= 0.0) { return vec3f(1.0, 0.0, 0.0); }
-    var acc = vec2f(0.0);
+    if (fade <= 0.0) { return vec4f(1.0, 0.0, 0.0, 0.0); }
+    // light_params.z: the field holds glowing ore; otherwise the glow channel is not read.
+    let glow_on = frame.light_params.z > 0.5;
+    var acc = vec3f(0.0);
     for (var k = 0u; k < 8u; k++) {
         let o = vec3i(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
         let w3 = mix(vec3f(1.0) - f, f, vec3f(o));
         let v = light_byte(b0 + o, log2n, base);
-        acc += vec2f(f32(v & 15u), f32(v >> 4u)) * (w3.x * w3.y * w3.z);
+        let w = w3.x * w3.y * w3.z;
+        acc += vec3f(f32(v & 15u), f32((v >> 4u) & 15u), select(0.0, f32((v >> 8u) & 15u), glow_on)) * w;
     }
-    return vec3f(acc / 15.0, fade);
+    return vec4f(acc / 15.0, fade);
 }
 
 // Interpolated (sky, block) light of a world position, each 0..1. The brick window (0.8 m cells)
 // wins near the camera; the region cascade (3.2 m cells) covers the rest of ~200 m, so caves far
 // from the player are as dark as near ones. Only beyond both, and where no light data exists,
 // the legacy "open sky, no lamp" value (1, 0) applies, fading in over the last cells.
-fn light_levels(p: vec3f) -> vec2f {
+fn light_levels3(p: vec3f) -> vec3f {
     let fine = light_window(p, 8.0, frame.light_origin, LIGHT_BASE);
-    if (fine.z >= 1.0) { return fine.xy; }
+    if (fine.w >= 1.0) { return fine.xyz; }
     let far = light_window(p, 32.0, frame.light_far, LIGHT_FAR_BASE);
-    let outer = mix(vec2f(1.0, 0.0), far.xy, far.z);
-    return mix(outer, select(vec2f(1.0, 0.0), fine.xy, fine.z > 0.0), fine.z);
+    let outer = mix(vec3f(1.0, 0.0, 0.0), far.xyz, far.w);
+    return mix(outer, select(vec3f(1.0, 0.0, 0.0), fine.xyz, fine.w > 0.0), fine.w);
+}
+
+// (sky, block) part of `light_levels3`.
+fn light_levels(p: vec3f) -> vec2f {
+    return light_levels3(p).xy;
 }
 
 // Share (0..1) of the sun that can reach `p` judging by sky light alone: 1 under open sky, 0 in
@@ -1681,6 +1691,13 @@ fn sun_sky_access(p: vec3f) -> f32 {
 fn light_curve(level: f32) -> f32 {
     let l = clamp(level, 0.0, 1.0);
     return exp2(-6.2 * (1.0 - l)) * smoothstep(0.0, 1.0 / 15.0, l);
+}
+
+// Brightness of an ore glow level: gentler than `light_curve` so ore lights the rock around it
+// from several metres away, yet still reaches exactly zero at level 0.
+fn glow_curve(level: f32) -> f32 {
+    let l = clamp(level, 0.0, 1.0);
+    return exp2(-3.2 * (1.0 - l)) * smoothstep(0.0, 1.0 / 15.0, l);
 }
 
 // Scale (0..1) for sky radiance that reaches `p` from a ray that ended without a hit (range
@@ -1699,10 +1716,12 @@ fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -
     // Shadow-side fill: raised so unlit ground keeps readable relief.
     // Sky ambient follows the sky light of the brick: caves without an opening get none.
     // Lamps add warm block light; `light_params.x` keeps a faint floor so caves never clip to black.
-    let levels = light_levels(p);
+    let levels3 = light_levels3(p);
+    let levels = levels3.xy;
     let ambient = (vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale + vec3f(0.045, 0.055, 0.075)) * light_curve(levels.x)
         + vec3f(1.0, 1.0, 1.1) * frame.light_params.x
-        + vec3f(1.25, 1.05, 0.8) * frame.light_params.y * light_curve(levels.y) * select(0.0, 1.0, levels.y > 0.0);
+        + vec3f(1.25, 1.05, 0.8) * frame.light_params.y * light_curve(levels.y) * select(0.0, 1.0, levels.y > 0.0)
+        + ORE_LIGHT_COLOR * (1.0 / 0.62) * 1.6 * frame.light_params.y * select(0.0, glow_curve(levels3.z), frame.light_params.z > 0.5);
     let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
     let delta = frame.cam_pos.xyz - p;
     let distance_m = length(delta) * 0.1;

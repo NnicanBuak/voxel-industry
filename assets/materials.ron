@@ -186,7 +186,7 @@
      density: 8.00, hardness: 0.5, repose: 0.40, cohesion: 0.1,
      color: (0.416, 0.457, 0.462), price: 220.0),
     (name: "kreep_ore", display_name: "KREEP ore", state: Solid,
-     density: 3.20, hardness: 4.5, color: (0.220, 0.198, 0.246),
+     density: 3.20, hardness: 4.5, color: (0.550, 0.160, 0.620),
      fracture_product: Some("kreep_ore_grit"), price: 130.0),
     (name: "kreep_ore_grit", display_name: "KREEP ore grit", state: Granular,
      density: 3.20, hardness: 0.5, repose: 0.40, cohesion: 0.1,
