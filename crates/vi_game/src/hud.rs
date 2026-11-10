@@ -1294,11 +1294,12 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState, frametimes_ms: &VecDeque
             let gap = ui.spacing().item_spacing.x;
             let card_width = (ui.available_width() - gap * 4.0) / 5.0;
             let hardware = &hud.hardware;
+            let cpu = hardware.cpu_game.map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"));
             let (ram, ram_unit) = memory_value(hardware.process_memory_bytes);
             ui.horizontal(|ui| {
                 perf_card(ui, card_width, "FPS", format!("{:.0}", hud.fps), "");
                 perf_card(ui, card_width, "TPS", format!("{:.0}", hud.tps), "");
-                perf_card(ui, card_width, "CPU", percent_text(hardware.cpu_game), "%");
+                perf_card(ui, card_width, "CPU", cpu, "%");
                 perf_card(ui, card_width, "GPU", percent_text(hardware.gpu_game), "%");
                 perf_card(ui, card_width, "RAM", ram, ram_unit);
             });
