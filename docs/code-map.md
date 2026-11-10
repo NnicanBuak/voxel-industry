@@ -65,7 +65,7 @@
 
 | Тема | Rust | WGSL |
 |---|---|---|
-| Хранение мира на GPU, раскладка чанков/регионов, диагностический HashDAG (`--hashdag`) | `voxel_buffers.rs` | `common.wgsl` (обход лучом, небо, солнце) |
+| Хранение мира на GPU, раскладка чанков/регионов, диагностический HashDAG (`--hashdag`), гибридный уровень 1 LOD (`lod_l1.rs`) | `voxel_buffers.rs` | `common.wgsl` (обход лучом, небо, солнце) |
 | Свет пещер: поле света по чанкам (около 25 м) и дальний каскад по регионам (около 205 м), гейт солнца `sun_sky_access` | `vi_world/src/light.rs` (`LightField`, `WorldLight`, `RegionLight`), `renderer.rs` (`sync_light`) | `common.wgsl` (`light_levels`, `sun_sky_access`) |
 | Основной проход мира, режимы Standard/Progressive/Samples | `renderer.rs` | `world.wgsl` |
 | Cached Progressive: переиспользование пересечений, экранный GI (эталон `--no-hvic`) | `cached.rs` | `cached.wgsl`, `cached_gi.wgsl`, `history_seed.wgsl` |

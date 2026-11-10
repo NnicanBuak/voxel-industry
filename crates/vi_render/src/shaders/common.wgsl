@@ -59,7 +59,7 @@ struct Frame {
 @group(0) @binding(6) var<storage, read> brick_lod: array<vec4u>;
 @group(0) @binding(7) var<storage, read_write> visible_chunks: array<atomic<u32>>;
 @group(0) @binding(8) var height_map: texture_2d_array<f32>;
-// Level-1 aggregate pages (16Р’С– four-word records), owned by regions that need 2-voxel cells.
+// Level-1 LOD pool (hybrid): per region an index block of 64 chunk entries, then 1 KiB slots of 64 four-word cells.
 @group(0) @binding(14) var<storage, read> lod_pages: array<u32>;
 @group(0) @binding(9) var clip_samples: texture_2d_array<f32>;
 @group(0) @binding(10) var clip_sampler: sampler;
@@ -100,12 +100,16 @@ const COARSE_FLAG: u32 = 0x20000000u;
 const PTR_FLAG: u32 = 0x10000000u;
 const NODE_MASK: u32 = 0x0FFFFFFFu;
 const NODE_WORDS: u32 = 9u;
-// Table words of one region slot: 64 chunk words, a four-word header (word 0: level-1 page or
-// NO_LOD_PAGE), then 8Р’С– + 4Р’С– + 2Р’С– + 1 four-word LODs. Level 1 lives in `lod_pages`.
+// Table words of one region slot: 64 chunk words, a four-word header (word 0: level-1 index block or
+// NO_LOD_PAGE), then 8³ + 4³ + 2³ + 1 four-word LODs. Level 1 lives in `lod_pages`: the index
+// block (64 words, 4 per 256-word slot) maps each 4³-cell chunk to NO_LOD_CHUNK (empty),
+// UNIFORM_FLAG | material (8 solid voxels per cell, no exposed face) or a slot of 64 cells.
 const LOD_TABLE_WORDS: u32 = 2408u;
 const LOD_HEADER: u32 = 64u;
 const LOD_RECORDS: u32 = 68u;
-const LOD_PAGE_WORDS: u32 = 16384u;
+const LOD_SLOT_WORDS: u32 = 256u;
+const LOD_INDEX_WORDS: u32 = 64u;
+const NO_LOD_CHUNK: u32 = 0xFFFFFFFFu;
 const NO_LOD_PAGE: u32 = 0xFFFFFFFFu;
 fn svo_enabled() -> bool { return (frame.dims.y & 1024u) != 0u; }
 fn hashdag_enabled() -> bool { return (frame.dims.y & 4096u) != 0u; }
@@ -877,7 +881,17 @@ fn resident_lod(cmin: vec3i, level: i32) -> vec4u {
     if (level == 1) {
         let page = tables[slot * LOD_TABLE_WORDS + LOD_HEADER];
         if (page == NO_LOD_PAGE) { return vec4u(0u); }
-        let i = page * LOD_PAGE_WORDS + (c.x + c.y * 16u + c.z * 256u) * 4u;
+        let chunk = c >> vec3u(2u);
+        let entry = lod_pages[page * LOD_INDEX_WORDS + chunk.x + chunk.y * 4u + chunk.z * 16u];
+        if (entry == NO_LOD_CHUNK) { return vec4u(0u); }
+        if ((entry & UNIFORM_FLAG) != 0u) {
+            // Mirrors lod_l1::uniform_cell: eight voxels of one material, registry colour, no normal.
+            let m = entry & 255u;
+            let rgb = vec3u(floor(clamp(materials[m].xyz, vec3f(0.0), vec3f(1.0)) * 255.0 + 0.5));
+            return vec4u(8u | (m << 16u), rgb.x | (rgb.y << 8u) | (rgb.z << 16u), 0u, 0u);
+        }
+        let l = c & vec3u(3u);
+        let i = entry * LOD_SLOT_WORDS + (l.x + l.y * 4u + l.z * 16u) * 4u;
         return vec4u(lod_pages[i], lod_pages[i+1u], lod_pages[i+2u], lod_pages[i+3u]);
     }
     var offset = 0u;
