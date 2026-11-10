@@ -348,6 +348,7 @@ impl PlayerModel {
                 blend: Some(vi_render::ClipBlend { clip: self.clip_index(Clip::Idle), time: pose.time, weight: pose.idle_arms.clamp(0.0, 1.0) }),
             });
         }
+        tweak.layers.extend(self.grip_layer(pose));
         self.throw_arm(pose, looping, &mut tweak);
         if pose.aim_weight > 0.0 {
             let plain = self.body.pose_with(self.animation_of(pose.clip), pose.time, looping, Some(&tweak));
@@ -365,6 +366,17 @@ impl PlayerModel {
             }
         }
         tweak
+    }
+
+    /// Arms-only layer holding the last frame of the dig clip (the loaded shovel's grip): the
+    /// shoulders' subtrees only, so the body and legs never squat. `None` without a grip.
+    fn grip_layer(&self, pose: &BodyPose) -> Option<vi_render::LowerClip> {
+        (pose.grip > 0.0 && pose.clip != Clip::ShovelDig).then(|| vi_render::LowerClip {
+            roots: vec![self.shoulder_l, self.shoulder_r],
+            clip: vi_render::BIND_POSE,
+            time: 0.0,
+            blend: Some(vi_render::ClipBlend { clip: self.clip_slot(Clip::ShovelDig), time: crate::body_rig::DIG_CLIP_S, weight: pose.grip.clamp(0.0, 1.0) }),
+        })
     }
 
     /// The dig clip squats and bends the whole body over the blade. The squat stays: pelvis
@@ -542,7 +554,18 @@ impl PlayerModel {
     /// the middle of the hands, and grows by `SHOVEL_REACH` there so the blade meets the ground.
     fn shovel_instance(&self, body: &ModelInstance, pose: &BodyPose, shadow_only: bool) -> ModelInstance {
         let blend = pose.fade.map(|(clip, time, weight)| vi_render::ClipBlend { clip: self.shovel_clip(clip), time, weight });
-        let authored = vi_render::PoseTweak { blend: body.pose_tweak.as_deref().and_then(|t| t.blend), ..Default::default() };
+        // Loaded: the shovel sits in the dig clip's last frame, where the arms hold it.
+        let gripped = pose.grip >= 1.0 && pose.clip != Clip::ShovelDig;
+        let (animation, time, looping) = if gripped {
+            (self.shovel_clip(Clip::ShovelDig), crate::body_rig::DIG_CLIP_S, false)
+        } else {
+            (self.shovel_clip(pose.clip), pose.time, !pose.clip.is_one_shot())
+        };
+        let authored = vi_render::PoseTweak {
+            blend: body.pose_tweak.as_deref().and_then(|t| t.blend),
+            layers: self.grip_layer(pose).into_iter().collect(),
+            ..Default::default()
+        };
         let plain = body.asset.pose_with(body.animation, body.time, body.looping, Some(&authored));
         let (r0, l0) = (plain[self.hand_r].w_axis.truncate(), plain[self.hand_l].w_axis.truncate());
         let (_, r1, l1, _) = self.hands(body);
@@ -550,8 +573,8 @@ impl PlayerModel {
         let (mid0, mid1) = ((r0 + l0) * 0.5, (r1 + l1) * 0.5);
         let fit = Mat4::from_translation(mid1) * Mat4::from_quat(turn) * Mat4::from_scale(Vec3::splat(SHOVEL_REACH)) * Mat4::from_translation(-mid0);
         ModelInstance {
-            asset: self.tools.shovel.clone(), transform: body.transform * fit, animation: Some(self.shovel_clip(pose.clip)), time: pose.time,
-            looping: !pose.clip.is_one_shot(), shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
+            asset: self.tools.shovel.clone(), transform: body.transform * fit, animation: Some(animation), time,
+            looping, shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
             pose_tweak: blend.map(|blend| Arc::new(vi_render::PoseTweak { blend: Some(blend), ..Default::default() })),
         }
     }
@@ -571,6 +594,18 @@ impl PlayerModel {
             material,
             rotation: rotation_of(&m).to_array(),
         })
+    }
+
+    /// Centre of the load on the blade of the animated `shovel` (the heap's footprint centre at
+    /// the dish floor), world voxels. Follows the clip, so intake grains can fly into the blade.
+    pub fn shovel_blade_point(&self, shovel: &ModelInstance) -> Option<Vec3> {
+        let pose = shovel.asset.pose_with(shovel.animation, shovel.time, shovel.looping, shovel.pose_tweak.as_deref());
+        let (local, _) = shovel_heap_local(1.0)?;
+        let m = shovel.transform * shovel.asset.skin_joint_matrix(&pose, BLADE_SKIN, BLADE_JOINT_SLOT)? * local;
+        // `local` sits at half the full heap height above the floor; drop back to the floor.
+        let up = m.z_axis.truncate().normalize_or_zero();
+        let half_h = BLADE_HEAP_MAX_H * 0.5 * m.z_axis.truncate().length();
+        Some(m.w_axis.truncate() - up * half_h)
     }
 
     /// Clip of the shovel model that goes with a body clip.
@@ -786,7 +821,7 @@ mod tests {
     fn tool_reach(tool: Tool, clip: Clip, time: f32) -> (f32, f32) {
         let materials = MaterialRegistry::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/materials.ron")).unwrap();
         let model = PlayerModel::new(&materials).unwrap();
-        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, throw: None, mirror: crate::body_rig::FlyMirror::None };
+        let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, twist: 0.0, throw: None, mirror: crate::body_rig::FlyMirror::None };
         let body = ModelInstance {
             asset: model.body.clone(), transform: Mat4::IDENTITY, animation: model.animation_of(clip), time, looping: true, shadow_only: false,
             layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
@@ -1166,6 +1201,42 @@ mod tests {
     }
 
     #[test]
+    fn the_blade_point_rides_the_animated_blade_and_the_grip_keeps_the_legs_standing() {
+        let model = model();
+        // The point lies on the drawn blade: close to the lowest vertices at the bottom of the dig,
+        // and it moves with the clip.
+        let at = |t: f32| {
+            let mut pose = pose_of(Clip::ShovelDig, t, 0.0, 0.0, 0.0);
+            (pose.leg_clip, pose.leg_time) = (Clip::ShovelDig, t);
+            let body = body_at(&model, &pose);
+            let inst = model.tool_instance(&body, &pose, Tool::Shovel, false).unwrap();
+            let blade = model.shovel_blade_point(&inst).unwrap();
+            let nearest = drawn_points(&inst).iter().map(|p| p.distance(blade)).fold(f32::INFINITY, f32::min);
+            (blade, nearest)
+        };
+        let (start, near_start) = at(0.0);
+        let (end, near_end) = at(crate::body_rig::DIG_CLIP_S);
+        assert!(near_start < 0.4 && near_end < 0.4, "point strays from the blade: {near_start} {near_end}");
+        let travel = (0..=10).map(|k| at(k as f32 / 10.0 * crate::body_rig::DIG_CLIP_S).0.distance(start)).fold(0.0f32, f32::max);
+        eprintln!("blade point: start {start:?} end {end:?} max travel {travel}");
+        assert!(travel > 0.1, "the point does not follow the dig");
+
+        // Loaded and standing: the arms take the dig grip, the legs and pelvis stay as in the idle.
+        let mut plain = pose_of(Clip::ShovelIdle, 0.0, 0.0, 0.0, 0.0);
+        let mut gripped = plain;
+        gripped.grip = 1.0;
+        plain.grip = 0.0;
+        let (a, b) = (body_at(&model, &plain), body_at(&model, &gripped));
+        let pa = a.asset.pose_with(a.animation, a.time, a.looping, a.pose_tweak.as_deref());
+        let pb = b.asset.pose_with(b.animation, b.time, b.looping, b.pose_tweak.as_deref());
+        let hand = |p: &[Mat4]| p[model.hand_r].w_axis.truncate();
+        assert!(hand(&pa).distance(hand(&pb)) > 0.02, "the grip leaves the hand where it was");
+        for node in [model.thigh_l, model.thigh_r] {
+            assert!(pa[node].w_axis.truncate().distance(pb[node].w_axis.truncate()) < 1e-4, "node {node} moved with the grip");
+        }
+    }
+
+    #[test]
     fn the_shovel_blade_reaches_the_ground_at_the_bottom_of_the_dig() {
         let model = model();
         let steps = 28;
@@ -1264,7 +1335,7 @@ mod tests {
     fn pose_of(clip: Clip, time: f32, yaw_deg: f32, pitch_deg: f32, weight: f32) -> BodyPose {
         BodyPose {
             torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None,
-            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, throw: None, mirror: crate::body_rig::FlyMirror::None,
+            aim_yaw: yaw_deg.to_radians(), aim_pitch: pitch_deg.to_radians(), aim_weight: weight, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, twist: 0.0, throw: None, mirror: crate::body_rig::FlyMirror::None,
         }
     }
 

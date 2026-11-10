@@ -156,6 +156,8 @@ pub struct RigInput {
     pub aim_look: Vec3,
     /// The shovel is pouring its load out (RMB held): the dig clip plays backwards.
     pub pouring: bool,
+    /// The shovel blade carries a load: the arms hold the dig clip's grip (arms only).
+    pub carrying: bool,
     pub dt: f32,
 }
 
@@ -200,6 +202,9 @@ pub struct BodyPose {
     /// Share of the idle sway that reaches the shoulders and arms: 1 with empty hands standing,
     /// 0 while a tool or item is held (the arms then follow the grip pose only).
     pub idle_arms: f32,
+    /// Share 0..1 of the dig clip's last frame held by the arms only (loaded shovel); body and
+    /// legs keep their own clips, so nothing squats.
+    pub grip: f32,
     /// Yaw of the shoulders, neck and head chain to the character's left of the pelvis while
     /// digging, radians within `DIG_TWIST_MAX`; the head turn is what remains of the view.
     pub twist: f32,
@@ -266,6 +271,8 @@ pub struct BodyRig {
     two_hand: bool,
     breath: f32,
     idle_arms: f32,
+    /// Smoothed share 0..1 of the arms' dig-clip grip while the blade is loaded.
+    grip: f32,
     twist: f32,
     throw: Option<f32>,
     /// Phase 0..1 of the dig clip being played and its direction (+1 forward, -1 backwards).
@@ -359,14 +366,14 @@ fn turn(v: Vec3, up: Vec3, angle: f32) -> Vec3 {
 
 impl BodyRig {
     pub fn new(heading: Vec3) -> Self {
-        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, breath: 0.0, idle_arms: 1.0, twist: 0.0, throw: None, dig: None, air_time: 0.0, peak_fall: 0.0, land_left: 0.0, fly_dir: None, was_orbit: false, head_ease_left: 0.0 }
+        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, twist: 0.0, throw: None, dig: None, air_time: 0.0, peak_fall: 0.0, land_left: 0.0, fly_dir: None, was_orbit: false, head_ease_left: 0.0 }
     }
 
     /// A body standing still and facing `heading`, for scenes that have no rig of their own.
     pub fn standing(heading: Vec3, pitch: f32, up: Vec3) -> BodyPose {
         let mut rig = Self::new(heading);
         rig.update(&RigInput {
-            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, aim_look: Vec3::ZERO, dt: 0.0,
+            heading, up, velocity: Vec3::ZERO, grounded: true, pitch, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, carrying: false, aim_look: Vec3::ZERO, dt: 0.0,
         });
         rig.pose()
     }
@@ -557,6 +564,14 @@ impl BodyRig {
         if self.idle_arms < 0.001 {
             self.idle_arms = 0.0;
         }
+        // The dig clip's grip applies while loaded and not in the dig itself (that clip plays whole).
+        let grip_want = if i.tool == Tool::Shovel && i.carrying && want != Clip::ShovelDig { 1.0 } else { 0.0 };
+        self.grip += (grip_want - self.grip) * (1.0 - (-AIM_BLEND_RATE * i.dt).exp());
+        if self.grip < 0.001 {
+            self.grip = 0.0;
+        } else if self.grip > 0.999 {
+            self.grip = 1.0;
+        }
         self.two_hand = i.tool == Tool::HandDrill;
         self.throw = i.throw.filter(|p| *p < 1.0);
         self.main.time = match (want, self.dig) {
@@ -650,6 +665,7 @@ impl BodyRig {
             two_hand: self.two_hand,
             breath: self.breath,
             idle_arms: self.idle_arms,
+            grip: self.grip,
             twist: self.twist,
             throw: self.throw,
             mirror: match (self.main.clip, self.fly_dir) {
@@ -667,7 +683,7 @@ mod tests {
 
     fn input(heading: Vec3, velocity: Vec3) -> RigInput {
         RigInput {
-            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, aim_look: Vec3::ZERO, dt: 1.0 / 60.0,
+            heading, up: Vec3::Y, velocity, grounded: true, pitch: 0.0, tool: Tool::Empty, swing: None, working: false, dashing: false, jetting: false, throw: None, aiming: false, orbit: false, crouch: false, pouring: false, carrying: false, aim_look: Vec3::ZERO, dt: 1.0 / 60.0,
         }
     }
 
@@ -1446,5 +1462,31 @@ mod tests {
         i.pouring = false;
         ticks(&mut rig, &i, 5);
         assert_eq!(rig.pose().clip, Clip::ShovelIdle);
+    }
+
+    #[test]
+    fn a_loaded_shovel_holds_the_dig_grip_on_the_arms_only() {
+        let mut rig = BodyRig::new(Vec3::Z);
+        let mut i = input(Vec3::Z, Vec3::ZERO);
+        i.tool = Tool::Shovel;
+        i.carrying = true;
+        ticks(&mut rig, &i, 60);
+        let pose = rig.pose();
+        assert_eq!(pose.grip, 1.0, "the arms take the grip");
+        assert_eq!(pose.clip, Clip::ShovelIdle, "the body keeps its own clip");
+        assert!(!pose.leg_clip.is_full_body(), "the legs never squat with the dig clip");
+        // Empty blade or another tool: no grip.
+        i.carrying = false;
+        ticks(&mut rig, &i, 120);
+        assert_eq!(rig.pose().grip, 0.0);
+        i.carrying = true;
+        i.tool = Tool::Pickaxe;
+        ticks(&mut rig, &i, 120);
+        assert_eq!(rig.pose().grip, 0.0);
+        // The dig itself plays whole: no layer on top of it.
+        i.tool = Tool::Shovel;
+        i.swing = Some(0.5);
+        ticks(&mut rig, &i, 120);
+        assert_eq!((rig.pose().clip, rig.pose().grip), (Clip::ShovelDig, 0.0));
     }
 }
