@@ -556,6 +556,8 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let mut uploaded_bytes = 0u64;
     let mut rt_builds = Vec::new();
     let mut upload_times = Vec::new();
+    let mut near = NearStream::default();
+    let loop_started = Instant::now();
     for frame in 0..warmup + frames {
         let started = Instant::now();
         let dt = started.duration_since(previous).as_secs_f32();
@@ -588,6 +590,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         let camera = fly(camera_for(game, view), frame, opts.fly);
         renderer.set_focus(camera.position);
         renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
+        near.observe(&renderer, &game.world, &camera, opts.fly, frame, loop_started.elapsed().as_secs_f32() * 1000.0);
         let synced = Instant::now();
         let (objects, models) = scene_content(game, opts);
         renderer.set_objects(&gpu.device, &gpu.queue, &objects);
@@ -687,6 +690,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         report.num(&format!("upload_prep_{phase}_mean_ms"), sum / frames as f64);
     }
     report.num("lod_page_candidates_per_frame_mean", lod_page_candidates as f64 / frames as f64);
+    near.write(&mut report);
     if !upload_cpu_samples.is_empty() {
         let mean = upload_cpu_samples.iter().copied().map(f64::from).sum::<f64>() / upload_cpu_samples.len() as f64;
         report.num("upload_prep_render_thread_cpu_mean_ms", mean);
@@ -746,6 +750,106 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         report.write(out)?;
     }
     Ok(())
+}
+
+/// Regions (Chebyshev) around the camera that count as the near zone, and how far ahead of it
+/// the corridor check looks, voxels (at least this, or one second of flight).
+const NEAR_ZONE_REGIONS: i32 = 6;
+const AHEAD_MIN_VOXELS: f32 = 6.0 * 32.0;
+/// Frames the near zone must stay settled to count as loaded.
+const SETTLED_FRAMES: u32 = 10;
+
+/// Streaming latency of the near zone, measured per frame during `--bench-frames`: how long the
+/// regions around the camera take to get exact data, and on how many frames the way ahead had
+/// a region that still lacked it.
+#[derive(Default)]
+struct NearStream {
+    frames: u32,
+    unsettled_sum: u64,
+    unsettled_max: u32,
+    /// Sums of the per-frame counts by kind: queued for upload, far tier only, requested but not generated.
+    kind_sum: [u64; 3],
+    /// Streamed regions run over all syncs, by kind, and syncs cut short by the hard time stop.
+    run_exact: u64,
+    run_silhouette: u64,
+    run_urgent: u64,
+    hard_stops: u64,
+    blocked_ahead_frames: u32,
+    settled_run: u32,
+    settle_frame: Option<u32>,
+    settle_ms: Option<f32>,
+    /// Frames with an unsettled near zone after it first settled (re-loading while moving).
+    unsettled_after_settle: u32,
+}
+
+impl NearStream {
+    fn observe(&mut self, renderer: &VoxelRenderer, world: &vi_world::World, camera: &Camera, fly_mps: f32, frame: u32, elapsed_ms: f32) {
+        let upload = renderer.upload_stats();
+        self.run_exact += u64::from(upload.run_exact);
+        self.run_silhouette += u64::from(upload.run_silhouette);
+        self.run_urgent += u64::from(upload.run_urgent);
+        self.hard_stops += u64::from(upload.hard_stopped);
+        let kinds = renderer.unsettled_near(world, NEAR_ZONE_REGIONS);
+        for (sum, k) in self.kind_sum.iter_mut().zip(kinds) { *sum += u64::from(k); }
+        let unsettled = kinds.iter().sum::<u32>();
+        self.frames += 1;
+        self.unsettled_sum += u64::from(unsettled);
+        self.unsettled_max = self.unsettled_max.max(unsettled);
+        if unsettled == 0 {
+            self.settled_run += 1;
+            if self.settled_run >= SETTLED_FRAMES && self.settle_frame.is_none() {
+                self.settle_frame = Some(frame + 1 - SETTLED_FRAMES);
+                self.settle_ms = Some(elapsed_ms);
+            }
+        } else {
+            self.settled_run = 0;
+            if self.settle_frame.is_some() { self.unsettled_after_settle += 1; }
+        }
+        let n = world.dims();
+        let ahead = (fly_mps / vi_core::units::WORLD_VOXEL_SIZE_M).max(AHEAD_MIN_VOXELS);
+        let forward = camera.forward.normalize_or_zero();
+        let mut blocked = false;
+        let mut d = 16.0;
+        while d <= ahead && !blocked {
+            let c = ((camera.position + forward * d) / 32.0).floor().as_ivec3();
+            if c.cmpge(glam::IVec3::ZERO).all() && c.cmplt(glam::IVec3::splat(n)).all() {
+                blocked = renderer.region_unsettled(world, (c.x + c.y * n + c.z * n * n) as usize);
+            }
+            d += 16.0;
+        }
+        self.blocked_ahead_frames += blocked as u32;
+    }
+
+    fn write(&self, report: &mut Report) {
+        report
+            .num("stream_near_unsettled_mean", self.unsettled_sum as f64 / self.frames.max(1) as f64)
+            .num("stream_near_unsettled_max", f64::from(self.unsettled_max))
+            .num("stream_run_exact_per_sync", self.run_exact as f64 / self.frames.max(1) as f64)
+            .num("stream_run_silhouette_per_sync", self.run_silhouette as f64 / self.frames.max(1) as f64)
+            .num("stream_run_urgent_per_sync", self.run_urgent as f64 / self.frames.max(1) as f64)
+            .num("stream_hard_stop_syncs", self.hard_stops as f64)
+            .num("stream_near_queued_mean",self.kind_sum[0] as f64 / self.frames.max(1) as f64)
+            .num("stream_near_far_tier_mean", self.kind_sum[1] as f64 / self.frames.max(1) as f64)
+            .num("stream_near_ungenerated_mean", self.kind_sum[2] as f64 / self.frames.max(1) as f64)
+            .num("stream_ahead_blocked_frames", f64::from(self.blocked_ahead_frames))
+            .num("stream_after_settle_unsettled_frames", f64::from(self.unsettled_after_settle))
+            .num("stream_frames_observed", f64::from(self.frames));
+        match (self.settle_frame, self.settle_ms) {
+            (Some(frame), Some(ms)) => {
+                report.num("stream_near_settle_frame", f64::from(frame)).num("stream_near_settle_ms", f64::from(ms));
+            }
+            _ => {
+                report.missing("stream_near_settle_frame").missing("stream_near_settle_ms");
+            }
+        }
+        log::info!(
+            "stream near zone: unsettled mean {:.1} max {} (queued {:.1}, far tier {:.1}, ungenerated {:.1}), settled at frame {:?} ({:?} ms), ahead blocked on {} of {} frames, unsettled after settle {}",
+            self.unsettled_sum as f64 / self.frames.max(1) as f64, self.unsettled_max,
+            self.kind_sum[0] as f64 / self.frames.max(1) as f64, self.kind_sum[1] as f64 / self.frames.max(1) as f64, self.kind_sum[2] as f64 / self.frames.max(1) as f64,
+            self.settle_frame, self.settle_ms,
+            self.blocked_ahead_frames, self.frames, self.unsettled_after_settle,
+        );
+    }
 }
 
 /// Camera of frame `frame` on a straight flight at `speed` m/s (60 frames per second) along the

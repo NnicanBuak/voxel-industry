@@ -58,6 +58,33 @@ const STREAM_HARD_FACTOR: f32 = 1.5;
 /// Regions per pyramid batch while streaming (the time check runs between batches).
 const STREAM_BATCH: usize = 2;
 
+/// Velocity of the streaming focus, measured between `set_focus` calls on the wall clock.
+#[derive(Default)]
+struct FocusMotion {
+    /// Voxels per second, filtered (`vi_world::stream_order::smooth_velocity`).
+    velocity: Vec3,
+    last: Option<(Vec3, std::time::Instant)>,
+}
+
+/// Calls closer together than this are one frame seen twice: no new sample.
+const MOTION_MIN_DT_S: f32 = 0.002;
+
+impl FocusMotion {
+    fn update(&mut self, focus: Vec3) {
+        let now = std::time::Instant::now();
+        if let Some((previous, at)) = self.last {
+            let dt = now.duration_since(at).as_secs_f32();
+            if dt < MOTION_MIN_DT_S { return; }
+            self.velocity = vi_world::stream_order::smooth_velocity(self.velocity, focus - previous, dt);
+        }
+        self.last = Some((focus, now));
+    }
+}
+
+/// Why a region still lacks exact data (diagnostics, see [`GpuWorld::unsettled_near`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unsettled { None, Queued, Far, Bare }
+
 /// Budget of a sync: the adaptive one from the planner, raised to the floor a loading screen asks
 /// for (never lowered; floor 0 = gameplay).
 fn effective_stream_budget_ms(adaptive: f32, floor: f32) -> f32 {
@@ -118,6 +145,12 @@ pub struct UploadStats {
     pub effective_range: f32,
     /// Regions the planner pushed to a later sync this frame, and syncs so far that hit the budget.
     pub deferred_new: u32,
+    /// Streamed regions run by the last sync: exact, silhouette; and whether the hard time stop cut it short.
+    pub run_exact: u32,
+    pub run_silhouette: u32,
+    /// Items run with the never-deferred flag: edits and whole-region replacements of uniform/procedural chunks.
+    pub run_urgent: u32,
+    pub hard_stopped: bool,
     pub budget_hit_frames: u32,
     pub dirty_regions: u32,
     pub merged_regions: u32,
@@ -304,6 +337,7 @@ pub struct GpuWorld {
     /// Lower bound of the per-sync upload budget, ms. Non-zero only during the loading-screen warm-up.
     stream_budget_floor_ms: f32,
     range: crate::stream_plan::RangeController,
+    motion: FocusMotion,
     /// Queue length after the previous plan; scales this sync's budget.
     deferred_prev: u32,
     rt_changes: Vec<(usize, Vec<crate::rt::Prim>)>,
@@ -526,7 +560,7 @@ impl GpuWorld {
         let tables = vec![0; 1024 * TABLE_WORDS];
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let mut result = Self {
-            lod_cache: HashMap::new(), lod_pending: HashMap::new(), lod_precomputed: HashMap::new(), deferred_stream: HashMap::new(), stream_cost_ms: 0.5, range: Default::default(), deferred_prev: 0, stream_budget_floor_ms: 0.0,
+            lod_cache: HashMap::new(), lod_pending: HashMap::new(), lod_precomputed: HashMap::new(), deferred_stream: HashMap::new(), stream_cost_ms: 0.5, range: Default::default(), motion: FocusMotion::default(), deferred_prev: 0, stream_budget_floor_ms: 0.0,
             dag: hashdag.then(vi_world::dag::MaterialDag::new),
             dag_lod: if hashdag { vec![[0; 4]; 1024 * 64] } else { Vec::new() },
             dag_lod_writes: Vec::new(),
@@ -587,6 +621,7 @@ impl GpuWorld {
         replacement.residency.last_visible = std::mem::take(&mut self.residency.last_visible);
         replacement.residency.frame = self.residency.frame;
         replacement.residency.focus = self.residency.focus;
+        replacement.motion = std::mem::take(&mut self.motion);
         replacement.residency.pixel_angle = self.residency.pixel_angle;
         replacement.generation = self.generation + 1;
         if self.rt_track { replacement.enable_rt_tracking(world, self.rt_coarse); }
@@ -767,6 +802,7 @@ impl GpuWorld {
 
     /// Camera position for residency and streaming order, voxels.
     pub fn set_focus(&mut self, focus: Vec3) {
+        self.motion.update(focus);
         self.residency.focus = focus;
     }
 
@@ -781,6 +817,50 @@ impl GpuWorld {
         let near = |index: &usize| self.focus_distance(*index) <= radius;
         (self.deferred_stream.keys().filter(|i| near(i)).count()
             + self.pending.keys().filter(|i| !self.deferred_stream.contains_key(i) && near(i)).count()) as u32
+    }
+
+    /// Whether region `index` still lacks the exact data a player standing in it needs: queued
+    /// for upload, held only as the far tier, a bare silhouette, or a cave region the GPU's
+    /// procedural terrain would draw as solid rock.
+    pub fn region_unsettled(&self, world: &World, index: usize) -> bool {
+        self.unsettled_kind(world, index) != Unsettled::None
+    }
+
+    fn unsettled_kind(&self, world: &World, index: usize) -> Unsettled {
+        if self.deferred_stream.contains_key(&index) || self.pending.contains_key(&index) {
+            return Unsettled::Queued;
+        }
+        if self.residency.far.contains(&index) {
+            return Unsettled::Far;
+        }
+        // Regions nobody asks for (hidden behind rock) rightly stay silhouettes or procedural.
+        match world.chunk(index) {
+            Chunk::Coarse(_) | Chunk::Procedural if world.is_requested(index) => Unsettled::Bare,
+            _ => Unsettled::None,
+        }
+    }
+
+    /// Unsettled regions (see [`Self::region_unsettled`]) within `radius` regions (Chebyshev) of
+    /// the focus, as `[queued for upload, far tier only, requested but not generated]`.
+    pub fn unsettled_near(&self, world: &World, radius: i32) -> [u32; 3] {
+        let n = world.dims();
+        let center = (self.residency.focus / 32.0).floor().as_ivec3();
+        let mut count = [0u32; 3];
+        for z in -radius..=radius {
+            for y in -radius..=radius {
+                for x in -radius..=radius {
+                    let c = center + IVec3::new(x, y, z);
+                    if c.cmplt(IVec3::ZERO).any() || c.cmpge(IVec3::splat(n)).any() { continue; }
+                    match self.unsettled_kind(world, (c.x + c.y * n + c.z * n * n) as usize) {
+                        Unsettled::None => {}
+                        Unsettled::Queued => count[0] += 1,
+                        Unsettled::Far => count[1] += 1,
+                        Unsettled::Bare => count[2] += 1,
+                    }
+                }
+            }
+        }
+        count
     }
 
     /// Effective exact range of the stream controller, voxels.
@@ -961,6 +1041,18 @@ impl GpuWorld {
         (self.region_coords(index).as_vec3() * 32.0 + Vec3::splat(16.0)).distance(self.residency.focus)
     }
 
+    /// Upload priority of a region: its distance to the focus, biased towards the direction of travel.
+    fn priority_distance(&self, index: usize) -> f32 {
+        let center = self.region_coords(index).as_vec3() * 32.0 + Vec3::splat(16.0);
+        let velocity = if crate::stream_plan::legacy() { Vec3::ZERO } else { self.motion.velocity };
+        vi_world::stream_order::priority(center, self.residency.focus, velocity)
+    }
+
+    /// Focus velocity in voxels per second, filtered over the last frames.
+    pub fn focus_velocity(&self) -> Vec3 {
+        self.motion.velocity
+    }
+
     /// Queues visible far-tier regions for exact upload, nearest first, below 7/8 of the budget.
     /// The gap to the budget and the cooldown keep a region from alternating every frame.
     fn promote_visible(&mut self, world: &World) {
@@ -1095,6 +1187,10 @@ impl GpuWorld {
         let run: Vec<crate::stream_plan::Planned>;
         self.stats.rest_regions = 0;
         self.stats.deferred_new = 0;
+        self.stats.run_exact = 0;
+        self.stats.run_silhouette = 0;
+        self.stats.run_urgent = 0;
+        self.stats.hard_stopped = false;
         if self.first_upload {
             run = pending.into_iter().map(|(index, mask)| crate::stream_plan::Planned { index, mask, edit: true, far: false }).collect();
         } else {
@@ -1108,9 +1204,14 @@ impl GpuWorld {
                             _ => Class::Trivial,
                         }
                     } else { Class::Rest };
-                Candidate { index, mask, class, dist: self.focus_distance(index) }
+                let dense = match world.chunk(index) {
+                    Chunk::Bricked(bricks) => bricks.iter().filter(|b| matches!(b, Brick::Dense(_))).count() as u8,
+                    _ => 64,
+                };
+                Candidate { index, mask, class, dist: self.priority_distance(index), dense }
             }).collect();
-            let budget = effective_stream_budget_ms(crate::stream_plan::budget_ms(self.deferred_prev), self.stream_budget_floor_ms);
+            let near_waiting = crate::stream_plan::near_work_waiting(&cands);
+            let budget = effective_stream_budget_ms(crate::stream_plan::budget_with_near_ms(self.deferred_prev, near_waiting), self.stream_budget_floor_ms);
             self.stats.stream_budget_ms = budget;
             let plan = crate::stream_plan::plan(cands, self.stream_cost_ms, budget, self.range.range());
             self.stats.stream_limit = plan.limit;
@@ -1121,6 +1222,9 @@ impl GpuWorld {
             self.stats.budget_hit_frames += (!plan.deferred.is_empty()) as u32;
             self.range.update(plan.backlog_exact, plan.backlog_far_dist);
             self.deferred_prev = plan.deferred.len() as u32;
+            self.stats.run_exact = plan.run.iter().filter(|r| !r.edit && matches!(world.chunk(r.index), Chunk::Bricked(_))).count() as u32;
+            self.stats.run_silhouette = plan.run.iter().filter(|r| !r.edit && matches!(world.chunk(r.index), Chunk::Coarse(_))).count() as u32;
+            self.stats.run_urgent = plan.run.iter().filter(|r| r.edit).count() as u32;
             run = plan.run;
         }
         let upload_started = std::time::Instant::now();
@@ -1135,6 +1239,7 @@ impl GpuWorld {
             let edit = run[next].edit;
             if !edit && !self.first_upload && ms(upload_started) > hard_stop_ms {
                 // The estimate was off: the rest waits for the next sync.
+                self.stats.hard_stopped = true;
                 for item in &run[next..] {
                     if !item.edit { self.deferred_stream.insert(item.index, item.mask); }
                 }
@@ -1699,6 +1804,22 @@ fn region_block(interior: &Chunk, origin: IVec3, world: &World, hidden: &HiddenC
     for b in 0..64 {
         if needed & (1u64 << b) == 0 { continue; }
         let o = brick(b) * 8;
+        // Uniform chunks fill whole rows; air is already there. Caves are mostly such chunks.
+        let uniform = match interior {
+            Chunk::Bricked(bs) => match &bs[brick_index(o.x, o.y, o.z)] { Brick::Uniform(m) => Some(*m), Brick::Dense(_) => None },
+            Chunk::Coarse(cs) => Some(cs[brick_index(o.x, o.y, o.z)]),
+            Chunk::Uniform(m) => Some(*m),
+            Chunk::Procedural => None,
+        };
+        if let Some(m) = uniform {
+            if m != AIR {
+                for z in o.z..o.z + 8 { for y in o.y..o.y + 8 {
+                    let start = pad_index(IVec3::new(o.x, y, z));
+                    block[start..start + 8].fill(m);
+                } }
+            }
+            continue;
+        }
         for z in o.z..o.z + 8 { for y in o.y..o.y + 8 { for x in o.x..o.x + 8 {
             let m = match interior {
                 Chunk::Bricked(b) => match &b[brick_index(x, y, z)] {

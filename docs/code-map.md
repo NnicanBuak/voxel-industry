@@ -133,6 +133,7 @@ vi_game     → все крейты (приложение, бинарник voxe
 | `VOXEL_ARCHITECTURE.md` | целевая архитектура HashDAG/SVDAG/HVIC, этапы миграции и статус реализации |
 | `HASHDAG_GPU_STAGE2.md` | программный GPU HashDAG, формат данных, сравнения Grid/SVO и ограничения этапа 2 |
 | `VOXEL_LOD.md`, `IMPOSTOR_LOD.md` | LOD мира и LOD моделей-импостеров |
+| `streaming-priority.md` | порядок подгрузки регионов (по ходу движения, ближняя зона), метрики загрузки ближней зоны |
 | `RT_*.md` (`ACCELERATION_STRUCTURES`, `FRAME_PIPELINE`, `BENCHMARK_BASELINE`, `BACKEND_COMPARISON`, `VS_DDA_RESULTS`) | аппаратная трассировка; порядок фаз 3→5 |
 | `RENDER_GVOX_COMPARISON.md` | сравнение с gvox_engine |
 | `PERFORMANCE.md`, `PROFILING.md` | замеры симуляции, F3, бенчмарки, команды прогонов |

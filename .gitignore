@@ -21,3 +21,4 @@ __pycache__/
 .idea/modules.xml
 .idea/encodings.xml
 /recordings/
+assets/.build-id

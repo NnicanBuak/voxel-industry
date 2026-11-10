@@ -15,6 +15,7 @@ pub mod ores;
 pub mod spatial;
 pub mod ice_oceans;
 pub mod raycast;
+pub mod stream_order;
 pub mod svdag;
 mod world;
 mod archive;

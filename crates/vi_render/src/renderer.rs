@@ -2730,6 +2730,7 @@ impl VoxelRenderer {
             self.feedback_map = None;
         }
         self.upload_prep.feedback_ms = mark();
+        world.set_stream_velocity(if crate::stream_plan::legacy() { glam::Vec3::ZERO } else { self.gpu_world.focus_velocity() });
         world.stream_visible(&visible, self.focus);
         self.upload_prep.world_stream_ms = mark();
         self.sync_light(queue, world);
@@ -3125,6 +3126,16 @@ impl VoxelRenderer {
     /// Effective exact range of the stream controller, voxels.
     pub fn stream_range(&self) -> f32 {
         self.gpu_world.stream_range()
+    }
+
+    /// See [`GpuWorld::unsettled_near`]: regions around the focus still lacking exact data.
+    pub fn unsettled_near(&self, world: &World, radius: i32) -> [u32; 3] {
+        self.gpu_world.unsettled_near(world, radius)
+    }
+
+    /// See [`GpuWorld::region_unsettled`].
+    pub fn region_unsettled(&self, world: &World, index: usize) -> bool {
+        self.gpu_world.region_unsettled(world, index)
     }
 
     pub fn upload_stats(&self) -> UploadStats {
