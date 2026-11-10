@@ -12,7 +12,7 @@ const EMA_ALPHA: f32 = 0.35;
 const SWAP_RATIO: f32 = 1.25;
 /// Rows in every top-level list (CPU, GPU).
 pub const TOP_ROOTS: usize = 10;
-/// Rows in every sub-list.
+/// Maximum number of timings in a sub-list.
 pub const TOP_PARTS: usize = 5;
 /// Slack when checking that parts fit into their parent (smoothing and clock jitter), ms.
 pub const SUM_TOLERANCE_MS: f32 = 0.5;
@@ -47,7 +47,7 @@ pub enum RowKind {
     Timing,
     /// Counter line without a bar.
     Note,
-    /// Placeholder keeping the list at its fixed length.
+    /// Placeholder keeping a top-level list at its fixed length.
     Empty,
 }
 
@@ -128,8 +128,7 @@ impl PerfSmoother {
             Some(order) => sorted.sort_by_key(|n| order.iter().position(|name| *name == n.name).unwrap_or(usize::MAX)),
             None => sorted.sort_by(|a, b| b.ms.total_cmp(&a.ms)),
         }
-        // Fixed row count per list: top N by rank, padded with placeholders. Rows that own a
-        // sub-list are kept in the selection so the overall height does not depend on ranking.
+        // Keep rows that own a sub-list in the selection so their parts remain visible.
         let cap = if depth == 0 { TOP_ROOTS } else { TOP_PARTS };
         let mut keep = vec![false; sorted.len()];
         for flag in keep.iter_mut().take(cap) {
@@ -145,9 +144,7 @@ impl PerfSmoother {
             }
         }
         let mut place = 0;
-        let mut shown = 0;
         for (node, _) in sorted.into_iter().zip(keep).filter(|(_, k)| *k) {
-            shown += 1;
             let ms = self.smoothed(path, node);
             place += 1;
             let label = if numbered && depth == 0 { format!("{place}. {}", node.name) } else { node.name.to_owned() };
@@ -159,8 +156,10 @@ impl PerfSmoother {
                 rows.push(PerfRow { depth: depth + 1, label: note.clone(), ms: 0.0, kind: RowKind::Note });
             }
         }
-        for _ in shown..cap {
-            rows.push(PerfRow { depth, label: "—".to_owned(), ms: 0.0, kind: RowKind::Empty });
+        if depth == 0 {
+            for _ in place..cap {
+                rows.push(PerfRow { depth, label: "—".to_owned(), ms: 0.0, kind: RowKind::Empty });
+            }
         }
     }
 }
@@ -188,9 +187,8 @@ mod tests {
     fn groups_sorted_by_time_descending() {
         let roots = tree(10.0, 2.0);
         let rows = settled(&roots).rows(&roots, true);
-        let labels: Vec<_> = rows.iter().take(6).map(|r| r.label.as_str()).collect();
-        assert_eq!(labels, ["1. A", "a2", "a1", "a0", "—", "—"]);
-        assert_eq!(rows[6].label, "2. B");
+        let labels: Vec<_> = rows.iter().take(5).map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["1. A", "a2", "a1", "a0", "2. B"]);
         let roots = tree(1.0, 5.0);
         let rows = settled(&roots).rows(&roots, true);
         assert_eq!(rows[0].label, "1. B");
@@ -218,21 +216,13 @@ mod tests {
     }
 
     #[test]
-    fn sublist_has_fixed_row_count_and_height_is_stable() {
-        let build = |parts: usize, a: f32, b: f32| {
-            vec![
-                TimingNode::new("A", a).with(flat(parts)),
-                TimingNode::new("B", b).with(flat(parts)),
-            ]
-        };
-        let mut heights = Vec::new();
-        for (parts, a, b) in [(1, 1.0, 2.0), (3, 2.0, 1.0), (8, 0.0, 0.0), (5, 9.0, 0.1)] {
-            let roots = build(parts, a, b);
+    fn sublists_show_only_existing_timings_up_to_the_limit() {
+        for parts in [0, 1, 3, 5, 8] {
+            let roots = vec![TimingNode::new("A", 2.0).with(flat(parts))];
             let rows = settled(&roots).rows(&roots, true);
-            assert_eq!(count(&rows, 1), 2 * TOP_PARTS, "{parts} parts");
-            heights.push(rows.len());
+            assert_eq!(count(&rows, 1), parts.min(TOP_PARTS), "{parts} parts");
+            assert!(rows.iter().filter(|r| r.depth == 1).all(|r| r.kind == RowKind::Timing));
         }
-        assert!(heights.windows(2).all(|w| w[0] == w[1]), "{heights:?}");
     }
 
     #[test]

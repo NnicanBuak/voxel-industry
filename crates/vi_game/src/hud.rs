@@ -1065,14 +1065,14 @@ fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<crate::profiling::Fr
         egui::pos2(rect.right() - 3.0, threshold_y - 2.0),
         Align2::RIGHT_BOTTOM,
         "16.7 ms",
-        egui::FontId::monospace(11.0),
+        egui::FontId::monospace(12.0),
         Color32::LIGHT_GREEN,
     );
     painter.text(
         rect.left_top() + egui::vec2(4.0, 2.0),
         Align2::LEFT_TOP,
         format!("{FRAMETIME_GRAPH_MS:.0} ms"),
-        egui::FontId::monospace(11.0),
+        egui::FontId::monospace(12.0),
         PERF_DIM,
     );
     let curves: [(&str, Color32, fn(&crate::profiling::FrameSample) -> Option<f32>); 3] = [
@@ -1099,13 +1099,13 @@ fn frametime_graph(ui: &mut egui::Ui, history_ms: &VecDeque<crate::profiling::Fr
         for (name, color, value) in &curves {
             let latest = history_ms.back().and_then(value);
             ui.label(RichText::new(format!("{name}: {}", latest.map_or("N/A".to_owned(), ms_label)))
-                .size(13.0).color(*color).monospace());
+                .size(14.0).color(*color).monospace());
         }
     }).response.on_hover_text("Frame: interval between frames, including waits.\nCPU Frame: main-thread work after image acquisition and before submission; excludes presentation and the simulation worker.\nGPU Frame: latest available whole-frame GPU timestamp measurement; results arrive asynchronously.");
 }
 
 const PERF_WINDOW_WIDTH: f32 = 560.0;
-/// Gap between the F3 panel and the screen edges, in screen pixels.
+/// Horizontal gap between the F3 panel and the viewport edge, in egui points.
 const PERF_MARGIN: f32 = 10.0;
 /// Body text of the F3 window; lists use it so they stay readable at a glance.
 const PERF_TEXT: f32 = 15.0;
@@ -1240,39 +1240,50 @@ fn system_details(ui: &mut egui::Ui, hud: &HudState, game: &Game) {
 /// Performance panel for F3: load cards, frame time graph, GPU and CPU timings; full screen height, scaled to fit.
 /// Values come from the published snapshot, refreshed only a few times per second.
 fn perf_window(ctx: &egui::Context, hud: &mut HudState, frametimes_ms: &VecDeque<crate::profiling::FrameSample>) {
+    let screen = ctx.content_rect();
+    if !screen.is_positive() {
+        return;
+    }
     let gpu_tree = hud.perf.gpu.latest.as_ref().map(crate::perf_view::gpu_timing_tree);
     let cpu_tree = hud.perf.valid.then(|| crate::perf_view::cpu_timing_tree(hud));
-    if let Some(tree) = &gpu_tree {
-        hud.gpu_rank.update(tree);
-    }
-    if let Some(tree) = &cpu_tree {
-        hud.cpu_rank.update(tree);
+    if ctx.current_pass_index() == 0 {
+        if let Some(tree) = &gpu_tree {
+            hud.gpu_rank.update(tree);
+        }
+        if let Some(tree) = &cpu_tree {
+            hud.cpu_rank.update(tree);
+        }
     }
     let gpu_rows = gpu_tree.map(|t| hud.gpu_rank.rows(&t, true));
     let cpu_rows = cpu_tree.map(|t| hud.cpu_rank.rows(&t, true));
     let hud = &*hud;
     let perf = &hud.perf;
-    let screen_h = ctx.content_rect().height();
+    let frame = egui::Frame::window(&ctx.global_style())
+        .fill(Color32::from_rgba_unmultiplied(16, 17, 20, 214))
+        .corner_radius(12.0)
+        .inner_margin(egui::Margin::same(16));
+    let padding = frame.total_margin();
+    let panel_width = PERF_WINDOW_WIDTH + padding.sum().x;
+    let margin = PERF_MARGIN.min(screen.width() * 0.1);
+    let width_scale = (screen.width() - 2.0 * margin) / panel_width;
+    let scale_for = |height| crate::perf_view::fit_scale(height, screen.height()).min(width_scale);
     let measured_id = egui::Id::new("perf_content_height");
-    // Content height of the previous frame in unscaled units; the panel shrinks to fit it.
     let content_h = ctx.data(|d| d.get_temp::<f32>(measured_id)).unwrap_or(0.0);
-    let scale = crate::perf_view::fit_scale(content_h, screen_h - 2.0 * PERF_MARGIN);
+    let scale = scale_for(content_h);
     let area_id = egui::Id::new("performance [F3]");
     let layer = egui::LayerId::new(egui::Order::Middle, area_id);
-    // Scaling the whole layer shrinks text, bars and spacing together, so nothing is cut or scrolled.
-    ctx.set_transform_layer(layer, egui::emath::TSTransform::from_scaling(scale));
-    let panel_h = (screen_h - 2.0 * PERF_MARGIN) / scale;
+    let to_screen = egui::emath::TSTransform::from_scaling(scale);
+    ctx.set_transform_layer(layer, to_screen);
+    // The area clips its contents in layer coordinates, before egui scales them for painting.
+    let local_screen = to_screen.inverse() * screen;
     egui::Area::new(area_id)
         .order(egui::Order::Middle)
-        .fixed_pos(egui::pos2(PERF_MARGIN / scale, PERF_MARGIN / scale))
+        .constrain_to(local_screen)
+        .constrain(false)
+        .fixed_pos(local_screen.left_top() + egui::vec2(margin / scale, 0.0))
+        .default_width(panel_width)
         .show(ctx, |ui| {
-          let frame = egui::Frame::window(&ctx.global_style())
-            .fill(Color32::from_rgba_unmultiplied(16, 17, 20, 214))
-            .corner_radius(12.0)
-            .inner_margin(egui::Margin::same(16));
           frame.show(ui, |ui| {
-            ui.set_min_height(panel_h - 32.0);
-            let top = ui.cursor().top();
             ui.visuals_mut().override_text_color = Some(Color32::WHITE);
             ui.set_width(PERF_WINDOW_WIDTH);
             ui.label(hud.debug_view);
@@ -1319,7 +1330,7 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState, frametimes_ms: &VecDeque
             ui.label(RichText::new("GPU timings").heading().strong());
             let gpu = perf.gpu;
             match (gpu.supported, gpu.latest) {
-                (true, Some(_)) => crate::perf_view::perf_tree(ui, gpu_rows.as_deref().unwrap_or_default(), 170.0),
+                (true, Some(_)) => crate::perf_view::perf_tree(ui, gpu_rows.as_deref().unwrap_or_default(), 190.0),
                 (true, None) => {
                     ui.label(RichText::new("Waiting for the first GPU measurement…").size(PERF_TEXT));
                 }
@@ -1333,13 +1344,17 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState, frametimes_ms: &VecDeque
             ui.add_space(8.0);
             ui.label(RichText::new("CPU timings").heading().strong());
             if perf.valid {
-                crate::perf_view::perf_tree(ui, cpu_rows.as_deref().unwrap_or_default(), 190.0);
+                crate::perf_view::perf_tree(ui, cpu_rows.as_deref().unwrap_or_default(), 240.0);
             } else {
                 ui.label(RichText::new("Collecting…").size(PERF_TEXT));
             }
-            ui.add_space(0.0);
-            let used = ui.min_rect().bottom() - top;
-            ctx.data_mut(|d| d.insert_temp(measured_id, used + 32.0));
+            // Measure the natural layout before stretching the frame to fill the viewport.
+            let used = ui.min_rect().height() + padding.sum().y;
+            ui.expand_to_include_y(local_screen.bottom() - padding.bottom);
+            ctx.data_mut(|d| d.insert_temp(measured_id, used));
+            if (scale_for(used) - scale).abs() > 0.001 {
+                ctx.request_discard("Fit F3 panel to viewport");
+            }
           });
         });
 }
@@ -1971,6 +1986,56 @@ fn rail_wait_label(wait: Option<vi_machines::rail::RailWait>) -> &'static str {
         Some(RailWait::ReceiverFull) => "Ожидает: приёмник не принимает груз",
         Some(RailWait::OppositeDepotFull) => "Ожидает: противоположное депо заполнено",
         None => "В движении",
+    }
+}
+
+#[cfg(test)]
+mod perf_panel_tests {
+    use super::*;
+
+    #[test]
+    fn perf_panel_paints_the_full_list_at_each_viewport_height() {
+        let ctx = egui::Context::default();
+        let mut hud = HudState::new();
+        let history = VecDeque::new();
+        let sizes = [(1920.0, 1080.0), (1920.0, 1080.0), (1280.0, 720.0), (2560.0, 1440.0)];
+        for (pass, (width, height)) in sizes.into_iter().enumerate() {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(pass as f64), ..Default::default()
+            }, |ui| perf_window(ui.ctx(), &mut hud, &history));
+            output.textures_delta.clear();
+            if pass == 0 {
+                hud.perf = crate::profiling::PerfSnapshot::demo();
+                continue;
+            }
+
+            let background = output.shapes.iter()
+                .flat_map(|item| match &item.shape {
+                    egui::Shape::Vec(shapes) => shapes.as_slice(),
+                    shape => std::slice::from_ref(shape),
+                })
+                .find_map(|shape| match shape {
+                    egui::Shape::Rect(rect) if rect.fill == Color32::from_rgba_unmultiplied(16, 17, 20, 214) => Some(rect.rect),
+                    _ => None,
+                })
+                .expect("F3 background was painted");
+            assert!(
+                background.top().abs() < 1.0 && (background.bottom() - height).abs() < 1.0,
+                "F3 background {background:?} at {height}",
+            );
+            let cpu_rows = hud.cpu_rank.rows(&crate::perf_view::cpu_timing_tree(&hud), true);
+            for label in cpu_rows.iter().map(|row| row.label.as_str()) {
+                let text = output.shapes.iter().find(|item| {
+                    matches!(&item.shape, egui::Shape::Text(text) if text.galley.text() == label)
+                }).unwrap_or_else(|| panic!("missing F3 label {label:?}"));
+                let bounds = text.shape.visual_bounding_rect();
+                assert!(
+                    text.clip_rect.intersect(screen).intersect(background).expand(1.0).contains_rect(bounds),
+                    "clipped label {label:?} at {height}",
+                );
+            }
+        }
     }
 }
 
