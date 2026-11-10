@@ -335,11 +335,53 @@ fn debris_trace(in: DebrisOut) -> DebrisHit {
     return h;
 }
 
+// Outward occupancy gradient of the fragment's own grid around cell `c` (3x3x3 Sobel): the local
+// counterpart of the world's cached voxel gradients, so smoothing follows the same options.
+fn debris_gradient(g: DebrisGrid, c: vec3i) -> vec3f {
+    var grad = vec3f(0.0);
+    for (var dz = -1; dz <= 1; dz += 1) {
+        for (var dy = -1; dy <= 1; dy += 1) {
+            for (var dx = -1; dx <= 1; dx += 1) {
+                let s = debris_solid(g, c + vec3i(dx, dy, dz));
+                let w = select(1.0, 2.0, dx == 0) * select(1.0, 2.0, dy == 0) * select(1.0, 2.0, dz == 0);
+                grad -= vec3f(f32(dx), f32(dy), f32(dz)) * (s * w);
+            }
+        }
+    }
+    return grad;
+}
+
+// Smoothed shading normal in the grid's local frame, as `local_surface_normal` for the world:
+// per-cell gradient, trilinearly blended when the interpolated option is on, bounded by the face.
+fn debris_local_normal(g: DebrisGrid, local: vec3f, geometric: vec3f) -> vec3f {
+    let inside = local - geometric * 0.001;
+    var gradient = vec3f(0.0);
+    if (normal_interpolated()) {
+        let q = inside - 0.5;
+        let base = vec3i(floor(q));
+        let f = fract(q);
+        for (var z = 0; z < 2; z += 1) {
+            for (var y = 0; y < 2; y += 1) {
+                for (var x = 0; x < 2; x += 1) {
+                    let o = vec3i(x, y, z);
+                    let w = select(vec3f(1.0) - f, f, o == vec3i(1));
+                    gradient += debris_gradient(g, base + o) * (w.x * w.y * w.z);
+                }
+            }
+        }
+    } else {
+        gradient = debris_gradient(g, vec3i(floor(inside)));
+    }
+    return bounded_voxel_normal(gradient, geometric, normal_strength());
+}
+
 struct DebrisShade {
     surface: SurfaceShade,
     depth: f32,
     mat: u32,
     axis: u32,
+    // World-space cell face normal.
+    face: vec3f,
 };
 
 // Shades a hit with the world's treatment of natural ground: per-cell corner AO, material tint
@@ -348,7 +390,12 @@ fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade
     let mat = materials[h.mat];
     let natural = mat.w < -0.5;
     let p = in.center + quat_rotate(in.rot, h.local - in.half);
+    // `n` is the cell face (geometry, shadow offsets); `ns` the shading normal, smoothed like natural
+    // ground when the normal options ask for it.
     let n = normalize(quat_rotate(in.rot, h.normal));
+    let smooth_normals = natural && !exact_voxels() && !flat_shading() && normals_enabled();
+    var ns = n;
+    if (smooth_normals) { ns = normalize(quat_rotate(in.rot, debris_local_normal(h.grid, h.local, h.normal))); }
     let dist = length(p - frame.cam_pos.xyz);
     let footprint = dist * pixel_angle();
     let fine = select(1.0 - smoothstep(0.35, 1.0, footprint), 1.0 - smoothstep(0.1, DETAIL_SHADING_FADE, footprint), natural);
@@ -357,11 +404,12 @@ fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade
     var out: DebrisShade;
     out.mat = h.mat;
     out.axis = h.axis;
+    out.face = n;
     let clip = frame.view_proj * vec4f(p - frame.cam_pos.xyz, 1.0);
     out.depth = clip.z / clip.w;
     if (normals_debug()) {
-        out.surface.color = normal_color(n);
-        out.surface.normal = n;
+        out.surface.color = normal_color(ns);
+        out.surface.normal = ns;
         out.surface.ao = 1.0;
         out.surface.emission = vec3f(0.0);
         return out;
@@ -393,7 +441,7 @@ fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade
         near_ao = mix(0.85, select(0.4 + 0.6 * ao, 0.5 + 0.5 * ao, natural), fine);
     }
     var ao_term = near_ao;
-    if (detailed) { ao_term *= wide_ao(p, n, footprint); }
+    if (detailed) { ao_term *= wide_ao(p, ns, footprint); }
 
     // The body has no world cell: its own cell plus a per-body offset keeps the tint stable while it
     // tumbles and varies between bodies.
@@ -415,14 +463,24 @@ fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade
     }
 
     request_detail(vec3i(floor(p - n * 0.5)), dist);
+    // Same sun-ray setup as `hit_shadow_setup` in world.wgsl: terrain-like ground is gated by the
+    // shading normal, bounded by the terminator wrap, and starts above the surface.
     var shadow = 0.0;
     if (!trace_shadows || !EVALUATE_SHADOWS) {
-        shadow = sun_sky_access(p);
-    } else if (dot(n, frame.sun_dir.xyz) > 0.0) {
-        let start = p + n * 0.6;
-        shadow = sun_shadow_surface_object(start, start, dist);
+        shadow = 1.0;
+    } else {
+        let needed = (smooth_normals || dot(n, frame.sun_dir.xyz) > 0.0) && dot(ns, frame.sun_dir.xyz) > -TERMINATOR_WRAP;
+        if (needed) {
+            let lift = n * 0.05;
+            var start = p + lift + n * max(footprint * 1.5, 0.0);
+            if (natural) { start = natural_shadow_start(p + lift + n * max(1.25, footprint * 1.5)); }
+            shadow = sun_shadow_surface(p + lift, start, dist);
+        }
     }
-    var col = albedo * lighting(p, n, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
+    if (!smooth_normals) {
+        shadow *= select(0.0, 1.0, dot(n, frame.sun_dir.xyz) > 0.0);
+    }
+    var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
     var emission = vec3f(0.0);
     if (mat.w > 0.5 && mat.w < 1.5) {
         emission = mat.rgb * 0.8;
@@ -431,9 +489,17 @@ fn debris_shade(in: DebrisOut, h: DebrisHit, trace_shadows: bool) -> DebrisShade
     if (look == LOOK_GLOW_ORE) {
         emission = ore_emission(mat.rgb);
         col += emission;
+    } else if (detailed && look == LOOK_ICE && material_detail()) {
+        let ice_detail = 1.0 - smoothstep(0.25, 0.7, footprint);
+        if (ice_detail > 0.0) {
+            let rd = normalize(p - frame.cam_pos.xyz);
+            let lit = lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
+            let dark = lighting(p, ns, 0.0, ao_term);
+            col = mix(col, ice_surface(albedo, p, rd, ns, h.mat, shadow, lit, dark, dist), ice_detail);
+        }
     }
     out.surface.color = vec4f(col, 1.0);
-    out.surface.normal = n;
+    out.surface.normal = ns;
     out.surface.ao = ao_term;
     out.surface.emission = emission;
     return out;
@@ -499,7 +565,11 @@ fn fs_debris_geometry(in: DebrisOut, @builtin(front_facing) front: bool) -> GBuf
     let h = debris_trace(in);
     if (!h.hit) { discard; }
     let s = debris_shade(in, h, false);
-    return surface_buffer(s.surface, s.mat, 1u, s.axis, false, s.depth);
+    // Kind 0: the lighting pass treats the piece as ground (shading normal, terminator, sun start).
+    // Its axis is the world axis nearest the face, only used for a small ray offset there.
+    let f = abs(s.face);
+    let axis = select(select(2u, 1u, f.y >= f.z), 0u, f.x >= f.y && f.x >= f.z);
+    return surface_buffer(s.surface, s.mat, 0u, axis, false, s.depth);
 }
 
 @fragment
