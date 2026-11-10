@@ -1568,6 +1568,7 @@ mod modern_surface_tests {
         let exact = world.chunk(i).coarse_proxy();
         assert!(exact.iter().any(|&m| m == AIR), "the chamber region has air chunks");
         world.drain_dirty();
+        world.set_idle_eviction(Some(240));
         for _ in 0..300 {
             world.stream_visible(&[], Vec3::ZERO);
         }
@@ -1659,6 +1660,7 @@ mod modern_surface_tests {
         world.materialize(b);
         // Focus two regions from `near` (outside the request ring of 1) and four from `far`.
         let focus = ((top + IVec3::new(-2, 0, 0)) * CHUNK_SIZE).as_vec3() + Vec3::splat(16.0);
+        world.set_idle_eviction(Some(240));
         for _ in 0..300 {
             world.stream_visible(&[], focus);
         }

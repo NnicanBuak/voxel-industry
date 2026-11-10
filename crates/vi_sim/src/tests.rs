@@ -355,6 +355,7 @@ fn frozen_work_survives_detail_eviction_and_resumes_one_step() {
     sim.set_simulation_area(&world, p.as_vec3() + Vec3::X * 1024.0, 1.0);
     sim.step(&mut world);
     world.protect_simulation(sim.active_chunks());
+    world.set_idle_eviction(Some(240));
     for _ in 0..250 {
         world.stream_visible(&[], Vec3::ZERO);
     }
