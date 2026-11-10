@@ -1302,17 +1302,25 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState, frametimes_ms: &VecDeque
                 });
             });
             ui.add_space(8.0);
-            let gap = ui.spacing().item_spacing.x;
-            let card_width = (ui.available_width() - gap * 4.0) / 5.0;
             let hardware = &hud.hardware;
             let cpu = hardware.cpu_game.map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"));
+            let (vram, vram_unit) = memory_value(hardware.gpu_memory_bytes);
             let (ram, ram_unit) = memory_value(hardware.process_memory_bytes);
+            let cards = [
+                ("FPS", format!("{:.0}", hud.fps), ""),
+                ("TPS", format!("{:.0}", hud.tps), ""),
+                ("CPU", cpu, "%"),
+                ("GPU", percent_text(hardware.gpu_game), "%"),
+                ("VRAM", vram, vram_unit),
+                ("RAM", ram, ram_unit),
+            ];
+            let gap = ui.spacing().item_spacing.x;
+            let card_count = cards.len() as f32;
+            let card_width = (ui.available_width() - gap * (card_count - 1.0)) / card_count;
             ui.horizontal(|ui| {
-                perf_card(ui, card_width, "FPS", format!("{:.0}", hud.fps), "");
-                perf_card(ui, card_width, "TPS", format!("{:.0}", hud.tps), "");
-                perf_card(ui, card_width, "CPU", cpu, "%");
-                perf_card(ui, card_width, "GPU", percent_text(hardware.gpu_game), "%");
-                perf_card(ui, card_width, "RAM", ram, ram_unit);
+                for (name, value, unit) in cards {
+                    perf_card(ui, card_width, name, value, unit);
+                }
             });
             ui.add_space(8.0);
             ui.label(RichText::new("Frame time").heading().strong());
@@ -1997,6 +2005,8 @@ mod perf_panel_tests {
     fn perf_panel_paints_the_full_list_at_each_viewport_height() {
         let ctx = egui::Context::default();
         let mut hud = HudState::new();
+        hud.hardware.gpu_memory_bytes = Some(2_300_000_000);
+        hud.hardware.gpu_shared_memory_bytes = Some(180_000_000);
         let history = VecDeque::new();
         let sizes = [(1920.0, 1080.0), (1920.0, 1080.0), (1280.0, 720.0), (2560.0, 1440.0)];
         for (pass, (width, height)) in sizes.into_iter().enumerate() {
@@ -2025,7 +2035,8 @@ mod perf_panel_tests {
                 "F3 background {background:?} at {height}",
             );
             let cpu_rows = hud.cpu_rank.rows(&crate::perf_view::cpu_timing_tree(&hud), true);
-            for label in cpu_rows.iter().map(|row| row.label.as_str()) {
+            let cards = ["FPS", "TPS", "CPU", "GPU", "VRAM", "RAM", "2.1", "GiB"];
+            for label in cpu_rows.iter().map(|row| row.label.as_str()).chain(cards) {
                 let text = output.shapes.iter().find(|item| {
                     matches!(&item.shape, egui::Shape::Text(text) if text.galley.text() == label)
                 }).unwrap_or_else(|| panic!("missing F3 label {label:?}"));
