@@ -98,6 +98,7 @@ pub fn spawn_self_test(
     let spawned = std::thread::Builder::new().name("rt-self-test".into()).spawn({
         let tx = tx.clone();
         move || {
+            crate::wait_for_pipeline_jobs(std::time::Duration::from_secs(120));
             let result = match &registry {
                 Some(registry) => registry.rt_self_test.get_or_init(|| {
                     let result = self_test(&device, &queue, registry.pipeline.as_ref());
