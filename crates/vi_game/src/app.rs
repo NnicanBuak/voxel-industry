@@ -1514,6 +1514,7 @@ impl App {
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let upload = gfx.renderer.as_ref().map(VoxelRenderer::upload_stats).unwrap_or_default();
         self.hud.upload_detail = upload;
+        self.hud.ranges = gfx.renderer.as_ref().map(VoxelRenderer::range_report).unwrap_or_default();
         self.hud.upload_prep = gfx.renderer.as_ref().map(|r| r.upload_prep).unwrap_or_default();
         self.hud.rt_build = gfx.renderer.as_ref().map(VoxelRenderer::rt_build_stats).unwrap_or_default();
         let preparing_renderer = gfx.renderer.as_ref().is_some_and(VoxelRenderer::preparing);

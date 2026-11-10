@@ -21,8 +21,19 @@ use crate::moon_step::{ship_fraction, step_body};
 use crate::save::{capture_world, WorldCapture};
 use crate::tools::{InventoryAction, ToolInput, Toolbelt};
 
-/// Maximum player distance for granular activity; proximity never wakes terrain.
-const PLAYER_SIM_RADIUS_M: f32 = 50.0;
+/// Maximum player distance for granular activity, metres as `f32` bits; proximity never wakes
+/// terrain. Set from the graphics settings (`DrawRanges::simulation_radius_m`).
+static PLAYER_SIM_RADIUS_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(crate::graphics::DEFAULT_SIMULATION_RADIUS_M.to_bits());
+
+pub(crate) fn set_simulation_radius_m(radius: f32) {
+    PLAYER_SIM_RADIUS_BITS.store(radius.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Granular simulation radius around the player, metres.
+pub(crate) fn simulation_radius_m() -> f32 {
+    f32::from_bits(PLAYER_SIM_RADIUS_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 /// Shared by inline and worker ticks. Buildings cannot extend the player's gravity area.
 pub(crate) fn configure_simulation_area(
@@ -31,7 +42,7 @@ pub(crate) fn configure_simulation_area(
     _machines: &MachineSystem,
     focus: Vec3,
 ) {
-    sim.set_simulation_area(world, focus, PLAYER_SIM_RADIUS_M * vi_core::units::VOXELS_PER_METRE);
+    sim.set_simulation_area(world, focus, simulation_radius_m() * vi_core::units::VOXELS_PER_METRE);
 }
 
 fn obstacle(bounds: vi_machines::Obb) -> CollisionShape {

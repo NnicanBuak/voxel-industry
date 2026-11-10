@@ -970,6 +970,11 @@ impl GpuWorld {
         count
     }
 
+    /// Configured streaming radius, voxels (`None`: the default maximum).
+    pub fn set_stream_radius(&mut self, radius: Option<f32>) {
+        self.range.set_max(radius);
+    }
+
     /// Effective exact range of the stream controller, voxels.
     pub fn stream_range(&self) -> f32 {
         self.range.range()

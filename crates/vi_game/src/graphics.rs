@@ -19,9 +19,61 @@ pub const DEFAULT_VOXEL_DISTANCE_CHUNKS: u32 = 176;
 /// Voxels per chunk edge for [`GraphicsSettings::voxel_distance_chunks`].
 const DISTANCE_CHUNK_VOXELS: f32 = 8.0;
 
+/// Absolute draw ranges in metres from the camera. `None` keeps the value that `voxel_detail`,
+/// `voxel_distance` and `object_draw_radius_m` give, so old files behave as before.
+///
+/// The voxel LOD ladder has one scale: `exact_voxel_radius_m`, `near_lod_radius_m` and
+/// `far_lod_radius_m` all set it, and the first one given (in that order) wins; the others are
+/// then derived from it and shown in the F3 overlay. Values the planet size cannot show are
+/// clamped by the renderer; the overlay prints what is really in force.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrawRanges {
+    /// Exact (1-voxel) detail ends at this distance.
+    pub exact_voxel_radius_m: Option<f32>,
+    /// Cells under 8 voxels (0.8 m) end at this distance.
+    pub near_lod_radius_m: Option<f32>,
+    /// Graded detail ends here; beyond it cells are region-sized.
+    pub far_lod_radius_m: Option<f32>,
+    /// Caps the distance of object (model and building) shadows.
+    pub shadow_radius_m: Option<f32>,
+    /// Granular simulation (sand) runs within this distance of the player; default 50 m.
+    pub simulation_radius_m: Option<f32>,
+    /// Caps how far exact regions are streamed to the GPU (adaptive range shrinks below it).
+    pub streaming_radius_m: Option<f32>,
+}
+
+/// Default radius of the granular simulation around the player, metres.
+pub const DEFAULT_SIMULATION_RADIUS_M: f32 = 50.0;
+
+impl DrawRanges {
+    fn positive(value: Option<f32>) -> Option<f32> {
+        value.filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    /// Renderer overrides in voxels.
+    pub fn renderer_overrides(&self) -> vi_render::RangeOverrides {
+        let voxels = |m: Option<f32>| Self::positive(m).map(|m| m * vi_core::units::VOXELS_PER_METRE);
+        vi_render::RangeOverrides {
+            exact: voxels(self.exact_voxel_radius_m),
+            near_lod: voxels(self.near_lod_radius_m),
+            far_lod: voxels(self.far_lod_radius_m),
+            shadow: voxels(self.shadow_radius_m),
+            streaming: voxels(self.streaming_radius_m),
+        }
+    }
+
+    /// Simulation radius in metres.
+    pub fn simulation_radius(&self) -> f32 {
+        Self::positive(self.simulation_radius_m).unwrap_or(DEFAULT_SIMULATION_RADIUS_M)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GraphicsSettings {
+    /// Absolute draw, shadow, simulation and streaming ranges, metres.
+    pub ranges: DrawRanges,
     pub impostor_lod: vi_render::ImpostorLodSettings,
     /// Smoothing of the lighting normal of voxel surfaces (voxels always have face normals); one
     /// choice instead of separate filter switches. Saved as `normals` by earlier versions.
@@ -175,6 +227,7 @@ impl Default for GraphicsSettings {
             mouse_sensitivity: 1.0,
             rt_split: 1,
             object_draw_radius_m: 64,
+            ranges: DrawRanges::default(),
             dust: true,
             reflections: true,
             reflection_quality: LightingQuality::default(),
@@ -392,6 +445,8 @@ impl GraphicsSettings {
         renderer.set_voxel_detail_budget(self.voxel_budget_bytes());
         renderer.voxel_lod_pixels = self.voxel_lod_pixels();
         renderer.voxel_distance_voxels = self.voxel_distance_voxels();
+        renderer.set_range_overrides(self.ranges.renderer_overrides());
+        crate::sim_worker::set_simulation_radius_m(self.ranges.simulation_radius());
         renderer.normals.set_settings(vi_render::NormalSettings {
             strength: self.smoothness.strength(),
             filter_radius: self.smoothness.filter_radius(),
@@ -1321,6 +1376,19 @@ mod tests {
             let saved = ron::to_string(&settings).unwrap();
             assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().sound_volume, volume);
         }
+    }
+
+    #[test]
+    fn draw_ranges_are_optional_metres_and_convert_to_voxels() {
+        let defaults = GraphicsSettings::from_ron("()").unwrap();
+        assert_eq!(defaults.ranges, DrawRanges::default());
+        assert_eq!(defaults.ranges.simulation_radius(), DEFAULT_SIMULATION_RADIUS_M);
+        let set = GraphicsSettings::from_ron(
+            "(ranges: (exact_voxel_radius_m: Some(80.0), streaming_radius_m: Some(200.0), simulation_radius_m: Some(30.0), shadow_radius_m: Some(-1.0)))",
+        ).unwrap();
+        let o = set.ranges.renderer_overrides();
+        assert_eq!((o.exact, o.streaming, o.shadow, o.near_lod), (Some(800.0), Some(2000.0), None, None));
+        assert_eq!(set.ranges.simulation_radius(), 30.0);
     }
 
     #[test]

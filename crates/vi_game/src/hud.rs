@@ -89,6 +89,8 @@ pub struct HudState {
     pub cache: vi_render::CacheStats,
     pub upload_prep: vi_render::UploadPrepTimes,
     pub upload_detail: UploadStats,
+    /// Draw ranges in force during the last frame, voxels.
+    pub ranges: vi_render::RangeReport,
     pub rt_build: vi_render::RtBuildStats,
     /// Smoothing and ranking of the F3 GPU and CPU timing lists.
     pub gpu_rank: crate::perf_rows::PerfSmoother,
@@ -135,6 +137,7 @@ impl HudState {
             gpu_driver: String::new(),
             display_hz: None,
             upload_detail: Default::default(),
+            ranges: Default::default(),
             upload_prep: Default::default(),
             rt_build: Default::default(),
             gpu_rank: Default::default(),
@@ -1490,6 +1493,18 @@ pub fn draw(
                     });
                 }
                 ui.label(format!("Render scale: {:.0}%", game.graphics.scale_in_use * 100.0));
+                {
+                    let m = |voxels: f32| voxels * vi_core::units::WORLD_VOXEL_SIZE_M;
+                    let r = hud.ranges;
+                    ui.label(format!(
+                        "Ranges (m): exact {:.0}; near LOD {:.0}; far LOD {:.0}; objects {:.0}",
+                        m(r.exact), m(r.near_lod), m(r.far_lod), m(r.object_draw)
+                    ));
+                    ui.label(format!(
+                        "Shadows {:.0}; streaming {:.0}; simulation {:.0}",
+                        m(r.shadow), m(r.streaming), game.graphics.ranges.simulation_radius()
+                    ));
+                }
                 ui.label(format!("Shadows: {}", crate::graphics::shadow_name(game.graphics.shadows)));
                 ui.label(format!("Render mode: {}",if game.graphics.progressive==1 {"Standard"} else {"Cached Progressive"}));
                 ui.label(format!("GI: {}",if game.graphics.gi {"On"} else {"Off"}));
