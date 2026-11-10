@@ -103,9 +103,9 @@ const BLADE_NORMAL: Vec3 = Vec3::new(-0.012_900_4, 0.412_811_4, 0.910_725_2);
 /// Footprint of the heap inside the dish walls, in plate coordinates (metres): centre across and
 /// along the plate, half sizes, the dish floor height along the normal and the highest the heap
 /// may reach (just under the central rib's top and below the walls).
-const BLADE_HEAP_CENTRE: [f32; 2] = [0.0, -0.11];
-const BLADE_HEAP_HALF: [f32; 2] = [0.06, 0.075];
-const BLADE_FLOOR_H: f32 = -0.029;
+const BLADE_HEAP_CENTRE: [f32; 2] = [0.0, 0.093];
+const BLADE_HEAP_HALF: [f32; 2] = [0.06, 0.046];
+const BLADE_FLOOR_H: f32 = 0.017;
 const BLADE_HEAP_MAX_H: f32 = 0.029;
 
 /// Heap on the blade for a fill share 0..1: matrix from heap space (x across, y along, z up from
@@ -123,9 +123,9 @@ fn shovel_heap_local(fill: f32) -> Option<(Mat4, Vec3)> {
 const SHOVEL_REACH: f32 = 1.25;
 /// Shovel model size relative to the authored one when it lies on the ground; the grip point scales with it.
 const SHOVEL_SCALE: f32 = 1.510;
-/// Forward lean of the torso the dig clip may keep, radians (10 degrees): the clip bends the
-/// whole body over the blade, the rest of the lean is taken out.
-const DIG_LEAN_MAX: f32 = 10.0 * std::f32::consts::PI / 180.0;
+/// Forward lean of the torso the dig clip may keep, radians. Unlimited (pi): the Anim_Lopata_Kopka
+/// squat and bend play as authored; lower it to take part of the lean out.
+const DIG_LEAN_MAX: f32 = std::f32::consts::PI;
 /// Standing breath: period, chest lift (metres, model space) and arm sway (radians, 2 degrees).
 const BREATH_PERIOD_S: f32 = 3.0;
 const BREATH_LIFT_M: f32 = 0.01;
@@ -555,7 +555,7 @@ impl PlayerModel {
     fn shovel_instance(&self, body: &ModelInstance, pose: &BodyPose, shadow_only: bool) -> ModelInstance {
         let blend = pose.fade.map(|(clip, time, weight)| vi_render::ClipBlend { clip: self.shovel_clip(clip), time, weight });
         // Loaded: the shovel sits in the dig clip's last frame, where the arms hold it.
-        let gripped = pose.grip >= 1.0 && pose.clip != Clip::ShovelDig;
+        let gripped = pose.grip >= 0.5 && pose.clip != Clip::ShovelDig;
         let (animation, time, looping) = if gripped {
             (self.shovel_clip(Clip::ShovelDig), crate::body_rig::DIG_CLIP_S, false)
         } else {
@@ -1216,7 +1216,7 @@ mod tests {
         };
         let (start, near_start) = at(0.0);
         let (end, near_end) = at(crate::body_rig::DIG_CLIP_S);
-        assert!(near_start < 0.4 && near_end < 0.4, "point strays from the blade: {near_start} {near_end}");
+        assert!(near_start < 0.15 && near_end < 0.15, "point strays from the blade: {near_start} {near_end}");
         let travel = (0..=10).map(|k| at(k as f32 / 10.0 * crate::body_rig::DIG_CLIP_S).0.distance(start)).fold(0.0f32, f32::max);
         eprintln!("blade point: start {start:?} end {end:?} max travel {travel}");
         assert!(travel > 0.1, "the point does not follow the dig");
@@ -1586,7 +1586,7 @@ mod tests {
         assert!(BLADE_ACROSS.dot(BLADE_ALONG).abs() < 1e-4 && BLADE_ACROSS.dot(BLADE_NORMAL).abs() < 1e-3 && BLADE_ALONG.dot(BLADE_NORMAL).abs() < 1e-4);
         // Full heap stays inside the dish: below the walls' top and within the plate.
         let top = m2.transform_point3(Vec3::Z * h2.z).dot(BLADE_NORMAL);
-        assert!(top <= 0.005, "heap top {top} above the dish walls");
+        assert!(top <= BLADE_FLOOR_H + 0.034, "heap top {top} above the dish walls");
         assert!(BLADE_HEAP_HALF[0] < 0.075 && BLADE_HEAP_CENTRE[1] - BLADE_HEAP_HALF[1] > -0.2);
     }
 

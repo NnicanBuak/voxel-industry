@@ -1798,7 +1798,7 @@ impl Game {
             orbit: self.third_person && self.orbit_camera && self.camera_override.is_none(),
             crouch: self.player.is_crouching() && self.player.grounded,
             pouring: self.tools.tool == Tool::Shovel && self.tools.blowing(),
-            carrying: self.tools.tool == Tool::Shovel && self.tools.shovel_payload().is_some(),
+            carrying: self.tools.tool == Tool::Shovel && self.tools.shovel_loaded(),
             aim_look,
             dt,
         });

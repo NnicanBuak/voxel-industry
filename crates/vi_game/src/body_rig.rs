@@ -564,8 +564,9 @@ impl BodyRig {
         if self.idle_arms < 0.001 {
             self.idle_arms = 0.0;
         }
-        // The dig clip's grip applies while loaded and not in the dig itself (that clip plays whole).
-        let grip_want = if i.tool == Tool::Shovel && i.carrying && want != Clip::ShovelDig { 1.0 } else { 0.0 };
+        // The grip share keeps rising during the dig itself (the layer is skipped while that clip
+        // plays whole), so no idle pose shows between the dig and the loaded pose.
+        let grip_want = if i.tool == Tool::Shovel && i.carrying { 1.0 } else { 0.0 };
         self.grip += (grip_want - self.grip) * (1.0 - (-AIM_BLEND_RATE * i.dt).exp());
         if self.grip < 0.001 {
             self.grip = 0.0;
@@ -1483,10 +1484,13 @@ mod tests {
         i.tool = Tool::Pickaxe;
         ticks(&mut rig, &i, 120);
         assert_eq!(rig.pose().grip, 0.0);
-        // The dig itself plays whole: no layer on top of it.
+        // The dig itself plays whole; the grip is already full when it ends (no idle in between).
         i.tool = Tool::Shovel;
         i.swing = Some(0.5);
         ticks(&mut rig, &i, 120);
-        assert_eq!((rig.pose().clip, rig.pose().grip), (Clip::ShovelDig, 0.0));
+        assert_eq!((rig.pose().clip, rig.pose().grip), (Clip::ShovelDig, 1.0));
+        i.swing = None;
+        ticks(&mut rig, &i, 60);
+        assert_eq!((rig.pose().clip, rig.pose().grip), (Clip::ShovelIdle, 1.0));
     }
 }
