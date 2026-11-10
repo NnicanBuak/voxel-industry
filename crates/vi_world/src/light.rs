@@ -65,6 +65,8 @@ pub trait LightSource {
     }
 }
 
+/// Light levels lost when an opaque brick borrows light from an opaque neighbour's open neighbour.
+const BORROW_FALL_OFF: u8 = 2;
 const UNKNOWN: u8 = 0;
 const OPAQUE: u8 = 1;
 const OPEN: u8 = 2;
@@ -590,13 +592,25 @@ impl LightField {
                     OPEN => self.level[SKY][i] as u32 | (self.level[BLOCK][i] as u32) << 4 | (self.level[GLOW][i] as u32) << 8,
                     _ => {
                         let (mut sky, mut block, mut glow) = (self.level[SKY][i], self.level[BLOCK][i], self.level[GLOW][i]);
+                        let mut touches_open = false;
                         for d in DIRS {
                             let m = b + d;
                             if self.contains(m) && self.kind[self.index(m)] == OPEN {
+                                touches_open = true;
                                 sky = sky.max(self.level[SKY][self.index(m)]);
                                 block = block.max(self.level[BLOCK][self.index(m)]);
                                 glow = glow.max(self.level[GLOW][self.index(m)]);
                             }
+                        }
+                        if !touches_open {
+                            // Not loaded yet (reads as opaque) or deep rock: borrow the dimmed light
+                            // of opaque neighbours that touch open air, so unloaded cave chunks
+                            // blend into the surrounding cave shading instead of going black.
+                            // Deep rock stays unseen, so it costs nothing visible.
+                            let (s, bl, g) = self.borrowed_light(b);
+                            sky = sky.max(s);
+                            block = block.max(bl);
+                            glow = glow.max(g);
                         }
                         sky as u32 | (block as u32) << 4 | (glow as u32) << 8
                     }
@@ -604,6 +618,29 @@ impl LightField {
                 out.push(packed as f32);
             }
         }
+    }
+
+    /// Brightest (sky, block, glow) light, each reduced by `BORROW_FALL_OFF`, that opaque
+    /// neighbours of `b` receive from open bricks next to them.
+    fn borrowed_light(&self, b: IVec3) -> (u8, u8, u8) {
+        let mut best = (0u8, 0u8, 0u8);
+        for d in DIRS {
+            let m = b + d;
+            if !self.contains(m) || self.kind[self.index(m)] != OPAQUE {
+                continue;
+            }
+            for e in DIRS {
+                let o = m + e;
+                if o == b || !self.contains(o) || self.kind[self.index(o)] != OPEN {
+                    continue;
+                }
+                let j = self.index(o);
+                best.0 = best.0.max(self.level[SKY][j].saturating_sub(BORROW_FALL_OFF));
+                best.1 = best.1.max(self.level[BLOCK][j].saturating_sub(BORROW_FALL_OFF));
+                best.2 = best.2.max(self.level[GLOW][j].saturating_sub(BORROW_FALL_OFF));
+            }
+        }
+        best
     }
 }
 

@@ -818,6 +818,8 @@ fn lod_pixels() -> f32 { return clamp(frame.fog_color.w, 0.25, 16.0); }
 // High voxel detail. Far surfaces get no cached indirect light updates and no shadow rays, only
 // the sun term and the ambient stand-in, because the LOD cells there hide those details.
 const FAR_FOOTPRINT: f32 = 1.4;
+// Shadow rays fade out between this share of the far distance and the far distance itself.
+const SHADOW_FADE_START: f32 = 0.7;
 fn is_far(distance_voxels: f32) -> bool {
     return distance_voxels * pixel_angle() * lod_pixels() > FAR_FOOTPRINT;
 }
@@ -1349,10 +1351,29 @@ fn sun_shadow_surface(surface: vec3f, voxel_start: vec3f, t_base: f32) -> f32 {
     // at the real receiver, so a low panel or the rim of an aperture is never skipped.
     let model = model_shadow_visibility(surface);
     if (model <= 0.0) { return 0.0; }
-    // Far surfaces: LOD cells hide cast shadows, so no sun ray is traced; the sun term alone shows.
-    if (is_far(t_base)) { return model * sun_sky_access(surface); }
-    return model * select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
+    // Far surfaces (LOD): no cast shadows at all, only the cave gate; global shading carries the look.
+    // The traced shadow fades out over the last part of the detailed zone, so there is no hard edge
+    // and no half-drawn shadow band where the sun ray would cross coarse cells.
+    let fade = far_shadow_fade(t_base);
+    if (fade >= 1.0) { return model * far_sun_access(surface); }
+    let traced = select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
         SHADOW_STEPS, t_base, hulls_hidden(), false).hit);
+    return model * mix(traced, far_sun_access(surface), fade);
+}
+
+// 0 inside the detailed zone, 1 from the far distance on; smooth in between (camera distance, voxels).
+fn far_shadow_fade(distance_voxels: f32) -> f32 {
+    let far_distance = FAR_FOOTPRINT / max(pixel_angle() * lod_pixels(), 1e-9);
+    return smoothstep(SHADOW_FADE_START * far_distance, far_distance, distance_voxels);
+}
+
+// Sun share of a far surface from sky light alone. Sampled one light cell above the ground: the
+// coarse cells under a rough surface hold solid voxels (sky 0) and would paint dark patches on
+// open terrain. Caves stay dark because their air cells have no sky light.
+const FAR_SKY_LIFT: f32 = 12.0;
+fn far_sun_access(surface: vec3f) -> f32 {
+    let up = normalize(surface - frame.world.xyz);
+    return sun_sky_access(surface + up * FAR_SKY_LIFT);
 }
 fn sun_shadow(p: vec3f, t_base: f32) -> f32 {
     return sun_shadow_surface(p, p, t_base);
