@@ -1,4 +1,5 @@
 //! Full-resolution intersection reuse. GPU coverage and four-frame deadlines override budgets.
+use crate::PipelineGate as _;
 use crate::{wgpu, Camera, ShaderCache};
 use bytemuck::{Pod, Zeroable};
 use std::sync::mpsc::{self, Receiver};
@@ -150,7 +151,7 @@ impl CachedRenderer {
             "cache_classify",
         ]
         .map(|entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.create_compute_pipeline_gated(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 module: &m,
@@ -697,7 +698,7 @@ fn overlay_pipeline(
     cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     let constants = [];
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
         multiview_mask: None,
         label: Some(fragment),
         layout: Some(layout),

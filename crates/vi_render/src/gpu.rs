@@ -138,6 +138,7 @@ impl Gpu {
         log::info!("GPU: {} ({:?})", info.name, info.backend);
         log::info!("GPU details: type={:?}; vendor=0x{:04x}; device=0x{:04x}; driver={:?}; driver_info={:?}",
             info.device_type, info.vendor, info.device, info.driver, info.driver_info);
+        crate::configure_pipeline_gate(info.vendor);
         log::info!("GPU features: {:?}; limits: {:?}; downlevel: {:?}",
             adapter.features(), adapter.limits(), adapter.get_downlevel_capabilities());
 

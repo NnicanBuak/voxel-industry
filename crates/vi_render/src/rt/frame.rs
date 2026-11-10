@@ -2,6 +2,7 @@
 //! lighting pass that runs the shared `shade_hit` on both. The scene bind group (group 0) is the
 //! one every other voxel pass uses; group 1 holds the acceleration structure and the buffers.
 
+use crate::PipelineGate as _;
 use wgpu::util::DeviceExt;
 
 use super::{RtGi, RtScene};
@@ -149,7 +150,7 @@ impl RtFrame {
         });
         let compute_pipeline = |entry: &'static str| {
             let constants = [("HARDWARE_TRAVERSAL", if entry.starts_with("rt_") { 1.0 } else { 0.0 })];
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.create_compute_pipeline_gated(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&trace_pipeline_layout),
                 module: &trace_module,
@@ -164,7 +165,7 @@ impl RtFrame {
         let dda_shadow = compute_pipeline("dda_shadow");
         let constants = [("SHADOW_FROM_BUFFER", 1.0), ("EVALUATE_SHADOWS", 1.0)];
         let options = || wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() };
-        let light = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let light = device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
             multiview_mask: None,
             label: Some("rt light"),
             layout: Some(&light_pipeline_layout),

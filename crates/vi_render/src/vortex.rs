@@ -1,4 +1,5 @@
 //! GPU ribbons for suction: CPU work is bounded by receivers and 32 influence bins.
+use crate::PipelineGate as _;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
@@ -391,7 +392,7 @@ impl VortexRenderer {
                 label: Some("vortex"),
                 source: wgpu::ShaderSource::Wgsl(include_str!("shaders/vortex.wgsl").into()),
             });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
                 multiview_mask: None,
                 label: Some("depth-tested vortex ribbons"),
                 layout: Some(&pipeline_layout),

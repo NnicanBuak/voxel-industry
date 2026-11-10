@@ -1,4 +1,5 @@
 //! Render-only, toroidal 3D density cache. World storage and simulation stay authoritative.
+use crate::PipelineGate as _;
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Vec3};
 
@@ -169,7 +170,7 @@ impl Clipmaps {
             bind_group_layouts: &[Some(layout), Some(&update_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = device.create_compute_pipeline_gated(&wgpu::ComputePipelineDescriptor {
             label: Some("3D density clipmaps"),
             layout: Some(&pipeline_layout),
             module: &module,

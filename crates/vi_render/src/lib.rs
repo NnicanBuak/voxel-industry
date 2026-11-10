@@ -81,6 +81,43 @@ pub(crate) fn wait_for_pipeline_jobs(timeout: std::time::Duration) {
     }
 }
 
+/// Whether driver pipeline compilation is serialized across threads; see [`PipelineGate`].
+static SERIALIZE_PIPELINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PIPELINE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Chooses serialized pipeline creation for the adapter. Intel's Vulkan driver (igvk64.dll) crashed
+/// with an access violation at one fixed offset when several threads created pipelines at once
+/// (menu/optional/shadow/RT pipeline threads plus the main thread, all inside igc-default64.dll),
+/// so on Intel only one `create_*_pipeline` runs at a time. `VI_SERIAL_PIPELINES=0|1` overrides.
+pub(crate) fn configure_pipeline_gate(vendor: u32) {
+    let forced = std::env::var("VI_SERIAL_PIPELINES").ok().map(|v| v != "0");
+    let on = forced.unwrap_or(vendor == 0x8086);
+    SERIALIZE_PIPELINES.store(on, std::sync::atomic::Ordering::Release);
+    log::info!("pipeline creation serialized across threads: {on}");
+}
+
+/// `create_render_pipeline` / `create_compute_pipeline` that take the process-wide gate when it is on.
+pub(crate) trait PipelineGate {
+    fn create_render_pipeline_gated(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline;
+    fn create_compute_pipeline_gated(&self, desc: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline;
+}
+
+fn pipeline_gate() -> Option<std::sync::MutexGuard<'static, ()>> {
+    SERIALIZE_PIPELINES.load(std::sync::atomic::Ordering::Acquire)
+        .then(|| PIPELINE_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
+impl PipelineGate for wgpu::Device {
+    fn create_render_pipeline_gated(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
+        let _gate = pipeline_gate();
+        self.create_render_pipeline(desc)
+    }
+    fn create_compute_pipeline_gated(&self, desc: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline {
+        let _gate = pipeline_gate();
+        self.create_compute_pipeline(desc)
+    }
+}
+
 pub use rt::RtBuildStats;
 
 #[cfg(test)]

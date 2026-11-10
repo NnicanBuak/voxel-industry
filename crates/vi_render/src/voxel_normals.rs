@@ -6,6 +6,7 @@
 //! Dirty pages retain their last published normals until the complete replacement is ready.
 //! Only a genuinely uncached surface uses a geometric fallback.
 
+use crate::PipelineGate as _;
 use glam::IVec3;
 
 const PAGE_COUNT: u64 = 4096;
@@ -103,7 +104,7 @@ impl VoxelNormalCache {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("voxel normal precomputation"), bind_group_layouts: &[Some(layout)], immediate_size: 0,
         });
-        let pipeline = |entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = |entry| device.create_compute_pipeline_gated(&wgpu::ComputePipelineDescriptor {
             label: Some(entry), layout: Some(&pipeline_layout), module: &module, entry_point: Some(entry),
             compilation_options: Default::default(), cache,
         });

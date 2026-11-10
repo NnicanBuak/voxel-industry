@@ -1,3 +1,4 @@
+use crate::PipelineGate as _;
 use super::*;
 use wgpu::util::DeviceExt;
 
@@ -57,7 +58,7 @@ async fn run(
             })
         })
         .collect();
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline = device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
         label: Some("bake six orthographic views"),
         layout: None,
         vertex: wgpu::VertexState {

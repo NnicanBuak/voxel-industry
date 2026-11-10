@@ -1,6 +1,7 @@
 //! Standalone ray probe over an [`RtScene`]: first solid voxel per ray, read back to the CPU. Used by
 //! the startup self-test and by the GPU tests; the frame passes live in [`super::frame`].
 
+use crate::PipelineGate as _;
 use super::RtScene;
 
 pub struct Probe {
@@ -18,7 +19,7 @@ impl Probe {
             label: Some("rt probe"),
             source: wgpu::ShaderSource::Wgsl(include_str!("probe.wgsl").into()),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = device.create_compute_pipeline_gated(&wgpu::ComputePipelineDescriptor {
             label: Some("rt probe"),
             layout: None,
             module: &module,
