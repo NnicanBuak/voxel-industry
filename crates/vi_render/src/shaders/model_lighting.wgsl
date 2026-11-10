@@ -47,7 +47,7 @@ fn shade_model_surface(base: vec4f, alpha: f32, n: vec3f, geometric_normal: vec3
         // remain inside its stair steps. Normal maps must not steer this offset.
         // Geometry shadows skip hulls and retain their small receiver bias.
         let voxel_bias = select(1.5, 0.05, hulls_hidden());
-        shadow = sun_shadow_surface(world + geometric_normal * 0.05,
+        shadow = sun_shadow_surface_object(world + geometric_normal * 0.05,
             world + geometric_normal * voxel_bias, length(world-frame.cam_pos.xyz));
     }
     let direct = (diffuse+specular) * nl * frame.sun_dir.w * shadow * mix(1.0, occlusion, AO_DIRECT);
