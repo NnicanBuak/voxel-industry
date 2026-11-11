@@ -432,7 +432,10 @@ fn fs_hvic_gather(in: FullscreenOut) -> @location(0) vec4f {
         light /= weight;
     }
     let albedo = materials[cached_tags(r) & 255u].rgb;
-    return vec4f(light * albedo * hvic.tuning.y, 0.0);
+    // Indirect light fades out over the same band as the cast shadows instead of switching off at
+    // `is_far`, so crossing the far distance changes the mean brightness smoothly, not by a step.
+    let near_share = 1.0 - far_shadow_fade(distance_to_camera);
+    return vec4f(light * albedo * hvic.tuning.y * near_share, 0.0);
 }
 
 // HVIC debug view: irradiance of the cell under each pixel, cell borders dark, cells that got a

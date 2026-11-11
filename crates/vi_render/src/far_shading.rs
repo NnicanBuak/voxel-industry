@@ -81,7 +81,21 @@ mod tests {
         assert!(COMMON.contains("fn far_sun_access"), "far sun share comes from sky light above the ground");
         assert!(NORMALS.contains("return far_lod_normal(p, n, footprint);"),
             "coarse LOD hits must use the face-based normal");
-        assert!(COMMON.contains("levels.x = mix(levels.x, 1.0, far_shadow_fade("),
-            "far ambient must not read the unknown light cascade");
+        // Far ambient blends towards the coarse lifted estimate, never towards a constant.
+        assert!(COMMON.contains("mix(exact_level, coarse_sky_level(base), fade)"),
+            "far ambient must use the shared coarse sky estimate");
+        assert!(!COMMON.contains("mix(levels.x, 1.0,"), "far ambient must not be forced to open sky");
+        assert!(COMMON.contains("return model * far_sun_access(surface);"),
+            "a fully faded far surface keeps the sky gate");
+    }
+
+    #[test]
+    fn shadows_off_only_drops_the_traced_term() {
+        // The Shadows Off branch must keep the far blend of the sky gate and never touch ambient.
+        let off = COMMON.split("if (frame.params.w < 0.0) {").nth(1).expect("shadows-off branch");
+        let off = off.split("// Natural terrain's DDA skip").next().unwrap();
+        assert!(off.contains("far_sun_access(surface)") && off.contains("sun_sky_access(surface)"));
+        let ambient = COMMON.split("fn light_channels(").nth(1).unwrap().split("fn lighting_with(").next().unwrap();
+        assert!(!ambient.contains("params.w"), "ambient channels must not read the shadow mode");
     }
 }

@@ -49,6 +49,11 @@ fn run_probe(gpu: &crate::Gpu, renderer: &VoxelRenderer, frame: &FrameUniforms, 
                     if (gid.x >= arrayLength(&queries)) { return; }
                     let p = queries[gid.x].xyz;
                     let up = vec3f(0.0, 1.0, 0.0);
+                    if (queries[gid.x].w > 3.5) {
+                        let t = length(frame.cam_pos.xyz - p);
+                        answers[gid.x] = vec4f(sun_shadow_surface(p, p, t), light_channels(p, up, 1.0).sky_visibility, 0.0, 0.0);
+                        return;
+                    }
                     if (queries[gid.x].w > 2.5) {
                         answers[gid.x] = vec4f(far_sun_access(p), 0.0, 0.0, 0.0);
                         return;
@@ -475,4 +480,90 @@ fn cave_ambient_ignores_depth() {
         }
     }
     assert!(lifts[0][0][1] > lifts[0][0][0], "no lift at all");
+}
+
+/// Base light must not depend on Shadows hard/off, camera distance (either side of the far
+/// footprint), residency (light settled vs still unknown) or whether a spot was edited: open sky
+/// keeps one sun gate and one sky visibility, a sealed cavity stays dark in every combination.
+#[test]
+#[ignore = "requires native GPU"]
+fn base_light_is_stable_across_shadows_distance_and_residency() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let mut world = vi_world::test_util::small_world(64);
+    let mut renderer = VoxelRenderer::new_cached(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &world,
+        gpu.pipeline_cache.clone(),
+    );
+    let centre = world.center();
+    let sky_point = centre + Vec3::Y * (world.radius() + 6.0);
+    // Edited: 24^3 voxels of air sealed 40 voxels under the surface. Pristine: the open ground above.
+    let lo: IVec3 = ((centre + Vec3::Y * (world.radius() - 40.0)).as_ivec3() >> 3) << 3;
+    for z in 0..24 {
+        for y in 0..24 {
+            for x in 0..24 {
+                world.set(lo + IVec3::new(x, y, z), vi_core::AIR);
+            }
+        }
+    }
+    renderer.set_focus(sky_point);
+    renderer.cave_ambient = 0.0;
+    for _ in 0..4000 {
+        renderer.sync(&gpu.device, &gpu.queue, &mut world);
+        if renderer.light.field.is_settled() && renderer.light.far.is_settled() {
+            break;
+        }
+    }
+    assert!(renderer.light.field.is_settled() && renderer.light.far.is_settled(), "light never settled");
+    renderer.sync(&gpu.device, &gpu.queue, &mut world);
+    let (o, f) = (renderer.light.field.origin(), renderer.light.far.origin());
+    let mut frame = FrameUniforms::zeroed();
+    frame.light_origin = [o.x, o.y, o.z, LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.light_far = [f.x, f.y, f.z, FAR_LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.sun_dir = [0.0, 1.0, 0.0, 1.0];
+    frame.world = [centre.x, centre.y, centre.z, 0.0];
+    frame.dims = [renderer.gpu_world.dims(), 0, 0, renderer.gpu_world.root_height()];
+    frame.terrain = renderer.terrain;
+    frame.generator = renderer.generator;
+    frame.helmet[1] = renderer.gpu_world.explicit_radius();
+    frame.helmet[3] = renderer.terrain_lipschitz;
+    frame.cam_fwd = [0.0, 0.0, 1.0, 0.0];
+    // Shadow ray reach in voxels (zero would make every trace miss).
+    frame.lod_distances = [0.0, 0.0, 0.0, 1000.0];
+    // Far footprint: 1.4 / (0.001 * 1) = 1400 voxels; the shadow fade starts at 980.
+    frame.fog_color = [0.0, 0.0, 0.0, 1.0];
+    let cavity = (lo + IVec3::splat(12)).as_vec3();
+    let points = [
+        [sky_point.x, sky_point.y, sky_point.z, 4.0],
+        [cavity.x, cavity.y, cavity.z, 4.0],
+    ];
+    let check = |frame: &mut FrameUniforms, resident: bool| {
+        for shadows in [1.0f32, -1.0] {
+            // Near, mid-band and far on the camera side; the point stays put.
+            for distance in [20.0f32, 1200.0, 5000.0] {
+                let cam = sky_point + Vec3::X * distance;
+                frame.cam_pos = [cam.x, cam.y, cam.z, 0.001];
+                frame.params = [0.0, 1.0, 1.0, shadows];
+                let r = run_probe(&gpu, &renderer, frame, &points);
+                let tag = format!("resident={resident} shadows={shadows} distance={distance}");
+                assert!(r[0][0] > 0.95, "{tag}: open sun gate {:?}", r[0]);
+                assert!(r[0][1] > 0.5, "{tag}: open sky visibility {:?}", r[0]);
+                assert!(r[1][0] < 0.05, "{tag}: cavity sun {:?}", r[1]);
+                // The 32-voxel far cascade smears a little sky into the cavity (~0.06 vs ~0 near).
+                assert!(r[1][1] < 0.1, "{tag}: cavity sky visibility {:?}", r[1]);
+                // Sky visibility ignores both the shadow mode and the camera distance.
+                assert!((r[0][1] - 1.0).abs() < 0.05, "{tag}: open sky drifted {:?}", r[0]);
+            }
+        }
+    };
+    check(&mut frame, true);
+
+    // Demoted: nothing classified yet; the geometry probe stands in for the light field.
+    let unknown = vec![vi_world::light::UNKNOWN_SAMPLE as f32; LIGHT_WINDOW.pow(3) as usize + FAR_LIGHT_WINDOW.pow(3) as usize];
+    gpu.queue.write_buffer(&renderer.materials, LIGHT_BASE_VEC4 * 16, bytemuck::cast_slice(&unknown));
+    frame.light_origin[3] *= -1;
+    frame.light_far[3] *= -1;
+    check(&mut frame, false);
 }

@@ -55,6 +55,11 @@ enum DebugView {
     #[cfg(any(debug_assertions, test))]
     Residency,
     Hvic,
+    LightSun,
+    LightSky,
+    LightCastShadow,
+    LightAo,
+    LightAmbient,
 }
 
 impl DebugView {
@@ -71,6 +76,23 @@ impl DebugView {
             #[cfg(any(debug_assertions, test))]
             Self::Residency => "Residency",
             Self::Hvic => "HVIC",
+            Self::LightSun => "Light: Sun Diffuse",
+            Self::LightSky => "Light: Sky Visibility",
+            Self::LightCastShadow => "Light: Cast Shadow",
+            Self::LightAo => "Light: AO",
+            Self::LightAmbient => "Light: Sky Ambient",
+        }
+    }
+
+    /// Light channel shown by the view (1..5), 0 for every other view.
+    fn light_channel(self) -> u32 {
+        match self {
+            Self::LightSun => 1,
+            Self::LightSky => 2,
+            Self::LightCastShadow => 3,
+            Self::LightAo => 4,
+            Self::LightAmbient => 5,
+            _ => 0,
         }
     }
 
@@ -85,7 +107,12 @@ impl DebugView {
             Self::RayTraversal => Self::TraversalTree,
             Self::TraversalTree => Self::Residency,
             Self::Residency => Self::Hvic,
-            Self::Hvic => Self::Normal,
+            Self::Hvic => Self::LightSun,
+            Self::LightSun => Self::LightSky,
+            Self::LightSky => Self::LightCastShadow,
+            Self::LightCastShadow => Self::LightAo,
+            Self::LightAo => Self::LightAmbient,
+            Self::LightAmbient => Self::Normal,
         }
     }
 }
@@ -1410,7 +1437,8 @@ impl App {
             }
             renderer.wireframe = self.debug_view == DebugView::Wireframe;
             renderer.surface_grid = self.debug_view == DebugView::SurfaceGrid;
-            renderer.normals_debug = self.debug_view == DebugView::Normals;
+            renderer.light_debug = self.debug_view.light_channel();
+            renderer.normals_debug = self.debug_view == DebugView::Normals || renderer.light_debug != 0;
             renderer.structure_debug = match self.debug_view {
                 #[cfg(any(debug_assertions, test))]
                 DebugView::TraversalTree => 1,

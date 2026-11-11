@@ -1371,7 +1371,13 @@ fn sun_shadow_surface_object(surface: vec3f, voxel_start: vec3f, t_base: f32) ->
 }
 
 fn sun_shadow_surface_margin(surface: vec3f, voxel_start: vec3f, t_base: f32, margin: f32) -> f32 {
-    if (frame.params.w < 0.0) { return sun_sky_access(surface); }
+    // Shadows Off removes only the traced occlusion. The sky-access gate stays and follows the same
+    // near -> far blend as the traced path, so both modes agree on open ground and in caves.
+    if (frame.params.w < 0.0) {
+        let fade_off = far_shadow_fade(t_base);
+        if (fade_off <= 0.0) { return sun_sky_access(surface); }
+        return mix(sun_sky_access(surface), far_sun_access(surface), fade_off);
+    }
     // Natural terrain's DDA skip suppresses grain-scale noise; model silhouettes still start
     // at the real receiver, so a low panel or the rim of an aperture is never skipped.
     let model = model_shadow_visibility_margin(surface, margin);
@@ -1381,7 +1387,9 @@ fn sun_shadow_surface_margin(surface: vec3f, voxel_start: vec3f, t_base: f32, ma
     // out over the last part of the detailed zone, so there is no hard edge and no half-drawn
     // shadow band where the sun ray would cross coarse cells.
     let fade = far_shadow_fade(t_base);
-    if (fade >= 1.0) { return model; }
+    // Fully faded: the sky gate still applies, so a far cave mouth stays dark exactly as it does
+    // inside the fade band (returning `model` here made the gate vanish at the band's end).
+    if (fade >= 1.0) { return model * far_sun_access(surface); }
     let traced = select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
         SHADOW_STEPS, t_base, hulls_hidden(), false).hit);
     if (fade <= 0.0) { return model * traced; }
@@ -1394,14 +1402,28 @@ fn far_shadow_fade(distance_voxels: f32) -> f32 {
     return smoothstep(SHADOW_FADE_START * far_distance, far_distance, distance_voxels);
 }
 
-// Sun share of a far surface from sky light alone. Sampled one light cell above the ground: the
-// coarse cells under a rough surface hold solid voxels (sky 0) and would paint dark patches on
-// open terrain. Caves stay dark because their air cells have no sky light.
+// Coarse sky level of a surface, shared by the far sun gate and the far sky ambient (one SkyVisibility
+// estimate). Sampled FAR_SKY_LIFT voxels above the ground: the coarse cells under a rough surface hold
+// solid voxels (sky 0) and would paint dark patches on open terrain. Caves stay dark because their air
+// cells have no sky light, and while light is unsettled `surface_sky_level` falls back to the geometry
+// probe. Cost: one `light_levels` (<= 2 windows x 8 loads) per pixel, memoised per lifted voxel so the
+// sun gate and the ambient of one pixel pay it once.
 const FAR_SKY_LIFT: f32 = 12.0;
-fn far_sun_access(surface: vec3f) -> f32 {
+var<private> lifted_sky_key: vec3i = vec3i(-2147483647);
+var<private> lifted_sky_raw: f32 = 0.0;
+fn coarse_sky_level(surface: vec3f) -> f32 {
     let up = normalize(surface - frame.world.xyz);
-    let sky = light_levels(surface + up * FAR_SKY_LIFT).x;
-    return smoothstep(0.35, 0.9, surface_sky_level(surface, sky));
+    let q = surface + up * FAR_SKY_LIFT;
+    let key = vec3i(floor(q));
+    if (any(key != lifted_sky_key)) {
+        lifted_sky_key = key;
+        lifted_sky_raw = light_levels(q).x;
+    }
+    return surface_sky_level(surface, lifted_sky_raw);
+}
+// Sun share of a far surface from sky light alone.
+fn far_sun_access(surface: vec3f) -> f32 {
+    return smoothstep(0.35, 0.9, coarse_sky_level(surface));
 }
 fn sun_shadow(p: vec3f, t_base: f32) -> f32 {
     return sun_shadow_surface(p, p, t_base);
@@ -1901,28 +1923,48 @@ fn quantize_cone_dir(d: vec3f) -> vec3f {
     return normalize(round(d * 104.0) + vec3f(1e-4));
 }
 
-fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -> vec3f {
+// Explicit lighting channels of one surface point (see docs/LIGHTING_INVARIANTS.md). Only
+// `cast_shadow` depends on the Shadows setting; `sky_visibility` and `sky_ambient` never read the
+// camera except through the near -> coarse blend of `ambient_sky_level`.
+struct LightChannels {
+    sun_diffuse: f32,     // wrapped Lambert * day factor, 0..1 (before cast shadow)
+    sky_visibility: f32,  // light_curve of the stable sky level, 0..1
+    sky_ambient: vec3f,   // linear sky + hemispheric radiance, before AO
+    artificial: vec3f,    // lamps, ore glow, flashlight, player glow (linear radiance)
+}
+
+// Sky level behind the ambient term. Near the camera the exact light field answers; towards the far
+// distance it blends into the coarse lifted estimate that the far sun gate uses, so open ground reads
+// the same in both and caves stay dark in both. Never a constant 1.0 or 0.0.
+fn ambient_sky_level(p: vec3f, n: vec3f, exact_level: f32) -> f32 {
+    let base = p + n * 0.05;
+    let fade = far_shadow_fade(length(frame.cam_pos.xyz - p));
+    var level = exact_level;
+    if (fade > 0.0) { level = mix(exact_level, coarse_sky_level(base), fade); }
+    return surface_sky_level(base, level);
+}
+
+fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
     let sun = frame.sun_dir.xyz;
     let flags = u32(frame.cam_fwd.w + 0.5);
     let up = normalize(p - frame.world.xyz);
+    var c: LightChannels;
     // Wrapped diffuse: faces edge-on to the sun fade out instead of dropping to bare ambient.
-    let ndl = clamp((dot(n, sun) + TERMINATOR_WRAP) / (1.0 + TERMINATOR_WRAP), 0.0, 1.0);
+    c.sun_diffuse = clamp((dot(n, sun) + TERMINATOR_WRAP) / (1.0 + TERMINATOR_WRAP), 0.0, 1.0);
     let day = smoothstep(-0.15, 0.25, dot(up, sun));
     let hemi = 0.55 + 0.45 * dot(n, up);
-    // Shadow-side fill: raised so unlit ground keeps readable relief.
     // Sky ambient follows the sky light of the brick: caves without an opening get none.
     // Lamps add warm block light. The faint cave floor is a separate layer: `cave_ambient_lift`.
     let levels3 = light_levels3(p);
+    var block_level = levels3.y;
     // Flashlight on in High (bit 0): its grid reach follows the exact position, not the cell.
-    var levels = levels3.xy;
-    // Far surfaces read open sky: the light field is unknown/solid under LOD cells (patchy dark faces).
-    levels.x = mix(levels.x, 1.0, far_shadow_fade(length(frame.cam_pos.xyz - p)));
-    if ((flags & 1u) != 0u) { levels.y = smooth_flash_level(p, levels.y); }
-    let sky = surface_sky_level(p + n * 0.05, levels.x);
-    let ambient = (vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale + vec3f(0.045, 0.055, 0.075)) * light_curve(sky)
-        + vec3f(1.25, 1.05, 0.8) * frame.light_params.y * light_curve(levels.y) * select(0.0, 1.0, levels.y > 0.0)
+    if ((flags & 1u) != 0u) { block_level = smooth_flash_level(p, block_level); }
+    let sky = ambient_sky_level(p, n, levels3.x);
+    c.sky_visibility = light_curve(sky);
+    // Shadow-side fill: raised so unlit ground keeps readable relief.
+    c.sky_ambient = (vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale + vec3f(0.045, 0.055, 0.075)) * c.sky_visibility;
+    let lamps = vec3f(1.25, 1.05, 0.8) * frame.light_params.y * light_curve(block_level) * select(0.0, 1.0, block_level > 0.0)
         + ORE_LIGHT_COLOR * (1.0 / 0.62) * 1.6 * frame.light_params.y * select(0.0, glow_curve(levels3.z), frame.light_params.z > 0.5);
-    let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
     let delta = frame.cam_pos.xyz - p;
     let distance_m = length(delta) * 0.1;
     // Dynamic light flags in cam_fwd.w: bit 0 = flashlight cone, bit 1 = smooth player glow, both at
@@ -1944,7 +1986,29 @@ fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -
     // Keep PLAYER_LIGHT_RADIUS_M in sync with dynamic_light.rs.
     let glow_fade = clamp(1.0 - distance_m / 5.0, 0.0, 1.0);
     let glow = f32((flags >> 1u) & 1u) * glow_fade * glow_fade * (0.25 + 0.75 * max(dot(n, to_cam), 0.0));
-    return sun_col * ndl * shadow + ambient * ao + vec3f(2.5, 2.35, 2.0) * torch + vec3f(0.55, 0.5, 0.4) * glow;
+    c.artificial = lamps + vec3f(2.5, 2.35, 2.0) * torch + vec3f(0.55, 0.5, 0.4) * glow;
+    return c;
+}
+
+fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -> vec3f {
+    let c = light_channels(p, n, ambient_scale);
+    let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
+    return sun_col * c.sun_diffuse * shadow + c.sky_ambient * ao + c.artificial;
+}
+
+// Light-channel debug view (0 = off): 1 sun diffuse, 2 sky visibility, 3 cast shadow, 4 AO,
+// 5 sky ambient radiance (the indirect stand-in; the traced HVIC irradiance has its own view).
+fn light_channel() -> u32 { return (frame.dims.y >> 13u) & 7u; }
+fn light_channel_color(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
+    let c = light_channels(p, n, 1.0);
+    switch (light_channel()) {
+        case 1u: { return vec3f(c.sun_diffuse); }
+        case 2u: { return vec3f(c.sky_visibility); }
+        case 3u: { return vec3f(shadow); }
+        case 4u: { return vec3f(ao); }
+        case 5u: { return c.sky_ambient; }
+        default: { return c.artificial; }
+    }
 }
 
 // Bayer-ordered screen samples, shared by primary rays and rasterized scene geometry.
