@@ -44,13 +44,16 @@ pub struct RecordingMenu {
     /// Message and whether it is an error.
     pub status: Option<(String, bool)>,
     confirm_delete: Option<String>,
+    /// Recording being renamed and the text of the editable part of its new name.
+    renaming: Option<(String, String)>,
+    rename_mode: Mode,
     /// Running replay processes by recording name.
     replays: Vec<(String, Child)>,
 }
 
 impl Default for RecordingMenu {
     fn default() -> Self {
-        Self { open: false, dir: store::recordings_dir().ok(), entries: Vec::new(), refreshed: None, status: None, confirm_delete: None, replays: Vec::new() }
+        Self { open: false, dir: store::recordings_dir().ok(), entries: Vec::new(), refreshed: None, status: None, confirm_delete: None, renaming: None, rename_mode: Mode::Render, replays: Vec::new() }
     }
 }
 
@@ -124,6 +127,22 @@ impl RecordingMenu {
         }
     }
 
+    /// Renames `old` to `<new_base><type suffix>`. Refuses a recording that is being recorded or replayed.
+    fn rename(&mut self, old: &str, new_base: &str, recording_now: bool) -> bool {
+        if recording_now || self.replay_running(old) {
+            self.say("Нельзя переименовать запись, которая записывается или воспроизводится", true);
+            return false;
+        }
+        let Some(dir) = self.dir.clone() else {
+            self.say("Папка записей недоступна", true);
+            return false;
+        };
+        match store::rename(&dir, old, new_base) {
+            Ok(new) => { self.say(format!("Переименовано: {old} → {new}"), false); true }
+            Err(error) => { self.say(format!("Не удалось переименовать: {error:#}"), true); false }
+        }
+    }
+
     /// Draws the window (when open) and the red indicator (always while recording).
     pub fn draw(&mut self, ctx: &egui::Context, live: Option<&Live>) -> Option<Action> {
         if let Some(live) = live {
@@ -139,6 +158,7 @@ impl RecordingMenu {
         if self.refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) { self.refresh(); }
         let mut action = None;
         let mut request = None;
+        let mut start_rename: Option<(String, String, Mode)> = None;
         let names: Vec<String> = self.entries.iter().map(|e| e.summary.name.clone()).collect();
         let running: Vec<String> = names.into_iter().filter(|n| self.replay_running(n)).collect();
         egui::Window::new("Записи [F6]")
@@ -192,6 +212,10 @@ impl RecordingMenu {
                                 if ui.add_enabled(!busy && !playing, egui::Button::new(label)).clicked() {
                                     action = Some(Action::Replay(s.name.clone()));
                                 }
+                                if ui.add_enabled(!busy && !playing, egui::Button::new("Переименовать")).clicked() {
+                                    let (base, _) = store::split_name(&s.name, s.mode);
+                                    start_rename = Some((s.name.clone(), base.to_owned(), s.mode));
+                                }
                                 if ui.add_enabled(!busy, egui::Button::new("Удалить")).clicked() {
                                     request = Some(s.name.clone());
                                 }
@@ -202,6 +226,45 @@ impl RecordingMenu {
                 });
             });
         if let Some(name) = request { self.request_delete(&name); }
+        if let Some((name, base, mode)) = start_rename { self.renaming = Some((name, base)); self.rename_mode = mode; }
+        if let Some((old, mut text)) = self.renaming.take() {
+            let recording_now = live.is_some_and(|l| l.name == old);
+            let mode = self.rename_mode;
+            let checked = match &self.dir {
+                Some(dir) => store::validate_new_name(dir, &old, &text, mode),
+                None => Err("Папка записей недоступна".to_owned()),
+            };
+            let modal = egui::Modal::new("recording_rename".into()).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(format!("Переименовать запись {old}"));
+                ui.add_space(6.0);
+                let mut submit = false;
+                ui.horizontal(|ui| {
+                    let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(260.0));
+                    if ui.memory(|m| m.focused().is_none()) { edit.request_focus(); }
+                    // Enter ends editing in a single-line field.
+                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { submit = true; }
+                    ui.label(RichText::new(store::kind_suffix(mode)).monospace().weak());
+                });
+                match &checked {
+                    Err(message) => { ui.label(RichText::new(message).color(Color32::from_rgb(255, 120, 110))); }
+                    Ok(full) => { ui.label(RichText::new(format!("Новое имя: {full}")).weak()); }
+                }
+                ui.add_space(8.0);
+                let mut choice = if submit { Some(true) } else { None };
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(checked.is_ok(), egui::Button::new("Переименовать")).clicked() { choice = Some(true); }
+                    if ui.button("Отмена").clicked() { choice = Some(false); }
+                });
+                choice
+            });
+            // Esc and a click on the dim backdrop cancel; an invalid name keeps the dialog open.
+            match modal.inner {
+                Some(true) if checked.is_ok() => { self.rename(&old, &text, recording_now); }
+                Some(true) | None if !modal.should_close() => self.renaming = Some((old, text)),
+                _ => {}
+            }
+        }
         if let Some(name) = self.confirm_delete.clone() {
             let modal = egui::Modal::new("recording_delete_confirm".into()).show(ctx, |ui| {
                 ui.set_width(360.0);
