@@ -332,27 +332,20 @@ fn machine_budget_processes_one_ready_rocket_per_tick() {
     let mut world = small_world(640);
     let sand = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
-    // Keep the pickup volume clear of natural regolith.
     let near = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(DECK_HEIGHT_M + 0.5);
     let far = near + Vec3::Z * vox(8.0);
-    machines.set_quota_voxels(1);
     for origin in [near, far] {
         machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
         let cell = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
         assert_eq!(machines.load_rocket_at(world.materials(), cell, sand, 1), 1);
     }
-    machines.toggle_reward(0);
     let budget = MachineBudget { max_machines: 1 };
-    machines.tick_budgeted(&mut world, near, budget);
-    assert_eq!(machines.rocket().unwrap().phase, RocketPhase::Closing);
-    assert_eq!(machines.stats.processed, 1);
-    assert_eq!(machines.stats.deferred, 1);
-    for _ in 0..20 {
+    for _ in 0..30 {
         machines.tick_budgeted(&mut world, near, budget);
         assert!(machines.stats.processed <= 1);
     }
     assert_eq!(machines.stats.deferred, 1);
-    assert_eq!(machines.rocket_contents().get(&sand), Some(&2), "budgeting lost or duplicated material");
+    assert_eq!(machines.credits, 102.0, "both sales must settle exactly once");
 }
 
 #[test]
@@ -372,8 +365,9 @@ fn machine_snapshots_keep_inventory_and_geometry_independent() {
     let mut other_world = world.simulation_snapshot();
     assert_eq!(snapshot.load_rocket_at(other_world.materials(), cell, sand, 1), 1);
     snapshot.tick(&mut other_world);
-    assert_eq!(machines.rocket_contents().get(&sand), Some(&1));
-    assert_eq!(snapshot.rocket_contents().get(&sand), Some(&2));
+    assert!(machines.rocket_contents().is_empty());
+    assert!(snapshot.rocket_contents().is_empty());
+    assert_eq!(snapshot.credits, machines.credits + 1.0);
     let hull_cell = (block + Vec3::Y * vox(0.25)).floor().as_ivec3();
     assert!(snapshot.remove_at(&mut other_world, hull_cell));
     assert!(snapshot.describe(&other_world, hull_cell).is_none());
@@ -563,82 +557,22 @@ fn launch_deck_is_a_standard_foundation() {
 }
 
 #[test]
-fn rocket_ships_its_quota_off_the_moon_and_pays_on_touchdown() {
+fn rocket_sells_without_waiting_for_an_order_or_flight() {
     let mut world = moon_world(640);
-    let regolith = world.materials().require("regolith").unwrap();
+    let material = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(5.0);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
-
-    // The deck of foundations survives a blast and cannot be demolished, nor can the rocket.
-    let pad_cell = (origin + Vec3::new(vox(2.4), -vox(0.1), 0.0)).floor().as_ivec3();
-    assert!(machines.describe(&world, pad_cell).is_some_and(|d| d.starts_with("Foundation")));
-    explode(&mut world, pad_cell + IVec3::Y * 4, vox(1.0), 20.0);
-    assert!(!machines.remove_at(&mut world, pad_cell), "the launch pad was demolished");
-    let body = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
-    assert_eq!(world.get(body), AIR);
-    assert!(model_contains(&machines, body.as_vec3() + Vec3::splat(0.5)));
-    assert!(!machines.remove_at(&mut world, body));
-    assert_eq!(machines.remove_in_box(&mut world, body - IVec3::splat(4), body + IVec3::splat(4)), 0);
-    assert_eq!(machines.credits, 100.0, "the game starts with 100 credits");
-
-    machines.set_quota_voxels(9);
-    assert_eq!(machines.load_rocket_at(world.materials(), body, regolith, 9), 9);
-    machines.tick(&mut world);
-    // The cargo is complete but the order is not: two cards must be chosen first.
-    assert_eq!(machines.rocket().unwrap().phase, RocketPhase::Loading, "the rocket left without an order");
-    assert_eq!(machines.rocket().unwrap().requirements[0].loaded, 9);
-    assert_eq!(machines.campaign().offers.len(), 3);
-    assert!(machines.toggle_reward(0) && machines.toggle_reward(1));
-    assert!(machines.toggle_reward(2));
-    assert_eq!(machines.campaign().selected_offers, vec![2]);
-    machines.tick(&mut world);
-    let loaded = machines.rocket().unwrap();
-    assert_eq!(loaded.phase, RocketPhase::Closing, "quota aboard and order placed: the bays shut");
-    assert_eq!(machines.rocket_contents().get(&regolith), Some(&9));
-    let voxel = (voxel_m() as f64).powi(3);
-    assert!((loaded.loaded_kg / (9.0 * voxel * 1500.0) - 1.0).abs() < 1e-6);
-    let cargo: f64 = machines.cargo(world.materials()).iter().map(|c| c.mass_kg).sum();
-    assert!((cargo - loaded.loaded_kg).abs() < 1e-9, "cargo on the pad still belongs to the moon");
-    assert!(loaded.value > 0.0);
-    let altitude = |machines: &MachineSystem| machines.model_placements(0.0).find_map(|pose| match pose.site {
-        Some(SiteModelPose::Rocket { altitude_m }) => Some(altitude_m),
-        _ => None,
-    }).expect("the rocket has a model pose");
-    assert_eq!(altitude(&machines), Some(0.0), "the rocket stands on the pad");
-    assert!(!machines.toggle_reward(1), "the order is fixed once the rocket is closing");
-
-    // Lift-off: the cargo leaves the moon and the hull leaves the grid; nothing is paid yet.
+    let cell = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
     let shipped = world.body().shipped_kg();
-    tick_until(&mut machines, &mut world, RocketPhase::Countdown, 200);
-    assert_eq!(machines.rocket().unwrap().hologram, 1.0, "the hologram displays the launch countdown");
-    tick_until(&mut machines, &mut world, RocketPhase::Flight, 200);
-    assert!((world.body().shipped_kg() - shipped - loaded.loaded_kg).abs() < 1e-9);
-    assert!(machines.cargo(world.materials()).is_empty());
-    assert_eq!(world.get(body), AIR);
-    assert!(!model_contains(&machines, body.as_vec3() + Vec3::splat(0.5)));
-    assert_eq!(machines.credits, 100.0, "nothing is paid before the return");
-    assert_eq!(machines.campaign().quota, 1, "the next quota waits for the return");
-    let before = machines.campaign().clone();
-    for _ in 0..(20.0 * 30.0) as usize {
-        machines.tick(&mut world);
-    }
-    assert_eq!(machines.campaign().shovel, before.shovel, "upgrades are not granted in flight");
-    assert_eq!(altitude(&machines), None, "the rocket is out of sight mid-flight");
-    assert!(machines.place(&mut world, Placement::new(MachineKind::Container, origin, Quat::IDENTITY)).is_err(), "built over the landing spot");
-
-    // Touchdown must neither collect nor delete material from the world.
-    world.set(body, regolith);
-    tick_until(&mut machines, &mut world, RocketPhase::Opening, (FLIGHT_S * 30.0) as usize);
-    let landed = machines.rocket().unwrap();
-    assert!((machines.credits - 100.0 - loaded.value).abs() < 1e-9, "paid {} for cargo worth {}", machines.credits, loaded.value);
-    assert_eq!(landed.flights, 1);
-    assert_eq!(landed.quota, 2, "the next quota opens on return");
-    assert!(landed.selected_offers.is_empty(), "new cards start unselected");
-    assert_eq!(world.get(body), regolith);
-    assert!(model_contains(&machines, body.as_vec3() + Vec3::splat(0.5)));
+    assert_eq!(machines.load_rocket_at(world.materials(), cell, material, 9), 9);
+    machines.tick(&mut world);
+    assert_eq!(machines.credits, 109.0);
+    assert!(world.body().shipped_kg() > shipped);
     assert!(machines.rocket_contents().is_empty());
-    tick_until(&mut machines, &mut world, RocketPhase::Loading, 120);
+    assert_eq!(machines.rocket().unwrap().phase, RocketPhase::Loading);
+    machines.tick(&mut world);
+    assert_eq!(machines.credits, 109.0, "cargo cannot be sold twice");
 }
 
 #[test]
@@ -682,130 +616,60 @@ fn rocket_ignores_loose_material_on_the_old_pickup_circle() {
 }
 
 #[test]
-fn full_rocket_refuses_grid_grains_and_direct_unloading_without_losing_resources() {
+fn sales_accept_unrestricted_quantities_without_duplication() {
     let mut world = moon_world(640);
     let material = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(5.0);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
-    machines.set_quota_voxels(2);
     let hull = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
-    assert_eq!(machines.load_rocket_at(world.materials(), hull, material, 100), 2);
-    assert_eq!(machines.load_rocket_at(world.materials(), hull, material, 100), 0);
-    let cell = bay_cell(origin);
-    world.set(cell, material);
-    let flying = origin + Vec3::new(0.0, vox(0.6), vox(1.65));
-    world.launch_grain(flying.floor().as_ivec3(), material, Vec3::ZERO);
-    let before = world.grain_count();
+    assert_eq!(machines.load_rocket_at(world.materials(), hull, material, 100), 100);
+    assert_eq!(machines.load_rocket_at(world.materials(), hull, material, 100), 100);
     machines.tick(&mut world);
-    assert_eq!(world.get(cell), material);
-    assert_eq!(world.grain_count(), before);
-    let status = machines.rocket().unwrap();
-    assert_eq!(status.phase, RocketPhase::Loading, "wait for upgrade choice");
-    assert_eq!(status.requirements[0].loaded, 2);
-    assert!(machines.toggle_reward(0));
-    assert!(machines.toggle_reward(1));
-    machines.tick(&mut world);
-    assert_eq!(machines.rocket().unwrap().phase, RocketPhase::Closing);
-    tick_until(&mut machines, &mut world, RocketPhase::Countdown, 200);
-    assert!(machines.rocket().unwrap().seconds_left > 0.0);
-    assert_eq!(machines.rocket().unwrap().hologram, 1.0);
+    assert_eq!(machines.credits, 300.0);
+    assert!(machines.rocket_contents().is_empty());
+    assert_eq!(machines.campaign().credit_progress.pending, 1);
 }
 
 #[test]
-fn cheese_is_accepted_without_limit_sold_and_never_counted_towards_the_quota() {
+fn rare_material_is_sold_without_a_required_resource() {
     let mut world = moon_world(640);
-    let regolith = world.materials().require("regolith").unwrap();
     let cheese = world.materials().require("cheese_crumbs").unwrap();
     let mut machines = system(&world);
-    // Keep natural sand out of the receivers while testing direct loading.
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(5.0);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
-    machines.set_quota_voxels(9);
     let cell = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
-    for round in 0..4u32 {
+    let price = world.materials().get(cheese).price as f64;
+    for round in 1..=4 {
         assert_eq!(machines.load_rocket_at(world.materials(), cell, cheese, 9), 9);
         machines.tick(&mut world);
-        assert_eq!(machines.rocket_contents().get(&cheese), Some(&(9 * (round + 1))));
+        assert_eq!(machines.credits, 100.0 + round as f64 * 9.0 * price);
+        assert!(machines.rocket_contents().is_empty());
     }
-    machines.toggle_reward(0);
-    machines.toggle_reward(1);
-    machines.tick(&mut world);
-    let status = machines.rocket().unwrap();
-    assert_eq!(status.phase, RocketPhase::Loading, "cheese filled the regolith quota");
-    assert_eq!(status.requirements[0].loaded, 0);
-    assert_eq!(machines.load_rocket_at(world.materials(), cell, regolith, 9), 9);
-    machines.tick(&mut world);
-    let status = machines.rocket().unwrap();
-    assert_eq!(status.phase, RocketPhase::Closing);
-    let cheese_price = world.materials().get(cheese).price as f64;
-    assert!(status.value >= 36.0 * cheese_price, "cheese is sold with the cargo");
 }
 
 #[test]
-fn several_trips_pay_and_grant_once_and_cards_stay_fixed_within_a_quota() {
+fn credit_milestones_offer_and_grant_rewards_once() {
     let mut world = moon_world(640);
     let regolith = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
-    // Keep natural sand out of the receivers while testing rewards and direct loading.
     let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(5.0);
     machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
-    machines.set_quota_voxels(9);
     let cell = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
-    let mut credits = machines.credits;
-    for trip in 1..=3u32 {
-        assert_eq!(machines.campaign().quota, trip);
-        let offers = machines.campaign().offers.clone();
-        // Nothing reshuffles the cards while the quota stays open.
-        for _ in 0..5 {
-            machines.tick(&mut world);
-            assert_eq!(machines.campaign().offers, offers);
-        }
-        let before = machines.campaign().clone();
-        machines.toggle_reward(0);
-
-        let chosen: Vec<_> = machines.campaign().selected_offers.iter().map(|&i| offers[i]).collect();
-        let required = machines.rocket().unwrap().requirements[0].required;
-        assert_eq!(machines.load_rocket_at(world.materials(), cell, regolith, required), required);
-        machines.tick(&mut world);
-        tick_until(&mut machines, &mut world, RocketPhase::Flight, 400);
-        tick_until(&mut machines, &mut world, RocketPhase::Opening, (FLIGHT_S * 30.0) as usize + 60);
-        assert_eq!(machines.rocket().unwrap().flights, trip);
-        assert_eq!(machines.campaign().quota, trip + 1);
-        assert!(machines.credits > credits, "the cargo was not paid for");
-        // Delivery is physical: no upgrade until pickup, and each is applied once.
-        assert_eq!(machines.campaign().shovel, before.shovel);
-        assert_eq!(machines.campaign().parcels.len(), chosen.len());
-        tick_until(&mut machines, &mut world, RocketPhase::Loading, 120);
-        let ids: Vec<_> = machines.campaign().parcels.iter().map(|p| p.id).collect();
-        for id in ids {
-            assert!(machines.parcel_position(id, 0.0).is_none());
-            let position = origin;
-            assert!(!machines.collect_reward(id, position + Vec3::Y * 1000.0, -Vec3::Y));
-            assert!(machines.collect_reward(id, position + Vec3::Y * 10.0, -Vec3::Y));
-            assert!(!machines.collect_reward(id, position + Vec3::Y * 10.0, -Vec3::Y));
-        }
-        let mut expected = before.clone();
-        for reward in chosen {
-            expected.grant(reward);
-        }
-        let now = machines.campaign();
-        assert_eq!(
-            (now.shovel, now.pickaxe, now.vacuum, now.drill, now.backpack, now.dynamite, now.jetpack),
-            (expected.shovel, expected.pickaxe, expected.vacuum, expected.drill, expected.backpack, expected.dynamite, expected.jetpack)
-        );
-        assert_eq!(now.buildings, expected.buildings);
-        tick_until(&mut machines, &mut world, RocketPhase::Loading, 120);
-        // The bay may still hold sand on the pad; only compare after the cargo is settled.
-        let quota = machines.campaign().quota;
-        let paid = machines.credits;
-        for _ in 0..2 {
-            machines.tick(&mut world);
-        }
-        assert_eq!(machines.campaign().quota, quota, "a quota advanced twice");
-        assert_eq!(machines.credits, paid, "payment repeated");
-        credits = machines.credits;
-    }
+    assert_eq!(machines.load_rocket_at(world.materials(), cell, regolith, 300), 300);
+    machines.tick(&mut world);
+    assert_eq!(machines.campaign().credit_progress.pending, 2);
+    let reward = machines.campaign().offers[0];
+    let mut expected = machines.campaign().clone();
+    expected.grant(reward);
+    assert!(machines.toggle_reward(0));
+    assert_eq!(machines.campaign().credit_progress.pending, 1);
+    assert_eq!((machines.campaign().shovel, machines.campaign().pickaxe, machines.campaign().jetpack), (expected.shovel, expected.pickaxe, expected.jetpack));
+    assert!(machines.toggle_reward(0));
+    assert_eq!(machines.campaign().credit_progress.pending, 0);
+    assert!(!machines.toggle_reward(0));
+    machines.tick(&mut world);
+    assert_eq!(machines.campaign().credit_progress.pending, 0);
 }
 
 #[test]
@@ -1010,26 +874,20 @@ fn compressor_conserves_mass_and_restores_its_partial_inventory() {
 }
 
 #[test]
-fn compressed_rocket_cargo_counts_as_three_and_keeps_boundary_value() {
+fn compressed_material_is_sold_at_its_full_value() {
     let mut world = small_world(128);
     let materials = world.materials().clone();
     let loose = materials.require("regolith").unwrap();
     let dense = materials.compressed(loose).unwrap();
     let mut machines = system(&world);
-    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(1.0);
+    let origin = ground_point(&world, IVec3::ZERO) + Vec3::Y * vox(5.0);
     machines.place(&mut world, Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY)).unwrap();
     let cell = (origin + Vec3::Y * vox(1.5)).floor().as_ivec3();
-    machines.set_quota_voxels(5);
     assert_eq!(machines.load_rocket_at(&materials, cell, loose, 1), 1);
-    assert_eq!(machines.load_rocket_at(&materials, cell, dense, 100), 2);
-    assert_eq!(machines.load_rocket_at(&materials, cell, dense, 1), 0);
-    let status = machines.rocket().unwrap();
-    assert_eq!(status.requirements[0].material, loose);
-    assert_eq!(status.requirements[0].dense_material, Some(dense));
-    assert_eq!((status.requirements[0].loose, status.requirements[0].dense), (1, 2));
-    assert_eq!(status.requirements[0].loaded, 7);
-    assert_eq!(status.requirements[0].required, 5);
-    assert_eq!(status.value, 7.0);
+    assert_eq!(machines.load_rocket_at(&materials, cell, dense, 2), 2);
+    machines.tick(&mut world);
+    assert_eq!(machines.credits, 100.0 + materials.get(loose).price as f64 + 2.0 * materials.get(dense).price as f64);
+    assert!(machines.rocket_contents().is_empty());
 }
 
 #[test]

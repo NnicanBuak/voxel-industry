@@ -23,6 +23,7 @@ enum Paint {
     Trim,
     Accent,
     Glow,
+    Green,
     Stick,
     Paper,
     Spark,
@@ -285,6 +286,7 @@ pub struct ToolPalette {
     trim: u32,
     accent: u32,
     glow: u32,
+    green: u32,
     stick: u32,
     paper: u32,
     spark: u32,
@@ -447,6 +449,7 @@ impl ToolPalette {
             trim: id("player_trim", dark),
             accent,
             glow: id("glow", dark),
+            green: id("light_cube_green", id("glow", dark)),
             stick: id("dynamite", accent),
             paper: id("dynamite_paper", dark),
             spark: id("spark", accent),
@@ -464,6 +467,7 @@ impl ToolPalette {
             Paint::Trim => self.trim,
             Paint::Accent => self.accent,
             Paint::Glow => self.glow,
+            Paint::Green => self.green,
             Paint::Stick => self.stick,
             Paint::Paper => self.paper,
             Paint::Spark => self.spark,
@@ -476,7 +480,7 @@ impl ToolPalette {
         let tool = match reward {
             Reward::Shovel => Some(Tool::Shovel), Reward::Pickaxe => Some(Tool::Pickaxe),
             Reward::Vacuum => Some(Tool::Vacuum), Reward::Drill => Some(Tool::HandDrill),
-            Reward::Dynamite => Some(Tool::Dynamite), _ => None,
+            Reward::Dynamite => Some(Tool::Dynamite), Reward::LightCube => Some(Tool::LightCube), _ => None,
         };
         let parts = if let Some(tool) = tool {
             held_parts(HeldTool { tool, fill: 0.0, working: false, time: 0.0, swing: None, visual_swing: None, level, payload: None })
@@ -711,6 +715,7 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
             }
             parts
         }
+        Tool::LightCube => vec![part([-3.0, 0.0, -3.0], [3.0, 6.0, 3.0], Paint::Green)],
         Tool::Build(_) | Tool::Rail(_) => {
             let (stripe, lens) = match held.tool {
                 _ => (Paint::Frame, Paint::Glow),
@@ -721,7 +726,7 @@ fn held_parts(held: HeldTool) -> Vec<Part> {
             parts
         }
     };
-    if matches!(held.tool, Tool::Vacuum | Tool::HandDrill | Tool::Dynamite | Tool::Build(_) | Tool::Rail(_)) {
+    if matches!(held.tool, Tool::Vacuum | Tool::HandDrill | Tool::Dynamite | Tool::LightCube | Tool::Build(_) | Tool::Rail(_)) {
         for part in &mut parts {
             for axis in 0..3 {
                 part.min[axis] *= COMPACT_TOOL_SCALE;

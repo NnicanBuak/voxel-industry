@@ -15,6 +15,7 @@ mod bench_report;
 mod build;
 mod build_pose;
 mod diagnostics;
+mod drone;
 mod game;
 mod graphics;
 mod hardware;

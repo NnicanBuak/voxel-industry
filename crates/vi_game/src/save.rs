@@ -98,6 +98,7 @@ enum ToolSave {
     Shovel,
     Dynamite,
     Build(MachineKind),
+    LightCube,
 }
 
 impl From<Tool> for ToolSave {
@@ -109,6 +110,7 @@ impl From<Tool> for ToolSave {
             Tool::Pickaxe => Self::Pickaxe,
             Tool::Shovel => Self::Shovel,
             Tool::Dynamite => Self::Dynamite,
+            Tool::LightCube => Self::LightCube,
             Tool::Build(kind) => Self::Build(kind),
             Tool::Rail(_) => Self::Empty,
         }
@@ -124,6 +126,7 @@ impl From<ToolSave> for Tool {
             ToolSave::Pickaxe => Self::Pickaxe,
             ToolSave::Shovel => Self::Shovel,
             ToolSave::Dynamite => Self::Dynamite,
+            ToolSave::LightCube => Self::LightCube,
             ToolSave::Build(kind) => Self::Build(kind),
         }
     }
@@ -139,6 +142,10 @@ pub struct ToolsSave {
     adjust: Quat,
     backpack: Vec<(MaterialId, u32)>,
     shovel_load: Vec<(MaterialId, u32)>,
+    #[serde(skip)]
+    drone: crate::drone::Drone,
+    #[serde(skip)]
+    light_cubes: Vec<crate::tools::LightCube>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -152,6 +159,7 @@ enum RewardSave {
     Dynamite,
     Jetpack,
     Building(MachineKind),
+    LightCube,
 }
 
 impl From<Reward> for RewardSave {
@@ -165,6 +173,7 @@ impl From<Reward> for RewardSave {
             Reward::Dynamite => Self::Dynamite,
             Reward::Jetpack => Self::Jetpack,
             Reward::Building(kind) => Self::Building(kind),
+            Reward::LightCube => Self::LightCube,
         }
     }
 }
@@ -180,6 +189,7 @@ impl From<RewardSave> for Reward {
             RewardSave::Dynamite => Self::Dynamite,
             RewardSave::Jetpack => Self::Jetpack,
             RewardSave::Building(kind) => Self::Building(kind),
+            RewardSave::LightCube => Self::LightCube,
         }
     }
 }
@@ -203,7 +213,15 @@ struct CampaignSave {
     parcels: Vec<RewardParcel>,
     #[serde(skip)]
     building_levels: std::collections::HashMap<MachineKind, u8>,
+    #[serde(skip)]
+    research: vi_machines::research::ResearchProgress,
+    #[serde(skip)]
+    credit_progress: vi_machines::progression::CreditProgress,
+    #[serde(skip, default = "initial_light_level")]
+    light_cube: u8,
 }
+
+fn initial_light_level() -> u8 { 1 }
 
 /// Feeds campaign progress into a state hash, including the parts the save format skips.
 pub(crate) fn hash_campaign(c: &CampaignProgress, h: &mut vi_core::determinism::StateHasher) {
@@ -214,6 +232,14 @@ pub(crate) fn hash_campaign(c: &CampaignProgress, h: &mut vi_core::determinism::
     levels.sort_unstable();
     h.write_u64(levels.len() as u64);
     for (kind, level) in levels { h.write_u64(kind as u64); h.write_u8(level); }
+    h.write_u8(c.research.drone);
+    h.write_u8(c.research.suction);
+    h.write_u8(c.research.storage);
+    h.write_u8(c.research.drill);
+    h.write_bytes(&bincode::serialize(&c.research.analyzed).unwrap_or_default());
+    h.write_bytes(&bincode::serialize(&c.research.spent).unwrap_or_default());
+    h.write_bytes(&bincode::serialize(&c.credit_progress).unwrap_or_default());
+    h.write_u8(c.light_cube);
     h.write_u64(c.parcels.len() as u64);
 }
 
@@ -235,6 +261,9 @@ impl From<&CampaignProgress> for CampaignSave {
             quota: c.quota,
             parcels: c.parcels.clone(),
             building_levels: c.building_levels.clone(),
+            research: c.research.clone(),
+            credit_progress: c.credit_progress.clone(),
+            light_cube: c.light_cube,
         }
     }
 }
@@ -255,6 +284,9 @@ impl From<CampaignSave> for CampaignProgress {
             quota: c.quota,
             parcels: c.parcels.clone(),
             building_levels: c.building_levels.clone(),
+            research: c.research,
+            credit_progress: c.credit_progress,
+            light_cube: c.light_cube,
             ..CampaignProgress::default()
         }
     }
@@ -300,6 +332,8 @@ pub struct WorldCapture {
     campaign: CampaignSave,
     backpack: BTreeMap<MaterialId, u32>,
     shovel_load: BTreeMap<MaterialId, u32>,
+    drone: crate::drone::Drone,
+    light_cubes: Vec<crate::tools::LightCube>,
 }
 
 /// Captures state between simulation ticks. Tool transit is released first; active physical
@@ -328,6 +362,8 @@ pub(crate) fn capture_world(
         campaign: machines.campaign().into(),
         backpack: tools.backpack.clone(),
         shovel_load: tools.shovel_load.clone(),
+        drone: tools.drone.clone(),
+        light_cubes: tools.light_cubes.clone(),
     }
 }
 
@@ -368,6 +404,8 @@ impl PendingSave {
             adjust: tools.adjust,
             backpack: Vec::new(),
             shovel_load: Vec::new(),
+            drone: Default::default(),
+            light_cubes: Vec::new(),
         };
         Self { dir, meta, capture, player, tools, time_s, tutorial }
     }
@@ -375,6 +413,8 @@ impl PendingSave {
     fn assemble(dir: PathBuf, mut meta: SaveHeader, player: PlayerSave, mut tools: ToolsSave, time_s: f32, tutorial: crate::tutorial::Tutorial, capture: WorldCapture) -> (PathBuf, SaveHeader, SaveState) {
         tools.backpack = capture.backpack.into_iter().collect();
         tools.shovel_load = capture.shovel_load.into_iter().collect();
+        tools.drone = capture.drone;
+        tools.light_cubes = capture.light_cubes;
         if !capture.rails.is_empty() {
             meta.version = RAIL_FORMAT_VERSION;
         }
@@ -603,6 +643,8 @@ impl Game {
         let tools = state.tools;
         self.tools.backpack = tools.backpack.into_iter().filter(|&(_, n)| n > 0).collect();
         self.tools.shovel_load = tools.shovel_load.into_iter().filter(|&(_, n)| n > 0).collect();
+        self.tools.drone = tools.drone;
+        self.tools.light_cubes = tools.light_cubes;
         self.tools.adjust = tools.adjust;
         self.tools.build_menu = tools.build_menu;
         let saved_tool = tools.tool.into();
@@ -910,7 +952,17 @@ mod tests {
         let block = surface + (surface - center).normalize() * 60.0 + east * 60.0;
         game.machines.place(&mut game.world, Placement::new(MachineKind::Platform, block, Quat::from_rotation_y(0.4))).unwrap();
         game.tools.backpack.insert(sand, 1234);
+        game.tools.drone.inventory.insert(sand, 7);
+        game.tools.drone.allowed.insert(sand);
+        game.tools.light_cubes.push(crate::tools::LightCube { position: game.player.feet + Vec3::Y * 10.0, velocity: Vec3::ZERO, stuck: true, level: 3 });
         game.machines.credits = 777.5;
+        let mut campaign = game.machines.campaign().clone();
+        campaign.research.drone = 1;
+        campaign.research.storage = 3;
+        campaign.research.spent.insert(sand, 9);
+        campaign.light_cube = 3;
+        campaign.record_credits(450.0);
+        game.machines.set_campaign(campaign);
         game.player.feet = surface + (surface - center).normalize() * 4.0;
         game.player.pitch = 0.3;
         let before = material_total(&game, sand);
@@ -928,7 +980,17 @@ mod tests {
         assert_eq!(loaded.machines.count(), game.machines.count());
         assert_eq!(loaded.machines.rocket_placement().map(|p| p.0), game.machines.rocket_placement().map(|p| p.0));
         assert_eq!(loaded.machines.credits, 777.5);
+        assert_eq!(loaded.machines.campaign().research.drone, 1);
+        assert_eq!(loaded.machines.campaign().research.storage, 3);
+        assert_eq!(loaded.machines.campaign().research.spent.get(&sand), Some(&9));
+        assert_eq!(loaded.machines.campaign().credit_progress.pending, 2);
+        assert_eq!(loaded.machines.campaign().credit_progress.next_milestone, 800.0);
         assert_eq!(loaded.tools.backpack.get(&sand), Some(&1234));
+        assert_eq!(loaded.tools.drone.inventory.get(&sand), Some(&7));
+        assert!(loaded.tools.drone.allowed.contains(&sand));
+        assert_eq!(loaded.tools.light_cubes.len(), 1);
+        assert_eq!(loaded.tools.light_cubes[0].level, 3);
+        assert_eq!(loaded.machines.campaign().light_cube, 3);
         assert_eq!(loaded.player.feet, game.player.feet);
         assert_eq!(loaded.player.pitch, 0.3);
         assert_eq!(loaded.machines.campaign().quota, game.machines.campaign().quota);

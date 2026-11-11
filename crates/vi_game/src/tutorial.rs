@@ -1,4 +1,4 @@
-//! First landing and the first quota. Persist the step, so reloading never restarts a lesson.
+//! First landing and resource sales. Persist the step, so reloading never restarts a lesson.
 use std::sync::Arc;
 
 use anyhow::Result;
