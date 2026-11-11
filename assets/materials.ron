@@ -213,4 +213,7 @@
      density: 5.0, color: (1.0, 0.12, 0.10)),
     (name: "light_cube_green", display_name: "Green light", state: Machine,
      density: 1.0, color: (0.04, 1.0, 0.08)),
+    // Lighter amber than the research table frame so the drone reads as a separate object.
+    (name: "drone_orange", display_name: "Drone", state: Machine,
+     density: 1.0, color: (1.0, 0.68, 0.08)),
 ]

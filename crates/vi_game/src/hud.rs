@@ -131,14 +131,25 @@ fn research_node(ui: &mut egui::Ui, rect: egui::Rect, game: &Game, materials: &M
     let next = current + 1 == level && campaign.research_available(project);
     let cost = if next { campaign.research_cost(project).ok() } else { None };
     let known = cost.is_some_and(|(name, count)| count == 0 || campaign.research.analyzed.iter().any(|item| item == name));
-    let enough = cost.is_some_and(|(name, count)| count == 0 || materials.id(name).is_some_and(|id| {
-        game.tools.backpack.get(&id).copied().unwrap_or(0).saturating_add(game.tools.shovel_load.get(&id).copied().unwrap_or(0)) >= count
-    }));
+    // Backpack plus the shovel load: both can pay for research.
+    let have = cost.and_then(|(name, _)| materials.id(name)).map_or(0, |id| {
+        game.tools.backpack.get(&id).copied().unwrap_or(0).saturating_add(game.tools.shovel_load.get(&id).copied().unwrap_or(0))
+    });
+    let enough = cost.is_some_and(|(_, count)| have >= count);
     let color = if done { Color32::from_rgb(75, 130, 78) } else if next { Color32::from_rgb(155, 103, 35) } else { Color32::from_gray(45) };
     let response = ui.put(rect, egui::Button::new(RichText::new(if next && !known { "?".to_owned() } else { level.to_string() }).size(20.0)).fill(color).sense(if next && enough && known { egui::Sense::click() } else { egui::Sense::hover() }));
-    let tip = if done { "Изучено".to_owned() } else if next && !known { "Проанализируйте образец нового материала".to_owned() } else if cost.is_some_and(|(_, count)| count == 0) { "Бесплатно".to_owned() } else if let Some((name, count)) = cost {
+    // Cost under the cell: material and amount; green when the inventory covers it, red when not,
+    // amber while the sample still has to be analysed.
+    if let Some((name, count)) = cost.filter(|(_, count)| *count > 0) {
         let label = materials.id(name).map(|id| materials.get(id).display_name.as_str()).unwrap_or(name);
-        format!("{label}: {count}")
+        let (text, text_color) = if !known { (format!("образец: {label}"), Color32::from_rgb(235, 190, 90)) }
+            else if enough { (format!("{label} {count}"), Color32::from_rgb(140, 235, 140)) }
+            else { (format!("{label} {count}"), Color32::from_rgb(245, 110, 100)) };
+        ui.painter().text(rect.center_bottom() + egui::vec2(0.0, 1.0), Align2::CENTER_TOP, text, egui::FontId::proportional(10.0), text_color);
+    }
+    let tip = if done { "Изучено".to_owned() } else if next && cost.is_some_and(|(_, count)| count == 0) { "Бесплатно".to_owned() } else if let Some((name, count)) = cost {
+        let label = materials.id(name).map(|id| materials.get(id).display_name.as_str()).unwrap_or(name);
+        if known { format!("{label}: {have} / {count}") } else { format!("Нужен образец: {label}. Проанализируйте его, затем соберите {count}") }
     } else { "Сначала изучите предыдущий узел".to_owned() };
     if response.on_hover_text(tip).clicked() { actions.inventory_actions.push(crate::tools::InventoryAction::Research { project }); }
 }
@@ -147,7 +158,7 @@ fn research_tree(ui: &mut egui::Ui, game: &Game, materials: &MaterialRegistry, a
     use vi_machines::research::ResearchProject as R;
     const CELL: f32 = 44.0;
     const STEP: f32 = 68.0;
-    const ROW: f32 = 55.0;
+    const ROW: f32 = 62.0;
     const LABEL: f32 = 135.0;
     let width = LABEL + STEP * 6.0;
     ui.heading("Исследование построек");

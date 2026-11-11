@@ -2259,7 +2259,7 @@ impl Game {
             }
         }
         if let Some(position) = self.tools.drone.position.filter(|_| self.machines.campaign().research.drone > 0) {
-            if let Some(material) = self.world.materials().id("machine_dark") {
+            if let Some(material) = self.world.materials().id("drone_orange") {
                 let half = 0.2 * vi_core::units::VOXELS_PER_METRE;
                 objects.push(ObjectInstance { center: position.to_array(), half_extents: Vec3::splat(half).to_array(), rotation: glam::Quat::IDENTITY.to_array(), material: material as u32, block: 0.0 });
             }
