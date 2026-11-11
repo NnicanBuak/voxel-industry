@@ -77,8 +77,8 @@ mod tests {
     }
 
     #[test]
-    fn shader_has_no_light_field_gate_on_far_surfaces() {
-        assert!(!COMMON.contains("far_sun_access"), "far sun must not read the light field");
+    fn far_surfaces_use_face_normal_and_geometric_sky_share() {
+        assert!(COMMON.contains("fn far_sun_access"), "far sun share comes from sky light above the ground");
         assert!(NORMALS.contains("return far_lod_normal(p, n, footprint);"),
             "coarse LOD hits must use the face-based normal");
         assert!(COMMON.contains("levels.x = mix(levels.x, 1.0, far_shadow_fade("),
