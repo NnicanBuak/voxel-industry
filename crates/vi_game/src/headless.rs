@@ -952,6 +952,7 @@ pub fn capture(
         3 => { renderer.ray_cost = true; renderer.structure_debug = 1; }
         4 => { renderer.ray_cost = true; renderer.structure_debug = 2; }
         5 => renderer.hvic_debug = true,
+        6..=10 => { renderer.normals_debug = true; renderer.light_debug = game.graphics.debug_view as u32 - 5; }
         _ => {}
     }
     // Captures read the last frame's pass times after waiting, which only offscreen tools may do.

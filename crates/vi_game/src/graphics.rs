@@ -343,6 +343,7 @@ impl GraphicsSettings {
         if let Some(taa) = args.taa { self.taa = taa; }
         self.debug_view = match args.debug_view.as_deref() {
             Some("normals") => 1, Some("cost") => 2, Some("tree") => 3, Some("residency") => 4, Some("hvic") => 5,
+            Some("light-sun") => 6, Some("light-sky") => 7, Some("light-shadow") => 8, Some("light-ao") => 9, Some("light-ambient") => 10,
             _ => 0,
         };
         if let Some(svo) = args.svo { self.svo = svo; }
