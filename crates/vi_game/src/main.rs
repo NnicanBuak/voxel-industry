@@ -86,6 +86,11 @@ fn run() -> Result<()> {
         }
     }
     let args = Args::parse()?;
+    // Captures and benchmarks (agents, scripts) keep their own driver cache, so builds with other
+    // shader versions do not overwrite the one the player's game reads.
+    if !args.opens_window() {
+        vi_render::set_shader_cache_profile("headless");
+    }
 
     let assets = vi_core::assets::find_assets_dir(env!("VI_ASSET_BUILD_ID"))?;
     let svt_enabled = args.svt.unwrap_or_else(|| std::env::var("VI_SVT").map_or(true, |v| v != "0"));

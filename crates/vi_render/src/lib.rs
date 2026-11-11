@@ -55,7 +55,7 @@ pub use debris_gpu::DebrisBody;
 pub use renderer::{Camera, RangeOverrides, RangeReport, ShadowMode, ObjectInstance, PassTimes, GpuTimings, RenderFrameStats, LightingQuality, UploadPrepTimes, PreviewBox, PreviewKind, SceneParams, VoxelRenderer, PROGRESSIVE_SAMPLES, MIN_RENDER_SCALE, SUN_ANGULAR_RADIUS, DEFAULT_CAVE_AMBIENT, CAVE_AMBIENT_UNIT};
 pub use startup_preview::StartupPreview;
 pub use sample_budget::SamplesStats;
-pub use shader_cache::{PrecompileProgress, ShaderCache};
+pub use shader_cache::{set_shader_cache_profile, PrecompileProgress, ShaderCache};
 pub use voxel_buffers::UploadStats;
 pub use wgpu;
 

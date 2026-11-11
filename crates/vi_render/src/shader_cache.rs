@@ -39,6 +39,9 @@ pub struct ShaderCache {
     path: Option<PathBuf>,
     save_lock: Mutex<()>,
     write_denied: AtomicBool,
+    /// Size of the blob on disk (read or last written), bytes. The driver only appends
+    /// entries, so an equal size means nothing new to write.
+    saved_len: AtomicU64,
     base: Mutex<HashMap<wgpu::TextureFormat, BasePipelines>>,
     previews: Mutex<HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
     rt: OnceLock<crate::rt::RtPipelines>,
@@ -58,7 +61,27 @@ pub struct ShaderCache {
     pub(crate) shadowed_scene: OnceLock<crate::renderer::ScenePipelines>,
 }
 
+/// A cache file larger than this is dropped and rebuilt: the driver never evicts entries, so
+/// every shader edit adds a full set of pipelines and the file only grows (reading half a
+/// gigabyte costs seconds at every launch). Bytes.
+const MAX_CACHE_BYTES: u64 = 256 << 20;
+/// Temp files of interrupted saves older than this are removed at load. A younger one may
+/// belong to another process saving right now. Seconds.
+const STALE_TEMP_SECS: u64 = 600;
+
+static CACHE_PROFILE: OnceLock<String> = OnceLock::new();
+
+/// Keeps a separate driver cache for non-player runs (tests, screenshots, benchmarks), so they
+/// do not overwrite the player's cache with pipelines of other shader versions. Call before the
+/// GPU is created. `VI_SHADER_CACHE_DIR` overrides both.
+pub fn set_shader_cache_profile(profile: &str) {
+    let _ = CACHE_PROFILE.set(profile.to_string());
+}
+
 fn cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("VI_SHADER_CACHE_DIR").filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(dir)).filter(|path| path.is_absolute());
+    }
     #[cfg(target_os = "windows")]
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     #[cfg(target_os = "macos")]
@@ -67,7 +90,24 @@ fn cache_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")))?;
-    base.is_absolute().then(|| base.join("VoxelIndustry").join("Cache").join("Shaders"))
+    let profile = if cfg!(test) { Some("test") } else { CACHE_PROFILE.get().map(String::as_str) };
+    let name = profile.map_or_else(|| "Shaders".to_string(), |p| format!("Shaders-{p}"));
+    base.is_absolute().then(|| base.join("VoxelIndustry").join("Cache").join(name))
+}
+
+/// Removes temp files left by saves that were interrupted (crash, killed process).
+fn remove_stale_temps(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "tmp") { continue; }
+        let stale = entry.metadata().and_then(|m| m.modified()).ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > STALE_TEMP_SECS);
+        if stale && std::fs::remove_file(&path).is_ok() {
+            log::info!("shader cache removed stale temp {}", path.display());
+        }
+    }
 }
 
 impl ShaderCache {
@@ -76,7 +116,10 @@ impl ShaderCache {
         let key = wgpu::util::pipeline_cache_key(info);
         let path = if let (true, Some(key), Some(dir)) = (supported, key, cache_dir()) {
             match std::fs::create_dir_all(&dir) {
-                Ok(()) => Some(dir.join(format!("{key}-wgpu30-v1.bin"))),
+                Ok(()) => {
+                    remove_stale_temps(&dir);
+                    Some(dir.join(format!("{key}-wgpu30-v1.bin")))
+                }
                 Err(error) => {
                     log::warn!("shader cache disabled at {}: {error}", dir.display());
                     None
@@ -86,7 +129,13 @@ impl ShaderCache {
             log::info!("persistent shader cache unavailable on {:?} or cache directory unset", info.backend);
             None
         };
-        let data = path.as_ref().and_then(|path| match std::fs::read(path) {
+        let oversized = path.as_ref().and_then(|path| std::fs::metadata(path).ok())
+            .is_some_and(|meta| meta.len() > MAX_CACHE_BYTES);
+        if oversized {
+            // Not read: the first save of this run replaces it with only the current pipelines.
+            log::info!("shader cache over {} MB, starting a fresh one", MAX_CACHE_BYTES >> 20);
+        }
+        let data = path.as_ref().filter(|_| !oversized).and_then(|path| match std::fs::read(path) {
             Ok(data) => {
                 log::info!("shader cache read {} bytes from {}", data.len(), path.display());
                 Some(data)
@@ -109,11 +158,13 @@ impl ShaderCache {
                 fallback: true,
             })
         });
+        let saved_len = AtomicU64::new(data.as_ref().map_or(0, |data| data.len() as u64));
         Some(Arc::new(Self {
             pipeline,
             path,
             save_lock: Mutex::new(()),
             write_denied: AtomicBool::new(false),
+            saved_len,
             base: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
             rt: OnceLock::new(),
@@ -319,6 +370,10 @@ impl ShaderCache {
         let Ok(_guard) = self.save_lock.lock() else { return };
         if self.write_denied.load(Ordering::Relaxed) { return; }
         let Some(data) = pipeline.get_data() else { return };
+        if data.len() as u64 == self.saved_len.load(Ordering::Relaxed) {
+            // Every pipeline was a cache hit: rewriting hundreds of megabytes gains nothing.
+            return;
+        }
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let temp = path.with_extension(format!("{}.{}.{}.tmp", std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed),
@@ -332,7 +387,10 @@ impl ShaderCache {
             std::fs::rename(&temp, path)
         })();
         match result {
-            Ok(()) => log::info!("shader cache saved {} bytes to {}", data.len(), path.display()),
+            Ok(()) => {
+                self.saved_len.store(data.len() as u64, Ordering::Relaxed);
+                log::info!("shader cache saved {} bytes to {}", data.len(), path.display());
+            }
             Err(error) => {
                 let _ = std::fs::remove_file(&temp);
                 if error.kind() == io::ErrorKind::PermissionDenied {
