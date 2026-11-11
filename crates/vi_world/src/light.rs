@@ -31,6 +31,11 @@ const BRICK_VOLUME: usize = (BRICK_SIZE * BRICK_SIZE * BRICK_SIZE) as usize;
 /// Highest light level.
 pub const MAX_LIGHT: u8 = 15;
 
+/// GPU sample of a brick that is not classified yet (bit above the sky, block and glow nibbles).
+/// The shader never reads it as light: the brick window defers to the far cascade there and the
+/// far cascade reads it as dark, so a freshly shifted window edge never flashes bright.
+pub const UNKNOWN_SAMPLE: u32 = 1 << 12;
+
 /// Share of a brick's voxels that must be air for light to pass through it. A brick that is
 /// mostly rock blocks light: thin walls under 0.8 m are below the resolution of the field.
 pub const OPEN_AIR_VOXELS: usize = 128;
@@ -576,7 +581,7 @@ impl LightField {
     /// Writes the sampling values of toroidal slab `z` (n² values, index `x + y·n` in toroidal
     /// coordinates) as `sky | block << 4 | glow << 8` for the GPU. Opaque bricks take the brightest light
     /// of their open neighbours so interpolation next to a wall does not darken the surface;
-    /// bricks not classified yet read as full sky light, like a world without light data.
+    /// bricks not classified yet are [`UNKNOWN_SAMPLE`], never light.
     pub fn slab_samples(&self, z: usize, out: &mut Vec<f32>) {
         out.clear();
         let n = self.n;
@@ -588,7 +593,7 @@ impl LightField {
                 let b = IVec3::new(x, y, z_abs);
                 let i = self.index(b);
                 let packed: u32 = match self.kind[i] {
-                    UNKNOWN => MAX_LIGHT as u32,
+                    UNKNOWN => UNKNOWN_SAMPLE,
                     OPEN => self.level[SKY][i] as u32 | (self.level[BLOCK][i] as u32) << 4 | (self.level[GLOW][i] as u32) << 8,
                     _ => {
                         let (mut sky, mut block, mut glow) = (self.level[SKY][i], self.level[BLOCK][i], self.level[GLOW][i]);

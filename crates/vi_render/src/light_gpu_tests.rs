@@ -253,3 +253,47 @@ fn sealed_cavity_is_black_and_open_sky_is_lit() {
     assert!(a[0][3] < 0.002, "cavity lit with shadowed sun: {}", a[0][3]);
     assert!(a[1][2] > 0.3, "open sky too dark: {}", a[1][2]);
 }
+
+/// Bricks whose light is not computed yet must never read as light: the fine window lets the
+/// far cascade answer, and the cascade itself reads them as dark (they flashed bright in caves).
+#[test]
+#[ignore = "requires native GPU"]
+fn unclassified_light_cells_read_dark_not_sky() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let mut world = vi_world::test_util::small_world(64);
+    let mut renderer = VoxelRenderer::new_cached(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &world,
+        gpu.pipeline_cache.clone(),
+    );
+    let centre = world.center();
+    let sky_point = centre + Vec3::Y * (world.radius() + 6.0);
+    renderer.set_focus(sky_point);
+    renderer.cave_ambient = 0.0;
+    for _ in 0..4000 {
+        renderer.sync(&gpu.device, &gpu.queue, &mut world);
+        if renderer.light.ready && renderer.light.far_ready {
+            break;
+        }
+    }
+    assert!(renderer.light.ready && renderer.light.far_ready, "light never settled");
+    renderer.sync(&gpu.device, &gpu.queue, &mut world);
+    let (o, f) = (renderer.light.field.origin(), renderer.light.far.origin());
+    let mut frame = FrameUniforms::zeroed();
+    frame.light_origin = [o.x, o.y, o.z, LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.light_far = [f.x, f.y, f.z, FAR_LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.sun_dir = [0.0, 1.0, 0.0, 1.0];
+    frame.world = [centre.x, centre.y, centre.z, 0.0];
+    frame.params = [0.0, 1.0, 1.0, -1.0];
+    let points = [[sky_point.x, sky_point.y, sky_point.z, 0.0]];
+    let lit = run_probe(&gpu, &renderer, &frame, &points);
+    assert!(lit[0][0] > 0.9, "settled sky must be bright: {}", lit[0][0]);
+
+    // Everything unclassified: both windows hold the unknown flag.
+    let unknown = vec![vi_world::light::UNKNOWN_SAMPLE as f32; LIGHT_WINDOW.pow(3) as usize + FAR_LIGHT_WINDOW.pow(3) as usize];
+    gpu.queue.write_buffer(&renderer.materials, LIGHT_BASE_VEC4 * 16, bytemuck::cast_slice(&unknown));
+    let dark = run_probe(&gpu, &renderer, &frame, &points);
+    assert!(dark[0][0] < 0.01, "unknown cells read as sky light: {}", dark[0][0]);
+}

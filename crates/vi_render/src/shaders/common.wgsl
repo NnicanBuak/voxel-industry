@@ -1688,9 +1688,14 @@ fn light_byte(c: vec3i, log2n: u32, base: u32) -> u32 {
     return u32(materials[base + (i >> 2u)][i & 3u]);
 }
 
+// Sample flag of a brick whose light is not computed yet (`UNKNOWN_SAMPLE` in vi_world/src/light.rs).
+const LIGHT_UNKNOWN: u32 = 4096u;
+
 // Interpolated (sky, block, glow) light of one window whose cells are `cell` voxels wide, plus
-// the weight (0..1, w) that the window has at `p`: it fades out over the last cells of its border.
-fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32) -> vec4f {
+// the weight (0..1, w) that the window has at `p`: it fades out over the last cells of its border
+// and by the share of its eight cells whose light is not known yet. `unknown_dark` reads unknown
+// cells as unlit (the last cascade); otherwise they are left out so a coarser window fills in.
+fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32, unknown_dark: bool) -> vec4f {
     if (origin.w == 0) { return vec4f(1.0, 0.0, 0.0, 0.0); }
     let log2n = u32(origin.w);
     let n = i32(1u << log2n);
@@ -1705,24 +1710,34 @@ fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32) -> vec4f {
     // light_params.z: the field holds glowing ore; otherwise the glow channel is not read.
     let glow_on = frame.light_params.z > 0.5;
     var acc = vec3f(0.0);
+    var known = 0.0;
     for (var k = 0u; k < 8u; k++) {
         let o = vec3i(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
         let w3 = mix(vec3f(1.0) - f, f, vec3f(o));
         let v = light_byte(b0 + o, log2n, base);
         let w = w3.x * w3.y * w3.z;
+        if ((v & LIGHT_UNKNOWN) != 0u) {
+            if (unknown_dark) { known += w; }
+            continue;
+        }
+        known += w;
         acc += vec3f(f32(v & 15u), f32((v >> 4u) & 15u), select(0.0, f32((v >> 8u) & 15u), glow_on)) * w;
     }
-    return vec4f(acc / 15.0, fade);
+    if (known <= 0.0) { return vec4f(1.0, 0.0, 0.0, 0.0); }
+    let share = select(known, 1.0, unknown_dark);
+    return vec4f(acc / (15.0 * known), fade * share);
 }
 
 // Interpolated (sky, block) light of a world position, each 0..1. The brick window (0.8 m cells)
 // wins near the camera; the region cascade (3.2 m cells) covers the rest of ~200 m, so caves far
 // from the player are as dark as near ones. Only beyond both, and where no light data exists,
-// the legacy "open sky, no lamp" value (1, 0) applies, fading in over the last cells.
+// the legacy "open sky, no lamp" value (1, 0) applies, fading in over the last cells. Cells whose
+// light is still being computed never count as light: the fine window lets the cascade answer
+// there, and the cascade reads them as dark.
 fn light_levels3(p: vec3f) -> vec3f {
-    let fine = light_window(p, 8.0, frame.light_origin, LIGHT_BASE);
+    let fine = light_window(p, 8.0, frame.light_origin, LIGHT_BASE, false);
     if (fine.w >= 1.0) { return fine.xyz; }
-    let far = light_window(p, 32.0, frame.light_far, LIGHT_FAR_BASE);
+    let far = light_window(p, 32.0, frame.light_far, LIGHT_FAR_BASE, true);
     let outer = mix(vec3f(1.0, 0.0, 0.0), far.xyz, far.w);
     return mix(outer, select(vec3f(1.0, 0.0, 0.0), fine.xyz, fine.w > 0.0), fine.w);
 }

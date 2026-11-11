@@ -146,6 +146,7 @@ struct RenderState {
     gpu: vi_render::Gpu,
     renderer: VoxelRenderer,
     target: wgpu::TextureView,
+    texture: wgpu::Texture,
     size: (u32, u32),
     extended: bool,
 }
@@ -167,10 +168,10 @@ impl RenderState {
             label: Some("recording replay"),
             size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
         });
         let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(Self { gpu, renderer, target, size, extended })
+        Ok(Self { gpu, renderer, target, texture, size, extended })
     }
 
     /// One frame as the game draws it: sync the voxel mirror, set objects, render, wait.
@@ -195,6 +196,25 @@ impl RenderState {
         // One frame in flight, so driver queueing cannot hide the cost.
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         (cpu, ms(started))
+    }
+
+
+    /// Debug aid for `VI_FRAME_LUMA`: (mean luma 0..1, share of pixels with luma > 0.85) of the
+    /// last frame; `png` also saves it.
+    fn luma_stats(&self, png: Option<&Path>) -> Option<(f32, f32)> {
+        let (w, h) = self.size;
+        let data = vi_render::read_texture_rgba8(&self.gpu, &self.texture).ok()?;
+        if let Some(path) = png {
+            let _ = image::save_buffer(path, &data, w, h, image::ColorType::Rgba8);
+        }
+        let (mut sum, mut bright) = (0.0f64, 0u64);
+        for px in data.chunks_exact(4) {
+            let l = (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) / 255.0;
+            sum += l as f64;
+            bright += (l > 0.85) as u64;
+        }
+        let n = (w * h) as f64;
+        Some(((sum / n) as f32, (bright as f64 / n) as f32))
     }
 
     /// Draws the first pose until the mirror stops uploading, so the cost of building the whole
@@ -255,12 +275,20 @@ pub fn replay(recording: &Recording, recording_path: &Path, options: &ReplayOpti
     let mut next_frame = 0;
     // Debug aid: VI_FRAME_DUMP=<path> writes one JSON line per rendered frame.
     let mut dump = std::env::var_os("VI_FRAME_DUMP").and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
+    let mut luma_dump = std::env::var_os("VI_FRAME_LUMA").and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
     let mut render_frames_through = |n: u64, game: &mut Game, sim: &mut Vec<SimTimings>, render: &mut Option<RenderState>| {
         let Some(state) = render else { return };
         while let Some(recorded) = recording.frames.get(next_frame).filter(|f| f.tick <= n) {
             next_frame += 1;
             let camera = vi_render::Camera { position: recorded.pos, forward: recorded.fwd, up: recorded.up, fov_y: recorded.fov_y };
             let (cpu, frame_ms) = state.frame(game, &camera);
+            if luma_dump.is_some() {
+                let png = std::env::var("VI_FRAME_PNG").ok().filter(|dir| std::env::var("VI_FRAME_PNG_AT").is_ok_and(|at| at.split(',').any(|v| v.trim() == recorded.i.to_string()))).map(|dir| std::path::PathBuf::from(dir).join(format!("frame_{}.png", recorded.i)));
+                if let Some((mean, bright)) = state.luma_stats(png.as_deref()) {
+                    use std::io::Write;
+                    if let Some(w) = luma_dump.as_mut() { let _ = writeln!(w, "{} {:.4} {:.5}", recorded.i, mean, bright); }
+                }
+            }
             let mut m: Metrics = Metrics::new();
             metrics::add_cpu(&mut m, &cpu);
             metrics::add_sim(&mut m, sim);

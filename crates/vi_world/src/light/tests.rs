@@ -472,3 +472,26 @@ fn region_field_keeps_sealed_pocket_dark_and_sky_open() {
     assert_eq!(field.sky(pocket), Some(0), "sealed pocket must not receive sky light");
     assert_eq!(field.sky(high), Some(MAX_LIGHT), "sky above the terrain is full");
 }
+
+#[test]
+fn unclassified_bricks_are_never_sampled_as_light() {
+    // A shifted window clears its new edge: those bricks must not read as full sky light
+    // (they flashed bright in caves) but as the explicit unknown flag the shader skips.
+    let scene = Scene::new();
+    let mut f = settled(&scene, 32, CENTER);
+    let n = f.size();
+    let before = f.origin();
+    f.recenter(CENTER + IVec3::new(n / 4, 0, 0));
+    assert!(f.origin().x > before.x, "window moved");
+    let z = CENTER.z;
+    let mut out = Vec::new();
+    f.slab_samples((z & (n - 1)) as usize, &mut out);
+    let new_x = f.origin().x + n - 1;
+    let at = |out: &[f32], x: i32, y: i32| out[((x & (n - 1)) + (y & (n - 1)) * n) as usize] as u32;
+    assert_eq!(at(&out, new_x, 12), UNKNOWN_SAMPLE, "fresh edge brick is unknown, not bright");
+    f.update(&scene, usize::MAX);
+    f.slab_samples((z & (n - 1)) as usize, &mut out);
+    assert_ne!(at(&out, new_x, 12) & UNKNOWN_SAMPLE, UNKNOWN_SAMPLE, "classified after the update");
+    assert_eq!(at(&out, new_x, 12) & 15, 15, "open sky above the ground");
+    assert!(out.iter().all(|&v| v as u32 & UNKNOWN_SAMPLE == 0 || v as u32 == UNKNOWN_SAMPLE));
+}
