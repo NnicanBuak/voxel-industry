@@ -95,7 +95,7 @@ mod tests {
         let off = COMMON.split("if (frame.params.w < 0.0) {").nth(1).expect("shadows-off branch");
         let off = off.split("// Natural terrain's DDA skip").next().unwrap();
         assert!(off.contains("far_sun_access(surface)") && off.contains("sun_sky_access(surface)"));
-        let ambient = COMMON.split("fn light_channels(").nth(1).unwrap().split("fn lighting_with(").next().unwrap();
+        let ambient = COMMON.split("fn ambient_sky_level(").nth(1).unwrap().split("fn light_channels(").next().unwrap();
         assert!(!ambient.contains("params.w"), "ambient channels must not read the shadow mode");
     }
 }
