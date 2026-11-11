@@ -64,9 +64,41 @@ impl DynamicLight {
     }
 }
 
+/// CPU mirror of `smooth_flash_level` in common.wgsl. `level` is the grid block light (0..1) at
+/// voxel position `p`, `eye` the exact flashlight position (voxels). Shifts the level by the
+/// Manhattan-distance difference (in 8-voxel cells) between the emitter cell centre and `eye`.
+#[cfg(test)]
+fn smoothed_flash_level(p: glam::Vec3, eye: glam::Vec3, level: f32) -> f32 {
+    let centre = (eye / 8.0).floor() * 8.0 + glam::Vec3::splat(4.0);
+    let d = (p - centre).abs() - (p - eye).abs();
+    let shift = (d.x + d.y + d.z) / (8.0 * 15.0);
+    let t = (level / (2.0 / 15.0)).clamp(0.0, 1.0);
+    (level + shift * t * t * (3.0 - 2.0 * t)).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Vec3;
+
+    /// Open-air flood: level falls by one per Manhattan cell from the emitter cell centre.
+    fn grid_level(p: Vec3, eye: Vec3) -> f32 {
+        let centre = (eye / 8.0).floor() * 8.0 + Vec3::splat(4.0);
+        let d = (p - centre).abs();
+        ((FLASHLIGHT_LEVEL as f32 - (d.x + d.y + d.z) / 8.0) / 15.0).max(0.0)
+    }
+
+    #[test]
+    fn flash_reach_glides_across_cell_borders() {
+        let p = Vec3::new(30.0, 6.0, 2.0);
+        let before = Vec3::new(7.999, 5.0, 3.0);
+        let after = Vec3::new(8.001, 5.0, 3.0);
+        let a = smoothed_flash_level(p, before, grid_level(p, before));
+        let b = smoothed_flash_level(p, after, grid_level(p, after));
+        assert!((a - b).abs() < 1e-3, "hop of {} between cells", (a - b).abs());
+        // The raw grid level jumps by a whole cell step there.
+        assert!((grid_level(p, before) - grid_level(p, after)).abs() > 0.05);
+    }
 
     const BRICK: IVec3 = IVec3::new(3, -2, 7);
 
@@ -107,6 +139,7 @@ mod tests {
     #[test]
     fn shader_radius_matches_constant() {
         let shader = include_str!("shaders/common.wgsl");
+        assert!(shader.contains("floor(e / 8.0) + vec3f(0.5)) * 8.0"));
         assert!(shader.contains(&format!("distance_m / {PLAYER_LIGHT_RADIUS_M:.1}")));
     }
 
