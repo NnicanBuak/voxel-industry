@@ -177,6 +177,14 @@ impl ImpostorRenderer {
             bytes: 0,
         }
     }
+    /// Creates every quality/plane-count pipeline (3 qualities x 1/2/3 planes) in the registry.
+    pub(crate) fn precompile_all(&self, device: &wgpu::Device) {
+        for quality in 1..=3u32 {
+            for planes in 1..=3u32 {
+                drop((self.pipeline)(device, quality, planes));
+            }
+        }
+    }
     fn group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,

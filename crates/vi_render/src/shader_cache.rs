@@ -8,6 +8,32 @@ use std::time::Instant;
 
 use crate::renderer::{BasePipelines, VoxelRenderer};
 
+/// Progress of [`ShaderCache::precompile_all`], readable from the UI thread.
+#[derive(Default)]
+pub struct PrecompileProgress {
+    done: std::sync::atomic::AtomicU32,
+    total: std::sync::atomic::AtomicU32,
+    finished: AtomicBool,
+}
+
+impl PrecompileProgress {
+    /// Progress fixture for UI tests.
+    pub fn with_counts(done: u32, total: u32, finished: bool) -> Arc<Self> {
+        let progress = Self::default();
+        progress.done.store(done, Ordering::Release);
+        progress.total.store(total, Ordering::Release);
+        progress.finished.store(finished, Ordering::Release);
+        Arc::new(progress)
+    }
+    /// Completed steps and the total, `(done, total)`.
+    pub fn counts(&self) -> (u32, u32) {
+        let total = self.total.load(Ordering::Acquire);
+        (self.done.load(Ordering::Acquire).min(total), total)
+    }
+    /// True once the worker has ended, normally or after a panic.
+    pub fn is_finished(&self) -> bool { self.finished.load(Ordering::Acquire) }
+}
+
 pub struct ShaderCache {
     pub(crate) pipeline: Option<wgpu::PipelineCache>,
     path: Option<PathBuf>,
@@ -27,6 +53,7 @@ pub struct ShaderCache {
     pub(crate) impostors: [OnceLock<wgpu::RenderPipeline>; 9],
     pub(crate) wireframe: OnceLock<crate::renderer::WireframePipelines>,
     pub(crate) vortex: OnceLock<wgpu::RenderPipeline>,
+    pub(crate) taa: OnceLock<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
     modes: Mutex<HashMap<u8, Arc<OnceLock<crate::renderer::PreparedModePipelines>>>>,
     pub(crate) shadowed_scene: OnceLock<crate::renderer::ScenePipelines>,
 }
@@ -101,6 +128,7 @@ impl ShaderCache {
             impostors: Default::default(),
             wireframe: OnceLock::new(),
             vortex: OnceLock::new(),
+            taa: OnceLock::new(),
             modes: Mutex::new(HashMap::new()),
             shadowed_scene: OnceLock::new(),
         }))
@@ -121,37 +149,72 @@ impl ShaderCache {
         }).clone()
     }
 
-    /// Reports completed startup stages as a percentage. The driver may serve a pipeline
-    /// from its disk cache, so this is progress through preparation, not elapsed compile time.
-    pub fn warm_up(
-        self: &Arc<Self>, device: &wgpu::Device, format: wgpu::TextureFormat, rt: bool, cached: bool,
-    ) -> Option<std::sync::mpsc::Receiver<u8>> {
-        let (progress, receiver) = std::sync::mpsc::channel();
-        let cache = self.clone();
-        let device = device.clone();
-        let cached = !rt && cached && crate::cached::CachedRenderer::supported(&device, (1, 1));
-        if let Err(error) = crate::spawn_pipeline("menu-pipelines", move || {
-            const BASE_STAGES: u8 = 5;
-            let total = u16::from(BASE_STAGES) + u16::from(rt || cached);
-            let report = |completed: u8| {
-                let _ = progress.send((u16::from(completed) * 100 / total) as u8);
-            };
-            let base = cache.base_pipelines_with_progress(&device, format, report);
-            report(BASE_STAGES);
+    /// Builds every pipeline the game can request later, on a background thread, so nothing is
+    /// compiled during play. Covers all graphics-setting variants that can change on the fly
+    /// (RT on/off, cached GI/HVIC, TAA, dust, wireframe, models and impostors, vortex). The
+    /// driver cache makes repeat runs fast. Creation is frozen when the work finishes
+    /// ([`crate::freeze_pipelines`]); any later `create_*_pipeline` is reported as a bug.
+    ///
+    /// `rt` is whether the device can run ray queries (not whether RT is currently selected).
+    pub fn precompile_all(
+        self: &Arc<Self>, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, rt: bool,
+    ) -> Option<Arc<PrecompileProgress>> {
+        let cached = crate::cached::CachedRenderer::supported(device, (1, 1));
+        let progress = Arc::new(PrecompileProgress::default());
+        progress.total.store(Self::precompile_steps(rt, cached), Ordering::Release);
+        let (cache, device, queue, report) = (self.clone(), device.clone(), queue.clone(), progress.clone());
+        if let Err(error) = crate::spawn_pipeline("precompile-pipelines", move || {
+            struct Finish(Arc<PrecompileProgress>);
+            impl Drop for Finish {
+                fn drop(&mut self) { self.0.finished.store(true, Ordering::Release); }
+            }
+            let _finish = Finish(report.clone());
+            let step = || { report.done.fetch_add(1, Ordering::AcqRel); };
+            let started = Instant::now();
+            let base = cache.base_pipelines_with_progress(&device, format, |completed| {
+                report.done.fetch_max(u32::from(completed), Ordering::AcqRel);
+            });
+            report.done.fetch_max(5, Ordering::AcqRel);
+            VoxelRenderer::precompile_scene_variants(&device, &cache, &base, &step);
+            let scene_shadows = crate::scene_shadows::SceneShadows::new(&device);
+            crate::model_gpu::ModelRenderer::precompile(&device, &base.layout, &scene_shadows.layout, &cache);
+            step();
+            if cached {
+                cache.cached_started.store(true, Ordering::Release);
+                let pipelines = cache.compile_cached_once(&device, &base.layout).clone();
+                step();
+                let mut renderer = crate::cached::CachedRenderer::new(
+                    &device, (64, 64), &base.layout, Some(cache.clone()), pipelines);
+                renderer.precompile_optional(&device);
+                cache.save();
+                step();
+            }
             if rt {
                 cache.rt_started.store(true, Ordering::Release);
-                cache.compile_rt_once(&device, &base.layout);
-            } else if cached {
-                cache.cached_started.store(true, Ordering::Release);
-                cache.compile_cached_once(&device, &base.layout);
+                let trace_layout = cache.compile_rt_once(&device, &base.layout).trace_layout().clone();
+                step();
+                cache.rt_gi_pipelines(&device, &base.layout, &trace_layout);
+                cache.save();
+                step();
+                crate::wait_for_other_pipeline_jobs(std::time::Duration::from_secs(120));
+                crate::rt::caps::run_self_test_once(&cache, &device, &queue);
+                step();
             }
-            if rt || cached { report(BASE_STAGES + 1); }
-            log::info!("menu shader warm-up complete");
+            cache.save();
+            log::info!("shader precompilation finished in {:.1}s ({} pipelines)",
+                started.elapsed().as_secs_f32(), crate::pipelines_created());
+            crate::freeze_pipelines();
         }) {
-            log::warn!("could not start menu pipeline compilation: {error}");
+            log::warn!("could not start pipeline precompilation: {error}");
             return None;
         }
-        Some(receiver)
+        Some(progress)
+    }
+
+    /// Progress units of [`Self::precompile_all`]: 5 base stages, 5 scene groups, models, then
+    /// cached + optional GI/HVIC and RT + RT GI + self-test when the device supports them.
+    fn precompile_steps(rt: bool, cached: bool) -> u32 {
+        5 + 5 + 1 + if cached { 2 } else { 0 } + if rt { 3 } else { 0 }
     }
 
     fn compile_rt_once(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> &crate::rt::RtPipelines {
@@ -306,25 +369,28 @@ impl Drop for CompileStage<'_> {
 #[cfg(test)]
 mod tests {
     #[test]
-    #[ignore = "requires Vulkan ray query; verifies the menu warm-up worker"]
-    fn menu_warmup_finishes_after_selected_pipelines_are_ready() {
+    #[ignore = "requires Vulkan ray query; verifies full precompilation and the freeze"]
+    fn precompile_all_finishes_and_freezes_pipeline_creation() {
         let gpu = pollster::block_on(crate::Gpu::with_ray_tracing(
             crate::GraphicsBackend::Vulkan.instance(), None,
         )).unwrap();
-        assert!(gpu.ray_tracing);
-        let cache = gpu.pipeline_cache.unwrap();
+        let cache = gpu.pipeline_cache.clone().unwrap();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        for rt in [false, true] {
-            let updates = cache.warm_up(&gpu.device, format, rt, true).unwrap();
-            let mut previous = 0;
-            loop {
-                let percent = updates.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
-                assert!((previous..=100).contains(&percent));
-                previous = percent;
-                if percent == 100 { break; }
-            }
-            assert!(if rt { cache.rt.get().is_some() } else { cache.cached.get().is_some() });
-            assert!(cache.rt_self_test.get().is_none());
+        let progress = cache.precompile_all(&gpu.device, &gpu.queue, format, gpu.ray_tracing).unwrap();
+        let started = std::time::Instant::now();
+        while !progress.is_finished() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(600), "precompilation hung");
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        let (done, total) = progress.counts();
+        assert_eq!(done, total);
+        assert!(crate::pipelines_frozen());
+        // A second run is served from the registry and must not create anything.
+        let created = crate::pipelines_created();
+        cache.precompile_all(&gpu.device, &gpu.queue, format, gpu.ray_tracing).unwrap();
+        crate::wait_for_pipeline_jobs(std::time::Duration::from_secs(120));
+        assert_eq!(crate::pipelines_created(), created, "registry-backed precompile created pipelines");
+        assert_eq!(crate::pipelines_created_after_freeze(), 0);
+        crate::unfreeze_pipelines();
     }
 }

@@ -44,6 +44,10 @@ pub(crate) struct RtPipelines {
     light: wgpu::RenderPipeline,
 }
 
+impl RtPipelines {
+    pub(crate) fn trace_layout(&self) -> &wgpu::BindGroupLayout { &self.trace_layout }
+}
+
 /// Pipelines and per-resolution buffers of the RT path.
 pub struct RtFrame {
     pub indirect_quality: crate::LightingQuality,

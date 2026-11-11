@@ -54,7 +54,7 @@ pub use debris_gpu::DebrisBody;
 pub use renderer::{Camera, RangeOverrides, RangeReport, ShadowMode, ObjectInstance, PassTimes, GpuTimings, RenderFrameStats, LightingQuality, UploadPrepTimes, PreviewBox, PreviewKind, SceneParams, VoxelRenderer, PROGRESSIVE_SAMPLES, MIN_RENDER_SCALE, SUN_ANGULAR_RADIUS, DEFAULT_CAVE_AMBIENT, CAVE_AMBIENT_UNIT};
 pub use startup_preview::StartupPreview;
 pub use sample_budget::SamplesStats;
-pub use shader_cache::ShaderCache;
+pub use shader_cache::{PrecompileProgress, ShaderCache};
 pub use voxel_buffers::UploadStats;
 pub use wgpu;
 
@@ -88,6 +88,14 @@ pub(crate) fn wait_for_pipeline_jobs(timeout: std::time::Duration) {
     }
 }
 
+/// Like [`wait_for_pipeline_jobs`], for callers that are themselves a pipeline job.
+pub(crate) fn wait_for_other_pipeline_jobs(timeout: std::time::Duration) {
+    let started = std::time::Instant::now();
+    while PIPELINE_JOBS.load(std::sync::atomic::Ordering::Acquire) > 1 && started.elapsed() < timeout {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 /// Whether driver pipeline compilation is serialized across threads; see [`PipelineGate`].
 static SERIALIZE_PIPELINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PIPELINE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -114,12 +122,51 @@ fn pipeline_gate() -> Option<std::sync::MutexGuard<'static, ()>> {
         .then(|| PIPELINE_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
 }
 
+/// Set once start-up precompilation has finished; later pipeline creation is a regression.
+static PIPELINES_FROZEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PIPELINES_CREATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PIPELINES_AFTER_FREEZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of `create_*_pipeline` calls made through the gate since start (or the last test reset).
+pub fn pipelines_created() -> usize { PIPELINES_CREATED.load(std::sync::atomic::Ordering::Acquire) }
+
+/// Pipelines created after [`freeze_pipelines`]; the game expects zero.
+pub fn pipelines_created_after_freeze() -> usize { PIPELINES_AFTER_FREEZE.load(std::sync::atomic::Ordering::Acquire) }
+
+/// Whether start-up precompilation declared all pipelines built.
+pub fn pipelines_frozen() -> bool { PIPELINES_FROZEN.load(std::sync::atomic::Ordering::Acquire) }
+
+/// Declares precompilation complete: from now on creating a pipeline is a bug (hitch or driver
+/// stall during play). Debug builds panic with the pipeline label, release builds log an error.
+pub fn freeze_pipelines() {
+    PIPELINES_FROZEN.store(true, std::sync::atomic::Ordering::Release);
+    log::info!("pipeline precompilation complete: {} pipelines created, creation frozen", pipelines_created());
+}
+
+/// Lifts the freeze (tests and world re-creation in tools that rebuild everything).
+pub fn unfreeze_pipelines() {
+    PIPELINES_FROZEN.store(false, std::sync::atomic::Ordering::Release);
+}
+
+fn note_pipeline_created(label: Option<&str>) {
+    use std::sync::atomic::Ordering;
+    PIPELINES_CREATED.fetch_add(1, Ordering::AcqRel);
+    if PIPELINES_FROZEN.load(Ordering::Acquire) {
+        PIPELINES_AFTER_FREEZE.fetch_add(1, Ordering::AcqRel);
+        let label = label.unwrap_or("<unlabeled>");
+        log::error!("pipeline '{label}' created after precompilation: add it to ShaderCache::precompile_all");
+        debug_assert!(false, "pipeline '{label}' created after precompilation: add it to ShaderCache::precompile_all");
+    }
+}
+
 impl PipelineGate for wgpu::Device {
     fn create_render_pipeline_gated(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
+        note_pipeline_created(desc.label);
         let _gate = pipeline_gate();
         self.create_render_pipeline(desc)
     }
     fn create_compute_pipeline_gated(&self, desc: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline {
+        note_pipeline_created(desc.label);
         let _gate = pipeline_gate();
         self.create_compute_pipeline(desc)
     }
@@ -154,5 +201,35 @@ mod pipeline_jobs_tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         release.store(true, Ordering::Release);
         super::wait_for_pipeline_jobs(Duration::from_secs(10));
+    }
+}
+
+#[cfg(test)]
+mod pipeline_freeze_tests {
+    use std::sync::Mutex;
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn creation_before_the_freeze_is_counted_and_allowed() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        super::unfreeze_pipelines();
+        let before = super::pipelines_created();
+        let late = super::pipelines_created_after_freeze();
+        super::note_pipeline_created(Some("early"));
+        assert!(super::pipelines_created() > before);
+        assert_eq!(super::pipelines_created_after_freeze(), late);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn creation_after_the_freeze_panics_with_the_pipeline_label() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        super::freeze_pipelines();
+        let result = std::panic::catch_unwind(|| super::note_pipeline_created(Some("late-effect")));
+        super::unfreeze_pipelines();
+        let message = *result.expect_err("late creation must fail in debug").downcast::<String>().unwrap();
+        assert!(message.contains("late-effect") && message.contains("precompile_all"), "{message}");
+        assert!(super::pipelines_created_after_freeze() >= 1);
     }
 }

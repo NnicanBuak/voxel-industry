@@ -18,33 +18,29 @@ pub enum Action {
     Create { name: String, config: WorldConfig },
 }
 pub(crate) struct ShaderWarmup {
-    updates: std::sync::mpsc::Receiver<u8>,
-    percent: u8,
+    progress: std::sync::Arc<vi_render::PrecompileProgress>,
     finished: Option<std::time::Instant>,
 }
 
 impl ShaderWarmup {
-    pub fn new(updates: std::sync::mpsc::Receiver<u8>) -> Self {
-        Self { updates, percent: 0, finished: None }
+    pub fn new(progress: std::sync::Arc<vi_render::PrecompileProgress>) -> Self {
+        Self { progress, finished: None }
     }
 
-    pub fn progress(&mut self) -> Option<u8> {
-        loop {
-            match self.updates.try_recv() {
-                Ok(percent) => self.percent = percent,
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    if self.percent != 100 { return None; }
-                    self.finished.get_or_insert_with(std::time::Instant::now);
-                    break;
-                }
-            }
+    /// `(done, total)` while compilation runs, and for one second after it ends; then `None`.
+    pub fn progress(&mut self) -> Option<(u32, u32)> {
+        if self.progress.is_finished() {
+            let since = self.finished.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= std::time::Duration::from_secs(1) { return None; }
         }
-        (!self.finished.is_some_and(|time| time.elapsed() >= std::time::Duration::from_secs(1)))
-            .then_some(self.percent)
+        Some(self.progress.counts())
     }
 
-    pub fn draw(ctx: &egui::Context, percent: u8) {
+    pub fn is_running(&self) -> bool {
+        !self.progress.is_finished()
+    }
+
+    pub fn draw(ctx: &egui::Context, (done, total): (u32, u32)) {
         egui::Area::new(egui::Id::new("shader_warmup"))
             .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
             .order(egui::Order::Foreground)
@@ -52,8 +48,8 @@ impl ShaderWarmup {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.label("Подготовка шейдеров");
-                    ui.add(egui::ProgressBar::new(f32::from(percent) / 100.0)
-                        .desired_width(180.0).text(format!("{percent}%")));
+                    ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32)
+                        .desired_width(180.0).text(format!("{done}/{total}")));
                 });
             });
     }
@@ -63,6 +59,8 @@ pub struct MainMenu {
     pub active: bool,
     pub in_game: bool,
     pub loading: Option<String>,
+    /// `(done, total)` of shader precompilation while it runs; world buttons stay disabled.
+    pub shader_wait: Option<(u32, u32)>,
     pub error: Option<String>,
     screen: Screen,
     root: PathBuf,
@@ -77,6 +75,7 @@ impl MainMenu {
             active: true,
             in_game: false,
             loading: None,
+            shader_wait: None,
             error: None,
             screen: Screen::Main,
             root,
@@ -288,8 +287,11 @@ impl MainMenu {
                                 let selected = self.selected.and_then(|i| self.entries.get(i));
                                 if ui
                                     .add_enabled(
-                                        selected.is_some_and(|e| e.error.is_none() && e.version_block().is_none()),
-                                        egui::Button::new("Загрузить выбранное")
+                                        self.shader_wait.is_none()
+                                            && selected.is_some_and(|e| e.error.is_none() && e.version_block().is_none()),
+                                        egui::Button::new(self.shader_wait.map_or_else(
+                                            || "Загрузить выбранное".to_owned(),
+                                            |(done, total)| format!("Компиляция шейдеров {done}/{total}")))
                                             .min_size(egui::vec2(300.0, 40.0)),
                                     )
                                     .clicked()
@@ -362,8 +364,10 @@ impl MainMenu {
                                 let valid = seed.is_some();
                                 if ui
                                     .add_enabled(
-                                        valid,
-                                        egui::Button::new("Создать и начать")
+                                        valid && self.shader_wait.is_none(),
+                                        egui::Button::new(self.shader_wait.map_or_else(
+                                            || "Создать и начать".to_owned(),
+                                            |(done, total)| format!("Компиляция шейдеров {done}/{total}")))
                                             .min_size(egui::vec2(form_width, 44.0)),
                                     )
                                     .clicked()
@@ -448,32 +452,53 @@ impl MainMenu {
 mod tests {
     use super::*;
     #[test]
-    fn shader_warmup_draws_reported_percentage_at_bottom_right() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut warmup = ShaderWarmup::new(rx);
-        assert_eq!(warmup.progress(), Some(0));
-        tx.send(33).unwrap();
-        tx.send(83).unwrap();
-        let percent = warmup.progress().unwrap();
-        assert_eq!(percent, 83);
+    fn shader_warmup_draws_reported_counts_at_bottom_right() {
+        let mut warmup = ShaderWarmup::new(vi_render::PrecompileProgress::with_counts(7, 20, false));
+        assert!(warmup.is_running());
+        let counts = warmup.progress().unwrap();
+        assert_eq!(counts, (7, 20));
 
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let render = || ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |_| ShaderWarmup::draw(&ctx, percent),
+            |_| ShaderWarmup::draw(&ctx, counts),
         );
         render().textures_delta.clear(); // Let egui measure the anchored area.
         let mut output = render();
         output.textures_delta.clear();
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(text)
-                if text.galley.text() == "83%" && text.pos.x > 600.0 && text.pos.y > 500.0)
+                if text.galley.text() == "7/20" && text.pos.x > 600.0 && text.pos.y > 500.0)
         }));
 
-        tx.send(100).unwrap();
-        drop(tx);
-        assert_eq!(warmup.progress(), Some(100));
+        let mut done = ShaderWarmup::new(vi_render::PrecompileProgress::with_counts(20, 20, true));
+        assert!(!done.is_running());
+        assert_eq!(done.progress(), Some((20, 20)));
+    }
+
+    #[test]
+    fn world_buttons_show_compilation_progress_while_shaders_build() {
+        let mut menu = MainMenu::new(std::env::temp_dir().join("vi-menu-shader-wait"), WorldConfig::default());
+        menu.screen = Screen::New;
+        menu.shader_wait = Some((3, 11));
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        let mut action = None;
+        let mut draw = || ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| action = menu.draw(ui),
+        );
+        draw().textures_delta.clear();
+        let mut output = draw();
+        output.textures_delta.clear();
+        assert!(action.is_none());
+        let texts: Vec<String> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|t| t == "Компиляция шейдеров 3/11"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Создать и начать"));
     }
 
     #[test]

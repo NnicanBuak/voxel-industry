@@ -439,6 +439,29 @@ impl CachedRenderer {
         self.hvic.is_some()
     }
 
+    /// Creates the HVIC and diffuse-GI pipelines (normally built when the setting is first
+    /// enabled) and waits for their background compilation. One after the other: concurrent
+    /// compilation crashed Intel's Vulkan driver (see `PipelineGate`).
+    pub(crate) fn precompile_optional(&mut self, device: &wgpu::Device) {
+        self.create_hvic(device);
+        self.wait_optional(device);
+        self.hvic = None;
+        self.create_gi(device);
+        self.wait_optional(device);
+    }
+
+    fn wait_optional(&mut self, device: &wgpu::Device) {
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(300) {
+            self.poll(device, 0.0);
+            let hvic_ready = self.hvic.as_ref().is_none_or(|h| h.ready());
+            let gi_ready = self.gi.as_ref().is_none_or(|g| g.pipeline.is_some());
+            if hvic_ready && gi_ready { return; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        log::warn!("optional cached pipelines did not finish within 300 s");
+    }
+
     fn create_hvic(&mut self, device: &wgpu::Device) {
         self.hvic = Some(crate::hvic::Hvic::new(
             device,

@@ -500,8 +500,7 @@ impl Gfx {
             Some(renderer)
         } else {
             if let Some(cache) = &gpu.pipeline_cache {
-                let rt = game.graphics.resolve_tracer(gpu.ray_tracing) != vi_render::RenderMode::Standard;
-                shader_warmup = cache.warm_up(&gpu.device, format, rt, game.graphics.progressive != 1 || game.graphics.gi)
+                shader_warmup = cache.precompile_all(&gpu.device, &gpu.queue, format, gpu.ray_tracing)
                     .map(crate::main_menu::ShaderWarmup::new);
             }
             log::info!("deferring hidden stand-in renderer until the generated moon is ready");
@@ -1572,13 +1571,17 @@ impl App {
             }
         });
         let shader_progress = gfx.shader_warmup.as_mut().and_then(crate::main_menu::ShaderWarmup::progress);
+        let shader_running = gfx.shader_warmup.as_ref().is_some_and(crate::main_menu::ShaderWarmup::is_running);
         if shader_progress.is_none() { gfx.shader_warmup = None; }
+        if let Some(menu) = main_menu.as_mut() {
+            menu.shader_wait = shader_progress.filter(|_| shader_running);
+        }
         let mut output = gfx.egui_ctx.run_ui(raw_input, |ui| {
             let ctx = ui.ctx().clone();
             if let Some(menu) = main_menu.as_mut().filter(|m| m.active) {
                 menu_action = menu.draw(ui);
-                if let Some(percent) = shader_progress {
-                    crate::main_menu::ShaderWarmup::draw(&ctx, percent);
+                if let Some(counts) = shader_progress {
+                    crate::main_menu::ShaderWarmup::draw(&ctx, counts);
                 }
             } else {
                 actions = hud::draw(

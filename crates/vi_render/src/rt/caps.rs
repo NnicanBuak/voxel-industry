@@ -88,6 +88,15 @@ fn self_test(device: &wgpu::Device, queue: &wgpu::Queue, cache: Option<&wgpu::Pi
     Ok(SelfTest { ms: started.elapsed().as_secs_f32() * 1e3 })
 }
 
+/// Runs the ray-query self-test once per registry, on the calling thread.
+pub(crate) fn run_self_test_once(registry: &crate::ShaderCache, device: &wgpu::Device, queue: &wgpu::Queue) {
+    registry.rt_self_test.get_or_init(|| {
+        let result = self_test(device, queue, registry.pipeline.as_ref());
+        if result.is_ok() { registry.save(); }
+        result
+    });
+}
+
 /// Runs [`self_test`] on a worker thread so the first build does not stall the game.
 pub fn spawn_self_test(
     device: wgpu::Device,
