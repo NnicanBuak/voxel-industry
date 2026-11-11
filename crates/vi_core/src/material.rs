@@ -96,10 +96,12 @@ fn add_compression_materials(descs: &mut Vec<MaterialDesc>) -> Result<Vec<Materi
     }
     // Old editable material tables need the new tool colour too. Append after migrated
     // compression entries so IDs previously assigned by those migrations remain stable.
-    if descs.len() < 255 && descs.iter().any(|d| d.name == "glow") && !descs.iter().any(|d| d.name == "light_cube_green") {
-        if let Some(green) = defaults.iter().find(|d| d.name == "light_cube_green") {
-            descs.push(green.clone());
-            added.push(green.clone());
+    for name in ["light_cube_green", "drone_orange"] {
+        if descs.len() < 255 && descs.iter().any(|d| d.name == "glow") && !descs.iter().any(|d| d.name == name) {
+            if let Some(tool) = defaults.iter().find(|d| d.name == name) {
+                descs.push(tool.clone());
+                added.push(tool.clone());
+            }
         }
     }
     Ok(added)
@@ -433,6 +435,7 @@ mod tests {
         let source = first.require("regolith").unwrap();
         let dense = first.compressed(source).unwrap();
         let green = first.require("light_cube_green").unwrap();
+        first.require("drone_orange").unwrap();
         assert_eq!(first.compressed_from(dense), Some(source));
         assert_eq!(first.get(dense).density, first.get(source).density * 3.0);
         assert_eq!(first.get(dense).price, first.get(source).price * 3.0);
