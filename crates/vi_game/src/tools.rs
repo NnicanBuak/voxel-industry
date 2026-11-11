@@ -892,6 +892,19 @@ impl Toolbelt {
         distance <= PICKAXE_REACH_M / self.voxel_m
     }
 
+    /// Surface under the crosshair within the selected hand tool's working reach.
+    pub fn working_surface(&self, world: &World, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(Vec3, Vec3)> {
+        let ground = |h: RayHit| (h.point, h.normal.as_vec3());
+        match self.tool {
+            Tool::Shovel => hit.filter(|h| h.distance <= self.beam().reach).copied().map(ground),
+            Tool::HandDrill | Tool::Pickaxe => match self.rock_target(world, hit, eye, look)? {
+                RockTarget::Ground(h) => Some(ground(h)),
+                RockTarget::Fragment(h) => Some((h.point, h.normal)),
+            },
+            _ => None,
+        }
+    }
+
     /// Point the held tool works at (world voxels), as of the last tick.
     pub fn aim_target(&self) -> Vec3 {
         self.aim_target

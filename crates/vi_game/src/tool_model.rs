@@ -130,9 +130,16 @@ fn vacuum_parts(level: u8) -> Vec<Part> {
 /// Upright hammer: the handle rises from the fist, the head's striking faces point
 /// forward/back along Z so the forward face swings down onto the rock. The head grows with the
 /// level; the handle stays in the palm.
-fn hammer_parts(level: u8) -> Vec<Part> {
+const HAMMER_SCALE: f32 = 0.35;
+
+fn hammer_head(level: u8) -> (f32, f32) {
     let k = tier(level) as f32;
-    let (hw, hz, top) = (1.5 + 0.4 * k, 3.0 + 0.6 * k, 8.5 + 0.9 * k);
+    (3.0 + 0.6 * k, 8.5 + 0.9 * k)
+}
+
+fn hammer_parts(level: u8) -> Vec<Part> {
+    let hw = 1.5 + 0.4 * tier(level) as f32;
+    let (hz, top) = hammer_head(level);
     let mut parts = vec![
         part([-0.65, -3.0, -0.65], [0.65, 1.0, 0.65], Paint::Trim),
         part([-0.5, 1.0, -0.5], [0.5, 4.0, 0.5], Paint::Trim),
@@ -156,7 +163,7 @@ fn hammer_parts(level: u8) -> Vec<Part> {
     // The 10 cm world grid is too coarse as a one-to-one scale for hand-tool details.
     // Scale around the palm so the grip stays attached to the hand at every level.
     for p in &mut parts {
-        for axis in 0..3 { p.min[axis] *= 0.35; p.max[axis] *= 0.35; }
+        for axis in 0..3 { p.min[axis] *= HAMMER_SCALE; p.max[axis] *= HAMMER_SCALE; }
     }
     parts
 }
@@ -498,6 +505,24 @@ impl ToolPalette {
     /// Appends the tool held in the right hand.
     pub fn append_held(&self, out: &mut Vec<ObjectInstance>, basis: Basis, held: HeldTool) {
         let basis = if let Some(pose) = held.visual_swing { basis.pitched(HELD_PITCH + pose.pitch) } else { held_basis(basis, held.tool, held.swing) };
+        self.append_posed(out, basis, held);
+    }
+
+    /// First-person hammer, with its striking face following the swing around the target.
+    pub fn append_aimed_hammer(&self, out: &mut Vec<ObjectInstance>, surface: Basis, held: HeldTool) {
+        let motion = held.swing.map(|p| swing_pose(Tool::Pickaxe, p)).unwrap_or_default();
+        let impact = swing_pose(Tool::Pickaxe, 0.5);
+        let pitch = -std::f32::consts::FRAC_PI_2 + motion.pitch - impact.pitch;
+        let mut basis = surface.pitched(pitch);
+        let (depth, height) = hammer_head(held.level);
+        let face = Vec3::new(0.0, (4.0 + height) * 0.5, depth + 0.3) * HAMMER_SCALE;
+        let lift = (motion.lift - impact.lift).max(0.0);
+        let point = surface.origin + surface.up * ((0.05 + lift) * vi_core::units::VOXELS_PER_METRE);
+        basis.origin += point - basis.point(face);
+        self.append_posed(out, basis, held);
+    }
+
+    fn append_posed(&self, out: &mut Vec<ObjectInstance>, basis: Basis, held: HeldTool) {
         let spin = if held.working { held.time * BIT_RATE } else { 0.0 };
         let payload = held.payload.map_or(self.dark, |(material, _)| material);
         for p in held_parts(held) {
