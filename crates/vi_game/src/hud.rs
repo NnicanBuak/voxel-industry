@@ -1647,9 +1647,7 @@ pub fn draw(
                         }
                     }
                 });
-                egui::ScrollArea::both().max_height((ctx.content_rect().height() - 120.0).max(100.0))
-                    .max_width((ctx.content_rect().width() - 70.0).max(100.0))
-                    .show(ui, |ui| research_tree(ui, game, &materials, &mut actions));
+                research_tree(ui, game, &materials, &mut actions);
                 if ui.button("Закрыть [E]").clicked() { actions.close_rocket_menu = true; }
             });
     }
