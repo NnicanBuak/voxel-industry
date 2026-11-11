@@ -49,6 +49,10 @@ fn run_probe(gpu: &crate::Gpu, renderer: &VoxelRenderer, frame: &FrameUniforms, 
                     if (gid.x >= arrayLength(&queries)) { return; }
                     let p = queries[gid.x].xyz;
                     let up = vec3f(0.0, 1.0, 0.0);
+                    if (queries[gid.x].w > 0.5) {
+                        answers[gid.x] = vec4f(lighting_raw(p, up, 0.0, 1.0).r, lighting(p, up, 0.0, 1.0).r, 0.0, 0.0);
+                        return;
+                    }
                     let gated = lighting_with(p, up, sun_sky_access(p), 1.0, 1.0);
                     let shadowed = lighting_with(p, up, 0.0, 1.0, 1.0);
                     answers[gid.x] = vec4f(light_levels(p), dot(gated, vec3f(0.333)), dot(shadowed, vec3f(0.333)));
@@ -335,4 +339,46 @@ fn light_field_ignores_cave_ambient() {
     let off = field_for(0.0);
     let on = field_for(crate::cave_ambient::strength(3.0));
     assert!(off == on, "cave ambient leaked into the light field");
+}
+
+/// The ambient layer depends on the distance to the camera and the slider only: the same
+/// camera-relative offset lifts the same amount at any absolute position (any depth).
+#[test]
+#[ignore = "requires native GPU"]
+fn cave_ambient_ignores_depth() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let world = vi_world::test_util::small_world(64);
+    let renderer = VoxelRenderer::new_cached(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &world,
+        gpu.pipeline_cache.clone(),
+    );
+    let slider = 1.0;
+    let mut frame = FrameUniforms::zeroed();
+    frame.light_params = [
+        crate::cave_ambient::strength(slider),
+        0.0,
+        0.0,
+        crate::cave_ambient::radius_m(slider) * crate::cave_ambient::VOXELS_PER_METRE,
+    ];
+    // Cameras at 0, 40, 80 and 500 m below a surface at y = 0 (10 voxels per metre).
+    let depths = [0.0f32, 400.0, 800.0, 5000.0];
+    let offsets = [50.0f32, 150.0, 250.0];
+    let mut lifts = Vec::new();
+    for depth in depths {
+        let cam = Vec3::new(30.0, -depth, -20.0);
+        frame.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+        let points: Vec<[f32; 4]> = offsets.iter().map(|d| [cam.x + d, cam.y, cam.z, 1.0]).collect();
+        lifts.push(run_probe(&gpu, &renderer, &frame, &points));
+    }
+    for (i, d) in offsets.iter().enumerate() {
+        for (k, depth) in depths.iter().enumerate() {
+            let [raw, lifted, ..] = lifts[k][i];
+            let expected = crate::cave_ambient::lift(raw, slider, d * 0.1);
+            assert!((lifted - expected).abs() < 1e-4, "depth {depth} d {d}: gpu {lifted} cpu {expected}");
+        }
+    }
+    assert!(lifts[0][0][1] > lifts[0][0][0], "no lift at all");
 }
