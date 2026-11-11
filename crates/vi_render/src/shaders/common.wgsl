@@ -1369,10 +1369,10 @@ fn sun_shadow_surface_margin(surface: vec3f, voxel_start: vec3f, t_base: f32, ma
     // at the real receiver, so a low panel or the rim of an aperture is never skipped.
     let model = model_shadow_visibility_margin(surface, margin);
     if (model <= 0.0) { return 0.0; }
-    // Far surfaces (LOD): no cast shadows and no light-field gate. The field is unknown or solid
-    // under coarse cells and painted lit/dark patches; the face normal's Lambert term (far_lod_normal)
-    // decides sunlit or not. The traced shadow fades out over the last part of the detailed zone, so
-    // there is no hard edge and no half-drawn shadow band where the sun ray would cross coarse cells.
+    // Far surfaces (LOD): no cast shadows. Sunlit or not comes from the face normal's Lambert term
+    // (far_lod_normal) and the sky share above the ground (far_sun_access). The traced shadow fades
+    // out over the last part of the detailed zone, so there is no hard edge and no half-drawn
+    // shadow band where the sun ray would cross coarse cells.
     let fade = far_shadow_fade(t_base);
     if (fade >= 1.0) { return model; }
     let traced = select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
