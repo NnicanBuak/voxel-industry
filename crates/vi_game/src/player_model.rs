@@ -98,9 +98,10 @@ const BLADE_ACROSS: Vec3 = Vec3::X;
 const BLADE_ALONG: Vec3 = Vec3::new(0.0, 0.9, -0.435_889_9);
 const BLADE_NORMAL: Vec3 = Vec3::new(0.0, 0.435_889_9, 0.9);
 /// The load is one area on the dish floor: (start along, end along, half width), metres.
-/// The largest rectangle that fits inside the raised edges and the handle mount, measured
-/// from the top projection of the blade mesh; the fill only raises its level.
-const BLADE_HEAP_AREA: (f32, f32, f32) = (-0.203, -0.020, 0.071);
+/// It spans the dish up to its raised edges (measured from the top projection of the blade
+/// mesh: widest inner half width 0.100, tip at -0.244, handle mount at -0.012); the corners
+/// tuck under the tapered rim. The fill only raises its level.
+const BLADE_HEAP_AREA: (f32, f32, f32) = (-0.236, -0.014, 0.096);
 /// Where particles arrive on the dish, along the blade.
 const BLADE_INTAKE_ALONG: f32 = -0.143;
 const BLADE_FLOOR_H: f32 = -0.022;
@@ -1693,7 +1694,7 @@ mod tests {
         let along = floor.dot(BLADE_ALONG);
         let (start, end, half_width) = BLADE_HEAP_AREA;
         assert!((along - h2.y - start).abs() < 1e-5 && (along + h2.y - end).abs() < 1e-5);
-        assert!(h2.x == half_width && 4.0 * h2.x * h2.y > 0.025, "footprint too small");
+        assert!(h2.x == half_width && 4.0 * h2.x * h2.y > 0.04, "footprint too small");
     }
 
     #[test]
