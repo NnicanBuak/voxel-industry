@@ -67,6 +67,17 @@ impl DynamicLight {
     }
 }
 
+/// Direction grid of the Low cone: components snap to multiples of 1/CONE_DIR_STEPS.
+/// Angular step = cell size / cone reach = 1 voxel / (FLASHLIGHT_LEVEL * 8 voxels) = 1/104 rad
+/// = 0.55 deg, so direction precision matches the voxel snap of the position at full reach.
+/// Always below the 1 deg cap.
+pub const CONE_DIR_STEPS: f32 = FLASHLIGHT_LEVEL as f32 * 8.0;
+
+/// CPU mirror of `quantize_cone_dir` in common.wgsl.
+pub fn quantize_cone_dir(d: glam::Vec3) -> glam::Vec3 {
+    ((d * CONE_DIR_STEPS).round() + glam::Vec3::splat(1e-4)).normalize()
+}
+
 /// CPU mirror of the Low voxel cone in `lighting_with` (common.wgsl). Returns the cone mask (0..1)
 /// for the surface point `p` with normal `n`; `eye`/`fwd` are the exact camera position and look
 /// direction. Eye and lit voxel snap to voxel centres and `fwd` to 1/4 steps, so the result is
@@ -75,7 +86,7 @@ pub fn voxel_cone_mask(p: glam::Vec3, n: glam::Vec3, eye: glam::Vec3, fwd: glam:
     let half = glam::Vec3::splat(0.5);
     let vq = (p - n * 0.5).floor() + half;
     let eq = eye.floor() + half;
-    let fq = ((fwd * 4.0).round() + glam::Vec3::splat(1e-4)).normalize();
+    let fq = quantize_cone_dir(fwd);
     let to_eye = (eq - vq + glam::Vec3::splat(1e-4)).normalize();
     let x = ((-to_eye).dot(fq) - 0.88) / (0.97 - 0.88);
     let x = x.clamp(0.0, 1.0);
@@ -158,6 +169,35 @@ mod tests {
                 assert_eq!(base, voxel_cone_mask(p, n, shifted, fwd), "subvoxel camera shift changed mask");
             }
         }
+    }
+
+    #[test]
+    fn low_cone_direction_steps_at_most_one_degree() {
+        let dir = |deg: f32| {
+            let a = deg.to_radians();
+            Vec3::new(a.sin(), 0.2, a.cos()).normalize()
+        };
+        let mut prev = quantize_cone_dir(dir(0.0));
+        let (mut changes, mut max_step) = (0, 0.0f32);
+        for i in 1..=2000 {
+            let q = quantize_cone_dir(dir(i as f32 * 0.005));
+            if q != prev {
+                changes += 1;
+                max_step = max_step.max(prev.dot(q).clamp(-1.0, 1.0).acos().to_degrees());
+                prev = q;
+            }
+        }
+        assert!(max_step <= 1.0, "direction step {max_step} deg");
+        // Rotating well over a step changes the quantized direction (and so the mask); 10 deg sweep.
+        assert!(changes >= 10, "only {changes} direction steps over 10 deg");
+        // A turn far below one step leaves the mask unchanged for most start angles.
+        let same = (0..200)
+            .filter(|&i| {
+                let a = i as f32 * 0.05;
+                quantize_cone_dir(dir(a)) == quantize_cone_dir(dir(a + 0.05))
+            })
+            .count();
+        assert!(same > 150, "tiny turns changed direction too often: {same}/200");
     }
 
     #[test]
