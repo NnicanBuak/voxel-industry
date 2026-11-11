@@ -659,7 +659,7 @@ impl World {
             let generator = self.generator.clone();
             let tx = self.ready_tx.clone();
             let coord = self.chunk_coord(i);
-            rayon::spawn(move || {
+            crate::workers::spawn_streaming(move || {
                 let _ = tx.send((i, Chunk::Coarse(generator.silhouette(coord))));
             });
         }
@@ -751,7 +751,7 @@ impl World {
             let generate = move || {
                 let _ = tx.send((i, generator.generate_chunk(coord)));
             };
-            rayon::spawn(generate);
+            crate::workers::spawn_streaming(generate);
         }
         // Every resident region counts towards the budget, protected ones included: they hold
         // memory too, they just cannot be the ones to leave.

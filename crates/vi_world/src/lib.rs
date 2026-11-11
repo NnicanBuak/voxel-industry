@@ -17,6 +17,7 @@ pub mod ice_oceans;
 pub mod raycast;
 pub mod stream_order;
 pub mod svdag;
+pub mod workers;
 mod world;
 mod archive;
 
