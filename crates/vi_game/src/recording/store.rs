@@ -135,6 +135,103 @@ pub fn delete(dir: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Longest full recording name (including the `_render`/`_world` suffix), characters.
+pub const MAX_NAME_CHARS: usize = 80;
+
+/// The `_render`/`_world` suffix of a recording of `mode`; `list` falls back to it when the
+/// summary is missing, so a rename keeps it.
+pub fn kind_suffix(mode: Mode) -> &'static str {
+    match mode { Mode::Render => "_render", Mode::World => "_world" }
+}
+
+/// Splits `name` into the user-editable part and the fixed type suffix of `mode`.
+pub fn split_name(name: &str, mode: Mode) -> (&str, &'static str) {
+    let suffix = kind_suffix(mode);
+    (name.strip_suffix(suffix).unwrap_or(name), suffix)
+}
+
+/// Checks the user-editable part `base` of a new name and returns the full name
+/// (`<base><suffix>`). Messages are shown in the F6 window as they are.
+pub fn validate_new_name(dir: &Path, old: &str, base: &str, mode: Mode) -> std::result::Result<String, String> {
+    let base = base.trim();
+    if base.is_empty() { return Err("Имя не может быть пустым".into()); }
+    if let Some(bad) = base.chars().find(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()) {
+        return Err(format!("Недопустимый символ в имени: {bad:?}"));
+    }
+    if base.ends_with('.') || base.contains("..") { return Err("Имя не может содержать «..» или заканчиваться точкой".into()); }
+    let full = format!("{base}{}", kind_suffix(mode));
+    if full.chars().count() > MAX_NAME_CHARS {
+        return Err(format!("Имя слишком длинное: не больше {MAX_NAME_CHARS} символов вместе с «{}»", kind_suffix(mode)));
+    }
+    if full != old && (recording_path(dir, &full).exists() || summary_path(dir, &full).exists() || snapshot_dir(dir, &full).exists()) {
+        return Err(format!("Запись с именем {full} уже существует"));
+    }
+    Ok(full)
+}
+
+/// Renames a recording with its summary and snapshot; returns the new full name. The type suffix is
+/// kept, `new_base` replaces the rest. The header line inside the recording (name and snapshot
+/// path) is rewritten, so the copy is written first and swapped in; on failure nothing changes.
+pub fn rename(dir: &Path, old: &str, new_base: &str) -> Result<String> {
+    if old.is_empty() || old.contains(['/', '\\', ':']) || old.contains("..") {
+        bail!("not a recording name: {old:?}");
+    }
+    let old_recording = recording_path(dir, old);
+    anyhow::ensure!(old_recording.is_file(), "{} does not exist", old_recording.display());
+    let old_summary: Option<Summary> = std::fs::read_to_string(summary_path(dir, old)).ok()
+        .and_then(|text| serde_json::from_str(&text).ok());
+    let mode = old_summary.as_ref().map_or(if old.ends_with("world") { Mode::World } else { Mode::Render }, |s| s.mode);
+    let new = validate_new_name(dir, old, new_base, mode).map_err(|e| anyhow::anyhow!(e))?;
+    if new == old { return Ok(new); }
+
+    let new_recording = recording_path(dir, &new);
+    let temp = dir.join(format!("{new}.{RECORDING_EXT}.tmp"));
+    let result = (|| -> Result<()> {
+        use std::io::{BufRead, BufReader, BufWriter, Write};
+        let mut reader = BufReader::new(std::fs::File::open(&old_recording)?);
+        let mut first = String::new();
+        reader.read_line(&mut first)?;
+        let mut header: serde_json::Value = serde_json::from_str(first.trim()).context("header line")?;
+        anyhow::ensure!(header["t"] == "header", "first line is not a header");
+        header["name"] = serde_json::Value::String(new.clone());
+        if header["start"]["kind"] == "snapshot" {
+            header["start"]["file"] = serde_json::Value::String(format!("{new}{SNAPSHOT_SUFFIX}/world.sav"));
+        }
+        let mut out = BufWriter::new(std::fs::File::create(&temp)?);
+        writeln!(out, "{}", serde_json::to_string(&header)?)?;
+        std::io::copy(&mut reader, &mut out)?;
+        out.flush()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error).context("rewriting the recording");
+    }
+
+    let (old_snapshot, new_snapshot) = (snapshot_dir(dir, old), snapshot_dir(dir, &new));
+    let has_snapshot = old_snapshot.is_dir();
+    if has_snapshot {
+        if let Err(error) = std::fs::rename(&old_snapshot, &new_snapshot) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error).with_context(|| format!("renaming {}", old_snapshot.display()));
+        }
+    }
+    if let Err(error) = std::fs::rename(&temp, &new_recording) {
+        let _ = std::fs::remove_file(&temp);
+        if has_snapshot { let _ = std::fs::rename(&new_snapshot, &old_snapshot); }
+        return Err(error).with_context(|| format!("creating {}", new_recording.display()));
+    }
+    if let Some(mut summary) = old_summary {
+        summary.name = new.clone();
+        std::fs::write(summary_path(dir, &new), serde_json::to_vec_pretty(&summary)?)
+            .with_context(|| "writing the new summary")?;
+    }
+    // The new recording is complete; leftovers of the old name are best-effort.
+    let _ = std::fs::remove_file(&old_recording);
+    let _ = std::fs::remove_file(summary_path(dir, old));
+    Ok(new)
+}
+
 /// `1.5 MiB` style size.
 pub fn size_text(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -159,6 +256,65 @@ mod tests {
         assert_eq!(civil(1_794_233_002), (2026, 11, 9, 14, 3, 22));
         assert_eq!(civil(951_782_400 + 86_399), (2000, 2, 29, 23, 59, 59));
         assert_eq!(new_name(1_794_233_002, Mode::Render), "2026-11-09_14-03-22_render");
+    }
+
+    fn rename_fixture(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vi-rec-rename-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(snapshot_dir(&dir, "a_render")).unwrap();
+        let header = r#"{"t":"header","name":"a_render","start":{"kind":"snapshot","file":"a_render.start/world.sav"}}"#;
+        std::fs::write(recording_path(&dir, "a_render"), format!("{header}\n{{\"t\":\"end\"}}\n")).unwrap();
+        std::fs::write(snapshot_dir(&dir, "a_render").join("world.sav"), "x").unwrap();
+        let summary = Summary {
+            name: "a_render".into(), mode: Mode::Render, created_unix: 1, duration_s: 2.0, ticks: 3, frames: 4, hashes: 5,
+            new_world: false, rules_version: 1, git_commit: String::new(), frame_ms: FrameStats::default(), complete: true,
+        };
+        std::fs::write(summary_path(&dir, "a_render"), serde_json::to_vec(&summary).unwrap()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn name_validation_rejects_bad_names() {
+        let dir = std::env::temp_dir().join("vi-rec-validate-none");
+        let ok = |base: &str| validate_new_name(&dir, "x", base, Mode::World);
+        assert_eq!(ok(" my run ").unwrap(), "my run_world");
+        for bad in ["", "  ", "a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "a.", "a..b", "a\nb"] {
+            assert!(ok(bad).is_err(), "{bad:?} must be rejected");
+        }
+        assert!(ok(&"x".repeat(MAX_NAME_CHARS)).is_err());
+        assert!(ok(&"x".repeat(MAX_NAME_CHARS - "_world".len())).is_ok());
+    }
+
+    #[test]
+    fn rename_moves_files_and_keeps_the_recording_listed() {
+        let dir = rename_fixture("ok");
+        let new = rename(&dir, "a_render", " Тест 1 ").unwrap();
+        assert_eq!(new, "Тест 1_render");
+        assert!(!recording_path(&dir, "a_render").exists() && !summary_path(&dir, "a_render").exists() && !snapshot_dir(&dir, "a_render").exists());
+        let entries = list(&dir);
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].summary.name.as_str(), entries[0].summary.mode, entries[0].summary.ticks), ("Тест 1_render", Mode::Render, 3));
+        let text = std::fs::read_to_string(recording_path(&dir, &new)).unwrap();
+        let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(header["name"], "Тест 1_render");
+        assert_eq!(header["start"]["file"], "Тест 1_render.start/world.sav");
+        assert!(text.lines().nth(1).unwrap().contains("end"));
+        assert!(snapshot_dir(&dir, &new).join("world.sav").is_file());
+        assert!(!dir.join(format!("{new}.jsonl.tmp")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_refuses_collision_and_leaves_files_untouched() {
+        let dir = rename_fixture("collision");
+        std::fs::write(recording_path(&dir, "b_render"), "{}").unwrap();
+        let error = rename(&dir, "a_render", "b").unwrap_err().to_string();
+        assert!(error.contains("уже существует"), "{error}");
+        assert!(rename(&dir, "a_render", "bad/name").is_err());
+        assert!(rename(&dir, "../a_render", "c").is_err());
+        assert!(recording_path(&dir, "a_render").is_file() && snapshot_dir(&dir, "a_render").is_dir() && summary_path(&dir, "a_render").is_file());
+        assert_eq!(rename(&dir, "a_render", "a").unwrap(), "a_render");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
