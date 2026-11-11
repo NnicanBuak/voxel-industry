@@ -741,7 +741,7 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             game.camera_override = Some(look_at(c + up * m(5.0) - north * m(7.0), c, up));
         }
         "shovel-full" | "shovel-half" => {
-            // Shovel in hand with a load on the blade; pair with --third-person to see it.
+            // Shovel in hand with a load on the blade; `--pitch -30` shows the dish from above.
             let sand = game.materials.require("anorthosite_sand")?;
             let share = if name == "shovel-full" { 1.0 } else { 0.5 };
             game.tools.select(Tool::Shovel);
