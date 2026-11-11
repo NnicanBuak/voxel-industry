@@ -392,12 +392,12 @@ struct FrameUniforms {
     /// x = first-person helmet visibility, y = radius beyond which no region holds explicit voxels,
     /// z = reflections enabled, w = Lipschitz constant of the height above the terrain field.
     helmet: [f32; 4],
-    /// Lowest brick of the light window; w = log2 of its edge, 0 while no light data is valid.
+    /// Lowest brick of the light window; |w| = log2 of its edge, negative while updating.
     light_origin: [i32; 4],
     /// x = cave ambient strength, y = lamp light gain, z = 1 while the light field holds ore glow,
     /// w = cave ambient radius (voxels).
     light_params: [f32; 4],
-    /// Far light cascade over 32³ regions: lowest region; w = log2 of its edge, 0 while no data.
+    /// Lowest region of the far light cascade, with the same encoding as light_origin.
     light_far: [i32; 4],
     /// xy = TAA jitter (internal pixels), z = composite reads the resolved TAA image.
     taa: [f32; 4],
@@ -440,10 +440,8 @@ struct LightRuntime {
     field: vi_world::light::LightField,
     /// Region-resolution cascade for everything beyond the brick window.
     far: vi_world::light::LightField,
-    /// All bricks around the camera were classified and uploaded once: the shader may use the data.
-    ready: bool,
-    /// Same for the far cascade.
-    far_ready: bool,
+    /// Both windows have been placed and their first batch uploaded.
+    synced: bool,
     /// Voxel radius above which nothing solid exists.
     top_radius: f32,
     flashlight: bool,
@@ -458,13 +456,21 @@ impl LightRuntime {
         Self {
             field: vi_world::light::LightField::new(LIGHT_WINDOW),
             far: vi_world::light::LightField::new(FAR_LIGHT_WINDOW),
-            ready: false,
-            far_ready: false,
+            synced: false,
             top_radius: max + 8.0,
             flashlight: false,
             last_ms: 0.0,
             last_ops: 0,
         }
+    }
+
+    fn window_uniform(&self, field: &vi_world::light::LightField) -> [i32; 4] {
+        if !self.synced {
+            return [0; 4];
+        }
+        let o = field.origin();
+        let log_size = field.size().trailing_zeros() as i32;
+        [o.x, o.y, o.z, if field.is_settled() { log_size } else { -log_size }]
     }
 }
 
@@ -2763,9 +2769,6 @@ impl VoxelRenderer {
         if slabs > 0 {
             note_upload(slabs * (LIGHT_WINDOW * LIGHT_WINDOW) as usize * 4);
         }
-        if light.field.is_settled() {
-            light.ready = true;
-        }
         // Far cascade: cells are regions, so a dirty region invalidates exactly one cell.
         let far_center = vi_world::light::region_of_voxel(self.focus.floor().as_ivec3());
         light.far.recenter(far_center);
@@ -2789,9 +2792,7 @@ impl VoxelRenderer {
         if far_slabs > 0 {
             note_upload(far_slabs * (FAR_LIGHT_WINDOW * FAR_LIGHT_WINDOW) as usize * 4);
         }
-        if light.far.is_settled() {
-            light.far_ready = true;
-        }
+        light.synced = true;
         light.last_ops = ops;
         light.last_ms = started.elapsed().as_secs_f32() * 1000.0;
     }
@@ -3638,30 +3639,20 @@ impl VoxelRenderer {
             // w: voxel detail, see `lod_pixels` in common.wgsl.
             fog_color: [self.fog_color[0], self.fog_color[1], self.fog_color[2], lod_pixels],
             helmet: [scene.helmet_visible as u8 as f32, self.gpu_world.explicit_radius(), if self.reflections { self.reflection_quality as u8 as f32 + 1.0 } else { 0.0 }, self.terrain_lipschitz],
-            light_origin: if self.light.ready {
-                let o = self.light.field.origin();
-                [o.x, o.y, o.z, LIGHT_WINDOW.trailing_zeros() as i32]
-            } else {
-                [0; 4]
-            },
+            light_origin: self.light.window_uniform(&self.light.field),
             // The ambient layer (x, w) needs no light data, so it stays on while the field loads.
             light_params: {
                 let slider = (self.cave_ambient / CAVE_AMBIENT_UNIT).clamp(0.0, 3.0);
                 let ambient = crate::cave_ambient::strength(slider);
                 let radius = crate::cave_ambient::radius_m(slider) * crate::cave_ambient::VOXELS_PER_METRE;
-                if self.light.ready {
+                if self.light.synced {
                     [ambient, 1.0, if self.light.field.has_glow() { 1.0 } else { 0.0 }, radius]
                 } else {
                     [ambient, 0.0, 0.0, radius]
                 }
             },
             taa: [jitter.x, jitter.y, taa_active as u8 as f32, 0.0],
-            light_far: if self.light.far_ready {
-                let o = self.light.far.origin();
-                [o.x, o.y, o.z, FAR_LIGHT_WINDOW.trailing_zeros() as i32]
-            } else {
-                [0; 4]
-            },
+            light_far: self.light.window_uniform(&self.light.far),
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         note_upload(std::mem::size_of_val(&uniforms));
@@ -4636,7 +4627,13 @@ fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) ->
         mapped_at_creation: true,
     });
     let mut bytes = vec![0u8; data.len() * 16 + light_bytes as usize];
-    bytes[..data.len() * 16].copy_from_slice(bytemuck::cast_slice(&data));
+    let material_end = data.len() * 16;
+    bytes[..material_end].copy_from_slice(bytemuck::cast_slice(&data));
+    let light_end = crate::debris_gpu::DEBRIS_BASE_VEC4 as usize * 16;
+    let unknown = (vi_world::light::UNKNOWN_SAMPLE as f32).to_ne_bytes();
+    for sample in bytes[material_end..light_end].chunks_exact_mut(4) {
+        sample.copy_from_slice(&unknown);
+    }
     buffer.slice(..).get_mapped_range_mut().unwrap().copy_from_slice(&bytes);
     buffer.unmap();
     buffer

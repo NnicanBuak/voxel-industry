@@ -318,7 +318,8 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
 
     var shadow = 0.0;
     if (SHADOW_FROM_BUFFER) {
-        shadow = shadow_in * select(1.0, sun_sky_access(p), frame.params.w < 0.0);
+        shadow = shadow_in;
+        if (frame.params.w < 0.0) { shadow *= sun_sky_access(p + n * 0.05); }
     } else if (!EVALUATE_SHADOWS) {
         shadow = 1.0;
     } else {

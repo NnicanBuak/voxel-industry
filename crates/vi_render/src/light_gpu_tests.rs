@@ -49,6 +49,10 @@ fn run_probe(gpu: &crate::Gpu, renderer: &VoxelRenderer, frame: &FrameUniforms, 
                     if (gid.x >= arrayLength(&queries)) { return; }
                     let p = queries[gid.x].xyz;
                     let up = vec3f(0.0, 1.0, 0.0);
+                    if (queries[gid.x].w > 2.5) {
+                        answers[gid.x] = vec4f(far_sun_access(p), 0.0, 0.0, 0.0);
+                        return;
+                    }
                     if (queries[gid.x].w > 1.5) {
                         answers[gid.x] = vec4f(fog_sky_access(p), 0.0, 0.0, 0.0);
                         return;
@@ -148,11 +152,11 @@ fn shader_light_levels_match_cpu_field() {
     renderer.light.flashlight = true;
     for _ in 0..2000 {
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
-        if renderer.light.ready {
+        if renderer.light.field.is_settled() {
             break;
         }
     }
-    assert!(renderer.light.ready, "light window never settled");
+    assert!(renderer.light.field.is_settled(), "light window never settled");
     renderer.sync(&gpu.device, &gpu.queue, &mut world);
 
     let n = LIGHT_WINDOW;
@@ -232,11 +236,11 @@ fn sealed_cavity_is_black_and_open_sky_is_lit() {
     renderer.cave_ambient = 0.0;
     for _ in 0..4000 {
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
-        if renderer.light.ready && renderer.light.far_ready {
+        if renderer.light.field.is_settled() && renderer.light.far.is_settled() {
             break;
         }
     }
-    assert!(renderer.light.ready && renderer.light.far_ready, "light never settled");
+    assert!(renderer.light.field.is_settled() && renderer.light.far.is_settled(), "light never settled");
     renderer.sync(&gpu.device, &gpu.queue, &mut world);
 
     let o = renderer.light.field.origin();
@@ -262,11 +266,10 @@ fn sealed_cavity_is_black_and_open_sky_is_lit() {
     assert!(a[1][2] > 0.3, "open sky too dark: {}", a[1][2]);
 }
 
-/// Bricks whose light is not computed yet must never read as light: the fine window lets the
-/// far cascade answer, and the cascade itself reads them as dark (they flashed bright in caves).
+/// While both cascades are pending, open terrain keeps its sky light, but a roof blocks it.
 #[test]
 #[ignore = "requires native GPU"]
-fn unclassified_light_cells_read_dark_not_sky() {
+fn pending_light_uses_geometry_to_distinguish_open_sky_from_cover() {
     let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
     let mut world = vi_world::test_util::small_world(64);
     let mut renderer = VoxelRenderer::new_cached(
@@ -277,33 +280,57 @@ fn unclassified_light_cells_read_dark_not_sky() {
         gpu.pipeline_cache.clone(),
     );
     let centre = world.center();
-    let sky_point = centre + Vec3::Y * (world.radius() + 6.0);
+    let surface = world.generator().surface_radius(Vec3::Y);
+    let open_cell = (centre + Vec3::Y * (surface + 3.0)).floor().as_ivec3();
+    let covered_cell = open_cell + 4 * IVec3::X;
+    let rock = world.generator().surface_material();
+    let roof = covered_cell + 2 * IVec3::Y;
+    world.set(roof, rock);
+    let sky_point = open_cell.as_vec3() + Vec3::splat(0.5);
+    let covered_point = covered_cell.as_vec3() + Vec3::splat(0.5);
+    assert_eq!(world.get(open_cell), vi_core::AIR);
+    assert_eq!(world.get(covered_cell), vi_core::AIR);
     renderer.set_focus(sky_point);
     renderer.cave_ambient = 0.0;
-    for _ in 0..4000 {
+    let roof_region = world.chunk_index(World::chunk_of(roof)).unwrap();
+    for _ in 0..32 {
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
-        if renderer.light.ready && renderer.light.far_ready {
+        if !renderer.gpu_world.region_unsettled(&world, roof_region) {
             break;
         }
     }
-    assert!(renderer.light.ready && renderer.light.far_ready, "light never settled");
-    renderer.sync(&gpu.device, &gpu.queue, &mut world);
+    assert!(!renderer.gpu_world.region_unsettled(&world, roof_region), "roof was not uploaded");
     let (o, f) = (renderer.light.field.origin(), renderer.light.far.origin());
     let mut frame = FrameUniforms::zeroed();
     frame.light_origin = [o.x, o.y, o.z, LIGHT_WINDOW.trailing_zeros() as i32];
     frame.light_far = [f.x, f.y, f.z, FAR_LIGHT_WINDOW.trailing_zeros() as i32];
     frame.sun_dir = [0.0, 1.0, 0.0, 1.0];
     frame.world = [centre.x, centre.y, centre.z, 0.0];
+    frame.dims = [renderer.gpu_world.dims(), 0, 0, renderer.gpu_world.root_height()];
+    frame.terrain = renderer.terrain;
+    frame.generator = renderer.generator;
+    frame.helmet[1] = renderer.gpu_world.explicit_radius();
+    frame.helmet[3] = renderer.terrain_lipschitz;
+    frame.cam_pos = [centre.x, centre.y, centre.z, 0.0];
+    frame.cam_fwd = [0.0, 0.0, 1.0, 0.0];
     frame.params = [0.0, 1.0, 1.0, -1.0];
-    let points = [[sky_point.x, sky_point.y, sky_point.z, 0.0]];
-    let lit = run_probe(&gpu, &renderer, &frame, &points);
-    assert!(lit[0][0] > 0.9, "settled sky must be bright: {}", lit[0][0]);
+    let points = [
+        [sky_point.x, sky_point.y, sky_point.z, 0.0],
+        [covered_point.x, covered_point.y, covered_point.z, 0.0],
+        [sky_point.x, sky_point.y, sky_point.z, 3.0],
+        [covered_point.x, covered_point.y, covered_point.z, 3.0],
+    ];
 
     // Everything unclassified: both windows hold the unknown flag.
     let unknown = vec![vi_world::light::UNKNOWN_SAMPLE as f32; LIGHT_WINDOW.pow(3) as usize + FAR_LIGHT_WINDOW.pow(3) as usize];
     gpu.queue.write_buffer(&renderer.materials, LIGHT_BASE_VEC4 * 16, bytemuck::cast_slice(&unknown));
-    let dark = run_probe(&gpu, &renderer, &frame, &points);
-    assert!(dark[0][0] < 0.01, "unknown cells read as sky light: {}", dark[0][0]);
+    frame.light_origin[3] *= -1;
+    frame.light_far[3] *= -1;
+    let samples = run_probe(&gpu, &renderer, &frame, &points);
+    assert!(samples[0][2] > 1.0 && samples[0][3] > 0.2, "open sky: {:?}", samples[0]);
+    assert!(samples[1][2] < 0.002 && samples[1][3] < 0.002, "under roof: {:?}", samples[1]);
+    assert!(samples[2][0] > 0.99, "open sky at far LOD: {:?}", samples[2]);
+    assert!(samples[3][0] < 0.01, "under roof at far LOD: {:?}", samples[3]);
 }
 
 /// Fog sky access (probe mode w = 2) must be 1 outside light coverage and for unclassified cells
@@ -335,11 +362,11 @@ fn fog_sky_access_ignores_unloaded_light() {
     renderer.cave_ambient = 0.0;
     for _ in 0..4000 {
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
-        if renderer.light.ready && renderer.light.far_ready {
+        if renderer.light.field.is_settled() && renderer.light.far.is_settled() {
             break;
         }
     }
-    assert!(renderer.light.ready && renderer.light.far_ready, "light never settled");
+    assert!(renderer.light.field.is_settled() && renderer.light.far.is_settled(), "light never settled");
     renderer.sync(&gpu.device, &gpu.queue, &mut world);
     let (o, f) = (renderer.light.field.origin(), renderer.light.far.origin());
     let mut frame = FrameUniforms::zeroed();
@@ -388,11 +415,11 @@ fn light_field_ignores_cave_ambient() {
         renderer.cave_ambient = ambient;
         for _ in 0..2000 {
             renderer.sync(&gpu.device, &gpu.queue, &mut world);
-            if renderer.light.ready {
+            if renderer.light.field.is_settled() {
                 break;
             }
         }
-        assert!(renderer.light.ready, "light window never settled");
+        assert!(renderer.light.field.is_settled(), "light window never settled");
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
         let n = LIGHT_WINDOW as usize;
         let mut all = Vec::new();
