@@ -1369,11 +1369,12 @@ fn sun_shadow_surface_margin(surface: vec3f, voxel_start: vec3f, t_base: f32, ma
     // at the real receiver, so a low panel or the rim of an aperture is never skipped.
     let model = model_shadow_visibility_margin(surface, margin);
     if (model <= 0.0) { return 0.0; }
-    // Far surfaces (LOD): no cast shadows at all, only the cave gate; global shading carries the look.
-    // The traced shadow fades out over the last part of the detailed zone, so there is no hard edge
-    // and no half-drawn shadow band where the sun ray would cross coarse cells.
+    // Far surfaces (LOD): no cast shadows and no light-field gate. The field is unknown or solid
+    // under coarse cells and painted lit/dark patches; the face normal's Lambert term (far_lod_normal)
+    // decides sunlit or not. The traced shadow fades out over the last part of the detailed zone, so
+    // there is no hard edge and no half-drawn shadow band where the sun ray would cross coarse cells.
     let fade = far_shadow_fade(t_base);
-    if (fade >= 1.0) { return model * far_sun_access(surface); }
+    if (fade >= 1.0) { return model; }
     let traced = select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
         SHADOW_STEPS, t_base, hulls_hidden(), false).hit);
     if (fade <= 0.0) { return model * traced; }
@@ -1900,6 +1901,8 @@ fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -
     let levels3 = light_levels3(p);
     // Flashlight on in High (bit 0): its grid reach follows the exact position, not the cell.
     var levels = levels3.xy;
+    // Far surfaces read open sky: the light field is unknown/solid under LOD cells (patchy dark faces).
+    levels.x = mix(levels.x, 1.0, far_shadow_fade(length(frame.cam_pos.xyz - p)));
     if ((flags & 1u) != 0u) { levels.y = smooth_flash_level(p, levels.y); }
     let sky = surface_sky_level(p + n * 0.05, levels.x);
     let ambient = (vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale + vec3f(0.045, 0.055, 0.075)) * light_curve(sky)
