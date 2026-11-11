@@ -408,8 +408,6 @@ pub const CAVE_AMBIENT_UNIT: f32 = 0.07;
 pub const DEFAULT_CAVE_AMBIENT: f32 = CAVE_AMBIENT_UNIT;
 /// Brick light window edge, bricks (a power of two): 64 bricks = 51 m around the camera.
 const LIGHT_WINDOW: i32 = 64;
-/// Lamp level of the player's flashlight: the light reaches this many bricks.
-const FLASHLIGHT_LEVEL: u8 = 13;
 /// Upload data of the light window's changed slabs, built in parallel: one slab samples the
 /// neighbours of every opaque brick, and dozens change at once while new ground streams in.
 fn slab_samples_parallel(field: &mut vi_world::light::LightField) -> Vec<(usize, Vec<f32>)> {
@@ -1354,6 +1352,10 @@ pub struct VoxelRenderer {
     /// Faint ambient floor inside caves, linear; set from the F2 "Cave Light" slider.
     /// Volumetric sky and lamp light on the brick grid is always on.
     pub cave_ambient: f32,
+    /// Moving light sources (player glow, flashlight): off, brick-snapped or exact position.
+    pub dynamic_light: crate::dynamic_light::DynamicLight,
+    /// The exact-position light path works on this backend; when false, High acts as Low.
+    pub subvoxel_light: bool,
     light: LightRuntime,
     /// Voxel detail: largest voxel LOD cell on screen, pixels (1 = every voxel down to a pixel).
     pub voxel_lod_pixels: f32,
@@ -1995,6 +1997,8 @@ impl VoxelRenderer {
             reflection_quality: LightingQuality::default(),
             indirect_quality: LightingQuality::default(),
             cave_ambient: DEFAULT_CAVE_AMBIENT,
+            dynamic_light: Default::default(),
+            subvoxel_light: true,
             light: LightRuntime::new(world),
             vortices: None,
             vortex_inputs: Vec::new(),
@@ -2737,8 +2741,8 @@ impl VoxelRenderer {
                 }
             }
         }
-        let lamp = [(center, FLASHLIGHT_LEVEL)];
-        light.field.set_emitters(if light.flashlight { &lamp } else { &[] });
+        let mode = self.dynamic_light.effective(self.subvoxel_light);
+        light.field.set_emitters(&mode.emitters(light.flashlight, center));
         let source = WorldLight::new(world, light.top_radius);
         let budget = std::time::Duration::from_secs_f32(LIGHT_BUDGET_MS / 1000.0);
         let mut ops = 0;
@@ -3504,7 +3508,8 @@ impl VoxelRenderer {
             self.world_revision = self.world_revision.wrapping_add(1);
         }
         self.seen_flight_version = self.flight_version;
-        let lighting = scene.sun_dir.normalize().extend(scene.sun_intensity + if scene.flashlight { 100.0 } else { 0.0 });
+        let dynamic_flags = self.dynamic_light.effective(self.subvoxel_light).shader_flags(scene.flashlight);
+        let lighting = scene.sun_dir.normalize().extend(scene.sun_intensity + dynamic_flags as f32 * 100.0);
         let light_frame = if split {
             Some(self.sample_lighting.as_mut().expect("lighting buffers prepared").begin(
                 *camera, view_proj, self.world_revision, lighting, self.shadows,
@@ -3566,7 +3571,7 @@ impl VoxelRenderer {
             cam_pos: camera.position.extend(pixel_angle).to_array(),
             cam_right: (right * (tan_half * aspect)).extend(0.0).to_array(),
             cam_up: (up * tan_half).extend(0.0).to_array(),
-            cam_fwd: forward.extend(if scene.flashlight { 1.0 } else { 0.0 }).to_array(),
+            cam_fwd: forward.extend(dynamic_flags as f32).to_array(),
             sun_dir: scene
                 .sun_dir
                 .normalize()

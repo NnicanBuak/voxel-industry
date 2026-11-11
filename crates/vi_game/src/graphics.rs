@@ -183,6 +183,8 @@ pub struct GraphicsSettings {
     /// Cave Light slider, 0..=3; 1.0 = `vi_render::CAVE_AMBIENT_UNIT` ambient floor in caves.
     /// Replaces the old `cave_ambient` key, which old files carry and is ignored (resets to 1.0).
     pub cave_light: f32,
+    /// Moving light: the player's glow and the flashlight. Old files lack it and get Low.
+    pub dynamic_light: vi_render::DynamicLight,
     /// Advance the lunar orbit, lunar spin and Earth rotation.
     pub day_night_cycle: bool,
     pub player_model_visible: bool,
@@ -236,6 +238,7 @@ impl Default for GraphicsSettings {
             object_shadow_resolution: 4096,
             fog_density: 0.020,
             cave_light: 1.0,
+            dynamic_light: vi_render::DynamicLight::Low,
             fog_color: [0.564712, 0.715694, 0.822786],
             day_night_cycle: true,
             player_model_visible: true,
@@ -374,6 +377,9 @@ impl GraphicsSettings {
         if let Some(enabled) = args.model_shadows {
             self.object_shadows = if enabled { ObjectShadows::Hard } else { ObjectShadows::Off };
         }
+        if let Some(mode) = args.dynamic_light {
+            self.dynamic_light = mode;
+        }
         if let Some(dust) = args.dust {
             self.dust = dust;
         }
@@ -468,6 +474,7 @@ impl GraphicsSettings {
         renderer.fog_density = self.fog_density;
         renderer.fog_color = self.fog_color;
         renderer.cave_ambient = self.cave_light.clamp(0.0, 3.0) * vi_render::CAVE_AMBIENT_UNIT;
+        renderer.dynamic_light = self.dynamic_light;
     }
 
     /// The tracer to draw with. The diagnostic DDA mode and the command-line choice win; otherwise
@@ -770,6 +777,18 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.add(egui::Slider::new(&mut settings.cave_light, 0.0..=3.0)
             .custom_formatter(|value, _| format!("ambient {value:.2}")))
             .on_hover_text("Sky and lamp light spread brick by brick: caves without an opening are dark, lamps and the flashlight light a radius. The slider scales the faint ambient floor inside caves; 1.00 is the default.");
+        ui.end_row();
+
+        ui.label("Dynamic light");
+        egui::ComboBox::from_id_salt("dynamic light")
+            .selected_text(settings.dynamic_light.label())
+            .show_ui(ui, |ui| {
+                for mode in vi_render::DynamicLight::ALL {
+                    ui.selectable_value(&mut settings.dynamic_light, mode, mode.label());
+                }
+            })
+            .response
+            .on_hover_text("Light that moves with you: a faint glow around the player (always on) and the flashlight. Off: none of it. Low: snaps to the brick grid and lights it brick by brick. High: keeps the exact position, so the light glides smoothly while you move (falls back to Low if the renderer cannot do it). Lamps in the world and cave light are not affected.");
         ui.end_row();
 
         ui.label("Shadows");
@@ -1534,6 +1553,16 @@ mod tests {
         ShadowQuality::Off.apply(&mut settings);
         assert_eq!(settings.shadow_quality(), ShadowQuality::Off);
         assert_eq!(settings.object_shadows, ObjectShadows::Hard, "the lower choice is kept for when shadows return");
+    }
+
+    #[test]
+    fn dynamic_light_defaults_to_low_for_old_files_and_roundtrips() {
+        use vi_render::DynamicLight;
+        assert_eq!(GraphicsSettings::from_ron("(vsync: true)").unwrap().dynamic_light, DynamicLight::Low);
+        for mode in DynamicLight::ALL {
+            let saved = ron::to_string(&GraphicsSettings { dynamic_light: mode, ..Default::default() }).unwrap();
+            assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().dynamic_light, mode);
+        }
     }
 
     #[test]
