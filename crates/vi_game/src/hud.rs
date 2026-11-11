@@ -19,7 +19,7 @@ const HOLOGRAM_RANGE_M: f32 = 20.0;
 const HOLOGRAM_ORBIT_M: f32 = vi_machines::ROCKET_HALF_M + 0.35;
 const CAPSULE_HOLOGRAM_HEIGHT_M: f32 = 3.1;
 const CAPSULE_HOLOGRAM_WIDTH_M: f32 = 1.35;
-const CAPSULE_HOLOGRAM_NEAR_M: f32 = 4.5;
+const CAPSULE_HOLOGRAM_NEAR_M: f32 = vi_core::units::WORLD_VOXEL_SIZE_M;
 const HOLO: (u8, u8, u8) = (90, 230, 255);
 
 /// Fixed inner widths (egui points) of the rocket and machine inventory windows.
