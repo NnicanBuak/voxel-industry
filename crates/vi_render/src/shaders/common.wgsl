@@ -1408,9 +1408,11 @@ fn far_shadow_fade(distance_voxels: f32) -> f32 {
 // cells have no sky light, and while light is unsettled `surface_sky_level` falls back to the geometry
 // probe. Cost: one `light_levels` (<= 2 windows x 8 loads) per pixel, memoised per lifted voxel so the
 // sun gate and the ambient of one pixel pay it once.
-const FAR_SKY_LIFT: f32 = 12.0;
+const FAR_SKY_LIFT: f32 = 28.0;
 var<private> lifted_sky_key: vec3i = vec3i(-2147483647);
 var<private> lifted_sky_raw: f32 = 0.0;
+var<private> cover_probe_cell: vec3i = vec3i(-2147483647);
+var<private> cover_probe_result: u32 = 2u;
 fn coarse_sky_level(surface: vec3f) -> f32 {
     let up = normalize(surface - frame.world.xyz);
     let q = surface + up * FAR_SKY_LIFT;
@@ -1425,11 +1427,11 @@ fn coarse_sky_level(surface: vec3f) -> f32 {
     // probe above, so settled and pending agree on covered cells. Covered: the exact light there.
     if (lifted_sky_raw > 0.05 && frame.light_origin.w >= 0 && frame.light_far.w >= 0) {
         let cell = vec3i(floor(surface));
-        if (any(cell != sky_probe_cell)) {
-            sky_probe_cell = cell;
-            sky_probe_open = surface_reaches_sky(cell);
+        if (any(cell != cover_probe_cell)) {
+            cover_probe_cell = cell;
+            cover_probe_result = surface_sky_probe(cell);
         }
-        if (!sky_probe_open) { level = light_levels(surface).x; }
+        if (cover_probe_result == 0u) { level = light_levels(surface).x; }
     }
     return level;
 }
@@ -1812,11 +1814,13 @@ fn light_levels(p: vec3f) -> vec2f {
 // geometry radially outwards, skipping whole air cells. A roof, an ambiguous coarse
 // proxy, or running out of steps leaves the cached value in charge.
 const SKY_PROBE_STEPS: i32 = 12;
-fn surface_reaches_sky(start: vec3i) -> bool {
+// 1 open sky, 0 covered (explicit voxels or pristine rock), 2 unknown (a coarse proxy above the start
+// cell, probe budget). Unknown is not cover: it must never paint a far surface black.
+fn surface_sky_probe(start: vec3i) -> u32 {
     let p = vec3f(start) + 0.5;
     let radial = p - frame.world.xyz;
     let radius = length(radial);
-    if (radius <= 0.0 || world_size() == 0) { return false; }
+    if (radius <= 0.0 || world_size() == 0) { return 2u; }
     let up = radial / radius;
     let rd = safe_dir(up);
     let inv = 1.0 / rd;
@@ -1829,7 +1833,7 @@ fn surface_reaches_sky(start: vec3i) -> bool {
     var axis = 0;
     var cell = SvoCell(0u, vec3i(-1), 0);
     for (var step = 0; step < SKY_PROBE_STEPS; step++) {
-        if (t >= clearance || any(vox < vec3i(0)) || any(vox >= vec3i(world_size()))) { return true; }
+        if (t >= clearance || any(vox < vec3i(0)) || any(vox >= vec3i(world_size()))) { return 1u; }
         if (any(vec3u(vox - cell.min) >= vec3u(u32(cell.size)))) { cell = svo_cell(vox); }
         var size = cell.size;
         if (cell.word == PROCEDURAL_FLAG) {
@@ -1841,28 +1845,33 @@ fn surface_reaches_sky(start: vec3i) -> bool {
                     // Below the pristine surface we defer to the flood, including entrances
                     // cut into the procedural terrain. No cave or material evaluation needed.
                     let q = vec3f(vox) + 0.5 - frame.world.xyz;
-                    if (length(q) <= surface_height(q)) { return false; }
+                    if (length(q) <= surface_height(q)) { return 0u; }
                     size = 1;
                 }
             }
         } else if ((cell.word & COARSE_FLAG) != 0u) {
-            return false;
+            // The start cell of a far LOD surface is its own coarse proxy and says nothing about the
+            // sky above it: step over it. A coarse cell met later may be a roof: unknown.
+            if (step > 0) { return 2u; }
         } else if ((cell.word & UNIFORM_FLAG) != 0u) {
-            if ((cell.word & 255u) != 0u) { return false; }
+            if ((cell.word & 255u) != 0u) { return 0u; }
         } else {
             let chunk = region_chunk(cell.word, vox);
             if ((chunk.word & UNIFORM_FLAG) != 0u) {
-                if ((chunk.word & 255u) != 0u) { return false; }
+                if ((chunk.word & 255u) != 0u) { return 0u; }
                 size = chunk.size;
             } else {
-                if (brick_voxel(chunk.word, vox & vec3i(7)) != 0u) { return false; }
+                if (brick_voxel(chunk.word, vox & vec3i(7)) != 0u) { return 0u; }
                 size = 1;
             }
         }
         t = advance(p, rd, inv, vox & vec3i(-size), size, &vox, &axis);
     }
-    return t >= clearance;
+    if (t >= clearance) { return 1u; }
+    return 2u;
 }
+fn surface_reaches_sky(start: vec3i) -> bool { return surface_sky_probe(start) == 1u; }
+
 
 // A shade can ask for both direct and ambient sky at the same air voxel.
 var<private> sky_probe_cell: vec3i = vec3i(-1);
@@ -1872,7 +1881,7 @@ fn surface_sky_level(p: vec3f, sky: f32) -> f32 {
     let cell = vec3i(floor(p));
     if (any(cell != sky_probe_cell)) {
         sky_probe_cell = cell;
-        sky_probe_open = surface_reaches_sky(cell);
+        sky_probe_open = surface_sky_probe(cell) != 0u;
     }
     return select(sky, 1.0, sky_probe_open);
 }
