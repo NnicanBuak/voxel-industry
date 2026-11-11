@@ -208,3 +208,34 @@ fn delete_confirmation_state_and_replay_command() {
     assert!(path.ends_with(std::path::Path::new("voxel-industry").join("replay").join("x.txt")));
     assert!(!menu.replay_running("x"));
 }
+
+#[test]
+fn synthetic_patterns_have_distinct_reproducible_camera_paths() {
+    use super::synthetic::{flyover_pose, Pattern};
+    let game = new_game();
+    let radius_m = game.world.radius() * vi_core::units::WORLD_VOXEL_SIZE_M;
+    for pattern in ["flyover", "walk", "turns", "orbit"] {
+        assert!(Pattern::parse(pattern).is_some(), "{pattern}");
+    }
+    assert!(Pattern::parse("hover").is_none());
+    let pose = |p: Pattern, t: f32| flyover_pose(&game, &p.spec(), t);
+    // Poses depend only on the time: replays are reproducible.
+    assert_eq!(pose(Pattern::Turns, 1.7), pose(Pattern::Turns, 1.7));
+    // The walk is slow and low: it stays within a few metres of where it started over a second.
+    let (a, b) = (pose(Pattern::Walk, 0.0).0, pose(Pattern::Walk, 1.0).0);
+    assert!((b - a).length() * vi_core::units::WORLD_VOXEL_SIZE_M < 6.0);
+    // Turns: same path as the flyover at the same speed, but the gaze swings.
+    let (fwd0, fwd1) = (pose(Pattern::Turns, 0.0).1, pose(Pattern::Turns, TURN_QUARTER_S).1);
+    assert!(fwd0.angle_between(fwd1).to_degrees() > 30.0, "gaze swings: {}", fwd0.angle_between(fwd1).to_degrees());
+    // Orbit: constant distance of three radii, looking at the planet centre.
+    let center = game.world.center();
+    for t in [0.0, 5.0, 11.0] {
+        let (pos, fwd, _) = pose(Pattern::Orbit, t);
+        assert!(((pos - center).length() - game.world.radius() * 3.0).abs() < 1.0, "t={t}");
+        assert!(fwd.dot((center - pos).normalize()) > 0.999);
+    }
+    assert!(radius_m > 0.0);
+}
+
+/// A quarter of the gaze-swing period of the `turns` pattern, seconds.
+const TURN_QUARTER_S: f32 = 0.75;

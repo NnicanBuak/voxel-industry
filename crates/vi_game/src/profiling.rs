@@ -85,6 +85,14 @@ pub struct FrameCpu {
     pub ui_ms: f32,
 }
 
+impl FrameCpu {
+    /// Sum of the window-thread stages: the CPU critical path of the frame, ms.
+    pub fn critical_path_ms(&self) -> f32 {
+        self.game_update_ms + self.world_apply_ms + self.gpu_upload_prep_ms
+            + self.model_prepare_ms + self.render_encode_ms + self.ui_ms
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Percentiles {
     pub p50: f32,
@@ -107,6 +115,8 @@ pub fn percentiles(samples: impl Iterator<Item = f32>) -> Percentiles {
 #[derive(Clone, Debug, Default)]
 pub struct PerfSnapshot {
     pub frame_ms: Percentiles,
+    /// Window-thread CPU critical path over the same window of frames.
+    pub critical_path_ms: Percentiles,
     pub cpu: FrameCpu,
     pub sim: SimTimings,
     /// Worker ticks averaged into `sim`; zero while the simulation is idle or paused.
@@ -124,6 +134,7 @@ impl PerfSnapshot {
     pub fn demo() -> Self {
         Self {
             frame_ms: Percentiles { p50: 16.0, p95: 18.1, p99: 19.2, max: 24.0 },
+            critical_path_ms: Percentiles { p50: 6.1, p95: 7.4, p99: 8.8, max: 12.0 },
             cpu: FrameCpu { game_update_ms: 1.1, world_apply_ms: 0.3, gpu_upload_prep_ms: 0.8, model_prepare_ms: 1.6, render_encode_ms: 2.2, ui_ms: 0.7 },
             sim: SimTimings { granular_ms: 4.8, machines_ms: 2.1, debris_ms: 1.3, world_updates_ms: 0.4, tools_ms: 0.1, snapshot_ms: 0.9, tick_ms: 9.6, wait_ms: 23.7 },
             sim_ticks: 15,
@@ -146,6 +157,7 @@ const FRAME_WINDOW: usize = 600;
 #[derive(Default)]
 pub struct PerfCollector {
     frames: VecDeque<f32>,
+    critical: VecDeque<f32>,
     cpu: FrameCpu,
     cpu_frames: u32,
     sim: SimTimings,
@@ -164,6 +176,10 @@ impl PerfCollector {
             self.frames.pop_front();
         }
         self.frames.push_back(frame_ms);
+        if self.critical.len() == FRAME_WINDOW {
+            self.critical.pop_front();
+        }
+        self.critical.push_back(cpu.critical_path_ms());
         self.cpu_frames += 1;
         self.cpu.game_update_ms += cpu.game_update_ms;
         self.cpu.world_apply_ms += cpu.world_apply_ms;
@@ -192,6 +208,7 @@ impl PerfCollector {
         let ticks = self.sim_ticks.max(1) as f32;
         self.snapshot = PerfSnapshot {
             frame_ms: percentiles(self.frames.iter().copied()),
+            critical_path_ms: percentiles(self.critical.iter().copied()),
             cpu: FrameCpu {
                 game_update_ms: self.cpu.game_update_ms / frames,
                 world_apply_ms: self.cpu.world_apply_ms / frames,

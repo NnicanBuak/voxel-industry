@@ -112,6 +112,8 @@ pub struct Report {
     pub correlations: Vec<Corr>,
     pub by_tool: Vec<Group>,
     pub by_action: Vec<Group>,
+    /// Warm-up and steady-motion baseline of the CPU render preparation.
+    pub stages: super::stage_stats::StageReport,
 }
 
 /// Per-frame values derived from consecutive frames.
@@ -315,6 +317,7 @@ pub fn analyze(label: &str, frames: &[FrameRecord]) -> Report {
         slow_frames, episodes, causes, growing_timings, growing_counters, correlations,
         by_tool: groups(frames, |f| format!("{:?}", f.tool)),
         by_action: groups(frames, |f| buttons(f).to_owned()),
+        stages: super::stage_stats::analyze_stages(frames),
     }
 }
 
@@ -371,6 +374,7 @@ impl Report {
                 let _ = writeln!(s, "- {}: {} кадров, p50 {:.1} · p95 {:.1} · max {:.1} мс", g.name, g.frames, g.frame_ms.p50, g.frame_ms.p95, g.frame_ms.max);
             }
         }
+        s.push_str(&self.stages.text());
         s
     }
 }

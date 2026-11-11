@@ -44,6 +44,7 @@ mod lod_l1;
 mod svo;
 mod voxel_buffers;
 mod voxel_normals;
+pub mod work_ledger;
 pub mod vt;
 pub use vt::{SvtDebugView, SvtSettings, SvtStats, VirtualTextureSet};
 

@@ -24,6 +24,30 @@ pub enum BrickView<'a> {
     Unknown,
 }
 
+/// Why a chunk is dirty (bit flags in [`World::drain_dirty_tagged`]). The render world cannot tell a
+/// player edit from granular simulation: both arrive from the worker as simulation updates, so
+/// `EDIT` means a write applied directly to this world (scenarios, local tools).
+pub struct DirtyOrigin;
+
+impl DirtyOrigin {
+    pub const STREAM: u8 = 1;
+    pub const EDIT: u8 = 2;
+    pub const SIM: u8 = 4;
+}
+
+/// Streaming work of one `stream_visible` call: generator jobs applied (`applied`), dropped as
+/// stale (`cancelled`), started, held back by the queue cap or restore budget (`deferred`),
+/// archived edits restored, and cold regions evicted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamFrameStats {
+    pub applied: u32,
+    pub cancelled: u32,
+    pub started: u32,
+    pub deferred: u32,
+    pub restored: u32,
+    pub evicted: u32,
+}
+
 /// Six face-neighbour offsets.
 pub const FACE_NEIGHBORS: [IVec3; 6] = [
     IVec3::new(1, 0, 0),
@@ -239,6 +263,10 @@ pub struct World {
     stream_velocity: Vec3,
     dirty_bricks: HashMap<u32, u64>,
     dirty_list: Vec<u32>,
+    /// Origin bits ([`DirtyOrigin`]) of each pending dirty chunk; read by the renderer's work ledger.
+    dirty_origin: HashMap<u32, u8>,
+    /// Streaming work of the last `stream_visible` call.
+    stream_stats: StreamFrameStats,
     /// Same changes as `dirty_bricks`, consumed by the light field instead of the renderer.
     light_dirty: HashMap<u32, u64>,
     wake_bricks: HashMap<u32, u64>,
@@ -309,6 +337,8 @@ impl World {
             dims,
             dirty_bricks: HashMap::new(),
             dirty_list: Vec::new(),
+            dirty_origin: HashMap::new(),
+            stream_stats: StreamFrameStats::default(),
             light_dirty: HashMap::new(),
             wake_bricks: HashMap::new(),
             wake_list: Vec::new(),
@@ -700,6 +730,7 @@ impl World {
     /// losslessly and retain a tiny silhouette; untouched chunks return to procedural storage.
     pub fn stream_visible(&mut self, visible: &[u32], focus: Vec3) {
         self.stream_frame += 1;
+        self.stream_stats = StreamFrameStats::default();
         let ready: Vec<_> = self.ready_rx.lock().unwrap().try_iter().take(32 + CAVE_PROXY_JOBS).collect();
         for (i, chunk) in ready {
             self.pending.remove(&i);
@@ -713,6 +744,9 @@ impl World {
                 self.chunks.insert(i, chunk);
                 self.mark_resident(i);
                 self.mark_dirty(i, u64::MAX);
+                self.stream_stats.applied += 1;
+            } else {
+                self.stream_stats.cancelled += 1;
             }
         }
         let visible: HashSet<_> = visible
@@ -771,14 +805,19 @@ impl World {
                     self.materialize(i);
                     restored += 1;
                     self.stream_loads += 1;
+                    self.stream_stats.restored += 1;
+                } else {
+                    self.stream_stats.deferred += 1;
                 }
                 continue;
             }
             if self.pending.len() >= 32 {
+                self.stream_stats.deferred += 1;
                 continue;
             }
             self.pending.insert(i);
             self.stream_loads += 1;
+            self.stream_stats.started += 1;
             let generator = self.generator.clone();
             let tx = self.ready_tx.clone();
             let coord = self.chunk_coord(i);
@@ -845,6 +884,7 @@ impl World {
             }
             self.last_seen.remove(&i);
             self.mark_dirty(i, u64::MAX);
+            self.stream_stats.evicted += 1;
         }
         self.last_seen.retain(|i, seen| {
             self.chunks.contains_key(i) || self.stream_frame.saturating_sub(*seen) < LAST_SEEN_KEEP_FRAMES
@@ -1198,9 +1238,17 @@ impl World {
 
     /// Marks bricks of a chunk for GPU upload.
     pub fn mark_dirty(&mut self, index: usize, bricks: u64) {
+        // Whole-region marks come from streaming and eviction; partial masks are voxel writes.
+        let origin = if bricks == u64::MAX { DirtyOrigin::STREAM } else { DirtyOrigin::EDIT };
+        self.mark_dirty_from(index, bricks, origin);
+    }
+
+    /// As [`World::mark_dirty`], recording why the chunk changed (`DirtyOrigin` bits).
+    pub fn mark_dirty_from(&mut self, index: usize, bricks: u64, origin: u8) {
         if bricks == 0 {
             return;
         }
+        *self.dirty_origin.entry(index as u32).or_insert(0) |= origin;
         let mask = self.dirty_bricks.entry(index as u32).or_insert_with(|| {
             self.dirty_list.push(index as u32);
             0
@@ -1216,13 +1264,23 @@ impl World {
 
     /// Takes all pending (chunk, dirty brick mask) pairs.
     pub fn drain_dirty(&mut self) -> Vec<(u32, u64)> {
+        self.drain_dirty_tagged().into_iter().map(|(i, mask, _)| (i, mask)).collect()
+    }
+
+    /// As [`World::drain_dirty`] with the origin bits ([`DirtyOrigin`]) of each chunk.
+    pub fn drain_dirty_tagged(&mut self) -> Vec<(u32, u64, u8)> {
         let list = std::mem::take(&mut self.dirty_list);
         list.into_iter()
             .map(|i| {
                 let mask = self.dirty_bricks.remove(&i).expect("dirty chunk");
-                (i, mask)
+                (i, mask, self.dirty_origin.remove(&i).unwrap_or(0))
             })
             .collect()
+    }
+
+    /// Streaming work done by the last [`World::stream_visible`] call.
+    pub fn stream_stats(&self) -> StreamFrameStats {
+        self.stream_stats
     }
 
     /// Wakes a chunk for the simulation.
@@ -1348,6 +1406,8 @@ impl World {
             stream_velocity: Vec3::ZERO,
             dirty_bricks: HashMap::new(),
             dirty_list: Vec::new(),
+            dirty_origin: HashMap::new(),
+            stream_stats: StreamFrameStats::default(),
             light_dirty: HashMap::new(),
             wake_bricks: self.wake_bricks.clone(),
             wake_list: self.wake_list.clone(),
@@ -1397,7 +1457,7 @@ impl World {
             if modified {
                 self.modified.insert(index);
             }
-            self.mark_dirty(index, mask);
+            self.mark_dirty_from(index, mask, DirtyOrigin::SIM);
         }
     }
 

@@ -205,6 +205,32 @@ pub struct UploadStats {
     pub device_wait_ms: f32,
     pub rt_occupancy_ms: f32,
     pub chunk_lod_ms: f32,
+    /// Sub-timings of the last sync, ms. `dirty_merge` drains the world's dirty list; `replan` cancels
+    /// obsolete pyramid jobs; `neighbours` marks face neighbours; `plan` builds candidates and runs
+    /// the stream planner; `promote` / `enforce` are the two halves of `residency_ms`; `commit`
+    /// publishes finished asynchronous pyramids; `pyramid_sync` is the blocking `precompute_pyramids`;
+    /// `update_chunk` writes regions into the mirror (`update_ms` = commit + update_chunk);
+    /// `buffer_grow` is GPU buffer creation and copy; `rt_candidates` feeds the RT rebuild.
+    pub dirty_merge_ms: f32,
+    pub replan_ms: f32,
+    pub neighbours_ms: f32,
+    pub plan_ms: f32,
+    pub promote_ms: f32,
+    pub enforce_ms: f32,
+    pub commit_ms: f32,
+    pub pyramid_sync_ms: f32,
+    pub update_chunk_ms: f32,
+    pub buffer_grow_ms: f32,
+    pub buffer_grows: u32,
+    pub rt_candidates_ms: f32,
+    /// Regions by what the GPU holds: exact detail, a coarse silhouette (incl. far tier) or nothing
+    /// but the procedural fallback. Refreshed every `RESIDENT_COUNT_PERIOD` syncs (a scan of every
+    /// resident region), so it can lag by that many frames.
+    pub resident_exact: u32,
+    pub resident_coarse: u32,
+    pub resident_procedural: u32,
+    /// Work of the last sync by reason: executed, deferred and cancelled regions.
+    pub ledger: crate::work_ledger::WorkLedger,
     /// Regions holding level 1, dense level-1 chunks (1 KiB each) and live pool bytes (chunks + index blocks).
     pub lod_pages: u32,
     pub lod_page_chunks: u32,
@@ -381,6 +407,9 @@ pub struct GpuWorld {
     /// Streamed regions waiting for upload. Kept apart from `pending`: their neighbours were
     /// already queued for LOD sums on arrival and must not be re-queued every frame.
     deferred_stream: HashMap<usize, u64>,
+    /// Why each queued region exists (strongest reason); consumed when it runs.
+    work_reason: HashMap<usize, crate::work_ledger::WorkReason>,
+    syncs: u64,
     /// Measured CPU cost of one streamed region with explicit data, ms (moving average).
     stream_cost_ms: f32,
     /// Lower bound of the per-sync upload budget, ms. Non-zero only during the loading-screen warm-up.
@@ -611,7 +640,7 @@ impl GpuWorld {
         let (pyramid_tx, pyramid_rx) = std::sync::mpsc::channel();
         let mut result = Self {
             pyramid_jobs: HashMap::new(), pyramid_next_id: 0, pyramid_tx, pyramid_rx: std::sync::Mutex::new(pyramid_rx), pyramid_ready: Default::default(),
-            lod_cache: HashMap::new(), lod_pending: HashMap::new(), lod_precomputed: HashMap::new(), deferred_stream: HashMap::new(), stream_cost_ms: 0.5, range: Default::default(), motion: FocusMotion::default(), deferred_prev: 0, stream_budget_floor_ms: 0.0,
+            lod_cache: HashMap::new(), lod_pending: HashMap::new(), lod_precomputed: HashMap::new(), deferred_stream: HashMap::new(), work_reason: HashMap::new(), syncs: 0, stream_cost_ms: 0.5, range: Default::default(), motion: FocusMotion::default(), deferred_prev: 0, stream_budget_floor_ms: 0.0,
             dag: hashdag.then(vi_world::dag::MaterialDag::new),
             dag_lod: if hashdag { vec![[0; 4]; 1024 * 64] } else { Vec::new() },
             dag_lod_writes: Vec::new(),
@@ -1182,6 +1211,22 @@ impl GpuWorld {
         self.motion.velocity
     }
 
+    /// Records why a region is queued, keeping the strongest reason seen so far.
+    fn note_reason(&mut self, index: usize, reason: crate::work_ledger::WorkReason) {
+        let entry = self.work_reason.entry(index).or_insert(reason);
+        *entry = entry.stronger(reason);
+    }
+
+    /// Reason of a queued region, without consuming it.
+    fn reason_of(&self, index: usize) -> crate::work_ledger::WorkReason {
+        self.work_reason.get(&index).copied().unwrap_or(crate::work_ledger::WorkReason::VisibleDemand)
+    }
+
+    /// Reason of a region that just ran.
+    fn take_reason(&mut self, index: usize) -> crate::work_ledger::WorkReason {
+        self.work_reason.remove(&index).unwrap_or(crate::work_ledger::WorkReason::VisibleDemand)
+    }
+
     /// Queues visible far-tier regions for exact upload, nearest first, below 7/8 of the budget.
     /// The gap to the budget and the cooldown keep a region from alternating every frame.
     fn promote_visible(&mut self, world: &World) {
@@ -1200,6 +1245,7 @@ impl GpuWorld {
         for (_, _, i) in wanted.into_iter().take(PROMOTIONS_PER_SYNC) {
             self.residency.far.remove(&i);
             *self.pending.entry(i).or_default() |= u64::MAX;
+            self.note_reason(i, crate::work_ledger::WorkReason::ResidencyPromotion);
             self.stats.promotions += 1;
         }
     }
@@ -1225,6 +1271,7 @@ impl GpuWorld {
         self.residency.far.insert(index);
         self.residency.demoted_at.insert(index, self.residency.frame);
         self.stats.demotions += 1;
+        self.stats.ledger.executed(crate::work_ledger::WorkReason::ResidencyDemotion, 1);
         self.update_chunk(device, queue, world, index, u64::MAX);
     }
 
@@ -1267,10 +1314,15 @@ impl GpuWorld {
         self.stats.demotions = 0;
         self.stats.promotions = 0;
         self.stats.deferred_regions = 0;
+        self.stats.ledger = Default::default();
+        let (grow_ms_before, grows_before) = GROW.with(|g| g.get());
+        use crate::work_ledger::WorkReason;
         // Regions edited this sync (partial mask or modified), for exposure detection below.
         let mut edited_now: HashSet<usize> = HashSet::new();
-        for (index, mask) in world.drain_dirty() {
+        let drain = Instant::now();
+        for (index, mask, origin) in world.drain_dirty_tagged() {
             self.stats.dirty_regions += 1;
+            self.note_reason(index as usize, WorkReason::from_origin(origin));
             if mask != u64::MAX || world.is_modified(index as usize) { edited_now.insert(index as usize); }
             *self.pending.entry(index as usize).or_default() |= mask;
             // NOTE: streaming always replaces whole regions; edits mark only touched chunks.
@@ -1278,9 +1330,12 @@ impl GpuWorld {
                 self.edited_chunks.push((index as usize, mask));
             }
         }
+        self.stats.dirty_merge_ms = ms(drain);
         let residency = Instant::now();
         self.promote_visible(world);
-        self.stats.residency_ms += ms(residency);
+        self.stats.promote_ms = ms(residency);
+        self.stats.residency_ms += self.stats.promote_ms;
+        let replan = Instant::now();
         // A region changed after its pyramid snapshot: the job is obsolete and the region queues again.
         // An edit (partial mask) of such a region stays urgent although the merged mask is whole.
         let restarted: Vec<(usize, bool)> = self.pending.iter()
@@ -1291,8 +1346,12 @@ impl GpuWorld {
         self.stats.pyramid_cancels = restarted.len() as u32;
         for (index, edited) in restarted {
             self.cancel_pyramid(index);
+            let reason = self.reason_of(index);
+            self.stats.ledger.cancelled(reason, 1);
             if edited { edit_set.insert(index); }
         }
+        self.stats.replan_ms = ms(replan);
+        let neighbours = Instant::now();
         // Only dirty chunks and face-adjacent chunks can change the surface sums.
         let dirty: Vec<_> = self.pending.iter().map(|(&i,&m)|(i,m)).collect();
         let n=world.dims();
@@ -1322,9 +1381,12 @@ impl GpuWorld {
                     if mask != u64::MAX { edit_set.insert(i); }
                     *self.lod_pending.entry(i).or_default() |= 1u64<<(l.x+l.y*4+l.z*16);
                     self.pending.entry(i).or_insert(0);
+                    self.note_reason(i, WorkReason::FaceNeighbour);
                 }
             }
         }
+        self.stats.neighbours_ms = ms(neighbours);
+        let plan_started = Instant::now();
         for (index, mask) in self.deferred_stream.drain() {
             *self.pending.entry(index).or_default() |= mask;
         }
@@ -1366,6 +1428,10 @@ impl GpuWorld {
             self.stats.rest_regions = plan.run.iter().filter(|r| r.mask != u64::MAX && !r.edit).count() as u32;
             spent_units = plan.spent;
             self.deferred_stream.extend(plan.deferred.iter().copied());
+            for &(index, _) in &plan.deferred {
+                let reason = self.reason_of(index);
+                self.stats.ledger.deferred(reason, 1);
+            }
             self.stats.deferred_new = plan.deferred.len() as u32;
             self.stats.budget_hit_frames += (!plan.deferred.is_empty()) as u32;
             self.range.update(plan.backlog_exact, plan.backlog_far_dist);
@@ -1375,6 +1441,7 @@ impl GpuWorld {
             self.stats.run_urgent = plan.run.iter().filter(|r| r.edit).count() as u32;
             run = plan.run;
         }
+        self.stats.plan_ms = ms(plan_started);
         let upload_started = std::time::Instant::now();
         self.stats.dirty_prep_ms = ms(started) - self.stats.residency_ms;
         self.stats.pyramid_ms = 0.0;
@@ -1386,6 +1453,10 @@ impl GpuWorld {
         // Finished asynchronous pyramids first: their regions waited longest. Half the budget,
         // at least one per sync so the queue always drains.
         self.stats.pyramid_commits = 0;
+        self.stats.commit_ms = 0.0;
+        self.stats.pyramid_sync_ms = 0.0;
+        self.stats.update_chunk_ms = 0.0;
+        self.stats.enforce_ms = 0.0;
         while let Ok(done) = self.pyramid_rx.get_mut().unwrap().try_recv() { self.pyramid_ready.push_back(done); }
         while let Some(done) = self.pyramid_ready.pop_front() {
             if self.pyramid_jobs.get(&done.index).map(|j| j.id) != Some(done.id) { continue; }
@@ -1394,12 +1465,19 @@ impl GpuWorld {
                 break;
             }
             let update = Instant::now();
+            let committed = done.index;
             self.commit_pyramid(device, queue, world, done);
-            self.stats.update_ms += ms(update);
+            let spent = ms(update);
+            self.stats.commit_ms += spent;
+            self.stats.update_ms += spent;
             self.stats.pyramid_commits += 1;
+            let reason = self.take_reason(committed);
+            self.stats.ledger.executed(reason, 1);
             let residency = Instant::now();
             self.enforce_budget(device, queue, world);
-            self.stats.residency_ms += ms(residency);
+            let spent = ms(residency);
+            self.stats.enforce_ms += spent;
+            self.stats.residency_ms += spent;
             if self.brick_writes.len() * (BRICK_VOLUME + LOD_STRIDE as usize) >= UPLOAD_BATCH_BYTES {
                 self.flush_uploads(queue);
             }
@@ -1432,6 +1510,8 @@ impl GpuWorld {
                         _ => self.stats.run_silhouette -= 1,
                     }
                     self.deferred_stream.insert(item.index, item.mask);
+                    let reason = self.reason_of(item.index);
+                    self.stats.ledger.deferred(reason, 1);
                 }
                 false
             });
@@ -1448,7 +1528,11 @@ impl GpuWorld {
                 // The estimate was off: the rest waits for the next sync.
                 self.stats.hard_stopped = true;
                 for item in &run[next..] {
-                    if !item.edit { self.deferred_stream.insert(item.index, item.mask); }
+                    if !item.edit {
+                        self.deferred_stream.insert(item.index, item.mask);
+                        let reason = self.reason_of(item.index);
+                        self.stats.ledger.deferred(reason, 1);
+                    }
                 }
                 break;
             }
@@ -1461,17 +1545,25 @@ impl GpuWorld {
             self.stats.pyramid_sync_regions += input.len() as u32;
             self.stats.pyramid_sync_partial += input.iter().filter(|r| r.1 != u64::MAX).count() as u32;
             self.precompute_pyramids(world, &input);
-            self.stats.pyramid_ms += ms(pyramid);
+            let spent = ms(pyramid);
+            self.stats.pyramid_sync_ms += spent;
+            self.stats.pyramid_ms += spent;
             for item in batch {
                 let (index, mask) = (item.index, item.mask);
                 if item.far { self.residency.far.insert(index); }
                 let update = Instant::now();
                 self.update_chunk(device, queue, world, index, mask);
-                self.stats.update_ms += ms(update);
+                let spent = ms(update);
+                self.stats.update_chunk_ms += spent;
+                self.stats.update_ms += spent;
+                let reason = self.take_reason(index);
+                self.stats.ledger.executed(reason, 1);
                 // Inside the loop: a burst of new regions must not reach the hard buffer limit.
                 let residency = Instant::now();
                 self.enforce_budget(device, queue, world);
-                self.stats.residency_ms += ms(residency);
+                let spent = ms(residency);
+                self.stats.enforce_ms += spent;
+                self.stats.residency_ms += spent;
                 if self.brick_writes.len() * (BRICK_VOLUME + LOD_STRIDE as usize) >= UPLOAD_BATCH_BYTES {
                     self.flush_uploads(queue);
                     if self.first_upload {
@@ -1496,13 +1588,34 @@ impl GpuWorld {
         // Also without pending work: a lowered budget must take effect on the next sync.
         let residency = Instant::now();
         self.enforce_budget(device, queue, world);
-        self.stats.residency_ms += ms(residency);
+        let spent = ms(residency);
+        self.stats.enforce_ms += spent;
+        self.stats.residency_ms += spent;
         let lod = Instant::now();
         self.update_lod_pages(device, queue);
         self.stats.lod_pages_ms = ms(lod);
+        let rt_candidates = Instant::now();
         self.update_rt_candidates();
+        self.stats.rt_candidates_ms = ms(rt_candidates);
+        let (grow_ms_after, grows_after) = GROW.with(|g| g.get());
+        self.stats.buffer_grow_ms = grow_ms_after - grow_ms_before;
+        self.stats.buffer_grows = grows_after - grows_before;
         self.flush_uploads(queue);
         self.first_upload = false;
+        self.syncs += 1;
+        if self.syncs % RESIDENT_COUNT_PERIOD == 1 {
+            let (mut exact, mut coarse) = (0u32, 0u32);
+            for &index in self.chunk_slot.keys() {
+                match world.chunk(index) {
+                    Chunk::Bricked(_) if !self.residency.far.contains(&index) => exact += 1,
+                    Chunk::Bricked(_) | Chunk::Coarse(_) => coarse += 1,
+                    _ => {}
+                }
+            }
+            self.stats.resident_exact = exact;
+            self.stats.resident_coarse = coarse;
+            self.stats.resident_procedural = (world.chunk_count() as u32).saturating_sub(exact + coarse);
+        }
         self.refresh_stats();
     }
 
@@ -2223,6 +2336,15 @@ fn create_init(device: &wgpu::Device, label: &str, data: &[u8], usage: wgpu::Buf
 /// The copy is submitted immediately: `queue.write_buffer` calls made afterwards target the new
 /// buffer and run at the start of the next submit, so they must not be overwritten by a copy
 /// recorded later in the same frame.
+/// Syncs between scans that count resident regions by tier.
+const RESIDENT_COUNT_PERIOD: u64 = 16;
+
+thread_local! {
+    /// Accumulated GPU buffer growth on this thread: milliseconds and count. `GpuWorld::sync`
+    /// reads the difference across one call.
+    static GROW: std::cell::Cell<(f32, u32)> = const { std::cell::Cell::new((0.0, 0)) };
+}
+
 fn grow_buffer(device: &wgpu::Device, queue: &wgpu::Queue, old: &wgpu::Buffer, size: u64, label: &str) -> wgpu::Buffer {
     let t0 = std::time::Instant::now();
     let new = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: old.usage(), mapped_at_creation: false });
@@ -2230,6 +2352,7 @@ fn grow_buffer(device: &wgpu::Device, queue: &wgpu::Queue, old: &wgpu::Buffer, s
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("grow") });
     encoder.copy_buffer_to_buffer(old, 0, &new, 0, old.size());
     queue.submit([encoder.finish()]);
+    GROW.with(|g| { let (ms, n) = g.get(); g.set((ms + t0.elapsed().as_secs_f32() * 1000.0, n + 1)); });
     log::info!("grew {label} buffer to {} MiB (create {:.1} ms, total {:.1} ms)", size / (1024 * 1024), t1.as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3);
     new
 }

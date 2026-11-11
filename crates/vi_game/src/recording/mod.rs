@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod recorder;
 pub mod replay;
 pub mod report;
+pub mod stage_stats;
 pub mod store;
 pub mod synthetic;
 pub mod window;
