@@ -42,9 +42,9 @@ struct Frame {
     fog: vec4f, // start distance, extinction per voxel, outer sphere radius, scale height
     fog_color: vec4f, // linear RGB scattering tint
     helmet: vec4f, // x: camera-attached suit helmet visible, y: radius beyond which no region holds explicit voxels, z: reflections enabled, w: Lipschitz constant of the height above the terrain field
-    light_origin: vec4i, // brick light window: lowest brick xyz, w = log2 of the edge in bricks (0 = no light data)
+    light_origin: vec4i, // brick light window: lowest brick xyz, |w| = log2 of the edge, negative while updating
     light_params: vec4f, // x: cave ambient strength, y: gain of block (lamp) light, z: ore glow in field, w: ambient radius (voxels)
-    light_far: vec4i, // far light cascade over 32^3 regions: lowest region xyz, w = log2 of its edge (0 = none)
+    light_far: vec4i, // far light cascade: lowest region xyz, same encoding as light_origin
     taa: vec4f, // xy: sub-pixel jitter of primary rays (internal pixels), z: composite reads the resolved TAA image
 };
 
@@ -1376,6 +1376,7 @@ fn sun_shadow_surface_margin(surface: vec3f, voxel_start: vec3f, t_base: f32, ma
     if (fade >= 1.0) { return model * far_sun_access(surface); }
     let traced = select(1.0, 0.0, trace(voxel_start, frame.sun_dir.xyz, frame.lod_distances.w,
         SHADOW_STEPS, t_base, hulls_hidden(), false).hit);
+    if (fade <= 0.0) { return model * traced; }
     return model * mix(traced, far_sun_access(surface), fade);
 }
 
@@ -1391,7 +1392,8 @@ fn far_shadow_fade(distance_voxels: f32) -> f32 {
 const FAR_SKY_LIFT: f32 = 12.0;
 fn far_sun_access(surface: vec3f) -> f32 {
     let up = normalize(surface - frame.world.xyz);
-    return sun_sky_access(surface + up * FAR_SKY_LIFT);
+    let sky = light_levels(surface + up * FAR_SKY_LIFT).x;
+    return smoothstep(0.35, 0.9, surface_sky_level(surface, sky));
 }
 fn sun_shadow(p: vec3f, t_base: f32) -> f32 {
     return sun_shadow_surface(p, p, t_base);
@@ -1714,7 +1716,7 @@ const LIGHT_UNKNOWN: u32 = 4096u;
 // cells as unlit (the last cascade); otherwise they are left out so a coarser window fills in.
 fn light_window(p: vec3f, cell: f32, origin: vec4i, base: u32, unknown_dark: bool) -> vec4f {
     if (origin.w == 0) { return vec4f(1.0, 0.0, 0.0, 0.0); }
-    let log2n = u32(origin.w);
+    let log2n = u32(abs(origin.w));
     let n = i32(1u << log2n);
     let bp = p / cell - vec3f(0.5);
     let b0 = vec3i(floor(bp));
@@ -1764,11 +1766,80 @@ fn light_levels(p: vec3f) -> vec2f {
     return light_levels3(p).xy;
 }
 
+// A short proof of sky access while the volumetric flood catches up. Walk the uploaded
+// geometry radially outwards, skipping whole air cells. A roof, an ambiguous coarse
+// proxy, or running out of steps leaves the cached value in charge.
+const SKY_PROBE_STEPS: i32 = 12;
+fn surface_reaches_sky(start: vec3i) -> bool {
+    let p = vec3f(start) + 0.5;
+    let radial = p - frame.world.xyz;
+    let radius = length(radial);
+    if (radius <= 0.0 || world_size() == 0) { return false; }
+    let up = radial / radius;
+    let rd = safe_dir(up);
+    let inv = 1.0 / rd;
+    let clearance = max(frame.terrain.y + 1.0, frame.helmet.y) - radius;
+    // A procedural leaf may contain terrain. Only skip it once the radial ray clears
+    // the generator surface, including the offset to any traversed voxel's centre.
+    var procedural_ceiling = -1.0;
+    var t = 0.0;
+    var vox = start;
+    var axis = 0;
+    var cell = SvoCell(0u, vec3i(-1), 0);
+    for (var step = 0; step < SKY_PROBE_STEPS; step++) {
+        if (t >= clearance || any(vox < vec3i(0)) || any(vox >= vec3i(world_size()))) { return true; }
+        if (any(vec3u(vox - cell.min) >= vec3u(u32(cell.size)))) { cell = svo_cell(vox); }
+        var size = cell.size;
+        if (cell.word == PROCEDURAL_FLAG) {
+            if (!exact_voxels()) {
+                if (procedural_ceiling < 0.0) {
+                    procedural_ceiling = surface_height(up) + 0.87 * frame.helmet.w;
+                }
+                if (radius + t < procedural_ceiling) {
+                    // Below the pristine surface we defer to the flood, including entrances
+                    // cut into the procedural terrain. No cave or material evaluation needed.
+                    let q = vec3f(vox) + 0.5 - frame.world.xyz;
+                    if (length(q) <= surface_height(q)) { return false; }
+                    size = 1;
+                }
+            }
+        } else if ((cell.word & COARSE_FLAG) != 0u) {
+            return false;
+        } else if ((cell.word & UNIFORM_FLAG) != 0u) {
+            if ((cell.word & 255u) != 0u) { return false; }
+        } else {
+            let chunk = region_chunk(cell.word, vox);
+            if ((chunk.word & UNIFORM_FLAG) != 0u) {
+                if ((chunk.word & 255u) != 0u) { return false; }
+                size = chunk.size;
+            } else {
+                if (brick_voxel(chunk.word, vox & vec3i(7)) != 0u) { return false; }
+                size = 1;
+            }
+        }
+        t = advance(p, rd, inv, vox & vec3i(-size), size, &vox, &axis);
+    }
+    return t >= clearance;
+}
+
+// A shade can ask for both direct and ambient sky at the same air voxel.
+var<private> sky_probe_cell: vec3i = vec3i(-1);
+var<private> sky_probe_open: bool = false;
+fn surface_sky_level(p: vec3f, sky: f32) -> f32 {
+    if (sky >= 0.9 || (frame.light_origin.w >= 0 && frame.light_far.w >= 0)) { return sky; }
+    let cell = vec3i(floor(p));
+    if (any(cell != sky_probe_cell)) {
+        sky_probe_cell = cell;
+        sky_probe_open = surface_reaches_sky(cell);
+    }
+    return select(sky, 1.0, sky_probe_open);
+}
+
 // Share (0..1) of the sun that can reach `p` judging by sky light alone: 1 under open sky, 0 in
 // sealed space. Used where no shadow ray is traced (shadows off, far surfaces) so sunlight never
 // enters caves; it is not a shadow, only a conservative "is the sky reachable at all".
 fn sun_sky_access(p: vec3f) -> f32 {
-    return smoothstep(0.35, 0.9, light_levels(p).x);
+    return smoothstep(0.35, 0.9, surface_sky_level(p, light_levels(p).x));
 }
 
 // Share (0..1) of open sky at `p` for fog in-scattering. Like `light_levels3`, but cells whose
@@ -1830,7 +1901,8 @@ fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -
     // Flashlight on in High (bit 0): its grid reach follows the exact position, not the cell.
     var levels = levels3.xy;
     if ((flags & 1u) != 0u) { levels.y = smooth_flash_level(p, levels.y); }
-    let ambient = (vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale + vec3f(0.045, 0.055, 0.075)) * light_curve(levels.x)
+    let sky = surface_sky_level(p + n * 0.05, levels.x);
+    let ambient = (vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale + vec3f(0.045, 0.055, 0.075)) * light_curve(sky)
         + vec3f(1.25, 1.05, 0.8) * frame.light_params.y * light_curve(levels.y) * select(0.0, 1.0, levels.y > 0.0)
         + ORE_LIGHT_COLOR * (1.0 / 0.62) * 1.6 * frame.light_params.y * select(0.0, glow_curve(levels3.z), frame.light_params.z > 0.5);
     let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
