@@ -947,10 +947,10 @@ impl Game {
         self.body_rig.airborne(self.player.grounded, v_up, self.player.jetting())
     }
 
-    /// The portion lying on the shovel's blade as a box model, in the colour of its material.
+    /// The portion lying on the shovel's blade, in the colour of its material.
     fn shovel_load_boxes(&self, shovel: Option<&vi_render::ModelInstance>, tool: Tool) -> Vec<vi_render::ModelInstance> {
         let heap = (tool == Tool::Shovel).then_some(()).and(shovel).zip(self.tools.shovel_payload());
-        let boxes: Vec<_> = heap.and_then(|(shovel, (material, fill))| self.player_model.shovel_heap(shovel, u32::from(material), fill)).into_iter().collect();
+        let boxes = heap.and_then(|(shovel, (material, fill))| self.player_model.shovel_heap(shovel, u32::from(material), fill));
         self.box_models.instances(boxes)
     }
 

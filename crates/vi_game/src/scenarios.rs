@@ -740,6 +740,14 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let c = c.as_vec3();
             game.camera_override = Some(look_at(c + up * m(5.0) - north * m(7.0), c, up));
         }
+        "shovel-full" | "shovel-half" => {
+            // Shovel in hand with a load on the blade; pair with --third-person to see it.
+            let sand = game.materials.require("anorthosite_sand")?;
+            let share = if name == "shovel-full" { 1.0 } else { 0.5 };
+            game.tools.select(Tool::Shovel);
+            let amount = (game.tools.shovel_capacity() as f32 * share) as u32;
+            game.tools.shovel_load.insert(sand, amount.max(1));
+        }
         #[cfg(any())] // Retained for adaptation.
         "chain" => {
             // Drill rig -> belts north, a corner, belts east with an open end.

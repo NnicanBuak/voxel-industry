@@ -93,33 +93,32 @@ const DRILL_GRIP: Grip = Grip { axis: Vec3::NEG_Y, side: Vec3::X, grip: Vec3::ne
 /// z = -0.04..0.
 const VACUUM_GRIP: Grip = Grip { axis: Vec3::Z, side: Vec3::Y, grip: Vec3::new(0.0, 0.08, -0.02), forward_bias: 0.6 };
 
-/// The blade of shovel.glb is a skinned mesh (skin 0) that follows joint slot 1. Its plate is
-/// tilted in the mesh's bind space, so the dish is described in the plate's own frame: `across`
-/// (blade width), `along` (towards the handle) and `normal` (up out of the dish), unit vectors in
-/// bind space, measured from the mesh.
+/// Axes of the dish in the rigid blade mesh's local space: across, toward the handle, and up.
 const BLADE_ACROSS: Vec3 = Vec3::X;
 const BLADE_ALONG: Vec3 = Vec3::new(0.0, 0.9, -0.435_889_9);
 const BLADE_NORMAL: Vec3 = Vec3::new(0.0, 0.435_889_9, 0.9);
-/// Footprint of the heap inside the dish walls, in plate coordinates (metres): centre across and
-/// along the plate, half sizes, the dish floor height along the normal and the highest the heap
-/// may reach (just under the central rib's top and below the walls).
-const BLADE_HEAP_CENTRE: [f32; 2] = [0.0, -0.143];
-const BLADE_HEAP_HALF: [f32; 2] = [0.06, 0.045];
+/// The load is one area on the dish floor: (start along, end along, half width), metres.
+/// The largest rectangle that fits inside the raised edges and the handle mount, measured
+/// from the top projection of the blade mesh; the fill only raises its level.
+const BLADE_HEAP_AREA: (f32, f32, f32) = (-0.203, -0.020, 0.071);
+/// Where particles arrive on the dish, along the blade.
+const BLADE_INTAKE_ALONG: f32 = -0.143;
 const BLADE_FLOOR_H: f32 = -0.022;
 const BLADE_HEAP_MAX_H: f32 = 0.029;
 
 /// Dish frame in the rigid blade mesh's local coordinates.
 fn shovel_dish() -> Mat4 {
-    let origin = BLADE_ACROSS * BLADE_HEAP_CENTRE[0] + BLADE_ALONG * BLADE_HEAP_CENTRE[1] + BLADE_NORMAL * BLADE_FLOOR_H;
+    let origin = BLADE_ALONG * BLADE_INTAKE_ALONG + BLADE_NORMAL * BLADE_FLOOR_H;
     Mat4::from_cols(BLADE_ACROSS.extend(0.0), BLADE_ALONG.extend(0.0), BLADE_NORMAL.extend(0.0), origin.extend(1.0))
 }
 
 fn shovel_heap_local(fill: f32) -> Option<(Mat4, Vec3)> {
     let half_h = BLADE_HEAP_MAX_H * 0.5 * fill.clamp(0.0, 1.0);
-    (half_h > 5e-5).then(|| (
-        shovel_dish() * Mat4::from_translation(Vec3::Z * half_h),
-        Vec3::new(BLADE_HEAP_HALF[0], BLADE_HEAP_HALF[1], half_h),
-    ))
+    (half_h > 5e-5).then(|| {
+        let (start, end, half_width) = BLADE_HEAP_AREA;
+        let center = Vec3::new(0.0, (start + end) * 0.5 - BLADE_INTAKE_ALONG, half_h);
+        (shovel_dish() * Mat4::from_translation(center), Vec3::new(half_width, (end - start) * 0.5, half_h))
+    })
 }
 
 /// Growth of the shovel in the hands about the middle between them (the clip alone leaves the
@@ -649,9 +648,8 @@ impl PlayerModel {
         }
     }
 
-    /// The load on the shovel blade: a box of the carried material whose height is the share of
-    /// the blade that is full (none when empty). It rides the blade node of the animated shovel,
-    /// so scooping and pouring carry it along. `shovel` is the instance `tool_instance` gave.
+    /// The load on the blade: one area of the carried material whose level is the share of the
+    /// blade that is full (none when empty). It rides the animated blade node.
     pub fn shovel_heap(&self, shovel: &ModelInstance, material: u32, fill: f32) -> Option<vi_render::ObjectInstance> {
         let (local, half) = shovel_heap_local(fill)?;
         let m = self.shovel_blade_transform(shovel) * local;
@@ -665,8 +663,7 @@ impl PlayerModel {
         })
     }
 
-    /// Centre of the load on the blade of the animated `shovel` (the heap's footprint centre at
-    /// the dish floor), world voxels. Follows the clip, so intake grains can fly into the blade.
+    /// Point on the dish floor where intake grains arrive, in world voxels.
     pub fn shovel_blade_point(&self, shovel: &ModelInstance) -> Vec3 {
         (self.shovel_blade_transform(shovel) * shovel_dish()).w_axis.truncate()
     }
@@ -1680,22 +1677,23 @@ mod tests {
     }
 
     #[test]
-    fn shovel_heap_grows_with_the_fill_and_keeps_the_material() {
+    fn shovel_heap_covers_the_dish_and_grows_with_the_fill() {
         assert!(shovel_heap_local(0.0).is_none());
         let (m1, h1) = shovel_heap_local(0.5).unwrap();
         let (m2, h2) = shovel_heap_local(1.0).unwrap();
-        assert!((h2.z / h1.z - 2.0).abs() < 1e-4, "height follows the fill");
+        // One area: the footprint stays, only the level follows the fill.
+        assert!((h2.z - 2.0 * h1.z).abs() < 1e-6);
         assert!((h2.z - BLADE_HEAP_MAX_H * 0.5).abs() < 1e-6);
-        // The heap stands on the dish floor: its bottom stays put and lies on the floor plane.
+        assert!(h1.x == h2.x && h1.y == h2.y);
         let bottom = |m: Mat4, h: Vec3| m.transform_point3(-Vec3::Z * h.z);
-        assert!((bottom(m1, h1) - bottom(m2, h2)).length() < 1e-6);
-        assert!((bottom(m2, h2).dot(BLADE_NORMAL) - BLADE_FLOOR_H).abs() < 1e-5);
-        // The frame is a rotation: heap axes are the plate's orthonormal axes.
-        assert!(BLADE_ACROSS.dot(BLADE_ALONG).abs() < 1e-4 && BLADE_ACROSS.dot(BLADE_NORMAL).abs() < 1e-3 && BLADE_ALONG.dot(BLADE_NORMAL).abs() < 1e-4);
-        // Full heap stays inside the dish: below the walls' top and within the plate.
-        let top = m2.transform_point3(Vec3::Z * h2.z).dot(BLADE_NORMAL);
-        assert!(top <= BLADE_FLOOR_H + 0.034, "heap top {top} above the dish walls");
-        assert!(BLADE_HEAP_HALF[0] < 0.075 && BLADE_HEAP_CENTRE[1] - BLADE_HEAP_HALF[1] > -0.2);
+        let floor = bottom(m2, h2);
+        assert!(floor.abs_diff_eq(bottom(m1, h1), 1e-6));
+        assert!((floor.dot(BLADE_NORMAL) - BLADE_FLOOR_H).abs() < 1e-5);
+        // Covers the dish between its tip and the handle mount.
+        let along = floor.dot(BLADE_ALONG);
+        let (start, end, half_width) = BLADE_HEAP_AREA;
+        assert!((along - h2.y - start).abs() < 1e-5 && (along + h2.y - end).abs() < 1e-5);
+        assert!(h2.x == half_width && 4.0 * h2.x * h2.y > 0.025, "footprint too small");
     }
 
     #[test]
