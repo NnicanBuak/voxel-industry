@@ -394,7 +394,8 @@ struct FrameUniforms {
     helmet: [f32; 4],
     /// Lowest brick of the light window; w = log2 of its edge, 0 while no light data is valid.
     light_origin: [i32; 4],
-    /// x = minimum cave ambient, y = lamp light gain, z = 1 while the light field holds ore glow.
+    /// x = cave ambient strength, y = lamp light gain, z = 1 while the light field holds ore glow,
+    /// w = cave ambient radius (voxels).
     light_params: [f32; 4],
     /// Far light cascade over 32³ regions: lowest region; w = log2 of its edge, 0 while no data.
     light_far: [i32; 4],
@@ -402,8 +403,8 @@ struct FrameUniforms {
     taa: [f32; 4],
 }
 
-/// Cave ambient floor (linear) that the "Cave Light" slider value 1.0 stands for.
-pub const CAVE_AMBIENT_UNIT: f32 = 0.07;
+/// Cave ambient strength (linear) that the "Cave Light" slider value 1.0 stands for.
+pub const CAVE_AMBIENT_UNIT: f32 = crate::cave_ambient::STRENGTH_UNIT;
 /// Default minimum cave ambient (linear) = slider 1.0.
 pub const DEFAULT_CAVE_AMBIENT: f32 = CAVE_AMBIENT_UNIT;
 /// Brick light window edge, bricks (a power of two): 64 bricks = 51 m around the camera.
@@ -3643,10 +3644,16 @@ impl VoxelRenderer {
             } else {
                 [0; 4]
             },
-            light_params: if self.light.ready {
-                [self.cave_ambient.clamp(0.0, 1.0), 1.0, if self.light.field.has_glow() { 1.0 } else { 0.0 }, 0.0]
-            } else {
-                [0.0; 4]
+            // The ambient layer (x, w) needs no light data, so it stays on while the field loads.
+            light_params: {
+                let slider = (self.cave_ambient / CAVE_AMBIENT_UNIT).clamp(0.0, 3.0);
+                let ambient = crate::cave_ambient::strength(slider);
+                let radius = crate::cave_ambient::radius_m(slider) * crate::cave_ambient::VOXELS_PER_METRE;
+                if self.light.ready {
+                    [ambient, 1.0, if self.light.field.has_glow() { 1.0 } else { 0.0 }, radius]
+                } else {
+                    [ambient, 0.0, 0.0, radius]
+                }
             },
             taa: [jitter.x, jitter.y, taa_active as u8 as f32, 0.0],
             light_far: if self.light.far_ready {

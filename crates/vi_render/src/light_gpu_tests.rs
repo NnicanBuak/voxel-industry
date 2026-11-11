@@ -297,3 +297,42 @@ fn unclassified_light_cells_read_dark_not_sky() {
     let dark = run_probe(&gpu, &renderer, &frame, &points);
     assert!(dark[0][0] < 0.01, "unknown cells read as sky light: {}", dark[0][0]);
 }
+
+/// The cave ambient layer must never reach the light field: the same world settles to
+/// identical field samples whatever the Cave Light slider says.
+#[test]
+#[ignore = "requires native GPU"]
+fn light_field_ignores_cave_ambient() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let field_for = |ambient: f32| {
+        let mut world = vi_world::test_util::small_world(64);
+        let mut renderer = VoxelRenderer::new_cached(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &world,
+            gpu.pipeline_cache.clone(),
+        );
+        renderer.set_focus(world.center() + Vec3::Y * (world.radius() + 6.0));
+        renderer.cave_ambient = ambient;
+        for _ in 0..2000 {
+            renderer.sync(&gpu.device, &gpu.queue, &mut world);
+            if renderer.light.ready {
+                break;
+            }
+        }
+        assert!(renderer.light.ready, "light window never settled");
+        renderer.sync(&gpu.device, &gpu.queue, &mut world);
+        let n = LIGHT_WINDOW as usize;
+        let mut all = Vec::new();
+        let mut slab = Vec::new();
+        for z in 0..n {
+            renderer.light.field.slab_samples(z, &mut slab);
+            all.extend_from_slice(&slab);
+        }
+        all
+    };
+    let off = field_for(0.0);
+    let on = field_for(crate::cave_ambient::strength(3.0));
+    assert!(off == on, "cave ambient leaked into the light field");
+}

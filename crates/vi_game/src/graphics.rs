@@ -776,7 +776,7 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.label("Cave light");
         ui.add(egui::Slider::new(&mut settings.cave_light, 0.0..=3.0)
             .custom_formatter(|value, _| format!("ambient {value:.2}")))
-            .on_hover_text("Sky and lamp light spread brick by brick: caves without an opening are dark, lamps and the flashlight light a radius. The slider scales the faint ambient floor inside caves; 1.00 is the default.");
+            .on_hover_text("Sky and lamp light spread brick by brick: caves without an opening are dark, lamps and the flashlight light a radius. The slider lifts the darkest areas around the camera (a separate layer, not part of the light field): higher values brighten shadows and widen the zone (about 28 m at 1.00, up to 44 m); beyond it caves stay fully dark. Lamps stay visible from afar. 1.00 is the default.");
         ui.end_row();
 
         ui.label("Dynamic light");

@@ -61,8 +61,8 @@ fn irradiance_ratio(px: vec2i) -> vec3f {
         shadow = sun_shadow(start, distance);
     }
     let direct_ao = select(mix(1.0, ao, AO_DIRECT), 1.0, kind == 1u);
-    let unoccluded = lighting(p, n, direct_ao, ao);
-    return lighting(p, n, shadow * direct_ao, ao) / max(unoccluded, vec3f(1e-5));
+    let unoccluded = lighting_raw(p, n, direct_ao, ao);
+    return lighting_raw(p, n, shadow * direct_ao, ao) / max(unoccluded, vec3f(1e-5));
 }
 
 @fragment

@@ -43,7 +43,7 @@ struct Frame {
     fog_color: vec4f, // linear RGB scattering tint
     helmet: vec4f, // x: camera-attached suit helmet visible, y: radius beyond which no region holds explicit voxels, z: reflections enabled, w: Lipschitz constant of the height above the terrain field
     light_origin: vec4i, // brick light window: lowest brick xyz, w = log2 of the edge in bricks (0 = no light data)
-    light_params: vec4f, // x: minimum ambient inside caves, y: gain of block (lamp) light, zw reserved
+    light_params: vec4f, // x: cave ambient strength, y: gain of block (lamp) light, z: ore glow in field, w: ambient radius (voxels)
     light_far: vec4i, // far light cascade over 32^3 regions: lowest region xyz, w = log2 of its edge (0 = none)
     taa: vec4f, // xy: sub-pixel jitter of primary rays (internal pixels), z: composite reads the resolved TAA image
 };
@@ -1669,8 +1669,25 @@ var<private> gi_share: f32 = 0.0;
 // Sunlight plus hemispheric ambient at a point with shading normal `n`. Day-side ambient
 // stands in for light bounced off surrounding regolith; the night side keeps faint earthshine.
 fn lighting(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
+    return cave_ambient_lift(lighting_raw(p, n, shadow, ao), length(p - frame.cam_pos.xyz) * 0.1);
+}
+
+// `lighting` without the cave ambient layer: the shadow-ratio pass must not see the lift.
+fn lighting_raw(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
     // The G-buffer GI pass supplies the bounced light: the day-side hemispheric stand-in shrinks.
     return lighting_with(p, n, shadow, ao, 1.0 - 0.5 * gi_share);
+}
+
+// Cave ambient layer (mirror of `cave_ambient::lift` on the CPU). Reads no light field: it only
+// raises the darkest radiance near the camera, so lamps and sky light keep their full contrast.
+// light_params.x = strength (linear), light_params.w = radius in voxels. Radiance `l` is linear.
+const CAVE_AMBIENT_KNEE: f32 = 0.12;
+fn cave_ambient_lift(l: vec3f, dist_vox: f32) -> vec3f {
+    let radius = frame.light_params.w;
+    if (radius <= 0.0 || frame.light_params.x <= 0.0) { return l; }
+    let t = clamp(1.0 - dist_vox / radius, 0.0, 1.0);
+    let w = t * t * (3.0 - 2.0 * t);
+    return l + vec3f(1.0, 1.0, 1.1) * (frame.light_params.x * w) * exp(-l / CAVE_AMBIENT_KNEE);
 }
 
 // Brick light field (see vi_world/src/light.rs): a toroidal window of 8-voxel bricks around the
@@ -1797,13 +1814,12 @@ fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -
     let hemi = 0.55 + 0.45 * dot(n, up);
     // Shadow-side fill: raised so unlit ground keeps readable relief.
     // Sky ambient follows the sky light of the brick: caves without an opening get none.
-    // Lamps add warm block light; `light_params.x` keeps a faint floor so caves never clip to black.
+    // Lamps add warm block light. The faint cave floor is a separate layer: `cave_ambient_lift`.
     let levels3 = light_levels3(p);
     // Flashlight on in High (bit 0): its grid reach follows the exact position, not the cell.
     var levels = levels3.xy;
     if ((flags & 1u) != 0u) { levels.y = smooth_flash_level(p, levels.y); }
     let ambient = (vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale + vec3f(0.045, 0.055, 0.075)) * light_curve(levels.x)
-        + vec3f(1.0, 1.0, 1.1) * frame.light_params.x
         + vec3f(1.25, 1.05, 0.8) * frame.light_params.y * light_curve(levels.y) * select(0.0, 1.0, levels.y > 0.0)
         + ORE_LIGHT_COLOR * (1.0 / 0.62) * 1.6 * frame.light_params.y * select(0.0, glow_curve(levels3.z), frame.light_params.z > 0.5);
     let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
