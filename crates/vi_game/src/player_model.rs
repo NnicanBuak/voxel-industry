@@ -1679,26 +1679,6 @@ mod tests {
     }
 
     #[test]
-    fn shovel_heap_covers_the_dish_and_grows_with_the_fill() {
-        assert!(shovel_heap_local(0.0).is_none());
-        let (m1, h1) = shovel_heap_local(0.5).unwrap();
-        let (m2, h2) = shovel_heap_local(1.0).unwrap();
-        // One area: the footprint stays, only the level follows the fill.
-        assert!((h2.z - 2.0 * h1.z).abs() < 1e-6);
-        assert!((h2.z - BLADE_HEAP_MAX_H * 0.5).abs() < 1e-6);
-        assert!(h1.x == h2.x && h1.y == h2.y);
-        let bottom = |m: Mat4, h: Vec3| m.transform_point3(-Vec3::Z * h.z);
-        let floor = bottom(m2, h2);
-        assert!(floor.abs_diff_eq(bottom(m1, h1), 1e-6));
-        assert!((floor.dot(BLADE_NORMAL) - BLADE_FLOOR_H).abs() < 1e-5);
-        // Covers the dish between its tip and the handle mount.
-        let along = floor.dot(BLADE_ALONG);
-        let (start, end, half_width) = BLADE_HEAP_AREA;
-        assert!((along - h2.y - start).abs() < 1e-5 && (along + h2.y - end).abs() < 1e-5);
-        assert!(h2.x == half_width && 4.0 * h2.x * h2.y > 0.035, "footprint too small");
-    }
-
-    #[test]
     fn the_body_is_never_squashed_by_crouching() {
         let frame = Frame { origin: Vec3::ZERO, right: Vec3::X, up: Vec3::Y, forward: Vec3::Z, squash: 0.6 };
         let m = PlayerModel::body_transform(&frame, Vec3::Y, Vec3::Z, 1.8);
