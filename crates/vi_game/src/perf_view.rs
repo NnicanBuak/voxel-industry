@@ -87,12 +87,14 @@ pub fn cpu_timing_tree(hud: &HudState) -> Vec<N> {
     let (p, u, rt) = (hud.upload_prep, hud.upload_detail, hud.rt_build);
     let mirror = N::new("GPU mirror total", p.mirror_ms)
         .with(vec![
+            N::new("Light field", p.light_ms), N::new("In-flight voxels", p.flights_ms),
             N::new("Dirty merge and prioritization", u.dirty_prep_ms), N::new("GPU residency", u.residency_ms),
             N::new("LOD pyramids", u.pyramid_ms), N::new("Region updates", u.update_ms),
             N::new("RT occupancy", u.rt_occupancy_ms), N::new("LOD pages", u.lod_pages_ms),
             N::new("Upload batches", u.flush_ms).with(vec![N::new("Chunk LOD", u.chunk_lod_ms)]),
             N::new("Explicit device wait", u.device_wait_ms),
         ])
+        .note("Breakdown of the last frame; GPU Upload Prep above is the window average".to_owned())
         .note(format!("Dirty {} · merged {} · deferred {}", u.dirty_regions, u.merged_regions, u.deferred_regions))
         .note(format!("Uploads {} · {:.1} KiB · promotions {} · demotions {}", u.writes, u.upload_bytes as f64 / 1024.0, u.promotions, u.demotions))
         .note(format!("LOD page candidates checked: {}", u.lod_page_candidates));

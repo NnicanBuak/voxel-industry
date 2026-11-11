@@ -562,6 +562,10 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let mut loads_at_warmup = 0;
     // Mirror churn over the measured frames: dirty regions, residency demotions and promotions.
     let mut churn = [0u64; 3];
+    // Pyramid split over the measured frames: spawn ms, sync regions, partial sync regions.
+    let mut pyr = (0f64, 0u64, 0u64);
+    // Upload-prep spikes: the 5 slowest frames with their breakdown (diagnostics).
+    let mut spikes: Vec<(f32, String)> = Vec::new();
     for frame in 0..warmup + frames {
         let started = Instant::now();
         let dt = started.duration_since(previous).as_secs_f32();
@@ -643,6 +647,17 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
             upload_cpu_samples.extend(p.render_thread_cpu_ms);
             lod_page_candidates += u64::from(u.lod_page_candidates);
             churn[0] += u64::from(u.dirty_regions);
+            pyr.0 += f64::from(u.pyramid_spawn_ms);
+            pyr.1 += u64::from(u.pyramid_sync_regions);
+            pyr.2 += u64::from(u.pyramid_sync_partial);
+            let prep = synced.duration_since(updated).as_secs_f32() * 1000.0;
+            spikes.push((prep, format!(
+                "prep {prep:.1} | feedback {:.1} stream {:.1} mirror {:.1} [light {:.1} flights {:.1} dirty_prep {:.1} residency {:.1} pyr {:.1} (spawn {:.1}, sync {} partial {}) update {:.1} lod_pages {:.1} flush {:.1} wait {:.1}] rt {:.1} bind {:.1} | dirty {} merged {} jobs {} commits {}",
+                p.feedback_ms, p.world_stream_ms, p.mirror_ms, p.light_ms, p.flights_ms, u.dirty_prep_ms, u.residency_ms, u.pyramid_ms, u.pyramid_spawn_ms,
+                u.pyramid_sync_regions, u.pyramid_sync_partial, u.update_ms, u.lod_pages_ms, u.flush_ms, u.device_wait_ms,
+                p.rt_ms, p.bindings_ms, u.dirty_regions, u.merged_regions, u.pyramid_jobs, u.pyramid_commits)));
+            spikes.sort_by(|a, b| b.0.total_cmp(&a.0));
+            spikes.truncate(5);
             churn[1] += u64::from(u.demotions);
             churn[2] += u64::from(u.promotions);
             stages[2] += scene_ready.duration_since(uploaded).as_secs_f64() * 1000.0;
@@ -674,6 +689,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let explicit = game.world.resident_chunks().filter(|(_, c)| matches!(c, vi_world::Chunk::Bricked(_))).count();
     log::info!("upload prep: p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms; camera flight {:.1} m/s; resident regions {resident} ({explicit} with exact chunks), GPU detail {} MiB, regions streamed in {}, mirror dirty {} demoted {} promoted {}",
         upload.p50, upload.p99, upload.max, opts.fly, renderer.upload_stats().gpu_bytes / (1024 * 1024), game.world.stream_loads() - loads_at_warmup, churn[0], churn[1], churn[2]);
+    for (_, line) in &spikes { log::info!("upload spike: {line}"); }
     sim.publish(Default::default(), Default::default());
     let tick = sim.snapshot.sim;
     let mut report = Report::default();
@@ -698,6 +714,9 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     ].into_iter().zip(upload_phases) {
         report.num(&format!("upload_prep_{phase}_mean_ms"), sum / frames as f64);
     }
+    report.num("pyramid_spawn_mean_ms", pyr.0 / frames as f64)
+        .num("pyramid_sync_regions_total", pyr.1 as f64)
+        .num("pyramid_sync_partial_total", pyr.2 as f64);
     report.num("lod_page_candidates_per_frame_mean", lod_page_candidates as f64 / frames as f64);
     near.write(&mut report);
     if !upload_cpu_samples.is_empty() {

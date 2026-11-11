@@ -16,7 +16,7 @@ fn pool() -> &'static rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
             .num_threads(pool_threads())
             .thread_name(|i| format!("vi-background-{i}"))
-            .start_handler(|_| lower_current_thread_priority())
+            .start_handler(|_| vi_world::workers::lower_current_thread_priority())
             .build()
             .expect("background thread pool")
     })
@@ -27,23 +27,3 @@ fn pool() -> &'static rayon::ThreadPool {
 pub fn run<T: Send>(job: impl FnOnce() -> T + Send) -> T {
     pool().install(job)
 }
-
-/// Puts the calling thread slightly below normal priority, so the window thread keeps its time
-/// slices while a long job runs on every other core.
-#[cfg(windows)]
-fn lower_current_thread_priority() {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentThread() -> *mut core::ffi::c_void;
-        fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
-    }
-    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
-    // SAFETY: GetCurrentThread returns a pseudo handle valid for the calling thread only, which
-    // is the only place it is used.
-    unsafe {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
-}
-
-#[cfg(not(windows))]
-fn lower_current_thread_priority() {}

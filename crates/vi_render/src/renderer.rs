@@ -410,8 +410,24 @@ pub const DEFAULT_CAVE_AMBIENT: f32 = CAVE_AMBIENT_UNIT;
 const LIGHT_WINDOW: i32 = 64;
 /// Lamp level of the player's flashlight: the light reaches this many bricks.
 const FLASHLIGHT_LEVEL: u8 = 13;
+/// Upload data of the light window's changed slabs, built in parallel: one slab samples the
+/// neighbours of every opaque brick, and dozens change at once while new ground streams in.
+fn slab_samples_parallel(field: &mut vi_world::light::LightField) -> Vec<(usize, Vec<f32>)> {
+    use rayon::prelude::*;
+    let dirty = field.take_dirty_slabs();
+    let field = &*field;
+    dirty.into_par_iter().map(|z| {
+        let mut samples = Vec::new();
+        field.slab_samples(z, &mut samples);
+        (z, samples)
+    }).collect()
+}
+
 /// CPU time per frame spent on light propagation, milliseconds.
 const LIGHT_BUDGET_MS: f32 = 1.5;
+/// Light operations between budget checks. One operation can classify a whole 8³ brick of a
+/// procedural region (512 generator samples), so 2048 at once overran the budget by 20 ms.
+const LIGHT_OPS_STEP: usize = 64;
 /// First entry of the light window in the materials buffer (vec4 index; f32 per brick).
 const LIGHT_BASE_VEC4: u64 = 256;
 /// Far light cascade edge, regions (a power of two): 64 regions = 205 m around the camera. One cell
@@ -425,7 +441,6 @@ struct LightRuntime {
     field: vi_world::light::LightField,
     /// Region-resolution cascade for everything beyond the brick window.
     far: vi_world::light::LightField,
-    scratch: Vec<f32>,
     /// All bricks around the camera were classified and uploaded once: the shader may use the data.
     ready: bool,
     /// Same for the far cascade.
@@ -444,7 +459,6 @@ impl LightRuntime {
         Self {
             field: vi_world::light::LightField::new(LIGHT_WINDOW),
             far: vi_world::light::LightField::new(FAR_LIGHT_WINDOW),
-            scratch: Vec::new(),
             ready: false,
             far_ready: false,
             top_radius: max + 8.0,
@@ -1131,6 +1145,9 @@ pub struct UploadPrepTimes {
     pub feedback_ms: f32,
     pub world_stream_ms: f32,
     pub mirror_ms: f32,
+    /// Parts of `mirror_ms` outside the voxel mirror: light field and in-flight voxels, ms.
+    pub light_ms: f32,
+    pub flights_ms: f32,
     pub rt_ms: f32,
     pub rt_queue_ms: f32,
     pub bindings_ms: f32,
@@ -2693,17 +2710,16 @@ impl VoxelRenderer {
         let budget = std::time::Duration::from_secs_f32(LIGHT_BUDGET_MS / 1000.0);
         let mut ops = 0;
         loop {
-            let done = light.field.update(&source, 2048);
+            let done = light.field.update(&source, LIGHT_OPS_STEP);
             ops += done;
-            if done < 2048 || started.elapsed() >= budget {
+            if done < LIGHT_OPS_STEP || started.elapsed() >= budget {
                 break;
             }
         }
         let mut slabs = 0;
-        for z in light.field.take_dirty_slabs() {
-            light.field.slab_samples(z, &mut light.scratch);
+        for (z, samples) in slab_samples_parallel(&mut light.field) {
             let offset = LIGHT_BASE_VEC4 * 16 + (z * (LIGHT_WINDOW * LIGHT_WINDOW) as usize * 4) as u64;
-            queue.write_buffer(&self.materials, offset, bytemuck::cast_slice(&light.scratch));
+            queue.write_buffer(&self.materials, offset, bytemuck::cast_slice(&samples));
             slabs += 1;
         }
         if slabs > 0 {
@@ -2720,17 +2736,16 @@ impl VoxelRenderer {
         }
         let far_source = vi_world::light::RegionLight::new(world, light.top_radius);
         loop {
-            let done = light.far.update(&far_source, 2048);
+            let done = light.far.update(&far_source, LIGHT_OPS_STEP);
             ops += done;
-            if done < 2048 || started.elapsed() >= budget * 2 {
+            if done < LIGHT_OPS_STEP || started.elapsed() >= budget * 2 {
                 break;
             }
         }
         let mut far_slabs = 0;
-        for z in light.far.take_dirty_slabs() {
-            light.far.slab_samples(z, &mut light.scratch);
+        for (z, samples) in slab_samples_parallel(&mut light.far) {
             let offset = LIGHT_FAR_BASE_VEC4 * 16 + (z * (FAR_LIGHT_WINDOW * FAR_LIGHT_WINDOW) as usize * 4) as u64;
-            queue.write_buffer(&self.materials, offset, bytemuck::cast_slice(&light.scratch));
+            queue.write_buffer(&self.materials, offset, bytemuck::cast_slice(&samples));
             far_slabs += 1;
         }
         if far_slabs > 0 {
@@ -2786,9 +2801,13 @@ impl VoxelRenderer {
         world.set_stream_velocity(if crate::stream_plan::legacy() { glam::Vec3::ZERO } else { self.gpu_world.focus_velocity() });
         world.stream_visible(&visible, self.focus);
         self.upload_prep.world_stream_ms = mark();
+        let part = std::time::Instant::now();
         self.sync_light(queue, world);
+        self.upload_prep.light_ms = part.elapsed().as_secs_f32() * 1000.0;
+        let part = std::time::Instant::now();
         // Before the voxel upload: the grid and the cubes must describe one tick.
         self.sync_flights(queue, world);
+        self.upload_prep.flights_ms = part.elapsed().as_secs_f32() * 1000.0;
         let backend_changed = self.hashdag != self.gpu_world.hashdag_enabled()
             || (self.svo && !self.hashdag) != self.gpu_world.svo_enabled();
         let mode_changed = self.synced_rt_mode != self.render_mode;

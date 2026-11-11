@@ -184,6 +184,12 @@ pub struct UploadStats {
     pub merged_regions: u32,
     pub dirty_prep_ms: f32,
     pub pyramid_ms: f32,
+    /// Part of `pyramid_ms` spent starting asynchronous jobs (halo read on this thread), ms.
+    pub pyramid_spawn_ms: f32,
+    /// Regions whose pyramid ran synchronously this sync (edits, partial refreshes), and the
+    /// partial ones among them (neighbour edges only).
+    pub pyramid_sync_regions: u32,
+    pub pyramid_sync_partial: u32,
     /// Streamed regions whose pyramid is being built on worker threads, and results committed this sync.
     pub pyramid_jobs: u32,
     pub pyramid_commits: u32,
@@ -863,7 +869,7 @@ impl GpuWorld {
         // The job rebuilds the whole pyramid; bits set later are applied after the commit.
         self.lod_pending.remove(&index);
         self.pyramid_jobs.insert(index, PyramidJob { id, mask, far });
-        rayon::spawn(move || {
+        vi_world::workers::spawn_streaming(move || {
             deferred.fill(&mut block, origin, &generator, &halo);
             fill_interior(&mut block, &interior, u64::MAX, |_| AIR);
             hide_own(&mut block, &own);
@@ -1349,6 +1355,9 @@ impl GpuWorld {
         let upload_started = std::time::Instant::now();
         self.stats.dirty_prep_ms = ms(started) - self.stats.residency_ms;
         self.stats.pyramid_ms = 0.0;
+        self.stats.pyramid_spawn_ms = 0.0;
+        self.stats.pyramid_sync_regions = 0;
+        self.stats.pyramid_sync_partial = 0;
         self.stats.update_ms = 0.0;
         let hard_stop_ms = self.stats.stream_budget_ms * STREAM_HARD_FACTOR;
         // Finished asynchronous pyramids first: their regions waited longest. Half the budget,
@@ -1372,8 +1381,10 @@ impl GpuWorld {
                 self.flush_uploads(queue);
             }
         }
-        // Whole streamed regions with explicit data get their pyramid on worker threads; the
-        // rest (edits, partial refreshes, trivial regions, the first upload) stays synchronous.
+        // Streamed regions with explicit data get their pyramid on worker threads, including
+        // partial edge refreshes caused by a neighbour's commit (the job rebuilds the whole
+        // pyramid and uploads the item's mask). Edits, player-modified regions, trivial regions
+        // and the first upload stay synchronous.
         let mut run = run;
         if !self.first_upload {
             let cap = rayon::current_num_threads().max(1) * PYRAMID_JOBS_PER_THREAD;
@@ -1382,7 +1393,7 @@ impl GpuWorld {
                 // NOTE: edits can arrive with a whole mask and stay synchronous: an edit of a
                 // procedural region materializes it (modified), digging exposes its procedural
                 // face neighbours as coarse proxies (see `World::expose_neighbors`).
-                let streamed = !item.edit && item.mask == u64::MAX && !world.is_modified(item.index)
+                let streamed = !item.edit && !world.is_modified(item.index)
                     && match world.chunk(item.index) {
                         Chunk::Bricked(_) => true,
                         Chunk::Coarse(_) => !face_neighbour_of(world, item.index, &edited_now),
@@ -1402,6 +1413,7 @@ impl GpuWorld {
                 false
             });
             self.stats.pyramid_ms += ms(pyramid);
+            self.stats.pyramid_spawn_ms = ms(pyramid);
         }
         self.stats.pyramid_jobs = self.pyramid_jobs.len() as u32;
         // Pyramids are built per small batch right before their upload, so the time check
@@ -1423,6 +1435,8 @@ impl GpuWorld {
             next = end;
             let pyramid = Instant::now();
             let input: Vec<(usize, u64)> = batch.iter().map(|r| (r.index, r.mask)).collect();
+            self.stats.pyramid_sync_regions += input.len() as u32;
+            self.stats.pyramid_sync_partial += input.iter().filter(|r| r.1 != u64::MAX).count() as u32;
             self.precompute_pyramids(world, &input);
             self.stats.pyramid_ms += ms(pyramid);
             for item in batch {
