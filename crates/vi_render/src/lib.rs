@@ -25,6 +25,7 @@ pub use model::{BIND_POSE, AnimationClip, ClipBlend, LowerClip, ModelAsset, Mode
 mod model_tests;
 #[cfg(test)]
 mod sun_occlusion_tests;
+mod far_shading;
 mod clipmaps;
 mod cached;
 pub use cached::CacheStats;

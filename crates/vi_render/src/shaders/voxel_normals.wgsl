@@ -84,6 +84,19 @@ fn procedural_normal(p: vec3f, footprint: f32) -> vec3f {
     return normalize(up - x * dx - y * dy);
 }
 
+// Far LOD shading normal: the entry face `n` of the coarse cell, so a face turned from the sun is
+// never lit and a cliff keeps its own shading. Faces that look up along the radial (ground) take the
+// smooth height-field normal so flat terrain does not facet by cube axis. Keep in sync with
+// far_shading.rs.
+const FAR_TOP_MIN: f32 = 0.55;
+const FAR_TOP_FULL: f32 = 0.85;
+fn far_lod_normal(p: vec3f, n: vec3f, footprint: f32) -> vec3f {
+    let up = normalize(p - frame.world.xyz);
+    let w = smoothstep(FAR_TOP_MIN, FAR_TOP_FULL, dot(n, up));
+    if (w <= 0.0) { return n; }
+    return normalize(mix(n, procedural_normal(p, footprint), w));
+}
+
 // Smooth normal (xyz, zero where the field is flat) and the fill of the fullest chunk the
 // gradient reads, up to one chunk outside the surrounding 2Р вЂ™РЎвЂ“ (w, 0..1). A low w means the field
 // has no solid mass here: thin sand on a raised belt or grains in the air are smaller than a
@@ -139,7 +152,7 @@ fn hit_shading_normal(hit: Hit, p: vec3f, n: vec3f, footprint: f32, natural: boo
     let coarse = hit.lod >= 16;
     let edited = region_has_edits(chunk_entry(hit.cell >> vec3u(5u)));
     if (coarse && (hit.lod < 32 || !edited)) {
-        return procedural_normal(p, footprint);
+        return far_lod_normal(p, n, footprint);
     }
 
     var detail_footprint = footprint;
