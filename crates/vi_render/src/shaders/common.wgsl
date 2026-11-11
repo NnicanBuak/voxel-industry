@@ -1894,6 +1894,13 @@ fn smooth_flash_level(p: vec3f, level: f32) -> f32 {
     return clamp(level + shift * smoothstep(0.0, 2.0 / 15.0, level), 0.0, 1.0);
 }
 
+// Low flashlight direction snapped to a grid of 1/104 per component (= FLASHLIGHT_LEVEL * 8 voxels
+// of reach), so one angular step is about 1 voxel / 104 voxels = 0.55 deg, the same precision as the
+// voxel snap of the position at full reach. Keep in sync with `quantize_cone_dir` in dynamic_light.rs.
+fn quantize_cone_dir(d: vec3f) -> vec3f {
+    return normalize(round(d * 104.0) + vec3f(1e-4));
+}
+
 fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -> vec3f {
     let sun = frame.sun_dir.xyz;
     let flags = u32(frame.cam_fwd.w + 0.5);
@@ -1927,7 +1934,7 @@ fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -
     // Keep in sync with `voxel_cone_mask` in dynamic_light.rs.
     let vq = floor(p - n * 0.5) + vec3f(0.5);
     let eq = floor(frame.cam_pos.xyz) + vec3f(0.5);
-    let fq = normalize(round(frame.cam_fwd.xyz * 4.0) + vec3f(1e-4));
+    let fq = quantize_cone_dir(frame.cam_fwd.xyz);
     let dq = eq - vq;
     let vcone = smoothstep(0.88, 0.97, dot(-normalize(dq + vec3f(1e-4)), fq));
     let vdist_m = length(dq) * 0.1;
