@@ -250,9 +250,10 @@ impl MainMenu {
                                                 })
                                                 .unwrap_or_default();
                                             let label = format!(
-                                                "{}\n{detail}{time} · версия {}{}",
+                                                "{}\n{detail}{time} · версия {} · генерация {}{}",
                                                 entry.name,
                                                 vi_core::version::version_label(entry.game_version()),
+                                                vi_core::version::version_label(entry.generation_version().as_deref()),
                                                 if entry.legacy {
                                                     " · прежний формат"
                                                 } else {

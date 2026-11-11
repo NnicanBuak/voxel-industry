@@ -28,6 +28,10 @@ pub struct SaveHeader {
     /// Game version that created the world; absent in saves written before versioning.
     #[serde(default)]
     pub game_version: Option<String>,
+    /// Generation version (`vi_core::version::GENERATION_VERSION`) the terrain was made with;
+    /// absent in older saves, which fall back to their game `major.minor` as `x.y.0`.
+    #[serde(default)]
+    pub generation_version: Option<String>,
     /// Rules the tick sequence was produced under (`vi_core::determinism`); 0 for saves
     /// written before rules were versioned. Kept separate from the terrain generator version.
     #[serde(default)]
@@ -64,6 +68,7 @@ impl SaveHeader {
             save_id: game.save_id.clone(),
             name: game.save_name.clone(),
             game_version: Some(vi_core::version::GAME_VERSION.to_string()),
+            generation_version: Some(vi_core::version::GENERATION_VERSION.to_string()),
             simulation_rules_version: vi_core::determinism::SIMULATION_RULES_VERSION,
             created_unix: game.save_created_unix,
             updated_unix: file_time(),
@@ -78,6 +83,7 @@ impl SaveHeader {
             save_id: SaveId::new()?,
             name: "Прежняя Луна".into(),
             game_version: None,
+            generation_version: None,
             simulation_rules_version: 0,
             created_unix: file_time(),
             updated_unix: file_time(),
@@ -137,10 +143,22 @@ impl SaveEntry {
         self.header.as_ref().and_then(|h| h.game_version.as_deref())
     }
 
-    /// Why the world cannot be started by this build (other game version), `None` when it can.
+    /// Generation the world was made with (recorded, or derived from the game version).
+    pub fn generation_version(&self) -> Option<String> {
+        vi_core::version::world_generation(
+            self.header.as_ref().and_then(|h| h.generation_version.as_deref()),
+            self.game_version(),
+        )
+    }
+
+    /// Why the world cannot be started by this build (other generation), `None` when it can.
     /// Entries without a header (old imports) have no recorded version and are blocked.
     pub fn version_block(&self) -> Option<String> {
-        vi_core::version::incompatibility_reason(self.game_version(), vi_core::version::GAME_VERSION)
+        vi_core::version::incompatibility_reason(
+            self.header.as_ref().and_then(|h| h.generation_version.as_deref()),
+            self.game_version(),
+            vi_core::version::GENERATION_VERSION,
+        )
     }
 }
 
@@ -480,7 +498,11 @@ pub fn load_game(
     }
     header.validate()?;
     // Re-check against the freshly read header: the catalog entry may be stale.
-    if let Some(reason) = vi_core::version::incompatibility_reason(header.game_version.as_deref(), vi_core::version::GAME_VERSION) {
+    if let Some(reason) = vi_core::version::incompatibility_reason(
+        header.generation_version.as_deref(),
+        header.game_version.as_deref(),
+        vi_core::version::GENERATION_VERSION,
+    ) {
         anyhow::bail!("Мир недоступен: {reason}");
     }
     let config = header
@@ -659,10 +681,11 @@ mod tests {
     }
 
     /// Rewrites the header of the world file at `path` with `game_version`.
-    fn stamp_version(path: &Path, game_version: Option<&str>) -> Vec<u8> {
+    fn stamp_version(path: &Path, game_version: Option<&str>, generation: Option<&str>) -> Vec<u8> {
         let doc = crate::save_container::decode(&std::fs::read(path).unwrap()).unwrap();
         let mut header: SaveHeader = serde_json::from_slice(&doc.header).unwrap();
         header.game_version = game_version.map(str::to_string);
+        header.generation_version = generation.map(str::to_string);
         let sections: [Vec<u8>; 5] = doc.sections.try_into().unwrap();
         let bytes = crate::save_container::encode(doc.version, &serde_json::to_vec(&header).unwrap(), &sections).unwrap();
         std::fs::write(path, &bytes).unwrap();
@@ -682,25 +705,26 @@ mod tests {
     }
 
     #[test]
-    fn same_minor_world_stays_available_and_other_versions_are_blocked() {
-        use vi_core::version::GAME_VERSION;
+    fn same_generation_world_stays_available_and_other_generations_are_blocked() {
+        use vi_core::version::GENERATION_VERSION as GEN;
         let root = std::env::temp_dir().join(format!("vi-blocked-{}", SaveId::new().unwrap().as_str()));
         let materials = load_materials();
         let mut game = Game::new(load_config(64), materials.clone()).unwrap();
         let path = save(&mut game, &root);
         save(&mut game, &root);
-        let mut parts = GAME_VERSION.split('.');
-        let (major, minor) = (parts.next().unwrap(), parts.next().unwrap().parse::<u32>().unwrap());
+        let (major, minor, patch) = vi_core::version::parse_version(GEN).unwrap();
 
-        // Another patch of the same minor version is compatible.
-        stamp_version(&path, Some(&format!("{major}.{minor}.99")));
+        // A later game patch with the same generation is compatible.
+        stamp_version(&path, Some(&format!("{major}.{minor}.{}", patch + 99)), Some(GEN));
         let entry = list_saves(&root).unwrap().remove(0);
         assert!(entry.version_block().is_none());
         assert!(load_game(&entry, materials.clone()).is_ok());
 
-        // Another minor version, and a save without a version, are blocked and left untouched.
-        for stamped in [Some(format!("{major}.{}.0", minor + 1)), None] {
-            let bytes = stamp_version(&path, stamped.as_deref());
+        // Another generation (even a patch one) and a save without a version are blocked and
+        // left untouched.
+        let other = [Some(format!("{major}.{minor}.{}", patch + 1)), Some(format!("{major}.{}.0", minor + 1)), None];
+        for stamped in other {
+            let bytes = stamp_version(&path, stamped.as_deref(), stamped.as_deref());
             let entry = list_saves(&root).unwrap().remove(0);
             assert!(entry.error.is_none(), "the header stays readable");
             assert!(entry.version_block().is_some());
@@ -717,7 +741,7 @@ mod tests {
         let config = load_config(64);
         let mut game = Game::new(config.clone(), materials.clone()).unwrap();
         let path = save(&mut game, &root);
-        stamp_version(&path, Some("0.0.1"));
+        stamp_version(&path, Some("0.0.1"), Some("0.0.1"));
         let fresh = crate::save::new_or_loaded(config, materials, Some(&root)).unwrap();
         assert_ne!(fresh.save_id, game.save_id, "a new world is started instead of resuming the blocked one");
         std::fs::remove_dir_all(root).unwrap();
@@ -730,6 +754,27 @@ mod tests {
             "created_unix":0,"updated_unix":0}"#;
         let header: SaveHeader = serde_json::from_str(json).unwrap();
         assert_eq!(header.game_version, None);
+        assert_eq!(header.generation_version, None);
+    }
+
+    #[test]
+    fn save_without_generation_field_uses_game_major_minor() {
+        let root = std::env::temp_dir().join(format!("vi-oldgen-{}", SaveId::new().unwrap().as_str()));
+        let mut game = Game::new(load_config(64), load_materials()).unwrap();
+        let path = save(&mut game, &root);
+        let (major, minor, patch) = vi_core::version::parse_version(vi_core::version::GENERATION_VERSION).unwrap();
+        let doc = crate::save_container::decode(&std::fs::read(&path).unwrap()).unwrap();
+        let mut header: SaveHeader = serde_json::from_slice(&doc.header).unwrap();
+        header.game_version = Some(format!("{major}.{minor}.4"));
+        header.generation_version = None;
+        let sections: [Vec<u8>; 5] = doc.sections.try_into().unwrap();
+        let bytes = crate::save_container::encode(doc.version, &serde_json::to_vec(&header).unwrap(), &sections).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let entry = list_saves(&root).unwrap().remove(0);
+        assert_eq!(entry.generation_version().unwrap(), format!("{major}.{minor}.0"));
+        // Compatible exactly when the current generation is x.y.0.
+        assert_eq!(entry.version_block().is_none(), patch == 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
