@@ -2,6 +2,7 @@
 
 mod gpu;
 mod stream_plan;
+pub mod cave_ambient;
 mod box_models;
 pub mod debris_gpu;
 mod model;
