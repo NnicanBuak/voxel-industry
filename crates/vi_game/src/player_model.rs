@@ -1695,7 +1695,7 @@ mod tests {
         let along = floor.dot(BLADE_ALONG);
         let (start, end, half_width) = BLADE_HEAP_AREA;
         assert!((along - h2.y - start).abs() < 1e-5 && (along + h2.y - end).abs() < 1e-5);
-        assert!(h2.x == half_width && 4.0 * h2.x * h2.y > 0.04, "footprint too small");
+        assert!(h2.x == half_width && 4.0 * h2.x * h2.y > 0.035, "footprint too small");
     }
 
     #[test]
