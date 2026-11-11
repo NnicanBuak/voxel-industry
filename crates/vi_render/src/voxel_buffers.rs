@@ -935,6 +935,12 @@ impl GpuWorld {
         self.unsettled_kind(world, index) != Unsettled::None
     }
 
+    /// The region entry actually visible this frame, independent of pending CPU/GPU work.
+    pub(crate) fn cave_region_waiting(&self, index: usize) -> bool {
+        let entry = self.region_entry(index);
+        entry == PROCEDURAL_FLAG || (entry & COARSE_FLAG) != 0
+    }
+
     fn unsettled_kind(&self, world: &World, index: usize) -> Unsettled {
         if self.deferred_stream.contains_key(&index) || self.pending.contains_key(&index) || self.pyramid_jobs.contains_key(&index) {
             return Unsettled::Queued;
@@ -1155,6 +1161,11 @@ impl GpuWorld {
         r.last_visible.get(&index).is_some_and(|&seen| r.frame - seen <= VISIBLE_FRAMES)
     }
 
+    fn visible_for_upload(&self, index: usize) -> bool {
+        !crate::stream_plan::legacy()
+            && self.residency.last_visible.get(&index) == Some(&self.residency.frame)
+    }
+
     fn focus_distance(&self, index: usize) -> f32 {
         (self.region_coords(index).as_vec3() * 32.0 + Vec3::splat(16.0)).distance(self.residency.focus)
     }
@@ -1182,7 +1193,7 @@ impl GpuWorld {
             // Beyond the throttled range a promotion would be demoted again at once.
             if !near && self.focus_distance(i) > self.range.range() { return None; }
             (near || (room && self.recently_visible(i) && !self.residency.demoted_at.contains_key(&i)))
-                .then(|| (!near, self.focus_distance(i), i))
+                .then(|| ((!self.visible_for_upload(i), !near), self.focus_distance(i), i))
         })
             .collect();
         wanted.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
@@ -1344,7 +1355,8 @@ impl GpuWorld {
                     Chunk::Bricked(bricks) => bricks.iter().filter(|b| matches!(b, Brick::Dense(_))).count() as u8,
                     _ => 64,
                 };
-                Candidate { index, mask, class, dist: self.priority_distance(index), dense }
+                let visible = self.visible_for_upload(index);
+                Candidate { index, mask, class, visible, dist: self.priority_distance(index), dense }
             }).collect();
             let near_waiting = crate::stream_plan::near_work_waiting(&cands);
             let budget = effective_stream_budget_ms(crate::stream_plan::budget_with_near_ms(self.deferred_prev, near_waiting), self.stream_budget_floor_ms);

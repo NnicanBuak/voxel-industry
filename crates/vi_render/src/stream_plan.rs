@@ -21,6 +21,8 @@ pub struct Candidate {
     pub index: usize,
     pub mask: u64,
     pub class: Class,
+    /// Requested by the latest rendered view.
+    pub visible: bool,
     /// Streaming priority in voxels (smaller = sooner): distance to the focus, biased towards
     /// the direction of travel (`vi_world::stream_order::priority`).
     pub dist: f32,
@@ -86,6 +88,7 @@ pub fn plan(cands: Vec<Candidate>, unit_cost_ms: f32, budget_ms: f32, range: f32
     let limit = budget_ms / unit_cost_ms.max(0.01);
     let mut out = Plan { limit, ..Plan::default() };
     let by_dist = |a: &Candidate, b: &Candidate| a.dist.total_cmp(&b.dist).then(a.index.cmp(&b.index));
+    let mut visible = Vec::new();
     let (mut rest, mut silh, mut exact) = (Vec::new(), Vec::new(), Vec::new());
     for c in cands {
         match c.class {
@@ -97,12 +100,16 @@ pub fn plan(cands: Vec<Candidate>, unit_cost_ms: f32, budget_ms: f32, range: f32
                 out.run.push(Planned { index: c.index, mask: c.mask, edit: true, far: false });
             }
             Class::Rest => rest.push(c),
+            Class::Silhouette | Class::Exact if c.visible => {
+                visible.push((c, c.class == Class::Exact && c.dist > range));
+            }
             Class::Silhouette => silh.push((c, false)),
             Class::Exact if c.dist > range => silh.push((c, true)),
             Class::Exact => exact.push(c),
         }
     }
     rest.sort_by(by_dist);
+    visible.sort_by(|a, b| by_dist(&a.0, &b.0));
     silh.sort_by(|a, b| by_dist(&a.0, &b.0));
     exact.sort_by(by_dist);
     let (mut rest, mut silh, mut exact) = (rest.into_iter().peekable(), silh.into_iter().peekable(), exact.into_iter().peekable());
@@ -112,6 +119,13 @@ pub fn plan(cands: Vec<Candidate>, unit_cost_ms: f32, budget_ms: f32, range: f32
     };
     let fits = |out: &Plan, w: f32, any: bool| out.spent + w <= limit || !any;
     let mut any = false;
+    let mut visible = visible.into_iter().peekable();
+    while let Some(&(c, far)) = visible.peek() {
+        if !fits(&out, weight(&c, far), any) { break; }
+        visible.next();
+        take(&mut out, c, far);
+        any = true;
+    }
     // Rest first, at most half of the budget, so a neighbour flood cannot starve streaming.
     while let Some(c) = rest.peek() {
         let w = weight(c, false);
@@ -176,8 +190,15 @@ pub fn plan(cands: Vec<Candidate>, unit_cost_ms: f32, budget_ms: f32, range: f32
     }
     out.deferred.extend(rest.map(|c| (c.index, c.mask)));
     out.deferred.extend(silh.map(|(c, _)| (c.index, c.mask)));
-    out.backlog_far_dist = exact.clone().map(|c| c.dist).max_by(f32::total_cmp);
     out.backlog_exact = exact.len() as u32;
+    out.backlog_far_dist = exact.clone().map(|c| c.dist).max_by(f32::total_cmp);
+    for (c, far) in visible {
+        if c.class == Class::Exact && !far {
+            out.backlog_exact += 1;
+            out.backlog_far_dist = Some(out.backlog_far_dist.map_or(c.dist, |dist| dist.max(c.dist)));
+        }
+        out.deferred.push((c.index, c.mask));
+    }
     out.deferred.extend(exact.map(|c| (c.index, c.mask)));
     out
 }
@@ -294,7 +315,7 @@ mod tests {
     use super::*;
 
     fn c(index: usize, class: Class, dist: f32) -> Candidate {
-        Candidate { index, mask: if class == Class::Rest { 0 } else { u64::MAX }, class, dist, dense: 64 }
+        Candidate { index, mask: if class == Class::Rest { 0 } else { u64::MAX }, class, visible: false, dist, dense: 64 }
     }
 
     fn cheap(index: usize, dist: f32, dense: u8) -> Candidate {
@@ -327,9 +348,24 @@ mod tests {
     }
 
     #[test]
+    fn visible_uploads_take_priority_over_closer_background_work() {
+        let cands = vec![
+            c(1, Class::Exact, 10.0),
+            c(2, Class::Silhouette, 20.0),
+            Candidate { visible: true, ..c(3, Class::Exact, 260.0) },
+            Candidate { visible: true, ..c(4, Class::Silhouette, 250.0) },
+        ];
+        assert_eq!(ids(&plan(cands.clone(), 1.0, 1.25, 400.0)), vec![4, 3]);
+        let partial = plan(cands, 1.0, 0.25, 400.0);
+        assert_eq!(ids(&partial), vec![4]);
+        assert_eq!(partial.backlog_exact, 2);
+        assert_eq!(partial.backlog_far_dist, Some(260.0));
+    }
+
+    #[test]
     fn edits_always_run_first_and_ignore_budget() {
         let mut cands: Vec<_> = (0..50).map(|i| c(i, Class::Exact, 1.0)).collect();
-        cands.extend((100..110).map(|i| Candidate { index: i, mask: 1, class: Class::Edit, dist: 999.0, dense: 64 }));
+        cands.extend((100..110).map(|i| Candidate { index: i, mask: 1, ..c(i, Class::Edit, 999.0) }));
         let p = plan(cands, 1.0, 3.0, 1e9);
         assert!(p.run[..10].iter().all(|r| r.edit));
         assert_eq!(p.run.iter().filter(|r| r.edit).count(), 10);

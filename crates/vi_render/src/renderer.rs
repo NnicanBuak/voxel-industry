@@ -6,6 +6,7 @@ use glam::{IVec3, Mat4, Quat, Vec2, Vec3, Vec4};
 use vi_core::{MaterialRegistry, MaterialState};
 use vi_world::{World, CHUNK_SIZE};
 
+use crate::cave_stream_fog::{CaveFogUniform, CaveStreamFog};
 use crate::clipmaps::{ClipLevel, Clipmaps, CLIP_LEVELS};
 use crate::sample_budget::{SampleBudget, SamplesStats, SAMPLE_TILE};
 use crate::sample_lighting::{self, LightLayouts, SampleLighting};
@@ -401,6 +402,7 @@ struct FrameUniforms {
     light_far: [i32; 4],
     /// xy = TAA jitter (internal pixels), z = composite reads the resolved TAA image.
     taa: [f32; 4],
+    cave_fog: CaveFogUniform,
 }
 
 /// Cave ambient strength (linear) that the "Cave Light" slider value 1.0 stands for.
@@ -1243,6 +1245,7 @@ pub struct VoxelRenderer {
     feedback_readback: wgpu::Buffer,
     feedback_map: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
     feedback_pending: bool,
+    feedback_visible: Vec<u32>,
     focus: Vec3,
     instances: wgpu::Buffer,
     instance_count: u32,
@@ -1356,6 +1359,7 @@ pub struct VoxelRenderer {
     pub fog_distance_m: f32,
     pub fog_density: f32,
     pub fog_color: [f32; 3],
+    cave_stream_fog: CaveStreamFog,
     /// Faint ambient floor inside caves, linear; set from the F2 "Cave Light" slider.
     /// Volumetric sky and lamp light on the brick grid is always on.
     pub cave_ambient: f32,
@@ -1983,6 +1987,7 @@ impl VoxelRenderer {
             feedback_readback,
             feedback_map: None,
             feedback_pending: false,
+            feedback_visible: Vec::new(),
             focus: world.center(),
             instances,
             instance_count: 0,
@@ -2054,6 +2059,7 @@ impl VoxelRenderer {
             fog_distance_m: moon_fog_distance_m(world.radius()),
             fog_density: 0.020,
             fog_color: [0.564712, 0.715694, 0.822786],
+            cave_stream_fog: CaveStreamFog::default(),
             voxel_lod_pixels: 1.0,
             voxel_distance_voxels: None,
             range_overrides: RangeOverrides::default(),
@@ -2821,24 +2827,24 @@ impl VoxelRenderer {
             self.feedback_pending = false;
         }
         let _ = device.poll(wgpu::PollType::Poll);
-        let mut visible = Vec::new();
         if let Some(result) = self.feedback_map.as_ref().and_then(|rx| rx.try_recv().ok()) {
             if result.is_ok() {
                 let data = self.feedback_readback.slice(..).get_mapped_range().unwrap();
-                visible = bytemuck::cast_slice::<u8, u32>(&data)
+                self.feedback_visible.clear();
+                self.feedback_visible.extend(bytemuck::cast_slice::<u8, u32>(&data)
                     .iter()
-                    .filter_map(|&v| v.checked_sub(1))
-                    .collect();
+                    .filter_map(|&v| v.checked_sub(1)));
                 drop(data);
                 self.feedback_readback.unmap();
                 // One residency frame per feedback readback, so slow readbacks do not age demand.
-                self.gpu_world.note_visible(&visible, self.focus);
+                self.gpu_world.note_visible(&self.feedback_visible, self.focus);
             }
             self.feedback_map = None;
         }
         self.upload_prep.feedback_ms = mark();
         world.set_stream_velocity(if crate::stream_plan::legacy() { glam::Vec3::ZERO } else { self.gpu_world.focus_velocity() });
-        world.stream_visible(&visible, self.focus);
+        // Keep the last view's priority until the next asynchronous readback arrives.
+        world.stream_visible(&self.feedback_visible, self.focus);
         self.upload_prep.world_stream_ms = mark();
         let part = std::time::Instant::now();
         self.sync_light(queue, world);
@@ -2867,6 +2873,11 @@ impl VoxelRenderer {
         self.gpu_world.set_backend(device, queue, world, self.svo, self.hashdag);
         self.gpu_world.set_focus(self.focus);
         self.gpu_world.sync(device, queue, world);
+        if self.world_visible && !self.exact_voxels && self.fog_density > 0.0 {
+            self.cave_stream_fog.sync(world, &self.gpu_world, self.focus, std::time::Instant::now());
+        } else {
+            self.cave_stream_fog.clear();
+        }
         self.upload_prep.mirror_ms = mark();
         self.upload_prep.rt_queue_ms = 0.0;
         match self.render_mode {
@@ -3413,7 +3424,7 @@ impl VoxelRenderer {
         // The next sync assigns level-1 aggregate pages by the footprint this view can reach;
         // coarser voxel detail reaches each LOD level as if pixels were that much larger.
         let lod_pixels = self.effective_lod_pixels(camera.position, pixel_angle);
-        // Fog depends only on planet size and user settings, never on the streamed range:
+        // Atmospheric fog depends only on planet size and user settings, never on the streamed range:
         // pulling it in hides nothing that is not loaded and only degrades the picture.
         let fog_start = self.fog_distance_m.max(0.0) * vi_core::units::VOXELS_PER_METRE;
         let fog_density = self.fog_density.max(0.0) * vi_core::units::WORLD_VOXEL_SIZE_M;
@@ -3653,6 +3664,11 @@ impl VoxelRenderer {
             },
             taa: [jitter.x, jitter.y, taa_active as u8 as f32, 0.0],
             light_far: self.light.window_uniform(&self.light.far),
+            cave_fog: if trace_world && !xray && fog_density > 0.0 {
+                self.cave_stream_fog.uniform(std::time::Instant::now())
+            } else {
+                CaveFogUniform::zeroed()
+            },
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
         note_upload(std::mem::size_of_val(&uniforms));

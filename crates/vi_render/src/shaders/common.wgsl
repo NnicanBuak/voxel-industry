@@ -8,6 +8,12 @@
 // All positions and ray distances use world voxels: one voxel is exactly one unit.
 // Frame-wide conversions and camera/sky constants are prepared on the CPU.
 
+struct CaveFog {
+    min_region: vec4i, // xyz inclusive; w is 1 while any region is masked
+    max_region: vec4i, // xyz exclusive
+    opacity: array<vec4u, 256>, // 16³ regions addressed modulo 16, packed 16 bytes per element
+};
+
 struct Frame {
     view_proj: mat4x4f,  // camera-relative: clip = view_proj * (world - cam_pos)
     cam_pos: vec4f,      // xyz (voxels), w = angle covered by one pixel
@@ -46,6 +52,7 @@ struct Frame {
     light_params: vec4f, // x: cave ambient strength, y: gain of block (lamp) light, z: ore glow in field, w: ambient radius (voxels)
     light_far: vec4i, // far light cascade: lowest region xyz, same encoding as light_origin
     taa: vec4f, // xy: sub-pixel jitter of primary rays (internal pixels), z: composite reads the resolved TAA image
+    cave_fog: CaveFog,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;

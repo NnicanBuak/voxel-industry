@@ -63,6 +63,45 @@ fn volumetric_fog(col: vec3f, ro: vec3f, rd: vec3f, scene_t: f32) -> vec3f {
     return col * transmission + scattering * (1.0 - transmission);
 }
 
+// Walk only the region bounds that have pending uploads or are still fading in.
+// The fog reaches full opacity at an unloaded face and feathers one chunk toward the camera.
+fn cave_stream_opacity(ro: vec3f, rd: vec3f, scene_t: f32) -> f32 {
+    if (frame.cave_fog.min_region.w == 0 || (frame.dims.y & DEBUG_RAY_COST) != 0u) { return 0.0; }
+    const REGION: i32 = 32;
+    const FEATHER: f32 = 8.0;
+    // Stay inside the 16-region camera window even as it advances by one region.
+    const REACH: f32 = 7.0 * f32(REGION);
+    let lo = frame.cave_fog.min_region.xyz * REGION;
+    let hi = frame.cave_fog.max_region.xyz * REGION;
+    let dir = safe_dir(rd);
+    let inv = 1.0 / dir;
+    let bounds = box_hit(ro, inv, vec3f(lo), vec3f(hi));
+    let end = min(min(bounds.y, scene_t + FEATHER), REACH);
+    var t = max(bounds.x, 0.0);
+    if (t >= end) { return 0.0; }
+
+    var voxel = clamp(vec3i(floor(ro + dir * t)), lo, hi - 1);
+    var axis = 0;
+    var opacity = 0.0;
+    loop {
+        if (t >= end || any(voxel < lo) || any(voxel >= hi)) { break; }
+        let region = voxel >> vec3u(5u);
+        let next = advance(ro, dir, inv, region * REGION, REGION, &voxel, &axis);
+        if (next > t) {
+            let cell = vec3u(region & vec3i(15));
+            let i = cell.x + 16u * (cell.y + 16u * cell.z);
+            let packed = frame.cave_fog.opacity[i / 16u][(i / 4u) % 4u];
+            let strength = f32((packed >> ((i % 4u) * 8u)) & 255u) / 255.0;
+            let feather = smoothstep(t - FEATHER, t, scene_t);
+            let range = 1.0 - smoothstep(REACH - f32(REGION), REACH, t);
+            opacity = max(opacity, strength * feather * range);
+            if (opacity >= 1.0) { break; }
+        }
+        t = next;
+    }
+    return opacity;
+}
+
 // An inside view of a broad spherical visor. Display-space coordinates keep the small
 // exposed shell steady during pitch, walking, FOV changes and temporal reconstruction.
 fn suit_helmet(scene: vec3f, ip: vec2f) -> vec3f {
@@ -143,13 +182,18 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
         col = mix(col, earth.rgb, earth.a) + select(earth.rgb, vec3f(0.0), earth.a > 0.5);
     }
     col = volumetric_fog(col, ro, rd, scene_t);
+    var stream_opacity = 0.0;
+    if (foreground_depth <= 0.0) {
+        stream_opacity = cave_stream_opacity(ro, rd, scene_t);
+        col = mix(col, frame.fog_color.rgb * 0.04, stream_opacity);
+    }
 
     // Build limit: faint grid on the world box faces, fading in as the camera approaches.
     if (is_sky) {
         let size = f32(world_size());
         let b = box_hit(ro, 1.0 / safe_dir(rd), vec3f(0.0), vec3f(size));
         if (b.x <= 0.0 && b.y > 0.0) {
-            let fade = 1.0 - smoothstep(24.0, 192.0, b.y);
+            let fade = (1.0 - smoothstep(24.0, 192.0, b.y)) * (1.0 - stream_opacity);
             if (fade > 0.0) {
                 let pe = ro + rd * b.y;
                 let edge = min(pe, vec3f(size) - pe);
@@ -239,13 +283,14 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
     var disk = vec4f(0.0);
     if (is_sky) {
         disk = sun_disk(rd, pixel_angle());
-        ldr = mix(ldr, disk.rgb, disk.a);
+        ldr = mix(ldr, disk.rgb, disk.a * (1.0 - stream_opacity));
     }
     // Screen blend keeps the glare from clipping into flat white; the disk keeps its own color.
     // Glare is a sky effect: its visibility is computed on the CPU against terrain only, so on
     // pixels covered by geometry (glTF models, tools) it would shine through them.
     let glare_mask = select(0.0, 1.0, is_sky);
-    let glare = clamp(sun_glare(rd, frame.resolution.w), vec3f(0.0), vec3f(1.0)) * (1.0 - disk.a * 0.6) * glare_mask;
+    let glare = clamp(sun_glare(rd, frame.resolution.w), vec3f(0.0), vec3f(1.0)) * (1.0 - disk.a * 0.6) * glare_mask
+        * (1.0 - stream_opacity);
     ldr = 1.0 - (1.0 - ldr) * (1.0 - glare);
     return vec4f(suit_helmet(ldr, ip), 1.0);
 }

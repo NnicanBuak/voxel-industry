@@ -120,6 +120,24 @@ mod cache_tests {
     use super::*;
 
     #[test]
+    fn visible_regions_fill_the_generation_queue_before_prefetch() {
+        let mut world = crate::test_util::small_world(64);
+        let center = IVec3::splat(3);
+        let focus = (center.as_vec3() + 0.5) * CHUNK_SIZE as f32;
+        let visible: Vec<_> = (0..32)
+            .map(|i| world.chunk_index(IVec3::new(6, i % 8, i / 8)).unwrap() as u32)
+            .collect();
+        let current = world.chunk_index(center).unwrap();
+        let offscreen = world.chunk_index(center + IVec3::X).unwrap();
+
+        world.stream_visible(&visible, focus);
+
+        assert!(world.pending.contains(&current));
+        assert!(!world.pending.contains(&offscreen));
+        assert_eq!(visible.iter().filter(|&&i| world.pending.contains(&(i as usize))).count(), 31);
+    }
+
+    #[test]
     fn nearby_exact_region_survives_without_camera_feedback() {
         let mut world = crate::test_util::small_world(256);
         let focus = Vec3::splat(112.0);
@@ -349,6 +367,11 @@ impl World {
 
     pub fn chunk_count(&self) -> usize {
         (self.dims as usize).pow(3)
+    }
+
+    /// Cached regions the generated cave network may intersect.
+    pub fn cave_regions_near(&self, center: IVec3, radius: i32) -> impl Iterator<Item = usize> + '_ {
+        cave_regions_near(&self.cave_regions, self.dims, center, radius).map(|i| i as usize)
     }
 
     /// Moon centre, world voxel coordinates.
@@ -603,28 +626,23 @@ impl World {
         }
     }
 
-    /// Keeps air-correct silhouettes on cave regions near the focus and visible ones, computed
-    /// on worker threads (about 1.5 ms each in release) and delivered through the ready channel.
-    /// No archive: exact data is regenerated on demand. Nearest regions first.
-    fn schedule_cave_proxies(&mut self, requested: &[usize], focus: Vec3) {
+    fn refresh_cave_proxies(&mut self, center: IVec3) {
         if !self.cave_proxies_enabled {
             return;
         }
-        let center = focus.floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE));
         let jumped = self.last_focus_region.is_none_or(|p| (p - center).abs().max_element() > CAVE_JUMP_REGIONS);
         self.last_focus_region = Some(center);
         if jumped {
             self.prime_cave_proxies(center);
         }
-        let (dims, limit) = (self.dims, CAVE_PROXY_RADIUS + CAVE_PROXY_SLACK);
-        let coord_of = move |i: u32| IVec3::new(i as i32 % dims, i as i32 / dims % dims, i as i32 / (dims * dims));
+        let limit = CAVE_PROXY_RADIUS + CAVE_PROXY_SLACK;
         // Drop proxies the focus left, and those exact data replaced.
         let stale: Vec<usize> = self
             .cave_proxies
             .iter()
             .copied()
             .filter(|&i| match self.chunks.get(&i) {
-                Some(Chunk::Coarse(_)) => (coord_of(i as u32) - center).abs().max_element() > limit,
+                Some(Chunk::Coarse(_)) => (self.chunk_coord(i) - center).abs().max_element() > limit,
                 _ => true,
             })
             .collect();
@@ -635,6 +653,14 @@ impl World {
                 self.mark_dirty(i, u64::MAX);
             }
         }
+    }
+
+    /// Keeps air-correct silhouettes on cave regions near the focus and visible ones, computed
+    /// on worker threads and delivered through the ready channel.
+    fn schedule_cave_proxies(&mut self, visible: &HashSet<usize>, center: IVec3) {
+        if !self.cave_proxies_enabled {
+            return;
+        }
         let room = CAVE_PROXY_JOBS.saturating_sub(self.proxy_pending.len());
         let free = CAVE_PROXY_MAX.saturating_sub(self.cave_proxies.len() + self.proxy_pending.len());
         let take = room.min(free);
@@ -642,17 +668,22 @@ impl World {
             return;
         }
         let wanted = |w: &Self, i: usize| matches!(w.chunk(i), Chunk::Procedural) && !w.proxy_pending.contains(&i) && !w.pending.contains(&i);
-        // Visible regions first (distance 0), then by distance to the focus.
-        let mut candidates: Vec<(i32, usize)> = requested.iter().filter(|&&i| wanted(self, i) && self.generator.region_has_caves(self.chunk_coord(i))).map(|&i| (-1, i)).collect();
-        candidates.extend(cave_regions_near(&self.cave_regions, dims, center, CAVE_PROXY_RADIUS).filter_map(|i| {
-            let d = (coord_of(i) - center).abs().max_element();
-            (d <= CAVE_PROXY_RADIUS && wanted(self, i as usize)).then_some((d, i as usize))
+        // Visible regions first, then prefetch around the focus.
+        let mut candidates: Vec<_> = visible.iter().filter_map(|&i| {
+            let c = self.chunk_coord(i);
+            (wanted(self, i) && self.generator.region_has_caves(c))
+                .then_some((false, (c - center).abs().max_element(), i))
+        }).collect();
+        candidates.extend(self.cave_regions_near(center, CAVE_PROXY_RADIUS).filter_map(|i| {
+            (!visible.contains(&i) && wanted(self, i))
+                .then(|| (true, (self.chunk_coord(i) - center).abs().max_element(), i))
         }));
         if candidates.len() > take {
             candidates.select_nth_unstable(take - 1);
             candidates.truncate(take);
         }
-        for (_, i) in candidates {
+        candidates.sort_unstable();
+        for (_, _, i) in candidates {
             if !self.proxy_pending.insert(i) {
                 continue;
             }
@@ -684,11 +715,12 @@ impl World {
                 self.mark_dirty(i, u64::MAX);
             }
         }
-        let mut requested: Vec<_> = visible
+        let visible: HashSet<_> = visible
             .iter()
             .map(|&i| i as usize)
             .filter(|&i| i < self.chunk_count())
             .collect();
+        let mut requested: Vec<_> = visible.iter().copied().collect();
         let center = focus.floor().as_ivec3().div_euclid(IVec3::splat(CHUNK_SIZE));
         for z in -1..=1 {
             for y in -1..=1 {
@@ -717,10 +749,12 @@ impl World {
         for &i in &requested {
             self.last_seen.insert(i, self.stream_frame);
         }
-        self.schedule_cave_proxies(&requested, focus);
+        self.refresh_cave_proxies(center);
         let mut requested: Vec<_> = requested.into_iter().map(|i| {
-            let center = (self.chunk_coord(i).as_vec3() + Vec3::splat(0.5)) * CHUNK_SIZE as f32;
-            (!self.is_near_stream_focus(i, focus), stream_order::priority(center, focus, velocity), i)
+            let coord = self.chunk_coord(i);
+            let region_center = (coord.as_vec3() + Vec3::splat(0.5)) * CHUNK_SIZE as f32;
+            let order = (coord != center, !visible.contains(&i), (coord - center).abs().max_element() > 1);
+            (order, stream_order::priority(region_center, focus, velocity), i)
         }).collect();
         requested.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
         // Archived edits restore on this thread from their own budget: queued behind generation
@@ -753,6 +787,8 @@ impl World {
             };
             crate::workers::spawn_streaming(generate);
         }
+        // Background silhouettes share the worker pool with exact generation.
+        self.schedule_cave_proxies(&visible, center);
         // Every resident region counts towards the budget, protected ones included: they hold
         // memory too, they just cannot be the ones to leave.
         let mut resident_bytes = 0usize;
