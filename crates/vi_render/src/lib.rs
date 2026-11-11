@@ -15,6 +15,8 @@ mod scene_shadows;
 #[cfg(test)]
 mod scene_shadow_tests;
 mod vortex;
+mod dynamic_light;
+pub use dynamic_light::DynamicLight;
 pub use vortex::{VacuumVortex, VortexSettings};
 pub use box_models::{unit_box_glb, BoxModels};
 pub use model::{BIND_POSE, AnimationClip, ClipBlend, LowerClip, ModelAsset, ModelInstance, ModelLayer, ModelPbrSettings, PoseMirror, PoseTweak};

@@ -139,6 +139,8 @@ pub struct Args {
     pub model_shadows: Option<bool>,
     /// `--object-shadows off|hard|pixelated`.
     pub object_shadows: Option<crate::graphics::ObjectShadows>,
+    /// `--dynamic-light off|low|high`: moving light quality.
+    pub dynamic_light: Option<vi_render::DynamicLight>,
     pub fog_density: Option<f32>,
     /// `--voxel-lod-pixels N`: diagnostic override of the LOD cell size, 0.5..8 pixels.
     pub voxel_lod_pixels: Option<f32>,
@@ -271,6 +273,7 @@ impl Args {
             svt_budget_mib: None,
             svt_debug: vi_render::SvtDebugView::Off,
             object_shadows: None,
+            dynamic_light: None,
             quality: None,
             fog_density: None,
             voxel_lod_pixels: None,
@@ -426,6 +429,15 @@ impl Args {
                         "high" => Quality::Preset(Preset::High),
                         "ultra" => Quality::Preset(Preset::Ultra),
                         other => bail!("unknown --quality '{other}' (auto, low, medium, high, ultra)"),
+                    });
+                }
+                "--dynamic-light" => {
+                    use vi_render::DynamicLight;
+                    args.dynamic_light = Some(match value()?.as_str() {
+                        "off" => DynamicLight::Off,
+                        "low" => DynamicLight::Low,
+                        "high" => DynamicLight::High,
+                        other => bail!("unknown --dynamic-light '{other}' (off, low, high)"),
                     });
                 }
                 "--object-shadows" => {

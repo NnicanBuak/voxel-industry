@@ -1793,9 +1793,16 @@ fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -
     let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
     let delta = frame.cam_pos.xyz - p;
     let distance_m = length(delta) * 0.1;
-    let cone = smoothstep(0.88, 0.97, dot(normalize(-delta), frame.cam_fwd.xyz));
-    let torch = frame.cam_fwd.w * cone * max(dot(n, normalize(delta)), 0.0) / (1.0 + distance_m * distance_m * 0.04);
-    return sun_col * ndl * shadow + ambient * ao + vec3f(2.5, 2.35, 2.0) * torch;
+    // Dynamic light flags in cam_fwd.w: bit 0 = flashlight cone, bit 1 = smooth player glow, both at
+    // the exact camera position (High). Low and Off leave the bits clear and use the brick grid only.
+    let flags = u32(frame.cam_fwd.w + 0.5);
+    let to_cam = normalize(delta);
+    let cone = smoothstep(0.88, 0.97, dot(-to_cam, frame.cam_fwd.xyz));
+    let torch = f32(flags & 1u) * cone * max(dot(n, to_cam), 0.0) / (1.0 + distance_m * distance_m * 0.04);
+    // Keep PLAYER_LIGHT_RADIUS_M in sync with dynamic_light.rs.
+    let glow_fade = clamp(1.0 - distance_m / 5.0, 0.0, 1.0);
+    let glow = f32((flags >> 1u) & 1u) * glow_fade * glow_fade * (0.25 + 0.75 * max(dot(n, to_cam), 0.0));
+    return sun_col * ndl * shadow + ambient * ao + vec3f(2.5, 2.35, 2.0) * torch + vec3f(0.55, 0.5, 0.4) * glow;
 }
 
 // Bayer-ordered screen samples, shared by primary rays and rasterized scene geometry.
