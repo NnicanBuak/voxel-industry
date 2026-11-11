@@ -1774,8 +1774,22 @@ fn sky_miss_scale(p: vec3f) -> f32 {
     return light_curve(light_levels(p).x);
 }
 
+// Block light (0..1) of `p` corrected for the exact flashlight position (High). The grid flood puts
+// the emitter at the centre of the player's 8-voxel cell, so its reach hops a whole cell when the
+// player crosses a cell border. Level falls by one per cell of Manhattan distance, hence shifting
+// the level by the Manhattan-distance difference between the cell centre and the true position
+// makes the reach glide. Keep in sync with `smoothed_flash_level` in dynamic_light.rs.
+fn smooth_flash_level(p: vec3f, level: f32) -> f32 {
+    let e = frame.cam_pos.xyz;
+    let c = (floor(e / 8.0) + vec3f(0.5)) * 8.0;
+    let d = abs(p - c) - abs(p - e);
+    let shift = (d.x + d.y + d.z) / (8.0 * 15.0);
+    return clamp(level + shift * smoothstep(0.0, 2.0 / 15.0, level), 0.0, 1.0);
+}
+
 fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -> vec3f {
     let sun = frame.sun_dir.xyz;
+    let flags = u32(frame.cam_fwd.w + 0.5);
     let up = normalize(p - frame.world.xyz);
     // Wrapped diffuse: faces edge-on to the sun fade out instead of dropping to bare ambient.
     let ndl = clamp((dot(n, sun) + TERMINATOR_WRAP) / (1.0 + TERMINATOR_WRAP), 0.0, 1.0);
@@ -1785,7 +1799,9 @@ fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -
     // Sky ambient follows the sky light of the brick: caves without an opening get none.
     // Lamps add warm block light; `light_params.x` keeps a faint floor so caves never clip to black.
     let levels3 = light_levels3(p);
-    let levels = levels3.xy;
+    // Flashlight on in High (bit 0): its grid reach follows the exact position, not the cell.
+    var levels = levels3.xy;
+    if ((flags & 1u) != 0u) { levels.y = smooth_flash_level(p, levels.y); }
     let ambient = (vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale + vec3f(0.045, 0.055, 0.075)) * light_curve(levels.x)
         + vec3f(1.0, 1.0, 1.1) * frame.light_params.x
         + vec3f(1.25, 1.05, 0.8) * frame.light_params.y * light_curve(levels.y) * select(0.0, 1.0, levels.y > 0.0)
@@ -1795,7 +1811,6 @@ fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -
     let distance_m = length(delta) * 0.1;
     // Dynamic light flags in cam_fwd.w: bit 0 = flashlight cone, bit 1 = smooth player glow, both at
     // the exact camera position (High). Low and Off leave the bits clear and use the brick grid only.
-    let flags = u32(frame.cam_fwd.w + 0.5);
     let to_cam = normalize(delta);
     let cone = smoothstep(0.88, 0.97, dot(-to_cam, frame.cam_fwd.xyz));
     let torch = f32(flags & 1u) * cone * max(dot(n, to_cam), 0.0) / (1.0 + distance_m * distance_m * 0.04);
