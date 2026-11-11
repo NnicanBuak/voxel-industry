@@ -383,6 +383,16 @@ impl ModelRenderer {
         }
     }
 
+    /// Builds the model, shadow, SVT-feedback and all nine impostor pipelines into the registry.
+    pub(crate) fn precompile(
+        device: &wgpu::Device, scene_layout: &wgpu::BindGroupLayout, shadow_layout: &wgpu::BindGroupLayout,
+        registry: &Arc<crate::ShaderCache>,
+    ) {
+        let renderer = Self::new(device, scene_layout, shadow_layout, Some(registry));
+        renderer.impostors.precompile_all(device);
+        registry.save();
+    }
+
     pub(crate) fn prepare_lod(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, camera: &crate::Camera,
         size: (u32,u32), settings: crate::ImpostorLodSettings, radius: f32, wire: bool) -> Result<()> {
         let inputs=self.pending.clone(); let mut meshes=Vec::new(); let mut cards=Vec::new(); let mut weights=HashMap::new();

@@ -58,7 +58,8 @@ pub(crate) struct Taa {
 }
 
 impl Taa {
-    pub fn new(device: &wgpu::Device) -> Self {
+    /// Builds the resolve pipeline and its bind group layout; the pair is shared through the registry.
+    pub(crate) fn compile(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
         let texture = |binding, depth| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -107,8 +108,17 @@ impl Taa {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            cache: None,
+            cache,
         });
+        (layout, pipeline)
+    }
+
+    pub fn new(device: &wgpu::Device, registry: Option<&crate::ShaderCache>) -> Self {
+        let cache = registry.and_then(|registry| registry.pipeline.as_ref());
+        let (layout, pipeline) = match registry {
+            Some(registry) => registry.taa.get_or_init(|| Self::compile(device, cache)).clone(),
+            None => Self::compile(device, cache),
+        };
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("taa params"),
             size: std::mem::size_of::<Params>() as u64,

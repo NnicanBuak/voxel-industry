@@ -1865,15 +1865,7 @@ impl VoxelRenderer {
                 let compile = || {
                     let cache_ref = pipeline_cache.as_ref().and_then(|cache| cache.pipeline.as_ref());
                     let _stage = crate::ShaderCache::stage(&pipeline_cache, "shadowed buildings and flights");
-                    ScenePipelines {
-                        inside: make_object_pipeline(&device, &object_shader, &scene_layout,
-                            "vs_object_inside", "fs_object", None, cache_ref),
-                        objects: make_object_pipeline(&device, &object_shader, &scene_layout,
-                            "vs_object", "fs_object", Some(wgpu::Face::Back), cache_ref),
-                        debris: make_object_pipeline(&device, &object_shader, &scene_layout,
-                            "vs_debris", "fs_debris", None, cache_ref),
-                        particles: make_particle_pipeline(&device, &particle_shader, &scene_layout, "fs_particle", cache_ref),
-                    }
+                    Self::compile_shadowed_scene(&device, &object_shader, &scene_layout, &particle_shader, cache_ref)
                 };
                 let pipelines = match &pipeline_cache {
                     Some(cache) => cache.shadowed_scene.get_or_init(compile).clone(),
@@ -2084,21 +2076,120 @@ impl VoxelRenderer {
         }
     }
 
+    /// Triangle-wireframe scene pipelines; shared by the lazy path and start-up precompilation.
+    pub(crate) fn compile_wireframe(
+        device: &wgpu::Device, object_shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout,
+        particle_shader: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>,
+    ) -> WireframePipelines {
+        WireframePipelines {
+            scene: ScenePipelines {
+                objects: make_object_pipeline(device, object_shader, layout,
+                    "vs_object", "fs_object_wire", Some(wgpu::Face::Back), cache),
+                inside: make_object_pipeline(device, object_shader, layout,
+                    "vs_object_inside", "fs_object_wire", None, cache),
+                debris: make_object_pipeline(device, object_shader, layout,
+                    "vs_debris", "fs_debris_wire", None, cache),
+                particles: make_particle_pipeline(device, particle_shader, layout,
+                    "fs_particle_wire", cache),
+            },
+        }
+    }
+
+    /// Shadowed buildings, flights and particles of the standard scene pass.
+    pub(crate) fn compile_shadowed_scene(
+        device: &wgpu::Device, object_shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout,
+        particle_shader: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>,
+    ) -> ScenePipelines {
+        ScenePipelines {
+            inside: make_object_pipeline(device, object_shader, layout,
+                "vs_object_inside", "fs_object", None, cache),
+            objects: make_object_pipeline(device, object_shader, layout,
+                "vs_object", "fs_object", Some(wgpu::Face::Back), cache),
+            debris: make_object_pipeline(device, object_shader, layout,
+                "vs_debris", "fs_debris", None, cache),
+            particles: make_particle_pipeline(device, particle_shader, layout, "fs_particle", cache),
+        }
+    }
+
+    /// Single-pass world pipeline used when progressive rendering is off.
+    pub(crate) fn compile_full_world(
+        device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> wgpu::RenderPipeline {
+        Self::make_world_mode_pipeline(device, shader, layout, "full world pass",
+            "vs_fullscreen", "fs_world", &Self::hdr_targets(),
+            Some(depth_state(wgpu::CompareFunction::Always)), cache)
+    }
+
+    /// Dust and smoke particles drawn over the HDR scene.
+    pub(crate) fn compile_smoke(
+        device: &wgpu::Device, particle_shader: &wgpu::ShaderModule, smoke_layout: &wgpu::PipelineLayout,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> wgpu::RenderPipeline {
+        // Premultiplied colour over the scene; the HDR alpha channel is kept.
+        let blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
+            multiview_mask: None,
+            label: Some("smoke"), layout: Some(smoke_layout),
+            vertex: wgpu::VertexState { module: particle_shader, entry_point: Some("vs_smoke"), buffers: &[],
+                compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState { module: particle_shader, entry_point: Some("fs_smoke"),
+                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default() }),
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Front), ..Default::default() },
+            depth_stencil: None, multisample: Default::default(), cache,
+        })
+    }
+
+    /// Builds every scene-level pipeline the live renderer can request later: the standard-mode
+    /// variants (plain world with and without dust), wireframe, shadowed objects, TAA and vortex.
+    /// `step` is called once after each group.
+    pub(crate) fn precompile_scene_variants(
+        device: &wgpu::Device, registry: &std::sync::Arc<crate::ShaderCache>, base: &BasePipelines, step: &dyn Fn(),
+    ) {
+        let cache = registry.pipeline.as_ref();
+        // Keys match `prepare_standard_pipelines`: bit 0 = full world, bit 7 = smoke.
+        for (key, full_world, smoke) in [(1u8, true, false), (128, false, true), (129, true, true)] {
+            registry.mode_pipelines(key, || {
+                let mut pipelines = PreparedModePipelines::default();
+                if full_world {
+                    pipelines.full_world = Some(Self::compile_full_world(device, &base.world_shader, &base.scene_layout, cache));
+                }
+                if smoke {
+                    pipelines.smoke = Some(Self::compile_smoke(device, &base.scene_particle_shader, &base.smoke_pipeline_layout, cache));
+                }
+                pipelines
+            });
+        }
+        step();
+        registry.wireframe.get_or_init(|| Self::compile_wireframe(
+            device, &base.scene_object_shader, &base.scene_layout, &base.scene_particle_shader, cache));
+        step();
+        registry.shadowed_scene.get_or_init(|| Self::compile_shadowed_scene(
+            device, &base.scene_object_shader, &base.scene_layout, &base.scene_particle_shader, cache));
+        step();
+        registry.taa.get_or_init(|| crate::taa::Taa::compile(device, cache));
+        step();
+        drop(crate::vortex::VortexRenderer::new(device, Some(registry)));
+        step();
+        registry.save();
+    }
+
     fn prepare_wireframe(&mut self, device: &wgpu::Device) {
         if !self.wireframe || self.wire_pipelines.is_some() { return; }
         let cache = self.pipeline_cache.as_ref().and_then(|c| c.pipeline.as_ref());
-        let compile = || WireframePipelines {
-            scene: ScenePipelines {
-                objects: make_object_pipeline(device, &self.object_shader, &self.scene_pipeline_layout,
-                    "vs_object", "fs_object_wire", Some(wgpu::Face::Back), cache),
-                inside: make_object_pipeline(device, &self.object_shader, &self.scene_pipeline_layout,
-                    "vs_object_inside", "fs_object_wire", None, cache),
-                debris: make_object_pipeline(device, &self.object_shader, &self.scene_pipeline_layout,
-                    "vs_debris", "fs_debris_wire", None, cache),
-                particles: make_particle_pipeline(device, &self.particle_shader, &self.scene_pipeline_layout,
-                    "fs_particle_wire", cache),
-            },
-        };
+        let compile = || Self::compile_wireframe(device, &self.object_shader, &self.scene_pipeline_layout, &self.particle_shader, cache);
         self.wire_pipelines = Some(match &self.pipeline_cache {
             Some(registry) => registry.wireframe.get_or_init(compile).clone(),
             None => compile(),
@@ -2297,12 +2388,7 @@ impl VoxelRenderer {
 
                     if full_world {
                         let _stage = crate::ShaderCache::stage(&pipeline_cache, "full world");
-                        pipelines.full_world = Some(Self::make_world_mode_pipeline(
-                            &device, &base_shader, &scene_layout, "full world pass",
-                            "vs_fullscreen", "fs_world", &Self::hdr_targets(),
-                            Some(depth_state(wgpu::CompareFunction::Always)),
-                            cache_ref,
-                        ));
+                        pipelines.full_world = Some(Self::compile_full_world(&device, &base_shader, &scene_layout, cache_ref));
                     }
 
                     if samples {
@@ -2370,30 +2456,7 @@ impl VoxelRenderer {
                     }
                     if smoke {
                         let _stage = crate::ShaderCache::stage(&pipeline_cache, "smoke");
-                        // Premultiplied colour over the scene; the HDR alpha channel is kept.
-                        let blend = wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::Zero,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        };
-                        pipelines.smoke = Some(device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
-                            multiview_mask: None,
-                            label: Some("smoke"), layout: Some(&smoke_layout),
-                            vertex: wgpu::VertexState { module: &particle_shader, entry_point: Some("vs_smoke"), buffers: &[],
-                                compilation_options: Default::default() },
-                            fragment: Some(wgpu::FragmentState { module: &particle_shader, entry_point: Some("fs_smoke"),
-                                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
-                                compilation_options: Default::default() }),
-                            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Front), ..Default::default() },
-                            depth_stencil: None, multisample: Default::default(), cache: cache_ref,
-                        }));
+                        pipelines.smoke = Some(Self::compile_smoke(&device, &particle_shader, &smoke_layout, cache_ref));
                     }
                     if split_world {
                         let _stage = crate::ShaderCache::stage(&pipeline_cache, "Samples surface buffers");
@@ -3571,7 +3634,7 @@ impl VoxelRenderer {
         let taa_active = self.taa && !self.wireframe && !ray_cost && !self.normals_debug && trace_world
             && !rt_active && !cache_active && !split && !accumulate && block <= 1;
         let jitter = match (&mut self.taa_state, taa_active) {
-            (state, true) => state.get_or_insert_with(|| crate::taa::Taa::new(device)).jitter(scale),
+            (state, true) => state.get_or_insert_with(|| crate::taa::Taa::new(device, self.pipeline_cache.as_deref())).jitter(scale),
             (Some(state), false) => { state.reset(); glam::Vec2::ZERO }
             (None, false) => glam::Vec2::ZERO,
         };
