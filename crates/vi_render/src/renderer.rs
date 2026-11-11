@@ -447,6 +447,7 @@ struct LightRuntime {
     /// Voxel radius above which nothing solid exists.
     top_radius: f32,
     flashlight: bool,
+    extra_emitters: Vec<(IVec3, u8)>,
     /// CPU time and flood steps of the last sync, for the F3 panel.
     last_ms: f32,
     last_ops: usize,
@@ -461,6 +462,7 @@ impl LightRuntime {
             synced: false,
             top_radius: max + 8.0,
             flashlight: false,
+            extra_emitters: Vec::new(),
             last_ms: 0.0,
             last_ops: 0,
         }
@@ -2825,7 +2827,9 @@ impl VoxelRenderer {
             }
         }
         let mode = self.dynamic_light.effective(self.subvoxel_light);
-        light.field.set_emitters(&mode.emitters(light.flashlight, center));
+        let mut emitters = mode.emitters(light.flashlight, center);
+        emitters.extend_from_slice(&light.extra_emitters);
+        light.field.set_emitters(&merge_emitters(emitters));
         let source = WorldLight::new(world, light.top_radius);
         let budget = std::time::Duration::from_secs_f32(LIGHT_BUDGET_MS / 1000.0);
         let mut ops = 0;
@@ -3037,6 +3041,12 @@ impl VoxelRenderer {
     /// frame that syncs before its first render sets it, or the world centre (rock) would hide the world.
     pub fn set_focus(&mut self, position: Vec3) {
         self.focus = position;
+    }
+
+    /// Extra light sources in voxel coordinates, independent of player-light settings.
+    pub fn set_extra_lights(&mut self, sources: &[(Vec3, u8)]) {
+        self.light.extra_emitters = sources.iter().map(|&(position, level)|
+            (vi_world::light::brick_of_voxel(position.floor().as_ivec3()), level.min(15))).collect();
     }
 
     /// Sets the absolute ranges; the stream cap applies at once, the rest on the next frame.
@@ -4753,6 +4763,18 @@ fn create_material_buffer(device: &wgpu::Device, registry: &MaterialRegistry) ->
     buffer
 }
 
+fn merge_emitters(mut emitters: Vec<(IVec3, u8)>) -> Vec<(IVec3, u8)> {
+    emitters.sort_unstable_by_key(|(point, _)| (point.x, point.y, point.z));
+    let mut merged: Vec<(IVec3, u8)> = Vec::with_capacity(emitters.len());
+    for (point, level) in emitters {
+        if let Some(last) = merged.last_mut() {
+            if last.0 == point { last.1 = last.1.max(level); continue; }
+        }
+        merged.push((point, level));
+    }
+    merged
+}
+
 /// Moon fog profile: 25 metres at the default 1024-voxel radius.
 /// Keep the reference fixed so changing planet size scales the visible distance.
 fn moon_fog_distance_m(radius_voxels: f32) -> f32 {
@@ -4761,6 +4783,13 @@ fn moon_fog_distance_m(radius_voxels: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn coincident_lights_keep_the_brightest_level() {
+        let point = glam::IVec3::new(2, 3, 4);
+        let other = glam::IVec3::new(3, 3, 4);
+        assert_eq!(super::merge_emitters(vec![(point, 4), (other, 7), (point, 13)]), vec![(point, 13), (other, 7)]);
+        assert_eq!(super::merge_emitters(vec![(point, 4), (other, 7)]), vec![(point, 4), (other, 7)]);
+    }
     #[test]
     fn moon_fog_distance_scales_with_planet_radius() {
         assert_eq!(super::moon_fog_distance_m(1024.0), 25.0);

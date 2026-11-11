@@ -41,6 +41,11 @@ fn refresh_cargo(world: &mut World, machines: &MachineSystem, tools: &Toolbelt, 
     if kg > 0.0 {
         cargo.push(Cargo { position, mass_kg: kg });
     }
+    if let Some(position) = tools.drone.position {
+        let voxel = (world.body().voxel_m() as f64).powi(3);
+        let mass_kg: f64 = tools.drone.inventory.iter().map(|(&id, &count)| vi_moon::MassProfile::kg(voxel * count as f64, world.materials().get(id).density)).sum();
+        if mass_kg > 0.0 { cargo.push(Cargo { position, mass_kg }); }
+    }
     cargo.extend(world.debris_cargo());
     world.body_mut().set_cargo(cargo);
 }

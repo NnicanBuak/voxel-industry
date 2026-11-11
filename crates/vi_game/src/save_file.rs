@@ -178,8 +178,20 @@ struct PlayerState {
     parcels: Vec<RewardParcel>,
     building_levels: Vec<(MachineKind, u8)>,
     #[serde(default)]
+    research: vi_machines::research::ResearchProgress,
+    #[serde(default)]
+    credit_progress: vi_machines::progression::CreditProgress,
+    #[serde(default)]
+    drone: crate::drone::Drone,
+    #[serde(default = "initial_light_level")]
+    light_cube: u8,
+    #[serde(default)]
+    light_cubes: Vec<crate::tools::LightCube>,
+    #[serde(default)]
     tutorial: crate::tutorial::Tutorial,
 }
+
+fn initial_light_level() -> u8 { 1 }
 
 #[derive(Serialize, Deserialize)]
 struct RailMachineSection<M, R> {
@@ -224,6 +236,11 @@ pub fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
         campaign: &'a CampaignSave,
         parcels: &'a [RewardParcel],
         building_levels: Vec<(MachineKind, u8)>,
+        research: &'a vi_machines::research::ResearchProgress,
+        credit_progress: &'a vi_machines::progression::CreditProgress,
+        drone: &'a crate::drone::Drone,
+        light_cube: u8,
+        light_cubes: &'a [crate::tools::LightCube],
         tutorial: &'a crate::tutorial::Tutorial,
     }
     let mut levels: Vec<_> = state
@@ -258,6 +275,11 @@ pub fn encode(header: &SaveHeader, state: &SaveState) -> Result<Vec<u8>> {
                 campaign: &state.campaign,
                 parcels: &state.campaign.parcels,
                 building_levels: levels,
+                research: &state.campaign.research,
+                credit_progress: &state.campaign.credit_progress,
+                drone: &state.tools.drone,
+                light_cube: state.campaign.light_cube,
+                light_cubes: &state.tools.light_cubes,
                 tutorial: &state.tutorial,
             })?,
         ],
@@ -294,6 +316,11 @@ pub fn decode(bytes: &[u8]) -> Result<(SaveHeader, SaveState)> {
     );
     player.campaign.parcels = player.parcels;
     player.campaign.building_levels = player.building_levels.into_iter().collect();
+    player.campaign.research = player.research;
+    player.campaign.credit_progress = player.credit_progress;
+    player.tools.drone = player.drone;
+    player.campaign.light_cube = player.light_cube;
+    player.tools.light_cubes = player.light_cubes;
     Ok((
         header,
         SaveState {

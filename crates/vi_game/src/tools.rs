@@ -16,6 +16,10 @@ use crate::build_pose::{grid_steps_m, lift_on_grid, snap_to_grid, HeldPose, Manu
 const HAND_DRILL_POWER_M3: f32 = 1.25;
 /// Hardest rock the hand drill can break; iron-nickel and cheese need a drill rig.
 pub const HAND_DRILL_MAX_HARDNESS: f32 = 7.0;
+/// Maximum material hardness by tool level, including the hardest natural ores.
+fn mining_hardness(level: u8) -> f32 {
+    vi_machines::progression::MINING_HARDNESS[(level.clamp(1, 4) - 1) as usize]
+}
 /// Radius of the drill's working spot per level I..IV, metres; like the vacuum's zone, it
 /// widens with upgrades independently of the removal rate.
 const DRILL_RADIUS_M: [f32; 4] = [0.3, 0.4, 0.5, 0.6];
@@ -129,6 +133,7 @@ pub enum Tool {
     Dynamite,
     Build(MachineKind),
     Rail(RailTool),
+    LightCube,
 }
 
 impl Tool {
@@ -152,6 +157,7 @@ impl Tool {
             Tool::Pickaxe => "Pickaxe",
             Tool::Shovel => "Shovel",
             Tool::Dynamite => "Dynamite",
+            Tool::LightCube => "Light cube",
             Tool::Build(kind) => kind.display_name(),
             Tool::Rail(kind) => match kind {
                 RailTool::Track => "Рельс", RailTool::Support => "Опора",
@@ -248,6 +254,16 @@ pub struct Dynamite {
     pub energy_scale: f32,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LightCube {
+    pub position: Vec3,
+    pub(crate) velocity: Vec3,
+    pub stuck: bool,
+    pub level: u8,
+}
+
+pub const LIGHT_CUBE_BRIGHTNESS: [u8; 4] = [4, 7, 10, 13];
+
 /// Mouse state relevant to tools for one simulation tick.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ToolInput {
@@ -332,6 +348,8 @@ struct EjectionCycle {
 #[derive(Clone)]
 pub struct Toolbelt {
     pub tool: Tool,
+    pub drone: crate::drone::Drone,
+    pub light_cubes: Vec<LightCube>,
     pub backpack: BTreeMap<MaterialId, u32>,
     /// Resource the vacuum and the shovel pour out (Alt + wheel); the first one in the
     /// backpack while this is unset or has run out.
@@ -375,6 +393,7 @@ pub struct Toolbelt {
     swing: Option<u32>,
     /// Ticks into the throw in progress; the stick appears at `THROW_RELEASE_TICK`.
     throw: Option<u32>,
+    throw_tool: Option<Tool>,
     sizes: Sizes,
     /// Voxel edge, metres.
     voxel_m: f32,
@@ -473,6 +492,10 @@ pub(crate) enum CarrySlot {
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum InventoryAction {
+    Research { project: vi_machines::research::ResearchProject },
+    Analyze { material: MaterialId },
+    DroneFilter { material: MaterialId, allowed: bool },
+    DroneTake { material: MaterialId, count: u32 },
     RemoveRail { id: u32 },
     RemoveRailCart { id: u32 },
     RemoveTurnaround { endpoint: vi_machines::rail::RailEndpoint },
@@ -486,6 +509,8 @@ impl Toolbelt {
     pub(crate) fn hash_state(&self, h: &mut vi_core::determinism::StateHasher) {
         let v3 = |h: &mut vi_core::determinism::StateHasher, v: Vec3| h.write_f32s(&v.to_array());
         h.write_bytes(format!("{:?}", self.tool).as_bytes());
+        h.write_bytes(&bincode::serialize(&self.drone).unwrap_or_default());
+        h.write_bytes(&bincode::serialize(&self.light_cubes).unwrap_or_default());
         for map in [&self.backpack, &self.shovel_load, &self.reserved] {
             h.write_u64(map.len() as u64);
             for (&m, &n) in map { h.write_u32(m as u32); h.write_u32(n); }
@@ -509,6 +534,7 @@ impl Toolbelt {
         h.write_u32(self.cooldown);
         h.write_u32(self.swing.map_or(u32::MAX, |s| s));
         h.write_u32(self.throw.map_or(u32::MAX, |s| s));
+        h.write_bytes(format!("{:?}", self.throw_tool).as_bytes());
         h.write_f32(self.vacuum_carry);
         for e in [&self.vacuum_eject, &self.shovel_eject] { h.write_u32(e.cooldown); h.write_f32(e.fraction); }
         h.write_bool(self.blowing);
@@ -516,6 +542,54 @@ impl Toolbelt {
 
     pub(crate) fn transfer_inventory(&mut self, action: InventoryAction, machines: &mut MachineSystem, materials: &MaterialRegistry) {
         match action {
+            InventoryAction::DroneFilter { material, allowed } => {
+                if !materials.is_granular(material) { return; }
+                if allowed { self.drone.allowed.insert(material); } else { self.drone.allowed.remove(&material); }
+            }
+            InventoryAction::DroneTake { material, count } => {
+                let stored = self.drone.inventory.get(&material).copied().unwrap_or(0);
+                let moved = stored.min(count).min(self.carry_room(CarrySlot::Backpack, material));
+                if moved > 0 {
+                    self.add_carried(CarrySlot::Backpack, material, moved);
+                    if moved == stored { self.drone.inventory.remove(&material); } else { self.drone.inventory.insert(material, stored - moved); }
+                }
+            }
+            InventoryAction::Analyze { material } => {
+                if material == AIR || materials.is_machine(material) { return; }
+                let name = &materials.get(material).name;
+                let mut campaign = machines.campaign().clone();
+                if campaign.research.analyzed.contains(name) { return; }
+                let slot = if self.carried(CarrySlot::Backpack, material) > 0 { CarrySlot::Backpack } else { CarrySlot::Shovel };
+                if self.carried(slot, material) == 0 { return; }
+                self.remove_carried(slot, material, 1);
+                campaign.research.analyzed.push(name.clone());
+                *campaign.research.spent.entry(material).or_default() += 1;
+                machines.set_campaign(campaign.clone());
+                self.campaign = campaign;
+                self.message = Some(format!("Analyzed {}", materials.get(material).display_name));
+            }
+            InventoryAction::Research { project } => {
+                let mut campaign = machines.campaign().clone();
+                let mut inventory = self.backpack.clone();
+                for (&material, &count) in &self.shovel_load {
+                    let entry = inventory.entry(material).or_default();
+                    *entry = entry.saturating_add(count);
+                }
+                let cost = campaign.research_cost(project).ok().and_then(|(name, count)| materials.id(name).map(|id| (id, count)));
+                match campaign.research_purchase(project, &mut inventory, materials) {
+                    Ok(()) => {
+                        if let Some((id, count)) = cost {
+                            let from_backpack = self.carried(CarrySlot::Backpack, id).min(count);
+                            self.remove_carried(CarrySlot::Backpack, id, from_backpack);
+                            self.remove_carried(CarrySlot::Shovel, id, count - from_backpack);
+                        }
+                        machines.set_campaign(campaign.clone());
+                        self.campaign = campaign;
+                        self.message = Some("Research completed".into());
+                    }
+                    Err(error) => self.message = Some(format!("Cannot research: {error:?}")),
+                }
+            }
             InventoryAction::RemoveRailCart { id } => {
                 self.message = Some(match machines.remove_rail_cart(id) {
                     Ok(()) => "Cart removed".into(),
@@ -550,6 +624,12 @@ impl Toolbelt {
                 let moved = machines.load_rocket_at(materials, cell, material, available);
                 self.remove_carried(slot, material, moved);
             }
+        }
+    }
+
+    pub(crate) fn step_drone(&mut self, world: &mut World, eye: Vec3, look: Vec3, dt: f32) {
+        if self.campaign.research.drone > 0 {
+            self.drone.tick(world, eye, look, dt, self.campaign.research.suction, self.campaign.research.storage, self.campaign.research.drill);
         }
     }
 
@@ -662,6 +742,7 @@ impl Toolbelt {
         self.sizes.pickaxe_radius = (PICKAXE_RADIUS_M * PICKAXE_RADIUS_SCALE[tier(self.campaign.pickaxe)] / self.voxel_m).round().max(1.0) as i32;
         if self.campaign.drill > 0 {
             self.hand_drill.power = vi_machines::progression::VACUUM_RATES[tier(self.campaign.drill)] as f32 * 0.001 / self.voxel_m.powi(3);
+            self.hand_drill.max_hardness = mining_hardness(self.campaign.drill);
             self.sizes.drill_radius = DRILL_RADIUS_M[tier(self.campaign.drill)] / self.voxel_m;
         }
         let shovel_tier = tier(self.campaign.shovel);
@@ -700,6 +781,7 @@ impl Toolbelt {
             (self.campaign.pickaxe > 0, Tool::Pickaxe),
             (self.campaign.drill > 0, Tool::HandDrill),
             (self.campaign.dynamite > 0, Tool::Dynamite),
+            (self.campaign.light_cube > 0, Tool::LightCube),
         ].into_iter().filter_map(|(unlocked, tool)| unlocked.then_some(tool)).collect()
     }
 
@@ -720,6 +802,8 @@ impl Toolbelt {
         let shovel = Beam::new(SHOVEL_BEAM, voxel_size_m);
         let mut belt = Self {
             tool: Tool::Shovel,
+            drone: Default::default(),
+            light_cubes: Vec::new(),
             backpack: BTreeMap::new(),
             selected: None,
             blowing: false,
@@ -742,6 +826,7 @@ impl Toolbelt {
             blows: 0,
             swing: None,
             throw: None,
+            throw_tool: None,
             sizes: Sizes {
                 drill_radius: DRILL_RADIUS_M[0] / voxel_size_m,
                 drill_depth: DRILL_DEPTH_M / voxel_size_m,
@@ -845,14 +930,17 @@ impl Toolbelt {
     /// Steps the throw by one tick: the stick is made on the release tick, the throw ends at its
     /// last tick. Dropping the tool in between cancels it.
     fn step_throw(&mut self, world: &World, eye: Vec3, look: Vec3) {
-        if self.tool != Tool::Dynamite {
+        if self.throw_tool != Some(self.tool) {
             self.throw = None;
+            self.throw_tool = None;
         }
         let Some(t) = self.throw else { return };
         let t = t + 1;
         self.throw = (t < THROW_TICKS).then_some(t);
+        if self.throw.is_none() { self.throw_tool = None; }
         if t == THROW_RELEASE_TICK {
-            self.throw_dynamite(world, eye, look);
+            if self.tool == Tool::LightCube { self.throw_light_cube(world, eye, look); }
+            else { self.throw_dynamite(world, eye, look); }
         }
     }
 
@@ -1252,7 +1340,7 @@ impl Toolbelt {
             PlaceError::Overlap => "overlaps a building",
             PlaceError::TooMuchTerrain => "more than 30% of it would sink into the terrain",
             PlaceError::TooMuchAir => "more than half of its base would hang in the air",
-            PlaceError::Locked => "building is locked: choose its unlock card at the rocket",
+            PlaceError::Locked => "building is locked: research it at the research table",
             PlaceError::InsufficientCredits => "not enough credits",
             PlaceError::NoFoundation => "no solid rock or foundation beneath the foundation",
             PlaceError::OnFoundation => "drills stand on the moon's surface, not on a foundation",
@@ -1286,6 +1374,7 @@ impl Toolbelt {
         self.shovel_eject.cooldown = self.shovel_eject.cooldown.saturating_sub(1);
         // Thrown sticks burn down whatever the player holds now.
         self.step_dynamite(world, machines, dt);
+        self.step_light_cubes(world, machines, dt);
         // After the sticks move, so a new one is not stepped on the tick it appears.
         self.step_throw(world, eye, look);
         self.advance_pending();
@@ -1378,7 +1467,15 @@ impl Toolbelt {
                         self.message = Some(format!("{DYNAMITE_MAX} sticks are already burning"));
                     } else {
                         self.throw = Some(0);
+                        self.throw_tool = Some(Tool::Dynamite);
                     }
+                }
+                return;
+            }
+            Tool::LightCube => {
+                if input.primary_pressed && self.cooldown == 0 && self.throw.is_none() {
+                    if self.light_cubes.len() >= 64 { self.message = Some("Too many light cubes".into()); }
+                    else { self.throw = Some(0); self.throw_tool = Some(Tool::LightCube); }
                 }
                 return;
             }
@@ -1497,7 +1594,7 @@ impl Toolbelt {
             radius: self.sizes.pickaxe_radius as f32,
             tool: PICKAXE_TOOL_ID,
             seed: self.blows,
-            max_hardness: HAND_DRILL_MAX_HARDNESS,
+            max_hardness: mining_hardness(self.campaign.pickaxe),
             chip_speed_m_s: PICKAXE_CHIP_SPEED_M_S,
         };
         let out = match target {
@@ -1505,7 +1602,7 @@ impl Toolbelt {
             RockTarget::Fragment(f) => vi_physics::fracture::split_fragment(world, f.index, &event, Default::default()),
         };
         if out.too_hard && out.broken() == 0 && out.fragments.is_empty() {
-            self.message = Some("Too hard for the pickaxe: build a Drill rig".into());
+            self.message = Some("Too hard for the pickaxe: upgrade your tool".into());
         }
     }
 
@@ -1524,7 +1621,7 @@ impl Toolbelt {
                 let axis = (hit.point - eye).normalize_or(look);
                 let out = self.hand_drill.bore(world, eye, hit.point, axis, &spec, dt);
                 if out.too_hard && out.broken == 0 {
-                    self.message = Some("Too hard for the hand drill: build a Drill rig".into());
+                    self.message = Some("Too hard for the hand drill: upgrade your tool".into());
                 }
             }
             RockTarget::Fragment(f) => {
@@ -1537,7 +1634,7 @@ impl Toolbelt {
                     radius: self.sizes.drill_radius,
                     tool: 2,
                     seed: self.blows,
-                    max_hardness: HAND_DRILL_MAX_HARDNESS,
+                    max_hardness: self.hand_drill.max_hardness,
                     chip_speed_m_s: HAND_DRILL_CHIP_SPEED_M_S,
                 };
                 vi_physics::fracture::grind_fragment(world, f.index, &event);
@@ -1583,6 +1680,7 @@ impl Toolbelt {
             Tool::Vacuum => self.campaign.vacuum,
             Tool::HandDrill => self.campaign.drill,
             Tool::Dynamite => self.campaign.dynamite,
+            Tool::LightCube => self.campaign.light_cube,
             _ => 1,
         };
         level.clamp(1, 4)
@@ -1878,6 +1976,42 @@ impl Toolbelt {
         self.recoil_m_s = -look * (0.15 / SIM_HZ) * (blown as f32 / beam.per_tick.max(1.0)).min(1.0);
     }
 
+    fn throw_light_cube(&mut self, world: &World, eye: Vec3, look: Vec3) {
+        let look = look.normalize_or(world.up_at(eye));
+        let hand = eye + look * self.sizes.dynamite_hand;
+        let position = if world.get(hand.floor().as_ivec3()) == AIR { hand } else { eye };
+        let velocity = (look + world.up_at(eye) * 0.25).normalize() * (DYNAMITE_THROW_M_S / self.voxel_m);
+        self.light_cubes.push(LightCube { position, velocity, stuck: false, level: self.campaign.light_cube.clamp(1, 4) });
+        self.cooldown = COOLDOWN_TICKS;
+    }
+
+    fn step_light_cubes(&mut self, world: &World, machines: &MachineSystem, dt: f32) {
+        let voxel_m = self.voxel_m;
+        self.light_cubes.retain_mut(|cube| {
+            if cube.stuck { return true; }
+            cube.velocity += world.gravity_at(cube.position) / voxel_m * dt;
+            let travel = cube.velocity * dt;
+            let distance = travel.length();
+            if distance <= f32::EPSILON { return true; }
+            let direction = travel / distance;
+            let ground = vi_world::raycast(world, cube.position, direction, distance);
+            let model = machines.raycast_model(cube.position, direction, distance);
+            let hit = match (ground, model) {
+                (Some(a), Some(b)) => Some(if a.distance < b.distance { a } else { b }),
+                (a, b) => a.or(b),
+            };
+            if let Some(hit) = hit {
+                cube.position += direction * (hit.distance - 0.15 / voxel_m).max(0.0);
+                cube.velocity = Vec3::ZERO;
+                cube.stuck = true;
+                true
+            } else {
+                cube.position += travel;
+                world.in_bounds(cube.position.floor().as_ivec3())
+            }
+        });
+    }
+
     /// Throws a stick from the hand along `look`. Facing a wall at point-blank range drops it at
     /// the eye instead, so it never starts inside rock.
     fn throw_dynamite(&mut self, world: &World, eye: Vec3, look: Vec3) {
@@ -2051,6 +2185,108 @@ mod tests {
         let cfg = vi_machines::ProgressionConfig::load_default().unwrap();
         tools.sync_campaign(campaign, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
         tools
+    }
+
+    #[test]
+    fn research_spends_material_across_backpack_and_shovel_once() {
+        use vi_machines::research::ResearchProject;
+        let world = vi_world::test_util::small_world(96);
+        let materials = world.materials();
+        let material = materials.require("regolith").unwrap();
+        let mut machines = MachineSystem::new(materials).unwrap();
+        let mut tools = Toolbelt::new();
+        tools.backpack.insert(material, 40);
+        tools.shovel_load.insert(material, 70);
+        let mut campaign = machines.campaign().clone();
+        campaign.research.analyzed.push("regolith".into());
+        machines.set_campaign(campaign);
+        let action = InventoryAction::Research { project: ResearchProject::Building(vi_machines::BUILDING_ORDER[0]) };
+        tools.transfer_inventory(action, &mut machines, materials);
+        assert_eq!(machines.campaign().building_level(vi_machines::BUILDING_ORDER[0]), 1);
+        assert_eq!(tools.backpack.get(&material), None);
+        assert_eq!(tools.shovel_load.get(&material), Some(&10));
+        tools.transfer_inventory(action, &mut machines, materials);
+        assert_eq!(machines.campaign().building_level(vi_machines::BUILDING_ORDER[0]), 1);
+        assert_eq!(tools.shovel_load.get(&material), Some(&10));
+    }
+
+    #[test]
+    fn sample_analysis_consumes_one_and_unlocks_its_research() {
+        use vi_machines::research::ResearchProject;
+        let world = vi_world::test_util::small_world(96);
+        let materials = world.materials();
+        let material = materials.require("regolith").unwrap();
+        let mut machines = MachineSystem::new(materials).unwrap();
+        let mut tools = Toolbelt::new();
+        tools.shovel_load.insert(material, 101);
+        let research = InventoryAction::Research { project: ResearchProject::Building(vi_machines::BUILDING_ORDER[0]) };
+        tools.transfer_inventory(research, &mut machines, materials);
+        assert_eq!(tools.shovel_load[&material], 101);
+        tools.transfer_inventory(InventoryAction::Analyze { material }, &mut machines, materials);
+        assert_eq!(tools.shovel_load[&material], 100);
+        tools.transfer_inventory(InventoryAction::Analyze { material }, &mut machines, materials);
+        assert_eq!(tools.shovel_load[&material], 100);
+        tools.transfer_inventory(research, &mut machines, materials);
+        assert!(machines.campaign().unlocked(vi_machines::BUILDING_ORDER[0]));
+        assert!(tools.shovel_load.is_empty());
+        assert_eq!(machines.campaign().research.spent.get(&material), Some(&101));
+    }
+
+    #[test]
+    fn drone_filter_and_inventory_transfers_keep_the_remaining_cargo() {
+        let world = vi_world::test_util::small_world(96);
+        let materials = world.materials();
+        let material = materials.require("regolith").unwrap();
+        let mut machines = MachineSystem::new(materials).unwrap();
+        let mut tools = Toolbelt::new();
+        tools.drone.inventory.insert(material, 12);
+        tools.transfer_inventory(InventoryAction::DroneFilter { material, allowed: true }, &mut machines, materials);
+        assert!(tools.drone.allowed.contains(&material));
+        tools.transfer_inventory(InventoryAction::DroneTake { material, count: 5 }, &mut machines, materials);
+        assert_eq!(tools.backpack.get(&material), Some(&5));
+        assert_eq!(tools.drone.inventory.get(&material), Some(&7));
+        tools.transfer_inventory(InventoryAction::DroneFilter { material, allowed: false }, &mut machines, materials);
+        assert!(!tools.drone.allowed.contains(&material));
+    }
+
+    #[test]
+    fn light_cube_sticks_to_the_surface_and_keeps_its_thrown_level() {
+        assert!(LIGHT_CUBE_BRIGHTNESS.windows(2).all(|levels| levels[1] > levels[0]));
+        let mut world = vi_world::test_util::small_world(96);
+        let position = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0);
+        let wall_x = position.x.floor() as i32 + 5;
+        let rock = world.materials().require("breccia").unwrap();
+        for y in -5..=5 { for z in -5..=5 {
+            world.set(IVec3::new(wall_x, position.y.floor() as i32 + y, position.z.floor() as i32 + z), rock);
+        } }
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let mut tools = Toolbelt::new();
+        tools.light_cubes.push(LightCube { position, velocity: Vec3::X * 20.0, stuck: false, level: 3 });
+        for _ in 0..20 { tools.step_light_cubes(&world, &machines, 0.05); }
+        assert!(tools.light_cubes[0].stuck);
+        assert_eq!(tools.light_cubes[0].level, 3);
+        let stuck_at = tools.light_cubes[0].position;
+        tools.step_light_cubes(&world, &machines, 1.0);
+        assert_eq!(tools.light_cubes[0].position, stuck_at);
+    }
+
+    #[test]
+    fn light_cube_is_thrown_on_release_and_does_not_become_dynamite_on_switch() {
+        let mut world = vi_world::test_util::small_world(96);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let eye = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 40.0);
+        let mut tools = full_kit();
+        tools.tool = Tool::LightCube;
+        tools.campaign.light_cube = 4;
+        tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput { primary_pressed: true, ..Default::default() }, 1.0 / SIM_HZ);
+        for _ in 0..THROW_RELEASE_TICK { tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), 1.0 / SIM_HZ); }
+        assert_eq!(tools.light_cubes.len(), 1);
+        assert_eq!(tools.light_cubes[0].level, 4);
+        tools.throw = Some(0);
+        tools.throw_tool = Some(Tool::LightCube);
+        tools.tool = Tool::Dynamite;
+        for _ in 0..THROW_RELEASE_TICK { tools.apply(&mut world, &mut machines, None, eye, Vec3::X, ToolInput::default(), 1.0 / SIM_HZ); }
+        assert!(tools.dynamites.is_empty());
     }
 
     #[test]
@@ -2236,7 +2472,6 @@ mod tests {
         let mut machines = MachineSystem::new(world.materials()).unwrap();
         let origin = world.center() + Vec3::Y * world.generator().surface_radius(Vec3::Y);
         machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
-        machines.set_quota_voxels(5);
         let loose = world.materials().require("regolith").unwrap();
         let dense = world.materials().compressed(loose).unwrap();
         let cell = (origin + Vec3::Y * 15.0).floor().as_ivec3();
@@ -2244,13 +2479,13 @@ mod tests {
         tools.backpack.insert(dense, 10);
         tools.backpack.insert(loose, 4);
         tools.transfer_inventory(InventoryAction::Rocket { cell, material: loose, count: 4, slot: CarrySlot::Backpack }, &mut machines, world.materials());
-        assert_eq!(machines.rocket_contents().get(&loose), Some(&4), "loose sand counts toward the quota");
+        assert_eq!(machines.rocket_contents().get(&loose), Some(&4));
         let action = InventoryAction::Rocket { cell, material: dense, count: 100, slot: CarrySlot::Backpack };
         tools.transfer_inventory(action, &mut machines, world.materials());
-        assert_eq!(machines.rocket_contents().get(&dense), Some(&1), "4 loose + 3 per compressed fills 5");
-        assert_eq!(tools.backpack.get(&dense), Some(&9));
+        assert_eq!(machines.rocket_contents().get(&dense), Some(&10));
+        assert_eq!(tools.backpack.get(&dense), None);
         tools.transfer_inventory(action, &mut machines, world.materials());
-        assert_eq!(tools.backpack.get(&dense), Some(&9), "a full quota must not consume inventory");
+        assert_eq!(machines.rocket_contents().get(&dense), Some(&10), "repeating an empty transfer cannot duplicate cargo");
         assert_eq!(tools.backpack.get(&loose), None);
     }
 
@@ -2384,7 +2619,6 @@ mod tests {
         let mut machines = MachineSystem::new(&materials).unwrap();
         let origin = world.center() + Vec3::Y * world.generator().surface_radius(Vec3::Y);
         machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
-        machines.set_quota_voxels(5);
         let loose = materials.require("regolith").unwrap();
         let cell = (origin + Vec3::Y * 15.0).floor().as_ivec3();
         let mut tools = full_kit();
@@ -2392,10 +2626,10 @@ mod tests {
         tools.shovel_load.insert(loose, 8);
         let action = InventoryAction::Rocket { cell, material: loose, count: u32::MAX, slot: CarrySlot::Shovel };
         tools.transfer_inventory(action, &mut machines, &materials);
-        assert_eq!(machines.rocket_contents().get(&loose), Some(&5), "the quota caps the load");
-        assert_eq!(tools.shovel_load.get(&loose), Some(&3), "the rest stays on the blade");
+        assert_eq!(machines.rocket_contents().get(&loose), Some(&8));
+        assert_eq!(tools.shovel_load.get(&loose), None);
         tools.transfer_inventory(action, &mut machines, &materials);
-        assert_eq!(tools.shovel_load.get(&loose), Some(&3), "a full quota must not consume the load");
+        assert_eq!(machines.rocket_contents().get(&loose), Some(&8));
         assert!(tools.backpack.is_empty());
     }
 
@@ -2663,6 +2897,23 @@ mod tests {
         assert!(after.granular_kg > before.granular_kg, "sand leaves the crack");
         assert!(world.grain_count() > 0 || world.fragment_count() > 0);
         assert_eq!(world.get(hit.cell), AIR, "the spot under the pick is crushed");
+    }
+
+    #[test]
+    fn upgraded_tools_reach_hard_ores() {
+        let cfg = ProgressionConfig::load_default().unwrap();
+        let mut tools = Toolbelt::new();
+        for level in 1..=4 {
+            tools.sync_campaign(CampaignProgress { pickaxe: level, drill: level, ..Default::default() }, cfg.tool_strength, cfg.backpack_capacity_voxels, cfg.shovel_capacity_voxels, cfg.dynamite_energy);
+            assert_eq!(tools.hand_drill.max_hardness, mining_hardness(level));
+        }
+        let world = vi_world::test_util::small_world(32);
+        for name in ["olivine_ore", "chromite_ore", "meteoritic_iron"] {
+            let id = world.materials().require(name).unwrap();
+            let hardness = world.materials().get(id).hardness;
+            assert!(hardness > mining_hardness(1));
+            assert!(hardness <= mining_hardness(4));
+        }
     }
 
     #[test]
@@ -3062,7 +3313,7 @@ mod tests {
     #[test]
     fn the_player_starts_with_shovel_hammer_and_no_buildings() {
         let tools = Toolbelt::new();
-        assert_eq!(tools.tool_bar(), vec![Tool::Shovel, Tool::Pickaxe]);
+        assert_eq!(tools.tool_bar(), vec![Tool::Shovel, Tool::Pickaxe, Tool::LightCube]);
         let mut tools = tools;
         tools.toggle_build_menu();
         assert_eq!(tools.tool_bar().len(), 5, "rail tools are available before an unlock card");
@@ -3073,10 +3324,12 @@ mod tests {
     fn wheel_and_keys_stay_on_the_open_bar_and_tab_switches_bars() {
         let mut tools = full_kit();
         let hand = tools.tool_bar();
-        assert_eq!(hand, vec![Tool::Shovel, Tool::Vacuum, Tool::Pickaxe, Tool::HandDrill, Tool::Dynamite]);
+        assert_eq!(hand, vec![Tool::Shovel, Tool::Vacuum, Tool::Pickaxe, Tool::HandDrill, Tool::Dynamite, Tool::LightCube]);
         tools.tool = Tool::HandDrill;
         tools.cycle(1);
         assert_eq!(tools.tool, Tool::Dynamite);
+        tools.cycle(1);
+        assert_eq!(tools.tool, Tool::LightCube);
         tools.cycle(1);
         assert_eq!(tools.tool, Tool::Shovel, "the tool bar wraps without reaching buildings");
         tools.toggle_build_menu();

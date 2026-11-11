@@ -70,12 +70,12 @@ pub const DEFAULT_BOND_SHARE: f32 = 0.15;
 /// Crack irregularity when the material sets no `crack_roughness`.
 pub const DEFAULT_CRACK_ROUGHNESS: f32 = 0.35;
 
-/// Add only missing built-in compression recipes, retaining every existing ID and user entry.
+/// Add missing built-in recipes and tool materials, retaining every existing ID and user entry.
 fn add_compression_materials(descs: &mut Vec<MaterialDesc>) -> Result<Vec<MaterialDesc>> {
     if descs.len() > 255 { bail!("too many materials: {} (max 255)", descs.len()); }
     let defaults: Vec<MaterialDesc> = ron::from_str(include_str!("../../../assets/materials.ron"))?;
     let mut added = Vec::new();
-    for mut dense in defaults.into_iter().filter(|d| d.compressed_from.is_some()) {
+    for mut dense in defaults.iter().filter(|d| d.compressed_from.is_some()).cloned() {
         let source_name = dense.compressed_from.as_deref().unwrap();
         if descs.iter().any(|d| d.compressed_from.as_deref() == Some(source_name)) { continue; }
         let Some(source) = descs.iter().find(|d| d.name == source_name) else { continue };
@@ -94,6 +94,14 @@ fn add_compression_materials(descs: &mut Vec<MaterialDesc>) -> Result<Vec<Materi
         descs.push(dense.clone());
         added.push(dense);
     }
+    // Old editable material tables need the new tool colour too. Append after migrated
+    // compression entries so IDs previously assigned by those migrations remain stable.
+    if descs.len() < 255 && descs.iter().any(|d| d.name == "glow") && !descs.iter().any(|d| d.name == "light_cube_green") {
+        if let Some(green) = defaults.iter().find(|d| d.name == "light_cube_green") {
+            descs.push(green.clone());
+            added.push(green.clone());
+        }
+    }
     Ok(added)
 }
 
@@ -109,7 +117,7 @@ fn append_migrated_entries(text: &str, added: &[MaterialDesc]) -> Result<String>
             }
         }
     }
-    bail!("cannot safely append compression materials to the existing materials list")
+    bail!("cannot safely append built-in materials to the existing materials list")
 }
 
 /// Persist appended IDs atomically when possible; a failure leaves the existing file intact.
@@ -225,7 +233,7 @@ impl MaterialRegistry {
                 write(path, &migrated, &text)
             });
             if let Err(error) = result {
-                log::warn!("could not persist compression materials in {}: {error:#}; using in-memory IDs. Changing the original material list may invalidate these IDs in saves", path.display());
+                log::warn!("could not persist built-in materials in {}: {error:#}; using in-memory IDs. Changing the original material list may invalidate these IDs in saves", path.display());
             }
             return Ok(registry);
         }
@@ -424,6 +432,7 @@ mod tests {
         for (i, entry) in old.iter().enumerate() { assert_eq!(first.require(&entry.name).unwrap() as usize, i + 1, "{}", entry.name); }
         let source = first.require("regolith").unwrap();
         let dense = first.compressed(source).unwrap();
+        let green = first.require("light_cube_green").unwrap();
         assert_eq!(first.compressed_from(dense), Some(source));
         assert_eq!(first.get(dense).density, first.get(source).density * 3.0);
         assert_eq!(first.get(dense).price, first.get(source).price * 3.0);
@@ -437,6 +446,7 @@ mod tests {
         std::fs::write(&path, extended).unwrap();
         let later = MaterialRegistry::load(&path).unwrap();
         assert_eq!(later.compressed(source), Some(dense));
+        assert_eq!(later.require("light_cube_green").unwrap(), green);
         assert!(later.require("later_dust").unwrap() > dense);
         std::fs::remove_file(path).unwrap();
     }

@@ -161,6 +161,14 @@ impl Rocket {
         }
     }
 
+    /// Finish legacy flights on load; the saved in-flight payment has already left the moon.
+    pub(super) fn restore_for_trading(&mut self, tick: u64) -> f64 {
+        if self.phase == RocketPhase::Arrival { return 0.0; }
+        let payment = std::mem::take(&mut self.payment);
+        self.enter(RocketPhase::Loading, tick);
+        payment
+    }
+
     pub(super) fn openness_at(&self, tick: u64, alpha: f32) -> f32 {
         let time = self.elapsed_s(tick, alpha);
         match self.phase {
@@ -238,6 +246,14 @@ impl Rocket {
         self.compartment_mass_kg = [0.0; 4];
         self.mass_kg = 0.0;
         self.value = 0.0;
+    }
+
+    /// Settle all delivered material immediately, including cargo restored from an older save.
+    pub(super) fn settle_sale(&mut self) -> (f64, f64) {
+        let result = (self.mass_kg, self.value);
+        self.last_payment = self.value;
+        self.unload();
+        result
     }
 
     /// Height over the pad at the current tick plus `alpha` of the next, metres; `None`
@@ -341,12 +357,8 @@ impl Rocket {
         let t = self.elapsed_s(tick, 0.0);
         match self.phase {
             RocketPhase::Loading => {
-                let quota_met = requirements.iter().all(|(material, required)| self.loaded_equivalent(*material, compressed) >= *required);
-                let choices_needed = offers.len().min(1);
-                let choices_done = selected_offers.len() >= choices_needed;
-                if quota_met && choices_done {
-                    self.enter(RocketPhase::Closing, tick);
-                }
+                // Trading no longer starts a flight or waits for a resource quota.
+                let _ = (requirements, compressed, offers, selected_offers);
             }
             RocketPhase::Closing if t >= CLOSING_S => self.enter(RocketPhase::Countdown, tick),
             RocketPhase::Countdown if t >= COUNTDOWN_S => {

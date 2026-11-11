@@ -357,6 +357,7 @@ pub fn benchmark_render(
     configure_bench_renderer(game, &mut renderer, opts, size);
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.set_focus(camera_for(game, view).position);
+    renderer.set_extra_lights(&game.light_cube_emitters());
     renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
     // The block-light field fills within a per-sync CPU budget; let it settle before the frame.
     for _ in 0..400 {
@@ -600,6 +601,7 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
         let updated = Instant::now();
         let camera = fly(camera_for(game, view), frame.saturating_sub(warmup), opts.fly);
         renderer.set_focus(camera.position);
+        renderer.set_extra_lights(&game.light_cube_emitters());
         renderer.sync(&gpu.device, &gpu.queue, &mut game.world);
         near.observe(&renderer, &game.world, &camera, opts.fly, frame, loop_started.elapsed().as_secs_f32() * 1000.0);
         let synced = Instant::now();

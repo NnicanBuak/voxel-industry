@@ -886,6 +886,8 @@ impl App {
         if code == KeyCode::Escape {
             if self.game.menu_open() {
                 self.game.rocket_menu_open = false;
+                self.game.research_menu_open = false;
+                self.game.drone_menu_open = false;
                 self.game.machine_menu_cell = None;
                 self.game.rail_depot_menu = None;
                 self.set_grab(self.focused);
@@ -924,12 +926,15 @@ impl App {
         if code == KeyCode::KeyE {
             if self.game.menu_open() {
                 self.game.rocket_menu_open = false;
+                self.game.research_menu_open = false;
+                self.game.drone_menu_open = false;
                 self.game.machine_menu_cell = None;
                 self.game.rail_depot_menu = None;
                 self.set_grab(self.focused);
                 return;
             }
             if self.game.pickup_reward() { return; }
+            if self.game.toggle_research_menu() { self.set_grab(false); return; }
             if self.game.toggle_rail_depot_menu() { self.set_grab(false); return; }
             if self.game.toggle_carry() { return; }
             if self.game.toggle_rocket_menu() || self.game.toggle_machine_menu() {
@@ -1430,6 +1435,7 @@ impl App {
             renderer.rt_split = self.game.graphics.rt_split;
             renderer.exact_voxels = self.game.graphics.exact_voxels;
             renderer.set_focus(camera.position);
+            renderer.set_extra_lights(&self.game.light_cube_emitters());
             renderer.set_xray(xray_requested(debug_hotkeys(), self.game.player.noclip));
             renderer.sync(&gfx.gpu.device, &gfx.gpu.queue, &mut self.game.world);
             if let Some(lap) = lap {
@@ -1765,6 +1771,8 @@ impl App {
             }
             if actions.close_rocket_menu {
                 self.game.rocket_menu_open = false;
+                self.game.research_menu_open = false;
+                self.game.drone_menu_open = false;
                 self.game.machine_menu_cell = None;
                 self.game.rail_depot_menu = None;
                 self.set_grab(self.focused);
@@ -1931,13 +1939,18 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
                 if !self.grabbed {
-                    if pressed && button == MouseButton::Left && !self.graphics_menu_open && !egui_wants_pointer {
+                    if pressed && button == MouseButton::Left && !self.graphics_menu_open && !self.game.menu_open() && !egui_wants_pointer {
                         self.set_grab(true);
                     }
                     return;
                 }
                 match button {
                     MouseButton::Left => {
+                        if pressed && self.game.open_drone_menu() {
+                            self.primary = false;
+                            self.set_grab(false);
+                            return;
+                        }
                         self.primary = pressed;
                         if pressed {
                             self.game.press_primary();

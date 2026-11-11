@@ -839,8 +839,7 @@ impl MachineSystem {
         let quota_materials = progression.quotas.iter().filter_map(|rule| {
             materials.id(&rule.material).map(|material| (rule.starts_at, material, rule.initial_voxels))
         }).collect();
-        let mut campaign = CampaignProgress::default();
-        campaign.refresh_offers(1);
+        let campaign = CampaignProgress::default();
         Ok(Self {
             palette: Palette {
                 frame: materials.require("machine_frame")?,
@@ -1049,6 +1048,11 @@ impl MachineSystem {
         self.tick = save.tick;
         self.generator_revision = save.generator_revision.max(self.generator_revision) + 1;
         self.credits = save.credits;
+        for machine in &mut self.machines {
+            if let State::Rocket(rocket) = &mut machine.state {
+                self.credits += rocket.restore_for_trading(self.tick);
+            }
+        }
         if !save.quota_materials.is_empty() {
             self.quota_materials = save.quota_materials;
         }
@@ -1740,8 +1744,7 @@ impl MachineSystem {
 
     /// Selects or deselects a reward card in the current rocket offer set.
     pub fn toggle_reward(&mut self, index: usize) -> bool {
-        if !self.order_open() { return false; }
-        self.campaign.toggle_offer(index)
+        self.campaign.choose_credit_reward(index)
     }
 
     /// The order is fixed once the rocket starts closing; it can be changed while loading and
@@ -2926,12 +2929,11 @@ impl MachineSystem {
     /// returns how many it took (0 unless its bays are open for loading).
     pub fn load_rocket_at(&mut self, materials: &MaterialRegistry, cell: IVec3, material: MaterialId, count: u32) -> u32 {
         let Some(&id) = self.occupied.get(&cell) else { return 0 };
-        let requirements = self.current_quota_requirements();
         let voxel_m3 = (self.rates.voxel_m as f64).powi(3);
         self.machines.iter_mut()
             .find(|machine| machine.id == id)
             .map_or(0, |machine| match &mut machine.state {
-                State::Rocket(rocket) => rocket.load_from_hand(materials, voxel_m3, material, count.min(rocket.remaining(material, &requirements, &self.compressed_for))),
+                State::Rocket(rocket) if material != AIR && !materials.is_machine(material) => rocket.load_from_hand(materials, voxel_m3, material, count),
                 _ => 0,
             })
     }
@@ -3101,6 +3103,13 @@ impl MachineSystem {
                 }
             }
         }
+        if let Some((position, rotation)) = self.rocket_placement() {
+            let mass_kg: f64 = self.campaign.research.spent.iter().map(|(&id, &count)| kg(id, count as f64)).sum();
+            if mass_kg > 0.0 {
+                let offset = if self.cargo_capsule_placement().is_some() { Vec3::new(2.0, 0.5, 0.0) } else { Vec3::new(0.0, 0.5, 2.0) };
+                out.push(Cargo { position: position + rotation * offset / self.rates.voxel_m, mass_kg });
+            }
+        }
         out
     }
 
@@ -3157,7 +3166,6 @@ impl MachineSystem {
         let mut scratch = Vec::new();
         let mut earned = 0.0;
         let quota_requirements = self.current_quota_requirements();
-        let mut quota_returned = false;
         // Casing walls of finished bore layers, stamped after the pass (ownership is read
         // during it).
         let mut casings: Vec<(usize, Vec<IVec3>)> = Vec::new();
@@ -3268,10 +3276,7 @@ impl MachineSystem {
                 (State::Rocket(rocket), Function::Rocket) => {
                     if rocket.phase == RocketPhase::Loading {
                         let x = Xform::new(&machine.placement, rates.voxel_m);
-                        // Reserve quota as grains are accepted, including mixed compressed and
-                        // loose material, so excess stays in the world even within one tick.
-                        let mut remaining: BTreeMap<_, _> = quota_requirements.keys().map(|&source|
-                            (source, rocket.remaining(source, &quota_requirements, &self.compressed_for))).collect();
+                        let materials = world.materials().clone();
                         let caught = world.catch_grains_matching(256, |position, material| {
                             let p = x.to_local(position);
                             let in_intake = rocket::PAD_INTAKES.iter().any(|&(center, outward)| {
@@ -3282,12 +3287,7 @@ impl MachineSystem {
                                     && delta.y.abs() <= rocket::intake_half_width(depth)
                             });
                             if !in_intake { return false; }
-                            let source = self.compressed_for.iter().position(|&id| id != AIR && id == material)
-                                .map(|i| i as MaterialId).unwrap_or(material);
-                            let Some(left) = remaining.get_mut(&source) else { return false };
-                            if *left == 0 { return false; }
-                            *left = left.saturating_sub(if source == material { 1 } else { 3 });
-                            true
+                            material != AIR && !materials.is_machine(material)
                         });
                         for (position, material) in caught {
                             let mouth = rocket::receiver_near(x, position);
@@ -3296,7 +3296,7 @@ impl MachineSystem {
                         }
                         // Sample the exposed surface in the intake volumes in bounded rotating
                         // batches. This removes only granular cells, waking their neighbours;
-                        // excess and materials outside the quota remain in the world.
+                        // Any loose resource entering the intake can be sold.
                         let depth_count = (rocket::INTAKE_FAR / rates.voxel_m).ceil() as usize;
                         let max_half = rocket::intake_half_width(rocket::INTAKE_FAR);
                         let width_count = (2.0 * max_half / rates.voxel_m).ceil() as usize;
@@ -3305,7 +3305,7 @@ impl MachineSystem {
                         let first = (tick as usize).wrapping_mul(512) % columns;
                         let mut taken = 0;
                         for offset in 0..512.min(columns) {
-                            if taken >= 64 || remaining.values().all(|&n| n == 0) { break; }
+                            if taken >= 64 { break; }
                             let i = (first + offset) % columns;
                             let (center, outward) = rocket::PAD_INTAKES[i / per_side];
                             let local = i % per_side;
@@ -3317,14 +3317,12 @@ impl MachineSystem {
                             let Some(hit) = vi_world::raycast(world, x.to_world(top), x.rotation * Vec3::NEG_Y,
                                 2.0 * (half + rates.voxel_m) * x.scale) else { continue };
                             let position = hit.cell.as_vec3() + Vec3::splat(0.5);
-                            let local_position = x.to_local(position) - center;
+                            let local = x.to_local(position);
+                            // The deck starts at local y=0; terrain beneath it is not cargo.
+                            if local.y < 0.0 { continue; }
+                            let local_position = local - center;
                             if local_position.y.abs() > half || !world.materials().is_granular(hit.material) { continue; }
-                            let source = self.compressed_for.iter().position(|&id| id != AIR && id == hit.material)
-                                .map(|i| i as MaterialId).unwrap_or(hit.material);
-                            let Some(left) = remaining.get_mut(&source) else { continue };
-                            if *left == 0 { continue; }
                             if world.set(hit.cell, AIR) {
-                                *left = left.saturating_sub(if source == hit.material { 1 } else { 3 });
                                 rocket.load_from_hand(world.materials(), (rates.voxel_m as f64).powi(3), hit.material, 1);
                                 let mouth = rocket::receiver_near(x, position);
                                 world.fly_rocket_intake(position - Vec3::splat(0.5), mouth - Vec3::splat(0.5), hit.material, receiver_flight_ticks(position));
@@ -3332,7 +3330,11 @@ impl MachineSystem {
                             }
                         }
                     }
-                    let flights_before = rocket.flights;
+                    if rocket.phase == RocketPhase::Loading {
+                        let (mass_kg, value) = rocket.settle_sale();
+                        if mass_kg > 0.0 { world.body_mut().ship(Cargo { position: machine.placement.origin, mass_kg }, Vec3::ZERO); }
+                        earned += value;
+                    }
                     earned += rocket.step(
                         world,
                         tick,
@@ -3342,17 +3344,12 @@ impl MachineSystem {
                         &self.campaign.offers,
                         &self.campaign.selected_offers,
                     );
-                    quota_returned |= rocket.flights > flights_before;
                 }
                 _ => {}
             }
         }
         self.credits += earned;
-        if quota_returned {
-            let next_quota = self.campaign.quota.saturating_add(1);
-            self.campaign.deliver_selected(self.tick);
-            self.campaign.refresh_offers(next_quota);
-        }
+        if earned > 0.0 { self.campaign.record_credits(self.credits); }
         for (index, cells) in casings {
             let machine = &mut self.machines[index];
             let occupied = Arc::make_mut(&mut self.occupied);
@@ -3558,26 +3555,71 @@ mod drill_save_size_tests {
     }
 
     #[test]
-    fn pad_intakes_accept_only_needed_cargo_and_preserve_excess() {
+    fn selling_mixed_materials_pays_immediately_and_updates_credit_record() {
+        let mut world = small_world(640);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let origin = world.center() + Vec3::Y * (world.generator().radius() + 10.0);
+        machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+        let hull = Xform::new(&Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY), machines.rates.voxel_m).to_world(Vec3::Y * 15.5).floor().as_ivec3();
+        let first = world.materials().require("regolith").unwrap();
+        let second = world.materials().require("anorthosite_sand").unwrap();
+        let mass_before = world.body().shipped_kg();
+        assert_eq!(machines.load_rocket_at(world.materials(), hull, first, 50), 50);
+        assert_eq!(machines.load_rocket_at(world.materials(), hull, second, 10), 10);
+        machines.tick(&mut world);
+        assert!(machines.credits >= 210.0, "both materials must be paid, alongside any material collected by the intakes");
+        assert_eq!(machines.campaign().credit_progress.pending, 1);
+        assert!(machines.rocket_contents().is_empty());
+        assert!(world.body().shipped_kg() > mass_before);
+        assert_eq!(machines.rocket().unwrap().phase, RocketPhase::Loading);
+    }
+
+    #[test]
+    fn legacy_flight_payment_is_settled_when_restored() {
+        let mut world = small_world(640);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let origin = world.center() + Vec3::Y * (world.generator().radius() + 10.0);
+        machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+        let hull = Xform::new(&Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY), machines.rates.voxel_m).to_world(Vec3::Y * 15.5).floor().as_ivec3();
+        let material = world.materials().require("regolith").unwrap();
+        assert_eq!(machines.load_rocket_at(world.materials(), hull, material, 9), 9);
+        machines.send_rockets_off();
+        for _ in 0..200 {
+            if machines.rocket().unwrap().phase == RocketPhase::Flight { break; }
+            machines.tick(&mut world);
+        }
+        assert_eq!(machines.rocket().unwrap().phase, RocketPhase::Flight);
+        assert_eq!(machines.credits, 100.0);
+        let saved = machines.save_state();
+        let mut restored = MachineSystem::new(world.materials()).unwrap();
+        restored.restore_state(&mut world, saved);
+        assert_eq!(restored.rocket().unwrap().phase, RocketPhase::Loading);
+        assert_eq!(restored.credits, 109.0);
+        restored.tick(&mut world);
+        assert!(restored.credits >= 109.0);
+    }
+
+    #[test]
+    fn pad_intakes_sell_every_caught_grain() {
         for (center, outward) in rocket::PAD_INTAKES {
             let mut world = small_world(640);
             let mut machines = MachineSystem::new(world.materials()).unwrap();
             let origin = world.center() + Vec3::Y * (world.generator().radius() + 10.0);
             let rotation = Quat::from_rotation_y(0.7);
             machines.place_launch_site(&mut world, origin, rotation).unwrap();
-            machines.set_quota_voxels(5);
             let required = machines.rocket().unwrap().requirements[0].material;
             let x = Xform::new(&Placement::new(MachineKind::Rocket, origin, rotation), machines.rates.voxel_m);
             let pos = x.to_world(center + outward);
             world.import_sand_balls(&[(pos, Vec3::ZERO, required, 8)]);
             machines.tick(&mut world);
-            assert_eq!(machines.rocket_contents().get(&required), Some(&5));
-            assert_eq!(world.grain_count(), 3);
-            assert_eq!(world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_ROCKET).count(), 5);
+            assert!(machines.rocket_contents().is_empty());
+            assert_eq!(world.grain_count(), 0);
+            assert!(machines.credits >= 108.0);
+            assert!(world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_ROCKET).count() >= 8);
             let positions: Vec<_> = world.flights().iter().filter(|f| f.tag == vi_world::FLIGHT_TAG_ROCKET).map(|f| f.from).collect();
             assert!(positions.iter().any(|p| p.distance_squared(positions[0]) > 0.01), "the caught ball must unfold into spatially distinct grains");
             machines.tick(&mut world);
-            assert_eq!(world.grain_count(), 3);
+            assert_eq!(world.grain_count(), 0);
         }
     }
 
@@ -3600,8 +3642,25 @@ mod drill_save_size_tests {
             for _ in 0..24 { machines.tick(&mut world); }
             assert_eq!(world.get(cell), AIR, "grounded sand at {center:?} was not collected");
             assert_eq!(world.get(other), rock, "solid matter must stay in place");
-            assert_eq!(machines.rocket_contents().get(&sand), Some(&1));
+            assert!(machines.rocket_contents().is_empty());
+            assert!(machines.credits >= 106.0);
         }
+    }
+
+    #[test]
+    fn intake_does_not_sell_terrain_under_the_deck() {
+        let mut world = small_world(640);
+        let mut machines = MachineSystem::new(world.materials()).unwrap();
+        let origin = world.center() + Vec3::Y * (world.generator().radius() + 10.0);
+        machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+        let sand = world.materials().require("regolith").unwrap();
+        let (center, outward) = rocket::PAD_INTAKES[0];
+        let x = Xform::new(&Placement::new(MachineKind::Rocket, origin, Quat::IDENTITY), machines.rates.voxel_m);
+        let cell = x.to_world(center + outward * 1.05 - Vec3::Y * 1.3).floor().as_ivec3();
+        for y in 1..=30 { world.set(cell + IVec3::Y * y, AIR); }
+        world.set(cell, sand);
+        for _ in 0..24 { machines.tick(&mut world); }
+        assert_eq!(world.get(cell), sand);
     }
 
     #[test]

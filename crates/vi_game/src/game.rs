@@ -385,7 +385,7 @@ mod input_tests {
     }
 
     #[test]
-    fn first_quota_tutorial_advances_on_player_actions() {
+    fn sales_tutorial_advances_on_player_actions() {
         use crate::tutorial::Step;
         use vi_machines::{RocketPhase, SiteModelPose};
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
@@ -428,19 +428,19 @@ mod input_tests {
         game.tools.shovel_load.insert(material, 1);
         game.update_tutorial(0.1);
         assert_eq!(game.tutorial.step, Step::Deliver);
-        game.machines.set_quota_voxels(1);
         assert_eq!(game.machines.load_rocket_at(game.world.materials(), hull, material, 1), 1);
+        game.machines.tick(&mut game.world);
         game.update_tutorial(0.1);
         assert_eq!(game.tutorial.step, Step::Rocket);
         game.refresh_target();
         assert!(game.toggle_rocket_menu());
         game.update_tutorial(0.1);
         assert_eq!(game.tutorial.step, Step::Upgrade);
-        assert!(game.machines.toggle_reward(0));
+        game.rocket_menu_open = false;
         game.update_tutorial(0.1);
         assert_eq!(game.tutorial.step, Step::Complete);
         game.machines.tick(&mut game.world);
-        assert_eq!(game.machines.rocket().unwrap().phase, RocketPhase::Closing);
+        assert_eq!(game.machines.rocket().unwrap().phase, RocketPhase::Loading);
     }
 
     #[test]
@@ -737,6 +737,8 @@ pub struct Game {
     reward_toggles_pending: Vec<usize>,
     reward_pickups_pending: Vec<u64>,
     pub rocket_menu_open: bool,
+    pub research_menu_open: bool,
+    pub drone_menu_open: bool,
     pub machine_menu_cell: Option<glam::IVec3>,
     pub rail_depot_menu: Option<vi_machines::rail::RailEndpoint>,
     inventory_actions_pending: Vec<crate::tools::InventoryAction>,
@@ -849,6 +851,8 @@ impl Game {
             reward_toggles_pending: Vec::new(),
             reward_pickups_pending: Vec::new(),
             rocket_menu_open: false,
+            research_menu_open: false,
+            drone_menu_open: false,
             machine_menu_cell: None,
             rail_depot_menu: None,
             inventory_actions_pending: Vec::new(),
@@ -1157,7 +1161,7 @@ impl Game {
         self.physics_acc += dt;
         let mut movement = input.movement;
         movement.using_tool = (input.primary || input.secondary)
-            && matches!(self.tools.tool, Tool::Shovel | Tool::Pickaxe | Tool::Vacuum | Tool::HandDrill | Tool::Dynamite);
+            && matches!(self.tools.tool, Tool::Shovel | Tool::Pickaxe | Tool::Vacuum | Tool::HandDrill | Tool::Dynamite | Tool::LightCube);
         // A new key cannot move through the preceding stall. Split at its press time;
         // keys held earlier keep moving, while released keys never enter a catch-up queue.
         let timing = input.movement_timing.unwrap_or_default();
@@ -1459,6 +1463,8 @@ impl Game {
         );
         timings.tools_ms = tick_started.elapsed().as_secs_f32() * 1000.0;
         if !self.paused {
+            let drone_eye = self.player.feet + self.world.up_at(self.player.feet) * (1.5 * vi_core::units::VOXELS_PER_METRE);
+            self.tools.step_drone(&mut self.world, drone_eye, look, 1.0 / SIM_HZ);
             let impulse = if self.player.noclip { Vec3::ZERO } else {
                 crate::blast::player_impulse(
                     &self.tools.blast_events, self.player.collision_shapes(&self.world)[0].center(),
@@ -1575,7 +1581,63 @@ impl Game {
 
     pub(crate) fn queue_inventory_action(&mut self, action: crate::tools::InventoryAction) { self.inventory_actions_pending.push(action); }
 
-    pub fn menu_open(&self) -> bool { self.rocket_menu_open || self.machine_menu_cell.is_some() || self.rail_depot_menu.is_some() }
+    pub fn menu_open(&self) -> bool { self.rocket_menu_open || self.research_menu_open || self.drone_menu_open || self.machine_menu_cell.is_some() || self.rail_depot_menu.is_some() }
+
+    pub fn drone_in_reach(&self) -> bool {
+        let Some(position) = self.tools.drone.position.filter(|_| self.machines.campaign().research.drone > 0) else { return false };
+        let camera = self.camera();
+        let delta = position - camera.position;
+        let along = delta.dot(camera.forward);
+        let radius = 0.35 * vi_core::units::VOXELS_PER_METRE;
+        along >= 0.0 && along <= 3.0 * vi_core::units::VOXELS_PER_METRE
+            && (delta - camera.forward * along).length_squared() <= radius * radius
+            && self.target.as_ref().is_none_or(|hit| along - radius <= hit.distance)
+    }
+
+    pub fn open_drone_menu(&mut self) -> bool {
+        if self.menu_open() || !self.drone_in_reach() { return false; }
+        self.drone_menu_open = true;
+        self.primary_latched = false;
+        self.secondary_latched = false;
+        true
+    }
+
+    /// The fixed research table stands on the starting deck next to the capsule.
+    fn research_table(&self) -> Option<(Vec3, glam::Quat, f32)> {
+        let capsule = self.machines.cargo_capsule_placement();
+        let (origin, rotation) = capsule.or_else(|| self.machines.rocket_placement())?;
+        let scale = vi_core::units::VOXELS_PER_METRE;
+        let offset = if capsule.is_some() { Vec3::new(2.0, 0.5, 0.0) } else { Vec3::new(0.0, 0.5, 2.0) };
+        Some((origin + rotation * offset * scale, rotation, 0.5 * scale))
+    }
+
+    pub fn research_table_in_reach(&self) -> bool {
+        let Some((center, rotation, half)) = self.research_table() else { return false };
+        let camera = self.camera();
+        let origin = rotation.inverse() * (camera.position - center);
+        let direction = rotation.inverse() * camera.forward;
+        let mut near = 0.0_f32;
+        let mut far = 3.0 * vi_core::units::VOXELS_PER_METRE;
+        for axis in 0..3 {
+            if direction[axis].abs() < 1e-6 {
+                if origin[axis].abs() > half { return false; }
+            } else {
+                let a = (-half - origin[axis]) / direction[axis];
+                let b = (half - origin[axis]) / direction[axis];
+                near = near.max(a.min(b));
+                far = far.min(a.max(b));
+            }
+        }
+        near <= far && self.target.as_ref().is_none_or(|hit| near <= hit.distance + 0.05)
+    }
+
+    pub fn toggle_research_menu(&mut self) -> bool {
+        if !self.research_table_in_reach() { return false; }
+        self.research_menu_open = true;
+        self.primary_latched = false;
+        self.secondary_latched = false;
+        true
+    }
 
     pub fn aimed_rail_depot(&self) -> Option<vi_machines::rail::RailEndpoint> {
         let camera = self.camera();
@@ -1827,22 +1889,17 @@ impl Game {
         if self.worker.is_none() && self.tutorial.capsule_has_landed() {
             self.machines.finish_capsule_descent();
         }
-        let Some(status) = self.machines.rocket() else { return };
-        let full = status.requirements.iter().all(|r| r.loaded >= r.required);
-        if full && matches!(self.tutorial.step, Step::FindResource | Step::Inspector | Step::Shovel | Step::Gather | Step::Deliver) {
-            self.tutorial.enter(Step::Rocket);
-            return;
-        }
+        if self.machines.rocket().is_none() { return; }
+        let sold = self.machines.credits > 100.0;
         let next = match self.tutorial.step {
             Step::Descent if self.tutorial.elapsed >= crate::tutorial::LANDING_END_S => Some(Step::FindResource),
-            Step::FindResource if self.target.is_some_and(|hit| status.requirements.iter().any(|r| r.material == hit.material)) => Some(Step::Inspector),
+            Step::FindResource if self.target.is_some_and(|hit| self.world.materials().is_granular(hit.material)) => Some(Step::Inspector),
             Step::Inspector if self.tutorial.elapsed >= 4.0 => Some(Step::Shovel),
             Step::Shovel if self.tools.tool == Tool::Shovel && self.tutorial.elapsed >= 1.0 => Some(Step::Gather),
             Step::Gather if self.tools.shovel_total() > 0 => Some(Step::Deliver),
-            Step::Deliver if full => Some(Step::Rocket),
+            Step::Deliver if sold => Some(Step::Rocket),
             Step::Rocket if self.rocket_menu_open => Some(Step::Upgrade),
-            Step::Upgrade if !status.selected_offers.is_empty() || status.offers.is_empty() => Some(Step::Complete),
-            Step::Upgrade if !self.rocket_menu_open => Some(Step::Rocket),
+            Step::Upgrade if !self.rocket_menu_open => Some(Step::Complete),
             _ => None,
         };
         if let Some(step) = next { self.tutorial.enter(step); }
@@ -2137,6 +2194,10 @@ impl Game {
         self.object_instances_with_held(true)
     }
 
+    pub fn light_cube_emitters(&self) -> Vec<(Vec3, u8)> {
+        self.tools.light_cubes.iter().map(|cube| (cube.position, crate::tools::LIGHT_CUBE_BRIGHTNESS[(cube.level.clamp(1, 4) - 1) as usize])).collect()
+    }
+
     /// Boxes of the held tool. With a visible `body` the hand frame comes from its animation and
     /// tools that have their own model are not drawn here.
     fn append_held_tool(&self, objects: &mut Vec<ObjectInstance>, body: Option<&vi_render::ModelInstance>) {
@@ -2192,6 +2253,23 @@ impl Game {
                 rotation: v.obb.rotation.to_array(),
             })
             .collect();
+        if let Some((center, rotation, half)) = self.research_table() {
+            if let Some(material) = self.world.materials().id("machine_frame") {
+                objects.push(ObjectInstance { center: center.to_array(), half_extents: Vec3::splat(half).to_array(), rotation: rotation.to_array(), material: material as u32, block: 0.0 });
+            }
+        }
+        if let Some(position) = self.tools.drone.position.filter(|_| self.machines.campaign().research.drone > 0) {
+            if let Some(material) = self.world.materials().id("machine_dark") {
+                let half = 0.2 * vi_core::units::VOXELS_PER_METRE;
+                objects.push(ObjectInstance { center: position.to_array(), half_extents: Vec3::splat(half).to_array(), rotation: glam::Quat::IDENTITY.to_array(), material: material as u32, block: 0.0 });
+            }
+        }
+        if let Some(material) = self.world.materials().id("light_cube_green").or_else(|| self.world.materials().id("glow")) {
+            for cube in &self.tools.light_cubes {
+                let half = 0.15 * vi_core::units::VOXELS_PER_METRE;
+                objects.push(ObjectInstance { center: cube.position.to_array(), half_extents: Vec3::splat(half).to_array(), rotation: glam::Quat::IDENTITY.to_array(), material: material as u32, block: 0.0 });
+            }
+        }
         if include_held && self.camera_override.is_none() && !self.tools_hidden_in_air() {
             self.append_held_tool(&mut objects, None);
         }
@@ -2362,6 +2440,9 @@ impl Game {
             axes: [bounds.rotation * Vec3::X, bounds.rotation * Vec3::Y, bounds.rotation * Vec3::Z],
             half: bounds.half_extents,
         }).collect();
+        if let Some((center, rotation, half)) = self.research_table() {
+            colliders.push(vi_core::shape::OrientedBox { center, axes: [rotation * Vec3::X, rotation * Vec3::Y, rotation * Vec3::Z], half: Vec3::splat(half) });
+        }
         // Rock fragments near the player block movement by their bounding boxes.
         let feet = self.player.feet;
         let reach = FRAGMENT_COLLIDER_REACH_M * vi_core::units::VOXELS_PER_METRE;
@@ -2468,7 +2549,7 @@ impl Game {
 
     pub fn highlighted_voxels(&self) -> Option<vi_core::MaterialId> {
         self.voxel_highlight.or_else(|| if matches!(self.tutorial.step, crate::tutorial::Step::FindResource | crate::tutorial::Step::Inspector | crate::tutorial::Step::Shovel | crate::tutorial::Step::Gather) {
-            self.machines.rocket().and_then(|r| r.requirements.first().map(|r| r.material))
+            self.world.materials().id("regolith")
         } else { None })
     }
 

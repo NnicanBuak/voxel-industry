@@ -124,6 +124,73 @@ pub struct HudActions {
     pub(crate) inventory_actions: Vec<crate::tools::InventoryAction>,
 }
 
+fn research_node(ui: &mut egui::Ui, rect: egui::Rect, game: &Game, materials: &MaterialRegistry, project: vi_machines::research::ResearchProject, level: u8, actions: &mut HudActions) {
+    let campaign = game.machines.campaign();
+    let current = campaign.research_level(project);
+    let done = current >= level;
+    let next = current + 1 == level && campaign.research_available(project);
+    let cost = if next { campaign.research_cost(project).ok() } else { None };
+    let known = cost.is_some_and(|(name, count)| count == 0 || campaign.research.analyzed.iter().any(|item| item == name));
+    let enough = cost.is_some_and(|(name, count)| count == 0 || materials.id(name).is_some_and(|id| {
+        game.tools.backpack.get(&id).copied().unwrap_or(0).saturating_add(game.tools.shovel_load.get(&id).copied().unwrap_or(0)) >= count
+    }));
+    let color = if done { Color32::from_rgb(75, 130, 78) } else if next { Color32::from_rgb(155, 103, 35) } else { Color32::from_gray(45) };
+    let response = ui.put(rect, egui::Button::new(RichText::new(if next && !known { "?".to_owned() } else { level.to_string() }).size(20.0)).fill(color).sense(if next && enough && known { egui::Sense::click() } else { egui::Sense::hover() }));
+    let tip = if done { "Изучено".to_owned() } else if next && !known { "Проанализируйте образец нового материала".to_owned() } else if cost.is_some_and(|(_, count)| count == 0) { "Бесплатно".to_owned() } else if let Some((name, count)) = cost {
+        let label = materials.id(name).map(|id| materials.get(id).display_name.as_str()).unwrap_or(name);
+        format!("{label}: {count}")
+    } else { "Сначала изучите предыдущий узел".to_owned() };
+    if response.on_hover_text(tip).clicked() { actions.inventory_actions.push(crate::tools::InventoryAction::Research { project }); }
+}
+
+fn research_tree(ui: &mut egui::Ui, game: &Game, materials: &MaterialRegistry, actions: &mut HudActions) {
+    use vi_machines::research::ResearchProject as R;
+    const CELL: f32 = 44.0;
+    const STEP: f32 = 68.0;
+    const ROW: f32 = 55.0;
+    const LABEL: f32 = 135.0;
+    let width = LABEL + STEP * 6.0;
+    ui.heading("Исследование построек");
+    let (area, _) = ui.allocate_exact_size(egui::vec2(width, ROW * 4.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let line = egui::Stroke::new(2.0, Color32::GRAY);
+    let x = area.left() + LABEL;
+    for row in 0..4 {
+        let y = area.top() + row as f32 * ROW + CELL * 0.5;
+        painter.text(egui::pos2(area.left(), y), Align2::LEFT_CENTER, vi_machines::BUILDING_ORDER[row].display_name(), egui::FontId::proportional(14.0), Color32::WHITE);
+        painter.line_segment([egui::pos2(x, y), egui::pos2(x + STEP * 3.0, y)], line);
+    }
+    painter.line_segment([egui::pos2(x, area.top() + CELL * 0.5), egui::pos2(x, area.top() + ROW * 3.0 + CELL * 0.5)], line);
+    for (row, &kind) in vi_machines::BUILDING_ORDER.iter().enumerate() {
+        for level in 1..=4 {
+            let min = egui::pos2(x + (level - 1) as f32 * STEP - CELL * 0.5, area.top() + row as f32 * ROW);
+            research_node(ui, egui::Rect::from_min_size(min, egui::vec2(CELL, CELL)), game, materials, R::Building(kind), level, actions);
+        }
+    }
+    ui.separator();
+    ui.heading("Исследование дрона");
+    let (area, _) = ui.allocate_exact_size(egui::vec2(width, ROW * 3.0), egui::Sense::hover());
+    let x = area.left() + LABEL;
+    let center_y = area.top() + ROW + CELL * 0.5;
+    let painter = ui.painter();
+    painter.text(egui::pos2(area.left(), center_y), Align2::LEFT_CENTER, "Дрон", egui::FontId::proportional(14.0), Color32::WHITE);
+    painter.line_segment([egui::pos2(x, center_y), egui::pos2(x + STEP, center_y)], line);
+    painter.line_segment([egui::pos2(x + STEP * 0.65, area.top() + CELL * 0.5), egui::pos2(x + STEP * 0.65, area.top() + ROW * 2.0 + CELL * 0.5)], line);
+    for row in 0..3 {
+        let y = area.top() + row as f32 * ROW + CELL * 0.5;
+        painter.line_segment([egui::pos2(x + STEP * 0.65, y), egui::pos2(x + STEP * 4.0, y)], line);
+    }
+    research_node(ui, egui::Rect::from_center_size(egui::pos2(x, center_y), egui::vec2(CELL, CELL)), game, materials, R::Drone, 1, actions);
+    for (row, (project, label)) in [(R::DroneSuction, "Сбор"), (R::DroneStorage, "Инвентарь"), (R::DroneDrill, "Бур")].into_iter().enumerate() {
+        let y = area.top() + row as f32 * ROW + CELL * 0.5;
+        for level in 1..=4 {
+            let rect = egui::Rect::from_center_size(egui::pos2(x + STEP * level as f32, y), egui::vec2(CELL, CELL));
+            research_node(ui, rect, game, materials, project, level, actions);
+        }
+        ui.painter().text(egui::pos2(x + STEP * 4.0 + CELL * 0.7, y), Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), Color32::WHITE);
+    }
+}
+
 impl HudState {
     pub fn new() -> Self {
         Self {
@@ -197,23 +264,16 @@ fn cargo_list(
 
 /// Gravity, mass and spin of the moon; gets loud as the moon dies.
 /// Rocket line of the cargo panel.
-fn rocket_panel(ui: &mut egui::Ui, ship: &str, rocket: &RocketStatus, materials: &MaterialRegistry) {
+fn rocket_panel(ui: &mut egui::Ui, ship: &str, rocket: &RocketStatus, _materials: &MaterialRegistry) {
     let text = match rocket.phase {
         RocketPhase::Arrival => format!("{ship} · landing"),
-        RocketPhase::Loading => format!("{ship} · quota {}", compact_number(rocket.quota as f64)),
-        RocketPhase::Closing => format!("{ship} · quota loaded, closing bays"),
+        RocketPhase::Loading => format!("{ship} · instant trading"),
+        RocketPhase::Closing => format!("{ship} · closing bays"),
         RocketPhase::Countdown => format!("{ship} · lift-off in {} s", compact_number(rocket.seconds_left.ceil() as f64)),
         RocketPhase::Flight => format!("{ship} · back in {} s", compact_number(rocket.seconds_left.ceil() as f64)),
         RocketPhase::Opening => format!("{ship} · landed, opening bays"),
     };
     ui.label(RichText::new(text).strong());
-    if matches!(rocket.phase, RocketPhase::Loading | RocketPhase::Closing) {
-        for requirement in &rocket.requirements {
-            let material = materials.get(requirement.material);
-            ui.label(format!("{} — {} / {} resources", material.display_name, compact_number(requirement.loaded as f64), compact_number(requirement.required as f64)));
-        }
-        ui.label(RichText::new(format!("Cargo mass: {} kg · value: {} cr", compact_number(rocket.loaded_kg as f64), compact_number(rocket.value as f64))).weak());
-    }
 }
 
 /// Accent colour of a card by branch: collecting, breaking, backpack, explosives, buildings.
@@ -224,6 +284,7 @@ fn card_accent(reward: Reward) -> Color32 {
         2 => Color32::from_rgb(110, 210, 120),
         3 => Color32::from_rgb(250, 215, 70),
         5 => Color32::from_rgb(180, 130, 240),
+        6 => Color32::from_rgb(70, 230, 100),
         _ => Color32::from_rgb(90, 200, 235),
     }
 }
@@ -289,6 +350,9 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, s: f32, reward: Reward, accent: 
             }
             p.line_segment([pt(0.0, -0.4), pt(0.25, -0.75)], egui::Stroke::new(2.5_f32, steel));
             p.circle_filled(pt(0.3, -0.82), s * 0.13, Color32::from_rgb(255, 245, 160));
+        }
+        Reward::LightCube => {
+            p.rect_filled(rect(-0.65, -0.65, 0.65, 0.65), 3.0, Color32::from_rgb(45, 235, 75));
         }
         Reward::Building(kind) => match kind {
 
@@ -483,47 +547,6 @@ fn machine_menu(ui: &mut egui::Ui, game: &Game, inventory: &vi_machines::Machine
 }
 
 /// Kilograms as `1.2 t` or `850 kg`.
-fn format_kg(kg: f64) -> String {
-    if kg >= 1000.0 { format!("{} t", compact_number(kg / 1000.0)) } else { format!("{} kg", compact_number(kg)) }
-}
-
-/// One quota line: a bar in kilograms whose loose and compressed shares have their own colours.
-/// The tooltip gives each share's voxels, mass and percentage of the quota.
-fn quota_row(ui: &mut egui::Ui, line: &vi_machines::QuotaRequirement, materials: &MaterialRegistry, voxel_m3: f64, split: bool) {
-    let material = materials.get(line.material);
-    // A compressed voxel is three loose voxels of the same material: equal mass per quota unit.
-    let unit_kg = vi_moon::MassProfile::kg(voxel_m3, material.density);
-    let required = line.required.max(1) as f64;
-    let loose_equiv = line.loose as f64;
-    let dense_equiv = line.dense as f64 * 3.0;
-    let color = |c: [f32; 3], k: f32| Color32::from_rgb((c[0].clamp(0.0, 1.0) * k * 255.0) as u8, (c[1].clamp(0.0, 1.0) * k * 255.0) as u8, (c[2].clamp(0.0, 1.0) * k * 255.0) as u8);
-    let loose_color = color(material.color, 1.0);
-    let dense_color = line.dense_material.map_or(loose_color, |id| color(materials.get(id).color, 0.6));
-    ui.horizontal(|ui| {
-        swatch(ui, material.color);
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(520.0, 20.0), egui::Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
-        let loose_w = (loose_equiv / required).clamp(0.0, 1.0) as f32;
-        let dense_w = (dense_equiv / required).clamp(0.0, 1.0 - loose_w as f64) as f32;
-        let loose_rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * loose_w, rect.height()));
-        let dense_rect = egui::Rect::from_min_size(loose_rect.right_top(), egui::vec2(rect.width() * dense_w, rect.height()));
-        painter.rect_filled(loose_rect, 3.0, loose_color);
-        if split { painter.rect_filled(dense_rect, 3.0, dense_color); }
-        let loaded_kg = (loose_equiv + dense_equiv) * unit_kg;
-        painter.text(rect.center(), Align2::CENTER_CENTER,
-            format!("{} — {} / {}", material.display_name, format_kg(loaded_kg), format_kg(required * unit_kg)),
-            egui::FontId::proportional(14.0), Color32::WHITE);
-        let pct = |equiv: f64| compact_number(equiv / required * 100.0);
-        let mut tip = format!("Loose: {} units, {} ({}% of the quota)", compact_number(line.loose as f64), format_kg(loose_equiv * unit_kg), pct(loose_equiv));
-        if split {
-            tip += &format!("\nCompressed: {} units, {} ({}% of the quota)\nOne compressed unit takes 1/3 of the quota space of loose material (x = compressed, 3x = loose) and weighs as much as 3 loose units.",
-                compact_number(line.dense as f64), format_kg(dense_equiv * unit_kg), pct(dense_equiv));
-        }
-        response.on_hover_text(tip);
-    });
-}
-
 fn cargo_ship_name(game: &Game) -> &'static str {
     if game.machines.cargo_capsule_placement().is_some() { "Cargo capsule" } else { "Cargo rocket" }
 }
@@ -531,7 +554,7 @@ fn cargo_ship_name(game: &Game) -> &'static str {
 fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials: &MaterialRegistry, step: &mut u32, slot: &mut CarrySlot, player_sort: &mut bool, object_sort: &mut bool, actions: &mut HudActions) {
     let campaign = game.machines.campaign();
     let cfg = game.machines.progression();
-    ui.label(RichText::new(format!("{}  ·  QUOTA {}", cargo_ship_name(game).to_ascii_uppercase(), compact_number(rocket.quota as f64))).strong().size(22.0));
+    ui.label(RichText::new(format!("{}  ·  ПРОДАЖА", cargo_ship_name(game).to_ascii_uppercase())).strong().size(22.0));
     ui.add_space(4.0);
     ui.label(RichText::new("Current equipment").strong());
     egui::Grid::new("current_equipment_levels").num_columns(4).spacing([18.0, 5.0]).show(ui, |ui| {
@@ -540,6 +563,7 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
             ("Hand drill", campaign.drill), ("Vacuum", campaign.vacuum),
             ("Backpack", campaign.backpack), ("Jetpack", campaign.jetpack),
             ("Dynamite", campaign.dynamite),
+            ("Light cube", campaign.light_cube),
         ];
         for (index, (name, level)) in equipment.into_iter().enumerate() {
             ui.label(name);
@@ -560,56 +584,40 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
         });
     }
     ui.separator();
-    ui.label(RichText::new("Load the required resources below and choose upgrades to launch.").weak());
-    let compressor_unlocked = campaign.building_level(vi_machines::MachineKind::Compressor) > 0;
-    let voxel_m3 = (vi_core::units::WORLD_VOXEL_SIZE_M as f64).powi(3);
-    for requirement in &rocket.requirements {
-        quota_row(ui, requirement, materials, voxel_m3, compressor_unlocked);
-    }
-    ui.label(if compressor_unlocked {
-        "Quota is counted in kilograms. A compressed unit weighs the same as 3 loose units but takes a third of the quota space."
-    } else {
-        "Quota is counted in kilograms of loose material."
-    });
+    ui.label(RichText::new("Ресурсы продаются сразу. Новые рекорды кредитов открывают улучшения инструментов.").weak());
+    ui.label(format!("Рекорд: {} кр. · следующий уровень: {} кр. · доступно улучшений: {}", compact_number(campaign.credit_progress.record), compact_number(campaign.credit_progress.next_milestone), campaign.credit_progress.pending));
     ui.separator();
     transfer_step_selector(ui, step);
     carry_slot_selector(ui, game, slot);
     let slot = *slot;
     ui.label("Shift + click an arrow to transfer all of that resource.");
-    let cargo = game.machines.rocket_contents();
     ui.columns(2, |columns| {
         let ui = &mut columns[0];
         inventory_column_header(ui, carry_slot_name(game, slot), player_sort);
         for (id, held) in sorted_inventory(game.tools.carry_contents(slot), materials, *player_sort) {
             let enabled = rocket.phase == RocketPhase::Loading;
-            if let Some(all) = inventory_row(ui, materials.get(id), held, game.tools.carry_capacity(slot), "", ">", enabled) {
+            if let Some(all) = inventory_row(ui, materials.get(id), held, game.tools.carry_capacity(slot), "", "Продать", enabled) {
                 if let Some(hit) = game.target { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material: id, count: if all { u32::MAX } else { *step }, slot }); }
             }
         }
         let ui = &mut columns[1];
-        inventory_column_header(ui, "Cargo hold", object_sort);
-        for (id, held) in sorted_inventory(&cargo, materials, *object_sort) {
-            let capacity = rocket.requirements.iter().find_map(|r| {
-                if r.material == id { Some(r.required.max(1)) }
-                else if r.dense_material == Some(id) { Some(r.required.div_ceil(3).max(1)) }
-                else { None }
-            }).unwrap_or(held.max(1));
-            inventory_row(ui, materials.get(id), held, capacity, "", "<", false);
+        inventory_column_header(ui, "Цена за единицу", object_sort);
+        for (id, _) in sorted_inventory(game.tools.carry_contents(slot), materials, *player_sort) {
+            ui.label(format!("{}: {} кр.", materials.get(id).display_name, compact_number(materials.get(id).price as f64)));
         }
     });
     ui.horizontal(|ui| {
-        if ui.add_enabled(rocket.phase == RocketPhase::Loading, egui::Button::new("Put all ->").min_size(egui::vec2(210.0, 32.0))).clicked() {
+        if ui.add_enabled(rocket.phase == RocketPhase::Loading, egui::Button::new("Продать всё").min_size(egui::vec2(210.0, 32.0))).clicked() {
             if let Some(hit) = game.target {
                 for &material in game.tools.carry_contents(slot).keys() { actions.inventory_actions.push(crate::tools::InventoryAction::Rocket { cell: hit.cell, material, count: u32::MAX, slot }); }
             }
         }
-        ui.add_enabled(false, egui::Button::new("<- Take all").min_size(egui::vec2(210.0, 32.0)));
     });
     ui.add_space(8.0);
     ui.separator();
     let needed = rocket.offers.len().min(1);
-    if rocket.offers.is_empty() {
-        ui.label("Every upgrade is unlocked. Launch begins as soon as the quota is aboard.");
+    if campaign.credit_progress.pending == 0 || rocket.offers.is_empty() {
+        ui.label("Следующее улучшение откроется при новом рекорде кредитов.");
     } else {
         ui.label(
             RichText::new(format!("Choose {needed} of {} upgrades ({} chosen)", rocket.offers.len(), rocket.selected_offers.len()))
@@ -631,17 +639,9 @@ fn rocket_menu(ui: &mut egui::Ui, game: &Game, rocket: &RocketStatus, materials:
         });
     }
     ui.add_space(6.0);
-    if !rocket.selection_preview.is_empty() {
-        ui.label(RichText::new(format!("Result: {}", rocket.selection_preview.join("  →  "))).color(Color32::from_rgb(170, 220, 255)));
-    }
-    if rocket.selected_offers.len() < needed {
-        ui.label(RichText::new("Choose an upgrade to launch once the cargo is full.").weak());
-    } else {
-        ui.label(RichText::new("Order placed. Launch begins when every required resource is aboard.").color(Color32::LIGHT_GREEN));
-    }
     ui.separator();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("Cargo: {} kg · sale value {} cr", compact_number(rocket.loaded_kg as f64), compact_number(rocket.value as f64))).weak());
+        ui.label(RichText::new(format!("Кредиты: {}", compact_number(game.machines.credits))).weak());
         if ui.button("Close [E]").clicked() {
             actions.close_rocket_menu = true;
         }
@@ -751,14 +751,6 @@ fn tool_fill_gauge(ctx: &egui::Context, game: &Game, actions: &mut HudActions) {
         });
 }
 
-fn quota_fill(rocket: &RocketStatus) -> f32 {
-    if rocket.requirements.is_empty() { return 1.0; }
-    let (loaded, required) = rocket.requirements.iter().fold((0u64, 0u64), |(loaded, required), line| {
-        (loaded + line.loaded.min(line.required) as u64, required + line.required as u64)
-    });
-    if required == 0 { 1.0 } else { loaded as f32 / required as f32 }
-}
-
 /// Screen point (points) of a world point and its distance along the view, metres; `None`
 /// behind the camera.
 pub(crate) fn project(ctx: &egui::Context, camera: &vi_render::Camera, p: glam::Vec3) -> Option<(egui::Pos2, f32)> {
@@ -832,17 +824,17 @@ fn tutorial_overlay(ctx: &egui::Context, game: &Game) {
         painter.add(egui::Shape::convex_polygon(vec![point + egui::vec2(-7.0, -29.0), point + egui::vec2(7.0, -29.0), point + egui::vec2(0.0, -20.0)], accent, egui::Stroke::NONE));
     }
     let text = match step {
-        Step::Descent if game.tutorial.elapsed < 3.0 => "Welcome. Deliver resources to complete the cargo quota.",
-        Step::Descent if game.tutorial.elapsed < 6.0 => "Find the required resource, then collect it with your shovel.",
-        Step::Descent => "Throw the resource into a pad intake and choose an upgrade.",
-        Step::FindResource => "Find the required resource and aim at it.",
+        Step::Descent if game.tutorial.elapsed < 3.0 => "Welcome. Gather resources and sell them for credits.",
+        Step::Descent if game.tutorial.elapsed < 6.0 => "Find loose material and collect it with your shovel.",
+        Step::Descent => "Throw resources into a pad intake to sell them.",
+        Step::FindResource => "Find loose material and aim at it.",
         Step::Inspector => "The top panel identifies the resource under your crosshair.",
         Step::Shovel => "Select the shovel with its number key.",
         Step::Gather => "Aim at the resource and hold LMB to fill the shovel.",
-        Step::Deliver => "Aim at a highlighted intake and press RMB to throw. Fill the quota.",
+        Step::Deliver => "Aim at an intake and press RMB to sell resources immediately.",
         Step::Rocket if game.machines.cargo_capsule_placement().is_some() => "Approach the capsule, aim at it and press E.",
         Step::Rocket => "Approach the rocket, aim at it and press E.",
-        Step::Upgrade => "Choose an upgrade in the cargo panel.",
+        Step::Upgrade => "Sell resources or choose an available upgrade, then close the panel.",
         Step::Complete => return,
     };
     egui::Area::new("tutorial_instruction".into()).order(egui::Order::Tooltip)
@@ -967,7 +959,7 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
     let points_per_m = screen.height() / (2.0 * (camera.fov_y * 0.5).tan() * distance_m);
     let width = (width_m * points_per_m).clamp(HOLOGRAM_MIN_PT, HOLOGRAM_MAX_PT);
     let k = width / 260.0;
-    let rect = egui::Rect::from_center_size(center, egui::vec2(width, (138.0 + rocket.requirements.len() as f32 * 20.0) * k));
+    let rect = egui::Rect::from_center_size(center, egui::vec2(width, 100.0 * k));
     let a = rocket.hologram;
     let holo = |alpha: f32| Color32::from_rgba_unmultiplied(HOLO.0, HOLO.1, HOLO.2, (alpha * a * 255.0) as u8);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("rocket_hologram")));
@@ -982,41 +974,10 @@ fn rocket_hologram(ctx: &egui::Context, game: &Game, rocket: &RocketStatus) {
     let text = |pos: egui::Pos2, s: String, size: f32, alpha: f32| {
         painter.text(pos, Align2::CENTER_CENTER, s, egui::FontId::proportional(size * k), holo(alpha));
     };
-    text(egui::pos2(center.x, rect.top() + 16.0 * k), "CARGO QUOTA".into(), 13.0, 0.8);
-    let required: u64 = rocket.requirements.iter().map(|line| line.required as u64).sum();
-    let loaded: u64 = rocket.requirements.iter().map(|line| line.loaded.min(line.required) as u64).sum();
-    let choices_needed = rocket.offers.len().min(1);
-    let label = match rocket.phase {
-        RocketPhase::Opening => format!("DELIVERY  -  QUOTA {}", compact_number(rocket.quota as f64)),
-        RocketPhase::Closing => "PREPARING LAUNCH".into(),
-        RocketPhase::Countdown => format!("LIFT-OFF IN {}", compact_number(rocket.seconds_left.ceil() as f64)),
-        _ if loaded >= required && rocket.selected_offers.len() < choices_needed => "SELECT UPGRADES [E]".into(),
-        _ => format!("{} / {} resources", compact_number(loaded as f64), compact_number(required as f64)),
-    };
-    text(egui::pos2(center.x, rect.top() + 42.0 * k), label, 20.0, 1.0);
-    for (index, requirement) in rocket.requirements.iter().enumerate() {
-        let material = game.world.materials().get(requirement.material);
-        text(egui::pos2(center.x, rect.top() + (68.0 + index as f32 * 20.0) * k),
-            format!("{}: {} / {}", material.display_name, compact_number(requirement.loaded as f64), compact_number(requirement.required as f64)), 13.0, 0.95);
-    }
-    let rows_height = rocket.requirements.len() as f32 * 20.0;
-    let bar = egui::Rect::from_min_size(
-        egui::pos2(rect.left() + 16.0 * k, rect.top() + (82.0 + rows_height) * k),
-        egui::vec2(width - 32.0 * k, 12.0 * k),
-    );
-    let fill = quota_fill(rocket);
-    painter.rect_stroke(bar, 2.0 * k, egui::Stroke::new(1.0_f32, holo(0.8)), egui::StrokeKind::Inside);
-    painter.rect_filled(
-        egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fill, bar.height())),
-        2.0 * k,
-        holo(0.55),
-    );
-    text(
-        egui::pos2(center.x, rect.top() + (114.0 + rows_height) * k),
-        format!("worth {} cr   ·   flight {}", compact_number(rocket.value as f64), compact_number((rocket.flights + 1) as f64)),
-        12.0,
-        0.75,
-    );
+    let progress = &game.machines.campaign().credit_progress;
+    text(egui::pos2(center.x, rect.top() + 18.0 * k), "INSTANT TRADING".into(), 13.0, 0.8);
+    text(egui::pos2(center.x, rect.top() + 46.0 * k), format!("{} cr", compact_number(game.machines.credits)), 20.0, 1.0);
+    text(egui::pos2(center.x, rect.top() + 76.0 * k), format!("Next upgrade: {} cr", compact_number(progress.next_milestone)), 12.0, 0.85);
 }
 
 fn moon_lines(ui: &mut egui::Ui, moon: &MoonReport) {
@@ -1659,6 +1620,60 @@ pub fn draw(
         }
     }
 
+    if game.research_menu_open {
+        egui::Window::new("Стол исследований").collapsible(false).resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label("Выберите доступный узел. Ресурсы берутся из рюкзака и с лопаты.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Анализ образцов (1 ед.):");
+                    let mut candidates: Vec<_> = game.tools.backpack.keys().chain(game.tools.shovel_load.keys()).copied().collect();
+                    candidates.sort_unstable();
+                    candidates.dedup();
+                    for id in candidates {
+                        let material = materials.get(id);
+                        if !game.machines.campaign().research.analyzed.contains(&material.name) && !materials.is_machine(id) {
+                            if ui.button(&material.display_name).clicked() { actions.inventory_actions.push(crate::tools::InventoryAction::Analyze { material: id }); }
+                        }
+                    }
+                });
+                egui::ScrollArea::both().max_height((ctx.content_rect().height() - 120.0).max(100.0))
+                    .max_width((ctx.content_rect().width() - 70.0).max(100.0))
+                    .show(ui, |ui| research_tree(ui, game, &materials, &mut actions));
+                if ui.button("Закрыть [E]").clicked() { actions.close_rocket_menu = true; }
+            });
+    }
+
+    if game.drone_menu_open {
+        let drone = &game.tools.drone;
+        let capacity = crate::drone::Drone::capacity(game.machines.campaign().research.storage);
+        let total: u64 = drone.inventory.values().map(|&count| count as u64).sum();
+        egui::Window::new("МУЛ — инвентарь").collapsible(false).resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(format!("Ресурсы: {total} / {capacity}"));
+                egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 140.0).max(100.0)).show(ui, |ui| {
+                    ui.columns(2, |columns| {
+                        let ui = &mut columns[0];
+                        ui.strong("Груз");
+                        for (&id, &count) in &drone.inventory {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}: {count}", materials.get(id).display_name));
+                                if ui.button("Забрать").clicked() { actions.inventory_actions.push(crate::tools::InventoryAction::DroneTake { material: id, count: u32::MAX }); }
+                            });
+                        }
+                        let ui = &mut columns[1];
+                        ui.strong("Разрешить сбор");
+                        for material in materials.iter().filter(|material| materials.is_granular(material.id)) {
+                            let mut allowed = drone.allowed.contains(&material.id);
+                            if ui.checkbox(&mut allowed, &material.display_name).changed() {
+                                actions.inventory_actions.push(crate::tools::InventoryAction::DroneFilter { material: material.id, allowed });
+                            }
+                        }
+                    });
+                });
+                if ui.button("Закрыть [E]").clicked() { actions.close_rocket_menu = true; }
+            });
+    }
+
     if let Some(cell) = game.machine_menu_cell {
         if let Some(inventory) = game.machines.inventory_at(cell) {
             egui::Window::new("Machine inventory").auto_sized().collapsible(false).resizable(false)
@@ -1700,7 +1715,7 @@ pub fn draw(
                 for (i, tool) in game.tools.tool_bar().into_iter().enumerate() {
                     let key = (i + 1) % 10;
                     let text = match tool {
-                        Tool::Shovel | Tool::Pickaxe | Tool::Vacuum | Tool::HandDrill | Tool::Dynamite =>
+                        Tool::Shovel | Tool::Pickaxe | Tool::Vacuum | Tool::HandDrill | Tool::Dynamite | Tool::LightCube =>
                             format!("{key} {} {}", tool.label(), game.tools.tool_level(tool)),
                         _ => format!("{key} {}", tool.label()),
                     };
@@ -1720,6 +1735,7 @@ pub fn draw(
                     game.tools.tool_level(Tool::Dynamite),
                     game.tools.dynamites.len()
                 ),
+                Tool::LightCube => "ЛКМ: бросить светящийся куб, который прилипнет к поверхности".to_string(),
                 Tool::Build(vi_machines::MachineKind::Platform) => format!(
                     "Aim at the ground or a foundation: its middle stacks on top, its border adds a neighbour   LMB: fix the position, move the cursor for the height (1 m steps, up to {:.0} m), LMB again to build   [R]: single / row   RMB: cancel",
                     crate::build::PLATFORM_STAGE_MAX_RISE_M
@@ -1768,6 +1784,14 @@ pub fn draw(
                     });
                 }
             });
+    } else if !game.menu_open() && game.drone_in_reach() {
+        egui::Area::new(egui::Id::new("drone_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new("[ЛКМ] Инвентарь МУЛа").strong().color(Color32::WHITE)); });
+        });
+    } else if !game.menu_open() && game.research_table_in_reach() {
+        egui::Area::new(egui::Id::new("research_hint")).anchor(Align2::CENTER_CENTER, [0.0, 28.0]).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| { ui.label(RichText::new("[E] Стол исследований").strong().color(Color32::WHITE)); });
+        });
     } else if !game.menu_open() && game.rocket_in_reach() {
         egui::Area::new(egui::Id::new("rocket_hint"))
             .anchor(Align2::CENTER_CENTER, [0.0, 28.0])
@@ -1881,8 +1905,8 @@ pub fn draw(
         if hud.rocket_flights.is_some_and(|seen| rocket.flights > seen) {
             hud.notify(
                 format!(
-                    "{} is back: +{} cr for the cargo. Quota {} is ready",
-                    cargo_ship_name(game), compact_number(rocket.last_payment as f64), compact_number(rocket.quota as f64)
+                    "{} is back: +{} cr for the cargo",
+                    cargo_ship_name(game), compact_number(rocket.last_payment as f64)
                 ),
                 game.time,
             );

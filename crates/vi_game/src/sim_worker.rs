@@ -208,6 +208,8 @@ impl AuthoritativeSim {
         }
         timings.tools_ms = started.elapsed().as_secs_f32() * 1000.0;
         if !request.paused {
+            let drone_eye = request.focus + world.up_at(request.focus) * (1.5 * vi_core::units::VOXELS_PER_METRE);
+            tools.step_drone(world, drone_eye, request.look, 1.0 / SIM_HZ);
             if !request.player_noclip && request.foot_pressure.feet != 0 {
                 sim.apply_foot_pressure(world, &request.foot_shapes, request.foot_pressure);
             }

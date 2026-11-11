@@ -7,6 +7,7 @@ pub mod machines;
 pub mod mining;
 pub mod placement;
 pub mod progression;
+pub mod research;
 pub mod rail;
 pub mod rail_geometry;
 

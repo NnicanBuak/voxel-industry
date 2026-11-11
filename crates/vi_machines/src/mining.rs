@@ -425,6 +425,19 @@ mod tests {
         assert_eq!(world.debris_stats().lost, 0);
     }
 
+    #[test]
+    fn highest_tier_mines_ore_that_blocks_the_first_tier() {
+        let mut world = small_world(96);
+        let target = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
+        let ore = world.materials().require("meteoritic_iron").unwrap();
+        world.set(target, ore);
+        let mut basic = Miner::new(100.0, crate::progression::MINING_HARDNESS[0]);
+        assert!(basic.mine(&mut world, target, 0, 1.0, Vec3::ZERO).too_hard);
+        assert_eq!(world.get(target), ore);
+        let mut upgraded = Miner::new(100.0, crate::progression::MINING_HARDNESS[3]);
+        assert_eq!(upgraded.mine(&mut world, target, 0, 1.0, Vec3::ZERO).broken, 1);
+    }
+
     fn bore_spec(radius: f32) -> BoreSpec {
         BoreSpec { radius, depth: 2.0, max_voxels: 10_000, max_grains: 64, chip_speed_m_s: 2.0 }
     }
