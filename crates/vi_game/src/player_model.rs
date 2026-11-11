@@ -98,10 +98,11 @@ const BLADE_ACROSS: Vec3 = Vec3::X;
 const BLADE_ALONG: Vec3 = Vec3::new(0.0, 0.9, -0.435_889_9);
 const BLADE_NORMAL: Vec3 = Vec3::new(0.0, 0.435_889_9, 0.9);
 /// The load is one area on the dish floor: (start along, end along, half width), metres.
-/// It spans the dish up to its raised edges (measured from the top projection of the blade
-/// mesh: widest inner half width 0.100, tip at -0.244, handle mount at -0.012); the corners
-/// tuck under the tapered rim. The fill only raises its level.
-const BLADE_HEAP_AREA: (f32, f32, f32) = (-0.236, -0.014, 0.096);
+/// It spans the dish up to its side edges (measured from the top projection of the blade
+/// mesh: widest inner half width 0.100, handle mount at -0.012). The front stops at -0.203,
+/// where the dish starts to narrow toward the lip: further on, a full-width box sticks out
+/// past the front edge. The fill only raises its level.
+const BLADE_HEAP_AREA: (f32, f32, f32) = (-0.203, -0.014, 0.096);
 /// Where particles arrive on the dish, along the blade.
 const BLADE_INTAKE_ALONG: f32 = -0.143;
 const BLADE_FLOOR_H: f32 = -0.022;
