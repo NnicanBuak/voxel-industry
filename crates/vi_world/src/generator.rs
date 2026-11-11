@@ -2808,3 +2808,67 @@ mod chunky_surface_tests {
         assert_eq!((floating, pits), (0, 0), "{floating} floating sand voxels, {pits} single-voxel pits");
     }
 }
+
+/// Guards `vi_core::version::GENERATION_VERSION`: generator output on a reference seed must match
+/// the stored fingerprint, so a generation change cannot ship under an old generation version.
+#[cfg(test)]
+mod generation_guard {
+    use super::*;
+    use crate::test_util::{load_config, load_materials};
+    use vi_core::version::{GAME_VERSION, GENERATION_FINGERPRINT, GENERATION_VERSION};
+
+    fn fnv(hash: &mut u64, byte: u8) {
+        *hash = (*hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    /// Hash of voxels of regions around the surface, below it and near the core on a fixed moon.
+    fn fingerprint() -> u64 {
+        let radius = 512;
+        let mut cfg = load_config(radius);
+        cfg.seed = 20_240_501;
+        cfg.heightmap_resolution = Some(170);
+        cfg.regolith.thickness_m = 5.5;
+        cfg.regolith.thickness_variation_m = 0.5;
+        cfg.caves.enabled = true;
+        cfg.ice.enabled = true;
+        cfg.terrain.chunky.enabled = true;
+        let defaults = WorldConfig::default();
+        cfg.layers = defaults.layers;
+        cfg.core = defaults.core;
+        let g = Generator::new(&cfg, &load_materials()).unwrap();
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in g.spawn_direction().to_array().iter().flat_map(|c| c.to_bits().to_le_bytes()) {
+            fnv(&mut hash, byte);
+        }
+        let cs = CHUNK_SIZE;
+        for i in 0..48 {
+            let r = rand3(IVec3::new(i, 4242, 7), 11);
+            let dir = (r * 2.0 - Vec3::ONE).try_normalize().unwrap_or(Vec3::Y);
+            // Surface, a little under it, and deep inside (caves, ore, core).
+            let depth = [0.0, 20.0, 120.0 + 3.0 * i as f32][(i % 3) as usize];
+            let p = (g.center + dir * (g.surface_radius(dir) - depth)).floor().as_ivec3();
+            let chunk = g.generate_chunk(p.div_euclid(IVec3::splat(cs)));
+            for z in 0..cs {
+                for y in 0..cs {
+                    for x in 0..cs {
+                        fnv(&mut hash, chunk.get(x, y, z).unwrap_or(AIR));
+                    }
+                }
+            }
+        }
+        hash
+    }
+
+    #[test]
+    fn generator_output_matches_the_generation_version() {
+        let actual = fingerprint();
+        assert_eq!(
+            actual, GENERATION_FINGERPRINT,
+            "\nGenerator output changed (fingerprint {actual:#018x}, stored {GENERATION_FINGERPRINT:#018x}).\n\
+             If this is intended, in the SAME commit: set GENERATION_VERSION in crates/vi_core/src/version.rs \
+             to the current game version ({GAME_VERSION}; currently {GENERATION_VERSION}) and set \
+             GENERATION_FINGERPRINT = {actual:#018x}. Old worlds will then stop opening.\n\
+             If it was NOT intended, fix the generator.\n"
+        );
+    }
+}
