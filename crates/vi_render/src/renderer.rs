@@ -1159,6 +1159,10 @@ pub struct UploadPrepTimes {
     pub rt_queue_ms: f32,
     pub bindings_ms: f32,
     pub render_thread_cpu_ms: Option<f32>,
+    /// Work of the last sync: per stage, by reason, and the streaming counters of the world.
+    pub stages: crate::work_ledger::StageLedger,
+    pub ledger: crate::work_ledger::WorkLedger,
+    pub stream: vi_world::StreamFrameStats,
 }
 
 /// Renders a frame in three passes: the voxel world raymarched into an HDR target with depth,
@@ -2869,6 +2873,23 @@ impl VoxelRenderer {
         light.last_ms = started.elapsed().as_secs_f32() * 1000.0;
     }
 
+    /// Fills the work ledger of the last sync: the mirror's per-reason counts plus RT and lighting.
+    fn record_work_ledger(&mut self) {
+        use crate::work_ledger::{StageWork, WorkReason};
+        let mut ledger = self.gpu_world.stats.ledger;
+        let rt = self.rt_build_stats();
+        ledger.executed(WorkReason::Rt, rt.regions);
+        ledger.deferred(WorkReason::Rt, rt.queued_left);
+        ledger.executed(WorkReason::Lighting, self.light.last_ops as u32);
+        let mirror = self.gpu_world.stats.ledger;
+        let stages = &mut self.upload_prep.stages;
+        stages.mirror = StageWork {
+            executed: mirror.executed.total(), deferred: mirror.deferred.total(), cancelled: mirror.cancelled.total(),
+        };
+        stages.rt = StageWork { executed: rt.regions, deferred: rt.queued_left, cancelled: rt.removed };
+        self.upload_prep.ledger = ledger;
+    }
+
     /// CPU milliseconds and flood steps the light field spent in the last `sync`.
     pub fn light_stats(&self) -> (f32, usize) {
         (self.light.last_ms, self.light.last_ops)
@@ -2908,17 +2929,26 @@ impl VoxelRenderer {
             self.feedback_map = None;
         }
         self.upload_prep.feedback_ms = mark();
+        self.upload_prep.stages.feedback.executed = self.feedback_visible.len() as u32;
         world.set_stream_velocity(if crate::stream_plan::legacy() { glam::Vec3::ZERO } else { self.gpu_world.focus_velocity() });
         // Keep the last view's priority until the next asynchronous readback arrives.
         world.stream_visible(&self.feedback_visible, self.focus);
         self.upload_prep.world_stream_ms = mark();
+        let stream = world.stream_stats();
+        self.upload_prep.stream = stream;
+        self.upload_prep.stages.stream = crate::work_ledger::StageWork {
+            executed: stream.applied + stream.restored, deferred: stream.deferred, cancelled: stream.cancelled,
+        };
         let part = std::time::Instant::now();
         self.sync_light(queue, world);
         self.upload_prep.light_ms = part.elapsed().as_secs_f32() * 1000.0;
+        self.upload_prep.stages.light.executed = self.light.last_ops as u32;
         let part = std::time::Instant::now();
         // Before the voxel upload: the grid and the cubes must describe one tick.
+        let flight_version = self.flight_version;
         self.sync_flights(queue, world);
         self.upload_prep.flights_ms = part.elapsed().as_secs_f32() * 1000.0;
+        self.upload_prep.stages.flights.executed = u32::from(self.flight_version != flight_version);
         let backend_changed = self.hashdag != self.gpu_world.hashdag_enabled()
             || (self.svo && !self.hashdag) != self.gpu_world.svo_enabled();
         let mode_changed = self.synced_rt_mode != self.render_mode;
@@ -2954,6 +2984,7 @@ impl VoxelRenderer {
             _ => {}
         }
         self.upload_prep.rt_ms = mark();
+        self.record_work_ledger();
         let inside = self.camera_cell_is_solid(world);
         if inside != self.camera_in_solid {
             let cell = self.focus.floor().as_ivec3();

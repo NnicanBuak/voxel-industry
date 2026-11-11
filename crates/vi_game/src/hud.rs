@@ -1336,6 +1336,13 @@ fn perf_window(ctx: &egui::Context, hud: &mut HudState, frametimes_ms: &VecDeque
                         column.label(RichText::new(ms_label(ms)).size(PERF_TEXT).monospace());
                     }
                 });
+                let path = &perf.critical_path_ms;
+                ui.label(RichText::new("CPU critical path (game, world apply, upload prep, models, encoding, UI)").size(13.0).color(PERF_DIM));
+                ui.columns(4, |columns| {
+                    for (column, ms) in columns.iter_mut().zip([path.p50, path.p95, path.p99, path.max]) {
+                        column.label(RichText::new(ms_label(ms)).size(PERF_TEXT).monospace());
+                    }
+                });
             }
             ui.add_space(8.0);
             ui.label(RichText::new("GPU timings").heading().strong());

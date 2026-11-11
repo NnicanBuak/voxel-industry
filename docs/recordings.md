@@ -49,6 +49,15 @@
 - `cpu.*_ms` — CPU окна: `game_update`, `world_apply`, `gpu_upload_prep`, `model_prepare`, `render_encode`, `ui`;
 - `prep.*_ms` — «GPU Upload Prep»: `feedback`, `world_stream`, `mirror` («GPU mirror total»), `rt`, `rt_queue`, `bindings`, `render_thread_cpu`;
 - `upload.*_ms` — подтайминги внутри него: `dirty_prep`, `residency`, `pyramid` («LOD pyramids»), `update` («Region updates»), `rt_occupancy`, `lod_pages`, `flush`, `chunk_lod`, `device_wait`; счётчики `dirty_regions`, `merged_regions`, `deferred_regions`, `writes`, `bytes`, `promotions`, `demotions`, `lod_page_candidates`;
+- Этап 0 (базовые замеры CPU-подготовки, `docs/render-pipeline-audit.md`): `cpu.critical_path_ms` (сумма CPU-стадий окна);
+  `prep.light_ms`, `prep.flights_ms`; подтайминги `upload.*_ms`: `dirty_merge` (сбор dirty), `replan` (отмена устаревших пирамид),
+  `neighbours` (пометка соседей по грани), `plan` (планировщик стриминга), `promote` / `enforce` (две половины `residency`),
+  `pyramid_spawn` / `pyramid_sync` (запуск воркеров / блокирующий `precompute_pyramids`), `commit` / `update_chunk` (две части `update`),
+  `buffer_grow` и `buffer_grows` (создание и копирование буферов GPU), `rt_candidates`; счётчики пирамид `upload.pyramid_jobs|commits|cancels|sync_regions`;
+  резидентные регионы `resident.exact|coarse|procedural` (обновляются раз в 16 кадров);
+  причины работы `work.<executed|deferred|cancelled>.<причина>` (причины: `visible-demand`, `edit`, `simulation`, `face-neighbour`,
+  `residency-promotion`, `residency-demotion`, `rt`, `lighting`), работа по стадиям `stage.<feedback|stream|light|flights|mirror|rt>.<executed|deferred|cancelled>`
+  и `stream.started|evicted|restored`.
 - `rt.*` — сборка BLAS/TLAS (`cpu_ms`, `pack_ms`, `regions`, `blas_created`, `queued_left`);
 - `gpu.*_ms` — проходы GPU (`world`, `cache`, `rt_trace`, `gi`, `clipmaps`, `composite`, `models`, `particles`, `smoke`, `frame`, `total`, …), приходят с задержкой в несколько кадров;
 - `sim.*_ms` — среднее по тикам воркера, закончившимся за кадр: `granular`, `machines`, `debris`, `world_updates`, `tools`, `snapshot`, `tick`, `wait` (простой воркера, в отчётах не считается затратой), счётчик `sim.ticks`.
@@ -126,6 +135,36 @@ target\debug\voxel-industry.exe --replay $env:TEMP\voxel-industry\fly\fly.jsonl 
 ```
 
 Результат на Intel Arc B580 (debug, 1280×720, 20 с полёта со скоростью 60 м/с на высоте 10 м): всплески «GPU Upload Prep» воспроизводятся серией коротких пиков, кадр до 312 мс (p50 57, p95 83). В пике: «GPU mirror total» 253 мс, «LOD pyramids» 106 мс, «Region updates» 80 мс, «World streaming» 37 мс; счётчик `upload.deferred_regions` за запись растёт с ~2700 до ~6300. Числа абсолютно другие, чем на скриншоте игрока (другой мир, режим и масштаб), но состав всплеска тот же.
+
+### Сценарии базовых замеров (этап 0)
+
+Четыре воспроизводимых сценария без человека (`--replay-synthetic --pattern`). Один и тот же сид, радиус и настройки, разрешение 1280×720; камера задаётся функцией времени, поэтому запись идентична при каждом создании.
+
+| Сценарий | Команда записи | Что нагружает |
+|---|---|---|
+| ходьба (`walk`) | `--pattern walk` (4 м/с, высота глаз 1,8 м) | медленный приток новых регионов у поверхности, ближняя зона |
+| полёт с поворотами (`turns`) | `--pattern turns` (30 м/с, взгляд качается ±70° с периодом 3 с) | спрос следует за взглядом, а не за путём; отмена и повтор спроса |
+| вид с орбиты (`orbit`) | `--pattern orbit` (3 радиуса от центра, взгляд на центр) | крупный LOD, процедурные и грубые регионы, «планета в кадре» |
+| прямой пролёт (`flyover`) | `--pattern flyover` (по умолчанию, 40 м/с, 12 м) | непрерывный приток точных регионов |
+
+```powershell
+$d = "$env:TEMP\voxel-industry\stage0"; New-Item -ItemType Directory -Force $d | Out-Null
+foreach ($p in "walk","turns","orbit","flyover") {
+  target\debug\voxel-industry.exe --replay-synthetic "$d\$p.jsonl" --pattern $p --radius 2048 --seconds 30
+  # прогрев: мир догружается до измерения (стабильное движение)
+  target\debug\voxel-industry.exe --replay "$d\$p.jsonl" --render --size 1280x720 --json "$d\$p.steady.json" > "$d\$p.steady.txt"
+  # холодный старт: без догрузки, первые кадры платят за построение мира (прогрев)
+  target\debug\voxel-industry.exe --replay "$d\$p.jsonl" --render --no-warmup --size 1280x720 --json "$d\$p.cold.json" > "$d\$p.cold.txt"
+}
+```
+
+Пещера и массовые правки синтетически не строятся (нужны инструменты и позиция в пещере): их снимает игрок. В F6 выбрать «Запись: рендеринг», пройти в пещеру или копать/взрывать несколько секунд, «Стоп»; затем `--replay <имя> --render [--no-warmup] --json out.json`. Имя записи после переименования в F6 остаётся в списке (`--replay-list`).
+
+В отчёте (текст и `--json`, поле `stages`) раздел «Базовые замеры CPU-подготовки» даёт отдельно для прогрева и стабильного движения: p50/p95/p99/max полного кадра, CPU critical path (`cpu.critical_path_ms`) и «GPU Upload Prep», таблицу подтаймингов `prep.*`/`upload.*`/`rt.*` (по убыванию p95), диапазон резидентных регионов и суммы работы по причинам (выполнено / отложено / отменено). Прогрев = кадры до первой пустой очереди загрузки (нет отложенных регионов и работающих задач пирамид), не больше 300 кадров; без счётчиков очереди кадры считаются стабильными. При `--replay --render` без `--no-warmup` прогрев делается до измерения, поэтому раздел «прогрев» почти пуст; холодный старт даёт именно `--no-warmup`.
+
+В F3 те же стадии лежат под «GPU Upload Prep → World data to GPU» (подтайминги вложены под родителя), под ним строки: пирамиды (идут / опубликованы / отменены / блокирующие), регионы на GPU (exact / coarse / procedural), «Work run/deferred/cancelled» по причинам и «Stages» по стадиям; под графиком кадра — p50/p95/p99/max CPU critical path.
+
+Ограничения причин: render-мир не отличает правку игрока от гранулярной симуляции (обе приходят от рабочего потока как `simulation`); `edit` — запись, применённая прямо к render-миру. `rt` и `lighting` считаются на стадиях RT и света (регионы BLAS / шаги заливки), а не на зеркале.
 
 ## Что не воспроизводится
 

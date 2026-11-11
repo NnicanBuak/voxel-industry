@@ -12,7 +12,52 @@ use crate::game::{Game, SIM_HZ};
 use crate::sim_worker::TickRequest;
 use crate::tools::{Tool, ToolInput, Toolbelt};
 
+/// Camera path of a synthetic recording (stage-0 baseline scenarios, `docs/recordings.md`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pattern {
+    /// Straight great-circle flight at constant height.
+    #[default]
+    Flyover,
+    /// Slow low pass at eye height: the streaming load of walking.
+    Walk,
+    /// Flyover whose view swings left and right (and nods), so demand follows the gaze, not the path.
+    Turns,
+    /// Fixed-distance orbit around the planet centre, looking at it.
+    Orbit,
+}
+
+impl Pattern {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "flyover" => Some(Self::Flyover),
+            "walk" => Some(Self::Walk),
+            "turns" => Some(Self::Turns),
+            "orbit" => Some(Self::Orbit),
+            _ => None,
+        }
+    }
+
+    /// Spec with the defaults of this scenario: (speed m/s, altitude m, pitch down deg, seconds).
+    pub fn spec(self) -> FlyoverSpec {
+        let base = FlyoverSpec::default();
+        match self {
+            Self::Flyover => FlyoverSpec { pattern: self, ..base },
+            Self::Walk => FlyoverSpec { pattern: self, speed_m_s: 4.0, altitude_m: 1.8, pitch_down_deg: 5.0, seconds: 30.0, ..base },
+            Self::Turns => FlyoverSpec { pattern: self, speed_m_s: 30.0, altitude_m: 12.0, pitch_down_deg: 15.0, seconds: 30.0, ..base },
+            Self::Orbit => FlyoverSpec { pattern: self, speed_m_s: 40.0, altitude_m: 0.0, pitch_down_deg: 0.0, seconds: 30.0, ..base },
+        }
+    }
+}
+
+/// Period and amplitude of the gaze swing of [`Pattern::Turns`].
+const TURN_PERIOD_S: f32 = 3.0;
+const TURN_YAW_DEG: f32 = 70.0;
+const TURN_PITCH_DEG: f32 = 20.0;
+/// Orbit distance from the planet centre, in planet radii.
+const ORBIT_RADII: f32 = 3.0;
+
 pub struct FlyoverSpec {
+    pub pattern: Pattern,
     pub seconds: f32,
     /// Ground speed along the surface, m/s.
     pub speed_m_s: f32,
@@ -26,7 +71,7 @@ pub struct FlyoverSpec {
 
 impl Default for FlyoverSpec {
     fn default() -> Self {
-        Self { seconds: 30.0, speed_m_s: 40.0, altitude_m: 12.0, fps: 60.0, pitch_down_deg: 15.0 }
+        Self { pattern: Pattern::Flyover, seconds: 30.0, speed_m_s: 40.0, altitude_m: 12.0, fps: 60.0, pitch_down_deg: 15.0 }
     }
 }
 
@@ -55,9 +100,20 @@ pub fn flyover_pose(game: &Game, spec: &FlyoverSpec, seconds: f32) -> (Vec3, Vec
     let angle = spec.speed_m_s * seconds / radius_m;
     let dir = start * angle.cos() + side * angle.sin();
     let tangent = (-start * angle.sin() + side * angle.cos()).normalize();
+    if spec.pattern == Pattern::Orbit {
+        let pos = center + dir * game.world.radius() * ORBIT_RADII;
+        return (pos, (center - pos).normalize(), tangent);
+    }
     let height = game.world.generator().surface_radius(dir) + spec.altitude_m / vi_core::units::WORLD_VOXEL_SIZE_M;
     let tilt = Quat::from_axis_angle(dir.cross(tangent).normalize(), -spec.pitch_down_deg.to_radians());
-    (center + dir * height, tilt * tangent, dir)
+    let fwd = tilt * tangent;
+    if spec.pattern == Pattern::Turns {
+        let phase = std::f32::consts::TAU * seconds / TURN_PERIOD_S;
+        let yaw = Quat::from_axis_angle(dir, TURN_YAW_DEG.to_radians() * phase.sin());
+        let nod = Quat::from_axis_angle(dir.cross(fwd).normalize_or_zero(), TURN_PITCH_DEG.to_radians() * (phase * 0.5).sin());
+        return (center + dir * height, yaw * nod * fwd, dir);
+    }
+    (center + dir * height, fwd, dir)
 }
 
 /// The recording of a flyover over `game`'s fresh world (new game with its launch site).

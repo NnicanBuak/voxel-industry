@@ -24,6 +24,9 @@ pub fn add_cpu(m: &mut Metrics, cpu: &FrameCpu) {
     put(m, "cpu.model_prepare_ms", cpu.model_prepare_ms);
     put(m, "cpu.render_encode_ms", cpu.render_encode_ms);
     put(m, "cpu.ui_ms", cpu.ui_ms);
+    if let Some(path) = super::stage_stats::critical_path_ms(m) {
+        put(m, "cpu.critical_path_ms", path);
+    }
 }
 
 /// Simulation worker ticks finished during the frame: mean per tick, and how many there were.
@@ -52,10 +55,33 @@ pub fn add_renderer(m: &mut Metrics, renderer: &VoxelRenderer, extended: bool) {
     put(m, "prep.rt_ms", p.rt_ms);
     put(m, "prep.rt_queue_ms", p.rt_queue_ms);
     put(m, "prep.bindings_ms", p.bindings_ms);
+    put(m, "prep.light_ms", p.light_ms);
+    put(m, "prep.flights_ms", p.flights_ms);
+    add_work(m, renderer);
     if let Some(ms) = p.render_thread_cpu_ms { put(m, "prep.render_thread_cpu_ms", ms); }
 
     let u = renderer.upload_stats();
     put(m, "upload.dirty_prep_ms", u.dirty_prep_ms);
+    put(m, "upload.dirty_merge_ms", u.dirty_merge_ms);
+    put(m, "upload.replan_ms", u.replan_ms);
+    put(m, "upload.neighbours_ms", u.neighbours_ms);
+    put(m, "upload.plan_ms", u.plan_ms);
+    put(m, "upload.promote_ms", u.promote_ms);
+    put(m, "upload.enforce_ms", u.enforce_ms);
+    put(m, "upload.commit_ms", u.commit_ms);
+    put(m, "upload.pyramid_spawn_ms", u.pyramid_spawn_ms);
+    put(m, "upload.pyramid_sync_ms", u.pyramid_sync_ms);
+    put(m, "upload.update_chunk_ms", u.update_chunk_ms);
+    put(m, "upload.buffer_grow_ms", u.buffer_grow_ms);
+    put(m, "upload.buffer_grows", u.buffer_grows);
+    put(m, "upload.rt_candidates_ms", u.rt_candidates_ms);
+    put(m, "upload.pyramid_jobs", u.pyramid_jobs);
+    put(m, "upload.pyramid_commits", u.pyramid_commits);
+    put(m, "upload.pyramid_cancels", u.pyramid_cancels);
+    put(m, "upload.pyramid_sync_regions", u.pyramid_sync_regions);
+    put(m, "resident.exact", u.resident_exact);
+    put(m, "resident.coarse", u.resident_coarse);
+    put(m, "resident.procedural", u.resident_procedural);
     put(m, "upload.residency_ms", u.residency_ms);
     put(m, "upload.pyramid_ms", u.pyramid_ms);
     put(m, "upload.update_ms", u.update_ms);
@@ -149,4 +175,26 @@ pub fn add_renderer(m: &mut Metrics, renderer: &VoxelRenderer, extended: bool) {
         put(m, "svt.streaming_cpu_ms", s.streaming_cpu_ms);
         put(m, "svt.update_cpu_ms", s.update_cpu_ms);
     }
+}
+
+/// Work counters of the last sync: `work.<executed|deferred|cancelled>.<reason>` for the eight
+/// reasons, `stage.<name>.<executed|deferred|cancelled>` for the stages of `VoxelRenderer::sync`
+/// and the world's streaming counters. Skipped when all zero keeps recordings small.
+fn add_work(m: &mut Metrics, renderer: &VoxelRenderer) {
+    use vi_render::work_ledger::WorkReason;
+    let p = renderer.upload_prep;
+    for reason in WorkReason::ALL {
+        put(m, &format!("work.executed.{}", reason.name()), p.ledger.executed.get(reason));
+        put(m, &format!("work.deferred.{}", reason.name()), p.ledger.deferred.get(reason));
+        put(m, &format!("work.cancelled.{}", reason.name()), p.ledger.cancelled.get(reason));
+    }
+    let st = p.stages;
+    for (name, w) in [("feedback", st.feedback), ("stream", st.stream), ("light", st.light), ("flights", st.flights), ("mirror", st.mirror), ("rt", st.rt)] {
+        put(m, &format!("stage.{name}.executed"), w.executed);
+        put(m, &format!("stage.{name}.deferred"), w.deferred);
+        put(m, &format!("stage.{name}.cancelled"), w.cancelled);
+    }
+    put(m, "stream.started", p.stream.started);
+    put(m, "stream.evicted", p.stream.evicted);
+    put(m, "stream.restored", p.stream.restored);
 }

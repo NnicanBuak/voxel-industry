@@ -14,7 +14,7 @@ Replay of F6 recordings (debug build):
   voxel-industry --replay <file.jsonl|name> [--render] [--no-warmup] [--size WxH] [--ticks N] [--json <out.json>]
   voxel-industry --replay-window <file.jsonl|name>   (visible benchmark in the game window; F3 overlay, Esc exits)
   voxel-industry --replay-list
-  voxel-industry --replay-synthetic <out.jsonl> [--radius N] [--seconds S] [--speed M/S] [--altitude M]
+  voxel-industry --replay-synthetic <out.jsonl> [--pattern flyover|walk|turns|orbit] [--radius N] [--seconds S] [--speed M/S] [--altitude M]
 A bare name is looked up in the recordings folder. Exit code 1: the state hashes diverged.";
 
 /// Flags that switch the executable into replay mode; checked before the game's own parser.
@@ -153,7 +153,12 @@ pub fn hash_text(recording: &Recording, hash: &replay::HashCheck) -> String {
 }
 
 fn synthetic(out: PathBuf, mut args: Vec<String>) -> Result<i32> {
-    let mut spec = super::synthetic::FlyoverSpec::default();
+    use super::synthetic::Pattern;
+    let pattern = match take_value(&mut args, "--pattern")? {
+        Some(text) => Pattern::parse(&text).with_context(|| format!("unknown pattern {text}: flyover, walk, turns or orbit"))?,
+        None => Pattern::Flyover,
+    };
+    let mut spec = pattern.spec();
     let radius: u32 = take_value(&mut args, "--radius")?.map(|s| s.parse()).transpose()?.unwrap_or(2048);
     if let Some(v) = take_value(&mut args, "--seconds")? { spec.seconds = v.parse()?; }
     if let Some(v) = take_value(&mut args, "--speed")? { spec.speed_m_s = v.parse()?; }

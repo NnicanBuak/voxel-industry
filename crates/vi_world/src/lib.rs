@@ -28,7 +28,7 @@ pub use chunk::{voxel_index, Brick, Chunk, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_V
 pub use flight::{Flight, MAX_MOVE_FLIGHTS, FLIGHT_TAG_INTAKE, FLIGHT_TAG_ROCKET};
 pub use generator::Generator;
 pub use raycast::{raycast, raycast_where, RayHit};
-pub use world::{BrickView, GenStats, World, DEFAULT_CACHE_BUDGET_BYTES, FACE_NEIGHBORS};
+pub use world::{BrickView, DirtyOrigin, GenStats, StreamFrameStats, World, DEFAULT_CACHE_BUDGET_BYTES, FACE_NEIGHBORS};
 
 /// Whether a neighbour step has a face-connected route around solid cells.
 /// Granular cells can be traversed geometrically; occupancy of the destination is checked separately.
@@ -192,6 +192,48 @@ mod tests {
         view.apply_simulation_updates(updates);
         let dirty = view.drain_dirty();
         assert_eq!(dirty.iter().find(|(c, _)| *c as usize == i).map(|d| d.1), Some(u64::MAX));
+    }
+
+    #[test]
+    fn dirty_origin_separates_edits_simulation_and_streaming() {
+        let mut sim = small_world(96);
+        let mut view = sim.simulation_snapshot();
+        let p = sim.center().as_ivec3() + IVec3::Y * 40;
+        let i = sim.chunk_index(World::chunk_of(p)).unwrap();
+        view.drain_dirty_tagged();
+        // A write applied directly to a world is an edit.
+        assert!(view.set(p, AIR));
+        let tagged = view.drain_dirty_tagged();
+        // Materializing a procedural region marks it whole (streaming) before the write marks the brick.
+        let (_, _, origin) = *tagged.iter().find(|d| d.0 as usize == i).expect("edit marks the chunk");
+        assert!(origin & DirtyOrigin::EDIT != 0 && origin & DirtyOrigin::SIM == 0, "{origin}");
+        // A worker result is simulation, whatever the mask.
+        sim.materialize(i);
+        sim.set(p + IVec3::X, AIR);
+        view.apply_simulation_updates(sim.drain_simulation_updates());
+        let tagged = view.drain_dirty_tagged();
+        assert!(tagged.iter().any(|d| d.0 as usize == i && d.2 == DirtyOrigin::SIM), "{tagged:?}");
+        // Origins of one chunk accumulate until drained; the plain drain still works and clears them.
+        view.mark_dirty(i, u64::MAX);
+        view.mark_dirty_from(i, 1, DirtyOrigin::SIM);
+        let tagged = view.drain_dirty_tagged();
+        assert_eq!(tagged.iter().find(|d| d.0 as usize == i).map(|d| d.2), Some(DirtyOrigin::STREAM | DirtyOrigin::SIM));
+        assert!(view.drain_dirty_tagged().is_empty());
+        view.mark_dirty(i, 1);
+        assert_eq!(view.drain_dirty().len(), 1);
+        assert!(view.drain_dirty_tagged().is_empty());
+    }
+
+    #[test]
+    fn stream_stats_count_the_last_call_only() {
+        let mut world = small_world(96);
+        world.stream_visible(&[], Vec3::ZERO);
+        let first = world.stream_stats();
+        world.stream_visible(&[], Vec3::ZERO);
+        let second = world.stream_stats();
+        // Counters restart on every call: nothing accumulates between frames.
+        assert!(second.started <= first.started.max(32));
+        assert_eq!(second.restored, 0);
     }
 
     #[test]
