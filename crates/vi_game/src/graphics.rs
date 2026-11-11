@@ -20,7 +20,8 @@ pub const DEFAULT_VOXEL_DISTANCE_CHUNKS: u32 = 176;
 const DISTANCE_CHUNK_VOXELS: f32 = 8.0;
 
 /// Absolute draw ranges in metres from the camera. `None` keeps the value that `voxel_detail`,
-/// `voxel_distance` and `object_draw_radius_m` give, so old files behave as before.
+/// `voxel_distance` (Voxel Distance in chunks) and `object_draw_radius_m` give, so old files behave as before.
+/// An exact/near/far radius given here replaces Voxel Distance and the detail setting for the LOD ladder.
 ///
 /// The voxel LOD ladder has one scale: `exact_voxel_radius_m`, `near_lod_radius_m` and
 /// `far_lod_radius_m` all set it, and the first one given (in that order) wins; the others are
