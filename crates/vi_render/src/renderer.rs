@@ -1209,6 +1209,8 @@ pub struct VoxelRenderer {
     pub normals_debug: bool,
     /// World-only structure view with `ray_cost`: 1 traversal tree (node size), 2 residency.
     pub structure_debug: u32,
+    /// Light-channel debug view (0 off, 1..5; see `light_channel` in common.wgsl). Needs `normals_debug`.
+    pub light_debug: u32,
     /// HVIC cell view in place of the shaded image (Cached mode; forces GI with HVIC).
     pub hvic_debug: bool,
     /// Per-voxel normals of natural ground: settings and bounded GPU page cache.
@@ -1948,6 +1950,7 @@ impl VoxelRenderer {
             surface_grid: false,
             normals_debug: false,
             structure_debug: 0,
+            light_debug: 0,
             hvic_debug: false,
             normals,
             object_pipeline,
@@ -3575,6 +3578,7 @@ impl VoxelRenderer {
             | self.normals.frame_flags()
             | (ray_cost as u32) << 1
             | (self.structure_debug.min(15)) << 24
+            | (self.light_debug.min(7)) << 13
             | if self.wireframe { WIREFRAME_FLAG } else { 0 }
             | if accumulate { ACCUMULATE_FLAG } else { 0 };
         if !self.gpu_world.changed_regions.is_empty()

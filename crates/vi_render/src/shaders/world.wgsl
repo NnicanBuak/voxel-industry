@@ -261,7 +261,7 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
 
     var ns = prepared_normal.xyz;
     if (prepared_normal.w == 0.0) { ns = hit_shading_normal(hit, p, n, footprint, natural); }
-    if (normals_debug()) {
+    if (normals_debug() && light_channel() == 0u) {
         out.hit = true; out.color = normal_color(ns);
         out.depth = depth_of(hit.t,rd); out.normal = ns; out.ao = 1.0;
         return out;
@@ -330,6 +330,12 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
     }
     if (!terrain_sun_uses_shading_normal(natural)) {
         shadow *= select(0.0, 1.0, dot(n, frame.sun_dir.xyz) > 0.0);
+    }
+    if (light_channel() != 0u) {
+        // Channel view rides on the normals debug path (no TAA, no history); AO is the final term.
+        out.hit = true; out.color = vec4f(light_channel_color(p, ns, shadow, ao_term), 1.0);
+        out.depth = depth_of(hit.t, rd); out.normal = ns; out.ao = 1.0;
+        return out;
     }
     var col = albedo * lighting(p, ns, shadow * mix(1.0, ao_term, AO_DIRECT), ao_term);
     var emission = vec3f(0.0);
