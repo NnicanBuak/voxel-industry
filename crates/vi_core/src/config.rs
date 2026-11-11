@@ -101,7 +101,7 @@ impl Default for TerrainConfig {
 
 impl Default for ChunkyConfig {
     fn default() -> Self {
-        Self { enabled: true, cell_voxels: 4, slab_voxels: 16, detail_share: 0.2, detail_scale: 96.0, flat_slope: 0.05, flat_curvature: 1.0 }
+        Self { enabled: true, cell_voxels: 4, slab_voxels: 16, detail_share: 0.2, detail_scale: 96.0, flat_slope: 0.05, flat_curvature: 1.0, sand_voxels: true }
     }
 }
 
@@ -274,6 +274,9 @@ pub struct ChunkyConfig {
     /// Largest surface curvature of a flat slab: height change against the mean of the
     /// neighbours one slab away, voxels.
     pub flat_curvature: f32,
+    /// Generate loose sand (and the surface skin it lies under) voxel by voxel: sand blocks would
+    /// fall apart at the first simulation update anyway.
+    pub sand_voxels: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

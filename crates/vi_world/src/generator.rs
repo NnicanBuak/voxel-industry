@@ -34,6 +34,8 @@ struct Chunky {
     feature: CubeMap,
     /// Largest distance from a voxel to the centre of its block, voxels.
     pad: f32,
+    /// Loose sand is generated per voxel (see `ChunkyConfig::sand_voxels`).
+    sand_voxels: bool,
 }
 
 /// Position a block's deep field is read at, relative to the moon centre.
@@ -436,6 +438,20 @@ impl Generator {
         let fine = BlockPoint { v, dir, r, depth: self.height.sample(dir) - r };
         // The spawn crater keeps its exact voxel rules.
         let (surface_block, deep_block) = if self.in_spawn_zone(dir) { (None, None) } else { (surface_block, deep_block) };
+        // Loose sand is exact: a cell that may hold sand reads the surface per voxel, with the
+        // sand thickness fixed at the cell centre so rock never forms slivers beside it.
+        let mut sand_depth = None;
+        let mut surface_block = surface_block;
+        if let (Some(sb), Some(c)) = (surface_block, &self.chunky) {
+            let pad = self.cell_pad();
+            if c.sand_voxels && sb.depth > -pad && sb.depth < self.regolith_max() + pad {
+                let thickness = self.regolith_depth(sb.dir);
+                if thickness > 0.0 && sb.depth < thickness + pad {
+                    sand_depth = Some(thickness);
+                    surface_block = None;
+                }
+            }
+        }
         let BlockPoint { v: sv, dir: sdir, depth, .. } = surface_block.unwrap_or(fine);
 
         if depth < 0.0 {
@@ -448,7 +464,7 @@ impl Generator {
             }
         }
 
-        let regolith_depth = self.regolith_depth(sdir);
+        let regolith_depth = sand_depth.unwrap_or_else(|| self.regolith_depth(sdir));
         // A collar of solid (compressed) regolith rings every cave entrance, also over bare rock.
         if depth < regolith_depth.max(COLLAR_MIN_DEPTH)
             && self.caves.as_ref().is_some_and(|c| c.in_collar(sv, sdir, depth, self.regolith_max() + 6.0))
@@ -1039,6 +1055,7 @@ fn build_chunky(cfg: &WorldConfig, height: &CubeMap, crater_relief: &CubeMap, mo
         flat,
         feature,
         pad: k.slab_voxels as f32 * 0.5 * 3f32.sqrt() + 1.0,
+        sand_voxels: k.sand_voxels,
     })
 }
 
@@ -2552,9 +2569,19 @@ mod chunky_tests {
                             checked += 1;
                             let m = get(q);
                             if m == AIR { air += 1 } else { solid += 1 }
+                            let sand = materials.require("regolith").unwrap();
+                            let solid_regolith = g.dense_regolith.unwrap();
                             for k in 1..8 {
-                                assert_eq!(get(q + IVec3::new(k & 1, k >> 1 & 1, k >> 2 & 1)), m,
-                                    "seed {seed}: 2³ cell at {:?} is not uniform", origin + q);
+                                if get(q + IVec3::new(k & 1, k >> 1 & 1, k >> 2 & 1)) != m {
+                                    // Loose sand is the one exception: it is generated per voxel,
+                                    // together with the collar and rock cut by its boundary.
+                                    let near_sand = (-2..4).any(|dz| (-2..4).any(|dy| (-2..4).any(|dx| {
+                                        let v = g.voxel(origin + q + IVec3::new(dx, dy, dz));
+                                        v == sand || v == solid_regolith
+                                    })));
+                                    assert!(near_sand, "seed {seed}: 2³ cell at {:?} is not uniform and has no sand near it", origin + q);
+                                    break;
+                                }
                             }
                             if (x | y | z) & 3 == 0 {
                                 mixed_cells_4 += usize::from((1..8).any(|k| get(q + IVec3::new(k & 1, k >> 1 & 1, k >> 2 & 1) * 2) != m));
@@ -2676,6 +2703,68 @@ mod chunky_surface_tests {
         assert!(checked > 1000, "{checked} spawn voxels compared");
     }
 
+    /// Loose sand is never glued into blocks: with `sand_voxels` its surface follows single
+    /// voxels, with it off the surface climbs in whole cells; rock below stays in blocks.
+    #[test]
+    fn sand_is_generated_voxel_by_voxel_while_rock_stays_blocky() {
+        let materials = load_materials();
+        let sand = materials.require("regolith").unwrap();
+        let mut cfg = config(1024, 1969, true);
+        let exact = Generator::new(&cfg, &materials).unwrap();
+        cfg.terrain.chunky.sand_voxels = false;
+        let blocky = Generator::new(&cfg, &materials).unwrap();
+        let share = |g: &Generator| {
+            let (mut on_grid, mut n) = (0, 0);
+            for base in polar_columns(g, 400, 2) {
+                let t = top(g, base.x, base.y, base.z);
+                if g.voxel(IVec3::new(base.x, base.y, t)) == sand {
+                    n += 1;
+                    on_grid += usize::from((t + 1) % 4 == 0);
+                }
+            }
+            (on_grid, n)
+        };
+        let ((exact_grid, exact_n), (block_grid, block_n)) = (share(&exact), share(&blocky));
+        assert!(exact_n > 150 && block_n > 150, "sand tops found: {exact_n}, {block_n}");
+        // Detail zones (about a fifth of the ground) have 2³ cells, so not every top is on a 4-grid.
+        assert!(block_grid * 10 > block_n * 7, "without sand_voxels only {block_grid} of {block_n} sand tops sit on a cell boundary");
+        assert!(exact_grid * 2 < exact_n, "{exact_grid} of {exact_n} exact sand tops sit on a cell boundary");
+        // Sand voxels of one column are not equal to the block value: individual voxels differ in height.
+        let steps = polar_columns(&exact, 200, 3).iter().filter(|b| {
+            let t = top(&exact, b.x, b.y, b.z);
+            top(&exact, b.x + 1, b.y, b.z) != t
+        }).count();
+        assert!(steps > 0);
+        // Deep rock keeps its blocks: the deep field still reads at block centres.
+        let deep = exact.blocks(IVec3::new(0, 0, 0));
+        assert!(deep.1.is_some());
+    }
+
+    /// Cost of exact sand: `cargo test -p vi_world --release sand_voxel_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn sand_voxel_cost() {
+        let materials = load_materials();
+        for radius in [1024u32, 2048] {
+            let mut cfg = config(radius, 1969, true);
+            for exact in [false, true] {
+                cfg.terrain.chunky.sand_voxels = exact;
+                let g = Generator::new(&cfg, &materials).unwrap();
+                let start = std::time::Instant::now();
+                let (mut dense, mut bricks) = (0usize, 0usize);
+                let regions: Vec<IVec3> = polar_columns(&g, 60, 9).iter().map(|p| p.div_euclid(IVec3::splat(CHUNK_SIZE))).collect();
+                for &c in &regions {
+                    if let crate::chunk::Chunk::Bricked(b) = g.generate_chunk(c) {
+                        bricks += b.len();
+                        dense += b.iter().filter(|x| matches!(x, crate::chunk::Brick::Dense(_))).count();
+                    }
+                }
+                println!("SANDCOST r={radius} exact_sand={exact} regions={} dense_bricks={dense}/{bricks} ms_per_region={:.2}",
+                    regions.len(), start.elapsed().as_secs_f32() * 1000.0 / regions.len() as f32);
+            }
+        }
+    }
+
     #[test]
     fn the_stepped_surface_is_walkable_and_has_no_pits_or_floating_sand() {
         let materials = load_materials();
@@ -2713,7 +2802,8 @@ mod chunky_surface_tests {
         }
         assert!(worst <= 8, "steps up to {worst} voxels between neighbouring columns");
         assert!(blocky_tops > 100, "only {blocky_tops} blocky columns");
-        assert_eq!(aligned, blocky_tops, "surface tops must sit on cell boundaries");
+        // Sand is exact: the surface is not quantized to cells (a quarter would sit on a boundary by chance).
+        assert!(aligned * 2 < blocky_tops, "{aligned} of {blocky_tops} sand surface tops sit on cell boundaries");
         assert!(stepped > 0, "no step between {columns} neighbouring column pairs");
         assert_eq!((floating, pits), (0, 0), "{floating} floating sand voxels, {pits} single-voxel pits");
     }
