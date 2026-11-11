@@ -1419,7 +1419,19 @@ fn coarse_sky_level(surface: vec3f) -> f32 {
         lifted_sky_key = key;
         lifted_sky_raw = light_levels(q).x;
     }
-    return surface_sky_level(surface, lifted_sky_raw);
+    var level = surface_sky_level(surface, lifted_sky_raw);
+    // Settled cascade reporting any sky: its 32-voxel cells smear sky into caves whose roof lies
+    // within a cell, so the geometry probe has the last word (cost: up to 12 cell steps per far pixel). Pending light already went through the
+    // probe above, so settled and pending agree on covered cells. Covered: the exact light there.
+    if (lifted_sky_raw > 0.05 && frame.light_origin.w >= 0 && frame.light_far.w >= 0) {
+        let cell = vec3i(floor(surface));
+        if (any(cell != sky_probe_cell)) {
+            sky_probe_cell = cell;
+            sky_probe_open = surface_reaches_sky(cell);
+        }
+        if (!sky_probe_open) { level = light_levels(surface).x; }
+    }
+    return level;
 }
 // Sun share of a far surface from sky light alone.
 fn far_sun_access(surface: vec3f) -> f32 {
@@ -1926,6 +1938,8 @@ fn quantize_cone_dir(d: vec3f) -> vec3f {
 // Explicit lighting channels of one surface point (see docs/LIGHTING_INVARIANTS.md). Only
 // `cast_shadow` depends on the Shadows setting; `sky_visibility` and `sky_ambient` never read the
 // camera except through the near -> coarse blend of `ambient_sky_level`.
+// Share of the night ambient tint that reaches fully sealed space.
+const AMBIENT_FLOOR: f32 = 0.4;
 struct LightChannels {
     sun_diffuse: f32,     // wrapped Lambert * day factor, 0..1 (before cast shadow)
     sky_visibility: f32,  // light_curve of the stable sky level, 0..1
@@ -1950,7 +1964,10 @@ fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
     let up = normalize(p - frame.world.xyz);
     var c: LightChannels;
     // Wrapped diffuse: faces edge-on to the sun fade out instead of dropping to bare ambient.
-    c.sun_diffuse = clamp((dot(n, sun) + TERMINATOR_WRAP) / (1.0 + TERMINATOR_WRAP), 0.0, 1.0);
+    // Shadows Off shades a voxel as a whole: the radial up replaces the face normal, so faces of one
+    // voxel never differ by Lambert (no stripes on the dark side).
+    let sun_n = select(n, up, frame.params.w < 0.0);
+    c.sun_diffuse = clamp((dot(sun_n, sun) + TERMINATOR_WRAP) / (1.0 + TERMINATOR_WRAP), 0.0, 1.0);
     let day = smoothstep(-0.15, 0.25, dot(up, sun));
     let hemi = 0.55 + 0.45 * dot(n, up);
     // Sky ambient follows the sky light of the brick: caves without an opening get none.
@@ -1962,7 +1979,10 @@ fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
     let sky = ambient_sky_level(p, n, levels3.x);
     c.sky_visibility = light_curve(sky);
     // Shadow-side fill: raised so unlit ground keeps readable relief.
-    c.sky_ambient = (vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale + vec3f(0.045, 0.055, 0.075)) * c.sky_visibility;
+    // The night tint never drops to zero: caves and unlit ground keep AMBIENT_FLOOR of it, the same
+    // value near and far, settled or pending. The day term still follows sky visibility fully.
+    c.sky_ambient = vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale * c.sky_visibility
+        + vec3f(0.045, 0.055, 0.075) * mix(AMBIENT_FLOOR, 1.0, c.sky_visibility);
     let lamps = vec3f(1.25, 1.05, 0.8) * frame.light_params.y * light_curve(block_level) * select(0.0, 1.0, block_level > 0.0)
         + ORE_LIGHT_COLOR * (1.0 / 0.62) * 1.6 * frame.light_params.y * select(0.0, glow_curve(levels3.z), frame.light_params.z > 0.5);
     let delta = frame.cam_pos.xyz - p;

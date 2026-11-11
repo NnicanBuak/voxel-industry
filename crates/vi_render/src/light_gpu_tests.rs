@@ -49,6 +49,21 @@ fn run_probe(gpu: &crate::Gpu, renderer: &VoxelRenderer, frame: &FrameUniforms, 
                     if (gid.x >= arrayLength(&queries)) { return; }
                     let p = queries[gid.x].xyz;
                     let up = vec3f(0.0, 1.0, 0.0);
+                    if (queries[gid.x].w > 6.5) {
+                        answers[gid.x] = vec4f(select(0.0, 1.0, surface_reaches_sky(vec3i(floor(p)))), light_levels(p).x, coarse_sky_level(p), f32(world_size()));
+                        return;
+                    }
+                    if (queries[gid.x].w > 5.5) {
+                        let a = light_channels(p, vec3f(1.0, 0.0, 0.0), 1.0).sun_diffuse;
+                        let b = light_channels(p, vec3f(-1.0, 0.0, 0.0), 1.0).sun_diffuse;
+                        answers[gid.x] = vec4f(a, b, light_channels(p, up, 1.0).sun_diffuse, 0.0);
+                        return;
+                    }
+                    if (queries[gid.x].w > 4.5) {
+                        let c = light_channels(p, up, 1.0);
+                        answers[gid.x] = vec4f(c.sky_ambient, c.sky_visibility);
+                        return;
+                    }
                     if (queries[gid.x].w > 3.5) {
                         let t = length(frame.cam_pos.xyz - p);
                         answers[gid.x] = vec4f(sun_shadow_surface(p, p, t), light_channels(p, up, 1.0).sky_visibility, 0.0, 0.0);
@@ -266,8 +281,8 @@ fn sealed_cavity_is_black_and_open_sky_is_lit() {
     ];
     let a = run_probe(&gpu, &renderer, &frame, &points);
     assert!(a[0][0] < 0.01, "cavity sky level {}", a[0][0]);
-    assert!(a[0][2] < 0.002, "cavity lit with sun gate (shadows off): {}", a[0][2]);
-    assert!(a[0][3] < 0.002, "cavity lit with shadowed sun: {}", a[0][3]);
+    assert!(a[0][2] < 0.03, "cavity lit with sun gate (shadows off): {}", a[0][2]);
+    assert!(a[0][3] < 0.03, "cavity lit with shadowed sun: {}", a[0][3]);
     assert!(a[1][2] > 0.3, "open sky too dark: {}", a[1][2]);
 }
 
@@ -333,7 +348,7 @@ fn pending_light_uses_geometry_to_distinguish_open_sky_from_cover() {
     frame.light_far[3] *= -1;
     let samples = run_probe(&gpu, &renderer, &frame, &points);
     assert!(samples[0][2] > 1.0 && samples[0][3] > 0.2, "open sky: {:?}", samples[0]);
-    assert!(samples[1][2] < 0.002 && samples[1][3] < 0.002, "under roof: {:?}", samples[1]);
+    assert!(samples[1][2] < 0.03 && samples[1][3] < 0.03, "under roof: {:?}", samples[1]);
     assert!(samples[2][0] > 0.99, "open sky at far LOD: {:?}", samples[2]);
     assert!(samples[3][0] < 0.01, "under roof at far LOD: {:?}", samples[3]);
 }
@@ -566,4 +581,117 @@ fn base_light_is_stable_across_shadows_distance_and_residency() {
     frame.light_origin[3] *= -1;
     frame.light_far[3] *= -1;
     check(&mut frame, false);
+}
+
+/// Shared setup of the cavity tests: a world with a sealed 24^3 air cavity whose top lies `roof`
+/// voxels under the surface, light settled. Returns (frame, cavity centre, open point).
+fn cavity_scene(gpu: &crate::Gpu, roof: f32) -> (VoxelRenderer, FrameUniforms, Vec3, Vec3) {
+    let mut world = vi_world::test_util::small_world(64);
+    let mut renderer = VoxelRenderer::new_cached(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &world,
+        gpu.pipeline_cache.clone(),
+    );
+    let centre = world.center();
+    let sky_point = centre + Vec3::Y * (world.radius() + 6.0);
+    let lo: IVec3 = ((centre + Vec3::Y * (world.radius() - roof - 24.0)).as_ivec3() >> 3) << 3;
+    for z in 0..24 {
+        for y in 0..24 {
+            for x in 0..24 {
+                world.set(lo + IVec3::new(x, y, z), vi_core::AIR);
+            }
+        }
+    }
+    renderer.set_focus(sky_point);
+    renderer.cave_ambient = 0.0;
+    for _ in 0..4000 {
+        renderer.sync(&gpu.device, &gpu.queue, &mut world);
+        if renderer.light.field.is_settled() && renderer.light.far.is_settled() {
+            break;
+        }
+    }
+    assert!(renderer.light.field.is_settled() && renderer.light.far.is_settled(), "light never settled");
+    renderer.sync(&gpu.device, &gpu.queue, &mut world);
+    let (o, f) = (renderer.light.field.origin(), renderer.light.far.origin());
+    let mut frame = FrameUniforms::zeroed();
+    frame.light_origin = [o.x, o.y, o.z, LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.light_far = [f.x, f.y, f.z, FAR_LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.sun_dir = [0.0, 1.0, 0.0, 1.0];
+    frame.world = [centre.x, centre.y, centre.z, 0.0];
+    frame.dims = [renderer.gpu_world.dims(), 0, 0, renderer.gpu_world.root_height()];
+    frame.terrain = renderer.terrain;
+    frame.generator = renderer.generator;
+    frame.helmet[1] = renderer.gpu_world.explicit_radius();
+    frame.helmet[3] = renderer.terrain_lipschitz;
+    frame.cam_fwd = [0.0, 0.0, 1.0, 0.0];
+    frame.fog_color = [0.0, 0.0, 0.0, 1.0];
+    frame.lod_distances = [0.0, 0.0, 0.0, 1000.0];
+    frame.params = [0.0, 1.0, 1.0, 1.0];
+    let cavity = (lo + IVec3::splat(12)).as_vec3();
+    (renderer, frame, cavity, sky_point)
+}
+
+/// A far cave under a thin roof (inside one 32-voxel far-cascade cell with open sky) stays dark when
+/// its light settles: settled and pending light give the same, dark, sky visibility.
+#[test]
+#[ignore = "requires native GPU"]
+fn far_cave_stays_dark_when_light_settles() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let (renderer, mut frame, cavity, sky_point) = cavity_scene(&gpu, 14.0);
+    let points = [[cavity.x, cavity.y, cavity.z, 4.0], [sky_point.x, sky_point.y, sky_point.z, 4.0]];
+    let cam = sky_point + Vec3::X * 5000.0;
+    frame.cam_pos = [cam.x, cam.y, cam.z, 0.001];
+    let settled = run_probe(&gpu, &renderer, &frame, &points);
+    let unknown = vec![vi_world::light::UNKNOWN_SAMPLE as f32; LIGHT_WINDOW.pow(3) as usize + FAR_LIGHT_WINDOW.pow(3) as usize];
+    gpu.queue.write_buffer(&renderer.materials, LIGHT_BASE_VEC4 * 16, bytemuck::cast_slice(&unknown));
+    frame.light_origin[3] *= -1;
+    frame.light_far[3] *= -1;
+    let pending = run_probe(&gpu, &renderer, &frame, &points);
+    println!("settled {settled:?} pending {pending:?}");
+
+    assert!(settled[0][1] < 0.1, "settled far cave sky visibility {:?}", settled[0]);
+    assert!(settled[0][0] < 0.05, "settled far cave sun {:?}", settled[0]);
+    assert!((settled[0][1] - pending[0][1]).abs() < 0.05, "cave drifts on settle: {:?} vs {:?}", settled[0], pending[0]);
+    assert!(settled[1][1] > 0.95 && pending[1][1] > 0.95, "open sky must stay open");
+}
+
+/// Night (sun below the horizon): the ambient floor is identical near and far, resident or not, and
+/// sealed space keeps a dark but non-zero share of it.
+#[test]
+#[ignore = "requires native GPU"]
+fn night_ambient_floor_is_the_same_near_and_far() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let (renderer, mut frame, cavity, sky_point) = cavity_scene(&gpu, 40.0);
+    frame.sun_dir = [0.0, -1.0, 0.0, 1.0];
+    let points = [[sky_point.x, sky_point.y, sky_point.z, 5.0], [cavity.x, cavity.y, cavity.z, 5.0]];
+    let mut open = Vec::new();
+    for distance in [20.0f32, 1200.0, 5000.0] {
+        let cam = sky_point + Vec3::X * distance;
+        frame.cam_pos = [cam.x, cam.y, cam.z, 0.001];
+        let r = run_probe(&gpu, &renderer, &frame, &points);
+        assert!(r[0][0] > 0.03, "night open ground is black at {distance}: {:?}", r[0]);
+        assert!(r[1][0] > 0.005 && r[1][0] < 0.6 * r[0][0], "night cavity floor at {distance}: {:?} vs {:?}", r[1], r[0]);
+        open.push(r[0][0]);
+    }
+    assert!(open.iter().all(|v| (v - open[0]).abs() < 0.005), "night ambient drifts with distance: {open:?}");
+}
+
+/// Shadows Off shades a whole voxel: the sun term no longer depends on the face normal. With shadows
+/// on it still does (sun at the horizon, faces turned to and away from it).
+#[test]
+#[ignore = "requires native GPU"]
+fn shadows_off_sun_term_ignores_face_normal() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let (renderer, mut frame, _cavity, sky_point) = cavity_scene(&gpu, 40.0);
+    frame.sun_dir = [1.0, 0.0, 0.0, 1.0];
+    frame.cam_pos = [sky_point.x, sky_point.y, sky_point.z, 0.001];
+    let points = [[sky_point.x, sky_point.y, sky_point.z, 6.0]];
+    frame.params[3] = 1.0;
+    let on = run_probe(&gpu, &renderer, &frame, &points)[0];
+    frame.params[3] = -1.0;
+    let off = run_probe(&gpu, &renderer, &frame, &points)[0];
+    assert!((on[0] - on[1]).abs() > 0.5, "shadows on keeps Lambert: {on:?}");
+    assert!((off[0] - off[1]).abs() < 1e-4 && (off[0] - off[2]).abs() < 1e-4, "shadows off varies by face: {off:?}");
 }
