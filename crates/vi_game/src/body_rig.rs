@@ -97,11 +97,15 @@ pub enum Clip {
     Land,
     /// Crouched, walking.
     CrouchWalk,
-    /// Crouched, standing: the first frame of the crouch-walk clip.
+    /// Crouched, standing: a paused frame of the crouch-walk clip.
     CrouchIdle,
 }
 
 impl Clip {
+    fn is_crouch(self) -> bool {
+        matches!(self, Clip::CrouchWalk | Clip::CrouchIdle)
+    }
+
     pub const ALL: [Clip; 13] = [Clip::Idle, Clip::Walk, Clip::Run, Clip::ShovelIdle, Clip::ShovelRun, Clip::ShovelDig, Clip::DrillWork, Clip::Fly, Clip::FlyFalling, Clip::FlyLeft, Clip::Land, Clip::CrouchWalk, Clip::CrouchIdle];
 
     pub fn name(self) -> &'static str {
@@ -197,6 +201,8 @@ pub struct BodyPose {
     pub leg_fade: Option<(Clip, f32, f32)>,
     /// Both hands hold the tool (hand drill): the arms reach its two handles.
     pub two_hand: bool,
+    /// The drill is working even while the crouch clip drives the body.
+    pub drilling: bool,
     /// Seconds of standing breathing, always running; drives the procedural idle.
     pub breath: f32,
     /// Share of the idle sway that reaches the shoulders and arms: 1 with empty hands standing,
@@ -269,6 +275,7 @@ pub struct BodyRig {
     legs: Playing,
     legs_previous: Option<(Playing, f32)>,
     two_hand: bool,
+    drilling: bool,
     breath: f32,
     idle_arms: f32,
     /// Smoothed share 0..1 of the arms' dig-clip grip while the blade is loaded.
@@ -290,8 +297,7 @@ pub struct BodyRig {
 }
 
 impl Clip {
-    /// Clips held on their first frame, the standing sway being procedural (see `BodyPose::breath`).
-    /// Empty-handed standing plays `Anim_Idle` in full instead.
+    /// Poses whose animation clock stays paused while standing still.
     pub fn is_idle(self) -> bool {
         matches!(self, Clip::ShovelIdle | Clip::CrouchIdle)
     }
@@ -366,7 +372,7 @@ fn turn(v: Vec3, up: Vec3, angle: f32) -> Vec3 {
 
 impl BodyRig {
     pub fn new(heading: Vec3) -> Self {
-        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, twist: 0.0, throw: None, dig: None, air_time: 0.0, peak_fall: 0.0, land_left: 0.0, fly_dir: None, was_orbit: false, head_ease_left: 0.0 }
+        Self { torso: heading, main: Playing { clip: Clip::Idle, time: 0.0 }, previous: None, head_yaw: 0.0, head_pitch: 0.0, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_reverse: false, legs: Playing { clip: Clip::Idle, time: 0.0 }, legs_previous: None, two_hand: false, drilling: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, twist: 0.0, throw: None, dig: None, air_time: 0.0, peak_fall: 0.0, land_left: 0.0, fly_dir: None, was_orbit: false, head_ease_left: 0.0 }
     }
 
     /// A body standing still and facing `heading`, for scenes that have no rig of their own.
@@ -378,7 +384,39 @@ impl BodyRig {
         rig.pose()
     }
 
+    pub fn airborne(&self, grounded: bool, v_up: f32, jetting: bool) -> bool {
+        air_phase(grounded, self.air_time, v_up, jetting) != AirPhase::Ground
+    }
+
     pub fn update(&mut self, i: &RigInput) {
+        let fall_m_s = -i.velocity.dot(i.up);
+        let was_air = self.air_time >= AIR_GRACE_S;
+        if i.grounded {
+            if was_air && self.peak_fall > LAND_MIN_FALL_M_S {
+                self.land_left = LAND_S;
+            }
+            self.air_time = 0.0;
+            self.peak_fall = 0.0;
+        } else {
+            self.air_time += i.dt;
+            self.peak_fall = self.peak_fall.max(fall_m_s);
+        }
+        self.land_left = (self.land_left - i.dt).max(0.0);
+        let phase = air_phase(i.grounded, self.air_time, -fall_m_s, i.jetting);
+        let airborne = phase != AirPhase::Ground;
+        let hands_free;
+        let i = if airborne {
+            self.land_left = 0.0;
+            self.aim_weight = 0.0;
+            self.grip = 0.0;
+            hands_free = RigInput {
+                tool: Tool::Empty, swing: None, working: false, throw: None,
+                aiming: false, crouch: false, pouring: false, ..*i
+            };
+            &hands_free
+        } else {
+            i
+        };
         let heading = (i.heading - i.up * i.heading.dot(i.up)).normalize_or(self.torso);
         self.torso = (self.torso - i.up * self.torso.dot(i.up)).normalize_or(heading);
         let ground = i.velocity - i.up * i.velocity.dot(i.up);
@@ -505,33 +543,15 @@ impl BodyRig {
         self.aim_yaw += (arm_yaw - self.aim_yaw) * ease(AIM_FOLLOW_RATE);
         self.aim_pitch += (arm_pitch - self.aim_pitch) * ease(AIM_FOLLOW_RATE);
 
-        let fall_m_s = -i.velocity.dot(i.up);
-        // A short loss of contact (a step on a voxel slope) is still ground; flight clips need
-        // `AIR_GRACE_S` of air or the jetpack. Landing hard plays the landing clip briefly.
-        let was_air = self.air_time >= AIR_GRACE_S;
-        if i.grounded {
-            if was_air && self.peak_fall > LAND_MIN_FALL_M_S {
-                self.land_left = LAND_S;
-            }
-            self.air_time = 0.0;
-            self.peak_fall = 0.0;
-        } else {
-            self.air_time += i.dt;
-            self.peak_fall = self.peak_fall.max(fall_m_s);
-        }
-        self.land_left = (self.land_left - i.dt).max(0.0);
-        let phase = air_phase(i.grounded, self.air_time, -fall_m_s, i.jetting);
-        let airborne = phase != AirPhase::Ground;
-        if airborne {
-            self.land_left = 0.0;
-        }
         let dash_dir = (i.dashing && speed > 1.0).then(|| FlyDir::of(signed_angle(self.torso, dir, i.up), self.fly_dir));
         self.fly_dir = dash_dir;
         let fly_dir = dash_dir.unwrap_or_default();
         let landing = self.land_left > 0.0 && !moving && i.tool == Tool::Empty;
         let state = AirState { airborne, phase, landing, fly_dir, crouch: i.crouch };
         let want = Self::choose(i, digging, moving, speed, state);
-        if want != self.main.clip {
+        if want.is_crouch() && self.main.clip.is_crouch() {
+            self.main.clip = want;
+        } else if want != self.main.clip {
             self.previous = Some((self.main, FADE_S));
             self.main = Playing { clip: want, time: if want == Clip::Land { LAND_FROM_S } else { 0.0 } };
         }
@@ -574,9 +594,11 @@ impl BodyRig {
             self.grip = 1.0;
         }
         self.two_hand = i.tool == Tool::HandDrill;
+        self.drilling = self.two_hand && i.working;
         self.throw = i.throw.filter(|p| *p < 1.0);
         self.main.time = match (want, self.dig) {
             (Clip::ShovelDig, Some((phase, _))) => phase * DIG_CLIP_S,
+            (clip, _) if clip.is_crouch() => self.main.time + i.dt * rate,
             _ => (self.main.time + i.dt * rate).max(0.0),
         };
         // The legs have a clip of their own so tool clips never freeze the stride.
@@ -591,11 +613,13 @@ impl BodyRig {
         } else {
             Clip::Idle
         };
-        if leg_want != self.legs.clip {
+        if leg_want.is_crouch() && self.legs.clip.is_crouch() {
+            self.legs.clip = leg_want;
+        } else if leg_want != self.legs.clip {
             self.legs_previous = Some((self.legs, FADE_S));
             self.legs = Playing { clip: leg_want, time: 0.0 };
         }
-        self.legs.time = if leg_want.is_full_body() {
+        self.legs.time = if leg_want.is_full_body() || want.is_crouch() {
             self.main.time
         } else {
             self.legs.time + i.dt * match leg_want {
@@ -628,18 +652,15 @@ impl BodyRig {
         } else {
             Clip::Run
         };
-        // In the air the body poses itself the same way whatever it holds, unless the tool is in use.
-        let free = i.tool == Tool::Empty || !(i.working || i.swing.is_some() || i.aiming || dig);
         match i.tool {
             // Any thrust (rise, dash, descent) plays the flight clip, whatever the vertical
             // speed; the fall clip is for free fall only; a plain rise stands in the idle pose.
-            _ if air.phase == AirPhase::Fly && free => if i.dashing && matches!(air.fly_dir, FlyDir::Left | FlyDir::Right) { Clip::FlyLeft } else { Clip::Fly },
-            _ if air.phase == AirPhase::Fall && free => Clip::FlyFalling,
-            Tool::Shovel if air.airborne && free => Clip::ShovelIdle,
-            _ if air.airborne && free => Clip::Idle,
-            Tool::Empty if air.landing => Clip::Land,
-            Tool::Empty if air.crouch && !moving => Clip::CrouchIdle,
+            _ if air.phase == AirPhase::Fly => if i.dashing && matches!(air.fly_dir, FlyDir::Left | FlyDir::Right) { Clip::FlyLeft } else { Clip::Fly },
+            _ if air.phase == AirPhase::Fall => Clip::FlyFalling,
+            _ if air.airborne => Clip::Idle,
             Tool::Shovel if dig => Clip::ShovelDig,
+            _ if air.crouch => if moving { Clip::CrouchWalk } else { Clip::CrouchIdle },
+            Tool::Empty if air.landing => Clip::Land,
             Tool::Shovel if run => Clip::ShovelRun,
             Tool::Shovel => Clip::ShovelIdle,
             Tool::HandDrill if i.working => Clip::DrillWork,
@@ -664,6 +685,7 @@ impl BodyRig {
             leg_time: self.legs.time,
             leg_fade: self.legs_previous.map(|(p, left)| (p.clip, p.time, (left / FADE_S).clamp(0.0, 1.0))),
             two_hand: self.two_hand,
+            drilling: self.drilling,
             breath: self.breath,
             idle_arms: self.idle_arms,
             grip: self.grip,
@@ -850,24 +872,24 @@ mod tests {
     }
 
     #[test]
-    fn idle_plays_only_on_the_ground() {
+    fn falling_stows_tools_even_when_they_are_in_use() {
         let mut rig = BodyRig::new(Vec3::Z);
-        let mut i = input(Vec3::Z, Vec3::ZERO);
+        let mut i = input(Vec3::Z, -Vec3::Y * 2.0);
         i.grounded = false;
-        // A tool in use keeps its own clip in the air; a free hand poses like the empty one.
         i.working = true;
         for tool in [Tool::Shovel, Tool::Vacuum, Tool::Pickaxe, Tool::HandDrill] {
             i.tool = tool;
-            // Past the slow-contact-loss window (`COYOTE_MAX_S`) the body is really airborne.
-            let clip = settle(&mut rig, &i, 40).clip;
-            assert!(!matches!(clip, Clip::Idle | Clip::ShovelIdle), "{tool:?} idles in the air");
+            let pose = settle(&mut rig, &i, 40);
+            assert_eq!((pose.clip, pose.leg_clip), (Clip::FlyFalling, Clip::FlyFalling), "{tool:?}");
+            assert!(!pose.two_hand);
         }
         i.working = false;
         i.tool = Tool::Empty;
+        i.velocity = Vec3::ZERO;
         settle(&mut rig, &i, 200);
         assert_eq!(rig.pose().clip, Clip::Idle, "empty hands hang in the idle pose when not falling");
         i.grounded = true;
-        rig.update(&i);
+        ticks(&mut rig, &i, 40);
         assert_eq!(rig.pose().clip, Clip::Idle);
     }
 
@@ -1313,13 +1335,13 @@ mod tests {
         assert_eq!(settle(&mut rig, &i, 10).clip, Clip::FlyLeft);
         i.velocity = Vec3::Z * 3.0 - Vec3::Y * 2.0;
         assert_eq!(settle(&mut rig, &i, 10).clip, Clip::Fly);
-        // A held tool falls like empty hands; in use it keeps its own clip.
+        // The tool stays stowed even if its action button is held.
         (i.dashing, i.jetting) = (false, false);
         i.velocity = -Vec3::Y * 6.0;
         i.tool = Tool::Shovel;
         assert_eq!(settle(&mut rig, &i, 5).clip, Clip::FlyFalling);
         i.working = true;
-        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::ShovelRun);
+        assert_eq!(settle(&mut rig, &i, 5).clip, Clip::FlyFalling);
     }
 
     fn ticks(rig: &mut BodyRig, i: &RigInput, n: usize) {
@@ -1403,6 +1425,7 @@ mod tests {
     fn crouching_plays_the_crouch_clips() {
         let mut rig = BodyRig::new(Vec3::Z);
         let mut i = input(Vec3::Z, Vec3::ZERO);
+        i.tool = Tool::Shovel;
         i.crouch = true;
         ticks(&mut rig, &i, 30);
         let p = rig.pose();
@@ -1414,6 +1437,15 @@ mod tests {
         let p = rig.pose();
         assert_eq!((p.clip, p.leg_clip), (Clip::CrouchWalk, Clip::CrouchWalk));
         assert!(p.time > 0.1);
+        assert_eq!(p.time, p.leg_time);
+        i.velocity = Vec3::ZERO;
+        ticks(&mut rig, &i, 30);
+        let stopped = rig.pose();
+        assert_eq!((stopped.clip, stopped.leg_clip), (Clip::CrouchIdle, Clip::CrouchIdle));
+        assert_eq!((stopped.time, stopped.leg_time), (p.time, p.leg_time));
+        i.velocity = Vec3::Z;
+        rig.update(&i);
+        assert!(rig.pose().time > stopped.time);
     }
 
     #[test]

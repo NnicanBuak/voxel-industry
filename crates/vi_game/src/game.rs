@@ -226,6 +226,51 @@ mod input_tests {
     }
 
     #[test]
+    fn working_tools_use_the_world_pass_only_with_a_reachable_first_person_target() {
+        use vi_render::ModelLayer;
+
+        let mut game = Game::new(load_config(96), load_materials()).unwrap();
+        game.player.grounded = true;
+        let (eye, look) = game.aim_eye_look();
+        let target = RayHit {
+            cell: glam::IVec3::ZERO, normal: glam::IVec3::Y,
+            distance: VPM, point: eye + look * VPM, material: 1,
+        };
+        for tool in [Tool::Shovel, Tool::HandDrill, Tool::Pickaxe] {
+            game.tools.tool = tool;
+            game.target = None;
+            let idle = game.model_instances();
+            assert!(idle.iter().any(|m| m.layer == ModelLayer::Viewmodel));
+            let world_models = idle.iter().filter(|m| m.layer == ModelLayer::World).count();
+
+            game.target = Some(target);
+            let aimed = game.model_instances();
+            assert!(aimed.iter().all(|m| m.layer != ModelLayer::Viewmodel));
+            assert!(aimed.iter().filter(|m| m.layer == ModelLayer::World).count() > world_models);
+
+            game.target = Some(RayHit { distance: 4.0 * VPM, point: eye + look * (4.0 * VPM), ..target });
+            assert!(game.model_instances().iter().any(|m| m.layer == ModelLayer::Viewmodel));
+        }
+
+        game.target = Some(target);
+        game.tools.tool = Tool::Shovel;
+        let surface = game.working_surface().unwrap();
+        let blade = game.shovel_blade_point().unwrap();
+        assert!(blade.abs_diff_eq(surface.origin + surface.up * (0.12 * VPM), 1e-4));
+
+        game.player.grounded = false;
+        game.player.velocity = -game.player.up(&game.world) * (5.0 * VPM);
+        game.update_body_rig(0.25);
+        for third_person in [false, true] {
+            game.third_person = third_person;
+            let models = game.model_instances();
+            assert!(models.iter().all(|m| m.layer != ModelLayer::Viewmodel));
+            assert_eq!(models.iter().filter(|m| m.layer == ModelLayer::Player).count(), 1);
+            assert!(models.iter().all(|m| m.asset.animation_index("Lopata_Kopka").is_none()));
+        }
+    }
+
+    #[test]
     fn third_person_aim_hits_the_point_under_the_screen_centre() {
         let mut game = Game::new(load_config(640), load_materials()).unwrap();
         crate::scenarios::run(&mut game, "tutorial-resource-natural", 0, 1).unwrap();
@@ -820,7 +865,7 @@ impl Game {
         // Always present so the body's shadow exists in first person, where it is not drawn.
         let intro_player = self.intro_player();
         let player = intro_player.as_ref().unwrap_or(&self.player);
-        let body_visible = self.third_person_rig(player).is_some_and(|(_, back)| back >= THIRD_PERSON_MIN_BACK_M * VPM);
+        let body_visible = self.player_body_visible(player);
         let pose = if intro_player.is_some() {
             crate::body_rig::BodyRig::standing(player.heading, player.pitch, player.up(&self.world))
         } else {
@@ -836,30 +881,36 @@ impl Game {
                 self.player.feet + lift - up * (0.10 * VPM), basis_rotation(up, self.player.heading), self.tutorial.capsule_openness(),
             ));
         }
-        let third_person_body = (body_visible && self.camera_override.is_none()).then(|| body.clone());
-        let first_person = self.camera_override.is_none() && !body_visible;
-        let first_person_body = first_person.then(|| body.clone());
-        models.push(body);
+        models.push(body.clone());
         models.extend(self.box_models.instances(self.object_instances_with_held(false).into_iter().filter(|o| o.block >= 0.0)));
-        if let Some(body) = third_person_body {
+        if self.camera_override.is_some() || (intro_player.is_none() && self.tools_hidden_in_air()) {
+            return models;
+        }
+        let held = self.held_tool(self.tools.swing_phase(0.0));
+        let tool = held.tool;
+        if body_visible {
             // The tool sits in the animated hands of the visible body.
-            let tool = self.held_tool(self.tools.swing_phase(0.0)).tool;
             if PlayerModel::has_hand_model(tool) {
-                let shovel = self.player_model.tool_instance(&body, &pose, tool, false);
-                models.extend(self.shovel_load_boxes(shovel.as_ref(), tool));
-                models.extend(shovel);
+                let model = self.player_model.tool_instance(&body, &pose, tool, false);
+                models.extend(self.shovel_load_boxes(model.as_ref(), tool));
+                models.extend(model);
             } else {
                 let mut boxes = Vec::new();
                 self.append_held_tool(&mut boxes, Some(&body));
                 models.extend(self.box_models.instances(boxes));
             }
-        }
-        if let Some(body) = first_person_body {
-            // Same body, clips and tool models as in third person; the camera sees only the arms
-            // and the tool, drawn in the foreground pass. The full body above still casts the shadow.
-            // The camera sees no body or arms: only the held item, in the foreground pass. The full
-            // body above still casts the animated shadow and positions the tool.
-            let tool = self.held_tool(self.tools.swing_phase(0.0)).tool;
+        } else if let Some(surface) = self.working_surface() {
+            if tool == Tool::Pickaxe {
+                let mut boxes = Vec::new();
+                self.tool_palette.append_aimed_hammer(&mut boxes, surface, held);
+                models.extend(self.box_models.instances(boxes));
+            } else {
+                let model = self.player_model.aimed_tool(held, surface, Self::shovel_work_phase(&pose));
+                models.extend(self.shovel_load_boxes(Some(&model), tool));
+                models.push(model);
+            }
+        } else {
+            // In the hands the tool uses the foreground pass. The hidden body casts its shadow.
             if PlayerModel::has_hand_model(tool) {
                 if let Some(tool_model) = self.player_model.tool_instance(&body, &pose, tool, true) {
                     models.extend(self.shovel_load_boxes(Some(&tool_model), tool).into_iter().map(|mut m| { m.layer = vi_render::ModelLayer::Viewmodel; m }));
@@ -876,6 +927,24 @@ impl Game {
             }
         }
         models
+    }
+
+    fn working_surface(&self) -> Option<Basis> {
+        let (eye, look) = self.aim_eye_look();
+        let (origin, normal) = self.tools.working_surface(&self.world, self.target.as_ref(), eye, look)?;
+        let up = normal.normalize_or(self.player.up(&self.world));
+        let tangent = |v: Vec3| (v - up * v.dot(up)).try_normalize();
+        let forward = tangent(look).or_else(|| tangent(self.player.heading)).unwrap_or_else(|| up.any_orthonormal_vector());
+        Some(Basis { origin, right: forward.cross(up), up, forward })
+    }
+
+    fn shovel_work_phase(pose: &crate::body_rig::BodyPose) -> Option<f32> {
+        (pose.clip == crate::body_rig::Clip::ShovelDig).then(|| pose.time / crate::body_rig::DIG_CLIP_S)
+    }
+
+    fn tools_hidden_in_air(&self) -> bool {
+        let v_up = self.player.velocity.dot(self.player.up(&self.world)) / VPM;
+        self.body_rig.airborne(self.player.grounded, v_up, self.player.jetting())
     }
 
     /// The portion lying on the shovel's blade as a box model, in the colour of its material.
@@ -1058,7 +1127,6 @@ impl Game {
         self.time += dt;
         let working = if (input.primary && self.tools.intake_available()) || input.secondary { 1.0 } else { 0.0 };
         self.arm_work += (working - self.arm_work) * (1.0 - (-10.0 * dt).exp());
-        self.update_body_rig(dt);
         // Do not use sim_acc for the hand: the async worker resets it before publishing a pose.
         let target = self.tools.swing_phase(0.0)
             .map(|phase| tool_model::swing_pose(self.tools.tool, phase)).unwrap_or_default();
@@ -1111,6 +1179,7 @@ impl Game {
         self.update_space_death();
 
         self.refresh_target();
+        self.update_body_rig(dt);
         self.update_tutorial(dt);
 
         let sim_dt = 1.0 / SIM_HZ;
@@ -1860,6 +1929,10 @@ impl Game {
         Some((aim, self.clear_distance(aim, -forward, THIRD_PERSON_BACK_M * VPM)))
     }
 
+    fn player_body_visible(&self, player: &Player) -> bool {
+        self.third_person_rig(player).is_some_and(|(_, back)| back >= THIRD_PERSON_MIN_BACK_M * VPM)
+    }
+
     /// The view the player sees, which is `camera()` pulled back in third person. Anything that
     /// projects world points onto the screen uses this; aiming uses `camera()`.
     pub fn view_camera(&self) -> Camera {
@@ -2017,9 +2090,16 @@ impl Game {
     /// Centre of the animated shovel's blade, world voxels.
     fn shovel_blade_point(&self) -> Option<Vec3> {
         let pose = self.body_rig.pose();
+        if self.camera_override.is_none() && !self.tools_hidden_in_air() && !self.player_body_visible(&self.player) {
+            if let Some(surface) = self.working_surface() {
+                let held = self.held_tool(self.tools.swing_phase(0.0));
+                let shovel = self.player_model.aimed_tool(held, surface, Self::shovel_work_phase(&pose));
+                return Some(self.player_model.shovel_blade_point(&shovel));
+            }
+        }
         let body = self.player_model.body_instance(&self.player, &self.world, &pose, true);
         let shovel = self.player_model.tool_instance(&body, &pose, Tool::Shovel, true)?;
-        self.player_model.shovel_blade_point(&shovel)
+        Some(self.player_model.shovel_blade_point(&shovel))
     }
 
     /// Nozzle position and direction of the vacuum in the player's hands, world voxels.
@@ -2094,7 +2174,7 @@ impl Game {
                 rotation: v.obb.rotation.to_array(),
             })
             .collect();
-        if include_held && self.camera_override.is_none() {
+        if include_held && self.camera_override.is_none() && !self.tools_hidden_in_air() {
             self.append_held_tool(&mut objects, None);
         }
         let (eye, look) = self.aim_eye_look();
