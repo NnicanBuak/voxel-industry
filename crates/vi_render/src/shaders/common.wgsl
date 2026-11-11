@@ -1771,6 +1771,17 @@ fn sun_sky_access(p: vec3f) -> f32 {
     return smoothstep(0.35, 0.9, light_levels(p).x);
 }
 
+// Share (0..1) of open sky at `p` for fog in-scattering. Like `light_levels3`, but cells whose
+// light is not computed yet (and anything outside both windows) read as open sky in both windows,
+// so the fog never turns black while light streams in. Known sealed rock and caves stay 0.
+fn fog_sky_access(p: vec3f) -> f32 {
+    let fine = light_window(p, 8.0, frame.light_origin, LIGHT_BASE, false);
+    if (fine.w >= 1.0) { return light_curve(fine.x); }
+    let far = light_window(p, 32.0, frame.light_far, LIGHT_FAR_BASE, false);
+    let outer = mix(1.0, far.x, far.w);
+    return light_curve(mix(outer, select(1.0, fine.x, fine.w > 0.0), fine.w));
+}
+
 // Brightness of a light level: roughly Minecraft's 0.75^(15 - level), 1 at full level.
 // Level 0 is pitch black: the curve fades to exactly zero over the first level.
 fn light_curve(level: f32) -> f32 {

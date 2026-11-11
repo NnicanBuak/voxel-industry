@@ -49,6 +49,10 @@ fn run_probe(gpu: &crate::Gpu, renderer: &VoxelRenderer, frame: &FrameUniforms, 
                     if (gid.x >= arrayLength(&queries)) { return; }
                     let p = queries[gid.x].xyz;
                     let up = vec3f(0.0, 1.0, 0.0);
+                    if (queries[gid.x].w > 1.5) {
+                        answers[gid.x] = vec4f(fog_sky_access(p), 0.0, 0.0, 0.0);
+                        return;
+                    }
                     if (queries[gid.x].w > 0.5) {
                         answers[gid.x] = vec4f(lighting_raw(p, up, 0.0, 1.0).r, lighting(p, up, 0.0, 1.0).r, 0.0, 0.0);
                         return;
@@ -300,6 +304,69 @@ fn unclassified_light_cells_read_dark_not_sky() {
     gpu.queue.write_buffer(&renderer.materials, LIGHT_BASE_VEC4 * 16, bytemuck::cast_slice(&unknown));
     let dark = run_probe(&gpu, &renderer, &frame, &points);
     assert!(dark[0][0] < 0.01, "unknown cells read as sky light: {}", dark[0][0]);
+}
+
+/// Fog sky access (probe mode w = 2) must be 1 outside light coverage and for unclassified cells
+/// (else the fog goes black while light streams in), and 0 in known sealed rock.
+#[test]
+#[ignore = "requires native GPU"]
+fn fog_sky_access_ignores_unloaded_light() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let mut world = vi_world::test_util::small_world(64);
+    let mut renderer = VoxelRenderer::new_cached(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &world,
+        gpu.pipeline_cache.clone(),
+    );
+    let centre = world.center();
+    let sky_point = centre + Vec3::Y * (world.radius() + 6.0);
+    // 24³ voxels of air sealed 40 voxels under the surface, aligned to bricks.
+    let lo: IVec3 = ((centre + Vec3::Y * (world.radius() - 40.0)).as_ivec3() >> 3) << 3;
+    for z in 0..24 {
+        for y in 0..24 {
+            for x in 0..24 {
+                world.set(lo + IVec3::new(x, y, z), vi_core::AIR);
+            }
+        }
+    }
+    renderer.set_focus(sky_point);
+    renderer.cave_ambient = 0.0;
+    for _ in 0..4000 {
+        renderer.sync(&gpu.device, &gpu.queue, &mut world);
+        if renderer.light.ready && renderer.light.far_ready {
+            break;
+        }
+    }
+    assert!(renderer.light.ready && renderer.light.far_ready, "light never settled");
+    renderer.sync(&gpu.device, &gpu.queue, &mut world);
+    let (o, f) = (renderer.light.field.origin(), renderer.light.far.origin());
+    let mut frame = FrameUniforms::zeroed();
+    frame.light_origin = [o.x, o.y, o.z, LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.light_far = [f.x, f.y, f.z, FAR_LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.sun_dir = [0.0, 1.0, 0.0, 1.0];
+    frame.world = [centre.x, centre.y, centre.z, 0.0];
+    frame.params = [0.0, 1.0, 1.0, -1.0];
+    let cavity = (lo + IVec3::splat(12)).as_vec3();
+    let far_away = sky_point + Vec3::X * 1.0e6;
+    let points = [
+        [cavity.x, cavity.y, cavity.z, 2.0],
+        [sky_point.x, sky_point.y, sky_point.z, 2.0],
+        [far_away.x, far_away.y, far_away.z, 2.0],
+    ];
+    let a = run_probe(&gpu, &renderer, &frame, &points);
+    assert!(a[0][0] < 0.01, "sealed cavity fog access {}", a[0][0]);
+    assert!(a[1][0] > 0.9, "open sky fog access {}", a[1][0]);
+    assert!(a[2][0] > 0.99, "outside coverage fog access {}", a[2][0]);
+
+    // Everything unclassified: fog must read open sky, even in the known cavity.
+    let unknown = vec![vi_world::light::UNKNOWN_SAMPLE as f32; LIGHT_WINDOW.pow(3) as usize + FAR_LIGHT_WINDOW.pow(3) as usize];
+    gpu.queue.write_buffer(&renderer.materials, LIGHT_BASE_VEC4 * 16, bytemuck::cast_slice(&unknown));
+    let b = run_probe(&gpu, &renderer, &frame, &points);
+    for (i, r) in b.iter().enumerate() {
+        assert!(r[0] > 0.99, "unclassified point {i} fog access {}", r[0]);
+    }
 }
 
 /// The cave ambient layer must never reach the light field: the same world settles to
