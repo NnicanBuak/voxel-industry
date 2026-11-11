@@ -1669,7 +1669,7 @@ var<private> gi_share: f32 = 0.0;
 // Sunlight plus hemispheric ambient at a point with shading normal `n`. Day-side ambient
 // stands in for light bounced off surrounding regolith; the night side keeps faint earthshine.
 fn lighting(p: vec3f, n: vec3f, shadow: f32, ao: f32) -> vec3f {
-    return cave_ambient_lift(lighting_raw(p, n, shadow, ao), length(p - frame.cam_pos.xyz) * 0.1);
+    return cave_ambient_lift(lighting_raw(p, n, shadow, ao), length(p - frame.cam_pos.xyz));
 }
 
 // `lighting` without the cave ambient layer: the shadow-ratio pass must not see the lift.
