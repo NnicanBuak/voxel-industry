@@ -14,6 +14,8 @@ pub const PLAYER_LIGHT_RADIUS_M: f32 = 5.0;
 pub const FLAG_CONE: u32 = 1;
 /// Shader flag bit: smooth player glow at the exact camera position.
 pub const FLAG_GLOW: u32 = 2;
+/// Shader flag bit: voxel-stepped flashlight cone (Low).
+pub const FLAG_VOXEL_CONE: u32 = 4;
 
 /// Quality of moving light sources.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -59,9 +61,25 @@ impl DynamicLight {
     pub fn shader_flags(self, flashlight: bool) -> u32 {
         match self {
             Self::High => FLAG_GLOW | if flashlight { FLAG_CONE } else { 0 },
+            Self::Low if flashlight => FLAG_VOXEL_CONE,
             Self::Off | Self::Low => 0,
         }
     }
+}
+
+/// CPU mirror of the Low voxel cone in `lighting_with` (common.wgsl). Returns the cone mask (0..1)
+/// for the surface point `p` with normal `n`; `eye`/`fwd` are the exact camera position and look
+/// direction. Eye and lit voxel snap to voxel centres and `fwd` to 1/4 steps, so the result is
+/// constant inside a voxel and for any sub-voxel camera shift that keeps the same voxel.
+pub fn voxel_cone_mask(p: glam::Vec3, n: glam::Vec3, eye: glam::Vec3, fwd: glam::Vec3) -> f32 {
+    let half = glam::Vec3::splat(0.5);
+    let vq = (p - n * 0.5).floor() + half;
+    let eq = eye.floor() + half;
+    let fq = ((fwd * 4.0).round() + glam::Vec3::splat(1e-4)).normalize();
+    let to_eye = (eq - vq + glam::Vec3::splat(1e-4)).normalize();
+    let x = ((-to_eye).dot(fq) - 0.88) / (0.97 - 0.88);
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
 /// CPU mirror of `smooth_flash_level` in common.wgsl. `level` is the grid block light (0..1) at
@@ -120,7 +138,43 @@ mod tests {
     #[test]
     fn low_snaps_to_the_given_brick_and_flashlight_overrides_glow() {
         assert_eq!(DynamicLight::Low.emitters(true, BRICK), vec![(BRICK, FLASHLIGHT_LEVEL)]);
-        assert_eq!(DynamicLight::Low.shader_flags(true), 0, "Low never uses exact positions");
+        assert_eq!(DynamicLight::Low.shader_flags(true), FLAG_VOXEL_CONE, "Low uses the voxel cone only");
+        assert_eq!(DynamicLight::Low.shader_flags(false), 0);
+    }
+
+    #[test]
+    fn low_cone_is_constant_inside_a_voxel_and_ignores_subvoxel_camera_shift() {
+        let n = Vec3::Y;
+        let fwd = Vec3::new(0.2, -0.1, 1.0).normalize();
+        let eye = Vec3::new(10.2, 20.3, 5.1);
+        // Cone edge: sweep a plane of surface points and compare every sample with its voxel centre.
+        for x in 0..40 {
+            for z in 0..40 {
+                let p = Vec3::new(x as f32 + 0.1, 19.0, z as f32 + 0.1);
+                let q = Vec3::new(x as f32 + 0.9, 19.0, z as f32 + 0.8);
+                let base = voxel_cone_mask(p, n, eye, fwd);
+                assert_eq!(base, voxel_cone_mask(q, n, eye, fwd), "mask varies inside voxel");
+                let shifted = eye + Vec3::new(0.6, -0.2, 0.7);
+                assert_eq!(base, voxel_cone_mask(p, n, shifted, fwd), "subvoxel camera shift changed mask");
+            }
+        }
+    }
+
+    #[test]
+    fn low_cone_has_stepped_edge_and_high_cone_moves_with_subvoxel_shift() {
+        let n = Vec3::Y;
+        let fwd = Vec3::Z;
+        let eye = Vec3::new(10.1, 20.5, 5.1);
+        let lit = (0..40).filter(|&x| voxel_cone_mask(Vec3::new(x as f32 + 0.5, 19.0, 30.0), n, eye, fwd) > 0.0).count();
+        assert!(lit > 0 && lit < 40, "cone should cover part of the row, got {lit}");
+        // High mirrors the shader's exact cone: it reacts to a sub-voxel shift.
+        let exact = |p: Vec3, e: Vec3| {
+            let x = (((p - e).normalize()).dot(fwd) - 0.88) / 0.09;
+            let x = x.clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        let p = Vec3::new(18.5, 19.0, 30.0);
+        assert_ne!(exact(p, eye), exact(p, eye + Vec3::new(0.6, 0.0, 0.0)));
     }
 
     #[test]

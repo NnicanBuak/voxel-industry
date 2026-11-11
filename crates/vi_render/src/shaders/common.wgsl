@@ -1829,7 +1829,18 @@ fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -
     // the exact camera position (High). Low and Off leave the bits clear and use the brick grid only.
     let to_cam = normalize(delta);
     let cone = smoothstep(0.88, 0.97, dot(-to_cam, frame.cam_fwd.xyz));
-    let torch = f32(flags & 1u) * cone * max(dot(n, to_cam), 0.0) / (1.0 + distance_m * distance_m * 0.04);
+    // Low (bit 2): voxel cone. Eye at its voxel centre, direction snapped to 1/4 steps, the lit
+    // point is the centre of the voxel under the surface, so the mask is constant per voxel.
+    // Keep in sync with `voxel_cone_mask` in dynamic_light.rs.
+    let vq = floor(p - n * 0.5) + vec3f(0.5);
+    let eq = floor(frame.cam_pos.xyz) + vec3f(0.5);
+    let fq = normalize(round(frame.cam_fwd.xyz * 4.0) + vec3f(1e-4));
+    let dq = eq - vq;
+    let vcone = smoothstep(0.88, 0.97, dot(-normalize(dq + vec3f(1e-4)), fq));
+    let vdist_m = length(dq) * 0.1;
+    let vtorch = f32((flags >> 2u) & 1u) * vcone * max(dot(n, normalize(dq + vec3f(1e-4))), 0.0)
+        / (1.0 + vdist_m * vdist_m * 0.04);
+    let torch = f32(flags & 1u) * cone * max(dot(n, to_cam), 0.0) / (1.0 + distance_m * distance_m * 0.04) + vtorch;
     // Keep PLAYER_LIGHT_RADIUS_M in sync with dynamic_light.rs.
     let glow_fade = clamp(1.0 - distance_m / 5.0, 0.0, 1.0);
     let glow = f32((flags >> 1u) & 1u) * glow_fade * glow_fade * (0.25 + 0.75 * max(dot(n, to_cam), 0.0));
