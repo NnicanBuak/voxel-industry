@@ -127,6 +127,27 @@ pub fn removal_hit(world: &World, machines: &MachineSystem, hit: Option<&RayHit>
 }
 
 pub fn preview_result(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Result<RailPlan, vi_machines::rail::RailBuildError> {
+    machines.rail_plan(world, preview_command(tools, world, machines, hit, eye, look)?)
+}
+
+/// A refused preview: the reason, plus the route it would have taken when there is one to show.
+#[derive(Clone, Debug)]
+pub struct RailBlocked {
+    pub error: vi_machines::rail::RailBuildError,
+    pub failure: Option<vi_machines::rail::RailFailure>,
+}
+
+/// Like [`preview_result`], but a refused section keeps its ghost route and the offending spot.
+pub fn preview_blocked(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Result<RailPlan, RailBlocked> {
+    let command = preview_command(tools, world, machines, hit, eye, look).map_err(|error| RailBlocked { error, failure: None })?;
+    machines.rail_plan(world, command).map_err(|error| {
+        use vi_machines::rail::RailBuildError as E;
+        let failure = if matches!(error, E::InvalidGeometry | E::Collision) { machines.rail_failure(world, command) } else { None };
+        RailBlocked { error, failure }
+    })
+}
+
+fn preview_command(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Result<RailBuild, vi_machines::rail::RailBuildError> {
     use vi_machines::rail::RailBuildError as E;
     let Tool::Rail(kind) = tools.tool else { return Err(E::InvalidEndpoint) };
     let command = match kind {
@@ -155,12 +176,39 @@ pub fn preview_result(tools: &Toolbelt, world: &World, machines: &MachineSystem,
             RailBuild::Cart { section, distance_m, lane }
         }
     };
-    machines.rail_plan(world, command)
+    Ok(command)
 }
-
 
 pub fn preview(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailPlan> {
     preview_result(tools, world, machines, hit, eye, look).ok()
+}
+
+/// Decimal with a comma and no trailing zeros, rounded towards `round` (-1 down, 1 up, 0 nearest).
+fn number(value: f32, decimals: i32, round: i32) -> String {
+    let scale = 10f32.powi(decimals);
+    let scaled = value * scale;
+    let scaled = match round { r if r < 0 => (scaled + 1e-3).floor(), r if r > 0 => (scaled - 1e-3).ceil(), _ => scaled.round() };
+    let text = format!("{:.*}", decimals as usize, scaled / scale);
+    text.trim_end_matches('0').trim_end_matches('.').replace('.', ",")
+}
+
+/// Player-facing reason with the numbers that explain it: what the route has and what it needs.
+pub fn fault_label(fault: vi_machines::rail_geometry::RailFault) -> String {
+    use vi_machines::rail_geometry::RailFault::*;
+    match fault {
+        Curvature { radius_m, required_m } => format!("Слишком крутой поворот: радиус {} м, нужно {} м", number(radius_m, 2, -1), number(required_m, 2, 1)),
+        Slope { degrees, max_degrees } => format!("Слишком крутой уклон: {}°, максимум {}°", number(degrees, 1, 1), number(max_degrees, 1, 0)),
+        Length { length_m, max_m } => format!("Слишком длинный рельс: длина {} м, максимум {} м", number(length_m, 1, 1), number(max_m, 1, 0)),
+        Shape => "Выходы соединений не стыкуются: выровняйте направления".into(),
+    }
+}
+
+/// Text under the crosshair for a refused preview.
+pub fn blocked_label(blocked: &RailBlocked) -> String {
+    match blocked.failure.as_ref().and_then(|f| f.diagnosis.violation) {
+        Some(violation) => fault_label(violation.fault),
+        None => error_label(blocked.error).into(),
+    }
 }
 
 pub fn error_label(error: vi_machines::rail::RailBuildError) -> &'static str {
@@ -195,9 +243,9 @@ pub fn apply(tools: &mut Toolbelt, world: &mut World, machines: &mut MachineSyst
         tools.message = Some(if tools.rail_start.is_some() { "Начало выбрано: укажите конец; ПКМ — отмена" } else { "Наведите на поверхность или свободное соединение" }.into());
         return;
     }
-    let plan = match preview_result(tools, world, machines, hit, eye, look) {
+    let plan = match preview_blocked(tools, world, machines, hit, eye, look) {
         Ok(plan) => plan,
-        Err(error) => { tools.message = Some(error_label(error).into()); return; }
+        Err(blocked) => { tools.message = Some(blocked_label(&blocked)); return; }
     };
     match machines.rail_commit(world, plan) {
         Ok(()) => { tools.rail_start = None; tools.message = Some("Monorail built".into()); }
@@ -257,6 +305,64 @@ mod tests {
         tools.apply(&mut world, &mut machines, Some(d), eye_d, look_d, click, 1.0 / 30.0);
         assert_eq!(machines.rails().sections().len(), 1, "obstacle must prevent a second section");
         assert_eq!(tools.message.as_deref(), Some(error_label(vi_machines::rail::RailBuildError::Collision)));
+    }
+
+    #[test]
+    fn fault_labels_show_have_and_need_numbers() {
+        use vi_machines::rail_geometry::RailFault::*;
+        assert!(fault_label(Curvature { radius_m: 0.2, required_m: 0.34 }).contains("радиус 0,2 м, нужно 0,34 м"));
+        assert!(fault_label(Slope { degrees: 27.0, max_degrees: 20.0 }).contains("27°, максимум 20°"));
+        assert!(fault_label(Length { length_m: 23.0, max_m: 20.0 }).contains("длина 23 м, максимум 20 м"));
+        // Rounding never makes a refused value look equal to its limit.
+        assert!(fault_label(Slope { degrees: 20.04, max_degrees: 20.0 }).contains("20,1°, максимум 20°"));
+        assert!(fault_label(Curvature { radius_m: 0.2269, required_m: 0.226_932_1 }).contains("нужно 0,23 м"));
+    }
+
+    #[test]
+    fn refused_preview_keeps_ghost_route_and_reason_while_valid_target_keeps_plan() {
+        use glam::IVec3;
+        use vi_core::AIR;
+        use vi_machines::rail_geometry::RailFault;
+        use vi_world::test_util::small_world;
+
+        let mut world = small_world(256);
+        let machines = MachineSystem::new(world.materials()).unwrap();
+        let rock = world.materials().require("anorthosite").unwrap();
+        let base = (world.center() + Vec3::Y * (world.generator().radius() + 80.0)).floor().as_ivec3();
+        for x in -10..=60 { for z in -10..=35 {
+            world.set(base + IVec3::new(x, -1, z), rock);
+            for y in 0..=40 { world.set(base + IVec3::new(x, y, z), AIR); }
+        } }
+        let point = |x: i32, y: i32, z: i32| (base + IVec3::new(x, y, z)).as_vec3() + Vec3::new(0.5, 0.0, 0.5);
+        let aim = |point: Vec3| {
+            let look = Vec3::new(0.2, -1.0, 0.0).normalize();
+            let eye = point - look * 20.0;
+            let hit = RayHit { cell: (point - Vec3::Y * 0.1).floor().as_ivec3(), normal: IVec3::Y, distance: 20.0, point, material: rock };
+            (hit, eye, look)
+        };
+        let mut tools = Toolbelt::new();
+        tools.toggle_build_menu();
+        tools.select(Tool::Rail(RailTool::Track));
+        let (a, ..) = aim(point(0, 0, 0));
+        tools.rail_start = endpoint(&world, &machines, Some(&a), Vec3::ZERO, Vec3::Y);
+        let start = tools.rail_start.is_some();
+        let (ok, eye, look) = aim(point(40, 0, 0));
+        let (steep, eye_s, look_s) = aim(point(40, 40, 0));
+        if !start {
+            tools.rail_start = endpoint(&world, &machines, Some(&a), a.point + Vec3::Y * 20.0, -Vec3::Y);
+        }
+        assert!(tools.rail_start.is_some());
+
+        let plan = preview_blocked(&tools, &world, &machines, Some(&ok), eye, look);
+        assert!(plan.as_ref().is_ok_and(|p| p.path.is_some()), "valid target keeps the plan: {:?}", plan.err());
+
+        let blocked = preview_blocked(&tools, &world, &machines, Some(&steep), eye_s, look_s).expect_err("too steep");
+        assert_eq!(blocked.error, vi_machines::rail::RailBuildError::InvalidGeometry);
+        let failure = blocked.failure.as_ref().expect("ghost route");
+        assert!(failure.diagnosis.path.as_ref().is_some_and(|p| p.len_m() > 0.0));
+        let violation = failure.diagnosis.violation.expect("reason");
+        assert!(matches!(violation.fault, RailFault::Slope { degrees, .. } if degrees > 20.0));
+        assert!(blocked_label(&blocked).contains("максимум 20°"));
     }
 
     #[test]

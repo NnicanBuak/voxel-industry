@@ -208,4 +208,7 @@
     (name: "compressed_kreep_ore_grit", display_name: "Compressed KREEP ore", state: Solid,
      density: 9.60, hardness: 1.0, color: (0.456, 0.323, 0.533),
      fracture_product: Some("kreep_ore_grit"), compressed_from: Some("kreep_ore_grit"), price: 390.0),
+    // Ghost of a refused rail; emissive red like "glow". Keep last: ids follow list order.
+    (name: "rail_error", display_name: "Rail error", state: Machine,
+     density: 5.0, color: (1.0, 0.12, 0.10)),
 ]

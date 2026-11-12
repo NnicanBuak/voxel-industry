@@ -289,6 +289,7 @@ pub struct ToolPalette {
     paper: u32,
     spark: u32,
     marker: u32,
+    rail_error: u32,
 }
 
 /// What the right hand holds this frame.
@@ -435,6 +436,7 @@ impl ToolPalette {
         let id = |name: &str, fallback: u32| materials.id(name).map_or(fallback, u32::from);
         let dark = id("machine_dark", 0);
         let accent = id("player_accent", dark);
+        let spark_fallback = id("spark", accent);
         Self {
             frame: id("machine_frame", dark),
             dark,
@@ -449,6 +451,7 @@ impl ToolPalette {
             paper: id("dynamite_paper", dark),
             spark: id("spark", accent),
             marker: id("tool_marker", accent),
+            rail_error: id("rail_error", spark_fallback),
         }
     }
 
@@ -532,6 +535,11 @@ impl ToolPalette {
 
     /// Appends the dig-area marker: a ring and rings of dots lying flat on the ground plane
     /// at `center` (voxels) with the given `normal`, hovering just above it.
+    /// Materials of the refused-rail ghost: red route, hot offence, cyan arrows, yellow arcs.
+    pub fn rail_ghost_materials(&self) -> crate::rail_ghost::GhostMaterials {
+        crate::rail_ghost::GhostMaterials { ghost: self.rail_error, hot: self.spark, arrow: self.glow, arc: self.marker }
+    }
+
     pub fn append_dig_marker(&self, out: &mut Vec<ObjectInstance>, center: Vec3, normal: Vec3, radius: f32) {
         const SEGMENTS: usize = 48;
         const HOVER: f32 = 0.35;

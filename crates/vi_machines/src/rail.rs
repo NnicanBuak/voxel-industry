@@ -75,6 +75,16 @@ pub struct RailPlan {
     pub(crate) anchors: Option<(RailAnchor, RailAnchor)>,
 }
 
+/// What a refused section looked like, so the player can see how to fix it.
+#[derive(Clone, Debug)]
+pub struct RailFailure {
+    /// End anchors as routed by the builder, world voxels.
+    pub anchors: (RailAnchor, RailAnchor),
+    pub diagnosis: crate::rail_geometry::RailDiagnosis,
+    /// Centre of the first blocked cell on the route, world voxels.
+    pub blocked_at: Option<glam::Vec3>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RailBuildError {
     InvalidEndpoint, Occupied, InvalidGeometry, Collision, StalePlan,
