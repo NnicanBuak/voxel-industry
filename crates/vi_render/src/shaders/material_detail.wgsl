@@ -144,7 +144,7 @@ fn ice_surface(albedo: vec3f, p: vec3f, rd: vec3f, ns: vec3f, mat_id: u32, shado
 // voxels in MagicaVoxel/gvox; the light it casts is the `glow` channel of the brick light field,
 // tinted by ORE_LIGHT_COLOR. NOTE: ORE_LIGHT_COLOR must equal the colour of kreep_ore in
 // materials.ron (checked by a renderer test).
-const ORE_LIGHT_COLOR: vec3f = vec3f(0.55, 0.16, 0.62);
+const ORE_LIGHT_COLOR: vec3f = vec3f(0.41, 0.29, 0.48);
 const ORE_EMISSION: f32 = 0.35;
 
 fn ore_emission(albedo: vec3f) -> vec3f {
