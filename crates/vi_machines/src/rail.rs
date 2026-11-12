@@ -3,16 +3,18 @@ use std::collections::BTreeMap;
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
+use vi_core::units::RAIL_SCALE;
 use vi_core::MaterialId;
 
 use crate::machines::PortKind;
 use crate::rail_geometry::{RailAnchor, RailMode, RailPath};
 
 pub const CART_CAPACITY: u32 = 64;
-pub const CART_SPEED_M_S: f32 = 2.0;
-pub const CART_SPACING_M: f32 = 0.35;
+/// Scaled with the rails so travel time between ports is unchanged.
+pub const CART_SPEED_M_S: f32 = 2.0 * RAIL_SCALE;
+pub const CART_SPACING_M: f32 = 0.35 * RAIL_SCALE;
 pub const DEPOT_CAPACITY: usize = 4;
-pub const PARKING_PROGRESS_M: f32 = 0.38;
+pub const PARKING_PROGRESS_M: f32 = 0.38 * RAIL_SCALE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RailEndpoint {

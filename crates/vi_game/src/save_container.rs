@@ -6,7 +6,7 @@ use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"VIWSAV\r\n";
 pub const VERSION: u32 = 6;
-pub const RAIL_VERSION: u32 = 7;
+pub const RAIL_VERSION: u32 = 8;
 const MAX_HEADER: usize = 1024 * 1024;
 const MAX_SECTION: u64 = 2 * 1024 * 1024 * 1024;
 

@@ -25,17 +25,17 @@ fn line() -> Line {
     let regolith = world.materials().require("regolith").unwrap();
     let mut machines = system(&world);
     let centre = ground_point(&world, IVec3::ZERO);
-    level_ground(&mut world, centre, 20.0, centre.y);
+    level_ground(&mut world, centre, 30.0, centre.y);
     let origin = centre + Vec3::Y * vox(1.0);
     let a = machines.place(&mut world, Placement::new(MachineKind::Container, origin, Quat::IDENTITY)).unwrap();
-    let b = machines.place(&mut world, Placement::new(MachineKind::Container, origin + Vec3::Z * vox(12.8), Quat::IDENTITY)).unwrap();
+    let b = machines.place(&mut world, Placement::new(MachineKind::Container, origin + Vec3::Z * vox(12.8 * vi_core::units::BUILDING_SCALE), Quat::IDENTITY)).unwrap();
     let from = RailEndpoint::Port { machine: a, kind: PortKind::Output };
     let to = RailEndpoint::Port { machine: b, kind: PortKind::Input };
     let plan = machines.rail_plan(&world, RailBuild::Section { from, to, mode: RailMode::Straight }).expect("section plan");
     machines.rail_commit(&world, plan).expect("section commit");
     let section = machines.rails().sections()[0].id;
     let cell = |p: Vec3| (p + Vec3::Y * vox(1.0)).floor().as_ivec3();
-    let cells = [(a, cell(origin)), (b, cell(origin + Vec3::Z * vox(12.8)))];
+    let cells = [(a, cell(origin)), (b, cell(origin + Vec3::Z * vox(12.8 * vi_core::units::BUILDING_SCALE)))];
     Line { world, machines, a, b, section, regolith, cells }
 }
 

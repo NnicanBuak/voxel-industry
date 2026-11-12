@@ -1,5 +1,6 @@
 //! Monorail aiming and construction. A preview is made with the same authoritative plan used by a click.
 use glam::Vec3;
+use vi_core::units::RAIL_SCALE;
 use vi_machines::MachineSystem;
 use vi_machines::rail::{RailBuild, RailEndpoint, RailLane, RailPlan};
 use vi_machines::rail_geometry::{RailAnchor, RailMode};
@@ -7,7 +8,7 @@ use vi_world::{RayHit, World};
 use crate::tools::{RailTool, Tool, ToolInput, Toolbelt};
 use crate::build_pose::BUILD_REACH_M;
 
-const SNAP_M: f32 = 0.55;
+const SNAP_M: f32 = 0.55 * RAIL_SCALE;
 
 fn ray_point(eye: Vec3, look: Vec3, point: Vec3, limit: f32, radius: f32) -> Option<f32> {
     let t = (point - eye).dot(look);
@@ -61,7 +62,7 @@ pub fn section_hit(world: &World, machines: &MachineSystem, hit: Option<&RayHit>
             if i > 0 { distance += samples[i - 1].position.distance(pose.position) * voxel_m; }
             for (lane, sign) in [(RailLane::Upper, 1.0), (RailLane::Lower, -1.0)] {
                 let point = pose.position + pose.rotation * Vec3::Y * (sign * 0.3 / voxel_m);
-                if let Some(t) = ray_point(eye, look, point, limit, 0.35 / voxel_m) {
+                if let Some(t) = ray_point(eye, look, point, limit, 0.35 * RAIL_SCALE / voxel_m) {
                     let error = (eye + look * t).distance_squared(point);
                     if best.as_ref().is_none_or(|(old, ..)| error < *old) { best = Some((error, section.id, distance, lane)); }
                 }
@@ -139,7 +140,7 @@ pub fn preview_result(tools: &Toolbelt, world: &World, machines: &MachineSystem,
                 let right = a.up.cross(a.outward).normalize_or_zero();
                 if right == Vec3::ZERO { return Err(E::InvalidGeometry); }
                 let sign = if (target - a.position).dot(right) < 0.0 { -1.0 } else { 1.0 };
-                let radius = 0.226_932_1 / world.body().voxel_m();
+                let radius = vi_machines::rail_geometry::CORNER_RADIUS_M / world.body().voxel_m();
                 RailEndpoint::Ground { anchor: RailAnchor { position: a.position + (a.outward + right * sign) * radius, outward: -right * sign, up: a.up } }
             } else { aimed };
             RailBuild::Section { from, to, mode }
