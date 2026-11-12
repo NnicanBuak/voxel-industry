@@ -1,5 +1,6 @@
 //! Shared GLB assets and transforms for rail sections and vehicles.
 use anyhow::Result;
+use vi_core::units::RAIL_SCALE;
 use glam::{Mat4, Quat, Vec3};
 use std::sync::Arc;
 use vi_machines::rail_geometry::{RailAnchor, RailPath, RailPose, PORT_AXIS_M, PORT_REACH_M};
@@ -8,6 +9,7 @@ use vi_render::{ModelAsset, ModelInstance, ModelLayer, ModelLodPolicy};
 const RAILS: &[u8] = include_bytes!("../../../assets/models/Rails.glb");
 const DEPOT: &[u8] = include_bytes!("../../../assets/models/Check_in_small.glb");
 const CART: &[u8] = include_bytes!("../../../assets/models/Trolley.glb");
+/// Source-model units: every instance is scaled by `RAIL_SCALE` in [`instance`].
 const RAIL_LENGTH: f32 = 0.453_864_22;
 const AXIS_X: f32 = -0.000_638_496;
 const AXIS_Y: f32 = 0.288_358_15;
@@ -37,6 +39,7 @@ fn instance(
     local_anchor: Vec3,
 ) -> ModelInstance {
     let vpm = vi_core::units::VOXELS_PER_METRE;
+    let scale = scale * RAIL_SCALE;
     ModelInstance {
         asset: asset.clone(),
         transform: Mat4::from_scale_rotation_translation(
@@ -118,7 +121,7 @@ impl RailModels {
                 &self.straight,
                 (a.position + b.position) * 0.5,
                 rotation,
-                Vec3::new(1.0, 1.0, length_m / RAIL_LENGTH),
+                Vec3::new(1.0, 1.0, length_m / (RAIL_LENGTH * RAIL_SCALE)),
                 Vec3::new(AXIS_X, AXIS_Y, STRAIGHT_Z),
             ));
         }
@@ -142,7 +145,7 @@ impl RailModels {
             anchor.position,
             rotation,
             Vec3::ONE,
-            Vec3::new(0.0, PORT_AXIS_M, PORT_REACH_M - 0.358_875),
+            Vec3::new(0.0, PORT_AXIS_M / RAIL_SCALE, PORT_REACH_M / RAIL_SCALE - 0.358_875),
         )
     }
 
@@ -163,7 +166,7 @@ impl RailModels {
             &self.support,
             pose.position,
             pose.rotation,
-            Vec3::new(1.0, (height_m / AXIS_Y).max(1.0), 1.0),
+            Vec3::new(1.0, (height_m / (AXIS_Y * RAIL_SCALE)).max(1.0), 1.0),
             Vec3::new(AXIS_X, AXIS_Y, STRAIGHT_Z),
         )
     }

@@ -513,15 +513,26 @@ mod input_tests {
         let aim_at = |game: &mut Game, point: Vec3| {
             game.target = Some(RayHit { cell: point.floor().as_ivec3(), normal: glam::IVec3::Y, point, distance: 10.0, material: vi_core::AIR });
         };
+        // The rig is larger than the natural terrain's roughness allows: level a patch under it.
+        let regolith = game.materials.require("regolith").unwrap();
+        let level = surface.floor().as_ivec3();
+        let reach = (5.0 * vi_core::units::VOXELS_PER_METRE) as i32;
+        for z in -reach..=reach {
+            for x in -reach..=reach {
+                for y in -30..60 {
+                    game.world.set(level + glam::IVec3::new(x, y, z), if y < 0 { regolith } else { vi_core::AIR });
+                }
+            }
+        }
         aim_at(&mut game, surface);
         assert!(game.preview().unwrap().valid, "a rig resting on the ground");
         // A metre above the ground its base hangs in the air, and autolift never lowers it.
         aim_at(&mut game, surface + Vec3::Y * vi_core::units::VOXELS_PER_METRE);
         assert!(!game.preview().unwrap().valid);
-        // A 1.5 m shelf buries more than 30% of the 2.6 m rig: autolift climbs it and the climb is valid.
-        let regolith = game.materials.require("regolith").unwrap();
+        // A 2.25 m shelf buries more than 30% of the 3.9 m rig: autolift climbs it and the climb is valid.
         let centre = surface.floor().as_ivec3();
-        let (shelf, half) = ((1.5 * vi_core::units::VOXELS_PER_METRE) as i32, (3.0 * vi_core::units::VOXELS_PER_METRE) as i32);
+        let scale = vi_core::units::BUILDING_SCALE * vi_core::units::VOXELS_PER_METRE;
+        let (shelf, half) = ((1.5 * scale) as i32, (3.0 * scale) as i32);
         for z in -half..=half {
             for x in -half..=half {
                 for y in -30..shelf {
