@@ -54,6 +54,7 @@
 | Пресеты качества, автоподбор по железу | `vi_game/src/quality.rs`; описание — `docs/GRAPHICS_PRESETS.md` |
 | Сохранения (формат, автосохранение) | `vi_game/src/save.rs`, `save_file.rs`, `save_container.rs` (`world.sav`); SVDAG — `vi_world/src/svdag.rs`; описание — `docs/SAVES.md` |
 | Звук, субтитры звуков, вибрации | `vi_game/src/audio.rs`, `vibrations.rs`, `sound_captions.rs`; модели звука — `assets/audio/` |
+| Эффекты действий (пыль, осколки, искры, вспышки, кольца, свет; только CPU-логика, GPU-проход позже) | `vi_game/src/vfx.rs` (`VfxSystem`, `VfxProfile`, `VfxTracker`, `Vfx`); счётчики и последний контакт — `tools.rs` (`ToolContact`), вызов раз в кадр — `app.rs` (`vfx.update`) |
 | Модели инструментов, игрока, машин | `vi_game/src/tool_model.rs`, `player_model.rs`, `machine_models.rs` |
 | Воронка пылесоса | `vi_game/src/suction.rs` → `vi_render/src/vortex.rs` + `shaders/vortex.wgsl` |
 | Профилирование, отчёты бенчмарков | `vi_game/src/profiling.rs`, `bench_report.rs`; прогон — `headless.rs` |

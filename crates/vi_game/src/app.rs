@@ -30,6 +30,8 @@ use crate::tools::Tool;
 use crate::worldgen::WorldGenPanel;
 
 /// Mouse look sensitivity, radians per pixel.
+/// Fixed seed of the effect generator; effects are cosmetic but replay deterministically.
+const VFX_SEED: u64 = 0x5EED_0FF5;
 const MOUSE_SENSITIVITY: f32 = 0.0022;
 /// Poll GPU completion without blocking the window's input queue.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -246,6 +248,7 @@ fn run_with(
     let debug_view = if cfg!(debug_assertions) && game.graphics.ray_cost { DebugView::RayTraversal } else { DebugView::Normal };
     let mut app = App {
         audio: crate::audio::SuitAudio::new(),
+        vfx: crate::vfx::Vfx::new(VFX_SEED, 0.1),
         game,
         gfx: None,
         keys: KeyboardState::new(),
@@ -398,6 +401,8 @@ struct App {
     menu_paused: bool,
     quit_requested: bool,
     audio: Option<crate::audio::SuitAudio>,
+    /// Action effects; the result is not drawn yet (render pass pending).
+    vfx: crate::vfx::Vfx,
     game: Game,
     gfx: Option<Gfx>,
     keys: KeyboardState,
@@ -1410,6 +1415,9 @@ impl App {
                 && (!self.game.player.grounded || self.game.player.walk_amount > 0.03);
             let signal = audio.update(active, moving, dt, self.game.graphics.sound_volume, &self.game, input.primary, input.secondary);
             self.hud.sound_captions.update(&self.game, &signal, moving, active, dt);
+        }
+        if !self.game.paused && !replaying {
+            self.vfx.update(&self.game, input.primary, input.secondary, dt);
         }
 
         let Some(gfx) = &mut self.gfx else { return };
