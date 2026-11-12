@@ -10,7 +10,7 @@
 |---|---|
 | Подтаймеры `GpuWorld::sync`: сбор dirty, отмена устаревших пирамид, пометка соседей, планировщик, promote/enforce, запуск воркеров / блокирующая пирамида, commit / `update_chunk`, рост буферов, RT-кандидаты | `voxel_buffers.rs` (`UploadStats`) |
 | Причины работы (8 штук) × выполнено / отложено / отменено; те же счётчики по стадиям `VoxelRenderer::sync` | `work_ledger.rs`, `renderer.rs` (`record_work_ledger`) |
-| Происхождение dirty (`stream` / `edit` / `simulation`) и счётчики потокового чтения мира | `vi_world::World` (`DirtyOrigin`, `StreamFrameStats`) |
+| Происхождение dirty (`stream` / `edit` / `simulation`) и счётчики потокового чтения мира | `vi_world::VoxelWorld` (`DirtyOrigin`, `StreamFrameStats`) |
 | Число резидентных точных / грубых / процедурных регионов | `UploadStats::resident_*` (раз в 16 синхронизаций) |
 | `cpu.critical_path_ms`, p50/p95/p99/max пути CPU, раздельно прогрев и стабильный режим | `profiling.rs`, `recording/stage_stats.rs` |
 | Сценарии `walk` / `turns` / `orbit` / `flyover` | `recording/synthetic.rs`, `docs/recordings.md` |
