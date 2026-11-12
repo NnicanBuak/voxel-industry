@@ -172,10 +172,6 @@ impl Tool {
 /// Radius of the ball of cells that defines the smoothed ground around an aim point, voxels.
 const SURFACE_PROBE: i32 = 7;
 
-/// Smooth plane through the ground around `hit`, ignoring the voxel staircase: the plane's
-/// normal points away from the centre of mass of the solid cells in a ball, its height follows
-/// from the solid fraction. Returns the point where the line of sight crosses that plane and the
-/// plane's normal, so the aim point glides instead of jumping from voxel to voxel.
 /// No solid voxel lies on the segment from `from` to `to`, sampled every half voxel.
 /// Loose grains count as open: the tool mouth may sit in a pile it is about to take.
 fn open_path(world: &World, from: Vec3, to: Vec3) -> bool {
@@ -186,7 +182,13 @@ fn open_path(world: &World, from: Vec3, to: Vec3) -> bool {
     })
 }
 
-fn smooth_surface(world: &World, hit: &RayHit, eye: Vec3, look: Vec3) -> (Vec3, Vec3) {
+/// Smooth plane through the ground around `hit`, ignoring the voxel staircase: the plane's
+/// normal points away from the centre of mass of the solid cells in a ball, its height follows
+/// from the solid fraction. Returns the point where the line of sight crosses that plane and the
+/// plane's normal, so the aim point glides instead of jumping from voxel to voxel.
+/// NOTE: the single source of the ground plane for both the dig ring and the aimed tool model;
+/// a per-face normal there flips between voxel faces on stepped ground.
+pub(crate) fn smooth_surface(world: &World, hit: &RayHit, eye: Vec3, look: Vec3) -> (Vec3, Vec3) {
     let r = SURFACE_PROBE;
     let mut total = 0u32;
     let mut solid = 0u32;
@@ -993,9 +995,10 @@ impl Toolbelt {
         distance <= PICKAXE_REACH_M / self.voxel_m
     }
 
-    /// Surface under the crosshair within the selected hand tool's working reach.
+    /// Surface under the crosshair within the selected hand tool's working reach. Ground uses the
+    /// same smoothed plane as the dig ring (`smooth_surface`), so the aimed tool lies like the ring.
     pub fn working_surface(&self, world: &World, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(Vec3, Vec3)> {
-        let ground = |h: RayHit| (h.point, h.normal.as_vec3());
+        let ground = |h: RayHit| smooth_surface(world, &h, eye, look);
         match self.tool {
             Tool::Shovel => hit.filter(|h| h.distance <= self.beam().reach).copied().map(ground),
             Tool::HandDrill | Tool::Pickaxe => match self.rock_target(world, hit, eye, look)? {
@@ -2270,6 +2273,38 @@ mod tests {
         assert_eq!(tools.drone.inventory.get(&material), Some(&7));
         tools.transfer_inventory(InventoryAction::DroneFilter { material, allowed: false }, &mut machines, materials);
         assert!(!tools.drone.allowed.contains(&material));
+    }
+
+    #[test]
+    fn aimed_tools_lie_on_the_ring_plane_without_flips_on_stairs() {
+        let mut world = vi_world::test_util::small_world(96);
+        let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 30.0)).floor().as_ivec3();
+        let rock = world.materials().require("breccia").unwrap();
+        // Stairs rising along +X: steps two voxels wide and one voxel high, a ~27° slope.
+        for x in -20i32..=20 { for z in -20..=20 { for y in -14..=x.div_euclid(2) {
+            world.set(base + IVec3::new(x, y, z), rock);
+        } } }
+        let slope = Vec3::new(-1.0, 2.0, 0.0).normalize();
+        let eye = base.as_vec3() + Vec3::new(0.5, 7.0, 0.5);
+        let mut tools = full_kit();
+        let mut faces = std::collections::BTreeSet::new();
+        for tool in [Tool::Shovel, Tool::HandDrill, Tool::Pickaxe] {
+            tools.tool = tool;
+            let mut first: Option<Vec3> = None;
+            for step in -6..=6 {
+                // Small aim moves that sweep the crosshair across several treads and risers.
+                let look = Vec3::new(0.12 * step as f32, -1.0, 0.03 * step as f32).normalize();
+                let hit = vi_world::raycast(&world, eye, look, 30.0).expect("stairs under the eye");
+                faces.insert(hit.normal.to_array());
+                let (_, ring, _) = tools.dig_marker(&world, Some(&hit), eye, look).expect("ring in reach");
+                let (_, normal) = tools.working_surface(&world, Some(&hit), eye, look).expect("tool in reach");
+                assert!(normal.abs_diff_eq(ring, 1e-6), "{tool:?}: tool normal {normal} must equal ring normal {ring}");
+                assert!(normal.dot(slope) > 0.95, "{tool:?}: normal {normal} must follow the stair slope");
+                let first = *first.get_or_insert(normal);
+                assert!(normal.dot(first) > 0.97, "{tool:?}: normal flipped from {first} to {normal}");
+            }
+        }
+        assert!(faces.len() > 1, "fixture must hit both treads and risers");
     }
 
     #[test]
