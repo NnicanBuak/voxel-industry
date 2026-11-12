@@ -4,7 +4,7 @@
 //! by the renderer as a cube (see `flight.rs`). It settles back into the pile where it lands. As
 //! the moon loses mass its pull weakens, so the same blast throws rock farther and higher, orbits
 //! widen and the fastest grains leave the moon for good. The mass of grains in the air is cargo
-//! of the moon's ledger ([`World::debris_cargo`]).
+//! of the moon's ledger ([`VoxelWorld::debris_cargo`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use vi_core::{MaterialId, OrientedCapsule, AIR};
 use vi_moon::{Cargo, MassProfile, Orbit};
 
-use crate::{BrickView, World, BRICK_SIZE};
+use crate::{BrickView, VoxelWorld, BRICK_SIZE};
 
 /// Largest displacement per collision check, voxels.
 const MAX_SUBSTEP: f32 = 0.5;
@@ -91,7 +91,7 @@ struct SettleSpace {
 }
 
 impl SettleSpace {
-    fn tile(&mut self, world: &World, tile: IVec3) -> &[u64; 8] {
+    fn tile(&mut self, world: &VoxelWorld, tile: IVec3) -> &[u64; 8] {
         let obstacles = &self.obstacles;
         self.air.entry(tile).or_insert_with(|| {
             let origin = tile * BRICK_SIZE;
@@ -122,7 +122,7 @@ impl SettleSpace {
         })
     }
 
-    fn is_air(&mut self, world: &World, cell: IVec3) -> bool {
+    fn is_air(&mut self, world: &VoxelWorld, cell: IVec3) -> bool {
         let local = cell & IVec3::splat(7);
         self.tile(world, cell.div_euclid(IVec3::splat(8)))[local.z as usize]
             & (1 << (local.x + local.y * 8)) != 0
@@ -136,7 +136,7 @@ impl SettleSpace {
     }
 
     /// Enumerate a small vacancy set; dense space is cheaper to search in candidate order.
-    fn free_cells(&mut self, world: &World, lo: IVec3, hi: IVec3, cells: &mut [IVec3; 16]) -> Option<usize> {
+    fn free_cells(&mut self, world: &VoxelWorld, lo: IVec3, hi: IVec3, cells: &mut [IVec3; 16]) -> Option<usize> {
         let mut count = 0;
         let lo = lo.max(IVec3::ZERO);
         let hi = hi.min(IVec3::splat(world.size_voxels() - 1));
@@ -211,7 +211,7 @@ enum Fate {
     Escape,
 }
 
-impl World {
+impl VoxelWorld {
     /// Throws a grain of granular `material` from `cell` at `velocity` m/s (relative to the
     /// ground). The caller has already emptied the cell, so the grain's mass is cargo.
     pub fn launch_grain(&mut self, cell: IVec3, material: MaterialId, velocity: Vec3) {
@@ -379,7 +379,7 @@ impl World {
             (c, shapes)
         }).collect();
         let before: Vec<Vec3> = grains.iter().map(|g| g.pos).collect();
-        let world: &World = self;
+        let world: &VoxelWorld = self;
         // Integrate grains independently: collisions are against world/buildings only, never
         // against every other fragment, so the fragment pass stays linear in voxel count.
         let results: Vec<(Grain, Fate)> = grains
@@ -658,7 +658,7 @@ impl World {
 }
 
 /// Whether a flying grain stops in `cell`: rock, rubble and machines stop it.
-fn blocks(world: &World, cell: IVec3) -> bool {
+fn blocks(world: &VoxelWorld, cell: IVec3) -> bool {
     world.get(cell) != AIR
 }
 
@@ -756,14 +756,14 @@ mod tests {
     }
 
     /// Free cell a few voxels above the surface along +Y.
-    fn launch_cell(world: &World) -> IVec3 {
+    fn launch_cell(world: &VoxelWorld) -> IVec3 {
         let r = world.generator().surface_radius(Vec3::Y) + 6.0;
         (world.center() + Vec3::Y * r).floor().as_ivec3()
     }
 
     /// Flies one grain launched straight up at `speed` m/s; returns its highest altitude above
     /// the launch cell in voxels.
-    fn fly(world: &mut World, speed: f32, max_ticks: u32) -> f32 {
+    fn fly(world: &mut VoxelWorld, speed: f32, max_ticks: u32) -> f32 {
         let start = launch_cell(world);
         let regolith = world.materials().require("regolith").unwrap();
         let up = world.up_at(start.as_vec3());

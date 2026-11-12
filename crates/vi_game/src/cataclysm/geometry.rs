@@ -3,7 +3,7 @@
 use glam::{DVec3, IVec3, Vec3};
 use rayon::prelude::*;
 use vi_core::{MaterialState, AIR};
-use vi_world::{Chunk, World};
+use vi_world::{Chunk, VoxelWorld};
 
 use super::physics::{Moments, Plan};
 use super::Mesh;
@@ -16,7 +16,7 @@ pub struct VoxelSource {
 }
 
 impl VoxelSource {
-    pub fn new(world: &World) -> Self {
+    pub fn new(world: &VoxelWorld) -> Self {
         let bound = world.generator().outer_bound().ceil() as i32 + 1;
         let lo = (world.center().floor().as_ivec3() - IVec3::splat(bound)).div_euclid(IVec3::splat(32));
         let hi = (world.center().ceil().as_ivec3() + IVec3::splat(bound)).div_euclid(IVec3::splat(32));
@@ -56,7 +56,7 @@ pub struct Geometry {
     pub fracture_j: f64,
 }
 
-pub fn build(world: &World, source: &VoxelSource, plan: &Plan) -> Geometry {
+pub fn build(world: &VoxelWorld, source: &VoxelSource, plan: &Plan) -> Geometry {
     let mut granular = [false; 256];
     let mut mass = [0.0; 256];
     let cheese = world.materials().require("cheese").unwrap();
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn exact_voxels_and_protected_cheese_are_not_lost_to_meshing_or_partition() {
-        let (mut world, _) = World::generate(&load_config(32), load_materials()).unwrap();
+        let (mut world, _) = VoxelWorld::generate(&load_config(32), load_materials()).unwrap();
         let source = VoxelSource::new(&world);
         for z in 0..source.side { for y in 0..source.side { for x in 0..source.side {
             let c = source.lo + IVec3::new(x, y, z);

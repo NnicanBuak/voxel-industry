@@ -1,7 +1,7 @@
 use glam::{IVec3, Quat, Vec3};
 use vi_core::AIR;
 use vi_world::test_util::{moon_world, small_world};
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 use crate::*;
 use crate::machines::BUILD_LINE_STAGGER_TICKS;
@@ -10,7 +10,7 @@ pub(crate) fn voxel_m() -> f32 {
     vi_core::units::WORLD_VOXEL_SIZE_M
 }
 
-pub(crate) fn system(world: &World) -> MachineSystem {
+pub(crate) fn system(world: &VoxelWorld) -> MachineSystem {
     MachineSystem::new(world.materials()).unwrap()
 }
 
@@ -22,7 +22,7 @@ fn unlock_foundation(machines: &mut MachineSystem) {
 }
 
 /// Ground point (top face centre of the highest solid voxel) straight up from the centre.
-pub(crate) fn ground_point(world: &World, offset_xz: IVec3) -> Vec3 {
+pub(crate) fn ground_point(world: &VoxelWorld, offset_xz: IVec3) -> Vec3 {
     let column = world.center().as_ivec3() + offset_xz;
     let mut y = world.size_voxels() - 1;
     while y > 0 && world.get(IVec3::new(column.x, y, column.z)) == AIR {
@@ -33,7 +33,7 @@ pub(crate) fn ground_point(world: &World, offset_xz: IVec3) -> Vec3 {
 
 /// Levels a square of terrain around `centre` to the plane `y = top` (voxels), so a building rests
 /// on it flat whatever the moon's curvature and roughness. `half_m` is half the square's side.
-pub(crate) fn level_ground(world: &mut World, centre: Vec3, half_m: f32, top: f32) {
+pub(crate) fn level_ground(world: &mut VoxelWorld, centre: Vec3, half_m: f32, top: f32) {
     let rock = world.get((Vec3::new(centre.x, top, centre.z) - Vec3::Y * 3.0).floor().as_ivec3());
     assert_ne!(rock, AIR, "no rock to level with");
     let half = vox(half_m).ceil() as i32;
@@ -81,7 +81,7 @@ fn row(kind: MachineKind, origin: Vec3, rotation: Quat, step: IVec3, count: usiz
     LineSpec { kind, origin, rotation, step, count, height_m: kind.default_length_m() }
 }
 
-fn count_in_box(world: &World, lo: IVec3, hi: IVec3, pred: impl Fn(vi_core::MaterialId) -> bool) -> usize {
+fn count_in_box(world: &VoxelWorld, lo: IVec3, hi: IVec3, pred: impl Fn(vi_core::MaterialId) -> bool) -> usize {
     let mut n = 0;
     for z in lo.z..=hi.z {
         for y in lo.y..=hi.y {
@@ -98,7 +98,7 @@ fn count_in_box(world: &World, lo: IVec3, hi: IVec3, pred: impl Fn(vi_core::Mate
 /// Lays one layer of loose material on top of an unrotated block at `origin`, inside its
 /// footprint; returns how many voxels were placed.
 #[cfg(any())] // Helper retained for the factory load test.
-fn load_belt(world: &mut World, origin: Vec3, material: vi_core::MaterialId) -> usize {
+fn load_belt(world: &mut VoxelWorld, origin: Vec3, material: vi_core::MaterialId) -> usize {
     let mut placed = 0;
     let r = (vox(BLOCK_M * 0.5) as i32 - 1).max(1);
     let y = (origin.y + vox(BELT_HEIGHT_M) + 0.5).floor() as i32;
@@ -181,7 +181,7 @@ fn rotated_building_is_one_block_with_an_invisible_hull() {
 
     let r = vox(5.0 * vi_core::units::BUILDING_SCALE) as i32;
     let c = origin.as_ivec3();
-    let hull_cells = |w: &World| count_in_box(w, c - IVec3::splat(r), c + IVec3::splat(r), |m| m == hull);
+    let hull_cells = |w: &VoxelWorld| count_in_box(w, c - IVec3::splat(r), c + IVec3::splat(r), |m| m == hull);
     let block = vox(2.0 * vi_core::units::BUILDING_SCALE) * vox(2.0 * vi_core::units::BUILDING_SCALE) * vox(5.0 * vi_core::units::BUILDING_SCALE);
     let n = hull_cells(&world) as f32;
     assert!(n > block * 0.8 && n < block * 1.05, "hull is not one block: {n} of {block}");
@@ -429,7 +429,7 @@ fn tilted_drill_lays_its_output_through_its_front_face() {
     // The output layer rests on the bed of the slot in front, not on top of it.
     let center = (front + rot * Vec3::Y * vox(0.1)).floor().as_ivec3();
     let extent = IVec3::splat(vox(0.3) as i32);
-    let granular = |world: &World| count_in_box(world, center - extent, center + extent, |m| world.materials().is_granular(m));
+    let granular = |world: &VoxelWorld| count_in_box(world, center - extent, center + extent, |m| world.materials().is_granular(m));
     // The slot reaches the ground, whose loose surface counts too.
     let before = granular(&world);
     for _ in 0..30 {
@@ -439,7 +439,7 @@ fn tilted_drill_lays_its_output_through_its_front_face() {
 }
 
 /// Removes nearly the moon's whole pull (as far as the ledger's block softening allows).
-fn hollow_out(world: &mut World) {
+fn hollow_out(world: &mut VoxelWorld) {
     let mass = world.body().intact_mass_kg();
     let center = world.center();
     world.body_mut().add_mass(center, -mass);
@@ -447,7 +447,7 @@ fn hollow_out(world: &mut World) {
 }
 
 /// Ticks `machines` until the first rocket is in `phase`; panics after `limit` ticks.
-fn tick_until(machines: &mut MachineSystem, world: &mut World, phase: RocketPhase, limit: usize) {
+fn tick_until(machines: &mut MachineSystem, world: &mut VoxelWorld, phase: RocketPhase, limit: usize) {
     for _ in 0..limit {
         if machines.rocket().unwrap().phase == phase {
             return;
@@ -458,7 +458,7 @@ fn tick_until(machines: &mut MachineSystem, world: &mut World, phase: RocketPhas
 }
 
 /// Highest solid voxel face (world y) in the columns under a `half_m` square around `floor`.
-fn column_tops(world: &World, floor: Vec3, half_m: f32) -> (f32, f32) {
+fn column_tops(world: &VoxelWorld, floor: Vec3, half_m: f32) -> (f32, f32) {
     let n = vox(half_m).round() as i32;
     let (mut lo, mut hi) = (f32::MAX, f32::MIN);
     for dz in -n..n {
@@ -480,7 +480,7 @@ fn crater_site_leaves_the_terrain_untouched_and_hovers_within_a_metre() {
     let floor = ground_point(&world, IVec3::ZERO);
     let half = platform_edge_m(PAD_PLATFORM_M) * 0.5 + 6.0;
     let n = vox(half).round() as i32;
-    let sample = |world: &World, machines: &MachineSystem| -> Vec<_> {
+    let sample = |world: &VoxelWorld, machines: &MachineSystem| -> Vec<_> {
         let c = floor.floor().as_ivec3();
         (-n..n).step_by(3).flat_map(|dx| (-n..n).step_by(3).flat_map(move |dz| (-12..40).map(move |dy| IVec3::new(c.x + dx, c.y + dy, c.z + dz))))
             .map(|cell| if machines.describe(world, cell).is_some() { AIR } else { world.get(cell) }).collect()
@@ -972,7 +972,7 @@ fn drills_stand_on_the_moon_and_not_on_a_foundation() {
 }
 
 /// Averaged ground around the world's top, sampled the way the build tool does.
-fn flat_scene() -> (World, MachineSystem, BuildSurface, Vec3) {
+fn flat_scene() -> (VoxelWorld, MachineSystem, BuildSurface, Vec3) {
     let world = small_world(640);
     let mut machines = system(&world);
     machines.grant_everything();
@@ -1127,7 +1127,7 @@ fn route_preview_cost() {
 }
 
 /// A flat 16 m square at the world's top.
-fn level_scene() -> (World, MachineSystem, Vec3) {
+fn level_scene() -> (VoxelWorld, MachineSystem, Vec3) {
     let mut world = small_world(640);
     let mut machines = system(&world);
     machines.grant_everything();
@@ -1174,7 +1174,7 @@ fn foundations_are_never_autolifted_and_ignore_the_ground_rules() {
 fn more_than_half_of_the_base_in_the_air_forbids_building() {
     let (mut world, machines, ground) = level_scene();
     // Cut the ground away from z = `edge` onwards; the container spans z = +-2.5 m.
-    let cut = |world: &mut World, edge_m: f32| {
+    let cut = |world: &mut VoxelWorld, edge_m: f32| {
         for z in (ground.z + vox(edge_m)).floor() as i32..=(ground.z + vox(6.0)).floor() as i32 {
             for x in -20..=20 {
                 for y in 1..=40 {
@@ -1216,7 +1216,7 @@ fn a_building_on_a_foundation_counts_as_supported() {
 }
 
 /// Solid and loose voxels in a box around `centre`; the box is large enough to catch displaced matter.
-fn matter_around(world: &World, centre: Vec3) -> (usize, usize) {
+fn matter_around(world: &VoxelWorld, centre: Vec3) -> (usize, usize) {
     let (cx, cy, cz) = (centre.x as i32, centre.y as i32, centre.z as i32);
     let (mut solid, mut loose) = (0, 0);
     for z in cz - 200..=cz + 200 {

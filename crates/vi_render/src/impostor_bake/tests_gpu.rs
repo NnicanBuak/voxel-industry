@@ -8,7 +8,7 @@ use std::sync::Arc;
 const SIZE: (u32, u32) = (512, 512);
 struct Rig {
     gpu: Gpu,
-    world: vi_world::World,
+    world: vi_world::VoxelWorld,
     renderer: VoxelRenderer,
     texture: wgpu::Texture,
     camera: Camera,

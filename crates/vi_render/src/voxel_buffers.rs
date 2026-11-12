@@ -4,7 +4,7 @@ use std::ops::Range;
 use glam::{IVec3, Vec3};
 use vi_core::{MaterialId, AIR};
 use vi_world::chunk::brick_index;
-use vi_world::{voxel_index, Brick, BrickView, Chunk, World, BRICKS_PER_CHUNK, BRICK_VOLUME, CHUNK_SIZE};
+use vi_world::{voxel_index, Brick, BrickView, Chunk, VoxelWorld, BRICKS_PER_CHUNK, BRICK_VOLUME, CHUNK_SIZE};
 
 use crate::lod_l1;
 use crate::svo::{self, Svo};
@@ -619,15 +619,15 @@ pub fn brick_lod(data: &[MaterialId; BRICK_VOLUME]) -> [u32; 4] {
 impl GpuWorld {
     /// Defaults to the two-level grid; SVO requires explicit opt-in.
     /// Unresident cells use the shared procedural silhouette, never an air placeholder.
-    pub fn new(device: &wgpu::Device, _queue: &wgpu::Queue, world: &World) -> Self {
+    pub fn new(device: &wgpu::Device, _queue: &wgpu::Queue, world: &VoxelWorld) -> Self {
         Self::new_with_svo(device, _queue, world, false)
     }
 
-    fn new_with_svo(device: &wgpu::Device, _queue: &wgpu::Queue, world: &World, svo_enabled: bool) -> Self {
+    fn new_with_svo(device: &wgpu::Device, _queue: &wgpu::Queue, world: &VoxelWorld, svo_enabled: bool) -> Self {
         Self::new_with_backend(device, _queue, world, svo_enabled, false)
     }
 
-    fn new_with_backend(device: &wgpu::Device, _queue: &wgpu::Queue, world: &World, svo_enabled: bool, hashdag: bool) -> Self {
+    fn new_with_backend(device: &wgpu::Device, _queue: &wgpu::Queue, world: &VoxelWorld, svo_enabled: bool, hashdag: bool) -> Self {
         let svo_enabled = svo_enabled && !hashdag;
         let dims = world.dims() as u32;
         let limits = device.limits();
@@ -687,11 +687,11 @@ impl GpuWorld {
     pub fn svo_enabled(&self) -> bool { self.svo_enabled }
 
     #[cfg(test)]
-    pub fn set_svo_enabled(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, enabled: bool) {
+    pub fn set_svo_enabled(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &VoxelWorld, enabled: bool) {
         self.set_backend(device, queue, world, enabled, false);
     }
 
-    pub fn set_backend(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, svo: bool, hashdag: bool) {
+    pub fn set_backend(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &VoxelWorld, svo: bool, hashdag: bool) {
         let svo = svo && !hashdag;
         if svo == self.svo_enabled && hashdag == self.dag.is_some() { return; }
         let mut replacement = Self::new_with_backend(device, queue, world, svo, hashdag);
@@ -710,7 +710,7 @@ impl GpuWorld {
 
     /// Starts collecting per-region occupancy for [`crate::rt::RtScene`]. Regions already resident
     /// are queued at once; later updates arrive with the regular [`Self::sync`].
-    pub fn enable_rt_candidates(&mut self, world: &World) {
+    pub fn enable_rt_candidates(&mut self, world: &VoxelWorld) {
         let started = std::time::Instant::now();
         let indices = world.resident_chunks().map(|(index, _)| index).collect();
         let occupied: HashSet<_> = self.rt_occupancy(indices).into_iter()
@@ -782,7 +782,7 @@ impl GpuWorld {
         if changed { self.rt_candidate_changes.push((index, occupied)); }
     }
 
-    pub fn enable_rt_tracking(&mut self, world: &World, coarse: bool) {
+    pub fn enable_rt_tracking(&mut self, world: &VoxelWorld, coarse: bool) {
         if std::mem::replace(&mut self.rt_track, true) { return; }
         self.rt_coarse = coarse;
         for (index, chunk) in world.resident_chunks() {
@@ -845,7 +845,7 @@ impl GpuWorld {
     /// Updates the LOD pyramids of pending regions on all cores before the sequential upload.
     /// A pyramid depends only on world data and hidden cells, never on the GPU tier, so the
     /// result equals the sequential one; a region whose cache `update_chunk` drops recomputes.
-    fn precompute_pyramids(&mut self, world: &World, pending: &[(usize, u64)]) {
+    fn precompute_pyramids(&mut self, world: &VoxelWorld, pending: &[(usize, u64)]) {
         use rayon::prelude::*;
         let mut jobs = Vec::new();
         for &(index, mask) in pending {
@@ -884,7 +884,7 @@ impl GpuWorld {
     /// Starts the pyramid of a whole streamed region on a worker thread. The halo needs the world
     /// and is read here; the interior is a copy of the region, so later edits cannot race the
     /// worker. The region keeps its GPU entry until [`Self::commit_pyramid`].
-    fn spawn_pyramid(&mut self, world: &World, index: usize, mask: u64, far: bool) {
+    fn spawn_pyramid(&mut self, world: &VoxelWorld, index: usize, mask: u64, far: bool) {
         let n = world.dims();
         let origin = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n * n)) * 32;
         let mut deferred = HaloDeferred::default();
@@ -922,7 +922,7 @@ impl GpuWorld {
 
     /// Uploads a region with its finished pyramid. Neighbour changes that arrived during the job
     /// (`lod_pending` bits) stay queued as an incremental refresh for the next sync.
-    fn commit_pyramid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, done: PyramidDone) {
+    fn commit_pyramid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &VoxelWorld, done: PyramidDone) {
         let index = done.index;
         let Some(job) = self.pyramid_jobs.remove(&index) else { return };
         if job.far { self.residency.far.insert(index); }
@@ -960,7 +960,7 @@ impl GpuWorld {
     /// Whether region `index` still lacks the exact data a player standing in it needs: queued
     /// for upload, held only as the far tier, a bare silhouette, or a cave region the GPU's
     /// procedural terrain would draw as solid rock.
-    pub fn region_unsettled(&self, world: &World, index: usize) -> bool {
+    pub fn region_unsettled(&self, world: &VoxelWorld, index: usize) -> bool {
         self.unsettled_kind(world, index) != Unsettled::None
     }
 
@@ -970,7 +970,7 @@ impl GpuWorld {
         entry == PROCEDURAL_FLAG || (entry & COARSE_FLAG) != 0
     }
 
-    fn unsettled_kind(&self, world: &World, index: usize) -> Unsettled {
+    fn unsettled_kind(&self, world: &VoxelWorld, index: usize) -> Unsettled {
         if self.deferred_stream.contains_key(&index) || self.pending.contains_key(&index) || self.pyramid_jobs.contains_key(&index) {
             return Unsettled::Queued;
         }
@@ -986,7 +986,7 @@ impl GpuWorld {
 
     /// Unsettled regions (see [`Self::region_unsettled`]) within `radius` regions (Chebyshev) of
     /// the focus, as `[queued for upload, far tier only, requested but not generated]`.
-    pub fn unsettled_near(&self, world: &World, radius: i32) -> [u32; 3] {
+    pub fn unsettled_near(&self, world: &VoxelWorld, radius: i32) -> [u32; 3] {
         let n = world.dims();
         let center = (self.residency.focus / 32.0).floor().as_ivec3();
         let mut count = [0u32; 3];
@@ -1229,7 +1229,7 @@ impl GpuWorld {
 
     /// Queues visible far-tier regions for exact upload, nearest first, below 7/8 of the budget.
     /// The gap to the budget and the cooldown keep a region from alternating every frame.
-    fn promote_visible(&mut self, world: &World) {
+    fn promote_visible(&mut self, world: &VoxelWorld) {
         if self.residency.far.is_empty() { return; }
         self.residency.far.retain(|&i| matches!(world.chunk(i), Chunk::Bricked(_)));
         let room = self.detail_bytes() < self.budget() / 8 * 7;
@@ -1252,7 +1252,7 @@ impl GpuWorld {
 
     /// Demotes exact regions to the far tier until detail fits the budget: regions the camera
     /// has not requested go first, then the farthest from the focus.
-    fn enforce_budget(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
+    fn enforce_budget(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &VoxelWorld) {
         let budget = self.budget();
         if self.detail_bytes() <= budget { return; }
         let mut candidates: Vec<(bool, f32, usize)> = self.chunk_slot.keys().copied()
@@ -1267,7 +1267,7 @@ impl GpuWorld {
         }
     }
 
-    fn demote(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, index: usize) {
+    fn demote(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &VoxelWorld, index: usize) {
         self.residency.far.insert(index);
         self.residency.demoted_at.insert(index, self.residency.frame);
         self.stats.demotions += 1;
@@ -1296,7 +1296,7 @@ impl GpuWorld {
     /// Queue order protects already-submitted work; on growth wgpu retains the old
     /// buffers until their submitted commands finish. Roots and node deltas are
     /// uploaded before the next dispatch, never exposed as independent revisions.
-    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World) {
+    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut VoxelWorld) {
         use std::time::Instant;
         let started = Instant::now();
         let ms = |t: Instant| t.elapsed().as_secs_f32() * 1000.0;
@@ -1493,7 +1493,7 @@ impl GpuWorld {
             run.retain(|item| {
                 // NOTE: edits can arrive with a whole mask and stay synchronous: an edit of a
                 // procedural region materializes it (modified), digging exposes its procedural
-                // face neighbours as coarse proxies (see `World::expose_neighbors`).
+                // face neighbours as coarse proxies (see `VoxelWorld::expose_neighbors`).
                 let streamed = !item.edit && !world.is_modified(item.index)
                     && match world.chunk(item.index) {
                         Chunk::Bricked(_) => true,
@@ -1794,7 +1794,7 @@ impl GpuWorld {
         Some(slot)
     }
 
-    fn update_chunk(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World, index: usize, mask: u64) {
+    fn update_chunk(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &VoxelWorld, index: usize, mask: u64) {
         self.reserve_nodes(device, queue);
         let lod_mask=self.lod_pending.remove(&index).unwrap_or(mask);
         if mask != 0 { self.changed_regions.push(index); self.stats.chunks += 1; }
@@ -2103,7 +2103,7 @@ const PAD: usize = CHUNK_SIZE as usize + 2;
 /// Index of region-local `l` (each axis in -1..=32) in a [`region_block`].
 #[inline]
 /// Whether a face neighbour of region `index` is in `regions`.
-fn face_neighbour_of(world: &World, index: usize, regions: &HashSet<usize>) -> bool {
+fn face_neighbour_of(world: &VoxelWorld, index: usize, regions: &HashSet<usize>) -> bool {
     if regions.is_empty() { return false; }
     let n = world.dims();
     let c = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n * n));
@@ -2126,7 +2126,7 @@ fn hidden_local(b: u8, v: u16) -> IVec3 {
 /// sides of the border. `interior` supplies the region itself: exact chunks, or the exact source
 /// of a far-tier region. Only what [`update_lod`] reads for the 8³ chunks in `mask` is filled:
 /// those chunks, their face neighbours and the halo faces they touch; the rest stays air.
-fn region_block(interior: &Chunk, origin: IVec3, world: &World, hidden: &HiddenCells, halo: &HaloCache, index: usize, mask: u64) -> Vec<MaterialId> {
+fn region_block(interior: &Chunk, origin: IVec3, world: &VoxelWorld, hidden: &HiddenCells, halo: &HaloCache, index: usize, mask: u64) -> Vec<MaterialId> {
     let mut block = region_halo(origin, world, hidden, halo, mask, None);
     fill_interior(&mut block, interior, mask, |l| world.get(origin + l));
     hide_own(&mut block, hidden.get(&index).map_or(&[][..], Vec::as_slice));
@@ -2190,7 +2190,7 @@ fn fill_interior(block: &mut [MaterialId], interior: &Chunk, mask: u64, procedur
 /// `mask` filled and the neighbours' hidden cells cleared. Interior cells stay air.
 /// With `defer`, uncached generator tiles are listed there instead of evaluated (see
 /// [`HaloDeferred::fill`]); the block then holds air at those tiles.
-fn region_halo(origin: IVec3, world: &World, hidden: &HiddenCells, halo: &HaloCache, mask: u64, mut defer: Option<&mut HaloDeferred>) -> Vec<MaterialId> {
+fn region_halo(origin: IVec3, world: &VoxelWorld, hidden: &HiddenCells, halo: &HaloCache, mask: u64, mut defer: Option<&mut HaloDeferred>) -> Vec<MaterialId> {
     let mut block = vec![AIR; PAD * PAD * PAD];
     let region = origin / CHUNK_SIZE;
     for axis in 0..3 {
@@ -2227,7 +2227,7 @@ struct HaloDeferred {
 
 impl HaloDeferred {
     /// Evaluates the deferred tiles of the region at `origin` into `block` through `cache`.
-    /// Pristine generated voxels read exactly `generator.voxel` (`World::get`), so no world is needed.
+    /// Pristine generated voxels read exactly `generator.voxel` (`VoxelWorld::get`), so no world is needed.
     fn fill(&self, block: &mut [MaterialId], origin: IVec3, generator: &vi_world::Generator, cache: &HaloCache) {
         for tile in &self.tiles {
             let axis = tile.axis as usize;
@@ -2260,7 +2260,7 @@ fn halo_tile(cache: &HaloCache, key: (IVec3, u8), voxel: impl Fn(IVec3) -> Mater
 /// Halo tiles (8×8, one layer) of pristine generated terrain, keyed by world-voxel tile corner and
 /// axis. Generator voxels are deterministic and the same neighbour face is requested by several
 /// regions and repeated rebuilds, so each tile is evaluated once. Only never-edited, archive-free
-/// procedural/coarse chunks are cached (see `World::is_pristine_generated`).
+/// procedural/coarse chunks are cached (see `VoxelWorld::is_pristine_generated`).
 #[derive(Default)]
 pub(crate) struct HaloCache(std::sync::Mutex<std::collections::HashMap<(IVec3, u8), Box<[MaterialId; 64]>>>);
 
@@ -2269,7 +2269,7 @@ pub(crate) struct HaloCache(std::sync::Mutex<std::collections::HashMap<(IVec3, u
 /// read directly; unclassified generated tiles come from `cache`, anything else (archives) is
 /// read per voxel through `world.get`.
 #[allow(clippy::too_many_arguments)]
-fn fill_halo_face(block: &mut [MaterialId], world: &World, cache: &HaloCache, origin: IVec3, axis: usize, side: i32, mask: u64, mut defer: Option<&mut Vec<HaloTile>>) {
+fn fill_halo_face(block: &mut [MaterialId], world: &VoxelWorld, cache: &HaloCache, origin: IVec3, axis: usize, side: i32, mask: u64, mut defer: Option<&mut Vec<HaloTile>>) {
     for tv in 0..4 { for tu in 0..4 {
         let mut tile = IVec3::ZERO;
         tile[axis] = if side < 0 { 0 } else { 3 };
@@ -2402,7 +2402,7 @@ mod tests {
     }
 
     /// Reference: the original per-voxel `world.get` halo.
-    fn region_block_reference(interior: &Chunk, origin: IVec3, world: &World, hidden: &HiddenCells, index: usize, mask: u64) -> Vec<MaterialId> {
+    fn region_block_reference(interior: &Chunk, origin: IVec3, world: &VoxelWorld, hidden: &HiddenCells, index: usize, mask: u64) -> Vec<MaterialId> {
         let mut block = region_block(interior, origin, world, &HiddenCells::new(), &HaloCache::default(), index, mask);
         let region = origin / CHUNK_SIZE;
         for axis in 0..3 {
@@ -2448,7 +2448,7 @@ mod tests {
         for _ in 0..4000 {
             let p = IVec3::new((rnd() % size as u64) as i32, (rnd() % size as u64) as i32, (rnd() % size as u64) as i32);
             // Random edits including holes (air); only materialised regions accept them.
-            if rnd() % 2 == 0 && world.chunk(world.chunk_index(World::chunk_of(p)).unwrap()).get(0, 0, 0).is_some() { world.set(p, if rnd() % 3 == 0 { AIR } else { rock }); }
+            if rnd() % 2 == 0 && world.chunk(world.chunk_index(VoxelWorld::chunk_of(p)).unwrap()).get(0, 0, 0).is_some() { world.set(p, if rnd() % 3 == 0 { AIR } else { rock }); }
             if rnd() % 8 == 0 { cells.push(p); }
         }
         // Hidden cells hugging region borders.
@@ -2747,7 +2747,7 @@ mod tests {
     #[test]
     #[ignore = "requires a native GPU; checks live lookup changes with edits and hidden voxels"]
     fn switching_svo_preserves_voxels_and_hidden_cells() {
-        fn snapshot(mirror: &GpuWorld, world: &World) -> Vec<[u32; 64]> {
+        fn snapshot(mirror: &GpuWorld, world: &VoxelWorld) -> Vec<[u32; 64]> {
             world.resident_chunks().map(|(i, _)| {
                 let e = mirror.region_entry(i);
                 if e & svo::PTR_FLAG == 0 { return [e; 64]; }
@@ -2779,7 +2779,7 @@ mod tests {
         assert_eq!(mirror.hidden, group_hidden(mirror.dims, [p]));
         // Dense-slot numbers may change during a rebuild. This region is masked uniform air,
         // so validate its actual word rather than allocator identity across the whole world.
-        let index = world.chunk_index(World::chunk_of(p)).unwrap();
+        let index = world.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
         let coords = mirror.region_coords(index);
         let e = mirror.region_entry(index);
         let b = (p - coords * 32) / 8;
@@ -2818,13 +2818,13 @@ mod tests {
         mirror.enable_rt_tracking(&world, true);
         mirror.sync(&gpu.device,&gpu.queue,&mut world);
         mirror.take_rt_changes();
-        let index=world.chunk_index(World::chunk_of(p)).unwrap();
+        let index=world.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
         mirror.stats.upload_bytes=0;
         mirror.update_chunk(&gpu.device,&gpu.queue,&world,index,0);
         mirror.flush_uploads(&gpu.queue);
         assert_eq!(mirror.stats.upload_bytes,0);
         assert!(mirror.take_rt_changes().is_empty());
-        let neighbor=world.chunk_index(World::chunk_of(p+IVec3::X)).unwrap();
+        let neighbor=world.chunk_index(VoxelWorld::chunk_of(p+IVec3::X)).unwrap();
         let normal=mirror.lod_cache[&neighbor].last().unwrap().normal;
         world.set(p,AIR);
         mirror.sync(&gpu.device,&gpu.queue,&mut world);
@@ -2836,7 +2836,7 @@ mod tests {
     }
 
     /// Pyramid of region `index` built synchronously from the current world, packed.
-    fn reference_pyramid(mirror: &GpuWorld, world: &World, index: usize) -> Vec<[u32; 4]> {
+    fn reference_pyramid(mirror: &GpuWorld, world: &VoxelWorld, index: usize) -> Vec<[u32; 4]> {
         let n = world.dims();
         let origin = IVec3::new(index as i32 % n, index as i32 / n % n, index as i32 / (n * n)) * 32;
         let block = region_block(world.chunk(index), origin, world, &mirror.hidden, &mirror.halo_cache, index, u64::MAX);
@@ -2850,7 +2850,7 @@ mod tests {
     fn streamed_pyramid_builds_async_and_edits_cancel_it() {
         let gpu = pollster::block_on(crate::Gpu::new(crate::Gpu::default_instance(), None)).unwrap();
         let mut world = vi_world::test_util::small_world(64);
-        let settle_all = |mirror: &mut GpuWorld, world: &mut World| {
+        let settle_all = |mirror: &mut GpuWorld, world: &mut VoxelWorld| {
             for _ in 0..2000 {
                 mirror.sync(&gpu.device, &gpu.queue, world);
                 if mirror.pyramid_jobs.is_empty() && mirror.pyramid_ready.is_empty() && mirror.pending.is_empty() && mirror.deferred_stream.is_empty() { return; }
@@ -2902,7 +2902,7 @@ mod tests {
         let gpu = pollster::block_on(crate::Gpu::new(crate::Gpu::default_instance(), None)).unwrap();
         let mut world = vi_world::test_util::small_world(64);
         let p = world.center().as_ivec3() + glam::IVec3::Y * 40;
-        let i = world.chunk_index(World::chunk_of(p)).unwrap();
+        let i = world.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
         let mut gpu_world = GpuWorld::new_with_svo(&gpu.device, &gpu.queue, &world, true);
         world.apply_simulation_updates(vec![(i as u32, u64::MAX, Chunk::Coarse(Box::new([AIR; BRICKS_PER_CHUNK])), true)]);
         gpu_world.sync(&gpu.device, &gpu.queue, &mut world);
@@ -2930,8 +2930,8 @@ mod tests {
         let dims = world.dims() as u32;
         let p = world.center().as_ivec3() + IVec3::new(37, 5, -70);
         let grouped = group_hidden(dims, [p, IVec3::splat(-1), IVec3::splat(dims as i32 * CHUNK_SIZE)]);
-        let index = world.chunk_index(World::chunk_of(p)).unwrap();
-        let l = p - World::chunk_of(p) * CHUNK_SIZE;
+        let index = world.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
+        let l = p - VoxelWorld::chunk_of(p) * CHUNK_SIZE;
         assert_eq!(grouped.len(), 1, "cells outside the world are dropped");
         assert_eq!(grouped[&index], vec![(brick_index(l.x, l.y, l.z) as u8, voxel_index(l.x, l.y, l.z) as u16)]);
     }

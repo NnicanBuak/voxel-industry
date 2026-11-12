@@ -5,14 +5,14 @@
 use glam::Vec3;
 use vi_machines::MachineSystem;
 use vi_moon::Cargo;
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 use crate::tools::Toolbelt;
 
 /// Pushes machine-side facts into the moon's physics and advances its rotation by `dt` seconds.
 /// `position` is where the player stands (world voxels): the backpack's mass sits there.
 pub(crate) fn step_body(
-    world: &mut World,
+    world: &mut VoxelWorld,
     machines: &MachineSystem,
     tools: &Toolbelt,
     position: Vec3,
@@ -35,7 +35,7 @@ pub(crate) fn step_body(
 
 /// Mass held outside the voxel grid still belongs to the moon: machine buffers, a rocket on
 /// its pad, the backpack, grains that are in flight.
-fn refresh_cargo(world: &mut World, machines: &MachineSystem, tools: &Toolbelt, position: Vec3) {
+fn refresh_cargo(world: &mut VoxelWorld, machines: &MachineSystem, tools: &Toolbelt, position: Vec3) {
     let mut cargo = machines.cargo(world.materials());
     let kg = tools.backpack_mass_kg(world);
     if kg > 0.0 {
@@ -52,7 +52,7 @@ fn refresh_cargo(world: &mut World, machines: &MachineSystem, tools: &Toolbelt, 
 
 /// Test aid: ships off `fraction` of the intact moon's mass without touching the voxels, taken
 /// evenly from the eight octants so gravity stays symmetric.
-pub(crate) fn ship_fraction(world: &mut World, fraction: f64) {
+pub(crate) fn ship_fraction(world: &mut VoxelWorld, fraction: f64) {
     let body = world.body_mut();
     let kg = fraction * body.intact_mass_kg();
     let center = body.center();

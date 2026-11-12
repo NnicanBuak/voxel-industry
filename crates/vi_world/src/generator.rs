@@ -1594,7 +1594,7 @@ mod modern_surface_tests {
     fn unloading_a_cave_region_keeps_its_air() {
         let materials = load_materials();
         let cfg = world_config();
-        let (mut world, _) = crate::World::generate(&cfg, materials).unwrap();
+        let (mut world, _) = crate::VoxelWorld::generate(&cfg, materials).unwrap();
         let coord = chamber_region(world.generator());
         let i = world.chunk_index(coord).unwrap();
         world.materialize(i);
@@ -1614,7 +1614,7 @@ mod modern_surface_tests {
     #[test]
     fn cave_proxy_arrives_before_the_region_is_ever_requested() {
         let materials = load_materials();
-        let (mut world, _) = crate::World::generate(&world_config(), materials).unwrap();
+        let (mut world, _) = crate::VoxelWorld::generate(&world_config(), materials).unwrap();
         let coord = chamber_region(world.generator());
         let i = world.chunk_index(coord).unwrap();
         assert!(matches!(world.chunk(i), Chunk::Procedural));
@@ -1636,7 +1636,7 @@ mod modern_surface_tests {
 
     #[test]
     fn every_cave_region_near_the_focus_gets_a_silhouette_quickly() {
-        let (mut world, _) = crate::World::generate(&world_config(), load_materials()).unwrap();
+        let (mut world, _) = crate::VoxelWorld::generate(&world_config(), load_materials()).unwrap();
         let focus_region = chamber_region(world.generator());
         let focus = ((focus_region) * CHUNK_SIZE).as_vec3() + Vec3::splat(16.0);
         let mut wanted = Vec::new();
@@ -1684,7 +1684,7 @@ mod modern_surface_tests {
     #[test]
     fn eviction_has_hysteresis_around_the_focus() {
         let materials = load_materials();
-        let (mut world, _) = crate::World::generate(&world_config(), materials).unwrap();
+        let (mut world, _) = crate::VoxelWorld::generate(&world_config(), materials).unwrap();
         let top = (world.center().as_ivec3() + IVec3::Y * 1000).div_euclid(IVec3::splat(CHUNK_SIZE));
         let (near, far) = (top, top + IVec3::new(4, 0, 0));
         let (a, b) = (world.chunk_index(near).unwrap(), world.chunk_index(far).unwrap());

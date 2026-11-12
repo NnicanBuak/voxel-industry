@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use glam::{DVec3, IVec3, Vec3};
 use vi_core::{MaterialId, AIR};
 use vi_world::chunk::{brick_index, voxel_index};
-use vi_world::{Chunk, World};
+use vi_world::{Chunk, VoxelWorld};
 
 use super::probe::Probe;
 use super::RtScene;
@@ -15,11 +15,11 @@ use crate::voxel_buffers::GpuWorld;
 const RAYS: usize = 4096;
 
 /// Voxel as the exact-voxels DDA sees it: procedural regions are air, coarse samples fill their chunk.
-fn resident(world: &World, hidden: &HashSet<IVec3>, p: IVec3) -> MaterialId {
+fn resident(world: &VoxelWorld, hidden: &HashSet<IVec3>, p: IVec3) -> MaterialId {
     if hidden.contains(&p) || !world.in_bounds(p) {
         return AIR;
     }
-    let c = World::chunk_of(p);
+    let c = VoxelWorld::chunk_of(p);
     let Some(index) = world.chunk_index(c) else { return AIR };
     let l = p - c * 32;
     match world.chunk(index) {
@@ -30,7 +30,7 @@ fn resident(world: &World, hidden: &HashSet<IVec3>, p: IVec3) -> MaterialId {
     }
 }
 
-fn cpu_first_hit(world: &World, hidden: &HashSet<IVec3>, o: Vec3, d: Vec3) -> Option<IVec3> {
+fn cpu_first_hit(world: &VoxelWorld, hidden: &HashSet<IVec3>, o: Vec3, d: Vec3) -> Option<IVec3> {
     let (o, d) = (o.as_dvec3(), d.as_dvec3());
     let mut cell = o.floor().as_ivec3();
     let step = IVec3::new(if d.x > 0.0 { 1 } else { -1 }, if d.y > 0.0 { 1 } else { -1 }, if d.z > 0.0 { 1 } else { -1 });
@@ -65,7 +65,7 @@ fn trace(gpu: &crate::Gpu, probe: &Probe, scene: &RtScene, rays: &[(Vec3, Vec3)]
 
 struct Harness {
     gpu: crate::Gpu,
-    world: World,
+    world: VoxelWorld,
     gw: GpuWorld,
     scene: RtScene,
     hidden: HashSet<IVec3>,

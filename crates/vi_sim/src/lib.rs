@@ -24,7 +24,7 @@ use rayon::prelude::*;
 use vi_core::noise::hash3;
 use vi_core::{CollisionShape, FootPressure, MaterialId, MaterialRegistry, OrientedBox, AIR};
 use vi_moon::{GravityGenerator, MoonBody, SphereGravity};
-use vi_world::{Brick, Chunk, World, CHUNK_SIZE};
+use vi_world::{Brick, Chunk, VoxelWorld, CHUNK_SIZE};
 
 pub use gravity::{FallCandidates, GravityTable, NEIGHBORS};
 
@@ -179,7 +179,7 @@ struct SimulationArea {
 }
 
 impl SimulationArea {
-    fn mask(&self, world: &World, index: u32) -> u64 {
+    fn mask(&self, world: &VoxelWorld, index: u32) -> u64 {
         let mut mask = 0;
         let min = (world.chunk_coord(index as usize) * CHUNK_SIZE).as_vec3();
         let max = min + Vec3::splat(CHUNK_SIZE as f32);
@@ -217,7 +217,7 @@ pub struct GranularSim {
 }
 
 impl GranularSim {
-    pub fn new(world: &World) -> Self {
+    pub fn new(world: &VoxelWorld) -> Self {
         Self {
             gravity: GravityTable::new(64),
             sphere: world.body().sphere_gravity().clone(),
@@ -260,7 +260,7 @@ impl GranularSim {
     /// Restricts work to the player's sphere (world voxel coordinates).
     /// Moving the sphere only resumes saved activity; untouched terrain stays asleep.
     /// Wake masks and timers outside it survive detail eviction, without catch-up ticks.
-    pub fn set_simulation_area(&mut self, world: &World, center: Vec3, radius: f32) {
+    pub fn set_simulation_area(&mut self, world: &VoxelWorld, center: Vec3, radius: f32) {
         let radius_squared = radius.max(0.0).powi(2);
         if self.area.as_ref().is_some_and(|a| {
             a.center == center && a.radius_squared == radius_squared
@@ -279,7 +279,7 @@ impl GranularSim {
         self.area = Some(area);
     }
 
-    fn wake(&mut self, world: &World, index: u32, bricks: u64) {
+    fn wake(&mut self, world: &VoxelWorld, index: u32, bricks: u64) {
         if bricks == 0 {
             return;
         }
@@ -298,25 +298,25 @@ impl GranularSim {
     }
 
     /// Advances the automaton by one tick.
-    pub fn step(&mut self, world: &mut World) {
+    pub fn step(&mut self, world: &mut VoxelWorld) {
         self.advance(world, None, &[]);
     }
 
     /// Advances the automaton while treating the supplied collision shapes as temporary solids.
-    pub fn step_with_obstacles(&mut self, world: &mut World, obstacles: &[CollisionShape]) {
+    pub fn step_with_obstacles(&mut self, world: &mut VoxelWorld, obstacles: &[CollisionShape]) {
         self.advance(world, None, obstacles);
     }
 
     /// Advances a bounded amount of work around `focus` (world voxel coordinates).
     /// Deferred bricks keep their sleep timers and receive increasing scheduling priority.
-    pub fn step_budgeted(&mut self, world: &mut World, focus: Vec3, budget: SimBudget) {
+    pub fn step_budgeted(&mut self, world: &mut VoxelWorld, focus: Vec3, budget: SimBudget) {
         self.advance(world, Some((focus, budget)), &[]);
     }
 
     /// Advances a bounded step while treating the supplied collision shapes as temporary solids.
     pub fn step_budgeted_with_obstacles(
         &mut self,
-        world: &mut World,
+        world: &mut VoxelWorld,
         focus: Vec3,
         budget: SimBudget,
         obstacles: &[CollisionShape],
@@ -326,7 +326,7 @@ impl GranularSim {
 
     /// Wakes loose matter touching the player, including the physics collision skin.
     /// Pass player shapes only; buildings activate soil through voxel edits.
-    pub fn wake_player_contacts(&self, world: &mut World, player: &[CollisionShape]) {
+    pub fn wake_player_contacts(&self, world: &mut VoxelWorld, player: &[CollisionShape]) {
         for &shape in player {
             let skin = 0.02; // Physics leaves a 0.01 voxel contact gap.
             let shape = match shape {
@@ -356,7 +356,7 @@ impl GranularSim {
     /// short ballistic motion preserves every grain and uses the local gravity.
     pub fn apply_foot_pressure(
         &self,
-        world: &mut World,
+        world: &mut VoxelWorld,
         feet: &[OrientedBox; 2],
         pressure: FootPressure,
     ) -> u32 {
@@ -365,7 +365,7 @@ impl GranularSim {
 
     fn advance(
         &mut self,
-        world: &mut World,
+        world: &mut VoxelWorld,
         budget: Option<(Vec3, SimBudget)>,
         obstacles: &[CollisionShape],
     ) {
@@ -444,7 +444,7 @@ impl GranularSim {
                     incoming.remove(&i).unwrap_or_default(),
                 ));
             }
-            let world_ref: &World = world;
+            let world_ref: &VoxelWorld = world;
             let outcomes: Vec<Outcome> = taken
                 .par_iter_mut()
                 .map(|(index, mask, chunk, moved)| {
@@ -496,7 +496,7 @@ impl GranularSim {
                         world.set(mv.from, mv.displaced);
                         trail.push(mv);
                         let to_index = world
-                            .chunk_index(World::chunk_of(mv.to))
+                            .chunk_index(VoxelWorld::chunk_of(mv.to))
                             .expect("move in bounds") as u32;
                         incoming
                             .entry(to_index)
@@ -544,7 +544,7 @@ impl GranularSim {
     }
 
     /// Recomputes the position-dependent part of gravity for active chunks whose value is stale.
-    fn refresh_deviation(&mut self, world: &World) {
+    fn refresh_deviation(&mut self, world: &VoxelWorld) {
         let tick = self.tick as u32;
         let stale: Vec<u32> = self
             .active
@@ -572,7 +572,7 @@ impl GranularSim {
 
     fn simulate_chunk(
         &self,
-        world: &World,
+        world: &VoxelWorld,
         index: usize,
         mask: u64,
         chunk: &mut Chunk,
@@ -692,7 +692,7 @@ fn obstacle_reaches_chunk(shape: CollisionShape, center: Vec3) -> bool {
 }
 
 #[inline]
-fn chunk_center(world: &World, index: usize) -> Vec3 {
+fn chunk_center(world: &VoxelWorld, index: usize) -> Vec3 {
     (world.chunk_coord(index) * CHUNK_SIZE).as_vec3() + Vec3::splat(CHUNK_SIZE as f32 * 0.5)
 }
 
@@ -760,7 +760,7 @@ type FastSet = HashSet<IVec3, BuildHasherDefault<FastHasher>>;
 
 struct ChunkCtx<'a> {
     sim: &'a GranularSim,
-    world: &'a World,
+    world: &'a VoxelWorld,
     body: &'a MoonBody,
     origin: IVec3,
     center: Vec3,

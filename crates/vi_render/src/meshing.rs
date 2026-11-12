@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use bytemuck::{Pod, Zeroable};
 use glam::IVec3;
 use vi_core::{MaterialId, AIR};
-use vi_world::{Chunk, World, CHUNK_SIZE, FACE_NEIGHBORS};
+use vi_world::{Chunk, VoxelWorld, CHUNK_SIZE, FACE_NEIGHBORS};
 use vi_world::chunk::brick_index;
 
 pub const PROXY_STEP: i32 = 8;
@@ -47,14 +47,14 @@ impl PackedFace {
 }
 
 pub struct SurfaceSampler<'a> {
-    world: &'a World,
+    world: &'a VoxelWorld,
     opaque: [bool; 256],
     hidden: HashSet<IVec3>,
     height_range: (f32, f32),
 }
 
 impl<'a> SurfaceSampler<'a> {
-    pub fn new(world: &'a World) -> Self {
+    pub fn new(world: &'a VoxelWorld) -> Self {
         let mut opaque = [false; 256];
         for m in world.materials().iter() { opaque[m.id as usize] = m.id != AIR && !m.invisible; }
         Self {
@@ -73,7 +73,7 @@ impl<'a> SurfaceSampler<'a> {
 
     pub fn at(&self, p: IVec3) -> MaterialId {
         if !self.world.in_bounds(p) || self.hidden.contains(&p) { return AIR; }
-        let coord = World::chunk_of(p);
+        let coord = VoxelWorld::chunk_of(p);
         let index = self.world.chunk_index(coord).expect("checked bounds");
         let local = p & IVec3::splat(31);
         let m = match self.world.chunk(index) {
@@ -245,7 +245,7 @@ fn greedy(mask: &mut [MaterialId], n: usize, sample_step: i32, plane: i32, direc
 
 /// Conservative candidates for the shared coarse silhouette. The radial bounds only skip
 /// boxes that cannot contain a sampled surface, including one-cell halo on every side.
-pub fn initial_regions(world: &World) -> HashSet<usize> {
+pub fn initial_regions(world: &VoxelWorld) -> HashSet<usize> {
     let (inner, outer) = world.generator().height_range_global();
     let pad = (CHUNK_SIZE + PROXY_STEP * 2) as f32 * 3f32.sqrt();
     let inner = (inner - pad).max(0.0);
@@ -271,7 +271,7 @@ pub fn initial_regions(world: &World) -> HashSet<usize> {
     regions
 }
 
-pub fn add_neighbours(world: &World, index: usize, regions: &mut HashSet<usize>) {
+pub fn add_neighbours(world: &VoxelWorld, index: usize, regions: &mut HashSet<usize>) {
     regions.insert(index);
     let coord = world.chunk_coord(index);
     for offset in FACE_NEIGHBORS {
@@ -283,9 +283,9 @@ pub fn add_neighbours(world: &World, index: usize, regions: &mut HashSet<usize>)
 mod tests {
     use super::*;
 
-    fn empty_pair() -> (World, IVec3, usize, usize, MaterialId) {
+    fn empty_pair() -> (VoxelWorld, IVec3, usize, usize, MaterialId) {
         let mut world = vi_world::test_util::small_world(64);
-        let c = World::chunk_of(world.center().as_ivec3() + IVec3::Y * 160);
+        let c = VoxelWorld::chunk_of(world.center().as_ivec3() + IVec3::Y * 160);
         let a = world.chunk_index(c).unwrap();
         let b = world.chunk_index(c + IVec3::X).unwrap();
         let m = world.materials().require("basalt").unwrap();

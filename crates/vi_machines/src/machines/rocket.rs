@@ -10,7 +10,7 @@ use glam::{IVec3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use vi_core::{MaterialId, MaterialRegistry, AIR};
 use vi_moon::{Cargo, MassProfile};
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 // The rocket and its pad keep their own 0.5 m lattice, independent of the rail cell size.
 use super::{obb_cells, Obb, Palette, Visual, Xform, PAD_PLATFORM_M, TICK_HZ};
@@ -346,7 +346,7 @@ impl Rocket {
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
-        world: &mut World,
+        world: &mut VoxelWorld,
         tick: u64,
         origin: Vec3,
         requirements: &BTreeMap<MaterialId, u32>,

@@ -20,7 +20,7 @@ use glam::{IVec3, Vec3};
 use std::collections::VecDeque;
 
 use crate::chunk::BRICK_SIZE;
-use crate::world::{BrickView, World};
+use crate::world::{BrickView, VoxelWorld};
 
 /// Block light of an open brick holding glowing ore (a neighbour of one gets two levels less).
 const GLOW_LEVEL: u8 = 13;
@@ -651,7 +651,7 @@ impl LightField {
 
 /// [`LightSource`] over the voxel world.
 pub struct WorldLight<'a> {
-    world: &'a World,
+    world: &'a VoxelWorld,
     glowing: [bool; 256],
     has_glow_ore: bool,
     center: Vec3,
@@ -660,7 +660,7 @@ pub struct WorldLight<'a> {
 
 impl<'a> WorldLight<'a> {
     /// `top_radius`: voxel radius above which nothing solid exists (highest terrain plus margin).
-    pub fn new(world: &'a World, top_radius: f32) -> Self {
+    pub fn new(world: &'a VoxelWorld, top_radius: f32) -> Self {
         let mut glowing = [false; 256];
         for m in world.materials().iter() {
             glowing[m.id as usize] = m.look == vi_core::SurfaceLook::GlowOre;
@@ -731,14 +731,14 @@ pub const REGION_OPEN_BRICKS: usize = 4;
 /// a 64³ field. Unlike the brick field it also knows regions that only exist as coarse
 /// silhouettes, which is what keeps caves beyond the brick window dark.
 pub struct RegionLight<'a> {
-    world: &'a World,
+    world: &'a VoxelWorld,
     center: Vec3,
     top_radius_sq: f32,
 }
 
 impl<'a> RegionLight<'a> {
     /// `top_radius`: voxel radius above which nothing solid exists (highest terrain plus margin).
-    pub fn new(world: &'a World, top_radius: f32) -> Self {
+    pub fn new(world: &'a VoxelWorld, top_radius: f32) -> Self {
         Self { world, center: world.center(), top_radius_sq: top_radius * top_radius }
     }
 

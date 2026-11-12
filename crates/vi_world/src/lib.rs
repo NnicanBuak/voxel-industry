@@ -28,7 +28,7 @@ pub use chunk::{voxel_index, Brick, Chunk, BRICKS_PER_CHUNK, BRICK_SIZE, BRICK_V
 pub use flight::{Flight, MAX_MOVE_FLIGHTS, FLIGHT_TAG_INTAKE, FLIGHT_TAG_ROCKET};
 pub use generator::Generator;
 pub use raycast::{raycast, raycast_where, RayHit};
-pub use world::{BrickView, DirtyOrigin, GenStats, StreamFrameStats, World, DEFAULT_CACHE_BUDGET_BYTES, FACE_NEIGHBORS};
+pub use world::{BrickView, DirtyOrigin, GenStats, StreamFrameStats, VoxelWorld, DEFAULT_CACHE_BUDGET_BYTES, FACE_NEIGHBORS};
 
 /// Whether a neighbour step has a face-connected route around solid cells.
 /// Granular cells can be traversed geometrically; occupancy of the destination is checked separately.
@@ -79,7 +79,7 @@ pub mod test_util {
     use vi_core::config::WorldConfig;
     use vi_core::MaterialRegistry;
 
-    use crate::World;
+    use crate::VoxelWorld;
 
     pub fn assets_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets")
@@ -115,17 +115,17 @@ pub mod test_util {
     /// Tiny fixture moon. Its gravity falls off within a few metres of the surface, so loose matter
     /// is set to flow at full speed whatever the altitude; tests of weak gravity use
     /// [`moon_world`].
-    pub fn small_world(radius: u32) -> World {
+    pub fn small_world(radius: u32) -> VoxelWorld {
         let mut cfg = load_config(radius);
         cfg.physics.flow_gravity_fraction = 0.0;
         cfg.physics.float_gravity_fraction = 0.0;
-        World::generate(&cfg, load_materials()).expect("generate").0
+        VoxelWorld::generate(&cfg, load_materials()).expect("generate").0
     }
 
     /// Fixture moon with the project's physics settings, large enough (metres, not decimetres)
     /// for the mass ledger and weak-gravity behaviour to mean something.
-    pub fn moon_world(radius: u32) -> World {
-        World::generate(&load_config(radius), load_materials()).expect("generate").0
+    pub fn moon_world(radius: u32) -> VoxelWorld {
+        VoxelWorld::generate(&load_config(radius), load_materials()).expect("generate").0
     }
 }
 
@@ -142,7 +142,7 @@ mod tests {
         let mut world = small_world(96);
         assert_eq!(world.resident_chunks().count(), 0);
         let p = world.center().as_ivec3() + IVec3::Y * 40;
-        let i = world.chunk_index(World::chunk_of(p)).unwrap();
+        let i = world.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
         let before = world.get(p);
         assert_ne!(before, AIR);
         world.set(p, AIR);
@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn active_simulation_prevents_detail_eviction() {
         let mut world = small_world(96);
-        let i = world.chunk_index(World::chunk_of(world.center().as_ivec3())).unwrap();
+        let i = world.chunk_index(VoxelWorld::chunk_of(world.center().as_ivec3())).unwrap();
         world.materialize(i);
         world.protect_simulation(&[i as u32]);
         world.set_idle_eviction(Some(240));
@@ -176,7 +176,7 @@ mod tests {
         let mut sim = small_world(96);
         let mut view = sim.simulation_snapshot();
         let p = sim.center().as_ivec3() + IVec3::Y * 40;
-        let i = sim.chunk_index(World::chunk_of(p)).unwrap();
+        let i = sim.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
         sim.materialize(i);
         view.apply_simulation_updates(sim.drain_simulation_updates());
         view.drain_dirty();
@@ -199,7 +199,7 @@ mod tests {
         let mut sim = small_world(96);
         let mut view = sim.simulation_snapshot();
         let p = sim.center().as_ivec3() + IVec3::Y * 40;
-        let i = sim.chunk_index(World::chunk_of(p)).unwrap();
+        let i = sim.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
         view.drain_dirty_tagged();
         // A write applied directly to a world is an edit.
         assert!(view.set(p, AIR));
@@ -240,9 +240,9 @@ mod tests {
     fn coarse_proxy_keeps_half_filled_chunks_solid() {
         let mut world = small_world(96);
         let p = world.center().as_ivec3() + IVec3::Y * 40;
-        let i = world.chunk_index(World::chunk_of(p)).unwrap();
+        let i = world.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
         world.materialize(i);
-        let base = World::chunk_of(p) * 32;
+        let base = VoxelWorld::chunk_of(p) * 32;
         let stone = world.get(p);
         assert_ne!(stone, AIR);
         // First 8³ chunk: exactly the lower half solid, so its centre voxel (y = 4) is air.

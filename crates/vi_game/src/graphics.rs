@@ -456,7 +456,7 @@ impl GraphicsSettings {
         self.voxel_budget_mib.map(|mib| u64::from(mib) * 1024 * 1024)
     }
 
-    /// RAM cache of exact world regions, bytes (see [`vi_world::World::set_cache_budget_bytes`]).
+    /// RAM cache of exact world regions, bytes (see [`vi_world::VoxelWorld::set_cache_budget_bytes`]).
     pub fn world_ram_bytes(&self) -> usize {
         self.world_ram_bytes_with(system_memory_cached())
     }

@@ -466,7 +466,7 @@ fn svt_matches_regular_pbr_after_streaming() {
         earth_dir: Vec3::Z, earth_radius: 0.01, earth_rotation: 0.0,
         voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
     };
-    let frame = |renderer: &mut VoxelRenderer, world: &mut vi_world::World| {
+    let frame = |renderer: &mut VoxelRenderer, world: &mut vi_world::VoxelWorld| {
         renderer.set_focus(camera.position);
         renderer.sync(&gpu.device, &gpu.queue, world);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -482,7 +482,7 @@ fn svt_matches_regular_pbr_after_streaming() {
     };
     let instance = |asset: &Arc<ModelAsset>| scaled(asset, 6.0);
     // Streams until the feedback finds nothing missing for several frames.
-    let settle = |renderer: &mut VoxelRenderer, world: &mut vi_world::World| {
+    let settle = |renderer: &mut VoxelRenderer, world: &mut vi_world::VoxelWorld| {
         let mut quiet = 0;
         for _ in 0..400 {
             frame(renderer, world);

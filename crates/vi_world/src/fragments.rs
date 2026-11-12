@@ -3,7 +3,7 @@
 //! A fragment is not in the world grid. Its voxels and materials live in an immutable
 //! [`FragmentShape`] shared by `Arc`, so moving or rotating the body never rewrites terrain or
 //! re-uploads anything; only a new split builds new shapes. Its mass is cargo of the moon's
-//! ledger like grains in flight ([`World::debris_cargo`]). The motion itself is integrated by
+//! ledger like grains in flight ([`VoxelWorld::debris_cargo`]). The motion itself is integrated by
 //! `vi_physics::fragments`.
 
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use vi_moon::{Cargo, MassProfile};
 
 use crate::fracture::BOND_AXES;
 
-use crate::World;
+use crate::VoxelWorld;
 
 /// Largest edge of a fragment's local grid, voxels. Larger detached pieces count as anchored.
 pub const MAX_FRAGMENT_EXTENT: i32 = 32;
@@ -214,7 +214,7 @@ pub struct FragmentSave {
     pub sleeping: bool,
 }
 
-impl World {
+impl VoxelWorld {
     /// Fragments of rock moving or resting beside the grid.
     pub fn fragments(&self) -> &[Fragment] {
         &self.fragments

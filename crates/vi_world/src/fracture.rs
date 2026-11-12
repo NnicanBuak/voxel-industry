@@ -5,7 +5,7 @@
 //! by 8³ chunk, the same unit the renderer and the simulation use. Cracks survive saves and
 //! never heal; a cell that stops being solid drops its bonds, and a new solid cell starts intact.
 //!
-//! [`World::spawn_granular_from_voxels`] is the one operation that turns solid voxels into loose
+//! [`VoxelWorld::spawn_granular_from_voxels`] is the one operation that turns solid voxels into loose
 //! matter in flight, so drill, pickaxe and fragment crushing share one mass-conserving path.
 
 use std::collections::{BTreeMap, HashMap};
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use vi_core::noise::rand3;
 use vi_core::{MaterialId, MaterialState, AIR};
 
-use crate::World;
+use crate::VoxelWorld;
 
 /// Unit offsets of the canonical bonds owned by a cell, indexed by axis.
 pub const BOND_AXES: [IVec3; 3] = [IVec3::X, IVec3::Y, IVec3::Z];
@@ -184,7 +184,7 @@ impl CrackField {
     }
 }
 
-/// Outcome of [`World::spawn_granular_from_voxels`]; every source voxel lands in exactly one bucket.
+/// Outcome of [`VoxelWorld::spawn_granular_from_voxels`]; every source voxel lands in exactly one bucket.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GranularRelease {
     /// Voxels launched as individual grains.
@@ -203,7 +203,7 @@ impl GranularRelease {
     }
 }
 
-impl World {
+impl VoxelWorld {
     /// Sparse bond state of solid rock.
     pub fn cracks(&self) -> &CrackField {
         &self.cracks

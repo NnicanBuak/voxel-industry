@@ -5,7 +5,7 @@ use vi_core::{MaterialId, MaterialRegistry, OrientedCapsule, AIR};
 use vi_machines::{
     blast_energy_j, explode_energy, rotate_local, BoreSpec, BuildSurface, ImpactEvent, CampaignProgress, LineSpec, MachineKind, MachineSystem, Miner, PlaceError, ProgressionConfig, RotateAxis,
 };
-use vi_world::{RayHit, World};
+use vi_world::{RayHit, VoxelWorld};
 
 use crate::tool_model::{self, Basis};
 use crate::build::{aim_building, line_aligned_to, line_to, supports_row, yaw_only, BuildMode, BuildPlan, LineStart, PlatformStage, PLATFORM_STAGE_MAX_RISE_M};
@@ -108,7 +108,7 @@ fn vacuum_ball_clears_player(center: Vec3, ball_radius: f32, capsule: OrientedCa
 }
 
 /// Chips leave the contacted face, with a slight lift even when mining a vertical wall.
-fn chip_velocity(world: &World, hit: &RayHit, look: Vec3, speed_m_s: f32) -> Vec3 {
+fn chip_velocity(world: &VoxelWorld, hit: &RayHit, look: Vec3, speed_m_s: f32) -> Vec3 {
     let outward = hit.normal.as_vec3().normalize_or(-look.normalize_or(Vec3::Y));
     (outward + world.up_at(hit.point) * 0.35).normalize_or(outward) * speed_m_s
 }
@@ -174,7 +174,7 @@ const SURFACE_PROBE: i32 = 7;
 
 /// No solid voxel lies on the segment from `from` to `to`, sampled every half voxel.
 /// Loose grains count as open: the tool mouth may sit in a pile it is about to take.
-fn open_path(world: &World, from: Vec3, to: Vec3) -> bool {
+fn open_path(world: &VoxelWorld, from: Vec3, to: Vec3) -> bool {
     let steps = ((to - from).length() * 2.0).ceil().max(1.0) as i32;
     (0..=steps).all(|i| {
         let m = world.get(from.lerp(to, i as f32 / steps as f32).floor().as_ivec3());
@@ -188,7 +188,7 @@ fn open_path(world: &World, from: Vec3, to: Vec3) -> bool {
 /// plane's normal, so the aim point glides instead of jumping from voxel to voxel.
 /// NOTE: the single source of the ground plane for both the dig ring and the aimed tool model;
 /// a per-face normal there flips between voxel faces on stepped ground.
-pub(crate) fn smooth_surface(world: &World, hit: &RayHit, eye: Vec3, look: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn smooth_surface(world: &VoxelWorld, hit: &RayHit, eye: Vec3, look: Vec3) -> (Vec3, Vec3) {
     let r = SURFACE_PROBE;
     let mut total = 0u32;
     let mut solid = 0u32;
@@ -641,7 +641,7 @@ impl Toolbelt {
         }
     }
 
-    pub(crate) fn step_drone(&mut self, world: &mut World, eye: Vec3, look: Vec3, dt: f32) {
+    pub(crate) fn step_drone(&mut self, world: &mut VoxelWorld, eye: Vec3, look: Vec3, dt: f32) {
         if self.campaign.research.drone > 0 {
             self.drone.tick(world, eye, look, dt, self.campaign.research.suction, self.campaign.research.storage, self.campaign.research.drill);
         }
@@ -944,7 +944,7 @@ impl Toolbelt {
 
     /// Steps the throw by one tick: the stick is made on the release tick, the throw ends at its
     /// last tick. Dropping the tool in between cancels it.
-    fn step_throw(&mut self, world: &World, eye: Vec3, look: Vec3) {
+    fn step_throw(&mut self, world: &VoxelWorld, eye: Vec3, look: Vec3) {
         if self.throw_tool != Some(self.tool) {
             self.throw = None;
             self.throw_tool = None;
@@ -985,7 +985,7 @@ impl Toolbelt {
     }
 
     /// Dig area as a disc lying on the smoothed ground: (centre, normal, radius), voxels.
-    pub fn dig_marker(&self, world: &World, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(Vec3, Vec3, f32)> {
+    pub fn dig_marker(&self, world: &VoxelWorld, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(Vec3, Vec3, f32)> {
         let radius = self.dig_radius(hit)?;
         let (center, normal) = smooth_surface(world, hit?, eye, look);
         Some((center, normal, radius))
@@ -997,7 +997,7 @@ impl Toolbelt {
 
     /// Surface under the crosshair within the selected hand tool's working reach. Ground uses the
     /// same smoothed plane as the dig ring (`smooth_surface`), so the aimed tool lies like the ring.
-    pub fn working_surface(&self, world: &World, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(Vec3, Vec3)> {
+    pub fn working_surface(&self, world: &VoxelWorld, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(Vec3, Vec3)> {
         let ground = |h: RayHit| smooth_surface(world, &h, eye, look);
         match self.tool {
             Tool::Shovel => hit.filter(|h| h.distance <= self.beam().reach).copied().map(ground),
@@ -1098,7 +1098,7 @@ impl Toolbelt {
 
     /// Samples the ground when building turns on and again only when the player walks so far that
     /// the aim leaves the sampled ball; it is dropped as soon as building turns off.
-    fn refresh_surface(&mut self, world: &World, machines: &MachineSystem, eye: Vec3, hit: Option<&RayHit>) {
+    fn refresh_surface(&mut self, world: &VoxelWorld, machines: &MachineSystem, eye: Vec3, hit: Option<&RayHit>) {
         if !matches!(self.tool, Tool::Build(_)) {
             self.surface = None;
             return;
@@ -1146,7 +1146,7 @@ impl Toolbelt {
 
     /// Row the build tool would make now: from the dragged-out first block towards the
     /// crosshair, or the single block under the crosshair.
-    pub fn build_line(&self, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<LineSpec> {
+    pub fn build_line(&self, world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<LineSpec> {
         self.build_plan(world, machines, hit, eye, look).map(|plan| plan.line)
     }
 
@@ -1155,7 +1155,7 @@ impl Toolbelt {
     ///
     /// Order: raycast hit (given), aim point and local vertical, grid or building snap,
     /// rotation, autolift, manual offset. Clearance is judged by the caller on the result.
-    pub fn build_plan(&self, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<BuildPlan> {
+    pub fn build_plan(&self, world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<BuildPlan> {
         let Tool::Build(kind) = self.tool else { return None };
         let length_m = self.length_m(kind);
         let mut aim = aim_building(world, kind, length_m, hit, eye, look, self.adjust);
@@ -1230,7 +1230,7 @@ impl Toolbelt {
     }
 
     /// Lift against the local ground: a regional average can cross cliffs and float above it.
-    fn lift_for(&self, world: &World, machines: &MachineSystem, line: &LineSpec) -> f32 {
+    fn lift_for(&self, world: &VoxelWorld, machines: &MachineSystem, line: &LineSpec) -> f32 {
         machines.line_lift_m(world, line)
     }
 
@@ -1303,7 +1303,7 @@ impl Toolbelt {
     /// row's first building and the second one its end. A foundation then waits for a click
     /// that fixes its height. RMB cancels.
     #[allow(clippy::too_many_arguments)]
-    fn build(&mut self, world: &mut World, machines: &mut MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, input: ToolInput, kind: MachineKind) {
+    fn build(&mut self, world: &mut VoxelWorld, machines: &mut MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, input: ToolInput, kind: MachineKind) {
         if self.line_start.is_some_and(|start| start.kind != kind) {
             self.line_start = None;
         }
@@ -1374,7 +1374,7 @@ impl Toolbelt {
     #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
-        world: &mut World,
+        world: &mut VoxelWorld,
         machines: &mut MachineSystem,
         hit: Option<RayHit>,
         eye: Vec3,
@@ -1518,7 +1518,7 @@ impl Toolbelt {
 
     /// E: takes the aimed fragment or puts the carried one down; otherwise keeps the carried one
     /// in front of the eye. Runs before the tool so the hands are never empty-handed in mid-air.
-    fn update_carry(&mut self, world: &mut World, eye: Vec3, look: Vec3, toggle: bool) {
+    fn update_carry(&mut self, world: &mut VoxelWorld, eye: Vec3, look: Vec3, toggle: bool) {
         let look = look.normalize_or(Vec3::Z);
         if let Some(id) = self.held_fragment {
             let Some(index) = world.fragment_index(id) else {
@@ -1581,7 +1581,7 @@ impl Toolbelt {
     }
 
     /// Nearest target of a rock tool within reach: the static world or a loose fragment.
-    fn rock_target(&self, world: &World, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RockTarget> {
+    fn rock_target(&self, world: &VoxelWorld, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RockTarget> {
         let reach = PICKAXE_REACH_M / self.voxel_m;
         let ground = hit.filter(|h| self.in_reach(h.distance)).copied();
         let limit = ground.map_or(reach, |h| h.distance);
@@ -1593,7 +1593,7 @@ impl Toolbelt {
 
     /// One pickaxe blow at the impact tick of the swing: cracks the rock, breaks off chunks and
     /// spills sand from the cracks, see `vi_physics::fracture`.
-    fn pickaxe_blow(&mut self, world: &mut World, hit: Option<&RayHit>, eye: Vec3, look: Vec3) {
+    fn pickaxe_blow(&mut self, world: &mut VoxelWorld, hit: Option<&RayHit>, eye: Vec3, look: Vec3) {
         let Some(target) = self.rock_target(world, hit, eye, look) else { return };
         self.tool_contact_count += 1;
         self.tool_contact_kind = Tool::Pickaxe;
@@ -1628,7 +1628,7 @@ impl Toolbelt {
     }
 
     /// One tick of the hand drill: bores the wide spot under the crosshair into sand.
-    fn drill(&mut self, world: &mut World, hit: Option<&RayHit>, eye: Vec3, look: Vec3, dt: f32) {
+    fn drill(&mut self, world: &mut VoxelWorld, hit: Option<&RayHit>, eye: Vec3, look: Vec3, dt: f32) {
         let Some(target) = self.rock_target(world, hit, eye, look) else { return };
         match target {
             RockTarget::Ground(hit) => {
@@ -1666,7 +1666,7 @@ impl Toolbelt {
     /// Working end of the held tool this tick: its position (voxels) and the direction to the
     /// aim point. The position follows the tool model, swing included; without a model frame
     /// (scripted ticks) the tool is taken to sit just ahead of the eye.
-    fn update_muzzle(&mut self, world: &World, hit: Option<&RayHit>, eye: Vec3, look: Vec3, anchor: Option<Basis>, pouring: bool) {
+    fn update_muzzle(&mut self, world: &VoxelWorld, hit: Option<&RayHit>, eye: Vec3, look: Vec3, anchor: Option<Basis>, pouring: bool) {
         let look = look.normalize_or(Vec3::Z);
         let ahead = eye + look * self.sizes.vacuum_eject_offset;
         let position = match anchor {
@@ -1807,7 +1807,7 @@ impl Toolbelt {
     }
 
     /// Releases up to a bounded batch of queued voxels; occupied spawn cells stay queued.
-    fn retry_loose(&mut self, world: &mut World) {
+    fn retry_loose(&mut self, world: &mut VoxelWorld) {
         if self.loose.is_empty() {
             return;
         }
@@ -1830,7 +1830,7 @@ impl Toolbelt {
     /// and nearest grains first, a few per tick so the pile is eaten gradually. Rock in the
     /// beam's path blocks it. Each voxel leaves the grid at once but only reaches the tool when
     /// it has flown there; a sample of them is drawn as flying cubes.
-    fn collect(&mut self, world: &mut World, beam: Beam, to_shovel: bool) {
+    fn collect(&mut self, world: &mut VoxelWorld, beam: Beam, to_shovel: bool) {
         let origin = self.muzzle.0;
         // Only the marked zone works, so matter between the tool and the zone is left alone.
         let Some((aim, distance)) = self.aim.filter(|&(_, distance)| distance <= beam.reach) else {
@@ -1928,7 +1928,7 @@ impl Toolbelt {
     }
 
     /// A click launches a full portion immediately; subsequent portions follow the tool's cadence.
-    fn blow(&mut self, world: &mut World, eye: Vec3, beam: Beam, from_shovel: bool,
+    fn blow(&mut self, world: &mut VoxelWorld, eye: Vec3, beam: Beam, from_shovel: bool,
         player_capsule: Option<OrientedCapsule>) {
         let interval = if from_shovel { SHOVEL_POUR_TICKS } else { VACUUM_EJECT_TICKS };
         let cycle = if from_shovel { &self.shovel_eject } else { &self.vacuum_eject };
@@ -2002,7 +2002,7 @@ impl Toolbelt {
         self.recoil_m_s = -look * (0.15 / SIM_HZ) * (blown as f32 / beam.per_tick.max(1.0)).min(1.0);
     }
 
-    fn throw_light_cube(&mut self, world: &World, eye: Vec3, look: Vec3) {
+    fn throw_light_cube(&mut self, world: &VoxelWorld, eye: Vec3, look: Vec3) {
         let look = look.normalize_or(world.up_at(eye));
         let hand = eye + look * self.sizes.dynamite_hand;
         let position = if world.get(hand.floor().as_ivec3()) == AIR { hand } else { eye };
@@ -2011,7 +2011,7 @@ impl Toolbelt {
         self.cooldown = COOLDOWN_TICKS;
     }
 
-    fn step_light_cubes(&mut self, world: &World, machines: &MachineSystem, dt: f32) {
+    fn step_light_cubes(&mut self, world: &VoxelWorld, machines: &MachineSystem, dt: f32) {
         let voxel_m = self.voxel_m;
         self.light_cubes.retain_mut(|cube| {
             if cube.stuck { return true; }
@@ -2040,7 +2040,7 @@ impl Toolbelt {
 
     /// Throws a stick from the hand along `look`. Facing a wall at point-blank range drops it at
     /// the eye instead, so it never starts inside rock.
-    fn throw_dynamite(&mut self, world: &World, eye: Vec3, look: Vec3) {
+    fn throw_dynamite(&mut self, world: &VoxelWorld, eye: Vec3, look: Vec3) {
         if self.dynamites.len() >= DYNAMITE_MAX {
             self.message = Some(format!("{DYNAMITE_MAX} sticks are already burning"));
             return;
@@ -2065,7 +2065,7 @@ impl Toolbelt {
     }
 
     /// Moves thrown sticks one tick and blows up those whose fuse ran out.
-    fn step_dynamite(&mut self, world: &mut World, _machines: &MachineSystem, dt: f32) {
+    fn step_dynamite(&mut self, world: &mut VoxelWorld, _machines: &MachineSystem, dt: f32) {
         if self.dynamites.is_empty() {
             return;
         }
@@ -2120,7 +2120,7 @@ impl Toolbelt {
 
     /// Mass the player carries, kg: backpack, shovel portion and the voxels flying to a tool or
     /// waiting to fall; none of it is in the world's grid.
-    pub fn backpack_mass_kg(&self, world: &World) -> f64 {
+    pub fn backpack_mass_kg(&self, world: &VoxelWorld) -> f64 {
         let voxel = (self.voxel_size_m as f64).powi(3);
         let kg = |m: MaterialId, n: u32| vi_moon::MassProfile::kg(voxel * n as f64, world.materials().get(m).density);
         let held: f64 = self.backpack.iter().chain(self.shovel_load.iter()).map(|(&m, &n)| kg(m, n)).sum();
@@ -2133,7 +2133,7 @@ impl Toolbelt {
 
 /// Fills empty cells in a ball with `material`.
 #[cfg(any(debug_assertions, test))]
-pub fn spawn_blob(world: &mut World, center: IVec3, radius: i32, material: MaterialId) {
+pub fn spawn_blob(world: &mut VoxelWorld, center: IVec3, radius: i32, material: MaterialId) {
     for z in -radius..=radius {
         for y in -radius..=radius {
             for x in -radius..=radius {
@@ -2186,14 +2186,14 @@ mod tests {
     }
 
     /// Eye a metre above the surface along +Y, and the down direction there.
-    fn stand(world: &World) -> (Vec3, Vec3) {
+    fn stand(world: &VoxelWorld) -> (Vec3, Vec3) {
         let r = world.generator().surface_radius(Vec3::Y) + 1.0 / vi_core::units::WORLD_VOXEL_SIZE_M;
         let eye = world.center() + Vec3::Y * r;
         (eye, -world.up_at(eye))
     }
 
     /// Surface hit `distance` voxels from `eye` along `look`, as the crosshair would report it.
-    fn aim_at(world: &World, eye: Vec3, look: Vec3, distance: f32) -> Option<RayHit> {
+    fn aim_at(world: &VoxelWorld, eye: Vec3, look: Vec3, distance: f32) -> Option<RayHit> {
         let point = eye + look * distance;
         let cell = point.floor().as_ivec3();
         Some(RayHit { cell, normal: IVec3::NEG_X, point, distance, material: world.get(cell) })
@@ -2509,7 +2509,7 @@ mod tests {
     }
 
     /// Fills the cube of cells ahead of the player with `material`.
-    fn pile(world: &mut World, origin: IVec3, material: MaterialId) -> Vec<IVec3> {
+    fn pile(world: &mut VoxelWorld, origin: IVec3, material: MaterialId) -> Vec<IVec3> {
         let mut cells = Vec::new();
         for x in 0..8 {
             for y in -3..=3 {
@@ -2548,7 +2548,7 @@ mod tests {
     }
 
     /// Places a container on small ground; returns its id and a cell inside it.
-    fn place_container(world: &mut World, machines: &mut MachineSystem) -> (u32, IVec3) {
+    fn place_container(world: &mut VoxelWorld, machines: &mut MachineSystem) -> (u32, IVec3) {
         let origin = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 10.0);
         let id = machines.place(world, vi_machines::Placement::new(MachineKind::Container, origin, Quat::IDENTITY)).unwrap();
         (id, (origin + Vec3::Y * 10.0).floor().as_ivec3())

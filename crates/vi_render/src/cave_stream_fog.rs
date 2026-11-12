@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Vec3};
-use vi_world::{CHUNK_SIZE, World};
+use vi_world::{CHUNK_SIZE, VoxelWorld};
 
 use crate::voxel_buffers::GpuWorld;
 
@@ -39,7 +39,7 @@ impl CaveStreamFog {
         self.active.clear();
     }
 
-    pub(crate) fn sync(&mut self, world: &World, gpu: &GpuWorld, camera: Vec3, now: Instant) {
+    pub(crate) fn sync(&mut self, world: &VoxelWorld, gpu: &GpuWorld, camera: Vec3, now: Instant) {
         let radial = camera - world.center();
         if radial.length() >= world.generator().surface_radius(radial) {
             self.clear();

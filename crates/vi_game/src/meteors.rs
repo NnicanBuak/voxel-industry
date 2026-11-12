@@ -9,7 +9,7 @@
 use glam::{IVec3, Vec3};
 use vi_machines::{explode_energy, progression::MeteorConfig};
 use vi_machines::mining::blast_energy_j;
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 /// Rock harder than any material in the game: a meteor breaks everything it hits.
 const IMPACT_MAX_HARDNESS: f32 = 99.0;
@@ -132,7 +132,7 @@ impl MeteorSystem {
     }
 
     /// Advances arrivals and flights by `dt` seconds of simulation time; returns the impacts.
-    pub fn step(&mut self, world: &mut World, dt: f32) -> Vec<Strike> {
+    pub fn step(&mut self, world: &mut VoxelWorld, dt: f32) -> Vec<Strike> {
         if !dt.is_finite() || dt <= 0.0 {
             return Vec::new();
         }
@@ -176,7 +176,7 @@ impl MeteorSystem {
     }
 
     /// A meteor of `class` aimed at a uniformly random point of the planet.
-    pub fn spawn_random(&mut self, world: &World, class: usize) {
+    pub fn spawn_random(&mut self, world: &VoxelWorld, class: usize) {
         let attempts = if self.observer.is_some() { VISIBLE_ATTEMPTS } else { 1 };
         for _ in 0..attempts {
             let (site, up) = self.random_site(world);
@@ -204,7 +204,7 @@ impl MeteorSystem {
 
     /// Starts a meteor of `class` at `position` flying along `direction`; scenarios use it to
     /// force a fall.
-    pub fn spawn_towards(&mut self, class: usize, position: Vec3, direction: Vec3, world: &World) {
+    pub fn spawn_towards(&mut self, class: usize, position: Vec3, direction: Vec3, world: &VoxelWorld) {
         if self.active.len() >= MAX_ACTIVE {
             return;
         }
@@ -240,7 +240,7 @@ impl MeteorSystem {
 
     /// Uniform point of the surface (of the observer's near cap, when there is one) and the
     /// local vertical there.
-    fn random_site(&mut self, world: &World) -> (Vec3, Vec3) {
+    fn random_site(&mut self, world: &VoxelWorld) -> (Vec3, Vec3) {
         let z = 2.0 * self.rng.unit() - 1.0;
         let phi = self.rng.unit() * std::f32::consts::TAU;
         let ring = (1.0 - z * z).sqrt();
@@ -274,7 +274,7 @@ fn above_horizon(eye: Vec3, point: Vec3, center: Vec3, radius: f32) -> bool {
 /// `origin`, or `None`. Probes a lattice of spacing `radius / 6` (at least one voxel) inside the
 /// ball at the same spacing along the path, so the test follows the path's volume and reads
 /// procedural regions as they would generate.
-fn first_contact(world: &World, origin: Vec3, travel: Vec3, radius: f32) -> Option<IVec3> {
+fn first_contact(world: &VoxelWorld, origin: Vec3, travel: Vec3, radius: f32) -> Option<IVec3> {
     let length = travel.length();
     let reach = world.generator().outer_bound() + radius + length;
     if (origin - world.center()).length() > reach {
@@ -403,20 +403,20 @@ mod tests {
         cfg.terrain.craters[0].cell = 0.2;
         cfg.terrain.craters[0].probability = 1.0;
         cfg.terrain.craters[0].depth_ratio = 0.3;
-        let world = World::generate(&cfg, load_materials()).unwrap().0;
+        let world = VoxelWorld::generate(&cfg, load_materials()).unwrap().0;
         let mut a = MeteorSystem::new(config(), 42);
         a.spawn_towards(0, world.center(), Vec3::Y, &world);
         let first = a.active[0];
         let radius_m = world.radius() * world.body().voxel_m();
         assert!((radius_m * 0.2 * 0.25 / 3.0..=radius_m * 0.2 * 0.5 / 3.0).contains(&first.radius_m));
         cfg.terrain.craters[0].cell = 0.4;
-        let larger = World::generate(&cfg, load_materials()).unwrap().0;
+        let larger = VoxelWorld::generate(&cfg, load_materials()).unwrap().0;
         let mut b = MeteorSystem::new(config(), 42);
         b.spawn_towards(0, larger.center(), Vec3::Y, &larger);
         assert!((b.active[0].radius_m / first.radius_m - 2.0).abs() < 1e-5);
         assert!((b.active[0].energy_j() / first.energy_j() - 8.0).abs() < 1e-4);
         cfg.terrain.craters[0].probability = 0.0;
-        let empty = World::generate(&cfg, load_materials()).unwrap().0;
+        let empty = VoxelWorld::generate(&cfg, load_materials()).unwrap().0;
         let mut disabled = MeteorSystem::new(config(), 42);
         disabled.spawn_towards(0, empty.center(), Vec3::Y, &empty);
         assert!(disabled.active.is_empty());

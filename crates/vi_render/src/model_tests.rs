@@ -57,7 +57,7 @@ fn gltf_pbr_gpu_regression() {
         time: 0.0,
         tick_alpha: 0.0,
     };
-    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World| {
+    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::VoxelWorld| {
         renderer.set_focus(camera.position);
         for _ in 0..4 {
             renderer.sync(&gpu.device, &gpu.queue, world);

@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn loaded_roots_stay_cold_and_edits_do_not_mutate_shared_regions() {
-        use crate::{Chunk, World};
+        use crate::{Chunk, VoxelWorld};
         use glam::IVec3;
         let mut world = crate::test_util::small_world(64);
         let a = (world.center() + glam::Vec3::Y * (world.radius() + 16.0))
@@ -357,7 +357,7 @@ mod tests {
             .as_ivec3()
             & IVec3::splat(-32);
         let b = a + IVec3::X * 32;
-        let ids = [a, b].map(|p| world.chunk_index(World::chunk_of(p)).unwrap() as u32);
+        let ids = [a, b].map(|p| world.chunk_index(VoxelWorld::chunk_of(p)).unwrap() as u32);
         let sand = world.materials().require("regolith").unwrap();
         let mut raw = vec![0; VOLUME];
         raw[1 + 2 * 32 + 3 * 1024] = sand;
