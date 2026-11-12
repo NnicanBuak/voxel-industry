@@ -31,6 +31,7 @@ mod meteors;
 mod machine_models;
 mod rail_models;
 mod rail_build;
+mod rail_ghost;
 mod main_menu;
 mod moon_step;
 mod player_model;

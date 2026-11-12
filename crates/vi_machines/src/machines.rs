@@ -2207,9 +2207,50 @@ impl MachineSystem {
         }
     }
 
+    /// First cell the cart envelope of `path` touches, as a cell centre in world voxels.
+    pub fn rail_blocked_at(&self, world: &World, path: &crate::rail_geometry::RailPath, both_sides: bool) -> Option<Vec3> {
+        let steps = (path.len_m() / (self.rates.voxel_m * 0.5)).ceil().max(1.0) as usize;
+        for step in 0..=steps {
+            let pose = path.sample(path.len_m() * step as f32 / steps as f32);
+            for side in 0..if both_sides { 2 } else { 1 } {
+                let rotation = if side == 0 { pose.rotation } else { pose.rotation * Quat::from_rotation_x(std::f32::consts::PI) };
+                for x in [-0.065, 0.0, 0.065] { for y in [-0.009, 0.04, 0.091] { for z in [-0.221, -0.17, -0.12, -0.07, -0.02, 0.03] {
+                    let cell = (pose.position + rotation * Vec3::new(x, y, z) * RAIL_SCALE / self.rates.voxel_m).floor().as_ivec3();
+                    if !world.in_bounds(cell) || world.get(cell) != AIR || self.occupied.contains_key(&cell) { return Some(cell.as_vec3() + Vec3::splat(0.5)); }
+                } } }
+            }
+        }
+        None
+    }
+
+    /// End anchors of a section as the builder routes them (ground ends aim at each other).
+    pub fn rail_section_anchors(&self, from: crate::rail::RailEndpoint, to: crate::rail::RailEndpoint, mode: crate::rail_geometry::RailMode) -> Result<(crate::rail_geometry::RailAnchor, crate::rail_geometry::RailAnchor), crate::rail::RailBuildError> {
+        use crate::rail::{RailBuildError as E, RailEndpoint};
+        use crate::rail_geometry::RailMode;
+        let mut a = self.rail_endpoint_anchor(from).ok_or(E::InvalidEndpoint)?;
+        let mut b = self.rail_endpoint_anchor(to).ok_or(E::InvalidEndpoint)?;
+        let direction = (b.position - a.position).try_normalize().ok_or(E::InvalidGeometry)?;
+        if mode != RailMode::Corner && matches!(from, RailEndpoint::Ground { .. }) { a.outward = direction; }
+        if mode != RailMode::Corner && matches!(to, RailEndpoint::Ground { .. }) { b.outward = -direction; }
+        Ok((a, b))
+    }
+
+    /// Ghost of a section that `rail_plan` refused: the traced route, its first offence and
+    /// the first blocked cell. Empty for commands that are not sections.
+    pub fn rail_failure(&self, world: &World, command: crate::rail::RailBuild) -> Option<crate::rail::RailFailure> {
+        let crate::rail::RailBuild::Section { from, to, mode } = command else { return None };
+        let (a, b) = self.rail_section_anchors(from, to, mode).ok()?;
+        let diagnosis = crate::rail_geometry::RailPath::diagnose(a, b, mode, self.rates.voxel_m);
+        let blocked_at = match (&diagnosis.path, &diagnosis.violation) {
+            (Some(path), None) => self.rail_blocked_at(world, path, true),
+            _ => None,
+        };
+        Some(crate::rail::RailFailure { anchors: (a, b), diagnosis, blocked_at })
+    }
+
     pub fn rail_plan(&self, world: &World, command: crate::rail::RailBuild) -> Result<crate::rail::RailPlan, crate::rail::RailBuildError> {
         use crate::rail::{RailBuild, RailBuildError as E, RailEndpoint, RailPlan, RailSupport};
-        use crate::rail_geometry::{RailAnchor, RailMode};
+        use crate::rail_geometry::RailAnchor;
         let support = |anchor: RailAnchor| -> Option<RailSupport> {
             let up = anchor.up.try_normalize()?;
             let steps = (30.0 / self.rates.voxel_m).ceil() as usize;
@@ -2221,20 +2262,7 @@ impl MachineSystem {
             }
             None
         };
-        let clear_path = |path: &crate::rail_geometry::RailPath, both_sides: bool| -> bool {
-            let steps = (path.len_m() / (self.rates.voxel_m * 0.5)).ceil().max(1.0) as usize;
-            for step in 0..=steps {
-                let pose = path.sample(path.len_m() * step as f32 / steps as f32);
-                for side in 0..if both_sides { 2 } else { 1 } {
-                    let rotation = if side == 0 { pose.rotation } else { pose.rotation * Quat::from_rotation_x(std::f32::consts::PI) };
-                    for x in [-0.065, 0.0, 0.065] { for y in [-0.009, 0.04, 0.091] { for z in [-0.221, -0.17, -0.12, -0.07, -0.02, 0.03] {
-                        let cell = (pose.position + rotation * Vec3::new(x, y, z) * RAIL_SCALE / self.rates.voxel_m).floor().as_ivec3();
-                        if !world.in_bounds(cell) || world.get(cell) != AIR || self.occupied.contains_key(&cell) { return false; }
-                    } } }
-                }
-            }
-            true
-        };
+        let clear_path = |path: &crate::rail_geometry::RailPath, both_sides: bool| -> bool { self.rail_blocked_at(world, path, both_sides).is_none() };
         let mut plan = RailPlan { command, path: None, auto_supports: Vec::new(), revision: self.rails.revision, anchors: None };
         match command {
             RailBuild::Section { from, to, mode } => {
@@ -2257,11 +2285,7 @@ impl MachineSystem {
                         if !clear_path(&crate::rail_geometry::RailPath::turnaround(anchor, self.rates.voxel_m), false) { return Err(E::Collision); }
                     }
                 }
-                let mut a = self.rail_endpoint_anchor(from).ok_or(E::InvalidEndpoint)?;
-                let mut b = self.rail_endpoint_anchor(to).ok_or(E::InvalidEndpoint)?;
-                let direction = (b.position - a.position).try_normalize().ok_or(E::InvalidGeometry)?;
-                if mode != RailMode::Corner && matches!(from, RailEndpoint::Ground { .. }) { a.outward = direction; }
-                if mode != RailMode::Corner && matches!(to, RailEndpoint::Ground { .. }) { b.outward = -direction; }
+                let (a, b) = self.rail_section_anchors(from, to, mode)?;
                 let path = crate::rail_geometry::RailPath::between(a, b, mode, self.rates.voxel_m).ok_or(E::InvalidGeometry)?;
                 // Check the cart envelope on both sides of every sample, including the ends.
                 if !clear_path(&path, true) { return Err(E::Collision); }

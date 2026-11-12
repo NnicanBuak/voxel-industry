@@ -1000,7 +1000,14 @@ impl Game {
                 models.push(self.rail_models.cart_instance(pose));
             }
         }
-        if let Some(plan) = crate::rail_build::preview(&self.tools, &self.world, &self.machines, self.target.as_ref(), self.player.eye(&self.world), self.player.view_dir(&self.world)) {
+        let rail_preview = if matches!(self.tools.tool, Tool::Rail(_)) {
+            crate::rail_build::preview_blocked(&self.tools, &self.world, &self.machines, self.target.as_ref(), self.player.eye(&self.world), self.player.view_dir(&self.world))
+        } else { Err(crate::rail_build::RailBlocked { error: vi_machines::rail::RailBuildError::InvalidEndpoint, failure: None }) };
+        if let Err(blocked) = &rail_preview {
+            let boxes = crate::rail_ghost::ghost_boxes(blocked, vi_core::units::WORLD_VOXEL_SIZE_M, self.tool_palette.rail_ghost_materials());
+            models.extend(self.box_models.instances(boxes));
+        }
+        if let Ok(plan) = rail_preview {
             use vi_machines::rail::{RailBuild, RailCart, RailCartPhase, RailEndpoint};
             if let RailBuild::Turnaround { port } = plan.command {
                 if let Some(anchor) = self.machines.rail_endpoint_anchor(port) { models.push(self.rail_models.turnaround_instance(anchor)); }

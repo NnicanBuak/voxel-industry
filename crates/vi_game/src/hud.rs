@@ -1736,8 +1736,8 @@ pub fn draw(
             if let Tool::Rail(kind) = game.tools.tool {
                 let needs_start = matches!(kind, crate::tools::RailTool::Track | crate::tools::RailTool::Corner) && game.tools.rail_start.is_none();
                 if !needs_start {
-                    if let Err(error) = crate::rail_build::preview_result(&game.tools, &game.world, &game.machines, game.target.as_ref(), game.player.eye(&game.world), game.player.view_dir(&game.world)) {
-                        ui.label(RichText::new(crate::rail_build::error_label(error)).color(Color32::LIGHT_RED));
+                    if let Err(blocked) = crate::rail_build::preview_blocked(&game.tools, &game.world, &game.machines, game.target.as_ref(), game.player.eye(&game.world), game.player.view_dir(&game.world)) {
+                        ui.label(RichText::new(crate::rail_build::blocked_label(&blocked)).color(Color32::LIGHT_RED));
                     }
                 }
             }
