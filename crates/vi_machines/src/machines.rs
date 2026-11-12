@@ -135,6 +135,26 @@ const SEAM_TOLERANCE: f32 = 0.02;
 const SEAM_LAYERS: f32 = 1.5;
 /// Spread direct voxel output from drills across simulation ticks.
 const OUTPUT_SPAWN_INTERVAL_TICKS: u64 = 3;
+/// Build time of the smallest player building, seconds.
+const BUILD_SECONDS_MIN: f32 = 1.5;
+/// Build time of the largest player building, seconds.
+const BUILD_SECONDS_MAX: f32 = 3.0;
+/// Placement volume that builds in [`BUILD_SECONDS_MIN`] or faster, m³.
+const BUILD_VOLUME_MIN_M3: f32 = 10.0;
+/// Placement volume that builds in [`BUILD_SECONDS_MAX`] or slower, m³.
+const BUILD_VOLUME_MAX_M3: f32 = 100.0;
+/// Extra wait of each next building in a placed row, simulation ticks (a build wave).
+pub(crate) const BUILD_LINE_STAGGER_TICKS: u32 = 6;
+
+/// Build duration in simulation ticks: log-interpolated by placement volume between
+/// [`BUILD_SECONDS_MIN`] and [`BUILD_SECONDS_MAX`].
+pub fn build_ticks_for(kind: MachineKind, length_m: f32) -> u32 {
+    let size = kind.size_m(length_m);
+    let volume = (size.x * size.y * size.z).max(BUILD_VOLUME_MIN_M3);
+    let t = (volume / BUILD_VOLUME_MIN_M3).ln() / (BUILD_VOLUME_MAX_M3 / BUILD_VOLUME_MIN_M3).ln();
+    let seconds = BUILD_SECONDS_MIN + (BUILD_SECONDS_MAX - BUILD_SECONDS_MIN) * t.clamp(0.0, 1.0);
+    (seconds * TICK_HZ).round() as u32
+}
 const OUTPUT_SPAWN_VOXELS_PER_TICK: usize = 16;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -265,6 +285,20 @@ pub struct MachineModelPlacement {
     /// Local origins in metres and the saved reach of each foundation leg.
     pub platform_legs: Option<[(Vec3, f32); 4]>,
     pub site: Option<SiteModelPose>,
+    /// Construction progress 0..1 including the part of the current tick elapsed; `None` once built.
+    pub build: Option<f32>,
+}
+
+/// A building under construction, for particles and effects.
+#[derive(Clone, Copy, Debug)]
+pub struct BuildingInProgress {
+    pub id: u32,
+    /// Centre of the placement volume, world voxels.
+    pub center: Vec3,
+    /// Placement volume dimensions in local metres.
+    pub size_m: Vec3,
+    /// Construction progress 0..1.
+    pub progress: f32,
 }
 
 /// A straight horizontal row of buildings laid out from one block.
@@ -567,6 +601,21 @@ struct Machine {
     fixed: bool,
     /// Credits actually paid by the player; scenario and launch-site objects stay at zero.
     paid_cost: f64,
+    /// Simulation ticks until the building starts working; 0 when built.
+    build_ticks_left: u32,
+    /// Full build duration in ticks, for progress.
+    build_ticks_total: u32,
+}
+
+impl Machine {
+    /// Construction progress 0..1 (`alpha` is the part of the current tick elapsed), `None`
+    /// once built. A row's stagger delay holds it at 0.
+    fn build_progress(&self, alpha: f32) -> Option<f32> {
+        if self.build_ticks_left == 0 { return None; }
+        let total = self.build_ticks_total.max(1) as f32;
+        let done = total - self.build_ticks_left as f32 + alpha.clamp(0.0, 1.0);
+        Some((done / total).clamp(0.0, 1.0))
+    }
 }
 
 /// One machine as a save file keeps it; its layout is rebuilt from the placement.
@@ -579,6 +628,11 @@ struct MachineSave {
     last_served: u64,
     fixed: bool,
     paid_cost: f64,
+    /// Absent in old saves: those buildings count as built.
+    #[serde(default)]
+    build_ticks_left: u32,
+    #[serde(default)]
+    build_ticks_total: u32,
 }
 
 /// Owners of one 8³ brick of hull cells: a single id or 512 per-voxel ids.
@@ -878,6 +932,7 @@ impl MachineSystem {
         for machine in &self.machines {
             let distance = machine.placement.origin.distance(listener) * voxel_m;
             let gain = 1.0 / (1.0 + (distance / 8.0).powi(2));
+            if machine.build_ticks_left > 0 { continue; }
             match &machine.state {
                 State::Drill { turning: true, .. } => drill += gain,
 
@@ -892,6 +947,7 @@ impl MachineSystem {
         let mut origins = [None; 1];
         let mut distances = [f32::INFINITY; 1];
         for machine in &self.machines {
+            if machine.build_ticks_left > 0 { continue; }
             let family = match machine.state {
                 State::Drill { turning: true, .. } => 0,
 
@@ -932,6 +988,8 @@ impl MachineSystem {
                     last_served: m.last_served,
                     fixed: m.fixed,
                     paid_cost: m.paid_cost,
+                    build_ticks_left: m.build_ticks_left,
+                    build_ticks_total: m.build_ticks_total,
                 }
             }).collect(),
             occupancy,
@@ -984,6 +1042,8 @@ impl MachineSystem {
                 last_served: m.last_served,
                 fixed: m.fixed,
                 paid_cost: m.paid_cost,
+                build_ticks_left: m.build_ticks_left,
+                build_ticks_total: m.build_ticks_total,
             }
         }).collect();
         let mut occupied = Occupancy::default();
@@ -1130,6 +1190,7 @@ impl MachineSystem {
                 }
                 _ => None,
             },
+            build: m.build_progress(alpha),
             site: match &m.state {
                 State::Rocket(rocket) if m.placement.kind == MachineKind::CargoCapsule => Some(SiteModelPose::Capsule {
                     altitude_m: rocket.altitude_at(self.tick, alpha),
@@ -1702,7 +1763,13 @@ impl MachineSystem {
     }
 
     /// Places one player building and charges its configured price only after placement succeeds.
+    /// The building then spends its build time idle; see [`Self::is_building`].
     pub fn place_paid(&mut self, world: &mut World, placement: Placement) -> Result<u32, PlaceError> {
+        self.place_paid_delayed(world, placement, 0)
+    }
+
+    /// [`Self::place_paid`] with `delay_ticks` of extra waiting before the build timer runs out.
+    fn place_paid_delayed(&mut self, world: &mut World, placement: Placement, delay_ticks: u32) -> Result<u32, PlaceError> {
         if !self.campaign.unlocked(placement.kind) { return Err(PlaceError::Locked); }
         let price = self.placement_price(&placement);
         if self.credits + f64::EPSILON < price { return Err(PlaceError::InsufficientCredits); }
@@ -1711,6 +1778,7 @@ impl MachineSystem {
         if let Some(machine) = self.machines.iter_mut().find(|machine| machine.id == id) {
             machine.paid_cost = price;
         }
+        self.begin_build(id, delay_ticks);
         self.credits -= price;
         Ok(id)
     }
@@ -1851,8 +1919,52 @@ impl MachineSystem {
             last_served: self.tick,
             fixed,
             paid_cost: 0.0,
+            build_ticks_left: 0,
+            build_ticks_total: 0,
         });
         id
+    }
+
+    /// Starts construction of a player-placed building: it holds still for `delay` ticks
+    /// (row stagger) plus its build duration. Hull and colliders are in the world already.
+    fn begin_build(&mut self, id: u32, delay_ticks: u32) {
+        if let Some(m) = self.machines.iter_mut().find(|m| m.id == id) {
+            let total = build_ticks_for(m.placement.kind, m.placement.length_m);
+            m.build_ticks_left = total + delay_ticks;
+            m.build_ticks_total = total;
+        }
+    }
+
+    /// Remaining and total build ticks of a building, for tests.
+    #[cfg(test)]
+    pub(crate) fn build_ticks(&self, id: u32) -> Option<(u32, u32)> {
+        self.machines.iter().find(|m| m.id == id).map(|m| (m.build_ticks_left, m.build_ticks_total))
+    }
+
+    /// Serialized work state of a building, for tests.
+    #[cfg(test)]
+    pub(crate) fn state_text(&self, id: u32) -> Option<String> {
+        self.machines.iter().find(|m| m.id == id).map(|m| ron::to_string(&m.state).unwrap())
+    }
+
+    /// Whether the building is still under construction (idle, not usable).
+    pub fn is_building(&self, id: u32) -> bool {
+        self.machines.iter().any(|m| m.id == id && m.build_ticks_left > 0)
+    }
+
+    /// Whether the building owning `cell` is still under construction.
+    pub fn is_building_at(&self, cell: IVec3) -> bool {
+        self.occupied.get(&cell).is_some_and(|&id| self.is_building(id))
+    }
+
+    /// Buildings under construction with their progress at `alpha` (0..1) into the tick.
+    pub fn buildings_in_progress(&self, alpha: f32) -> impl Iterator<Item = BuildingInProgress> + '_ {
+        self.machines.iter().filter_map(move |m| {
+            let progress = m.build_progress(alpha)?;
+            let size_m = m.placement.kind.size_m(m.placement.length_m);
+            let center = Xform::new(&m.placement, self.rates.voxel_m).to_world(Vec3::new(0.0, size_m.y * 0.5, 0.0));
+            Some(BuildingInProgress { id: m.id, center, size_m, progress })
+        })
     }
 
     /// Builds every building of a row that fits; returns their ids and the first refusal.
@@ -1882,7 +1994,9 @@ impl MachineSystem {
         let mut built = Vec::new();
         let mut refused = None;
         for placement in self.line_placements(spec) {
-            match self.place_paid(world, placement) {
+            // Each next building of the row starts after the previous one: a build wave.
+            let delay = built.len() as u32 * BUILD_LINE_STAGGER_TICKS;
+            match self.place_paid_delayed(world, placement, delay) {
                 Ok(id) => built.push(id),
                 Err(error) => {
                     refused.get_or_insert(error);
@@ -2659,7 +2773,7 @@ impl MachineSystem {
     /// Input and output connection poses of buildings.
     pub fn ports(&self) -> Vec<Port> {
         let mut ports = Vec::new();
-        for m in &self.machines {
+        for m in self.machines.iter().filter(|m| m.build_ticks_left == 0) {
             match m.placement.kind {
                 MachineKind::Drill => {
                     if let Some((origin, rotation)) = self.output_block(m.id) {
@@ -2782,6 +2896,10 @@ impl MachineSystem {
         let m = self.machines.iter().find(|m| m.id == id)?;
         let name = m.placement.kind.display_name();
         let v = self.rates.voxel_m;
+        if m.build_ticks_left > 0 {
+            let progress = m.build_progress(0.0).unwrap_or(0.0);
+            return Some(format!("{name}: building, {:.0}%", progress * 100.0));
+        }
         Some(match (&m.state, m.function.as_ref()) {
             (State::Drill { buffer, depth, status, lift_held, .. }, _) => format!(
                 "{name}: depth {:.1} m, lifting {:.2} m3, buffer {}/{}, {status:?}, power {:.0}%",
@@ -2866,7 +2984,7 @@ impl MachineSystem {
     /// Public snapshots and bounded operations for machine inventory panels.
     pub fn inventory_at(&self, cell: IVec3) -> Option<MachineInventory> {
         let id = *self.occupied.get(&cell)?;
-        let machine = self.machines.iter().find(|m| m.id == id)?;
+        let machine = self.machines.iter().find(|m| m.id == id && m.build_ticks_left == 0)?;
         let (input, output, capacity, read_only) = match &machine.state {
             State::Drill { buffer, .. } => {
                 let mut output = BTreeMap::new();
@@ -2882,7 +3000,7 @@ impl MachineSystem {
     }
 
     pub fn inventory_add(&mut self, id: u32, material: MaterialId, count: u32, materials: &MaterialRegistry) -> u32 {
-        let Some(machine) = self.machines.iter_mut().find(|m| m.id == id) else { return 0 };
+        let Some(machine) = self.machines.iter_mut().find(|m| m.id == id && m.build_ticks_left == 0) else { return 0 };
         match &mut machine.state {
             State::Drill { buffer, .. } if materials.is_granular(material) => {
                 let accepted = count.min((self.rates.drill_buffer as u32).saturating_sub(buffer.len() as u32));
@@ -2901,7 +3019,7 @@ impl MachineSystem {
     }
 
     pub fn inventory_take(&mut self, id: u32, material: MaterialId, count: u32) -> u32 {
-        let Some(machine) = self.machines.iter_mut().find(|m| m.id == id) else { return 0 };
+        let Some(machine) = self.machines.iter_mut().find(|m| m.id == id && m.build_ticks_left == 0) else { return 0 };
         match &mut machine.state {
             State::Drill { buffer, .. } => {
                 let mut taken = 0; buffer.retain(|&m| { if m == material && taken < count { taken += 1; false } else { true } }); taken
@@ -3150,7 +3268,17 @@ impl MachineSystem {
         let factor = |kind| (1u32 << self.campaign.building_level(kind).max(1).saturating_sub(1)) as f32;
 
         let rates = &upgraded_rates;
-        let mut order: Vec<usize> = (0..self.machines.len()).filter(|&i| !self.machines[i].placement.kind.is_passive()).collect();
+        // Construction timers run for every building, passive ones included; a building that is
+        // still under construction this tick does no work.
+        let mut idle = vec![false; self.machines.len()];
+        for (i, machine) in self.machines.iter_mut().enumerate() {
+            if machine.build_ticks_left > 0 {
+                machine.build_ticks_left -= 1;
+                idle[i] = true;
+            }
+        }
+        let mut order: Vec<usize> = (0..self.machines.len())
+            .filter(|&i| !idle[i] && !self.machines[i].placement.kind.is_passive()).collect();
         let active = order.len();
         if let Some((focus, _)) = budget {
             let priority = |index: usize| {

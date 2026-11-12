@@ -4,6 +4,7 @@ use vi_world::test_util::{moon_world, small_world};
 use vi_world::World;
 
 use crate::*;
+use crate::machines::BUILD_LINE_STAGGER_TICKS;
 
 pub(crate) fn voxel_m() -> f32 {
     vi_core::units::WORLD_VOXEL_SIZE_M
@@ -1299,4 +1300,134 @@ fn buildings_are_one_and_a_half_times_larger_but_the_launch_site_is_not() {
         let half = obb.half_extents * voxel_m();
         assert!(local.x.abs() + half.x <= 1.3 + 1e-3 && local.z.abs() + half.z <= 1.5 + 1e-3 && local.y + half.y <= 2.8 + 1e-3);
     }
+}
+
+fn drill_scene() -> (World, MachineSystem, Vec3) {
+    let mut world = small_world(640);
+    let mut machines = system(&world);
+    machines.grant_everything();
+    machines.credits = 5000.0;
+    let at = ground_point(&world, IVec3::ZERO);
+    level_ground(&mut world, at, 4.0, at.y);
+    (world, machines, at)
+}
+
+fn building_ids(machines: &MachineSystem) -> Vec<u32> {
+    machines.buildings_in_progress(0.0).map(|b| b.id).collect()
+}
+
+#[test]
+fn build_time_grows_with_size_within_one_and_a_half_to_three_seconds() {
+    let ticks = |kind: MachineKind| build_ticks_for(kind, kind.default_length_m());
+    let all: Vec<u32> = MachineKind::ALL.iter().map(|&k| ticks(k)).collect();
+    assert!(all.iter().all(|&t| (45..=90).contains(&t)), "{all:?}");
+    assert!(ticks(MachineKind::Compressor) > ticks(MachineKind::Container));
+    assert!(ticks(MachineKind::Rocket) >= ticks(MachineKind::Compressor));
+}
+
+#[test]
+fn a_placed_drill_idles_for_its_build_time_then_works() {
+    let (mut world, mut machines, at) = drill_scene();
+    let id = machines.place_paid(&mut world, Placement::new(MachineKind::Drill, at, Quat::IDENTITY)).unwrap();
+    let expected = build_ticks_for(MachineKind::Drill, MachineKind::Drill.default_length_m());
+    assert!(machines.is_building(id));
+    assert_eq!(machines.model_colliders().count(), 1, "the body stands at once");
+    let before = world.get((at + Vec3::Y * vox(1.0)).floor().as_ivec3());
+    let _ = before;
+    let state_before = machines.state_text(id).unwrap();
+    let mut idle = 0;
+    while machines.is_building(id) {
+        machines.tick(&mut world);
+        idle += 1;
+        assert!(idle <= expected, "build never ends");
+        assert_eq!(machines.vibration_level(at, voxel_m()), if machines.is_building(id) { 0.0 } else { machines.vibration_level(at, voxel_m()) });
+    }
+    assert_eq!(idle, expected);
+    // Nothing was dug while building: the state equals the fresh one apart from timers.
+    let (a, b) = (state_before, machines.state_text(id).unwrap());
+    assert_eq!(a, b, "a drill under construction must not change its state");
+    for _ in 0..200 { machines.tick(&mut world); }
+    let after = machines.state_text(id).unwrap();
+    assert_ne!(a, after, "the finished drill digs");
+    assert!(machines.vibration_level(at, voxel_m()) > 0.0);
+}
+
+#[test]
+fn build_progress_rises_monotonically_to_none() {
+    let (mut world, mut machines, at) = drill_scene();
+    let id = machines.place_paid(&mut world, Placement::new(MachineKind::Drill, at, Quat::IDENTITY)).unwrap();
+    let mut last = -1.0_f32;
+    let mut steps = 0;
+    loop {
+        let Some(b) = machines.buildings_in_progress(0.5).find(|b| b.id == id) else { break };
+        let model = machines.model_placements(0.5).next().unwrap().build.unwrap();
+        assert_eq!(b.progress, model);
+        assert!(b.progress >= last && (0.0..1.0).contains(&b.progress));
+        assert!(b.size_m.y > 0.0 && b.center.is_finite());
+        last = b.progress;
+        machines.tick(&mut world);
+        steps += 1;
+        assert!(steps < 200);
+    }
+    assert!(last > 0.9);
+    assert!(machines.model_placements(0.0).all(|p| p.build.is_none()));
+}
+
+#[test]
+fn saving_mid_build_keeps_the_remaining_ticks_and_old_saves_load_built() {
+    let (mut world, mut machines, at) = drill_scene();
+    let id = machines.place_paid(&mut world, Placement::new(MachineKind::Drill, at, Quat::IDENTITY)).unwrap();
+    for _ in 0..10 { machines.tick(&mut world); }
+    let (left, total) = machines.build_ticks(id).unwrap();
+    assert!(left > 0 && left < total);
+    let save = machines.save_state();
+    let mut restored = system(&world);
+    restored.restore_state(&mut world, save.clone());
+    assert_eq!(restored.build_ticks(id).unwrap(), (left, total));
+    assert!(restored.is_building(id));
+    // An old save has neither field.
+    let text = ron::to_string(&save).unwrap();
+    let strip = |text: String, key: &str| {
+        let start = text.find(key).unwrap();
+        let end = start + text[start..].find(|c| c == ',' || c == ')').unwrap();
+        let end = if text.as_bytes()[end] == b',' { end + 1 } else { end };
+        format!("{}{}", &text[..start], &text[end..])
+    };
+    let old = strip(strip(text, "build_ticks_left:"), "build_ticks_total:");
+    assert!(!old.contains("build_ticks"));
+    let old_save: MachinesSave = ron::from_str(&old).unwrap();
+    let mut loaded = system(&world);
+    loaded.restore_state(&mut world, old_save);
+    assert!(!loaded.is_building(id));
+    assert!(loaded.model_placements(0.0).all(|p| p.build.is_none()));
+}
+
+#[test]
+fn launch_site_fixed_and_free_buildings_have_no_build_delay() {
+    let mut world = moon_world(640);
+    let mut machines = system(&world);
+    let origin = ground_point(&world, IVec3::ZERO);
+    machines.place_launch_site(&mut world, origin, Quat::IDENTITY).unwrap();
+    assert!(building_ids(&machines).is_empty());
+    let free = machines.place(&mut world, Placement::new(MachineKind::Container, origin + Vec3::X * vox(30.0), Quat::IDENTITY));
+    if let Ok(id) = free { assert!(!machines.is_building(id)); }
+    assert!(machines.model_placements(0.0).all(|p| p.build.is_none()));
+}
+
+#[test]
+fn a_row_of_three_finishes_one_after_another() {
+    let (mut world, mut machines, at) = drill_scene();
+    machines.credits = 5000.0;
+    let spec = row(MachineKind::Platform, at + Vec3::Y * vox(1.0), Quat::IDENTITY, IVec3::X, 3);
+    let (built, refused) = machines.place_line_exact(&mut world, &spec);
+    assert_eq!((built.len(), refused), (3, None));
+    let total = build_ticks_for(MachineKind::Platform, MachineKind::Platform.default_length_m());
+    let mut done = Vec::new();
+    for tick in 1..=total + 2 * BUILD_LINE_STAGGER_TICKS + 2 {
+        machines.tick(&mut world);
+        for (i, &id) in built.iter().enumerate() {
+            if done.len() == i && !machines.is_building(id) { done.push(tick); }
+        }
+    }
+    assert_eq!(done, vec![total, total + BUILD_LINE_STAGGER_TICKS, total + 2 * BUILD_LINE_STAGGER_TICKS]);
 }
