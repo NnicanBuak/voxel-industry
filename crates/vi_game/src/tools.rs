@@ -344,6 +344,16 @@ struct EjectionCycle {
     fraction: f32,
 }
 
+/// Where and on what a rock/shovel tool last made contact; read by the visual effects only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToolContact {
+    /// World voxels.
+    pub point: Vec3,
+    /// Outward unit normal of the touched surface.
+    pub normal: Vec3,
+    pub material: MaterialId,
+}
+
 /// Player inventory, active tool and build settings.
 #[derive(Clone)]
 pub struct Toolbelt {
@@ -410,6 +420,8 @@ pub struct Toolbelt {
     pub(crate) recoil_m_s: Vec3,
     pub tool_contact_count: u64,
     pub tool_contact_kind: Tool,
+    /// Point, outward normal and material of the latest tool contact (for effects only).
+    pub last_tool_contact: Option<ToolContact>,
     pub suit_hit_count: u64,
     pub suit_hit_energy: f32,
     pub last_blast: Option<(Vec3, f32)>,
@@ -851,6 +863,7 @@ impl Toolbelt {
             recoil_m_s: Vec3::ZERO,
             tool_contact_count: 0,
             tool_contact_kind: Tool::Empty,
+            last_tool_contact: None,
             suit_hit_count: 0,
             suit_hit_energy: 0.0,
             last_blast: None,
@@ -1586,6 +1599,11 @@ impl Toolbelt {
             RockTarget::Ground(h) => (h.cell, h.point, h.normal.as_vec3()),
             RockTarget::Fragment(f) => (f.point.floor().as_ivec3(), f.point, f.normal),
         };
+        let material = match target {
+            RockTarget::Ground(h) => h.material,
+            RockTarget::Fragment(_) => world.get(cell),
+        };
+        self.last_tool_contact = Some(ToolContact { point, normal, material });
         let event = ImpactEvent {
             cell,
             point,
@@ -1872,6 +1890,7 @@ impl Toolbelt {
 
         let flight_stride = candidates.len().div_ceil(VACUUM_PARTICLES_PER_TICK).max(1);
         let mut taken = 0;
+        let mut last_taken: Option<(Vec3, MaterialId)> = None;
         for (i, (_, cell, m)) in candidates.into_iter().enumerate() {
             if !self.reserve(m, to_shovel) {
                 full = true;
@@ -1885,10 +1904,14 @@ impl Toolbelt {
                 world.fly_intake(from - Vec3::splat(0.5), origin - Vec3::splat(0.5), m, duration);
             }
             taken += 1;
+            last_taken = Some((from, m));
         }
         if to_shovel && taken > 0 {
             self.tool_contact_count += 1;
             self.tool_contact_kind = Tool::Shovel;
+            if let Some((point, material)) = last_taken {
+                self.last_tool_contact = Some(ToolContact { point, normal: -look, material });
+            }
         }
         if full && taken == 0 {
             self.message = Some(if to_shovel {

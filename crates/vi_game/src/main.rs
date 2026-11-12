@@ -5,6 +5,7 @@ mod args;
 #[cfg(any(debug_assertions, test))]
 mod cataclysm;
 mod vibrations;
+mod vfx;
 mod blast;
 mod body_rig;
 mod sound_captions;
