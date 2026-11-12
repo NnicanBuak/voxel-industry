@@ -1302,7 +1302,7 @@ fn buildings_are_one_and_a_half_times_larger_but_the_launch_site_is_not() {
     }
 }
 
-fn drill_scene() -> (World, MachineSystem, Vec3) {
+fn drill_scene() -> (VoxelWorld, MachineSystem, Vec3) {
     let mut world = small_world(640);
     let mut machines = system(&world);
     machines.grant_everything();
