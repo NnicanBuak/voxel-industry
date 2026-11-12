@@ -7,7 +7,7 @@ default-members = ["crates/vi_game"]
 [workspace.package]
 version = "0.6.0"
 edition = "2021"
-rust-version = "1.95"
+rust-version = "1.97.1"
 
 [workspace.dependencies]
 vi_core = { path = "crates/vi_core" }
@@ -24,7 +24,10 @@ winit = "0.30.12"
 egui = "0.36.2"
 egui-wgpu = { version = "0.36.2", default-features = false, features = ["winit"] }
 egui-winit = { version = "0.36.2", default-features = false }
-glam = { version = "0.30", features = ["bytemuck", "serde"] }
+glam = { version = "0.33", features = ["bytemuck", "serde"] }
+# Declared for the Bevy migration; no crate depends on them yet.
+bevy = { version = "=0.20.1", default-features = false }
+bevy_egui = { version = "=0.43.1", default-features = false }
 bytemuck = { version = "1.23", features = ["derive"] }
 rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
