@@ -218,9 +218,9 @@ mod tests {
         let compressor = Placement::new(MachineKind::Compressor, Vec3::new(20.0, 30.0, 40.0), glam::Quat::from_rotation_y(0.5));
         let drill = Placement::new(MachineKind::Drill, Vec3::new(80.0, 90.0, 100.0), glam::Quat::IDENTITY);
         let poses = [
-            MachineModelPlacement { placement: compressor, drill: None, platform_legs: None, site: None },
-            MachineModelPlacement { placement: compressor, drill: None, platform_legs: None, site: None },
-            MachineModelPlacement { placement: drill, drill: Some(DrillModelPose { legacy: false, depth_m: 0.0, scale: vi_machines::DRILL_MODEL_SCALE }), platform_legs: None, site: None },
+            MachineModelPlacement { placement: compressor, drill: None, platform_legs: None, site: None, build: None },
+            MachineModelPlacement { placement: compressor, drill: None, platform_legs: None, site: None, build: None },
+            MachineModelPlacement { placement: drill, drill: Some(DrillModelPose { legacy: false, depth_m: 0.0, scale: vi_machines::DRILL_MODEL_SCALE }), platform_legs: None, site: None, build: None },
         ];
         let instances = registry.instances(poses.into_iter(), 1.25);
         assert_eq!(instances.len(), 5);
@@ -243,7 +243,7 @@ mod tests {
             (Vec3::new(4.5, 0.0, -4.5), 3.0),
             (Vec3::new(4.5, 0.0, 4.5), 12.0),
         ];
-        let pose = MachineModelPlacement { placement: platform, drill: None, platform_legs: Some(legs), site: None };
+        let pose = MachineModelPlacement { placement: platform, drill: None, platform_legs: Some(legs), site: None, build: None };
         let models = registry.instances(std::iter::once(pose), 0.0);
         let vpm = vi_core::units::VOXELS_PER_METRE;
         let world = |local| platform.origin + platform.rotation * local * vpm;
@@ -265,7 +265,7 @@ mod tests {
     fn launch_site_models_follow_the_rocket_and_hide_in_flight() {
         let registry = MachineModels::new().unwrap();
         let rocket = Placement::new(MachineKind::Rocket, Vec3::new(50.0, 70.0, 70.0), glam::Quat::from_rotation_y(0.3));
-        let pose = |placement, site| MachineModelPlacement { placement, drill: None, platform_legs: None, site: Some(site) };
+        let pose = |placement, site| MachineModelPlacement { placement, drill: None, platform_legs: None, site: Some(site), build: None };
         let vpm = vi_core::units::VOXELS_PER_METRE;
 
         let instances = registry.instances([
