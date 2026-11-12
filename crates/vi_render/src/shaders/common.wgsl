@@ -1993,7 +1993,7 @@ fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
     c.sky_ambient = vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale * c.sky_visibility
         + vec3f(0.045, 0.055, 0.075) * mix(AMBIENT_FLOOR, 1.0, c.sky_visibility);
     let lamps = vec3f(1.25, 1.05, 0.8) * frame.light_params.y * light_curve(block_level) * select(0.0, 1.0, block_level > 0.0)
-        + ORE_LIGHT_COLOR * (1.0 / 0.62) * 1.6 * frame.light_params.y * select(0.0, glow_curve(levels3.z), frame.light_params.z > 0.5);
+        + ORE_LIGHT_COLOR * (1.0 / 0.48) * 1.6 * frame.light_params.y * select(0.0, glow_curve(levels3.z), frame.light_params.z > 0.5);
     let delta = frame.cam_pos.xyz - p;
     let distance_m = length(delta) * 0.1;
     // Dynamic light flags in cam_fwd.w: bit 0 = flashlight cone, bit 1 = smooth player glow, both at
