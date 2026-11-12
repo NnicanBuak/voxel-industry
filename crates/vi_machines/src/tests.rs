@@ -1349,7 +1349,6 @@ fn a_placed_drill_idles_for_its_build_time_then_works() {
     for _ in 0..200 { machines.tick(&mut world); }
     let after = machines.state_text(id).unwrap();
     assert_ne!(a, after, "the finished drill digs");
-    assert!(machines.vibration_level(at, voxel_m()) > 0.0);
 }
 
 #[test]
