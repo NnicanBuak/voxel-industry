@@ -9,7 +9,7 @@ use std::collections::{HashSet, VecDeque};
 
 use glam::IVec3;
 use vi_core::{MaterialId, AIR};
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 use super::MachineSystem;
 
@@ -27,7 +27,7 @@ const FACES: [IVec3; 6] = [
 ];
 
 /// What a displaced voxel of `material` becomes once it lies on the surface again.
-fn displaced_material(world: &World, material: MaterialId) -> MaterialId {
+fn displaced_material(world: &VoxelWorld, material: MaterialId) -> MaterialId {
     let materials = world.materials();
     if materials.is_granular(material) {
         return material;
@@ -41,7 +41,7 @@ impl MachineSystem {
     /// breadth-first search from the displaced cells. `footprint` is every cell the building
     /// keeps free (hull and cleared outlets); those, other buildings' cells and non-air cells
     /// are never used. Returns how many voxels found no room.
-    pub(super) fn displace_voxels(&self, world: &mut World, footprint: &HashSet<IVec3>, displaced: &[(IVec3, MaterialId)]) -> usize {
+    pub(super) fn displace_voxels(&self, world: &mut VoxelWorld, footprint: &HashSet<IVec3>, displaced: &[(IVec3, MaterialId)]) -> usize {
         if displaced.is_empty() {
             return 0;
         }
@@ -72,6 +72,6 @@ impl MachineSystem {
     }
 }
 
-fn cell_is_free(machines: &MachineSystem, world: &World, footprint: &HashSet<IVec3>, cell: IVec3) -> bool {
+fn cell_is_free(machines: &MachineSystem, world: &VoxelWorld, footprint: &HashSet<IVec3>, cell: IVec3) -> bool {
     !footprint.contains(&cell) && world.get(cell) == AIR && !machines.occupied.contains_key(&cell)
 }

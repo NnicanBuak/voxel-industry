@@ -4,7 +4,7 @@ use vi_world::Flight;
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Mat4, Quat, Vec2, Vec3, Vec4};
 use vi_core::{MaterialRegistry, MaterialState};
-use vi_world::{World, CHUNK_SIZE};
+use vi_world::{VoxelWorld, CHUNK_SIZE};
 
 use crate::cave_stream_fog::{CaveFogUniform, CaveStreamFog};
 use crate::clipmaps::{ClipLevel, Clipmaps, CLIP_LEVELS};
@@ -471,7 +471,7 @@ struct LightRuntime {
 }
 
 impl LightRuntime {
-    fn new(world: &World) -> Self {
+    fn new(world: &VoxelWorld) -> Self {
         let (_, max) = world.generator().height_range_global();
         Self {
             field: vi_world::light::LightField::new(LIGHT_WINDOW),
@@ -1476,7 +1476,7 @@ impl VoxelRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
-        world: &World,
+        world: &VoxelWorld,
     ) -> Self {
         Self::new_cached(device, queue, format, world, None)
     }
@@ -1826,7 +1826,7 @@ impl VoxelRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
-        world: &World,
+        world: &VoxelWorld,
         pipeline_cache: Option<std::sync::Arc<crate::ShaderCache>>,
     ) -> Self {
         let renderer_startup = std::time::Instant::now();
@@ -2849,7 +2849,7 @@ impl VoxelRenderer {
     /// Uploads world changes made since the last call.
     /// Propagates light for the bricks around the camera within a fixed CPU budget and uploads
     /// the changed slabs of the light window.
-    fn sync_light(&mut self, queue: &wgpu::Queue, world: &mut World) {
+    fn sync_light(&mut self, queue: &wgpu::Queue, world: &mut VoxelWorld) {
         use vi_world::light::{brick_of_voxel, WorldLight};
         let dirty = world.drain_light_dirty();
         let far_dirty: Vec<(u32, u64)> = dirty.clone();
@@ -2957,7 +2957,7 @@ impl VoxelRenderer {
         (self.light.last_ms, self.light.last_ops)
     }
 
-    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World) {
+    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut VoxelWorld) {
         let cpu_start = self.profiling.then(current_thread_cpu_ms).flatten();
         let mut lap = std::time::Instant::now();
         let mut mark = || {
@@ -3168,12 +3168,12 @@ impl VoxelRenderer {
 
     /// Whether the voxel holding the camera stops primary rays. Building hulls do not: the camera
     /// may stand inside one. Tracers that show resident voxels only treat procedural terrain as air.
-    fn camera_cell_is_solid(&self, world: &World) -> bool {
+    fn camera_cell_is_solid(&self, world: &VoxelWorld) -> bool {
         let cell = self.focus.floor().as_ivec3();
         let resident_only = self.exact_voxels;
         let material = if resident_only {
             let local = cell & 31;
-            world.chunk_index(World::chunk_of(cell))
+            world.chunk_index(VoxelWorld::chunk_of(cell))
                 .and_then(|index| world.chunk(index).get(local.x, local.y, local.z))
                 .unwrap_or(vi_core::AIR)
         } else {
@@ -3227,7 +3227,7 @@ impl VoxelRenderer {
 
     /// Feeds the ray tracing mirror with the world changes of this sync and builds within
     /// `rt_build_budget` candidate BLAS. Starts the runtime on first use.
-    fn sync_rt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
+    fn sync_rt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &VoxelWorld) {
         self.upload_prep.rt_queue_ms = 0.0;
         if self.render_mode != crate::rt::RenderMode::Rt {
             return;
@@ -3255,7 +3255,7 @@ impl VoxelRenderer {
 
     /// Blocks until the ray tracing path has passed its self-test and built all queued regions.
     /// False when it cannot run or `timeout` passes. For benchmarks and tests.
-    pub fn wait_for_rt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut World, timeout: std::time::Duration) -> bool {
+    pub fn wait_for_rt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &mut VoxelWorld, timeout: std::time::Duration) -> bool {
         let started = std::time::Instant::now();
         // One regular sync hands the world to the mirror; after that only the RT part runs, since
         // a full sync would also stream regions in or out while nothing is being drawn.
@@ -3291,7 +3291,7 @@ impl VoxelRenderer {
 
     /// Uploads the in-flight voxels and hides their destination cells in the GPU copy of the
     /// grid. Runs before the voxel upload so the grid and the particles describe one tick.
-    fn sync_flights(&mut self, _queue: &wgpu::Queue, world: &World) {
+    fn sync_flights(&mut self, _queue: &wgpu::Queue, world: &VoxelWorld) {
         if world.flights_version() == self.flight_version {
             return;
         }
@@ -3479,12 +3479,12 @@ impl VoxelRenderer {
     }
 
     /// See [`GpuWorld::unsettled_near`]: regions around the focus still lacking exact data.
-    pub fn unsettled_near(&self, world: &World, radius: i32) -> [u32; 3] {
+    pub fn unsettled_near(&self, world: &VoxelWorld, radius: i32) -> [u32; 3] {
         self.gpu_world.unsettled_near(world, radius)
     }
 
     /// See [`GpuWorld::region_unsettled`].
-    pub fn region_unsettled(&self, world: &World, index: usize) -> bool {
+    pub fn region_unsettled(&self, world: &VoxelWorld, index: usize) -> bool {
         self.gpu_world.region_unsettled(world, index)
     }
 
@@ -4649,7 +4649,7 @@ fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffe
 fn create_height_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    world: &World,
+    world: &VoxelWorld,
 ) -> (wgpu::TextureView, [f32; 4]) {
     let (res, data) = world.generator().height_data();
     let levels = max_mips(res, data);
@@ -5009,7 +5009,7 @@ mod tests {
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
-        let frame = |renderer: &mut VoxelRenderer, world: &mut World, profiling: bool| {
+        let frame = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld, profiling: bool| {
             renderer.set_profiling(profiling);
             renderer.sync(&gpu.device, &gpu.queue, world);
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -5084,7 +5084,7 @@ mod tests {
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
-        let draw = |renderer: &mut VoxelRenderer, world: &mut World| {
+        let draw = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld| {
             for _ in 0..4 {
                 renderer.sync(&gpu.device, &gpu.queue, world);
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -5138,7 +5138,7 @@ mod tests {
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
-        let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
+        let draw = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld, camera: &Camera| {
             for _ in 0..4 {
                 renderer.sync(&gpu.device, &gpu.queue, world);
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -5211,7 +5211,7 @@ mod tests {
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
-        let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
+        let draw = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld, camera: &Camera| {
             for _ in 0..6 {
                 renderer.sync(&gpu.device, &gpu.queue, world);
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -5270,7 +5270,7 @@ mod tests {
         for y in 0..6 { cells[5 + y * 6 + 5 * 36] = 0; }
         let shape = std::sync::Arc::new(vi_world::FragmentShape::new(size, cells, Vec::new(), world.materials(),
             vi_core::units::WORLD_VOXEL_SIZE_M).expect("shape"));
-        let draw = |renderer: &mut VoxelRenderer, world: &mut World| {
+        let draw = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld| {
             for _ in 0..4 {
                 renderer.sync(&gpu.device, &gpu.queue, world);
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -5347,7 +5347,7 @@ mod tests {
                 position: aim + Vec3::new(col * spacing, row * spacing, (i % 5) as f32 * 1.5),
                 rotation: Quat::from_euler(glam::EulerRot::XYZ, i as f32 * 0.7, i as f32 * 1.3, i as f32 * 0.4), seed: i as u32 }
         }).collect() };
-        let mut frame_ms = |renderer: &mut VoxelRenderer, world: &mut World| {
+        let mut frame_ms = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld| {
             let mut run = |count: usize| {
                 let started = std::time::Instant::now();
                 for _ in 0..count {
@@ -5396,7 +5396,7 @@ mod tests {
             material: world.materials().require("regolith").unwrap() as u32,
             rotation: Quat::IDENTITY.to_array(),
         }]);
-        let draw = |renderer: &mut VoxelRenderer, world: &mut World| {
+        let draw = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld| {
             for _ in 0..4 {
                 renderer.sync(&gpu.device, &gpu.queue, world);
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -5498,7 +5498,7 @@ mod tests {
             earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5,
         };
-        let draw = |renderer: &mut VoxelRenderer, world: &mut World, frames: u32| {
+        let draw = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld, frames: u32| {
             renderer.wait_for_active_pipelines(&gpu.device);
             for _ in 0..frames {
                 renderer.sync(&gpu.device, &gpu.queue, world);
@@ -5573,7 +5573,7 @@ mod tests {
             earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5,
         };
-        let draw = |renderer: &mut VoxelRenderer, world: &mut World, scene: &SceneParams| {
+        let draw = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld, scene: &SceneParams| {
             renderer.wait_for_active_pipelines(&gpu.device);
             for _ in 0..32 {
                 renderer.sync(&gpu.device, &gpu.queue, world);
@@ -5766,7 +5766,7 @@ mod tests {
             tick_alpha: 1.0,
         };
         let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, format, &world);
-        let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
+        let draw = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld, camera: &Camera| {
             renderer.wait_for_active_pipelines(&gpu.device);
             renderer.sync(&gpu.device, &gpu.queue, world);
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -5911,7 +5911,7 @@ mod tests {
             time: 0.0,
             tick_alpha: 1.0,
         };
-        let draw = |renderer: &mut VoxelRenderer, world: &mut World, offset: Vec3| {
+        let draw = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld, offset: Vec3| {
             let camera = Camera {
                 position: world.center() + offset,
                 forward: -Vec3::Y,
@@ -5951,7 +5951,7 @@ mod tests {
             }
         }
         // Uploads and detail refinement lag edits by a few frames; compare the settled image.
-        let settled = |renderer: &mut VoxelRenderer, world: &mut World, offset: Vec3| {
+        let settled = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld, offset: Vec3| {
             for _ in 0..4 { draw(renderer, world, offset); }
             draw(renderer, world, offset)
         };
@@ -6352,7 +6352,7 @@ mod tests {
         object.material = world.materials().require("rocket_blue").unwrap() as u32;
         renderer.set_objects(&gpu.device, &gpu.queue, &[object]);
         world.fly(base + IVec3::new(-3, 14, 2), base + IVec3::new(-3, 12, 2), rock, u16::MAX);
-        let draw = |renderer: &mut VoxelRenderer, world: &mut World, frames: u32| {
+        let draw = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld, frames: u32| {
             renderer.wait_for_active_pipelines(&gpu.device);
             for _ in 0..frames {
                 renderer.sync(&gpu.device, &gpu.queue, world);
@@ -6500,7 +6500,7 @@ mod tests {
             sun_intensity: 1.0, exposure: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02,
             earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5 };
-        let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
+        let draw = |renderer: &mut VoxelRenderer, world: &mut VoxelWorld, camera: &Camera| {
             renderer.sync(&gpu.device, &gpu.queue, world);
             renderer.wait_for_active_pipelines(&gpu.device);
             let mut encoder = gpu.device.create_command_encoder(&Default::default());

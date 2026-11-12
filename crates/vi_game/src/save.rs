@@ -21,7 +21,7 @@ use vi_core::MaterialId;
 use vi_machines::rail::RailSave;
 use vi_machines::{CampaignProgress, MachineKind, MachineSystem, MachinesSave, Reward, RewardParcel};
 use vi_moon::BodyState;
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 use crate::game::Game;
 use crate::tools::{Tool, ToolInput, Toolbelt};
@@ -339,7 +339,7 @@ pub struct WorldCapture {
 /// Captures state between simulation ticks. Tool transit is released first; active physical
 /// grains and coherent portions retain their positions and velocities.
 pub(crate) fn capture_world(
-    world: &mut World,
+    world: &mut VoxelWorld,
     machines: &mut MachineSystem,
     tools: &mut Toolbelt,
     eye: Vec3,

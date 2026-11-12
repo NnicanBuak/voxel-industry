@@ -12,7 +12,7 @@ use vi_core::{CollisionShape, FootPressure, OrientedBox, OrientedCapsule};
 use vi_machines::{MachineBudget, MachineSystem};
 use vi_moon::MoonBody;
 use vi_sim::{GranularSim, SimBudget, SimStats};
-use vi_world::{Chunk, Flight, Fragment, RayHit, World};
+use vi_world::{Chunk, Flight, Fragment, RayHit, VoxelWorld};
 
 use crate::game::SIM_HZ;
 use crate::meteors::MeteorSystem;
@@ -38,7 +38,7 @@ pub(crate) fn simulation_radius_m() -> f32 {
 /// Shared by inline and worker ticks. Buildings cannot extend the player's gravity area.
 pub(crate) fn configure_simulation_area(
     sim: &mut GranularSim,
-    world: &World,
+    world: &VoxelWorld,
     _machines: &MachineSystem,
     focus: Vec3,
 ) {
@@ -61,7 +61,7 @@ pub(crate) fn granular_obstacles(machines: &MachineSystem) -> Vec<CollisionShape
 /// Grains, sand balls and rock fragments; shared by inline and worker ticks so both give the
 /// same state. Model collision geometry is independent of terrain and never wakes granular
 /// activity.
-pub(crate) fn step_loose_matter(world: &mut World, machines: &MachineSystem, dt: f32,
+pub(crate) fn step_loose_matter(world: &mut VoxelWorld, machines: &MachineSystem, dt: f32,
     player_capsule: Option<OrientedCapsule>) -> f32 {
     if world.grain_count() == 0 && world.fragment_count() == 0 { return 0.0; }
     let buildings: Vec<_> = machines.model_colliders().map(obstacle).collect();
@@ -150,7 +150,7 @@ pub struct StateHashes {
 /// Everything one authoritative tick reads and writes. The worker thread owns one; tests and
 /// replays drive the same type inline, so both paths run the same code in the same order.
 pub(crate) struct AuthoritativeSim {
-    pub world: World,
+    pub world: VoxelWorld,
     pub sim: GranularSim,
     pub machines: MachineSystem,
     pub tools: Toolbelt,
@@ -160,7 +160,7 @@ pub(crate) struct AuthoritativeSim {
 }
 
 impl AuthoritativeSim {
-    pub fn new(world: World, sim: GranularSim, machines: MachineSystem, tools: Toolbelt,
+    pub fn new(world: VoxelWorld, sim: GranularSim, machines: MachineSystem, tools: Toolbelt,
         meteors: MeteorSystem, generator_revision: u64) -> Self {
         Self { world, sim, machines, tools, meteors, generator_revision, tick: TickId(0) }
     }
@@ -337,7 +337,7 @@ pub struct SimWorker {
 
 impl SimWorker {
     pub fn new(
-        world: World,
+        world: VoxelWorld,
         sim: GranularSim,
         machines: MachineSystem,
         tools: Toolbelt,

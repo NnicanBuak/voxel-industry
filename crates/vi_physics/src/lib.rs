@@ -5,7 +5,7 @@
 
 use glam::{IVec3, Vec2, Vec3};
 use vi_core::{CollisionShape, FootPressure, OrientedBox, OrientedCapsule, AIR};
-use vi_world::{World, BRICK_SIZE};
+use vi_world::{VoxelWorld, BRICK_SIZE};
 
 pub mod fracture;
 pub mod fragments;
@@ -268,7 +268,7 @@ impl Player {
 
     /// Up axis of the visible body: leans toward the dash acceleration while jet-dashing.
     /// The camera is unaffected.
-    pub fn body_up(&self, world: &World) -> Vec3 {
+    pub fn body_up(&self, world: &VoxelWorld) -> Vec3 {
         let up = self.up(world);
         if self.jet_dash <= 0.0 || self.jet_dir == Vec3::ZERO {
             return up;
@@ -281,18 +281,18 @@ impl Player {
     }
 
     /// Unit vector away from the moon centre at the player's position.
-    pub fn up(&self, world: &World) -> Vec3 {
+    pub fn up(&self, world: &VoxelWorld) -> Vec3 {
         world.up_at(self.feet)
     }
 
     /// Whether a standing player fits at this position and has ground beneath them.
-    pub fn can_stand_at(&self, world: &World, feet: Vec3) -> bool {
+    pub fn can_stand_at(&self, world: &VoxelWorld, feet: Vec3) -> bool {
         let up = world.up_at(feet);
         !self.overlaps_height(world, feet, up, self.config.height)
             && self.overlaps_height(world, feet - up * self.vox(0.35), up, self.config.height)
     }
 
-    pub fn eye(&self, world: &World) -> Vec3 {
+    pub fn eye(&self, world: &VoxelWorld) -> Vec3 {
         let forward = self.heading.normalize_or_zero();
         let eye_height = self.config.eye_height + (self.config.crouch_eye_height - self.config.eye_height) * self.crouch_amount;
         self.feet + self.up(world) * (self.vox(eye_height) + self.eye_offset) + forward * self.vox(self.config.eye_forward)
@@ -311,14 +311,14 @@ impl Player {
         if self.crouching { self.config.crouch_height } else { self.config.height }
     }
 
-    pub fn view_dir(&self, world: &World) -> Vec3 {
+    pub fn view_dir(&self, world: &VoxelWorld) -> Vec3 {
         let up = self.up(world);
         let pitch = self.pitch.max(-1.55);
         (self.heading * pitch.cos() + up * pitch.sin()).normalize()
     }
 
     /// A single rounded movement collider, independent of the boot geometry.
-    pub fn collider(&self, world: &World) -> OrientedCapsule {
+    pub fn collider(&self, world: &VoxelWorld) -> OrientedCapsule {
         self.collider_at(self.feet, self.up(world))
     }
 
@@ -359,7 +359,7 @@ impl Player {
     }
 
     /// Two fixed boot contacts, unaffected by walk animation or look pitch.
-    pub fn foot_colliders(&self, world: &World) -> [OrientedBox; 2] {
+    pub fn foot_colliders(&self, world: &VoxelWorld) -> [OrientedBox; 2] {
         self.foot_colliders_at(self.feet, self.up(world))
     }
 
@@ -385,7 +385,7 @@ impl Player {
     }
 
     /// Capsule and fixed visible legs/boots as temporary solids for granular simulation.
-    pub fn collision_shapes(&self, world: &World) -> [CollisionShape; 5] {
+    pub fn collision_shapes(&self, world: &VoxelWorld) -> [CollisionShape; 5] {
         let up = self.up(world);
         let body = self.collider_at(self.feet, up);
         let legs = self.leg_colliders_at(self.feet, up);
@@ -436,7 +436,7 @@ impl Player {
         (self.heading, right)
     }
 
-    pub fn update(&mut self, world: &World, input: &PlayerInput, dt: f32) {
+    pub fn update(&mut self, world: &VoxelWorld, input: &PlayerInput, dt: f32) {
         let up = self.up(world);
         let frame_start = self.feet;
         self.tangent_basis(up);
@@ -698,7 +698,7 @@ impl Player {
     /// Keeps the player inside the moon's gravity well: at the boundary radius the position is
     /// pulled back onto the sphere and the outward part of the velocity is dropped.
     /// The boundary follows the current mass; an empty moon has no confinement.
-    fn confine(&mut self, world: &World) {
+    fn confine(&mut self, world: &VoxelWorld) {
         let centre = world.center();
         let offset = self.feet - centre;
         let r = offset.length();
@@ -713,7 +713,7 @@ impl Player {
 
     /// Free flight. Near the ground W/S follow the view; far from the moon they swing the camera
     /// around it at a fixed angular rate, and Space/Ctrl zoom at a rate proportional to altitude.
-    fn fly(&mut self, world: &World, input: &PlayerInput, dt: f32, heading: Vec3, right: Vec3, up: Vec3) {
+    fn fly(&mut self, world: &VoxelWorld, input: &PlayerInput, dt: f32, heading: Vec3, right: Vec3, up: Vec3) {
         let boost = if input.sprint { 6.0 } else { 1.0 };
         let speed = self.vox(self.config.fly_speed) * boost;
         let near = (self.view_dir(world) * input.forward + right * input.right + up * input.up).normalize_or_zero() * speed;
@@ -746,7 +746,7 @@ impl Player {
     }
 
     /// Find the lowest clear step instead of teleporting by the full allowed step height.
-    fn try_step(&self, world: &World, target: Vec3, up: Vec3) -> Option<Vec3> {
+    fn try_step(&self, world: &VoxelWorld, target: Vec3, up: Vec3) -> Option<Vec3> {
         let limit = self.vox(self.config.step_height);
         let mut lo = 0.0;
         let mut hi = 0.5_f32.min(limit);
@@ -766,7 +766,7 @@ impl Player {
     }
 
     /// Pushes the capsule out of solid voxels.
-    fn resolve(&mut self, world: &World, up: Vec3) -> bool {
+    fn resolve(&mut self, world: &VoxelWorld, up: Vec3) -> bool {
         let mut blocked = false;
         for _ in 0..8 {
             let colliders = [CollisionShape::Capsule(self.collider_at(self.feet, up))];
@@ -831,11 +831,11 @@ impl Player {
         blocked
     }
 
-    fn overlaps(&self, world: &World, feet: Vec3, up: Vec3) -> bool {
+    fn overlaps(&self, world: &VoxelWorld, feet: Vec3, up: Vec3) -> bool {
         self.overlaps_height(world, feet, up, self.body_height_m())
     }
 
-    fn overlaps_height(&self, world: &World, feet: Vec3, up: Vec3, height_m: f32) -> bool {
+    fn overlaps_height(&self, world: &VoxelWorld, feet: Vec3, up: Vec3, height_m: f32) -> bool {
         let capsule = self.collider_with_height(feet, up, height_m);
         if self.building_colliders.iter().any(|building| capsule.separation_from_box(building).is_some()) {
             return true;
@@ -901,7 +901,7 @@ mod tests {
         assert!(!player.overlaps(&world, player.feet, Vec3::Y));
     }
 
-    fn stair_world() -> (World, Vec3) {
+    fn stair_world() -> (VoxelWorld, Vec3) {
         let mut world = small_world(640);
         let rock = world.materials().require("anorthosite").unwrap();
         let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 12.0)).floor().as_ivec3();
@@ -1292,7 +1292,7 @@ mod tests {
     }
 
     /// Highest point reached by a jump, voxels above the standing spot.
-    fn jump_apex(world: &mut World) -> f32 {
+    fn jump_apex(world: &mut VoxelWorld) -> f32 {
         let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
         let start = world.center() + dir * (world.generator().surface_radius(dir) + 6.0);
         let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());
@@ -1339,7 +1339,7 @@ mod tests {
     }
 
     /// A player standing on the surface of the test moon.
-    fn grounded_player(world: &World) -> Player {
+    fn grounded_player(world: &VoxelWorld) -> Player {
         let dir = Vec3::new(0.05, 1.0, 0.08).normalize();
         let start = world.center() + dir * (world.generator().surface_radius(dir) + 6.0);
         let mut player = Player::new(start, Vec3::Z, PlayerConfig::default());

@@ -8,7 +8,7 @@ use glam::{IVec3, Vec3};
 use vi_core::noise::{hash3, rand3};
 use vi_core::{CollisionShape, MaterialId, OrientedCapsule, AIR};
 use vi_moon::{Cargo, MassProfile};
-use crate::{Flight, World};
+use crate::{Flight, VoxelWorld};
 
 /// Largest portion in voxels; bounds the lattice search and the fragments of one impact.
 pub const MAX_PORTION: u32 = 1_000_000;
@@ -107,7 +107,7 @@ fn lattice_radius(d2: u32) -> f32 { (d2 as f32 + 0.25).sqrt() + 0.5 }
 fn radius(count: u32) -> f32 { lattice_radius(portion_d2(count)) }
 
 /// Calls `visit` with every blocked cell the sphere overlaps until it returns `true`.
-fn scan_contacts(world: &World, center: Vec3, radius: f32, obstacles: &[CollisionShape],
+fn scan_contacts(world: &VoxelWorld, center: Vec3, radius: f32, obstacles: &[CollisionShape],
     visit: &mut impl FnMut(IVec3) -> bool) {
     let lo = (center - Vec3::splat(radius)).floor().as_ivec3();
     let hi = (center + Vec3::splat(radius)).floor().as_ivec3();
@@ -120,7 +120,7 @@ fn scan_contacts(world: &World, center: Vec3, radius: f32, obstacles: &[Collisio
     } } }
 }
 
-fn touches(world: &World, center: Vec3, radius: f32, obstacles: &[CollisionShape]) -> bool {
+fn touches(world: &VoxelWorld, center: Vec3, radius: f32, obstacles: &[CollisionShape]) -> bool {
     let mut hit = false;
     scan_contacts(world, center, radius, obstacles, &mut |_| { hit = true; true });
     hit
@@ -136,7 +136,7 @@ fn touches_player(center: Vec3, radius: f32, player: Option<OrientedCapsule>) ->
 }
 
 /// Unit direction from the touched surface towards the sphere, averaged over every contact.
-fn contact_normal(world: &World, center: Vec3, radius: f32, obstacles: &[CollisionShape],
+fn contact_normal(world: &VoxelWorld, center: Vec3, radius: f32, obstacles: &[CollisionShape],
     player: Option<OrientedCapsule>) -> Option<Vec3> {
     let mut sum = Vec3::ZERO;
     scan_contacts(world, center, radius, obstacles, &mut |cell| {
@@ -163,7 +163,7 @@ fn fragment_velocity(ball_vel: Vec3, n: Vec3, offset: IVec3) -> Vec3 {
     tangent * TANGENT_KEEP + n * (into * RESTITUTION) + outward * (into * SPLASH) + scatter * (into * SCATTER)
 }
 
-impl World {
+impl VoxelWorld {
     pub fn sand_ball_radius(&self, count: u32) -> f32 { radius(count) }
     pub fn sand_ball_count(&self) -> usize { self.sand_balls.len() }
 

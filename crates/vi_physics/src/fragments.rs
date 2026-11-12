@@ -9,7 +9,7 @@
 
 use glam::{IVec3, Vec3};
 use vi_core::{CollisionShape, OrientedBox, AIR};
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 use crate::fracture::{split_fragment, ImpactEvent, StrikeBudget};
 
@@ -58,12 +58,12 @@ struct Contact {
     depth: f32,
 }
 
-fn blocked(world: &World, cell: IVec3, obstacles: &[CollisionShape]) -> bool {
+fn blocked(world: &VoxelWorld, cell: IVec3, obstacles: &[CollisionShape]) -> bool {
     world.get(cell) != AIR || obstacles.iter().any(|s| s.overlaps_cell(cell))
 }
 
 /// Outward normal and depth of a sample point `p` inside a blocked cell.
-fn grid_contact(world: &World, p: Vec3, cell: IVec3, obstacles: &[CollisionShape], fallback: Vec3) -> (Vec3, f32) {
+fn grid_contact(world: &VoxelWorld, p: Vec3, cell: IVec3, obstacles: &[CollisionShape], fallback: Vec3) -> (Vec3, f32) {
     let mut normal = Vec3::ZERO;
     for d in crate::fracture::FACES {
         if !blocked(world, cell + d, obstacles) {
@@ -97,7 +97,7 @@ pub struct FragmentHit {
 
 /// Nearest fragment voxel along the ray within `max_distance` voxels (grid traversal in each
 /// fragment's local frame).
-pub fn raycast_fragments(world: &World, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<FragmentHit> {
+pub fn raycast_fragments(world: &VoxelWorld, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<FragmentHit> {
     let direction = direction.normalize_or_zero();
     if direction == Vec3::ZERO { return None; }
     let mut best: Option<FragmentHit> = None;
@@ -151,7 +151,7 @@ pub fn raycast_fragments(world: &World, origin: Vec3, direction: Vec3, max_dista
 }
 
 /// Advances every fragment by `dt` seconds. `obstacles` are building colliders.
-pub fn step_fragments(world: &mut World, dt: f32, obstacles: &[CollisionShape]) -> FragmentStats {
+pub fn step_fragments(world: &mut VoxelWorld, dt: f32, obstacles: &[CollisionShape]) -> FragmentStats {
     let mut stats = FragmentStats::default();
     if world.fragment_count() == 0 { return stats; }
     let voxel_m = world.body().voxel_m();
@@ -303,7 +303,7 @@ pub fn step_fragments(world: &mut World, dt: f32, obstacles: &[CollisionShape]) 
 }
 
 /// Whether any sample point of a sleeping fragment still rests on something.
-fn supported(world: &World, fragment: &vi_world::Fragment, obstacles: &[CollisionShape]) -> bool {
+fn supported(world: &VoxelWorld, fragment: &vi_world::Fragment, obstacles: &[CollisionShape]) -> bool {
     let down = world.gravity_at(fragment.position).normalize_or(Vec3::NEG_Y);
     fragment.shape.contacts.iter().any(|&local| {
         let p = fragment.to_world(local) + down * 0.6;
@@ -361,7 +361,7 @@ fn collide_pairs(fragments: &mut [vi_world::Fragment], voxel_m: f32) {
 }
 
 /// Puts the longest-sleeping fragments back into the grid while there are too many.
-fn bake_overflow(world: &mut World) -> usize {
+fn bake_overflow(world: &mut VoxelWorld) -> usize {
     let mut baked = 0;
     while world.fragment_count() > FRAGMENT_SOFT_LIMIT {
         let oldest = world.fragments().iter().enumerate().filter(|(_, f)| f.sleeping)
@@ -390,7 +390,7 @@ mod tests {
         assert!(raycast_fragments(&world, origin, Vec3::Z, 5.0).is_none());
     }
 
-    fn drop_block(world: &mut World, height: f32, size: IVec3) -> (Vec3, f64) {
+    fn drop_block(world: &mut VoxelWorld, height: f32, size: IVec3) -> (Vec3, f64) {
         let rock = world.materials().require("anorthosite").unwrap();
         let up = Vec3::Y;
         let surface = world.generator().surface_radius(up);
@@ -402,7 +402,7 @@ mod tests {
         (base.as_vec3(), world.fragments()[0].shape.mass_kg)
     }
 
-    fn cargo_kg(world: &World) -> f64 {
+    fn cargo_kg(world: &VoxelWorld) -> f64 {
         world.debris_cargo().iter().map(|c| c.mass_kg).sum()
     }
 

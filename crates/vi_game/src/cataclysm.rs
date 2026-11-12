@@ -6,7 +6,7 @@ use std::time::Instant;
 use anyhow::{ensure, Result};
 use glam::{DVec3, IVec3, Mat4, Quat, Vec3};
 use vi_render::{Camera, ModelAsset, ModelInstance, ObjectInstance};
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 use crate::game::FrameInput;
 mod geometry;
@@ -91,11 +91,11 @@ fn rock(emissive: bool) -> Result<Arc<ModelAsset>> {
 
 impl Cataclysm {
     #[cfg(test)]
-    pub fn new(world: &World) -> Result<Self> {
+    pub fn new(world: &VoxelWorld) -> Result<Self> {
         Self::new_with_progress(world, None)
     }
 
-    pub fn new_with_progress(world: &World, progress: Option<&std::sync::atomic::AtomicU32>) -> Result<Self> {
+    pub fn new_with_progress(world: &VoxelWorld, progress: Option<&std::sync::atomic::AtomicU32>) -> Result<Self> {
         let report = |value| { if let Some(p) = progress { p.store(value, std::sync::atomic::Ordering::Relaxed); } };
         let started = Instant::now();
         report(10);
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn impact_is_precomputed_conservative_and_replayable_with_a_separate_intact_core() {
-        let (world, _) = World::generate(&load_config(48), load_materials()).unwrap();
+        let (world, _) = VoxelWorld::generate(&load_config(48), load_materials()).unwrap();
         let mut scene = Cataclysm::new(&world).unwrap();
         assert!(scene.cheese_voxels > 0 && scene.sand_voxels > 0);
         assert!(scene.fragment_count() > 2);

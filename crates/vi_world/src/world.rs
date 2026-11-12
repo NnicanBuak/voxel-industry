@@ -16,7 +16,7 @@ use crate::stream_order;
 use crate::flight::Flight;
 use crate::generator::Generator;
 
-/// Read-only view of one 8³ brick, see [`World::brick_view`]. Dense data is indexed with
+/// Read-only view of one 8³ brick, see [`VoxelWorld::brick_view`]. Dense data is indexed with
 /// [`crate::chunk::voxel_index`].
 pub enum BrickView<'a> {
     Uniform(MaterialId),
@@ -24,7 +24,7 @@ pub enum BrickView<'a> {
     Unknown,
 }
 
-/// Why a chunk is dirty (bit flags in [`World::drain_dirty_tagged`]). The render world cannot tell a
+/// Why a chunk is dirty (bit flags in [`VoxelWorld::drain_dirty_tagged`]). The render world cannot tell a
 /// player edit from granular simulation: both arrive from the worker as simulation updates, so
 /// `EDIT` means a write applied directly to this world (scenarios, local tools).
 pub struct DirtyOrigin;
@@ -71,7 +71,7 @@ const RESTORES_PER_FRAME: usize = 16;
 /// Regions within this many regions of the focus (Chebyshev) are never evicted. Wider than the
 /// always-requested ring of 1, so a region leaves only after it left the request ring.
 const EVICT_KEEP_RADIUS: i32 = 2;
-/// Default soft cap on resident exact regions, bytes (see [`World::set_cache_budget_bytes`]).
+/// Default soft cap on resident exact regions, bytes (see [`VoxelWorld::set_cache_budget_bytes`]).
 /// Cold regions leave only above it: a region that left costs a generator job and a full GPU
 /// re-upload when the camera turns back, which showed as frame-time spikes.
 pub const DEFAULT_CACHE_BUDGET_BYTES: usize = 1 << 30;
@@ -227,9 +227,9 @@ mod cache_tests {
 /// The voxel world: a cube of chunks containing the moon.
 ///
 /// Change tracking is two-fold: per-chunk dirty brick masks for the renderer and a wake list
-/// for the granular simulation. Both are filled by [`World::set`]; consumers drain them.
+/// for the granular simulation. Both are filled by [`VoxelWorld::set`]; consumers drain them.
 /// In-flight matter (see [`Flight`]) is tracked beside the grid.
-pub struct World {
+pub struct VoxelWorld {
     pub(crate) materials: Arc<MaterialRegistry>,
     generator: Arc<Generator>,
     dims: i32,
@@ -289,7 +289,7 @@ pub struct World {
     pub(crate) body: MoonBody,
 }
 
-impl World {
+impl VoxelWorld {
     /// Builds the shared silhouette only. Fine chunks are generated on demand.
     pub fn generate(
         cfg: &WorldConfig,
@@ -1243,7 +1243,7 @@ impl World {
         self.mark_dirty_from(index, bricks, origin);
     }
 
-    /// As [`World::mark_dirty`], recording why the chunk changed (`DirtyOrigin` bits).
+    /// As [`VoxelWorld::mark_dirty`], recording why the chunk changed (`DirtyOrigin` bits).
     pub fn mark_dirty_from(&mut self, index: usize, bricks: u64, origin: u8) {
         if bricks == 0 {
             return;
@@ -1267,7 +1267,7 @@ impl World {
         self.drain_dirty_tagged().into_iter().map(|(i, mask, _)| (i, mask)).collect()
     }
 
-    /// As [`World::drain_dirty`] with the origin bits ([`DirtyOrigin`]) of each chunk.
+    /// As [`VoxelWorld::drain_dirty`] with the origin bits ([`DirtyOrigin`]) of each chunk.
     pub fn drain_dirty_tagged(&mut self) -> Vec<(u32, u64, u8)> {
         let list = std::mem::take(&mut self.dirty_list);
         list.into_iter()
@@ -1278,7 +1278,7 @@ impl World {
             .collect()
     }
 
-    /// Streaming work done by the last [`World::stream_visible`] call.
+    /// Streaming work done by the last [`VoxelWorld::stream_visible`] call.
     pub fn stream_stats(&self) -> StreamFrameStats {
         self.stream_stats
     }

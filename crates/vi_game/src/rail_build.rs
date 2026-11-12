@@ -4,7 +4,7 @@ use vi_core::units::RAIL_SCALE;
 use vi_machines::MachineSystem;
 use vi_machines::rail::{RailBuild, RailEndpoint, RailLane, RailPlan};
 use vi_machines::rail_geometry::{RailAnchor, RailMode};
-use vi_world::{RayHit, World};
+use vi_world::{RayHit, VoxelWorld};
 use crate::tools::{RailTool, Tool, ToolInput, Toolbelt};
 use crate::build_pose::BUILD_REACH_M;
 
@@ -16,7 +16,7 @@ fn ray_point(eye: Vec3, look: Vec3, point: Vec3, limit: f32, radius: f32) -> Opt
 }
 
 /// Select only points in front of the first opaque surface, including the surface itself.
-fn endpoint(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailEndpoint> {
+fn endpoint(world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailEndpoint> {
     let look = look.normalize_or_zero();
     let voxel_m = world.body().voxel_m();
     let limit = hit.map_or(BUILD_REACH_M / voxel_m, |h| h.distance + 0.1 / voxel_m);
@@ -50,7 +50,7 @@ fn endpoint(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: 
     Some(RailEndpoint::Ground { anchor: RailAnchor { position: hit.point + up * (0.29 / voxel_m), outward, up } })
 }
 
-pub fn section_hit(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(u32, f32, RailLane)> {
+pub fn section_hit(world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(u32, f32, RailLane)> {
     let look = look.normalize_or_zero();
     let voxel_m = world.body().voxel_m();
     let limit = hit.map_or(BUILD_REACH_M / voxel_m, |h| h.distance + 0.1 / voxel_m);
@@ -72,7 +72,7 @@ pub fn section_hit(world: &World, machines: &MachineSystem, hit: Option<&RayHit>
     best.map(|(_, id, distance, lane)| (id, distance, lane))
 }
 
-pub fn depot_hit(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailEndpoint> {
+pub fn depot_hit(world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailEndpoint> {
     let voxel_m = world.body().voxel_m();
     let limit = hit.map_or(3.0 / voxel_m, |h| h.distance + 0.1 / voxel_m).min(3.0 / voxel_m);
     let look = look.normalize_or_zero();
@@ -82,7 +82,7 @@ pub fn depot_hit(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, 
     }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, endpoint)| endpoint)
 }
 
-pub fn aim_marker(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(Vec3, bool)> {
+pub fn aim_marker(tools: &Toolbelt, world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<(Vec3, bool)> {
     let Tool::Rail(kind) = tools.tool else { return None };
     let position = if kind == RailTool::Cart {
         let (id, distance, lane) = section_hit(world, machines, hit, eye, look)?;
@@ -102,7 +102,7 @@ pub fn aim_marker(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RailRemoval { Object(u32), Turnaround(RailEndpoint), Cart(u32) }
 
-pub fn removal_hit(world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailRemoval> {
+pub fn removal_hit(world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailRemoval> {
     let voxel_m = world.body().voxel_m();
     let look = look.normalize_or_zero();
     let limit = hit.map_or(BUILD_REACH_M / voxel_m, |h| h.distance + 0.1 / voxel_m);
@@ -126,7 +126,7 @@ pub fn removal_hit(world: &World, machines: &MachineSystem, hit: Option<&RayHit>
     best.map(|(_, target)| target).or_else(|| section_hit(world, machines, hit, eye, look).map(|(id, _, _)| RailRemoval::Object(id)))
 }
 
-pub fn preview_result(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Result<RailPlan, vi_machines::rail::RailBuildError> {
+pub fn preview_result(tools: &Toolbelt, world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Result<RailPlan, vi_machines::rail::RailBuildError> {
     machines.rail_plan(world, preview_command(tools, world, machines, hit, eye, look)?)
 }
 
@@ -138,7 +138,7 @@ pub struct RailBlocked {
 }
 
 /// Like [`preview_result`], but a refused section keeps its ghost route and the offending spot.
-pub fn preview_blocked(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Result<RailPlan, RailBlocked> {
+pub fn preview_blocked(tools: &Toolbelt, world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Result<RailPlan, RailBlocked> {
     let command = preview_command(tools, world, machines, hit, eye, look).map_err(|error| RailBlocked { error, failure: None })?;
     machines.rail_plan(world, command).map_err(|error| {
         use vi_machines::rail::RailBuildError as E;
@@ -147,7 +147,7 @@ pub fn preview_blocked(tools: &Toolbelt, world: &World, machines: &MachineSystem
     })
 }
 
-fn preview_command(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Result<RailBuild, vi_machines::rail::RailBuildError> {
+fn preview_command(tools: &Toolbelt, world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Result<RailBuild, vi_machines::rail::RailBuildError> {
     use vi_machines::rail::RailBuildError as E;
     let Tool::Rail(kind) = tools.tool else { return Err(E::InvalidEndpoint) };
     let command = match kind {
@@ -179,7 +179,7 @@ fn preview_command(tools: &Toolbelt, world: &World, machines: &MachineSystem, hi
     Ok(command)
 }
 
-pub fn preview(tools: &Toolbelt, world: &World, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailPlan> {
+pub fn preview(tools: &Toolbelt, world: &VoxelWorld, machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3) -> Option<RailPlan> {
     preview_result(tools, world, machines, hit, eye, look).ok()
 }
 
@@ -228,7 +228,7 @@ pub fn error_label(error: vi_machines::rail::RailBuildError) -> &'static str {
     }
 }
 
-pub fn apply(tools: &mut Toolbelt, world: &mut World, machines: &mut MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, input: ToolInput, kind: RailTool) {
+pub fn apply(tools: &mut Toolbelt, world: &mut VoxelWorld, machines: &mut MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, input: ToolInput, kind: RailTool) {
     if input.secondary_pressed { tools.rail_start = None; tools.message = Some("Rail construction cancelled".into()); return; }
     if !input.primary_pressed { return; }
     if matches!(kind, RailTool::Track | RailTool::Corner) && tools.rail_start.is_none() {

@@ -2,7 +2,7 @@
 use glam::{IVec3, Quat, Vec3};
 use vi_core::MaterialId;
 use vi_world::test_util::small_world;
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 use crate::rail::{RailBuild, RailBuildError, RailCartPhase, RailEndpoint, RailLane, RailWait, CART_CAPACITY, DEPOT_CAPACITY};
 use crate::rail_geometry::RailMode;
@@ -10,7 +10,7 @@ use crate::tests::{ground_point, level_ground, system, vox};
 use crate::*;
 
 struct Line {
-    world: World,
+    world: VoxelWorld,
     machines: MachineSystem,
     a: u32,
     b: u32,

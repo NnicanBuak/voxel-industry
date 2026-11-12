@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use glam::Vec3;
 use vi_core::units::WORLD_VOXEL_SIZE_M;
 use vi_core::{FootPressure, MaterialState, OrientedBox, AIR};
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 // Black pixels of the boot tread, one pixel per world voxel; assets/footprint.mask is the source of truth.
 // '#' presses the tread into the ground; '.' preserves the white gaps.
@@ -14,7 +14,7 @@ const EDGE: usize = 4;
 /// Pixel-centre offset that puts the mask centre under the sole centre.
 const CENTER: f32 = (EDGE as f32 - 1.0) * 0.5;
 
-pub(super) fn stamp(world: &mut World, feet: &[OrientedBox; 2], pressure: FootPressure) -> u32 {
+pub(super) fn stamp(world: &mut VoxelWorld, feet: &[OrientedBox; 2], pressure: FootPressure) -> u32 {
     let area = TREAD.bytes().filter(|&p| p == b'#').count() as f32 * WORLD_VOXEL_SIZE_M.powi(2);
     let mut seen = HashSet::new();
     let mut ejecta = Vec::new();
@@ -101,11 +101,11 @@ mod tests {
         FootPressure { mass_kg: 100.0, load_factor: 1.0, impact_speed_m_s: (load_factor - 1.0).max(0.0) * (4.0 / 7.0), feet: 3 }
     }
 
-    fn pad() -> (World, IVec3, u8, [OrientedBox; 2]) {
+    fn pad() -> (VoxelWorld, IVec3, u8, [OrientedBox; 2]) {
         pad_at_radius(96)
     }
 
-    fn pad_at_radius(radius: u32) -> (World, IVec3, u8, [OrientedBox; 2]) {
+    fn pad_at_radius(radius: u32) -> (VoxelWorld, IVec3, u8, [OrientedBox; 2]) {
         let mut world = small_world(radius);
         let sand = world.materials().require("anorthosite_sand").unwrap();
         let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 12.0)).floor().as_ivec3();
@@ -256,7 +256,7 @@ mod tests {
     #[ignore]
     fn repeated_landings_conserve_sand_under_load() {
         let (mut world, base, _, feet) = pad();
-        let count = |world: &World| {
+        let count = |world: &VoxelWorld| {
             let mut n = 0;
             for z in -60..=60 { for x in -60..=60 { for y in -80..=40 {
                 n += usize::from(world.get(base + IVec3::new(x, y, z)) != AIR);

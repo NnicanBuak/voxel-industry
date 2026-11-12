@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::{ensure, Result};
 use glam::{DMat3, DQuat, DVec3, IVec3, Vec3};
 use vi_core::{MaterialState, AIR};
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 use super::VoxelSource;
 
@@ -82,7 +82,7 @@ impl Plan {
     pub fn dispersion_energy(&self, has_sand: bool) -> f64 {
         if has_sand { self.impact_j * 0.025 } else { 0.0 }
     }
-    pub fn new(world: &World, source: &VoxelSource) -> Self {
+    pub fn new(world: &VoxelWorld, source: &VoxelSource) -> Self {
         let voxel_m = world.body().voxel_m() as f64;
         let radius_m = world.radius() as f64 * voxel_m;
         let meteor_radius = 0.18 * radius_m;

@@ -335,7 +335,7 @@ fn gpu_normal_pages_match_world_queries_after_edits_and_filter_changes() {
 }
 
 /// Test-only reference shader keeps occupancy sampling out of production lighting modules.
-fn compare_rendered_frame(gpu: &crate::Gpu, renderer: &mut VoxelRenderer, world: &mut World,
+fn compare_rendered_frame(gpu: &crate::Gpu, renderer: &mut VoxelRenderer, world: &mut VoxelWorld,
     camera: &Camera, scene: &SceneParams, reference: &str) {
     let info = gpu.adapter.get_info();
     println!("normal frame GPU: {} / {:?}, 256x256, Vulkan offscreen, frozen world, no UI/vsync, no simulation budget", info.name, info.backend);

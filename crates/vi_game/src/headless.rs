@@ -818,7 +818,7 @@ struct NearStream {
 }
 
 impl NearStream {
-    fn observe(&mut self, renderer: &VoxelRenderer, world: &vi_world::World, camera: &Camera, fly_mps: f32, frame: u32, elapsed_ms: f32) {
+    fn observe(&mut self, renderer: &VoxelRenderer, world: &vi_world::VoxelWorld, camera: &Camera, fly_mps: f32, frame: u32, elapsed_ms: f32) {
         let upload = renderer.upload_stats();
         self.run_exact += u64::from(upload.run_exact);
         self.run_silhouette += u64::from(upload.run_silhouette);

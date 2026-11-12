@@ -8,7 +8,7 @@
 
 use glam::Vec3;
 use vi_core::AIR;
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 use super::{
     platform_edge_m, platform_leg_offset_m, Clearance, LineSpec, MachineKind, MachineSystem, Obb, PlaceError, Placement,
@@ -52,7 +52,7 @@ impl BuildSurface {
 impl MachineSystem {
     /// Averages the ground within `radius` voxels of `centre`. Buildings do not count as ground, so
     /// a foundation under the player does not raise the level. `None` when no ray finds terrain.
-    pub fn sample_build_surface(&self, world: &World, centre: Vec3, radius: f32) -> Option<BuildSurface> {
+    pub fn sample_build_surface(&self, world: &VoxelWorld, centre: Vec3, radius: f32) -> Option<BuildSurface> {
         let planet = world.center();
         let up = (centre - planet).try_normalize()?;
         let side = up.any_orthonormal_vector();
@@ -106,7 +106,7 @@ impl MachineSystem {
     /// [`Self::check_line_exact`] without rasterising any building: the world limit, the reach of a
     /// foundation's legs, box tests against the neighbouring buildings, and the ground rules, which
     /// read one probe ray per sampled footprint column.
-    pub fn check_line_flat(&self, world: &World, surface: &BuildSurface, spec: &LineSpec) -> Result<(), PlaceError> {
+    pub fn check_line_flat(&self, world: &VoxelWorld, surface: &BuildSurface, spec: &LineSpec) -> Result<(), PlaceError> {
         let placements = self.line_placements(spec);
         for p in &placements {
             if !self.in_world(world, p) {
@@ -129,7 +129,7 @@ impl MachineSystem {
     }
 
     /// Whether the whole box of `p` lies inside the world.
-    pub(super) fn in_world(&self, world: &World, p: &Placement) -> bool {
+    pub(super) fn in_world(&self, world: &VoxelWorld, p: &Placement) -> bool {
         self.box_corners(&self.bounds(p)).iter().all(|c| world.in_bounds(c.floor().as_ivec3()))
     }
 

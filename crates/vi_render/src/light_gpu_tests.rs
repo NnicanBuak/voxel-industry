@@ -312,7 +312,7 @@ fn pending_light_uses_geometry_to_distinguish_open_sky_from_cover() {
     assert_eq!(world.get(covered_cell), vi_core::AIR);
     renderer.set_focus(sky_point);
     renderer.cave_ambient = 0.0;
-    let roof_region = world.chunk_index(World::chunk_of(roof)).unwrap();
+    let roof_region = world.chunk_index(VoxelWorld::chunk_of(roof)).unwrap();
     for _ in 0..32 {
         renderer.sync(&gpu.device, &gpu.queue, &mut world);
         if !renderer.gpu_world.region_unsettled(&world, roof_region) {

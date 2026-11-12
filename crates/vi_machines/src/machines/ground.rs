@@ -8,7 +8,7 @@
 
 use glam::Vec3;
 use vi_core::AIR;
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 use super::{LineSpec, MachineKind, MachineSystem, PlaceError, Placement, Xform, AUTOLIFT_MARGIN_M};
 
@@ -72,7 +72,7 @@ fn samples_along(extent_m: f32) -> usize {
 
 impl MachineSystem {
     /// Samples the ground under `p`'s footprint along its local up.
-    pub(super) fn ground_profile(&self, world: &World, p: &Placement) -> GroundProfile {
+    pub(super) fn ground_profile(&self, world: &VoxelWorld, p: &Placement) -> GroundProfile {
         let voxel = self.rates.voxel_m;
         let (lo, hi) = Self::column(p);
         let x = Xform::new(p, voxel);
@@ -110,7 +110,7 @@ impl MachineSystem {
 
     /// The ground rules of a single building at its current height. Foundations are exempt: they
     /// exist to level rough ground and stand on legs.
-    pub(super) fn check_ground(&self, world: &World, p: &Placement) -> Result<(), PlaceError> {
+    pub(super) fn check_ground(&self, world: &VoxelWorld, p: &Placement) -> Result<(), PlaceError> {
         if p.kind == MachineKind::Platform {
             return Ok(());
         }
@@ -128,7 +128,7 @@ impl MachineSystem {
     /// [`MAX_BURIED_FRACTION`], plus [`AUTOLIFT_MARGIN_M`]. Zero when the row already does, so lifting
     /// twice changes nothing, and for foundations, which are never autolifted. Whether the lifted
     /// row then hangs over too much air is the placement check's call.
-    pub fn line_lift_m(&self, world: &World, spec: &LineSpec) -> f32 {
+    pub fn line_lift_m(&self, world: &VoxelWorld, spec: &LineSpec) -> f32 {
         if spec.kind == MachineKind::Platform {
             return 0.0;
         }
@@ -139,7 +139,7 @@ impl MachineSystem {
     }
 
     /// `spec` raised by [`Self::line_lift_m`].
-    pub fn line_above_terrain(&self, world: &World, spec: &LineSpec) -> LineSpec {
+    pub fn line_above_terrain(&self, world: &VoxelWorld, spec: &LineSpec) -> LineSpec {
         let mut adjusted = *spec;
         adjusted.origin += adjusted.rotation * Vec3::Y * (self.line_lift_m(world, spec) / self.rates.voxel_m);
         adjusted

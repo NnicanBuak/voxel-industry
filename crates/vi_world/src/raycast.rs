@@ -1,7 +1,7 @@
 use glam::{IVec3, Vec3};
 use vi_core::{MaterialId, AIR};
 
-use crate::World;
+use crate::VoxelWorld;
 
 /// First non-air voxel along a ray.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -16,13 +16,13 @@ pub struct RayHit {
 }
 
 /// Voxel DDA (Amanatides–Woo). `dir` need not be normalized; distances are in its units.
-pub fn raycast(world: &World, origin: Vec3, dir: Vec3, max_distance: f32) -> Option<RayHit> {
+pub fn raycast(world: &VoxelWorld, origin: Vec3, dir: Vec3, max_distance: f32) -> Option<RayHit> {
     raycast_where(world, origin, dir, max_distance, |_, _| true)
 }
 
 /// Like [`raycast`], but passes through non-air voxels for which `stops` returns false.
 pub fn raycast_where(
-    world: &World,
+    world: &VoxelWorld,
     origin: Vec3,
     dir: Vec3,
     max_distance: f32,

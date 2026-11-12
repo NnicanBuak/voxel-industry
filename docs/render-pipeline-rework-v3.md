@@ -10,7 +10,7 @@
 
 | Путь | Как устроено сейчас | Проблема / риск |
 |---|---|---|
-| `VoxelRenderer::sync` в `crates/vi_render/src/renderer.rs` | В последовательном подготовительном проходе вызываются GPU feedback → `World::stream_visible` → `sync_light` → `sync_flights` → `GpuWorld::sync` → RT и привязки. | Дорогая CPU-подготовка перед кодированием/отправкой кадра увеличивает frametime даже при свободном GPU. |
+| `VoxelRenderer::sync` в `crates/vi_render/src/renderer.rs` | В последовательном подготовительном проходе вызываются GPU feedback → `VoxelWorld::stream_visible` → `sync_light` → `sync_flights` → `GpuWorld::sync` → RT и привязки. | Дорогая CPU-подготовка перед кодированием/отправкой кадра увеличивает frametime даже при свободном GPU. |
 | `GpuWorld::sync` в `crates/vi_render/src/voxel_buffers.rs` | Объединяет dirty, инвалидацию соседей, план, асинхронные *и синхронные* пирамиды, `update_chunk`, `enforce_budget`, страницы LOD, RT-кандидатов и upload. | В одном вызове перемешаны планирование, вычисления, управление памятью и публикация данных; локальный бюджет стриминга не гарантирует малое время всего `sync`. |
 | `stream_plan.rs` | Сортировка по дистанции с приоритетами правок, силуэтов, ближней зоны и квотами. Адаптивная дальность стриминга сжимается при backlog. | Бюджет считает регионы/оценочную стоимость, а не выигрыш в экранной ошибке. Сокращение дальности может менять качество на глазах. |
 | `request_detail` / `voxel_lod_level_capped` в `shaders/common.wgsl` | Запрашивает регионы по `distance × pixel_angle × lod_pixels`; LOD берёт степени двойки, но итоговая разметка и загрузка всё ещё опираются на 32³-регионы. | LOD при трассировке и Residency управляются разными правилами; возможны лишние запросы и чрезмерные CPU-обновления. |
@@ -199,7 +199,7 @@ Simulation snapshot (immutable version)        Camera + projection + geometry bo
 ### 1C.3. Что уже можно утверждать по исходникам и историческим отчётам
 
 - `docs/INVALIDATION.md` установил, что при полёте значительная часть dirty связана с **новыми, действительно востребованными регионами**, а не с постоянным повторным пересчётом. Следовательно, «оптимизировать инвалидацию» без учёта полного пути CPU не является первой задачей. При этом в отчёте отмечена оптимизация `update_lod_pages`, уменьшившая просмотр кандидатов. Её нельзя случайно отменить.
-- `VoxelRenderer::sync` последовательно вызывает `World::stream_visible`, `sync_light`, `GpuWorld::sync`, а сам `GpuWorld::sync` объединяет подготовку и публикацию. Это **подтверждённая архитектурная связь**. Точная доля stall каждой внутренней функции в пользовательском сценарии ещё нуждается в профиле.
+- `VoxelRenderer::sync` последовательно вызывает `VoxelWorld::stream_visible`, `sync_light`, `GpuWorld::sync`, а сам `GpuWorld::sync` объединяет подготовку и публикацию. Это **подтверждённая архитектурная связь**. Точная доля stall каждой внутренней функции в пользовательском сценарии ещё нуждается в профиле.
 - `far_shadow_fade` зависит от `pixel_angle * lod_pixels`; `far_sun_access` и `sun_sky_access` используют разные пути. Это **конкретные подозреваемые** в скачках яркости, но визуальную причинность надо подтвердить по кадрам и каналам.
 - В `hvic.wgsl` `is_far()` отключает requests и gather непрямого света вдали. Это не означает автоматом, что HVIC сломан на всех режимах, но непрерывность world-space GI через этот порог **не обеспечивается одним и тем же путём**. Проверить визуальную ошибку, затем исправить её без навязывания нового хранилища.
 - Исторический `RENDER_GVOX_COMPARISON.md` фиксировал замеры, где HVIC был дороже screen GI в проверенных сценах. Это основание **не считать его оптимизацией по умолчанию**, но не доказательство бесполезности HVIC на текущем железе и при новых настройках.
@@ -248,7 +248,7 @@ Simulation snapshot (immutable version)        Camera + projection + geometry bo
 **Что сделать**
 
 1. Зафиксировать воспроизводимую запись: неподвижная камера, ходьба, полёт с поворотами, вид с орбиты, пещера, взрывы/массовые правки, первый прогрев. Одинаковые seed, настройки, разрешение, прогрев, графический backend.
-2. По `VoxelRenderer::sync` выделить CPU wall time, CPU thread time и ожидания **каждой** стадии: GPU feedback/readback, `World::stream_visible`, `sync_light`, `GpuWorld::sync`, RT, bind groups.
+2. По `VoxelRenderer::sync` выделить CPU wall time, CPU thread time и ожидания **каждой** стадии: GPU feedback/readback, `VoxelWorld::stream_visible`, `sync_light`, `GpuWorld::sync`, RT, bind groups.
 3. В `GpuWorld::sync` разнести замеры: dirty merge; сброс/перепланирование pyramid jobs; synchronous `precompute_pyramids`; commit; `update_chunk`; `enforce_budget`; `promote_visible`; `update_lod_pages`; upload creation/flush; device wait.
 4. Считать не только миллисекунды, но и объём **выполненной, отложенной и отменённой** работы; отдельно расходы первых кадров и стабильного движения.
 5. Снять `p50/p95/p99/max` полного frame time, CPU critical path и GPU pass times. Зафиксировать число резидентных точных/грубых/процедурных регионов и RAM/VRAM.

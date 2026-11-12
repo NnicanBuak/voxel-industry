@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::{IVec3, Vec3};
 use serde::{Deserialize, Serialize};
 use vi_core::{MaterialId, MaterialState, AIR};
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Drone {
@@ -21,7 +21,7 @@ pub struct Drone {
 impl Drone {
     pub fn capacity(storage_level: u8) -> u32 { 100 * (1u32 << storage_level.min(4)) }
 
-    pub fn tick(&mut self, world: &mut World, eye: Vec3, look: Vec3, dt: f32, suction: u8, storage: u8, drill: u8) {
+    pub fn tick(&mut self, world: &mut VoxelWorld, eye: Vec3, look: Vec3, dt: f32, suction: u8, storage: u8, drill: u8) {
         if self.position.is_none() { self.follow(world, eye, look, dt); }
         let Some(position) = self.position else { return };
         let full = self.inventory.values().map(|&n| n as u64).sum::<u64>() >= Self::capacity(storage) as u64;
@@ -30,7 +30,7 @@ impl Drone {
             self.follow(world, eye, look, dt);
             return;
         }
-        let eligible = |world: &World, id: MaterialId| {
+        let eligible = |world: &VoxelWorld, id: MaterialId| {
             let material = world.materials().get(id);
             (world.materials().is_granular(id) && self.allowed.contains(&id))
                 || (drill > 0 && material.state == MaterialState::Solid && self.allowed.contains(&material.fracture_product)
@@ -72,7 +72,7 @@ impl Drone {
     }
 
     /// Follow at a bounded speed without passing through solid terrain.
-    pub fn follow(&mut self, world: &World, eye: Vec3, look: Vec3, dt: f32) {
+    pub fn follow(&mut self, world: &VoxelWorld, eye: Vec3, look: Vec3, dt: f32) {
         let scale = vi_core::units::VOXELS_PER_METRE;
         let up = world.up_at(eye);
         let right = look.cross(up).normalize_or(Vec3::X);
@@ -86,7 +86,7 @@ impl Drone {
         self.move_towards(world, desired, dt, up);
     }
 
-    fn move_towards(&mut self, world: &World, desired: Vec3, dt: f32, up: Vec3) {
+    fn move_towards(&mut self, world: &VoxelWorld, desired: Vec3, dt: f32, up: Vec3) {
         let Some(position) = self.position else { return };
         let scale = vi_core::units::VOXELS_PER_METRE;
         let right = up.cross(desired - position).normalize_or(Vec3::X);

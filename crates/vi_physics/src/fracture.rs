@@ -17,7 +17,7 @@ use glam::{IVec3, Quat, Vec3};
 use vi_core::noise::{perlin3, rand3};
 use vi_core::{MaterialState, AIR};
 use vi_world::fracture::bond_key;
-use vi_world::{FragmentShape, World, BOND_AXES, MAX_FRAGMENT_EXTENT};
+use vi_world::{FragmentShape, VoxelWorld, BOND_AXES, MAX_FRAGMENT_EXTENT};
 
 /// Face directions in a fixed order.
 pub const FACES: [IVec3; 6] = [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::NEG_Y, IVec3::Z, IVec3::NEG_Z];
@@ -101,18 +101,18 @@ fn smooth_noise(p: Vec3, seed: u32) -> f32 {
     perlin3(p, seed).clamp(-1.0, 1.0)
 }
 
-fn is_solid(world: &World, p: IVec3) -> bool {
+fn is_solid(world: &VoxelWorld, p: IVec3) -> bool {
     world.materials().get(world.get(p)).state == MaterialState::Solid
 }
 
 /// Whether solid neighbours `a` and `b` are still bonded.
-fn bonded(world: &World, a: IVec3, b: IVec3) -> bool {
+fn bonded(world: &VoxelWorld, a: IVec3, b: IVec3) -> bool {
     !world.cracks().is_broken_between(a, b)
 }
 
 /// Grows the piece containing `seed` through intact bonds. `None` when it reaches
 /// `max_cells` cells or outgrows a fragment's grid: then it is part of the massif.
-pub fn detached_component(world: &World, seed: IVec3, max_cells: usize, visited: &mut usize) -> Option<Vec<IVec3>> {
+pub fn detached_component(world: &VoxelWorld, seed: IVec3, max_cells: usize, visited: &mut usize) -> Option<Vec<IVec3>> {
     if !is_solid(world, seed) { return None; }
     let mut seen = HashSet::from([seed]);
     let mut queue = VecDeque::from([seed]);
@@ -174,7 +174,7 @@ impl Bowl {
 }
 
 /// Velocity of sand leaving a crack face of `cell`, m/s.
-fn crack_velocity(world: &World, cell: IVec3, from: Vec3, out: Vec3, speed: f32, seed: u32) -> Vec3 {
+fn crack_velocity(world: &VoxelWorld, cell: IVec3, from: Vec3, out: Vec3, speed: f32, seed: u32) -> Vec3 {
     let up = world.up_at(from);
     let radial = (cell.as_vec3() + Vec3::splat(0.5) - from).normalize_or(out);
     let jitter = (rand3(cell, seed ^ 0x51ed_0001) - Vec3::splat(0.5)) * 0.4;
@@ -182,7 +182,7 @@ fn crack_velocity(world: &World, cell: IVec3, from: Vec3, out: Vec3, speed: f32,
 }
 
 /// One pickaxe blow on the static world. See the module docs.
-pub fn strike(world: &mut World, event: &ImpactEvent, budget: StrikeBudget) -> StrikeOutcome {
+pub fn strike(world: &mut VoxelWorld, event: &ImpactEvent, budget: StrikeBudget) -> StrikeOutcome {
     let mut out = StrikeOutcome::default();
     let direction = event.direction.normalize_or(Vec3::NEG_Y);
     let hit = world.materials().get(world.get(event.cell)).clone();
@@ -330,9 +330,9 @@ pub fn strike(world: &mut World, event: &ImpactEvent, budget: StrikeBudget) -> S
 
 /// Turns one detached piece into sand on its crack faces (as far as the balance asks) and
 /// rigid fragments from what is left. Pieces too small for a body become sand entirely.
-fn release_piece(world: &mut World, cells: Vec<IVec3>, event: &ImpactEvent, bowl: &Bowl, kick: Vec3, budget: StrikeBudget, out: &mut StrikeOutcome) {
+fn release_piece(world: &mut VoxelWorld, cells: Vec<IVec3>, event: &ImpactEvent, bowl: &Bowl, kick: Vec3, budget: StrikeBudget, out: &mut StrikeOutcome) {
     let out_dir = -event.direction.normalize_or(Vec3::NEG_Y);
-    let grind = |world: &mut World, cells: &[IVec3], out: &mut StrikeOutcome| {
+    let grind = |world: &mut VoxelWorld, cells: &[IVec3], out: &mut StrikeOutcome| {
         let chips: Vec<(IVec3, Vec3)> = cells.iter().map(|&c| (c, crack_velocity(world, c, event.point, out_dir, event.chip_speed_m_s, bowl.seed))).collect();
         let release = world.spawn_granular_from_voxels(&chips, budget.max_grains);
         out.crack_sand += release.voxels();
@@ -406,18 +406,18 @@ fn release_piece(world: &mut World, cells: Vec<IVec3>, event: &ImpactEvent, bowl
 /// A blow or a hard landing on a fragment: grinds the spot under it and cracks the piece across
 /// a noisy plane through the impact. Parts that come apart become new fragments with the
 /// parent's motion; parts too small become sand. Returns whether the fragment changed.
-pub fn split_fragment(world: &mut World, index: usize, event: &ImpactEvent, _budget: StrikeBudget) -> StrikeOutcome {
+pub fn split_fragment(world: &mut VoxelWorld, index: usize, event: &ImpactEvent, _budget: StrikeBudget) -> StrikeOutcome {
     break_fragment(world, index, event, 0.35, true)
 }
 
 /// A drill on a fragment: grinds the rock nearest the bit into sand with all of the blow's
 /// work and cracks nothing; whatever falls apart becomes separate fragments.
-pub fn grind_fragment(world: &mut World, index: usize, event: &ImpactEvent) -> StrikeOutcome {
+pub fn grind_fragment(world: &mut VoxelWorld, index: usize, event: &ImpactEvent) -> StrikeOutcome {
     break_fragment(world, index, event, 1.0, false)
 }
 
 /// `crush_share` of the energy grinds the contact spot, the rest cracks the piece when `crack`.
-fn break_fragment(world: &mut World, index: usize, event: &ImpactEvent, crush_share: f32, crack_piece: bool) -> StrikeOutcome {
+fn break_fragment(world: &mut VoxelWorld, index: usize, event: &ImpactEvent, crush_share: f32, crack_piece: bool) -> StrikeOutcome {
     let mut out = StrikeOutcome::default();
     let Some(fragment) = world.fragments().get(index).cloned() else { return out };
     let shape = fragment.shape.clone();
@@ -562,7 +562,7 @@ mod tests {
     use vi_world::test_util::small_world;
 
     /// A block of `material` floating above the surface, so only the strike shapes it.
-    fn block(world: &mut World, name: &str, size: i32) -> (IVec3, vi_core::MaterialId) {
+    fn block(world: &mut VoxelWorld, name: &str, size: i32) -> (IVec3, vi_core::MaterialId) {
         let rock = world.materials().require(name).unwrap();
         let base = (world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 40.0)).floor().as_ivec3();
         for x in 0..size { for y in 0..size { for z in 0..size { world.set(base + IVec3::new(x, y, z), rock); } } }
@@ -583,7 +583,7 @@ mod tests {
         }
     }
 
-    fn solid_cells(world: &World, base: IVec3, size: i32) -> u32 {
+    fn solid_cells(world: &VoxelWorld, base: IVec3, size: i32) -> u32 {
         let mut n = 0;
         for x in -2..size + 2 { for y in -2..size + 2 { for z in -2..size + 2 {
             n += is_solid(world, base + IVec3::new(x, y, z)) as u32;

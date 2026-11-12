@@ -9,7 +9,7 @@ use vi_core::units::VOXELS_PER_METRE as VPM;
 use vi_core::MaterialRegistry;
 use vi_physics::Player;
 use vi_render::{ModelAsset, ModelInstance};
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 use crate::body_rig::{BodyPose, Clip};
 use crate::tool_model::{swing_pose, Basis, HeldTool};
@@ -297,7 +297,7 @@ impl PlayerModel {
 
     /// Body standing on the player's feet and facing the rig's torso direction, playing the
     /// rig's clip. Crouching is the crouch clips' job; the body is never squashed.
-    pub fn body_instance(&self, player: &Player, world: &World, pose: &BodyPose, shadow_only: bool) -> ModelInstance {
+    pub fn body_instance(&self, player: &Player, world: &VoxelWorld, pose: &BodyPose, shadow_only: bool) -> ModelInstance {
         let (frame, _) = self.body_frame(player, world);
         let transform = Self::body_transform(&frame, player.body_up(world), pose.torso, player.config.height);
         let tweak = self.body_tweak(pose);
@@ -804,13 +804,13 @@ impl PlayerModel {
     }
 
     /// Frame of the right palm, where the tool is gripped.
-    pub fn hand_basis(&self, player: &Player, world: &World, pose: ModelPose) -> Basis {
+    pub fn hand_basis(&self, player: &Player, world: &VoxelWorld, pose: ModelPose) -> Basis {
         let (f, ..) = self.body_frame(player, world);
         let (arm, _, _, _, hand) = Self::arm_geometry(&f, player, pose, 1.0);
         Basis { origin: arm.point(hand), right: arm.right, up: arm.up, forward: arm.forward }
     }
 
-    fn body_frame(&self, player: &Player, world: &World) -> (Frame, Vec3) {
+    fn body_frame(&self, player: &Player, world: &VoxelWorld) -> (Frame, Vec3) {
         let up = player.up(world);
         let mut forward = player.heading - up * player.heading.dot(up);
         if forward.length_squared() < 1e-8 {

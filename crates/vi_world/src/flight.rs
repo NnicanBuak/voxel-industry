@@ -8,7 +8,7 @@
 use glam::{IVec3, Vec3};
 use vi_core::MaterialId;
 
-use crate::World;
+use crate::VoxelWorld;
 
 /// Most per-tick voxel moves that get animated; the rest just appear at their destination.
 pub const MAX_MOVE_FLIGHTS: usize = 65_536;
@@ -46,7 +46,7 @@ impl Flight {
     }
 }
 
-impl World {
+impl VoxelWorld {
 
     /// Flights currently animating.
     pub fn flights(&self) -> &[Flight] {

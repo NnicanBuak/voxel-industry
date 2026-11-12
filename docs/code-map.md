@@ -25,7 +25,7 @@
 | Размер вокселя, блока здания | `vi_core/src/units.rs` (`WORLD_VOXEL_SIZE_M`, `BUILDING_BLOCK_SIZE_M`) |
 | Размер и параметры мира, рельеф, слои | `vi_core/src/config.rs` (`WorldConfig`, `TerrainConfig`); генерация — `vi_world/src/generator.rs`; панель в игре — `vi_game/src/worldgen.rs` |
 | Материалы (цвет, твёрдость, цена, продукт разлома) | `assets/materials.ron` + `vi_core/src/material.rs` (`Material`, `MaterialRegistry`) |
-| Хранение вокселей, чтение/запись, пробуждение симуляции | `vi_world/src/world.rs` (`World::get/set/wake_*/drain_*`), `chunk.rs` (`Brick` = чанк 8³, `Chunk` = регион 32³) |
+| Хранение вокселей, чтение/запись, пробуждение симуляции | `vi_world/src/world.rs` (`VoxelWorld::get/set/wake_*/drain_*`), `chunk.rs` (`Brick` = чанк 8³, `Chunk` = регион 32³) |
 | Материальное ядро DAG, общие узлы и инкрементальные маски | `vi_world/src/dag.rs` (`MaterialDag`, `DagSnapshot`, `DagDelta`); GPU-подключение — `vi_render/src/voxel_buffers.rs` |
 | Луч по миру (прицел, выбор блока) | `vi_world/src/raycast.rs` |
 | Летящие вокселя (выбросы, поток при полёте) | `vi_world/src/debris.rs`, `flight.rs`, `sand_ball.rs` |

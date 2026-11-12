@@ -356,7 +356,7 @@ fn dirty_slabs_follow_changes() {
 }
 
 /// Real world: a pit dug from the surface is lit to its floor, a lid over its mouth darkens it
-/// again, and every change reaches the field through `World::drain_light_dirty`.
+/// again, and every change reaches the field through `VoxelWorld::drain_light_dirty`.
 #[test]
 fn world_adapter_pit_open_then_sealed() {
     use crate::test_util::small_world;
@@ -388,7 +388,7 @@ fn world_adapter_pit_open_then_sealed() {
     let above = brick_of_voxel(IVec3::new(c.x, ground + 16, c.z));
     assert_eq!(field.sky(above), Some(MAX_LIGHT), "open sky is bright");
 
-    let apply = |world: &mut World, field: &mut LightField| {
+    let apply = |world: &mut VoxelWorld, field: &mut LightField| {
         for (index, mask) in world.drain_light_dirty() {
             let region = world.chunk_coord(index as usize) * 4;
             for b in 0..64 {

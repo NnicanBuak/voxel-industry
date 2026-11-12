@@ -10,7 +10,7 @@ use vi_machines::{dominant_axis, gravity_rotation, LineSpec, MachineKind, MAX_LI
 use vi_machines::BLOCK_M;
 #[cfg(test)]
 use vi_machines::MachineSystem;
-use vi_world::{RayHit, World};
+use vi_world::{RayHit, VoxelWorld};
 
 use crate::build_pose::ZOOP_MAX;
 
@@ -102,7 +102,7 @@ pub struct BuildPlan {
 /// turned towards the view and then by the player's `adjust`: on the aimed ground,
 /// out from an aimed wall or ceiling, or [`AIR_BUILD_M`] ahead in the air.
 #[cfg(test)]
-pub fn aim_block(world: &World, _machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, adjust: Quat) -> BlockAim {
+pub fn aim_block(world: &VoxelWorld, _machines: &MachineSystem, hit: Option<&RayHit>, eye: Vec3, look: Vec3, adjust: Quat) -> BlockAim {
     let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
     let half = BLOCK_M * 0.5 / voxel_m;
     let upright = |at: Vec3| {
@@ -130,7 +130,7 @@ pub(crate) fn yaw_only(adjust: Quat) -> Quat {
 }
 
 /// Aim using the selected building's dimensions rather than a block-sized slot.
-pub fn aim_building(world: &World, kind: MachineKind, height_m: f32, hit: Option<&RayHit>, eye: Vec3, look: Vec3, adjust: Quat) -> BlockAim {
+pub fn aim_building(world: &VoxelWorld, kind: MachineKind, height_m: f32, hit: Option<&RayHit>, eye: Vec3, look: Vec3, adjust: Quat) -> BlockAim {
     let voxel_m = vi_core::units::WORLD_VOXEL_SIZE_M;
     let point = hit.map_or_else(|| eye + look.normalize_or_zero() * (AIR_BUILD_M / voxel_m), |hit| hit.point);
     let half = kind.size_m(height_m) * (0.5 / voxel_m);
@@ -219,7 +219,7 @@ mod tests {
         m / vi_core::units::WORLD_VOXEL_SIZE_M
     }
 
-    fn scene() -> (World, MachineSystem, Vec3) {
+    fn scene() -> (VoxelWorld, MachineSystem, Vec3) {
         let world = small_world(96);
         let mut machines = MachineSystem::new(world.materials()).unwrap();
         machines.grant_everything();
@@ -309,7 +309,7 @@ mod tests {
     }
 
     /// A rock shelf 1.5 m above the aimed point, wider than a container: too much to build into.
-    fn bumpy_scene() -> (World, MachineSystem, RayHit) {
+    fn bumpy_scene() -> (VoxelWorld, MachineSystem, RayHit) {
         let (mut world, machines, origin) = scene();
         let rock = (0..80)
             .map(|down| world.get((origin - Vec3::Y * down as f32).floor().as_ivec3()))
@@ -329,7 +329,7 @@ mod tests {
         (world, machines, hit)
     }
 
-    fn block_plan(tools: &mut Toolbelt, world: &World, machines: &MachineSystem, hit: &RayHit) -> BuildPlan {
+    fn block_plan(tools: &mut Toolbelt, world: &VoxelWorld, machines: &MachineSystem, hit: &RayHit) -> BuildPlan {
         tools.tool = Tool::Build(MachineKind::Container);
         tools.build_plan(world, machines, Some(hit), hit.point + Vec3::Y * vox(2.0), Vec3::NEG_Y).unwrap()
     }
@@ -446,7 +446,7 @@ mod tests {
     }
 
     /// Flat ground wide enough for a row of foundations.
-    fn wide_scene() -> (World, MachineSystem, Vec3) {
+    fn wide_scene() -> (VoxelWorld, MachineSystem, Vec3) {
         let world = small_world(640);
         let mut machines = MachineSystem::new(world.materials()).unwrap();
         machines.grant_everything();

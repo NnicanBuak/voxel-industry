@@ -109,7 +109,7 @@ impl Probe {
     }
 
     // Submit without waiting: subsequent updates must not corrupt this result.
-    fn submit(&self, gpu: &crate::Gpu, renderer: &VoxelRenderer, world: &World, exact: bool) -> wgpu::Buffer {
+    fn submit(&self, gpu: &crate::Gpu, renderer: &VoxelRenderer, world: &VoxelWorld, exact: bool) -> wgpu::Buffer {
         self.submit_with_hybrid(gpu, renderer, world, exact, false)
     }
 
@@ -117,7 +117,7 @@ impl Probe {
         &self,
         gpu: &crate::Gpu,
         renderer: &VoxelRenderer,
-        world: &World,
+        world: &VoxelWorld,
         exact: bool,
         hybrid: bool,
     ) -> wgpu::Buffer {
@@ -213,11 +213,11 @@ fn read(gpu: &crate::Gpu, buffer: &wgpu::Buffer) -> Vec<[u32; 8]> {
     buffer.unmap();
     result
 }
-fn source(world: &World, p: IVec3, hidden: &[IVec3]) -> u32 {
+fn source(world: &VoxelWorld, p: IVec3, hidden: &[IVec3]) -> u32 {
     if hidden.contains(&p) {
         return 0;
     }
-    let Some(id) = world.chunk_index(World::chunk_of(p)) else {
+    let Some(id) = world.chunk_index(VoxelWorld::chunk_of(p)) else {
         return 0;
     };
     let local = p & IVec3::splat(31);
@@ -228,7 +228,7 @@ fn source(world: &World, p: IVec3, hidden: &[IVec3]) -> u32 {
         chunk => chunk.get(local.x, local.y, local.z).unwrap_or(0) as u32,
     }
 }
-fn validate(world: &World, queries: &[[f32; 8]], rows: &[[u32; 8]], hidden: &[IVec3]) {
+fn validate(world: &VoxelWorld, queries: &[[f32; 8]], rows: &[[u32; 8]], hidden: &[IVec3]) {
     for (i, (q, row)) in queries.iter().zip(rows).enumerate() {
         let origin = Vec3::from_slice(q);
         if q[7] == 0.0 {
@@ -320,7 +320,7 @@ fn hashdag_gpu_materials_rays_and_updates_match_reference_backends() {
         .as_ivec3()
         & IVec3::splat(-32);
     let ids =
-        [base, base + IVec3::X * 32].map(|p| world.chunk_index(World::chunk_of(p)).unwrap() as u32);
+        [base, base + IVec3::X * 32].map(|p| world.chunk_index(VoxelWorld::chunk_of(p)).unwrap() as u32);
     let rock = world.materials().require("anorthosite").unwrap();
     let sand = world.materials().require("regolith").unwrap();
     let mut region = vi_world::Chunk::Uniform(0);
@@ -523,8 +523,8 @@ fn hashdag_gpu_materials_rays_and_updates_match_reference_backends() {
 }
 
 /// Material of `p` as the far tier mirrors it: the coarse silhouette of its 8³ chunk.
-fn far_source(world: &World, p: IVec3) -> u32 {
-    let id = world.chunk_index(World::chunk_of(p)).unwrap();
+fn far_source(world: &VoxelWorld, p: IVec3) -> u32 {
+    let id = world.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
     let local = p & IVec3::splat(31);
     world.chunk(id).coarse_proxy()[vi_world::chunk::brick_index(local.x, local.y, local.z)] as u32
 }
@@ -539,7 +539,7 @@ fn detail_budget_demotes_to_coarse_voxels_without_holes_or_lost_edits() {
     world.apply_simulation_updates(clear);
     let base = (world.center() + Vec3::Y * (world.radius() + 16.0)).floor().as_ivec3() & IVec3::splat(-32);
     let origins: Vec<IVec3> = (0..4).map(|i| base + IVec3::X * 32 * i).collect();
-    let ids: Vec<u32> = origins.iter().map(|&p| world.chunk_index(World::chunk_of(p)).unwrap() as u32).collect();
+    let ids: Vec<u32> = origins.iter().map(|&p| world.chunk_index(VoxelWorld::chunk_of(p)).unwrap() as u32).collect();
     let rock = world.materials().require("anorthosite").unwrap();
     let sand = world.materials().require("regolith").unwrap();
     let mut regions = Vec::new();
@@ -569,9 +569,9 @@ fn detail_budget_demotes_to_coarse_voxels_without_holes_or_lost_edits() {
     renderer.set_focus(far_focus);
     let mut probe = Probe::new(&gpu, &renderer, &queries);
     probe.lod_pixels = 8.0;
-    let check_materials = |rows: &[[u32; 8]], world: &World, far: &dyn Fn(usize) -> bool| {
+    let check_materials = |rows: &[[u32; 8]], world: &VoxelWorld, far: &dyn Fn(usize) -> bool| {
         for (i, (p, row)) in cells.iter().zip(rows).enumerate() {
-            let id = world.chunk_index(World::chunk_of(*p)).unwrap();
+            let id = world.chunk_index(VoxelWorld::chunk_of(*p)).unwrap();
             let expected = if far(id) { far_source(world, *p) } else { source(world, *p, &[]) };
             assert_eq!(row[3], expected, "material {i} at {p}");
         }
@@ -652,7 +652,7 @@ fn hardware_resident_contract_matches_all_geometry_backends() {
         (id as u32, u64::MAX, vi_world::Chunk::Uniform(0), true)).collect();
     world.apply_simulation_updates(clear);
     let base = (world.center() + Vec3::Y * (world.radius() + 16.0)).floor().as_ivec3() & IVec3::splat(-32);
-    let ids = [base, base + IVec3::X * 32].map(|p| world.chunk_index(World::chunk_of(p)).unwrap() as u32);
+    let ids = [base, base + IVec3::X * 32].map(|p| world.chunk_index(VoxelWorld::chunk_of(p)).unwrap() as u32);
     let rock = world.materials().require("anorthosite").unwrap();
     let sand = world.materials().require("regolith").unwrap();
     let mut region = vi_world::Chunk::Uniform(0);
@@ -663,7 +663,7 @@ fn hardware_resident_contract_matches_all_geometry_backends() {
     region.set(31,31,31,rock);
     region.set(15,8,31,rock);
     world.apply_simulation_updates(ids.map(|id| (id,u64::MAX,region.clone(),true)).to_vec());
-    let empty_id=world.chunk_index(World::chunk_of(base+IVec3::Z*32)).unwrap() as u32;
+    let empty_id=world.chunk_index(VoxelWorld::chunk_of(base+IVec3::Z*32)).unwrap() as u32;
     world.apply_simulation_updates(vec![(empty_id,u64::MAX,vi_world::Chunk::Coarse(Box::new([0;64])),true)]);
     let mut queries = Vec::new();
     // The interval ends inside an empty coarse region: skipping it must not test a solid
@@ -725,7 +725,7 @@ fn level_one_pages_follow_footprint_and_fall_back_to_exact_children() {
         .map(|(id, _)| (id as u32, u64::MAX, vi_world::Chunk::Uniform(0), true)).collect();
     world.apply_simulation_updates(clear);
     let base = (world.center() + Vec3::Y * (world.radius() + 16.0)).floor().as_ivec3() & IVec3::splat(-32);
-    let id = world.chunk_index(World::chunk_of(base)).unwrap();
+    let id = world.chunk_index(VoxelWorld::chunk_of(base)).unwrap();
     let rock = world.materials().require("anorthosite").unwrap();
     let mut region = vi_world::Chunk::Uniform(0);
     // A closed floor (every downward ray hits) with a relief that 2-voxel cells resolve.

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use vi_core::units::{BUILDING_SCALE, RAIL_SCALE};
 use vi_core::{MaterialId, MaterialRegistry, MaterialState, AIR};
 use vi_moon::{Cargo, MassProfile};
-use vi_world::{voxel_index, BrickView, World};
+use vi_world::{voxel_index, BrickView, VoxelWorld};
 
 use crate::mining::fracture_with_impulse;
 use crate::placement::{dominant_axis, ray_box_entry, PortPose};
@@ -472,7 +472,7 @@ impl CellSet {
     }
 
     /// Positions in `cells` of the cells whose material matches, in visiting order.
-    fn matching(&self, world: &World, pred: impl Fn(MaterialId) -> bool, out: &mut Vec<u32>) {
+    fn matching(&self, world: &VoxelWorld, pred: impl Fn(MaterialId) -> bool, out: &mut Vec<u32>) {
         out.clear();
         for (probe, members) in &self.groups {
             match world.brick_view(*probe) {
@@ -1005,7 +1005,7 @@ impl MachineSystem {
 
     /// Replaces saved machines. Saved world voxels already
     /// hold the hulls. Advance the generator revision to refresh gravity sources.
-    pub fn restore_state(&mut self, world: &mut World, save: MachinesSave) {
+    pub fn restore_state(&mut self, world: &mut VoxelWorld, save: MachinesSave) {
         let mut site_hulls = Vec::new();
         self.machines = save.machines.into_iter().map(|m| {
             let legacy_drill = m.placement.kind == MachineKind::Drill && m.bricks.len() <= 27;
@@ -1277,7 +1277,7 @@ impl MachineSystem {
     /// Persistent granular simulation areas, in world voxels. Include the whole drill shaft,
     /// intakes/outlets and a skirt for piles. Elevated outlets also keep
     /// their fall to the terrain active, even when the player has left the factory.
-    pub fn simulation_regions(&self, world: &World) -> Vec<(Vec3, Vec3)> {
+    pub fn simulation_regions(&self, world: &VoxelWorld) -> Vec<(Vec3, Vec3)> {
         let mut regions = Vec::new();
         for m in &self.machines {
             let p = &m.placement;
@@ -1469,7 +1469,7 @@ impl MachineSystem {
 
     /// A foundation leg rests on solid natural rock or on another foundation, never on loose
     /// material or other structures.
-    fn supports_leg(&self, world: &World, own: &Placement, cell: IVec3, material: MaterialId) -> bool {
+    fn supports_leg(&self, world: &VoxelWorld, own: &Placement, cell: IVec3, material: MaterialId) -> bool {
         match self.occupied.get(&cell) {
             // The foundation's own legs and deck never hold it up.
             Some(&id) => self.machines.iter().any(|m| {
@@ -1481,7 +1481,7 @@ impl MachineSystem {
     }
 
     /// Find solid natural rock or a lower foundation beneath each corner.
-    fn platform_supports(&self, world: &World, p: &Placement) -> Result<[f32; 4], PlaceError> {
+    fn platform_supports(&self, world: &VoxelWorld, p: &Placement) -> Result<[f32; 4], PlaceError> {
         let x = Xform::new(p, self.rates.voxel_m);
         let mut lengths = [0.0; 4];
         for (i, foot) in platform_leg_origins(p.length_m).into_iter().enumerate() {
@@ -1522,7 +1522,7 @@ impl MachineSystem {
 
     /// Support lengths are saved in the platform state. Slice long,
     /// tilted posts to avoid rasterizing a large mostly-empty axis-aligned box.
-    fn add_platform_supports(&self, world: &World, p: &Placement, lengths: [f32; 4], layout: &mut Layout) {
+    fn add_platform_supports(&self, world: &VoxelWorld, p: &Placement, lengths: [f32; 4], layout: &mut Layout) {
         let x = Xform::new(p, self.rates.voxel_m);
         let half = PLATFORM_POST_M * 0.5;
         let mut cells: HashSet<IVec3> = layout.hull.iter().copied().collect();
@@ -1574,7 +1574,7 @@ impl MachineSystem {
 
     /// Recheck a staggered subset of foundations each tick. When their rock moves, update
     /// the saved lengths, visible supports and owned collision cells together.
-    fn refresh_platform_supports(&mut self, world: &mut World, tick: u64) {
+    fn refresh_platform_supports(&mut self, world: &mut VoxelWorld, tick: u64) {
         let due: Vec<_> = self.machines.iter().enumerate().filter_map(|(index, m)| match m.state {
             State::Platform { supports } if m.id as u64 % 30 == tick % 30 => Some((index, m.id, m.placement, supports)),
             _ => None,
@@ -1629,7 +1629,7 @@ impl MachineSystem {
     }
 
     /// Fast approximate check for previews: probes a few points of every block.
-    pub fn check_quick(&self, world: &World, p: &Placement) -> Result<(), PlaceError> {
+    pub fn check_quick(&self, world: &VoxelWorld, p: &Placement) -> Result<(), PlaceError> {
         if matches!(p.kind, MachineKind::Drill) {
             return self.check(world, p);
         }
@@ -1655,19 +1655,19 @@ impl MachineSystem {
     }
 
     /// [`Self::check_quick`] for every building of a row.
-    pub fn check_line_quick(&self, world: &World, spec: &LineSpec) -> Result<(), PlaceError> {
+    pub fn check_line_quick(&self, world: &VoxelWorld, spec: &LineSpec) -> Result<(), PlaceError> {
         let spec = if spec.kind == MachineKind::Platform { *spec } else { self.line_above_terrain(world, spec) };
         self.check_line_exact(world, &spec)
     }
 
     /// [`Self::check_line_quick`] for a row whose height is final, e.g. already lifted or held by hand.
-    pub fn check_line_exact(&self, world: &World, spec: &LineSpec) -> Result<(), PlaceError> {
+    pub fn check_line_exact(&self, world: &VoxelWorld, spec: &LineSpec) -> Result<(), PlaceError> {
         self.line_placements(spec).iter().try_for_each(|p| self.check_player_placement(world, p))
     }
 
     /// Player construction: free of other buildings, within the ground rules of
     /// [`Self::check_ground`], and with at most a little terrain in a drill's outlet.
-    pub fn check_player_placement(&self, world: &World, p: &Placement) -> Result<(), PlaceError> {
+    pub fn check_player_placement(&self, world: &VoxelWorld, p: &Placement) -> Result<(), PlaceError> {
         let layout = self.layout(p);
         self.check_cells(world, p, &layout.hull)?;
         if p.kind == MachineKind::Platform {
@@ -1687,7 +1687,7 @@ impl MachineSystem {
         Ok(())
     }
 
-    pub fn check(&self, world: &World, p: &Placement) -> Result<(), PlaceError> {
+    pub fn check(&self, world: &VoxelWorld, p: &Placement) -> Result<(), PlaceError> {
         self.check_cells(world, p, &self.hull_cells(p))
     }
 
@@ -1695,24 +1695,24 @@ impl MachineSystem {
     /// A box-shaped hull may share any cell within [`SEAM_LAYERS`] of its faces, so a block
     /// can touch neighbours on all sides; belts and rockets may share up to one voxel layer of
     /// the column's largest face (doubled for float noise).
-    fn check_cells(&self, world: &World, p: &Placement, hull: &[IVec3]) -> Result<(), PlaceError> {
+    fn check_cells(&self, world: &VoxelWorld, p: &Placement, hull: &[IVec3]) -> Result<(), PlaceError> {
         self.check_cells_with(world, p, hull, p.kind.clearance() == Clearance::Soft)
     }
 
     /// Whether `p` would intersect another building beyond a seam. Only buildings with
     /// [`Clearance::Soft`] may be built regardless; the ghost shows this as a warning.
-    pub fn soft_overlap(&self, world: &World, p: &Placement) -> bool {
+    pub fn soft_overlap(&self, world: &VoxelWorld, p: &Placement) -> bool {
         p.kind.clearance() == Clearance::Soft
             && self.check_cells_with(world, p, &self.hull_cells(p), false) == Err(PlaceError::Overlap)
     }
 
     /// [`Self::soft_overlap`] for every building of a row.
-    pub fn line_soft_overlap(&self, world: &World, spec: &LineSpec) -> bool {
+    pub fn line_soft_overlap(&self, world: &VoxelWorld, spec: &LineSpec) -> bool {
         self.line_placements(spec).iter().any(|p| self.soft_overlap(world, p))
     }
 
     /// `soft_clearance` skips the overlap refusal; the shared cells then stay with their owner.
-    fn check_cells_with(&self, world: &World, p: &Placement, hull: &[IVec3], soft_clearance: bool) -> Result<(), PlaceError> {
+    fn check_cells_with(&self, world: &VoxelWorld, p: &Placement, hull: &[IVec3], soft_clearance: bool) -> Result<(), PlaceError> {
         let block = (BLOCK_M / self.rates.voxel_m).round() + 1.0;
         let column = column_blocks(p) as f32 * (block - 1.0) + 1.0;
         let width = (2.0 * footprint_half(p) / self.rates.voxel_m).round() + 1.0;
@@ -1760,18 +1760,18 @@ impl MachineSystem {
 
     /// Builds a machine. Terrain inside its working space is excavated; its hull replaces
     /// whatever voxels it covers, except seam cells a neighbour already owns.
-    pub fn place(&mut self, world: &mut World, placement: Placement) -> Result<u32, PlaceError> {
+    pub fn place(&mut self, world: &mut VoxelWorld, placement: Placement) -> Result<u32, PlaceError> {
         self.place_as(world, placement, false)
     }
 
     /// Places one player building and charges its configured price only after placement succeeds.
     /// The building then spends its build time idle; see [`Self::is_building`].
-    pub fn place_paid(&mut self, world: &mut World, placement: Placement) -> Result<u32, PlaceError> {
+    pub fn place_paid(&mut self, world: &mut VoxelWorld, placement: Placement) -> Result<u32, PlaceError> {
         self.place_paid_delayed(world, placement, 0)
     }
 
     /// [`Self::place_paid`] with `delay_ticks` of extra waiting before the build timer runs out.
-    fn place_paid_delayed(&mut self, world: &mut World, placement: Placement, delay_ticks: u32) -> Result<u32, PlaceError> {
+    fn place_paid_delayed(&mut self, world: &mut VoxelWorld, placement: Placement, delay_ticks: u32) -> Result<u32, PlaceError> {
         if !self.campaign.unlocked(placement.kind) { return Err(PlaceError::Locked); }
         let price = self.placement_price(&placement);
         if self.credits + f64::EPSILON < price { return Err(PlaceError::InsufficientCredits); }
@@ -1831,7 +1831,7 @@ impl MachineSystem {
     pub fn progression(&self) -> &ProgressionConfig { &self.progression }
 
     /// [`Self::place`]; a `fixed` building cannot be removed.
-    fn place_as(&mut self, world: &mut World, placement: Placement, fixed: bool) -> Result<u32, PlaceError> {
+    fn place_as(&mut self, world: &mut VoxelWorld, placement: Placement, fixed: bool) -> Result<u32, PlaceError> {
         let mut layout = self.layout(&placement);
         let supports = if placement.kind == MachineKind::Platform {
             let supports = self.platform_supports(world, &placement)?;
@@ -1841,12 +1841,12 @@ impl MachineSystem {
         self.place_layout(world, placement, fixed, layout, supports)
     }
 
-    fn place_layout(&mut self, world: &mut World, placement: Placement, fixed: bool, layout: Layout, supports: Option<[f32; 4]>) -> Result<u32, PlaceError> {
+    fn place_layout(&mut self, world: &mut VoxelWorld, placement: Placement, fixed: bool, layout: Layout, supports: Option<[f32; 4]>) -> Result<u32, PlaceError> {
         self.check_cells(world, &placement, &layout.hull)?;
         Ok(self.install_layout(world, placement, fixed, layout, supports))
     }
 
-    fn install_layout(&mut self, world: &mut World, placement: Placement, fixed: bool, layout: Layout, supports: Option<[f32; 4]>) -> u32 {
+    fn install_layout(&mut self, world: &mut VoxelWorld, placement: Placement, fixed: bool, layout: Layout, supports: Option<[f32; 4]>) -> u32 {
         let preserve_terrain = placement.kind.is_cargo_ship();
         let foundation = world.materials().id("launch_foundation");
         let id = self.next_id;
@@ -1975,7 +1975,7 @@ impl MachineSystem {
     }
 
     /// Builds every building of a row that fits; returns their ids and the first refusal.
-    pub fn place_line(&mut self, world: &mut World, spec: &LineSpec) -> (Vec<u32>, Option<PlaceError>) {
+    pub fn place_line(&mut self, world: &mut VoxelWorld, spec: &LineSpec) -> (Vec<u32>, Option<PlaceError>) {
         let mut built = Vec::new();
         let mut refused = None;
         for p in self.line_placements(spec) {
@@ -1991,13 +1991,13 @@ impl MachineSystem {
 
     /// Player building route: locked kinds are rejected and each successful block is charged.
     /// A line stops when the next valid placement cannot be paid for.
-    pub fn place_line_paid(&mut self, world: &mut World, spec: &LineSpec) -> (Vec<u32>, Option<PlaceError>) {
+    pub fn place_line_paid(&mut self, world: &mut VoxelWorld, spec: &LineSpec) -> (Vec<u32>, Option<PlaceError>) {
         let spec = if spec.kind == MachineKind::Platform { *spec } else { self.line_above_terrain(world, spec) };
         self.place_line_exact(world, &spec)
     }
 
     /// [`Self::place_line_paid`] at the row's own height, without lifting it over terrain.
-    pub fn place_line_exact(&mut self, world: &mut World, spec: &LineSpec) -> (Vec<u32>, Option<PlaceError>) {
+    pub fn place_line_exact(&mut self, world: &mut VoxelWorld, spec: &LineSpec) -> (Vec<u32>, Option<PlaceError>) {
         let mut built = Vec::new();
         let mut refused = None;
         for placement in self.line_placements(spec) {
@@ -2029,19 +2029,19 @@ impl MachineSystem {
     }
 
     /// Remove exactly the identified building, if it still exists.
-    pub fn remove_by_id(&mut self, world: &mut World, id: u32) -> bool {
+    pub fn remove_by_id(&mut self, world: &mut VoxelWorld, id: u32) -> bool {
         self.remove_machine(world, id)
     }
 
     /// Removes the machine owning `cell`. Buffered material is lost.
-    pub fn remove_at(&mut self, world: &mut World, cell: IVec3) -> bool {
+    pub fn remove_at(&mut self, world: &mut VoxelWorld, cell: IVec3) -> bool {
         let Some(&id) = self.occupied.get(&cell) else { return false };
         self.remove_machine(world, id)
     }
 
     /// Removes every machine with at least one voxel inside the inclusive cell box
     /// `min..=max`; returns how many were removed. Only bricks overlapping the box are visited.
-    pub fn remove_in_box(&mut self, world: &mut World, min: IVec3, max: IVec3) -> usize {
+    pub fn remove_in_box(&mut self, world: &mut VoxelWorld, min: IVec3, max: IVec3) -> usize {
         let mut ids = Vec::new();
         for machine in &self.machines {
             let hit = machine.bricks.iter().any(|&brick| {
@@ -2065,7 +2065,7 @@ impl MachineSystem {
 
     /// Removes buildings with owned voxel centres inside the oriented selection.
     /// Ignore shared seam cells on its faces so adjacent grid blocks stay intact.
-    pub fn remove_in_obb(&mut self, world: &mut World, bounds: Obb) -> usize {
+    pub fn remove_in_obb(&mut self, world: &mut VoxelWorld, bounds: Obb) -> usize {
         let inv = bounds.rotation.inverse();
         let half = bounds.half_extents - Vec3::splat(SEAM_TOLERANCE * 2.0);
         let reach = (bounds.rotation * Vec3::X).abs() * half.x
@@ -2091,7 +2091,7 @@ impl MachineSystem {
     }
 
     /// Rockets and the launch pad stay: the game has no way to build another.
-    fn remove_machine(&mut self, world: &mut World, id: u32) -> bool {
+    fn remove_machine(&mut self, world: &mut VoxelWorld, id: u32) -> bool {
         let Some(index) = self.machines.iter().position(|m| m.id == id) else { return false };
         if self.rails.contains_machine(id) { return false; }
         if self.machines[index].placement.kind.is_cargo_ship() || self.machines[index].fixed {
@@ -2133,7 +2133,7 @@ impl MachineSystem {
     /// Where a new foundation goes relative to the foundation under the crosshair: on top of it
     /// when its inner square is aimed, otherwise in the neighbouring slot beside the aimed edge
     /// or side face. A stack that does not fit falls back to the neighbour.
-    pub fn platform_aim(&self, world: &World, cell: IVec3, point: Vec3, normal: IVec3) -> Option<PlatformAim> {
+    pub fn platform_aim(&self, world: &VoxelWorld, cell: IVec3, point: Vec3, normal: IVec3) -> Option<PlatformAim> {
         let id = *self.occupied.get(&cell)?;
         let machine = self.machines.iter().find(|m| m.id == id && m.placement.kind == MachineKind::Platform)?;
         let p = machine.placement;
@@ -2332,7 +2332,7 @@ impl MachineSystem {
     }
 
     /// First cell the cart envelope of `path` touches, as a cell centre in world voxels.
-    pub fn rail_blocked_at(&self, world: &World, path: &crate::rail_geometry::RailPath, both_sides: bool) -> Option<Vec3> {
+    pub fn rail_blocked_at(&self, world: &VoxelWorld, path: &crate::rail_geometry::RailPath, both_sides: bool) -> Option<Vec3> {
         let steps = (path.len_m() / (self.rates.voxel_m * 0.5)).ceil().max(1.0) as usize;
         for step in 0..=steps {
             let pose = path.sample(path.len_m() * step as f32 / steps as f32);
@@ -2361,7 +2361,7 @@ impl MachineSystem {
 
     /// Ghost of a section that `rail_plan` refused: the traced route, its first offence and
     /// the first blocked cell. Empty for commands that are not sections.
-    pub fn rail_failure(&self, world: &World, command: crate::rail::RailBuild) -> Option<crate::rail::RailFailure> {
+    pub fn rail_failure(&self, world: &VoxelWorld, command: crate::rail::RailBuild) -> Option<crate::rail::RailFailure> {
         let crate::rail::RailBuild::Section { from, to, mode } = command else { return None };
         let (a, b) = self.rail_section_anchors(from, to, mode).ok()?;
         let diagnosis = crate::rail_geometry::RailPath::diagnose(a, b, mode, self.rates.voxel_m);
@@ -2372,7 +2372,7 @@ impl MachineSystem {
         Some(crate::rail::RailFailure { anchors: (a, b), diagnosis, blocked_at })
     }
 
-    pub fn rail_plan(&self, world: &World, command: crate::rail::RailBuild) -> Result<crate::rail::RailPlan, crate::rail::RailBuildError> {
+    pub fn rail_plan(&self, world: &VoxelWorld, command: crate::rail::RailBuild) -> Result<crate::rail::RailPlan, crate::rail::RailBuildError> {
         use crate::rail::{RailBuild, RailBuildError as E, RailEndpoint, RailPlan, RailSupport};
         use crate::rail_geometry::RailAnchor;
         let support = |anchor: RailAnchor| -> Option<RailSupport> {
@@ -2472,7 +2472,7 @@ impl MachineSystem {
         Ok(plan)
     }
 
-    pub fn rail_commit(&mut self, world: &World, plan: crate::rail::RailPlan) -> Result<(), crate::rail::RailBuildError> {
+    pub fn rail_commit(&mut self, world: &VoxelWorld, plan: crate::rail::RailPlan) -> Result<(), crate::rail::RailBuildError> {
         use crate::rail::{RailBuild, RailBuildError as E, RailCart, RailCartPhase, RailSection};
         if plan.revision != self.rails.revision { return Err(E::StalePlan); }
         let plan = self.rail_plan(world, plan.command)?;
@@ -2898,7 +2898,7 @@ impl MachineSystem {
     }
 
     /// One-line status of the machine owning `cell`.
-    pub fn describe(&self, world: &World, cell: IVec3) -> Option<String> {
+    pub fn describe(&self, world: &VoxelWorld, cell: IVec3) -> Option<String> {
         let id = *self.occupied.get(&cell)?;
         let m = self.machines.iter().find(|m| m.id == id)?;
         let name = m.placement.kind.display_name();
@@ -2934,7 +2934,7 @@ impl MachineSystem {
     }
 
     /// Status lines of every machine, in build order, for logs.
-    pub fn describe_all(&self, world: &World) -> Vec<String> {
+    pub fn describe_all(&self, world: &VoxelWorld) -> Vec<String> {
         self.machines
             .iter()
             .filter_map(|m| {
@@ -3113,7 +3113,7 @@ impl MachineSystem {
 
     /// Set the base of the deck model above the terrain sampled across its footprint.
     /// Foundation legs bridge the remaining gaps down to solid rock.
-    pub fn launch_site_origin(&self, world: &World, anchor: Vec3, rotation: Quat) -> Vec3 {
+    pub fn launch_site_origin(&self, world: &VoxelWorld, anchor: Vec3, rotation: Quat) -> Vec3 {
         let up = rotation * Vec3::Y;
         let center = world.center();
         let radial = anchor - center;
@@ -3136,23 +3136,23 @@ impl MachineSystem {
     }
 
     /// Installs the pad and rocket at a prepared deck elevation without changing world voxels.
-    pub fn place_launch_site(&mut self, world: &mut World, origin: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
+    pub fn place_launch_site(&mut self, world: &mut VoxelWorld, origin: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
         self.install_launch_site(world, origin, rotation, MachineKind::Rocket)
     }
 
     /// Stands the rocket on a Foundation whose bottom hangs [`PAD_GROUND_GAP_M`] over the
     /// highest crater-floor voxel under its footprint. The terrain is never edited.
-    pub fn place_crater_launch_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
+    pub fn place_crater_launch_site(&mut self, world: &mut VoxelWorld, floor: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
         self.place_crater_site(world, floor, rotation, MachineKind::Rocket)
     }
 
-    pub fn place_crater_capsule_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
+    pub fn place_crater_capsule_site(&mut self, world: &mut VoxelWorld, floor: Vec3, rotation: Quat) -> Result<u32, PlaceError> {
         self.place_crater_site(world, floor, rotation, MachineKind::CargoCapsule)
     }
 
     /// Height of the highest solid voxel face under a pad centred above `floor`, along the pad's
     /// up axis and relative to `floor`, in voxels.
-    pub fn crater_ground_rise(&self, world: &World, floor: Vec3, rotation: Quat) -> f32 {
+    pub fn crater_ground_rise(&self, world: &VoxelWorld, floor: Vec3, rotation: Quat) -> f32 {
         let up = rotation * Vec3::Y;
         let center = world.center();
         let radial = floor - center;
@@ -3171,7 +3171,7 @@ impl MachineSystem {
         if rise == f32::MIN { 0.0 } else { rise }
     }
 
-    fn place_crater_site(&mut self, world: &mut World, floor: Vec3, rotation: Quat, ship: MachineKind) -> Result<u32, PlaceError> {
+    fn place_crater_site(&mut self, world: &mut VoxelWorld, floor: Vec3, rotation: Quat, ship: MachineKind) -> Result<u32, PlaceError> {
         let rise = self.crater_ground_rise(world, floor, rotation);
         // The ship stands on a standard Foundation: its hull bottom hangs the gap over the
         // ground, the pistons reach down to the rock, the deck top is the foundation's height.
@@ -3180,7 +3180,7 @@ impl MachineSystem {
         self.install_launch_site(world, origin, rotation, ship)
     }
 
-    fn install_launch_site(&mut self, world: &mut World, origin: Vec3, rotation: Quat, ship: MachineKind) -> Result<u32, PlaceError> {
+    fn install_launch_site(&mut self, world: &mut VoxelWorld, origin: Vec3, rotation: Quat, ship: MachineKind) -> Result<u32, PlaceError> {
         let rocket = Placement::new(ship, origin, rotation);
         let rocket_layout = self.layout(&rocket);
         self.check_cells(world, &rocket, &rocket_layout.hull)?;
@@ -3251,22 +3251,22 @@ impl MachineSystem {
     /// How much of its nominal grinding power a drill rig delivers where it stands.
     ///
     /// A ground rig leans on the rock with its own weight, so its output follows local gravity.
-    pub fn drill_efficiency(&self, world: &World, _kind: MachineKind, origin: Vec3) -> f32 {
+    pub fn drill_efficiency(&self, world: &VoxelWorld, _kind: MachineKind, origin: Vec3) -> f32 {
         drill_efficiency(world, origin)
     }
 
     /// Advances all machines by one simulation tick.
-    pub fn tick(&mut self, world: &mut World) {
+    pub fn tick(&mut self, world: &mut VoxelWorld) {
         self.advance(world, None);
     }
 
     /// Like [`Self::tick`], but drills and rockets beyond the budget wait, nearest to `focus`
     /// and longest waiting first.
-    pub fn tick_budgeted(&mut self, world: &mut World, focus: Vec3, budget: MachineBudget) {
+    pub fn tick_budgeted(&mut self, world: &mut VoxelWorld, focus: Vec3, budget: MachineBudget) {
         self.advance(world, Some((focus, budget)));
     }
 
-    fn advance(&mut self, world: &mut World, budget: Option<(Vec3, MachineBudget)>) {
+    fn advance(&mut self, world: &mut VoxelWorld, budget: Option<(Vec3, MachineBudget)>) {
         let started = Instant::now();
         self.tick += 1;
         let tick = self.tick;
@@ -3521,7 +3521,7 @@ fn lift_ticks(rates: &Rates, layer: usize) -> u64 {
 }
 
 /// How much of its nominal grinding power a drill rig delivers at `origin` (world voxels).
-fn drill_efficiency(world: &World, origin: Vec3) -> f32 {
+fn drill_efficiency(world: &VoxelWorld, origin: Vec3) -> f32 {
     let g = world.gravity_at(origin + Vec3::splat(0.5)).length();
     world.body().traction(g)
 }
@@ -3532,7 +3532,7 @@ fn drill_efficiency(world: &World, origin: Vec3) -> f32 {
 /// so the shaft walls hold and the ground around does not pour in.
 #[allow(clippy::too_many_arguments)]
 fn drill_dig(
-    world: &mut World,
+    world: &mut VoxelWorld,
     occupied: &Occupancy,
     owner: u32,
     rates: &Rates,
@@ -3809,7 +3809,7 @@ mod drill_save_size_tests {
         world = small_world(64);
         world.import_edits(edits);
         let set = CellSet::new(cells);
-        let check = |world: &World| {
+        let check = |world: &VoxelWorld| {
             let expected: Vec<_> = set.cells.iter().enumerate().filter_map(|(i,&p)|
                 (world.get(p) == granular).then_some(i as u32)).collect();
             let mut actual = vec![];

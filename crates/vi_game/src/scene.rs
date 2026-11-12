@@ -1,5 +1,5 @@
 use glam::Vec3;
-use vi_world::World;
+use vi_world::VoxelWorld;
 
 /// Fixed sky layout derived from the spawn point so the first view resembles the reference
 /// shot: Earth hanging above the horizon ahead, low sun from the side for long shadows.
@@ -39,7 +39,7 @@ pub struct Spawn {
 }
 
 impl Spawn {
-    pub fn new(world: &World, direction: Vec3) -> Self {
+    pub fn new(world: &VoxelWorld, direction: Vec3) -> Self {
         let dir = direction.normalize();
         let frame = SurfaceFrame::at(dir);
         let surface = top_solid_radius(world, dir);
@@ -55,7 +55,7 @@ impl Spawn {
 
 /// Radius of the first solid voxel face along `dir`, tracing down from above the height field
 /// (boulders can stick out above it).
-pub fn top_solid_radius(world: &World, dir: Vec3) -> f32 {
+pub fn top_solid_radius(world: &VoxelWorld, dir: Vec3) -> f32 {
     let center = world.center();
     let start = world.generator().surface_radius(dir) + 8.0;
     vi_world::raycast(world, center + dir * start, -dir, start)

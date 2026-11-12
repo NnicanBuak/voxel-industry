@@ -41,7 +41,7 @@ fn foundation_models_do_not_shadow_their_own_voxel_hulls() {
         sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.01, earth_rotation: 0.0,
         voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
     };
-    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World| {
+    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::VoxelWorld| {
         for _ in 0..4 {
             renderer.sync(&gpu.device, &gpu.queue, world);
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -127,7 +127,7 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
     let scene = SceneParams { helmet_visible:false, flashlight:false, sun_dir:Vec3::new(1.0,1.0,0.0).normalize(),
         sun_intensity:3.0, exposure: 1.0, sun_visibility:0.0, earth_dir:Vec3::Z, earth_radius:0.01, earth_rotation:0.0,
         voxel_highlight:None,highlight:None, preview:None, show_flagged_chunks:false, time:0.0, tick_alpha:0.0 };
-    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World, models: &[ModelInstance]| {
+    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::VoxelWorld, models: &[ModelInstance]| {
         renderer.set_models(&gpu.device, &gpu.queue, models).unwrap();
         renderer.set_focus(camera.position);
         for _ in 0..4 {
@@ -248,7 +248,7 @@ fn viewmodel_overlays_world_and_receives_only_environment_shadows() {
     let gpu = pollster::block_on(crate::Gpu::new(GraphicsBackend::Vulkan.instance(), None)).unwrap();
     let mut world = vi_world::test_util::small_world(32);
     let base = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 60.0);
-    let make_renderer = |world: &vi_world::World| VoxelRenderer::new_cached(
+    let make_renderer = |world: &vi_world::VoxelWorld| VoxelRenderer::new_cached(
         &gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, world, gpu.pipeline_cache.clone(),
     );
     let mut renderer = make_renderer(&world);
@@ -271,7 +271,7 @@ fn viewmodel_overlays_world_and_receives_only_environment_shadows() {
     let scene = SceneParams { helmet_visible:false, flashlight:false, sun_dir:Vec3::new(1.0,1.0,0.0).normalize(),
         sun_intensity:3.0, exposure: 1.0, sun_visibility:0.0, earth_dir:Vec3::Z, earth_radius:0.01, earth_rotation:0.0,
         voxel_highlight:None,highlight:None, preview:None, show_flagged_chunks:false, time:0.0, tick_alpha:0.0 };
-    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::World, models: &[ModelInstance]| {
+    let draw = |renderer: &mut VoxelRenderer, world: &mut vi_world::VoxelWorld, models: &[ModelInstance]| {
         renderer.set_models(&gpu.device, &gpu.queue, models).unwrap();
         renderer.set_focus(camera.position);
         for _ in 0..4 {
@@ -394,7 +394,7 @@ fn player_layer_models_ignore_their_own_shadow_casters() {
     {
         for smooth in [false,true] {
             renderer.shadows = if smooth { ShadowMode::Smooth } else { ShadowMode::Hard };
-            let mut draw = |world: &mut vi_world::World, models: &[ModelInstance]| {
+            let mut draw = |world: &mut vi_world::VoxelWorld, models: &[ModelInstance]| {
                 renderer.set_models(&gpu.device, &gpu.queue, models).unwrap();
                 renderer.set_focus(camera.position);
                 for _ in 0..4 {

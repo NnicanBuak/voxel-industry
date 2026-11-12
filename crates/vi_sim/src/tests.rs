@@ -1,12 +1,12 @@
 use glam::{IVec3, Vec3};
 use vi_core::{OrientedBox, AIR};
 use vi_world::test_util::{moon_world, small_world};
-use vi_world::{Chunk, World};
+use vi_world::{Chunk, VoxelWorld};
 
 use super::*;
 
 /// Drops a ball of regolith above the surface along +Y and returns the voxels it occupied.
-fn drop_blob(world: &mut World, height: f32, radius: i32) -> Vec<IVec3> {
+fn drop_blob(world: &mut VoxelWorld, height: f32, radius: i32) -> Vec<IVec3> {
     let regolith = world.materials().require("regolith").unwrap();
     let surface = world.generator().surface_radius(Vec3::Y);
     let c = (world.center() + Vec3::Y * (surface + height)).as_ivec3();
@@ -26,7 +26,7 @@ fn drop_blob(world: &mut World, height: f32, radius: i32) -> Vec<IVec3> {
 }
 
 /// Counts voxels of each material inside a box around the blob.
-fn census(world: &World, around: IVec3, extent: i32) -> Vec<u32> {
+fn census(world: &VoxelWorld, around: IVec3, extent: i32) -> Vec<u32> {
     let mut counts = vec![0u32; 256];
     for z in -extent..=extent {
         for y in -extent..=extent {
@@ -38,13 +38,13 @@ fn census(world: &World, around: IVec3, extent: i32) -> Vec<u32> {
     counts
 }
 
-fn run(world: &mut World, sim: &mut GranularSim, ticks: u32) {
+fn run(world: &mut VoxelWorld, sim: &mut GranularSim, ticks: u32) {
     for _ in 0..ticks {
         sim.step(world);
     }
 }
 
-fn sky_point(world: &World) -> IVec3 {
+fn sky_point(world: &VoxelWorld) -> IVec3 {
     let c = world.center().as_ivec3();
     IVec3::new(c.x - 44, world.size_voxels() - 28, c.z + 4)
 }
@@ -122,7 +122,7 @@ fn falling_blob_conserves_mass_and_settles_lower() {
     let center_cell = cells[cells.len() / 2];
     let before = census(&world, center_cell, 40);
     // Highest regolith voxel in the region: the blob top before, the pile top after.
-    let top = |w: &World| {
+    let top = |w: &VoxelWorld| {
         let regolith = w.materials().require("regolith").unwrap();
         let mut best = 0.0f32;
         for z in -40..=40 {
@@ -183,7 +183,7 @@ fn parallel_result_matches_single_thread() {
     assert_eq!(simulate(1), simulate(8));
 }
 
-fn census_cells(world: &World, around: IVec3, extent: i32) -> Vec<u8> {
+fn census_cells(world: &VoxelWorld, around: IVec3, extent: i32) -> Vec<u8> {
     let mut out = Vec::new();
     for z in -extent..=extent {
         for y in -extent..=extent {
@@ -213,7 +213,7 @@ fn a_voxel_edit_wakes_only_touching_bricks() {
     assert_eq!(
         wakes,
         vec![(
-            world.chunk_index(World::chunk_of(origin)).unwrap() as u32,
+            world.chunk_index(VoxelWorld::chunk_of(origin)).unwrap() as u32,
             1
         )]
     );
@@ -270,7 +270,7 @@ fn simulation_area_filters_individual_activity_cells_and_keeps_their_timers() {
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let near = sky_point(&world);
     let far = near + IVec3::X * 8;
-    assert_eq!(World::chunk_of(near), World::chunk_of(far));
+    assert_eq!(VoxelWorld::chunk_of(near), VoxelWorld::chunk_of(far));
     world.set(near, sand);
     world.set(far, sand);
     let before = census(&world, near, 20);
@@ -279,7 +279,7 @@ fn simulation_area_filters_individual_activity_cells_and_keeps_their_timers() {
     for _ in 0..SLEEP_TICKS * 3 {
         sim.step(&mut world);
         assert_eq!(world.get(far), sand, "an excluded activity cell must not run");
-        let i = world.chunk_index(World::chunk_of(far)).unwrap() as u32;
+        let i = world.chunk_index(VoxelWorld::chunk_of(far)).unwrap() as u32;
         let local = far & IVec3::splat(CHUNK_SIZE - 1);
         let b = vi_world::chunk::brick_index(local.x, local.y, local.z);
         assert_eq!(sim.activity[&i].ttl[b], SLEEP_TICKS);
@@ -331,7 +331,7 @@ fn falling_across_an_area_boundary_does_not_spread_simulation_beyond_it() {
     world.set(p, sand);
     let mut sim = GranularSim::new(&world);
     sim.set_simulation_area(&world, p.as_vec3() + Vec3::Y * 4.0, 1.0);
-    let index = world.chunk_index(World::chunk_of(p)).unwrap();
+    let index = world.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
     let destination = p + FallLine::new(world.gravity_at(chunk_center(&world, index))).step(p);
     assert_eq!(destination.y, p.y - 1);
     sim.step(&mut world);
@@ -349,7 +349,7 @@ fn frozen_work_survives_detail_eviction_and_resumes_one_step() {
     let mut world = small_world(96);
     let sand = world.materials().require("anorthosite_sand").unwrap();
     let p = sky_point(&world);
-    let i = world.chunk_index(World::chunk_of(p)).unwrap();
+    let i = world.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
     world.set(p, sand);
     let mut sim = GranularSim::new(&world);
     sim.set_simulation_area(&world, p.as_vec3() + Vec3::X * 1024.0, 1.0);
@@ -418,7 +418,7 @@ fn removing_support_wakes_a_sleeping_grain_across_a_chunk_boundary() {
     assert!(sim.active_chunks().is_empty());
     assert_eq!(world.get(p), sand);
     // The support is the cell the straight fall enters, which is not -Y at this tilted spot.
-    let index = world.chunk_index(World::chunk_of(p)).unwrap();
+    let index = world.chunk_index(VoxelWorld::chunk_of(p)).unwrap();
     let below = p + FallLine::new(world.gravity_at(chunk_center(&world, index))).step(p);
     assert_eq!(below.y, p.y - 1, "test setup: the support must lie in the chunk below");
     // Open the support under the grain and its diagonal clearance route. Removing only
@@ -519,7 +519,7 @@ fn moves_are_recorded_as_one_tick_flights() {
 }
 
 /// Mean position of all regolith in a box around `around`.
-fn regolith_centroid(world: &World, around: IVec3, extent: i32) -> Vec3 {
+fn regolith_centroid(world: &VoxelWorld, around: IVec3, extent: i32) -> Vec3 {
     let regolith = world.materials().require("regolith").unwrap();
     let (mut sum, mut n) = (Vec3::ZERO, 0.0);
     for z in -extent..=extent {
@@ -537,7 +537,7 @@ fn regolith_centroid(world: &World, around: IVec3, extent: i32) -> Vec3 {
 }
 
 /// Height of the blob's centroid above its starting point after `ticks`, voxels (positive = fell).
-fn fall_distance(world: &mut World, ticks: u32) -> f32 {
+fn fall_distance(world: &mut VoxelWorld, ticks: u32) -> f32 {
     let cells = drop_blob(world, 40.0, 4);
     let start = cells[cells.len() / 2];
     let before = regolith_centroid(world, start, 30);
@@ -620,7 +620,7 @@ fn grains_fall_parallel_to_gravity_between_lattice_directions() {
 
 /// Grain moves over `ticks` of a freshly generated moon with every chunk awake.
 fn moves_after_generation(cfg: &vi_core::config::WorldConfig, ticks: u32) -> u64 {
-    let mut world = World::generate(cfg, vi_world::test_util::load_materials()).expect("generate").0;
+    let mut world = VoxelWorld::generate(cfg, vi_world::test_util::load_materials()).expect("generate").0;
     let mut sim = GranularSim::new(&world);
     let reach = cfg.radius_voxels as f32 * 1.6;
     world.wake_ball(world.center(), reach);

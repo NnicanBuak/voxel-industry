@@ -8,7 +8,7 @@ const SIZE: (u32, u32) = (320, 200);
 
 struct Rig {
     gpu: Gpu,
-    world: vi_world::World,
+    world: vi_world::VoxelWorld,
     renderer: VoxelRenderer,
     texture: wgpu::Texture,
     target: wgpu::TextureView,

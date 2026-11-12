@@ -10,7 +10,7 @@ use vi_machines::{basis_rotation, MachineBudget, MachineSystem};
 use vi_physics::{Jetpack, Player, PlayerConfig, PlayerInput};
 use vi_render::{Camera, GraphicsBackend, ObjectInstance, PreviewBox, PreviewKind, SceneParams};
 use vi_sim::{GranularSim, SimBudget};
-use vi_world::{raycast, raycast_where, RayHit, World};
+use vi_world::{raycast, raycast_where, RayHit, VoxelWorld};
 
 use crate::build_pose::{BuildVerdict, BUILD_REACH_M};
 use crate::meteors::MeteorSystem;
@@ -671,7 +671,7 @@ pub struct Game {
     pub graphics_backend: GraphicsBackend,
     pub graphics: crate::graphics::GraphicsSettings,
     pub materials: Arc<MaterialRegistry>,
-    pub world: World,
+    pub world: VoxelWorld,
     pub spawn: Spawn,
     pub sim: GranularSim,
     pub sim_budget: Option<SimBudget>,
@@ -771,7 +771,7 @@ pub struct Game {
 impl Game {
     pub fn new(config: WorldConfig, materials: Arc<MaterialRegistry>) -> Result<Self> {
         let world_config = config.clone();
-        let (mut world, stats) = World::generate(&config, materials.clone())?;
+        let (mut world, stats) = VoxelWorld::generate(&config, materials.clone())?;
         log::info!(
             "moon R={} generated in {:.2}s: {} surface / {} procedural / {} uniform regions, {} MiB",
             config.radius_voxels,
