@@ -897,6 +897,7 @@ impl Game {
             ));
         }
         models.push(body.clone());
+        models.extend(self.drone_model());
         models.extend(self.box_models.instances(self.object_instances_with_held(false).into_iter().filter(|o| o.block >= 0.0)));
         if self.camera_override.is_some() || (intro_player.is_none() && self.tools_hidden_in_air()) {
             return models;
@@ -942,6 +943,15 @@ impl Game {
             }
         }
         models
+    }
+
+    /// The drone's glTF model, upright at its position and facing the player's heading.
+    fn drone_model(&self) -> Option<vi_render::ModelInstance> {
+        let position = self.tools.drone.position.filter(|_| self.machines.campaign().research.drone > 0)?;
+        let up = self.world.up_at(position);
+        let heading = self.player.heading;
+        let rotation = if heading.cross(up).length_squared() > 1e-6 { basis_rotation(up, heading) } else { glam::Quat::IDENTITY };
+        self.machine_models.drone_instance(position, rotation)
     }
 
     fn working_surface(&self) -> Option<Basis> {
@@ -2258,7 +2268,8 @@ impl Game {
                 objects.push(ObjectInstance { center: center.to_array(), half_extents: Vec3::splat(half).to_array(), rotation: rotation.to_array(), material: material as u32, block: 0.0 });
             }
         }
-        if let Some(position) = self.tools.drone.position.filter(|_| self.machines.campaign().research.drone > 0) {
+        // Fallback: the cube, only when the drone model did not load.
+        if let Some(position) = self.tools.drone.position.filter(|_| self.machines.campaign().research.drone > 0 && self.drone_model().is_none()) {
             if let Some(material) = self.world.materials().id("drone_orange") {
                 let half = 0.2 * vi_core::units::VOXELS_PER_METRE;
                 objects.push(ObjectInstance { center: position.to_array(), half_extents: Vec3::splat(half).to_array(), rotation: glam::Quat::IDENTITY.to_array(), material: material as u32, block: 0.0 });
