@@ -77,7 +77,7 @@ pub struct MoonReport {
     pub mass_fraction: f64,
     /// Mass shipped off the moon so far, tonnes.
     pub shipped_tonnes: f64,
-    /// Gravity at the player, m/s², and as a fraction of the intact moon's surface gravity.
+    /// Gravity at the player, m/sВІ, and as a fraction of the intact moon's surface gravity.
     pub gravity: f32,
     pub gravity_fraction: f32,
     /// Angle between local up and the direction away from the moon's centre, degrees.
@@ -328,7 +328,7 @@ mod input_tests {
         let eye = game.player.eye(&game.world);
         let (aim, _) = game.third_person_rig(&game.player).unwrap();
         assert!(aim.distance(eye) < 1e-4, "orbit aim origin {aim:?} vs eye {eye:?}");
-        assert_eq!(game.view_name(), "Вид от третьего лица: орбита");
+        assert_eq!(game.view_name(), "Р’РёРґ РѕС‚ С‚СЂРµС‚СЊРµРіРѕ Р»РёС†Р°: РѕСЂР±РёС‚Р°");
     }
 
     #[test]
@@ -708,6 +708,8 @@ pub struct Game {
     pub tutorial: crate::tutorial::Tutorial,
     /// Optional material outline requested by a game system outside the tutorial.
     voxel_highlight: Option<vi_core::MaterialId>,
+    /// Smoothed exposure of the view, advanced by [`Game::update_exposure`] once per frame.
+    eye: crate::exposure::EyeAdaptation,
     /// Simulation ticks executed since start; the HUD derives TPS from its growth.
     pub tick_count: u64,
     physics_acc: f32,
@@ -798,7 +800,7 @@ impl Game {
         let box_models = vi_render::BoxModels::new(&materials)?;
         Ok(Self {
             save_id: crate::save::SaveId::new()?,
-            save_name: "Новая Луна".into(),
+            save_name: "РќРѕРІР°СЏ Р›СѓРЅР°".into(),
             save_created_unix: crate::save::file_time(),
             legacy_save_source: None,
             config: world_config,
@@ -832,6 +834,7 @@ impl Game {
             time: 0.0,
             tutorial: crate::tutorial::Tutorial::default(),
             voxel_highlight: None,
+            eye: Default::default(),
             tick_count: 0,
             physics_acc: 0.0,
             sim_acc: 0.0,
@@ -1986,9 +1989,9 @@ impl Game {
     /// Name of the current F5 view, for the on-screen message.
     pub fn view_name(&self) -> &'static str {
         match (self.third_person, self.orbit_camera) {
-            (false, _) => "Вид от первого лица",
-            (true, false) => "Вид от третьего лица",
-            (true, true) => "Вид от третьего лица: орбита",
+            (false, _) => "Р’РёРґ РѕС‚ РїРµСЂРІРѕРіРѕ Р»РёС†Р°",
+            (true, false) => "Р’РёРґ РѕС‚ С‚СЂРµС‚СЊРµРіРѕ Р»РёС†Р°",
+            (true, true) => "Р’РёРґ РѕС‚ С‚СЂРµС‚СЊРµРіРѕ Р»РёС†Р°: РѕСЂР±РёС‚Р°",
         }
     }
 
@@ -2505,7 +2508,7 @@ impl Game {
             return;
         }
         if self.stand_at_free_pad() {
-            self.tools.message = Some("Вы погибли в открытом космосе. Возрождение на платформе.".into());
+            self.tools.message = Some("Р’С‹ РїРѕРіРёР±Р»Рё РІ РѕС‚РєСЂС‹С‚РѕРј РєРѕСЃРјРѕСЃРµ. Р’РѕР·СЂРѕР¶РґРµРЅРёРµ РЅР° РїР»Р°С‚С„РѕСЂРјРµ.".into());
         }
     }
 
@@ -2548,6 +2551,21 @@ impl Game {
         visible as f32 / samples as f32
     }
 
+    /// Moves the eye adaptation towards the light at `eye`. `sky_level` is the sky light (0..1)
+    /// from the renderer's light field, `None` while it is not loaded. Not called by headless
+    /// captures, which keep the neutral exposure.
+    pub fn update_exposure(&mut self, dt: f32, eye: Vec3, sky_level: Option<f32>, sun_visibility: f32) {
+        let up = (eye - self.world.center()).normalize_or_zero();
+        // Daylight fades in over the first ~11 degrees of sun elevation.
+        let day = ((self.sky().sun_dir.dot(up) + 0.05) / 0.25).clamp(0.0, 1.0);
+        self.eye.update(dt, sky_level, sun_visibility, day);
+    }
+
+    /// Current smoothed exposure multiplier.
+    pub fn exposure(&self) -> f32 {
+        self.eye.exposure()
+    }
+
     pub fn scene_params(&self, show_active: bool) -> SceneParams {
         self.scene_params_for_camera(show_active, &self.camera())
     }
@@ -2572,7 +2590,7 @@ impl Game {
             helmet_visible: self.graphics.player_model_visible && self.camera_override.is_none() && !self.scenario_camera_active()
                 && !self.third_person, flashlight: self.flashlight,
             sun_dir: sky.sun_dir,
-            sun_intensity: 1.2,
+            sun_intensity: 1.2, exposure: self.eye.exposure(),
             sun_visibility: self.sun_visibility(camera.position),
             earth_dir: sky.earth_dir,
             earth_radius: sky.earth_radius,

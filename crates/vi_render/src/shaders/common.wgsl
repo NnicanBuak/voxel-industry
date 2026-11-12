@@ -52,6 +52,8 @@ struct Frame {
     light_params: vec4f, // x: cave ambient strength, y: gain of block (lamp) light, z: ore glow in field, w: ambient radius (voxels)
     light_far: vec4i, // far light cascade: lowest region xyz, same encoding as light_origin
     taa: vec4f, // xy: sub-pixel jitter of primary rays (internal pixels), z: composite reads the resolved TAA image
+    post: vec4f, // x: exposure, y: bloom strength, z: vignette, w: saturation
+    grade: vec4f, // x: contrast, y: split-toning strength, zw: reserved
     cave_fog: CaveFog,
 };
 
@@ -1619,6 +1621,42 @@ fn sun_glare(rd: vec3f, visibility: f32) -> vec3f {
 fn aces(x: vec3f) -> vec3f {
     let a = 2.51; let b = 0.03; let c = 2.43; let d = 0.59; let e = 0.14;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3f(0.0), vec3f(1.0));
+}
+
+// AgX-like display transform (Sobotka's log encoding with Wrensch's polynomial contrast curve) and
+// a "punchy" look: steeper mid-tones and stronger colour. Linear Rec.709 in, linear 0..1 out; 0 maps
+// to 0 and the curve is monotonic on grey. `x` is already multiplied by the exposure.
+fn tonemap_agx(x: vec3f) -> vec3f {
+    let to_rec2020 = mat3x3f(
+        vec3f(0.6274040, 0.0690970, 0.0163916),
+        vec3f(0.3292820, 0.9195400, 0.0880132),
+        vec3f(0.0433136, 0.0113612, 0.8955950));
+    let from_rec2020 = mat3x3f(
+        vec3f(1.6605, -0.1246, -0.0182),
+        vec3f(-0.5876, 1.1329, -0.1006),
+        vec3f(-0.0728, -0.0083, 1.1187));
+    let inset = mat3x3f(
+        vec3f(0.856627153315983, 0.137318972929847, 0.11189821299995),
+        vec3f(0.0951212405381588, 0.761241990602591, 0.0767994186031903),
+        vec3f(0.0482516061458583, 0.101439036467562, 0.811302368396859));
+    let outset = mat3x3f(
+        vec3f(1.1271005818144368, -0.1413297634984383, -0.14132976349843826),
+        vec3f(-0.11060664309660323, 1.157823702216272, -0.11060664309660294),
+        vec3f(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405));
+    const MIN_EV: f32 = -12.47393;
+    const MAX_EV: f32 = 4.026069;
+    var v = inset * (to_rec2020 * max(x, vec3f(0.0)));
+    v = clamp((log2(max(v, vec3f(1e-10))) - MIN_EV) / (MAX_EV - MIN_EV), vec3f(0.0), vec3f(1.0));
+    let v2 = v * v;
+    let v4 = v2 * v2;
+    v = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
+    v = max(v, vec3f(0.0));
+    // Punchy look.
+    v = pow(v, vec3f(1.3));
+    let luma = dot(v, vec3f(0.2126, 0.7152, 0.0722));
+    v = vec3f(luma) + 1.25 * (v - vec3f(luma));
+    v = pow(max(outset * max(v, vec3f(0.0)), vec3f(0.0)), vec3f(2.2));
+    return clamp(from_rec2020 * v, vec3f(0.0), vec3f(1.0));
 }
 
 fn vertex_ao(side1: f32, side2: f32, corner: f32) -> f32 {

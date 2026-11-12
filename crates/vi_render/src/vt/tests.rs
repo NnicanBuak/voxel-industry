@@ -37,7 +37,7 @@ fn tile_layout_locates_every_entry() {
     for (w, h) in [(128, 128), (1000, 300), (4096, 2048), (129, 1), (8192, 8192)] {
         let (_, tile) = layout(w, h);
         assert!(mip_size(w, tile.levels - 1).max(mip_size(h, tile.levels - 1)) <= PAGE_TEXELS);
-        assert_eq!(tile.grid(tile.levels - 1), (1, 1), "{w}×{h}: tail must be one page");
+        assert_eq!(tile.grid(tile.levels - 1), (1, 1), "{w}Г—{h}: tail must be one page");
         for entry in tile.entries() {
             let (level, x, y) = tile.locate(entry).unwrap();
             assert_eq!(tile.entry(level, x, y), entry);
@@ -45,7 +45,7 @@ fn tile_layout_locates_every_entry() {
         assert_eq!(tile.locate(tile.entries().end), None);
     }
     let (_, tile) = layout(8192, 8192);
-    assert_eq!(tile.levels, 7, "8K: 64×64 pages down to one");
+    assert_eq!(tile.levels, 7, "8K: 64Г—64 pages down to one");
     assert_eq!(tile.page_count(), 4096 + 1024 + 256 + 64 + 16 + 4 + 1);
 }
 
@@ -63,13 +63,13 @@ fn footprints_partition_finer_levels() {
                         let (xs, ys) = tile.footprint(level, x, y, to);
                         for cy in ys {
                             for cx in xs.clone() {
-                                assert_eq!(tile.ancestor(to, cx, cy, level), (x, y), "{w}×{h} level {level}→{to}");
+                                assert_eq!(tile.ancestor(to, cx, cy, level), (x, y), "{w}Г—{h} level {level}в†’{to}");
                                 covered[(cy * gx + cx) as usize] += 1;
                             }
                         }
                     }
                 }
-                assert!(covered.iter().all(|&c| c == 1), "{w}×{h}: footprints must cover each page once");
+                assert!(covered.iter().all(|&c| c == 1), "{w}Г—{h}: footprints must cover each page once");
             }
         }
     }
@@ -102,7 +102,7 @@ fn residency_updates_match_brute_force() {
             }
             for e in tile.entries() {
                 let (l, ex, ey) = tile.locate(e).unwrap();
-                assert_eq!(table.get(e), best_entry(&tile, &resident, l, ex, ey), "{w}×{h} step {step} entry {e}");
+                assert_eq!(table.get(e), best_entry(&tile, &resident, l, ex, ey), "{w}Г—{h} step {step} entry {e}");
                 assert!(decode_entry(table.get(e)).is_some(), "the pinned tail keeps every entry valid");
             }
         }
@@ -224,7 +224,7 @@ fn bake_round_trip_reads_single_pages() {
     let set = VirtualTextureSet::open(&meta_path).unwrap();
     let stack = &set.meta.stacks[0];
     assert_eq!((stack.cols, stack.rows, stack.layers), (2, 2, 0b101));
-    assert_eq!(stack.tiles[0].levels.len(), 3, "300×260 → 150×130 → 75×65 tail");
+    assert_eq!(stack.tiles[0].levels.len(), 3, "300Г—260 в†’ 150Г—130 в†’ 75Г—65 tail");
     assert_eq!((stack.tiles[0].levels[0].pages_x, stack.tiles[0].levels[0].pages_y), (3, 3));
     assert_eq!(stack.tiles[1].levels.len(), 1);
     assert_eq!(report.pages, (9 + 4 + 1) * 2 + 1, "base and upscaled normals per page, one layer on 1012");
@@ -462,7 +462,7 @@ fn svt_matches_regular_pbr_after_streaming() {
     let camera = Camera { position: aim + Vec3::new(0.0, 0.0, 14.0), forward: -Vec3::Z, up: Vec3::Y, fov_y: 55f32.to_radians() };
     let scene = SceneParams {
         helmet_visible: false, flashlight: false,
-        sun_dir: Vec3::new(0.2, 0.5, 1.0).normalize(), sun_intensity: 3.0, sun_visibility: 0.0,
+        sun_dir: Vec3::new(0.2, 0.5, 1.0).normalize(), sun_intensity: 3.0, exposure: 1.0, sun_visibility: 0.0,
         earth_dir: Vec3::Z, earth_radius: 0.01, earth_rotation: 0.0,
         voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
     };
@@ -524,7 +524,7 @@ fn svt_matches_regular_pbr_after_streaming() {
     }
     eprintln!("SVT captures in {}; {stats:?}", dir.display());
 
-    // Close-up: the 2048² tile now needs its finest pages.
+    // Close-up: the 2048ВІ tile now needs its finest pages.
     renderer.set_models(&gpu.device, &gpu.queue, &[scaled(&regular, 20.0)]).unwrap();
     let close_reference = settle(&mut renderer, &mut world);
     renderer.set_models(&gpu.device, &gpu.queue, &[scaled(&virtualized, 20.0)]).unwrap();

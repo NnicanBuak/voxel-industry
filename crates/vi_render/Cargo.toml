@@ -30,5 +30,8 @@ path = "src/bin/vt_bake.rs"
 [features]
 impostor-bake = []
 
+[dev-dependencies]
+naga = { version = "30.0.1", features = ["wgsl-in"] }
+
 [build-dependencies]
 naga = { version = "30.0.1", features = ["wgsl-in"] }
