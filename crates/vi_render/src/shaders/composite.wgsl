@@ -5,6 +5,34 @@
 @group(1) @binding(1) var depth_tex: texture_depth_2d;
 @group(1) @binding(2) var depth_sampler: sampler;
 @group(1) @binding(3) var viewmodel_depth_tex: texture_depth_2d;
+// Bloom glow (half resolution, already blurred) and its filtering sampler.
+@group(1) @binding(4) var bloom_tex: texture_2d<f32>;
+@group(1) @binding(5) var bloom_sampler: sampler;
+
+// Purple-blue shadows and warm highlights, then saturation, contrast and vignette.
+// `ldr` is tone-mapped linear colour, `uv` the 0..1 position in the image.
+fn grade_display(ldr: vec3f, uv: vec2f) -> vec3f {
+    var c = max(ldr, vec3f(0.0));
+    let luma = dot(c, vec3f(0.2126, 0.7152, 0.0722));
+    let shadow_tint = vec3f(0.80, 0.84, 1.18);
+    let light_tint = vec3f(1.10, 1.02, 0.88);
+    let tint = mix(shadow_tint, light_tint, smoothstep(0.04, 0.6, luma));
+    c *= mix(vec3f(1.0), tint, clamp(frame.grade.y, 0.0, 1.0));
+    let grey = dot(c, vec3f(0.2126, 0.7152, 0.0722));
+    c = max(vec3f(grey) + (c - vec3f(grey)) * frame.post.w, vec3f(0.0));
+    // Contrast pivots at linear 0.3, so black stays black.
+    c = 0.3 * pow(c / 0.3, vec3f(max(frame.grade.x, 0.01)));
+    let aspect = frame.resolution.y / frame.resolution.x;
+    let p = (uv - 0.5) * vec2f(aspect, 1.0);
+    let corner = length(p) / length(vec2f(aspect, 1.0) * 0.5);
+    c *= 1.0 - clamp(frame.post.z, 0.0, 1.0) * smoothstep(0.45, 1.05, corner);
+    return clamp(c, vec3f(0.0), vec3f(1.0));
+}
+
+// Interleaved gradient noise in -0.5..0.5, scaled to one 8-bit step by the caller.
+fn dither_noise(pos: vec2f) -> f32 {
+    return fract(52.9829189 * fract(dot(pos, vec2f(0.06711056, 0.00583715)))) - 0.5;
+}
 
 // Bilinear HDR fetch in scene-target pixels. Manual, because the composite group only has a
 // non-filtering sampler (required for the depth texture).
@@ -279,7 +307,13 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
         }
     }
 
-    var ldr = aces(col * 1.1);
+    // Glow joins the HDR image before tone mapping, so it rolls off together with the scene.
+    // Exposure 0 (uniform never set) counts as neutral.
+    if (frame.post.y > 0.0) {
+        col += textureSampleLevel(bloom_tex, bloom_sampler, uv, 0.0).rgb * frame.post.y;
+    }
+    let exposure = select(1.0, frame.post.x, frame.post.x > 0.0);
+    var ldr = grade_display(tonemap_agx(col * exposure * 1.1), uv);
     var disk = vec4f(0.0);
     if (is_sky) {
         disk = sun_disk(rd, pixel_angle());
@@ -292,5 +326,7 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
     let glare = clamp(sun_glare(rd, frame.resolution.w), vec3f(0.0), vec3f(1.0)) * (1.0 - disk.a * 0.6) * glare_mask
         * (1.0 - stream_opacity);
     ldr = 1.0 - (1.0 - ldr) * (1.0 - glare);
-    return vec4f(suit_helmet(ldr, ip), 1.0);
+    // Dither last: one 8-bit step of noise hides banding in the dark gradients.
+    let shown = suit_helmet(ldr, ip) + vec3f(dither_noise(in.pos.xy) / 255.0);
+    return vec4f(shown, 1.0);
 }

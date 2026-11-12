@@ -46,7 +46,7 @@ fn gltf_pbr_gpu_regression() {
     let scene = SceneParams {
         helmet_visible: false, flashlight: false,
         sun_dir: Vec3::new(0.2, 0.5, 1.0).normalize(),
-        sun_intensity: 3.0,
+        sun_intensity: 3.0, exposure: 1.0,
         sun_visibility: 0.0,
         earth_dir: Vec3::Z,
         earth_radius: 0.01,

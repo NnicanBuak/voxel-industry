@@ -183,6 +183,12 @@ pub struct GraphicsSettings {
     /// Cave Light slider, 0..=3; 1.0 = `vi_render::CAVE_AMBIENT_UNIT` ambient floor in caves.
     /// Replaces the old `cave_ambient` key, which old files carry and is ignored (resets to 1.0).
     pub cave_light: f32,
+    /// Strength of the bloom glow, 0..=1; 0 skips the bloom passes. Old files get the default.
+    pub bloom: f32,
+    /// Darkening of the image corners, 0..=1.
+    pub vignette: f32,
+    /// Colour saturation of the final image, 0.5..=1.5; 1 is neutral.
+    pub saturation: f32,
     /// Moving light: the player's glow and the flashlight. Old files lack it and get Low.
     pub dynamic_light: vi_render::DynamicLight,
     /// Advance the lunar orbit, lunar spin and Earth rotation.
@@ -238,6 +244,9 @@ impl Default for GraphicsSettings {
             object_shadow_resolution: 4096,
             fog_density: 0.020,
             cave_light: 1.0,
+            bloom: vi_render::DEFAULT_BLOOM_STRENGTH,
+            vignette: vi_render::DEFAULT_VIGNETTE,
+            saturation: vi_render::DEFAULT_SATURATION,
             dynamic_light: vi_render::DynamicLight::Low,
             fog_color: [0.564712, 0.715694, 0.822786],
             day_night_cycle: true,
@@ -287,6 +296,13 @@ impl GraphicsSettings {
         if !settings.cave_light.is_finite() || !(0.0..=3.0).contains(&settings.cave_light) {
             bail!("cave light must be in 0..3");
         }
+        // Post-process look: a bad value falls back to the default instead of rejecting the file.
+        let fix = |value: &mut f32, range: std::ops::RangeInclusive<f32>, default: f32| {
+            if !value.is_finite() || !range.contains(value) { *value = default; }
+        };
+        fix(&mut settings.bloom, 0.0..=1.0, vi_render::DEFAULT_BLOOM_STRENGTH);
+        fix(&mut settings.vignette, 0.0..=1.0, vi_render::DEFAULT_VIGNETTE);
+        fix(&mut settings.saturation, 0.5..=1.5, vi_render::DEFAULT_SATURATION);
         if !settings.mouse_sensitivity.is_finite() || !MOUSE_SENSITIVITY_RANGE.contains(&settings.mouse_sensitivity) {
             bail!("mouse sensitivity must be in {}..{}", MOUSE_SENSITIVITY_RANGE.start(), MOUSE_SENSITIVITY_RANGE.end());
         }
@@ -476,6 +492,9 @@ impl GraphicsSettings {
         renderer.fog_color = self.fog_color;
         renderer.cave_ambient = self.cave_light.clamp(0.0, 3.0) * vi_render::CAVE_AMBIENT_UNIT;
         renderer.dynamic_light = self.dynamic_light;
+        renderer.bloom_strength = self.bloom.clamp(0.0, 1.0);
+        renderer.vignette = self.vignette.clamp(0.0, 1.0);
+        renderer.saturation = self.saturation.clamp(0.5, 1.5);
     }
 
     /// The tracer to draw with. The diagnostic DDA mode and the command-line choice win; otherwise
@@ -778,6 +797,24 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.add(egui::Slider::new(&mut settings.cave_light, 0.0..=3.0)
             .custom_formatter(|value, _| format!("ambient {value:.2}")))
             .on_hover_text("Sky and lamp light spread brick by brick: caves without an opening are dark, lamps and the flashlight light a radius. The slider lifts the darkest areas around the camera (a separate layer, not part of the light field): higher values brighten shadows and widen the zone (about 28 m at 1.00, up to 44 m); beyond it caves stay fully dark. Lamps stay visible from afar. 1.00 is the default.");
+        ui.end_row();
+
+        ui.label("Bloom");
+        ui.add(egui::Slider::new(&mut settings.bloom, 0.0..=1.0)
+            .custom_formatter(|value, _| if value <= 0.0 { "off".to_owned() } else { format!("{value:.2}") }))
+            .on_hover_text("Glow around bright light: the sun, lamps and glowing ore. Off skips the bloom passes.");
+        ui.end_row();
+
+        ui.label("Vignette");
+        ui.add(egui::Slider::new(&mut settings.vignette, 0.0..=1.0)
+            .custom_formatter(|value, _| format!("{value:.2}")))
+            .on_hover_text("Darkens the corners of the image.");
+        ui.end_row();
+
+        ui.label("Saturation");
+        ui.add(egui::Slider::new(&mut settings.saturation, 0.5..=1.5)
+            .custom_formatter(|value, _| format!("{value:.2}")))
+            .on_hover_text("Colour strength of the final image. 1.00 leaves colours as rendered.");
         ui.end_row();
 
         ui.label("Dynamic light");
@@ -1386,6 +1423,21 @@ mod tests {
         settings.reflection_quality = LightingQuality::High;
         let restored: GraphicsSettings = ron::from_str(&ron::to_string(&settings).unwrap()).unwrap();
         assert_eq!(restored, settings);
+    }
+
+    #[test]
+    fn old_settings_file_without_post_process_fields_keeps_the_default_look() {
+        let old = GraphicsSettings::from_ron("(vsync: true, fog_density: 0.01, cave_light: 1.0)").unwrap();
+        assert!(old.vsync);
+        assert_eq!(old.bloom, vi_render::DEFAULT_BLOOM_STRENGTH);
+        assert_eq!(old.vignette, vi_render::DEFAULT_VIGNETTE);
+        assert_eq!(old.saturation, vi_render::DEFAULT_SATURATION);
+        let saved = GraphicsSettings { bloom: 0.0, vignette: 0.7, saturation: 0.8, ..Default::default() };
+        let restored = GraphicsSettings::from_ron(&ron::to_string(&saved).unwrap()).unwrap();
+        assert_eq!((restored.bloom, restored.vignette, restored.saturation), (0.0, 0.7, 0.8));
+        let broken = GraphicsSettings::from_ron("(bloom: 9.0, saturation: -2.0)").unwrap();
+        assert_eq!(broken.bloom, vi_render::DEFAULT_BLOOM_STRENGTH);
+        assert_eq!(broken.saturation, vi_render::DEFAULT_SATURATION);
     }
 
     #[test]

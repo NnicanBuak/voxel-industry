@@ -82,7 +82,8 @@
 | Импосторы (LOD моделей), запекание при сборке | `impostor.rs`, `impostor_gpu.rs`, `impostor_bake.rs` (+`gpu.rs`) | `impostor*.wgsl` |
 | Тени моделей (экспериментально) | `scene_shadows.rs` | `model_shadow.wgsl` |
 | Частицы, пыль, воронка | `renderer.rs`, `vortex.rs` | `particles.wgsl`, `vortex.wgsl` |
-| Тонмаппинг, сетка, гизмо, шлем | `renderer.rs` | `composite.wgsl` |
+| Тонмаппинг (`tonemap_agx` в `common.wgsl`), грейдинг, сетка, гизмо, шлем | `renderer.rs` | `composite.wgsl` (`grade_display`) |
+| Bloom (цепочка из 5 мипов, читается в composite), экспозиция кадра | `bloom.rs` (`BloomChain`), `renderer.rs` (`bloom_strength`, `vignette`, `saturation`, `contrast`, `sky_level_at`); адаптация глаза — `vi_game/src/exposure.rs` (`EyeAdaptation`) | `bloom.wgsl` |
 | Устройство, API, кэш пайплайнов | `gpu.rs`, `shader_cache.rs` | — |
 | Экран загрузки | `startup_preview.rs` | `startup_preview.wgsl` |
 

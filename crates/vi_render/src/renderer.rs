@@ -199,7 +199,7 @@ impl ProgressiveView {
 /// Screen tile edge for the full-resolution trace of edited voxels, internal pixels.
 const EDIT_TILE: u32 = 32;
 
-/// Scissor rects (x, y, width, height) in internal pixels covering the edited 8Р В Р’В Р Р†Р вЂљРІвЂћСћР В Р Р‹Р Р†Р вЂљРІР‚Сљ chunks of
+/// Scissor rects (x, y, width, height) in internal pixels covering the edited 8Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р Р†Р вЂљРЎС™ chunks of
 /// each (region, chunk mask), grown by one voxel for smoothed normals and AO. Rows of marked
 /// tiles become runs, so the draw count stays bounded by the screen size, not the edit count.
 fn edit_rects(
@@ -324,6 +324,8 @@ pub struct SceneParams {
     /// Unit vector towards the sun.
     pub sun_dir: Vec3,
     pub sun_intensity: f32,
+    /// Exposure multiplier before tone mapping (eye adaptation); 1 is neutral.
+    pub exposure: f32,
     /// Fraction of the sun disk visible from the camera (0..1); scales lens glare.
     pub sun_visibility: f32,
     /// Unit vector towards Earth.
@@ -349,7 +351,7 @@ pub struct SceneParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct FrameUniforms {
+pub(crate) struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
     cam_pos: [f32; 4],
     cam_right: [f32; 4],
@@ -402,8 +404,20 @@ struct FrameUniforms {
     light_far: [i32; 4],
     /// xy = TAA jitter (internal pixels), z = composite reads the resolved TAA image.
     taa: [f32; 4],
+    /// x = exposure, y = bloom strength, z = vignette, w = saturation.
+    post: [f32; 4],
+    /// x = contrast, y = split-toning strength, zw reserved.
+    grade: [f32; 4],
     cave_fog: CaveFogUniform,
 }
+
+/// Default post-process look (bright sci-fi): visible glow, soft corners, saturated colours.
+pub const DEFAULT_BLOOM_STRENGTH: f32 = 0.35;
+pub const DEFAULT_VIGNETTE: f32 = 0.25;
+pub const DEFAULT_SATURATION: f32 = 1.12;
+pub const DEFAULT_CONTRAST: f32 = 1.08;
+/// Strength of the purple-blue shadow / warm highlight split-toning.
+const SPLIT_TONE_STRENGTH: f32 = 0.6;
 
 /// Cave ambient strength (linear) that the "Cave Light" slider value 1.0 stands for.
 pub const CAVE_AMBIENT_UNIT: f32 = crate::cave_ambient::STRENGTH_UNIT;
@@ -426,13 +440,13 @@ fn slab_samples_parallel(field: &mut vi_world::light::LightField) -> Vec<(usize,
 
 /// CPU time per frame spent on light propagation, milliseconds.
 const LIGHT_BUDGET_MS: f32 = 1.5;
-/// Light operations between budget checks. One operation can classify a whole 8³ brick of a
+/// Light operations between budget checks. One operation can classify a whole 8Ві brick of a
 /// procedural region (512 generator samples), so 2048 at once overran the budget by 20 ms.
 const LIGHT_OPS_STEP: usize = 64;
 /// First entry of the light window in the materials buffer (vec4 index; f32 per brick).
 const LIGHT_BASE_VEC4: u64 = 256;
 /// Far light cascade edge, regions (a power of two): 64 regions = 205 m around the camera. One cell
-/// is a whole 32³ region, so caves far beyond the brick window stay dark without 64× the memory.
+/// is a whole 32Ві region, so caves far beyond the brick window stay dark without 64Г— the memory.
 const FAR_LIGHT_WINDOW: i32 = 64;
 /// First entry of the far window in the materials buffer, right behind the brick window.
 const LIGHT_FAR_BASE_VEC4: u64 = LIGHT_BASE_VEC4 + (LIGHT_WINDOW as u64).pow(3) / 4;
@@ -1030,6 +1044,7 @@ struct Targets {
     depth: wgpu::TextureView,
     viewmodel_depth: wgpu::TextureView,
     composite_group: wgpu::BindGroup,
+    bloom: crate::bloom::BloomChain,
     /// Progressive mode: traced pixels persist here between frames.
     history_color: wgpu::TextureView,
     history_aux: wgpu::TextureView,
@@ -1179,6 +1194,7 @@ pub struct VoxelRenderer {
     /// Temporal anti-aliasing and upscaling of the standard world pass (see `taa.rs`); off by default.
     pub taa: bool,
     taa_state: Option<crate::taa::Taa>,
+    bloom_pipelines: crate::bloom::BloomPipelines,
     clipmaps: Clipmaps,
     sky_pipeline: wgpu::RenderPipeline,
     world_pipeline: wgpu::RenderPipeline,
@@ -1324,7 +1340,7 @@ pub struct VoxelRenderer {
     /// Raymarching cost scales with pixel count; composite upsamples to the output size.
     pub render_scale: f32,
     /// Progressive world tracing: block edge 2 or 4 traces one pixel per block each frame;
-    /// 1 traces every pixel. A still view converges to the full image after edgeР В Р’В Р Р†Р вЂљРІвЂћСћР В Р’В Р Р†Р вЂљР’В  frames.
+    /// 1 traces every pixel. A still view converges to the full image after edgeР В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р вЂ™Р’В  frames.
     /// [`PROGRESSIVE_SAMPLES`] traces a GPU-budgeted batch of pixels each frame and averages
     /// successive sweeps while the view stays still.
     pub progressive: u32,
@@ -1354,7 +1370,7 @@ pub struct VoxelRenderer {
     pub rt_build_budget: usize,
     synced_rt_mode: crate::rt::RenderMode,
     parked_rt: crate::rt::RtSlot,
-    /// Blocks per region axis in the acceleration structure: 1 (a BLAS per 32Р В Р’В Р Р†Р вЂљРІвЂћСћР В Р Р‹Р Р†Р вЂљРІР‚Сљ region), 2 or 4.
+    /// Blocks per region axis in the acceleration structure: 1 (a BLAS per 32Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р В Р вЂ№Р В Р вЂ Р В РІР‚С™Р Р†Р вЂљРЎС™ region), 2 or 4.
     /// Read when the ray tracing path starts.
     pub rt_split: u32,
     rt: crate::rt::RtSlot,
@@ -1366,6 +1382,14 @@ pub struct VoxelRenderer {
     pub dust: bool,
     pub fog_distance_m: f32,
     pub fog_density: f32,
+    /// Strength of the bloom glow added before tone mapping; 0 skips the bloom passes.
+    pub bloom_strength: f32,
+    /// Darkening of the image corners, 0..1.
+    pub vignette: f32,
+    /// Colour saturation after tone mapping; 1 leaves colours as they are.
+    pub saturation: f32,
+    /// Contrast around mid-grey after tone mapping; 1 is neutral.
+    pub contrast: f32,
     pub fog_color: [f32; 3],
     cave_stream_fog: CaveStreamFog,
     /// Faint ambient floor inside caves, linear; set from the F2 "Cave Light" slider.
@@ -1593,6 +1617,16 @@ impl VoxelRenderer {
                     binding: 3, visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None,
+                },
+                // Bloom glow (mip 0 of the bloom chain) and its filtering sampler.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None,
                 },
             ],
         });
@@ -1921,7 +1955,9 @@ impl VoxelRenderer {
             "renderer startup: renderer construction took {:.2}s",
             renderer_startup.elapsed().as_secs_f32()
         );
+        let bloom_pipelines = crate::bloom::BloomPipelines::get(device, pipeline_cache.as_deref());
         Self {
+            bloom_pipelines,
             cached_renderer: None, gi: false, hvic: true, taa: false, taa_state: None,
             clipmaps,
 
@@ -2059,6 +2095,10 @@ impl VoxelRenderer {
             dust: true,
             fog_distance_m: moon_fog_distance_m(world.radius()),
             fog_density: 0.020,
+            bloom_strength: DEFAULT_BLOOM_STRENGTH,
+            vignette: DEFAULT_VIGNETTE,
+            saturation: DEFAULT_SATURATION,
+            contrast: DEFAULT_CONTRAST,
             fog_color: [0.564712, 0.715694, 0.822786],
             cave_stream_fog: CaveStreamFog::default(),
             voxel_lod_pixels: 1.0,
@@ -2189,6 +2229,7 @@ impl VoxelRenderer {
             device, &base.scene_object_shader, &base.scene_layout, &base.scene_particle_shader, cache));
         step();
         registry.taa.get_or_init(|| crate::taa::Taa::compile(device, cache));
+        registry.bloom.get_or_init(|| crate::bloom::BloomPipelines::compile(device, cache));
         step();
         drop(crate::vortex::VortexRenderer::new(device, Some(registry)));
         step();
@@ -2679,6 +2720,7 @@ impl VoxelRenderer {
             label: Some("nearest depth"),
             ..Default::default()
         });
+        let bloom = crate::bloom::BloomChain::new(device, &self.bloom_pipelines, size);
         let composite_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("composite inputs"),
             layout: &self.composite_layout,
@@ -2696,6 +2738,8 @@ impl VoxelRenderer {
                     resource: wgpu::BindingResource::Sampler(&depth_sampler),
                 },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&viewmodel_depth) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(bloom.result()) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(bloom.sampler()) },
             ],
         });
         let history_color = texture("progressive history colour", HDR_FORMAT, usage);
@@ -2736,6 +2780,7 @@ impl VoxelRenderer {
             depth,
             viewmodel_depth,
             composite_group,
+            bloom,
             history_color,
             history_aux,
             fill_group,
@@ -2892,6 +2937,15 @@ impl VoxelRenderer {
         };
         stages.rt = StageWork { executed: rt.regions, deferred: rt.queued_left, cancelled: rt.removed };
         self.upload_prep.ledger = ledger;
+    }
+
+    /// Sky light (0..1) of the chunk around `position` (world voxels); `None` while the light
+    /// window has not covered it yet. Feeds eye adaptation.
+    pub fn sky_level_at(&self, position: Vec3) -> Option<f32> {
+        if !self.light.synced { return None; }
+        let cell = position.floor().as_ivec3();
+        let level = self.light.field.sky(vi_world::light::brick_of_voxel(cell))?;
+        Some(level as f32 / vi_world::light::MAX_LIGHT as f32)
     }
 
     /// CPU milliseconds and flood steps the light field spent in the last `sync`.
@@ -3687,6 +3741,7 @@ impl VoxelRenderer {
         let view_proj_jittered = if taa_active {
             Mat4::from_translation(Vec3::new(-jitter.x * 2.0 / internal.0 as f32, jitter.y * 2.0 / internal.1 as f32, 0.0)) * view_proj
         } else { view_proj };
+        let bloom_on = self.bloom_strength > 0.0 && !self.wireframe && !ray_cost && !self.normals_debug;
         let uniforms = FrameUniforms {
             view_proj: view_proj_jittered.to_cols_array_2d(),
             cam_pos: camera.position.extend(pixel_angle).to_array(),
@@ -3771,6 +3826,13 @@ impl VoxelRenderer {
                 }
             },
             taa: [jitter.x, jitter.y, taa_active as u8 as f32, 0.0],
+            post: [
+                if scene.exposure.is_finite() && scene.exposure > 0.0 { scene.exposure } else { 1.0 },
+                if bloom_on { self.bloom_strength.clamp(0.0, 4.0) } else { 0.0 },
+                self.vignette.clamp(0.0, 1.0),
+                self.saturation.clamp(0.0, 2.0),
+            ],
+            grade: [self.contrast.clamp(0.5, 2.0), SPLIT_TONE_STRENGTH, 0.0, 0.0],
             light_far: self.light.window_uniform(&self.light.far),
             cave_fog: if trace_world && !xray && fog_density > 0.0 {
                 self.cave_stream_fog.uniform(std::time::Instant::now())
@@ -4261,8 +4323,17 @@ impl VoxelRenderer {
             let taa = self.taa_state.as_mut().expect("created with the jitter");
             taa.encode(device, queue, encoder, &taa_camera, jitter, internal, size, &targets.hdr, &targets.depth,
                 &targets.viewmodel_depth, diag.and_then(|t| t.writes(SLOT_TAA as u32)));
-            Some(taa.composite_group(device, &self.composite_layout, &targets.depth, &targets.viewmodel_depth))
+            Some(taa.composite_group(device, &self.composite_layout, &targets.depth, &targets.viewmodel_depth,
+                targets.bloom.result(), targets.bloom.sampler()))
         } else { None };
+        // Glow of the final scene image: the resolved TAA frame when TAA runs, the raw HDR otherwise.
+        if bloom_on {
+            let source = match (&self.taa_state, taa_active) {
+                (Some(taa), true) => taa.output(),
+                _ => &targets.hdr,
+            };
+            targets.bloom.encode(device, encoder, &self.bloom_pipelines, source);
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 multiview_mask: None,
@@ -4681,7 +4752,7 @@ fn write_height_level(queue: &wgpu::Queue, texture: &wgpu::Texture, mip_level: u
     }
 }
 
-/// Maximum pyramid of the six `res`Р В Р’В Р Р†Р вЂљРІвЂћСћР В Р’В Р Р†Р вЂљР’В  height-map faces, mip 1 upwards: (edge, texels). Each
+/// Maximum pyramid of the six `res`Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р вЂ™Р’В  height-map faces, mip 1 upwards: (edge, texels). Each
 /// texel covers its 2 x 2 children; the last row and column of an odd level also take the
 /// leftover child, so every base texel is covered. Lets rays skip empty space.
 fn max_mips(res: u32, base: &[f32]) -> Vec<(u32, Vec<f32>)> {
@@ -4829,7 +4900,7 @@ mod tests {
         let camera = Camera { position: origin.as_vec3() + Vec3::new(0.0, 50.0, 50.0),
             forward: Vec3::new(0.0, -1.0, -1.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
         let mut scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y,
-            sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02,
+            sun_intensity: 1.0, exposure: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02,
             earth_rotation: 0.0, highlight: None, voxel_highlight: Some(sand), preview: None,
             show_flagged_chunks: false, time: 0.5, tick_alpha: 0.5 };
         for _ in 0..4 {
@@ -4932,7 +5003,7 @@ mod tests {
         let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 25.0);
         let camera = Camera { position: aim + Vec3::new(12.0, 10.0, 18.0),
             forward: Vec3::new(-12.0, -10.0, -18.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
-        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let frame = |renderer: &mut VoxelRenderer, world: &mut World, profiling: bool| {
@@ -5007,7 +5078,7 @@ mod tests {
         renderer.wait_for_active_pipelines(&gpu.device);
         let camera = Camera { position: ground.as_vec3() + Vec3::new(0.3, 12.0, 8.0),
             forward: Vec3::new(0.0, -12.0, -8.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
-        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World| {
@@ -5061,7 +5132,7 @@ mod tests {
         renderer.wait_for_active_pipelines(&gpu.device);
         let camera = Camera { position: ground.as_vec3() + Vec3::new(0.3, 12.0, 8.0),
             forward: Vec3::new(0.0, -12.0, -8.0).normalize(), up: Vec3::Y, fov_y: 50f32.to_radians() };
-        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
@@ -5134,7 +5205,7 @@ mod tests {
         renderer.fog_density = 0.0;
         renderer.normals_debug = true;
         renderer.wait_for_active_pipelines(&gpu.device);
-        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {
@@ -5185,7 +5256,7 @@ mod tests {
         let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 8.0);
         let camera = Camera { position: aim + Vec3::new(10.0, 10.0, 20.0),
             forward: Vec3::new(-10.0, -10.0, -20.0).normalize(), up: Vec3::Y, fov_y: 70f32.to_radians() };
-        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let rock = world.materials().iter()
@@ -5251,7 +5322,7 @@ mod tests {
         let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 8.0);
         let camera = Camera { position: aim + Vec3::new(10.0, 10.0, 20.0),
             forward: Vec3::new(-10.0, -10.0, -20.0).normalize(), up: Vec3::Y, fov_y: 70f32.to_radians() };
-        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         let rock = world.materials().iter().find(|m| m.state == vi_core::MaterialState::Solid).expect("solid").id;
@@ -5314,7 +5385,7 @@ mod tests {
         let aim = world.center() + Vec3::Y * (world.generator().surface_radius(Vec3::Y) + 8.0);
         let camera = Camera { position: aim + Vec3::new(10.0, 10.0, 20.0),
             forward: Vec3::new(-10.0, -10.0, -20.0).normalize(), up: Vec3::Y, fov_y: 70f32.to_radians() };
-        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 1.0,
+        let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 1.0,
             earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5 };
         renderer.set_objects(&gpu.device, &gpu.queue, &[ObjectInstance {
@@ -5420,7 +5491,7 @@ mod tests {
         let camera = Camera { position: ground + up * 18.0, forward: (north - up * 0.3).normalize(), up, fov_y: 70f32.to_radians() };
         let scene = SceneParams {
             helmet_visible: false, flashlight: false,
-            sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z,
+            sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z,
             earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5,
         };
@@ -5495,7 +5566,7 @@ mod tests {
         let camera = Camera { position, forward: (aim - position).normalize(), up: Vec3::Y, fov_y: 60f32.to_radians() };
         let mut scene = SceneParams {
             helmet_visible: false, flashlight: false,
-            sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z,
+            sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z,
             earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5,
         };
@@ -5681,7 +5752,7 @@ mod tests {
         let scene = SceneParams {
             helmet_visible: false, flashlight: false,
             sun_dir: Vec3::Y,
-            sun_intensity: 1.0,
+            sun_intensity: 1.0, exposure: 1.0,
             sun_visibility: 0.0,
             earth_dir: Vec3::Z,
             earth_radius: 0.02, earth_rotation: 0.0,
@@ -5827,7 +5898,7 @@ mod tests {
         let scene = SceneParams {
             helmet_visible: false, flashlight: false,
             sun_dir: Vec3::Y,
-            sun_intensity: 1.0,
+            sun_intensity: 1.0, exposure: 1.0,
             sun_visibility: 0.0,
             earth_dir: Vec3::Z,
             earth_radius: 0.02, earth_rotation: 0.0,
@@ -6160,7 +6231,7 @@ mod tests {
         renderer.fog_density = 0.0;
         let camera = Camera { position: world.center() + Vec3::Y * 80.0, forward: Vec3::Z, up: Vec3::Y, fov_y: 70f32.to_radians() };
         let mut scene = SceneParams {
-            helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, sun_visibility: 0.0,
+            helmet_visible: false, flashlight: false, sun_dir: Vec3::Y, sun_intensity: 1.0, exposure: 1.0, sun_visibility: 0.0,
             earth_dir: -Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None,
             show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
         };
@@ -6263,7 +6334,7 @@ mod tests {
         let camera = Camera { position, forward: (aim - position).normalize(), up: Vec3::Y, fov_y: 55f32.to_radians() };
         let scene = SceneParams {
             helmet_visible: false, flashlight: false,
-            sun_dir: Vec3::new(-0.5, 0.7, 0.4).normalize(), sun_intensity: 1.0,
+            sun_dir: Vec3::new(-0.5, 0.7, 0.4).normalize(), sun_intensity: 1.0, exposure: 1.0,
             sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02, earth_rotation: 0.0, voxel_highlight: None, highlight: None,
             preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.5,
         };
@@ -6363,7 +6434,7 @@ mod tests {
         renderer.blocking_timer_readback=true;
         renderer.wait_for_active_pipelines(&gpu.device);
         let scene=SceneParams {helmet_visible:false,flashlight:false,sun_dir:Vec3::new(0.0,1.0,-1.0).normalize(),
-            sun_intensity:1.0,sun_visibility:0.0,earth_dir:Vec3::Z,earth_radius:0.02,earth_rotation:0.0,
+            sun_intensity:1.0, exposure: 1.0,sun_visibility:0.0,earth_dir:Vec3::Z,earth_radius:0.02,earth_rotation:0.0,
             voxel_highlight:None,highlight:None,preview:None,show_flagged_chunks:false,time:0.0,tick_alpha:0.5};
         let mut images=Vec::new();
         for reverse in [true,false] {
@@ -6416,7 +6487,7 @@ mod tests {
         let camera = Camera { position: center + Vec3::Z * 25.0, forward: -Vec3::Z, up: Vec3::Y,
             fov_y: 60f32.to_radians() };
         let scene = SceneParams { helmet_visible: false, flashlight: false, sun_dir: Vec3::Y,
-            sun_intensity: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02,
+            sun_intensity: 1.0, exposure: 1.0, sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.02,
             earth_rotation: 0.0, voxel_highlight: None, highlight: None, preview: None, show_flagged_chunks: false,
             time: 0.0, tick_alpha: 0.5 };
         let draw = |renderer: &mut VoxelRenderer, world: &mut World, camera: &Camera| {

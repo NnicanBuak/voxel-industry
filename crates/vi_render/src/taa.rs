@@ -233,7 +233,7 @@ impl Taa {
 
     /// Composite inputs with the resolved image in place of the scene colour.
     pub fn composite_group(&self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout, depth: &wgpu::TextureView,
-        viewmodel_depth: &wgpu::TextureView) -> wgpu::BindGroup {
+        viewmodel_depth: &wgpu::TextureView, bloom: &wgpu::TextureView, bloom_sampler: &wgpu::Sampler) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("composite inputs (taa)"),
             layout,
@@ -242,6 +242,8 @@ impl Taa {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(viewmodel_depth) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(bloom) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(bloom_sampler) },
             ],
         })
     }

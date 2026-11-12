@@ -1424,7 +1424,10 @@ impl App {
                 label: Some("frame"),
             });
         let camera = self.game.render_camera();
-        let scene = self.game.scene_params_for_camera(self.debug_view == DebugView::ActiveChunks, &camera);
+        let mut scene = self.game.scene_params_for_camera(self.debug_view == DebugView::ActiveChunks, &camera);
+        let sky_level = gfx.renderer.as_ref().and_then(|renderer| renderer.sky_level_at(camera.position));
+        self.game.update_exposure(dt, camera.position, sky_level, scene.sun_visibility);
+        scene.exposure = self.game.exposure();
         if let Some(renderer) = gfx.renderer.as_mut() {
             renderer.set_profiling(timing || self.calibration.is_some());
             let lap = timing.then(Instant::now);

@@ -16,6 +16,7 @@ mod build;
 mod build_pose;
 mod diagnostics;
 mod drone;
+mod exposure;
 mod game;
 mod graphics;
 mod hardware;
