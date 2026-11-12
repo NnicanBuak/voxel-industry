@@ -546,7 +546,7 @@ fn frame(up: Vec3, right: Vec3) -> (Vec3, Vec3, Vec3) {
 }
 
 /// First non-empty material at `pos`, searching down against `up` then the six neighbours.
-pub fn ground_material(world: &vi_world::World, pos: Vec3, up: Vec3) -> MaterialId {
+pub fn ground_material(world: &vi_world::VoxelWorld, pos: Vec3, up: Vec3) -> MaterialId {
     let up = up.normalize_or(Vec3::Y);
     for step in 0..=GROUND_SEARCH_VOXELS {
         let m = world.get((pos - up * step as f32).floor().as_ivec3());
