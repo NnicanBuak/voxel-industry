@@ -91,9 +91,37 @@ pub struct MachineModels {
     pub(crate) capsule: LandingCapsule,
     platform_deck: ModelPart,
     platform_piston: ModelPart,
+    /// Drone body; `None` when the file fails to load, and the caller draws the cube instead.
+    drone: Option<Arc<ModelAsset>>,
+}
+
+const DRONE: &[u8] = include_bytes!("../../../assets/models/drone.glb");
+/// Drone.glb has one untextured grey material, so it is tinted to the drone's amber (linear RGB).
+const DRONE_TINT: [f32; 3] = [1.0, 0.42, 0.012];
+/// Scale of the source model (about 0.9 m across) so that it spans roughly the old 0.4 m cube.
+const DRONE_SCALE: f32 = 0.45;
+/// Source-space centre of the drone's bounds, metres; moved to the drone's position.
+const DRONE_CENTER_M: Vec3 = Vec3::new(0.0, -0.01, -0.1);
+
+fn load_drone() -> Option<Arc<ModelAsset>> {
+    let mut asset = ModelAsset::from_slice(DRONE).ok()?;
+    asset.tint(DRONE_TINT);
+    Some(Arc::new(asset))
 }
 
 impl MachineModels {
+    /// Drone model centred at `position` (voxels), standing on `rotation`'s up axis.
+    pub fn drone_instance(&self, position: Vec3, rotation: glam::Quat) -> Option<ModelInstance> {
+        let asset = self.drone.clone()?;
+        let scale = DRONE_SCALE * vi_core::units::VOXELS_PER_METRE;
+        let transform = Mat4::from_scale_rotation_translation(Vec3::splat(scale), rotation, position)
+            * Mat4::from_translation(-DRONE_CENTER_M);
+        Some(ModelInstance {
+            asset, transform, animation: None, time: 0.0, looping: false, shadow_only: false,
+            layer: vi_render::ModelLayer::World, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
+        })
+    }
+
     pub fn new() -> Result<Self> {
         let drill = MachineModel {
             body: ModelPart::load(DRILL, "drill", &["Drill_Top", "Drill_Own", "Drill_Middle", "Куб.003", "Куб.004", "Куб.005"], Some("drill_loop"))?,
@@ -115,6 +143,7 @@ impl MachineModels {
             capsule: LandingCapsule::new()?,
             platform_deck: ModelPart::load(PLATFORM, "platform", &["Platform_5x5"], None)?,
             platform_piston: ModelPart::load(PLATFORM, "platform", &["Opora_Top", "Opora_Middle", "Opora_Down"], None)?,
+            drone: load_drone(),
         })
     }
 

@@ -690,6 +690,15 @@ impl ModelAsset {
         points
     }
 
+    /// Multiplies every vertex colour by `rgb` (linear). For models authored without colour.
+    pub fn tint(&mut self, rgb: [f32; 3]) {
+        for p in self.meshes.iter_mut().flatten() {
+            for v in &mut p.vertices {
+                for (c, t) in v.color.iter_mut().zip(rgb) { *c *= t; }
+            }
+        }
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.meshes
             .iter()

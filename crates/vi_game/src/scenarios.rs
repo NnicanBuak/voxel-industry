@@ -354,6 +354,22 @@ fn run_impl(game: &mut Game, name: &str, ticks: u32, scale: u32, progress: Optio
             let c = c.as_vec3();
             game.camera_override = Some(look_at(c + up * m(7.0) - north * m(8.0), c, up));
         }
+        // Drone model check (`--scenario drone|drone-world`): the researched drone hovers beside
+        // the spawn; `drone` is a close-up, `drone-world` shows it with the player in the scene.
+        "drone" | "drone-world" => {
+            let mut campaign = game.machines.campaign().clone();
+            campaign.research.drone = 1;
+            game.machines.set_campaign(campaign);
+            let feet = game.spawn.feet;
+            let hover = ground_point(game, feet + east * m(1.3)) + up * m(1.3);
+            game.tools.drone.position = Some(hover);
+            let (eye, look) = if name == "drone" {
+                (hover - north * m(1.1) + east * m(0.8) + up * m(0.5), hover)
+            } else {
+                (feet - north * m(4.0) - east * m(2.0) + up * m(1.8), hover - up * m(0.3))
+            };
+            game.camera_override = Some(look_at(eye, look, up));
+        }
         // Renderer comparison scenes (`--bench-scenario moon-surface|horizon|cave|underground|mass-destruction`).
         "rt-surface" => {
             // Open ground seen from standing height; the launch pad stays behind the camera.
