@@ -108,7 +108,8 @@ fn remove_stale_temps(dir: &std::path::Path) {
 }
 
 impl ShaderCache {
-    pub(crate) fn load(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Option<Arc<Self>> {
+    /// Opens the driver pipeline cache of this adapter; `None` when the device or the cache directory does not support one.
+    pub fn load(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Option<Arc<Self>> {
         let supported = device.features().contains(wgpu::Features::PIPELINE_CACHE);
         let key = wgpu::util::pipeline_cache_key(info);
         let path = if let (true, Some(key), Some(dir)) = (supported, key, cache_dir()) {
