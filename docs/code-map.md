@@ -13,7 +13,7 @@
 ## Верхний уровень
 
 - `crates/` — весь код (workspace `crates/*`, версия и общие зависимости в корневом `Cargo.toml`).
-- `assets/` — файлы, которые игрок может править рядом с exe (`materials.ron`, `progression.ron`, `impostors.ron`, `footprint.mask`), модели `models/*.glb`, звук `audio/*.ogg`.
+- `assets/` — файлы, которые игрок может править рядом с exe (`materials.ron`, `progression.ron`, `footprint.mask`), модели `models/*.glb`, звук `audio/*.ogg`.
 - `docs/` — планы и отчёты по рендеру и производительности; `scripts/` — Python-утилиты упаковки и замеров; `diagnostics/` — архив старых проверок (только читать, новые сюда не класть).
 - `.github/workflows/release.yml` — сборка macOS ARM64 в CI (Windows и Linux собираются локально).
 - Игнорируются и пересоздаются: `target/`, `dist/`, `shots/`, `assets/graphics.user.ron`, `assets/saves/`, `examples/` (локальные артефакты, не код).
@@ -80,8 +80,6 @@
 | Постройки-боксы, детали, ленты | `box_models.rs`, `renderer.rs` | `objects.wgsl` |
 | Модели glTF (PBR, скелет, анимация) | `model.rs` (загрузка), `model_gpu.rs` | `model.wgsl`, `model_lighting.wgsl`, `model_shadow.wgsl` |
 | Эффект материализации строящегося здания (срез, кромка, голограмма, вспышка; `BuildFx` в `ModelInstance.build`) | `model.rs`, `model_gpu.rs`, `vi_game/src/machine_models.rs` (`build_fx`) | `model_build.wgsl` (общий для цвета и тени) |
-| SVT текстур моделей, offline baker, UDIM, кеш и feedback | `vi_render/src/vt/` (`VirtualTextureManager`), `bin/vt_bake.rs`, `vi_game/src/svt.rs`; описание — `docs/STREAMING_VIRTUAL_TEXTURES.md` | `virtual_texture.wgsl`, `virtual_texture_sample.wgsl`, `vt_feedback.wgsl` |
-| Импосторы (LOD моделей), запекание при сборке | `impostor.rs`, `impostor_gpu.rs`, `impostor_bake.rs` (+`gpu.rs`) | `impostor*.wgsl` |
 | Тени моделей (экспериментально) | `scene_shadows.rs` | `model_shadow.wgsl` |
 | Частицы, пыль, воронка | `renderer.rs`, `vortex.rs` | `particles.wgsl`, `vortex.wgsl` |
 | Тонмаппинг (`tonemap_agx` в `common.wgsl`), грейдинг, сетка, гизмо, шлем | `renderer.rs` | `composite.wgsl` (`grade_display`) |
@@ -120,8 +118,8 @@ vi_game     → все крейты (приложение, бинарник voxe
 
 ## Данные, окружение, сборка
 
-- Переменные окружения: `VI_ASSETS` (папка ресурсов), `VI_DATA` (сохранения и настройки), `VI_LOG_DIR` (логи), `VI_IMPOSTOR_BAKER` (`auto`/`cpu` — как запекать импосторы при сборке), `VI_SHADER_CACHE_DIR` (папка кэша пайплайнов драйвера). Кэш: игра — `%LOCALAPPDATA%\VoxelIndustry\Cache\Shaders`, `--screenshot`/бенчмарки — `Shaders-headless`, тесты — `Shaders-test`; общий кэш сохраняется между версиями без ограничения размера, сохранение без новых пайплайнов пропускается.
-- `vi_game/build.rs` запекает импосторы по `assets/impostors.ron` через `vi_render` с фичей `impostor-bake` и вшивает коммит в exe; `vi_render/build.rs` проверяет WGSL.
+- Переменные окружения: `VI_ASSETS` (папка ресурсов), `VI_DATA` (сохранения и настройки), `VI_LOG_DIR` (логи), `VI_SHADER_CACHE_DIR` (папка кэша пайплайнов драйвера). Кэш: игра — `%LOCALAPPDATA%\VoxelIndustry\Cache\Shaders`, `--screenshot`/бенчмарки — `Shaders-headless`, тесты — `Shaders-test`; общий кэш сохраняется между версиями без ограничения размера, сохранение без новых пайплайнов пропускается.
+- `vi_game/build.rs` вшивает коммит в exe; `vi_render/build.rs` проверяет WGSL.
 - Только debug-сборка (`cfg(debug_assertions)`): `headless.rs`, `scenarios.rs`, `cataclysm`, флаги `--screenshot`, `--bench-*`, `--scenario`. В release их нет — не искать там.
 - Бинарник: `target/debug/voxel-industry(.exe)` после `cargo build -p vi_game`.
 - Упаковка: `scripts/package.py` (текущая платформа → `dist/vX.Y.Z/`), `scripts/build-all.py` (все платформы), `scripts/distribution.py` (общий путь вывода).
@@ -138,7 +136,7 @@ vi_game     → все крейты (приложение, бинарник voxe
 | `SAVES.md` | главное меню, Save ID, world.sav, SVDAG, импорт и восстановление сохранений |
 | `VOXEL_ARCHITECTURE.md` | целевая архитектура HashDAG/SVDAG/HVIC, этапы миграции и статус реализации |
 | `HASHDAG_GPU_STAGE2.md` | программный GPU HashDAG, формат данных, сравнения Grid/SVO и ограничения этапа 2 |
-| `VOXEL_LOD.md`, `IMPOSTOR_LOD.md` | LOD мира и LOD моделей-импостеров |
+| `VOXEL_LOD.md` | LOD мира |
 | `streaming-priority.md` | порядок подгрузки регионов (по ходу движения, ближняя зона), метрики загрузки ближней зоны |
 | `LOD_TRANSITIONS.md` | схема переходов exact → промежуточный → грубый → прокси, радиусы и правила запроса данных |
 | `BASE_DELTA_TERRAIN.md` | предложение: разделение нетронутого ландшафта и правок (base + delta) |
@@ -174,7 +172,6 @@ cargo build -p vi_game                 # сборка (debug, opt-level = 2)
 python scripts/changed_tests.py         # тесты только затронутых крейтов (обычный путь)
 cargo test --workspace                 # полный набор: перед слиянием в main
 cargo test -p vi_render -- --ignored   # GPU-тесты (нужен Vulkan, часть требует ray query)
-cargo test --workspace --features vi_render/impostor-bake   # с проверкой запекания
 python -m unittest discover scripts    # тесты Python-скриптов и карты кода (нужен Pillow)
 ```
 
