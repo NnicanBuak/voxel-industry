@@ -152,7 +152,7 @@ fn instance(asset: &Arc<ModelAsset>, center: Vec3, size: f32, id: u64) -> ModelI
         time: 0.0,
         looping: false,
         shadow_only: false, layer: crate::ModelLayer::World,
-        lod: ModelLodPolicy::Auto { id }, pose_tweak: None,
+        lod: ModelLodPolicy::Auto { id }, build: None, pose_tweak: None,
     }
 }
 fn changed(a: &[u8], b: &[u8]) -> usize {
@@ -233,7 +233,7 @@ fn impostor_visual_regression() {
         time: 0.0,
         looping: false,
         shadow_only: false, layer: crate::ModelLayer::World,
-        lod: ModelLodPolicy::MeshOnly, pose_tweak: None,
+        lod: ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
     };
     rig.renderer.shadows = ShadowMode::Off;
     let (unshadowed, _) = rig.draw(&[ground.clone(), model.clone()], 2);

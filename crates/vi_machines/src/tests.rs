@@ -1373,6 +1373,24 @@ fn build_progress_rises_monotonically_to_none() {
 }
 
 #[test]
+fn a_building_under_construction_reports_progress_instead_of_its_work_status() {
+    let (mut world, mut machines, at) = drill_scene();
+    let id = machines.place_paid(&mut world, Placement::new(MachineKind::Drill, at, Quat::IDENTITY)).unwrap();
+    let site = machines.buildings_in_progress(0.0).find(|b| b.id == id).unwrap();
+    assert_eq!(site.rotation, Quat::IDENTITY);
+    let cell = site.center.floor().as_ivec3();
+    assert!(machines.is_building_at(cell) && machines.exists(id));
+    for _ in 0..10 { machines.tick(&mut world); }
+    let text = machines.describe(&world, cell).unwrap();
+    let percent = (machines.buildings_in_progress(0.0).next().unwrap().progress * 100.0).round();
+    assert!(percent > 0.0 && text.ends_with(&format!(": building, {percent:.0}%")), "{text}");
+    assert!(!text.contains("depth") && !text.contains("power"), "no work status while building: {text}");
+    while machines.is_building(id) { machines.tick(&mut world); }
+    assert!(machines.exists(id) && !machines.describe(&world, cell).unwrap().contains("building"));
+    assert!(!machines.exists(id + 1000));
+}
+
+#[test]
 fn saving_mid_build_keeps_the_remaining_ticks_and_old_saves_load_built() {
     let (mut world, mut machines, at) = drill_scene();
     let id = machines.place_paid(&mut world, Placement::new(MachineKind::Drill, at, Quat::IDENTITY)).unwrap();

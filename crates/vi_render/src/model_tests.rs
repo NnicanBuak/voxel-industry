@@ -90,7 +90,7 @@ fn gltf_pbr_gpu_regression() {
         animation: Some(0),
         time: 0.0,
         looping: false,
-        shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, pose_tweak: None,
+        shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
     };
     renderer
         .set_models(&gpu.device, &gpu.queue, &[instance.clone()])
@@ -233,4 +233,70 @@ fn hidden_meshes_do_not_change_the_pose() {
     let plain = asset.pose_with(clip, 0.2, true, None);
     let tweak = crate::PoseTweak { hidden_meshes: asset.mesh_nodes(), ..Default::default() };
     assert_eq!(plain, asset.pose_with(clip, 0.2, true, Some(&tweak)));
+}
+
+/// CPU mirror of `build_level` / `build_above` in `model_build.wgsl`; keep the constants in step.
+fn build_level(progress: f32, height: f32) -> f32 {
+    if progress >= crate::BuildFx::SCAN_END { return 1e9; }
+    (progress / crate::BuildFx::SCAN_END).clamp(0.0, 1.0).mul_add(height, 0.0).floor()
+}
+
+fn shader(name: &str) -> String {
+    std::fs::read_to_string(format!("{}/src/shaders/{name}.wgsl", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+#[test]
+fn node_uniform_matches_the_wgsl_model_transform() {
+    let source = format!("{}\n{}", shader("impostor_dither"), shader("model_build"));
+    let module = naga::front::wgsl::parse_str(&source).expect("model_build parses");
+    let node = module.types.iter().find(|(_, ty)| ty.name.as_deref() == Some("ModelTransform")).expect("ModelTransform").1;
+    let naga::TypeInner::Struct { span, .. } = node.inner else { panic!("struct") };
+    assert_eq!(span as usize, std::mem::size_of::<crate::model_gpu::DrawUniform>());
+    // The sun pass and the colour pass read the same struct.
+    assert!(!shader("model").contains("struct ModelTransform") && !shader("model_shadow").contains("struct ShadowNode"));
+}
+
+#[test]
+fn build_uniform_flags_only_buildings_under_construction() {
+    let fx = crate::BuildFx { progress: 0.5, base: Vec3::new(1.0, 2.0, 3.0), up: Vec3::Y * 2.0, height: 12.0 };
+    let [a, b] = fx.uniform();
+    assert_eq!(a, [0.5, 12.0, 0.0, 1.0]);
+    assert_eq!(b, [0.0, 1.0, 0.0, 2.0]);
+    assert!(fx.uniform()[0][3] > 0.5, "flag set");
+    // Finished models upload zeros, which the shader reads as "old path".
+    assert_eq!(None::<crate::BuildFx>.map_or([[0.0f32; 4]; 2], |b| b.uniform()), [[0.0; 4]; 2]);
+    let model = shader("model");
+    assert!(model.contains("if (node.build.w > 0.5)"), "colour pass skips the effect without the flag");
+}
+
+#[test]
+fn scan_plane_cuts_at_half_progress_in_whole_voxels() {
+    let height = 20.0;
+    let level = build_level(0.5, height);
+    assert_eq!(level, (0.5 / 0.9 * height).floor());
+    assert_eq!(level, 11.0);
+    // Below the level is solid, at and above is hologram and casts no shadow.
+    let above = |y: f32| y.floor() >= level;
+    assert!(!above(10.99) && above(11.0) && above(19.5));
+    // Steps are whole voxels: heights within one voxel agree.
+    assert_eq!(above(11.1), above(11.9));
+    // Level never decreases with progress and passes the roof before the flash.
+    let mut last = -1.0;
+    for i in 0..=100 {
+        let l = build_level(i as f32 / 100.0 * 0.89, height);
+        assert!(l >= last);
+        last = l;
+    }
+    assert!(build_level(0.89, height) >= height - 1.0);
+    assert!((0..20).all(|y| (y as f32) < build_level(0.95, height)), "nothing is hologram during the flash");
+}
+
+#[test]
+fn shaders_cut_shadow_and_dither_with_the_same_plane() {
+    let shadow = shader("model_shadow");
+    assert!(shadow.contains("build_above(v.build_height, v.build_level)") && shadow.contains("discard"));
+    let build = shader("model_build");
+    assert!(build.contains("const BUILD_SCAN_END: f32 = 0.9;"), "SCAN_END mirrored");
+    assert!(build.contains("BUILD_CYAN * 6.0"), "rim is HDR, above 1 for bloom");
+    assert!(build.contains("impostor_dither(pixel, BUILD_DITHER_SEED)"), "dither, no alpha blending");
 }

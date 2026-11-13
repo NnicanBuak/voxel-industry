@@ -295,6 +295,8 @@ pub struct BuildingInProgress {
     pub id: u32,
     /// Centre of the placement volume, world voxels.
     pub center: Vec3,
+    /// Local-to-world orientation of the placement.
+    pub rotation: Quat,
     /// Placement volume dimensions in local metres.
     pub size_m: Vec3,
     /// Construction progress 0..1.
@@ -1947,6 +1949,11 @@ impl MachineSystem {
         self.machines.iter().find(|m| m.id == id).map(|m| ron::to_string(&m.state).unwrap())
     }
 
+    /// Whether a building with this id still stands (built or under construction).
+    pub fn exists(&self, id: u32) -> bool {
+        self.machines.iter().any(|m| m.id == id)
+    }
+
     /// Whether the building is still under construction (idle, not usable).
     pub fn is_building(&self, id: u32) -> bool {
         self.machines.iter().any(|m| m.id == id && m.build_ticks_left > 0)
@@ -1963,7 +1970,7 @@ impl MachineSystem {
             let progress = m.build_progress(alpha)?;
             let size_m = m.placement.kind.size_m(m.placement.length_m);
             let center = Xform::new(&m.placement, self.rates.voxel_m).to_world(Vec3::new(0.0, size_m.y * 0.5, 0.0));
-            Some(BuildingInProgress { id: m.id, center, size_m, progress })
+            Some(BuildingInProgress { id: m.id, center, rotation: m.placement.rotation, size_m, progress })
         })
     }
 

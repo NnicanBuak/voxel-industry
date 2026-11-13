@@ -305,7 +305,7 @@ impl PlayerModel {
         ModelInstance {
             asset: self.body.clone(), transform, animation: self.animation_of(pose.clip), time: pose.time,
             looping, shadow_only, layer: vi_render::ModelLayer::Player,
-            lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: Some(Arc::new(tweak)),
+            lod: vi_render::ModelLodPolicy::MeshOnly, build: None, pose_tweak: Some(Arc::new(tweak)),
         }
     }
 
@@ -559,7 +559,7 @@ impl PlayerModel {
             ),
             animation, time: held.time, looping: true, shadow_only: false,
             layer: vi_render::ModelLayer::World, lod: vi_render::ModelLodPolicy::MeshOnly,
-            pose_tweak: self.tool_tweak(held.tool).map(Arc::new),
+            build: None, pose_tweak: self.tool_tweak(held.tool).map(Arc::new),
         }
     }
 
@@ -596,7 +596,7 @@ impl PlayerModel {
         Some(ModelInstance {
             asset: asset.clone(), transform: to_world * matrix, animation, time: pose.time, looping: !pose.clip.is_one_shot(),
             shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
-            pose_tweak: self.tool_tweak(tool).map(Arc::new),
+            build: None, pose_tweak: self.tool_tweak(tool).map(Arc::new),
         })
     }
 
@@ -646,7 +646,7 @@ impl PlayerModel {
         ModelInstance {
             asset: self.tools.shovel.clone(), transform: body.transform * fit, animation: Some(animation), time,
             looping, shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
-            pose_tweak: blend.map(|blend| Arc::new(vi_render::PoseTweak { blend: Some(blend), ..Default::default() })),
+            build: None, pose_tweak: blend.map(|blend| Arc::new(vi_render::PoseTweak { blend: Some(blend), ..Default::default() })),
         }
     }
 
@@ -714,7 +714,7 @@ impl PlayerModel {
             animation: working.then(|| self.tools.drill.animation_index(DRILL_CLIP)).flatten(),
             time: if pose.clip == Clip::DrillWork { pose.time } else { pose.breath },
             looping: true, shadow_only, layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly,
-            pose_tweak: self.tool_tweak(Tool::HandDrill).map(Arc::new),
+            build: None, pose_tweak: self.tool_tweak(Tool::HandDrill).map(Arc::new),
         }
     }
 
@@ -745,7 +745,7 @@ impl PlayerModel {
         Some(ModelInstance {
             asset: asset.clone(), transform: Mat4::from_cols(r.x_axis.extend(0.0), r.y_axis.extend(0.0), r.z_axis.extend(0.0), origin.extend(1.0)),
             animation: None, time: 0.0, looping: false, shadow_only: false, layer: vi_render::ModelLayer::Player,
-            lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: tweak.map(Arc::new),
+            lod: vi_render::ModelLodPolicy::MeshOnly, build: None, pose_tweak: tweak.map(Arc::new),
         })
     }
 
@@ -907,7 +907,7 @@ mod tests {
         let pose = BodyPose { torso: Vec3::Z, head_yaw: 0.0, head_pitch: 0.0, clip, time, fade: None, aim_yaw: 0.0, aim_pitch: 0.0, aim_weight: 0.0, leg_yaw: 0.0, leg_clip: Clip::Idle, leg_time: 0.0, leg_fade: None, two_hand: false, drilling: false, breath: 0.0, idle_arms: 1.0, grip: 0.0, twist: 0.0, throw: None, mirror: crate::body_rig::FlyMirror::None };
         let body = ModelInstance {
             asset: model.body.clone(), transform: Mat4::IDENTITY, animation: model.animation_of(clip), time, looping: true, shadow_only: false,
-            layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
+            layer: vi_render::ModelLayer::Player, lod: vi_render::ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
         };
         let inst = model.tool_instance(&body, &pose, tool, false).expect("tool model");
         let (min, max) = inst.asset.bounds().unwrap();
@@ -1435,7 +1435,7 @@ mod tests {
         ModelInstance {
             asset: model.body.clone(), transform: Mat4::IDENTITY, animation: model.animation_of(pose.clip), time: pose.time,
             looping: !pose.clip.is_one_shot(), shadow_only: false, layer: vi_render::ModelLayer::Player,
-            lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: Some(Arc::new(model.body_tweak(pose))),
+            lod: vi_render::ModelLodPolicy::MeshOnly, build: None, pose_tweak: Some(Arc::new(model.body_tweak(pose))),
         }
     }
 

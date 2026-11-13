@@ -53,7 +53,7 @@ fn instance(
         shadow_only: false,
         layer: ModelLayer::World,
         lod: ModelLodPolicy::MeshOnly,
-        pose_tweak: None,
+        build: None, pose_tweak: None,
     }
 }
 

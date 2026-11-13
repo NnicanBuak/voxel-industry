@@ -2037,6 +2037,11 @@ mod compact_number_tests {
     fn formats_gameplay_messages_without_losing_punctuation() {
         assert_eq!(compact_text("Stored 12478 units; cost 1250000 cr."), "Stored 12.5K units; cost 1.25M cr.");
     }
+
+    #[test]
+    fn construction_status_reaches_the_target_panel_unchanged() {
+        assert_eq!(compact_text("Drill: building, 40%"), "Drill: building, 40%");
+    }
 }
 
 /// Depot menu text for a waiting cart; `None` means it is in motion.

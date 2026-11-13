@@ -1159,6 +1159,34 @@ pub struct ModelInstance {
     pub lod: crate::ModelLodPolicy,
     /// Cross-fade and bone turns on top of the clip; `None` plays the clip as authored.
     pub pose_tweak: Option<std::sync::Arc<PoseTweak>>,
+    /// Materialisation effect of a building under construction; `None` draws the finished model.
+    pub build: Option<BuildFx>,
+}
+
+/// Scan plane of a building under construction. Every model of one building shares the same
+/// values, so all its nodes are cut by one plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BuildFx {
+    /// Construction progress, 0..1.
+    pub progress: f32,
+    /// Bottom centre of the building, world voxels.
+    pub base: Vec3,
+    /// Unit "up" of the building: the scan plane climbs along it.
+    pub up: Vec3,
+    /// Building height along `up`, voxels.
+    pub height: f32,
+}
+
+impl BuildFx {
+    /// Progress at which the scan plane reaches the top (`BUILD_SCAN_END` in `model_build.wgsl`);
+    /// the rest is the finish flash.
+    pub const SCAN_END: f32 = 0.9;
+
+    /// Layout of `ModelTransform::build` and `build_plane` in `model_build.wgsl`.
+    pub fn uniform(&self) -> [[f32; 4]; 2] {
+        let up = self.up.normalize_or(Vec3::Y);
+        [[self.progress.clamp(0.0, 1.0), self.height.max(1.0), 0.0, 1.0], [up.x, up.y, up.z, up.dot(self.base)]]
+    }
 }
 
 #[cfg(test)]
