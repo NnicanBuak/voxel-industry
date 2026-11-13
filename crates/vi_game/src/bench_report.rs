@@ -147,16 +147,14 @@ impl GpuLog {
         report.num("gpu_samples_skipped", timings.skipped as f64);
         // Every pass is in exactly one category; `pass_sum` adds them once. `frame_span` is the
         // whole GPU frame between encoder timestamps, so `untimed` is what no pass timer covers.
-        let categories: [(&str, fn(&PassTimes) -> f32); 24] = [
+        let categories: [(&str, fn(&PassTimes) -> f32); 22] = [
             ("voxel_world", |t| t.world + t.cache),
             ("rt_trace", |t| t.rt_trace),
             ("rt_shadow", |t| t.rt_shadow),
             ("voxel_world_surface", |t| t.surface),
             ("voxel_world_lighting", |t| if t.surface > 0.0 { (t.world + t.cache - t.surface).max(0.0) } else { 0.0 }),
             ("gltf_models", |t| t.models),
-            ("impostors", |t| t.impostors),
             ("model_shadows", |t| t.model_shadows),
-            ("svt_feedback", |t| t.svt_feedback),
             ("viewmodel_shadows", |t| t.viewmodel_shadows),
             ("viewmodels", |t| t.viewmodels),
             ("voxel_particles", |t| t.particles),

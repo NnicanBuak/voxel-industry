@@ -152,16 +152,6 @@ def main():
     executable.chmod(0o755)
     for asset in ASSETS:
         shutil.copy2(ROOT / "assets" / asset, package / "assets" / asset)
-    vt_source = ROOT / "assets" / "vt"
-    if vt_source.is_dir():
-        vt_output = package / "assets" / "vt"
-        vt_output.mkdir(parents=True, exist_ok=True)
-        for meta in sorted(vt_source.glob("*.vtmeta")):
-            pack = meta.with_suffix(".vtpack")
-            if not pack.is_file():
-                raise SystemExit(f"Missing virtual texture pack: {pack}")
-            shutil.copy2(meta, vt_output / meta.name)
-            shutil.copy2(pack, vt_output / pack.name)
 
     if system == "Darwin":
         # Never publish an executable of the wrong architecture.

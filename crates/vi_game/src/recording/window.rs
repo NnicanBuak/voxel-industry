@@ -316,11 +316,6 @@ pub fn summary_text(frames: &[FrameRecord], wall_s: f64) -> String {
 pub fn run(args: Vec<String>) -> Result<()> {
     let (recording, path) = load(&args)?;
     let materials = replay::load_materials()?;
-    let assets = vi_core::assets::find_assets_dir(env!("VI_ASSET_BUILD_ID"))?;
-    crate::svt::init(
-        std::env::var("VI_SVT").map_or(true, |v| v != "0").then(|| assets.join("vt")),
-        vi_render::SvtSettings::default(),
-    );
     let mut game = replay::build_game(&recording, &path, materials.clone())?;
     // Saves, settings files and autosave stay untouched: the recorded settings only live in memory.
     game.tutorial.enter(crate::tutorial::Step::Complete);
