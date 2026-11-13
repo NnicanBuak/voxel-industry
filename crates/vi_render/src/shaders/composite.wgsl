@@ -126,13 +126,13 @@ fn sky_horizon_glow(ro: vec3f, rd: vec3f) -> vec3f {
 }
 
 // Sunlit dust motes on three camera-centred shells of a world-fixed lattice (reach about 6 m).
-// One cell per shell is tested: three hashes per pixel, no texture reads. Returns coverage 0..1.
+// One cell per shell is tested: three hashes per pixel, no texture reads. Only about 7 % of cells hold a mote, so the air stays calm. Returns coverage 0..1.
 fn dust_motes(ro: vec3f, rd: vec3f, scene_t: f32) -> f32 {
     const MOTE_RADIUS: f32 = 0.05; // voxels: a mote is about 1 cm wide
     var sum = 0.0;
     var t = 10.0;
     for (var k = 0; k < 3; k++) {
-        let cell = t * 0.22;
+        let cell = t * 0.3;
         let id = vec3i(floor((ro + rd * t) / cell));
         let h = hash3f(id + vec3i(k * 57));
         // Slow drift; the centre stays in the middle of its cell so neighbours never clip it.
@@ -145,7 +145,7 @@ fn dust_motes(ro: vec3f, rd: vec3f, scene_t: f32) -> f32 {
         // Never thinner than a pixel; the brightness drops instead.
         let size = max(MOTE_RADIUS, along * pixel_angle() * 0.75);
         let shell = 1.0 - clamp(abs(along - t) / (0.5 * cell), 0.0, 1.0);
-        let seen = select(0.0, 1.0, h.z > 0.35 && along > 0.0 && along < scene_t);
+        let seen = select(0.0, 1.0, h.z > 0.93 && along > 0.0 && along < scene_t);
         sum += (1.0 - smoothstep(0.5 * size, size, miss)) * shell * seen * (MOTE_RADIUS / size);
         t = t * 1.9 + 5.0;
     }
