@@ -16,6 +16,8 @@ pub use impostor::{ImpostorAsset, ImpostorView, ImpostorQuality, ImpostorGeometr
 mod scene_shadows;
 #[cfg(test)]
 mod scene_shadow_tests;
+#[cfg(test)]
+mod shadow_stability_tests;
 mod vortex;
 mod dynamic_light;
 pub use dynamic_light::DynamicLight;

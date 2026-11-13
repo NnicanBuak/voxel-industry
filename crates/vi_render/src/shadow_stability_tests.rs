@@ -1,0 +1,157 @@
+//! Numeric stability of the sun-shadow mask under tiny camera and sun motion (no image viewing).
+//! A frame pair is compared pixel by pixel on the cast-shadow light channel; a change counts as
+//! unexplained when no pixel in the 3x3 neighbourhood of either frame has a gradient that could
+//! account for it (a fixed world function sampled at a shifted pixel grid only changes next to edges).
+use crate::{wgpu, Camera, GraphicsBackend, ModelInstance, SceneParams, VoxelRenderer};
+use glam::{IVec3, Mat4, Quat, Vec3};
+use std::sync::Arc;
+
+const W: usize = 256;
+const H: usize = 192;
+/// Channel difference (0..255) that counts as a visible change.
+const VISIBLE: i32 = 24;
+
+/// Pairs of frames compared by [`Stability`].
+struct Stability {
+    changed: usize,
+    unexplained: usize,
+    edge: usize,
+    largest_unexplained: i32,
+}
+
+fn compare(a: &[u8], b: &[u8]) -> Stability {
+    let at = |img: &[u8], x: usize, y: usize| img[(y * W + x) * 4] as i32;
+    let range = |img: &[u8], x: usize, y: usize| {
+        let (mut lo, mut hi) = (255, 0);
+        for yy in y.saturating_sub(1)..=(y + 1).min(H - 1) {
+            for xx in x.saturating_sub(1)..=(x + 1).min(W - 1) {
+                let v = at(img, xx, yy);
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        hi - lo
+    };
+    let mut out = Stability { changed: 0, unexplained: 0, edge: 0, largest_unexplained: 0 };
+    for y in 0..H {
+        for x in 0..W {
+            let (va, vb) = (at(a, x, y), at(b, x, y));
+            let local = range(a, x, y).max(range(b, x, y));
+            if local >= VISIBLE { out.edge += 1; }
+            let delta = (va - vb).abs();
+            if delta >= VISIBLE {
+                out.changed += 1;
+                // Explained: the neighbourhood spans at least the change (an edge or gradient is here).
+                if local < delta { out.unexplained += 1; out.largest_unexplained = out.largest_unexplained.max(delta); }
+            }
+        }
+    }
+    out
+}
+
+struct Rig {
+    gpu: crate::Gpu,
+    world: vi_world::World,
+    renderer: VoxelRenderer,
+    texture: wgpu::Texture,
+    base: Vec3,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let gpu = pollster::block_on(crate::Gpu::new(GraphicsBackend::Vulkan.instance(), None)).unwrap();
+        let mut world = vi_world::test_util::small_world(64);
+        let rock = world.materials().require("anorthosite").unwrap();
+        let ground = world.generator().surface_radius(Vec3::Y);
+        let base = (world.center() + Vec3::Y * ground).floor();
+        // A wall and a stepped block on the regolith cast shadows over natural ground.
+        let b = base.as_ivec3();
+        for x in 0..14 { for y in -1..9 { for z in 0..2 { world.set(b + IVec3::new(x - 7, y, z - 12), rock); } } }
+        for x in 0..5 { for y in 0..(5 - x) { for z in 0..5 { world.set(b + IVec3::new(x + 6, y, z + 4), rock); } } }
+        let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world);
+        renderer.fog_density = 0.0;
+        renderer.object_draw_radius = 200.0;
+        renderer.progressive = 1;
+        renderer.normals_debug = true;
+        renderer.light_debug = 3;
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow stability"),
+            size: wgpu::Extent3d { width: W as u32, height: H as u32, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        Self { gpu, world, renderer, texture, base }
+    }
+
+    fn model(&self, at: Vec3, scale: Vec3) -> ModelInstance {
+        ModelInstance {
+            asset: Arc::new(crate::ModelAsset::from_slice(&crate::unit_box_glb([0.7, 0.7, 0.7], false)).unwrap()),
+            transform: Mat4::from_scale_rotation_translation(scale, Quat::from_rotation_y(0.4), at),
+            animation: None, time: 0.0, looping: false, shadow_only: false, layer: crate::ModelLayer::World,
+            lod: crate::ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
+        }
+    }
+
+    fn draw(&mut self, camera: &Camera, sun: Vec3) -> Vec<u8> {
+        let scene = SceneParams {
+            helmet_visible: false, flashlight: false, sun_dir: sun.normalize(), sun_intensity: 1.0, exposure: 1.0,
+            sun_visibility: 0.0, earth_dir: Vec3::Z, earth_radius: 0.01, earth_rotation: 0.0, voxel_highlight: None,
+            highlight: None, preview: None, show_flagged_chunks: false, time: 0.0, tick_alpha: 0.0,
+        };
+        let target = self.texture.create_view(&Default::default());
+        self.renderer.set_focus(camera.position);
+        for _ in 0..4 {
+            self.renderer.sync(&self.gpu.device, &self.gpu.queue, &mut self.world);
+            self.renderer.wait_for_active_pipelines(&self.gpu.device);
+            let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+            self.renderer.render(&self.gpu.device, &self.gpu.queue, &mut encoder, &target, (W as u32, H as u32), camera, &scene);
+            self.gpu.queue.submit([encoder.finish()]);
+            self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        }
+        crate::read_texture_rgba8(&self.gpu, &self.texture).unwrap()
+    }
+}
+
+/// Runs the pair measurements for the current renderer settings and prints one line per case.
+fn measure(rig: &mut Rig, label: &str) -> Vec<(String, Stability)> {
+    let models = [rig.model(rig.base + Vec3::new(-14.0, 4.0, 2.0), Vec3::new(5.0, 8.0, 5.0)),
+        rig.model(rig.base + Vec3::new(14.0, 3.0, -4.0), Vec3::new(4.0, 6.0, 4.0))];
+    rig.renderer.set_models(&rig.gpu.device, &rig.gpu.queue, &models).unwrap();
+    let eye = rig.base + Vec3::new(2.0, 9.0, 34.0);
+    let aim = rig.base + Vec3::new(0.0, 1.0, -4.0);
+    let forward = (aim - eye).normalize();
+    let camera = |yaw_deg: f32| Camera {
+        position: eye, forward: Quat::from_axis_angle(Vec3::Y, yaw_deg.to_radians()) * forward, up: Vec3::Y,
+        fov_y: 55f32.to_radians(),
+    };
+    let sun = Vec3::new(0.55, 0.42, 0.35);
+    let sun_turned = |deg: f32| Quat::from_axis_angle(Vec3::Y, deg.to_radians()) * sun;
+    let reference = rig.draw(&camera(0.0), sun);
+    let mut out = Vec::new();
+    let again = rig.draw(&camera(0.0), sun);
+    out.push(("same frame".to_string(), compare(&reference, &again)));
+    for deg in [0.05, 0.25, 1.0] {
+        let image = rig.draw(&camera(deg), sun);
+        out.push((format!("camera yaw {deg} deg"), compare(&reference, &image)));
+    }
+    for deg in [0.05, 0.25, 1.0] {
+        let image = rig.draw(&camera(0.0), sun_turned(deg));
+        out.push((format!("sun azimuth {deg} deg"), compare(&reference, &image)));
+    }
+    for (name, s) in &out {
+        println!("{label:>10} | {name:<20} | changed {:5} unexplained {:5} edge px {:5} largest {:3}", s.changed, s.unexplained, s.edge, s.largest_unexplained);
+    }
+    out
+}
+
+#[test]
+#[ignore = "requires a native GPU; prints shadow mask stability numbers"]
+fn shadow_mask_stability_report() {
+    let mut rig = Rig::new();
+    for (label, models, voxel) in [("tri-hard", true, false), ("tri-pixel", true, true), ("no-model", false, false)] {
+        rig.renderer.model_shadows = models;
+        rig.renderer.voxel_object_shadows = voxel;
+        measure(&mut rig, label);
+    }
+}
