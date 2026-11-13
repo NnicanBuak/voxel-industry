@@ -783,3 +783,80 @@ fn sky_visibility_of_open_ground_ignores_light_settle_state() {
     println!("cave mean {cave_mean} sky visibility mean settled {} pending {} max diff {}", mean(&settled), mean(&pending), max_diff);
     assert!(max_diff < 0.05, "pending light changes open-ground sky visibility by {max_diff}");
 }
+
+/// Mean neighbour-to-neighbour jump of the sun gate (`sun_sky_access`) along a dense grid of ground
+/// points that sit on the surface, alternately `jitter` voxels above and below it. `settle_steps` limits
+/// the light flood, so a small count leaves the field pending (as it is while the camera moves).
+fn ground_gate_roughness(jitter: f32, settle_steps: usize) -> (f32, f32) {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let mut world = vi_world::test_util::small_world(64);
+    let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world, gpu.pipeline_cache.clone());
+    let centre = world.center();
+    let cam = centre + Vec3::Y * (world.radius() + 6.0);
+    renderer.set_focus(cam);
+    for _ in 0..settle_steps {
+        renderer.sync(&gpu.device, &gpu.queue, &mut world);
+        if renderer.light_settled() {
+            break;
+        }
+    }
+    let (o, f) = (renderer.light.field.origin(), renderer.light.far.origin());
+    let mut frame = FrameUniforms::zeroed();
+    frame.light_origin = [o.x, o.y, o.z, LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.light_far = [f.x, f.y, f.z, FAR_LIGHT_WINDOW.trailing_zeros() as i32];
+    if !renderer.light_settled() {
+        frame.light_origin[3] *= -1;
+        frame.light_far[3] *= -1;
+    }
+    frame.sun_dir = [0.0, 1.0, 0.0, 1.0];
+    frame.world = [centre.x, centre.y, centre.z, 0.0];
+    frame.dims = [renderer.gpu_world.dims(), 0, 0, renderer.gpu_world.root_height()];
+    frame.terrain = renderer.terrain;
+    frame.generator = renderer.generator;
+    frame.helmet[1] = renderer.gpu_world.explicit_radius();
+    frame.helmet[3] = renderer.terrain_lipschitz;
+    frame.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+    frame.cam_fwd = [0.0, 0.0, 1.0, 0.0];
+    frame.params = [0.0, 1.0, 1.0, -1.0];
+    const N: i32 = 48;
+    let mut points = Vec::new();
+    for iz in 0..N {
+        for ix in 0..N {
+            let off = Vec3::new(ix as f32 * 0.4, 0.0, iz as f32 * 0.4);
+            let dir = (Vec3::Y * (world.radius() * 0.9) + off).normalize();
+            let lift = if (ix + iz) % 2 == 0 { jitter } else { -jitter };
+            // The terrain top is on the voxel boundary: snap to it so the cell below is solid.
+            let r = world.generator().surface_radius(dir);
+            let p = centre + dir * (r + lift);
+            points.push([p.x, p.y, p.z, 0.0]);
+        }
+    }
+    let a = run_probe(&gpu, &renderer, &frame, &points);
+    let n = N as usize;
+    let mut sum = 0.0;
+    let mut cnt = 0.0;
+    for z in 0..n {
+        for x in 0..n - 1 {
+            sum += (a[z * n + x][2] - a[z * n + x + 1][2]).abs();
+            cnt += 1.0;
+        }
+    }
+    (sum / cnt, a.iter().map(|v| v[2]).sum::<f32>() / a.len() as f32)
+}
+
+/// While the light field is pending the sun gate used to flip from pixel to pixel on open ground: a
+/// surface hit lies on a voxel face, so the sky probe started in the solid voxel or in the air above
+/// it. Measured before the fix (pending after 1 flood step, points 0.002 voxel around the surface):
+/// roughness 0.177, mean 0.663. After: 0.0009 and 1.313, equal to the settled field.
+#[test]
+#[ignore = "requires native GPU"]
+fn sun_gate_on_open_ground_does_not_speckle_while_light_is_pending() {
+    let (_, settled_mean) = ground_gate_roughness(0.002, 4000);
+    for steps in [1, 2] {
+        let (rough, mean) = ground_gate_roughness(0.002, steps);
+        println!("pending after {steps} steps: roughness {rough:.4} mean {mean:.3} (settled mean {settled_mean:.3})");
+        assert!(rough < 0.01, "neighbouring ground points differ by {rough} on average");
+        // A lit silhouette or surface never drops to black on the neighbouring frame.
+        assert!(mean > 0.9 * settled_mean, "pending mean {mean} vs settled {settled_mean}");
+    }
+}

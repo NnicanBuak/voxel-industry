@@ -2022,7 +2022,12 @@ var<private> sky_probe_cell: vec3i = vec3i(-1);
 var<private> sky_probe_open: bool = false;
 fn surface_sky_level(p: vec3f, sky: f32) -> f32 {
     if (sky >= 0.9 || (frame.light_origin.w >= 0 && frame.light_far.w >= 0)) { return sky; }
-    let cell = vec3i(floor(p));
+    // A surface hit lies on a voxel face: floor(p) alone flips between the solid voxel and the air
+    // above it from pixel to pixel. Lift by 3/4 voxel along the radial up so the probe starts in air
+    // above a top face and still inside rock under a ceiling.
+    let radial = p - frame.world.xyz;
+    let lifted = p + radial * (0.75 * inverseSqrt(max(dot(radial, radial), 1.0)));
+    let cell = vec3i(floor(lifted));
     if (any(cell != sky_probe_cell)) {
         sky_probe_cell = cell;
         // Proven open sky wins. An inconclusive probe (step budget, coarse proxy) is open only where
