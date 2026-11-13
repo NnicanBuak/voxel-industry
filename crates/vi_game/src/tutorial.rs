@@ -5,7 +5,7 @@ use anyhow::Result;
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use vi_core::units::VOXELS_PER_METRE as VPM;
-use vi_render::{ModelAsset, ModelInstance, ModelLayer, ModelLodPolicy};
+use vi_render::{ModelAsset, ModelInstance, ModelLayer};
 
 const TOUCHDOWN_S: f32 = 8.0;
 const CAPSULE_OPEN_S: f32 = 0.5;
@@ -59,7 +59,6 @@ pub struct LandingCapsule {
 impl LandingCapsule {
     pub fn new() -> Result<Self> {
         let mut asset = ModelAsset::from_slice(include_bytes!("../../../assets/models/capsule.glb"))?;
-        crate::svt::attach(&mut asset, "capsule");
         let opening = asset.combine_animations("landing_open")?;
         Ok(Self { asset: Arc::new(asset), opening })
     }
@@ -73,7 +72,7 @@ impl LandingCapsule {
             looping: false,
             shadow_only: false,
             layer: ModelLayer::World,
-            lod: ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
+            build: None, pose_tweak: None,
         }
     }
 }

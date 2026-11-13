@@ -90,7 +90,7 @@ fn gltf_pbr_gpu_regression() {
         animation: Some(0),
         time: 0.0,
         looping: false,
-        shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
+        shadow_only: false, layer: crate::ModelLayer::World, build: None, pose_tweak: None,
     };
     renderer
         .set_models(&gpu.device, &gpu.queue, &[instance.clone()])
@@ -298,5 +298,5 @@ fn shaders_cut_shadow_and_dither_with_the_same_plane() {
     let build = shader("model_build");
     assert!(build.contains("const BUILD_SCAN_END: f32 = 0.9;"), "SCAN_END mirrored");
     assert!(build.contains("BUILD_CYAN * 6.0"), "rim is HDR, above 1 for bloom");
-    assert!(build.contains("impostor_dither(pixel, BUILD_DITHER_SEED)"), "dither, no alpha blending");
+    assert!(build.contains("build_dither(pixel, BUILD_DITHER_SEED)"), "dither, no alpha blending");
 }

@@ -24,14 +24,16 @@ fn main() {
         ("RT GI", format!("{rt_trace}\n{}", read("rt_gi"))),
         ("RT light", format!("{rt}
 {}", read("rt_light"))),
-        ("impostor bake",read("impostor_bake")),
-        ("impostor",format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}\n{}\n{}\n{}",read("model_lighting"),read("impostor_dither"),read("impostor_surface"),read("impostor"))),
         ("vortex", read("vortex")),
         ("taa", read("taa")),
-        ("model shadow", format!("{}\n{}\n{}\n{}\n{}",read("impostor_dither"),read("model_build"),read("virtual_texture"),read("virtual_texture_sample"),read("model_shadow"))),
-        ("impostor shadow",format!("{}\n{}\n{}\n{}",read("model_lighting").split("fn shade_model_surface").next().unwrap(),read("impostor_dither"),read("impostor_surface"),read("impostor_shadow"))),
+        ("model shadow", format!("{}
+{}", read("model_build"), read("model_shadow"))),
         ("voxel particles and smoke", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("particles"))),
-        ("glTF PBR and SVT feedback", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", format!("{}\n{}\n{}\n{}\n{}\n{}\n{}", read("impostor_dither"),read("model_build"),read("model_lighting"),read("virtual_texture"),read("virtual_texture_sample"),read("model"),read("vt_feedback")))),
+        ("glTF PBR", format!("const BUILDING_GRID_INV: f32 = 0.2;
+{common}
+{}
+{}
+{}", read("model_build"), read("model_lighting"), read("model"))),
         ("cached", cached.clone()),
         ("GI", format!("{cached}\n{}", read("cached_gi"))),
         ("HVIC", format!("{cached}\n{}", read("hvic"))),

@@ -54,7 +54,6 @@ pub(crate) struct MaterialUniform {
 pub(crate) struct DrawUniform {
     model: [[f32; 4]; 4],
     normal: [[f32; 4]; 4],
-    lod: [f32;4],
     /// `BuildFx::uniform`: progress/height/flag, then the base plane. Zero for finished models.
     build: [[f32; 4]; 2],
 }
@@ -70,10 +69,6 @@ struct Material {
     group: wgpu::BindGroup,
     // Keep cache entries alive while the bind group uses their textures.
     _textures: Vec<Arc<CachedTexture>>,
-    /// Keeps the virtual texture registration (table range and pages) alive.
-    _vt: Option<Arc<crate::vt::VtRegistration>>,
-    /// Sampled through SVT; drawn by the feedback pass.
-    virtual_texture: bool,
     blend: bool,
     uniform: MaterialUniform,
     buffer: wgpu::Buffer,
@@ -103,7 +98,6 @@ struct Draw {
     group: wgpu::BindGroup,
     center: Vec3,
     uploaded_world: Option<Mat4>,
-    lod: [f32;4],
     build: [[f32; 4]; 2],
     /// Mesh node switched off by the instance's `PoseTweak::hidden_meshes`: never drawn or skinned.
     hidden: bool,
@@ -170,7 +164,6 @@ pub(crate) struct ModelPipelines {
     shadow: wgpu::RenderPipeline,
     material_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
-    vt_feedback: Option<wgpu::RenderPipeline>,
 }
 
 pub(crate) struct ModelRenderer {
@@ -187,12 +180,6 @@ pub(crate) struct ModelRenderer {
     textures: HashMap<TextureKey, Vec<Weak<CachedTexture>>>,
     settings: crate::ModelPbrSettings,
     pub(crate) pending: Vec<ModelInstance>,
-    pub(crate) impostors: crate::impostor_gpu::ImpostorRenderer,
-    lod_weights: HashMap<u64,f32>,
-    card_shadow_key: u64,
-    vt: crate::vt::VirtualTextureManager,
-    /// `None` when fragment shaders cannot write storage buffers (pages then stay at the tail).
-    vt_feedback: Option<wgpu::RenderPipeline>,
 }
 
 impl ModelRenderer {
@@ -200,7 +187,6 @@ impl ModelRenderer {
         device: &wgpu::Device,
         scene_layout: &wgpu::BindGroupLayout,
         shadow_layout: &wgpu::BindGroupLayout,
-        vt: &crate::vt::VirtualTextureManager,
         cache: Option<&wgpu::PipelineCache>,
     ) -> ModelPipelines {
         let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
@@ -242,16 +228,14 @@ impl ModelRenderer {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glTF PBR"),
-            bind_group_layouts: &[Some(scene_layout), Some(&material_layout), Some(&draw_layout), Some(&vt.sample_layout)],
+            bind_group_layouts: &[Some(scene_layout), Some(&material_layout), Some(&draw_layout)],
             immediate_size: 0,
         });
         let source = format!(
             "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}",
             vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
             crate::shader_src::COMMON,
-            [include_str!("shaders/impostor_dither.wgsl"), include_str!("shaders/model_build.wgsl"), include_str!("shaders/model_lighting.wgsl"),
-                include_str!("shaders/virtual_texture.wgsl"), include_str!("shaders/virtual_texture_sample.wgsl"),
-                include_str!("shaders/model.wgsl"), include_str!("shaders/vt_feedback.wgsl")].join("\n")
+            [include_str!("shaders/model_build.wgsl"), include_str!("shaders/model_lighting.wgsl"), include_str!("shaders/model.wgsl")].join("\n")
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("glTF PBR"),
@@ -306,12 +290,11 @@ impl ModelRenderer {
         };
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("glTF triangle shadow"),
-            source: wgpu::ShaderSource::Wgsl([include_str!("shaders/impostor_dither.wgsl"), include_str!("shaders/model_build.wgsl"), include_str!("shaders/virtual_texture.wgsl"),
-                include_str!("shaders/virtual_texture_sample.wgsl"), include_str!("shaders/model_shadow.wgsl")].join("\n").into()),
+            source: wgpu::ShaderSource::Wgsl([include_str!("shaders/model_build.wgsl"), include_str!("shaders/model_shadow.wgsl")].join("\n").into()),
         });
         let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glTF triangle shadow"),
-            bind_group_layouts: &[Some(shadow_layout), Some(&material_layout), Some(&draw_layout), Some(&vt.sample_layout)],
+            bind_group_layouts: &[Some(shadow_layout), Some(&material_layout), Some(&draw_layout)],
             immediate_size: 0,
         });
         let shadow = device.create_render_pipeline_gated(&wgpu::RenderPipelineDescriptor {
@@ -332,14 +315,6 @@ impl ModelRenderer {
             }),
             multisample: Default::default(), cache,
         });
-        let vt_feedback = vt.feedback_layout.as_ref().map(|feedback_layout| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("SVT feedback"),
-                bind_group_layouts: &[Some(scene_layout), Some(&material_layout), Some(&draw_layout), Some(feedback_layout)],
-                immediate_size: 0,
-            });
-            crate::vt::feedback_pipeline(device, &shader, &layout, &attributes, cache)
-        });
         ModelPipelines {
             opaque: pipeline(false, false),
             blended: pipeline(true, false),
@@ -347,7 +322,6 @@ impl ModelRenderer {
             shadow,
             material_layout,
             draw_layout,
-            vt_feedback,
         }
     }
 
@@ -357,16 +331,13 @@ impl ModelRenderer {
         shadow_layout: &wgpu::BindGroupLayout,
         registry: Option<&Arc<crate::ShaderCache>>,
     ) -> Self {
-        let vt = crate::vt::VirtualTextureManager::new(device);
         let cache = registry.and_then(|registry| registry.pipeline.as_ref());
-        let compile = || Self::compile(device, scene_layout, shadow_layout, &vt, cache);
-        let ModelPipelines { opaque, blended, wire, shadow, material_layout, draw_layout, vt_feedback } = match registry {
+        let compile = || Self::compile(device, scene_layout, shadow_layout, cache);
+        let ModelPipelines { opaque, blended, wire, shadow, material_layout, draw_layout } = match registry {
             Some(registry) => registry.models.get_or_init(compile).clone(),
             None => compile(),
         };
         Self {
-            vt,
-            vt_feedback,
             shadow,
             shadow_revision: 0,
             opaque,
@@ -380,118 +351,22 @@ impl ModelRenderer {
             textures: HashMap::new(),
             settings: Default::default(),
             pending: Vec::new(),
-            impostors: crate::impostor_gpu::ImpostorRenderer::new(device, scene_layout, registry.cloned()),
-            lod_weights: HashMap::new(),
-            card_shadow_key: 0,
         }
     }
 
-    /// Builds the model, shadow, SVT-feedback and all nine impostor pipelines into the registry.
+    /// Builds the model and shadow pipelines into the registry.
     pub(crate) fn precompile(
         device: &wgpu::Device, scene_layout: &wgpu::BindGroupLayout, shadow_layout: &wgpu::BindGroupLayout,
         registry: &Arc<crate::ShaderCache>,
     ) {
-        let renderer = Self::new(device, scene_layout, shadow_layout, Some(registry));
-        renderer.impostors.precompile_all(device);
+        Self::new(device, scene_layout, shadow_layout, Some(registry));
         registry.save();
     }
 
-    pub(crate) fn prepare_lod(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, camera: &crate::Camera,
-        size: (u32,u32), settings: crate::ImpostorLodSettings, radius: f32, wire: bool) -> Result<()> {
-        let inputs=self.pending.clone(); let mut meshes=Vec::new(); let mut cards=Vec::new(); let mut weights=HashMap::new();
-        for instance in inputs {
-            let mut weight=0.0;
-            if let (crate::ModelLodPolicy::Auto {id}, Some(asset))=(instance.lod,instance.asset.impostor()) {
-                if instance.layer == crate::ModelLayer::World && !instance.shadow_only && !wire && self.settings.maps == [true;5] && self.settings.normal_scale == 1.0 && instance.animation.is_none() && instance.transform.determinant().abs()>1e-12 {
-                    let px=crate::impostor::projected_pixels(asset.bounds_min,asset.bounds_max,instance.transform,camera,size);
-                    let quality_px=crate::impostor::quality_pixels(px,asset.bounds_min,asset.bounds_max,instance.transform);
-                    weight=asset.lod_weight(settings,quality_px,self.lod_weights.get(&id).copied()); weights.insert(id,weight);
-                }
-            }
-            if weight>0.0 {cards.push((instance.clone(),weight));}
-            if weight<1.0 {meshes.push(instance);}
-        }
-        if self.lod_weights != weights { self.shadow_revision = self.shadow_revision.wrapping_add(1); }
-        let mut shadow_key = std::collections::hash_map::DefaultHasher::new();
-        for (card, weight) in &cards {
-            (Arc::as_ptr(&card.asset) as usize).hash(&mut shadow_key);
-            for v in card.transform.to_cols_array() { v.to_bits().hash(&mut shadow_key); }
-            weight.to_bits().hash(&mut shadow_key);
-        }
-        let key = shadow_key.finish();
-        if self.card_shadow_key != key { self.card_shadow_key = key; self.shadow_revision = self.shadow_revision.wrapping_add(1); }
-        self.lod_weights=weights;
-        self.impostors.prepare(device,queue,&cards,camera,size,radius,settings,self.settings)?;
-        let result = self.set_instances(device,queue,&meshes);
-        // After uploads so stacks registered by new materials are in this frame's table.
-        self.vt.update(device, queue);
-        result
-    }
-
-    pub fn set_svt_settings(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, settings: crate::vt::SvtSettings) {
-        self.vt.set_settings(device, queue, settings);
-    }
-
-    pub fn svt_stats(&self) -> crate::vt::SvtStats {
-        self.vt.stats()
-    }
-
-    /// Visible virtualized draws, with the scene group they need (viewmodels use their own camera).
-    fn vt_draws(&self, camera: Vec3, draw_radius: f32) -> impl Iterator<Item = (bool, &Draw, &Material)> {
-        self.instances
-            .iter()
-            .filter(move |i| !i.shadow_only && (i.layer == crate::ModelLayer::Viewmodel
-                || i.asset.impostor().is_some()
-                || crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius)))
-            .flat_map(|i| i.draws.iter().filter(|d| !d.hidden).map(move |d| (i, d)))
-            .filter_map(|(i, d)| {
-                let m = i.materials[d.material].as_ref()?;
-                (m.virtual_texture && !m.blend).then_some((i.layer == crate::ModelLayer::Viewmodel, d, m))
-            })
-    }
-
-    /// Reserves the SVT feedback pass of this frame; `false` when nothing virtualized is visible,
-    /// feedback is unsupported or paused, or every readback slot is still busy.
-    pub(crate) fn prepare_vt_feedback(&mut self, device: &wgpu::Device, internal: (u32, u32), camera: Vec3, draw_radius: f32) -> bool {
-        self.vt_feedback.is_some() && self.vt_draws(camera, draw_radius).next().is_some() && self.vt.begin_feedback(device, internal)
-    }
-
-    /// Records the feedback pass reserved by `prepare_vt_feedback`. Returns its draw calls.
-    pub(crate) fn encode_vt_feedback(&mut self, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::BindGroup, viewmodel_scene: &wgpu::BindGroup,
-        camera: Vec3, draw_radius: f32, timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>) -> u32 {
-        let Some(pipeline) = &self.vt_feedback else { return 0 };
-        let Some((depth, group)) = self.vt.feedback_targets() else { return 0 };
-        self.vt.clear_feedback(encoder);
-        let mut count = 0;
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("SVT feedback"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: timestamps,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(3, group, &[]);
-            let mut bound = Bound::default();
-            let mut scene_bound = None;
-            for (viewmodel, draw, material) in self.vt_draws(camera, draw_radius) {
-                if scene_bound != Some(viewmodel) {
-                    pass.set_bind_group(0, if viewmodel { viewmodel_scene } else { scene }, &[]);
-                    scene_bound = Some(viewmodel);
-                }
-                Self::bind(&mut pass, &mut bound, draw, material, false);
-                pass.draw_indexed(0..draw.mesh.count, 0, 0..1);
-                count += 1;
-            }
-        }
-        self.vt.finish_feedback(encoder);
-        count
+    /// Uploads the instances queued in `pending` for this frame.
+    pub(crate) fn prepare_instances(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<()> {
+        let inputs = self.pending.clone();
+        self.set_instances(device, queue, &inputs)
     }
 
     pub fn set_settings(&mut self, queue: &wgpu::Queue, settings: crate::ModelPbrSettings) {
@@ -564,9 +439,8 @@ impl ModelRenderer {
             gpu.layer = instance.layer;
             gpu.shadow_only = instance.shadow_only;
             let state = InstanceState::new(instance);
-            let fade = match instance.lod { crate::ModelLodPolicy::Auto { id } => [self.lod_weights.get(&id).copied().unwrap_or(0.0), (id & 65535) as f32,0.0,0.0], _ => [0.0;4] };
             let build = instance.build.map_or([[0.0; 4]; 2], |b| b.uniform());
-            if gpu.state.as_ref() == Some(&state) && gpu.draws.first().is_none_or(|d| d.lod == fade && d.build == build) {
+            if gpu.state.as_ref() == Some(&state) && gpu.draws.first().is_none_or(|d| d.build == build) {
                 continue;
             }
             let pose = instance
@@ -646,7 +520,7 @@ impl ModelRenderer {
                 // Animated assets often contain rigid nodes. Keep their GPU uniforms and
                 // inverse matrices until the node transform actually changes. Skinned bounds
                 // and vertices above still update even when the mesh node itself stays put.
-                if draw.uploaded_world != Some(world) || draw.lod != fade || draw.build != build {
+                if draw.uploaded_world != Some(world) || draw.build != build {
                     shadow_changed = true;
                     // Zero-scale animation keys are valid; hide degenerate geometry without NaNs.
                     let normal = if world.determinant().abs() > 1e-12 {
@@ -658,7 +532,6 @@ impl ModelRenderer {
                         &draw.uniform,
                         0,
                         bytemuck::bytes_of(&DrawUniform {
-                            lod: fade,
                             build,
                             model: world.to_cols_array_2d(),
                             normal: normal.to_cols_array_2d(),
@@ -666,7 +539,6 @@ impl ModelRenderer {
                     );
                     crate::renderer::note_upload(std::mem::size_of::<DrawUniform>());
                     draw.uploaded_world = Some(world);
-                    draw.lod = fade;
                     draw.build = build;
                 }
             }
@@ -745,7 +617,6 @@ impl ModelRenderer {
                         group,
                         center: Vec3::ZERO,
                         uploaded_world: None,
-                        lod: [0.0;4],
                         build: [[0.0; 4]; 2],
                         hidden: false,
                     });
@@ -826,9 +697,6 @@ impl ModelRenderer {
             uv.iter().all(|&i| i <= 1),
             "glTF PBR supports TEXCOORD_0 and TEXCOORD_1"
         );
-        // Virtualized materials bind 1×1 defaults: their maps stream into the SVT atlases instead.
-        let vt_stack = asset.vt.as_ref().and_then(|set| Some((set, set.stack_for_material(m.index()?)?)));
-        let vt_registration = vt_stack.map(|(set, _)| self.vt.register(device, queue, set));
         let alpha = match m.alpha_mode() {
             gltf::material::AlphaMode::Opaque => 0.0,
             gltf::material::AlphaMode::Mask => 1.0,
@@ -860,11 +728,6 @@ impl ModelRenderer {
             switches: [0; 4],
         };
         apply_settings(&mut uniform, self.settings);
-        if let (Some((set, stack)), Some(registration)) = (vt_stack, &vt_registration) {
-            let meta = &set.meta.stacks[stack];
-            uniform.switches[2] = registration.header(stack);
-            uniform.switches[3] = meta.layers as u32 | (meta.uv_set as u32) << 5;
-        }
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("glTF material"),
             contents: bytemuck::bytes_of(&uniform),
@@ -880,7 +743,6 @@ impl ModelRenderer {
         let mut views = Vec::new();
         let mut samplers = Vec::new();
         for (i, texture) in textures.iter().enumerate() {
-            let texture = texture.as_ref().filter(|_| vt_stack.is_none());
             let (width, height, pixels) = if let Some(t) = texture {
                 rgba8(&asset.images[t.source().index()])?
             } else {
@@ -968,8 +830,6 @@ impl ModelRenderer {
         Ok(Material {
             group,
             _textures: views,
-            virtual_texture: vt_registration.as_ref().is_some_and(|r| r.header(vt_stack.unwrap().1) != 0),
-            _vt: vt_registration,
             blend: alpha == 2.0,
             uniform,
             buffer,
@@ -1038,12 +898,11 @@ impl ModelRenderer {
 
     pub fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, exclude_player: bool) -> u32 {
         pass.set_pipeline(&self.shadow);
-        pass.set_bind_group(3, self.vt.sample_group(), &[]);
         let mut bound = Bound::default();
         let mut count = 0;
         for instance in &self.instances {
             if instance.layer == crate::ModelLayer::Viewmodel || (exclude_player && instance.layer == crate::ModelLayer::Player) { continue; }
-            if instance.asset.impostor().is_none() && !crate::renderer::within_object_radius(instance.center - camera, instance.radius, draw_radius) {
+            if !crate::renderer::within_object_radius(instance.center - camera, instance.radius, draw_radius) {
                 continue;
             }
             for draw in instance.draws.iter().filter(|d| !d.hidden) {
@@ -1057,20 +916,17 @@ impl ModelRenderer {
         count
     }
 
-    /// `impostors` draws the impostor LOD first; the profiler passes false to time it separately.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool, set: DrawSet, impostors: bool) -> ModelDrawStats {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: Vec3, draw_radius: f32, wire: bool, set: DrawSet) -> ModelDrawStats {
         let viewmodel = set == DrawSet::Viewmodel;
         let mut blended = Vec::new();
         let mut stats = ModelDrawStats::default();
-        if impostors && !wire && !viewmodel { let (instances, calls) = self.impostors.draw(pass); stats.drawn += instances; stats.draw_calls += calls; }
-        pass.set_bind_group(3, self.vt.sample_group(), &[]);
         let mut bound = Bound::default();
         for i in self.instances.iter().filter(|i| !i.shadow_only && set.includes(i.layer)) {
-            if !viewmodel && i.asset.impostor().is_none() && !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
+            if !viewmodel && !crate::renderer::within_object_radius(i.center - camera, i.radius, draw_radius) {
                 stats.culled += 1;
                 continue;
             }
-            if i.draws.first().is_none_or(|d| d.lod[0] == 0.0) { stats.drawn += 1; }
+            stats.drawn += 1;
             stats.draw_calls += i.draws.iter().filter(|d| !d.hidden).count() as u32;
             for d in i.draws.iter().filter(|d| !d.hidden) {
                 let m = i.materials[d.material].as_ref().expect("visible material uploaded");
@@ -1121,12 +977,6 @@ impl ModelRenderer {
     }
 }
 
-pub(crate) fn impostor_material(settings: crate::ModelPbrSettings) -> MaterialUniform {
-    use bytemuck::Zeroable;
-    let mut material=MaterialUniform::zeroed();material.factors[3]=1.0;
-    apply_settings(&mut material,settings);material
-}
-
 pub(crate) fn apply_settings(m: &mut MaterialUniform, s: crate::ModelPbrSettings) {
     m.controls = [
         s.metallic_override.map_or(-1.0, |v| v.clamp(0.0, 1.0)),
@@ -1141,9 +991,8 @@ pub(crate) fn apply_settings(m: &mut MaterialUniform, s: crate::ModelPbrSettings
             .enumerate()
             .fold(0, |a, (i, &b)| a | ((b as u32) << i)),
         s.debug_view,
-        // Virtual texture stack header and layer flags belong to the material.
-        m.switches[2],
-        m.switches[3],
+        0,
+        0,
     ];
 }
 
@@ -1204,7 +1053,7 @@ mod tests {
             animation: None,
             time: 0.0,
             looping: false,
-            shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
+            shadow_only: false, layer: crate::ModelLayer::World, build: None, pose_tweak: None,
         }
     }
 

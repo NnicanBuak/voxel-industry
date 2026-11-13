@@ -8,11 +8,6 @@ mod box_models;
 pub mod debris_gpu;
 mod model;
 mod model_gpu;
-pub mod impostor;
-#[cfg(feature = "impostor-bake")]
-pub mod impostor_bake;
-mod impostor_gpu;
-pub use impostor::{ImpostorAsset, ImpostorView, ImpostorQuality, ImpostorGeometry, ImpostorLodSettings, ImpostorLodPolicy, ModelLodPolicy};
 mod scene_shadows;
 #[cfg(test)]
 mod scene_shadow_tests;
@@ -50,8 +45,6 @@ mod svo;
 mod voxel_buffers;
 mod voxel_normals;
 pub mod work_ledger;
-pub mod vt;
-pub use vt::{SvtDebugView, SvtSettings, SvtStats, VirtualTextureSet};
 
 pub use gpu::{read_texture_rgba8, Gpu, GraphicsBackend};
 pub use rt::{RenderMode, RtStatus};

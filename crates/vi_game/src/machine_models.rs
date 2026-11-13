@@ -12,7 +12,6 @@ use vi_render::{ModelAsset, ModelInstance};
 
 use crate::tutorial::LandingCapsule;
 
-include!(concat!(env!("OUT_DIR"), "/impostor_registry.rs"));
 
 const DRILL: &[u8] = include_bytes!("../../../assets/models/drill.glb");
 const COMPRESSOR: &[u8] = include_bytes!("../../../assets/models/compressor.glb");
@@ -29,18 +28,12 @@ struct ModelPart {
 }
 
 impl ModelPart {
-    fn load_baked(bytes: &[u8], name: &str) -> Result<Self> {
-        let mut asset=ModelAsset::from_slice(bytes)?;
-        crate::svt::attach(&mut asset, name);
-        asset.attach_impostor(baked_impostor(name).ok_or_else(||anyhow::anyhow!("missing compiled impostor {name}"))?)?;
-        Ok(Self {asset:Arc::new(asset),animation:None})
+    fn load_baked(bytes: &[u8], _name: &str) -> Result<Self> {
+        Ok(Self { asset: Arc::new(ModelAsset::from_slice(bytes)?), animation: None })
     }
 
-    /// `name` selects the virtual texture pack; parts of one file share its registration.
-    fn load(bytes: &[u8], name: &str, roots: &[&str], animation: Option<&str>) -> Result<Self> {
+    fn load(bytes: &[u8], _name: &str, roots: &[&str], animation: Option<&str>) -> Result<Self> {
         let mut asset = ModelAsset::from_slice(bytes)?;
-        // Before `select_roots`: the pack is bound to the whole file's content hash.
-        crate::svt::attach(&mut asset, name);
         let animation = match animation {
             Some(name) => Some(asset.combine_animations(name)?),
             None => None,
@@ -55,11 +48,6 @@ impl ModelPart {
 
     fn instance_scaled(&self, placement: Placement, scale: Vec3, offset_m: Vec3, time: f32) -> ModelInstance {
         let voxels_per_metre = vi_core::units::VOXELS_PER_METRE;
-        use std::hash::{Hash,Hasher};
-        let mut key=std::collections::hash_map::DefaultHasher::new();
-        placement.origin.to_array().map(f32::to_bits).hash(&mut key);
-        (Arc::as_ptr(&self.asset) as usize).hash(&mut key);
-        let lod=if self.asset.impostor().is_some() {vi_render::ModelLodPolicy::Auto {id:key.finish()}} else {vi_render::ModelLodPolicy::MeshOnly};
         ModelInstance {
             asset: self.asset.clone(),
             transform: Mat4::from_scale_rotation_translation(
@@ -70,7 +58,7 @@ impl ModelPart {
             animation: self.animation,
             time,
             looping: self.animation.is_some(),
-            shadow_only: false, layer: vi_render::ModelLayer::World, lod, build: None, pose_tweak: None,
+            shadow_only: false, layer: vi_render::ModelLayer::World, build: None, pose_tweak: None,
         }
     }
 }
@@ -118,7 +106,7 @@ impl MachineModels {
             * Mat4::from_translation(-DRONE_CENTER_M);
         Some(ModelInstance {
             asset, transform, animation: None, time: 0.0, looping: false, shadow_only: false,
-            layer: vi_render::ModelLayer::World, lod: vi_render::ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
+            layer: vi_render::ModelLayer::World, build: None, pose_tweak: None,
         })
     }
 
@@ -158,8 +146,6 @@ impl MachineModels {
             let fx = build_fx(&pose.placement, progress);
             for model in &mut out[first..] {
                 model.build = Some(fx);
-                // An impostor would show the finished building.
-                model.lod = vi_render::ModelLodPolicy::MeshOnly;
             }
         }
         out
@@ -314,7 +300,6 @@ mod tests {
             assert!(fx.up.abs_diff_eq(placement.rotation * Vec3::Y, 1e-6));
             let height = placement.kind.size_m(placement.length_m).y * vi_core::units::VOXELS_PER_METRE;
             assert!(height > 0.0 && (fx.height - height).abs() < 1e-4);
-            assert!(models.iter().all(|m| m.lod == vi_render::ModelLodPolicy::MeshOnly));
         }
         // Transforms are untouched by the effect.
         assert!(built.iter().zip(&rising).all(|(a, b)| a.transform == b.transform));

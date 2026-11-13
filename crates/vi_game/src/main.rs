@@ -40,7 +40,6 @@ mod moon_step;
 mod player_model;
 mod save;
 mod save_container;
-mod svt;
 #[cfg(any(debug_assertions, test))]
 mod scenarios;
 #[cfg(test)]
@@ -97,8 +96,6 @@ fn run() -> Result<()> {
     }
 
     let assets = vi_core::assets::find_assets_dir(env!("VI_ASSET_BUILD_ID"))?;
-    let svt_enabled = args.svt.unwrap_or_else(|| std::env::var("VI_SVT").map_or(true, |v| v != "0"));
-    svt::init(svt_enabled.then(|| assets.join("vt")), args.svt_settings());
     // Saves and player preferences live in the per-user data directory, not beside the game.
     let user_data = vi_core::assets::user_data_dir()?;
     let graphics_path = user_data.join(graphics::USER_GRAPHICS_FILE);
@@ -173,8 +170,7 @@ fn run() -> Result<()> {
         game.third_person = args.third_person;
     }
     if let Some(path) = &args.model {
-        let mut asset = vi_render::ModelAsset::load(path)?;
-        svt::attach_file(&mut asset, path);
+        let asset = vi_render::ModelAsset::load(path)?;
         let asset = Arc::new(asset);
         let animation = if let Some(name) = &args.model_animation {
             Some(asset.animation_index(name).with_context(|| {
@@ -194,7 +190,7 @@ fn run() -> Result<()> {
             animation,
             time: args.model_time - game.time,
             looping: args.opens_window(),
-            shadow_only: false, layer: vi_render::ModelLayer::World, lod: vi_render::ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
+            shadow_only: false, layer: vi_render::ModelLayer::World, build: None, pose_tweak: None,
             transform: glam::Mat4::from_scale_rotation_translation(
                 glam::Vec3::splat(vpm * args.model_scale), rotation,
                 game.player.feet + forward * (3.0 * vpm),
