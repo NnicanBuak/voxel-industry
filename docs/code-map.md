@@ -79,6 +79,7 @@
 | Аппаратная трассировка (RT) | `rt/` (`accel.rs` BLAS/TLAS, `occupancy.rs`, `caps.rs`, `frame.rs`, `gi.rs`, `runtime.rs`, `probe.rs`) | `rt_gbuffer.wgsl`, `rt_trace.wgsl`, `rt_light.wgsl`, `rt_gi.wgsl`, `rt/probe.wgsl` |
 | Постройки-боксы, детали, ленты | `box_models.rs`, `renderer.rs` | `objects.wgsl` |
 | Модели glTF (PBR, скелет, анимация) | `model.rs` (загрузка), `model_gpu.rs` | `model.wgsl`, `model_lighting.wgsl`, `model_shadow.wgsl` |
+| Эффект материализации строящегося здания (срез, кромка, голограмма, вспышка; `BuildFx` в `ModelInstance.build`) | `model.rs`, `model_gpu.rs`, `vi_game/src/machine_models.rs` (`build_fx`) | `model_build.wgsl` (общий для цвета и тени) |
 | SVT текстур моделей, offline baker, UDIM, кеш и feedback | `vi_render/src/vt/` (`VirtualTextureManager`), `bin/vt_bake.rs`, `vi_game/src/svt.rs`; описание — `docs/STREAMING_VIRTUAL_TEXTURES.md` | `virtual_texture.wgsl`, `virtual_texture_sample.wgsl`, `vt_feedback.wgsl` |
 | Импосторы (LOD моделей), запекание при сборке | `impostor.rs`, `impostor_gpu.rs`, `impostor_bake.rs` (+`gpu.rs`) | `impostor*.wgsl` |
 | Тени моделей (экспериментально) | `scene_shadows.rs` | `model_shadow.wgsl` |

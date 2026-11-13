@@ -70,7 +70,7 @@ impl ModelPart {
             animation: self.animation,
             time,
             looping: self.animation.is_some(),
-            shadow_only: false, layer: vi_render::ModelLayer::World, lod, pose_tweak: None,
+            shadow_only: false, layer: vi_render::ModelLayer::World, lod, build: None, pose_tweak: None,
         }
     }
 }
@@ -118,7 +118,7 @@ impl MachineModels {
             * Mat4::from_translation(-DRONE_CENTER_M);
         Some(ModelInstance {
             asset, transform, animation: None, time: 0.0, looping: false, shadow_only: false,
-            layer: vi_render::ModelLayer::World, lod: vi_render::ModelLodPolicy::MeshOnly, pose_tweak: None,
+            layer: vi_render::ModelLayer::World, lod: vi_render::ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
         })
     }
 
@@ -150,13 +150,30 @@ impl MachineModels {
     pub fn instances(&self, placements: impl Iterator<Item = MachineModelPlacement>, time: f32) -> Vec<ModelInstance> {
         let mut out = Vec::new();
         for pose in placements {
+            let first = out.len();
+            self.push_models(&pose, time, &mut out);
+            let Some(progress) = pose.build else { continue };
+            // One plane for the whole building, from its placement volume: body, rig and legs
+            // are cut at the same level.
+            let fx = build_fx(&pose.placement, progress);
+            for model in &mut out[first..] {
+                model.build = Some(fx);
+                // An impostor would show the finished building.
+                model.lod = vi_render::ModelLodPolicy::MeshOnly;
+            }
+        }
+        out
+    }
+
+    fn push_models(&self, pose: &MachineModelPlacement, time: f32, out: &mut Vec<ModelInstance>) {
+        {
             match pose.site {
                 Some(SiteModelPose::Rocket { altitude_m }) => {
                     // Out of sight in flight: only the exhaust is drawn then.
                     if let Some(altitude_m) = altitude_m {
                         out.push(self.rocket.instance(pose.placement, LAUNCH_MODEL_SCALE, Vec3::Y * altitude_m, time));
                     }
-                    continue;
+                    return;
                 }
                 Some(SiteModelPose::Capsule { altitude_m, openness }) => {
                     if let Some(altitude_m) = altitude_m {
@@ -164,7 +181,7 @@ impl MachineModels {
                         let origin = pose.placement.origin + rotation * Vec3::Y * (altitude_m * vi_core::units::VOXELS_PER_METRE);
                         out.push(self.capsule.instance(origin, rotation, openness));
                     }
-                    continue;
+                    return;
                 }
                 None => {}
             }
@@ -187,9 +204,9 @@ impl MachineModels {
                         origin + Vec3::Y * piston_offset_m, time,
                     ));
                 }
-                continue;
+                return;
             }
-            let Some(model) = self.models.get(&pose.placement.kind) else { continue };
+            let Some(model) = self.models.get(&pose.placement.kind) else { return };
             let scale = pose.drill.map_or(vi_core::units::BUILDING_SCALE, |rig| if rig.legacy { BLOCK_M / 5.014_142 } else { rig.scale });
             let offset = model.offset * scale;
             out.push(model.body.instance(pose.placement, scale, offset, time));
@@ -203,7 +220,17 @@ impl MachineModels {
                 }
             }
         }
-        out
+    }
+}
+
+/// Scan plane of a building under construction: base at the placement origin, top at the height
+/// of its placement volume.
+pub(crate) fn build_fx(placement: &Placement, progress: f32) -> vi_render::BuildFx {
+    vi_render::BuildFx {
+        progress,
+        base: placement.origin,
+        up: placement.rotation * Vec3::Y,
+        height: placement.kind.size_m(placement.length_m).y * vi_core::units::VOXELS_PER_METRE,
     }
 }
 
@@ -259,6 +286,38 @@ mod tests {
             assert!(piston_top.abs_diff_eq(world(origin + Vec3::Y * deck_bottom_m), 1e-3));
             assert!(piston.transform.transform_point3(Vec3::Y * min.y).abs_diff_eq(world(origin - Vec3::Y * depth), 1e-3));
         }
+    }
+
+    #[test]
+    fn building_models_share_one_scan_plane_and_built_ones_have_none() {
+        let registry = MachineModels::new().unwrap();
+        let drill = Placement::new(MachineKind::Drill, Vec3::new(80.0, 90.0, 100.0), glam::Quat::from_rotation_z(0.4));
+        let mut platform = Placement::new(MachineKind::Platform, Vec3::new(20.0, 30.0, 40.0), glam::Quat::from_rotation_x(0.2));
+        platform.length_m = 10.0;
+        let rig = Some(DrillModelPose { legacy: false, depth_m: 1.0, scale: vi_machines::DRILL_MODEL_SCALE });
+        let legs = Some([(Vec3::new(-4.5, 0.0, -4.5), 1.0), (Vec3::new(-4.5, 0.0, 4.5), 2.0), (Vec3::new(4.5, 0.0, -4.5), 3.0), (Vec3::new(4.5, 0.0, 4.5), 4.0)]);
+        let poses = |build| [
+            MachineModelPlacement { placement: drill, drill: rig, platform_legs: None, site: None, build },
+            MachineModelPlacement { placement: platform, drill: None, platform_legs: legs, site: None, build },
+        ];
+        let built = registry.instances(poses(None).into_iter(), 0.0);
+        assert!(built.len() > 7 && built.iter().all(|m| m.build.is_none()));
+
+        let rising = registry.instances(poses(Some(0.4)).into_iter(), 0.0);
+        assert_eq!(rising.len(), built.len());
+        let pistons = rising.len() - 4;
+        for (models, placement) in [(&rising[..pistons - 1], drill), (&rising[pistons - 1..], platform)] {
+            let fx = models[0].build.expect("a building under construction carries its plane");
+            assert!(models.iter().all(|m| m.build == Some(fx)), "every model of one building shares the plane");
+            assert_eq!(fx.progress, 0.4);
+            assert_eq!(fx.base, placement.origin);
+            assert!(fx.up.abs_diff_eq(placement.rotation * Vec3::Y, 1e-6));
+            let height = placement.kind.size_m(placement.length_m).y * vi_core::units::VOXELS_PER_METRE;
+            assert!(height > 0.0 && (fx.height - height).abs() < 1e-4);
+            assert!(models.iter().all(|m| m.lod == vi_render::ModelLodPolicy::MeshOnly));
+        }
+        // Transforms are untouched by the effect.
+        assert!(built.iter().zip(&rising).all(|(a, b)| a.transform == b.transform));
     }
 
     #[test]

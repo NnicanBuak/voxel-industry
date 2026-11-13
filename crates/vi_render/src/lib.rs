@@ -21,7 +21,7 @@ mod dynamic_light;
 pub use dynamic_light::DynamicLight;
 pub use vortex::{VacuumVortex, VortexSettings};
 pub use box_models::{unit_box_glb, BoxModels};
-pub use model::{BIND_POSE, AnimationClip, ClipBlend, LowerClip, ModelAsset, ModelInstance, ModelLayer, ModelPbrSettings, PoseMirror, PoseTweak};
+pub use model::{BIND_POSE, AnimationClip, BuildFx, ClipBlend, LowerClip, ModelAsset, ModelInstance, ModelLayer, ModelPbrSettings, PoseMirror, PoseTweak};
 #[cfg(test)]
 mod model_tests;
 #[cfg(test)]

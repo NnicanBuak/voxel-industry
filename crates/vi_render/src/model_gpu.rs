@@ -51,10 +51,12 @@ pub(crate) struct MaterialUniform {
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct DrawUniform {
+pub(crate) struct DrawUniform {
     model: [[f32; 4]; 4],
     normal: [[f32; 4]; 4],
     lod: [f32;4],
+    /// `BuildFx::uniform`: progress/height/flag, then the base plane. Zero for finished models.
+    build: [[f32; 4]; 2],
 }
 
 struct CachedTexture {
@@ -102,6 +104,7 @@ struct Draw {
     center: Vec3,
     uploaded_world: Option<Mat4>,
     lod: [f32;4],
+    build: [[f32; 4]; 2],
     /// Mesh node switched off by the instance's `PoseTweak::hidden_meshes`: never drawn or skinned.
     hidden: bool,
 }
@@ -246,7 +249,7 @@ impl ModelRenderer {
             "const BUILDING_GRID_INV: f32 = {:?};\n{}\n{}",
             vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
             crate::shader_src::COMMON,
-            [include_str!("shaders/impostor_dither.wgsl"), include_str!("shaders/model_lighting.wgsl"),
+            [include_str!("shaders/impostor_dither.wgsl"), include_str!("shaders/model_build.wgsl"), include_str!("shaders/model_lighting.wgsl"),
                 include_str!("shaders/virtual_texture.wgsl"), include_str!("shaders/virtual_texture_sample.wgsl"),
                 include_str!("shaders/model.wgsl"), include_str!("shaders/vt_feedback.wgsl")].join("\n")
         );
@@ -303,7 +306,7 @@ impl ModelRenderer {
         };
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("glTF triangle shadow"),
-            source: wgpu::ShaderSource::Wgsl([include_str!("shaders/impostor_dither.wgsl"), include_str!("shaders/virtual_texture.wgsl"),
+            source: wgpu::ShaderSource::Wgsl([include_str!("shaders/impostor_dither.wgsl"), include_str!("shaders/model_build.wgsl"), include_str!("shaders/virtual_texture.wgsl"),
                 include_str!("shaders/virtual_texture_sample.wgsl"), include_str!("shaders/model_shadow.wgsl")].join("\n").into()),
         });
         let shadow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -562,7 +565,8 @@ impl ModelRenderer {
             gpu.shadow_only = instance.shadow_only;
             let state = InstanceState::new(instance);
             let fade = match instance.lod { crate::ModelLodPolicy::Auto { id } => [self.lod_weights.get(&id).copied().unwrap_or(0.0), (id & 65535) as f32,0.0,0.0], _ => [0.0;4] };
-            if gpu.state.as_ref() == Some(&state) && gpu.draws.first().is_none_or(|d| d.lod == fade) {
+            let build = instance.build.map_or([[0.0; 4]; 2], |b| b.uniform());
+            if gpu.state.as_ref() == Some(&state) && gpu.draws.first().is_none_or(|d| d.lod == fade && d.build == build) {
                 continue;
             }
             let pose = instance
@@ -642,7 +646,7 @@ impl ModelRenderer {
                 // Animated assets often contain rigid nodes. Keep their GPU uniforms and
                 // inverse matrices until the node transform actually changes. Skinned bounds
                 // and vertices above still update even when the mesh node itself stays put.
-                if draw.uploaded_world != Some(world) || draw.lod != fade {
+                if draw.uploaded_world != Some(world) || draw.lod != fade || draw.build != build {
                     shadow_changed = true;
                     // Zero-scale animation keys are valid; hide degenerate geometry without NaNs.
                     let normal = if world.determinant().abs() > 1e-12 {
@@ -655,6 +659,7 @@ impl ModelRenderer {
                         0,
                         bytemuck::bytes_of(&DrawUniform {
                             lod: fade,
+                            build,
                             model: world.to_cols_array_2d(),
                             normal: normal.to_cols_array_2d(),
                         }),
@@ -662,6 +667,7 @@ impl ModelRenderer {
                     crate::renderer::note_upload(std::mem::size_of::<DrawUniform>());
                     draw.uploaded_world = Some(world);
                     draw.lod = fade;
+                    draw.build = build;
                 }
             }
             gpu.center = (bounds_min + bounds_max) * 0.5;
@@ -740,6 +746,7 @@ impl ModelRenderer {
                         center: Vec3::ZERO,
                         uploaded_world: None,
                         lod: [0.0;4],
+                        build: [[0.0; 4]; 2],
                         hidden: false,
                     });
                 }
@@ -1197,7 +1204,7 @@ mod tests {
             animation: None,
             time: 0.0,
             looping: false,
-            shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, pose_tweak: None,
+            shadow_only: false, layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
         }
     }
 

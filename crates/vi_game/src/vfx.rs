@@ -697,16 +697,61 @@ impl VfxTracker {
     }
 }
 
-/// Effects owned by the application: tracker, pool and a reusable event buffer.
+/// A building under construction this frame. Sizes are voxels, `up` and `right` unit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BuildSite {
+    pub id: u32,
+    pub center: Vec3,
+    pub size: Vec3,
+    pub up: Vec3,
+    pub right: Vec3,
+    /// Construction progress 0..1.
+    pub progress: f32,
+}
+
+impl BuildSite {
+    fn new(b: &vi_machines::BuildingInProgress, voxel_m: f32) -> Self {
+        Self { id: b.id, center: b.center, size: b.size_m / voxel_m, up: b.rotation * Vec3::Y, right: b.rotation * Vec3::X, progress: b.progress }
+    }
+}
+
+/// Follows buildings under construction by id: sparks on the scan plane every frame, one burst
+/// when a building leaves the list while still standing.
+#[derive(Default)]
+pub struct BuildTracker {
+    prev: Vec<BuildSite>,
+}
+
+impl BuildTracker {
+    /// `exists` tells a finished building from a removed one.
+    pub fn step(&mut self, now: &[BuildSite], exists: impl Fn(u32) -> bool, dt: f32, out: &mut Vec<VfxEvent>) {
+        for s in now {
+            // Sparks ride the plane drawn by the model shader, which reaches the roof early.
+            let progress = (s.progress / vi_render::BuildFx::SCAN_END).min(1.0);
+            out.push(VfxEvent::BuildScan { center: s.center, size: s.size, up: s.up, right: s.right, progress, dt });
+        }
+        for s in &self.prev {
+            if now.iter().all(|n| n.id != s.id) && exists(s.id) {
+                out.push(VfxEvent::BuildComplete { center: s.center, size: s.size, up: s.up, right: s.right });
+            }
+        }
+        self.prev.clear();
+        self.prev.extend_from_slice(now);
+    }
+}
+
+/// Effects owned by the application: trackers, pool and reusable buffers.
 pub struct Vfx {
     pub system: VfxSystem,
     tracker: VfxTracker,
+    builds: BuildTracker,
+    sites: Vec<BuildSite>,
     events: Vec<VfxEvent>,
 }
 
 impl Vfx {
     pub fn new(seed: u64, voxel_m: f32) -> Self {
-        Self { system: VfxSystem::new(seed, voxel_m), tracker: VfxTracker::default(), events: Vec::with_capacity(32) }
+        Self { system: VfxSystem::new(seed, voxel_m), tracker: VfxTracker::default(), builds: BuildTracker::default(), sites: Vec::new(), events: Vec::with_capacity(32) }
     }
 
     /// Once per frame: reads counters, emits events, advances the pool.
@@ -716,6 +761,9 @@ impl Vfx {
         self.system.voxel_m = voxel_m.max(1e-4);
         self.events.clear();
         self.tracker.sample(game, primary, secondary, dt, &mut self.events);
+        self.sites.clear();
+        self.sites.extend(game.machines.buildings_in_progress(game.tick_alpha()).map(|b| BuildSite::new(&b, voxel_m.max(1e-4))));
+        self.builds.step(&self.sites, |id| game.machines.exists(id), dt, &mut self.events);
         for event in self.events.drain(..) {
             self.system.emit(event, world.materials());
         }
@@ -852,6 +900,46 @@ mod tests {
         sys.emit(VfxEvent::BuildComplete { center: Vec3::ZERO, size: Vec3::new(20.0, 10.0, 20.0), up: Vec3::Y, right: Vec3::X }, &reg);
         assert_eq!(count(&mut sys, VfxKind::Ring), 1);
         assert_eq!(sys.lights().len(), 1);
+    }
+
+    #[test]
+    fn build_tracker_sparks_every_frame_and_bursts_once_on_completion() {
+        let reg = registry();
+        let mut sys = VfxSystem::new(9, 0.1);
+        let mut tracker = BuildTracker::default();
+        let mut out = Vec::new();
+        let site = |id, progress| BuildSite { id, center: Vec3::new(5.0, 6.0, 7.0), size: Vec3::new(20.0, 10.0, 20.0), up: Vec3::Y, right: Vec3::X, progress };
+        let mut run = |tracker: &mut BuildTracker, sys: &mut VfxSystem, now: &[BuildSite], standing: &[u32]| {
+            out.clear();
+            tracker.step(now, |id| standing.contains(&id), 0.1, &mut out);
+            let before = (count(sys, VfxKind::Spark), count(sys, VfxKind::Ring), sys.lights().len());
+            for &e in &out { sys.emit(e, &reg); }
+            let scans = out.iter().filter(|e| matches!(e, VfxEvent::BuildScan { .. })).count();
+            let done = out.iter().filter(|e| matches!(e, VfxEvent::BuildComplete { .. })).count();
+            (scans, done, count(sys, VfxKind::Spark) - before.0, count(sys, VfxKind::Ring) - before.1, sys.lights().len() - before.2)
+        };
+        // Under construction: sparks on every frame, no burst.
+        for frame in 0..5 {
+            let (scans, done, sparks, rings, lights) = run(&mut tracker, &mut sys, &[site(1, 0.1 * frame as f32), site(2, 0.5)], &[1, 2]);
+            assert_eq!((scans, done, rings, lights), (2, 0, 0, 0));
+            assert!(sparks > 0, "frame {frame} gave no sparks");
+        }
+        // Building 1 finishes, building 2 is removed mid-build: exactly one ring and one light.
+        let (scans, done, sparks, rings, lights) = run(&mut tracker, &mut sys, &[], &[1]);
+        assert_eq!((scans, done, rings, lights), (0, 1, 1, 1));
+        assert!(sparks > 0);
+        // The next frame repeats nothing.
+        assert_eq!(run(&mut tracker, &mut sys, &[], &[1]), (0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn scan_sparks_follow_the_shader_plane() {
+        let mut tracker = BuildTracker::default();
+        let mut out = Vec::new();
+        let site = BuildSite { id: 1, center: Vec3::ZERO, size: Vec3::splat(10.0), up: Vec3::Y, right: Vec3::X, progress: 0.45 };
+        tracker.step(&[site], |_| true, 0.1, &mut out);
+        let VfxEvent::BuildScan { progress, .. } = out[0] else { panic!("scan expected") };
+        assert!((progress - 0.5).abs() < 1e-6);
     }
 
     #[test]

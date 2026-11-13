@@ -478,7 +478,7 @@ fn svt_matches_regular_pbr_after_streaming() {
         asset: asset.clone(),
         transform: Mat4::from_translation(aim) * Mat4::from_scale(Vec3::splat(scale)),
         animation: None, time: 0.0, looping: false, shadow_only: false,
-        layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, pose_tweak: None,
+        layer: crate::ModelLayer::World, lod: crate::ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
     };
     let instance = |asset: &Arc<ModelAsset>| scaled(asset, 6.0);
     // Streams until the feedback finds nothing missing for several frames.

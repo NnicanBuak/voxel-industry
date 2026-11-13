@@ -10,7 +10,7 @@
 @group(1) @binding(8) var ao_sampler: sampler;
 @group(1) @binding(9) var emission_map: texture_2d<f32>;
 @group(1) @binding(10) var emission_sampler: sampler;
-struct ModelTransform { model: mat4x4f, normal: mat4x4f, lod: vec4f };
+// ModelTransform lives in model_build.wgsl.
 @group(2) @binding(0) var<uniform> node: ModelTransform;
 struct ModelVertex {
     @location(0) position: vec3f,
@@ -90,6 +90,11 @@ fn model_uv(v: ModelOut, uv_set: u32) -> vec2f { return select(v.uv0, v.uv1, uv_
     let roughness = select(clamp(material.factors.y * mr.g,0.045,1.0),material.controls.y,material.controls.y >= 0.0);
     let shaded = shade_model_surface(base, alpha, n, geometric_normal, metallic, roughness, occlusion, emission, v.world, material);
     if (vt_params.debug != 0u && material.switches.z != 0u) { return vec4f(vt_debug(vt, shaded.rgb), shaded.a); }
+    if (node.build.w > 0.5) {
+        let fx = build_shade(shaded.rgb, v.world, geometric_normal, normalize(frame.cam_pos.xyz - v.world), node.build, node.build_plane, frame.resolution.z);
+        if (build_discard(v.position.xy, fx.a)) { discard; }
+        return vec4f(fx.rgb, shaded.a);
+    }
     return shaded;
 }
 

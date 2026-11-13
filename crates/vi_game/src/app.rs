@@ -248,7 +248,7 @@ fn run_with(
     let debug_view = if cfg!(debug_assertions) && game.graphics.ray_cost { DebugView::RayTraversal } else { DebugView::Normal };
     let mut app = App {
         audio: crate::audio::SuitAudio::new(),
-        vfx: crate::vfx::Vfx::new(VFX_SEED, 0.1),
+        vfx: crate::vfx::Vfx::new(VFX_SEED, game.world.body().voxel_m()),
         game,
         gfx: None,
         keys: KeyboardState::new(),
