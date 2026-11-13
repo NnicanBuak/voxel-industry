@@ -119,9 +119,9 @@ pub fn add_renderer(m: &mut Metrics, renderer: &VoxelRenderer, extended: bool) {
             ("normals", g.normals), ("cache", g.cache), ("rt_trace", g.rt_trace), ("rt_shadow", g.rt_shadow),
             ("gi", g.gi), ("clipmaps", g.clipmaps), ("world", g.world), ("surface", g.surface),
             ("objects", g.objects), ("composite", g.composite), ("vortex", g.vortex), ("models", g.models),
-            ("model_shadows", g.model_shadows), ("smoke", g.smoke), ("svt_feedback", g.svt_feedback),
+            ("model_shadows", g.model_shadows), ("smoke", g.smoke),
             ("particles", g.particles), ("boxes", g.boxes), ("viewmodel_shadows", g.viewmodel_shadows),
-            ("viewmodels", g.viewmodels), ("impostors", g.impostors), ("cache_hits", g.cache_hits), ("frame", g.frame),
+            ("viewmodels", g.viewmodels), ("cache_hits", g.cache_hits), ("frame", g.frame),
         ] {
             put(m, &format!("gpu.{name}_ms"), ms);
         }
@@ -165,16 +165,6 @@ pub fn add_renderer(m: &mut Metrics, renderer: &VoxelRenderer, extended: bool) {
     put(m, "hvic.invalidated", h.invalidated);
     put(m, "hvic.deferred", h.deferred);
     put(m, "hvic.missed", h.missed);
-    let s = r.svt;
-    if s.registrations > 0 {
-        put(m, "svt.resident_pages", s.resident_pages);
-        put(m, "svt.page_faults", s.page_faults);
-        put(m, "svt.uploads_frame", s.uploads_frame);
-        put(m, "svt.evictions_frame", s.evictions_frame);
-        put(m, "svt.queued", s.queued);
-        put(m, "svt.streaming_cpu_ms", s.streaming_cpu_ms);
-        put(m, "svt.update_cpu_ms", s.update_cpu_ms);
-    }
 }
 
 /// Work counters of the last sync: `work.<executed|deferred|cancelled>.<reason>` for the eight

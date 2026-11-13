@@ -74,7 +74,7 @@ pub fn gpu_timing_tree(t: &vi_render::PassTimes) -> Vec<N> {
     } else {
         vec![("Voxel World", world)]
     };
-    rows.extend([("glTF Models", t.models), ("SVT Feedback", t.svt_feedback), ("Impostors", t.impostors), ("Model Shadows", t.model_shadows),
+    rows.extend([("glTF Models", t.models), ("Model Shadows", t.model_shadows),
         ("Tool Shadows", t.viewmodel_shadows), ("First-Person Tools", t.viewmodels), ("GI", t.gi),
         ("Clipmaps", t.clipmaps), ("Composite", t.composite),
         ("Voxel Particles", t.particles), ("Smoke Particles", t.smoke)]);

@@ -159,7 +159,6 @@ impl RenderState {
         let gpu = crate::headless::open_gpu(game, Some(&options))?;
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
-        renderer.svt = crate::svt::settings();
         crate::headless::configure_bench_renderer(game, &mut renderer, &options, size);
         renderer.render_mode = game.graphics.resolve_tracer(gpu.ray_tracing);
         // Debug aid: VI_LIGHT_DEBUG=<channel> draws a light channel (2 = sky visibility).
