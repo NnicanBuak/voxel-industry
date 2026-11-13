@@ -695,3 +695,91 @@ fn shadows_off_sun_term_ignores_face_normal() {
     assert!((on[0] - on[1]).abs() > 0.5, "shadows on keeps Lambert: {on:?}");
     assert!((off[0] - off[1]).abs() < 1e-4 && (off[0] - off[2]).abs() < 1e-4, "shadows off varies by face: {off:?}");
 }
+
+/// Sky visibility (ambient channel) of open ground and of a sealed cave must not depend on whether
+/// the light field is settled: pending state flips the sign of the window log-size, the data stays
+/// the same. An inconclusive sky probe once read as open sky and flashed caves white while light streamed.
+#[test]
+#[ignore = "requires native GPU"]
+fn sky_visibility_of_open_ground_ignores_light_settle_state() {
+    let gpu = pollster::block_on(crate::Gpu::new(crate::GraphicsBackend::Vulkan.instance(), None)).unwrap();
+    let mut world = vi_world::test_util::small_world(64);
+    let mut renderer = VoxelRenderer::new_cached(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &world,
+        gpu.pipeline_cache.clone(),
+    );
+    let centre = world.center();
+    let cam = centre + Vec3::Y * (world.radius() + 6.0);
+    // 24³ voxels of air sealed 40 voxels under the surface, aligned to bricks.
+    let lo: IVec3 = ((centre + Vec3::Y * (world.radius() - 40.0)).as_ivec3() >> 3) << 3;
+    for z in 0..24 {
+        for y in 0..24 {
+            for x in 0..24 {
+                world.set(lo + IVec3::new(x, y, z), vi_core::AIR);
+            }
+        }
+    }
+    // One stray rock voxel off the radial column in every brick of the cave: each brick turns
+    // non-uniform, the sky probe walks it voxel by voxel and runs out of its 12 steps in mid air.
+    let column = IVec3::new(centre.x.floor() as i32, 0, centre.z.floor() as i32) - IVec3::new(lo.x, 0, lo.z);
+    let rock = world.generator().surface_material();
+    for bz in 0..3 {
+        for by in 0..3 {
+            for bx in 0..3 {
+                let local = IVec3::new((column.x + 4) & 7, 4, (column.z + 4) & 7);
+                world.set(lo + IVec3::new(bx, by, bz) * 8 + local, rock);
+            }
+        }
+    }
+    renderer.set_focus(cam);
+    renderer.cave_ambient = 0.0;
+    for _ in 0..4000 {
+        renderer.sync(&gpu.device, &gpu.queue, &mut world);
+        if renderer.light.field.is_settled() && renderer.light.far.is_settled() {
+            break;
+        }
+    }
+    assert!(renderer.light.field.is_settled() && renderer.light.far.is_settled(), "light never settled");
+    renderer.sync(&gpu.device, &gpu.queue, &mut world);
+    let (o, f) = (renderer.light.field.origin(), renderer.light.far.origin());
+    let mut frame = FrameUniforms::zeroed();
+    frame.light_origin = [o.x, o.y, o.z, LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.light_far = [f.x, f.y, f.z, FAR_LIGHT_WINDOW.trailing_zeros() as i32];
+    frame.sun_dir = [0.0, 1.0, 0.0, 1.0];
+    frame.world = [centre.x, centre.y, centre.z, 0.0];
+    frame.dims = [renderer.gpu_world.dims(), 0, 0, renderer.gpu_world.root_height()];
+    frame.terrain = renderer.terrain;
+    frame.generator = renderer.generator;
+    frame.helmet[1] = renderer.gpu_world.explicit_radius();
+    frame.helmet[3] = renderer.terrain_lipschitz;
+    frame.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+    frame.cam_fwd = [0.0, 0.0, 1.0, 0.0];
+    frame.params = [0.0, 1.0, 1.0, -1.0];
+    // Air one voxel above the ground on a grid around the camera.
+    let mut points = Vec::new();
+    for ix in -8..=8 {
+        for iz in -8..=8 {
+            let dir = (Vec3::Y + Vec3::new(ix as f32, 0.0, iz as f32) * 0.02).normalize();
+            let p = centre + dir * (world.generator().surface_radius(dir) + 1.5);
+            points.push([p.x, p.y, p.z, 5.0]);
+        }
+    }
+    let open_points = points.len();
+    for y in [1, 2, 3, 12, 20] {
+        let p = (lo + IVec3::new(column.x, y, column.z)).as_vec3() + Vec3::splat(0.5);
+        points.push([p.x, p.y, p.z, 5.0]);
+    }
+    let settled = run_probe(&gpu, &renderer, &frame, &points);
+    frame.light_origin[3] *= -1;
+    frame.light_far[3] *= -1;
+    let pending = run_probe(&gpu, &renderer, &frame, &points);
+    let mean = |a: &[[f32; 4]]| a.iter().map(|v| v[3]).sum::<f32>() / a.len() as f32;
+    let cave_mean = settled[open_points..].iter().map(|v| v[3]).sum::<f32>() / (points.len() - open_points) as f32;
+    assert!(cave_mean < 0.01, "sealed cave sky visibility {cave_mean}");
+    let max_diff = settled.iter().zip(&pending).map(|(s, p)| (s[3] - p[3]).abs()).fold(0.0, f32::max);
+    println!("cave mean {cave_mean} sky visibility mean settled {} pending {} max diff {}", mean(&settled), mean(&pending), max_diff);
+    assert!(max_diff < 0.05, "pending light changes open-ground sky visibility by {max_diff}");
+}

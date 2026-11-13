@@ -162,6 +162,11 @@ impl RenderState {
         renderer.svt = crate::svt::settings();
         crate::headless::configure_bench_renderer(game, &mut renderer, &options, size);
         renderer.render_mode = game.graphics.resolve_tracer(gpu.ray_tracing);
+        // Debug aid: VI_LIGHT_DEBUG=<channel> draws a light channel (2 = sky visibility).
+        if let Some(channel) = std::env::var("VI_LIGHT_DEBUG").ok().and_then(|v| v.parse::<u32>().ok()) {
+            renderer.light_debug = channel;
+            renderer.normals_debug = true;
+        }
         renderer.wait_for_active_pipelines(&gpu.device);
         crate::headless::wait_for_rt(&gpu, &mut renderer, game)?;
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -286,7 +291,7 @@ pub fn replay(recording: &Recording, recording_path: &Path, options: &ReplayOpti
                 let png = std::env::var("VI_FRAME_PNG").ok().filter(|dir| std::env::var("VI_FRAME_PNG_AT").is_ok_and(|at| at.split(',').any(|v| v.trim() == recorded.i.to_string()))).map(|dir| std::path::PathBuf::from(dir).join(format!("frame_{}.png", recorded.i)));
                 if let Some((mean, bright)) = state.luma_stats(png.as_deref()) {
                     use std::io::Write;
-                    if let Some(w) = luma_dump.as_mut() { let _ = writeln!(w, "{} {:.4} {:.5}", recorded.i, mean, bright); }
+                    if let Some(w) = luma_dump.as_mut() { let _ = writeln!(w, "{} {:.4} {:.5} {}", recorded.i, mean, bright, state.renderer.light_settled() as u8); }
                 }
             }
             let mut m: Metrics = Metrics::new();

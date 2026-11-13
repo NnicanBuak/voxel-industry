@@ -1919,7 +1919,11 @@ fn surface_sky_level(p: vec3f, sky: f32) -> f32 {
     let cell = vec3i(floor(p));
     if (any(cell != sky_probe_cell)) {
         sky_probe_cell = cell;
-        sky_probe_open = surface_sky_probe(cell) != 0u;
+        // Proven open sky wins. An inconclusive probe (step budget, coarse proxy) is open only where
+        // the fine window holds no finished light: where it does, a cave must keep its dark level.
+        let proof = surface_sky_probe(cell);
+        let fine = light_window(p, 8.0, frame.light_origin, LIGHT_BASE, false);
+        sky_probe_open = proof == 1u || (proof == 2u && fine.w < 1.0);
     }
     return select(sky, 1.0, sky_probe_open);
 }
