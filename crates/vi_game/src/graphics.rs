@@ -180,6 +180,16 @@ pub struct GraphicsSettings {
     pub fog_density: f32,
     /// Linear RGB scattering tint, edited with egui's linear RGB picker.
     pub fog_color: [f32; 3],
+    /// Version of the art palette the fog colour and density were last reset for. Files saved
+    /// before the field existed read as 0 and get the current fog defaults once.
+    #[serde(default = "legacy_art_version")]
+    pub art_version: u32,
+    /// Light columns in the fog where sky light enters caves.
+    #[serde(default = "enabled")]
+    pub light_shafts: bool,
+    /// Sunlit dust motes floating near the camera.
+    #[serde(default = "enabled")]
+    pub dust_motes: bool,
     /// Cave Light slider, 0..=3; 1.0 = `vi_render::CAVE_AMBIENT_UNIT` ambient floor in caves.
     /// Replaces the old `cave_ambient` key, which old files carry and is ignored (resets to 1.0).
     pub cave_light: f32,
@@ -242,13 +252,16 @@ impl Default for GraphicsSettings {
             reflection_quality: LightingQuality::default(),
             object_shadows: ObjectShadows::Hard,
             object_shadow_resolution: 4096,
-            fog_density: 0.020,
+            fog_density: vi_render::DEFAULT_FOG_DENSITY,
             cave_light: 1.0,
             bloom: vi_render::DEFAULT_BLOOM_STRENGTH,
             vignette: vi_render::DEFAULT_VIGNETTE,
             saturation: vi_render::DEFAULT_SATURATION,
             dynamic_light: vi_render::DynamicLight::Low,
-            fog_color: [0.564712, 0.715694, 0.822786],
+            fog_color: vi_render::DEFAULT_FOG_COLOR,
+            art_version: ART_VERSION,
+            light_shafts: true,
+            dust_motes: true,
             day_night_cycle: true,
             player_model_visible: true,
             sound_volume: 1.0,
@@ -271,6 +284,7 @@ impl GraphicsSettings {
         let mut settings: Self = ron::from_str(text).context("graphics settings")?;
         let legacy: LegacyFields = ron::from_str(text).context("graphics settings")?;
         legacy.migrate(&mut settings);
+        settings.migrate_art();
         settings.impostor_lod = settings.impostor_lod.validated();
         // `Off` of the shadow quality is the only switch now; a saved `Off` here came from a command
         // line override and would silently hide the shadows of models behind a quality of High.
@@ -315,6 +329,15 @@ impl GraphicsSettings {
             preset.options().apply(&mut settings);
         }
         Ok(settings)
+    }
+
+    /// Resets the fog look once when the art palette changed since the file was saved.
+    fn migrate_art(&mut self) {
+        if self.art_version < ART_VERSION {
+            self.fog_color = vi_render::DEFAULT_FOG_COLOR;
+            self.fog_density = vi_render::DEFAULT_FOG_DENSITY;
+            self.art_version = ART_VERSION;
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -490,6 +513,8 @@ impl GraphicsSettings {
         renderer.impostor_lod = self.impostor_lod.validated();
         renderer.fog_density = self.fog_density;
         renderer.fog_color = self.fog_color;
+        renderer.light_shafts = self.light_shafts;
+        renderer.dust_motes = self.dust_motes;
         renderer.cave_ambient = self.cave_light.clamp(0.0, 3.0) * vi_render::CAVE_AMBIENT_UNIT;
         renderer.dynamic_light = self.dynamic_light;
         renderer.bloom_strength = self.bloom.clamp(0.0, 1.0);
@@ -905,6 +930,16 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.label("Dust");
         ui.checkbox(&mut settings.dust, "Enable")
             .on_hover_text("Light rising dust accompanies moving voxel particles.");
+        ui.end_row();
+
+        ui.label("Light shafts");
+        ui.checkbox(&mut settings.light_shafts, "Enable")
+            .on_hover_text("Columns of light in the fog where sky light enters caves.");
+        ui.end_row();
+
+        ui.label("Dust motes");
+        ui.checkbox(&mut settings.dust_motes, "Enable")
+            .on_hover_text("Sunlit specks of dust floating near the camera.");
         ui.end_row();
 
         ui.label("Fog color");
@@ -1426,11 +1461,29 @@ mod tests {
     }
 
     #[test]
+    fn art_version_resets_fog_once_and_then_keeps_user_values() {
+        let old = "(fog_density: 0.011, fog_color: (0.1, 0.2, 0.3), light_shafts: false)";
+        let first = GraphicsSettings::from_ron(old).unwrap();
+        assert_eq!((first.fog_density, first.fog_color), (vi_render::DEFAULT_FOG_DENSITY, vi_render::DEFAULT_FOG_COLOR));
+        assert_eq!(first.art_version, ART_VERSION);
+        assert!(!first.light_shafts && first.dust_motes);
+        let mut edited = first;
+        edited.fog_density = 0.005;
+        edited.fog_color = [0.9, 0.5, 0.2];
+        let text = ron::to_string(&edited).unwrap();
+        let second = GraphicsSettings::from_ron(&text).unwrap();
+        assert_eq!((second.fog_density, second.fog_color), (0.005, [0.9, 0.5, 0.2]));
+        assert_eq!(second.art_version, ART_VERSION);
+    }
+
+    #[test]
     fn old_settings_file_without_post_process_fields_keeps_the_default_look() {
         let old = GraphicsSettings::from_ron("(vsync: true, fog_density: 0.01, cave_light: 1.0)").unwrap();
         assert!(old.vsync);
         assert_eq!(old.bloom, vi_render::DEFAULT_BLOOM_STRENGTH);
         assert_eq!(old.vignette, vi_render::DEFAULT_VIGNETTE);
+        assert_eq!(old.art_version, ART_VERSION);
+        assert_eq!((old.fog_density, old.fog_color), (vi_render::DEFAULT_FOG_DENSITY, vi_render::DEFAULT_FOG_COLOR));
         assert_eq!(old.saturation, vi_render::DEFAULT_SATURATION);
         let saved = GraphicsSettings { bloom: 0.0, vignette: 0.7, saturation: 0.8, ..Default::default() };
         let restored = GraphicsSettings::from_ron(&ron::to_string(&saved).unwrap()).unwrap();
@@ -1467,7 +1520,7 @@ mod tests {
     #[test]
     fn legacy_fog_distance_is_ignored_and_not_saved() {
         let settings: GraphicsSettings = ron::from_str("(fog_distance_m: 999.0)").unwrap();
-        assert_eq!(settings, GraphicsSettings { quality: Quality::Custom, ..GraphicsSettings::default() });
+        assert_eq!(settings, GraphicsSettings { quality: Quality::Custom, art_version: 0, ..GraphicsSettings::default() });
         assert!(!ron::to_string(&settings).unwrap().contains("fog_distance"));
     }
 
@@ -1887,6 +1940,13 @@ mod tests {
             egui::Context::default().run_ui(Default::default(), |ui| { draw(ui.ctx(), &mut settings.clone(), &MenuEnv { calibration_status: None, window: (1920, 1080), monitors: &["one".to_owned()], can_disable_vsync: true, ray_tracing_support: Some(true), backend: "Vulkan", current_monitor: Some("one") }); }).drop_without_applying_deltas();
         }
     }
+}
+
+/// Art palette generation of the saved fog look; bump to reset fog colour and density once.
+pub const ART_VERSION: u32 = 1;
+
+fn legacy_art_version() -> u32 {
+    0
 }
 
 fn enabled() -> bool {

@@ -86,6 +86,7 @@
 | Частицы, пыль, воронка | `renderer.rs`, `vortex.rs` | `particles.wgsl`, `vortex.wgsl` |
 | Тонмаппинг (`tonemap_agx` в `common.wgsl`), грейдинг, сетка, гизмо, шлем | `renderer.rs` | `composite.wgsl` (`grade_display`) |
 | Bloom (цепочка из 5 мипов, читается в composite), экспозиция кадра | `bloom.rs` (`BloomChain`), `renderer.rs` (`bloom_strength`, `vignette`, `saturation`, `contrast`, `sky_level_at`); адаптация глаза — `vi_game/src/exposure.rs` (`EyeAdaptation`) | `bloom.wgsl` |
+| Палитра света и тумана (блок «art palette»), свет Земли, лучи света, пылинки, дымка у лимба | `renderer.rs` (`light_shafts`, `dust_motes`, `DEFAULT_FOG_*`, `Frame.grade.zw`), `vi_game/src/graphics.rs` (`art_version`), тесты — `art_tests.rs` | `common.wgsl` (`SUN_COLOR`…, `fog_radiance`, `horizon_glow`), `composite.wgsl` (`volumetric_fog`, `dust_motes`) |
 | Устройство, API, кэш пайплайнов | `gpu.rs`, `shader_cache.rs` | — |
 | Экран загрузки | `startup_preview.rs` | `startup_preview.wgsl` |
 

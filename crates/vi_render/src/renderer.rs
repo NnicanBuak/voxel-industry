@@ -406,7 +406,7 @@ pub(crate) struct FrameUniforms {
     taa: [f32; 4],
     /// x = exposure, y = bloom strength, z = vignette, w = saturation.
     post: [f32; 4],
-    /// x = contrast, y = split-toning strength, zw reserved.
+    /// x = contrast, y = split-toning strength, z = light shafts 0..1, w = dust motes 0..1.
     grade: [f32; 4],
     cave_fog: CaveFogUniform,
 }
@@ -418,6 +418,10 @@ pub const DEFAULT_SATURATION: f32 = 1.12;
 pub const DEFAULT_CONTRAST: f32 = 1.08;
 /// Strength of the purple-blue shadow / warm highlight split-toning.
 const SPLIT_TONE_STRENGTH: f32 = 0.6;
+/// Default fog tint (linear RGB); the shader tints it rose towards the sun and violet away from it.
+pub const DEFAULT_FOG_COLOR: [f32; 3] = [0.60, 0.66, 0.86];
+/// Default fog extinction per metre, tuned with the low fog layer of `volumetric_fog`.
+pub const DEFAULT_FOG_DENSITY: f32 = 0.016;
 
 /// Cave ambient strength (linear) that the "Cave Light" slider value 1.0 stands for.
 pub const CAVE_AMBIENT_UNIT: f32 = crate::cave_ambient::STRENGTH_UNIT;
@@ -1390,6 +1394,10 @@ pub struct VoxelRenderer {
     pub saturation: f32,
     /// Contrast around mid-grey after tone mapping; 1 is neutral.
     pub contrast: f32,
+    /// Fog in-scatter gated by sky access along the ray: light columns at cave mouths.
+    pub light_shafts: bool,
+    /// Procedural sunlit dust motes near the camera.
+    pub dust_motes: bool,
     pub fog_color: [f32; 3],
     cave_stream_fog: CaveStreamFog,
     /// Faint ambient floor inside caves, linear; set from the F2 "Cave Light" slider.
@@ -2094,12 +2102,14 @@ impl VoxelRenderer {
             samples_split_lighting: true,
             dust: true,
             fog_distance_m: moon_fog_distance_m(world.radius()),
-            fog_density: 0.020,
+            fog_density: DEFAULT_FOG_DENSITY,
             bloom_strength: DEFAULT_BLOOM_STRENGTH,
             vignette: DEFAULT_VIGNETTE,
             saturation: DEFAULT_SATURATION,
             contrast: DEFAULT_CONTRAST,
-            fog_color: [0.564712, 0.715694, 0.822786],
+            light_shafts: true,
+            dust_motes: true,
+            fog_color: DEFAULT_FOG_COLOR,
             cave_stream_fog: CaveStreamFog::default(),
             voxel_lod_pixels: 1.0,
             voxel_distance_voxels: None,
@@ -3837,7 +3847,8 @@ impl VoxelRenderer {
                 self.vignette.clamp(0.0, 1.0),
                 self.saturation.clamp(0.0, 2.0),
             ],
-            grade: [self.contrast.clamp(0.5, 2.0), SPLIT_TONE_STRENGTH, 0.0, 0.0],
+            grade: [self.contrast.clamp(0.5, 2.0), SPLIT_TONE_STRENGTH,
+                self.light_shafts as u8 as f32, self.dust_motes as u8 as f32],
             light_far: self.light.window_uniform(&self.light.far),
             cave_fog: if trace_world && !xray && fog_density > 0.0 {
                 self.cave_stream_fog.uniform(std::time::Instant::now())

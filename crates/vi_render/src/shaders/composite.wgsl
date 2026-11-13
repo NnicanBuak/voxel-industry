@@ -74,21 +74,82 @@ fn volumetric_fog(col: vec3f, ro: vec3f, rd: vec3f, scene_t: f32) -> vec3f {
     let end = min(-along + reach, scene_t);
     if (end <= start) { return col; }
     let step = (end - start) / 8.0;
+    let shafts = clamp(frame.grade.z, 0.0, 1.0);
+    let main_height = max(frame.fog.w, 1.0);
+    let low_height = main_height * FOG_LOW_HEIGHT;
     var optical_depth = 0.0;
+    var lit = 0.0;
+    var weight = 0.0;
+    var access = 1.0;
     for (var i = 0; i < 8; i++) {
         let t = start + (f32(i) + 0.5) * step;
-        let height = max(length(relative + rd * t) - frame.terrain.y, 0.0);
+        let radius = length(relative + rd * t);
+        let height = max(radius - frame.terrain.y, 0.0);
+        // Low layer: a band around the lowest ground, so crater floors and valleys fill first.
+        let low = abs(radius - frame.terrain.x);
         let ramp = smoothstep(0.0, max(8.0, frame.fog.x * 0.15), t - frame.fog.x);
-        optical_depth += exp(-height / max(frame.fog.w, 1.0)) * ramp * step * frame.fog.y;
+        let density = (exp(-height / main_height) + FOG_LOW_GAIN * exp(-low / low_height)) * ramp * step * frame.fog.y;
+        if (shafts > 0.0) {
+            // Light shafts: one sky-access probe per pair of steps gates their in-scatter;
+            // 1 / (1 + depth) stands in for the transmission in front of the step.
+            if ((i & 1) == 0) { access = fog_sky_access(ro + rd * (t + 0.5 * step)); }
+            let w = density / (1.0 + optical_depth);
+            lit += w * access;
+            weight += w;
+        }
+        optical_depth += density;
     }
     let transmission = exp(-min(optical_depth, 32.0));
-    let toward_sun = pow(max(dot(rd, frame.sun_dir.xyz), 0.0), 8.0);
-    let light = max(frame.sun_dir.w, 0.0);
-    // In-scattered light needs sky access where the ray ends: fog inside sealed rock stays black.
-    // Unloaded light counts as open sky, so streaming never flickers the fog.
-    let sky_access = fog_sky_access(ro + rd * end);
-    let scattering = frame.fog_color.rgb * (0.08 + light * (0.35 + 0.65 * toward_sun)) * sky_access;
+    // In-scattered light needs sky access: fog inside sealed rock stays black. Without shafts the
+    // ray end answers for the whole ray. Unloaded light counts as open sky, so streaming never
+    // flickers the fog.
+    var sky_access = 1.0;
+    if (shafts < 1.0) { sky_access = fog_sky_access(ro + rd * end); }
+    if (weight > 0.0) { sky_access = mix(sky_access, lit / weight, shafts); }
+    let up = normalize(relative);
+    let scattering = fog_radiance(frame.fog_color.rgb, dot(rd, frame.sun_dir.xyz), max(frame.sun_dir.w, 0.0),
+        day_factor(up), earth_light(up)) * sky_access;
     return col * transmission + scattering * (1.0 - transmission);
+}
+
+// Lunar horizon glow for a sky pixel: a soft dust band hugging the limb, brightest near the sun
+// and lingering a little after sunset. No texture reads.
+fn sky_horizon_glow(ro: vec3f, rd: vec3f) -> vec3f {
+    let relative = ro - frame.world.xyz;
+    let r = max(length(relative), 1.0);
+    let up = relative / r;
+    let ratio = min(frame.world.w / r, 1.0);
+    // Sine of the dip of the limb below the local horizontal.
+    let dip = sqrt(max(1.0 - ratio * ratio, 0.0));
+    let twilight = smoothstep(-0.3, 0.0, dot(up, frame.sun_dir.xyz));
+    return horizon_glow(dot(rd, up) + dip, dot(rd, frame.sun_dir.xyz), max(frame.sun_dir.w, 0.0) * twilight);
+}
+
+// Sunlit dust motes on three camera-centred shells of a world-fixed lattice (reach about 6 m).
+// One cell per shell is tested: three hashes per pixel, no texture reads. Returns coverage 0..1.
+fn dust_motes(ro: vec3f, rd: vec3f, scene_t: f32) -> f32 {
+    const MOTE_RADIUS: f32 = 0.05; // voxels: a mote is about 1 cm wide
+    var sum = 0.0;
+    var t = 10.0;
+    for (var k = 0; k < 3; k++) {
+        let cell = t * 0.22;
+        let id = vec3i(floor((ro + rd * t) / cell));
+        let h = hash3f(id + vec3i(k * 57));
+        // Slow drift; the centre stays in the middle of its cell so neighbours never clip it.
+        let phase = frame.resolution.z * (0.15 + 0.2 * h.x) + h.y * 6.2831853;
+        let drift = vec3f(sin(phase), cos(phase * 0.7), sin(phase * 1.3)) * 0.12;
+        let centre = (vec3f(id) + vec3f(0.5) + (h - vec3f(0.5)) * 0.4 + drift) * cell;
+        let to = centre - ro;
+        let along = dot(to, rd);
+        let miss = length(to - rd * along);
+        // Never thinner than a pixel; the brightness drops instead.
+        let size = max(MOTE_RADIUS, along * pixel_angle() * 0.75);
+        let shell = 1.0 - clamp(abs(along - t) / (0.5 * cell), 0.0, 1.0);
+        let seen = select(0.0, 1.0, h.z > 0.35 && along > 0.0 && along < scene_t);
+        sum += (1.0 - smoothstep(0.5 * size, size, miss)) * shell * seen * (MOTE_RADIUS / size);
+        t = t * 1.9 + 5.0;
+    }
+    return min(sum, 1.0);
 }
 
 // Walk only the region bounds that have pending uploads or are still fading in.
@@ -208,12 +269,21 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4f {
     if (is_sky) {
         let earth = earth_color(rd, frame.sun_dir.xyz);
         col = mix(col, earth.rgb, earth.a) + select(earth.rgb, vec3f(0.0), earth.a > 0.5);
+        if ((frame.dims.y & DEBUG_RAY_COST) == 0u) { col += sky_horizon_glow(ro, rd); }
     }
     col = volumetric_fog(col, ro, rd, scene_t);
     var stream_opacity = 0.0;
     if (foreground_depth <= 0.0) {
         stream_opacity = cave_stream_opacity(ro, rd, scene_t);
         col = mix(col, frame.fog_color.rgb * 0.04, stream_opacity);
+    }
+    // Dust motes glint only in direct sun: frame.resolution.w is the sun's visibility from the
+    // camera, and every mote is within a few metres of it.
+    let mote_light = frame.grade.w * clamp(frame.resolution.w, 0.0, 1.0) * max(frame.sun_dir.w, 0.0);
+    if (mote_light > 0.0 && (frame.dims.y & DEBUG_RAY_COST) == 0u) {
+        let sunward = max(dot(rd, frame.sun_dir.xyz), 0.0);
+        col += SUN_COLOR * (mote_light * MOTE_GAIN * (0.35 + 0.65 * sunward * sunward)
+            * dust_motes(ro, rd, scene_t) * (1.0 - stream_opacity));
     }
 
     // Build limit: faint grid on the world box faces, fading in as the camera approaches.

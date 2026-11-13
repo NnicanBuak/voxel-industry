@@ -133,7 +133,7 @@ fn ice_surface(albedo: vec3f, p: vec3f, rd: vec3f, ns: vec3f, mat_id: u32, shado
         mirror = reflection_radiance(p + ns * 0.35, r, t_cam);
     }
     let h = normalize(frame.sun_dir.xyz - rd);
-    let glint = pow(max(dot(ns, h), 0.0), 220.0) * shadow * 7.0 * frame.sun_dir.w * vec3f(1.0, 0.98, 0.95);
+    let glint = pow(max(dot(ns, h), 0.0), 220.0) * shadow * 7.0 * frame.sun_dir.w * SUN_COLOR;
     let inside = ice_interior(p, rd, ns, mat_id, lit, dark, t_cam);
     return mirror * fresnel + glint + inside * (1.0 - fresnel) + albedo * lit * 0.12;
 }
@@ -145,8 +145,7 @@ fn ice_surface(albedo: vec3f, p: vec3f, rd: vec3f, ns: vec3f, mat_id: u32, shado
 // tinted by ORE_LIGHT_COLOR. NOTE: ORE_LIGHT_COLOR must equal the colour of kreep_ore in
 // materials.ron (checked by a renderer test).
 const ORE_LIGHT_COLOR: vec3f = vec3f(0.41, 0.29, 0.48);
-const ORE_EMISSION: f32 = 0.35;
 
 fn ore_emission(albedo: vec3f) -> vec3f {
-    return albedo * ORE_EMISSION;
+    return saturate_color(albedo, EMISSIVE_SATURATION) * ORE_EMISSION;
 }
