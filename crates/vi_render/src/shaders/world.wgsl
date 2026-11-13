@@ -210,25 +210,30 @@ fn sun_shadow_setup(setup: ShadowSetup, t_base: f32) -> f32 {
     let t2 = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), a.z > 0.5);
     let u = dot(setup.point, t1);
     let v = dot(setup.point, t2);
+    // Bilinear blend of the Hard rays of the four nearest face centres (whole-voxel offsets), so every
+    // lit or shadowed region keeps the exact Hard shape and only its border softens over one voxel.
     let centre_u = floor(u) + 0.5;
     let centre_v = floor(v) + 0.5;
-    let qu = u / SUBVOXEL - 0.5;
-    let qv = v / SUBVOXEL - 0.5;
-    let iu = floor(qu);
-    let iv = floor(qv);
-    let fu = qu - iu;
-    let fv = qv - iv;
-    let cu = (iu + 0.5) * SUBVOXEL;
-    let cv = (iv + 0.5) * SUBVOXEL;
-    let s00 = sun_shadow_cell(setup, t1, t2, cu - centre_u, cv - centre_v, t_base);
-    let s11 = sun_shadow_cell(setup, t1, t2, cu + SUBVOXEL - centre_u, cv + SUBVOXEL - centre_v, t_base);
-    let s10 = sun_shadow_cell(setup, t1, t2, cu + SUBVOXEL - centre_u, cv - centre_v, t_base);
-    let s01 = sun_shadow_cell(setup, t1, t2, cu - centre_u, cv + SUBVOXEL - centre_v, t_base);
+    let qu = u - 0.5;
+    let qv = v - 0.5;
+    let fu = qu - floor(qu);
+    let fv = qv - floor(qv);
+    let du0 = floor(qu) + 0.5 - centre_u;
+    let dv0 = floor(qv) + 0.5 - centre_v;
+    let s00 = sun_shadow_cell(setup, t1, t2, du0, dv0, t_base);
+    let s11 = sun_shadow_cell(setup, t1, t2, du0 + 1.0, dv0 + 1.0, t_base);
+    let s10 = sun_shadow_cell(setup, t1, t2, du0 + 1.0, dv0, t_base);
+    let s01 = sun_shadow_cell(setup, t1, t2, du0, dv0 + 1.0, t_base);
     return mix(mix(s00, s10, fu), mix(s01, s11, fu), fv);
 }
 
 fn sun_shadow_cell(setup: ShadowSetup, t1: vec3f, t2: vec3f, du: f32, dv: f32, t_base: f32) -> f32 {
     let shift = t1 * du + t2 * dv;
+    // A shifted ray that starts inside a neighbouring solid voxel (step edge, pit wall) would read as
+    // fully shadowed and paint dark specks along the edge; such a cell takes the centre ray instead.
+    if (solid_at(vec3i(floor(setup.start + shift))) > 0.5 || solid_at(vec3i(floor(setup.surface + shift))) > 0.5) {
+        return sun_shadow_surface(setup.surface, setup.start, t_base);
+    }
     return sun_shadow_surface(setup.surface + shift, setup.start + shift, t_base);
 }
 
