@@ -120,7 +120,7 @@ vi_game     → все крейты (приложение, бинарник voxe
 
 ## Данные, окружение, сборка
 
-- Переменные окружения: `VI_ASSETS` (папка ресурсов), `VI_DATA` (сохранения и настройки), `VI_LOG_DIR` (логи), `VI_IMPOSTOR_BAKER` (`auto`/`cpu` — как запекать импосторы при сборке), `VI_SHADER_CACHE_DIR` (папка кэша пайплайнов драйвера). Кэш: игра — `%LOCALAPPDATA%\VoxelIndustry\Cache\Shaders`, `--screenshot`/бенчмарки — `Shaders-headless`, тесты — `Shaders-test`; файл больше 256 МБ пересоздаётся, сохранение без новых пайплайнов пропускается.
+- Переменные окружения: `VI_ASSETS` (папка ресурсов), `VI_DATA` (сохранения и настройки), `VI_LOG_DIR` (логи), `VI_IMPOSTOR_BAKER` (`auto`/`cpu` — как запекать импосторы при сборке), `VI_SHADER_CACHE_DIR` (папка кэша пайплайнов драйвера). Кэш: игра — `%LOCALAPPDATA%\VoxelIndustry\Cache\Shaders`, `--screenshot`/бенчмарки — `Shaders-headless`, тесты — `Shaders-test`; общий кэш сохраняется между версиями без ограничения размера, сохранение без новых пайплайнов пропускается.
 - `vi_game/build.rs` запекает импосторы по `assets/impostors.ron` через `vi_render` с фичей `impostor-bake` и вшивает коммит в exe; `vi_render/build.rs` проверяет WGSL.
 - Только debug-сборка (`cfg(debug_assertions)`): `headless.rs`, `scenarios.rs`, `cataclysm`, флаги `--screenshot`, `--bench-*`, `--scenario`. В release их нет — не искать там.
 - Бинарник: `target/debug/voxel-industry(.exe)` после `cargo build -p vi_game`.

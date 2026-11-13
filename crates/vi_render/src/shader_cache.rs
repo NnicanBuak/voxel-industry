@@ -62,10 +62,6 @@ pub struct ShaderCache {
     pub(crate) shadowed_scene: OnceLock<crate::renderer::ScenePipelines>,
 }
 
-/// A cache file larger than this is dropped and rebuilt: the driver never evicts entries, so
-/// every shader edit adds a full set of pipelines and the file only grows (reading half a
-/// gigabyte costs seconds at every launch). Bytes.
-const MAX_CACHE_BYTES: u64 = 256 << 20;
 /// Temp files of interrupted saves older than this are removed at load. A younger one may
 /// belong to another process saving right now. Seconds.
 const STALE_TEMP_SECS: u64 = 600;
@@ -130,13 +126,9 @@ impl ShaderCache {
             log::info!("persistent shader cache unavailable on {:?} or cache directory unset", info.backend);
             None
         };
-        let oversized = path.as_ref().and_then(|path| std::fs::metadata(path).ok())
-            .is_some_and(|meta| meta.len() > MAX_CACHE_BYTES);
-        if oversized {
-            // Not read: the first save of this run replaces it with only the current pipelines.
-            log::info!("shader cache over {} MB, starting a fresh one", MAX_CACHE_BYTES >> 20);
-        }
-        let data = path.as_ref().filter(|_| !oversized).and_then(|path| match std::fs::read(path) {
+        // The cache is shared by game versions. Discarding it at a size threshold makes
+        // switching versions repeatedly recompile every pipeline, including unchanged ones.
+        let data = path.as_ref().and_then(|path| match std::fs::read(path) {
             Ok(data) => {
                 log::info!("shader cache read {} bytes from {}", data.len(), path.display());
                 Some(data)
