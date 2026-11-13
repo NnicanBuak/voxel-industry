@@ -58,6 +58,7 @@
 | Модели инструментов, игрока, машин | `vi_game/src/tool_model.rs`, `player_model.rs`, `machine_models.rs` |
 | Воронка пылесоса | `vi_game/src/suction.rs` → `vi_render/src/vortex.rs` + `shaders/vortex.wgsl` |
 | Профилирование, отчёты бенчмарков | `vi_game/src/profiling.rs`, `bench_report.rs`; прогон — `headless.rs` |
+| Мост Bevy → `VoxelRenderer` (перенос на Bevy; игра его ещё не вызывает) | `vi_game/src/bevy_render/mod.rs` (`VoxelRenderPlugin`, `VoxelFrame`, `VoxelRenderReport`); проверка — `cargo run --release --bin bevy-spike -- --frames 300` (`src/bin/bevy_spike.rs`) |
 | Записи сценариев (F6), воспроизведение `--replay`, отчёт профилирования (**только debug-сборка**) | `vi_game/src/recording/` (`recorder.rs`, `format.rs`, `replay.rs`, `report.rs`, `menu.rs`, `store.rs`); описание — `docs/recordings.md` |
 | Сценарии для проверок (`--scenario`) | `vi_game/src/scenarios.rs` (**только debug-сборка**) |
 | Логи, сбои, версия сборки, телеметрия ОС | `vi_game/src/diagnostics.rs` (+`windows.rs`), `hardware.rs`, `build.rs` |

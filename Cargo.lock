@@ -5164,18 +5164,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vi_bevy_spike"
-version = "0.6.0"
-dependencies = [
- "bevy",
- "glam",
- "vi_core",
- "vi_render",
- "vi_world",
- "wgpu",
-]
-
-[[package]]
 name = "vi_core"
 version = "0.6.0"
 dependencies = [
@@ -5191,6 +5179,7 @@ name = "vi_game"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "bevy",
  "bincode",
  "egui",
  "egui-wgpu",
