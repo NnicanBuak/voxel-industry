@@ -672,9 +672,16 @@ fn request_detail(cell: vec3i, distance: f32) {
         // Atomic max is supported by the Vulkan, HLSL and GLSL shader translators.
         // Like the original bounded probe table, overflow drops a detail request;
         // an unstreamed surface requests its detail again on subsequent frames.
-        let old = atomicMax(&visible_chunks[slot], candidate);
-        if (old == 0u || old == candidate) { return; }
-        candidate = min(old, candidate);
+        // Plain read first: pixels of one wall all ask for the same region, and an atomic per
+        // pixel on one address serialises the whole trace pass. A larger id keeps the slot, so
+        // the atomic would not change it and only the carry to the next slot applies.
+        let seen = atomicLoad(&visible_chunks[slot]);
+        if (seen == candidate) { return; }
+        if (seen < candidate) {
+            let old = atomicMax(&visible_chunks[slot], candidate);
+            if (old == 0u || old == candidate) { return; }
+            candidate = min(old, candidate);
+        }
         slot = (slot + 1u) & 65535u;
     }
 }
