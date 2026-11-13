@@ -6112,8 +6112,8 @@ mod tests {
             r#"
             @compute @workgroup_size(64)
             fn probe(@builtin(global_invocation_id) tid: vec3u) {
-                if (tid.x >= 96u) { return; }
-                let i = 43u + tid.x * 65536u;
+                // Threads past 96 all request one region, like a screen full of pixels on one wall.
+                let i = select(5u, 43u + tid.x * 65536u, tid.x < 96u);
                 let n = frame.dims.x;
                 let c = vec3u(i % n, i / n % n, i / (n * n));
                 request_detail(vec3i(c * 32u + 16u), 1.0);
@@ -6180,6 +6180,10 @@ mod tests {
                     resource: nodes.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: nodes.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
                     binding: 7,
                     resource: feedback.as_entire_binding(),
                 },
@@ -6190,7 +6194,7 @@ mod tests {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(2, 1, 1);
+            pass.dispatch_workgroups(64, 1, 1);
         }
         encoder.copy_buffer_to_buffer(&feedback, 0, &readback, 0, feedback.size());
         gpu.queue.submit([encoder.finish()]);
@@ -6201,16 +6205,19 @@ mod tests {
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         rx.recv().unwrap().unwrap();
         let data = readback.slice(..).get_mapped_range().unwrap();
-        let found: std::collections::HashSet<u32> = bytemuck::cast_slice::<u8, u32>(&data)
+        let slots: Vec<u32> = bytemuck::cast_slice::<u8, u32>(&data)
             .iter()
             .copied()
             .filter(|&id| id != 0)
             .collect();
+        let found: std::collections::HashSet<u32> = slots.iter().copied().collect();
+        assert_eq!(slots.len(), found.len(), "a repeated request must not take a second slot");
         assert_eq!(
             found.len(),
-            96,
+            97,
             "visible regions must not alias every 65536 addresses"
         );
+        assert!(found.contains(&6), "the region requested by 4000 threads is kept");
         for i in 0..96 {
             assert!(found.contains(&(44 + i * 65536)));
         }
