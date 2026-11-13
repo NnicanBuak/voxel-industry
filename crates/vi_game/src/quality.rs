@@ -61,7 +61,7 @@ impl Preset {
             Self::Low => (VoxelDetail::High, SmoothnessQuality::Screen, ShadowMode::Off, false, false, ModelQuality::Low, false),
             Self::Medium => (VoxelDetail::High, SmoothnessQuality::Standard, ShadowMode::Off, false, false, ModelQuality::Medium, true),
             Self::High => (VoxelDetail::High, SmoothnessQuality::Standard, ShadowMode::Hard, false, true, ModelQuality::High, true),
-            Self::Ultra => (VoxelDetail::Ultra, SmoothnessQuality::Standard, ShadowMode::Smooth, true, true, ModelQuality::High, true),
+            Self::Ultra => (VoxelDetail::Ultra, SmoothnessQuality::Standard, ShadowMode::Hard, true, true, ModelQuality::High, true),
         };
         let lighting = match self {
             Self::Low | Self::Medium => vi_render::LightingQuality::Low,
