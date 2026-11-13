@@ -1,0 +1,14 @@
+[package]
+name = "vi_bevy_spike"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+bevy = { workspace = true, features = ["std", "async_executor", "multi_threaded", "bevy_log", "bevy_asset", "bevy_window", "bevy_winit", "bevy_camera", "bevy_render", "bevy_core_pipeline", "x11"] }
+vi_render.workspace = true
+vi_world.workspace = true
+vi_core.workspace = true
+wgpu.workspace = true
+glam.workspace = true
