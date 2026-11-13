@@ -2,7 +2,7 @@
 //! A frame pair is compared pixel by pixel on the cast-shadow light channel; a change counts as
 //! unexplained when no pixel in the 3x3 neighbourhood of either frame has a gradient that could
 //! account for it (a fixed world function sampled at a shifted pixel grid only changes next to edges).
-use crate::{wgpu, Camera, GraphicsBackend, ModelInstance, SceneParams, VoxelRenderer};
+use crate::{wgpu, Camera, GraphicsBackend, ModelInstance, SceneParams, ShadowMode, VoxelRenderer};
 use glam::{IVec3, Mat4, Quat, Vec3};
 use std::sync::Arc;
 
@@ -17,6 +17,8 @@ struct Stability {
     unexplained: usize,
     edge: usize,
     largest_unexplained: i32,
+    /// Largest single-pixel change, channel units (0..255).
+    max_delta: i32,
 }
 
 fn compare(a: &[u8], b: &[u8]) -> Stability {
@@ -32,13 +34,14 @@ fn compare(a: &[u8], b: &[u8]) -> Stability {
         }
         hi - lo
     };
-    let mut out = Stability { changed: 0, unexplained: 0, edge: 0, largest_unexplained: 0 };
+    let mut out = Stability { changed: 0, unexplained: 0, edge: 0, largest_unexplained: 0, max_delta: 0 };
     for y in 0..H {
         for x in 0..W {
             let (va, vb) = (at(a, x, y), at(b, x, y));
             let local = range(a, x, y).max(range(b, x, y));
             if local >= VISIBLE { out.edge += 1; }
             let delta = (va - vb).abs();
+            out.max_delta = out.max_delta.max(delta);
             if delta >= VISIBLE {
                 out.changed += 1;
                 // Explained: the neighbourhood spans at least the change (an edge or gradient is here).
@@ -128,30 +131,48 @@ fn measure(rig: &mut Rig, label: &str) -> Vec<(String, Stability)> {
     let sun = Vec3::new(0.55, 0.42, 0.35);
     let sun_turned = |deg: f32| Quat::from_axis_angle(Vec3::Y, deg.to_radians()) * sun;
     let reference = rig.draw(&camera(0.0), sun);
+    let soft = reference.chunks_exact(4).filter(|p| (VISIBLE..255 - VISIBLE).contains(&(p[0] as i32))).count();
+    println!("{label:>10} | reference frame: {soft} pixels with a partial shadow value");
     let mut out = Vec::new();
     let again = rig.draw(&camera(0.0), sun);
     out.push(("same frame".to_string(), compare(&reference, &again)));
-    for deg in [0.05, 0.25, 1.0] {
+    for deg in [0.05, 0.15, 0.25] {
         let image = rig.draw(&camera(deg), sun);
         out.push((format!("camera yaw {deg} deg"), compare(&reference, &image)));
     }
-    for deg in [0.05, 0.25, 1.0] {
+    for deg in [0.05, 0.15, 0.25] {
         let image = rig.draw(&camera(0.0), sun_turned(deg));
         out.push((format!("sun azimuth {deg} deg"), compare(&reference, &image)));
     }
     for (name, s) in &out {
-        println!("{label:>10} | {name:<20} | changed {:5} unexplained {:5} edge px {:5} largest {:3}", s.changed, s.unexplained, s.edge, s.largest_unexplained);
+        println!("{label:>10} | {name:<20} | changed {:5} unexplained {:5} edge px {:5} largest {:3} max delta {:3}", s.changed, s.unexplained, s.edge, s.largest_unexplained, s.max_delta);
     }
     out
 }
 
 #[test]
-#[ignore = "requires a native GPU; prints shadow mask stability numbers"]
-fn shadow_mask_stability_report() {
+#[ignore = "requires a native GPU; shadow mask stability under tiny camera and sun motion"]
+fn shadow_mask_is_stable_under_camera_and_sun_motion() {
     let mut rig = Rig::new();
-    for (label, models, voxel) in [("tri-hard", true, false), ("tri-pixel", true, true), ("no-model", false, false)] {
-        rig.renderer.model_shadows = models;
-        rig.renderer.voxel_object_shadows = voxel;
-        measure(&mut rig, label);
+    for (label, mode) in [("hard", ShadowMode::Hard), ("smooth", ShadowMode::Smooth)] {
+        rig.renderer.shadows = mode;
+        let results = measure(&mut rig, label);
+        for (name, s) in &results {
+            if name == "same frame" {
+                assert_eq!(s.changed, 0, "{label}: identical inputs gave different masks");
+            }
+            if name.starts_with("camera") {
+                // Every change must sit on an edge or gradient of the mask: no noise, no flicker.
+                assert_eq!(s.unexplained, 0, "{label} {name}: {} pixels changed away from any edge", s.unexplained);
+                assert!(s.changed <= s.edge, "{label} {name}: {} changes but only {} edge pixels", s.changed, s.edge);
+            }
+            if name.starts_with("sun") {
+                assert_eq!(s.unexplained, 0, "{label} {name}: changes away from edges");
+                if mode == ShadowMode::Smooth {
+                    // Continuous: a small sun step never flips a pixel from lit to shadow.
+                    assert!(s.max_delta <= 128, "{label} {name}: jump of {} channel units", s.max_delta);
+                }
+            }
+        }
     }
 }

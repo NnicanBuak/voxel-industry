@@ -15,7 +15,7 @@ fn foundation_models_do_not_shadow_their_own_voxel_hulls() {
     let top = base + normal * half.y;
     let mut renderer = VoxelRenderer::new(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb, &world);
     renderer.fog_density = 0.0;
-    renderer.shadows = ShadowMode::Voxel;
+    renderer.shadows = ShadowMode::Hard;
     renderer.object_draw_radius = 200.0;
     renderer.wait_for_active_pipelines(&gpu.device);
     let receiver = ModelInstance {
@@ -111,7 +111,7 @@ fn model_geometry_shadows_follow_triangles_and_ignore_collision_hulls() {
     renderer.fog_density = 0.0;
     renderer.model_shadows = true;
     renderer.object_draw_radius = 80.0;
-    renderer.shadows = ShadowMode::Voxel;
+    renderer.shadows = ShadowMode::Hard;
     renderer.wait_for_active_pipelines(&gpu.device);
     let size = 256;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -256,7 +256,7 @@ fn viewmodel_overlays_world_and_receives_only_environment_shadows() {
     renderer.reflections = false;
     renderer.model_shadows = true;
     renderer.object_draw_radius = 80.0;
-    renderer.shadows = ShadowMode::Voxel;
+    renderer.shadows = ShadowMode::Hard;
     renderer.wait_for_active_pipelines(&gpu.device);
     let size = 128;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -371,7 +371,7 @@ fn player_layer_models_ignore_their_own_shadow_casters() {
     renderer.reflections = false;
     renderer.model_shadows = true;
     renderer.object_draw_radius = 80.0;
-    renderer.shadows = ShadowMode::Voxel;
+    renderer.shadows = ShadowMode::Hard;
     renderer.wait_for_active_pipelines(&gpu.device);
     let size = 128;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -391,10 +391,9 @@ fn player_layer_models_ignore_their_own_shadow_casters() {
     receiver.layer=crate::ModelLayer::Player;
     // Same sun-facing offset as the viewmodel fixture: the caster's shadow lands on the receiver centre.
     let caster=mesh(&points,base+Vec3::new(12.0,12.0,0.0));
-    for size_px in [1024u32,2048,4096] {
-        for pixelated in [false,true] {
-            renderer.object_shadow_map_size=size_px;
-            renderer.voxel_object_shadows=pixelated;
+    {
+        for smooth in [false,true] {
+            renderer.shadows = if smooth { ShadowMode::Smooth } else { ShadowMode::Hard };
             let mut draw = |world: &mut vi_world::World, models: &[ModelInstance]| {
                 renderer.set_models(&gpu.device, &gpu.queue, models).unwrap();
                 renderer.set_focus(camera.position);
@@ -417,14 +416,14 @@ fn player_layer_models_ignore_their_own_shadow_casters() {
             let clear=draw(&mut world,&[receiver.clone()]);
             let mut own=caster.clone(); own.layer=crate::ModelLayer::Player;
             let own_shadow=draw(&mut world,&[receiver.clone(),own.clone()]);
-            assert!((clear-own_shadow).abs()<3.0,"player self-shadow at {size_px} pixelated={pixelated}: {clear} / {own_shadow}");
+            assert!((clear-own_shadow).abs()<3.0,"player self-shadow smooth={smooth}: {clear} / {own_shadow}");
             let foreign=draw(&mut world,&[receiver.clone(),caster.clone()]);
-            assert!(clear-foreign>20.0,"foreign shadow lost at {size_px} pixelated={pixelated}: {clear} / {foreign}");
+            assert!(clear-foreign>20.0,"foreign shadow lost smooth={smooth}: {clear} / {foreign}");
             // The player still shadows the world.
             let mut world_receiver=receiver.clone(); world_receiver.layer=crate::ModelLayer::World;
             let world_clear=draw(&mut world,&[world_receiver.clone()]);
             let on_world=draw(&mut world,&[world_receiver,own]);
-            assert!(world_clear-on_world>20.0,"player shadow on world lost at {size_px} pixelated={pixelated}: {world_clear} / {on_world}");
+            assert!(world_clear-on_world>20.0,"player shadow on world lost smooth={smooth}: {world_clear} / {on_world}");
         }
     }
 }

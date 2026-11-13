@@ -55,8 +55,7 @@ fn dda_primary(@builtin(global_invocation_id) gid: vec3u) {
 struct ShadowJob {
     // 0: no G-buffer hit (lit), 1: facing away from the sun (dark), 2: trace the ray.
     kind: u32,
-    surface: vec3f,
-    start: vec3f,
+    setup: ShadowSetup,
     t: f32,
 };
 
@@ -80,8 +79,7 @@ fn shadow_job(gid: vec3u) -> ShadowJob {
     let ns = unpack_shading_normal(g.shading_normal);
     let setup = hit_shadow_setup(p, n, ns, footprint, natural);
     job.kind = select(1u, 2u, setup.needed);
-    job.surface = setup.surface;
-    job.start = setup.start;
+    job.setup = setup;
     job.t = hit.t;
     return job;
 }
@@ -100,7 +98,7 @@ fn rt_shadow(@builtin(global_invocation_id) gid: vec3u) {
     let job = shadow_job(gid);
     var shadow = select(0.0, 1.0, job.kind == 0u);
     if (job.kind == 2u) {
-        shadow = sun_shadow_surface(job.surface, job.start, job.t);
+        shadow = sun_shadow_setup(job.setup, job.t);
     }
     rt_store_shadow(gid, shadow);
 }
@@ -112,7 +110,7 @@ fn dda_shadow(@builtin(global_invocation_id) gid: vec3u) {
     let job = shadow_job(gid);
     var shadow = select(0.0, 1.0, job.kind == 0u);
     if (job.kind == 2u) {
-        shadow = sun_shadow_surface(job.surface, job.start, job.t);
+        shadow = sun_shadow_setup(job.setup, job.t);
     }
     rt_store_shadow(gid, shadow);
 }

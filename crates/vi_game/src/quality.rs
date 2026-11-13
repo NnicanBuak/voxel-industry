@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use vi_render::wgpu;
 
-use crate::graphics::{GraphicsSettings, ModelQuality, SmoothnessQuality, ShadowQuality, VoxelDetail};
+use crate::graphics::{GraphicsSettings, ModelQuality, SmoothnessQuality, VoxelDetail};
+use vi_render::ShadowMode;
 
 /// Frame budget the automatic choice aims for, in GPU milliseconds: 60 FPS with some room left for
 /// the CPU, the interface and presentation.
@@ -57,10 +58,10 @@ impl Preset {
         // the same traversal plus more LOD switching), and High normals cost +74 ms at 1080p. So
         // presets keep High detail up to High and never pick High normals; Ultra buys finer cells.
         let (voxel_detail, smoothness, shadows, gi, reflections, models, dust) = match self {
-            Self::Low => (VoxelDetail::High, SmoothnessQuality::Screen, ShadowQuality::Off, false, false, ModelQuality::Low, false),
-            Self::Medium => (VoxelDetail::High, SmoothnessQuality::Standard, ShadowQuality::Off, false, false, ModelQuality::Medium, true),
-            Self::High => (VoxelDetail::High, SmoothnessQuality::Standard, ShadowQuality::High, false, true, ModelQuality::High, true),
-            Self::Ultra => (VoxelDetail::Ultra, SmoothnessQuality::Standard, ShadowQuality::High, true, true, ModelQuality::High, true),
+            Self::Low => (VoxelDetail::High, SmoothnessQuality::Screen, ShadowMode::Off, false, false, ModelQuality::Low, false),
+            Self::Medium => (VoxelDetail::High, SmoothnessQuality::Standard, ShadowMode::Off, false, false, ModelQuality::Medium, true),
+            Self::High => (VoxelDetail::High, SmoothnessQuality::Standard, ShadowMode::Hard, false, true, ModelQuality::High, true),
+            Self::Ultra => (VoxelDetail::Ultra, SmoothnessQuality::Standard, ShadowMode::Smooth, true, true, ModelQuality::High, true),
         };
         let lighting = match self {
             Self::Low | Self::Medium => vi_render::LightingQuality::Low,
@@ -95,7 +96,7 @@ pub enum Quality {
 pub struct QualityOptions {
     pub voxel_detail: VoxelDetail,
     pub smoothness: SmoothnessQuality,
-    pub shadows: ShadowQuality,
+    pub shadows: ShadowMode,
     pub gi: bool,
     pub indirect_quality: vi_render::LightingQuality,
     pub reflection_quality: vi_render::LightingQuality,
@@ -110,7 +111,7 @@ impl QualityOptions {
         Self {
             voxel_detail: settings.voxel_detail,
             smoothness: settings.smoothness,
-            shadows: settings.shadow_quality(),
+            shadows: settings.shadows,
             gi: settings.gi,
             indirect_quality: settings.indirect_quality,
             reflection_quality: settings.reflection_quality,
@@ -123,7 +124,7 @@ impl QualityOptions {
     pub fn apply(self, settings: &mut GraphicsSettings) {
         settings.voxel_detail = self.voxel_detail;
         settings.smoothness = self.smoothness;
-        self.shadows.apply(settings);
+        settings.shadows = self.shadows;
         settings.gi = self.gi;
         settings.indirect_quality = self.indirect_quality;
         settings.reflection_quality = self.reflection_quality;
@@ -167,7 +168,7 @@ pub mod reference {
 pub fn reference_cost_ms(options: &QualityOptions, render_px: f32) -> f32 {
     let ratio = render_px / 1080.0;
     let pixels = ratio * ratio;
-    let shadows = if options.shadows == ShadowQuality::Off { 0.0 } else { reference::SHADOW_MS };
+    let shadows = if options.shadows == ShadowMode::Off { 0.0 } else { reference::SHADOW_MS };
     let gi = if options.gi { reference::GI_MS } else { 0.0 };
     let smoothness = match options.smoothness {
         SmoothnessQuality::Off => 0.0,
@@ -588,7 +589,7 @@ mod tests {
     fn measurement_steps_down_when_the_model_is_too_optimistic() {
         // Sun shadows on models cost a flat 30 ms at any resolution: only the shadowless presets fit,
         // and the cheaper of them is not needed when Medium already fits.
-        let (done, settings) = settle(Preset::High, |o| if o.shadows == ShadowQuality::Off { 6.0 } else { 30.0 });
+        let (done, settings) = settle(Preset::High, |o| if o.shadows == ShadowMode::Off { 6.0 } else { 30.0 });
         assert_eq!(done.preset, Preset::Medium);
         assert_eq!(QualityOptions::of(&settings), Preset::Medium.options());
     }

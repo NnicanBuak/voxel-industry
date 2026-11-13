@@ -119,23 +119,26 @@ pub struct Camera {
     pub fov_y: f32,
 }
 
-/// Sun shadows of the world, buildings and flying voxels.
+/// Sun shadows of the world, buildings, models and flying voxels: all are voxel shadows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ShadowMode {
-    /// One sun ray per voxel face: shadows follow the voxel grid. Saved as `Hard`/`Soft` before the
-    /// per-pixel mode was removed.
+    /// One sun ray per voxel face and one depth-map read per voxel cell: edges follow the voxel grid.
+    /// Saved as `Voxel`/`Soft` before the shadow rework.
     #[default]
-    #[serde(alias = "Hard", alias = "Soft")]
-    Voxel,
+    #[serde(alias = "Voxel", alias = "Soft")]
+    Hard,
+    /// Voxels split into half-voxel cells, blended trilinearly in world space: soft, continuous edges.
+    Smooth,
     /// No sun rays: every surface facing the sun is lit.
     Off,
 }
 
 impl ShadowMode {
-    /// `frame.params.w` in common.wgsl: 0 voxel, -1 off.
+    /// `frame.params.w` in common.wgsl: 0 hard, 1 smooth, -1 off.
     fn shader_value(self) -> f32 {
         match self {
-            Self::Voxel => 0.0,
+            Self::Hard => 0.0,
+            Self::Smooth => 1.0,
             Self::Off => -1.0,
         }
     }
@@ -1292,10 +1295,6 @@ pub struct VoxelRenderer {
     viewmodel_group: wgpu::BindGroup,
     /// Sun depth map of the model triangles: buildings and models cast shadows from their real shape.
     pub model_shadows: bool,
-    /// The depth map is read per voxel cell, so shadows are blocky (Pixelated). Needs `model_shadows`.
-    pub voxel_object_shadows: bool,
-    /// Side of the square sun depth map in texels; larger maps give sharper object shadows.
-    pub object_shadow_map_size: u32,
     /// Models reflect the voxel world (frame.helmet.z); off keeps the plain direct + ambient shading.
     pub reflections: bool,
     pub reflection_quality: LightingQuality,
@@ -2047,9 +2046,7 @@ impl VoxelRenderer {
             scene_shadows,
             viewmodel_shadows,
             viewmodel_group,
-            model_shadows: false,
-            voxel_object_shadows: false,
-            object_shadow_map_size: crate::scene_shadows::DEFAULT_MAP_SIZE,
+            model_shadows: true,
             reflections: false,
             reflection_quality: LightingQuality::default(),
             indirect_quality: LightingQuality::default(),
@@ -2084,7 +2081,7 @@ impl VoxelRenderer {
             xray_requested: false,
             render_scale: 1.0,
             progressive: 1,
-            shadows: ShadowMode::Voxel,
+            shadows: ShadowMode::Hard,
             ray_cost: false,
             exact_voxels: false,
             flat_shading: false,
@@ -3065,8 +3062,6 @@ impl VoxelRenderer {
         }
         self.camera_in_solid = inside;
         let normals_resized = self.normals.resize(device);
-        self.scene_shadows.resize(device, self.object_shadow_map_size);
-        self.viewmodel_shadows.resize(device, self.object_shadow_map_size);
         if self.gpu_world.generation != self.bound_generation || self.scene_shadows.generation != self.bound_shadow_generation || normals_resized {
             self.bound_shadow_generation = self.scene_shadows.generation;
             self.viewmodel_group = Self::make_bind_group(device, &self.layout, &self.uniforms, &self.gpu_world,
@@ -3865,11 +3860,11 @@ impl VoxelRenderer {
         if let Some(timer) = diag {
             timer.frame_writes(encoder, false);
         }
-        let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !ray_cost && !self.normals_debug;
+        let shadow_enabled = self.model_shadows && self.shadows != ShadowMode::Off && !self.wireframe && !ray_cost && (!self.normals_debug || self.light_debug == 3);
         // The depth map's reach follows its resolution, so a texel stays finer than a voxel at any draw radius.
         let shadow_reach = self.scene_shadows.reach(self.shadow_draw_radius());
         let shadow_dirty = self.scene_shadows.prepare(queue, camera.position, scene.sun_dir, shadow_reach,
-            shadow_enabled, self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
+            shadow_enabled, self.models.as_ref().map_or(0, |m| m.shadow_revision()));
         let mut draws = if shadow_dirty {
             self.scene_shadows.encode(encoder, self.models.as_ref(), camera.position, shadow_reach,
                 diag.and_then(|timer| timer.writes(SLOT_MODEL_SHADOWS as u32)), false)
@@ -3878,7 +3873,7 @@ impl VoxelRenderer {
         // The player-free map also lights the visible player body, so it never shadows itself.
         let has_player = self.models.as_ref().is_some_and(|m| m.has_visible_player());
         if self.viewmodel_shadows.prepare(queue, camera.position, scene.sun_dir, shadow_reach,
-            shadow_enabled && (has_viewmodels || has_player), self.voxel_object_shadows, self.models.as_ref().map_or(0, |m| m.shadow_revision())) {
+            shadow_enabled && (has_viewmodels || has_player), self.models.as_ref().map_or(0, |m| m.shadow_revision())) {
             draws += self.viewmodel_shadows.encode(encoder, self.models.as_ref(), camera.position,
                 shadow_reach, diag.and_then(|timer| timer.writes(SLOT_VIEWMODEL_SHADOWS as u32)), true);
         }
@@ -5641,7 +5636,7 @@ mod tests {
             internal: (1920, 1080),
             block: 4,
             debug_flags: 0,
-            shadows: ShadowMode::Voxel,
+            shadows: ShadowMode::Hard,
             lighting: Vec4::ZERO,
             world_revision: 0,
         }
@@ -6393,7 +6388,7 @@ mod tests {
         };
         for smooth in [false] {
             for (label, progressive, split) in [("full", 1, false), ("2x2", 2, false), ("4x4", 4, false), ("split", PROGRESSIVE_SAMPLES, true)] {
-                for shadows in [ShadowMode::Voxel, ShadowMode::Off] {
+                for shadows in [ShadowMode::Hard, ShadowMode::Off] {
                     renderer.progressive = progressive;
                     renderer.samples_split_lighting = split;
                     renderer.shadows = shadows;
@@ -6403,14 +6398,14 @@ mod tests {
             }
             renderer.progressive = 1;
             renderer.samples_split_lighting = false;
-            renderer.shadows = ShadowMode::Voxel;
+            renderer.shadows = ShadowMode::Hard;
             renderer.ray_cost = true;
             let image = draw(&mut renderer, &mut world, 4);
             compare(format!("raycost-smooth{}", smooth as u8), image);
             renderer.ray_cost = false;
         }
         // Edited tiles of 2x2/4x4 history are traced at full resolution in the same frame.
-        renderer.shadows = ShadowMode::Voxel;
+        renderer.shadows = ShadowMode::Hard;
         for smooth in [false] {
             for progressive in [2, 4] {
                 renderer.progressive = progressive;

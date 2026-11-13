@@ -2,19 +2,16 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
-pub(crate) const DEFAULT_MAP_SIZE: u32 = 2048;
-pub(crate) const MIN_MAP_SIZE: u32 = 1024;
-pub(crate) const MAX_MAP_SIZE: u32 = 8192;
-// Receiver offset toward the sun (voxels) that hides acne when lookups snap to voxel centres.
-const PIXELATED_BIAS: f32 = 1.8;
-/// Half-width of the depth map at most (voxels). The coverage is the same at every quality level,
-/// so the map size alone sets the texel: 1024 → 1 voxel, 2048 → 0.5, 4096 → 0.25. (A texel-capped
-/// reach made every level 0.5 voxel and the Shadow Quality choice invisible.)
+/// Side of the sun depth map, texels. One size for every mode: the shadow reads it on the voxel grid
+/// (Hard) or a half-voxel grid (Smooth), so more texels than that would not show.
+pub(crate) const MAP_SIZE: u32 = 4096;
+// Receiver offset toward the sun (voxels) that hides acne when lookups snap to grid-cell centres.
+const GRID_BIAS: f32 = 1.8;
+/// Half-width of the depth map at most (voxels); 4096 texels over 1024 voxels give a quarter voxel.
 const MAX_REACH_VOXELS: f32 = 512.0;
-/// Maps this small (Low quality) or voxel-snapped ones (Pixelated) ignore occluders closer than
-/// this to a model or building receiver (voxels): an object never shadows itself there.
+/// Occluders closer than this in front of a model or building receiver (voxels) are ignored: an
+/// object never shadows itself through the voxel-grid lookup.
 const OBJECT_SELF_MARGIN: f32 = 3.0;
-const LOW_MAP_SIZE: u32 = 1024;
 
 /// Half-width of the depth map (voxels): the object draw radius, limited to [`MAX_REACH_VOXELS`].
 pub(crate) fn map_reach(_size: u32, draw_radius: f32) -> f32 {
@@ -26,11 +23,11 @@ pub(crate) fn map_reach(_size: u32, draw_radius: f32) -> f32 {
 pub(crate) struct ShadowUniform {
     matrix: [[f32; 4]; 4],
     origin: [f32; 4],
-    // depth map enabled, map width, depth bias, lookups snap to voxel cells (Pixelated)
+    // depth map enabled, map width, depth bias, reserved
     params: [f32; 4],
 }
 
-fn projection(camera: Vec3, sun: Vec3, reach: f32, enabled: bool, pixelated: bool, size: u32) -> ShadowUniform {
+fn projection(camera: Vec3, sun: Vec3, reach: f32, enabled: bool, size: u32) -> ShadowUniform {
     let sun = sun.normalize_or(Vec3::Y);
     let up = if sun.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
     let reach = reach.max(16.0);
@@ -43,12 +40,12 @@ fn projection(camera: Vec3, sun: Vec3, reach: f32, enabled: bool, pixelated: boo
     let view = Mat4::look_at_rh(sun * reach, Vec3::ZERO, up);
     let matrix = Mat4::orthographic_rh(-reach, reach, -reach, reach, 0.0, 2.0 * reach) * view;
     // w: self-shadow margin of model and building receivers, in depth-map units.
-    let margin = if pixelated || size <= LOW_MAP_SIZE { OBJECT_SELF_MARGIN / (2.0 * reach) } else { 0.0 };
+    let margin = OBJECT_SELF_MARGIN / (2.0 * reach);
     ShadowUniform {
         matrix: matrix.to_cols_array_2d(),
         origin: origin.extend(margin).to_array(),
         params: [enabled as u8 as f32, size as f32,
-            if pixelated { PIXELATED_BIAS } else { 0.05 } / (2.0 * reach), pixelated as u8 as f32],
+            GRID_BIAS / (2.0 * reach), 0.0],
     }
 }
 
@@ -59,7 +56,7 @@ pub(crate) struct SceneShadows {
     pub group: wgpu::BindGroup,
     previous: Option<(ShadowUniform, u64)>,
     size: u32,
-    /// Bumped when the depth texture is recreated; bind groups holding `view` must be rebuilt.
+    /// Bumped when the depth texture is recreated (never now); bind groups holding `view` rebuild on change.
     pub generation: u64,
 }
 
@@ -75,18 +72,8 @@ impl SceneShadows {
         }).create_view(&Default::default())
     }
 
-    /// Recreates the depth map at `size` texels per side (clamped); the next `prepare` redraws it.
-    pub fn resize(&mut self, device: &wgpu::Device, size: u32) {
-        let size = size.clamp(MIN_MAP_SIZE, MAX_MAP_SIZE);
-        if size == self.size { return; }
-        self.size = size;
-        self.view = Self::depth_view(device, size);
-        self.previous = None;
-        self.generation += 1;
-    }
-
     pub fn new(device: &wgpu::Device) -> Self {
-        let view = Self::depth_view(device, DEFAULT_MAP_SIZE);
+        let view = Self::depth_view(device, MAP_SIZE);
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("model triangle sun projection"), size: std::mem::size_of::<ShadowUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
@@ -102,7 +89,7 @@ impl SceneShadows {
             label: Some("model shadow projection"), layout: &layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
         });
-        Self { view, uniform, layout, group, previous: None, size: DEFAULT_MAP_SIZE, generation: 0 }
+        Self { view, uniform, layout, group, previous: None, size: MAP_SIZE, generation: 0 }
     }
 
     /// Reach (half-width, voxels) of this map for an object draw radius, see [`map_reach`].
@@ -110,8 +97,8 @@ impl SceneShadows {
 
     pub fn bytes(&self) -> u64 { (self.size as u64).pow(2) * 4 + std::mem::size_of::<ShadowUniform>() as u64 }
 
-    pub fn prepare(&mut self, queue: &wgpu::Queue, camera: Vec3, sun: Vec3, reach: f32, enabled: bool, pixelated: bool, revision: u64) -> bool {
-        let uniform = projection(camera, sun, reach, enabled, pixelated, self.size);
+    pub fn prepare(&mut self, queue: &wgpu::Queue, camera: Vec3, sun: Vec3, reach: f32, enabled: bool, revision: u64) -> bool {
+        let uniform = projection(camera, sun, reach, enabled, self.size);
         let changed = self.previous != Some((uniform, revision));
         if self.previous.is_none_or(|(old, _)| old != uniform) {
             queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
@@ -143,35 +130,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quality_sets_the_texel_and_short_radii_stay() {
-        let texel = |size: u32| 2.0 * map_reach(size, 1920.0) / size as f32;
-        assert!(texel(1024) > texel(2048) && texel(2048) > texel(4096), "higher quality must give finer texels");
-        assert_eq!(texel(1024), 1.0);
-        assert_eq!(map_reach(4096, 80.0), 80.0, "short draw radii stay as they are");
+    fn texel_is_a_quarter_voxel_at_full_reach_and_short_radii_stay() {
+        assert_eq!(2.0 * map_reach(MAP_SIZE, 1920.0) / MAP_SIZE as f32, 0.25);
+        assert_eq!(map_reach(MAP_SIZE, 80.0), 80.0);
     }
 
     #[test]
-    fn self_shadow_margin_only_for_pixelated_or_low_maps() {
-        let at = |pixelated, size| projection(Vec3::ZERO, Vec3::Y, 400.0, true, pixelated, size).origin[3];
-        assert_eq!(at(false, 2048), 0.0);
-        assert_eq!(at(false, 4096), 0.0);
-        assert!(at(false, 1024) > 0.0);
-        assert!(at(true, 4096) > 0.0);
-        assert!((at(true, 4096) * 800.0 - OBJECT_SELF_MARGIN).abs() < 1e-4);
+    fn self_shadow_margin_and_bias_are_the_voxel_grid_values_in_every_mode() {
+        let uniform = projection(Vec3::ZERO, Vec3::Y, 400.0, true, MAP_SIZE);
+        assert!((uniform.origin[3] * 800.0 - OBJECT_SELF_MARGIN).abs() < 1e-4);
+        assert!((uniform.params[2] * 800.0 - GRID_BIAS).abs() < 1e-4);
     }
 
     #[test]
     fn sun_projection_uses_near_to_far_depth_and_preserves_vertical_sun() {
         for sun in [Vec3::X, Vec3::Y, -Vec3::Y, Vec3::new(0.2, 0.8, 0.5)] {
             let camera = Vec3::new(10500.0, -6100.0, 23400.0);
-            let uniform = projection(camera, sun, 640.0, true, false, DEFAULT_MAP_SIZE);
+            let uniform = projection(camera, sun, 640.0, true, MAP_SIZE);
             let matrix = Mat4::from_cols_array_2d(&uniform.matrix);
             let origin = Vec3::from_slice(&uniform.origin);
             let center = matrix.transform_point3(camera - origin);
             let nearer = matrix.transform_point3(camera - origin + sun.normalize() * 100.0);
             assert!(matrix.is_finite() && center.is_finite());
-            assert!(center.x.abs() <= 1.0 / DEFAULT_MAP_SIZE as f32 + 1e-4);
-            assert!(center.y.abs() <= 1.0 / DEFAULT_MAP_SIZE as f32 + 1e-4);
+            assert!(center.x.abs() <= 1.0 / MAP_SIZE as f32 + 1e-4);
+            assert!(center.y.abs() <= 1.0 / MAP_SIZE as f32 + 1e-4);
             assert!((center.z - 0.5).abs() < 1e-4);
             assert!(nearer.z < center.z);
         }

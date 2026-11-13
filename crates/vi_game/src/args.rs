@@ -130,15 +130,14 @@ pub struct Args {
     pub voxel_budget_mib: Option<u32>,
     /// Blocks per region axis of the RT acceleration structure: 1, 2 or 4.
     pub rt_split: Option<u32>,
-    /// Sun shadow quality override.
+    /// `--shadows off|hard|smooth` override (`voxel` is an alias of hard).
     pub shadows: Option<vi_render::ShadowMode>,
     /// Dust accompanying voxel flights.
     pub dust: Option<bool>,
     /// `--no-warmup`: skip the loading-screen upload of the world around the spawn.
     pub warmup: bool,
+    /// `--no-model-shadows`: profiling switch that skips the model depth-map pass.
     pub model_shadows: Option<bool>,
-    /// `--object-shadows off|hard|pixelated`.
-    pub object_shadows: Option<crate::graphics::ObjectShadows>,
     /// `--dynamic-light off|low|high`: moving light quality.
     pub dynamic_light: Option<vi_render::DynamicLight>,
     pub fog_density: Option<f32>,
@@ -155,10 +154,10 @@ pub struct Args {
 }
 
 #[cfg(any(debug_assertions, test))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|vacuum-ball|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-fly M/S] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|horizon|cave|underground|space|mass-destruction] [--bench-out FILE.json|FILE.csv] [--bench-isolate a|b|c|d|e|f] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--taa|--no-taa] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--debug-view normals|cost|tree|residency|hvic|light-sun|light-sky|light-shadow|light-ao|light-ambient] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--no-warmup] [--model-shadows|--no-model-shadows] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--smoothness off|screen|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--screenshot out.png] [--hud] [--third-person] [--view surface|high|space|sun|ground] [--yaw DEG] [--height M] [--tilt T] [--pitch DEG] [--walk SECONDS] [--size WxH] [--ticks N] [--scenario cataclysm|explode|vacuum-ball|dig|chain|pit|factory|visual|dismantle|rocket|launch] [--scale N] [--bench-sim] [--bench-frames N] [--bench-fly M/S] [--bench-render N] [--bench-scenario static-world|factory|many-models|voxel-flow|smoke|full-simulation|moon-surface|horizon|cave|underground|space|mass-destruction] [--bench-out FILE.json|FILE.csv] [--bench-isolate a|b|c|d|e|f] [--profiling off|f3|benchmark] [--backend auto|vulkan|metal] [--sim-unlimited] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N (0 = off, without VSync)] [--render-mode standard|cached|dda|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--taa|--no-taa] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--progressive 0|1|2|4 (legacy)] [--ray-cost] [--debug-view normals|cost|tree|residency|hvic|light-sun|light-sky|light-shadow|light-ao|light-ambient] [--exact-voxels] [--rt-split 1|2|4] [--quality auto|low|medium|high|ultra] [--shadows off|hard|smooth] [--dust|--no-dust] [--no-warmup] [--model-shadows|--no-model-shadows] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--smoothness off|screen|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
 
 #[cfg(not(any(debug_assertions, test)))]
-const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--taa|--no-taa] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--quality auto|low|medium|high|ultra] [--shadows hard|off] [--dust|--no-dust] [--no-warmup] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--smoothness off|screen|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
+const USAGE: &str = "usage: voxel-industry [--radius N] [--backend auto|vulkan|metal] [--render-scale 0.25..1] [--render-height PIXELS] [--vsync|--no-vsync] [--fps-limit N] [--render-mode standard|cached|rt] [--gi|--no-gi] [--hvic|--no-hvic] [--taa|--no-taa] [--svo|--no-svo] [--hashdag] [--voxel-budget MIB] [--reflections|--no-reflections] [--quality auto|low|medium|high|ultra] [--shadows off|hard|smooth] [--dust|--no-dust] [--no-warmup] [--fog-density 0..1] [--voxel-detail low|medium|high|ultra] [--smoothness off|screen|standard|high] [--voxel-lod-pixels 0.5..8 (diagnostic)] [--svt on|off] [--svt-budget MIB] [--svt-debug VIEW]";
 
 impl Args {
     /// Whether the run ends in the interactive window rather than a capture or benchmark.
@@ -272,7 +271,6 @@ impl Args {
             svt: None,
             svt_budget_mib: None,
             svt_debug: vi_render::SvtDebugView::Off,
-            object_shadows: None,
             dynamic_light: None,
             quality: None,
             fog_density: None,
@@ -415,9 +413,10 @@ impl Args {
                 }
                 "--shadows" => {
                     args.shadows = Some(match value()?.as_str() {
-                        "voxel" | "hard" => vi_render::ShadowMode::Voxel,
+                        "voxel" | "hard" => vi_render::ShadowMode::Hard,
+                        "smooth" => vi_render::ShadowMode::Smooth,
                         "off" => vi_render::ShadowMode::Off,
-                        other => bail!("--shadows must be voxel or off, not '{other}'"),
+                        other => bail!("--shadows must be off, hard or smooth, not '{other}'"),
                     });
                 }
                 "--quality" => {
@@ -440,15 +439,7 @@ impl Args {
                         other => bail!("unknown --dynamic-light '{other}' (off, low, high)"),
                     });
                 }
-                "--object-shadows" => {
-                    use crate::graphics::ObjectShadows;
-                    args.object_shadows = Some(match value()?.as_str() {
-                        "off" => ObjectShadows::Off,
-                        "hard" | "smooth" => ObjectShadows::Hard,
-                        "pixelated" => ObjectShadows::Pixelated,
-                        other => bail!("unknown --object-shadows '{other}' (off, hard, pixelated)"),
-                    });
-                }
+                "--object-shadows" => bail!("--object-shadows was removed: models and buildings follow --shadows off|hard|smooth"),
                 "--svt" => args.svt = Some(match value()?.as_str() {
                     "on" => true,
                     "off" => false,
@@ -522,6 +513,17 @@ mod tests {
 
     fn parse(args: &[&str]) -> Args {
         Args::parse_from(args.iter().map(|s| s.to_string())).unwrap()
+    }
+
+    #[test]
+    fn shadow_flags_take_off_hard_smooth_and_reject_the_removed_one() {
+        use vi_render::ShadowMode;
+        for (text, mode) in [("off", ShadowMode::Off), ("hard", ShadowMode::Hard), ("voxel", ShadowMode::Hard), ("smooth", ShadowMode::Smooth)] {
+            assert_eq!(parse(&["--shadows", text]).shadows, Some(mode));
+        }
+        assert!(Args::parse_from(["--shadows", "soft"].iter().map(|s| s.to_string())).is_err());
+        let error = Args::parse_from(["--object-shadows", "hard"].iter().map(|s| s.to_string())).unwrap_err();
+        assert!(error.to_string().contains("--shadows"), "{error}");
     }
 
     #[test]

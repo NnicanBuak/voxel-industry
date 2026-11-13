@@ -63,7 +63,7 @@ impl Rig {
             gpu.pipeline_cache.clone(),
         );
         renderer.progressive = 1;
-        renderer.shadows = ShadowMode::Voxel;
+        renderer.shadows = ShadowMode::Hard;
         renderer.exact_voxels = true;
         renderer.rt_build_budget = usize::MAX;
         let aim = base.as_vec3() + Vec3::new(6.0, 5.0, 2.5);
@@ -279,7 +279,7 @@ fn rt_frame_matches_the_dda_frame_in_exact_mode() {
     println!("shadows on vs off: mean {shadowed:.4}; rt off vs dda off: mean {off_mean:.4}, {off_large} pixels");
     assert!(shadowed > 0.2, "shadows should change the RT frame");
     assert!(off_mean < 0.5 && off_large * 200 < (SIZE.0 * SIZE.1) as usize, "unshadowed frames differ");
-    rig.renderer.shadows = ShadowMode::Voxel;
+    rig.renderer.shadows = ShadowMode::Hard;
     rig.renderer.render_mode = RenderMode::Rt;
     rig.draw(3);
 

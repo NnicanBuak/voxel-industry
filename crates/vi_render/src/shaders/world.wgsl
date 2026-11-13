@@ -161,6 +161,9 @@ struct ShadowSetup {
     needed: bool,
     surface: vec3f,
     start: vec3f,
+    // Hit point and the cell face it lies on (axis-aligned unit vector), for the Smooth stencil.
+    point: vec3f,
+    face: vec3f,
 };
 
 fn terrain_sun_uses_shading_normal(natural: bool) -> bool {
@@ -186,11 +189,47 @@ fn hit_shadow_setup(p: vec3f, n: vec3f, ns: vec3f, footprint: f32, natural: bool
     if (an.x >= an.y && an.x >= an.z) { face = vec3f(select(-1.0, 1.0, n.x >= 0.0), 0.0, 0.0); }
     else if (an.y >= an.z) { face = vec3f(0.0, select(-1.0, 1.0, n.y >= 0.0), 0.0); }
     let snapped = floor(p - face * 0.02) + vec3f(0.5) + face * 0.5;
+    s.point = p;
+    s.face = face;
     s.start = snapped + lift + n * max(footprint * 1.5, 0.0);
     if (natural) {
         s.start = natural_shadow_start(snapped + lift + n * max(1.25, footprint * 1.5));
     }
     return s;
+}
+
+// Sun visibility of a hit. Hard: one ray from the face centre. Smooth: the face plane is split into
+// half-voxel cells, one ray per cell centre, blended bilinearly by the hit point's world position
+// (never the screen), so edges soften over about a voxel and move continuously with the sun.
+// Cost: 4 rays instead of 1. No early-out on agreeing corners: it would make the value jump.
+fn sun_shadow_setup(setup: ShadowSetup, t_base: f32) -> f32 {
+    if (frame.params.w < 0.5) { return sun_shadow_surface(setup.surface, setup.start, t_base); }
+    let a = abs(setup.face);
+    // Tangent axes of the face plane.
+    let t1 = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), a.x > 0.5);
+    let t2 = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), a.z > 0.5);
+    let u = dot(setup.point, t1);
+    let v = dot(setup.point, t2);
+    let centre_u = floor(u) + 0.5;
+    let centre_v = floor(v) + 0.5;
+    let qu = u / SUBVOXEL - 0.5;
+    let qv = v / SUBVOXEL - 0.5;
+    let iu = floor(qu);
+    let iv = floor(qv);
+    let fu = qu - iu;
+    let fv = qv - iv;
+    let cu = (iu + 0.5) * SUBVOXEL;
+    let cv = (iv + 0.5) * SUBVOXEL;
+    let s00 = sun_shadow_cell(setup, t1, t2, cu - centre_u, cv - centre_v, t_base);
+    let s11 = sun_shadow_cell(setup, t1, t2, cu + SUBVOXEL - centre_u, cv + SUBVOXEL - centre_v, t_base);
+    let s10 = sun_shadow_cell(setup, t1, t2, cu + SUBVOXEL - centre_u, cv - centre_v, t_base);
+    let s01 = sun_shadow_cell(setup, t1, t2, cu - centre_u, cv + SUBVOXEL - centre_v, t_base);
+    return mix(mix(s00, s10, fu), mix(s01, s11, fu), fv);
+}
+
+fn sun_shadow_cell(setup: ShadowSetup, t1: vec3f, t2: vec3f, du: f32, dv: f32, t_base: f32) -> f32 {
+    let shift = t1 * du + t2 * dv;
+    return sun_shadow_surface(setup.surface + shift, setup.start + shift, t_base);
 }
 
 fn world_hit(pos: vec2f) -> Hit {
@@ -325,7 +364,7 @@ fn shade_hit_with_normal(pos: vec2f, hit: Hit, prepared_normal: vec4f) -> WorldS
     } else {
         let setup = hit_shadow_setup(p, n, ns, footprint, natural);
         if (setup.needed) {
-            shadow = sun_shadow_surface(setup.surface, setup.start, hit.t);
+            shadow = sun_shadow_setup(setup, hit.t);
         } else if (frame.params.w < 0.0) {
             // Shadows Off: sun access is per voxel, not per face orientation.
             let surface = p + n * 0.05;

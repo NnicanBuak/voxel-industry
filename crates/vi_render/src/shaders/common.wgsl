@@ -33,7 +33,7 @@ struct Frame {
     preview_z: vec4f,
     preview_part: vec4f,   // xyz = half extents of one placement's collider (voxels)
     preview_parts: array<vec4f, 64>,
-    params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow mode (-1 off, 0 hard)
+    params: vec4f,       // near plane (voxels), internal/output resolution x and y, shadow mode (-1 off, 0 hard, 1 smooth)
     lod_distances: vec4f, // x G-buffer GI, y exact voxels, z complete RT candidates, w shadow reach (world voxels)
     terrain: vec4f,      // min/max surface radius, height-map resolution, surface material
     generator: vec4u,    // core radius, cavity cell size and chance as float bits; generator seed
@@ -76,29 +76,45 @@ struct SceneShadowProjection { matrix: mat4x4f, origin: vec4f, params: vec4f };
 @group(0) @binding(12) var scene_shadow_depth: texture_depth_2d;
 @group(0) @binding(13) var<uniform> scene_shadow_projection: SceneShadowProjection;
 
-// Pixelated object shadows (params.w): the receiver snaps to the centre of its voxel, so the depth
-// map is read once per voxel cell and the shadow follows the voxel grid.
-fn model_shadow_lookup(p: vec3f) -> vec3f {
-    if (scene_shadow_projection.params.w < 0.5) { return p; }
-    return floor(p) + vec3f(0.5);
-}
+// Object shadows are read on the voxel grid in every mode, so they match the traced world shadows:
+// Hard reads the depth map once per voxel cell (the receiver snaps to the cell centre); Smooth blends
+// the cells of a half-voxel grid trilinearly in world space. Neither depends on the screen.
+const SUBVOXEL: f32 = 0.5;
 
-// Share of the sun that passes the model triangles at `p`: 1 lit, 0 covered. One texel of the depth
-// map is read, so the shadow is hard-edged.
-fn model_shadow_visibility(p: vec3f) -> f32 {
-    return model_shadow_visibility_margin(p, 0.0);
-}
-
-// `margin` (depth-map units) ignores occluders closer than that in front of the receiver: models and
-// buildings pass `scene_shadow_projection.origin.w` on Pixelated and Low maps, so they never shadow themselves.
-fn model_shadow_visibility_margin(p: vec3f, margin: f32) -> f32 {
-    if (scene_shadow_projection.params.x < 0.5) { return 1.0; }
-    let clip = scene_shadow_projection.matrix * vec4f(model_shadow_lookup(p) - scene_shadow_projection.origin.xyz, 1.0);
+// One depth compare at world point `p`: 1 lit, 0 covered.
+fn model_shadow_tap(p: vec3f, margin: f32) -> f32 {
+    let clip = scene_shadow_projection.matrix * vec4f(p - scene_shadow_projection.origin.xyz, 1.0);
     let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
     if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || clip.z <= 0.0 || clip.z >= 1.0) { return 1.0; }
     let size = scene_shadow_projection.params.y;
     let limit = clip.z - scene_shadow_projection.params.z - margin;
     return select(1.0, 0.0, limit > textureLoad(scene_shadow_depth, vec2i(uv * size), 0));
+}
+
+// Share of the sun that passes the model triangles at `p`.
+fn model_shadow_visibility(p: vec3f) -> f32 {
+    return model_shadow_visibility_margin(p, 0.0);
+}
+
+// `margin` (depth-map units) ignores occluders closer than that in front of the receiver: models and
+// buildings pass `scene_shadow_projection.origin.w`, so they never shadow themselves.
+fn model_shadow_visibility_margin(p: vec3f, margin: f32) -> f32 {
+    if (scene_shadow_projection.params.x < 0.5) { return 1.0; }
+    if (frame.params.w < 0.5) { return model_shadow_tap(floor(p) + vec3f(0.5), margin); }
+    // Smooth: the 8 corner cells of the half-voxel cube around `p`, blended trilinearly. No early-out
+    // on agreeing corners: it would make the value jump.
+    let q = p / SUBVOXEL - vec3f(0.5);
+    let i = floor(q);
+    let f = q - i;
+    let c = (i + vec3f(0.5)) * SUBVOXEL;
+    let near = model_shadow_tap(c, margin);
+    let far = model_shadow_tap(c + vec3f(SUBVOXEL), margin);
+    let s = SUBVOXEL;
+    let x00 = mix(near, model_shadow_tap(c + vec3f(s, 0.0, 0.0), margin), f.x);
+    let x10 = mix(model_shadow_tap(c + vec3f(0.0, s, 0.0), margin), model_shadow_tap(c + vec3f(s, s, 0.0), margin), f.x);
+    let x01 = mix(model_shadow_tap(c + vec3f(0.0, 0.0, s), margin), model_shadow_tap(c + vec3f(s, 0.0, s), margin), f.x);
+    let x11 = mix(model_shadow_tap(c + vec3f(0.0, s, s), margin), far, f.x);
+    return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
 }
 
 // Building hulls never stop sun rays: object shadows come from the model depth map.

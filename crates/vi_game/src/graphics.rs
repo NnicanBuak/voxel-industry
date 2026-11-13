@@ -142,8 +142,13 @@ pub struct GraphicsSettings {
     pub progressive: u32,
     pub gi: bool,
     pub indirect_quality: LightingQuality,
-    /// Sun shadow quality, independent of render resolution.
+    /// Sun shadows of the world, models and buildings: Off, Hard (voxel faces) or Smooth (half-voxel
+    /// cells). Older files with `object_shadow_resolution` are migrated by [`LegacyFields`].
     pub shadows: ShadowMode,
+    /// Profiling switch (`--no-model-shadows`): skips the model depth-map pass, so only traced
+    /// voxel shadows remain. Not a user option; never saved.
+    #[serde(skip, default = "default_true")]
+    pub model_shadow_pass: bool,
     /// Diagnostic ray-cost view (`--ray-cost`, F3); never saved.
     #[serde(skip)]
     pub ray_cost: bool,
@@ -172,10 +177,6 @@ pub struct GraphicsSettings {
     /// Specular reflections of the voxel world in glTF models, and the voxel material model.
     pub reflections: bool,
     pub reflection_quality: LightingQuality,
-    /// Shadows cast by buildings and glTF models.
-    pub object_shadows: ObjectShadows,
-    /// Side of the sun depth map of object shadows, texels (one of `OBJECT_SHADOW_RESOLUTIONS`).
-    pub object_shadow_resolution: u32,
     /// Extinction per metre; zero disables fog.
     pub fog_density: f32,
     /// Linear RGB scattering tint, edited with egui's linear RGB picker.
@@ -237,7 +238,8 @@ impl Default for GraphicsSettings {
             progressive: 2,
             gi: false,
             indirect_quality: LightingQuality::default(),
-            shadows: ShadowMode::Voxel,
+            shadows: ShadowMode::Hard,
+            model_shadow_pass: true,
             ray_cost: false,
             debug_view: 0,
             exact_voxels: false,
@@ -250,8 +252,6 @@ impl Default for GraphicsSettings {
             dust: true,
             reflections: true,
             reflection_quality: LightingQuality::default(),
-            object_shadows: ObjectShadows::Hard,
-            object_shadow_resolution: 4096,
             fog_density: vi_render::DEFAULT_FOG_DENSITY,
             cave_light: 1.0,
             bloom: vi_render::DEFAULT_BLOOM_STRENGTH,
@@ -286,11 +286,6 @@ impl GraphicsSettings {
         legacy.migrate(&mut settings);
         settings.migrate_art();
         settings.impostor_lod = settings.impostor_lod.validated();
-        // `Off` of the shadow quality is the only switch now; a saved `Off` here came from a command
-        // line override and would silently hide the shadows of models behind a quality of High.
-        if settings.object_shadows == ObjectShadows::Off {
-            settings.object_shadows = ObjectShadows::Hard;
-        }
         if !(MIN_RENDER_SCALE..=1.0).contains(&settings.render_scale) {
             bail!("render scale must be in {MIN_RENDER_SCALE}..1");
         }
@@ -411,11 +406,8 @@ impl GraphicsSettings {
         if let Some(split) = args.rt_split {
             self.rt_split = split;
         }
-        if let Some(mode) = args.object_shadows {
-            self.object_shadows = mode;
-        }
         if let Some(enabled) = args.model_shadows {
-            self.object_shadows = if enabled { ObjectShadows::Hard } else { ObjectShadows::Off };
+            self.model_shadow_pass = enabled;
         }
         if let Some(mode) = args.dynamic_light {
             self.dynamic_light = mode;
@@ -471,10 +463,6 @@ impl GraphicsSettings {
         mib as usize * 1024 * 1024
     }
 
-    pub fn shadow_quality(&self) -> ShadowQuality {
-        ShadowQuality::of(self)
-    }
-
     pub fn model_quality(&self) -> ModelQuality {
         ModelQuality::of(self)
     }
@@ -504,9 +492,7 @@ impl GraphicsSettings {
         // Material detail rides on the smoothness choice: flat faces (Off) have none.
         renderer.material_detail = self.smoothness != SmoothnessQuality::Off;
         renderer.screen_smoothing = self.smoothness.screen_space();
-        renderer.model_shadows = self.shadow_quality() != ShadowQuality::Off && self.object_shadows.triangle_map();
-        renderer.voxel_object_shadows = self.object_shadows.voxel_hulls();
-        renderer.object_shadow_map_size = self.object_shadow_resolution;
+        renderer.model_shadows = self.model_shadow_pass;
         renderer.reflections = self.reflections;
         renderer.reflection_quality = self.reflection_quality;
         renderer.indirect_quality = self.indirect_quality;
@@ -855,31 +841,15 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
         ui.end_row();
 
         ui.label("Shadows");
-        egui::ComboBox::from_id_salt("shadow quality")
-            .selected_text(settings.shadow_quality().label())
+        egui::ComboBox::from_id_salt("shadows")
+            .selected_text(shadow_name(settings.shadows))
             .show_ui(ui, |ui| {
-                for quality in ShadowQuality::ALL {
-                    if ui.selectable_label(settings.shadow_quality() == quality, quality.label()).clicked() {
-                        quality.apply(settings);
-                    }
+                for mode in [ShadowMode::Off, ShadowMode::Hard, ShadowMode::Smooth] {
+                    ui.selectable_value(&mut settings.shadows, mode, shadow_name(mode));
                 }
             })
             .response
-            .on_hover_text("Sun shadows of the world and of models. Higher levels sharpen the shadow map of buildings and models; Off turns every shadow off, including the object shadows below.");
-        ui.end_row();
-
-        ui.label("Object shadows");
-        ui.add_enabled_ui(settings.shadow_quality() != ShadowQuality::Off, |ui| {
-            egui::ComboBox::from_id_salt("object shadows")
-                .selected_text(settings.object_shadows.label())
-                .show_ui(ui, |ui| {
-                    for mode in ObjectShadows::CHOICES {
-                        ui.selectable_value(&mut settings.object_shadows, mode, mode.label());
-                    }
-                });
-        })
-        .response
-        .on_hover_text("Shadows of models, tools, the player and voxel objects. Hard follows the model triangles; Pixelated snaps to the voxel grid. Disabled while Shadows is Off.");
+            .on_hover_text("Sun shadows of the world, models, buildings and tools, all built from voxels. Hard: edges follow the voxel faces and jump by whole voxels when the sun moves. Smooth: voxels are split into half-voxel cells and blended, so edges are soft and move continuously; a little more costly. Off: every surface facing the sun is lit.");
         ui.end_row();
 
         ui.label("Reflection quality");
@@ -983,42 +953,6 @@ fn sound_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSetting
             .custom_parser(|text| text.trim_end_matches('%').trim().parse::<f64>().ok().map(|value| value / 100.0)));
         ui.end_row();
     });
-}
-
-/// Shadows cast by models and buildings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ObjectShadows {
-    /// Buildings and models cast no shadows.
-    Off,
-    /// A sun depth map of the real model triangles (saved as `Smooth` before this mode existed).
-    #[default]
-    #[serde(alias = "Smooth")]
-    Hard,
-    /// The same sun depth map, read once per voxel cell: shadows follow the voxel grid.
-    Pixelated,
-}
-
-impl ObjectShadows {
-    /// Choices of the settings menu; turning shadows off is the quality's `Off`.
-    pub const CHOICES: [ObjectShadows; 2] = [ObjectShadows::Hard, ObjectShadows::Pixelated];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Hard => "Hard",
-            Self::Pixelated => "Pixelated",
-        }
-    }
-
-    /// Whether the sun depth map of model triangles is drawn and read.
-    pub fn triangle_map(self) -> bool {
-        self != Self::Off
-    }
-
-    /// Whether the depth map is read per voxel cell instead of per texel.
-    pub fn voxel_hulls(self) -> bool {
-        self == Self::Pixelated
-    }
 }
 
 /// How the voxel world is traced.
@@ -1195,54 +1129,6 @@ impl From<LegacyNormals> for SmoothnessQuality {
     }
 }
 
-/// Sun shadows of the world and of models as one choice. Derived from the stored shadow options,
-/// so there is nothing extra to save: the level sets the object depth map size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShadowQuality {
-    Off,
-    Low,
-    Medium,
-    High,
-}
-
-impl ShadowQuality {
-    pub const ALL: [ShadowQuality; 4] = [ShadowQuality::Off, ShadowQuality::Low, ShadowQuality::Medium, ShadowQuality::High];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Low => "Low",
-            Self::Medium => "Medium",
-            Self::High => "High",
-        }
-    }
-
-    pub fn of(settings: &GraphicsSettings) -> Self {
-        if settings.shadows == ShadowMode::Off {
-            return Self::Off;
-        }
-        match settings.object_shadow_resolution {
-            ..=1024 => Self::Low,
-            ..=2048 => Self::Medium,
-            _ => Self::High,
-        }
-    }
-
-    /// Side of the sun depth map of models and buildings, texels.
-    fn object_resolution(self) -> u32 {
-        match self {
-            Self::Off | Self::Low => 1024,
-            Self::Medium => 2048,
-            Self::High => 4096,
-        }
-    }
-
-    pub fn apply(self, settings: &mut GraphicsSettings) {
-        settings.shadows = if self == Self::Off { ShadowMode::Off } else { ShadowMode::Voxel };
-        settings.object_shadow_resolution = self.object_resolution();
-    }
-}
-
 /// Distance and detail of separate models and buildings: how far they are drawn and how good their
 /// distant imposters look. Derived from the imposter quality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1302,11 +1188,13 @@ struct LegacyFields {
     normal_filter_radius: u32,
     normal_interpolation: bool,
     normals: LegacyNormals,
+    /// Side of the object depth map before shadows became one Off / Hard / Smooth choice.
+    object_shadow_resolution: u32,
 }
 
 impl Default for LegacyFields {
     fn default() -> Self {
-        Self { voxel_lod_pixels: f32::NAN, voxel_distance: f32::NAN, normal_strength: f32::NAN, normal_filter_radius: 1, normal_interpolation: false, normals: LegacyNormals::Absent }
+        Self { voxel_lod_pixels: f32::NAN, voxel_distance: f32::NAN, normal_strength: f32::NAN, normal_filter_radius: 1, normal_interpolation: false, normals: LegacyNormals::Absent, object_shadow_resolution: 0 }
     }
 }
 
@@ -1329,6 +1217,10 @@ impl LegacyFields {
             } else {
                 SmoothnessQuality::Standard
             };
+        }
+        // The former High shadow quality (4096-texel map) becomes Smooth, Low and Medium become Hard.
+        if self.object_shadow_resolution >= 4096 && settings.shadows == ShadowMode::Hard {
+            settings.shadows = ShadowMode::Smooth;
         }
         if !matches!(self.normals, LegacyNormals::Absent) {
             settings.smoothness = self.normals.into();
@@ -1416,9 +1308,12 @@ fn quality_name(settings: &GraphicsSettings) -> String {
     }
 }
 
+fn default_true() -> bool { true }
+
 pub fn shadow_name(mode: ShadowMode) -> &'static str {
     match mode {
-        ShadowMode::Voxel => "Voxel Shadows",
+        ShadowMode::Hard => "Hard",
+        ShadowMode::Smooth => "Smooth",
         ShadowMode::Off => "Off",
     }
 }
@@ -1538,11 +1433,11 @@ mod tests {
     fn settings_saved_before_shadow_modes_still_load() {
         let old: GraphicsSettings = ron::from_str("(vsync: false, hard_shadows: true)").unwrap();
         assert!(!old.vsync);
-        assert_eq!(old.shadows, ShadowMode::Voxel);
+        assert_eq!(old.shadows, ShadowMode::Hard);
         let text = ron::to_string(&GraphicsSettings { shadows: ShadowMode::Off, ..Default::default() }).unwrap();
         assert_eq!(ron::from_str::<GraphicsSettings>(&text).unwrap().shadows, ShadowMode::Off);
         let soft: GraphicsSettings = ron::from_str("(shadows: Soft)").unwrap();
-        assert_eq!(soft.shadows, ShadowMode::Voxel);
+        assert_eq!(soft.shadows, ShadowMode::Hard);
         let saved = ron::to_string(&soft).unwrap();
         assert!(!saved.contains("Soft"));
         assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap(), soft);
@@ -1650,18 +1545,6 @@ mod tests {
     }
 
     #[test]
-    fn saved_off_object_shadows_become_hard_and_quality_off_disables_them() {
-        let settings = GraphicsSettings::from_ron("(object_shadows: Off)").unwrap();
-        assert_eq!(settings.object_shadows, ObjectShadows::Hard);
-        let mut settings = GraphicsSettings::default();
-        ShadowQuality::High.apply(&mut settings);
-        assert!(settings.shadow_quality() != ShadowQuality::Off && settings.object_shadows.triangle_map());
-        ShadowQuality::Off.apply(&mut settings);
-        assert_eq!(settings.shadow_quality(), ShadowQuality::Off);
-        assert_eq!(settings.object_shadows, ObjectShadows::Hard, "the lower choice is kept for when shadows return");
-    }
-
-    #[test]
     fn dynamic_light_defaults_to_low_for_old_files_and_roundtrips() {
         use vi_render::DynamicLight;
         assert_eq!(GraphicsSettings::from_ron("(vsync: true)").unwrap().dynamic_light, DynamicLight::Low);
@@ -1672,13 +1555,12 @@ mod tests {
     }
 
     #[test]
-    fn object_shadows_are_hard_by_default_and_saved() {
-        let old: GraphicsSettings = ron::from_str("(vsync: false)").unwrap();
-        assert_eq!(old.object_shadows, ObjectShadows::Hard);
-        let smooth: GraphicsSettings = ron::from_str("(object_shadows: Smooth)").unwrap();
-        assert_eq!(smooth.object_shadows, ObjectShadows::Hard);
-        let saved = ron::to_string(&GraphicsSettings { object_shadows: ObjectShadows::Pixelated, ..Default::default() }).unwrap();
-        assert_eq!(ron::from_str::<GraphicsSettings>(&saved).unwrap().object_shadows, ObjectShadows::Pixelated);
+    fn shadows_are_hard_by_default_and_roundtrip() {
+        assert_eq!(GraphicsSettings::from_ron("(vsync: false)").unwrap().shadows, ShadowMode::Hard);
+        for mode in [ShadowMode::Off, ShadowMode::Hard, ShadowMode::Smooth] {
+            let saved = ron::to_string(&GraphicsSettings { shadows: mode, ..Default::default() }).unwrap();
+            assert_eq!(GraphicsSettings::from_ron(&saved).unwrap().shadows, mode);
+        }
     }
 
     #[test]
@@ -1890,38 +1772,26 @@ mod tests {
     }
 
     #[test]
-    fn saved_hard_voxel_shadows_become_voxel_and_quality_changes_the_map() {
+    fn old_shadow_files_migrate_by_depth_map_size() {
+        // High (4096) becomes Smooth; Low and Medium (or no size) become Hard; Off stays Off.
         for old in ["Hard", "Soft", "Voxel"] {
-            let settings = GraphicsSettings::from_ron(&format!("(shadows: {old})")).unwrap();
-            assert_eq!(settings.shadows, ShadowMode::Voxel, "{old}");
+            let text = |size: u32| format!("(shadows: {old}, object_shadow_resolution: {size})");
+            assert_eq!(GraphicsSettings::from_ron(&text(1024)).unwrap().shadows, ShadowMode::Hard, "{old} low");
+            assert_eq!(GraphicsSettings::from_ron(&text(2048)).unwrap().shadows, ShadowMode::Hard, "{old} medium");
+            assert_eq!(GraphicsSettings::from_ron(&text(4096)).unwrap().shadows, ShadowMode::Smooth, "{old} high");
+            assert_eq!(GraphicsSettings::from_ron(&format!("(shadows: {old})")).unwrap().shadows, ShadowMode::Hard, "{old}");
         }
-        let sizes: Vec<u32> = [ShadowQuality::Low, ShadowQuality::Medium, ShadowQuality::High]
-            .map(|quality| {
-                let mut settings = GraphicsSettings::default();
-                quality.apply(&mut settings);
-                settings.object_shadow_resolution
-            })
-            .into();
-        assert!(sizes[0] < sizes[1] && sizes[1] < sizes[2], "each level needs its own map size: {sizes:?}");
+        assert_eq!(GraphicsSettings::from_ron("(shadows: Off, object_shadow_resolution: 4096)").unwrap().shadows, ShadowMode::Off);
+        assert_eq!(GraphicsSettings::from_ron("(object_shadows: Pixelated, object_shadow_resolution: 8192)").unwrap().shadows, ShadowMode::Smooth);
     }
 
     #[test]
-    fn shadow_and_model_quality_are_views_of_the_stored_options() {
+    fn model_quality_is_a_view_of_the_stored_options() {
         let mut settings = GraphicsSettings::default();
-        for quality in ShadowQuality::ALL {
-            quality.apply(&mut settings);
-            assert_eq!(settings.shadow_quality(), quality);
-        }
-        ShadowQuality::Off.apply(&mut settings);
-        assert_eq!(settings.shadows, ShadowMode::Off);
-        ShadowQuality::Medium.apply(&mut settings);
-        assert_eq!((settings.shadows, settings.object_shadow_resolution), (ShadowMode::Voxel, 2048));
         for quality in ModelQuality::ALL {
             quality.apply(&mut settings);
             assert_eq!(settings.model_quality(), quality);
         }
-        // An old file with an uncommon depth map still shows a level instead of failing.
-        assert_eq!(GraphicsSettings::from_ron("(object_shadow_resolution: 8192)").unwrap().shadow_quality(), ShadowQuality::High);
     }
 
     #[test]
