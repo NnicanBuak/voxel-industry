@@ -35,6 +35,8 @@ mod taa;
 mod bloom;
 #[cfg(test)]
 mod post_tests;
+#[cfg(test)]
+mod art_tests;
 pub use hvic::HvicStats;
 mod renderer;
 pub mod rt;
@@ -55,7 +57,7 @@ pub use gpu::{read_texture_rgba8, Gpu, GraphicsBackend};
 pub use rt::{RenderMode, RtStatus};
 pub use voxel_normals::{NormalCacheStats, NormalSettings, VoxelNormalCache};
 pub use debris_gpu::DebrisBody;
-pub use renderer::{Camera, RangeOverrides, RangeReport, ShadowMode, ObjectInstance, PassTimes, GpuTimings, RenderFrameStats, LightingQuality, UploadPrepTimes, PreviewBox, PreviewKind, SceneParams, VoxelRenderer, PROGRESSIVE_SAMPLES, MIN_RENDER_SCALE, SUN_ANGULAR_RADIUS, DEFAULT_CAVE_AMBIENT, CAVE_AMBIENT_UNIT, DEFAULT_BLOOM_STRENGTH, DEFAULT_VIGNETTE, DEFAULT_SATURATION, DEFAULT_CONTRAST};
+pub use renderer::{Camera, RangeOverrides, RangeReport, ShadowMode, ObjectInstance, PassTimes, GpuTimings, RenderFrameStats, LightingQuality, UploadPrepTimes, PreviewBox, PreviewKind, SceneParams, VoxelRenderer, PROGRESSIVE_SAMPLES, MIN_RENDER_SCALE, SUN_ANGULAR_RADIUS, DEFAULT_CAVE_AMBIENT, CAVE_AMBIENT_UNIT, DEFAULT_BLOOM_STRENGTH, DEFAULT_VIGNETTE, DEFAULT_SATURATION, DEFAULT_CONTRAST, DEFAULT_FOG_COLOR, DEFAULT_FOG_DENSITY};
 pub use startup_preview::StartupPreview;
 pub use sample_budget::SamplesStats;
 pub use shader_cache::{set_shader_cache_profile, PrecompileProgress, ShaderCache};

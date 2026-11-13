@@ -53,7 +53,7 @@ struct Frame {
     light_far: vec4i, // far light cascade: lowest region xyz, same encoding as light_origin
     taa: vec4f, // xy: sub-pixel jitter of primary rays (internal pixels), z: composite reads the resolved TAA image
     post: vec4f, // x: exposure, y: bloom strength, z: vignette, w: saturation
-    grade: vec4f, // x: contrast, y: split-toning strength, zw: reserved
+    grade: vec4f, // x: contrast, y: split-toning strength, z: light shafts 0..1, w: dust motes 0..1
     cave_fog: CaveFog,
 };
 
@@ -200,6 +200,105 @@ fn distance_of(depth: f32, rd: vec3f) -> f32 {
         return 1e9;
     }
     return frame.params.x / depth / max(dot(rd, frame.cam_fwd.xyz), 1e-4);
+}
+
+// ---------------------------------------------------------------- art palette
+// Every light and fog colour of the "bright sci-fi" look lives here. Linear RGB radiance;
+// `art_tests.rs` reads these constants and checks the warm/cool relations between them.
+
+// Direct sun: warm gold. Multiplied by frame.sun_dir.w.
+const SUN_COLOR: vec3f = vec3f(1.08, 0.94, 0.70);
+// Day-side shadow fill (stand-in for bounced and sky light): violet-blue.
+const SKY_FILL_COLOR: vec3f = vec3f(0.29, 0.32, 0.54);
+// Night floor of the ambient term, the part that survives without Earth or sun.
+const NIGHT_FILL_COLOR: vec3f = vec3f(0.035, 0.045, 0.085);
+// Earthshine at full Earth on a face turned to the Earth: turquoise, the main light at night.
+const EARTH_LIGHT_COLOR: vec3f = vec3f(0.08, 0.36, 0.42);
+// Share of the earthshine left at new Earth (0..1).
+const EARTH_LIGHT_MIN: f32 = 0.12;
+// Lamps (block light): saturated orange.
+const LAMP_COLOR: vec3f = vec3f(1.55, 0.88, 0.38);
+const FLASHLIGHT_COLOR: vec3f = vec3f(2.5, 2.35, 2.0);
+const PLAYER_GLOW_COLOR: vec3f = vec3f(0.55, 0.5, 0.4);
+// Cave ambient lift; keep in step with `cave_ambient::lift` on the CPU.
+const CAVE_LIFT_COLOR: vec3f = vec3f(1.0, 1.0, 1.1);
+// Glowing ore: saturation boost of its colour, gain of the light it casts through the field,
+// and radiance of the voxel itself as a multiple of the boosted colour (feeds bloom).
+const EMISSIVE_SATURATION: f32 = 1.6;
+const ORE_FIELD_GAIN: f32 = 2.2;
+const ORE_EMISSION: f32 = 1.4;
+// Fog tint multiplies the user's fog colour: rose towards the sun, violet-teal away from it.
+const FOG_SUNWARD_TINT: vec3f = vec3f(1.40, 0.86, 0.74);
+const FOG_ANTISUN_TINT: vec3f = vec3f(0.66, 0.88, 1.26);
+// Two-lobe phase: forward and back Henyey-Greenstein asymmetry, share of the back lobe.
+const FOG_FORWARD_G: f32 = 0.45;
+const FOG_BACK_G: f32 = -0.30;
+const FOG_BACK_SHARE: f32 = 0.2;
+// Fog radiance per unit sun intensity, its sunless floor, the day-side ambient and earthshine gain.
+const FOG_SUN_GAIN: f32 = 0.30;
+const FOG_NIGHT_AMBIENT: f32 = 0.08;
+const FOG_DAY_AMBIENT: f32 = 0.16;
+const FOG_EARTH_GAIN: f32 = 1.5;
+// Extra fog density of the low layer hugging the lowest ground, and its scale height as a
+// share of the main scale height (frame.fog.w).
+const FOG_LOW_GAIN: f32 = 1.5;
+const FOG_LOW_HEIGHT: f32 = 0.35;
+// Lunar horizon glow: dust band above the limb. Radiance at the limb away from and towards
+// the sun, and the band's height as the sine of the elevation.
+const HORIZON_GLOW_COLOR: vec3f = vec3f(0.55, 0.50, 0.70);
+const HORIZON_GLOW_BASE: f32 = 0.035;
+const HORIZON_GLOW_SUN: f32 = 0.40;
+const HORIZON_GLOW_HEIGHT: f32 = 0.045;
+// Dust motes: radiance of one mote in direct sun.
+const MOTE_GAIN: f32 = 0.9;
+
+// Pushes a colour away from its own grey by `amount` (1 = unchanged); never negative.
+fn saturate_color(c: vec3f, amount: f32) -> vec3f {
+    let grey = dot(c, vec3f(0.2126, 0.7152, 0.0722));
+    return max(vec3f(grey) + (c - vec3f(grey)) * amount, vec3f(0.0));
+}
+
+// Share of daylight (0 night .. 1 day) on ground whose radial up is `up`.
+fn day_factor(up: vec3f) -> f32 {
+    return smoothstep(-0.15, 0.25, dot(up, frame.sun_dir.xyz));
+}
+
+// Earthshine radiance arriving where the radial up is `up`: brightest at full Earth (sun behind
+// the observer), zero once the Earth is below the horizon.
+fn earth_light(up: vec3f) -> vec3f {
+    let phase = 0.5 - 0.5 * dot(frame.sun_dir.xyz, frame.earth_dir.xyz);
+    let risen = smoothstep(-0.1, 0.2, dot(up, frame.earth_dir.xyz));
+    return EARTH_LIGHT_COLOR * mix(EARTH_LIGHT_MIN, 1.0, phase) * risen;
+}
+
+fn henyey_greenstein(c: f32, g: f32) -> f32 {
+    let d = max(1.0 + g * g - 2.0 * g * c, 1e-4);
+    return (1.0 - g * g) / (d * sqrt(d));
+}
+
+// Fog phase for the cosine `c` between the view ray and the sun: strong forward lobe, faint back lobe.
+fn fog_phase(c: f32) -> f32 {
+    return mix(henyey_greenstein(c, FOG_FORWARD_G), henyey_greenstein(c, FOG_BACK_G), FOG_BACK_SHARE);
+}
+
+fn fog_tint(c: f32) -> vec3f {
+    return mix(FOG_ANTISUN_TINT, FOG_SUNWARD_TINT, smoothstep(-0.3, 0.9, c));
+}
+
+// Radiance scattered towards the eye by fully lit fog of colour `base`. `c` = cos(view, sun),
+// `sun` = sun intensity, `day` = day_factor, `earth` = earth_light at the observer.
+fn fog_radiance(base: vec3f, c: f32, sun: f32, day: f32, earth: vec3f) -> vec3f {
+    let lit = FOG_NIGHT_AMBIENT + day * (FOG_DAY_AMBIENT + sun * FOG_SUN_GAIN * fog_phase(c));
+    return base * (fog_tint(c) * lit + earth * FOG_EARTH_GAIN);
+}
+
+// Horizon dust glow for a sky ray. `elevation` = sine of the angle above the limb (may be
+// negative), `c` = cos(view, sun), `sun` = sun intensity gated by twilight.
+fn horizon_glow(elevation: f32, c: f32, sun: f32) -> vec3f {
+    let band = exp(-max(elevation, 0.0) / HORIZON_GLOW_HEIGHT);
+    let sunward = max(c, 0.0);
+    let s2 = sunward * sunward;
+    return HORIZON_GLOW_COLOR * fog_tint(c) * (band * sun * (HORIZON_GLOW_BASE + HORIZON_GLOW_SUN * s2 * s2));
 }
 
 // ---------------------------------------------------------------- hashing / noise
@@ -1778,7 +1877,7 @@ fn cave_ambient_lift(l: vec3f, dist_vox: f32) -> vec3f {
     if (radius <= 0.0 || frame.light_params.x <= 0.0) { return l; }
     let t = clamp(1.0 - dist_vox / radius, 0.0, 1.0);
     let w = t * t * (3.0 - 2.0 * t);
-    return l + vec3f(1.0, 1.0, 1.1) * (frame.light_params.x * w) * exp(-l / CAVE_AMBIENT_KNEE);
+    return l + CAVE_LIFT_COLOR * (frame.light_params.x * w) * exp(-l / CAVE_AMBIENT_KNEE);
 }
 
 // Brick light field (see vi_world/src/light.rs): a toroidal window of 8-voxel bricks around the
@@ -2026,7 +2125,7 @@ fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
     // voxel never differ by Lambert (no stripes on the dark side).
     let sun_n = select(n, up, frame.params.w < 0.0);
     c.sun_diffuse = clamp((dot(sun_n, sun) + TERMINATOR_WRAP) / (1.0 + TERMINATOR_WRAP), 0.0, 1.0);
-    let day = smoothstep(-0.15, 0.25, dot(up, sun));
+    let day = day_factor(up);
     let hemi = 0.55 + 0.45 * dot(n, up);
     // Sky ambient follows the sky light of the brick: caves without an opening get none.
     // Lamps add warm block light. The faint cave floor is a separate layer: `cave_ambient_lift`.
@@ -2039,10 +2138,12 @@ fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
     // Shadow-side fill: raised so unlit ground keeps readable relief.
     // The night tint never drops to zero: caves and unlit ground keep AMBIENT_FLOOR of it, the same
     // value near and far, settled or pending. The day term still follows sky visibility fully.
-    c.sky_ambient = vec3f(0.34, 0.35, 0.38) * hemi * day * ambient_scale * c.sky_visibility
-        + vec3f(0.045, 0.055, 0.075) * mix(AMBIENT_FLOOR, 1.0, c.sky_visibility);
-    let lamps = vec3f(1.25, 1.05, 0.8) * frame.light_params.y * light_curve(block_level) * select(0.0, 1.0, block_level > 0.0)
-        + ORE_LIGHT_COLOR * (1.0 / 0.48) * 1.6 * frame.light_params.y * select(0.0, glow_curve(levels3.z), frame.light_params.z > 0.5);
+    // Earthshine is directional but untraced: sky visibility keeps it out of caves.
+    c.sky_ambient = SKY_FILL_COLOR * hemi * day * ambient_scale * c.sky_visibility
+        + NIGHT_FILL_COLOR * mix(AMBIENT_FLOOR, 1.0, c.sky_visibility)
+        + earth_light(up) * max(dot(n, frame.earth_dir.xyz), 0.0) * c.sky_visibility;
+    let lamps = LAMP_COLOR * frame.light_params.y * light_curve(block_level) * select(0.0, 1.0, block_level > 0.0)
+        + saturate_color(ORE_LIGHT_COLOR, EMISSIVE_SATURATION) * (1.0 / 0.48) * ORE_FIELD_GAIN * frame.light_params.y * select(0.0, glow_curve(levels3.z), frame.light_params.z > 0.5);
     let delta = frame.cam_pos.xyz - p;
     let distance_m = length(delta) * 0.1;
     // Dynamic light flags in cam_fwd.w: bit 0 = flashlight cone, bit 1 = smooth player glow, both at
@@ -2064,13 +2165,13 @@ fn light_channels(p: vec3f, n: vec3f, ambient_scale: f32) -> LightChannels {
     // Keep PLAYER_LIGHT_RADIUS_M in sync with dynamic_light.rs.
     let glow_fade = clamp(1.0 - distance_m / 5.0, 0.0, 1.0);
     let glow = f32((flags >> 1u) & 1u) * glow_fade * glow_fade * (0.25 + 0.75 * max(dot(n, to_cam), 0.0));
-    c.artificial = lamps + vec3f(2.5, 2.35, 2.0) * torch + vec3f(0.55, 0.5, 0.4) * glow;
+    c.artificial = lamps + FLASHLIGHT_COLOR * torch + PLAYER_GLOW_COLOR * glow;
     return c;
 }
 
 fn lighting_with(p: vec3f, n: vec3f, shadow: f32, ao: f32, ambient_scale: f32) -> vec3f {
     let c = light_channels(p, n, ambient_scale);
-    let sun_col = vec3f(1.0, 0.98, 0.95) * frame.sun_dir.w;
+    let sun_col = SUN_COLOR * frame.sun_dir.w;
     return sun_col * c.sun_diffuse * shadow + c.sky_ambient * ao + c.artificial;
 }
 
