@@ -46,7 +46,7 @@ mod voxel_buffers;
 mod voxel_normals;
 pub mod work_ledger;
 
-pub use gpu::{read_texture_rgba8, Gpu, GraphicsBackend};
+pub use gpu::{read_texture_rgba8, read_texture_rgba8_on, Gpu, GraphicsBackend};
 pub use rt::{RenderMode, RtStatus};
 pub use voxel_normals::{NormalCacheStats, NormalSettings, VoxelNormalCache};
 pub use debris_gpu::DebrisBody;

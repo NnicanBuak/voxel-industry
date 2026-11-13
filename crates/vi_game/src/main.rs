@@ -2,6 +2,9 @@
 
 mod app;
 mod args;
+// NOTE: not used by the winit shell yet; the `bevy-spike` bin runs it.
+#[allow(dead_code)]
+mod bevy_render;
 #[cfg(any(debug_assertions, test))]
 mod cataclysm;
 mod vibrations;

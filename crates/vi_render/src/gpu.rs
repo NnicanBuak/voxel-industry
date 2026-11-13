@@ -193,17 +193,22 @@ impl Gpu {
 
 /// Reads an `Rgba8*` texture back to tightly packed RGBA bytes. Blocks until the copy is done.
 pub fn read_texture_rgba8(gpu: &Gpu, texture: &wgpu::Texture) -> Result<Vec<u8>> {
+    read_texture_rgba8_on(&gpu.device, &gpu.queue, texture)
+}
+
+/// [`read_texture_rgba8`] for a device that is not owned by a [`Gpu`] (Bevy's render device).
+pub fn read_texture_rgba8_on(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<Vec<u8>> {
     let width = texture.width();
     let height = texture.height();
     let unpadded = width * 4;
     let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback"),
         size: (padded * height) as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback") });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback") });
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -217,14 +222,14 @@ pub fn read_texture_rgba8(gpu: &Gpu, texture: &wgpu::Texture) -> Result<Vec<u8>>
         },
         wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
     );
-    gpu.queue.submit([encoder.finish()]);
+    queue.submit([encoder.finish()]);
 
     let slice = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).context("device poll")?;
+    device.poll(wgpu::PollType::wait_indefinitely()).context("device poll")?;
     rx.recv().context("map callback dropped")?.context("buffer map failed")?;
 
     let data = slice.get_mapped_range().unwrap();

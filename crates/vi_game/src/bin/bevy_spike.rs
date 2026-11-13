@@ -1,8 +1,11 @@
-//! Spike: `vi_render::VoxelRenderer` with hardware ray tracing inside a Bevy 0.20 app.
+//! Spike: `VoxelRenderPlugin` with hardware ray tracing inside a bare Bevy 0.20 app.
+//!
+//! Shares the plugin source with the game (`src/bevy_render`) until the game itself runs on Bevy.
 //!
 //! `--frames N` exits after N frames drawn with the RT tracer active and prints frame times.
 
-mod voxel_plugin;
+#[path = "../bevy_render/mod.rs"]
+mod bevy_render;
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +16,7 @@ use bevy::render::renderer::RenderDevice;
 use bevy::render::settings::{Backends, RenderCreation, WgpuSettings};
 use bevy::render::{RenderApp, RenderPlugin};
 use bevy::window::{PresentMode, WindowResolution};
-use voxel_plugin::{VoxelFrame, VoxelRenderPlugin, VoxelRenderReport, VoxelWorldRes};
+use bevy_render::{VoxelFrame, VoxelRenderPlugin, VoxelRenderReport, VoxelWorldRes};
 
 /// Seconds to wait for the RT tracer before the run counts as failed.
 const RT_TIMEOUT_S: f32 = 1800.0;

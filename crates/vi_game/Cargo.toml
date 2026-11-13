@@ -9,6 +9,11 @@ default-run = "voxel-industry"
 name = "voxel-industry"
 path = "src/main.rs"
 
+# Bevy render bridge check: `cargo run --release --bin bevy-spike -- --frames 300`.
+[[bin]]
+name = "bevy-spike"
+path = "src/bin/bevy_spike.rs"
+
 [dependencies]
 vi_core.workspace = true
 vi_world.workspace = true
@@ -18,6 +23,7 @@ vi_render.workspace = true
 vi_physics.workspace = true
 vi_machines.workspace = true
 wgpu.workspace = true
+bevy = { workspace = true, features = ["std", "async_executor", "multi_threaded", "bevy_log", "bevy_asset", "bevy_window", "bevy_winit", "bevy_camera", "bevy_render", "bevy_core_pipeline", "x11"] }
 winit.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
