@@ -699,8 +699,6 @@ pub struct PassTimes {
     pub model_shadows: f32,
     /// Smoke/dust pass (profiling only).
     pub smoke: f32,
-    /// Reduced-resolution SVT feedback pass over virtualized glTF materials (profiling only).
-    pub svt_feedback: f32,
     /// Flying voxel cubes (profiling splits them from the legacy boxes).
     pub particles: f32,
     /// Legacy box objects (profiling splits them from the voxel particles).
@@ -709,8 +707,6 @@ pub struct PassTimes {
     pub viewmodel_shadows: f32,
     /// First-person tools pass.
     pub viewmodels: f32,
-    /// Impostor LOD of distant models (profiling splits it from `models`).
-    pub impostors: f32,
     /// Whole frame on the GPU, from its first to its last command: gaps, copies and untimed
     /// passes included. Zero without encoder timestamps; not part of [`Self::total`].
     pub frame: f32,
@@ -719,9 +715,9 @@ pub struct PassTimes {
 impl PassTimes {
     /// Everything the GPU spent on the frame, without the diagnostic split passes.
     pub fn total(&self) -> f32 {
-        self.normals + self.world + self.cache + self.rt_trace + self.rt_shadow + self.models + self.model_shadows + self.svt_feedback
+        self.normals + self.world + self.cache + self.rt_trace + self.rt_shadow + self.models + self.model_shadows
             + self.particles + self.smoke + self.boxes + self.clipmaps + self.gi + self.vortex + self.composite + self.taa
-            + self.viewmodel_shadows + self.viewmodels + self.impostors + self.cache_hits
+            + self.viewmodel_shadows + self.viewmodels + self.cache_hits
     }
 
     fn from_ticks(ticks: &[u64], period: f32) -> Self {
@@ -743,12 +739,10 @@ impl PassTimes {
             models: ms(SLOT_MODELS),
             model_shadows: ms(SLOT_MODEL_SHADOWS),
             smoke: ms(SLOT_SMOKE),
-            svt_feedback: ms(SLOT_SVT_FEEDBACK),
             particles: ms(SLOT_PARTICLES),
             boxes: ms(SLOT_BOXES),
             viewmodel_shadows: ms(SLOT_VIEWMODEL_SHADOWS),
             viewmodels: ms(SLOT_VIEWMODELS),
-            impostors: ms(SLOT_IMPOSTORS),
             frame: ms(SLOT_FRAME),
         }
     }
@@ -775,9 +769,6 @@ pub struct RenderFrameStats {
     pub models_drawn: u32,
     pub models_culled: u32,
     pub model_draw_calls: u32,
-    pub impostors_drawn: u32,
-    pub impostor_draw_calls: u32,
-    pub impostor_gpu_bytes: u64,
     /// Airborne draw instances; one coherent voxel sphere may contain multiple voxels.
     pub flying_voxels: u32,
     /// Smoke/dust puffs drawn.
@@ -785,8 +776,6 @@ pub struct RenderFrameStats {
     pub legacy_boxes: u32,
     /// Bytes written with `queue.write_*` since the previous frame.
     pub upload_bytes: u64,
-    /// Streaming virtual texture counters of glTF materials.
-    pub svt: crate::SvtStats,
 }
 
 static UPLOAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -851,10 +840,8 @@ const SLOT_RT_TRACE: usize = 18;
 const SLOT_RT_SHADOW: usize = 19;
 const SLOT_VIEWMODEL_SHADOWS: usize = 20;
 const SLOT_VIEWMODELS: usize = 21;
-const SLOT_IMPOSTORS: usize = 22;
 /// Encoder timestamps around the whole frame (see [`GpuTimer::frame_writes`]).
 const SLOT_FRAME: usize = 23;
-const SLOT_SVT_FEEDBACK: usize = 24;
 const SLOT_NORMALS: usize = 25;
 const SLOT_TAA: usize = 26;
 const TIMESTAMPS: u32 = 54;
@@ -1300,10 +1287,7 @@ pub struct VoxelRenderer {
     vortex_settings: crate::VortexSettings,
     /// Maximum distance to object bounds, in world voxels.
     pub object_draw_radius: f32,
-    pub impostor_lod: crate::ImpostorLodSettings,
     pub model_pbr: crate::ModelPbrSettings,
-    /// Streaming virtual texture budget, feedback and debug view for glTF materials.
-    pub svt: crate::SvtSettings,
     objects_dirty: bool,
     object_view: Option<[f32; 20]>,
     feedback_frame: u32,
@@ -2049,9 +2033,7 @@ impl VoxelRenderer {
             vortices: None,
             vortex_inputs: Vec::new(),
             vortex_settings: Default::default(),
-            impostor_lod: Default::default(),
             model_pbr: Default::default(),
-            svt: Default::default(),
             object_draw_radius: 64.0 * vi_core::units::VOXELS_PER_METRE,
             objects_dirty: true,
             object_view: None,
@@ -3607,9 +3589,8 @@ impl VoxelRenderer {
         let view_proj = proj * view_matrix;
         if let Some(models) = &mut self.models {
             models.set_settings(queue,self.model_pbr);
-            models.set_svt_settings(device, queue, self.svt);
-            if let Err(error)=models.prepare_lod(device,queue,&camera,internal,self.impostor_lod,self.object_draw_radius,self.wireframe) {
-                log::error!("preparing model LOD: {error:#}");
+            if let Err(error) = models.prepare_instances(device, queue) {
+                log::error!("preparing models: {error:#}");
             }
         }
         self.prepare_objects(device, queue, camera.position, view_proj);
@@ -3904,7 +3885,7 @@ impl VoxelRenderer {
                 self.draw_debris(&mut pass, &pipelines.scene.debris, None);
             }
             if let Some(models) = &self.models {
-                models.draw(&mut pass, camera.position, self.object_draw_radius, true, DrawSet::Scene, false);
+                models.draw(&mut pass, camera.position, self.object_draw_radius, true, DrawSet::Scene);
             }
         } else {
         if cache_active {
@@ -4207,33 +4188,14 @@ impl VoxelRenderer {
                 }
             }
         }
-        if !ray_cost && !self.wireframe {
-            if let Some(models) = &mut self.models {
-                if models.prepare_vt_feedback(device, internal, camera.position, self.object_draw_radius) {
-                    let writes = diag.and_then(|t| t.writes(SLOT_SVT_FEEDBACK as u32));
-                    draws += models.encode_vt_feedback(encoder, &self.bind_group, &self.viewmodel_group,
-                        camera.position, self.object_draw_radius, writes);
-                }
-            }
-        }
         if !ray_cost {
             if let Some(models) = &self.models {
-                // Profiling gives impostors their own pass; otherwise they lead the model pass.
-                let split_impostors = diag.is_some() && models.impostors.stats().0 > 0;
-                if split_impostors {
-                    let mut pass = scene_pass(encoder, targets, diag, "model impostors", false, SLOT_IMPOSTORS as u32);
-                    pass.set_bind_group(0, &self.bind_group, &[]);
-                    let (instances, calls) = models.impostors.draw(&mut pass);
-                    model_stats.drawn += instances;
-                    model_stats.draw_calls += calls;
-                    draws += calls;
-                }
                 let mut pass = scene_pass(encoder, targets, diag, "glTF PBR models", false, SLOT_MODELS as u32);
                 pass.set_bind_group(0, &self.bind_group, &[]);
-                let mut drawn = models.draw(&mut pass, camera.position, self.object_draw_radius, false, DrawSet::World, !split_impostors);
+                let mut drawn = models.draw(&mut pass, camera.position, self.object_draw_radius, false, DrawSet::World);
                 if has_player {
                     pass.set_bind_group(0, &self.viewmodel_group, &[]);
-                    let p = models.draw(&mut pass, camera.position, self.object_draw_radius, false, DrawSet::Player, false);
+                    let p = models.draw(&mut pass, camera.position, self.object_draw_radius, false, DrawSet::Player);
                     drawn.drawn += p.drawn; drawn.culled += p.culled; drawn.draw_calls += p.draw_calls;
                 }
                 draws += drawn.draw_calls;
@@ -4312,7 +4274,7 @@ impl VoxelRenderer {
             if has_viewmodels && !ray_cost {
                 pass.set_bind_group(0, &self.viewmodel_group, &[]);
                 let stats = self.models.as_ref().unwrap().draw(&mut pass, camera.position,
-                    self.object_draw_radius, self.wireframe, DrawSet::Viewmodel, false);
+                    self.object_draw_radius, self.wireframe, DrawSet::Viewmodel);
                 draws += stats.draw_calls;
                 model_stats.draw_calls += stats.draw_calls;
                 model_stats.drawn += stats.drawn;
@@ -4373,20 +4335,15 @@ impl VoxelRenderer {
             encoder.clear_buffer(&self.feedback, 0, None);
             self.feedback_pending = true;
         }
-        let impostor_stats=self.models.as_ref().map_or((0,0,0),|m|m.impostors.stats());
         self.frame_stats = RenderFrameStats {
             draw_calls: draws,
             models_drawn: model_stats.drawn,
             models_culled: model_stats.culled,
             model_draw_calls: model_stats.draw_calls,
-            impostors_drawn: impostor_stats.0,
-            impostor_draw_calls: impostor_stats.1,
-            impostor_gpu_bytes: impostor_stats.2,
             flying_voxels: self.particle_count,
             smoke_puffs: if self.dust { self.dust_puffs.len() as u32 } else { 0 },
             legacy_boxes: self.instance_count,
             upload_bytes: UPLOAD_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed),
-            svt: self.models.as_ref().map(|m| m.svt_stats()).unwrap_or_default(),
         };
         self.normals.finish(encoder);
         if self.profiling {
@@ -4563,11 +4520,6 @@ impl VoxelRenderer {
 
     pub fn profiling(&self) -> bool {
         self.profiling
-    }
-
-    /// Streaming virtual texture counters of the last frame; default before any model is set.
-    pub fn svt_stats(&self) -> crate::SvtStats {
-        self.models.as_ref().map(|m| m.svt_stats()).unwrap_or_default()
     }
 
     /// Newest non-blocking GPU timings. `supported` is false without timestamp queries.

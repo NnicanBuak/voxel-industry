@@ -1,12 +1,17 @@
 // Building materialisation shared by the PBR and sun-shadow passes. Arithmetic only, no textures.
 // build = (progress 0..1, height (voxels), unused, flag: 0 = finished building, shader takes the old path)
 // build_plane = (unit up xyz, dot(up, base point)); heights are world voxels above the base.
-struct ModelTransform { model: mat4x4f, normal: mat4x4f, lod: vec4f, build: vec4f, build_plane: vec4f };
+struct ModelTransform { model: mat4x4f, normal: mat4x4f, build: vec4f, build_plane: vec4f };
 
 const BUILD_SCAN_END: f32 = 0.9;   // the plane reaches the top here; the rest is the finish flash
 const BUILD_CYAN: vec3f = vec3f(0.05, 0.95, 1.0);
 const BUILD_MAGENTA: vec3f = vec3f(1.0, 0.1, 0.85);
 const BUILD_DITHER_SEED: f32 = 23.0;
+
+fn build_dither(pixel: vec2f, seed: f32) -> f32 {
+    let p = vec2u(pixel); var h = p.x * 1664525u + p.y * 1013904223u + u32(seed) * 747796405u;
+    h = (h ^ (h >> 16u)) * 2246822519u; return f32(h & 65535u) / 65536.0;
+}
 
 fn build_height(world: vec3f, plane: vec4f) -> f32 { return dot(world, plane.xyz) - plane.w; }
 
@@ -48,5 +53,5 @@ fn build_shade(lit: vec3f, world: vec3f, n: vec3f, view: vec3f, build: vec4f, pl
 }
 
 fn build_discard(pixel: vec2f, keep: f32) -> bool {
-    return keep < 1.0 && impostor_dither(pixel, BUILD_DITHER_SEED) >= keep;
+    return keep < 1.0 && build_dither(pixel, BUILD_DITHER_SEED) >= keep;
 }

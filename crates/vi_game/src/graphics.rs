@@ -75,7 +75,6 @@ impl DrawRanges {
 pub struct GraphicsSettings {
     /// Absolute draw, shadow, simulation and streaming ranges, metres.
     pub ranges: DrawRanges,
-    pub impostor_lod: vi_render::ImpostorLodSettings,
     /// Smoothing of the lighting normal of voxel surfaces (voxels always have face normals); one
     /// choice instead of separate filter switches. Saved as `normals` by earlier versions.
     pub smoothness: SmoothnessQuality,
@@ -212,7 +211,6 @@ pub struct GraphicsSettings {
 impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
-            impostor_lod: Default::default(),
             smoothness: SmoothnessQuality::Standard,
             voxel_detail: VoxelDetail::High,
             voxel_distance_chunks: DEFAULT_VOXEL_DISTANCE_CHUNKS,
@@ -285,7 +283,6 @@ impl GraphicsSettings {
         let legacy: LegacyFields = ron::from_str(text).context("graphics settings")?;
         legacy.migrate(&mut settings);
         settings.migrate_art();
-        settings.impostor_lod = settings.impostor_lod.validated();
         if !(MIN_RENDER_SCALE..=1.0).contains(&settings.render_scale) {
             bail!("render scale must be in {MIN_RENDER_SCALE}..1");
         }
@@ -496,7 +493,6 @@ impl GraphicsSettings {
         renderer.reflections = self.reflections;
         renderer.reflection_quality = self.reflection_quality;
         renderer.indirect_quality = self.indirect_quality;
-        renderer.impostor_lod = self.impostor_lod.validated();
         renderer.fog_density = self.fog_density;
         renderer.fog_color = self.fog_color;
         renderer.light_shafts = self.light_shafts;
@@ -631,7 +627,6 @@ pub fn draw(ctx: &egui::Context, settings: &mut GraphicsSettings, env: &MenuEnv)
                     Tab::Sound => sound_tab(ui, grid, settings),
                 }
             });
-        settings.impostor_lod = settings.impostor_lod.validated();
         settings.note_manual_edit(before, quality_before);
         ui.add_space(8.0);
         ui.separator();
@@ -868,7 +863,7 @@ fn graphics_tab(ui: &mut egui::Ui, grid: egui::Grid, settings: &mut GraphicsSett
                 }
             })
             .response
-            .on_hover_text("How far buildings and models are drawn and how good their distant imposters look.");
+            .on_hover_text("How far buildings and models are drawn.");
         ui.end_row();
 
         ui.label("Smoothness Quality");
@@ -1129,8 +1124,8 @@ impl From<LegacyNormals> for SmoothnessQuality {
     }
 }
 
-/// Distance and detail of separate models and buildings: how far they are drawn and how good their
-/// distant imposters look. Derived from the imposter quality.
+/// Distance of separate models and buildings: how far they are drawn. Derived from
+/// `object_draw_radius_m`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelQuality {
     Low,
@@ -1150,10 +1145,11 @@ impl ModelQuality {
     }
 
     pub fn of(settings: &GraphicsSettings) -> Self {
-        match settings.impostor_lod.quality {
-            vi_render::ImpostorQuality::Low => Self::Low,
-            vi_render::ImpostorQuality::Medium => Self::Medium,
-            vi_render::ImpostorQuality::High => Self::High,
+        // Nearest preset by draw radius; the default 64 m is Medium.
+        match settings.object_draw_radius_m {
+            ..56 => Self::Low,
+            56..144 => Self::Medium,
+            _ => Self::High,
         }
     }
 
@@ -1167,11 +1163,6 @@ impl ModelQuality {
     }
 
     pub fn apply(self, settings: &mut GraphicsSettings) {
-        settings.impostor_lod.quality = match self {
-            Self::Low => vi_render::ImpostorQuality::Low,
-            Self::Medium => vi_render::ImpostorQuality::Medium,
-            Self::High => vi_render::ImpostorQuality::High,
-        };
         settings.object_draw_radius_m = self.draw_radius_m();
     }
 }
@@ -1417,6 +1408,25 @@ mod tests {
         let settings: GraphicsSettings = ron::from_str("(fog_distance_m: 999.0)").unwrap();
         assert_eq!(settings, GraphicsSettings { quality: Quality::Custom, art_version: 0, ..GraphicsSettings::default() });
         assert!(!ron::to_string(&settings).unwrap().contains("fog_distance"));
+    }
+
+    #[test]
+    fn removed_impostor_and_svt_fields_are_ignored() {
+        let text = "(vsync: false, impostor_lod: (quality: High, hysteresis: 0.2), svt: (budget_mib: 512))";
+        let settings = GraphicsSettings::from_ron(text).expect("old file with impostor/SVT fields must load");
+        assert!(!settings.vsync, "other preferences survive");
+        let saved = ron::to_string(&settings).unwrap();
+        assert!(!saved.contains("impostor") && !saved.contains("svt"), "{saved}");
+    }
+
+    #[test]
+    fn model_quality_follows_object_draw_radius() {
+        let mut settings = GraphicsSettings::default();
+        assert_eq!(settings.model_quality(), ModelQuality::Medium, "default 64 m");
+        for quality in ModelQuality::ALL {
+            quality.apply(&mut settings);
+            assert_eq!(settings.model_quality(), quality);
+        }
     }
 
     #[test]

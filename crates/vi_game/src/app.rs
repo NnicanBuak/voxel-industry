@@ -524,7 +524,6 @@ impl Gfx {
         let renderer = if world_visible {
             let built = Instant::now();
             let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
-            renderer.svt = crate::svt::settings();
             renderer.set_world_visible(true);
             game.graphics.apply_to_renderer(&mut renderer);
             renderer.prepare_active_pipelines(&gpu.device);
@@ -1125,7 +1124,6 @@ impl App {
             let prepared = background::run(|| {
                 game.start_background_simulation()?;
                 let mut renderer = VoxelRenderer::new_cached(&device, &queue, format, &game.world, pipeline_cache);
-                renderer.svt = crate::svt::settings();
                 graphics.apply_to_renderer(&mut renderer);
                 #[cfg(any(debug_assertions, test))]
                 if game.cataclysm.is_some() {

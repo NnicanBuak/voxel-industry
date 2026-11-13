@@ -130,8 +130,7 @@ pub fn bench_preset(name: &str) -> Result<BenchPreset> {
 /// Places `count` copies of one glTF model in a grid in front of the player.
 pub fn add_model_grid(game: &mut Game, count: u32) -> Result<()> {
     let path = Path::new("assets/models/drill.glb");
-    let mut asset = vi_render::ModelAsset::load(path).with_context(|| format!("loading {}", path.display()))?;
-    crate::svt::attach_file(&mut asset, path);
+    let asset = vi_render::ModelAsset::load(path).with_context(|| format!("loading {}", path.display()))?;
     let asset = std::sync::Arc::new(asset);
     let frame = game.spawn.frame;
     let vpm = vi_core::units::VOXELS_PER_METRE;
@@ -148,7 +147,7 @@ pub fn add_model_grid(game: &mut Game, count: u32) -> Result<()> {
             animation: (!asset.animations.is_empty()).then_some(0),
             time: 0.0,
             looping: true,
-            shadow_only: false, layer: vi_render::ModelLayer::World, lod: vi_render::ModelLodPolicy::MeshOnly, build: None, pose_tweak: None,
+            shadow_only: false, layer: vi_render::ModelLayer::World, build: None, pose_tweak: None,
             transform: glam::Mat4::from_scale_rotation_translation(glam::Vec3::splat(vpm), rotation, at),
         });
     }
@@ -300,9 +299,6 @@ fn render_counter_fields(report: &mut Report, renderer: &VoxelRenderer, uploaded
         .num("gltf_drawn", stats.models_drawn)
         .num("gltf_culled", stats.models_culled)
         .num("gltf_draw_calls", stats.model_draw_calls)
-        .num("impostors_drawn",stats.impostors_drawn)
-        .num("impostor_draw_calls",stats.impostor_draw_calls)
-        .num("impostor_gpu_bytes",stats.impostor_gpu_bytes as f64)
         .num("flying_voxels", stats.flying_voxels)
         .num("smoke_puffs", stats.smoke_puffs)
         .num("legacy_boxes", stats.legacy_boxes)
@@ -352,7 +348,6 @@ pub fn benchmark_render(
     let gpu = open_gpu(game, Some(opts))?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
-    renderer.svt = crate::svt::settings();
     configure_bench_renderer(game, &mut renderer, opts, size);
     renderer.wait_for_active_pipelines(&gpu.device);
     renderer.set_focus(camera_for(game, view).position);
@@ -516,7 +511,6 @@ pub fn benchmark_frames(game: &mut Game, view: View, size: (u32, u32), frames: u
     let gpu = open_gpu(game, Some(opts))?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
-    renderer.svt = crate::svt::settings();
     configure_bench_renderer(game, &mut renderer, opts, size);
     renderer.wait_for_active_pipelines(&gpu.device);
     wait_for_rt(&gpu, &mut renderer, game)?;
@@ -938,7 +932,6 @@ pub fn capture(
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let started = Instant::now();
     let mut renderer = VoxelRenderer::new_cached(&gpu.device, &gpu.queue, format, &game.world, gpu.pipeline_cache.clone());
-    renderer.svt = crate::svt::settings();
     game.graphics.scale_in_use = game.graphics.effective_scale(size.1);
     renderer.render_scale = game.graphics.scale_in_use;
     game.graphics.apply_to_renderer(&mut renderer);

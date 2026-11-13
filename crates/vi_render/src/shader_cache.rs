@@ -53,7 +53,6 @@ pub struct ShaderCache {
     pub(crate) hvic: OnceLock<crate::hvic::HvicPipelines>,
     pub(crate) cached_gi: OnceLock<wgpu::RenderPipeline>,
     pub(crate) models: OnceLock<crate::model_gpu::ModelPipelines>,
-    pub(crate) impostors: [OnceLock<wgpu::RenderPipeline>; 9],
     pub(crate) wireframe: OnceLock<crate::renderer::WireframePipelines>,
     pub(crate) vortex: OnceLock<wgpu::RenderPipeline>,
     pub(crate) taa: OnceLock<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
@@ -170,7 +169,6 @@ impl ShaderCache {
             hvic: OnceLock::new(),
             cached_gi: OnceLock::new(),
             models: OnceLock::new(),
-            impostors: Default::default(),
             wireframe: OnceLock::new(),
             vortex: OnceLock::new(),
             taa: OnceLock::new(),
@@ -197,7 +195,7 @@ impl ShaderCache {
 
     /// Builds every pipeline the game can request later, on a background thread, so nothing is
     /// compiled during play. Covers all graphics-setting variants that can change on the fly
-    /// (RT on/off, cached GI/HVIC, TAA, dust, wireframe, models and impostors, vortex). The
+    /// (RT on/off, cached GI/HVIC, TAA, dust, wireframe, models, vortex). The
     /// driver cache makes repeat runs fast. Creation is frozen when the work finishes
     /// ([`crate::freeze_pipelines`]); any later `create_*_pipeline` is reported as a bug.
     ///

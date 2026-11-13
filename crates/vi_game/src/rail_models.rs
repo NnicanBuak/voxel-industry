@@ -4,7 +4,7 @@ use vi_core::units::RAIL_SCALE;
 use glam::{Mat4, Quat, Vec3};
 use std::sync::Arc;
 use vi_machines::rail_geometry::{RailAnchor, RailPath, RailPose, PORT_AXIS_M, PORT_REACH_M};
-use vi_render::{ModelAsset, ModelInstance, ModelLayer, ModelLodPolicy};
+use vi_render::{ModelAsset, ModelInstance, ModelLayer};
 
 const RAILS: &[u8] = include_bytes!("../../../assets/models/Rails.glb");
 const DEPOT: &[u8] = include_bytes!("../../../assets/models/Check_in_small.glb");
@@ -52,7 +52,6 @@ fn instance(
         looping: false,
         shadow_only: false,
         layer: ModelLayer::World,
-        lod: ModelLodPolicy::MeshOnly,
         build: None, pose_tweak: None,
     }
 }

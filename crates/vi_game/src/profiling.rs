@@ -144,7 +144,7 @@ impl PerfSnapshot {
                 measured: 120,
                 skipped: 0,
             },
-            render: RenderFrameStats { draw_calls: 412, models_drawn: 38, models_culled: 12, model_draw_calls: 190, impostors_drawn: 0, impostor_draw_calls: 0, impostor_gpu_bytes: 0, flying_voxels: 12_400, smoke_puffs: 260, legacy_boxes: 0, upload_bytes: 0, svt: Default::default() },
+            render: RenderFrameStats { draw_calls: 412, models_drawn: 38, models_culled: 12, model_draw_calls: 190, flying_voxels: 12_400, smoke_puffs: 260, legacy_boxes: 0, upload_bytes: 0 },
             upload_bytes: 96_000.0,
             valid: true,
         }
