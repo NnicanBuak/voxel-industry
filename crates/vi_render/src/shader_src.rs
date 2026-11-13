@@ -11,3 +11,8 @@ pub(crate) const COMMON: &str = concat!(
     "\n",
     include_str!("shaders/material_detail.wgsl"),
 );
+
+/// WGSL module source with unreachable top-level declarations removed (see `shader_shake`).
+pub(crate) fn wgsl(source: &str) -> wgpu::ShaderSource<'static> {
+    wgpu::ShaderSource::Wgsl(crate::shader_shake::shake(source).into())
+}

@@ -141,7 +141,7 @@ impl CachedRenderer {
         );
         let m = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cached geometry"),
-            source: wgpu::ShaderSource::Wgsl(source.clone().into()),
+            source: crate::shader_src::wgsl(&source),
         });
         let compute = [
             "cache_clear",
@@ -534,7 +534,7 @@ impl CachedRenderer {
                 });
                 let m = d.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("single bounce diffuse GI"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                    source: crate::shader_src::wgsl(&source),
                 });
                 render_pipeline(&d, &pl, &m, "fs_cached_gi", true, cache.as_ref().and_then(|c| c.pipeline.as_ref()))
             };

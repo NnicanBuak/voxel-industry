@@ -255,7 +255,7 @@ impl ModelRenderer {
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("glTF PBR"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
+            source: crate::shader_src::wgsl(&source),
         });
         let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x2,4=>Float32x4,5=>Float32x4];
         let pipeline = |blend, wire| {

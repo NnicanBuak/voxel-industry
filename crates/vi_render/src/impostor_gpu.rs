@@ -101,7 +101,7 @@ impl ImpostorRenderer {
         );
         let color_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("impostor PBR"),
-            source: wgpu::ShaderSource::Wgsl(color_source.into()),
+            source: crate::shader_src::wgsl(&color_source),
         });
         let scene_layout = scene_layout.clone();
         let batch_layout = layout.clone();

@@ -163,7 +163,7 @@ impl Hvic {
                 });
                 let m = d.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("HVIC"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                    source: crate::shader_src::wgsl(&source),
                 });
                 let pipeline_cache = shader_cache.as_ref().and_then(|c| c.pipeline.as_ref());
                 let compute = |entry: &str| d.create_compute_pipeline_gated(&wgpu::ComputePipelineDescriptor {

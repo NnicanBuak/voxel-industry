@@ -136,11 +136,11 @@ impl RtFrame {
         let building_grid_inv = vi_core::units::BUILDING_BLOCK_VOXELS.recip();
         let trace_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rt trace"),
-            source: wgpu::ShaderSource::Wgsl(trace_source(building_grid_inv).into()),
+            source: crate::shader_src::wgsl(&trace_source(building_grid_inv)),
         });
         let light_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rt light"),
-            source: wgpu::ShaderSource::Wgsl(light_source(building_grid_inv).into()),
+            source: crate::shader_src::wgsl(&light_source(building_grid_inv)),
         });
         let trace_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rt trace"),

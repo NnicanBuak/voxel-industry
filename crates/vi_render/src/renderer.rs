@@ -44,13 +44,9 @@ fn create_world_shader_module(
 ) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(
-            format!(
-                "const BUILDING_GRID_INV: f32 = {:?};\n{common}\n{pass}",
+        source: crate::shader_src::wgsl(&format!("const BUILDING_GRID_INV: f32 = {:?};\n{common}\n{pass}",
                 vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
-            )
-            .into(),
-        ),
+            )),
     })
 }
 
@@ -1657,13 +1653,9 @@ impl VoxelRenderer {
         let module = |label: &str, pass: &str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(
-                    format!(
-                        "const BUILDING_GRID_INV: f32 = {:?};\n{common}\n{pass}",
+                source: crate::shader_src::wgsl(&format!("const BUILDING_GRID_INV: f32 = {:?};\n{common}\n{pass}",
                         vi_core::units::BUILDING_BLOCK_VOXELS.recip(),
-                    )
-                    .into(),
-                ),
+                    )),
             })
         };
         let base_world_pass = include_str!("shaders/world.wgsl");

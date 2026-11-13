@@ -111,7 +111,7 @@ impl RtGi {
         let building_grid_inv = vi_core::units::BUILDING_BLOCK_VOXELS.recip();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rt gi"),
-            source: wgpu::ShaderSource::Wgsl(gi_source(building_grid_inv).into()),
+            source: crate::shader_src::wgsl(&gi_source(building_grid_inv)),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rt gi"),

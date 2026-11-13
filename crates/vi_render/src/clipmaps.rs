@@ -156,14 +156,11 @@ impl Clipmaps {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("3D clipmap generation"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
+            source: crate::shader_src::wgsl(&format!(
                     "{}\n{}",
                     crate::shader_src::COMMON,
                     include_str!("shaders/clipmaps.wgsl")
-                )
-                .into(),
-            ),
+                )),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("clipmap generation"),

@@ -1,8 +1,12 @@
+#[path = "src/shader_shake.rs"]
+mod shader_shake;
+
 // Shader validation is part of building: no GPU, window or test execution is needed.
 fn main() {
     let read = |name: &str| {
         let path = format!("src/shaders/{name}.wgsl");
         println!("cargo:rerun-if-changed={path}");
+        println!("cargo:rerun-if-changed=src/shader_shake.rs");
         std::fs::read_to_string(path).unwrap()
     };
     let common = format!("{}\n{}\n{}\n{}", read("common"), read("voxel_normal_cache"), read("voxel_normals"), read("material_detail"));
@@ -39,6 +43,8 @@ fn main() {
         ("objects and rock fragments", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("objects"))),
         ("composite", format!("const BUILDING_GRID_INV: f32 = 0.2;\n{common}\n{}", read("composite"))),
     ] {
+        // The runtime hands naga the shaken text, so validate exactly that.
+        let source = shader_shake::shake(&source);
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
         naga::valid::Validator::new(

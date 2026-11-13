@@ -45,6 +45,9 @@ pub mod rt;
 mod sample_budget;
 mod sample_lighting;
 mod shader_cache;
+mod shader_shake;
+#[cfg(test)]
+mod shader_shake_tests;
 mod shader_src;
 mod startup_preview;
 mod lod_l1;

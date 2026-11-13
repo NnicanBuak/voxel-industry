@@ -98,8 +98,8 @@ impl VoxelNormalCache {
     ) -> NormalPipelines {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("voxel normal precomputation"),
-            source: wgpu::ShaderSource::Wgsl(format!("const BUILDING_GRID_INV: f32 = 0.2;\n{}\n{}",
-                crate::shader_src::COMMON.replace("var<storage, read> voxel_normal_data:", "var<storage, read_write> voxel_normal_data:"), include_str!("shaders/voxel_normal_update.wgsl")).into()),
+            source: crate::shader_src::wgsl(&format!("const BUILDING_GRID_INV: f32 = 0.2;\n{}\n{}",
+                crate::shader_src::COMMON.replace("var<storage, read> voxel_normal_data:", "var<storage, read_write> voxel_normal_data:"), include_str!("shaders/voxel_normal_update.wgsl"))),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("voxel normal precomputation"), bind_group_layouts: &[Some(layout)], immediate_size: 0,
