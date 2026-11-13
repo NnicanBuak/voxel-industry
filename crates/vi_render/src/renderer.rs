@@ -2948,6 +2948,11 @@ impl VoxelRenderer {
         Some(level as f32 / vi_world::light::MAX_LIGHT as f32)
     }
 
+    /// Whether the near and far light cascades have no pending work (shader uses the sky probe otherwise).
+    pub fn light_settled(&self) -> bool {
+        self.light.field.is_settled() && self.light.far.is_settled()
+    }
+
     /// CPU milliseconds and flood steps the light field spent in the last `sync`.
     pub fn light_stats(&self) -> (f32, usize) {
         (self.light.last_ms, self.light.last_ops)
