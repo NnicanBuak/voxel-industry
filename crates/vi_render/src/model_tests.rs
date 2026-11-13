@@ -247,7 +247,7 @@ fn shader(name: &str) -> String {
 
 #[test]
 fn node_uniform_matches_the_wgsl_model_transform() {
-    let source = format!("{}\n{}", shader("impostor_dither"), shader("model_build"));
+    let source = shader("model_build").to_string();
     let module = naga::front::wgsl::parse_str(&source).expect("model_build parses");
     let node = module.types.iter().find(|(_, ty)| ty.name.as_deref() == Some("ModelTransform")).expect("ModelTransform").1;
     let naga::TypeInner::Struct { span, .. } = node.inner else { panic!("struct") };
