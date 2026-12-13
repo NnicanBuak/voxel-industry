@@ -1,55 +1,5 @@
-# Per-voxel normals: оптимизация (refactor/renderer)
+# Per-voxel normals: historical optimization
 
-Цель: убрать падение FPS от локальных нормалей без смены вида, геометрии вокселей и настроек. Этапы идут по
-одному; каждый оставляет рендерер рабочим и сравнимым с предыдущим.
+Historical reference. The [original dated document](https://github.com/NnicanBuak/voxel-industry/blob/dd4f5652b404d099f9ef311f57ceec52e4729d32/docs/VOXEL_NORMALS_PLAN.md) is preserved in Git history. It is not a task queue or evidence of current implementation. Consult it only for details relevant to the assigned goal.
 
-## Этап 1. Профиль (Arc B580, 1080p, RT, один прогон на ячейку)
-
-Замеры и команды: `docs/GRAPHICS_PRESETS.md`, раздел «Замеры новых настроек». Кратко, сумма проходов, мс:
-
-| Сцена | Off | Standard (3³) | High (5³ + интерполяция) |
-| --- | --- | --- | --- |
-| moon-surface | 7,03 | 9,52 (+2,5) | 81,11 (+74) |
-| cave | 12,41 | 16,68 (+4,3) | 145,96 (+133) |
-
-### Где считаются нормали (WGSL)
-
-| Место | Вызов | Что делает |
-| --- | --- | --- |
-| `rt_trace.wgsl` `shadow_job` | `hit_shading_normal` | нормаль для старта теневого луча (проход shadow) |
-| `world.wgsl` `shade_hit` и световой проход RT (строки ~274, ~420) | `hit_shading_normal` | та же нормаль для освещения |
-| `rt_gi.wgsl`, `cached_gi.wgsl`, `hvic.wgsl`, `cached.wgsl` | `hit_shading_normal` | вторичные попадания GI/HVIC/кэша |
-| `particles.wgsl` | `local_surface_normal` | нормали летящих вокселей |
-
-`hit_shading_normal` для точных (`lod == 1`) природных поверхностей вызывает `local_surface_normal` до двух раз
-(при `footprint <= 0.15` и при `< 0.65`), а он — `local_voxel_normal`: 27 вызовов `solid_at` (радиус 1),
-125 (радиус 2); с интерполяцией (бит 512) ещё ×8 — до 1000. Каждый `solid_at` — полный `voxel_at`:
-`chunk_entry` → `region_chunk` → `brick_voxel`, то есть несколько зависимых чтений памяти.
-
-### Выводы этапа
-
-1. Цена нормали делится между проходом shadow и проходом light: **одна и та же нормаль считается дважды на пиксель**
-   (и ещё на каждом вторичном попадании GI). Это первая цель этапа 7 (читать готовое значение).
-2. High стоит в десятки раз больше Standard из-за 5×5×5 и ×8 интерполяции; кэш по поверхностным вокселям
-   (этапы 2–5) убирает чтения соседей из горячего цикла, интерполяцию можно делать по готовым нормалям.
-3. Нормали вокселя зависят только от мира (не от камеры): подходят для кэша с инкрементальным обновлением.
-
-### Не измерено
-
-Раздельное время `local_voxel_normal`, `smooth_field`, `hit_shading_normal` по отдельности (WGSL не даёт таймеров
-на функцию; оценка — разностью Off/Standard/High по проходам), движение камеры, разрушения, строительство,
-повторные прогоны и разброс. Для этапа 9 нужен скрипт сравнения «до/после» (пункт 6 общего плана).
-
-## Этап 2. Подсистема VoxelNormalCache (выполнен)
-
-* `crates/vi_render/src/voxel_normals.rs` — `VoxelNormalCache` и `NormalSettings`: единственный владелец
-  параметров нормалей и упаковки их в `frame.dims.y` (`frame_flags`). Поля `normal_strength`,
-  `normal_filter_radius`, `normal_interpolation` из `VoxelRenderer` удалены, остался `renderer.normals`.
-* `shaders/voxel_normals.wgsl` — `local_voxel_normal`, `local_surface_normal` и доступ к битам настроек
-  (`normal_strength()`, `normals_enabled()` и др.); из `common.wgsl` вычисление и разбор флагов убраны.
-  `world.wgsl` больше не читает биты напрямую.
-* `shader_src::COMMON` склеивает `common.wgsl` и `voxel_normals.wgsl`; все места, которые подключали
-  `common.wgsl`, и `build.rs` (проверка naga) используют его.
-* Поведение не менялось. Проверка: кадры 960×540 прежней сборки (3ed5a4e) и новой побайтно
-  совпали в 5 случаях (Off, Standard, High; Cached и RT; поверхность и «земля»). `cargo test -p vi_render`:
-  89 прошло; GPU-тест нормалей прошёл. Не проверено: движение камеры, пещеры, разрушения, строительство.
+The prior plan records VoxelNormalCache/NormalSettings and shader refactoring. See [normal cache source](../crates/vi_render/src/voxel_normals.rs) and [cache documentation](../crates/vi_render/docs/VOXEL_NORMAL_CACHE.md). Its reported image matches and GPU tests are historical; motion, caves, destruction and building were not verified in that report.

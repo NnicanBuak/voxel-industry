@@ -1,71 +1,35 @@
-"""Keeps docs/code-map.md and AGENTS.md honest: every file path they name must exist.
-
-Map entries are written loosely (`vi_core/src/units.rs`, `chunk.rs`,
-`machines/{flat,ground,rocket}.rs`), so a token passes if it resolves from a
-known root or any repo file ends with it. Moving a file breaks this test until
-the map is updated.
-"""
-import re
-import subprocess
+"""Regression tests for the generated source index and semantic navigation."""
 import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-MAPS = ("docs/code-map.md", "AGENTS.md", "docs/agent-brief.md", "docs/workflow.md", "docs/perf-rules.md")
-EXTENSIONS = (".rs", ".wgsl", ".md", ".ron", ".py", ".toml", ".yml", ".mask", ".glb", ".ogg")
-# Generated or local-only paths the map mentions on purpose.
-IGNORED = {"graphics.user.ron", "assets/graphics.user.ron", "world.sav", "shot.png",
-           "target/", "dist/", "dist/vX.Y.Z/", "shots/", "assets/saves/", "logs/"}
-TOKEN = re.compile(r"`([^`\s]+)`")
-
-
-def expand(token: str) -> list[str]:
-    match = re.search(r"\{([^}]+)\}", token)
-    if not match:
-        return [token]
-    return [token[:match.start()] + part + token[match.end():] for part in match.group(1).split(",")]
-
-
-def repo_files() -> list[str]:
-    out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard"],
-                         cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    return [line.replace("\\", "/") for line in out.splitlines()]
-
-
-def candidates(text: str) -> set[str]:
-    found = set()
-    for raw in TOKEN.findall(text):
-        token = raw.strip("()+,").split("::")[0]
-        if "*" in token or "<" in token or "$" in token or token.startswith(("-", "http")):
-            continue
-        token = re.sub(r"\(\.exe\)$", "", token)
-        for path in expand(token):
-            if path.rstrip("/").endswith(EXTENSIONS) or (path.endswith("/") and len(path) > 1):
-                found.add(path)
-    return found - IGNORED
+from changed_tests import crate_graph
+from generate_code_map import INDEX, MAP, navigation_errors, render_index, repository_files, source_paths
 
 
 class CodeMapTests(unittest.TestCase):
-    def test_paths_in_maps_exist(self):
-        files = repo_files()
-        dirs = {str(Path(f).parent).replace("\\", "/") for f in files}
-        missing = []
-        for map_name in MAPS:
-            text = (ROOT / map_name).read_text(encoding="utf-8")
-            for path in sorted(candidates(text)):
-                clean = path.rstrip("/")
-                if path.endswith("/"):
-                    ok = any(d == clean or d.endswith("/" + clean) or d.startswith(clean + "/")
-                             or ("/" + clean + "/") in ("/" + d + "/") for d in dirs)
-                else:
-                    ok = any(f == clean or f.endswith("/" + clean) for f in files)
-                if not ok:
-                    missing.append(f"{map_name}: {path}")
-        self.assertEqual(missing, [], "paths named in the code map do not exist:\n" + "\n".join(missing))
+    def test_exact_repository_index(self):
+        files = repository_files()
+        self.assertEqual(navigation_errors(MAP.read_text(encoding="utf-8"), files), [])
+        self.assertEqual(INDEX.read_text(encoding="utf-8"), render_index(files, crate_graph()))
 
-    def test_token_parsing(self):
-        text = "`vi_game/src/hud.rs` (`rocket_menu`), `machines/{flat,ground}.rs`, `shaders/*.wgsl`, `--scenario`"
-        self.assertEqual(candidates(text), {"vi_game/src/hud.rs", "machines/flat.rs", "machines/ground.rs"})
+    def test_new_removed_and_renamed_sources_change_index(self):
+        files = {"Cargo.toml", "crates/vi_a/src/lib.rs", "docs/old.md"}
+        graph = {"vi_a": set()}
+        old = render_index(files, graph)
+        added = files | {"crates/vi_a/src/new.rs"}
+        self.assertNotEqual(old, render_index(added, graph))
+        self.assertNotEqual(old, render_index(files - {"crates/vi_a/src/lib.rs"}, graph))
+        self.assertNotEqual(old, render_index((files - {"crates/vi_a/src/lib.rs"}) | {"crates/vi_a/src/main.rs"}, graph))
+        self.assertEqual(source_paths(files), ["Cargo.toml", "crates/vi_a/src/lib.rs"])
+
+    def test_graph_changes_index(self):
+        files = {"Cargo.toml"}
+        self.assertNotEqual(render_index(files, {"vi_a": set()}), render_index(files, {"vi_a": {"vi_b"}}))
+
+    def test_navigation_uses_exact_paths(self):
+        files = {"crates/vi_a/src/main.rs", "crates/vi_b/src/main.rs", "docs/other.md"}
+        self.assertEqual(navigation_errors("[a](../crates/vi_a/src/main.rs) [b](other.md)", files), [])
+        self.assertTrue(navigation_errors("[a](../crates/vi_c/src/main.rs)", files))
+        self.assertTrue(navigation_errors("[a](main.rs)", files))
 
 
 if __name__ == "__main__":

@@ -1,42 +1,28 @@
-# Правила детерминизма
+# Determinism and versioning
 
-Всё, что должно совпадать между клиентами (авторитетное состояние: мир, гранулы, машины, инструменты, метеоры, физика игрока, прогрессия, экономика, случайные события), **обязано быть детерминировано**: одно начальное состояние + одна последовательность команд = побитово одно состояние. Примитивы лежат в `crates/vi_core/src/determinism.rs`, проверки — в `vi_game/src/replay_tests.rs` и `vi_core/src/determinism_lint.rs`. Сетевой слой пока не реализован: это правила и проверки на будущее.
+Authoritative state (world, granules, machines, tools, meteors, player physics, progression, economy and random events) must be bit-identical for the same initial state and command sequence. Networking is not yet implemented. Primitives and lint live in vi_core; replay checks live in vi_game.
 
-## Правила
+## Contracts
 
-1. **Тик — единственное время.** В правилах нет `Instant`, `SystemTime` и дельты кадра; только `TickId` и фиксированный шаг `1 / TICKS_PER_SECOND`. Часы допустимы лишь для счётчиков профилирования, их значения не читают правила.
-2. **Порядок обхода каноничен.** Никакого обхода `HashMap`/`HashSet` в порядке памяти: сначала собрать в `Vec` и отсортировать по ключу (`x, y, z`, индексу чанка). Параллельные редукции сливаются в фиксированном порядке (по индексу блока, не по завершению).
-3. **Случайность только через `event_seed` / `EventRng`.** Зерно зависит от `(world_seed, tick, stream, event)`; `thread_rng`, `rand::random`, энтропия ОС запрещены.
-4. **Конфликты — через `CommandKey`.** Два изменения одного вокселя решаются порядком `(tick, phase, priority, actor, command, voxel)`; порядок фаз тика (`Phase`) — часть версии правил.
-5. **Независимость от окружения.** Результат не зависит от числа потоков, GPU, рендера, LOD, резидентности чанков и частоты кадров.
-6. **Ввод игрока — только команды** в `TickRequest`; камера, анимации и интерфейс правил не читают.
-7. **Вне авторитетного состояния:** анимации тела, камера, свет рендера, частицы, звук, UI. Они не читаются правилами и не пишутся в хеш.
-8. **Бюджет по времени запрещён в правилах.** Ограничение работы задаётся числом единиц (чанки, машины), а не миллисекундами.
+1. Tick time only: TickId and fixed 1 / TICKS_PER_SECOND. Wall-clock time and frame delta are not inputs to rules. Profiling clocks may collect measurements only.
+2. Canonical traversal and reduction: sort hash collections by stable keys; merge parallel results by stable block index, never completion order.
+3. Randomness only via event_seed / EventRng seeded by (world_seed, tick, stream, event); no OS entropy, thread_rng or rand::random.
+4. Conflicting edits use CommandKey order (tick, phase, priority, actor, command, voxel). Phase ordering is versioned.
+5. Authoritative results are independent of worker count, GPU, renderer, LOD, residency and frame rate.
+6. Player input becomes commands in TickRequest. Camera, animations, lighting, particles, sound and UI are presentation-only: rules and hashes must not read them.
+7. Deterministic work budgets count units (chunks, machines), not milliseconds.
+8. ECS entity IDs must not leak into authoritative IDs, save DTOs or replay hashes.
 
-## Версия правил
+## Rules and world generation versions
 
-Любое изменение, из-за которого то же начальное состояние с теми же командами даёт другое состояние, поднимает `SIMULATION_RULES_VERSION` (сейчас 2: бросок динамита идёт тиками, палка появляется на тике отпускания). Сохранения записывают версию; старые файлы не проигрываются под новыми правилами без миграции. Поднимать версию нужно и при смене порядка фаз и констант тика.
+- Bump SIMULATION_RULES_VERSION when identical commands would produce different authoritative state, including phase order or tick constants. Old recordings must not replay under new rules without migration. Read actual version from source, not a copied number.
+- Before alpha, maintain a single generator without old implementations or migrations. GENERATION_VERSION is the game semver at the last generation change, not every release.
+- Save headers record game_version and generation_version; load only matching generation. Legacy saves lacking generation_version fall back to x.y.0 from their game_version; saves lacking both cannot load. Menu shows both versions and the incompatibility reason.
+- When generation changes, in the same commit set GENERATION_VERSION to the current game version and update GENERATION_FINGERPRINT from the failing generation_guard test. Do not change these constants for unrelated work. Existing worlds of older generations become incompatible.
+- After alpha/beta and 1.0, the existing design calls for an integer generator version and retained old generators; that is a future requirement, not current implementation.
 
-## Версии мира
+## Evidence for authoritative changes
 
-До альфы генератор один и переписывается целиком, старые версии генераторов не хранятся, миграций нет.
+Update StateHashes/hash_state, use stable order and EventRng::for_event with unique streams, resolve conflicting edits through CommandKey, and add replay/thread-count regression tests where applicable. Run `cargo test -p vi_core determinism_lint` and relevant replay tests. The lint is heuristic: justified exceptions use `// determinism: ok — <reason>` on the same or preceding line. Its source defines checked modules and permitted profiling clocks.
 
-- `vi_core::version::GENERATION_VERSION` (полный semver) — версия игры, в которой генерация менялась в последний раз. Не зависит от minor/patch игры: релизы, не трогавшие генератор, миры не ломают.
-- Заголовок сохранения хранит `game_version` (версия игры, записавшая файл) и `generation_version` (генерация мира). Мир открывается, только если его генерация **равна** `GENERATION_VERSION`. Сохранения без `generation_version` считаются генерацией `x.y.0` из `major.minor` их `game_version`; без обеих версий — не открываются.
-- Меню показывает версию игры и генерацию мира; несовместимый мир недоступен с причиной «создан с генерацией X, текущая Y — не открывается».
-- **Изменили генерацию (в т.ч. в патче)** → в том же коммите: `GENERATION_VERSION` = текущая версия игры (`Cargo.toml`), `GENERATION_FINGERPRINT` = хэш из сообщения упавшего теста `generation_guard` (`vi_world/src/generator.rs`; хэш вокселей регионов эталонной луны). Миры прежней генерации перестанут открываться. Не менять генерацию — не трогать обе константы.
-- После альфы/беты и 1.0 появится целочисленная версия генератора с сохранением старых генераторов.
-
-## Чек-лист нового объекта или симуляции
-
-- [ ] Состояние описано одним типом, не зависящим от времени кадра и рендера.
-- [ ] Поле добавлено в `StateHashes` и учтено в `hash_state` (обход — в каноничном порядке).
-- [ ] Есть тест на повтор (две прогонки дают равные хеши) и на разное число потоков.
-- [ ] Случайность берётся из `EventRng::for_event` с уникальным `stream`.
-- [ ] Конфликтующие изменения мира идут через `CommandKey`; ввод — командой в `TickRequest`.
-- [ ] `SIMULATION_RULES_VERSION` поднята, если правила старых сохранений изменились.
-- [ ] `cargo test -p vi_core determinism_lint` проходит; допустимые исключения помечены `// determinism: ok — <причина>`.
-
-## Автоматическая проверка
-
-Тест `determinism_lint` читает исходники авторитетных модулей (`vi_sim`, `vi_machines`, `vi_world`, `vi_physics`, `vi_moon`, `sim_worker.rs`, `tools.rs`, `meteors.rs`, `blast.rs`, `moon_step.rs`) без тестовых модулей и падает на: `Instant::now`/`SystemTime` вне файлов-профилировщиков (`CLOCK_FILES`), `thread_rng`, `rand::random`, `from_entropy`, обход хеш-коллекции без сортировки рядом. Эвристика по имени переменной в файле: ложные срабатывания помечаются `// determinism: ok — <причина>` в той же или предыдущей строке. Список корней и файлов с часами — в начале `determinism_lint.rs`.
+See [save contract](SAVES.md) and [code navigation](code-map.md).
